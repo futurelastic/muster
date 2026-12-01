@@ -29,8 +29,9 @@ Anything else (`ECONNREFUSED`, `E401`, a 5xx, a launcher that installs but whose
   platform package of the machine running the check, until both list the exact
   version. A platform package that is an optional dependency and is not served
   yet is skipped by npm without an error, so the launcher "installs" and only the
-  run of the binary shows it. Waiting for the platform package's own listing is
-  what keeps that case out of the install.
+  run of the binary shows it. Waiting for the platform package's own listing
+  narrows that case but does not close it: see
+  `516-a-listed-platform-package-can-still-be-skipped-by-the-install.md`.
 - Bound the wait by a **deadline** (a named setting) with backoff, not by a count
   of fixed-length tries; keep the job timeout above the deadline so a long wait
   ends as the step's own error and not as a cancelled job.

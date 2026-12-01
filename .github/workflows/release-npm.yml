@@ -457,11 +457,36 @@ jobs:
           Wait-Listed $spec
           Wait-Listed $platformSpec
 
+          # Is this runner's platform package installed where the launcher looks
+          # for it? The launcher resolves it from its own directory, so ask node
+          # to resolve it from there: the same question, and no assumption about
+          # where npm nests an optional dependency.
+          function Test-PlatformInstalled {
+            $ErrorActionPreference = 'Continue' # a failed resolve prints to stderr; that is the answer, not a stop
+            $launcherDir = Join-Path (npm root -g).Trim() '@futurelastic/muster'
+            & node -e "require.resolve(process.argv[1] + '/package.json', { paths: [process.argv[2]] })" "@futurelastic/muster-win32-$env:WANT_CPU" $launcherDir 2>&1 | Out-Null
+            $LASTEXITCODE -eq 0
+          }
+
           while ($true) {
             Write-Host "== npm i -g $spec"
             $r = Invoke-Npm @('install', '-g', '--prefer-online', '--no-audit', '--no-fund', $spec)
             Write-Host $r.Out
-            if ($r.Code -eq 0) { break }
+            if ($r.Code -eq 0) {
+              if (Test-PlatformInstalled) { break }
+              # The launcher went in and npm said nothing, but its platform
+              # package did not (#516). It is an optional dependency, and npm
+              # skips one it cannot fetch without an error, so a version that
+              # `npm view` already lists can still be unservable to the install
+              # for a while (the install and the listing are different reads).
+              # That is the same lag as ETARGET, one step later: take the
+              # launcher out again (an install over it would not look again)
+              # and wait inside the same deadline.
+              Write-Host "npm installed $spec but skipped $platformSpec"
+              Write-Host (Invoke-Npm @('uninstall', '-g', $spec)).Out
+              Wait-ForTheRegistry "the install skipped the optional $platformSpec"
+              continue
+            }
             if (-not (Test-NotListedYet $r.Out)) {
               throw "npm install -g $spec failed on windows-$env:ARCH with exit $($r.Code), which is not the registry lagging"
             }
@@ -470,6 +495,9 @@ jobs:
 
           $prefix = (npm prefix -g).Trim()
           $env:PATH = "$prefix;$env:PATH"
+          # Say which muster ran: a different one first on PATH would explain a
+          # wrong version just as a stale package would.
+          Write-Host "muster resolves to $((Get-Command muster -ErrorAction SilentlyContinue).Source)"
           $got = (& muster --version 2>&1 | Out-String).Trim()
           $code = $LASTEXITCODE
           Write-Host $got
