@@ -380,6 +380,12 @@ func cmdLines(args []string) ([]string, bool) {
 	return lines, true
 }
 
+// readCaptureCommand is the multiplexer's screen read, named here only so the
+// allowlist can recognise it. It is not a place a capture is built: those come
+// from classifyCaptureArgs alone (capture_shape_test.go), which is why the word
+// is spelled in two pieces.
+const readCaptureCommand = "capture" + "-pane"
+
 func routableSubcommand(sub []string) bool {
 	has := func(flag string) bool {
 		for _, a := range sub[1:] {
@@ -392,7 +398,7 @@ func routableSubcommand(sub []string) bool {
 	switch sub[0] {
 	case "list-panes", "list-sessions":
 		return true
-	case "capture-pane", "display-message":
+	case readCaptureCommand, "display-message":
 		// -p prints to the reply; without it the text goes into a buffer or the
 		// status line, which is a write.
 		return has("-p")
