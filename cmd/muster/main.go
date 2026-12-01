@@ -774,6 +774,16 @@ func main() {
 			log.Printf("muster: a pane quiet for %s is not read again until it moves or its screen is %s old (#449)",
 				reuseAfter, reuseMax)
 		}
+		// muster #525: the multiplexer's read commands (listing, capturing) go over
+		// persistent control-mode clients instead of one process per call, so the
+		// fork rate does not grow with the number of sessions. On by default;
+		// FLEET_TMUX_COMMAND_CHANNEL=off puts every read back on its own process.
+		switch strings.ToLower(strings.TrimSpace(os.Getenv("FLEET_TMUX_COMMAND_CHANNEL"))) {
+		case "off", "0", "false", "no":
+			log.Print("muster: FLEET_TMUX_COMMAND_CHANNEL is off — every multiplexer read starts its own process (#525)")
+		default:
+			opts = append(opts, tmux.WithCommandChannel())
+		}
 		// #185: optional external delivery modules. Off unless
 		// FLEET_DELIVERY_MODULES names one; resolved here, started after
 		// reconciliation below, so a slow module never delays startup.
@@ -1227,6 +1237,11 @@ func main() {
 	select {
 	case <-startupDone:
 	case <-time.After(5 * time.Second):
+	}
+
+	// #525: detach the control clients the driver kept for its reads.
+	if cc, ok := localDriver.(interface{ CloseCommandChannel() }); ok {
+		cc.CloseCommandChannel()
 	}
 
 	// #185: closing a module's stdin makes it drop its connections and keep

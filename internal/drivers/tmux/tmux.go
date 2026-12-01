@@ -610,6 +610,14 @@ type Driver struct {
 	psBin string
 	psRun execFunc
 
+	// The command channel (muster #525, cmdchannel.go): off unless
+	// WithCommandChannel. exec is the plain process path run falls back to once
+	// the channel has replaced it.
+	cmdChannel bool
+	cmdDial    cmdDialFunc
+	cmdPool    *cmdPool
+	exec       execFunc
+
 	// agentFromProcess is muster #301: report Session.Agent from the
 	// command line of the session's own runtime process (agentprocess.go).
 	// Off by default, the same contract as processSessionsRoot and every
@@ -1002,6 +1010,7 @@ func New(machine fleet.MachineId, opts ...Option) *Driver {
 	for _, o := range opts {
 		o(d)
 	}
+	d.installCommandChannel()
 	if d.reuse != nil {
 		// muster #449: any input this driver sends to a pane drops that pane's
 		// reusable screen. One place, because input goes out from more than twenty.
