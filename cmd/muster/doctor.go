@@ -512,6 +512,9 @@ func runChecks(ctx context.Context, env doctorEnv) []doctorRow {
 	// block does not: the inbox index and the runtime. --principal deliberately
 	// does not narrow it (see checkHumanRelay).
 	c.add(checkHumanRelay(runtime, getenv("FLEET_INBOX_INDEX"), cfgFailed, cfg != nil, principals))
+	if row, ok := checkHumanRelayFor(cfgFailed, principals); ok {
+		c.add(row)
+	}
 
 	// --- this machine's own credential for peer reads (#98) -------------------
 	switch {
@@ -1102,6 +1105,24 @@ func checkHumanRelay(runtime, indexDir string, cfgFailed, tableMode bool, princi
 			holders = append(holders, p.Name)
 		}
 	}
+	// A principal that names persons in humanRelayFor (#524) relays a person's
+	// messages too, for those persons only, and only while it can have a claim
+	// honoured. It answers "does anyone relay a person" as the grant does; the
+	// per-entry findings are the principals.human-relay-for row's.
+	var forPersons []string
+	for _, p := range principals {
+		if len(p.HumanRelayFor) > 0 && p.Allows(service.GrantActingPerson) && !p.Allows(service.GrantHumanRelay) {
+			forPersons = append(forPersons, p.Name)
+		}
+	}
+	if len(holders) == 0 && len(forPersons) > 0 {
+		row.Status = statusPass
+		row.Summary = "human-relay held for listed persons by " + quoteAll(forPersons)
+		row.Detail = "humanRelayFor names the persons whose input arrives as the user's own turn; input from " +
+			"anyone else through that principal stays labelled"
+		row.Refs = append(row.Refs, 524)
+		return row
+	}
 	if len(holders) > 0 {
 		row.Status = statusPass
 		row.Summary = "human-relay held by " + quoteAll(holders)
@@ -1116,6 +1137,55 @@ func checkHumanRelay(runtime, indexDir string, cfgFailed, tableMode bool, princi
 		"(docs/deploy.md, \"Turning the inbox route on\"). Nothing is broken until a class is emitted; " +
 		"--skip=principals.human-relay silences it where every caller is an agent"
 	return row
+}
+
+// checkHumanRelayFor reports the principals whose humanRelayFor (#524) can never
+// match. The list is read against an acting-person claim the service HONOURED,
+// and a principal that does not hold acting-person has every claim dropped, so
+// its entries do nothing: input from the persons they name arrives labelled,
+// which is the safe direction but not what the operator wrote down. A principal
+// that holds human-relay already relays everyone, so its list adds nothing.
+//
+// ok is false when no principal names anyone: the row is about a setting, and a
+// machine that never set it has nothing to report.
+func checkHumanRelayFor(cfgFailed bool, principals []service.Principal) (doctorRow, bool) {
+	row := doctorRow{ID: "principals.human-relay-for", Refs: []int{524, 349}}
+	if cfgFailed {
+		return row, false
+	}
+	var bad, redundant, ok []string
+	for _, p := range principals {
+		if len(p.HumanRelayFor) == 0 {
+			continue
+		}
+		switch {
+		case !p.Allows(service.GrantActingPerson):
+			bad = append(bad, p.Name)
+		case p.Allows(service.GrantHumanRelay):
+			redundant = append(redundant, p.Name)
+		default:
+			ok = append(ok, p.Name)
+		}
+	}
+	switch {
+	case len(bad) > 0:
+		row.Status = statusWarn
+		row.Summary = "humanRelayFor on " + quoteAll(bad) + ", which lacks the acting-person grant — no entry can ever match"
+		row.Detail = "the list is read against an acting-person claim the service honoured, and a principal without " +
+			"acting-person has every claim dropped, so input from the listed persons arrives labelled. " +
+			"Grant acting-person (muster principal grant) or remove the list"
+	case len(redundant) > 0:
+		row.Status = statusWarn
+		row.Summary = "humanRelayFor on " + quoteAll(redundant) + ", which also holds human-relay — the list narrows nothing"
+		row.Detail = "human-relay already delivers everything this principal sends as the user's own turn. " +
+			"Revoke human-relay to let the list decide, or remove the list"
+	case len(ok) > 0:
+		row.Status = statusPass
+		row.Summary = "humanRelayFor honoured on " + quoteAll(ok)
+	default:
+		return row, false
+	}
+	return row, true
 }
 
 func checkBind(raw string) doctorRow { return checkBindWith(raw, localAddrPresent) }

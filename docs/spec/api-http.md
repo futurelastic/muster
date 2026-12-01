@@ -2095,6 +2095,7 @@ unchanged: dialogs and recovery still go through this service.
 | `route` | Who | Session with a **live lane** | Session with **no live lane** |
 |---|---|---|---|
 | `auto` (default) | a principal holding the **human-relay** grant, or a trusted relay's assertion of it | that module — the message arrives as the user's own turn, **unlabelled** | the terminal, **unlabelled** |
+| `auto` | a principal whose honoured **acting person** is listed in its `humanRelayFor` (#524), or a trusted relay's assertion of it | that module — **unlabelled** | the terminal, **unlabelled** |
 | `auto` | anyone else | that module, **with the sender label** | the terminal, **with the sender label** |
 | `terminal` | any caller | **refused**, nothing written | the terminal (labelled unless the caller is a human relay) |
 | `inbox` | any caller | the inbox — or a **refusal**, never a downgrade | the inbox — or a **refusal**, never a downgrade |
@@ -2131,6 +2132,17 @@ asking for the terminal.
   shared token, nothing tells a relay from anyone else, and the relay assertions
   are honoured as they always were: on such a machine the rule above holds only
   as far as the token does.
+- **A listed person is a human relay too (muster #524).** A principal may carry
+  `humanRelayFor`, a list of `"<id>@<issuer>"`. An `input` through it is delivered
+  as a human relay — unlabelled, a leading `/` allowed, `humanRelay: true` and
+  `person` in the audit — only when its acting-person claim was **honoured**
+  (§5, `acting-person`) **and** names a listed person. The principal's other
+  sends stay labelled: a person who is not listed, a request with no person, a
+  claim that was dropped. Nothing a caller sends decides it; the claim is matched
+  against configuration. A listed entry on a principal without `acting-person`
+  can never match (`doctor` row `principals.human-relay-for` says so), and on a
+  principal that already holds `human-relay` it narrows nothing. A machine with
+  no principal table drops every claim, so it never takes this path.
 - **An explicit `inbox` is refused when the session cannot take it, and nothing
   is written.** The receipt is `refused`, names `delivery.route: "inbox"`, and
   its `reason` says what stopped it: no inbox configured, no index entry, no
@@ -2146,7 +2158,13 @@ asking for the terminal.
   otherwise. **A human relay's `auto` crosses as `auto`** (#257), together with
   the human-relay assertion, and the machine that owns the session decides: its
   live lane, else its terminal. (Before #257 the entering machine rewrote it to
-  `terminal`, so it could never reach a lane on another machine.) A peer built
+  `terminal`, so it could never reach a lane on another machine.) A listed person's input (#524) crosses as `Fleet-Human-Relay: person`: the
+  entering machine's own `humanRelayFor` decided, and `1` stays the form for the
+  grant. The owning machine honours `person` only when the claim travelling with
+  it is honoured there as well — the relaying machine must be a configured peer
+  **and** hold `acting-person` on the owner. A peer without it has the claim
+  dropped and the input is labelled; a peer built before #524 does not know the
+  value, ignores it, and labels the input. A peer built
   before #257 receives the same `auto` plus the assertion; an entering machine
   built before #257 still sends `terminal`, which a new owner refuses on a live
   lane, so upgrade peers together. A peer built before #184 answers an explicit
@@ -3839,6 +3857,11 @@ the only one, which is why the list has no `since=`.
   authenticated principal's verb grants decide what is allowed, whoever is
   named. Denied by default like every grant, and not implied by the legacy
   all-verbs flags.
+  The one thing a person can change is delivery, and only where the operator
+  opts in: a person listed in the principal's `humanRelayFor` (muster #524)
+  makes an `input` arrive as the user's own turn (§3.3, `route`). That is
+  configuration matched against a honoured claim, never something a request
+  carries.
 - **A principal authenticates by token or by signature** (muster #350). One
   configured with a public key (`ed25519:<base64url>`) and no token sends
   `Authorization: Muster-Sig v1 machine=<id>, ts=<unix>, nonce=<n>, sig=<s>` and

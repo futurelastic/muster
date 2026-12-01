@@ -26,6 +26,8 @@ type testPrincipal struct {
 	Name   string   `json:"name"`
 	Token  string   `json:"token"`
 	Grants []string `json:"grants"`
+	// HumanRelayFor is the #524 list; omitted from the file when empty.
+	HumanRelayFor []string `json:"humanRelayFor,omitempty"`
 }
 
 type testPeer struct {

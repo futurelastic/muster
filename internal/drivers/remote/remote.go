@@ -1958,7 +1958,15 @@ func (d *Driver) Send(ctx context.Context, req fleet.Request, ref fleet.SessionR
 	// trusts this machine as a relay.
 	var headers map[string]string
 	if opts.HumanRelay {
-		headers = map[string]string{"Fleet-Human-Relay": "1"}
+		// "1" says the caller holds the human-relay grant here. "person" (#524)
+		// says it is a listed acting person instead, which the owner honours only
+		// when the claim travelling beside it is honoured there too. A peer built
+		// before #524 ignores the second value and labels the input.
+		v := "1"
+		if opts.HumanRelayPerson {
+			v = "person"
+		}
+		headers = map[string]string{"Fleet-Human-Relay": v}
 	}
 	// #272: likewise the finding that the caller holds the remote-control
 	// grant here, so the owning machine can apply its gate to the original
