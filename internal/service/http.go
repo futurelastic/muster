@@ -1861,7 +1861,7 @@ func handleSendInput(svc *Service) http.HandlerFunc {
 			return
 		}
 		from := svc.stampSender(r, body.From)
-		humanRelay := svc.humanRelay(r)
+		humanRelay, humanRelayByPerson := svc.humanRelay(r)
 		submit := body.Submit == nil || *body.Submit
 
 		if ferr := rejectOverLength("text", body.Text, machine, svc.MaxInputBytes()); ferr != nil {
@@ -1973,7 +1973,7 @@ func handleSendInput(svc *Service) http.HandlerFunc {
 			Route:      body.Route,
 			Direction:  svc.directionOf(r, machine),
 		}.withActing(actingOf(r)))
-		receipt, err := d.Send(ctx, req, fleet.SessionRef{Machine: machine, ID: id}, body.Text, driver.SendOptions{Submit: submit, ResumeIfStranded: body.ResumeIfStranded, ReplaceIfStranded: body.ReplaceIfStranded, ExpectComposerDigest: body.Expect, From: from, Route: route, HumanRelay: humanRelay, RemoteControl: svc.remoteControl(r), LiveLaneOnly: true})
+		receipt, err := d.Send(ctx, req, fleet.SessionRef{Machine: machine, ID: id}, body.Text, driver.SendOptions{Submit: submit, ResumeIfStranded: body.ResumeIfStranded, ReplaceIfStranded: body.ReplaceIfStranded, ExpectComposerDigest: body.Expect, From: from, Route: route, HumanRelay: humanRelay, HumanRelayPerson: humanRelay && humanRelayByPerson, RemoteControl: svc.remoteControl(r), LiveLaneOnly: true})
 		if err != nil {
 			svc.inputAudit.finish(auditID, inputOutcomeError)
 			// A refusal from the driver is not this branch — Send returns

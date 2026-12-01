@@ -337,6 +337,37 @@ type Principal struct {
 	//   - GET /v1/machines lists this machine alone;
 	//   - GET /v1/whoami reports it.
 	Scope Scope
+	// HumanRelayFor names the acting persons ("<id>@<issuer>", as
+	// fleet.Person.String writes them) whose input through this principal is
+	// delivered as the user's own turn (muster #524). Policy that lives in the
+	// operator's config, never in a request.
+	//
+	// It exists because GrantHumanRelay is all-or-nothing: granting it to a
+	// session-viewer frontend that also serves scripts holding its install secret
+	// would let any of them pass as the person. This list is narrower in the one
+	// way that matters: it applies to a request only when the acting-person claim
+	// was HONOURED (resolveActing: the principal holds GrantActingPerson, and
+	// across a relay the peer does too) AND names someone listed here. A request
+	// with no honoured person never takes this path, whatever it sends.
+	//
+	// An entry on a principal that does not hold GrantActingPerson can never
+	// match; `muster doctor` says so. Empty is today's behaviour.
+	HumanRelayFor []string
+}
+
+// RelaysPerson reports whether input this principal sends for the given honoured
+// acting person is a human's own message by its HumanRelayFor list.
+func (p Principal) RelaysPerson(person *fleet.Person) bool {
+	if person == nil {
+		return false
+	}
+	want := person.String()
+	for _, have := range p.HumanRelayFor {
+		if have == want {
+			return true
+		}
+	}
+	return false
 }
 
 // LocalOnly reports whether this principal is pinned to this machine.
@@ -493,14 +524,52 @@ func (svc *Service) relayTrusted(r *http.Request) bool {
 	return isPeer
 }
 
-// humanRelay reports whether this /input call relays a human's own message:
-// the caller holds GrantHumanRelay here, or a trusted relay asserted that the
-// original caller held it where the request entered the fleet.
-func (svc *Service) humanRelay(r *http.Request) bool {
-	if p, ok := principalOf(r); ok && p.Allows(GrantHumanRelay) {
-		return true
+// humanRelayPerson is the value of humanRelayHeader that says the entering
+// machine found the call to be a human's own message because the acting person
+// it names is listed in the caller's HumanRelayFor (muster #524), as opposed to
+// "1", which says the caller holds GrantHumanRelay.
+//
+// The two are asserted apart so the owning machine can ask more of the first: it
+// is honoured only when the acting-person claim that travels with it is itself
+// honoured here (the relaying peer is a configured peer AND holds
+// GrantActingPerson on this machine). A peer built before #524 does not know the
+// value and ignores it, so the input arrives labelled — the safe direction.
+const humanRelayPerson = "person"
+
+// humanRelay reports whether this /input call relays a human's own message, and
+// whether that is by a listed person rather than a grant (muster #524):
+//
+//   - the caller holds GrantHumanRelay here;
+//   - the caller entered here directly, its acting-person claim was honoured and
+//     names someone in the principal's HumanRelayFor;
+//   - a trusted relay asserted either of the above where the request entered the
+//     fleet. The person form is honoured only when the claim is honoured here too.
+//
+// Nothing the caller sends decides it: a raw header on a principal that holds no
+// acting-person grant is dropped by resolveActing before it gets here.
+func (svc *Service) humanRelay(r *http.Request) (relay, byPerson bool) {
+	p, ok := principalOf(r)
+	if ok && p.Allows(GrantHumanRelay) {
+		return true, false
 	}
-	return r.Header.Get(onBehalfOfHeader) != "" && r.Header.Get(humanRelayHeader) == "1" && svc.relayTrusted(r)
+	if r.Header.Get(onBehalfOfHeader) == "" {
+		if ok && p.RelaysPerson(actingOf(r).Person) {
+			return true, true
+		}
+		return false, false
+	}
+	if !svc.relayTrusted(r) {
+		return false, false
+	}
+	switch r.Header.Get(humanRelayHeader) {
+	case "1":
+		return true, false
+	case humanRelayPerson:
+		if actingOf(r).Person != nil {
+			return true, true
+		}
+	}
+	return false, false
 }
 
 // remoteControlHeader carries, across a peer relay, the entering machine's
@@ -606,6 +675,23 @@ func (svc *Service) resolveActing(r *http.Request) actingResult {
 		return drop("principal " + p.Name + " does not hold the " + string(GrantActingPerson) + " grant")
 	}
 	return actingResult{Person: &person}
+}
+
+// PersonRefMalformed reports why a HumanRelayFor entry cannot name a person
+// ("" when it can). The form is "<id>@<issuer>", the one fleet.Person.String
+// writes and the audit records; the split is at the LAST '@', since an id may be
+// an address and an issuer may not hold one. Each half passes the same checks a
+// claim's does, so an entry that a request could never carry is refused at load
+// and not left to match nothing.
+func PersonRefMalformed(ref string) string {
+	i := strings.LastIndex(ref, "@")
+	if i < 0 {
+		return `must read "<id>@<issuer>"`
+	}
+	if reason := actingMalformed(ref[:i], ref[i+1:]); reason != "" {
+		return reason
+	}
+	return ""
 }
 
 // actingMalformed reports why an acting-person claim cannot be recorded at all

@@ -363,7 +363,7 @@ func principalDiff(before, after []service.Principal) (added, removed, changed [
 		case !ok:
 			added = append(added, p.Name)
 		case old.Token != p.Token || !bytes.Equal(old.PublicKey, p.PublicKey) || !reflect.DeepEqual(old.Grants, p.Grants) ||
-			old.LocalOnly() != p.LocalOnly():
+			old.LocalOnly() != p.LocalOnly() || !reflect.DeepEqual(old.HumanRelayFor, p.HumanRelayFor):
 			changed = append(changed, p.Name)
 		}
 	}

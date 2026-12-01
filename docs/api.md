@@ -663,6 +663,26 @@ no one.
 the authenticated principal's verb grants alone. Naming a person widens nothing
 and narrows nothing; a client keeps its own permissions for its own people.
 
+**One opt-in: a listed person's input is the user's own turn (#524).** A client
+that serves a signed-in person and scripts through one credential cannot hold
+`human-relay`: every script holding its secret would then pass as the person.
+Name the persons instead:
+
+```json
+{ "name": "second-ui", "token": "…", "grants": ["read", "send", "acting-person"],
+  "humanRelayFor": ["<person>@<issuer>"] }
+```
+
+An `input` from that principal whose acting-person claim was honoured and names a
+listed person arrives with no `[from: …]` line, as the user's own turn, and its
+audit row reads `humanRelay: true` with `person`. Everything else from the same
+principal stays labelled: another person, no person, a dropped claim. Across a
+relay the entering machine's list decides and the owning machine honours it only
+from a configured peer that holds `acting-person` there. The principal must hold
+`acting-person` or no entry can match; `muster doctor` (row
+`principals.human-relay-for`) warns when it does not. The key is read on a config
+reload, no restart.
+
 ### `GET /v1/machines/{machine}/input-audit`
 
 Parameters: at least one of `session`, `sha256` (64 lowercase hex: the sha256 of

@@ -273,6 +273,14 @@ func applyGrantEdit(e grantEdit, out io.Writer) error {
 	if len(next) == 0 {
 		fmt.Fprintf(out, "note: principal %q now holds no grants and can do nothing\n", e.name)
 	}
+	// humanRelayFor (#524) is read against an honoured acting-person claim, so
+	// taking that grant away leaves the list matching nothing: its persons are
+	// labelled again. Say so now rather than leave it for `muster doctor`.
+	if refs, _ := target["humanRelayFor"].([]any); e.revoke && len(refs) > 0 && !contains(next, string(service.GrantActingPerson)) &&
+		contains(e.grants, string(service.GrantActingPerson)) {
+		fmt.Fprintf(out, "note: principal %q still lists %d person(s) in humanRelayFor; without %s no entry can match, "+
+			"so their input is labelled again\n", e.name, len(refs), service.GrantActingPerson)
+	}
 	printGrantSet(out, e.name, next)
 	fmt.Fprintln(out, "a running service applies this within seconds, without a restart; `muster doctor` (row config.reload) says whether it did")
 	return nil

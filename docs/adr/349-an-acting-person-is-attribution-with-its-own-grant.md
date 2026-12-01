@@ -2,6 +2,7 @@
 
 **Issue:** #349
 **Status:** decided — on the issue's plan; the open choices below were not ruled by the owner and are recorded for review
+**Amended by:** [524](524-a-listed-person-is-a-human-relay.md) — point 2's "changes nothing about delivery" no longer holds for a person the operator lists in `humanRelayFor`
 
 ## Context
 

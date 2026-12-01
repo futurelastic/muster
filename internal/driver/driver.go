@@ -147,6 +147,12 @@ type SendOptions struct {
 	// refuses one from anyone else.
 	HumanRelay bool
 
+	// HumanRelayPerson refines HumanRelay (muster #524): the finding rests on a
+	// listed acting person and not on a grant. Only a driver that forwards the call
+	// to another machine reads it, so the owner can tell the two apart; false
+	// whenever HumanRelay is false.
+	HumanRelayPerson bool
+
 	// RemoteControl says the service established that this call is made with
 	// authority over the session's remote control: the caller holds the
 	// remote-control grant, or a peer this service trusts to relay asserted

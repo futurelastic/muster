@@ -48,6 +48,14 @@ type fileConfig struct {
 		// already in a file changes by upgrading. A restricting field and not a
 		// grant, because a grant adds a permission and defaults to denied.
 		Scope string `json:"scope,omitempty"`
+		// HumanRelayFor names the acting persons ("<id>@<issuer>") whose input
+		// through this principal arrives as the user's own turn (muster #524). It
+		// is the narrow form of the human-relay grant, for a client that serves a
+		// signed-in person and scripts through one credential: only a request whose
+		// acting-person claim the service honoured, and that names someone listed,
+		// is unlabelled. The principal must hold acting-person, or no entry can
+		// match (`muster doctor` says so). Absent is today's behaviour.
+		HumanRelayFor []string `json:"humanRelayFor,omitempty"`
 	} `json:"principals"`
 
 	// Peers are machines this one may call, each with the credential THIS
@@ -394,7 +402,12 @@ func (c *fileConfig) principals() ([]service.Principal, error) {
 		if err := validPrincipalScope(p.Scope); err != nil {
 			return nil, fmt.Errorf("principal %q: %w", p.Name, err)
 		}
-		pr := service.Principal{Name: p.Name, Token: p.Token, Grants: grants, Scope: service.Scope(p.Scope)}
+		for _, ref := range p.HumanRelayFor {
+			if reason := service.PersonRefMalformed(ref); reason != "" {
+				return nil, fmt.Errorf("principal %q: humanRelayFor entry %q: %s", p.Name, ref, reason)
+			}
+		}
+		pr := service.Principal{Name: p.Name, Token: p.Token, Grants: grants, Scope: service.Scope(p.Scope), HumanRelayFor: p.HumanRelayFor}
 		if p.PublicKey != "" {
 			k, err := peerkey.ParsePublicKey(p.PublicKey)
 			if err != nil {
