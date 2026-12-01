@@ -762,6 +762,41 @@ func TestReleaseNpmInstallWaitsForTheRegistryBeforeInstalling(t *testing.T) {
 	}
 }
 
+// A listed platform package is not yet an installable one (#516): npm skips an
+// optional dependency it cannot fetch without an error, so the launcher installs
+// with exit 0 and only `muster --version` shows it. The install step therefore
+// checks the platform package landed, and when it did not takes the launcher out
+// and waits inside the same deadline, before the version check that must fail for
+// real.
+func TestReleaseNpmInstallRetriesWhenNpmSkippedThePlatformPackage(t *testing.T) {
+	install := jobBlock(t, releaseNpmWorkflow(t), "install-windows")
+	for _, want := range []string{
+		"Test-PlatformInstalled",             // the check, resolved the way the launcher resolves it
+		"require.resolve",                    // from the launcher's directory, not a guessed layout
+		"'uninstall', '-g'",                  // an install over an installed launcher would not look again
+		"skipped the optional $platformSpec", // the wait names what it waits on
+	} {
+		if !strings.Contains(install, want) {
+			t.Errorf("install-windows must carry %q", want)
+		}
+	}
+	doInstall := strings.Index(install, "'install', '-g'")
+	check := strings.Index(install, "if (Test-PlatformInstalled) { break }")
+	uninstall := strings.Index(install, "'uninstall', '-g'")
+	version := strings.Index(install, `.StartsWith("muster $env:TAG ")`)
+	if doInstall < 0 || check < 0 || uninstall < 0 || version < 0 {
+		t.Fatalf("missing piece (install %d, check %d, uninstall %d, version check %d)", doInstall, check, uninstall, version)
+	}
+	if !(doInstall < check && check < uninstall && uninstall < version) {
+		t.Error("the platform check must follow the install, the retry must follow the check, and all precede the version check")
+	}
+	// The retry spends the same deadline: it goes through Wait-ForTheRegistry, not
+	// a loop of its own, so the budget is not widened.
+	if tail := install[uninstall:version]; !strings.Contains(tail, "Wait-ForTheRegistry") {
+		t.Error("the skipped-platform retry must wait through Wait-ForTheRegistry so the deadline stays one")
+	}
+}
+
 // A wait longer than the job's own timeout would end as a cancelled job with no
 // message instead of the step's own failure. The deadline must fit inside the
 // timeout with room for the setup and one slow npm call.
