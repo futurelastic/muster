@@ -115,6 +115,90 @@ func (r RespondSupport) MarshalJSON() ([]byte, error) {
 	return json.Marshal(plain(r))
 }
 
+// SwitchValues is the closed set of values one switch verb accepts (muster
+// #526). Unlike RuntimeModels, whose "declared" list is advice a create may go
+// beyond, this list is an allow-list: a value outside it is refused with
+// ReasonSwitchValueNotOffered before anything reaches the session.
+type SwitchValues struct {
+	Values []string `json:"values"`
+}
+
+// MarshalJSON writes a nil Values as [] — a declared set is never null.
+func (v SwitchValues) MarshalJSON() ([]byte, error) {
+	type plain SwitchValues
+	if v.Values == nil {
+		v.Values = []string{}
+	}
+	return json.Marshal(plain(v))
+}
+
+// Offers reports whether v is one of the values, exactly (no case folding, no
+// trimming): the string a client sends is the string that is typed.
+func (v *SwitchValues) Offers(value string) bool {
+	if v == nil {
+		return false
+	}
+	for _, have := range v.Values {
+		if have == value {
+			return true
+		}
+	}
+	return false
+}
+
+// SwitchSupport is what a driver declares about switching a RUNNING session's
+// model and effort level (POST …/model, POST …/effort, muster #526). A field
+// is absent for a setting the runtime cannot switch, so a client hides that
+// picker; the whole block is absent for a runtime that can switch neither.
+type SwitchSupport struct {
+	Model  *SwitchValues `json:"model,omitempty"`
+	Effort *SwitchValues `json:"effort,omitempty"`
+}
+
+// Clone copies the support block, values included, so a cached declaration is
+// never shared with a caller that might edit it.
+func (s *SwitchSupport) Clone() *SwitchSupport {
+	if s == nil {
+		return nil
+	}
+	out := &SwitchSupport{}
+	if s.Model != nil {
+		out.Model = &SwitchValues{Values: append([]string{}, s.Model.Values...)}
+	}
+	if s.Effort != nil {
+		out.Effort = &SwitchValues{Values: append([]string{}, s.Effort.Values...)}
+	}
+	return out
+}
+
+// MaxSwitchValueLen bounds a switch value.
+const MaxSwitchValueLen = 128
+
+// ValidSwitchValue reports whether v may be a switch value at all: 1 to
+// MaxSwitchValueLen bytes of ASCII letters, digits and . _ : [ ] -, starting
+// with a letter or digit. It is the one rule the config loader, the HTTP
+// handler and the driver all apply, because the value is typed into a session
+// as part of a slash command: no space, no newline or other control character,
+// no leading "-" or "/", nothing a runtime could read as a second command or a
+// flag (muster #526).
+func ValidSwitchValue(v string) bool {
+	if v == "" || len(v) > MaxSwitchValueLen {
+		return false
+	}
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		alnum := c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
+		if alnum {
+			continue
+		}
+		if i > 0 && (c == '.' || c == '_' || c == ':' || c == '[' || c == ']' || c == '-') {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
 // PermissionModeChangeVia values name HOW a running session's permission mode
 // is changed. An open set: a later verb adds a member without a wire break.
 const (
@@ -330,6 +414,12 @@ type DriverCapabilities struct {
 	// cannot — and, like every flag in this block, an unreached peer reports it
 	// under source: assumed rather than as that peer's confirmed answer.
 	RemoteControl *RemoteControlSupport `json:"remoteControl,omitempty"`
+
+	// Switch declares which settings of a RUNNING session can be switched
+	// through POST …/model and POST …/effort, and the closed set of values each
+	// accepts (muster #526). Absent means neither; a field inside is absent for
+	// the setting this runtime cannot switch.
+	Switch *SwitchSupport `json:"switch,omitempty"`
 
 	// The next four fields are what a person-facing client — one that shows a
 	// session and lets a person type into it — needs to know before it offers a

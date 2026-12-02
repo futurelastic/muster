@@ -222,6 +222,14 @@ type fileConfig struct {
 	// read at start, like Opencode and SessionEnv: changing it needs a restart.
 	Models map[string][]string `json:"models,omitempty"`
 
+	// Efforts declares, per runtime id, the effort levels a client may switch a
+	// RUNNING session to (muster #526). The CLI's own set is not something the
+	// service can read, so it is never guessed: with no declaration the runtime
+	// advertises no effort switch. Only the Claude Code runtime takes one. A level
+	// is typed into the session as part of a slash command, so it must be a plain
+	// token (fleet.ValidSwitchValue). Per machine and read at start, like Models.
+	Efforts map[string][]string `json:"efforts,omitempty"`
+
 	// MaxInputBytes overrides this machine's limit on `prompt` (create) and
 	// `text` (input) — muster #130. Absent or zero means the shipped
 	// default applies (internal/service/http.go's defaultMaxInputBytes,
@@ -482,6 +490,15 @@ func (c *fileConfig) declaredModels(runtime fleet.RuntimeId) []string {
 		return nil
 	}
 	return c.Models[string(runtime)]
+}
+
+// declaredEfforts is the operator's effort list for runtime, or nil when none is
+// declared. Safe on a nil receiver.
+func (c *fileConfig) declaredEfforts(runtime fleet.RuntimeId) []string {
+	if c == nil {
+		return nil
+	}
+	return c.Efforts[string(runtime)]
 }
 
 // sessionEnv converts the wire shape into internal/sessionenv's own type,

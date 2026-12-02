@@ -801,6 +801,10 @@ func main() {
 		if ids := cfgFile.declaredModels(tmux.DefaultRuntime); len(ids) > 0 {
 			opts = append(opts, tmux.WithModels(ids))
 		}
+		// muster #526: the effort levels a client may switch a running session to.
+		if levels := cfgFile.declaredEfforts(tmux.DefaultRuntime); len(levels) > 0 {
+			opts = append(opts, tmux.WithEfforts(levels))
+		}
 		d := tmux.New(self, opts...)
 		// #180: this machine's own sessionEnv may not name a variable the
 		// delivery module reserves either — the module is the sole setter.

@@ -329,6 +329,7 @@ func restartOnly(running, next *fileConfig) []string {
 	check("createPolicy", running.CreatePolicy, next.CreatePolicy)
 	check("opencode", running.Opencode, next.Opencode)
 	check("models", running.Models, next.Models)
+	check("efforts", running.Efforts, next.Efforts)
 	check("maxInputBytes", running.MaxInputBytes, next.MaxInputBytes)
 	// Compare what the setting MEANS, not what the file wrote: an absent key and an
 	// explicit true are the same gate (#275), so adding or dropping the key must

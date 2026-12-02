@@ -249,3 +249,52 @@ func TestPromptKindsHoldsEveryDeclaredKindConstant(t *testing.T) {
 		t.Errorf("PromptKinds() holds %d kinds, prompt.go declares %d", len(listed), len(declared))
 	}
 }
+
+func TestValidSwitchValue(t *testing.T) {
+	for _, v := range []string{"opus", "claude-opus-4-5", "gpt.5:mini", "a", "x[1m]", "Q9", strings.Repeat("a", MaxSwitchValueLen)} {
+		if !ValidSwitchValue(v) {
+			t.Errorf("%q refused, want a valid switch value", v)
+		}
+	}
+	for _, v := range []string{"", " ", "a b", "a\nb", "a\tb", "/clear", "-x", ".x", "_x", "x;y", "x/y", "ö", "a\x00b", "a$b", "a\"b", strings.Repeat("a", MaxSwitchValueLen+1)} {
+		if ValidSwitchValue(v) {
+			t.Errorf("%q accepted, want refused", v)
+		}
+	}
+}
+
+func TestDriverCapabilities_SwitchIsOmittedWhenUndeclaredAndNeverNull(t *testing.T) {
+	b, err := json.Marshal(DriverCapabilities{Source: CapabilitiesObserved})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), `"switch"`) {
+		t.Fatalf("undeclared switch was written: %s", b)
+	}
+	b, err = json.Marshal(DriverCapabilities{Source: CapabilitiesObserved, Switch: &SwitchSupport{Model: &SwitchValues{}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), `"switch":{"model":{"values":[]}}`) {
+		t.Fatalf("a declared empty set must be [] and the other field absent: %s", b)
+	}
+}
+
+func TestSwitchValuesOfferIsExactAndCloneIsIndependent(t *testing.T) {
+	var none *SwitchValues
+	if none.Offers("opus") {
+		t.Error("an absent set offers a value")
+	}
+	s := &SwitchSupport{Model: &SwitchValues{Values: []string{"opus"}}}
+	if !s.Model.Offers("opus") || s.Model.Offers("Opus") || s.Model.Offers(" opus") {
+		t.Error("Offers must be an exact match")
+	}
+	c := s.Clone()
+	c.Model.Values[0] = "changed"
+	if s.Model.Values[0] != "opus" {
+		t.Error("Clone shares its value slice with the original")
+	}
+	if (*SwitchSupport)(nil).Clone() != nil {
+		t.Error("Clone of nil must be nil")
+	}
+}

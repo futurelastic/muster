@@ -1133,7 +1133,7 @@ func (d *Driver) confirmSubmittedFromSourceTurn(ctx context.Context, target *pan
 				// its queue; a queue can be handed back to the composer.
 				d.counters.incr(counterSubmitConfirmedByEnqueue)
 			}
-			return true, "the runtime's own transcript recorded this exact text as a turn (" + src.evidence + ")", delivery.SignalTranscript, !viaEnqueue
+			return true, transcriptRecordedText + " (" + src.evidence + ")", delivery.SignalTranscript, !viaEnqueue
 		case transcriptScanDifferentTurn:
 			// Review fix: a transcript that recorded a DIFFERENT turn is not
 			// silence, and must not be handed to the screen-based fallback
@@ -1207,3 +1207,9 @@ func uuidShaped(s string) bool {
 	}
 	return true
 }
+
+// transcriptRecordedText is the start of the evidence a receipt carries when the
+// runtime's own transcript recorded the text sent. The model and effort switches
+// (muster #526) read it to tell a command the runtime recorded from one that was
+// only handed over, so it is one constant, not two copies of a sentence.
+const transcriptRecordedText = "the runtime's own transcript recorded this exact text as a turn"

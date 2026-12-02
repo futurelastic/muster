@@ -786,3 +786,25 @@ func TestLoadConfigReadsOpencodeToolServers(t *testing.T) {
 		t.Errorf("operatorToolServers() on no config file = %s, want none", got)
 	}
 }
+
+func TestValidateEffortsConfig(t *testing.T) {
+	if err := validateEffortsConfig(nil); err != nil {
+		t.Fatalf("no efforts: %v", err)
+	}
+	if err := validateEffortsConfig(map[string][]string{"claude-code-tmux": {"low", "high"}}); err != nil {
+		t.Fatalf("a plain list: %v", err)
+	}
+	for name, in := range map[string]map[string][]string{
+		"another runtime": {"opencode": {"low"}},
+		"unknown runtime": {"nope": {"low"}},
+		"space":           {"claude-code-tmux": {"very high"}},
+		"newline":         {"claude-code-tmux": {"low\n/clear"}},
+		"leading slash":   {"claude-code-tmux": {"/clear"}},
+		"empty":           {"claude-code-tmux": {""}},
+		"repeat":          {"claude-code-tmux": {"low", "low"}},
+	} {
+		if err := validateEffortsConfig(in); err == nil {
+			t.Errorf("%s: accepted, want refused", name)
+		}
+	}
+}

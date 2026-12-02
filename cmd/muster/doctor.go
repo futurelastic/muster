@@ -819,6 +819,9 @@ func validateConfigExtras(cfg *fileConfig, getenv func(string) string) error {
 	if err := validateModelsConfig(cfg.Models); err != nil {
 		return err
 	}
+	if err := validateEffortsConfig(cfg.Efforts); err != nil {
+		return err
+	}
 	// The default runtime must be one this machine runs. Whether its driver is up
 	// is the start's to say (above).
 	if cfg.DefaultRuntime != "" {
@@ -944,7 +947,11 @@ func supervisorGrants() []service.Grant {
 		// credentials (muster #498) is excluded for the same stronger reason: it changes
 		// which provider account and key this machine's sessions run on, and the service
 		// principal `service install` enrols must not hold it by default.
-		if g != service.GrantRelay && g != service.GrantLabel && g != service.GrantRemoteControl && g != service.GrantHumanRelay && g != service.GrantActingPerson && g != service.GrantPushList && g != service.GrantDebug && g != service.GrantRecord && g != service.GrantCredentials {
+		//
+		// model and effort (muster #526) are excluded because they change what a
+		// session spends, and the service principal `service install` enrols must
+		// not hold them by default.
+		if g != service.GrantModel && g != service.GrantEffort && g != service.GrantRelay && g != service.GrantLabel && g != service.GrantRemoteControl && g != service.GrantHumanRelay && g != service.GrantActingPerson && g != service.GrantPushList && g != service.GrantDebug && g != service.GrantRecord && g != service.GrantCredentials {
 			out = append(out, g)
 		}
 	}
@@ -2470,6 +2477,34 @@ func validateModelsConfig(models map[string][]string) error {
 				return fmt.Errorf("models.%s: %q is listed more than once", rt, id)
 			}
 			seen[id] = true
+		}
+	}
+	return nil
+}
+
+// validateEffortsConfig judges the "efforts" object of the config file (muster
+// #526): only the Claude Code runtime takes a list, and every level must be a
+// plain token (fleet.ValidSwitchValue) with no repeats, because it is typed into
+// a running session as part of a slash command.
+func validateEffortsConfig(efforts map[string][]string) error {
+	runtimes := make([]string, 0, len(efforts))
+	for rt := range efforts {
+		runtimes = append(runtimes, rt)
+	}
+	sort.Strings(runtimes)
+	for _, rt := range runtimes {
+		if fleet.RuntimeId(rt) != tmuxdriver.DefaultRuntime {
+			return fmt.Errorf("efforts.%s: %q has no switchable effort levels (only %q takes a list)", rt, rt, string(tmuxdriver.DefaultRuntime))
+		}
+		seen := map[string]bool{}
+		for _, lv := range efforts[rt] {
+			switch {
+			case !fleet.ValidSwitchValue(lv):
+				return fmt.Errorf("efforts.%s: %q is not an effort level (1 to %d characters of letters, digits and . _ : [ ] -, starting with a letter or digit)", rt, lv, fleet.MaxSwitchValueLen)
+			case seen[lv]:
+				return fmt.Errorf("efforts.%s: %q is listed more than once", rt, lv)
+			}
+			seen[lv] = true
 		}
 	}
 	return nil

@@ -2396,6 +2396,7 @@ DriverCapabilities {
   supportsPin     : { model: boolean, effort: boolean, agent: boolean }
   validatesModel  : boolean   // checks `model` against the runtime's own list at create and refuses an unknown id `invalid` (§4.3, muster #287)
   remoteControl?  : { toggle: boolean, off: boolean }   // can turn a RUNNING session's remote control on (and off); absent = cannot (muster #269)
+  switch?         : { model?: { values: string[] }, effort?: { values: string[] } }   // can switch a RUNNING session's model / effort to one of these values (closed set); a field absent = cannot; whole block absent = neither (muster #526)
   supportsAgentSpec?: boolean // translates a portable agent definition (§2.1 `agentSpec`, muster #509) into its runtime's form for one session; absent = NOT DECLARED (an older peer, or one not reached), never "cannot"; a create carrying one to a runtime that has not declared true is refused `unsupported`, reason `agent-spec-unsupported`
   readsTurns?     : boolean   // GET …/turns reads this runtime's assistant turns (§5.8, muster #258, #369); absent = NOT DECLARED (an older peer, or one not reached), never "cannot"; false = every call is `unsupported` (muster #379)
   readsRecord?    : boolean   // GET …/record reads this runtime's record (§2.16, muster #441); absent = NOT DECLARED, never "cannot"; false = every call is `unsupported`; true does not say this machine serves the route — an operator's switch answers `unsupported` with reason `record-off`

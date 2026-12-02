@@ -377,6 +377,18 @@ type Driver struct {
 	// aliases are reported instead.
 	declaredModels []string
 
+	// declaredEfforts is the operator's list of effort levels a running session
+	// may be switched to (WithEfforts, muster #526). Empty means the runtime
+	// advertises no effort switch: the CLI's own set is not something this driver
+	// can read, so it is never guessed.
+	declaredEfforts []string
+	// switchLocks serialises model and effort switches per session (switch.go).
+	switchLocks rcLocks
+	// switched is what each session was last CONFIRMED switched to, by session id
+	// (switch.go); in memory only.
+	switchMu sync.Mutex
+	switched map[string]switchedSettings
+
 	// muster #345: the sandbox this driver can put an agent in. sandboxCfg is
 	// nil unless the composition root enabled it (WithSandbox); whether it is
 	// then OFFERED is the host's answer, measured and cached in sandboxMeasured.
@@ -1191,6 +1203,8 @@ func (d *Driver) Capabilities() fleet.DriverCapabilities {
 		// off through the runtime's own slash command and its disconnect
 		// dialog (remotecontrol.go). Both halves measured live.
 		RemoteControl: &fleet.RemoteControlSupport{Toggle: true, Off: true},
+		// muster #526: model and effort switches, each only with a declared set.
+		Switch: d.switchSupport(),
 		// muster #379, declared (never derived): see DriverCapabilities.
 		//
 		// turns and conversation both read the runtime's own record store, which
@@ -2343,6 +2357,8 @@ func (d *Driver) List(ctx context.Context, req fleet.Request, filter driver.List
 		// Pins, labelled as a request.
 		observedAgent := agents[r.session]
 		s.Agent = fleet.AgentId(observedAgent)
+		// muster #526: the model and effort a switch of ours CONFIRMED.
+		s.Model, s.Effort = d.switchedFor(r.session)
 		// #84/#85/#86: this session's own create record, if one is still on
 		// file — see createrecord.go. Absent means either nothing was
 		// requested that this record would carry, or the record already
@@ -2800,8 +2816,18 @@ func (d *Driver) State(ctx context.Context, req fleet.Request, ref fleet.Session
 // message containing something like "C-c" is a live hazard; the paste
 // buffer takes bytes and interprets none of them.
 func (d *Driver) Send(ctx context.Context, req fleet.Request, ref fleet.SessionRef, text string, opts driver.SendOptions) (fleet.DeliveryReceipt, error) {
+	return d.sendAllowing(ctx, req, ref, text, opts, "")
+}
+
+// sendAllowing is Send with one exemption from the slash-command refusal: text
+// that is EXACTLY allowCmd is delivered even without the human-relay grant.
+// Only this package's own verbs set it (the model and effort switches, muster
+// #526, which have already checked the value against the runtime's declared
+// set); the public Send passes "", so no request that arrives through `input`
+// can reach it.
+func (d *Driver) sendAllowing(ctx context.Context, req fleet.Request, ref fleet.SessionRef, text string, opts driver.SendOptions, allowCmd string) (fleet.DeliveryReceipt, error) {
 	var note routeNote
-	receipt, err := d.send(ctx, req, ref, text, opts, &note)
+	receipt, err := d.send(ctx, req, ref, text, opts, &note, allowCmd)
 	// #184: every Send is counted under route.* exactly once, whichever return
 	// below produced it.
 	d.observeRoute(opts.Route, receipt, err)
@@ -2813,7 +2839,7 @@ func (d *Driver) Send(ctx context.Context, req fleet.Request, ref fleet.SessionR
 
 // send is Send's body; Send only adds the route counters and the per-send log
 // line around it. note collects why the send took the path it took (#368).
-func (d *Driver) send(ctx context.Context, req fleet.Request, ref fleet.SessionRef, text string, opts driver.SendOptions, note *routeNote) (fleet.DeliveryReceipt, error) {
+func (d *Driver) send(ctx context.Context, req fleet.Request, ref fleet.SessionRef, text string, opts driver.SendOptions, note *routeNote, allowCmd string) (fleet.DeliveryReceipt, error) {
 	// Terminal path v2 / D4: every composer-touching operation on this
 	// session id is serialised through one lock, acquired before anything
 	// else runs and released on every return from here on
@@ -2869,7 +2895,7 @@ func (d *Driver) send(ctx context.Context, req fleet.Request, ref fleet.SessionR
 	// at all, so it runs ahead of every one of those and the substrate is
 	// never touched for text that was always going to be refused. See
 	// inputguard.go for the pattern list and why it belongs to this driver.
-	if reason, refused := refuseAsRuntimeSyntax(text, opts.HumanRelay); refused {
+	if reason, refused := refuseAsRuntimeSyntax(text, opts.HumanRelay || (allowCmd != "" && text == allowCmd)); refused {
 		return d.observeEarly(delivery.Refused, fleet.DeliveryReceipt{Outcome: fleet.OutcomeRefused, Reason: reason}), nil
 	}
 	// #272: the remote-control commands are an exposure change, so with the

@@ -128,6 +128,19 @@ const (
 	// means denied, like every other grant.
 	GrantRemoteControl Grant = "remote-control"
 	GrantRelay         Grant = "relay" // have mutations proxied to peers
+	// GrantModel and GrantEffort let a principal switch a RUNNING session's model
+	// (POST …/model) or effort level (POST …/effort), muster #526. Each is its
+	// own grant: switching a model changes what a session spends, and an operator
+	// may want a client to pick effort and nothing else.
+	//
+	// They exist so a viewer client need not hold GrantHumanRelay (which also
+	// delivers ANY slash command) to offer a model or effort picker. Neither
+	// widens what `input` delivers: a leading "/" through `input` is still
+	// refused without human-relay. The value must be one the runtime advertises
+	// under capabilities.switch. Absent means denied, like every other grant, and
+	// neither is in `muster service install`'s default set.
+	GrantModel  Grant = "model"
+	GrantEffort Grant = "effort"
 	// GrantHumanRelay marks a principal as a HUMAN relay (muster round-3
 	// #180 review fix; #184). What such a principal sends is a person's own
 	// message, so:
@@ -281,7 +294,7 @@ func Grants() []Grant {
 	return []Grant{
 		GrantRead, GrantCreate, GrantSend, GrantInterrupt,
 		GrantClose, GrantRename, GrantDiscard, GrantKeys, GrantLabel, GrantRemoteControl,
-		GrantRelay, GrantHumanRelay, GrantActingPerson, GrantPushList, GrantDebug, GrantRecord,
+		GrantModel, GrantEffort, GrantRelay, GrantHumanRelay, GrantActingPerson, GrantPushList, GrantDebug, GrantRecord,
 		GrantCredentials,
 	}
 }
@@ -435,6 +448,10 @@ func grantForVerb(r *http.Request) Grant {
 		return GrantLabel
 	case r.Method == http.MethodPost && strings.HasSuffix(path, "/remote-control"):
 		return GrantRemoteControl
+	case r.Method == http.MethodPost && strings.HasSuffix(path, "/model"):
+		return GrantModel
+	case r.Method == http.MethodPost && strings.HasSuffix(path, "/effort"):
+		return GrantEffort
 	case r.Method == http.MethodPost && strings.HasSuffix(path, "/revive"):
 		// Starts a process on this machine with caller-supplied environment, which is
 		// what the create grant means: a revive is a create of the same session,

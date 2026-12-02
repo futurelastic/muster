@@ -644,6 +644,7 @@ to it.
   [its instruction files](#instruction-files-every-opencode-session-on-this-machine-receives), and which
   [tool servers](#tool-servers-the-operator-gives-opencode-sessions) it defines),
   `models` ([the model lists a client may offer](#models-a-client-may-offer-for-a-create)),
+  `efforts` (the effort levels a client may switch a running session to, `POST …/effort`),
   `maxInputBytes`, `gateRemoteControlInput`, `closedRetentionDays`,
   `inputAuditRetentionDays`, `profilingEndpoint`, `refuseRecordReads` and `machineList` are read at start, so an edit that
   changes one of them is **refused whole**, naming it, and none of that edit —

@@ -212,6 +212,18 @@ const ReasonLocalOnly = "local-only"
 // record.
 const ReasonRecordOff = "record-off"
 
+// ReasonSwitchValueNotOffered is the reason on the invalid (400) answer to
+// POST …/model or POST …/effort (muster #526) when the value is missing, is not
+// a plain token, or is not one the runtime advertises under
+// capabilities.switch. The list is closed: nothing was typed into the session.
+const ReasonSwitchValueNotOffered = "switch-value-not-offered"
+
+// ReasonSwitchUnsupported is the reason on the unsupported (501) answer to
+// POST …/model or POST …/effort (muster #526) when the runtime, or the peer
+// that owns the session, declares no way to switch that setting on a live
+// session. A client that read capabilities.switch never reaches it.
+const ReasonSwitchUnsupported = "switch-unsupported"
+
 // The reasons a machine-list route gives (api-http.md §3.1, muster #352). The
 // Kind says whose fault it is (invalid: the list; unsupported: this machine's
 // setup; conflict: a list no newer than the one this machine has accepted); the
