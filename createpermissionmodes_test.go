@@ -12,7 +12,7 @@ import (
 func TestCreatePermissionModesAreTheReportableModes(t *testing.T) {
 	want := []PermissionModeState{
 		PermissionModeDefault, PermissionModeAcceptEdits, PermissionModePlan,
-		PermissionModeAuto, PermissionModeBypass,
+		PermissionModeAuto, PermissionModeBypass, PermissionModeDontAsk,
 	}
 	got := CreatePermissionModes()
 	if len(got) != len(want) {
@@ -44,6 +44,7 @@ func TestPermissionModeNeedsSend(t *testing.T) {
 		"":                   false,
 		"default":            false,
 		"plan":               false,
+		"dontAsk":            false, // denies what no rule allowed: narrower than a plain create
 		"acceptEdits":        true,
 		"auto":               true,
 		PermissionModeBypass: true,
@@ -65,14 +66,14 @@ func TestDriverCapabilities_CreatePermissionModes(t *testing.T) {
 	}
 	in := DriverCapabilities{DeadlineMs: 1000, Source: CapabilitiesObserved, CreatePermissionModes: CreatePermissionModes()}
 	b, _ = json.Marshal(in)
-	if !strings.Contains(string(b), `"createPermissionModes":["default","acceptEdits","plan","auto","bypass"]`) {
+	if !strings.Contains(string(b), `"createPermissionModes":["default","acceptEdits","plan","auto","bypass","dontAsk"]`) {
 		t.Fatalf("wire shape: %s", b)
 	}
 	var out DriverCapabilities
 	if err := json.Unmarshal(b, &out); err != nil {
 		t.Fatal(err)
 	}
-	if strings.Join(out.CreatePermissionModes, ",") != "default,acceptEdits,plan,auto,bypass" {
+	if strings.Join(out.CreatePermissionModes, ",") != "default,acceptEdits,plan,auto,bypass,dontAsk" {
 		t.Fatalf("round trip: %v", out.CreatePermissionModes)
 	}
 }

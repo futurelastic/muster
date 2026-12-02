@@ -23,8 +23,10 @@ func paneWithIndicator(rows ...string) string {
 		strings.Join(rows, "\n")
 }
 
-// The five rows are what a real runtime build (2.1.282) painted after each press
-// of Shift+Tab, taken from live captures. The default row is not the bare
+// The first five rows are what a real runtime build (2.1.282) painted after each
+// press of Shift+Tab, taken from live captures; the dontAsk row was captured from
+// build 2.1.334 started with `--permission-mode dontAsk` (#528), the one mode the
+// cycle key does not reach. The default row is not the bare
 // `? for shortcuts` the synthetic composer used to model it as.
 func TestPermissionModeReadsEachMeasuredIndicatorRow(t *testing.T) {
 	cases := []struct {
@@ -36,6 +38,7 @@ func TestPermissionModeReadsEachMeasuredIndicatorRow(t *testing.T) {
 		{"  ⏸ plan mode on (shift+tab to cycle) · ← for agents", fleet.PermissionModePlan},
 		{"  ⏵⏵ auto mode on (shift+tab to cycle) · ← for agents", fleet.PermissionModeAuto},
 		{"  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents", fleet.PermissionModeBypass},
+		{"  ⏵⏵ don't ask on (shift+tab to cycle)", fleet.PermissionModeDontAsk},
 	}
 	for _, tc := range cases {
 		if got := permissionModeOf(newScreen(paneWithIndicator(tc.row))); got != tc.want {
@@ -127,7 +130,9 @@ func TestAutoUnavailableHintAboveTheFenceIsNotTheMode(t *testing.T) {
 // mode this build knows. Never the nearest neighbour.
 func TestAnIndicatorAreaThatNamesNoKnownModeIsUnknown(t *testing.T) {
 	cases := []struct{ name, row string }{
-		{"a mode this list does not have", "  ⏵⏵ don't ask mode on (shift+tab to cycle)"},
+		{"a mode this list does not have", "  ⏵⏵ read only mode on (shift+tab to cycle)"},
+		{"dontAsk reworded", "  ⏵⏵ don't ask mode on (shift+tab to cycle)"},
+		{"dontAsk with a typographic apostrophe", "  ⏵⏵ don’t ask on (shift+tab to cycle)"},
 		{"the default row reworded", "  ⏸ ask mode on · ? for shortcuts"},
 		{"a hint painted in its place", "  ! for bash mode"},
 		{"only the shortcut hint", "  ? for shortcuts"},
@@ -232,8 +237,10 @@ func TestCompatChecksTheWordingTheReaderMatches(t *testing.T) {
 	for _, l := range permissionModeLabels {
 		// The default and bypass wordings are composed at runtime and are not
 		// literal strings in the candidate; the live sessions the check boots
-		// exercise those two instead (see F-MODE).
-		if l.mode == fleet.PermissionModeDefault || l.mode == fleet.PermissionModeBypass {
+		// exercise those two instead (see F-MODE). dontAsk's is composed too and
+		// no live session of the check is in that mode (#528).
+		if l.mode == fleet.PermissionModeDefault || l.mode == fleet.PermissionModeBypass ||
+			l.mode == fleet.PermissionModeDontAsk {
 			continue
 		}
 		if !static[l.label] {

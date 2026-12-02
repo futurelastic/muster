@@ -562,6 +562,7 @@ var knownFooterPhrases = []string{
 	selectFooter, confirmFooter, amendFooter,
 	"shift+tab to cycle",
 	"manual mode on", "accept edits on", "plan mode on", "auto mode on", "bypass permissions on",
+	"don't ask on",
 }
 
 // isKnownFooter matches the runtime's fixed menu/status footers. Every

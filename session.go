@@ -16,7 +16,7 @@ type Timestamp = time.Time
 // PermissionModeBypass is the permission posture in which the agent stops
 // asking before it acts. It is one member of the create-time set: the values a
 // create may name are CreatePermissionModes (default, acceptEdits, plan, auto,
-// bypass), and a given runtime accepts the subset its capabilities list in
+// bypass, dontAsk), and a given runtime accepts the subset its capabilities list in
 // DriverCapabilities.CreatePermissionModes.
 //
 // A closed set, named rather than left as a free string, so an unrecognised
@@ -26,8 +26,8 @@ type Timestamp = time.Time
 const PermissionModeBypass = "bypass"
 
 // CreatePermissionModes is every value a create's permissionMode may carry,
-// across all runtimes (muster #329): the five modes PermissionModeState
-// reports. A runtime accepts the subset its DriverCapabilities list; a value
+// across all runtimes (muster #329, dontAsk added by #528): the six modes
+// PermissionModeState reports. A runtime accepts the subset its DriverCapabilities list; a value
 // outside this set is refused at the boundary whatever the runtime.
 func CreatePermissionModes() []string {
 	return []string{
@@ -36,6 +36,7 @@ func CreatePermissionModes() []string {
 		string(PermissionModePlan),
 		string(PermissionModeAuto),
 		PermissionModeBypass,
+		string(PermissionModeDontAsk),
 	}
 }
 
@@ -56,15 +57,17 @@ func ValidCreatePermissionMode(mode string) bool {
 // The line is escalation against a plain create, which starts in the ordinary
 // mode: a mode that lets the agent do MORE unattended than that (acceptEdits,
 // auto, bypass) is a step up from "may start a session", and docs/adr/188
-// already names acceptEdits and auto as escalations. The ordinary mode and
-// plan (which may read and plan and may not act) are not.
+// already names acceptEdits and auto as escalations. The ordinary mode, plan
+// (which may read and plan and may not act) and dontAsk (which denies whatever
+// no rule has already allowed, and so acts on no more than the ordinary mode
+// would, only without asking about the rest; #528) are not.
 //
 // It fails closed: any value this function does not recognise needs the grant,
 // so a mode added to the set later is gated until someone rules otherwise. The
 // empty string asks for nothing and needs nothing.
 func PermissionModeNeedsSend(mode string) bool {
 	switch mode {
-	case "", string(PermissionModeDefault), string(PermissionModePlan):
+	case "", string(PermissionModeDefault), string(PermissionModePlan), string(PermissionModeDontAsk):
 		return false
 	default:
 		return true
@@ -279,7 +282,7 @@ type SessionSpec struct {
 
 	// PermissionMode requests the runtime permission posture the session starts
 	// in: one of CreatePermissionModes (default, acceptEdits, plan, auto,
-	// bypass). Empty asks for nothing and the runtime starts as it always does.
+	// bypass, dontAsk). Empty asks for nothing and the runtime starts as it always does.
 	// A runtime accepts the subset its DriverCapabilities.CreatePermissionModes
 	// lists and refuses the rest; a value outside the set is refused whatever
 	// the runtime.
@@ -293,8 +296,8 @@ type SessionSpec struct {
 	// more unattended than a plain create does (PermissionModeNeedsSend:
 	// acceptEdits, auto, bypass), on top of `create`. Bypass also raises an
 	// acceptance screen that has to be answered. A principal permitted only to
-	// start sessions must not be able to start THOSE; default and plan narrow
-	// or keep the ordinary posture and need only `create`.
+	// start sessions must not be able to start THOSE; default, plan and dontAsk
+	// narrow or keep the ordinary posture and need only `create`.
 	PermissionMode string `json:"permissionMode,omitempty"`
 
 	// McpConfig names tool-server configuration files the session should be

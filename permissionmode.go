@@ -13,17 +13,19 @@ import (
 // wants a named mode has to press, look, and repeat until it is showing. Until
 // this field existed the "look" had no answer anywhere in this API.
 //
-// # A closed set, and why it is these six
+// # A closed set, and why it is these seven
 //
-// The five named members are the modes measured on a real runtime build by
+// The six named members are the modes measured on a real runtime build by
 // pressing the cycle key through every one of them and reading what the
-// indicator row said. Nothing here was inferred from a settings file:
+// indicator row said (dontAsk: by launching with it, see below). Nothing here
+// was inferred from a settings file:
 //
 //	default      the indicator reads `manual mode on`
 //	acceptEdits  `accept edits on`
 //	plan         `plan mode on`
 //	auto         `auto mode on`
 //	bypass       `bypass permissions on`
+//	dontAsk      `don't ask on`
 //
 // `bypass` is the same word SessionSpec.PermissionMode takes at create time
 // (PermissionModeBypass), so a session created with it reads back as it. It is
@@ -32,9 +34,17 @@ import (
 // without it would report `unknown` for exactly the sessions a mode control
 // exists to reach.
 //
+// `dontAsk` is the sixth named member (muster #528). The runtime denies any
+// tool that is not pre-approved and never prompts. It is not in the Shift+Tab
+// cycle: a session starts in it (the `--permission-mode dontAsk` flag, or
+// `permissions.defaultMode` in a project's settings), and the first Shift+Tab
+// leaves it for `default` and never comes back. Until it was a member a session
+// in it read `unknown` for as long as it ran, which hides a client's mode
+// control and stops its cycling loop on an unreadable mode.
+//
 // # Unknown is an answer, and absent is a different one
 //
-// A value outside the five is never guessed at and never passed through as text.
+// A value outside the six is never guessed at and never passed through as text.
 // Two different situations look alike from far away and must not be merged
 // (§5.7):
 //
@@ -68,11 +78,16 @@ const (
 	// without asking. Only available on some models and accounts — a build
 	// that does not offer it never lands here.
 	PermissionModeAuto PermissionModeState = "auto"
+	// PermissionModeDontAsk: any tool that is not pre-approved is denied, and
+	// the runtime never asks. It is narrower than default, not wider: what it
+	// allows is what a rule has already allowed. A session is started in it; the
+	// runtime's own cycle key leaves it and does not return to it (#528).
+	PermissionModeDontAsk PermissionModeState = "dontAsk"
 	// PermissionModeUnknown: an indicator area was read and named no mode this
 	// build recognises. See the type's own doc — never a guess.
 	PermissionModeUnknown PermissionModeState = "unknown"
 
-	// The sixth member is PermissionModeBypass, declared in session.go as the
+	// The seventh member is PermissionModeBypass, declared in session.go as the
 	// create-time value and reused here unchanged: an untyped constant, so it
 	// compares and assigns against this type directly, and the two can never
 	// drift apart.
@@ -81,7 +96,8 @@ const (
 func (m PermissionModeState) valid() bool {
 	switch m {
 	case PermissionModeDefault, PermissionModeAcceptEdits, PermissionModePlan,
-		PermissionModeAuto, PermissionModeBypass, PermissionModeUnknown:
+		PermissionModeAuto, PermissionModeBypass, PermissionModeDontAsk,
+		PermissionModeUnknown:
 		return true
 	default:
 		return false
@@ -89,8 +105,8 @@ func (m PermissionModeState) valid() bool {
 }
 
 // MarshalJSON rejects a value outside the closed set rather than emitting it. A
-// mode nobody defined is worse than none: a client branching on five names
-// silently falls through to its default for a sixth.
+// mode nobody defined is worse than none: a client branching on six names
+// silently falls through to its default for a seventh.
 func (m PermissionModeState) MarshalJSON() ([]byte, error) {
 	if !m.valid() {
 		return nil, fmt.Errorf("fleet: %q is not a valid PermissionModeState", string(m))

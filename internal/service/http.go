@@ -1243,8 +1243,8 @@ func createNeedsSend(body createSessionBody) string {
 		// asking is the same widening, spelled in the definition (#509).
 		return "agentSpec.access"
 	case fleet.PermissionModeNeedsSend(body.PermissionMode):
-		// The explicit ordinary mode (#256) and plan (#329) ask for nothing
-		// beyond a create; acceptEdits, auto and bypass let the agent act
+		// The explicit ordinary mode (#256), plan (#329) and dontAsk (#528) ask
+		// for nothing beyond a create; acceptEdits, auto and bypass let the agent act
 		// without asking more than a plain create would, and so do any value
 		// this fleet does not recognise (it fails closed, and is then refused
 		// at the boundary).

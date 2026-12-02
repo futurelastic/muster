@@ -222,12 +222,13 @@ func (h *compatHarness) addBootChecks(s *compat.Suite) {
 			return compat.Passed("the screen could not be produced here (the runtime did not show it when told the setting is off); the wording of its two options is still in the candidate")
 		}},
 
-		// F-MODE (#194). Two of the five indicator rows are read off live sessions
+		// F-MODE (#194). Two of the six indicator rows are read off live sessions
 		// the harness already boots — the default mode (session A) and bypass
 		// (session B) — so what is asserted is the driver's own read of the
 		// candidate's real screen, not the wording in a table. The other three
 		// cannot be entered without pressing keys in a session other checks share,
-		// so their wording is checked statically instead, the way H-RC does.
+		// so their wording is checked statically instead, the way H-RC does. The
+		// sixth, dontAsk, is neither: see compat_static.go.
 		//
 		// Warn, not must: a candidate whose indicator wording changed still
 		// delivers, confirms and classifies dialogs exactly as before — only the

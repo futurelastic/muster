@@ -17,8 +17,9 @@ with a mode control still needed its own handle on the terminal multiplexer — 
 ## Decision
 
 `SessionState` gains `permissionMode`, published **when the driver can classify it, and
-only then**: a closed set of six words, `default` · `acceptEdits` · `plan` · `auto` ·
-`bypass` · `unknown`, with a strict decoder like `status`.
+only then**: a closed set of seven words, `default` · `acceptEdits` · `plan` · `auto` ·
+`bypass` · `dontAsk` · `unknown` (`dontAsk` was added by #528, see the amendment at the
+end), with a strict decoder like `status`.
 
 - **Absent** means nothing was read: the driver does not look
   (`DriverCapabilities.observesPermissionMode`, which an unreached peer reports
@@ -46,7 +47,7 @@ is read. Both are tests.
 
 ### What was measured (and where the request's proposal was reshaped)
 
-The five named modes were read off a real runtime build (2.1.282) in a private multiplexer
+The first five named modes were read off a real runtime build (2.1.282) in a private multiplexer
 server by pressing the cycle key through every stop and reading the row after each press:
 
 | Mode | First footer row, verbatim |
@@ -76,7 +77,7 @@ proposed:
 3. **The mode is named by its wording, not its glyph or its hints.** `⏸`/`⏵⏵`, the
    `(shift+tab to cycle)` hint and `← for agents` move freely — the hint is absent in the
    default mode altogether. Labels match as lower-case phrases anywhere on an indicator row.
-4. **Two of the five wordings are not literal strings in the runtime binary**
+4. **Two of the first five wordings are not literal strings in the runtime binary**
    (`manual mode on`, `bypass permissions on` are composed at run time; the other three are
    searchable). That decides the shape of the compat check below.
 
@@ -141,6 +142,29 @@ a separate ruling, and this ADR does not pre-empt it.
 - **`auto` is not offered on every model.** A session on a model that does not offer it
   never lands there; the runtime paints an "unavailable" notice **above** the composer, and
   a test pins that this notice is not read as the mode.
-- **Read-only, no new grant.** The field is one of six fixed words carrying no
+- **Read-only, no new grant.** The field is one of seven fixed words carrying no
   conversation and no screen text, so it rides the ordinary `state` read; it does not reopen
   the rule that `state` publishes fingerprints of the screen and never the screen.
+
+## Amendment (#528): `dontAsk` joins the set
+
+Claude Code's sixth permission mode, `dontAsk`, denies any tool that is not pre-approved and
+never prompts. A project can default to it (`permissions.defaultMode`), and a session so
+configured read `unknown` for as long as it ran, which hid a client's mode control and
+stopped its `BTab` loop on an unreadable mode.
+
+- **The word** is `dontAsk`, the runtime's own spelling in its flag and its settings.
+- **The wording** was measured on build 2.1.334 by launching with `--permission-mode dontAsk`
+  in a private multiplexer server: `⏵⏵ don't ask on (shift+tab to cycle)`, with an ASCII
+  apostrophe. A typographic one reads `unknown`, never a neighbouring mode.
+- **The cycle never returns to it.** From `dontAsk` the key went `default → acceptEdits → plan
+  → auto → default`; once left, `dontAsk` is not a stop. A client therefore reads it and
+  can stop on it as a target only by creating the session in it.
+- **Its wording is not a literal string in the binary** (composed at run time, like `manual
+  mode on` and `bypass permissions on`), and no live session of the compat check runs in it,
+  so `F-MODE` checks neither; a build that rewords it surfaces as `unknown`.
+- **A peer on a build before #528 refuses a state naming it** (the strict decoder above,
+  as the consequence line on adding a member says), so upgrade readers before peers that may
+  run such a session. The closed-set test now uses another word as its example of an
+  unknown mode.
+- Whether a create may choose it, and what grant that needs: ADR 329, amendment.

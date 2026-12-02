@@ -26,8 +26,9 @@ import (
 //
 // # Why known chrome does not collide with this test
 //
-// The permission-mode indicator's five labels (permissionmode.go) all begin
-// with a LOWER-case word — "manual", "accept", "plan", "auto", "bypass" —
+// The permission-mode indicator's six labels (permissionmode.go) all begin
+// with a LOWER-case word — "manual", "accept", "plan", "auto", "bypass",
+// "don't" —
 // so none of them can satisfy statusLine's capitalised-first-word
 // requirement. The model/plan row and the control-channel label share one
 // composite `▸ …` row whose leading glyph runs straight into a second

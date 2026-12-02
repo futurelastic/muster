@@ -196,7 +196,7 @@ func TestResumeOfAModeTheRuntimeDoesNotListCarriesNothing(t *testing.T) {
 // muster #329: a non-bypass mode the runtime accepts is carried and launched as
 // that mode, not dropped; the response says so.
 func TestResumeCarriesANonBypassMode(t *testing.T) {
-	for _, mode := range []string{"acceptEdits", "plan", "auto"} {
+	for _, mode := range []string{"acceptEdits", "plan", "auto", "dontAsk"} {
 		t.Run(mode, func(t *testing.T) {
 			_, d, srv := carryServer(t, nil)
 			if code, _, raw := carryCreate(t, srv, testToken, "k1", fmt.Sprintf(
@@ -234,6 +234,16 @@ func TestResumeCarryOfNonBypassModesAndTheGrant(t *testing.T) {
 	if code, sess, raw := carryCreate(t, srv, "tok-spawn", "k2", resumeBody(convAuto, "")); code != 201 ||
 		d.last().PermissionMode != "plan" || sess.Carried == nil {
 		t.Errorf("resume of plan with create only = %d %s spec %q, want plan carried", code, raw, d.last().PermissionMode)
+	}
+	// dontAsk denies what no rule allowed, so it is create-only too (#528), and
+	// is carried the same way.
+	if code, _, raw := carryCreate(t, srv, "tok-spawn", "k1b", fmt.Sprintf(
+		`{"runtime":"stub","cwd":"/w","conversationId":%q,"permissionMode":"dontAsk"}`, convBypass)); code != 201 {
+		t.Fatalf("create dontAsk with create only = %d %s", code, raw)
+	}
+	if code, sess, raw := carryCreate(t, srv, "tok-spawn", "k2b", resumeBody(convBypass, "")); code != 201 ||
+		d.last().PermissionMode != "dontAsk" || sess.Carried == nil {
+		t.Errorf("resume of dontAsk with create only = %d %s spec %q, want dontAsk carried", code, raw, d.last().PermissionMode)
 	}
 	// acceptEdits is not: a create-only principal cannot start one...
 	if code, _, raw := carryCreate(t, srv, "tok-spawn", "k3", fmt.Sprintf(

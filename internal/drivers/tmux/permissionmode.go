@@ -28,6 +28,20 @@ import (
 // acceptEdits → plan → default. A mode a build does not offer is simply skipped
 // by the cycle, so a client must read after every press and never count them.
 //
+// dontAsk (#528) was measured on build 2.1.334 by launching with
+// `--permission-mode dontAsk` in a private multiplexer server and reading the
+// same row; it is the one mode not reached by the cycle key, so it was not part
+// of the 2.1.282 measurement above:
+//
+//	dontAsk      ⏵⏵ don't ask on (shift+tab to cycle)
+//
+// The apostrophe is ASCII (0x27) in that output. A build that paints a
+// typographic one reads as unknown, never as a neighbouring mode. The cycle from
+// there, on a build that offers auto, was dontAsk → default → acceptEdits →
+// plan → auto → default: the key leaves dontAsk and does not return to it, so a
+// client that wants the session out of dontAsk presses once and reads, and one
+// that wants it IN has to create the session with it.
+//
 // Two things in that table were not what the repository had assumed, and both
 // are why it was measured rather than copied from a test fixture. The default
 // mode is NOT a bare `? for shortcuts` (the synthetic composer used in tests
@@ -93,6 +107,7 @@ var permissionModeLabels = []struct {
 	{"plan mode on", fleet.PermissionModePlan},
 	{"auto mode on", fleet.PermissionModeAuto},
 	{"bypass permissions on", fleet.PermissionModeBypass},
+	{"don't ask on", fleet.PermissionModeDontAsk},
 }
 
 // permissionModeOf reads the permission-mode indicator off a screen. See the

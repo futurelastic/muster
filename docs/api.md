@@ -1058,12 +1058,13 @@ carries `Cache-Control: no-store`.
 }
 ```
 
-`permissionMode` takes `default`, `acceptEdits`, `plan`, `auto` or `bypass`
-(#329); which of them a runtime accepts is its `createPermissionModes` in
+`permissionMode` takes `default`, `acceptEdits`, `plan`, `auto`, `bypass` or
+`dontAsk` (#329, #528); which of them a runtime accepts is its `createPermissionModes` in
 `/v1/runtimes`, so a client can grey out what a runtime cannot do. An
 unrecognised value is a `400`; one the runtime does not list is refused
-`unsupported`. Only `acceptEdits`, `auto` and `bypass` need `send` — `default`
-and `plan` need `create` alone.
+`unsupported`. Only `acceptEdits`, `auto` and `bypass` need `send` — `default`,
+`plan` and `dontAsk` (which denies whatever no rule has already allowed) need
+`create` alone.
 
 `201` with the session. Five fields — `trustCwd`, `consents`, `permissionMode`,
 `mcpConfig`, `settings` — additionally require the `send` grant on top of `create`, because
@@ -1114,7 +1115,7 @@ record itself, so a restart tool does not have to remember to resend it, and it
 outlives the session: it is kept for the closed-session retention period.
 
 - **Every non-ordinary mode the runtime accepts is carried** (#329): `bypass`,
-  `acceptEdits`, `plan` and `auto`, launched as that mode. A conversation whose last
+  `acceptEdits`, `plan`, `auto` and `dontAsk`, launched as that mode. A conversation whose last
   session read back in the ordinary mode carries nothing: the new session starts the
   way an absent `permissionMode` always starts, and so does one whose last mode this
   runtime does not list in `createPermissionModes`. A mode the driver could not read
@@ -1131,7 +1132,8 @@ outlives the session: it is kept for the closed-session retention period.
   request. The field is absent when nothing was.
 - **`send` still gates the widening.** Carrying `bypass`, `acceptEdits`, `auto` or
   settings forward is allowed when the caller holds `send`, or when the original
-  launch was made through this service by a principal that did. `plan` needs none.
+  launch was made through this service by a principal that did. `plan` and
+  `dontAsk` need none.
   Without it `acceptEdits` and `auto` are simply not carried (a resume that
   worked before keeps working); `bypass` is refused as below. A bypass session this service did
   not launch has no such record, so a caller without `send` resuming it is `401`
@@ -2263,8 +2265,12 @@ elapsed since the restart. Configure the bound with `FLEET_STALL_AFTER` (default
 fires `session.state`.
 
 **`permissionMode`** (#194) — the permission mode the runtime shows the session
-to be in: `default`, `acceptEdits`, `plan`, `auto`, `bypass` (the same word
-`create` takes) or `unknown`. A closed set with a strict decoder. **Absent means
+to be in: `default`, `acceptEdits`, `plan`, `auto`, `bypass`, `dontAsk` (the same
+words `create` takes) or `unknown`. `dontAsk` is a mode a session starts in (the
+`create` value, or `permissions.defaultMode` in a project's settings): the runtime
+denies any tool no rule has already allowed and never prompts. `BTab` leaves it for
+`default` and never returns to it, so a client reads it and stops pressing only when
+it is the target, and cannot reach it by pressing. A closed set with a strict decoder. **Absent means
 nothing was read** — this driver does not look (`observesPermissionMode` in
 `/v1/runtimes`) or a dialog owns the screen — so read again; **`unknown` means the
 mode indicator was read and named no mode this build recognises** — stop, do not

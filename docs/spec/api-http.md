@@ -1673,7 +1673,7 @@ wins) and lowers it onto `permissionMode` and an unattended `posture` — `allow
 that field already gives (`posture-unenforceable`) and never weakens it.
 
 **`permissionMode` requests the permission posture the session starts in** (muster #329).
-The create set is `default`, `acceptEdits`, `plan`, `auto` and `bypass` — the five modes
+The create set is `default`, `acceptEdits`, `plan`, `auto`, `bypass` and `dontAsk` — the six modes
 `state.permissionMode` reports back, so a created session reads as what it was created as. A
 runtime accepts the subset it lists in `createPermissionModes` (`/v1/runtimes`; absent means the
 runtime did not say, never "none") and refuses the rest `unsupported`; a value outside the set is a
@@ -1682,7 +1682,8 @@ runtime in its ordinary mode even where its own configuration names another; omi
 asks for nothing.
 
 The **`send` grant** is required, on top of `create`, for the modes that let the agent do more
-unattended than a plain create does: `acceptEdits`, `auto` and `bypass`. `default` and `plan`
+unattended than a plain create does: `acceptEdits`, `auto` and `bypass`. `default`, `plan` and `dontAsk` (#528: it denies whatever no
+rule has already allowed)
 narrow or keep the ordinary posture and need only `create`. The line is escalation, not
 "anything but the default": a principal permitted only to start sessions could not otherwise
 reach `acceptEdits` or `auto` (reaching them on a live session takes the `keys` grant, ADR 188),
@@ -2961,7 +2962,7 @@ like the rest of the listing.
 
 `state.permissionMode` — when present — is the permission mode the runtime shows
 the session to be in (muster #194): one of `default`, `acceptEdits`, `plan`,
-`auto`, `bypass`, or `unknown`. It is what makes `BTab` (§3.3, `keys`) usable for
+`auto`, `bypass`, `dontAsk`, or `unknown`. It is what makes `BTab` (§3.3, `keys`) usable for
 a control that must land on a NAMED mode: press, read this, stop when it matches.
 `bypass` is the word `permissionMode` takes at create time, so a session created
 with it reads back as it.

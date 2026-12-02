@@ -239,9 +239,12 @@ var compatStaticMarkers = map[string][]string{
 	// binary the reader was built against.
 	"H-RCREC": {"/remote-control is active", "remote control disconnected", "bridge_status"},
 	// permissionModeLabels: the wording of the three indicator rows that exist
-	// as literal strings in the candidate. The other two — the default mode's
-	// `manual mode on` and `bypass permissions on` — are composed at runtime
-	// and are not searchable; F-MODE reads those two off live sessions.
+	// as literal strings in the candidate. The other three — the default mode's
+	// `manual mode on`, `bypass permissions on` and dontAsk's `don't ask on`
+	// (#528) — are composed at runtime and are not searchable; F-MODE reads the
+	// first two off live sessions. dontAsk's wording is checked by neither: the
+	// harness boots no session in that mode, so a candidate that rewords it is
+	// found by the reader reporting `unknown`, not by this check.
 	"F-MODE": {"accept edits on", "plan mode on", "auto mode on"},
 	// parseFeedbackStatus, feedbackQuestionRow and the panel's title:
 	// the runtime's feedback-draft card in the states a person answers at the

@@ -1,0 +1,21 @@
+{
+  "name": "permission-mode-real-dontask",
+  "for": "muster #528: a capture of a session started in the runtime's dontAsk mode, whose indicator row reads `⏵⏵ don't ask on (shift+tab to cycle)` (ASCII apostrophe), replayed through the same classifier the polling loop uses. Pins that the mode reads as dontAsk from the wording alone, that the state still classifies as an ordinary idle session, and that the row survives redaction whole. Before #528 such a session read `unknown` for as long as it ran.",
+  "source": "#528 (the mode), #194 (the field)",
+  "redactedFrom": "the indicator row is verbatim from runtime build 2.1.334 started with --permission-mode dontAsk in a private multiplexer server; the surrounding screen is the committed permission-mode-real-accept capture, whose footer row was replaced",
+  "alive": true,
+  "observations": [
+    {
+      "afterSeconds": 0,
+      "young": false,
+      "want": "unknown",
+      "wantPermissionMode": "dontAsk"
+    },
+    {
+      "afterSeconds": 5,
+      "young": false,
+      "want": "idle",
+      "wantPermissionMode": "dontAsk"
+    }
+  ]
+}

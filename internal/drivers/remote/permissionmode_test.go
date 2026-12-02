@@ -17,7 +17,8 @@ import (
 func TestPermissionModeSurvivesARelay(t *testing.T) {
 	for _, want := range []fleet.PermissionModeState{
 		fleet.PermissionModeDefault, fleet.PermissionModeAcceptEdits, fleet.PermissionModePlan,
-		fleet.PermissionModeAuto, fleet.PermissionModeBypass, fleet.PermissionModeUnknown,
+		fleet.PermissionModeAuto, fleet.PermissionModeBypass, fleet.PermissionModeDontAsk,
+		fleet.PermissionModeUnknown,
 	} {
 		st := fleet.InferredState(fleet.StatusIdle, "idle", nil)
 		st.PermissionMode = want
@@ -53,12 +54,12 @@ func TestAPeerWithoutTheFieldRelaysNothingRead(t *testing.T) {
 }
 
 // The set is closed, so a mode this build does not know is refused, not passed on
-// as text: a client branching on six names must never meet a seventh by way of a
+// as text: a client branching on seven names must never meet an eighth by way of a
 // relay. This is the documented cost of a strict decoder (ADR 194), pinned so
 // nobody weakens it by accident and nobody is surprised by it.
 func TestAPeerNamingAnUnknownModeIsRefusedNotRelayedAsText(t *testing.T) {
 	srv := peerRaw(t, `{"machine":"peerbox","id":"s1","runtime":"claude-code-tmux",`+
-		`"state":{"status":"idle","confidence":"inferred","evidence":"e","permissionMode":"dontAsk"}}`)
+		`"state":{"status":"idle","confidence":"inferred","evidence":"e","permissionMode":"readOnly"}}`)
 	if _, err := New("peerbox", srv.URL).State(context.Background(), caller, fleet.SessionRef{Machine: "peerbox", ID: "s1"}); err == nil {
 		t.Error("a mode outside the closed set was relayed")
 	}

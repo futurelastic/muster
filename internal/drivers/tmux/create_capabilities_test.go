@@ -339,7 +339,7 @@ func TestUnknownPermissionModeIsRefused(t *testing.T) {
 // argv as that flag, and only bypass uses the skip flag. Capabilities
 // advertises exactly the set the create accepts.
 func TestEveryCreatePermissionModeReachesTheAgentArgv(t *testing.T) {
-	for _, mode := range []string{"default", "acceptEdits", "plan", "auto"} {
+	for _, mode := range []string{"default", "acceptEdits", "plan", "auto", "dontAsk"} {
 		t.Run(mode, func(t *testing.T) {
 			f := twoSessions()
 			_, argv := createWith(t, f, fleet.SessionSpec{Name: "m", Cwd: "/work/x", PermissionMode: mode})

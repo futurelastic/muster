@@ -579,7 +579,7 @@ dropdown on it:
   afterwards. `submitted` means the screen changed under the key; `unknown` means
   it did not (the press was swallowed, or there was nothing to cycle). The mode is
   in `state.permissionMode` (muster #194): one of `default`, `acceptEdits`,
-  `plan`, `auto`, `bypass`, or `unknown`. A control that must land on a named mode
+  `plan`, `auto`, `bypass`, `dontAsk`, or `unknown`. A control that must land on a named mode
   presses, reads that field, and repeats — re-reading `state` for a fresh
   `screenDigest` before **each** press, the same one-key-per-request rule as
   every other key. The loop, precisely:
@@ -892,7 +892,7 @@ Idempotency-Key: 4f1c9e2a-…          ← REQUIRED
   "sandbox": {"network": "open"},    ← optional REQUIREMENT: an OS sandbox (files, unix sockets, system services denied outside the grants); `unsupported` where the runtime cannot (api.md)
   "resume": "<conversation id>",     ← optional, continue a prior conversation
   "conversationId": "<caller uuid>", ← optional, START a new one under this id; mutually exclusive with resume
-  "permissionMode": "plan",          ← optional: default|acceptEdits|plan|auto|bypass (see createPermissionModes); acceptEdits/auto/bypass need the send grant
+  "permissionMode": "plan",          ← optional: default|acceptEdits|plan|auto|bypass|dontAsk (see createPermissionModes); acceptEdits/auto/bypass need the send grant
   "contextRef": "/abs/path" }        ← optional, a PATH — never inline content
 ```
 
@@ -1280,15 +1280,15 @@ of its own. If a later read ever disagrees with the id you asked for, that
 shows up as a fresh, named mismatch on `conversation` — never a quiet
 overwrite.
 
-**`permissionMode`** takes `default`, `acceptEdits`, `plan`, `auto` or `bypass`;
+**`permissionMode`** takes `default`, `acceptEdits`, `plan`, `auto`, `bypass` or `dontAsk`;
 read `createPermissionModes` from `/v1/runtimes` to see which a runtime accepts
 and grey out the rest. `acceptEdits`, `auto` and `bypass` need the `send` grant
 like a consent does: a session in those modes acts with less asking than a plain
-create, which is a larger authority than starting one; `default` and `plan` need
+create, which is a larger authority than starting one; `default`, `plan` and `dontAsk` need
 `create` alone. An unrecognised value is refused, not passed through to the
 runtime. When you `resume` a conversation and send neither, the service launches
 the new session in the mode the old one last ran in — `bypass`, `acceptEdits`,
-`plan` or `auto`, whichever the runtime accepts — and says so in the response's
+`plan`, `auto` or `dontAsk`, whichever the runtime accepts — and says so in the response's
 `carried`; send `default` to opt out. See `docs/api.md`, *Resume
 carries the launch posture* (#256).
 

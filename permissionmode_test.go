@@ -6,11 +6,11 @@ import (
 	"testing"
 )
 
-// The closed set is exactly six values, and bypass is the create-time word.
-func TestPermissionModeStateIsTheSixValuesAndBypassIsTheCreateTimeWord(t *testing.T) {
+// The closed set is exactly seven values, and bypass is the create-time word.
+func TestPermissionModeStateIsTheSevenValuesAndBypassIsTheCreateTimeWord(t *testing.T) {
 	all := []PermissionModeState{
 		PermissionModeDefault, PermissionModeAcceptEdits, PermissionModePlan,
-		PermissionModeAuto, PermissionModeBypass, PermissionModeUnknown,
+		PermissionModeAuto, PermissionModeBypass, PermissionModeDontAsk, PermissionModeUnknown,
 	}
 	seen := map[PermissionModeState]bool{}
 	for _, m := range all {
@@ -31,13 +31,19 @@ func TestPermissionModeStateIsTheSixValuesAndBypassIsTheCreateTimeWord(t *testin
 	if string(PermissionModeBypass) != "bypass" {
 		t.Errorf("bypass is spelled %q; the create-time spelling is what state must read back", PermissionModeBypass)
 	}
+	// dontAsk is spelled as the runtime's own flag value and as its project
+	// setting (#528), the way a client that created or configured the session
+	// would write it.
+	if string(PermissionModeDontAsk) != "dontAsk" {
+		t.Errorf("dontAsk is spelled %q; the runtime's own spelling is what state must carry", PermissionModeDontAsk)
+	}
 }
 
 // A value nobody defined is refused in both directions. A client branching on
-// five names must never meet a sixth by surprise, and this service must never
+// six names must never meet a seventh by surprise, and this service must never
 // emit one.
 func TestPermissionModeStateRefusesAnythingOutsideTheSet(t *testing.T) {
-	for _, bad := range []PermissionModeState{"", "yolo", "Plan", "accept edits", "bypassPermissions"} {
+	for _, bad := range []PermissionModeState{"", "yolo", "Plan", "accept edits", "bypassPermissions", "dontask", "don't ask", "readOnly"} {
 		if _, err := json.Marshal(bad); err == nil {
 			t.Errorf("marshalled %q; a value outside the set must be refused", bad)
 		}
@@ -65,7 +71,7 @@ func TestPermissionModeIsOmittedWhenNothingWasReadAndRoundTripsOtherwise(t *test
 		t.Errorf("a state that read no mode carries the key: %s", b)
 	}
 
-	for _, want := range []PermissionModeState{PermissionModePlan, PermissionModeUnknown, PermissionModeBypass} {
+	for _, want := range []PermissionModeState{PermissionModePlan, PermissionModeUnknown, PermissionModeBypass, PermissionModeDontAsk} {
 		st.PermissionMode = want
 		b, err := json.Marshal(st)
 		if err != nil {

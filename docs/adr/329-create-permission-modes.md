@@ -18,7 +18,7 @@ non-bypass mode it recorded.
 
 ## Decision
 
-1. **The create set is the five reportable modes.** A driver lists the subset it
+1. **The create set is the reportable modes** (five when this was ruled; `dontAsk` joined it, see the amendment). A driver lists the subset it
    takes in `createPermissionModes` (capabilities); a value outside the set is a
    `400` whatever the runtime; a value the runtime does not list is refused
    `unsupported`. An absent list is "the driver did not say", never "none".
@@ -52,3 +52,12 @@ non-bypass mode it recorded.
   in `state.permissionMode`.
 - The remote driver forwards the mode verbatim; the owning peer is the authority
   and an older one refuses a mode it does not know, loudly.
+
+## Amendment (#528): `dontAsk`
+
+The create set gains `dontAsk` (the CLI takes `--permission-mode dontAsk`), and it needs
+`create` alone, like `default` and `plan`. By the escalation line in decision 2: it denies
+any tool no rule has already allowed and never asks, so it acts on no more than a plain
+create's ordinary mode would, and a principal that may only start sessions gains nothing by
+naming it. A resume carries it freely, as it carries `plan`. The check still fails closed for
+every value not named.
