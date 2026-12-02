@@ -414,6 +414,9 @@ func (d *Driver) Capabilities() fleet.DriverCapabilities {
 // the same way (muster #459).
 func (d *Driver) presentCaps(caps fleet.DriverCapabilities, seen bool) fleet.DriverCapabilities {
 	caps.DeadlineMs = d.effectiveDeadline().Milliseconds()
+	// The cache must not be shared with a caller (#526: the switch value lists
+	// are slices).
+	caps.Switch = caps.Switch.Clone()
 	if !seen {
 		// Nobody has told this driver anything about the peer. The flags
 		// are a conservative floor, and saying so is the whole of D3: a
@@ -2256,6 +2259,47 @@ func (d *Driver) SetRemoteControl(ctx context.Context, req fleet.Request, ref fl
 }
 
 var _ driver.RemoteControlSetter = (*Driver)(nil)
+
+// SwitchModel asks the peer to switch a session's model (POST …/model, muster
+// #526). The peer applies its own grant and checks the value against its own
+// advertised set; a refusal arrives as the peer's own typed error. A peer that
+// predates the route answers with its router's bare 404, reported as
+// unsupported for the same reason SetRemoteControl does.
+func (d *Driver) SwitchModel(ctx context.Context, req fleet.Request, ref fleet.SessionRef, model string) (fleet.DeliveryReceipt, error) {
+	return d.switchVia(ctx, req, ref, "model", model)
+}
+
+// SwitchEffort is SwitchModel for the effort level (POST …/effort, muster #526).
+func (d *Driver) SwitchEffort(ctx context.Context, req fleet.Request, ref fleet.SessionRef, effort string) (fleet.DeliveryReceipt, error) {
+	return d.switchVia(ctx, req, ref, "effort", effort)
+}
+
+func (d *Driver) switchVia(ctx context.Context, req fleet.Request, ref fleet.SessionRef, kind, value string) (fleet.DeliveryReceipt, error) {
+	ctx, cancel := d.bounded(ctx)
+	defer cancel()
+
+	path := fmt.Sprintf("/v1/machines/%s/sessions/%s/%s",
+		url.PathEscape(string(d.machine)), url.PathEscape(ref.ID), kind)
+	if want := req.Expect.StartedAt; want != nil {
+		path += "?startedAt=" + url.QueryEscape(want.UTC().Format(time.RFC3339Nano))
+	}
+	var out fleet.DeliveryReceipt
+	path = withRuntimeHint(req, path)
+	if err := d.do(ctx, req, http.MethodPost, path, map[string]string{kind: value}, &out); err != nil {
+		if routeMissing(err) {
+			return fleet.DeliveryReceipt{}, &fleet.Error{
+				Kind:    fleet.ErrorUnsupported,
+				Reason:  fleet.ReasonSwitchUnsupported,
+				Message: fmt.Sprintf("peer %s has no %s route (older build)", d.machine, kind),
+				Machine: d.machine,
+			}
+		}
+		return fleet.DeliveryReceipt{}, err
+	}
+	return out, nil
+}
+
+var _ driver.Switcher = (*Driver)(nil)
 
 // Composer asks the peer what is sitting unsent in a session's composer
 // (GET …/composer, muster #276).

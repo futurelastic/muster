@@ -151,6 +151,10 @@ func NewMux(svc *Service, cfg Config) *http.ServeMux {
 	mux.HandleFunc("POST /v1/machines/{machine}/sessions/{id}/keys", withAuth(svc, cfg, mutating(svc, cfg, handleKeys(svc))))
 	mux.HandleFunc("POST /v1/machines/{machine}/sessions/{id}/labels", withAuth(svc, cfg, mutating(svc, cfg, handleLabels(svc))))
 	mux.HandleFunc("POST /v1/machines/{machine}/sessions/{id}/remote-control", withAuth(svc, cfg, mutating(svc, cfg, handleRemoteControl(svc))))
+	// Narrow verbs that switch a running session's model or effort (muster #526),
+	// each under its own grant, neither of which is human-relay.
+	mux.HandleFunc("POST /v1/machines/{machine}/sessions/{id}/model", withAuth(svc, cfg, mutating(svc, cfg, handleSwitch(svc, switchModel))))
+	mux.HandleFunc("POST /v1/machines/{machine}/sessions/{id}/effort", withAuth(svc, cfg, mutating(svc, cfg, handleSwitch(svc, switchEffort))))
 	mux.HandleFunc("POST /v1/machines/{machine}/sessions/{id}/revive", withAuth(svc, cfg, mutating(svc, cfg, handleRevive(svc))))
 	mux.HandleFunc("DELETE /v1/machines/{machine}/sessions/{id}", withAuth(svc, cfg, mutating(svc, cfg, handleClose(svc))))
 	mux.HandleFunc("GET /v1/events", withAuth(svc, cfg, reading(handleEvents(svc))))
@@ -2474,6 +2478,115 @@ func handleRemoteControl(svc *Service) http.HandlerFunc {
 			return
 		}
 		writeJSON(w, http.StatusAccepted, ack)
+	}
+}
+
+// switchKind names which setting a switch verb changes (muster #526).
+type switchKind string
+
+const (
+	switchModel  switchKind = "model"
+	switchEffort switchKind = "effort"
+)
+
+// handleSwitch switches a running session's model or effort level (POST …/model,
+// POST …/effort, api-http.md §3.3, muster #526).
+//
+// The body is {"model": "<value>"} or {"effort": "<value>"}. Every refusal that
+// can be made BEFORE anything reaches the session is made first and answers an
+// error: a missing value, one that is not a plain token, or one outside the
+// runtime's advertised set is 400 with ReasonSwitchValueNotOffered, and a
+// runtime or peer with no such verb is 501 with ReasonSwitchUnsupported. Once the
+// driver has been asked, the answer is the usual 200 DeliveryReceipt whose
+// outcome says what happened.
+//
+// The check order matters: the value is validated against the closed token rule
+// before the driver is even resolved, because the value becomes part of a slash
+// command typed into the session, and a caller holding only this grant must not
+// be able to make that text say anything else.
+//
+// # Relay
+//
+// mutating() has required `relay` for a peer target; the peer applies its own
+// grant and its own allow-list, so a local allow-list check is made only for a
+// driver this machine owns.
+func handleSwitch(svc *Service, kind switchKind) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		machine := fleet.MachineId(r.PathValue("machine"))
+		id := r.PathValue("id")
+
+		var raw map[string]json.RawMessage
+		if err := json.NewDecoder(r.Body).Decode(&raw); err != nil {
+			writeError(w, &fleet.Error{Kind: fleet.ErrorInvalid, Message: "malformed JSON body", Machine: machine})
+			return
+		}
+		var value string
+		if v, ok := raw[string(kind)]; ok {
+			if err := json.Unmarshal(v, &value); err != nil {
+				value = ""
+			}
+		}
+		if !fleet.ValidSwitchValue(value) {
+			writeError(w, &fleet.Error{Kind: fleet.ErrorInvalid, Reason: fleet.ReasonSwitchValueNotOffered, Machine: machine,
+				Message: fmt.Sprintf(`%s needs {"%s": "<one of capabilities.switch.%s.values>"}; the value must be a plain token`, kind, kind, kind)})
+			return
+		}
+
+		req := requestFrom(r)
+		d, resolvedRuntime, via, resErr := svc.resolveSessionDriver(r.Context(), req, machine, id, fleet.RuntimeId(r.URL.Query().Get("runtime")), parseDeadline(r))
+		if resErr != nil {
+			writeError(w, resErr)
+			return
+		}
+		setResolutionHeaders(w, resolvedRuntime, via)
+
+		unsupported := func(msg string) {
+			writeError(w, &fleet.Error{Kind: fleet.ErrorUnsupported, Reason: fleet.ReasonSwitchUnsupported, Machine: machine, Message: msg})
+		}
+		sw, ok := d.(driver.Switcher)
+		if !ok {
+			unsupported("this runtime cannot switch a running session's " + string(kind))
+			return
+		}
+		if via != resolvedPeer {
+			var offered *fleet.SwitchValues
+			if sup := d.Capabilities().Switch; sup != nil {
+				if kind == switchModel {
+					offered = sup.Model
+				} else {
+					offered = sup.Effort
+				}
+			}
+			if offered == nil {
+				unsupported("this runtime declares no way to switch a running session's " + string(kind) + " (capabilities.switch." + string(kind) + " is absent)")
+				return
+			}
+			if !offered.Offers(value) {
+				writeError(w, &fleet.Error{Kind: fleet.ErrorInvalid, Reason: fleet.ReasonSwitchValueNotOffered, Machine: machine,
+					Message: fmt.Sprintf("%q is not one of capabilities.switch.%s.values", value, kind)})
+				return
+			}
+		}
+
+		deadline := effectiveDeadline(d.Capabilities().DeadlineMs, parseDeadline(r))
+		ctx, cancel := context.WithTimeout(r.Context(), deadline)
+		defer cancel()
+
+		ref := fleet.SessionRef{Machine: machine, ID: id}
+		var (
+			receipt fleet.DeliveryReceipt
+			err     error
+		)
+		if kind == switchModel {
+			receipt, err = sw.SwitchModel(ctx, req, ref, value)
+		} else {
+			receipt, err = sw.SwitchEffort(ctx, req, ref, value)
+		}
+		if err != nil {
+			writeDriverError(w, machine, deadline, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, receipt)
 	}
 }
 

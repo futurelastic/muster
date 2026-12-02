@@ -21,7 +21,7 @@ open.
 
 **Grants.** With a principal table configured, each caller is a named identity
 with its own credential and its own list of grants: `read`, `create`, `send`,
-`interrupt`, `close`, `rename`, `discard`, `keys`, `label`, `remote-control`, `relay`,
+`interrupt`, `close`, `rename`, `discard`, `keys`, `label`, `remote-control`, `model`, `effort`, `relay`,
 `push-list`, `debug`, `record`, `credentials`. (`create` also gates `…/revive`: it starts a process with
 caller-supplied environment, and a bypass-posture session needs `send` as well.)
 Every grant defaults to denied. ⚠️ `record` reads a session's **whole record**, and
@@ -153,6 +153,8 @@ every configured peer, exactly one hop — peers never recurse.
 | `POST` | `…/{id}/rename` | Change the session's id, and the runtime's own title if it keeps one | `rename` | yes |
 | `POST` | `…/{id}/labels` | Set or delete caller-supplied labels | `label` | yes |
 | `POST` | `…/{id}/remote-control` | Turn a running session's remote control on or off | `remote-control` ⚠️ | yes |
+| `POST` | `…/{id}/model` | Switch a running session's model, to a value the runtime advertises | `model` | yes |
+| `POST` | `…/{id}/effort` | Switch a running session's effort level, to a value the runtime advertises | `effort` | yes |
 | `POST` | `…/{id}/revive` | Bring a session a restart left `unknown` back, handing over the environment it was created with | `create` (and `send` for a bypass session) ⚠️ | yes |
 | `DELETE` | `/v1/machines/{machine}/sessions/{id}` | Destroy the session | `close` | yes |
 | `GET` | `/v1/machine-list` | The owner-signed machine list this machine has in force, byte for byte | `read` | this machine only |
@@ -503,6 +505,10 @@ existing server's context. A create that would have to *start* the server from
 any context but `Background` is refused `501`, `retryable: false`, `reason:
 "unsafe_server_context"`; `FLEET_TMUX_ALLOW_DESKTOP_SERVER=1` is the explicit
 override.
+
+`capabilities.switch` (#526) — `{ "model": { "values": [...] }, "effort": { "values": [...] } }` —
+lists, per runtime, the values `POST …/model` and `POST …/effort` accept on a
+running session; see those verbs.
 
 `capabilities.remoteControl` (#269) — `{ "toggle": true, "off": true }` — is
 declared only by a runtime that can turn a **running** session's remote control
@@ -2053,6 +2059,52 @@ confirmation is the session's `state.controlChannel` changing, delivered as a
   Across a peer the fact travels as an assertion from a configured peer that
   itself holds `remote-control`, so a caller who may only `send` through a peer
   cannot ride the peer's grant.
+
+### `POST …/{id}/model` and `POST …/{id}/effort`
+
+```json
+{ "model": "sonnet" }
+{ "effort": "high" }
+```
+
+Switch a **running** session's model, or its effort level (#526). The runtime
+changes both through slash commands; `input` refuses a leading `/` unless the
+caller holds `human-relay`, which is far wider than a picker needs. These verbs
+are the narrow alternative: each is its own grant (`model`, `effort`), neither is
+`human-relay`, and a holder of them can change that one setting and nothing else
+(`input` still refuses every other slash command).
+
+- **Read `capabilities.switch` first.** `{ "model": { "values": [...] }, "effort":
+  { "values": [...] } }`. A field is absent for a setting the runtime cannot
+  switch, so hide that picker; the whole key is absent for a runtime that can
+  switch neither. The lists are **closed**, unlike `models`, which a create may go
+  beyond. For the Claude Code runtime the model values are its declared models
+  (the `models` config key, else `opus`, `sonnet`, `haiku`), and the effort values
+  are the `efforts` config key — **absent unless the operator declared it**, since
+  the service cannot read the CLI's own set. Only values that are plain tokens
+  (letters, digits and `. _ : [ ] -`, starting with a letter or digit, up to 128
+  characters) are offered, because the value is typed into the session.
+- **`400` `invalid`, `reason: "switch-value-not-offered"`** for a missing value, a
+  value that is not a plain token, or one outside the advertised set. Nothing was
+  typed into the session.
+- **`501` `unsupported`, `reason: "switch-unsupported"`** from a runtime that
+  declares no such switch, or a peer built before the route (never `404`).
+- **`200` with a delivery receipt**, as `input` answers: `outcome` is what the
+  driver saw (`queued`, or `submitted` where the runtime can say so), with the
+  evidence in `reason`; `unknown` when the runtime answered with a prompt — the
+  prompt is left for a person and nothing answers it; `refused` (with a `reason`)
+  when the session was busy or a prompt was already open, in which case nothing
+  was typed.
+- **The session reports it once confirmed:** `model` and `effort` on the session
+  read the value of a switch the runtime's own record confirmed (the receipt's
+  `reason` says so). They are in memory only: after a
+  service restart they read empty, meaning "not known", not "none".
+- **Grants:** `model` and `effort`, denied by default and not in the set `muster
+  service install` enrols, because they change what a session spends. A call to a
+  peer additionally needs `relay`, and the peer applies its own grant.
+- **Config:** `"efforts": { "claude-code-tmux": ["low", "medium", "high"] }` declares
+  the effort values for this machine; read at start (a reload that changes it asks
+  for a restart).
 
 ### `POST …/{id}/revive`
 

@@ -387,6 +387,26 @@ type RemoteControlSetter interface {
 	SetRemoteControl(ctx context.Context, req fleet.Request, ref fleet.SessionRef, enabled bool) (fleet.Ack, error)
 }
 
+// Switcher is an OPTIONAL capability: a driver whose runtime can change a
+// RUNNING session's model or effort level (POST …/model, POST …/effort, muster
+// #526). A driver that cannot answers unsupported at the service and declares
+// no DriverCapabilities.Switch; it never emulates the change by typing the
+// runtime's slash command on a caller's behalf through `input`.
+//
+// The service has already checked the value against the declaration; a driver
+// checks again, against its own list and fleet.ValidSwitchValue, before it
+// types anything — the value becomes part of a command typed into a session.
+//
+// The receipt carries the usual outcome: submitted when the runtime's own
+// record confirmed the command, unknown when nothing confirmed it in time,
+// refused (with a reason) when the session was busy or a prompt was showing.
+// Once confirmed, the driver reports the applied setting on the session
+// (Session.Model, Session.Effort).
+type Switcher interface {
+	SwitchModel(ctx context.Context, req fleet.Request, ref fleet.SessionRef, model string) (fleet.DeliveryReceipt, error)
+	SwitchEffort(ctx context.Context, req fleet.Request, ref fleet.SessionRef, effort string) (fleet.DeliveryReceipt, error)
+}
+
 // ReviveSpec is what a caller hands POST …/revive (muster #427): the
 // environment the session was created with, which no restart keeps, and the
 // context file it was created with.

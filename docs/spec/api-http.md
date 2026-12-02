@@ -190,6 +190,10 @@ GET /v1/runtimes
                                        "validatesModel": true,
                                        "remoteControl": { "toggle": true,
                                                           "off": true },
+                                       "switch": { "model":  { "values": ["opus", "sonnet"] },
+                                                   "effort": { "values": ["low", "high"] } },
+                                                        ← absent where the runtime cannot switch either; a field
+                                                          inside is absent for the one it cannot (#526)
                                        "readsTurns": true,          ← these seven are absent when the runtime
                                        "readsRecord": true,            did not declare them: NOT DECLARED,
                                        "recordFormat": 1,              never "cannot" (#379, #441, #444);
@@ -2504,6 +2508,43 @@ honours only from a configured peer that itself holds `remote-control`; the
 peer's own grant never stands in for the caller's.
 
 ```
+POST /v1/machines/{machine}/sessions/{id}/model?runtime=
+{ "model": "sonnet" }
+POST /v1/machines/{machine}/sessions/{id}/effort?runtime=
+{ "effort": "high" }
+→ 200 DeliveryReceipt          (outcome: queued | submitted | unknown | refused, as for input)
+→ 400 invalid, reason "switch-value-not-offered": the value is missing, is not a
+      plain token, or is not in capabilities.switch.<model|effort>.values
+→ 501 unsupported, reason "switch-unsupported": the runtime (or the peer that
+      owns the session) declares no such switch
+```
+
+**Switch a RUNNING session's model or effort level** (muster #526). Each verb is
+its own grant (`model`, `effort`, §5), denied by default, and **neither is
+`human-relay`**: a holder of only `model` can change the model and nothing else,
+and `input` still refuses every other leading `/` as before. A client reads
+`capabilities.switch` (§3.1) first and hides a picker whose field is absent.
+
+The advertised `values` are a **closed allow-list**, unlike `models`, whose
+declared list a create may go beyond: a value outside it is refused `400` before
+anything is typed into the session. A value must also be a plain token (1 to 128
+ASCII letters, digits and `. _ : [ ] -`, starting with a letter or digit), because
+it is typed into the session as part of a slash command. The set for `model` is
+the runtime's declared models; the set for `effort` is whatever the operator
+declared for that machine and is absent when none was. A call to a peer
+additionally needs `relay`, and the peer applies its own grant and its own
+allow-list; a peer on a build without the route answers with its router's bare
+`404`, which a relaying service **must** report as `unsupported`.
+
+The reply is the receipt `input` answers: `outcome` is what the driver saw
+(`queued`, or `submitted` where the runtime can say so, with the evidence in
+`reason`), `unknown` when the runtime answered with a prompt (which is left for a
+person, never answered here), and `refused` with a reason when the session was
+busy or a prompt was already open — nothing was typed.
+Once the runtime's own record confirms the command, the session reports the applied value as `model` / `effort` (§2.1);
+a service restart forgets it, which reads as "not known", not as "none".
+
+```
 POST /v1/machines/{machine}/sessions/{id}/revive?runtime=
 { "env": { "NAME": "value", … },
   "contextRef": "/absolute/path"? }
@@ -3759,7 +3800,7 @@ the only one, which is why the list has no `since=`.
   development.
 - Permissions are **per verb, per machine**. `list` and `state` may be granted
   broadly; `create` (which also gates `revive`, muster #427), `input`, `interrupt`, `close`, `rename`, `discard`, `keys`,
-  `label`, `remote-control`, `push-list`, `debug`, `record`, `credentials` and `acting-person` are granted per peer and default to denied. That default is deliberate
+  `label`, `remote-control`, `model`, `effort`, `push-list`, `debug`, `record`, `credentials` and `acting-person` are granted per peer and default to denied. That default is deliberate
   and applies to a fresh deployment as much as an established one — no grant is
   implied by anything else, including a runtime advertising the capability the
   grant gates (§3, `keys`; muster #68).

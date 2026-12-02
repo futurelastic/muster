@@ -567,6 +567,12 @@ type Session struct {
 	// makes an absent Agent answerable.
 	Agent AgentId `json:"agent,omitempty"`
 	Model string  `json:"model,omitempty"`
+	// Effort is the effort level a driver CONFIRMED after a switch through
+	// POST …/effort (muster #526): set only once the runtime's own record shows
+	// the command ran, never from a request. Empty means this driver does not
+	// know, which is not a claim that no effort is set; a service restart forgets
+	// it.
+	Effort string `json:"effort,omitempty"`
 
 	// Pins states what this session's create asked to pin — Agent, Model,
 	// Effort — and, once it can be told, what the runtime actually applied
