@@ -96,7 +96,13 @@ func handleRecord(svc *Service, refuse bool) http.HandlerFunc {
 			return
 		}
 
-		q := fleet.RecordQuery{Since: query.Get("since")}
+		q := fleet.RecordQuery{Since: query.Get("since"), Before: query.Get("before")}
+		if q.Since != "" && q.Before != "" {
+			writeError(w, &fleet.Error{Kind: fleet.ErrorInvalid, Machine: machine,
+				Message: "since and before are mutually exclusive: since reads forward from a cursor, before reads the " +
+					"entries behind one (#529)"})
+			return
+		}
 		if raw := query.Get("limit"); raw != "" {
 			n, err := strconv.Atoi(raw)
 			if err != nil || n < 1 || n > fleet.MaxRecordLimit {

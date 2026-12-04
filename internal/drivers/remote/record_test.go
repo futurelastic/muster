@@ -218,3 +218,47 @@ func TestFederatedRecordAuditedOnBothMachines(t *testing.T) {
 		}
 	}
 }
+
+// muster #529: `before` crosses the hop and the page comes back with its prev
+// cursor and hasOlder as the owner wrote them.
+func TestFederatedRecordBeforeCrossesTheHop(t *testing.T) {
+	const token = "federation-token"
+	yes := true
+	owner := ownersPage()
+	owner.Next, owner.Prev, owner.HasOlder = "", "peer-prev", &yes
+	pd := &peerRecordDriver{Driver: stub.Driver{DeadlineMs: 2000}, page: owner}
+	srv := entryService(t, token, New("peerbox", peerServiceWith(t, "peerbox", pd, service.Config{Token: token}), WithDeadline(2*time.Second)))
+
+	status, body := readRecordVia(t, srv, token, "?before=c9&limit=5")
+	if status != http.StatusOK {
+		t.Fatalf("status = %d: %s", status, body)
+	}
+	var page fleet.RecordPage
+	if err := json.Unmarshal(body, &page); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(page, owner) {
+		t.Fatalf("entry machine returned %+v, the owner returned %+v", page, owner)
+	}
+	if pd.q.Before != "c9" || pd.q.Since != "" || pd.q.Limit != 5 {
+		t.Errorf("peer driver saw %+v", pd.q)
+	}
+}
+
+// A peer built before backward paging ignores `before` and answers the newest page
+// again. It must not be handed on as if it were the page behind.
+func TestFederatedRecordBeforeOnAnOlderPeerIsUnsupported(t *testing.T) {
+	const token = "federation-token"
+	// The owner's page has no hasOlder, as a build that predates the key writes it.
+	pd := &peerRecordDriver{Driver: stub.Driver{DeadlineMs: 2000}, page: ownersPage()}
+	srv := entryService(t, token, New("peerbox", peerServiceWith(t, "peerbox", pd, service.Config{Token: token})))
+
+	status, body := readRecordVia(t, srv, token, "?before=c9")
+	if status != http.StatusNotImplemented || !strings.Contains(string(body), `"unsupported"`) || strings.Contains(string(body), `"messages"`) {
+		t.Fatalf("status = %d: %s", status, body)
+	}
+	// reading forward from such a peer is unchanged
+	if status, _ := readRecordVia(t, srv, token, "?since=c1"); status != http.StatusOK {
+		t.Fatalf("a forward read of the same peer: status = %d", status)
+	}
+}

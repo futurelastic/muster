@@ -832,6 +832,13 @@ type TurnReader interface {
 //     record cursor.
 //   - q.Limit of zero is fleet.DefaultRecordLimit; one outside 1..MaxRecordLimit
 //     is an error, never clamped.
+//   - q.Before (muster #529), which the service never sends together with
+//     q.Since, asks for the entries before the place a RecordPage.Prev named. A
+//     page answering it, and a page answering neither cursor, states HasOlder
+//     (false when nothing lies behind it) and carries Prev exactly when HasOlder
+//     is true; a page answering q.Since states neither. A driver that cannot
+//     page backward must not ignore Before and answer the newest page: it
+//     refuses.
 //
 // A relaying driver forwards the call to the machine that owns the session and
 // never reads, filters or rewrites a message; that machine's service applies its

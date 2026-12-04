@@ -1896,20 +1896,23 @@ only what is new, so `turns=0` on a cursor read means nothing new, not turns los
 Unrelated to `SessionState.turns`, the liveness count.
 
 ```
-GET /v1/machines/{machine}/sessions/{id}/record?since=&limit=&startedAt=&runtime=
+GET /v1/machines/{machine}/sessions/{id}/record?since=&before=&limit=&startedAt=&runtime=
 → 200 { "messages": [ { "at": "...", "kind": "text" | "reasoning" | "tool" | "image" | "summary",
                         "role": "user" | "assistant", "text": "..."?, "tool": {...}?, "parent": "..."?,
                         "model": "..."?, "media": "..."?, "truncated": true? } ],   ← oldest first
-        "next": "<opaque cursor>", "format": 1 }
+        "next": "<opaque cursor>", "format": 1,
+        "hasOlder": true | false?, "prev": "<opaque cursor>"? }
 → 200 { "messages": [], "next": "...", "format": 1 }   ← nothing (new): a normal answer to a poll
 → 400 invalid        limit outside 1..100 (refused, not clamped); startedAt not RFC 3339;
-                     `since` is not a record cursor (a `turns` cursor is not one)
+                     `since` is not a record cursor (a `turns` cursor is not one);
+                     `before` is not a record `prev` cursor; `since` and `before` together
 → 401 unauthorized   a principal table is configured and the caller lacks `record`
 → 404 not_found      no such session; or the session exists but no readable record
                      of its conversation could be identified (retryable: true)
-→ 409 conflict       startedAt disagrees with the live session; or `since` was issued
-                     for another conversation / points past the end of the record
-→ 501 unsupported    the runtime, or the peer's build, cannot read a record
+→ 409 conflict       startedAt disagrees with the live session; or `since` or `before` was
+                     issued for another conversation / points past the end of the record
+→ 501 unsupported    the runtime, or the peer's build, cannot read a record; or `before`
+                     against a peer whose build predates backward paging
 → 501 unsupported    reason "record-off" — this machine's operator refused the route
                      (`refuseRecordReads`); no grant would help
 ```
@@ -1954,7 +1957,20 @@ the conversation's record and in each sub-task that still needs one, so it can b
 few hundred bytes (it names at most 64 sub-tasks); a page may end inside a line, and
 `limit` bounds what a page carries. Without `since` the most recent `limit` entries
 (default 20, at most 100) are returned across the conversation and its sub-tasks,
-merged by time; `next` is returned even when `messages` is empty. A text field over
+merged by time; `next` is returned even when `messages` is empty.
+
+**Backward** (muster #529, `docs/adr/529-the-record-is-read-backward-with-a-before-cursor.md`).
+A page read without `since`, and a page read with `before`, carries `hasOlder` — whether the
+record holds entries before the page; **false is exact**, true means there may be, and the
+page it leads to can be empty and then says false — and, exactly when `hasOlder` is true, `prev`,
+an opaque cursor. `before=<prev>` returns the `limit` entries before the place it names, oldest
+first, with the same grant, content audit and refusals as any record read. `before` is its own
+cursor: a `next` is `400` as `before` and a `prev` is `400` as `since`. A page read with
+`before` has `next: ""` (it does not move the forward cursor); a page read with `since` carries
+neither `hasOlder` nor `prev`. A `tool` message is served once, complete, at its result's place,
+and a call whose result lies at or after the cursor is not served again `running` behind it.
+A peer built before this ignores `before`: a relay that gets a page answering `before` with no
+`hasOlder` returns `501 unsupported` rather than handing on the newest page again. A text field over
 64 KiB is cut on a rune boundary and carries `"truncated": true`. `startedAt` is
 corroborated against the live session before anything is read, exactly as for `turns`.
 

@@ -2007,6 +2007,8 @@ RecordPage {
   messages : RecordMessage[]   // oldest first; [] (never null) when there is nothing new
   next     : string            // opaque cursor, returned even when `messages` is empty; a `turns` cursor is not one
   format   : number            // 1; changes only when a key is renamed or removed — new kinds do not change it
+  hasOlder? : boolean          // muster #529: the record holds entries before this page. On a read without `since` and on a read with `before`; absent on a read with `since`, and on a page from a build that predates it. false is exact
+  prev?    : string            // opaque cursor, present exactly when `hasOlder` is true: pass it as `before` to read the entries before this page; not a `next`, and neither is accepted by the other's parameter
 }
 
 RecordMessage {
@@ -2041,6 +2043,19 @@ for the call; a result that cannot be tied to its call is omitted, never attache
 another. So within a page `at` is not monotonic, and a client that does not apply the
 rule shows the call twice and loses nothing. A message with `parent` was made inside
 a delegated sub-task; a client that does not nest them shows them as they come.
+
+**Backward paging** (muster #529; `docs/adr/529-the-record-is-read-backward-with-a-before-cursor.md`,
+which supersedes the line of ADR 441 that ruled it out). `before=<prev>` returns the `limit`
+entries before the place `prev` names, oldest first, under the same grant, audit and refusals as
+a forward read; `before` and `since` are mutually exclusive, and a page read with `before` has
+`next: ""` because a backward read does not move the forward cursor. `hasOlder: false` says the
+page reaches the start of what the machine still holds; `true` says there may be more, and the
+page it leads to can be empty. A tool call and its result are one message served once, at the
+result's place, so no page behind it repeats the call `running`. A driver that cannot page
+backward refuses `before`; it never answers the newest page, and a relaying driver that gets a
+page without `hasOlder` for a `before` read (a peer built before this) reports `unsupported`.
+`hasOlder` on a newest page is how a client learns that a machine pages backward at all: there is
+no capability flag, and none is needed.
 
 **Which kinds a driver emits is the allow-list of its own reader**, held where the
 record is read and nowhere downstream. The terminal runtime emits `text` in both

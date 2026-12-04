@@ -352,6 +352,9 @@ type recScan struct {
 	items []recItem
 	// consumed is the offset just past the last complete line the scan finished.
 	consumed int64
+	// from is the offset the scan began at. Zero means it reached the start of the
+	// file, which is how a page knows nothing lies before it (muster #529).
+	from int64
 }
 
 func (s recScan) visible() int {
@@ -381,7 +384,7 @@ func mediaRef(conv, agent string, lineOff int64, path string) string {
 // A final line with no newline yet is the runtime mid-append and is left for the
 // next read, never half-parsed.
 func scanRecordSource(f *os.File, sc recScope, from int64, skip int, to int64, maxVisible int) (recScan, error) {
-	out := recScan{consumed: from}
+	out := recScan{consumed: from, from: from}
 	if to <= from {
 		return out, nil
 	}
@@ -680,6 +683,10 @@ func readRecordAt(path, since string, limit int, now time.Time) (fleet.RecordPag
 			subs = append(subs, s)
 		}
 	}
+	// One order of sources for every read, so the tie-break between entries of the
+	// same instant (the conversation first, then by sub-task id) is the one a
+	// backward read cuts by (muster #529).
+	sort.SliceStable(subs, func(i, j int) bool { return subs[i].id < subs[j].id })
 	startPos := map[string]recPos{}
 	water := cur.water
 	for _, s := range subs {
@@ -745,32 +752,9 @@ func readRecordAt(path, since string, limit int, now time.Time) (fleet.RecordPag
 		taken[ref.s][ref.i] = true
 	}
 
-	// Fold each taken result into its taken call, and resolve the results whose
-	// call is not in the scan.
-	orphans := make([][]*recItem, len(scans))
-	for _, ref := range order {
-		it := &scans[ref.s].items[ref.i]
-		switch {
-		case it.hidden && taken[ref.s][it.into]:
-			c := &scans[ref.s].items[it.into]
-			c.msg = completeCall(c.msg, it.res)
-		case it.orphan:
-			orphans[ref.s] = append(orphans[ref.s], it)
-		}
-	}
-	for si, group := range orphans {
-		if err := resolveOrphans(reads[si].f, reads[si].sc, group); err != nil {
-			return fleet.RecordPage{}, err
-		}
-	}
-
-	msgs := make([]fleet.RecordMessage, 0, len(order))
-	for _, ref := range order {
-		it := scans[ref.s].items[ref.i]
-		if it.hidden || (it.orphan && !it.resolved) {
-			continue
-		}
-		msgs = append(msgs, it.msg)
+	msgs, err := foldPage(reads, scans, order)
+	if err != nil {
+		return fleet.RecordPage{}, err
 	}
 
 	// The cursor: where each source is now.
@@ -792,7 +776,58 @@ func readRecordAt(path, since string, limit int, now time.Time) (fleet.RecordPag
 			listed = append(listed, recListed{id: rd.src.id, pos: pos, mtime: rd.src.mtime})
 		}
 	}
-	return fleet.RecordPage{Messages: msgs, Next: recordCursor(conv, main, now, listed), Format: fleet.RecordFormat}, nil
+	page := fleet.RecordPage{Messages: msgs, Next: recordCursor(conv, main, now, listed), Format: fleet.RecordFormat}
+	if since == "" {
+		older := len(cands) > recordSourcesMax // sub-tasks left out of this read
+		page.Prev, older = olderOfTail(conv, reads, scans, order, info.Size(), older)
+		page.HasOlder = &older
+	}
+	return page, nil
+}
+
+// foldPage turns the items a page took into its messages: each taken result is
+// folded into its taken call, and a result whose call the page does not hold is
+// resolved against the file before it (a result is served as its completed call,
+// so a page boundary never splits a pair: the call goes out only with its
+// result, or running when the record holds none).
+func foldPage(reads []*recRead, scans []recScan, order []itemRef) ([]fleet.RecordMessage, error) {
+	taken := make([]map[int]bool, len(scans))
+	for i := range taken {
+		taken[i] = map[int]bool{}
+	}
+	for _, ref := range order {
+		taken[ref.s][ref.i] = true
+	}
+	orphans := make([][]*recItem, len(scans))
+	for _, ref := range order {
+		it := &scans[ref.s].items[ref.i]
+		switch {
+		case it.hidden && taken[ref.s][it.into]:
+			c := &scans[ref.s].items[it.into]
+			c.msg = completeCall(c.msg, it.res)
+		case it.hidden:
+			// Its call is before the page: served as the completed call, here,
+			// as a result whose call lies outside the read is (muster #529).
+			it.hidden, it.orphan = false, true
+			orphans[ref.s] = append(orphans[ref.s], it)
+		case it.orphan:
+			orphans[ref.s] = append(orphans[ref.s], it)
+		}
+	}
+	for si, group := range orphans {
+		if err := resolveOrphans(reads[si].f, reads[si].sc, group); err != nil {
+			return nil, err
+		}
+	}
+	msgs := make([]fleet.RecordMessage, 0, len(order))
+	for _, ref := range order {
+		it := scans[ref.s].items[ref.i]
+		if it.hidden || (it.orphan && !it.resolved) {
+			continue
+		}
+		msgs = append(msgs, it.msg)
+	}
+	return msgs, nil
 }
 
 // forwardScan reads one source from a cursor position: up to scanMax bytes, and
@@ -869,8 +904,8 @@ func selectForward(scans []recScan, limit int) []itemRef {
 	return order
 }
 
-// selectTail merges every scan in time order and takes the last `limit` visible
-// items with whatever hidden results follow them.
+// selectTail merges every scan in time order and takes the last `limit` entries
+// of the page, counting a call with its result as one.
 func selectTail(scans []recScan, limit int) []itemRef {
 	next := make([]int, len(scans))
 	var all []itemRef
@@ -890,12 +925,21 @@ func selectTail(scans []recScan, limit int) []itemRef {
 		all = append(all, itemRef{best, next[best]})
 		next[best]++
 	}
+	// A result whose call the page does not reach is served as the completed call
+	// (foldPage), so it takes a place on the page; one whose call is reached is
+	// folded into it and takes none. The result is counted when met, and given back
+	// when its call is (muster #529).
 	cut, v := len(all), 0
+	owed := map[itemRef]bool{}
 	for cut > 0 && v < limit {
 		cut--
 		ref := all[cut]
-		if !scans[ref.s].items[ref.i].hidden {
-			v++
+		it := scans[ref.s].items[ref.i]
+		v++
+		if it.hidden {
+			owed[itemRef{ref.s, it.into}] = true
+		} else if owed[ref] {
+			v--
 		}
 	}
 	return all[cut:]

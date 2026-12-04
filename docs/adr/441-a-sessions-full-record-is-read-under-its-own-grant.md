@@ -195,7 +195,9 @@ refusal's `reason`. A client that offers the control must be ready for `record-o
   rather than truncated (as in `turns`); and a message another session sent in is
   excluded because format 1 has no field to attribute it.
 - There is no backward paging, as in `turns`: without `since` the most recent
-  `limit` entries are returned, and the cursor only moves forward.
+  `limit` entries are returned, and the cursor only moves forward. *Superseded by
+  [`529-the-record-is-read-backward-with-a-before-cursor.md`](529-the-record-is-read-backward-with-a-before-cursor.md):
+  `before` and `prev` page backward; `turns` is unchanged.*
 - The normative layer is amended to match: `session-abstraction.md` §2.16 (the
   shape), §4 (`readsRecord`), §5.8 and §7.6; `api-http.md` §2, §3.1, §3.3, §5 and
   §6; and `docs/api.md`.

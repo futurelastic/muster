@@ -843,8 +843,19 @@ grant, **`record`**, which nothing implies and nobody holds by default.
 | Query | |
 |---|---|
 | `since` | A `next` from an earlier page of **this route**. Omit it for the most recent `limit` entries. A `turns` cursor is not accepted here (`400`), and this one is not accepted there. |
+| `before` | A `prev` from an earlier page: read the `limit` entries **before** it (muster #529). Not combinable with `since` (`400`); a `next` is not accepted here and a `prev` is not accepted as `since`. |
 | `limit` | 1–100, default 20. Over 100 is refused, not clamped. |
 | `startedAt` | The `startedAt` you saw. A recycled id is `409` instead of someone else's record. |
+
+**Reading back.** Open on the newest page (no `since`), then follow `prev` while `hasOlder` is
+true: `GET …/record?before=<prev>`. A page read this way carries its own `hasOlder` and `prev`, so
+the walk ends on a page that says `hasOlder: false` — that page reaches the first entry the
+machine still holds, which is how you show that earlier entries are gone. `hasOlder: true` can
+lead to an empty page, which then says false. A backward page has `next: ""`; keep the `next` of
+the page you follow the record forward from. A page read with `since` has neither key. A
+newest page that has no `hasOlder` key is from a machine that cannot page backward; do not offer
+the control. A tool message is served once, complete, so a page behind it never carries the same
+`tool.id` again.
 
 One message is `{"at", "kind", "role", "text"?, "tool"?, "parent"?, "model"?, "media"?, "truncated"?}`:
 

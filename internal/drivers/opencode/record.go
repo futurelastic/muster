@@ -117,6 +117,13 @@ func (d *Driver) recordHead(ctx context.Context, ref fleet.SessionRef) (cursor s
 func (d *Driver) recordPage(ctx context.Context, srv *server, ref fleet.SessionRef, created time.Time, q fleet.RecordQuery, limit int) (fleet.RecordPage, error) {
 	sc := recordScope{session: ref.ID, created: created.UnixMilli()}
 
+	if q.Before != "" {
+		if q.Since != "" {
+			return fleet.RecordPage{}, errors.New("since and before are mutually exclusive")
+		}
+		return d.recordPageBefore(ctx, srv, sc, q.Before, limit)
+	}
+
 	var cur recordCursor
 	if q.Since != "" {
 		c, err := readRecordCursor(q.Since, sc)
@@ -126,30 +133,151 @@ func (d *Driver) recordPage(ctx context.Context, srv *server, ref fleet.SessionR
 		cur = c
 	}
 
-	recs, err := d.readRecordMessages(ctx, srv, sc, q.Since != "", cur.M, limit)
+	recs, whole, err := d.readRecordMessages(ctx, srv, sc, q.Since != "", cur.M, limit)
 	if err != nil {
 		return fleet.RecordPage{}, err
 	}
 
-	var (
-		msgs []fleet.RecordMessage
-		next recordCursor
-	)
 	if q.Since != "" {
-		msgs, next, err = walkRecord(recs, cur, limit, sc)
+		msgs, next, err := walkRecord(recs, cur, limit, sc)
 		if err != nil {
 			return fleet.RecordPage{}, err
 		}
-	} else {
-		msgs, next, _ = walkRecord(recs, recordCursor{P: -1}, -1, sc)
-		if len(msgs) > limit {
-			msgs = msgs[len(msgs)-limit:]
+		if msgs == nil {
+			msgs = []fleet.RecordMessage{}
 		}
+		return fleet.RecordPage{Messages: msgs, Next: next.encode(sc), Format: fleet.RecordFormat}, nil
 	}
+
+	all, next, marks, _ := walkRecordMarked(recs, recordCursor{P: -1}, -1, sc)
+	start := 0
+	if len(all) > limit {
+		start = len(all) - limit
+	}
+	msgs := all[start:]
 	if msgs == nil {
 		msgs = []fleet.RecordMessage{}
 	}
-	return fleet.RecordPage{Messages: msgs, Next: next.encode(sc), Format: fleet.RecordFormat}, nil
+	page := fleet.RecordPage{Messages: msgs, Next: next.encode(sc), Format: fleet.RecordFormat}
+	page.Prev, page.HasOlder = olderCursor(sc, recs, marks, start, whole)
+	return page, nil
+}
+
+// recordPageBefore reads the entries before the place a backward cursor names
+// (muster #529): the window widens until it holds the cursor's message and a
+// page's worth of entries before it, or is the whole record.
+func (d *Driver) recordPageBefore(ctx context.Context, srv *server, sc recordScope, before string, limit int) (fleet.RecordPage, error) {
+	cut, err := readBeforeCursor(before, sc)
+	if err != nil {
+		return fleet.RecordPage{}, err
+	}
+	window := turnsWindowStart
+	for {
+		path := "/session/" + url.PathEscape(sc.session) + "/message"
+		if window > 0 {
+			path += "?limit=" + strconv.Itoa(window)
+		}
+		var raw []json.RawMessage
+		if err := d.do(ctx, srv, "GET", path, nil, &raw); err != nil {
+			if isNotFound(err) {
+				return fleet.RecordPage{}, fmt.Errorf("%w: %q", fleet.ErrNoSuchSession, sc.session)
+			}
+			return fleet.RecordPage{}, err
+		}
+		recs := make([]recordMessage, 0, len(raw))
+		for _, r := range raw {
+			recs = append(recs, classifyRecordMessage(r, sc))
+		}
+		whole := window == 0 || len(raw) < window
+
+		if indexOfRecord(recs, cut.M) >= 0 {
+			all, _, marks, _ := walkRecordMarked(recs, recordCursor{P: -1}, -1, sc)
+			end, ok := entriesBefore(marks, cut)
+			if !ok {
+				return fleet.RecordPage{}, staleBeforeCursor()
+			}
+			if end >= limit || whole {
+				start := end - limit
+				if start < 0 {
+					start = 0
+				}
+				msgs := all[start:end]
+				if msgs == nil {
+					msgs = []fleet.RecordMessage{}
+				}
+				page := fleet.RecordPage{Messages: msgs, Next: "", Format: fleet.RecordFormat}
+				page.Prev, page.HasOlder = olderCursor(sc, recs, marks, start, whole)
+				return page, nil
+			}
+		} else if whole {
+			return fleet.RecordPage{}, staleBeforeCursor()
+		}
+
+		window *= turnsWindowGrowth
+		if window > turnsWindowMax {
+			window = 0
+		}
+	}
+}
+
+// recordMark says where one message's entries end in the flat list of a walk.
+type recordMark struct {
+	id  string
+	end int
+}
+
+// entriesBefore is how many entries of the walk lie before the place a backward
+// cursor names. False when the message is not in the walk or holds fewer entries
+// than the cursor counted (it was edited since).
+func entriesBefore(marks []recordMark, cut beforeCursor) (int, bool) {
+	prev := 0
+	for _, m := range marks {
+		if m.id == cut.M {
+			if cut.N > m.end-prev {
+				return 0, false
+			}
+			return prev + cut.N, true
+		}
+		prev = m.end
+	}
+	return 0, false
+}
+
+// olderCursor is what a page whose first entry is entry `start` of the walk says
+// about what lies before it: the cursor to read it from, and whether there is
+// anything. Entries before `start` are older; so are the messages the window did
+// not reach when it was not the whole record.
+func olderCursor(sc recordScope, recs []recordMessage, marks []recordMark, start int, whole bool) (string, *bool) {
+	older := start > 0 || !whole
+	if !older {
+		f := false
+		return "", &f
+	}
+	cur := beforeCursor{}
+	prev := 0
+	for _, m := range marks {
+		if m.end > start {
+			cur = beforeCursor{M: m.id, N: start - prev}
+			break
+		}
+		prev = m.end
+	}
+	if cur.M == "" || start == 0 {
+		// The walk holds nothing before start: what lies behind is before the
+		// first message the window read.
+		for i := range recs {
+			if recs[i].id != "" {
+				cur = beforeCursor{M: recs[i].id}
+				break
+			}
+		}
+	}
+	if cur.M == "" {
+		f := false
+		return "", &f
+	}
+	t := true
+	return cur.encode(sc), &t
 }
 
 // openRead is what a turns read, a record read and a media read all do before they
@@ -208,7 +336,7 @@ func (d *Driver) openRead(ctx context.Context, req fleet.Request, ref fleet.Sess
 // of them; a read from the start of the record needs all of it. The window widens until
 // it does, and a record that does not hold the cursor's message even when read whole
 // is the caller's stale belief.
-func (d *Driver) readRecordMessages(ctx context.Context, srv *server, sc recordScope, fromCursor bool, anchor string, limit int) ([]recordMessage, error) {
+func (d *Driver) readRecordMessages(ctx context.Context, srv *server, sc recordScope, fromCursor bool, anchor string, limit int) ([]recordMessage, bool, error) {
 	window := turnsWindowStart
 	if fromCursor && anchor == "" {
 		window = 0 // "from the start" is the whole record
@@ -221,9 +349,9 @@ func (d *Driver) readRecordMessages(ctx context.Context, srv *server, sc recordS
 		var raw []json.RawMessage
 		if err := d.do(ctx, srv, "GET", path, nil, &raw); err != nil {
 			if isNotFound(err) {
-				return nil, fmt.Errorf("%w: %q", fleet.ErrNoSuchSession, sc.session)
+				return nil, false, fmt.Errorf("%w: %q", fleet.ErrNoSuchSession, sc.session)
 			}
-			return nil, err
+			return nil, false, err
 		}
 		recs := make([]recordMessage, 0, len(raw))
 		for _, r := range raw {
@@ -234,18 +362,18 @@ func (d *Driver) readRecordMessages(ctx context.Context, srv *server, sc recordS
 		switch {
 		case fromCursor && anchor != "":
 			if indexOfRecord(recs, anchor) >= 0 {
-				return recs, nil
+				return recs, whole, nil
 			}
 			if whole {
-				return nil, fmt.Errorf(
+				return nil, false, fmt.Errorf(
 					"%w: the cursor points at a message this session's record no longer holds (it was deleted or reverted since); read without `since` to start again",
 					fleet.ErrAmbiguousTarget)
 			}
 		case whole:
-			return recs, nil
+			return recs, whole, nil
 		case !fromCursor:
 			if msgs, _, _ := walkRecord(recs, recordCursor{P: -1}, -1, sc); len(msgs) >= limit {
-				return recs, nil
+				return recs, whole, nil
 			}
 		}
 
@@ -340,14 +468,23 @@ func staleRecordCursor() error {
 // most max of them (max < 0 means all of them), and the position after the last entry
 // it returned. A message still being written stops the walk after its settled parts.
 func walkRecord(recs []recordMessage, from recordCursor, max int, sc recordScope) ([]fleet.RecordMessage, recordCursor, error) {
+	out, pos, _, err := walkRecordMarked(recs, from, max, sc)
+	return out, pos, err
+}
+
+// walkRecordMarked is walkRecord that also says where each message's entries end
+// in what it returned (muster #529), which is how a backward cursor names a place
+// in the flat list of entries without numbering them.
+func walkRecordMarked(recs []recordMessage, from recordCursor, max int, sc recordScope) ([]fleet.RecordMessage, recordCursor, []recordMark, error) {
 	w := recordWalker{max: max}
+	var marks []recordMark
 	pos := from
 
 	start := 0
 	if from.M != "" {
 		i := indexOfRecord(recs, from.M)
 		if i < 0 {
-			return nil, from, staleRecordCursor()
+			return nil, from, nil, staleRecordCursor()
 		}
 		if from.P == -1 {
 			start = i + 1
@@ -376,8 +513,9 @@ func walkRecord(recs []recordMessage, from recordCursor, max int, sc recordScope
 		final := m.finished() || i < lastAssistant
 		done, full, err := w.message(m, final, &pos)
 		if err != nil {
-			return nil, from, err
+			return nil, from, nil, err
 		}
+		marks = append(marks, recordMark{id: m.id, end: len(w.out)})
 		if full || !done {
 			break
 		}
@@ -386,7 +524,7 @@ func walkRecord(recs []recordMessage, from recordCursor, max int, sc recordScope
 	if w.out == nil {
 		w.out = []fleet.RecordMessage{}
 	}
-	return w.out, pos, nil
+	return w.out, pos, marks, nil
 }
 
 // recordWalker accumulates the entries of one page.
@@ -504,4 +642,55 @@ func findCall(m *recordMessage, id string) *recordPart {
 		}
 	}
 	return nil
+}
+
+// beforeCursor is a place in the record named by a message and a count: the
+// entries before it are every entry of the messages ahead of M, and the first N
+// of M's own (muster #529). It is what Prev carries.
+type beforeCursor struct {
+	M string `json:"m"`
+	N int    `json:"n,omitempty"`
+}
+
+type beforeCursorWire struct {
+	V string `json:"v"`
+	S string `json:"s"`
+	C int64  `json:"c"`
+	beforeCursor
+}
+
+// recordBeforeVersion tells this cursor from a forward one: neither parameter
+// accepts the other's.
+const recordBeforeVersion = "ob1"
+
+func (c beforeCursor) encode(sc recordScope) string {
+	b, _ := json.Marshal(beforeCursorWire{V: recordBeforeVersion, S: sc.session, C: sc.created, beforeCursor: c})
+	return base64.RawURLEncoding.EncodeToString(b)
+}
+
+// readBeforeCursor returns the place a backward cursor names, provided it was
+// issued against this same session, started at this same time. Anything that is
+// not a backward cursor, a forward one included, is a plain error.
+func readBeforeCursor(cursor string, sc recordScope) (beforeCursor, error) {
+	invalid := errors.New("before is not a cursor this API issued (it is the `prev` of a record page)")
+	raw, err := base64.RawURLEncoding.DecodeString(cursor)
+	if err != nil {
+		return beforeCursor{}, invalid
+	}
+	var w beforeCursorWire
+	if json.Unmarshal(raw, &w) != nil || w.V != recordBeforeVersion || w.M == "" || w.N < 0 || len(w.M) > maxCallIDBytes {
+		return beforeCursor{}, invalid
+	}
+	if w.S != sc.session || w.C != sc.created {
+		return beforeCursor{}, fmt.Errorf(
+			"%w: the cursor was issued for another conversation; this id now holds a different session. Read without `before` to start again",
+			fleet.ErrAmbiguousTarget)
+	}
+	return w.beforeCursor, nil
+}
+
+func staleBeforeCursor() error {
+	return fmt.Errorf(
+		"%w: the cursor points at a message this session's record no longer holds, or holds differently (it was deleted, reverted or edited since); read without `before` to start again",
+		fleet.ErrAmbiguousTarget)
 }

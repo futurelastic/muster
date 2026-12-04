@@ -143,11 +143,32 @@ type RecordPage struct {
 	// holds after this page. It is returned even when Messages is empty, so a
 	// poller always has a place to resume from. Do not parse it. It is a
 	// different cursor from TurnsPage.Next and neither is accepted by the
-	// other's route.
+	// other's route. On a page read with `before` it is the empty string: a
+	// backward read does not move the forward cursor, so keep the Next of the
+	// page you follow the record forward from.
 	Next string `json:"next"`
 
 	// Format is RecordFormat.
 	Format int `json:"format"`
+
+	// HasOlder says whether the record holds entries before this page (muster
+	// #529). It is present on a read of the newest page (no `since`) and on a
+	// read with `before`, and absent on a read with `since`, which continues
+	// forward and says nothing of what lies behind. A pointer so that false is
+	// written: a page from a build that predates backward paging carries no
+	// such key at all, which is how a client (and the peer driver) tells "no
+	// older entries" from "this machine cannot page backward".
+	//
+	// False is exact: there is nothing before the page. True means the reader
+	// found a reason to look further; a page read with `before` may still turn
+	// out empty, and then says false.
+	HasOlder *bool `json:"hasOlder,omitempty"`
+
+	// Prev is an opaque cursor: pass it back as `before` to read the entries
+	// before this page. Present exactly when HasOlder is true. It is a
+	// different cursor from Next and neither is accepted by the other's
+	// parameter. Do not parse it.
+	Prev string `json:"prev,omitempty"`
 }
 
 // RecordQuery is what a caller asks of a session's record.
@@ -155,6 +176,11 @@ type RecordQuery struct {
 	// Since is a cursor from a previous RecordPage.Next. Empty means "the most
 	// recent Limit entries".
 	Since string
+
+	// Before is a cursor from a previous RecordPage.Prev: the page returned is
+	// the Limit entries before the place it names (muster #529). Mutually
+	// exclusive with Since.
+	Before string
 
 	// Limit bounds the page. Zero means DefaultRecordLimit; more than
 	// MaxRecordLimit is refused rather than silently clamped, for the reason

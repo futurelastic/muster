@@ -381,3 +381,35 @@ func TestIsRecordPath(t *testing.T) {
 		}
 	}
 }
+
+// muster #529: `before` reaches the driver, is refused beside `since`, and a page's
+// hasOlder is written even when it is false.
+func TestRecord_BeforeIsForwardedAndExcludesSince(t *testing.T) {
+	no := false
+	page := recordPageOf(1)
+	page.Next, page.HasOlder = "", &no
+	d := &recordDriver{Driver: stub.Driver{DeadlineMs: 500}, page: page}
+	srv := recordServer(t, d, Config{})
+
+	resp, body := getRecord(t, srv, testToken, "?before=prev-1&limit=3")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d: %s", resp.StatusCode, body)
+	}
+	if len(d.got) != 1 || d.got[0].Before != "prev-1" || d.got[0].Since != "" || d.got[0].Limit != 3 {
+		t.Errorf("driver saw %+v", d.got)
+	}
+	if !strings.Contains(string(body), `"hasOlder":false`) {
+		t.Errorf("a false hasOlder is not written: %s", body)
+	}
+	if strings.Contains(string(body), `"prev"`) {
+		t.Errorf("a page with nothing before it carries a prev: %s", body)
+	}
+
+	resp, body = getRecord(t, srv, testToken, "?since=c1&before=prev-1")
+	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(body), "mutually exclusive") {
+		t.Errorf("since with before: status %d: %s", resp.StatusCode, body)
+	}
+	if d.calls() != 1 {
+		t.Errorf("a refused query reached the driver")
+	}
+}

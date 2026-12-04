@@ -2,6 +2,7 @@ package tmux
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	fleet "github.com/futurelastic/muster"
@@ -57,6 +58,12 @@ func (d *Driver) Record(ctx context.Context, req fleet.Request, ref fleet.Sessio
 	src, _, err := d.sessionRecordSource(ctx, req, ref)
 	if err != nil {
 		return fleet.RecordPage{}, err
+	}
+	if q.Before != "" {
+		if q.Since != "" {
+			return fleet.RecordPage{}, errors.New("since and before are mutually exclusive")
+		}
+		return readRecordBefore(src.path, q.Before, limit)
 	}
 	return readRecordAt(src.path, q.Since, limit, d.now())
 }
