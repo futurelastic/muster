@@ -162,6 +162,28 @@ var defaultSettleDelays = []time.Duration{
 	1 * time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second, 16 * time.Second,
 }
 
+// defaultBackstopInterval is how long the stream may go without a pass while at
+// least one watched session has no content client of its own (#533).
+//
+// The settle schedule above covers a session that is not yet settled. It cannot
+// cover the long tail: a session beyond maxContentClients that is idle has no
+// edge at all when it starts working, and one that is working has none when it
+// finishes — nothing reaches this stream, so its state moves in the service and
+// not in the feed until an unrelated notification happens to wake a pass
+// (measured: ~9 minutes of silence across real transitions on a large machine).
+// Raising the cap trades the descriptor budget it was set against, and rotating
+// clients leaves every uncovered session blind most of the time.
+//
+// So, narrowly: while any watched session is uncovered, a pass that has not run
+// for this long is run. It is a backstop for exactly those sessions and not a
+// poll of the fleet: it is not armed when every session is covered, every pass
+// (notification-driven or not) resets it, so a fleet busy enough to notify
+// constantly pays nothing extra, and it reads through the same listing every
+// other trigger does — one classifier, no second source of truth. A pass is
+// also paced by relistGap, so an expensive listing stretches the interval
+// rather than the load.
+const defaultBackstopInterval = 10 * time.Second
+
 // settled reports whether a state has finished its startup: a status the
 // driver could actually read, and a control channel that is not mid-handshake
 // (connecting, or up without the bridge id a viewer is opened with). A nil or
@@ -719,6 +741,39 @@ func (s *eventStream) run(ctx context.Context, trigger <-chan struct{}, known ma
 	}
 	settling := map[string]int{}
 	settleC := make(chan struct{}, 1)
+
+	// The backstop for sessions with no content client (#533, defaultBackstopInterval).
+	// Re-armed after every pass, so it only fires after a quiet interval, and
+	// stopped while every watched session has its own client.
+	backstopC := make(chan struct{}, 1)
+	var backstopTimer *time.Timer
+	defer func() {
+		if backstopTimer != nil {
+			backstopTimer.Stop()
+		}
+	}()
+	rearmBackstop := func() {
+		if s.uncovered(known) == 0 {
+			if backstopTimer != nil {
+				backstopTimer.Stop()
+			}
+			return
+		}
+		every := s.backstopEvery()
+		if every <= 0 {
+			return
+		}
+		if backstopTimer == nil {
+			backstopTimer = time.AfterFunc(every, func() {
+				select {
+				case backstopC <- struct{}{}:
+				default:
+				}
+			})
+			return
+		}
+		backstopTimer.Reset(every)
+	}
 	var settleTimer *time.Timer
 	armed := false
 	defer func() {
@@ -727,6 +782,7 @@ func (s *eventStream) run(ctx context.Context, trigger <-chan struct{}, known ma
 		}
 	}()
 	rearm := func() {
+		rearmBackstop()
 		if armed || len(settling) == 0 {
 			return
 		}
@@ -761,6 +817,7 @@ func (s *eventStream) run(ctx context.Context, trigger <-chan struct{}, known ma
 		case <-ctx.Done():
 			return
 		case <-trigger:
+		case <-backstopC:
 		case <-settleC:
 			armed = false
 			// One follow-up read is being spent on every unsettled session.
@@ -952,6 +1009,31 @@ func (s *eventStream) run(ctx context.Context, trigger <-chan struct{}, known ma
 		}
 		rearm()
 	}
+}
+
+// backstopEvery is the quiet interval after which the stream runs a pass on its
+// own while some watched session has no content client (#533). Negative
+// disables it; tests only.
+func (s *eventStream) backstopEvery() time.Duration {
+	if s.d.backstopInterval != 0 {
+		return s.d.backstopInterval
+	}
+	return defaultBackstopInterval
+}
+
+// uncovered counts the watched sessions this stream holds no content client for:
+// the ones whose changes no notification can announce (the cap is full, or the
+// client died and its re-attach budget is spent).
+func (s *eventStream) uncovered(known map[string]fleet.Session) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := 0
+	for id := range known {
+		if _, ok := s.conns[id]; !ok {
+			n++
+		}
+	}
+	return n
 }
 
 func drain(c <-chan struct{}) {
