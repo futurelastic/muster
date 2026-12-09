@@ -528,7 +528,11 @@ func renderSystemdUnit(p svcPaths, s svcSettings) string {
 	}
 	// Stopping or restarting the service must not end the sessions: the
 	// multiplexer server it started lives in this cgroup.
-	b.WriteString("KillMode=process\nRestart=on-failure\nRestartSec=5\n\n")
+	b.WriteString("KillMode=process\nRestart=on-failure\nRestartSec=5\n")
+	// One session's runtime being killed for memory must not stop the service, and
+	// with it every other session: systemd's default (stop) ends the whole unit when
+	// any process in its cgroup is OOM-killed (muster #534).
+	b.WriteString("OOMPolicy=continue\n\n")
 	b.WriteString("[Install]\nWantedBy=default.target\n")
 	return b.String()
 }

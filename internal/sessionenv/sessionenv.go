@@ -33,6 +33,8 @@
 package sessionenv
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -377,7 +379,7 @@ type Notice struct {
 // String is the one log line a create writes for the notice.
 func (n Notice) String() string {
 	return fmt.Sprintf("sessionEnv %s is optional and its fromFile is unusable (%s): the session starts without it; "+
-		"a fromFile value must be one line", n.Name, n.Reason)
+		"a fromFile value must be one line, or one valid JSON document", n.Name, n.Reason)
 }
 
 // ProvisionReport is Provision plus the notices an operator needs to hear: the
@@ -534,9 +536,34 @@ func readFile(path string) (string, error) {
 		return "", errors.New("file is empty")
 	}
 	if strings.ContainsAny(value, "\n\x00") {
+		// A pretty-printed JSON file is the usual way to get here (muster #534), and
+		// whitespace between JSON tokens carries no meaning — a string cannot hold a
+		// raw newline — so compacting it is the same value on one line. Anything else
+		// with a newline stays refused: a line-oriented format cannot carry it.
+		if c, ok := compactJSON(value); ok {
+			return c, nil
+		}
 		return "", errors.New("value contains a newline or NUL, which the staging format cannot carry")
 	}
 	return value, nil
+}
+
+// compactJSON returns v with the whitespace between its JSON tokens removed, and
+// false when v is not one valid JSON document or compacting still leaves a newline
+// or NUL (it cannot: a JSON string escapes both; the check is the contract).
+func compactJSON(v string) (string, bool) {
+	if !json.Valid([]byte(v)) {
+		return "", false
+	}
+	var b bytes.Buffer
+	if err := json.Compact(&b, []byte(v)); err != nil {
+		return "", false
+	}
+	out := b.String()
+	if strings.ContainsAny(out, "\n\x00") {
+		return "", false
+	}
+	return out, true
 }
 
 // fileProblem classifies what readFile returned. absent is a file that does not

@@ -608,7 +608,7 @@ func TestSessionIdentityEntryRefusesACallerValueWhenRequired(t *testing.T) {
 func TestOptionalEntryWithAnUnusableFileIsLoggedOnEveryCreate(t *testing.T) {
 	dir := t.TempDir()
 	bad := filepath.Join(dir, "pretty-printed")
-	writeFile(t, bad, "{\n  \"agent\": {}\n}\n")
+	writeFile(t, bad, "{\n  \"agent\": {}\n} x\n")
 	gone := filepath.Join(dir, "never-written")
 	good := filepath.Join(dir, "good")
 	writeFile(t, good, "fine")

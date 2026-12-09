@@ -143,6 +143,16 @@ func (p *process) exitSummary() string {
 	return how
 }
 
+// killedBy reports whether the child ended on sig. False until it has exited, and
+// wherever the platform has no signals to report.
+func (p *process) killedBy(sig syscall.Signal) bool {
+	if p == nil || p.cmd == nil || p.cmd.ProcessState == nil || !p.exited() {
+		return false
+	}
+	ws, ok := p.cmd.ProcessState.Sys().(syscall.WaitStatus)
+	return ok && ws.Signaled() && ws.Signal() == sig
+}
+
 // exited reports whether the child has already been reaped.
 func (p *process) exited() bool {
 	if p == nil {
@@ -265,6 +275,13 @@ type server struct {
 	wedge      atomic.Pointer[wedgeNote]
 	health     wedgeHealth
 	restarting atomic.Bool
+
+	// oomBase is how many processes the service's cgroup had had killed for memory when
+	// this server started, and oomBaseOK whether that could be read (muster #534;
+	// memguard.go). A server that dies of SIGKILL with the figure higher was killed
+	// for memory. Written once, before the server is tracked.
+	oomBase   int64
+	oomBaseOK bool
 }
 
 // teardown stops the server's process group and removes its session-scoped

@@ -270,7 +270,7 @@ func TestServiceInstallLinuxFirstRunThenNoChange(t *testing.T) {
 		`Environment="FLEET_ADDR=` + f.addr() + `"`,
 		`Environment="FLEET_MACHINE=test-host"`,
 		`Environment="FLEET_TMUX_BIN=` + f.tmux + `"`,
-		"KillMode=process", "Restart=on-failure", "WantedBy=default.target",
+		"KillMode=process", "Restart=on-failure", "OOMPolicy=continue", "WantedBy=default.target",
 	} {
 		if !strings.Contains(string(unit), want) {
 			t.Errorf("unit lacks %q:\n%s", want, unit)

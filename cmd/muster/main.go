@@ -902,6 +902,10 @@ func main() {
 		if idleStopNote != "" {
 			log.Print("muster: " + idleStopNote)
 		}
+		memLimit, memLimitNote := parseMemoryLimit(os.Getenv("FLEET_OPENCODE_MEMORY_LIMIT"))
+		if memLimitNote != "" {
+			log.Print("muster: " + memLimitNote)
+		}
 		if cfgFile.operatorAgentsFile() != "" {
 			log.Printf("muster: opencode operator agents configured (#396)")
 		}
@@ -963,6 +967,12 @@ func main() {
 				// start it again on the next input. Off unless set; needs FLEET_STATE_DIR.
 				if idleStop > 0 {
 					opts = append(opts, opencode.WithIdleStop(idleStop))
+				}
+				// muster #534: stop a session's runtime that holds more than this much
+				// resident memory; the next input starts it again. Off unless set; needs
+				// FLEET_STATE_DIR, and measures on Linux only.
+				if memLimit > 0 {
+					opts = append(opts, opencode.WithMemoryLimit(memLimit))
 				}
 				// muster #451: sessions whose provider policy permits openai get this
 				// machine's ChatGPT sign-in as an access token, and follow its renewals.

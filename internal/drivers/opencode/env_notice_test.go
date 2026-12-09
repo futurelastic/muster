@@ -19,7 +19,7 @@ import (
 func TestOptionalSessionEnvWithAnUnusableFileIsLoggedOnEveryCreate(t *testing.T) {
 	dir := t.TempDir()
 	bad := filepath.Join(dir, "config.json")
-	if err := os.WriteFile(bad, []byte("{\n  \"agent\": {}\n}\n"), 0o600); err != nil {
+	if err := os.WriteFile(bad, []byte("{\n  \"agent\": {}\n} x\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	gone := filepath.Join(dir, "never-written")

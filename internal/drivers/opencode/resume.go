@@ -337,7 +337,12 @@ func (d *Driver) checkRelaunchable(rec *sessionRecord) error {
 // already has.
 func (d *Driver) parkedServerFor(rec *sessionRecord) *server {
 	p := rec.Parked
-	if p == nil || d.shared != nil || d.idleStop <= 0 || d.idleStop < time.Duration(p.BoundMs)*time.Millisecond {
+	if p == nil || d.shared != nil {
+		return nil
+	}
+	// A stop for memory (muster #534) stays a stop across a restart whatever the idle
+	// bound is now; an idle park only while its bound still holds.
+	if p.Cause == "" && (d.idleStop <= 0 || d.idleStop < time.Duration(p.BoundMs)*time.Millisecond) {
 		return nil
 	}
 	if d.checkRelaunchable(rec) != nil {

@@ -542,7 +542,7 @@ func TestProvisionReportsAnOptionalFileThatIsThereButUnusable(t *testing.T) {
 		wantReason string
 	}{
 		{"an interior newline", writeValue(t, "a\nb"), "newline"},
-		{"a pretty-printed JSON value", writeValue(t, "{\n  \"agent\": {}\n}\n"), "newline"},
+		{"JSON followed by something else", writeValue(t, "{\n  \"agent\": {}\n} x\n"), "newline"},
 		{"a NUL", writeValue(t, "a\x00b"), "NUL"},
 		{"an empty file", writeValue(t, ""), "empty"},
 		{"nothing but a newline", writeValue(t, "\n"), "empty"},
@@ -701,5 +701,26 @@ func TestScopeMatchesAnAgentSpecByItsName(t *testing.T) {
 	}
 	if scope.Matches("opencode", fleet.SessionSpec{}) {
 		t.Error("a create with neither an agent nor an agentSpec was matched by an agent scope")
+	}
+}
+
+// A pretty-printed JSON file is one value on one line once its whitespace is gone
+// (muster #534): it is provisioned compacted instead of silently skipped, which left
+// every session without its provider configuration.
+func TestProvisionCompactsAMultiLineJSONFile(t *testing.T) {
+	file := writeValue(t, "{\n  \"agent\": {\"a\": \"x y\"},\n  \"n\": [1, 2]\n}\n")
+	entries := []Entry{{Name: "CFG", FromFile: file}}
+	env, notices, err := ProvisionReport(entries, fleet.SessionSpec{}, "m", "r", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `{"agent":{"a":"x y"},"n":[1,2]}`; env["CFG"] != want {
+		t.Errorf("CFG = %q, want %q", env["CFG"], want)
+	}
+	if len(notices) != 0 {
+		t.Errorf("notices = %v, want none: the file is usable", notices)
+	}
+	if st, _ := CheckFile(file); st != FileUsable {
+		t.Errorf("CheckFile = %v, want FileUsable: the doctor must agree with the create", st)
 	}
 }

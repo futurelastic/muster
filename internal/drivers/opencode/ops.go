@@ -619,6 +619,7 @@ func (d *Driver) startServerIn(ctx context.Context, spec fleet.SessionSpec, exis
 		d.catchUpGrant(ctx, dir)
 	}
 	srv.touch(d.now()) // muster #421: a server that has just started is not idle
+	d.watchOOM(srv)    // muster #534: a death by the kernel's OOM kill is told from any other
 	return srv, nil
 }
 
