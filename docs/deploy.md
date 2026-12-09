@@ -346,6 +346,24 @@ already far outside one. The quiet clock is the service's own memory and starts
 again after a restart, so right after a deploy a session that was already hung
 reads stalled only once the bound has elapsed since the restart.
 
+`FLEET_OPENCODE_MEMORY_LIMIT` (#534) bounds one opencode session's memory: a runtime
+whose process group holds more resident memory than the limit is stopped, and the next
+`input` starts it again on a fresh process (the session, its conversation and its
+directory are kept; a turn that was running is lost and the state says so). A size of
+at least `1G` (`8G`, `8192M`); unset, `0` or `off` sets none, and an unparsable value is
+logged and ignored. It needs `FLEET_STATE_DIR`, and it measures on Linux only (the
+log says so elsewhere). A session left stopped this way stays stopped across a service
+restart whatever the idle bound is; one created with caller-supplied environment cannot
+wait for an input, so it is listed `unknown` and its caller brings it back with a
+revive. A runtime the kernel killed for memory (SIGKILL while the service's cgroup
+counted one more `oom_kill`) is treated the same way instead of as a death, so a restart
+no longer starts it with every other session. This is a guard, not a fix for growth.
+
+The unit `muster service install` writes on Linux sets `OOMPolicy=continue`. systemd's
+default, `stop`, ends the whole service when any process in its cgroup is killed for
+memory, and with it every other session; an older unit keeps the default until
+`muster service install` is run again.
+
 `FLEET_OPENCODE_IDLE_STOP` (#421) stops an opencode session's server when it has had
 nothing to do for that long, to give its memory back (several hundred megabytes
 each), and starts it again on the next `input`, `interrupt` or `respond`. A Go

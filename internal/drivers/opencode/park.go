@@ -139,6 +139,10 @@ type parkNote struct {
 	// restart (muster #423): the stop was an earlier service's, and the runtime has
 	// not been asked anything about the session since.
 	restored bool
+	// cause is set when the stop was not the idle bound's but this driver's reaction to
+	// the runtime's memory (muster #534; memguard.go): causeMemoryLimit or causeOOMKill.
+	// detail is what the session's state says of it. Empty for an idle park.
+	cause, detail string
 }
 
 // record is the part of the note that is kept on disk, under the bound that decided
@@ -146,7 +150,7 @@ type parkNote struct {
 func (n *parkNote) record(bound time.Duration) *parkedRecord {
 	return &parkedRecord{
 		AtMs: n.at.UnixMilli(), IdleForMs: n.idleFor.Milliseconds(), BoundMs: bound.Milliseconds(),
-		LastTurn: copyTurnEnd(n.lastTurn),
+		LastTurn: copyTurnEnd(n.lastTurn), Cause: n.cause, Detail: n.detail,
 	}
 }
 
@@ -154,7 +158,7 @@ func (n *parkNote) record(bound time.Duration) *parkedRecord {
 func noteFromRecord(p *parkedRecord) *parkNote {
 	return &parkNote{
 		at: time.UnixMilli(p.AtMs), idleFor: time.Duration(p.IdleForMs) * time.Millisecond,
-		lastTurn: copyTurnEnd(p.LastTurn), restored: true,
+		lastTurn: copyTurnEnd(p.LastTurn), restored: true, cause: p.Cause, detail: p.Detail,
 	}
 }
 
@@ -180,6 +184,10 @@ func (d *Driver) parkedState(k knownSession) fleet.SessionState {
 	if note != nil {
 		ev = fmt.Sprintf("parked: the runtime's process was stopped after %s with nothing to do, to free its memory; "+
 			"the next input starts it again", note.idleFor.Round(time.Second))
+		if note.cause != "" {
+			// Not idle: this driver stopped it, or the kernel did, for the memory it held (muster #534).
+			ev = "stopped: " + note.detail + "; the session and its conversation are kept, and the next input starts it again"
+		}
 		if note.restored {
 			ev += "; the service has restarted since and left it stopped"
 		}
@@ -234,7 +242,9 @@ func (d *Driver) dropLifeLock(id string) {
 // lockSession takes the session's lifecycle lock and returns its release. With no
 // bound set nothing can be parked, so nothing is locked: the unlock is a no-op.
 func (d *Driver) lockSession(id string) func() {
-	if d.idleStop <= 0 {
+	// With a state directory a session can also be stopped for its memory (muster
+	// #534; memguard.go), which is the same stop as a park and needs the same lock.
+	if d.idleStop <= 0 && (d.store == nil || d.shared != nil) {
 		return func() {}
 	}
 	return d.lockLifecycle(id)

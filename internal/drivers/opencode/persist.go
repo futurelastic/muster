@@ -132,6 +132,12 @@ type parkedRecord struct {
 	// a lower bound, or none, does not trust the fact: it starts the session.
 	BoundMs  int64          `json:"boundMs"`
 	LastTurn *fleet.TurnEnd `json:"lastTurn,omitempty"`
+	// Cause and Detail are set when the stop was for the runtime's memory and not for
+	// being idle (muster #534): a restart then leaves the session stopped whatever the
+	// idle bound is, because starting it at once is how it grew in the first place.
+	// Optional: a build that does not know them reads an idle park.
+	Cause  string `json:"cause,omitempty"`
+	Detail string `json:"detail,omitempty"`
 }
 
 // recreateReason is what a session created with caller-supplied env is listed

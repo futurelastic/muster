@@ -422,6 +422,19 @@ type Driver struct {
 	idleStopCh     chan struct{}
 	idleDone       chan struct{}
 	idleStopOnce   sync.Once
+	// memLimit is the most resident memory one session's runtime (its whole process
+	// group) may hold before this driver stops it and starts it again on the next
+	// input (muster #534; memguard.go). Zero is off, and it stays off without a state
+	// directory. memSweepEvery is how often it is measured (a test seam), memStopCh and
+	// memDone are the measuring goroutine's stop and end, and rssOf and oomKills are the
+	// measurements themselves, seams for a test.
+	memLimit      int64
+	memSweepEvery time.Duration
+	memStopCh     chan struct{}
+	memDone       chan struct{}
+	memStopOnce   sync.Once
+	rssOf         func(pgid int) (int64, bool)
+	oomKills      func() (int64, bool)
 	// wedgeWG counts the goroutines replacing a server that answers 5xx for ever
 	// (muster #513; wedge.go): Shutdown waits for them, so none outlives the driver.
 	wedgeWG sync.WaitGroup
@@ -870,6 +883,9 @@ func New(ctx context.Context, machine fleet.MachineId, opts ...Option) (*Driver,
 		// muster #421: and the sessions that have nothing to do are parked, once
 		// every one that could be started again has been (above).
 		d.startIdleSweep()
+		// muster #534: and a runtime that outgrows its bound is stopped, once the
+		// sessions that could be started again have been.
+		d.startMemorySweep()
 		// muster #496: and the model list a restart would otherwise leave at "none"
 		// is read again, from a server a relaunched session has or one of its own.
 		d.startCatalogRefresh()
@@ -877,6 +893,11 @@ func New(ctx context.Context, machine fleet.MachineId, opts ...Option) (*Driver,
 		d.say("opencode: an idle stop was configured but there is no state directory, so a stopped session could not be " +
 			"started again; no session will be stopped")
 		d.idleStop = 0
+	}
+	if d.store == nil && d.memLimit > 0 {
+		d.say("opencode: a memory limit was configured but there is no state directory, so a stopped session could not be " +
+			"started again; no session will be stopped for its memory")
+		d.memLimit = 0
 	}
 	// muster #451: last, so a start that failed above leaves no subscription behind.
 	// Every live session's sign-in is rewritten whenever the access token changes.
@@ -904,6 +925,7 @@ func (d *Driver) Shutdown() error {
 	// directories while they are being stopped (muster #419).
 	d.stopDirSweep()
 	d.stopIdleSweep()      // muster #421: a park in progress finishes first
+	d.stopMemorySweep()    // muster #534: and so does a stop for memory
 	d.wedgeWG.Wait()       // muster #513: and so does a replacement in progress
 	d.stopCatalogRefresh() // muster #496: and so does the start-up read, with the server it may have started
 	d.endSubscriptions()

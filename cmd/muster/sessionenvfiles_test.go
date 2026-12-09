@@ -24,7 +24,8 @@ func TestCheckSessionEnvFiles(t *testing.T) {
 		return map[string]any{"name": name, "fromFile": file, "required": required}
 	}
 	gone := filepath.Join(dir, "never-written")
-	pretty := write("pretty", "{\n  \"agent\": {}\n}\n")
+	// Two lines that are not one JSON document: a pretty-printed one is compacted and used (#534).
+	pretty := write("pretty", "{\n  \"agent\": {}\n} x\n")
 	good := write("good", "one-line")
 
 	cases := []struct {
