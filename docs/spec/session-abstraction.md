@@ -2930,6 +2930,22 @@ caller that can name what it means attaches to one.
 Selectors narrow and compose with AND, matching the rule plural reads already
 follow, so a caller does not carry two conventions.
 
+**A substrate that cannot push for every session may read, narrowly.** A driver
+whose push channel costs one connection per watched session bounds how many it
+opens, and a session past that bound has no notification of its own: a change in
+it reaches the feed only when some unrelated notification happens to wake a read
+(muster #533 — a running session's transitions absent from the feed for about
+nine minutes while a direct read showed each). The rule is that every change to a
+published state is emitted when it is detected, so such a driver follows up on
+the sessions it cannot hear. Two follow-ups exist and neither is a poll of the
+fleet: a bounded set of reads armed by a session that is not yet settled, and a
+backstop pass that runs only while some watched session has no push channel and
+only after an interval in which no pass ran at all. Neither is armed when every
+session is covered, a pass of any origin resets the backstop, and both read
+through the same listing every other trigger does, so there is one classifier.
+The cost of the backstop is a state change in an uncovered session being
+published up to one interval late, instead of unboundedly late.
+
 Naming an id inherits §5.4's recyclability — a subscription to an id that dies
 and is recreated will carry events for the new session. That is safe only
 because the discontinuity is **announced**: the subscriber sees `session.closed`

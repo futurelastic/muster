@@ -409,6 +409,9 @@ type Driver struct {
 	dial            ctlDialer
 	// settleDelays overrides defaultSettleDelays for the event stream; tests only.
 	settleDelays []time.Duration
+	// backstopInterval overrides defaultBackstopInterval (#533); negative
+	// disables it. Tests only.
+	backstopInterval time.Duration
 	// relistGap overrides relistGap for the event stream; tests only.
 	relistGap func(cost time.Duration) time.Duration
 

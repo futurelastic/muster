@@ -1375,3 +1375,85 @@ func TestSettled(t *testing.T) {
 		}
 	}
 }
+
+// overCapFleet is twoSessions grown past the content client cap, so the last
+// sessions of it have no client of their own.
+func overCapFleet() *fakeMux {
+	f := twoSessions()
+	for i := 0; i < maxContentClients+4; i++ {
+		id := "%" + intToStr(500+i)
+		f.sessions = append(f.sessions, fakeSession{
+			name: "big" + intToStr(i), paneID: id, cwd: "/w", pid: 5000 + i, created: 1785600002,
+		})
+		f.captures[id] = idleFixtureFor("big" + intToStr(i))
+	}
+	return f
+}
+
+// #533: a session beyond the cap has no push trigger. Its changes while nothing
+// else happens on the machine — idle to working and back — were absent from the
+// feed until an unrelated notification woke a pass. Here no notification fires
+// anywhere, and the feed must still carry exactly one session.state per change.
+func TestSubscribePublishesAnUncoveredSessionsChangesWithNoNotification(t *testing.T) {
+	f := overCapFleet()
+	r := &ctlRegistry{}
+	d := newSubDriver(f, r)
+	d.backstopInterval = 50 * time.Millisecond
+
+	s, err := d.Subscribe(context.Background(), testCaller, driver.SubscribeFilter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	// The last session of the fleet is past the cap and fully settled.
+	const name = "big19"
+	if r.contentFor(name) != nil {
+		t.Fatal("fixture error: the cap was supposed to leave " + name + " without a content client")
+	}
+
+	for _, step := range []struct {
+		screen string
+		want   fleet.Status
+	}{
+		{"transcript\n✻ Brewing… (3s · ↓ 1.2k tokens)\n" + rule + "\n❯ \n" + rule + "\n", fleet.StatusWorking},
+		{idleFixtureFor(name), fleet.StatusIdle},
+	} {
+		f.setCapture("%519", step.screen)
+		ev, ok := nextWithin(t, s, 3*time.Second)
+		if !ok {
+			t.Fatalf("no session.state for an uncovered session that became %q with no notification", step.want)
+		}
+		p, isState := ev.Payload.(fleet.SessionStatePayload)
+		if ev.Kind != fleet.EventSessionState || !isState || p.Ref.ID != name || p.State.Status != step.want {
+			t.Fatalf("want session.state %s -> %q, got %q %+v", name, step.want, ev.Kind, ev.Payload)
+		}
+	}
+
+	// Nothing changed since: the backstop re-reads but the feed stays quiet.
+	if ev, ok := nextWithin(t, s, 300*time.Millisecond); ok {
+		t.Fatalf("a re-read with nothing changed published %q %+v", ev.Kind, ev.Payload)
+	}
+}
+
+// The backstop is for sessions without a client and nothing else: a fleet in
+// which every session has its own makes no read without a notification, even
+// with the interval set low.
+func TestBackstopArmsNothingWhenEverySessionHasAClient(t *testing.T) {
+	f := twoSessions()
+	r := &ctlRegistry{}
+	d := newSubDriver(f, r)
+	d.backstopInterval = 10 * time.Millisecond
+
+	s, err := d.Subscribe(context.Background(), testCaller, driver.SubscribeFilter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	before := len(f.callsSnapshot())
+	time.Sleep(300 * time.Millisecond)
+	if after := len(f.callsSnapshot()); after != before {
+		t.Errorf("a fleet with a client per session made %d multiplexer calls with no notification", after-before)
+	}
+}
