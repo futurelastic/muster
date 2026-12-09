@@ -1,6 +1,7 @@
 package opencode
 
 import (
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -109,6 +110,9 @@ func TestMemoryLimit_AServiceRestartLeavesAStoppedSessionStoppedWithNoIdleBound(
 }
 
 func TestMemoryLimit_AKernelOOMKillIsAStopAndNotADeath(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("a kernel OOM kill is a SIGKILL; Windows has no such signal to read, and the cgroup count is Linux's")
+	}
 	var rss, oom atomic.Int64
 	state := t.TempDir()
 	d, sink := memDriver(t, state, &rss, &oom)
