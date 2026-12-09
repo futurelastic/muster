@@ -46,6 +46,17 @@ and restarts the service when it exits.
 - **A restart does not end the sessions.** The units ask the manager to leave
   the multiplexer server the service started alone when the service stops
   (`KillMode=process`, `AbandonProcessGroup`).
+- **A memory-killed process does not end the service, and a session's memory can be
+  bounded (muster #534).** On Linux the unit `muster service install` writes sets
+  `OOMPolicy=continue`: systemd's default, `stop`, ends the whole service when any
+  process in its cgroup is killed for memory, taking every other session with it. An
+  already-installed unit keeps systemd's default until `muster service install` is
+  run again. `FLEET_OPENCODE_MEMORY_LIMIT` bounds one opencode session's resident
+  memory — a size of at least `1G` (`8G`, `8192M`); unset, `0` or `off` sets none, it
+  needs `FLEET_STATE_DIR`, and it measures on Linux only. A runtime over the limit is
+  stopped, and its next input starts it again on a fresh process; a runtime the kernel
+  killed for memory is treated as that same stop instead of as a death. See
+  [`deploy.md`](deploy.md) for the full behaviour.
 - **Idempotent.** A second run changes nothing and says `Nothing to change`. After
   an npm upgrade it replaces the installed binary and restarts the service. It
   also restarts a service whose `/v1/health` reports a different build from the

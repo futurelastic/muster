@@ -226,6 +226,9 @@ type server struct {
 	// scratch is the last measurement of the session's tmp/ directory (muster #419;
 	// scratch.go). Zero value ready.
 	scratch scratchMemo
+	// rss is the last measurement of the session's resident memory, for State and
+	// List to report (muster #535; memory.go). Zero value ready.
+	rss rssMemo
 
 	// park is non-nil once the driver stopped this server on purpose because its
 	// session had nothing to do (muster #421; park.go). It is stored BEFORE the

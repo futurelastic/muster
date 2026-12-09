@@ -1043,6 +1043,12 @@ func (d *Driver) Capabilities() fleet.DriverCapabilities {
 		// muster #285: tokens and cost are read from the runtime's own message
 		// record, summed over every step.
 		ReportsUsage: true,
+		// muster #535: the resident memory of a session's process group, on the
+		// state a poller reads. True where a per-session process exists to
+		// measure and the platform can read it; shared mode has no per-session
+		// process, and elsewhere there is no /proc. The test seam can measure
+		// anywhere, so its presence also makes the capability true.
+		ReportsMemory: d.shared == nil && (rssAvailable || d.rssOf != nil),
 		// muster #379, declared (never derived): see DriverCapabilities.
 		//
 		// turns: GET …/turns reads the runtime's own message record (#369).

@@ -88,3 +88,7 @@ func ownOOMKills() (int64, bool) {
 	}
 	return 0, false
 }
+
+// rssAvailable reports whether the state reaches this build: on Linux the figure
+// is always reachable when a process exists (muster #535).
+const rssAvailable = true

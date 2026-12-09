@@ -673,6 +673,15 @@ type SessionState struct {
 	// Not a material change: it moves with every file written.
 	Scratch *ScratchUsage `json:"scratch,omitempty"`
 
+	// Memory is the resident memory the session's runtime process group holds
+	// (muster #535; see ResidentMemory), so a client can see a session grow
+	// before its runtime is stopped at the configured memory limit (#534).
+	// Absent when there is no process of the session's own to measure — a parked
+	// or dead session, a shared-mode driver — or the platform cannot measure it;
+	// DriverCapabilities.ReportsMemory says whether it can ever arrive. Not a
+	// material change: it moves with every allocation.
+	Memory *ResidentMemory `json:"memory,omitempty"`
+
 	// CredentialGeneration is the local credential store's own modification
 	// time, as read at the moment this state was produced (#12).
 	//
@@ -795,6 +804,10 @@ func UnknownState(confidence Confidence, evidence string) SessionState {
 // session or its tools write, so a feed that fired on it would storm. A poller
 // reads it off the state; a subscriber's mirror of it is as fresh as the last
 // material change, like Evidence.
+//
+// Memory (#535) is NOT material for the same reason: resident memory moves with
+// every allocation, so a feed that fired on it would storm. A poller reads it off
+// the state; it is the figure a client watches for growth before a stop.
 //
 // Stalled (#391) is material by the same rule: a session going quiet while it
 // still reads `working` moves nothing else here. It is compared by Since and

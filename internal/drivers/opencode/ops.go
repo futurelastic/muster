@@ -837,6 +837,10 @@ func (d *Driver) State(ctx context.Context, req fleet.Request, ref fleet.Session
 		// figure while its directory exists — it stays until the session is closed.
 		// The last walk's figure, never a wait.
 		st.Scratch = d.scratchOf(known.srv)
+		// muster #535: the resident memory of the session's own process group,
+		// measured here (or reused if fresher than rssRefresh). nil when there is
+		// no process to measure — parked, dead, or shared mode.
+		st.Memory = d.residentMemory(known.srv)
 	}
 	return st, nil
 }
@@ -1420,6 +1424,9 @@ func (d *Driver) List(ctx context.Context, req fleet.Request, filter driver.List
 			// muster #419, #431: a dead session's directory outlives its process, so
 			// the figure does too.
 			st.Scratch = d.scratchOf(info.srv)
+			// muster #535: unlike the directory, resident memory is a fact of the
+			// process — nil for a session that is not running.
+			st.Memory = d.residentMemory(info.srv)
 		}
 		startedAt := info.startedAt
 		// muster #437: the pins and the observed model, which only a create and a

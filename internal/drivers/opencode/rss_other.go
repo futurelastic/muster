@@ -7,3 +7,7 @@ package opencode
 func groupRSS(pgid int) (int64, bool) { return 0, false }
 
 func ownOOMKills() (int64, bool) { return 0, false }
+
+// rssAvailable reports whether the state reaches this build: the figure is read
+// from Linux's /proc, so elsewhere it never arrives (muster #535).
+const rssAvailable = false

@@ -320,6 +320,18 @@ type DriverCapabilities struct {
 	// every flag here it inherits `source: assumed` from an unreached peer
 	// (§4.3, D3).
 	ReportsContext bool `json:"reportsContext"`
+	// ReportsMemory reports whether the driver measures the resident memory of
+	// a session's runtime process group (SessionState.Memory, muster #535).
+	//
+	// It exists so an absent Memory is answerable: on a driver declaring this it
+	// means there is no process of the session's own to measure (the session is
+	// parked or dead), or nothing has been measured yet; on one that does not it
+	// means the figure will never arrive — a non-Linux host has no /proc, and a
+	// shared-mode driver serves every session from one process. Like every flag
+	// here it inherits `source: assumed` from an unreached peer, so a temporarily
+	// unreachable machine can never report a bare false and become permanently
+	// incapable in a caller's cache (§4.3, D3).
+	ReportsMemory bool `json:"reportsMemory"`
 	// ReportsAgent reports whether the driver can read the agent a session's
 	// runtime was started with (Session.Agent, muster #301), for any session
 	// it lists — not only one it created itself.

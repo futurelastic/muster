@@ -119,6 +119,9 @@ var specFieldTypes = map[string]any{
 	// #419: how much a session's scratch directory holds.
 	"ScratchUsage": ScratchUsage{},
 
+	// #535: the resident memory a session's runtime process group holds.
+	"ResidentMemory": ResidentMemory{},
+
 	// #400: the models block of a GET /v1/runtimes row.
 	"RuntimeModels": RuntimeModels{},
 

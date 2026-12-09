@@ -420,6 +420,7 @@ SessionState {
   warnings?      : Warning[]       // footer notices the driver read below the composer (#230); absent = none found, not merely unobserved
   usage?         : Usage           // what the session has spent, as its RUNTIME reports it (#285): summed over every request; absent = not yet known, never zero
   scratch?       : ScratchUsage    // how much the session's scratch directory holds (#419, #431); absent = no such directory, or not measured yet — never zero
+  memory?        : ResidentMemory  // the resident memory the session's runtime process group holds (#535); Linux only; absent = no process of the session's own to measure, or not measured yet — never zero
 }
 
 ScratchUsage {
@@ -427,6 +428,11 @@ ScratchUsage {
   areas?   : map<string,integer> // `bytes` split by where the files sit, keyed by a name the driver chooses; the figures add up to `bytes` (#431). absent = the driver does not split the directory
   asOf     : Timestamp     // when the directory was measured, not when this state was read — a driver measures at most every few minutes, off the request path
   partial? : boolean       // true when the walk stopped at its bound (a very large tree) or could not read part of it; `bytes` and every area are then lower bounds
+}
+
+ResidentMemory {
+  bytes    : integer       // the resident memory of the runtime's whole process group, in bytes — the same figure FLEET_OPENCODE_MEMORY_LIMIT compares against (#534); a parked or dead session has no process of its own, so the block is absent, never zero
+  asOf     : Timestamp     // when the process group was measured, not when this state was read — a driver reuses a figure a few seconds old rather than walk /proc on every request
 }
 
 Usage {
@@ -744,6 +750,29 @@ Stall {
 > gone when the close returns, and what was in it is deleted afterwards. It is not a
 > material change: it moves with every file written, so a feed that fired on it would
 > storm. A poller reads it off the state.
+
+> **`memory` is the resident memory the session's runtime process group holds (muster
+> issue #535).** The driver already measures it to enforce
+> `FLEET_OPENCODE_MEMORY_LIMIT` (#534): a runtime whose group holds more than the
+> limit is stopped, and over hours a runaway grows by gigabytes. Reporting the same
+> figure on the state lets a client see a session grow *before* it is stopped, instead
+> of only watching the stop happen and finding the session cut off. `bytes` is the sum
+> of the resident set sizes of every process in the runtime's group — the runtime and
+> the tools it started that stayed in its group — as the kernel reports them. On Linux
+> that is `/proc`, the same measurement the limit compares against, so a reader sees
+> growth toward exactly the number the stop is decided on. It is measured on Linux
+> only; elsewhere the block is absent.
+>
+> It is **measured, not live**: a driver reuses a figure a few seconds old rather than
+> walk `/proc` on every request, so `asOf` says when the figure was taken, and a reader
+> that sees it stop moving can tell a session that stopped growing from a reader that
+> stopped reading. **Absent means there is no process of the session's own to
+> measure** — a parked or dead session, or a shared-mode driver that serves every
+> session from one process — **never zero** (§5.7). `reportsMemory` (§4.3) says whether
+> the figure can ever arrive on a driver: true means it looks, so an absent one is "no
+> process to measure"; false means it never will (a non-Linux host, or a driver that
+> does not measure at all). It is **not** a material change: it moves with every
+> allocation, so a feed that fired on it would storm. A poller reads it off the state.
 
 > **`warnings` lists footer notices the driver read below the composer's closing
 > rule (muster issue #230), the same region `controlChannel` and
@@ -2400,6 +2429,7 @@ DriverCapabilities {
   observesStall   : boolean   // judges a `working` session stalled (`stalled`, §2.3, muster #391) and answers a send to one `stalled` (§2.4); absent stalled is answerable only against this: true = "not judged stalled" (not "healthy"), false = this driver never looks
   reportsUsage    : boolean   // can read `usage` (§2.3, muster #285) from its runtime; absent usage is answerable only against this: true = "not yet known", false = never
   reportsContext  : boolean   // can read `usage.context` (§2.3, muster #313), the size of the context the newest request carried, from its runtime; separate from `reportsUsage` because a runtime can report summed spend without per-request figures; absent context is answerable only against this: true = "not yet known", false = never
+  reportsMemory   : boolean   // can read `memory` (§2.3, muster #535), the resident memory of the session's runtime process group, where the platform lets it be measured (Linux); absent memory is answerable only against this: true = no process of the session's own to measure (parked, dead, shared mode) or not measured yet, false = never (a non-Linux host, or a driver that does not measure)
   reportsAgent    : boolean   // can read `agent` (§2.1/§2.12, muster #301) for any live session it lists, not only one it created; absent agent is answerable only against this: true = the runtime was started without one, false = never reported (and an `agent` list filter matches nothing)
   reportsRuntimeSurface: boolean // can say anything about `runtimeSurface` (§2.13); absent state is answerable only against this
   isolatesEnvironment: boolean // starts a session's process with a BUILT environment, nothing inherited from the service (§2.1 `isolateEnvironment`, muster #280)

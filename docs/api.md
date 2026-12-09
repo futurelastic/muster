@@ -2222,7 +2222,8 @@ whose own record holds it, even when that runtime cannot be read.
       "lastTurn": { "at": "…", "input": 311, "output": 42, "cacheRead": 3013, "cacheWrite": 60 },
       "context": { "tokens": 142000, "window": null, "model": "…", "at": "…" }
     },
-    "scratch": { "bytes": 3100000000, "areas": { "tmp": 2900000000, "home": 150000000, "xdg": 50000000 }, "asOf": "…" }
+    "scratch": { "bytes": 3100000000, "areas": { "tmp": 2900000000, "home": 150000000, "xdg": 50000000 }, "asOf": "…" },
+    "memory": { "bytes": 1717986918, "asOf": "…" }
   }
 }
 ```
@@ -2343,6 +2344,18 @@ removed while the session lives; closing it removes the directory — out of the
 when the close returns, its contents deleted in the background afterwards (#436), so
 the space follows a little later. Not a material change: it moves with every file
 written, so it does not fire `session.state`.
+
+**`memory`** (#535) — the resident memory the session's runtime process group holds,
+so a session growing toward the operator's bound (`FLEET_OPENCODE_MEMORY_LIMIT`,
+`docs/install.md`) can be seen before its runtime is stopped. `bytes` is the sum of
+the resident set sizes of every process in the runtime's group, the same figure the
+limit compares against, and `asOf` is when the group was measured, which a driver
+reuses for a few seconds rather than walk `/proc` on every request. It is measured on
+Linux only. **Absent means there is no process of the session's own to measure** — a
+parked or dead session, or a shared-mode driver that serves every session from one
+process — **never zero**; `reportsMemory` in `/v1/runtimes` says whether it can ever
+arrive. Not a material change: it moves with every allocation, so it does not fire
+`session.state`.
 
 **`lastTurn` in a listing** (#426) — on an `opencode` runtime a session whose newest
 turn ended on a provider error reads `idle` with `state.lastTurn: {"outcome": "failed",
