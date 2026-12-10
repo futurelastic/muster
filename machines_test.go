@@ -2,6 +2,7 @@ package fleet
 
 import (
 	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -114,6 +115,51 @@ func TestRuntimeModels_NoneHasNoNullAndNormalizedFixesLooseValues(t *testing.T) 
 	// A declared list with nil ids keeps its source and gets an empty list.
 	if got := (RuntimeModels{Source: ModelsDeclared}).Normalized(); got.Source != ModelsDeclared || got.IDs == nil {
 		t.Errorf("a declared list with nil ids: %+v, want declared and []", got)
+	}
+}
+
+// muster #536: a list may carry display names, keyed by id, so a client shows
+// what the runtime shows instead of the raw id. Optional and additive: absent
+// changes no bytes a client that predates it already read, and an id with no
+// name stays its own name.
+func TestRuntimeModels_LabelsAreOptionalDisplayNames(t *testing.T) {
+	m := RuntimeModels{
+		Source: ModelsDeclared,
+		IDs:    []string{"opus", "opus[1m]", "opusplan"},
+		Labels: map[string]string{"opus[1m]": "Opus (1M context)", "opusplan": "Opus Plan"},
+	}.Normalized()
+	if got := m.Label("opus[1m]"); got != "Opus (1M context)" {
+		t.Errorf("Label(opus[1m]) = %q", got)
+	}
+	if got := m.Label("opus"); got != "opus" {
+		t.Errorf("Label(opus) = %q, want the id itself when no name is given", got)
+	}
+
+	b, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var back RuntimeModels
+	if err := json.Unmarshal(b, &back); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(back.Labels, m.Labels) {
+		t.Errorf("labels round trip = %v, want %v", back.Labels, m.Labels)
+	}
+
+	// A label for an id the list does not name, or with a blank name, is not
+	// offered; and an emptied map is omitted from the wire.
+	loose := RuntimeModels{Source: ModelsDeclared, IDs: []string{"opus"},
+		Labels: map[string]string{"sonnet": "Sonnet", "opus": ""}}.Normalized()
+	if loose.Labels != nil {
+		t.Errorf("Normalized kept labels nothing names: %v", loose.Labels)
+	}
+	b, err = json.Marshal(RuntimeModels{Source: ModelsDeclared, IDs: []string{"opus"}}.Normalized())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), "labels") {
+		t.Errorf("a list with no names carries a labels key: %s", b)
 	}
 }
 

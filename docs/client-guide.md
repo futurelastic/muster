@@ -153,8 +153,21 @@ rather than assume when one is missing:
                   "supportsPin": { "model": true, "effort": true, "agent": true },
                   "validatesModel": false,
                   "source": "observed", "deadlineMs": 30000 },
-"models": { "source": "declared", "ids": ["opus", "sonnet", "haiku"], "default": null }
+"models": { "source": "declared",
+            "ids": ["default", "best", "fable", "sonnet", "opus", "haiku",
+                    "sonnet[1m]", "opus[1m]", "opusplan"],
+            "labels": { "default": "Default", "best": "Best available", "fable": "Fable",
+                        "sonnet": "Sonnet", "opus": "Opus", "haiku": "Haiku",
+                        "sonnet[1m]": "Sonnet (1M context)",
+                        "opus[1m]": "Opus (1M context)", "opusplan": "Opus Plan" },
+            "default": null }
 ```
+
+`models` is the list to offer in a picker. An id with an entry in `labels` is
+shown by that name; an id without one is shown as the id (an operator's declared
+ids carry no names, because only the CLI knows what it calls them). The label is
+display only — the id, never the label, is what a create names. When `source` is
+not `runtime` the list is advice: keep accepting a typed value outside it.
 
 Read `source` too. `assumed` means **nobody has confirmed these** — they are a
 conservative floor for a peer that has not answered yet, not that peer's real

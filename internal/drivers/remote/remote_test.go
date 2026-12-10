@@ -1352,6 +1352,32 @@ func TestModelsComeFromThePeersRowAndAreAsFreshAsItsCapabilities(t *testing.T) {
 	}
 }
 
+// muster #536: a peer's labels are the peer's answer, copied like the ids, so a
+// caller cannot reach the cache through the map.
+func TestCloneModelsCopiesLabels(t *testing.T) {
+	in := (fleet.RuntimeModels{
+		Source: fleet.ModelsDeclared,
+		IDs:    []string{"opus", "opus[1m]"},
+		Labels: map[string]string{"opus[1m]": "Opus (1M context)"},
+	}).Normalized()
+	out := cloneModels(in)
+	if out.Labels["opus[1m]"] != "Opus (1M context)" {
+		t.Fatalf("clone dropped the label: %+v", out.Labels)
+	}
+	out.Labels["opus[1m]"] = "tampered"
+	if in.Labels["opus[1m]"] != "Opus (1M context)" {
+		t.Errorf("the cache was reached through the returned map: %v", in.Labels)
+	}
+	// A label for an id the list does not name is dropped, as everywhere else.
+	loose := cloneModels(fleet.RuntimeModels{
+		Source: fleet.ModelsDeclared, IDs: []string{"opus"},
+		Labels: map[string]string{"sonnet": "Sonnet"},
+	})
+	if loose.Labels != nil {
+		t.Errorf("clone kept a label for an unlisted id: %v", loose.Labels)
+	}
+}
+
 func TestModelsOfAPeerThatPredatesTheFieldReadNone(t *testing.T) {
 	runtimes := map[string]any{
 		"items": []fleet.RuntimeInfo{{

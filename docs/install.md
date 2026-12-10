@@ -1114,9 +1114,10 @@ names, with a list of rules:
 picker instead of a free-text box (`docs/api.md`, `GET /v1/runtimes`). The
 `opencode` runtime reports what its own runtime lists, filtered by the provider
 policy, and needs no configuration. The Claude Code runtime has no catalogue to
-ask, so it reports the aliases its CLI documents (`opus`, `sonnet`, `haiku`). To
-offer other ids, declare them in the file `FLEET_CONFIG` names, keyed by runtime
-id:
+ask, so it reports every alias its CLI's `/model` menu offers (`default`, `best`,
+`fable`, `sonnet`, `opus`, `haiku`, `sonnet[1m]`, `opus[1m]`, `opusplan`), each
+with the display name the CLI shows. To offer other ids, declare them in the file
+`FLEET_CONFIG` names, keyed by runtime id:
 
 ```json
 { "models": { "claude-code-tmux": ["opus", "sonnet", "haiku", "claude-opus-4-1"] } }

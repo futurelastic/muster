@@ -344,9 +344,23 @@ type RuntimeModels struct {
 	// IDs are the model ids a create may name, in the runtime's own spelling.
 	// Never null; empty when Source is ModelsNone.
 	IDs []string `json:"ids"`
+	// Labels are display names for ids, keyed by id, so a client can show what
+	// the runtime itself calls a model instead of the raw id (muster #536).
+	// Optional and additive: an id with no entry is shown as its own name, and
+	// absent means the same list a client that predates the key always read.
+	Labels map[string]string `json:"labels,omitempty"`
 	// Default is the id the runtime uses when a create names none, when this
 	// machine can say so with certainty; null otherwise.
 	Default *string `json:"default"`
+}
+
+// Label is the display name for id, or id itself when none was given. A client
+// shows it on an option; the id is always what a create or a switch names.
+func (m RuntimeModels) Label(id string) string {
+	if name := m.Labels[id]; name != "" {
+		return name
+	}
+	return id
 }
 
 // NoModels is the answer for a runtime that cannot say which models it takes.
@@ -354,16 +368,37 @@ func NoModels() RuntimeModels {
 	return RuntimeModels{Source: ModelsNone, IDs: []string{}}
 }
 
-// Normalized fixes the two ways a value can be loosely formed: ids that are nil
-// become the empty list (the wire never carries null there), and a missing or
+// Normalized fixes the ways a value can be loosely formed: ids that are nil
+// become the empty list (the wire never carries null there), a missing or
 // "none" source drops everything else, because a list with no stated origin is
-// not one a client may offer.
+// not one a client may offer, and labels are kept only for an id the list names
+// and a name that is not blank. The map is rebuilt, so a caller's copy can never
+// reach the value it came from.
 func (m RuntimeModels) Normalized() RuntimeModels {
 	if m.Source == "" || m.Source == ModelsNone {
 		return NoModels()
 	}
 	if m.IDs == nil {
 		m.IDs = []string{}
+	}
+	if len(m.Labels) == 0 {
+		m.Labels = nil
+		return m
+	}
+	known := make(map[string]bool, len(m.IDs))
+	for _, id := range m.IDs {
+		known[id] = true
+	}
+	labels := make(map[string]string, len(m.Labels))
+	for id, name := range m.Labels {
+		if name != "" && known[id] {
+			labels[id] = name
+		}
+	}
+	if len(labels) == 0 {
+		m.Labels = nil
+	} else {
+		m.Labels = labels
 	}
 	return m
 }

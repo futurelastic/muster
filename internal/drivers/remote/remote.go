@@ -473,10 +473,16 @@ func (d *Driver) Models() fleet.RuntimeModels {
 }
 
 // cloneModels copies a models value so a caller cannot reach the cache through
-// its slices or pointers.
+// its slices, maps or pointers.
 func cloneModels(m fleet.RuntimeModels) fleet.RuntimeModels {
 	out := m
 	out.IDs = append([]string(nil), m.IDs...)
+	if len(m.Labels) > 0 {
+		out.Labels = make(map[string]string, len(m.Labels))
+		for id, name := range m.Labels {
+			out.Labels[id] = name
+		}
+	}
 	if m.ReadAt != nil {
 		at := *m.ReadAt
 		out.ReadAt = &at

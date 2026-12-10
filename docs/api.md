@@ -387,14 +387,21 @@ form can offer a picker instead of a free-text box. Every row has one:
   means this run read it. The list is still filtered by the policy in force now.
 - `source: "declared"` — the runtime has no catalogue to ask, so the operator's
   configuration (`models` in the config file, keyed by runtime id), or the
-  aliases the runtime documents (`opus`, `sonnet`, `haiku` for Claude Code), name
-  these. A value outside the list may still work. **A client must still accept a
-  value outside the list whenever `source` is not `runtime`.**
+  aliases the runtime documents, name these. For Claude Code that is every alias
+  its `/model` menu offers — `default`, `best`, `fable`, `sonnet`, `opus`,
+  `haiku`, `sonnet[1m]`, `opus[1m]` and `opusplan` — each with the display name
+  in `labels` when no operator list replaced it. A value outside the list may
+  still work. **A client must still accept a value outside the list whenever
+  `source` is not `runtime`.**
 - `source: "none"` — the runtime cannot say, or has not yet. `ids` is `[]`; keep
   free text. The set of sources is open: treat one you do not know as `none`.
 - `default` is the model the runtime uses when a create names none, when that is
   known with certainty (one provider, and the runtime named its default); `null`
   otherwise.
+- `labels` (#536) is an optional display name keyed by id, so a picker shows what
+  the runtime shows (`opus[1m]` as "Opus (1M context)") instead of the raw id. An
+  id with no entry is its own name, and a client that does not know the key reads
+  the same `ids`. The id, never the label, is what a create names.
 - A peer's row carries the list the peer reported when its capabilities were last
   read, with the peer's own `readAt`. It is `none` while those are unreached or
   stale, and for a peer on an older build. No request is made to build any of it.
@@ -2092,11 +2099,12 @@ are the narrow alternative: each is its own grant (`model`, `effort`), neither i
   switch, so hide that picker; the whole key is absent for a runtime that can
   switch neither. The lists are **closed**, unlike `models`, which a create may go
   beyond. For the Claude Code runtime the model values are its declared models
-  (the `models` config key, else `opus`, `sonnet`, `haiku`), and the effort values
-  are the `efforts` config key — **absent unless the operator declared it**, since
-  the service cannot read the CLI's own set. Only values that are plain tokens
-  (letters, digits and `. _ : [ ] -`, starting with a letter or digit, up to 128
-  characters) are offered, because the value is typed into the session.
+  (the `models` config key, else every alias its `/model` menu offers), and the
+  effort values are the `efforts` config key — **absent unless the operator
+  declared it**, since the service cannot read the CLI's own set. Only values that
+  are plain tokens (letters, digits and `. _ : [ ] -`, starting with a letter or
+  digit, up to 128 characters) are offered, because the value is typed into the
+  session.
 - **`400` `invalid`, `reason: "switch-value-not-offered"`** for a missing value, a
   value that is not a plain token, or one outside the advertised set. Nothing was
   typed into the session.

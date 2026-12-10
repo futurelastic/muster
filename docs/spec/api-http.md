@@ -306,6 +306,7 @@ RuntimeModels {
   readAt?  : Timestamp           // only for "runtime": when the runtime last answered with this list
   stored?  : true                // only for "runtime", and only when an earlier run of the service read it (#496)
   ids      : string[]            // the runtime's own spelling; [] (never null) when source is "none"
+  labels?  : map<string, string> // display name per id (#536); an id with no entry is its own name
   default  : string | null       // what the runtime uses when a create names no model, if known
 }
 ```
@@ -317,8 +318,11 @@ RuntimeModels {
   catalogue, and it is empty of any model the machine's operator does not
   permit.
 - `declared` — the runtime has no catalogue to ask, so the operator's
-  configuration, or the aliases the runtime documents, name these. A value
-  outside the list may still work, and **a client must still accept one**.
+  configuration, or the aliases the runtime documents, name these. For Claude
+  Code the aliases are every entry its `/model` menu offers, the 1M-context
+  variants and the plan alias included, and each carries a display name in
+  `labels`. A value outside the list may still work, and **a client must still
+  accept one**.
 - `stored` — present, and `true`, on a `runtime` list that **an earlier run of the
   service read and this one has not yet replaced** (#496). The service keeps each
   catalogue it reads and serves it again after a restart, so an update does not put
@@ -347,6 +351,11 @@ RuntimeModels {
   unchanged.
 - `readAt` is omitted, not null, where nothing was read. `default` is always
   present and is null when it is not known with certainty.
+- `labels` (muster #536) is an optional display name per id, so a client shows
+  what the runtime itself shows instead of the raw id (`opus[1m]` → "Opus (1M
+  context)"). An id with no entry is its own name; a client that does not know
+  the key reads the same `ids` it always did. The id, never the label, is what a
+  create or a switch names.
 
 **`grants` is where a provider sign-in this machine holds for the runtime stands** (muster
 #451), so "every turn on this provider fails" has a reason a client can read.
