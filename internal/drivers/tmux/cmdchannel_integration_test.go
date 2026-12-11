@@ -28,9 +28,12 @@ func newCmdLiveRig(t *testing.T) *cmdLiveRig {
 	if os.Getenv("FLEET_TMUX_INTEGRATION") != "1" {
 		t.Skip("set FLEET_TMUX_INTEGRATION=1 to run against a real multiplexer")
 	}
-	bin, err := exec.LookPath("tmux")
-	if err != nil {
-		t.Skip("no multiplexer on PATH")
+	bin := os.Getenv("FLEET_TMUX_BIN")
+	if bin == "" {
+		var err error
+		if bin, err = exec.LookPath("tmux"); err != nil {
+			t.Skip("no multiplexer on PATH")
+		}
 	}
 	dir := t.TempDir()
 	socket := filepath.Join("/tmp", "fl-cmdch-"+randomNonce())

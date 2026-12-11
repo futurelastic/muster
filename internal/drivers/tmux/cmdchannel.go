@@ -740,3 +740,48 @@ func (d *Driver) execMux(ctx context.Context, name string, args []string) ([]byt
 	d.counters.incr(counterExecMuxPrefix + sub)
 	return d.exec(ctx, name, args...)
 }
+
+// noTargetClient is a client name no client has. Client names are a terminal
+// path or "client-<pid>"; this is neither.
+const noTargetClient = "muster-no-target-client"
+
+// A send is a separate `tmux send-keys` process, attached to nothing. From tmux
+// 3.7 it still resolves a "target client" for itself: with no -c, the most
+// recently active attached client of the best session. That is usually one of
+// the service's own control clients (attached read-only and no-output) or a
+// person's `attach -r` watch, and the send then fails with "client is
+// read-only" (#543), though the keystroke is for a pane and the client has
+// nothing to do with it.
+//
+// -c takes the client by name, and for send-keys an unknown name is not an
+// error (the command is allowed to run with no client, which is the normal case
+// on a server nobody is attached to). So naming no client at all makes the send
+// independent of whoever is attached, read-only or not, now or later.
+// Doing it in runReal rather than at the twenty call sites is the same argument
+// as the one input-noting hook in New makes.
+func isSendKeys(args []string) bool { return len(args) > 0 && args[0] == "send-keys" }
+
+// withoutTargetClient returns args with `-c <no client>` after the sub-command.
+func withoutTargetClient(args []string) []string {
+	out := make([]string, 0, len(args)+2)
+	out = append(out, args[0], "-c", noTargetClient)
+	return append(out, args[1:]...)
+}
+
+// sendKeysNoC remembers, per binary, that send-keys does not take -c there.
+var sendKeysNoC sync.Map
+
+func sendKeysLacksClientFlag(bin string) bool { _, ok := sendKeysNoC.Load(bin); return ok }
+func markSendKeysLacksClientFlag(bin string)  { sendKeysNoC.Store(bin, struct{}{}) }
+
+// sendKeysUsageError is send-keys refusing its own arguments and sending
+// nothing. 3.3 says "command send-keys: unknown flag -c"; an older one prints
+// the usage line.
+func sendKeysUsageError(err error) bool {
+	var se *stderrExitError
+	if !errors.As(err, &se) {
+		return false
+	}
+	msg := string(se.Stderr)
+	return strings.Contains(msg, "unknown flag -c") || strings.Contains(msg, "usage: send-keys")
+}
