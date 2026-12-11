@@ -1,5 +1,3 @@
-# CLAUDE.md — muster
-
 @AGENTS.md
 
 ## Conventions
