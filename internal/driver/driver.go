@@ -42,6 +42,15 @@ var ErrUnsupported = errors.New("driver: capability not supported")
 // was empty, which is a different fact and now has a different error.
 var ErrNotReady = errors.New("driver: capability not available yet")
 
+// ErrSessionNotReady is returned by Send for a session that exists and will
+// take the message, but whose delivery lane is still coming up: the service is
+// waiting for the agent process to start, and a send made now would have to
+// take a path the session is about to leave (muster #537). Nothing was written.
+// It maps to a retryable conflict with fleet.ReasonSessionNotReady, never to
+// "invalid": the request was well formed, and asking again a moment later is
+// the right answer.
+var ErrSessionNotReady = errors.New("driver: the session's delivery lane is not ready yet")
+
 // UnavailableError is what a runtime's constructor returns when the operator
 // enabled the runtime and it cannot be started: the binary is missing, it
 // cannot be run, or its probe did not answer in time (muster #297).
