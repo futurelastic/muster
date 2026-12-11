@@ -48,6 +48,11 @@ name: Release (auto)
 # workflow, so the tag push never doubles the dispatch above, and a repeat of either is answered "already published"
 # by the host anyway.
 #
+# NPM DOES NOT FOLLOW THAT PUSH (#550). The same finalize push starts nothing for npm, so a final a person tags
+# reaches npm `latest` by `publish-tag` or the daily catch-up, up to a day later. Closing it would take a tag-push
+# trigger on this file (the trusted publisher names the workflow that starts the run) and every job above re-gated
+# on the event; it is documented in docs/release-host.md instead.
+#
 # IT NEVER WRITES A COMMIT. The only refs pushed are the annotated tags
 # `colab release cut` / `finalize` create.
 

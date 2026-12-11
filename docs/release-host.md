@@ -70,6 +70,14 @@ release-auto.yml (on main)                           │
   (its `on.push.tags`, a pattern that matches `vX.Y.Z` and no `-rc.N`). A tag-push run has no inputs, so it reads
   its tag from the ref's name. It is off until `PUBLISH_ORIGIN` is set: with the variable unset the run is skipped,
   not red. `latest.json` on the host shows the new version without anyone dispatching anything.
+- **npm does not follow that push (#550).** The finalize push starts `publish-downloads.yml` and nothing for npm, so a
+  final a person tags reaches npm `latest` only through `release-auto.yml`'s `publish-tag` dispatch or its daily
+  catch-up (03:17 UTC), and until then `latest` still names the previous final: up to about a day. This is left as it
+  is, on purpose. npm's trusted publisher matches the workflow that **starts** the run, which has to be
+  `release-auto.yml` (#263), so the only way to close the gap is a tag-push trigger on that file; every job in it is
+  gated on the event that started it, and a push trigger would need all of them re-gated, with nothing to run that
+  against before a real final. To have a final on npm now, run
+  `gh workflow run release-auto.yml -f publish-tag=vX.Y.Z` after finalizing.
 - **Why no double run.** A tag pushed with `GITHUB_TOKEN` starts no workflow, so a final that `release-auto.yml`
   itself tags is published by its dispatch alone. Whatever else repeats (a dispatch for a tag the push already
   published) is answered "already published" by the host, and the `publish-downloads-<tag>` concurrency group runs

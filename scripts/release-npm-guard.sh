@@ -27,7 +27,7 @@
 #       unfinished publish. An unreadable registry fails; it never reads as
 #       "published" or as "missing".
 #
-# THREE OUTCOMES, NAMED IN THE LOG (every line starts with its class)
+# FOUR OUTCOMES, NAMED IN THE LOG (every line starts with its class)
 #
 #   transient         a 5xx, a 429, a dropped connection or a timeout. Retried,
 #                     bounded, with a growing pause. If the retries then succeed
@@ -38,6 +38,14 @@
 #   persistent error  an answer that retrying cannot improve (401/403/404, a
 #                     body that is neither true nor false) or a transient one
 #                     that outlasted its budget. Fatal; fails closed.
+#   staged            (publish only) the registry holds the version STAGED: an
+#                     earlier attempt got as far as staging it and then failed
+#                     (#553). It is not published, so it is not "already on npm";
+#                     a second publish is refused with a 409, so retrying cannot
+#                     help. Fatal, and the log names the manual step. It must stay
+#                     fatal: the launcher is published after the platform
+#                     packages, and skipping a package that is not on the
+#                     registry would publish a launcher that depends on it.
 #
 # Fail-closed is unchanged from before the retries: nothing is ever treated as
 # "public" except an explicit `false` read from the API.
@@ -97,7 +105,23 @@ visibility() {
 
 # Network-shaped npm failures worth another try.
 npm_transient() {
-	printf '%s\n' "$1" | grep -qE 'E(5[0-9][0-9]|429|TIMEDOUT|CONNRESET|CONNREFUSED|AI_AGAIN|NOTFOUND|SOCKETTIMEDOUT)|socket hang up|network (error|request)'
+	printf '%s\n' "$1" | grep -qE 'E(5[0-9][0-9]|429|TIMEDOUT|CONNRESET|CONNREFUSED|AI_AGAIN|NOTFOUND|SOCKETTIMEDOUT)|socket hang up|network (error|request)' && return 0
+	# The signing / provenance path (#550). npm reports its status in parentheses on
+	# a line of its own, after a code that is not a status ("TLOG_CREATE_ENTRY_ERROR",
+	# then "error creating tlog entry - (500) unexpected result from transparency
+	# log"), so the code and the status are two separate matches. A 4xx there is an
+	# answer, not a blip, and falls through to persistent.
+	printf '%s\n' "$1" | grep -qiE 'tlog|transparency log|sigstore|fulcio|rekor' &&
+		printf '%s\n' "$1" | grep -qE '\((5[0-9][0-9]|429)\)|HTTP (5[0-9][0-9]|429)'
+}
+
+# npm_staged <output>: 0 when the registry refused the publish because the
+# version is already staged by an earlier attempt (#553). Case-insensitive on
+# purpose, and asked BEFORE the "already on npm" match below: that one is
+# case-sensitive and contains "cannot publish over", so a staged refusal worded in
+# lower case would otherwise be reported as a published version.
+npm_staged() {
+	printf '%s\n' "$1" | grep -qiE 'previously staged'
 }
 
 # on_registry <spec>: 0 it is there · 1 it is not (E404) · 2 could not tell.
@@ -137,6 +161,16 @@ publish() {
 			[ "$attempt" -gt 1 ] && echo "transient, retried $((attempt - 1)): published $spec"
 			echo "Published $spec to npm (dist-tag $dist)"
 			return 0
+		fi
+		# A version an earlier attempt left STAGED (#553): not on the registry, so not
+		# "already on npm", and a second publish is refused for as long as it stays
+		# staged. Retrying inside this run cannot change that, so it is not retried; a
+		# first attempt that failed with a transparency-log error and was retried
+		# meets this very answer, and ends here with the manual step named.
+		if npm_staged "$out"; then
+			echo "::error::staged: $spec is staged on the registry by an earlier failed publish, so it is neither published nor publishable again."
+			echo "::error::staged: manual step — a maintainer approves or discards the staged $spec on the registry (whichever the registry offers for a staged version), then re-dispatch release-auto.yml with publish-tag. Nothing after this package is published."
+			return 1
 		fi
 		# A publish that lost a race with an earlier attempt or run: the version is
 		# there, which is the goal. (npm reports EPUBLISHCONFLICT / E403 for it.)

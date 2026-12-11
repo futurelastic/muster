@@ -217,6 +217,108 @@ func TestPublishConflictCountsAsDone(t *testing.T) {
 	}
 }
 
+// What npm prints when the provenance entry cannot be written: the code and the
+// status are on different lines, and neither is an E5xx (#550).
+const tlog500 = "1|npm error code TLOG_CREATE_ENTRY_ERROR\nnpm error error creating tlog entry - (500) unexpected result from transparency log"
+
+const staged409 = "1|npm error code E409\nnpm error 409 Conflict - PUT https://registry.example/pkg - Cannot publish over previously staged version \"1.2.3\"."
+
+func TestPublishRetriesATransparencyLogServerErrorInTheRun(t *testing.T) {
+	requireBash(t)
+	dir := t.TempDir()
+	// view: 404 · publish: tlog 500 · view (re-check): 404 · publish: ok
+	fakeTool(t, dir, "npm", npm404, tlog500, npm404, "0|+ @owner/pkg@1.2.3")
+	out, code := runGuard(t, dir, publishArgs(dir)...)
+	if code != 0 {
+		t.Fatalf("a transparency-log 500 must be retried in the run, exit %d:\n%s", code, out)
+	}
+	if !strings.Contains(out, "transient, retried 1") || strings.Contains(out, "persistent error") {
+		t.Errorf("log must say \"transient, retried 1\" and no persistent error:\n%s", out)
+	}
+	if n := calls(t, dir, "npm"); n != 4 {
+		t.Errorf("npm called %d times, want 4 (view, publish, view, publish)", n)
+	}
+}
+
+func TestPublishRetriesATransparencyLog429(t *testing.T) {
+	requireBash(t)
+	dir := t.TempDir()
+	tlog429 := "1|npm error code TLOG_CREATE_ENTRY_ERROR\nnpm error error creating tlog entry - (429) too many requests"
+	fakeTool(t, dir, "npm", npm404, tlog429, npm404, "0|+ @owner/pkg@1.2.3")
+	if out, code := runGuard(t, dir, publishArgs(dir)...); code != 0 {
+		t.Fatalf("a transparency-log 429 must be retried, exit %d:\n%s", code, out)
+	}
+}
+
+func TestPublishDoesNotRetryATransparencyLogAnswerThatIsNotAServerError(t *testing.T) {
+	requireBash(t)
+	dir := t.TempDir()
+	fakeTool(t, dir, "npm", npm404, "1|npm error code TLOG_CREATE_ENTRY_ERROR\nnpm error error creating tlog entry - (400) bad request")
+	out, code := runGuard(t, dir, publishArgs(dir)...)
+	if code == 0 {
+		t.Fatalf("a 400 from the log must fail:\n%s", out)
+	}
+	if n := calls(t, dir, "npm"); n != 2 {
+		t.Errorf("npm called %d times, want 2 (view, one publish): a 4xx is an answer, not a blip", n)
+	}
+	if !strings.Contains(out, "persistent error") {
+		t.Errorf("log must say persistent error:\n%s", out)
+	}
+}
+
+func TestPublishNamesAStagedVersionAndDoesNotRetryIt(t *testing.T) {
+	requireBash(t)
+	dir := t.TempDir()
+	fakeTool(t, dir, "npm", npm404, staged409)
+	out, code := runGuard(t, dir, publishArgs(dir)...)
+	if code == 0 {
+		t.Fatalf("a staged version is not published, so the guard must not report success:\n%s", out)
+	}
+	if n := calls(t, dir, "npm"); n != 2 {
+		t.Errorf("npm called %d times, want 2 (view, one publish): retrying cannot unstage it", n)
+	}
+	if !strings.Contains(out, "staged:") || !strings.Contains(out, "manual step") {
+		t.Errorf("log must be of the staged class and name the manual step:\n%s", out)
+	}
+	if strings.Contains(out, "persistent error") || strings.Contains(out, "already on npm") {
+		t.Errorf("a staged version is neither a generic persistent error nor already on npm:\n%s", out)
+	}
+}
+
+// The first attempt fails in the log and stages the version; the in-run retry
+// then meets the staged answer. The two classifiers must agree (#550, #553).
+func TestPublishRetryThatMeetsTheStagedVersionEndsInTheStagedClass(t *testing.T) {
+	requireBash(t)
+	dir := t.TempDir()
+	// view: 404 · publish: tlog 500 · view: 404 · publish: staged 409
+	fakeTool(t, dir, "npm", npm404, tlog500, npm404, staged409)
+	out, code := runGuard(t, dir, publishArgs(dir)...)
+	if code == 0 {
+		t.Fatalf("exit 0 on a staged version:\n%s", out)
+	}
+	if n := calls(t, dir, "npm"); n != 4 {
+		t.Errorf("npm called %d times, want 4 (one retry, then stop)", n)
+	}
+	if !strings.Contains(out, "staged:") || !strings.Contains(out, "manual step") || strings.Contains(out, "persistent error") {
+		t.Errorf("the retry must end in the staged class with the manual step named:\n%s", out)
+	}
+}
+
+// "already on npm" matches a lower-case "cannot publish over"; a staged refusal
+// worded that way must still not count as a published version.
+func TestPublishStagedRefusalInLowerCaseIsNotAPublishedVersion(t *testing.T) {
+	requireBash(t)
+	dir := t.TempDir()
+	fakeTool(t, dir, "npm", npm404, "1|npm error code E409\nnpm error you cannot publish over previously staged version 1.2.3")
+	out, code := runGuard(t, dir, publishArgs(dir)...)
+	if code == 0 || strings.Contains(out, "already on npm") {
+		t.Fatalf("a staged version must not be read as published (exit %d):\n%s", code, out)
+	}
+	if !strings.Contains(out, "staged:") {
+		t.Errorf("log must be of the staged class:\n%s", out)
+	}
+}
+
 func TestPublishFailsOnAnErrorRetryingCannotFix(t *testing.T) {
 	requireBash(t)
 	dir := t.TempDir()
