@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/futurelastic/muster/internal/telemetry"
 	"net/url"
 	"runtime"
 	"strings"
@@ -1289,6 +1290,7 @@ func (d *Driver) Rename(ctx context.Context, req fleet.Request, ref fleet.Sessio
 // there to ask, and a read that failed report each pin as requested and unresolved,
 // with the reason it was not read (pinsOfRead).
 func (d *Driver) List(ctx context.Context, req fleet.Request, filter driver.ListFilter) (fleet.Collection[fleet.Session], error) {
+	defer telemetry.Loop("opencode.list")() // #555
 	ctx, cancel := d.bounded(ctx)
 	defer cancel()
 

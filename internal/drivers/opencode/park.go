@@ -3,6 +3,7 @@ package opencode
 import (
 	"context"
 	"fmt"
+	"github.com/futurelastic/muster/internal/telemetry"
 	"sync"
 	"time"
 
@@ -449,6 +450,7 @@ func (d *Driver) stopIdleSweep() {
 // that is being watched, is looked at, and parked if it is idle. It works from a
 // snapshot, so no lock is held while it walks.
 func (d *Driver) parkIdle() {
+	defer telemetry.Loop("opencode.idle-sweep")() // #555
 	if d.idleStop <= 0 || d.store == nil || d.shared != nil {
 		return
 	}

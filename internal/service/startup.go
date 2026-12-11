@@ -1,6 +1,7 @@
 package service
 
 import (
+	"github.com/futurelastic/muster/internal/telemetry"
 	"net/http"
 	"strconv"
 	"time"
@@ -33,7 +34,10 @@ func (s *Service) SetReconciling(on bool) {
 		s.reconcilingSince.Store(time.Now().UnixNano())
 		return
 	}
-	s.reconcilingSince.Store(0)
+	// How long the window stayed open is the cost of a start (#555).
+	if n := s.reconcilingSince.Swap(0); n != 0 {
+		s.metrics.Observe(telemetry.KindLoop, "service.reconcile", "", time.Since(time.Unix(0, n)), false)
+	}
 }
 
 // Reconciling reports whether the window is open, and since when.

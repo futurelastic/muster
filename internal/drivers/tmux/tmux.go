@@ -68,6 +68,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/futurelastic/muster/internal/telemetry"
 	"log"
 	"os"
 	"os/exec"
@@ -1470,6 +1471,7 @@ func (d *Driver) enumerateScreensReusing(ctx context.Context) ([]paneRow, map[st
 // chunk whose invocation expired its own slice with panes unread; reuseIdle lets a
 // pane that has produced no output keep its last capture.
 func (d *Driver) enumerateWith(ctx context.Context, rereadUnread, reuseIdle bool) ([]paneRow, map[string]paneCapture, error) {
+	defer telemetry.Loop("tmux.enumerate")() // #555
 	nonce := d.nonce()
 	sep := nonce + "F"
 	mark := nonce + "P"
@@ -1970,6 +1972,7 @@ type captureAttempt struct {
 // deadline or cancellation still ends the invocation at once, and nothing
 // here can make a call run longer than its declared deadline (§4.4).
 func (d *Driver) captureChunk(ctx context.Context, chunkRows []indexedPaneRow, mark string, pending int) (map[string]paneCapture, captureAttempt) {
+	defer telemetry.Loop("tmux.capture-chunk")() // #555
 	capArgs := make([]string, 0, len(chunkRows)*14)
 	for j, r := range chunkRows {
 		if j > 0 {

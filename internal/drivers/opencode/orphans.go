@@ -2,6 +2,7 @@ package opencode
 
 import (
 	"errors"
+	"github.com/futurelastic/muster/internal/telemetry"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -354,6 +355,7 @@ func (d *Driver) sweepOrphanDirs() { d.sweepOrphanDirsWith(scanServers) }
 // sweepOrphanDirsWith is sweepOrphanDirs with the process listing given, so a
 // test on any platform can say which servers are running.
 func (d *Driver) sweepOrphanDirsWith(scan func(string) ([]serverProc, int, error)) {
+	defer telemetry.Loop("opencode.orphan-sweep")() // #555
 	if d.noStartSweep || d.store == nil {
 		return
 	}
