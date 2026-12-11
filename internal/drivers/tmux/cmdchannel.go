@@ -116,8 +116,8 @@ func cmdAttachArgs(legacy bool) []string {
 	return []string{"-u", "-C", "attach-session", "-f", "ignore-size,no-output,read-only"}
 }
 
-func dialCmdReal(bin string, legacy bool) (cmdConn, error) {
-	args := cmdAttachArgs(legacy)
+func dialCmdReal(bin, server string, legacy bool) (cmdConn, error) {
+	args := serverArgv(server, cmdAttachArgs(legacy))
 	cmd := exec.Command(bin, args...)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -689,7 +689,8 @@ func (d *Driver) installCommandChannel() {
 	}
 	dial := d.cmdDial
 	if dial == nil {
-		dial = dialCmdReal
+		server := d.server
+		dial = func(bin string, legacy bool) (cmdConn, error) { return dialCmdReal(bin, server, legacy) }
 	}
 	d.cmdPool = newCmdPool(d, dial, commandChannelPool)
 	d.exec = d.run
@@ -759,13 +760,18 @@ const noTargetClient = "muster-no-target-client"
 // independent of whoever is attached, read-only or not, now or later.
 // Doing it in runReal rather than at the twenty call sites is the same argument
 // as the one input-noting hook in New makes.
-func isSendKeys(args []string) bool { return len(args) > 0 && args[0] == "send-keys" }
+func isSendKeys(args []string) bool {
+	n := globalFlagLen(args)
+	return len(args) > n && args[n] == "send-keys"
+}
 
 // withoutTargetClient returns args with `-c <no client>` after the sub-command.
 func withoutTargetClient(args []string) []string {
+	n := globalFlagLen(args)
 	out := make([]string, 0, len(args)+2)
-	out = append(out, args[0], "-c", noTargetClient)
-	return append(out, args[1:]...)
+	out = append(out, args[:n+1]...)
+	out = append(out, "-c", noTargetClient)
+	return append(out, args[n+1:]...)
 }
 
 // sendKeysNoC remembers, per binary, that send-keys does not take -c there.

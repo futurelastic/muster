@@ -222,6 +222,14 @@ func numberedName(name string, n int) string {
 // Enumerating sidesteps the whole trap.
 func (d *Driver) liveNames(ctx context.Context) map[string]bool {
 	out, err := d.run(ctx, d.bin, "list-sessions", "-F", "#{session_name}")
+	if err == nil && d.server != "" && !d.def.drained.Load() {
+		// muster #545: a name held on the default server is taken too, or a new
+		// session could share it and one name would route to two servers.
+		if dout, derr := d.run(withServerTag(ctx, tagDefault), d.bin, "list-sessions", "-F", "#{session_name}"); derr == nil {
+			out = append(out, '\n')
+			out = append(out, dout...)
+		}
+	}
 	if err != nil {
 		// No enumeration is not the same as no sessions, and this must not
 		// invent an empty fleet: returning nil makes resolveName skip

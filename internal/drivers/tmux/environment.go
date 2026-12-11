@@ -158,6 +158,12 @@ const envRecordScript = `if [ -n "$2" ]; then
   done < "$2" 2>/dev/null
   rm -f "$2" 2>/dev/null
 fi
+# muster #545: the multiplexer puts its socket path (TMUX) and this pane's id
+# (TMUX_PANE) in every pane. They go AFTER the login shell's startup files
+# have run (they saw what they always saw), and before the agent starts, so
+# nothing the agent runs can follow them to the server that holds every
+# session. The record below is then what the agent really gets.
+unset TMUX TMUX_PANE
 { printf '%s\n' "$PATH"; env -0 | tr -d '\n' | tr '\0' '\n' | sed 's/=.*//' | sort; } > "$1" 2>/dev/null || true
 if [ -n "$3" ]; then
   cd -- "$3" || { printf 'muster: cannot enter the working directory %s\n' "$3" >&2; exit 1; }

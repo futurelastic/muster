@@ -533,6 +533,21 @@ procedure" above for why.
 
 Each of these cost real time before it earned a place here.
 
+**The first restart onto a build with its own multiplexer server leaves the
+sessions where they are (muster #545).** The service now runs sessions on a
+named server (`muster-<8 hex of the state directory>`; `FLEET_TMUX_SERVER`
+overrides it). The sessions already running are on the multiplexer's default
+server, and a multiplexer cannot move a session between servers, so they are
+neither restarted nor moved: the service reads both servers, lists every
+session, and sends to the old ones on the default server until it is empty.
+Nothing needs doing at deploy. Three consequences worth knowing: a person's
+`ls` on the default server shows only the old sessions (`-L <name> ls` shows the
+new, and the `attach` argv from the API carries the name); an old session still
+has `$TMUX` in its environment, so a bare `kill-server` run from inside one still
+ends the old sessions (never the new ones) until they have all ended; and on
+macOS the first create after the update starts a new server, to which the
+Background-context guard (#336) applies as to any first create.
+
 **A deploy can succeed at every step and still verify as FAILED — for two
 different reasons that read almost identically (muster #66).**
 

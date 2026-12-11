@@ -52,7 +52,7 @@ func TestControlClientsDialWithU(t *testing.T) {
 			name: "command channel modern attach",
 			dial: func(t *testing.T, bin string) []string {
 				t.Helper()
-				conn, err := dialCmdReal(bin, false)
+				conn, err := dialCmdReal(bin, "", false)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -65,7 +65,7 @@ func TestControlClientsDialWithU(t *testing.T) {
 			name: "command channel legacy attach",
 			dial: func(t *testing.T, bin string) []string {
 				t.Helper()
-				conn, err := dialCmdReal(bin, true)
+				conn, err := dialCmdReal(bin, "", true)
 				if err != nil {
 					t.Fatal(err)
 				}

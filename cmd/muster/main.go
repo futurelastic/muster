@@ -35,6 +35,15 @@
 //	FLEET_TMUX_BIN         path to the multiplexer binary. Defaults to
 //	                       "tmux" on PATH — which a non-interactive ssh
 //	                       session may not have.
+//	FLEET_TMUX_SERVER      the name of the multiplexer server the sessions run
+//	                       on (muster #545). Unset, it is derived from
+//	                       FLEET_STATE_DIR ("muster-" and eight hex digits of
+//	                       its absolute path), so two services on one machine
+//	                       never share a server. "default" keeps the
+//	                       multiplexer's default server, where a bare
+//	                       `kill-server` run inside a session ends every
+//	                       session; sessions started on the default server
+//	                       before the name was set are still read and sent to.
 //	FLEET_TMUX_ALLOW_DESKTOP_SERVER
 //	                       set to 1 to let a create start the multiplexer
 //	                       server from a macOS context that is not
@@ -598,6 +607,9 @@ func main() {
 		if bin := os.Getenv("FLEET_TMUX_BIN"); bin != "" {
 			opts = append(opts, tmux.WithBinary(bin))
 		}
+		// #545: the sessions run on a server of their own, so a bare
+		// multiplexer command inside one cannot reach the server that holds them.
+		opts = append(opts, tmux.WithServer(tmuxServerName(os.Getenv("FLEET_STATE_DIR"), os.Getenv("FLEET_TMUX_SERVER"))))
 		// #336: the explicit override of the macOS server-context guard. Never
 		// the default; says so in the log, because it widens what a create may do.
 		if os.Getenv("FLEET_TMUX_ALLOW_DESKTOP_SERVER") == "1" {
