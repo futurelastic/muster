@@ -99,14 +99,25 @@ type cmdConn struct {
 // (read-only by -r) for a multiplexer that does not know the -f client flags.
 type cmdDialFunc func(bin string, legacy bool) (cmdConn, error)
 
-func dialCmdReal(bin string, legacy bool) (cmdConn, error) {
-	// -C is control mode. With no -t it attaches the most recently used
-	// session, the same arbitrary-session stance the event stream's
-	// lifecycle client takes: there is no unattached control mode.
-	args := []string{"-C", "attach-session", "-f", "ignore-size,no-output,read-only"}
+// cmdAttachArgs is the argv of a control-mode read client. -u makes the
+// client UTF-8 capable even when the service runs with no locale (#540):
+// without it the multiplexer treats the client as not UTF-8 aware and writes
+// every non-ASCII character as "_", so a session named `build✨` is listed as
+// `build__` and a later write built from that read targets a session that
+// does not exist.
+//
+// -C is control mode. With no -t the client attaches the most recently used
+// session, the same arbitrary-session stance the event stream's lifecycle
+// client takes: there is no unattached control mode.
+func cmdAttachArgs(legacy bool) []string {
 	if legacy {
-		args = []string{"-C", "attach-session", "-r"}
+		return []string{"-u", "-C", "attach-session", "-r"}
 	}
+	return []string{"-u", "-C", "attach-session", "-f", "ignore-size,no-output,read-only"}
+}
+
+func dialCmdReal(bin string, legacy bool) (cmdConn, error) {
+	args := cmdAttachArgs(legacy)
 	cmd := exec.Command(bin, args...)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {

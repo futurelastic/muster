@@ -264,10 +264,20 @@ type realCtlConn struct {
 	once  sync.Once
 }
 
-func dialReal(ctx context.Context, bin, session string) (ctlConn, error) {
+// ctlAttachArgs is the argv of a content-mode client attached to session.
+// -u is load-bearing (#540): without a locale the multiplexer treats the
+// client as not UTF-8 aware and writes every non-ASCII character as "_", so
+// a session named `build✨` is attached to as `build__` (or listed that way
+// upstream). The client must be UTF-8 capable whatever the service's
+// environment happens to be.
+func ctlAttachArgs(session string) []string {
 	// -C is control mode. Attaching is what scopes content notifications to
 	// this session; there is no unattached form that sees them.
-	cmd := exec.Command(bin, "-C", "attach-session", "-t", session)
+	return []string{"-u", "-C", "attach-session", "-t", session}
+}
+
+func dialReal(ctx context.Context, bin, session string) (ctlConn, error) {
+	cmd := exec.Command(bin, ctlAttachArgs(session)...)
 
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
