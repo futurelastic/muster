@@ -459,8 +459,11 @@ func runChecks(ctx context.Context, env doctorEnv) []doctorRow {
 
 	// --- which launchd domain the service is in (macOS only) -----------------------
 	// A copy in gui/<uid> breaks the next update; see doctor_servicedomain.go.
-	if d, ok := doctorServiceDomain(); ok {
+	if d, ok := doctorServiceDomain(getenv); ok {
 		c.add(judgeServiceDomain(d)) // add turns it into a skip row when --skip names it
+	}
+	if u, ok := doctorServiceUnit(); ok {
+		c.add(judgeServiceUnit(u))
 	}
 
 	// --- grants -------------------------------------------------------------
