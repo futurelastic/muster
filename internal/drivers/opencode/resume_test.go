@@ -36,6 +36,7 @@ func newStateDriver(t *testing.T, stateDir string, extra ...Option) *Driver {
 	// test made its state directory, so it runs before that directory's own removal
 	// and the two do not delete the same tree at once.
 	t.Cleanup(func() { privfs.WaitDiscards(30 * time.Second) })
+	t.Cleanup(d.stopFeeds) // muster #563
 	return d
 }
 

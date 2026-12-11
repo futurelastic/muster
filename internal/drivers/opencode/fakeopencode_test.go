@@ -293,6 +293,13 @@ func runFakeOpencode(args []string) {
 			http.Error(w, "the server cannot read its own directory", http.StatusInternalServerError)
 			return
 		}
+		// muster #563: a server that is up, accepts the connection and never answers —
+		// the runtime pinned at full CPU. Keyed on this process's pid like the wedge
+		// below, so a process started in its place answers.
+		if !strings.HasPrefix(path, "/__test/") && fileExists(fmt.Sprintf(".fake-hang-%d", os.Getpid())) {
+			<-r.Context().Done()
+			return
+		}
 		// muster #513: a server whose connection to its own store broke. The marker is
 		// keyed on this process's pid, so a process started on the same directory
 		// afterwards is healthy, as a fresh runtime is. Only what reads or writes the

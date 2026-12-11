@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	fleet "github.com/futurelastic/muster"
 )
@@ -179,8 +180,15 @@ func (d *Driver) do(ctx context.Context, srv *server, method, path string, body,
 		req.Header.Set("Content-Type", "application/json")
 	}
 
+	started := time.Now()
 	resp, err := d.client.Do(req)
 	if err != nil {
+		// A request that ran out of time with no answer is evidence of a runtime that
+		// is alive and stuck (muster #563, wedge.go). One the caller gave up on does not
+		// count: only the bound running out does.
+		if isTimeout(err) && !errors.Is(context.Cause(ctx), context.Canceled) {
+			d.noteTimeout(srv, time.Since(started))
+		}
 		// A transport failure is unreachable, never not_found: nothing
 		// answered, so nothing at all is known (api-http.md §2, the same
 		// rule the remote driver's `do` follows for a peer).

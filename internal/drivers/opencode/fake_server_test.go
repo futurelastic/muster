@@ -133,6 +133,11 @@ type fakeServer struct {
 	bus       map[int]*busConn
 	nextBus   int
 	busStatus int
+	// busHang makes GET /event accept the connection and never answer it, as a runtime
+	// spinning at full CPU does; busOpened counts every GET /event that arrived, answered
+	// or not (muster #563).
+	busHang   bool
+	busOpened int
 }
 
 // busConn is one open GET /event connection.
@@ -727,6 +732,9 @@ func newDriverWithOptions(t *testing.T, f *fakeServer, extra ...Option) (*Driver
 	d, err := New(context.Background(), "test-machine", opts...)
 	if d != nil {
 		t.Cleanup(func() { privfs.WaitDiscards(30 * time.Second) }) // muster #436: see newStateDriver
+		// A runtime's bus connection outlives its subscriptions (bus.go, muster #563),
+		// and the fake server's Close waits for it.
+		t.Cleanup(d.stopFeeds)
 		// A model refusal waits out the runtime's settle window (muster #384); a
 		// test that expects one should not spend seconds on it.
 		d.catalogSettle, d.catalogPoll = 100*time.Millisecond, 5*time.Millisecond
@@ -738,8 +746,13 @@ func newDriverWithOptions(t *testing.T, f *fakeServer, extra ...Option) (*Driver
 // every frame is one JSON {type, properties} object, opened by server.connected.
 func (f *fakeServer) handleEvent(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
-	status := f.busStatus
+	status, hang := f.busStatus, f.busHang
+	f.busOpened++
 	f.mu.Unlock()
+	if hang {
+		<-r.Context().Done()
+		return
+	}
 	if status != 0 {
 		w.WriteHeader(status)
 		return
@@ -804,6 +817,13 @@ func (f *fakeServer) cutBus() {
 	for _, c := range f.bus {
 		close(c.cut)
 	}
+}
+
+// busOpens reports how many GET /event requests have arrived in all.
+func (f *fakeServer) busOpens() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.busOpened
 }
 
 // busConns reports how many GET /event connections are open.

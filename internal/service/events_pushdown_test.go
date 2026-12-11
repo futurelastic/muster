@@ -234,16 +234,21 @@ func TestFleetSubscriberStartsPeerPumpsOnARunningLocalStream(t *testing.T) {
 	}
 }
 
-// A change to the set of peers restarts what it always did, both lanes (#347).
-func TestPeersChangedRestartsBothLanes(t *testing.T) {
+// A change to the set of peers restarts the peer pumps (#347) and only them
+// (#563): the local lane has nothing to learn from it, and restarting it took a
+// fresh baseline and re-subscribed every local runtime for no reason.
+func TestPeersChangedRestartsThePeerLaneAndNotTheLocalOne(t *testing.T) {
 	svc, local, peer := pushdownService(t)
 	subscribe(t, svc, ScopeFleet, driver.SubscribeFilter{CwdPrefix: "/work/a"})
 	waitSubscribes(t, local, 1)
 	waitSubscribes(t, peer, 1)
 
 	svc.PeersChanged()
-	waitSubscribes(t, local, 2)
 	waitSubscribes(t, peer, 2)
+	settle() // a wrong restart of the local lane would have subscribed by now
+	if n := len(local.Filters()); n != 1 {
+		t.Errorf("local pumps subscribed %d times after the peers changed, want 1", n)
+	}
 }
 
 // A change to the set of peers drops the old peer pumps even when nobody wants

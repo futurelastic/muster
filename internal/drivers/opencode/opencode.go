@@ -285,6 +285,23 @@ type Driver struct {
 	username     string
 	client       *http.Client
 
+	// busKeep is how long a server's event bus connection is kept with nobody
+	// following it (bus.go, muster #563); zero closes it with the last follower.
+	busKeep time.Duration
+	// busConnect bounds opening one event bus connection (busConnectTimeout).
+	busConnect time.Duration
+	feedMu     sync.Mutex
+	feeds      map[*busFeed]struct{}
+
+	// wedgeTimeoutRun, wedgeTimeoutSpan and wedgeAnswerWait decide when a runtime that
+	// accepts requests and never answers is replaced (wedge.go, muster #563): that many
+	// requests in a row timed out, each after waiting at least wedgeAnswerWait, over at
+	// least wedgeTimeoutSpan, with no answer of any kind in between. Fields, so a test
+	// does not spend a minute on it.
+	wedgeTimeoutRun  int
+	wedgeTimeoutSpan time.Duration
+	wedgeAnswerWait  time.Duration
+
 	// catalogSettle and catalogPoll bound the re-read of the runtime's model list
 	// before a model is refused as unlisted (muster #384). Fields, not constants,
 	// so a test does not spend seconds on every refusal.
@@ -789,6 +806,13 @@ func WithHTTPClient(c *http.Client) Option {
 	}
 }
 
+// withBusConnect bounds opening one event bus connection (muster #563).
+func withBusConnect(limit time.Duration) Option { return func(d *Driver) { d.busConnect = limit } }
+
+// withBusKeep sets how long a server's event bus connection is kept with nobody
+// following it (muster #563); zero closes it with the last follower.
+func withBusKeep(keep time.Duration) Option { return func(d *Driver) { d.busKeep = keep } }
+
 // WithCredential sets the Basic auth identity this driver presents to its
 // own server. See WithBaseURL — production callers never need this,
 // because New generates a fresh credential and starts the server with it
@@ -844,6 +868,8 @@ func New(ctx context.Context, machine fleet.MachineId, opts ...Option) (*Driver,
 		inflight:     make(map[string]chan struct{}),
 	}
 	d.catalogSettle, d.catalogPoll = defaultCatalogSettle, defaultCatalogPoll
+	d.busKeep, d.busConnect = defaultBusKeep, busConnectTimeout
+	d.wedgeTimeoutRun, d.wedgeTimeoutSpan, d.wedgeAnswerWait = wedgeTimeoutRun, wedgeTimeoutSpan, wedgeAnswerWait
 	d.statusTTL = statusTTLs{bus: statusTTLBus, bare: statusTTLBare}
 	for _, o := range opts {
 		o(d)

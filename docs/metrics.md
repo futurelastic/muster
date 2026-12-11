@@ -34,6 +34,8 @@ Loops recorded today:
 | `opencode.list` | the opencode driver's listing |
 | `opencode.engine <METHOD> <path>` | one call to an engine's own HTTP API (ids and query left out of the name) |
 | `opencode.memory-sweep`, `opencode.orphan-sweep`, `opencode.idle-sweep` | one pass of each background sweep |
+| `opencode.bus-open` | opening one runtime's event bus connection (time to the answer; errors are the failed opens). Filed per runtime: the principal is the session the runtime serves |
+| `opencode.bus-close` | one event bus connection's life, from open to end, per runtime in the same way |
 
 A new loop is one line: `defer telemetry.Loop("name")()` (package
 `internal/telemetry`).

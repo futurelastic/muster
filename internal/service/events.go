@@ -120,6 +120,12 @@ const defaultLinger = 60 * time.Second
 const (
 	pumpBackoffMin = 500 * time.Millisecond
 	pumpBackoffMax = 30 * time.Second
+	// pumpStable is how long a subscription must have delivered for the next wait to
+	// start from the minimum again (muster #563). A subscription that ends again soon
+	// after it was re-opened is the loop that feeds on a slow machine — a consumer
+	// that falls behind, a gap announced, every client re-reading, the machine slower
+	// — and it must not be re-opened every half second for ever.
+	pumpStable = 30 * time.Second
 )
 
 // hub multiplexes driver events, stamps them per §7.3, retains a window, and
@@ -937,7 +943,10 @@ func (s *Service) ensureStreamForce(ctx context.Context, force bool) {
 	// Somebody is listening again; any pending teardown is off.
 	h.disarmLinger()
 
-	if !on || force || !sameFilter(cur, wantLocal) {
+	// Not on force (muster #563): force is for a change in the set of peers, and a
+	// local lane has nothing to learn from it. Restarting it dropped nothing it
+	// owned, but took a fresh baseline and announced a gap for no reason.
+	if !on || !sameFilter(cur, wantLocal) {
 		if on {
 			cancel()
 		}
@@ -1069,7 +1078,9 @@ func (s *Service) pump(ctx context.Context, machine fleet.MachineId, d driver.Dr
 			joined = false
 		}
 		s.events.setDeaf(tok, false)
-		backoff = pumpBackoffMin
+		// The back-off is NOT reset by a successful subscribe (muster #563): only by one
+		// that lasted, below.
+		opened := time.Now()
 
 		err = s.drainStream(ctx, stream, func(ev fleet.Event) {
 			s.resolveCwd(ctx, machine, d, req, ev)
@@ -1081,6 +1092,9 @@ func (s *Service) pump(ctx context.Context, machine fleet.MachineId, d driver.Dr
 		// The stream ended while somebody was still listening. That is a gap
 		// whatever ended it, and the subscription that replaces it will start
 		// from a fresh baseline.
+		if time.Since(opened) >= pumpStable {
+			backoff = pumpBackoffMin
+		}
 		s.events.setDeaf(tok, true)
 		if !gapAnnounced {
 			s.announceFeedGap(machine, err)
