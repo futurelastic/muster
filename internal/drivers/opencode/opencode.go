@@ -271,6 +271,14 @@ type Driver struct {
 	// listBudget bounds one List's wait for one server's status (muster #549);
 	// it is shorter than deadline, and a test may shorten it further.
 	listBudget time.Duration
+
+	// resumeParallel and resumeGap pace the relaunches a start makes (muster #554):
+	// how many servers start at once (zero: the default, 4) and how long a slot
+	// waits after a process start before it takes the next session (zero: no wait).
+	resumeParallel int
+	resumeGap      time.Duration
+	// resumeSleep is the wait between those starts; a test seam, time.After by default.
+	resumeSleep func(ctx context.Context, d time.Duration)
 	// probeTimeout bounds the startup `--version` probe (WithProbeTimeout).
 	probeTimeout time.Duration
 	now          func() time.Time
@@ -727,6 +735,24 @@ func WithListBudget(d time.Duration) Option {
 	return func(x *Driver) {
 		if d > 0 {
 			x.listBudget = d
+		}
+	}
+}
+
+// WithResumePacing paces the relaunch of every recorded session at the service's start
+// (muster #554). parallel is how many servers may be starting at once (non-positive
+// keeps the default of 4); gap is how long each slot waits after it started a process
+// before it takes the next session, so a machine with many sessions sees a trickle of
+// process starts and not a wall of them (zero: no wait). Only an actual process start
+// is followed by the wait; a session listed parked or unknown starts nothing and costs
+// none.
+func WithResumePacing(parallel int, gap time.Duration) Option {
+	return func(x *Driver) {
+		if parallel > 0 {
+			x.resumeParallel = parallel
+		}
+		if gap > 0 {
+			x.resumeGap = gap
 		}
 	}
 }

@@ -554,6 +554,19 @@ func main() {
 	if store != nil {
 		log.Printf("muster: state directory %s", store.Dir())
 	}
+	// muster #554: say how the run before this one ended, then record how this one
+	// began; a clean stop completes the record below, with the signal that ended it.
+	var thisRun *runMarker
+	if dir := os.Getenv("FLEET_STATE_DIR"); dir != "" && store != nil {
+		if line := describePreviousRun(readRunMarker(dir), time.Now()); line != "" {
+			log.Print("muster: " + line)
+		}
+		thisRun = &runMarker{Pid: os.Getpid(), Ppid: os.Getppid(), Parent: parentName(os.Getppid()), StartedAt: startedAt}
+		if err := writeRunMarker(dir, thisRun); err != nil {
+			log.Printf("muster: could not record this run's start (%v); the next start will not be able to say how this one ended", err)
+			thisRun = nil
+		}
+	}
 
 	svc, err := service.NewWithState(self, store)
 	if err != nil {
@@ -922,6 +935,14 @@ func main() {
 		if listBudgetNote != "" {
 			log.Print("muster: " + listBudgetNote)
 		}
+		resumeGap, resumeGapNote := parseResumeGap(os.Getenv("FLEET_OPENCODE_RESUME_GAP"))
+		if resumeGapNote != "" {
+			log.Print("muster: " + resumeGapNote)
+		}
+		resumeParallel, resumeParallelNote := parseResumeParallel(os.Getenv("FLEET_OPENCODE_RESUME_PARALLEL"))
+		if resumeParallelNote != "" {
+			log.Print("muster: " + resumeParallelNote)
+		}
 		if cfgFile.operatorAgentsFile() != "" {
 			log.Printf("muster: opencode operator agents configured (#396)")
 		}
@@ -991,6 +1012,11 @@ func main() {
 				if memLimit > 0 {
 					opts = append(opts, opencode.WithMemoryLimit(memLimit))
 				}
+				// muster #554: a restart relaunches the recorded sessions a few at a
+				// time with a pause after each process start, so many sessions are a
+				// trickle of starts and not a wall. On by default; `0`/`off` removes
+				// the pause.
+				opts = append(opts, opencode.WithResumePacing(resumeParallel, resumeGap))
 				// muster #549: how long one listing waits for one server's status
 				// before answering from the last state it read. Unset keeps the
 				// driver's 5s bound, well inside the 30s deadline one busy server
@@ -1263,7 +1289,16 @@ func main() {
 
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
-	<-stop
+	sig := <-stop
+	log.Printf("muster: stopping on %s after %s (pid %d, started by pid %d %s) — the service's runtimes stop with it (#554)",
+		sig, time.Since(startedAt).Round(time.Second), os.Getpid(), os.Getppid(), parentName(os.Getppid()))
+	if thisRun != nil {
+		now := time.Now()
+		thisRun.StoppedAt, thisRun.Signal = &now, sig.String()
+		if err := writeRunMarker(os.Getenv("FLEET_STATE_DIR"), thisRun); err != nil {
+			log.Printf("muster: could not record this stop: %v", err)
+		}
+	}
 
 	stopStartup()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
