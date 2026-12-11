@@ -1,6 +1,7 @@
 package service
 
 import (
+	"log"
 	"sort"
 	"sync"
 	"time"
@@ -24,16 +25,18 @@ import (
 // it was known. An id alone is not enough, for §5.4's reason: ids are
 // recyclable, and a new session under an old id must not inherit somebody
 // else's labels. So a record whose startedAt disagrees with the live session's
-// is dropped, not attached. A rename moves the record to the new id when it is
-// accepted; a rename that later reverts is caught by retain, which re-attaches
-// an orphaned record to the live session with the same startedAt.
+// is not attached. A rename moves the record to the new id when it is accepted;
+// a rename that later reverts is caught by retain, which re-attaches an
+// orphaned record to the live session with the same startedAt.
 //
 // # When records go away
 //
 // On a successful close through this service, and on retain — which runs only
-// after an UNFILTERED listing a driver answered completely. A filtered or
-// failed listing proves nothing about what is absent (§5.7), so it never
-// deletes anything.
+// after an UNFILTERED listing a driver answered completely, and never while the
+// service is still reconciling at startup (muster #547: a listing taken in that
+// window is not proof of absence). A filtered or failed listing proves nothing
+// about what is absent (§5.7), so it never deletes anything. Reads never delete:
+// only retain and an explicit close/overwrite do.
 
 // labelStateName is this store's document in the state directory.
 const labelStateName = "labels"
@@ -110,8 +113,16 @@ func (ls *labelStore) saveLocked() {
 // findLocked returns the record for a live session, or nil. An empty runtime
 // matches a record of any runtime carrying this id — the event plane knows a
 // session's id but not always which local driver produced it. A record whose
-// startedAt contradicts the live session's is a recycled id: it is removed,
-// and nothing is returned.
+// startedAt contradicts the live session's is a recycled id: it is not this
+// session's record, so nothing is returned.
+//
+// It deliberately does NOT delete on that mismatch (muster #547). A read has no
+// business forgetting durable state: one wrong or transient startedAt on a
+// listing, a single-session GET, an event or a replay used to erase the record
+// permanently, which is how a restart that re-observed a session could lose
+// labels for a session that never changed. retain is the only place that drops
+// a record, and only from a complete listing that positively shows the run is
+// gone or the id now holds a different one.
 func (ls *labelStore) findLocked(runtime fleet.RuntimeId, id string, startedAt *fleet.Timestamp) (labelKey, *labelRecord) {
 	k := labelKey{runtime, id}
 	r, ok := ls.recs[k]
@@ -127,8 +138,6 @@ func (ls *labelStore) findLocked(runtime fleet.RuntimeId, id string, startedAt *
 		return k, nil
 	}
 	if r.StartedAt != nil && startedAt != nil && !r.StartedAt.Equal(*startedAt) {
-		delete(ls.recs, k)
-		ls.saveLocked()
 		return k, nil
 	}
 	return k, r
@@ -229,47 +238,127 @@ func (ls *labelStore) remove(runtime fleet.RuntimeId, id string) {
 
 // retain reconciles one runtime's records against a COMPLETE listing of its
 // live sessions. Callers must only pass an unfiltered listing the driver
-// answered with an ok source — see the type's doc comment.
+// answered with an ok source — see the type's doc comment — and must not call
+// it while the service is still reconciling (muster #547; service.go supplies
+// that gate).
 //
-// An orphaned record whose startedAt equals a live, unlabelled session's is
-// re-attached to it rather than dropped: that is a rename this service did not
-// see through to its final id (a revert, or a name the driver adjusted).
+// A record is dropped only on positive evidence:
+//
+//   - its id is live under a session that started at a different time — §5.4's
+//     recycled id, which must not inherit the old run's labels; or
+//   - its id is gone AND no live session carries its startedAt, so the run it
+//     describes is not on this runtime any more.
+//
+// An orphan (an id that is gone) whose startedAt equals exactly one live,
+// unlabelled session's is re-attached to it rather than dropped: that is a
+// rename this service did not see through to its final id (a revert, or a name
+// the driver adjusted). A match that is ambiguous — several live sessions share
+// the start time, which tmux's second resolution makes ordinary — is kept where
+// it is for a later listing, never guessed at: attaching it to the wrong
+// session and dropping it are both worse than leaving it dormant.
+//
+// A record whose StartedAt is nil is backfilled when its id is live, so a later
+// rename can carry it instead of losing it.
+//
+// Every drop is counted and logged (muster #547 asked for the line) so a loss
+// shows up in the log next time instead of only in a lowered record count.
 func (ls *labelStore) retain(runtime fleet.RuntimeId, live []fleet.Session, listedAt time.Time) {
 	ls.mu.Lock()
 	defer ls.mu.Unlock()
+
 	byID := make(map[string]fleet.Session, len(live))
 	for _, s := range live {
 		byID[s.ID] = s
 	}
+
+	total := 0
+	for k := range ls.recs {
+		if k.runtime == runtime {
+			total++
+		}
+	}
+	dropped := 0
 	changed := false
 	var orphans []*labelRecord
+
 	for k, r := range ls.recs {
 		if k.runtime != runtime {
 			continue
 		}
-		if _, ok := byID[k.id]; ok || r.UpdatedAt.After(listedAt) {
+		// A record written while this listing ran is not missing; it is
+		// newer than the snapshot.
+		if r.UpdatedAt.After(listedAt) {
 			continue
 		}
-		delete(ls.recs, k)
-		orphans = append(orphans, r)
-		changed = true
-	}
-	for _, r := range orphans {
-		if r.StartedAt == nil {
-			continue
-		}
-		for _, s := range live {
-			if s.StartedAt == nil || !s.StartedAt.Equal(*r.StartedAt) {
+		if s, ok := byID[k.id]; ok {
+			// The id is live. A different start time means the name now
+			// holds a different run (§5.4): nothing about the old run —
+			// including its labels — describes this one.
+			if r.StartedAt != nil && s.StartedAt != nil && !r.StartedAt.Equal(*s.StartedAt) {
+				delete(ls.recs, k)
+				dropped++
+				changed = true
 				continue
 			}
-			k := labelKey{runtime, s.ID}
-			if _, taken := ls.recs[k]; taken {
-				break
+			// A live read is the only source of a start time this record
+			// was missing. Remember it, so a rename can carry the record.
+			if r.StartedAt == nil && s.StartedAt != nil {
+				r.StartedAt = s.StartedAt
+				changed = true
 			}
-			r.ID = s.ID
-			ls.recs[k] = r
-			break
+			continue
 		}
+		orphans = append(orphans, r)
+	}
+
+	for _, r := range orphans {
+		if r.StartedAt == nil {
+			// Nothing live can corroborate the run this record describes.
+			delete(ls.recs, labelKey{runtime, r.ID})
+			dropped++
+			changed = true
+			continue
+		}
+		var matches []fleet.Session
+		for _, s := range live {
+			if s.StartedAt != nil && s.StartedAt.Equal(*r.StartedAt) {
+				matches = append(matches, s)
+			}
+		}
+		if len(matches) == 0 {
+			delete(ls.recs, labelKey{runtime, r.ID})
+			dropped++
+			changed = true
+			continue
+		}
+		if len(matches) > 1 {
+			// Several runs share this start time; which one the record
+			// belongs to is not knowable from this listing.
+			continue
+		}
+		dest := matches[0]
+		destKey := labelKey{runtime, dest.ID}
+		if existing, taken := ls.recs[destKey]; taken {
+			// The live session already has a record. If it describes the
+			// SAME run, this orphan is a duplicate and can go; otherwise
+			// keep it — the destination's record belongs to a different
+			// run (a recycled id retain will drop on a later listing) and
+			// must not be overwritten with this one's labels.
+			if existing.StartedAt != nil && existing.StartedAt.Equal(*r.StartedAt) {
+				delete(ls.recs, labelKey{runtime, r.ID})
+				dropped++
+				changed = true
+			}
+			continue
+		}
+		delete(ls.recs, labelKey{runtime, r.ID})
+		r.ID = dest.ID
+		ls.recs[destKey] = r
+		changed = true
+	}
+
+	if dropped > 0 {
+		log.Printf("labels: retain dropped %d of %d record(s) for runtime %q", dropped, total, runtime)
 	}
 	if changed {
 		ls.saveLocked()
