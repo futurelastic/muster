@@ -218,8 +218,8 @@ Optional filters: `machine`, `status`, `agent`, `cwdPrefix`.
       "attach": {
         "kind": "multiplexer",
         "target": "alpha💬",
-        "command": ["/opt/homebrew/bin/tmux", "attach-session", "-t", "alpha💬"],
-        "readOnly": ["/opt/homebrew/bin/tmux", "attach-session", "-r", "-t", "alpha💬"],
+        "command": ["/opt/homebrew/bin/tmux", "-L", "muster-1a2b3c4d", "attach-session", "-t", "alpha💬"],
+        "readOnly": ["/opt/homebrew/bin/tmux", "-L", "muster-1a2b3c4d", "attach-session", "-r", "-t", "alpha💬"],
         "shared": true
       },
       "conversation": {
@@ -1816,10 +1816,15 @@ The service will not attach anything for you — attaching gives a terminal to a
 session carries a hint:
 
 ```json
-"command":  ["/opt/homebrew/bin/tmux", "attach-session", "-t", "alpha💬"],
-"readOnly": ["/opt/homebrew/bin/tmux", "attach-session", "-r", "-t", "alpha💬"],
+"command":  ["/opt/homebrew/bin/tmux", "-L", "muster-1a2b3c4d", "attach-session", "-t", "alpha💬"],
+"readOnly": ["/opt/homebrew/bin/tmux", "-L", "muster-1a2b3c4d", "attach-session", "-r", "-t", "alpha💬"],
 "shared": true
 ```
+
+The `-L` names the multiplexer server the service runs its sessions on (muster
+#545). It is not the default one, so a bare `attach` or `ls` by hand does not
+find them: run the argv as given. A session started before the service moved to
+its own server has no `-L`, because it is still on the default one.
 
 - It is **argv**, not a shell string. Session ids contain emoji and spaces.
 - It runs **on that session's machine**. Compare `session.machine` against the

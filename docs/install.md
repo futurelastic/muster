@@ -554,6 +554,31 @@ order of this page and the order of its output are the same.
      "unsafe_server_context"`) and `GET /v1/health` shows `serverContext` for both
      the service and the running server; `FLEET_TMUX_ALLOW_DESKTOP_SERVER=1` is the
      explicit override;
+   - the sessions run on a multiplexer server **of their own**, named
+     `muster-` plus eight hex digits of the absolute `FLEET_STATE_DIR` (two services on
+     one machine never share one; `FLEET_TMUX_SERVER=<name>` overrides it, and
+     `FLEET_TMUX_SERVER=default` keeps the multiplexer's default server). Every
+     invocation the service makes names it (`-L <name>`), and the process started in
+     a pane does not inherit `TMUX` or `TMUX_PANE` (muster #545). Both halves are
+     needed: with only the first, a bare `kill-server` in a pane follows `$TMUX`
+     to the service's server and ends every session; with only the second it falls
+     back to the default server, which would still be the service's. What changes:
+     - **By hand**, a bare `attach -t <name>` or `ls` on the default server no
+       longer finds the sessions. Use the `attach` argv the API returns (it carries
+       `-L <name>`), or `-L <name> ls` and `-L <name> attach -t <name>`.
+     - **Inside a session**, `$TMUX` and `$TMUX_PANE` are unset when the agent starts
+       (the login shell's startup files still see them, and run first). A program
+       that read them to detect "I am in a multiplexer" now reads "no"; a status line
+       or hook that ran the multiplexer bare no longer reaches the service's server,
+       which is the point. Nothing in this service reads them.
+     - **Updating over running sessions**: sessions started before the update are on
+       the default server and stay there; the service lists, reads and sends to them
+       as before (their pane ids show as `%dN` internally, never in the API), and
+       gives up reading the default server the first time it is found empty. New
+       sessions go to the named server. Until the last old session ends, a bare
+       `kill-server` run from inside an *old* session still ends the old ones: they
+       were started with the address in their environment, and a restart cannot take
+       it back out.
    - the default runtime offers a sandbox for the agent it starts (muster #345) on a
      host where the agent CLI was measured to start and authenticate inside the
      profile — `GET /v1/runtimes` shows `sandbox` there, or `sandboxUnavailable`

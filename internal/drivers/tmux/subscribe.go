@@ -277,7 +277,7 @@ func ctlAttachArgs(session string) []string {
 }
 
 func dialReal(ctx context.Context, bin, session string) (ctlConn, error) {
-	cmd := exec.Command(bin, ctlAttachArgs(session)...)
+	cmd := exec.Command(bin, serverArgv(dialServerOf(ctx), ctlAttachArgs(session))...)
 
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -497,7 +497,7 @@ func (d *Driver) Subscribe(ctx context.Context, req fleet.Request, filter driver
 
 	// The lifecycle client: attached to an arbitrary session, listened to
 	// for fleet-wide session appearance and disappearance.
-	life, err := d.dial(streamCtx, d.bin, rows[0].session)
+	life, err := d.dial(d.dialCtx(streamCtx, rows[0].session), d.bin, rows[0].session)
 	if err != nil {
 		cancel()
 		return nil, fmt.Errorf("subscribe: opening lifecycle client: %w", err)
@@ -549,7 +549,7 @@ func (d *Driver) Subscribe(ctx context.Context, req fleet.Request, filter driver
 				len(rows), maxContentClients)
 			break
 		}
-		conn, err := d.dial(streamCtx, d.bin, r.session)
+		conn, err := d.dial(d.dialCtx(streamCtx, r.session), d.bin, r.session)
 		if err != nil {
 			continue // a session that vanished between enumerate and dial
 		}
@@ -681,7 +681,7 @@ func (s *eventStream) reattachLifecycle(ctx context.Context) (ctlConn, error) {
 		cancel()
 		if err == nil {
 			for _, r := range rows {
-				if conn, derr := s.d.dial(ctx, s.d.bin, r.session); derr == nil {
+				if conn, derr := s.d.dial(s.d.dialCtx(ctx, r.session), s.d.bin, r.session); derr == nil {
 					return conn, nil
 				}
 			}
@@ -1133,7 +1133,7 @@ func (s *eventStream) attachContent(ctx context.Context, sess fleet.Session) {
 	if len(s.conns) >= maxContentClients+1 {
 		return
 	}
-	conn, err := s.d.dial(ctx, s.d.bin, sess.ID)
+	conn, err := s.d.dial(s.d.dialCtx(ctx, sess.ID), s.d.bin, sess.ID)
 	if err != nil {
 		return
 	}

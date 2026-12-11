@@ -2,6 +2,7 @@ package tmux
 
 import (
 	"context"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -335,7 +336,11 @@ func TestRemoteControlIsOnUnlessExplicitlyRefused(t *testing.T) {
 func TestBareExecIsAvailableAndNotTheDefault(t *testing.T) {
 	f := twoSessions()
 	_, argv := createWith(t, f, fleet.SessionSpec{Name: "x", Cwd: "/work/x"}, WithBareExec())
-	if got := agentArgv(argv); len(got) == 0 || got[0] != "claude" {
+	// Run directly, with no login shell: only env stands in front of it, to take
+	// the multiplexer's address out of its environment (#545).
+	got := agentArgv(argv)
+	want := []string{"env", "-u", "TMUX", "-u", "TMUX_PANE", "--", "claude"}
+	if len(got) < len(want) || !reflect.DeepEqual(got[:len(want)], want) {
 		t.Errorf("with bare exec the agent must be run directly, got %v", got)
 	}
 }

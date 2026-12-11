@@ -1,8 +1,12 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"path/filepath"
 	"runtime"
+	"strings"
 
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/drivers/opencode"
@@ -119,4 +123,28 @@ func compatRefusal(goos string) string {
 			"terminal driver on Windows (" + adr303 + "). Run it from the Linux build inside WSL."
 	}
 	return ""
+}
+
+// tmuxServerName is the multiplexer server the tmux runtime's sessions run on
+// (muster #545). An explicit name wins; "default" is the multiplexer's own
+// default server (the empty name). Otherwise it is derived from the state
+// directory, which is what tells two services on one machine apart: the same
+// directory is always the same server, and two directories never are.
+func tmuxServerName(stateDir, override string) string {
+	switch o := strings.TrimSpace(override); o {
+	case "":
+	case "default":
+		return ""
+	default:
+		return o
+	}
+	if stateDir == "" {
+		return "muster"
+	}
+	abs, err := filepath.Abs(stateDir)
+	if err != nil {
+		abs = stateDir
+	}
+	sum := sha256.Sum256([]byte(filepath.Clean(abs)))
+	return "muster-" + hex.EncodeToString(sum[:4])
 }

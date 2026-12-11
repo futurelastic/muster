@@ -34,6 +34,26 @@ git grep -nEi '<internal hostnames>|<internal path prefix>' HEAD -- .   # must p
 The concrete vocabulary that check needs is machine-local and deliberately not
 in this file — see the working notes that never leave the machine.
 
+## Starting a scratch multiplexer server for a test
+
+An agent running inside one of this service's sessions must never reach the
+service's own server (#545). A test or an experiment that needs a throwaway
+multiplexer server starts it the way the compat harness does
+(`internal/drivers/tmux/compat_harness.go`): `env -i` **and** `-L <a name of its
+own>` (or `-S <a socket of its own>`), for example
+
+```sh
+env -i HOME="$HOME" PATH="$PATH" TMUX_TMPDIR="$(mktemp -d)" tmux -L scratch new-session -d -s probe
+```
+
+Never with `TMUX_TMPDIR` alone, and never from a shell that still has `$TMUX`
+set: a client given no `-L`/`-S` follows `$TMUX` before it looks at
+`TMUX_TMPDIR`, so a command that "was going to use the scratch directory" lands
+on the live server, and a bare `kill-server` there ended every session on a
+machine once. In Go, `server_integration_test.go` has a rig (`newServerRig`)
+that does this. The service's own server is named `muster-<8 hex>` (see
+`docs/install.md`); the sessions' processes get no `TMUX` or `TMUX_PANE`.
+
 ## Issues are this repo's notebook
 
 Findings get filed, not remembered. Twenty-odd issues here are measurements

@@ -348,9 +348,17 @@ type CommandBuilder func(spec fleet.SessionSpec, contextFile string) []string
 //
 // The zero value is not usable; use New.
 type Driver struct {
-	machine      fleet.MachineId
-	runtime      fleet.RuntimeId
-	bin          string
+	machine fleet.MachineId
+	runtime fleet.RuntimeId
+	bin     string
+	// server is the multiplexer server the sessions run on (`-L server`);
+	// empty is the default server. rawRun is the runner with no server
+	// argument, for the calls meant for the default server while sessions from
+	// before the move are still on it; def is what is known of that server
+	// (server.go, muster #545).
+	server       string
+	rawRun       execFunc
+	def          defaultServerState
 	deadline     time.Duration
 	captureLines int
 	// stallAfter is how long a `working` session's screen must hold still
@@ -1027,7 +1035,9 @@ func New(machine fleet.MachineId, opts ...Option) *Driver {
 	for _, o := range opts {
 		o(d)
 	}
+	d.installServerBase()
 	d.installCommandChannel()
+	d.installServerRoute()
 	if d.reuse != nil {
 		// muster #449: any input this driver sends to a pane drops that pane's
 		// reusable screen. One place, because input goes out from more than twenty.
@@ -1472,6 +1482,51 @@ func (d *Driver) enumerateScreensReusing(ctx context.Context) ([]paneRow, map[st
 // pane that has produced no output keep its last capture.
 func (d *Driver) enumerateWith(ctx context.Context, rereadUnread, reuseIdle bool) ([]paneRow, map[string]paneCapture, error) {
 	defer telemetry.Loop("tmux.enumerate")() // #555
+	if d.server == "" {
+		return d.enumerateServer(ctx, rereadUnread, reuseIdle)
+	}
+	// muster #545: the named server first, then the default server while it
+	// still holds sessions from before the move. A server with no session is a
+	// complete answer (a machine with none is an empty machine), so the default
+	// server is read until it answers that once, and never again.
+	rows, caps, err := d.enumerateServer(withServerTag(ctx, tagNamed), rereadUnread, reuseIdle)
+	if err != nil {
+		return nil, nil, err
+	}
+	if d.def.drained.Load() {
+		return rows, caps, nil
+	}
+	drows, dcaps, derr := d.enumerateServer(withServerTag(ctx, tagDefault), rereadUnread, reuseIdle)
+	if derr != nil {
+		return nil, nil, derr
+	}
+	if len(drows) == 0 {
+		d.def.drained.Store(true)
+		d.def.setNames(nil)
+		return rows, caps, nil
+	}
+	names := make(map[string]bool, len(drows))
+	for _, r := range drows {
+		names[r.session] = true
+	}
+	d.def.setNames(names)
+	if len(rows) == 0 {
+		return drows, dcaps, nil
+	}
+	rows = append(rows[:len(rows):len(rows)], drows...)
+	merged := make(map[string]paneCapture, len(caps)+len(dcaps))
+	for k, v := range caps {
+		merged[k] = v
+	}
+	for k, v := range dcaps {
+		merged[k] = v
+	}
+	return rows, merged, nil
+}
+
+// enumerateServer is enumerateWith for one server: the one the context is
+// tagged for, or the only one there is.
+func (d *Driver) enumerateServer(ctx context.Context, rereadUnread, reuseIdle bool) ([]paneRow, map[string]paneCapture, error) {
 	nonce := d.nonce()
 	sep := nonce + "F"
 	mark := nonce + "P"
@@ -1556,6 +1611,13 @@ func (d *Driver) enumerateWith(ctx context.Context, rereadUnread, reuseIdle bool
 	}
 	if len(rows) == 0 {
 		return nil, map[string]paneCapture{}, nil
+	}
+	if serverTagOf(ctx) == tagDefault {
+		// A pane id belongs to one server: qualify this one's before anything
+		// else keeps it (server.go).
+		for i := range rows {
+			rows[i].paneID = qualifyDefaultPane(rows[i].paneID)
+		}
 	}
 
 	// One invocation per CHUNK, N captures per chunk, nonce-delimited.
@@ -2746,6 +2808,7 @@ func (d *Driver) reassertNames(ctx context.Context, rows []paneRow, drift []name
 			d.counters.incr(counterIdentityReassertFailed)
 			continue
 		}
+		d.def.renamed(nd.live.session, nd.want)
 		d.mu.Lock()
 		if o, ok := d.observed[nd.live.session]; ok {
 			d.observed[nd.want] = o
@@ -5145,6 +5208,7 @@ func (d *Driver) Rename(ctx context.Context, req fleet.Request, ref fleet.Sessio
 	if _, err := d.run(ctx, d.bin, "rename-session", "-t", "="+ref.ID, to); err != nil {
 		return fleet.RenameAck{}, fmt.Errorf("rename: %w", err)
 	}
+	d.def.renamed(ref.ID, to)
 
 	// Carry the driver's own memory across, or the renamed session looks
 	// brand new: its `since` would reset and §12 would call it adopted.
@@ -5717,6 +5781,10 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	if !d.bareExec {
 		recordPath = d.envRecordPath()
 		argv = loginWrap(d.loginShell(), recordPath, envPath, string(spec.Cwd), argv)
+	} else {
+		// muster #545: no shell to unset the multiplexer's address, so the agent
+		// is started through env, which does (environment.go).
+		argv = append([]string{"env", "-u", "TMUX", "-u", "TMUX_PANE", "--"}, argv...)
 	}
 
 	// #47, point 5: seed this session's own working directory before the
@@ -8354,17 +8422,21 @@ func (d *Driver) loadDelivery() {
 // would be this service asserting a network topology it cannot see (§7.2).
 func (d *Driver) attachHint(session string) *fleet.AttachHint {
 	bin := d.attachBin()
+	// muster #545: the server the session is on. A session that is still on the
+	// default server (started before the move) has no -L; every other one does,
+	// and a bare `attach-session` would not find it.
+	srv := d.serverFor(session)
 	return &fleet.AttachHint{
 		Kind:   "multiplexer",
 		Target: session,
 		// -t takes the name verbatim; ids here routinely contain emoji and
 		// spaces, which is why this is argv and not a command string.
-		Command: []string{bin, "attach-session", "-t", session},
+		Command: append(append([]string{bin}, serverArgv(srv, nil)...), "attach-session", "-t", session),
 		// -r attaches read-only: the viewer sees the session and cannot type
 		// into it. This is the one a supervisor should offer for "watch",
 		// because the read-write attachment shares a real keyboard with
 		// whatever the agent is doing.
-		ReadOnly: []string{bin, "attach-session", "-r", "-t", session},
+		ReadOnly: append(append([]string{bin}, serverArgv(srv, nil)...), "attach-session", "-r", "-t", session),
 		// The multiplexer permits many concurrent clients on one session, so
 		// attaching never evicts anyone.
 		Shared: true,
