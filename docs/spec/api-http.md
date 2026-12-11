@@ -72,6 +72,12 @@ unless a case documents one. Two cases do today:
   are answered throughout; a call relayed to a peer is not held. Nothing in the
   request was wrong — ask again. See session-abstraction.md §12, *Serving while
   reconciling*.
+- `session-not-ready` on a `conflict` (muster #537) — an input to a session
+  created a moment ago, whose delivery lane is still waiting for the agent
+  process to come up after the service held the send for a bounded time (about
+  three seconds, less the caller's own deadline). `retryable: true`, with a
+  `Retry-After` header. Nothing was typed or enqueued on any path, so sending
+  again cannot deliver twice. The request was well formed — never `invalid`.
 - `runtime-unavailable` on an `unreachable` or an `unsupported` (muster #297)
   — a call named, or was routed to, a runtime the operator enabled and that has
   no working driver at this moment. See §3.1 for which kind carries it and why.

@@ -503,6 +503,15 @@ const (
 	// ended instead of unknown. No stranded record is kept for one.
 	counterSendEnded = "send.ended"
 
+	// counterSubmitRetried (#537) counts a submit keystroke the multiplexer
+	// refused and that was pressed once more; counterSendLaneNotReady counts a
+	// send refused retryable because the session's lane was still coming up
+	// after the bounded wait; counterSendLaneWaited counts a send that did wait
+	// for the lane and found it live.
+	counterSubmitRetried      = "send.submit_retried"
+	counterSendLaneNotReady   = "send.lane_not_ready"
+	counterSendLaneWaitedLive = "send.lane_waited_live"
+
 	// counterResumeConfirmedByTranscriptOnEmptyComposer counts
 	// resumeIfStranded finding the composer ALREADY EMPTY (not busy) for a
 	// session with a matching stranded record, and confirming — from that

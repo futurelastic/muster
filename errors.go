@@ -189,6 +189,13 @@ const ReasonRuntimeUnavailable = "runtime-unavailable"
 // Retry-After header says when. A call relayed to a peer is not held by this.
 const ReasonReconciling = "reconciling"
 
+// ReasonSessionNotReady marks the conflict (409, retryable) a send gets when the
+// session was created a moment ago and its delivery lane is still waiting for the
+// agent process to come up, after the service waited a bounded time for it
+// (api-http.md §2, muster #537). Nothing was written. The request was well
+// formed and the session exists: send again — the Retry-After header says when.
+const ReasonSessionNotReady = "session-not-ready"
+
 // ReasonUnsafeServerContext marks the unsupported (501, non-retryable) a
 // create returns when it would have to start the terminal-multiplexer server
 // from a macOS desktop (Aqua) context, or from one it cannot read (muster

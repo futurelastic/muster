@@ -56,7 +56,12 @@ const (
 	defaultAttachWait       = 10 * time.Second
 	defaultAttachWindow     = 2 * time.Minute
 	defaultAttachRetryEvery = 2 * time.Second
-	defaultLaneTick         = 30 * time.Second
+	// defaultReadyWait is how long a send holds for a lane that is still
+	// coming up (#537): long enough for the agent of a session created a
+	// moment ago to write its record, short enough to stay inside a caller's
+	// own deadline.
+	defaultReadyWait = 3 * time.Second
+	defaultLaneTick  = 30 * time.Second
 
 	// maxLaneKeyBytes bounds the opaque handle a module returns. It is stored,
 	// logged nowhere and put in no path; the bound only keeps a hostile or
@@ -114,6 +119,10 @@ type ModulesConfig struct {
 	// AttachRetryEvery paces it. LaneTick paces the background pass that
 	// re-attaches degraded lanes and closes lanes whose session is gone.
 	AttachWait, AttachWindow, AttachRetryEvery, LaneTick time.Duration
+
+	// ReadyWait is how long a send into a session whose lane is still coming
+	// up waits for it before it is refused as not ready (#537).
+	ReadyWait time.Duration
 
 	// Logf is the driver's logger; nil discards.
 	Logf func(format string, args ...any)
@@ -227,6 +236,9 @@ func (d *Driver) initModules() {
 	}
 	if h.cfg.LaneTick <= 0 {
 		h.cfg.LaneTick = defaultLaneTick
+	}
+	if h.cfg.ReadyWait <= 0 {
+		h.cfg.ReadyWait = defaultReadyWait
 	}
 	seen := map[string]bool{}
 	for _, n := range cfg.Enabled {
@@ -603,6 +615,69 @@ func (h *moduleHost) liveLane(id, name string) (module, laneKey string, c *modcl
 		return "", "", nil, why
 	}
 	return rec.Module, rec.LaneKey, h.clients[rec.Module], ""
+}
+
+// laneReadyPoll paces awaitLaneUp's look at the record.
+const laneReadyPoll = 25 * time.Millisecond
+
+// laneReadyReserve is held back from the caller's deadline so a send that was
+// not worth waiting for still has time to be answered.
+const laneReadyReserve = time.Second
+
+// awaitLaneUp holds a send for a lane that is coming up (#537). The first send
+// into a session created a moment earlier arrives while the attach poll that
+// create started is still waiting for the agent process: the lane reads
+// `prepared`, the send used to take the terminal path, and that path races the
+// agent's own start-up. Waiting on the poll's answer (not attaching a second
+// time: two attaches of one lane are the poll's to order) puts the first send on
+// the lane it was always going to have.
+//
+// It returns "" when the send should go on as it would have: no lane, a live
+// lane, or a lane nobody is attaching any more (the poll gave up, the module is
+// down, the lane was degraded) — those take the path they always took. A
+// non-empty answer says the lane is still coming up after the bounded wait; the
+// caller refuses the send as not ready, nothing written.
+func (h *moduleHost) awaitLaneUp(ctx context.Context, id string) string {
+	if h == nil {
+		return ""
+	}
+	wait := h.cfg.ReadyWait
+	if dl, ok := ctx.Deadline(); ok {
+		// Real time, like the poll it waits on.
+		if left := time.Until(dl) - laneReadyReserve; left < wait {
+			wait = left
+		}
+	}
+	end := time.Now().Add(wait)
+	waited := false
+	for {
+		h.mu.Lock()
+		rec := h.lanes[id]
+		coming := rec != nil && rec.Module != "" && rec.LaneKey != "" && !rec.Closing &&
+			!rec.Live && rec.attaching && (rec.State == "" || rec.State == laneStatePrepared || rec.State == laneStateConnecting)
+		live := rec != nil && h.usableLocked(rec) == ""
+		h.mu.Unlock()
+		switch {
+		case live:
+			if waited {
+				h.d.counters.incr(counterSendLaneWaitedLive)
+			}
+			return ""
+		case !coming:
+			return ""
+		case !time.Now().Before(end):
+			h.d.counters.incr(counterSendLaneNotReady)
+			return "the session's delivery lane is still waiting for its agent process to come up"
+		}
+		waited = true
+		select {
+		case <-ctx.Done():
+			return ""
+		case <-h.ctx.Done():
+			return ""
+		case <-time.After(laneReadyPoll):
+		}
+	}
 }
 
 // laneStallLimit is how many consecutive enqueued-but-never-started sends on an

@@ -203,3 +203,28 @@ func TestChannelStallLiveLinux(t *testing.T) {
 		t.Logf("note: no late reply was recorded (counters %v)", d.counters.Snapshot())
 	}
 }
+
+// #537: the submit keystroke into a pane of a session created a moment ago,
+// with the control clients attached, goes through. A pane that reads input
+// (`cat`) shows the keys arrived; an error here would carry the multiplexer's
+// own words now, not a bare "exit status 1".
+func TestSubmitIntoFreshPaneWithChannelLiveLinux(t *testing.T) {
+	r := newCmdLiveRig(t)
+	r.newSession("seed", "exec sleep 600")
+	d := New("h", WithBinary(r.wrapper), WithCommandChannel())
+	t.Cleanup(d.CloseCommandChannel)
+	r.waitChannel(d)
+	ctx := context.Background()
+	for i := 0; i < 5; i++ {
+		name := "fresh-" + strconv.Itoa(i)
+		r.newSession(name, "exec cat")
+		out, err := exec.Command(r.wrapper, "list-panes", "-t", name, "-F", "#{pane_id}").Output()
+		if err != nil {
+			t.Fatalf("list-panes: %v", err)
+		}
+		pane := strings.TrimSpace(string(out))
+		if _, err := d.submitKeys(ctx, pane); err != nil {
+			t.Fatalf("submit into the fresh pane of %s: %v", name, err)
+		}
+	}
+}

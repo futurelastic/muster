@@ -64,6 +64,7 @@
 package tmux
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -1066,9 +1067,62 @@ func (d *Driver) StateError() error { return d.idemErr }
 
 var _ driver.Driver = (*Driver)(nil)
 
-func runReal(ctx context.Context, name string, args ...string) ([]byte, error) {
-	return exec.CommandContext(ctx, name, args...).Output()
+// submitRetryPause is how long the submit keystroke waits before its one retry.
+const submitRetryPause = 150 * time.Millisecond
+
+// submitKeys presses the wake key and Enter in one call. A call the multiplexer
+// itself refused (it ran and exited non-zero) is repeated once after a short
+// pause, because the pane it was aimed at is demonstrably there a moment later
+// on the sends this was seen to fail on — the first send into a session created
+// a second before (muster #537) — and the keys are safe to press twice: a
+// failed call pressed nothing, and the wake key is a harmless trailing space. A
+// call that died on its own deadline or whose context ended is never repeated:
+// it may have delivered. The second answer is the one returned, with the
+// multiplexer's own words in it.
+func (d *Driver) submitKeys(ctx context.Context, paneID string) ([]byte, error) {
+	out, err := d.run(ctx, d.bin, "send-keys", "-t", paneID, "Space", "C-m")
+	var exitErr *exec.ExitError
+	if err == nil || ctx.Err() != nil || !errors.As(err, &exitErr) || !exitErr.Exited() {
+		return out, err
+	}
+	d.counters.incr(counterSubmitRetried)
+	select {
+	case <-ctx.Done():
+		return out, err
+	case <-time.After(submitRetryPause):
+	}
+	return d.run(ctx, d.bin, "send-keys", "-t", paneID, "Space", "C-m")
 }
+
+func runReal(ctx context.Context, name string, args ...string) ([]byte, error) {
+	out, err := exec.CommandContext(ctx, name, args...).Output()
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && len(bytes.TrimSpace(exitErr.Stderr)) > 0 {
+		return out, &stderrExitError{ExitError: exitErr}
+	}
+	return out, err
+}
+
+// maxStderrInError bounds the multiplexer's own words kept in an error string.
+const maxStderrInError = 200
+
+// stderrExitError is an *exec.ExitError whose message also says what the
+// multiplexer printed (muster #537). Output() fills ExitError.Stderr but the
+// bare error reads "exit status 1", which is all a log line or a receipt had of
+// a failed keystroke: the cause was in a buffer nothing printed. errors.As to
+// *exec.ExitError still works through the embedded pointer, so every reader of
+// Stderr (noServerRunning) is unchanged.
+type stderrExitError struct{ *exec.ExitError }
+
+func (e *stderrExitError) Error() string {
+	s := strings.Join(strings.Fields(string(e.Stderr)), " ")
+	if len(s) > maxStderrInError {
+		s = s[:maxStderrInError] + "..."
+	}
+	return e.ExitError.Error() + ": " + s
+}
+
+func (e *stderrExitError) Unwrap() error { return e.ExitError }
 
 // noServerRunning reports whether err is the multiplexer itself saying there
 // is no server to ask — as opposed to the invocation failing (muster#157).
@@ -3075,6 +3129,16 @@ func (d *Driver) send(ctx context.Context, req fleet.Request, ref fleet.SessionR
 	// been written when it hands the send back, so the built-in module below
 	// carries it — for `auto` only; a forced module route is refused instead.
 	if forced, ok := d.moduleRouteChoice(route, opts); ok {
+		// #537: a session created a moment ago has a lane that is still coming up.
+		// Hold for it (bounded) rather than take a terminal path that races the
+		// agent's start-up, and refuse as retryable if it is still not there. An
+		// earlier unconfirmed terminal copy of this text keeps its own rules below.
+		if forced == "" && !d.terminalUnconfirmed(ref.ID, labelled) {
+			if why := d.mods.awaitLaneUp(ctx, ref.ID); why != "" {
+				note.path("the session's lane was still coming up")
+				return fleet.DeliveryReceipt{}, fmt.Errorf("%s; nothing was written, send again in a moment: %w", why, driver.ErrSessionNotReady)
+			}
+		}
 		if receipt, handled := d.sendViaModule(ctx, req, ref, text, labelled, opts, forced, pinned, note); handled {
 			return receipt, nil
 		}
@@ -3851,7 +3915,7 @@ func (d *Driver) deliverViaPane(ctx context.Context, ref fleet.SessionRef, text 
 			Reason:  d.withRestartNoteReason(ref.ID, preSubmitReason(v, false)),
 		}, nil
 	}
-	if _, err := d.run(ctx, d.bin, "send-keys", "-t", target.paneID, "Space", "C-m"); err != nil {
+	if _, err := d.submitKeys(ctx, target.paneID); err != nil {
 		// #192: the paste was CONFIRMED in the composer just above, so a
 		// keystroke that fails outright leaves this delivery's text sitting
 		// there, unsent as far as this driver can tell (a call that died on its

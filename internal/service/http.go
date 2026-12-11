@@ -618,6 +618,13 @@ func writeDriverError(w http.ResponseWriter, machine fleet.MachineId, deadline t
 		// §5.4: the caller's belief and the world disagree. Well-formed
 		// request, conflicting state — 409, not 400.
 		writeError(w, &fleet.Error{Kind: fleet.ErrorConflict, Message: err.Error(), Machine: machine})
+	case errors.Is(err, driver.ErrSessionNotReady):
+		// #537: the session exists and will take the message once its lane is up.
+		// Well-formed request, state that is about to change — a retryable 409,
+		// never the 400 a caller reads as final.
+		w.Header().Set("Retry-After", strconv.Itoa(retryAfterSeconds))
+		writeError(w, &fleet.Error{Kind: fleet.ErrorConflict, Message: err.Error(), Machine: machine,
+			Reason: fleet.ReasonSessionNotReady, Retryable: true})
 	case isUnsupported(err):
 		writeError(w, &fleet.Error{Kind: fleet.ErrorUnsupported, Message: err.Error(), Machine: machine})
 	case isDeadlineExceeded(err) || isCancelled(err):
