@@ -1,0 +1,11 @@
+{
+  "name": "hook-flagged-write-permission",
+  "for": "The write-permission dialog Claude Code raises when a hook flags a file write: the two options Yes and No, then a row saying how much of the preview above is cut off and why the dialog was raised ('↑ N more lines · flagged by a hook'), then the footer 'Tab to amend · ctrl+x ctrl+k twice to stop background agents · Esc to cancel'. The overflow row stands between the last option and the footer, and the parser counted it as a row of the dialog's own between them, so the footer no longer read as directly under the run and the whole dialog was dropped: state.prompt was null, status unknown, respond refused, and the session sat held until someone answered at the terminal. This case pins that the row is read as chrome, that the prompt carries both options with the first highlighted, and that the footer's 'Tab to amend' together with a Yes-first, No-last option set names it a tool permission. See TestHookFlaggedWriteDialogIsAToolPermission.",
+  "source": "#544",
+  "redactedFrom": "real capture of the dialog's bottom rows, redacted by hand to what RedactCapture keeps (the rule rows, the two option labels, the overflow row and the footer); every other row is the placeholder. The preview rows above the question are not reproduced, only their count of placeholders.",
+  "alive": true,
+  "observations": [
+    { "afterSeconds": 0, "young": false, "want": "waiting_input", "wantKind": "tool-permission", "wantOptions": ["Yes", "No"], "wantFreeText": false },
+    { "afterSeconds": 30, "young": false, "want": "waiting_input", "wantKind": "tool-permission", "wantOptions": ["Yes", "No"] }
+  ]
+}

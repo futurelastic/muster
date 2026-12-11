@@ -58,6 +58,12 @@ var catalogue = []Spec{
 		ReliedOn: []string{"internal/drivers/tmux/usagerecord.go#usageEntry"},
 	},
 	{
+		ID:       "F-DIALOG",
+		Gate:     GateWarn,
+		Asserts:  "The candidate still contains the reason the runtime prints on the overflow row of a write-permission dialog a hook flagged, which the classifier needs to read past that row to the dialog's footer. Static text only: no probe can make a hook flag a write, and the footer's own words are composed at run time and cannot be searched.",
+		ReliedOn: []string{"internal/drivers/tmux/classify.go#isDialogOverflowNotice"},
+	},
+	{
 		ID:       "F-MODE",
 		Gate:     GateWarn,
 		Asserts:  "The driver reads the permission mode a live session shows: a session started in the default mode reads as default and one started in bypass-permissions mode reads as bypass, and the candidate still contains the wording of the accept-edits, plan and auto indicator rows. The other three modes cannot be entered without pressing keys in a session other checks share, so their wording is checked statically.",

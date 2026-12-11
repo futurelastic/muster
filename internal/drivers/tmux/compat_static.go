@@ -264,6 +264,14 @@ var compatStaticMarkers = map[string][]string{
 	// against. The record is written by a live turn, which a check never has, so
 	// this is wording only.
 	"F-USAGE": {"input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "issidechain"},
+	// isDialogOverflowNotice (#544): the reason the runtime prints after the
+	// count on the row a hook-flagged write dialog paints between its options
+	// and its footer. Measured present as a literal in the runtime binary the
+	// reader was built against. The row's own words ("more lines") and the
+	// footer's ("tab to amend", composed at run time) are not searched: the
+	// first is common wording and the second is not a literal. No probe can
+	// make a hook flag a write, so this is wording only.
+	"F-DIALOG": {"flagged by a hook"},
 	// acceptanceScreen: two options, one containing `accept`, one `exit` or `no,`.
 	// F-BYPASS reads these only when the screen itself cannot be produced.
 	"F-BYPASS": {"yes, i accept", "no, exit"},
@@ -365,7 +373,7 @@ func (h *compatHarness) addStatic(s *compat.Suite) {
 			return nil
 		},
 	})
-	for _, id := range []string{"F-LIMIT", "F-APIERR", "H-RC", "H-RCREC", "F-FEEDBACK", "F-USAGE"} {
+	for _, id := range []string{"F-LIMIT", "F-APIERR", "H-RC", "H-RCREC", "F-FEEDBACK", "F-USAGE", "F-DIALOG"} {
 		id := id
 		s.Checks = append(s.Checks, compat.Check{
 			ID: id, Probes: []string{probe},
