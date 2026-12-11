@@ -796,9 +796,15 @@ func (s *Service) listSessions(ctx context.Context, req fleet.Request, scope Sco
 		listedAt := time.Now()
 		its, srcs := s.callList(ctx, req, s.self, d, filter, callerDeadline)
 		// Only a complete, unfiltered answer may prune: anything narrower
-		// proves nothing about which sessions are gone (§5.7).
+		// proves nothing about which sessions are gone (§5.7). Neither does a
+		// complete answer taken while the service is still reconciling at
+		// startup (muster #547): the listeners open before the reconcile
+		// finishes (#508), so a read in that window can see the runtime before
+		// it has re-observed every session, and pruning then drops durable
+		// labels for sessions that never went away. The first complete read
+		// after the window closes prunes as usual.
 		complete := filter.IsZero() && allSourcesOK(srcs)
-		if complete {
+		if reconciling, _ := s.Reconciling(); complete && !reconciling {
 			s.labels.retain(rt, its, listedAt)
 		}
 		// muster #235: a driver capable of it already removed these
