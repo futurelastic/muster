@@ -1995,6 +1995,12 @@ func handleSendInput(svc *Service) http.HandlerFunc {
 			return
 		}
 		svc.inputAudit.finish(auditID, string(receipt.Outcome))
+		// #551: §3.3 requires a refusal to answer 200, so the mutation audit's
+		// status-derived outcome would read `performed` for text that never
+		// reached the composer. The receipt is the fact; say so in the audit.
+		if receipt.Outcome == fleet.OutcomeRefused {
+			noteAuditOutcome(w, string(receipt.Outcome))
+		}
 		// api-http.md §3.3: a refusal is 200, not an HTTP error — this is
 		// the same 200 whether Outcome is submitted, queued, refused, or
 		// unknown.
@@ -2128,6 +2134,11 @@ func handleRespond(svc *Service) http.HandlerFunc {
 		if err != nil {
 			writeDriverError(w, machine, deadline, err)
 			return
+		}
+		// #551: a respond that typed nothing is a refusal answered 200 (§3.3);
+		// record the receipt's outcome rather than the status's.
+		if receipt.Outcome == fleet.OutcomeRefused {
+			noteAuditOutcome(w, string(receipt.Outcome))
 		}
 		writeJSON(w, http.StatusOK, receipt)
 	}
