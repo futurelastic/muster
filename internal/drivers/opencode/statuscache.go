@@ -87,6 +87,14 @@ type statusCache struct {
 	status readCell[statusMap]
 	asks   readCell[[]wirePermissionAsk]
 	idle   map[string]*idleMemo
+
+	// lastStatus and lastAt are the most recent status read that succeeded,
+	// kept even when the cache drops it or its window expires. A listing that
+	// cannot get an answer may still report what it last knew (muster #549);
+	// only a listing does this, and only when its budget ran out — an answered
+	// failure stays a failure (§5.7).
+	lastStatus statusMap
+	lastAt     time.Time
 }
 
 // readCell is one kept read of one server, with the read in flight for it.
@@ -107,6 +115,21 @@ type readFlight[T any] struct {
 func (c *readCell[T]) reset() {
 	var zero T
 	c.have, c.val, c.flight = false, zero, nil
+}
+
+// keepLast records a status read that succeeded, whatever the cache's windows
+// say. at is the driver's clock, not the wall clock.
+func (c *statusCache) keepLast(m statusMap, at time.Time) {
+	c.mu.Lock()
+	c.lastStatus, c.lastAt = m, at
+	c.mu.Unlock()
+}
+
+// last is the most recent status read that succeeded. ok is false until one has.
+func (c *statusCache) last() (statusMap, time.Time, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.lastStatus, c.lastAt, c.lastStatus != nil
 }
 
 // idleMemo is what confirming one idle session read: the session's own record, the
@@ -217,6 +240,14 @@ func (d *Driver) noAnswer(err error) error {
 // every caller waiting on the same read. Each caller still honours its own context
 // while it waits.
 func readThrough[T any](ctx context.Context, d *Driver, srv *server, cell func(*statusCache) *readCell[T], fetch func(context.Context) (T, error)) (T, error) {
+	v, err, _ := readThroughWait(ctx, d, srv, cell, fetch)
+	return v, err
+}
+
+// readThroughWait is readThrough plus whether the caller's own context ended the
+// wait before the shared read did. That is a "no answer yet", not a read that
+// failed: the read is still in flight for whoever comes next.
+func readThroughWait[T any](ctx context.Context, d *Driver, srv *server, cell func(*statusCache) *readCell[T], fetch func(context.Context) (T, error)) (T, error, bool) {
 	c := &srv.status
 	now := d.now()
 	c.mu.Lock()
@@ -224,7 +255,7 @@ func readThrough[T any](ctx context.Context, d *Driver, srv *server, cell func(*
 	if ttl := c.ttlLocked(d.statusTTL); cl.have && ttl > 0 && now.Sub(cl.at) < ttl {
 		v := cl.val
 		c.mu.Unlock()
-		return v, nil
+		return v, nil, false
 	}
 	f := cl.flight
 	if f == nil {
@@ -253,21 +284,52 @@ func readThrough[T any](ctx context.Context, d *Driver, srv *server, cell func(*
 
 	select {
 	case <-f.done:
-		return f.val, f.err
+		return f.val, f.err, false
 	case <-ctx.Done():
 		var zero T
-		return zero, d.noAnswer(ctx.Err())
+		return zero, d.noAnswer(ctx.Err()), true
 	}
 }
 
 // statusOf is GET /session/status for srv, shared (see the package notes above).
 // The map is shared too: a caller reads it and never writes to it.
 func (d *Driver) statusOf(ctx context.Context, srv *server) (statusMap, error) {
-	return readThrough(ctx, d, srv,
+	m, err, _ := d.statusRead(ctx, srv)
+	return m, err
+}
+
+// statusForListing is statusOf for one server of a listing (muster #549). When the
+// listing's own budget ends before the shared read answers, it returns the last
+// status read that succeeded and when it was read, so the listing can report what
+// it knew instead of waiting out the driver's whole deadline for one busy server.
+//
+// parent is the request's context: if IT ended, the caller or the request deadline
+// gave up, and the listing answers that as an error rather than inventing a stale
+// success. A read the runtime answered with an error is returned as that error:
+// only the listing's own budget running out falls back (§5.7).
+func (d *Driver) statusForListing(ctx, parent context.Context, srv *server) (statusMap, time.Time, bool, error) {
+	m, err, waited := d.statusRead(ctx, srv)
+	if !waited || parent.Err() != nil {
+		return m, time.Time{}, false, err
+	}
+	if last, at, ok := srv.status.last(); ok {
+		return last, at, true, nil
+	}
+	return m, time.Time{}, false, err
+}
+
+func (d *Driver) statusRead(ctx context.Context, srv *server) (statusMap, error, bool) {
+	return readThroughWait(ctx, d, srv,
 		func(c *statusCache) *readCell[statusMap] { return &c.status },
 		func(ctx context.Context) (statusMap, error) {
 			var m statusMap
 			err := d.do(ctx, srv, "GET", "/session/status", nil, &m)
+			if err == nil {
+				// The last successful observation outlives the cache's window
+				// and its drops (muster #549). A read that raced a drop is still
+				// a true observation, so it is kept here regardless of gen.
+				srv.status.keepLast(m, d.now())
+			}
 			return m, err
 		})
 }

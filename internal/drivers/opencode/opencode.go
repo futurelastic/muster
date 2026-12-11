@@ -208,6 +208,12 @@ const (
 	defaultDeadlineMs = 30000
 	readyPollInterval = 100 * time.Millisecond
 
+	// defaultListBudget is how long one List waits for one server's status
+	// before it answers from the last state it read (muster #549). It is much
+	// shorter than defaultDeadlineMs: a listing fans out over every server, so
+	// one busy server must not spend the whole request's deadline.
+	defaultListBudget = 5 * time.Second
+
 	// How long a create waits for the runtime's model list to settle before it
 	// refuses a model the first answer did not list, and how often it asks again
 	// meanwhile (muster #384; catalog.go says why). With readyTimeout this stays
@@ -262,6 +268,9 @@ type Driver struct {
 	runtime  fleet.RuntimeId
 	bin      string
 	deadline time.Duration
+	// listBudget bounds one List's wait for one server's status (muster #549);
+	// it is shorter than deadline, and a test may shorten it further.
+	listBudget time.Duration
 	// probeTimeout bounds the startup `--version` probe (WithProbeTimeout).
 	probeTimeout time.Duration
 	now          func() time.Time
@@ -708,6 +717,20 @@ func WithDeadline(ms int64) Option {
 	}
 }
 
+// WithListBudget bounds how long one List waits for one server's status before
+// it answers from the last state it read and marks that server's source
+// degraded (muster #549). It is deliberately shorter than WithDeadline: a
+// listing fans out over every server, and one busy server must not consume the
+// whole request's deadline. Non-positive values are ignored, so the default
+// (5s) stands.
+func WithListBudget(d time.Duration) Option {
+	return func(x *Driver) {
+		if d > 0 {
+			x.listBudget = d
+		}
+	}
+}
+
 // WithProbeTimeout bounds the `--version` probe New runs (muster #297). A
 // non-positive value is ignored, like WithDeadline: the default (5s) stands.
 // The service retries a probe that timed out with a longer bound — a binary
@@ -780,6 +803,7 @@ func New(ctx context.Context, machine fleet.MachineId, opts ...Option) (*Driver,
 		runtime:      DefaultRuntime,
 		bin:          defaultBin,
 		deadline:     defaultDeadlineMs * time.Millisecond,
+		listBudget:   defaultListBudget,
 		probeTimeout: defaultProbeTimeout,
 		now:          time.Now,
 		username:     defaultUsername,
@@ -1095,6 +1119,16 @@ func (d *Driver) bounded(ctx context.Context) (context.Context, context.CancelFu
 		return context.WithCancel(ctx)
 	}
 	return context.WithDeadline(ctx, own)
+}
+
+// listWait is the budget a listing gives one server's status read (muster
+// #549). A zero-value Driver (a test literal) gets the default rather than no
+// bound at all.
+func (d *Driver) listWait() time.Duration {
+	if d.listBudget > 0 {
+		return d.listBudget
+	}
+	return defaultListBudget
 }
 
 // matchesFilter is the same predicate the tmux driver applies — kept

@@ -1317,6 +1317,14 @@ func (d *Driver) List(ctx context.Context, req fleet.Request, filter driver.List
 		moved string
 		// ids are the sessions of the server this listing is about (muster #426).
 		ids []string
+		// budget bounds every read this listing makes of the server, so one busy
+		// server cannot spend the whole request deadline (muster #549).
+		budget context.Context
+		cancel context.CancelFunc
+		// stale is set when the status read missed its budget and r.statuses is
+		// the last state this driver successfully read, at staleAt.
+		stale   bool
+		staleAt time.Time
 	}
 	reads := make(map[*server]*statusRead)
 	for id, info := range known {
@@ -1335,24 +1343,46 @@ func (d *Driver) List(ctx context.Context, req fleet.Request, filter driver.List
 		if d.phaseOf(srv) != phaseRunning {
 			continue // exited, or parked (muster #421): nothing to ask
 		}
+		r.budget, r.cancel = context.WithTimeout(ctx, d.listWait())
 		wg.Add(1)
 		go func(srv *server, r *statusRead) {
 			defer wg.Done()
-			r.statuses, r.err = d.statusOf(ctx, srv)
+			r.statuses, r.staleAt, r.stale, r.err = d.statusForListing(r.budget, ctx, srv)
+			if r.stale {
+				// The map is last known, not current: nothing in it may be
+				// observed as today's state (muster #549).
+				return
+			}
 			if r.err != nil && answeredWithAnError(r.err) {
 				r.moved = d.cwdMoved(srv) // muster #474: one path resolution, next to a failed request
 			}
 			if r.err == nil && filter.ID == "" {
-				d.readFinishedTurns(ctx, srv, r.ids, r.statuses)
+				d.readFinishedTurns(r.budget, srv, r.ids, r.statuses)
 			}
 		}(srv, r)
 	}
 	wg.Wait()
+	defer func() {
+		for _, r := range reads {
+			if r.cancel != nil {
+				r.cancel()
+			}
+		}
+	}()
 
 	out := make([]fleet.Session, 0, len(known))
 	var firstErr error
 	for id, info := range known {
-		r := reads[info.srv]
+		var r *statusRead
+		if info.srv != nil {
+			r = reads[info.srv]
+		}
+		// Every read about this session's server stops at the listing's budget,
+		// not the driver's deadline (muster #549).
+		readCtx := ctx
+		if r != nil && r.budget != nil {
+			readCtx = r.budget
+		}
 		var st fleet.SessionState
 		// live: the session's runtime is up and its status read succeeded, so a
 		// by-id read can ask it for the pins' evidence (muster #437).
@@ -1366,6 +1396,22 @@ func (d *Driver) List(ctx context.Context, req fleet.Request, filter driver.List
 			st = d.wedgedState(info.srv) // muster #513: being replaced
 		case d.phaseOf(info.srv) == phaseExited:
 			st = fleet.InferredState(fleet.StatusDead, d.exitedEvidence(info.srv), nil)
+		case r.stale:
+			// The server did not answer within the listing's budget, so this is
+			// the last state a read actually observed — served so one busy
+			// server does not stall the list, and marked inferred and degraded
+			// so no caller takes it for a fresh answer (muster #549, §5.7).
+			if firstErr == nil {
+				firstErr = fmt.Errorf("no status answer within the listing's %s budget; reporting the last state read", d.listWait())
+			}
+			sourceStatus = fleet.SourceDegraded
+			ws, present := r.statuses[id]
+			st = classify(present, ws)
+			st.Confidence = fleet.ConfidenceInferred
+			st.Evidence = staleStatusEvidence(d.now().Sub(r.staleAt), d.listWait(), present)
+			if !present {
+				st.LastTurn = d.recordedTurn(id)
+			}
 		case r.err != nil:
 			// Session identity is known (this driver's own cache); which of
 			// them are busy is not. Degraded, not unreachable — this machine
@@ -1389,7 +1435,7 @@ func (d *Driver) List(ctx context.Context, req fleet.Request, filter driver.List
 			if present {
 				// One extra read per BUSY session, never per idle one: a
 				// parked ask must not show as working in a listing either (#283).
-				st = d.withPermission(ctx, info.srv, id, st)
+				st = d.withPermission(readCtx, info.srv, id, st)
 				if (st.Status == fleet.StatusWorking || st.Status == fleet.StatusWaitingInput) && !info.turn.seenWorking {
 					d.sawWorking(id) // muster #426: the last turn is no longer the newest
 				}
@@ -1400,7 +1446,7 @@ func (d *Driver) List(ctx context.Context, req fleet.Request, filter driver.List
 				// runtime's newest message to say so; a read about ONE session
 				// can afford the same single request.
 				if filter.ID != "" {
-					res := d.turnVerdict(ctx, info.srv, id)
+					res := d.turnVerdict(readCtx, info.srv, id)
 					d.noteTurn(id, info.turn.gen, res, false) // muster #426
 					st.LastTurn = res.turn
 					if st.LastTurn == nil {
@@ -1431,7 +1477,7 @@ func (d *Driver) List(ctx context.Context, req fleet.Request, filter driver.List
 		startedAt := info.startedAt
 		// muster #437: the pins and the observed model, which only a create and a
 		// repeat of it used to report. One request, for one session read by id.
-		pins, model := d.pinsOfRead(ctx, info, id, filter.ID != "", live)
+		pins, model := d.pinsOfRead(readCtx, info, id, filter.ID != "", live)
 		sess := fleet.Session{
 			SessionRef: fleet.SessionRef{Machine: d.machine, ID: id, Name: info.name},
 			StartedAt:  &startedAt,
@@ -1454,4 +1500,21 @@ func (d *Driver) List(ctx context.Context, req fleet.Request, filter driver.List
 		src.Error = firstErr.Error()
 	}
 	return fleet.NewCollection(out, []fleet.SourceStatus{src})
+}
+
+// staleStatusEvidence words a row a listing served from the last state it read
+// when a fresh read missed the listing's budget (muster #549). Whether the row
+// is busy or idle, it must not read as current: the age says how old the answer
+// is, and the absent case says what a missing key does and does not mean.
+func staleStatusEvidence(age, budget time.Duration, present bool) string {
+	if age < 0 {
+		age = 0
+	}
+	if present {
+		return fmt.Sprintf("last known state, read %s before this listing; a fresh read did not answer within %s",
+			age.Round(time.Millisecond), budget)
+	}
+	return fmt.Sprintf("last known state, read %s before this listing; a fresh read did not answer within %s, "+
+		"so its absence from that map is not evidence the session is idle now",
+		age.Round(time.Millisecond), budget)
 }
