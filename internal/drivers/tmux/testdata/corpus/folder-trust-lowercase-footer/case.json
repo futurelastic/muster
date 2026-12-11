@@ -2,7 +2,7 @@
   "name": "folder-trust-lowercase-footer",
   "for": "The folder-trust question as Claude Code 2.1.345 paints it: the same unnumbered menu as folder-trust-unnumbered-menu (decline first, then 'Yes, I trust this folder'), but under the lower-case footer 'enter to confirm · esc to cancel'. The driver matched the footer's words case-sensitively, so on 2.1.345 this screen read unknown: state.prompt was null, respond refused with 'not waiting on a prompt', and a client answering through respond reported the session service as partial while the session sat on the dialog (muster#542). This case pins that the lower-case footer is recognised, the menu is read as unnumbered, and the prompt carries the folder-trust kind and nonce exactly as the capitalised capture does. See TestLowercaseTrustMenuIsReadLikeTheCapitalisedOne and TestLowercaseFootersDoNotHideAMenu.",
   "source": "#542",
-  "redactedFrom": "reconstructed, not captured: no raw 2.1.345 screen was available where this was written. It is the committed folder-trust-unnumbered-menu redaction with only the footer's capitalisation changed to 2.1.345's lower-case form, so it is evidence for the case-insensitive match and not a byte-for-byte capture of that release; a real 2.1.345 capture should replace it when one is available",
+  "redactedFrom": "real capture, redacted by corpus-redact from a fresh Claude Code 2.1.345 session, replacing the reconstructed screen #542 landed while no 2.1.345 capture existed",
   "alive": true,
   "observations": [
     { "afterSeconds": 0, "young": false, "want": "waiting_input", "wantKind": "folder-trust", "wantOptions": ["No, exit", "Yes, I trust this folder"], "wantFreeText": false },
