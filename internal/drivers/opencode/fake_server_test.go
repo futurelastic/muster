@@ -46,6 +46,10 @@ type fakeServer struct {
 	// before answering — a read that is in flight while the test does something
 	// else (muster #419).
 	statusHold chan struct{}
+	// createHold, when non-nil, makes POST /session wait until it is closed before
+	// creating anything — a create in flight while the test does something else
+	// (muster #549).
+	createHold chan struct{}
 	// createStatus, when set, makes POST /session answer that status with a body
 	// that names a directory and an address, as a runtime's own error text can
 	// (muster #477).
@@ -280,6 +284,17 @@ func (f *fakeServer) handle(w http.ResponseWriter, r *http.Request) {
 }
 
 func (f *fakeServer) handleCreate(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	hold := f.createHold
+	f.mu.Unlock()
+	if hold != nil {
+		select {
+		case <-hold:
+		case <-r.Context().Done():
+			return
+		}
+	}
+
 	var body map[string]any
 	_ = json.NewDecoder(r.Body).Decode(&body)
 

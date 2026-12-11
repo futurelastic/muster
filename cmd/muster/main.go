@@ -906,6 +906,10 @@ func main() {
 		if memLimitNote != "" {
 			log.Print("muster: " + memLimitNote)
 		}
+		listBudget, listBudgetNote := parseListBudget(os.Getenv("FLEET_OPENCODE_LIST_BUDGET"))
+		if listBudgetNote != "" {
+			log.Print("muster: " + listBudgetNote)
+		}
 		if cfgFile.operatorAgentsFile() != "" {
 			log.Printf("muster: opencode operator agents configured (#396)")
 		}
@@ -974,6 +978,13 @@ func main() {
 				// FLEET_STATE_DIR, and measures on Linux only.
 				if memLimit > 0 {
 					opts = append(opts, opencode.WithMemoryLimit(memLimit))
+				}
+				// muster #549: how long one listing waits for one server's status
+				// before answering from the last state it read. Unset keeps the
+				// driver's 5s bound, well inside the 30s deadline one busy server
+				// used to spend.
+				if listBudget > 0 {
+					opts = append(opts, opencode.WithListBudget(listBudget))
 				}
 				// muster #451: sessions whose provider policy permits openai get this
 				// machine's ChatGPT sign-in as an access token, and follow its renewals.
