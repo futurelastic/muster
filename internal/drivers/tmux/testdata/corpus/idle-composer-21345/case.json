@@ -1,0 +1,11 @@
+{
+  "name": "idle-composer-21345",
+  "for": "A real Claude Code 2.1.345 session sitting idle at its input prompt, captured at the release #542 was reported on. The screen has no spinner line, no dialog, an empty composer framed by two rules, and a status line below the composer ('⏸ manual mode on · ? for shortcuts'). #542 fixed only the confirm-menu footer case and did not look at this layout, so this case pins that the idle prompt on 2.1.345 is classified rather than left unknown: like every fresh prompt it is 'unknown' on the first look (ambNoSpinnerEmpty) and settles to 'idle' once the screen has held still past spinnerPaintGrace. If a future change makes the first look idle directly, the first 'want' should become 'idle' and the case stays.",
+  "source": "#548",
+  "redactedFrom": "real capture, redacted by corpus-redact from a fresh Claude Code 2.1.345 session driven to its idle input prompt (no dialog) under a PTY",
+  "alive": true,
+  "observations": [
+    { "afterSeconds": 0, "young": false, "want": "unknown" },
+    { "afterSeconds": 5, "young": false, "want": "idle" }
+  ]
+}
