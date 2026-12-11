@@ -46,16 +46,46 @@ import (
 // it had, and its first input starts it (parkedServerFor).
 //
 // Relaunches run concurrently, a few at a time: each waits for a server to answer.
+// After a slot has started a process it also waits resumeGap before taking the next
+// session (WithResumePacing, muster #554): on a machine with dozens of sessions the
+// restart then spreads their process starts over time instead of starting all of them
+// as fast as the machine allows, which is what loaded one machine to eight times its
+// cores within minutes of a restart.
 
-// resumeParallel bounds how many servers are starting at once.
-const resumeParallel = 4
+// defaultResumeParallel bounds how many servers are starting at once.
+const defaultResumeParallel = 4
+
+func (d *Driver) resumeSlots() int {
+	if d.resumeParallel > 0 {
+		return d.resumeParallel
+	}
+	return defaultResumeParallel
+}
+
+// pauseResume waits out the gap after a slot started a process; it ends early when
+// the start is being cancelled.
+func (d *Driver) pauseResume(ctx context.Context) {
+	if d.resumeGap <= 0 {
+		return
+	}
+	if d.resumeSleep != nil {
+		d.resumeSleep(ctx, d.resumeGap)
+		return
+	}
+	t := time.NewTimer(d.resumeGap)
+	defer t.Stop()
+	select {
+	case <-t.C:
+	case <-ctx.Done():
+	}
+}
 
 func (d *Driver) resume(ctx context.Context) {
 	items := d.store.loadAll()
 	if len(items) == 0 {
 		return
 	}
-	sem := make(chan struct{}, resumeParallel)
+	sem := make(chan struct{}, d.resumeSlots())
 	var wg sync.WaitGroup
 	for _, it := range items {
 		wg.Add(1)
@@ -63,7 +93,11 @@ func (d *Driver) resume(ctx context.Context) {
 		go func(it loaded) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			d.resumeOne(ctx, it)
+			if d.resumeOne(ctx, it) {
+				// The slot is held through the pause, so the next process start
+				// is at least a gap after this one's.
+				d.pauseResume(ctx)
+			}
 		}(it)
 	}
 	wg.Wait()
@@ -88,7 +122,10 @@ func (d *Driver) resume(ctx context.Context) {
 	}
 }
 
-func (d *Driver) resumeOne(ctx context.Context, it loaded) {
+// resumeOne reports whether it tried to start a process for the session: a record that
+// is listed without one (unreadable, needing re-creation, left parked) is not a start
+// and is not followed by the resume gap.
+func (d *Driver) resumeOne(ctx context.Context, it loaded) bool {
 	if it.rec == nil {
 		// Unreadable: still a session somebody created. Its file name is its id.
 		id := strings.TrimSuffix(filepath.Base(it.file), ".json")
@@ -96,7 +133,7 @@ func (d *Driver) resumeOne(ctx context.Context, it loaded) {
 			unknown := fmt.Sprintf("the stored record of this session could not be used (%v); it needs re-creation", it.err)
 			d.markSeen(id, knownSession{unknown: unknown, recreate: recreateUnreadable, conversation: unconfirmed(unknown)})
 		}
-		return
+		return false
 	}
 	rec := it.rec
 	// muster #398: the server the previous service left behind is stopped for
@@ -121,7 +158,7 @@ func (d *Driver) resumeOne(ctx context.Context, it loaded) {
 		base.recreate = recreateCallerEnv
 		base.conversation = unconfirmed(why)
 		d.markSeen(rec.ID, base)
-		return
+		return false
 	}
 	// muster #371: the context is read again, from the path the record kept, before
 	// anything is started. A session relaunched without the brief it was created
@@ -138,7 +175,7 @@ func (d *Driver) resumeOne(ctx context.Context, it loaded) {
 			base.conversation = unconfirmed(base.unknown)
 			d.noteRelaunch(rec, true)
 			d.markSeen(rec.ID, base)
-			return
+			return false
 		}
 		base.context = text
 	}
@@ -150,7 +187,7 @@ func (d *Driver) resumeOne(ctx context.Context, it loaded) {
 			"the input that starts it confirms the record")
 		d.markSeen(rec.ID, base)
 		d.say("opencode: session %s was parked before the restart and is left parked; its next input starts it", rec.ID)
-		return
+		return false
 	}
 	rctx, cancel := d.bounded(ctx)
 	defer cancel()
@@ -161,12 +198,13 @@ func (d *Driver) resumeOne(ctx context.Context, it loaded) {
 		base.conversation = unconfirmed(base.unknown)
 		d.noteRelaunch(rec, true)
 		d.markSeen(rec.ID, base)
-		return
+		return true
 	}
 	base.srv, base.interrupted = srv, interrupted
 	// relaunch read the session back by this id: the runtime still holds its record.
 	base.conversation = confirmedAfterRestart(rec.ID)
 	d.markSeen(rec.ID, base)
+	return true
 }
 
 // relaunch starts a server for rec's session and confirms the runtime has it.

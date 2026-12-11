@@ -392,6 +392,31 @@ with no bound, or a lower one, the parked ones too. A session left parked report
 caller-supplied environment is never stopped, since it could not be started again as
 it was created.
 
+`FLEET_OPENCODE_RESUME_GAP` and `FLEET_OPENCODE_RESUME_PARALLEL` (#554) pace the
+relaunch of recorded opencode sessions when the service starts. A restart ends every
+runtime, and starting them all again as fast as the machine allows loaded one machine
+with 49 sessions to eight times its cores within minutes. The start now runs at most
+`FLEET_OPENCODE_RESUME_PARALLEL` relaunches at once (a whole number; default 4) and
+each slot waits `FLEET_OPENCODE_RESUME_GAP` (a Go duration; default `2s`; `0` or `off`
+for none) after it started a process before it takes the next session. Only an actual
+process start is followed by the wait: a session left parked, or listed as needing
+re-creation, starts nothing and costs none. An unparsable value is logged and ignored,
+leaving the default. Sessions are listed, and answer reads from their last record,
+while the start is still working through the rest; with 49 sessions and the defaults the
+last one is up about half a minute after the first. This paces a restart; it does not
+make one unnecessary: a restart still ends every runtime and any turn running in one.
+
+`FLEET_STATE_DIR/service-run.json` (#554) is the service's own record of how it began
+and, at a clean stop, how it ended: its pid, its parent's pid and (on Linux) name, the
+start time, and the signal that stopped it. Each start logs one line from the previous
+run's record: "was stopped by terminated at …, after …", or, when the stop was never
+recorded, "did not stop cleanly" — a `kill -9`, a crash, an OOM kill or a power loss.
+The stop itself is logged with the signal and the parent that started the service. The
+service cannot see who sent a signal; the parent's name (the service manager, a deploy
+script, a shell) and the time are what a journal can be matched against. On a shared
+machine, a restart is a decision for whoever runs the documented procedure above, not
+a step of a development session's own work.
+
 `FLEET_OPENCODE_LIST_BUDGET` (#549) is how long one listing waits for one opencode
 server's status before it answers from the last state it read. A Go duration; unset
 or empty takes `5s`. An unparsable value, zero or a negative duration is logged at

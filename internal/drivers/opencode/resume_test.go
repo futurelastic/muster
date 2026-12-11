@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -468,5 +469,65 @@ func TestResume_ARecordWithoutAModelReportsNoModelPin(t *testing.T) {
 	t.Cleanup(func() { _ = d2.Shutdown() })
 	if got := readOne(t, d2, sess.ID); got.Pins != nil || got.Model != "" {
 		t.Errorf("Pins = %+v, Model = %q, want neither for a session that pinned nothing", got.Pins, got.Model)
+	}
+}
+
+// muster #554: a restart paces the process starts. One slot, three sessions: the gap
+// is waited after each of the three starts, in turn, and never while two are starting.
+func TestResume_APacedRestartWaitsAfterEachProcessStart(t *testing.T) {
+	state := t.TempDir()
+	d1 := newStateDriver(t, state)
+	var ids []string
+	for _, k := range []string{"p1", "p2", "p3"} {
+		ids = append(ids, mustCreate(t, d1, k, fleet.SessionSpec{Name: k}).ID)
+	}
+	if err := d1.Shutdown(); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	var waits []time.Duration
+	sleep := func(_ context.Context, gap time.Duration) {
+		mu.Lock()
+		waits = append(waits, gap)
+		mu.Unlock()
+	}
+	d2 := newStateDriver(t, state, WithResumePacing(1, 3*time.Second), func(d *Driver) { d.resumeSleep = sleep })
+	t.Cleanup(func() { _ = d2.Shutdown() })
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(waits) != 3 {
+		t.Fatalf("waited %d times (%v); want once after each of the 3 process starts", len(waits), waits)
+	}
+	for _, w := range waits {
+		if w != 3*time.Second {
+			t.Errorf("waited %v; want the configured gap", w)
+		}
+	}
+	listedNow := listed(t, d2)
+	for _, id := range ids {
+		if s, ok := listedNow[id]; !ok || s.State.Status != fleet.StatusIdle {
+			t.Errorf("session %s after the paced restart: %+v; want listed and idle", id, s.State)
+		}
+	}
+}
+
+// A session that is listed without a process (here: it needs its caller's
+// environment again) starts nothing, so it is not followed by the gap.
+func TestResume_NoGapAfterASessionThatStartsNoProcess(t *testing.T) {
+	state := t.TempDir()
+	d1 := newStateDriver(t, state)
+	mustCreate(t, d1, "e1", fleet.SessionSpec{Name: "withenv", Env: map[string]string{"MODEL_KEY": "v"}})
+	if err := d1.Shutdown(); err != nil {
+		t.Fatal(err)
+	}
+	waited := 0
+	d2 := newStateDriver(t, state, WithResumePacing(2, time.Second), func(d *Driver) {
+		d.resumeSleep = func(context.Context, time.Duration) { waited++ }
+	})
+	t.Cleanup(func() { _ = d2.Shutdown() })
+	if waited != 0 {
+		t.Errorf("waited %d times for a session that started no process; want none", waited)
 	}
 }
