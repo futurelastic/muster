@@ -1965,6 +1965,17 @@ few hundred bytes (it names at most 64 sub-tasks); a page may end inside a line,
 (default 20, at most 100) are returned across the conversation and its sub-tasks,
 merged by time; `next` is returned even when `messages` is empty.
 
+**A read that finds nothing new may skip the runtime** (muster #558). The cursor given as
+`since` is the whole validator: no parameter is added and no new answer exists. A read with
+`since` that the runtime has produced nothing after is `200 {"messages": [], "next": …}`, and a
+driver MAY give that answer without reading the record when it holds evidence that the record has
+not moved since it last answered from the same cursor. The evidence is the driver's own and is
+never the caller's: for the `opencode` runtime, an attached event stream that has announced no
+record change and no write of the driver's own since, and an answer under 30 s old. Without such
+evidence the driver reads. The checks that need no read (an unknown, parked or exited session; a
+`startedAt` of another incarnation) are made either way, so a short answer never hides one. A
+relaying driver forwards `since` unchanged and so gets the short answer from the peer.
+
 **Backward** (muster #529, `docs/adr/529-the-record-is-read-backward-with-a-before-cursor.md`).
 A page read without `since`, and a page read with `before`, carries `hasOlder` — whether the
 record holds entries before the page; **false is exact**, true means there may be, and the

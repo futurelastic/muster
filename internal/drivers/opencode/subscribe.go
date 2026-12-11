@@ -478,6 +478,9 @@ func (s *subscription) handle(srv *server, ev busEvent) {
 	// subscription follows it — what the driver has read of the server is the
 	// server's, not the subscription's. Reads made below (the idle and permission
 	// handlers) therefore see the change they were told about.
+	if busEventMovesRecord(ev.Type) {
+		srv.status.recordMoved() // muster #558
+	}
 	if busEventDrops(ev.Type) {
 		srv.status.invalidate()
 		// muster #421: the same events mean the session is doing something. Heartbeats

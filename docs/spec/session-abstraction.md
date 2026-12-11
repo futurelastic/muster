@@ -2095,6 +2095,13 @@ page without `hasOlder` for a `before` read (a peer built before this) reports `
 `hasOlder` on a newest page is how a client learns that a machine pages backward at all: there is
 no capability flag, and none is needed.
 
+**A read that finds nothing new may skip the runtime** (muster #558). A driver MAY answer a `since`
+read with `{messages: [], next}` without reading the record, when it holds evidence of its own that
+the record has not moved since it last answered from the same cursor, and MUST read otherwise. The
+cursor is the validator; there is no parameter for it. The checks that need no read (§5.4, a parked
+or exited session) still run. A driver that has no such evidence, the terminal runtime today, reads
+every time.
+
 **Which kinds a driver emits is the allow-list of its own reader**, held where the
 record is read and nowhere downstream. The terminal runtime emits `text` in both
 directions (the assistant's prose by the same predicate as turns, and what a person

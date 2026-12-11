@@ -86,11 +86,45 @@ func (d *Driver) Record(ctx context.Context, req fleet.Request, ref fleet.Sessio
 
 	ctx, cancel := d.bounded(ctx)
 	defer cancel()
+	if q.Since != "" && q.Before == "" {
+		if page, ok := d.recordUnchanged(req, ref, q.Since); ok {
+			return page, nil
+		}
+	}
 	srv, created, err := d.openRead(ctx, req, ref, "record")
 	if err != nil {
 		return fleet.RecordPage{}, err
 	}
-	return d.recordPage(ctx, srv, ref, created, q, limit)
+	gen := srv.status.recordGeneration()
+	page, err := d.recordPage(ctx, srv, ref, created, q, limit)
+	if err == nil && q.Since != "" && q.Before == "" && len(page.Messages) == 0 {
+		srv.status.keepRecord(ref.ID, recordMemo{since: q.Since, next: page.Next, created: created, at: d.now()}, gen)
+	}
+	return page, err
+}
+
+// recordUnchanged answers a `since` read from memory when the last read from the
+// same cursor found nothing new and nothing since says the record moved (muster
+// #558): no request to the runtime at all. The checks that need no request still
+// run, so a parked, exited or unknown session gets its own answer from the full
+// path, and so does a caller whose startedAt names another incarnation.
+func (d *Driver) recordUnchanged(req fleet.Request, ref fleet.SessionRef, since string) (fleet.RecordPage, bool) {
+	known, ok := d.wasSeen(ref.ID)
+	if !ok || d.requireLive(known) != nil {
+		return fleet.RecordPage{}, false
+	}
+	switch d.phaseOf(known.srv) {
+	case phaseParked, phaseWedged, phaseExited:
+		return fleet.RecordPage{}, false
+	}
+	m, ok := known.srv.status.recordUnchanged(ref.ID, since, d.now(), d.statusTTL.bus)
+	if !ok {
+		return fleet.RecordPage{}, false
+	}
+	if want := req.Expect.StartedAt; want != nil && !m.created.Equal(*want) {
+		return fleet.RecordPage{}, false
+	}
+	return fleet.RecordPage{Messages: []fleet.RecordMessage{}, Next: m.next, Format: fleet.RecordFormat}, true
 }
 
 // recordHead is the cursor Record(since="") answers as `next` right now, read the

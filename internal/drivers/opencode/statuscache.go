@@ -88,6 +88,12 @@ type statusCache struct {
 	asks   readCell[[]wirePermissionAsk]
 	idle   map[string]*idleMemo
 
+	// recGen counts the moments a record read may have gone out of date: every
+	// drop, and every bus event that says a record moved. record holds, per
+	// session, the one empty answer a `since` read last got (muster #558).
+	recGen uint64
+	record map[string]*recordMemo
+
 	// lastStatus and lastAt are the most recent status read that succeeded,
 	// kept even when the cache drops it or its window expires. A listing that
 	// cannot get an answer may still report what it last knew (muster #549);
@@ -157,6 +163,8 @@ func (c *statusCache) ttlLocked(w statusTTLs) time.Duration {
 // arriving afterwards starts a read of its own.
 func (c *statusCache) drop() {
 	c.gen++
+	c.recGen++
+	c.record = nil
 	c.status.reset()
 	c.asks.reset()
 	c.idle = nil
@@ -412,4 +420,74 @@ func copyUsage(u *fleet.Usage) *fleet.Usage {
 	}
 	c := *u
 	return &c
+}
+
+// recordMemo is what a `since` read of a session's record answered when it found
+// nothing new: the cursor it was asked from, the cursor it answered, and when the
+// session started (muster #558). It is valid only for the record generation it was
+// read under.
+type recordMemo struct {
+	since   string
+	next    string
+	created time.Time
+	at      time.Time
+}
+
+// recordMoved says a record on this server changed (a bus event named one), so no
+// kept "nothing new" answer stands. Cheaper than drop: it leaves the status and
+// ask reads alone, because a model streaming tokens is a record event per token and
+// must not cost the status cache its window (#419).
+func (c *statusCache) recordMoved() {
+	c.mu.Lock()
+	c.recGen++
+	c.record = nil
+	c.mu.Unlock()
+}
+
+// recordGeneration is the generation a record read starts under.
+func (c *statusCache) recordGeneration() uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.recGen
+}
+
+// recordUnchanged returns the kept empty answer for a session read from since, if
+// it still stands. It stands only while an event stream is attached to the server
+// (so a change would have been announced), nothing was announced or written since
+// it was read, and it is younger than the bus window — the ceiling that bounds a
+// stream that went quiet while staying open. With no stream, nothing is kept: a
+// record read with no signal behind it is not safe to answer from memory.
+func (c *statusCache) recordUnchanged(id, since string, now time.Time, ttl time.Duration) (recordMemo, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	m := c.record[id]
+	if m == nil || c.buses == 0 || ttl <= 0 || m.since != since || now.Before(m.at) || now.Sub(m.at) >= ttl {
+		return recordMemo{}, false
+	}
+	return *m, true
+}
+
+// keepRecord stores an empty answer, unless the record may have moved since the
+// read began (gen is the generation it began under) or the server is settling
+// after a write of this driver's own.
+func (c *statusCache) keepRecord(id string, m recordMemo, gen uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.recGen != gen || c.buses == 0 || m.at.Before(c.holdUntil) {
+		return
+	}
+	if c.record == nil {
+		c.record = map[string]*recordMemo{}
+	}
+	c.record[id] = &m
+}
+
+// busEventMovesRecord reports whether a bus event means a session's record changed.
+// The same five the stream's session.record event is minted from (recordevent.go).
+func busEventMovesRecord(typ string) bool {
+	switch typ {
+	case "message.updated", "message.removed", "message.part.updated", "message.part.removed", "message.part.delta":
+		return true
+	}
+	return false
 }

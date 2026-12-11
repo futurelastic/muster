@@ -857,6 +857,16 @@ newest page that has no `hasOlder` key is from a machine that cannot page backwa
 the control. A tool message is served once, complete, so a page behind it never carries the same
 `tool.id` again.
 
+**A poll that finds nothing new is cheap** (muster #558). There is no separate "unchanged"
+parameter or answer: the cursor is the validator. A read with `since` from a session that
+produced nothing new is answered `{"messages": [], "next": …}` as it always was, and a driver
+that knows the record cannot have moved may give that answer without reading the record. The
+`opencode` runtime does so while an event stream is attached to its server and nothing has
+announced a change, a write has not been made, and the last read of the same cursor is under
+30 s old; with no stream attached it reads every time. A peer's read forwards `since`, so it
+gets the same answer from the machine that owns the record. The answer is the same page either
+way, so a client can tell no difference except in time (`record.driver-read` on `GET /v1/metrics`).
+
 One message is `{"at", "kind", "role", "text"?, "tool"?, "parent"?, "model"?, "media"?, "truncated"?}`:
 
 | Key | |
