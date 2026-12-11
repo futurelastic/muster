@@ -93,6 +93,6 @@ so it may be another shape. The log line is what settles that; this ADR does not
 - The shape log names a recurring composer-less shape that is not a recognised
   dialog or a full-screen interface the runtime draws on purpose.
 - A runtime release draws shell mode with another marker, or indents the row.
-- A client sends text that begins with `!` through the terminal path (it flips an
-  empty composer into shell mode on paste); that is a delivery question, not a
-  classifier one, and is filed on its own.
+- The input guard (#53) stops refusing text that begins with `!`: pasted into an
+  empty composer it enters shell mode, so the guard and this classifier are two
+  independent defences, and compat check G6 holds both against the runtime.
