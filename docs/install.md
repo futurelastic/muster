@@ -58,7 +58,10 @@ and restarts the service when it exits.
   startup log says so and no bound is applied. It needs `FLEET_STATE_DIR`, and it
   measures on Linux only. A runtime over the limit is
   stopped, and its next input starts it again on a fresh process; a runtime the kernel
-  killed for memory is treated as that same stop instead of as a death. The startup log
+  killed for memory is treated as that same stop instead of as a death. `FLEET_OPENCODE_MEMORY_BUDGET`
+  (muster #554) bounds all the sessions together the same way: over it, one session is
+  stopped per sweep pass, the largest idle one first; on by default at 50% of physical
+  memory, never below `1G`, `0` or `off` turns it off (see `deploy.md`). The startup log
   names the effective limit and whether it came from the default or the variable, and
   each session's `state.memory.limit` carries the same figure. See
   [`deploy.md`](deploy.md) for the full behaviour.

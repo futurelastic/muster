@@ -766,6 +766,11 @@ Stall {
 > bound in bytes, beside the figure so a reader can see how close a session is to
 > the stop; it is absent when no bound is in force. The bound is on by default at a
 > quarter of physical memory, never below 1 GiB, and `0` or `off` turns it off.
+> `FLEET_OPENCODE_MEMORY_BUDGET` (#554) applies the same measurement to the sum over
+> every session: over it, the driver stops one session per sweep pass — the largest idle
+> one, else the largest busy one, never one that cannot be started again from its record —
+> as a stop of the same kind, so its next input starts it again. It is on by default at
+> half of physical memory and is not reported per session.
 >
 > It is **measured, not live**: a driver reuses a figure a few seconds old rather than
 > walk `/proc` on every request, so `asOf` says when the figure was taken, and a reader

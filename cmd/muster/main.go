@@ -931,6 +931,10 @@ func main() {
 		if memLimitNote != "" {
 			log.Print("muster: " + memLimitNote)
 		}
+		memBudget, memBudgetNote := parseMemoryBudget(os.Getenv("FLEET_OPENCODE_MEMORY_BUDGET"), memLimit)
+		if memBudgetNote != "" {
+			log.Print("muster: " + memBudgetNote)
+		}
 		listBudget, listBudgetNote := parseListBudget(os.Getenv("FLEET_OPENCODE_LIST_BUDGET"))
 		if listBudgetNote != "" {
 			log.Print("muster: " + listBudgetNote)
@@ -1011,6 +1015,12 @@ func main() {
 				// FLEET_STATE_DIR, and measures on Linux only.
 				if memLimit > 0 {
 					opts = append(opts, opencode.WithMemoryLimit(memLimit))
+				}
+				// muster #554: the same measurement against all the sessions together;
+				// over the budget, one session is stopped per pass, the largest idle one
+				// first. On by default at 50% of physical memory, `0`/`off` to disable.
+				if memBudget > 0 {
+					opts = append(opts, opencode.WithMemoryBudget(memBudget))
 				}
 				// muster #554: a restart relaunches the recorded sessions a few at a
 				// time with a pause after each process start, so many sessions are a

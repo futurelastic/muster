@@ -365,6 +365,28 @@ revive. A runtime the kernel killed for memory (SIGKILL while the service's cgro
 counted one more `oom_kill`) is treated the same way instead of as a death, so a restart
 no longer starts it with every other session. This is a guard, not a fix for growth.
 
+`FLEET_OPENCODE_MEMORY_BUDGET` (#554) bounds all the opencode sessions together. The
+per-session limit cannot help when many sessions each stay under it: a quarter of a
+large machine's memory is a lot of memory, and forty sessions at half of it load the
+machine long before one reaches it. The sweep that measures each runtime also adds the
+figures up, and over the budget it stops **one** session per pass (every 15 seconds),
+measures again on the next pass, and stops another only if the total is still over. The
+victim is the largest runtime whose session is idle, which costs one cold start and no
+turn; only when none is idle, the largest busy one, whose running turn is lost and the
+state says so, as for the per-session limit. A session created with caller-supplied
+environment is never chosen, because it could not be started again from its record; if
+only such sessions are left over the budget, the log says so and nothing is stopped. A
+stopped session is the same stop as for the limit (cause `memory-budget`): its next
+`input` starts it, and it stays stopped across a service restart. **The budget is on by
+default at 50% of the machine's physical memory, never below `1G`;** unset or empty
+takes that default, `0` or `off` turns it off, an explicit size of at least `1G` (`64G`)
+wins, and an unparsable value is logged and ignored with no budget applied. A budget
+below the per-session limit is allowed, and the startup log says that one session can
+then reach it alone. It needs `FLEET_STATE_DIR` and measures on Linux only, like the
+limit. It is not an admission control: a create is never refused for it. A kernel cap
+(for instance `MemoryHigh=` on the service's unit) would also bound the sessions
+together, but the kernel picks what to reclaim from and does nothing on macOS.
+
 The unit `muster service install` writes on Linux sets `OOMPolicy=continue`. systemd's
 default, `stop`, ends the whole service when any process in its cgroup is killed for
 memory, and with it every other session; an older unit keeps the default until

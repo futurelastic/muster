@@ -1,8 +1,11 @@
 package opencode
 
 import (
+	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -174,6 +177,206 @@ func TestMemoryLimit_ASessionNeedingItsCallersEnvironmentIsListedUnknown(t *test
 	}
 	if !strings.Contains(k.unknown, "over the limit") || !strings.Contains(k.unknown, "supply that environment again") {
 		t.Errorf("unknown = %q, want the limit and the way back", k.unknown)
+	}
+}
+
+// muster #554: all the sessions' runtimes together are held to a budget. Each session's
+// group reads the figure the test gave its pid.
+
+const (
+	gib        = int64(1) << 30
+	testBudget = 5 * gib
+)
+
+// budgetRig is a driver with a budget and no per-session limit, whose measured memory
+// per process group is whatever the test sets.
+type budgetRig struct {
+	d     *Driver
+	state string
+	mu    sync.Mutex
+	rss   map[int]int64
+}
+
+func newBudgetRig(t *testing.T, budget int64) *budgetRig {
+	t.Helper()
+	r := &budgetRig{state: t.TempDir(), rss: map[int]int64{}}
+	r.d = newStateDriver(t, r.state, WithMemoryBudget(budget),
+		withRSS(func(pgid int) (int64, bool) {
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			return r.rss[pgid], true
+		}))
+	t.Cleanup(func() { _ = r.d.Shutdown() })
+	return r
+}
+
+// session creates one and sets what its runtime holds; busy puts a turn in progress.
+func (r *budgetRig) session(t *testing.T, key string, held int64, busy bool, env map[string]string) (fleet.Session, *server) {
+	t.Helper()
+	cwd := t.TempDir()
+	if busy {
+		if err := os.WriteFile(filepath.Join(cwd, ".fake-busy"), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sess := mustCreate(t, r.d, key, fleet.SessionSpec{Name: key, Cwd: fleet.AbsolutePath(cwd), Env: env})
+	known, _ := r.d.wasSeen(sess.ID)
+	r.mu.Lock()
+	r.rss[known.srv.proc.cmd.Process.Pid] = held
+	r.mu.Unlock()
+	return sess, known.srv
+}
+
+func TestMemoryBudget_UnderTheBudgetNothingStops(t *testing.T) {
+	r := newBudgetRig(t, testBudget)
+	_, a := r.session(t, "a", 2*gib, false, nil)
+	_, b := r.session(t, "b", 3*gib, false, nil)
+	r.d.checkMemory(nil)
+	if r.d.phaseOf(a) != phaseRunning || r.d.phaseOf(b) != phaseRunning {
+		t.Fatalf("phases = %d, %d at exactly the budget, want both running", r.d.phaseOf(a), r.d.phaseOf(b))
+	}
+}
+
+func TestMemoryBudget_OffWithZero(t *testing.T) {
+	r := newBudgetRig(t, 0)
+	_, a := r.session(t, "a", 40*gib, false, nil)
+	r.d.checkMemory(nil)
+	if r.d.phaseOf(a) != phaseRunning {
+		t.Fatal("a session was stopped with no budget set")
+	}
+}
+
+func TestMemoryBudget_OverTheBudgetStopsTheLargestIdleSessionFirst(t *testing.T) {
+	r := newBudgetRig(t, testBudget)
+	_, small := r.session(t, "small", 1*gib, false, nil)
+	bigSess, big := r.session(t, "big", 3*gib, false, nil)
+	_, mid := r.session(t, "mid", 2*gib, false, nil)
+
+	r.d.checkMemory(nil)
+	if got := r.d.phaseOf(big); got != phaseParked {
+		t.Fatalf("largest idle session phase = %d, want parked", got)
+	}
+	if r.d.phaseOf(small) != phaseRunning || r.d.phaseOf(mid) != phaseRunning {
+		t.Error("a smaller session was stopped as well")
+	}
+	st := parkState(t, r.d, bigSess.SessionRef)
+	if !strings.HasPrefix(st.Evidence, "stopped:") || !strings.Contains(st.Evidence, "over the budget of 5.0 GiB") ||
+		!strings.Contains(st.Evidence, "next input starts it again") {
+		t.Errorf("evidence = %q, want a stop for the budget that says how it comes back", st.Evidence)
+	}
+	if rec := parkedRecordOf(t, r.state, bigSess.ID); rec.Parked == nil || rec.Parked.Cause != causeMemoryBudget {
+		t.Fatalf("record Parked = %+v, want the memory-budget cause", rec.Parked)
+	}
+	// An idle session's last turn ended normally; it is not reported as cut short.
+	if st.LastTurn != nil && st.LastTurn.Outcome == "interrupted" {
+		t.Errorf("LastTurn = %+v, an idle session's stop must not read as interrupted", st.LastTurn)
+	}
+}
+
+func TestMemoryBudget_StopsOnlyOnePerPass(t *testing.T) {
+	r := newBudgetRig(t, testBudget)
+	var srvs []*server
+	for _, k := range []string{"a", "b", "c"} {
+		_, s := r.session(t, k, 4*gib, false, nil)
+		srvs = append(srvs, s)
+	}
+	running := func() int {
+		n := 0
+		for _, s := range srvs {
+			if r.d.phaseOf(s) == phaseRunning {
+				n++
+			}
+		}
+		return n
+	}
+	r.d.checkMemory(nil)
+	if got := running(); got != 2 {
+		t.Fatalf("running after the first pass = %d, want 2", got)
+	}
+	r.d.checkMemory(nil) // 8 GiB still held: one more
+	if got := running(); got != 1 {
+		t.Fatalf("running after the second pass = %d, want 1", got)
+	}
+	r.d.checkMemory(nil) // 4 GiB: under the budget
+	if got := running(); got != 1 {
+		t.Fatalf("running after the third pass = %d, want 1 (under the budget)", got)
+	}
+}
+
+func TestMemoryBudget_ABusySessionIsStoppedOnlyWhenNoIdleOneIsLeft(t *testing.T) {
+	r := newBudgetRig(t, testBudget)
+	busySess, busy := r.session(t, "busy", 4*gib, true, nil)
+	_, idle := r.session(t, "idle", 2*gib, false, nil)
+
+	r.d.checkMemory(nil)
+	if r.d.phaseOf(idle) != phaseParked || r.d.phaseOf(busy) != phaseRunning {
+		t.Fatalf("phases busy=%d idle=%d, want the idle one stopped though the busy one is larger",
+			r.d.phaseOf(busy), r.d.phaseOf(idle))
+	}
+
+	r.mu.Lock()
+	r.rss[busy.proc.cmd.Process.Pid] = 6 * gib // alone over the budget now, and busy
+	r.mu.Unlock()
+	r.d.checkMemory(nil)
+	if got := r.d.phaseOf(busy); got != phaseParked {
+		t.Fatalf("busy session phase = %d, want parked when nothing idle is left", got)
+	}
+	st := parkState(t, r.d, busySess.SessionRef)
+	if st.LastTurn == nil || st.LastTurn.Outcome != "interrupted" || !st.LastTurn.Retryable {
+		t.Errorf("LastTurn = %+v, want an interrupted, retryable turn", st.LastTurn)
+	}
+}
+
+func TestMemoryBudget_ASessionNeedingItsCallersEnvironmentIsNeverTheVictim(t *testing.T) {
+	r := newBudgetRig(t, testBudget)
+	_, needsEnv := r.session(t, "needs-env", 4*gib, false, map[string]string{"SOME_TOKEN": "x"})
+	_, plain := r.session(t, "plain", 2*gib, false, nil)
+
+	r.d.checkMemory(nil)
+	if r.d.phaseOf(needsEnv) != phaseRunning {
+		t.Error("the session that cannot be started again from its record was stopped for the budget")
+	}
+	if r.d.phaseOf(plain) != phaseParked {
+		t.Errorf("the other session phase = %d, want it stopped in its place", r.d.phaseOf(plain))
+	}
+}
+
+func TestMemoryBudget_NoEligibleSessionSaysSo(t *testing.T) {
+	r := newBudgetRig(t, testBudget)
+	sink := &parkLog{}
+	r.d.logf = sink.logf
+	_, only := r.session(t, "needs-env", 6*gib, false, map[string]string{"SOME_TOKEN": "x"})
+	r.d.checkMemory(nil)
+	if r.d.phaseOf(only) != phaseRunning {
+		t.Fatal("the only session was stopped though it cannot be started again")
+	}
+	if !sink.has("over the budget") {
+		t.Error("no log line says the budget is exceeded and nothing could be stopped")
+	}
+}
+
+func TestMemoryBudget_AStoppedSessionStaysStoppedAcrossARestartAndTheNextInputStartsIt(t *testing.T) {
+	r := newBudgetRig(t, testBudget)
+	sess, _ := r.session(t, "big", 6*gib, false, nil)
+	r.d.checkMemory(nil)
+	if err := r.d.Shutdown(); err != nil {
+		t.Fatal(err)
+	}
+
+	d2, _ := restartWith(t, r.state, 0)
+	known, ok := d2.wasSeen(sess.ID)
+	if !ok {
+		t.Fatal("the session is not known after the restart")
+	}
+	if got := d2.phaseOf(known.srv); got != phaseParked || known.srv.proc != nil {
+		t.Fatalf("after the restart phase = %d (proc %v), want parked with nothing started", got, known.srv.proc)
+	}
+	if _, err := sendText(t, d2, sess.SessionRef, "hello"); err != nil {
+		t.Fatalf("Send after a stop for the budget: %v", err)
+	}
+	known, _ = d2.wasSeen(sess.ID)
+	if d2.phaseOf(known.srv) != phaseRunning {
+		t.Errorf("phase after the next input = %d, want running", d2.phaseOf(known.srv))
 	}
 }
 

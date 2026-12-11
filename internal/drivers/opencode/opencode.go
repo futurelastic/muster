@@ -445,7 +445,10 @@ type Driver struct {
 	// directory. memSweepEvery is how often it is measured (a test seam), memStopCh and
 	// memDone are the measuring goroutine's stop and end, and rssOf and oomKills are the
 	// measurements themselves, seams for a test.
-	memLimit      int64
+	memLimit int64
+	// memBudget is the most resident memory all the sessions' runtimes may hold together
+	// (muster #554): over it, one session is stopped per sweep pass. Zero is off.
+	memBudget     int64
 	memSweepEvery time.Duration
 	memStopCh     chan struct{}
 	memDone       chan struct{}
@@ -944,10 +947,10 @@ func New(ctx context.Context, machine fleet.MachineId, opts ...Option) (*Driver,
 			"started again; no session will be stopped")
 		d.idleStop = 0
 	}
-	if d.store == nil && d.memLimit > 0 {
-		d.say("opencode: a memory limit is in force but there is no state directory, so a stopped session could not be " +
+	if d.store == nil && (d.memLimit > 0 || d.memBudget > 0) {
+		d.say("opencode: a memory limit or budget is in force but there is no state directory, so a stopped session could not be " +
 			"started again; no session will be stopped for its memory")
-		d.memLimit = 0
+		d.memLimit, d.memBudget = 0, 0
 	}
 	// muster #451: last, so a start that failed above leaves no subscription behind.
 	// Every live session's sign-in is rewritten whenever the access token changes.
