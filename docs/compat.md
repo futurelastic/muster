@@ -298,6 +298,7 @@ build.
 | `B7a` | must | A system-prompt file passed with --append-system-prompt-file is honoured: an instruction in it shows in the reply. | `internal/drivers/tmux/tmux.go#claudeCodeCommand` |
 | `D2` | warn | The record's status moves off idle while a turn runs and back, with statusUpdatedAt advancing at each change. Nothing in this driver reads it yet, so this is warn-only: it is the record's own liveness signal. | `internal/drivers/tmux/terminalpath2_transcript.go#processSessionRecord` |
 | `H-RENAME` | warn | Whether, and after how long, a programmatic rename — the driver's own Rename followed by its own SyncTitle, delivered via the composer exactly as the service delivers it — is followed by a custom-title transcript entry naming the session's new id. SyncTitle already degrades honestly to pending when this has not happened within its own four-second window; this is warn-only because that degradation, not this finding, is what the driver relies on. It reads for far longer than that window so a runtime that is merely slow to write the entry is not reported the same as one that never does. | `internal/drivers/tmux/titlesync.go#transcriptTitleScan` |
+| `M-SEND-RO` | must | A send into a session delivers while a read-only client is attached to the multiplexer, as the service's own control clients are and as a person's read-only watch is. On tmux 3.7c a send that names no client of its own is refused with "client is read-only" whenever one is attached, which is every send to every session (#543). This judges the multiplexer, not the candidate, so run it against each multiplexer the service is deployed on, with `FLEET_TMUX_BIN` pointing at it. | `internal/drivers/tmux/cmdchannel.go#withoutTargetClient` |
 <!-- compat:catalogue:end -->
 
 ## The external-imports question
@@ -343,13 +344,13 @@ reason; they do not report them as unable to run.
 | Stage | What runs | Model turns |
 |---|---|---|
 | 0 | One scan of the candidate for the wording the screen classifiers read (F-LIMIT, F-APIERR, H-RC, H-RCREC, F-FEEDBACK, F-USAGE, F-DIALOG, F-MODE, and F-BYPASS as a fallback). | 0 |
-| 1 | The isolated multiplexer server. | 0 |
+| 1 | The isolated multiplexer server, and one pane that reads input with a read-only client attached to it, which a send is made into (M-SEND-RO). No candidate runs. | 0 |
 | 2 | Seven sessions: a trusted directory whose instruction file imports a file from outside it (C1, D1, D3, D4, B2, E-*…), an untrusted one (F-TRUST), a trusted one never approved to import (F-IMPORTS), two in bypass mode (B5, F-BYPASS; and F-MODE reads the default-mode and bypass sessions' indicator rows, after giving each up to ten seconds to paint it — measured: the composer is up about a second before the row under it), and a pair of trusted directories that carry the same four sources of ambient configuration (a project-settings hook, a local-settings hook, a tool server in the project's own `.mcp.json`, and one named with `--mcp-config`), one session started with only the configuration its create names and one without (B-CONFIG: each source touches a file when it runs, so no model turn is spent; the pair is watched up to 15 seconds for what must run and 3 seconds more for what must not, and a control that shows fewer than all four makes the check `error`, not `pass`). | 0 |
 | 3 | Drafts pasted into the composer and cleared again (F-COMPOSER, F-MLDRAFT, F-PASTEMARK, F-WRAP), and a session used once to enter shell mode (G6). | 0 |
 | 4 | Five sends on the trusted session: a first one that creates the transcript, then a short one, a single line over 800 bytes, a 40-line paste, and text with control bytes and a tab (G1, G2, E-USER, E-PASTE, E-NAME, E-SLUG, B2, B7a, D2). | 5 |
 | 5 | One programmatic rename of the trusted session — the driver's own Rename then its own SyncTitle, the same two calls and order the service uses (H-RENAME). No model turn: a rename is a driver-level call, not a prompt. | 0 |
 
-Measured on one full run against a current supported build: **27 checks, 5 model turns,
+Measured on one full run against a current supported build, before M-SEND-RO (a second of multiplexer work, no model turn) was added: **27 checks, 5 model turns,
 about 46 seconds** when the rename resolves quickly, **up to `compatRenameWait` (30s) longer**
 when it does not — H-RENAME keeps reading the transcript for that long before it reports
 the runtime never wrote a custom-title, so a slow "no" costs wall time even though it spends
@@ -362,6 +363,32 @@ exists; the confirmation checks are asserted on the sends after it.
 sessions and no model turn. Run alone against a current supported build
 (`--only B-CONFIG`) it took about 21 seconds, most of it the teardown's wait for the
 youngest session to reach a safe age.
+
+## Multiplexer versions
+
+The service sends keys with a separate `tmux send-keys` process that is attached to
+nothing. What that process does about clients depends on the multiplexer's version, and
+**M-SEND-RO** (#543) pins the difference:
+
+| tmux | A bare `send-keys` while a read-only client is attached |
+|---|---|
+| 3.6 and older | Delivers. The command has no client check. |
+| 3.7 and newer (measured on 3.7c) | **Refused with `client is read-only`**, to every session, including one the client is not attached to. With no `-c`, the command resolves its own target client as the most recently active attached client of the best session, and refuses when that one is read-only. The service's own control clients are attached read-only, and so is a person's `attach -r` watch. |
+
+So the driver never lets a send resolve one: every `send-keys` is run with `-c <a name no
+client has>`. For `send-keys` an unknown client name is not an error — the command runs
+with no client, which is also what happens on a server nobody is attached to — so a send
+no longer depends on who is attached, now or later. A multiplexer older than 3.4 has no `-c`
+on `send-keys` (it answers `unknown flag -c` and sends nothing); the driver repeats the
+send plainly, once, and remembers that for the binary. Nothing else the driver runs is
+affected: `paste-buffer` and the buffer commands have no client check.
+
+The control clients keep `read-only`, so "the service never types through its own
+clients" still holds in the multiplexer and not only in the code.
+
+To prove a multiplexer, run `muster compat` with `FLEET_TMUX_BIN` pointing at it
+(M-SEND-RO needs nothing else; `--only M-SEND-RO` runs it alone). CI runs the same
+sends against 3.6 and 3.7c built from source.
 
 ## Pack layout
 
