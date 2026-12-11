@@ -130,6 +130,76 @@ func (m extModule) Deliver(ctx context.Context, in delivery.Delivery) (delivery.
 	return m.deliver(ctx, in, &tr)
 }
 
+// laneWriteRefusal reads the session's screen and names why the lane must not
+// write into it, when it must not (#551).
+//
+// # Why the lane reads the composer at all
+//
+// The lane carries a send as a turn rather than a keystroke, but the screen it
+// lands on is the same pane the runtime painted, and the composer is the one
+// signal that says a runtime is ready to receive. The built-in path has always
+// refused a session with no composer (or one it cannot read), and the lane
+// used to skip that read entirely: a session whose state read `unknown` and
+// whose composer endpoint answered 409 accepted a send as `queued`/`performed`
+// while nothing arrived. That is the #551 measurement — two paths, one screen,
+// two different answers.
+//
+// The checks, and their order, are the built-in path's: a feedback card or
+// panel is the better answer when it is what hides the composer; a selection
+// menu is a different corruption (a digit drives it); then the composer itself
+// must be found and whole.
+//
+// A nil receipt means the screen is one a send may write into, or could not be
+// read at all — an unreadable pane is not evidence of a missing composer, and
+// the write path answers a gone session itself.
+func (d *Driver) laneWriteRefusal(ctx context.Context, ref fleet.SessionRef) *fleet.DeliveryReceipt {
+	callCtx, cancel := d.bounded(ctx)
+	defer cancel()
+	rows, captures, err := d.enumerateScreens(callCtx)
+	if err != nil {
+		return nil
+	}
+	var target *paneRow
+	for i := range rows {
+		if rows[i].session == ref.ID {
+			target = &rows[i]
+			break
+		}
+	}
+	if target == nil || target.dead {
+		return nil
+	}
+	// The terminal path re-reads the pane through captureForClassify after its
+	// readiness gate, so this gate reads the SAME shape: that call owns the
+	// escape-carrying capture the dim-placeholder distinction depends on, and a
+	// gate that read a different shape would refuse screens the terminal path
+	// accepts (or the reverse — the whole class of bug #551 is two paths
+	// answering one screen differently). The enumeration capture stands in
+	// only when that read fails.
+	sc := captures[target.paneID].screen()
+	if fresh, ok := d.captureForClassify(callCtx, target.paneID); ok {
+		sc = fresh
+	}
+	refusal := func(reason string) *fleet.DeliveryReceipt {
+		return &fleet.DeliveryReceipt{Outcome: fleet.OutcomeRefused, Reason: reason}
+	}
+	if reason, ok := feedbackNoticeRefusal(sc); ok {
+		return refusal(reason)
+	}
+	if awaitingSelection(sc) {
+		return refusal("session is showing a selection menu; delivered text would " +
+			"drive the menu rather than be received as input (§2.4)")
+	}
+	_, scan := composerText(sc)
+	switch scan {
+	case composerClipped:
+		return refusal(clippedComposerReason(sc))
+	case composerAbsent:
+		return refusal(noComposerReason(d.now().Sub(target.created) < startingWindow))
+	}
+	return nil
+}
+
 // deliver runs one send against the session's lane. It returns a Result with
 // Declined set when it wrote nothing; otherwise the Result carries the receipt.
 func (m extModule) deliver(ctx context.Context, in delivery.Delivery, tr *moduleTrace) (delivery.Result, error) {
@@ -138,6 +208,16 @@ func (m extModule) deliver(ctx context.Context, in delivery.Delivery, tr *module
 		return delivery.Result{Declined: why}, nil
 	}
 	tr.laneKey = key
+
+	// #551: the lane is live, but the screen it delivers into may not be able
+	// to receive. Read the composer before writing — the same fact the built-in
+	// path has always required — rather than let the module answer `queued` for
+	// text the runtime never took. A refusal here writes nothing and is never
+	// handed back for a second attempt on another path.
+	if refusal := m.d.laneWriteRefusal(ctx, in.Ref); refusal != nil {
+		m.h.count(m.name, "send_refused_no_composer")
+		return delivery.Result{Receipt: *refusal, Class: delivery.Refused}, nil
+	}
 
 	// The module's own floor forbids a leading `!`; this driver's slash policy
 	// lets a leading `/` through only for a human relay, which is a person at
