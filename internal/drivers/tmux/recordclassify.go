@@ -33,11 +33,14 @@ import (
 //     by name;
 //   - what a person typed, under the allow-list humanTextEntry always had, now also
 //     when the message carries images;
+//   - what a person typed while the agent was mid-turn and the runtime absorbed
+//     into that turn, which it records as a `queued_command` attachment and never
+//     as a user entry (muster #538), as a person's `text`;
 //   - a compaction summary, as `summary`;
 //   - an image, as an `image` carrying a reference, never its bytes.
 //
-// Everything else — meta and hook output, attachments, queued placeholders, the
-// runtime's own markup, a message from another session, an entry of a shape this
+// Everything else — meta and hook output, every other attachment, queued
+// placeholders, the runtime's own markup, a message from another session, an entry of a shape this
 // code has not seen — is out. A field that does not have the shape this reader
 // expects fails the whole line; a field it has never seen is not consulted, which
 // is why each category it excludes is named. A line from the sub-task directory is
@@ -72,7 +75,8 @@ type recResultData struct {
 
 // recEntry is one classified place on a line. A line yields them in the order of
 // its blocks, and that order never depends on what other lines hold (the
-// cursor's position inside a line counts entries, so it must not).
+// cursor's position inside a line counts entries, so it must not). An entry's
+// TIME may: see sentAt.
 type recEntry struct {
 	kind recEntryKind
 	msg  fleet.RecordMessage // recMessage, recCall
@@ -81,6 +85,13 @@ type recEntry struct {
 	// mediaPath names the image block a recMessage of kind image was made from
 	// ("c3" or "c3.r1"): where the media read finds it again.
 	mediaPath string
+
+	// sentAt is true for an entry whose line's own time is the moment the message
+	// was SENT, not the moment it sits at in the record (an absorbed message, see
+	// classifyQueued). classifyRecordLine cannot know the moment it was read, since
+	// no field of that line holds it, so the scan replaces the entry's time with
+	// the one the line's place in the file gives it (scanRecordSource, timeBefore).
+	sentAt bool
 }
 
 // recScope says which file a line is read from, and so which lines belong to it.
@@ -111,6 +122,7 @@ type recEnvelope struct {
 	AgentID                   string          `json:"agentId"`
 	SessionID                 string          `json:"sessionId"`
 	ToolUseResult             recPresent      `json:"toolUseResult"`
+	Attachment                recAttachment   `json:"attachment"`
 	Origin                    json.RawMessage `json:"origin"`
 	PromptSource              string          `json:"promptSource"`
 	Message                   struct {
@@ -171,6 +183,41 @@ func (c *recContent) UnmarshalJSON(b []byte) error {
 		if json.Unmarshal(t, &c.blocks) == nil {
 			c.valid = true
 		}
+	}
+	return nil
+}
+
+// recAttachment is an attachment line's `attachment`: only what the one kind this
+// reader admits needs. It never fails a decode, so an attachment of any other
+// shape costs that line and not an error.
+type recAttachment struct {
+	typ    string
+	prompt string
+	// promptOK is true when `prompt` was a string.
+	promptOK bool
+	// origin is the attachment's own origin kind ("human", "task-notification",
+	// "peer"); originOK is false when the field was absent or had no kind.
+	origin      string
+	commandMode string
+}
+
+func (a *recAttachment) UnmarshalJSON(b []byte) error {
+	var v struct {
+		Type        json.RawMessage `json:"type"`
+		Prompt      json.RawMessage `json:"prompt"`
+		Origin      json.RawMessage `json:"origin"`
+		CommandMode json.RawMessage `json:"commandMode"`
+	}
+	if json.Unmarshal(b, &v) != nil {
+		return nil
+	}
+	a.typ, a.commandMode = rawString(v.Type), rawString(v.CommandMode)
+	a.promptOK = json.Unmarshal(v.Prompt, &a.prompt) == nil
+	var origin struct {
+		Kind string `json:"kind"`
+	}
+	if json.Unmarshal(v.Origin, &origin) == nil {
+		a.origin = origin.Kind
 	}
 	return nil
 }
@@ -276,9 +323,19 @@ var runtimeMarkupPrefixes = []string{
 // that is not part of the conversation, or whose shape cannot be classified with
 // certainty; at is the line's own timestamp.
 func classifyRecordLine(line []byte, sc recScope) (entries []recEntry, at time.Time) {
+	entries, at, _ = classifyRecordLineQ(line, sc)
+	return entries, at
+}
+
+// classifyRecordLineQ is classifyRecordLine and one more answer: queued is true
+// when the line is a `queued_command` attachment of any origin, admitted or not.
+// Such a line's own time is when its message was queued, not when it was written
+// (see classifyQueued), so a reader that takes a line's time as the time of the
+// file at that place must not take this one's.
+func classifyRecordLineQ(line []byte, sc recScope) (entries []recEntry, at time.Time, queued bool) {
 	var e recEnvelope
 	if err := json.Unmarshal(line, &e); err != nil {
-		return nil, time.Time{}
+		return nil, time.Time{}, false
 	}
 	// Which lines a file may hold. The conversation file holds the conversation: a
 	// sidechain line in it (an older runtime wrote sub-agents there) cannot be tied
@@ -286,26 +343,29 @@ func classifyRecordLine(line []byte, sc recScope) (entries []recEntry, at time.T
 	// own sub-task's lines.
 	if sc.agent == "" {
 		if e.IsSidechain {
-			return nil, time.Time{}
+			return nil, time.Time{}, false
 		}
 	} else if !e.IsSidechain || e.AgentID != sc.agent || (e.SessionID != "" && e.SessionID != sc.conv) {
-		return nil, time.Time{}
+		return nil, time.Time{}, false
 	}
 	if e.IsMeta {
-		return nil, time.Time{}
+		return nil, time.Time{}, false
 	}
 	ts, err := time.Parse(time.RFC3339Nano, e.Timestamp)
 	if err != nil {
-		return nil, time.Time{}
+		return nil, time.Time{}, false
 	}
 	ts = ts.UTC()
+	queued = e.Type == "attachment" && e.Attachment.typ == "queued_command"
 	switch e.Type {
 	case "assistant":
 		entries = classifyAssistant(&e, ts)
 	case "user":
 		entries = classifyUser(&e, ts, sc)
+	case "attachment":
+		entries = classifyQueued(&e, ts)
 	}
-	return entries, ts
+	return entries, ts, queued
 }
 
 // classifyAssistant: the agent speaking. The envelope rules are assistantEntry's.
@@ -492,6 +552,48 @@ func imageEntry(b recBlock, path string, role fleet.RecordRole, ts time.Time, sc
 		m.Media = sc.ref(path)
 	}
 	return recEntry{kind: recMessage, msg: m, mediaPath: path}, true
+}
+
+// classifyQueued: a message a person sent while the agent was mid-turn (muster
+// #538). The runtime queues it, and when the turn takes it in it writes one
+// `attachment` line of type `queued_command` where the agent read it; no `user`
+// line is written for it, so without this the person's own message is missing from
+// their session's record while the agent's next reply answers it.
+//
+// What is admitted is exactly what a person typed: the attachment's origin is
+// `human` and its mode is a plain prompt. Every other `queued_command` (the
+// runtime's own task notifications, another session or a sub-agent's hand-back)
+// and every other attachment kind stays out, as before. The prompt goes through
+// the allow-list a user line's text does (humanText), so it carries the same
+// relay prefix and the runtime-markup rule is the same.
+//
+// ONE ENTRY PER MESSAGE comes from the runtime, not from this reader: of the 431
+// absorbed messages in the transcripts measured for #538 not one also has a user
+// line (no shared uuid, delivery id or send time), and a message delivered while
+// the agent was idle has only the user line. The two are disjoint, so there is no
+// state to carry between lines. The one thing that looks like a repeat is a
+// person or a peer sending the SAME TEXT twice; those are two messages, and
+// de-duplicating on text would drop the second.
+//
+// ITS TIME is where the agent read it, not when it was sent. The line's own
+// timestamp is the moment the message was queued, which can be minutes before the
+// lines written just ahead of it, and the record is ordered by time (read
+// backward by a key that starts with it). The line carries no other time, so the
+// entry is flagged and the scan gives it the time of the line before it (see
+// scanRecordSource, timeBefore); the message then sits between the entries
+// around it, where the agent took it in.
+func classifyQueued(e *recEnvelope, ts time.Time) []recEntry {
+	a := e.Attachment
+	if a.typ != "queued_command" || !a.promptOK || a.origin != "human" ||
+		(a.commandMode != "" && a.commandMode != "prompt") {
+		return nil
+	}
+	out := humanText(a.prompt, ts)
+	if out == nil {
+		return nil
+	}
+	out[0].sentAt = true
+	return out
 }
 
 // classifyHuman is the allow-list for what a person typed. It admits only an entry

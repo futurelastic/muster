@@ -393,6 +393,13 @@ func scanRecordSource(f *os.File, sc recScope, from int64, skip int, to int64, m
 	visible := 0
 	open := map[string]int{}
 	first := true
+	// prior is the time of the nearest earlier line that has one, for a message
+	// absorbed mid-turn (see timeBefore). It is looked for before the scan's first
+	// line only when such a message is met before any line of the scan gave one.
+	var (
+		prior       time.Time
+		priorLooked bool
+	)
 	for {
 		line, n, complete, rerr := readBoundedLine(r, recordEntryLineLimit)
 		if !complete {
@@ -407,8 +414,27 @@ func scanRecordSource(f *os.File, sc recScope, from int64, skip int, to int64, m
 		if line != nil {
 			lsc := sc
 			lsc.ref = func(path string) string { return mediaRef(sc.conv, sc.agent, lineStart, path) }
-			entries, ts := classifyRecordLine(line, lsc)
+			entries, ts, queued := classifyRecordLineQ(line, lsc)
+			if queued {
+				// Its own time is when it was sent: never the file's time at this
+				// place. A message that is admitted takes the time of the line
+				// before it.
+				if len(entries) > 0 {
+					if prior.IsZero() && !priorLooked {
+						priorLooked = true
+						prior = timeBefore(f, sc, lineStart)
+					}
+					if !prior.IsZero() {
+						ts = prior
+					}
+				}
+			} else if !ts.IsZero() {
+				prior = ts
+			}
 			for i, ent := range entries {
+				if ent.sentAt {
+					ent.msg.At = ts
+				}
 				if first && i < skip {
 					continue
 				}
@@ -443,6 +469,67 @@ func scanRecordSource(f *os.File, sc recScope, from int64, skip int, to int64, m
 		if maxVisible > 0 && visible >= maxVisible {
 			return out, nil
 		}
+	}
+}
+
+// timeBefore is the time of the nearest line before `before` (a line start) that
+// has one and is not itself a queued message: the time a scan that
+// begins at `before` could not see for itself (muster #538).
+//
+// A message absorbed mid-turn is recorded as one line whose own time is when it
+// was SENT; it is placed at the time of the line written just ahead of it (the
+// result of the tool call the runtime was waiting on when it took the message in),
+// so the record is in time order and the key a backward read orders by is the same
+// whichever line a window begins at. The rule is local (the nearest earlier line
+// with a time, any run of absorbed messages looked through) and so is the same
+// answer from every window that reaches that line. It reads back from `before`,
+// widening as a tail read does, and reports no time when it reaches the start of
+// the file or the ceiling first: the message then keeps the time it was sent.
+func timeBefore(f *os.File, sc recScope, before int64) time.Time {
+	window := turnsTailStart
+	for before > 0 {
+		start := before - window
+		if start < 0 {
+			start = 0
+		}
+		start, err := alignToLine(f, start)
+		if err != nil {
+			return time.Time{}
+		}
+		if start < before {
+			if at := lastLineTime(f, sc, start, before); !at.IsZero() {
+				return at
+			}
+		}
+		if start == 0 || window >= turnsTailMax {
+			return time.Time{}
+		}
+		window *= 4
+		if window > turnsTailMax {
+			window = turnsTailMax
+		}
+	}
+	return time.Time{}
+}
+
+// lastLineTime is the time of the last line of [from, to) that has one and is not
+// a queued message.
+func lastLineTime(f *os.File, sc recScope, from, to int64) time.Time {
+	r := bufio.NewReaderSize(io.NewSectionReader(f, from, to-from), 64<<10)
+	var last time.Time
+	for {
+		line, _, complete, _ := readBoundedLine(r, recordEntryLineLimit)
+		if !complete {
+			return last
+		}
+		if line == nil {
+			continue
+		}
+		_, ts, queued := classifyRecordLineQ(line, recScope{conv: sc.conv, agent: sc.agent})
+		if ts.IsZero() || queued {
+			continue
+		}
+		last = ts
 	}
 }
 
