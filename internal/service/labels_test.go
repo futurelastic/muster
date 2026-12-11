@@ -31,6 +31,10 @@ type labelDriver struct {
 	sessions map[string]fleet.Session
 	n        int
 	epoch    time.Time
+	// hidden makes List omit every session while still answering with an ok
+	// source: a stand-in for a listing taken before a restart has re-observed
+	// the runtime (muster #547).
+	hidden bool
 
 	// pendingExits is exitVia's queue, drained by DrainExits — the fake's
 	// stand-in for what a real ExitReporter driver's reapExited captures
@@ -66,6 +70,9 @@ func (d *labelDriver) List(ctx context.Context, req fleet.Request, f driver.List
 	defer d.mu.Unlock()
 	items := make([]fleet.Session, 0, len(d.sessions))
 	for _, s := range d.sessions {
+		if d.hidden {
+			continue
+		}
 		items = append(items, s)
 	}
 	sort.Slice(items, func(i, j int) bool { return items[i].ID < items[j].ID })
@@ -114,6 +121,13 @@ func (d *labelDriver) vanish(id string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	delete(d.sessions, id)
+}
+
+// setHidden makes List answer ok with no sessions, or answer them again.
+func (d *labelDriver) setHidden(hidden bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.hidden = hidden
 }
 
 // exitVia simulates an ExitReporter driver (muster #235): removes the
@@ -528,5 +542,189 @@ func TestLabels_ListFilter(t *testing.T) {
 		if code, _, raw := listLocal(t, srv, bad); code != http.StatusBadRequest {
 			t.Errorf("%s → %d %s, want 400", bad, code, raw)
 		}
+	}
+}
+
+var labelTestStart = time.Date(2026, 3, 1, 9, 0, 0, 0, time.UTC)
+
+// muster #547: a read must not forget durable state. A single-session GET, an
+// event or a replay that carries a startedAt the record disagrees with (wrong,
+// or read while a restart is still re-observing the runtime) used to delete the
+// record outright. The labels must still be there when the right startedAt is
+// read again.
+func TestLabels_AGetWithAWrongStartedAtDoesNotForget(t *testing.T) {
+	ls := newLabelStore()
+	started := labelTestStart
+	ls.setIfAbsent("tmux", "s1", &started, map[string]string{"issue": "547"})
+
+	wrong := started.Add(time.Minute)
+	if got := ls.get("tmux", "s1", &wrong); len(got) != 0 {
+		t.Fatalf("a recycled id inherited labels: %v", got)
+	}
+	if got := ls.get("tmux", "s1", &started); got["issue"] != "547" {
+		t.Fatalf("a read with a wrong startedAt forgot the record: %v", got)
+	}
+}
+
+// A recycled id is forgotten by a COMPLETE listing, not by a read, and a live
+// id backfills a record that was stored without a startedAt so a later rename
+// can carry it.
+func TestLabels_RetainDropsARecycledIdAndBackfillsAStart(t *testing.T) {
+	ls := newLabelStore()
+	started := labelTestStart
+	ls.setIfAbsent("tmux", "s1", nil, map[string]string{"issue": "547"}) // no start known yet
+
+	live := []fleet.Session{{SessionRef: fleet.SessionRef{ID: "s1"}, StartedAt: &started}}
+	ls.retain("tmux", live, time.Now().Add(time.Second))
+	r := ls.recs[labelKey{"tmux", "s1"}]
+	if r == nil || r.StartedAt == nil || !r.StartedAt.Equal(started) {
+		t.Fatalf("live record = %+v, want a backfilled startedAt", r)
+	}
+
+	recycled := started.Add(time.Hour)
+	live = []fleet.Session{{SessionRef: fleet.SessionRef{ID: "s1"}, StartedAt: &recycled}}
+	ls.retain("tmux", live, time.Now().Add(2*time.Second))
+	if got := len(ls.recs); got != 0 {
+		t.Fatalf("a recycled-id record survived a complete listing: %d records", got)
+	}
+}
+
+// tmux's session_created has second resolution, so two live sessions can share
+// a startedAt. An orphan that matches both must be kept, not attached to either
+// and not dropped.
+func TestLabels_AnAmbiguousOrphanIsKeptNotGuessed(t *testing.T) {
+	ls := newLabelStore()
+	started := labelTestStart
+	ls.setIfAbsent("tmux", "old", &started, map[string]string{"issue": "547"})
+
+	live := []fleet.Session{
+		{SessionRef: fleet.SessionRef{ID: "a"}, StartedAt: &started},
+		{SessionRef: fleet.SessionRef{ID: "b"}, StartedAt: &started},
+	}
+	ls.retain("tmux", live, time.Now().Add(time.Second))
+
+	if _, kept := ls.recs[labelKey{"tmux", "old"}]; !kept || len(ls.recs) != 1 {
+		t.Fatalf("an ambiguous orphan was dropped or guessed: %+v", ls.recs)
+	}
+	if got := ls.get("tmux", "a", &started); len(got) != 0 {
+		t.Fatalf("an ambiguous orphan was attached to a: %v", got)
+	}
+}
+
+// muster #547: the listeners open before the reconcile finishes (#508), so a
+// complete listing taken while the service is still re-observing the runtime is
+// not proof that a session is gone. It must not prune; the first complete read
+// after the window closes does.
+func TestLabels_AReconcilingListingDoesNotPrune(t *testing.T) {
+	d := newLabelDriver()
+	svc := New("test-machine")
+	srv := labelServer(t, svc, d, tokenCfg())
+	_, raw := create(t, srv, testToken, map[string]string{"issue": "547"})
+	sess := decodeSession(t, raw)
+
+	svc.SetReconciling(true)
+	d.vanish(sess.ID)
+	time.Sleep(2 * time.Millisecond) // the listing must start after the record's last write
+	if code, items, _ := listLocal(t, srv, ""); code != http.StatusOK || len(items) != 0 {
+		t.Fatalf("list while reconciling = %d %+v", code, items)
+	}
+	if got := len(svc.labels.recs); got != 1 {
+		t.Fatalf("a listing taken while reconciling pruned the store: %d records", got)
+	}
+
+	svc.SetReconciling(false)
+	listLocal(t, srv, "")
+	if got := len(svc.labels.recs); got != 0 {
+		t.Fatalf("after the window closed, a complete listing left %d records", got)
+	}
+}
+
+// The issue's oracle: four restarts in quick succession, each answering a read
+// before it has re-observed the runtime, keep every label and value. Each
+// generation holds the state directory's flock as main does (#507), and one
+// "restart" is attempted while the old instance still owns it — refused, so the
+// old instance's in-memory copy is never written over by a newer one.
+func TestLabels_RapidRestartsKeepEveryLabel(t *testing.T) {
+	dir := t.TempDir()
+	d := newLabelDriver()
+
+	lock, err := state.Acquire(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := state.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := NewWithState("test-machine", st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := labelServer(t, first, d, tokenCfg())
+
+	want := map[string]string{}
+	for i := 0; i < 5; i++ {
+		labels := map[string]string{"issue": "547", "n": fmt.Sprintf("%d", i)}
+		_, raw := create(t, srv, testToken, labels)
+		sess := decodeSession(t, raw)
+		want[sess.ID] = labels["n"]
+	}
+
+	check := func(gen string, srv *httptest.Server) {
+		t.Helper()
+		_, items, _ := listLocal(t, srv, "")
+		if len(items) != len(want) {
+			t.Fatalf("%s: %d sessions, want %d", gen, len(items), len(want))
+		}
+		for _, it := range items {
+			if it.Labels["n"] != want[it.ID] {
+				t.Fatalf("%s: %s labels = %v, want n=%s", gen, it.ID, it.Labels, want[it.ID])
+			}
+		}
+	}
+
+	for restart := 0; restart < 4; restart++ {
+		// An overlapping start while this generation still owns the directory
+		// is refused by the flock (#507). It cannot write its older in-memory
+		// copy of the label store over this one's, and this one keeps serving
+		// every label.
+		if other, err := state.Acquire(dir); err == nil {
+			other.Release()
+			t.Fatalf("restart %d: a second owner took the state directory while the first was alive", restart)
+		}
+		check(fmt.Sprintf("before restart %d", restart), srv)
+		srv.Close()
+		if err := lock.Release(); err != nil {
+			t.Fatal(err)
+		}
+
+		lock, err = state.Acquire(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		st, err := state.Open(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		svc, err := NewWithState("test-machine", st)
+		if err != nil {
+			t.Fatal(err)
+		}
+		svc.SetReconciling(true)
+		srv = labelServer(t, svc, d, tokenCfg())
+
+		// A read during the restart window can land before every session has
+		// been re-observed. The driver answers ok with none of them; that is
+		// not evidence they are gone.
+		d.setHidden(true)
+		listLocal(t, srv, "")
+		d.setHidden(false)
+		svc.SetReconciling(false)
+
+		check(fmt.Sprintf("restart %d", restart), srv)
+	}
+	srv.Close()
+	if err := lock.Release(); err != nil {
+		t.Fatal(err)
 	}
 }

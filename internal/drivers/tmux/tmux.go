@@ -1095,6 +1095,21 @@ func (d *Driver) submitKeys(ctx context.Context, paneID string) ([]byte, error) 
 }
 
 func runReal(ctx context.Context, name string, args ...string) ([]byte, error) {
+	if isSendKeys(args) && !sendKeysLacksClientFlag(name) {
+		out, err := runExec(ctx, name, withoutTargetClient(args)...)
+		if err != nil && sendKeysUsageError(err) {
+			// A multiplexer older than 3.4 does not know -c on send-keys. A
+			// usage error means nothing was sent, so the plain form is safe to
+			// repeat, and that multiplexer has no read-only check to dodge.
+			markSendKeysLacksClientFlag(name)
+			return runExec(ctx, name, args...)
+		}
+		return out, err
+	}
+	return runExec(ctx, name, args...)
+}
+
+func runExec(ctx context.Context, name string, args ...string) ([]byte, error) {
 	out, err := exec.CommandContext(ctx, name, args...).Output()
 	var exitErr *exec.ExitError
 	if errors.As(err, &exitErr) && len(bytes.TrimSpace(exitErr.Stderr)) > 0 {
