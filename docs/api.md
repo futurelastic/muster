@@ -2350,7 +2350,10 @@ so a session growing toward the operator's bound (`FLEET_OPENCODE_MEMORY_LIMIT`,
 `docs/install.md`) can be seen before its runtime is stopped. `bytes` is the sum of
 the resident set sizes of every process in the runtime's group, the same figure the
 limit compares against, and `asOf` is when the group was measured, which a driver
-reuses for a few seconds rather than walk `/proc` on every request. It is measured on
+reuses for a few seconds rather than walk `/proc` on every request. `limit` (#541) is
+the effective per-session bound in bytes beside it, so a client can compare the two;
+it is absent when no bound is in force. **The bound is on by default at a quarter of
+physical memory, never below 1 GiB, and `0` or `off` turns it off.** It is measured on
 Linux only. **Absent means there is no process of the session's own to measure** — a
 parked or dead session, or a shared-mode driver that serves every session from one
 process — **never zero**; `reportsMemory` in `/v1/runtimes` says whether it can ever

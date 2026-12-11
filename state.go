@@ -675,9 +675,10 @@ type SessionState struct {
 
 	// Memory is the resident memory the session's runtime process group holds
 	// (muster #535; see ResidentMemory), so a client can see a session grow
-	// before its runtime is stopped at the configured memory limit (#534).
-	// Absent when there is no process of the session's own to measure — a parked
-	// or dead session, a shared-mode driver — or the platform cannot measure it;
+	// before its runtime is stopped at the configured memory limit (#534). Its
+	// Limit carries the effective bound beside it (#541). Absent when there is
+	// no process of the session's own to measure — a parked or dead session, a
+	// shared-mode driver — or the platform cannot measure it;
 	// DriverCapabilities.ReportsMemory says whether it can ever arrive. Not a
 	// material change: it moves with every allocation.
 	Memory *ResidentMemory `json:"memory,omitempty"`

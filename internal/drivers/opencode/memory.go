@@ -51,7 +51,7 @@ func (d *Driver) residentMemory(srv *server) *fleet.ResidentMemory {
 	if m.have && now.Sub(m.at) < rssRefresh {
 		bytes, at := m.bytes, m.at
 		m.mu.Unlock()
-		return &fleet.ResidentMemory{Bytes: bytes, AsOf: at.UTC()}
+		return &fleet.ResidentMemory{Bytes: bytes, AsOf: at.UTC(), Limit: d.memLimit}
 	}
 	m.mu.Unlock()
 
@@ -63,5 +63,5 @@ func (d *Driver) residentMemory(srv *server) *fleet.ResidentMemory {
 	m.mu.Lock()
 	m.have, m.at, m.bytes = true, now, rss
 	m.mu.Unlock()
-	return &fleet.ResidentMemory{Bytes: rss, AsOf: now.UTC()}
+	return &fleet.ResidentMemory{Bytes: rss, AsOf: now.UTC(), Limit: d.memLimit}
 }

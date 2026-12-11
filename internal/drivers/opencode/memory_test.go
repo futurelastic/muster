@@ -69,6 +69,24 @@ func TestMemory_StateAndListReportTheProcessGroupsResidentMemory(t *testing.T) {
 	}
 }
 
+func TestMemory_StateReportsTheEffectiveLimitNextToTheFigure(t *testing.T) {
+	var rss, oom atomic.Int64
+	rss.Store(1 << 30)
+	d, _ := memDriver(t, t.TempDir(), &rss, &oom)
+	sess := mustCreate(t, d, "k-memory", fleet.SessionSpec{Name: "grower"})
+
+	st, err := d.State(context.Background(), testReq, sess.SessionRef)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Memory == nil {
+		t.Fatal("state has no memory figure")
+	}
+	if st.Memory.Limit != testLimit {
+		t.Errorf("memory limit = %d, want the effective %d", st.Memory.Limit, testLimit)
+	}
+}
+
 func TestMemory_AStoppedSessionHasNoFigure(t *testing.T) {
 	var rss, oom atomic.Int64
 	d, _ := memDriver(t, t.TempDir(), &rss, &oom)

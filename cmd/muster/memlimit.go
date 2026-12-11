@@ -11,20 +11,56 @@ import (
 // sessions that are only working.
 const minMemoryLimit = int64(1) << 30
 
-// parseMemoryLimit reads FLEET_OPENCODE_MEMORY_LIMIT (muster #534): the most resident
-// memory one opencode session's runtime may hold before it is stopped, and started
-// again by the next input. A number of bytes with an optional K, M, G or T suffix
-// (powers of 1024, an optional trailing "B" or "iB": `8G`, `8192M`, `8GiB`).
+// physicalMemoryBytes reads the machine's physical memory in bytes and whether it
+// could be read. It is a variable so a test can stub the read; the platform
+// implementations live in physicalmem_*.go.
+var physicalMemoryBytes = osPhysicalMemoryBytes
+
+// defaultMemoryLimit is the bound applied when FLEET_OPENCODE_MEMORY_LIMIT is unset
+// or empty (muster #541): a quarter of the machine's physical memory, never below the
+// existing floor. The floored result says the quarter alone fell under the floor.
+// Measured working runtimes hold a few GB and runaways 10–30 GB, so a quarter stops a
+// runaway long before the service's own cgroup limit while leaving a working session
+// alone.
+func defaultMemoryLimit() (n int64, floored, ok bool) {
+	total, read := physicalMemoryBytes()
+	if !read || total <= 0 {
+		return 0, false, false
+	}
+	n = total / 4
+	if n < minMemoryLimit {
+		n, floored = minMemoryLimit, true
+	}
+	return n, floored, true
+}
+
+// parseMemoryLimit reads FLEET_OPENCODE_MEMORY_LIMIT (muster #534, #541): the most
+// resident memory one opencode session's runtime may hold before it is stopped, and
+// started again by the next input. A number of bytes with an optional K, M, G or T
+// suffix (powers of 1024, an optional trailing "B" or "iB": `8G`, `8192M`, `8GiB`).
 //
 // It returns the limit in bytes, zero for none, and a note to log when there is
-// something to say. Absent, empty, `0` and `off` set none. Anything else that is not a
-// size of at least one gibibyte is reported and ignored, so a typo leaves the sessions
-// running rather than stopping them on a bound nobody wrote.
+// something to say. Unset and empty take the default: a quarter of physical memory,
+// never below one gibibyte (muster #541); when physical memory cannot be read, no
+// bound is set rather than a guessed one, and the note says so. `0` and `off` set none.
+// An explicit size wins. Anything else that is not a size of at least one gibibyte is
+// reported and ignored, so a typo leaves the sessions running rather than stopping
+// them on a bound nobody wrote.
 func parseMemoryLimit(raw string) (n int64, note string) {
 	raw = strings.TrimSpace(raw)
 	switch strings.ToLower(raw) {
 	case "":
-		return 0, ""
+		def, floored, ok := defaultMemoryLimit()
+		if !ok {
+			return 0, "opencode memory limit not set (FLEET_OPENCODE_MEMORY_LIMIT) and this machine's physical memory " +
+				"could not be read, so no limit is in force"
+		}
+		if floored {
+			return def, fmt.Sprintf("opencode memory limit %d MiB per session, the default floor (25%% of physical "+
+				"memory is below 1 GiB) (FLEET_OPENCODE_MEMORY_LIMIT unset) (#541)", def>>20)
+		}
+		return def, fmt.Sprintf("opencode memory limit %d MiB per session, the default of 25%% of physical memory "+
+			"(FLEET_OPENCODE_MEMORY_LIMIT unset) (#541)", def>>20)
 	case "off", "0":
 		return 0, "opencode memory limit off (FLEET_OPENCODE_MEMORY_LIMIT)"
 	}
@@ -55,5 +91,5 @@ func parseMemoryLimit(raw string) (n int64, note string) {
 		return 0, fmt.Sprintf("ignoring FLEET_OPENCODE_MEMORY_LIMIT=%q (the limit is at least 1G: a smaller one would stop "+
 			"sessions that are only working)", raw)
 	}
-	return n, fmt.Sprintf("opencode memory limit %d MiB per session (#534)", n>>20)
+	return n, fmt.Sprintf("opencode memory limit %d MiB per session, from FLEET_OPENCODE_MEMORY_LIMIT (#534)", n>>20)
 }

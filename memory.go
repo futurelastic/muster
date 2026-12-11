@@ -12,6 +12,8 @@ package fleet
 // only way to see that growth was to watch the stop happen, after the session
 // had already been cut off. It is a fact about the session, so it travels with
 // the state a poller already reads, on the same route as everything else.
+// Limit (#541) is the effective bound beside it, so a reader can compare Bytes
+// against the number the stop is decided on.
 //
 // # What the figure is
 //
@@ -46,4 +48,8 @@ type ResidentMemory struct {
 	// AsOf is when the process group was measured, not when this state was
 	// read.
 	AsOf Timestamp `json:"asOf"`
+	// Limit is the effective per-session bound in bytes (muster #541), the
+	// figure a client compares Bytes against to see how close a session is.
+	// Absent when no bound is in force.
+	Limit int64 `json:"limit,omitempty"`
 }

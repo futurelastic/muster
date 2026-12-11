@@ -3093,13 +3093,17 @@ through untouched. It is **not** a material change (§4): it moves with every fi
 written, so a feed that fired on it would storm.
 
 `state.memory` — when present — is the resident memory the session's runtime process
-group holds (muster #535): `{"bytes":1717986918,"asOf":"…"}`. `bytes` is the sum of the
-resident set sizes of every process in the runtime's group, the same figure
-`FLEET_OPENCODE_MEMORY_LIMIT` compares against (#534), so a client can see a session
-grow before it is stopped; `asOf` is when the group was measured, which a driver
-reuses for a few seconds rather than walk `/proc` on every request. **Absent means
-there is no process of the session's own to measure** — a parked or dead session, or a
-shared-mode driver that serves every session from one process — **never zero**.
+group holds (muster #535): `{"bytes":1717986918,"asOf":"…","limit":17179869184}`.
+`bytes` is the sum of the resident set sizes of every process in the runtime's group,
+the same figure `FLEET_OPENCODE_MEMORY_LIMIT` compares against (#534), so a client can
+see a session grow before it is stopped; `asOf` is when the group was measured, which a
+driver reuses for a few seconds rather than walk `/proc` on every request. `limit`
+(#541) is the effective per-session bound in bytes beside it, so a client can compare
+the two; it is absent when no bound is in force. The bound is on by default at a
+quarter of physical memory, never below 1 GiB, and `0` or `off` turns it off.
+**Absent means there is no process of the session's own to measure** — a parked or
+dead session, or a shared-mode driver that serves every session from one process —
+**never zero**.
 `reportsMemory` in `/v1/runtimes` says whether it can ever arrive (a non-Linux host
 never reports it; an unreached peer reports it `assumed`). A peer built before the
 field sends no key, and a relay passes it through untouched. It is **not** a material
