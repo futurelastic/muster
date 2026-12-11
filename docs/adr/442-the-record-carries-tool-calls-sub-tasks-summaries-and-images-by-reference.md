@@ -171,6 +171,19 @@ text with a block that is not text or an image, reasoning that is not written ou
 and any entry the reader cannot classify with certainty. They are absent, not empty.
 The `system` kind is still emitted by no runtime.
 
+**Amended (#538): one attachment kind is in.** A message a person sends while the
+agent is mid-turn is recorded by the runtime only as a `queued_command` attachment
+(no user line is written for it), so leaving every attachment out dropped the
+person's own message from their record. An attachment of that kind whose origin is
+`human` and whose mode is a plain prompt is now a `text` entry with the role `user`,
+through the same allow-list as a user line's text. Every other attachment, and every
+other origin of that kind, is still out. Its time is the time of the line written
+just before it, not the attachment's own, which is when the message was sent: that
+keeps the record in time order, the order a backward read keys on. No second entry
+is made for it, because the runtime writes the attachment or the user line, never
+both (no shared id or send time in any transcript measured); two messages with the
+same words stay two entries.
+
 ## Alternatives considered
 
 **Hold the cursor back at a running call.** The reader stops at the first unresolved

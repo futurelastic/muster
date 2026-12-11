@@ -61,10 +61,6 @@ const (
 	// than misread by it.
 	turnsCursorVersion = "1"
 
-	// turnsTailStart is the first window tried when reading the most recent
-	// turns. It is widened until it holds enough turns or hits turnsTailMax.
-	turnsTailStart int64 = 256 << 10
-
 	// turnsTailMax bounds how far back a "most recent N" read goes. A session
 	// that has written fewer than N turns inside this window returns what it
 	// has, which is the honest answer to "the most recent turns".
@@ -76,6 +72,11 @@ const (
 	// that moves forward, so the caller continues from there.
 	turnsScanMax int64 = 32 << 20
 )
+
+// turnsTailStart is the first window tried when reading the most recent turns.
+// It is widened until it holds enough turns or hits turnsTailMax. A variable only
+// so a test can make the window small enough to begin inside a record.
+var turnsTailStart int64 = 256 << 10
 
 // Turns implements driver.TurnReader.
 func (d *Driver) Turns(ctx context.Context, req fleet.Request, ref fleet.SessionRef, q fleet.TurnsQuery) (fleet.TurnsPage, error) {
