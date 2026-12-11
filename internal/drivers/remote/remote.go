@@ -1971,6 +1971,15 @@ func (d *Driver) Send(ctx context.Context, req fleet.Request, ref fleet.SessionR
 		}
 		headers = map[string]string{"Fleet-Human-Relay": v}
 	}
+	// #565: a signed human proof is forwarded unchanged. It is not a finding of
+	// this machine's; the owner checks it itself, against its own key list and its
+	// own id as the audience.
+	if opts.HumanProof != "" {
+		if headers == nil {
+			headers = map[string]string{}
+		}
+		headers["Fleet-Human-Proof"] = opts.HumanProof
+	}
 	// #272: likewise the finding that the caller holds the remote-control
 	// grant here, so the owning machine can apply its gate to the original
 	// caller and not to this machine's credential.

@@ -599,6 +599,21 @@ before any side effect. A create into a server that already exists starts
 nothing and is not refused. An operator may override the refusal only with an
 explicit setting (`FLEET_TMUX_ALLOW_DESKTOP_SERVER=1`), never by default.
 
+Since the sessions run on a server of their own (muster #545), "a server that
+already exists" means *that* server. A service in the desktop context whose own
+server is not there (an update that moved it off the default server, a server that
+ended) can therefore create nothing at all, while the sessions already running
+keep working: the outage is silent until something needs a new session (muster
+#567). Four things make it visible and name the way out, and none of them
+loosens the refusal: the `message` names `muster service restore` and the `muster
+doctor` rows `service.domain` and `service.unit`; `service.domain` **fails**, not
+warns, when the unit is loaded only in `gui/<uid>` and no session server is running;
+`service.unit` fails when the installed unit lacks `LimitLoadToSessionType=Background`,
+the usual reason launchd refuses the load into the Background domain with an I/O error
+(`muster service status` has the same `limit` row); and `muster service install`
+refuses, before it writes anything or replaces the installed binary, to update a unit
+in `gui/<uid>` that it cannot move.
+
 **`deliversToInbox` is how an operator confirms muster #119's inbox
 delivery path is actually live on a machine, without inferring it from a
 delivery receipt's wording** (muster #122). `false` means every send on
@@ -3980,7 +3995,9 @@ the only one, which is why the list has no `since=`.
   lowercase hex sha256 of the body, the **receiving** machine's id, the sender's
   id, ts, nonce, and the values (empty when absent) of `Fleet-On-Behalf-Of`,
   `Fleet-Human-Relay`, `Fleet-Remote-Control`, `Fleet-Acting-Person`,
-  `Fleet-Acting-Issuer`. A verifier MUST refuse, with `401 unauthorized` and
+  `Fleet-Acting-Issuer`, and then, **only when the request carries one**, the value
+  of `Fleet-Human-Proof` (#565) as a further line. An absent proof adds no line, so
+  a request without one is signed exactly as before the header existed. A verifier MUST refuse, with `401 unauthorized` and
   without performing the request: a ts more than 60 s from its own clock in
   either direction; a nonce already used by that sender within the window (a
   verifier that cannot remember another nonce MUST fail closed, not forget); a

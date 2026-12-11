@@ -156,9 +156,13 @@ func (d *Driver) unsafeContextError(own, why string) error {
 			"create: refusing to start the session server from %s: %s, and every session it ever "+
 				"runs would inherit this service's security session (an agent runtime that keeps its "+
 				"login in the login Keychain loses it when reached from the Background context). "+
-				"Run the service in the user's Background launchd domain (load it into user/<uid> with "+
-				"LimitLoadToSessionType=Background), or start the server from such a context first; "+
-				"an operator who accepts the risk sets FLEET_TMUX_ALLOW_DESKTOP_SERVER=1", shown, why),
+				"Run the service in the user's Background launchd domain: `muster service restore` "+
+				"moves it there, from any shell, and puts back the unit's "+
+				"LimitLoadToSessionType=Background if it was lost (launchd refuses the load without it); "+
+				"`muster doctor` rows service.domain and service.unit say what is wrong. "+
+				"Or start the server from a Background context first. Until then every create "+
+				"here is refused, while sessions already running keep working. "+
+				"An operator who accepts the risk sets FLEET_TMUX_ALLOW_DESKTOP_SERVER=1", shown, why),
 		Machine: d.machine,
 	}
 }

@@ -1,0 +1,29 @@
+{
+  "name": "a proof for an empty text binds the hash of the empty string",
+  "op": "humanProofVerify",
+  "input": {
+    "aud": "alpha",
+    "target": "session-1",
+    "verb": "input",
+    "body": "",
+    "nowMs": 1797076800000,
+    "seen": [],
+    "proof": "eyJ2IjoxLCJ0eXAiOiJodW1hbi1wcm9vZiIsImlzcyI6IlNIQTI1NjpzVWNGaUk5S2FEa2FDYXBaYU4wbDBXdzd1bnV6dHRGYjgxVFkzS3JvV2tjIiwicGVyc29uIjoiYm9zcyIsImFwcCI6InZpZXdlciIsInNpZCI6InNlc18wMDAxIiwiYXVkIjoiYWxwaGEiLCJ0YXJnZXQiOiJzZXNzaW9uLTEiLCJ2ZXJiIjoiaW5wdXQiLCJib2R5SGFzaCI6InNoYTI1NjplM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1IiwiaWF0IjoxNzk3MDc2NzkwMDAwLCJleHAiOjE3OTcwNzY4MjAwMDAsImlkIjoiaHAtMDAwMS1hYWFhYWFhYWFhYWFhYWFhIn0.rkfB9-WPes7qIn0G7kZ_A9BjAZz5mQLOqPyRkdFfJKZ2CkbSTzhZmSPhiOLILr01wwikSnLHGeq6jDL38CIUCA",
+    "keys": {
+      "v": 1,
+      "keys": [
+        {
+          "fingerprint": "SHA256:sUcFiI9KaDkaCapZaN0l0Ww7unuzttFb81TY3KroWkc",
+          "publicKey": "MCowBQYDK2VwAyEA11l5O7wTooGagnx2rbb7qKSa7gB_SfLQmS2ZuCWtLEg",
+          "alg": "ed25519"
+        }
+      ]
+    }
+  },
+  "expect": {
+    "ok": true,
+    "subset": {
+      "person": "boss"
+    }
+  }
+}

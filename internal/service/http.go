@@ -1881,6 +1881,13 @@ func handleSendInput(svc *Service) http.HandlerFunc {
 		}
 		from := svc.stampSender(r, body.From)
 		humanRelay, humanRelayByPerson := svc.humanRelay(r)
+		// #565: a signed proof for this exact input makes it the user's own turn,
+		// whatever the client holds. It never narrows: a grant that already made
+		// the call a human relay still does.
+		proof := svc.humanProofOf(r, string(machine), id, body.Text)
+		if proof.Valid {
+			humanRelay, humanRelayByPerson = true, false
+		}
 		submit := body.Submit == nil || *body.Submit
 
 		if ferr := rejectOverLength("text", body.Text, machine, svc.MaxInputBytes()); ferr != nil {
@@ -1964,7 +1971,9 @@ func handleSendInput(svc *Service) http.HandlerFunc {
 		// actually knows when the caller said nothing, on every route. The
 		// decision reads the principal's own grant (or a trusted relay's
 		// assertion of it), never a header or a `from` a caller set.
-		if !humanRelay {
+		// A proof for a session another machine owns is that machine's to judge, so
+		// this one does not label ahead of it: the owner labels when it refuses.
+		if !humanRelay && !proof.Forward {
 			from = svc.labelledSender(r, from)
 		}
 
@@ -1991,8 +2000,12 @@ func handleSendInput(svc *Service) http.HandlerFunc {
 			HumanRelay: humanRelay,
 			Route:      body.Route,
 			Direction:  svc.directionOf(r, machine),
-		}.withActing(actingOf(r)))
-		receipt, err := d.Send(ctx, req, fleet.SessionRef{Machine: machine, ID: id}, body.Text, driver.SendOptions{Submit: submit, ResumeIfStranded: body.ResumeIfStranded, ReplaceIfStranded: body.ReplaceIfStranded, ExpectComposerDigest: body.Expect, From: from, Route: route, HumanRelay: humanRelay, HumanRelayPerson: humanRelay && humanRelayByPerson, RemoteControl: svc.remoteControl(r), LiveLaneOnly: true})
+		}.withActing(actingOf(r)).withProof(proof))
+		forwardProof := ""
+		if proof.Forward {
+			forwardProof = proof.Header
+		}
+		receipt, err := d.Send(ctx, req, fleet.SessionRef{Machine: machine, ID: id}, body.Text, driver.SendOptions{HumanProof: forwardProof, Submit: submit, ResumeIfStranded: body.ResumeIfStranded, ReplaceIfStranded: body.ReplaceIfStranded, ExpectComposerDigest: body.Expect, From: from, Route: route, HumanRelay: humanRelay, HumanRelayPerson: humanRelay && humanRelayByPerson, RemoteControl: svc.remoteControl(r), LiveLaneOnly: true})
 		if err != nil {
 			svc.inputAudit.finish(auditID, inputOutcomeError)
 			// A refusal from the driver is not this branch — Send returns

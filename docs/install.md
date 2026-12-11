@@ -189,7 +189,7 @@ and restarts the service when it exits.
 - **`muster service restore`.** The same load by hand, for a service that is not
   running: it loads the installed unit into `user/<uid>` if it is not loaded,
   starts it if it is stopped, checks `/v1/health`, and rewrites no unit or
-  configuration (on Linux it first reloads the manager's view of the unit, so a
+  configuration — bar one key on macOS, below — (on Linux it first reloads the manager's view of the unit, so a
   unit you edited is the one that starts). Use it instead of `launchctl load`: a
   copy loaded from a desktop Terminal lands in `gui/<uid>`, and there it holds the
   label, so the next `service install` (an update) is refused with an I/O error
@@ -197,13 +197,30 @@ and restarts the service when it exits.
   context, where an agent runtime's login can move into the Keychain. `install` and
   `restore` move a copy that is already in `gui/<uid>` (a `domain` line says so);
   `status` names it in a `domain` row (exit 1) and `doctor` in the row
-  `service.domain` (a `warn`). **The move is refused when it would end sessions.**
+  `service.domain` (a `warn`; a `fail` when the copy is the only one and no session
+  server is running, because that service refuses every create — muster #567).
+  **The move is refused when it would end sessions.**
   Booting out a job that does not abandon its process group takes the session
   server with it, and the loaded job says whether it does (`launchctl print`,
   `properties`): for one that does not, `install`, `restore` and `uninstall` change
   nothing and print the `launchctl bootout` command for whoever accepts what it
   ends. The session server a moved copy started is not restarted either;
   `GET /v1/health` shows its `serverContext`.
+  **A unit without `LimitLoadToSessionType=Background` cannot be moved (muster #567).**
+  launchd refuses `launchctl bootstrap user/<uid>` for such a unit with
+  `Bootstrap failed: 5: Input/output error`, from any shell, so it stays in `gui/<uid>`,
+  where no session can be created. A rewrite of the plist that dropped the key was the
+  whole cause on the machine this was found on. `install` writes the unit afresh, key
+  included; `restore` writes no file but puts that one key back (and says so in a `unit`
+  line) before it loads, from a remote shell as well; `status` has a `limit` row and
+  `doctor` a `service.unit` row (a `fail`), and a refused bootstrap names the missing key.
+  Done by hand: `plutil -insert LimitLoadToSessionType -string Background <unit>`.
+  `install` also refuses, before it writes anything or replaces the installed binary
+  (exit 3, so the release installer has nothing to put back), to update a copy that it
+  cannot move because it would end the sessions: a copy left running a replaced binary
+  restarts onto the new build in the desktop context, where no session can be created.
+  It runs its own `doctor` with `service.domain` skipped, since it is the command that
+  moves the copy.
 
 ```sh
 muster service status        # unit present, loaded, running, healthy, which binary, and the health build matches it; exit 1 unless all hold

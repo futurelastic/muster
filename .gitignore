@@ -6,6 +6,8 @@ Thumbs.db
 node_modules
 dist/
 build/
+# the output of a bare `go build` run inside cmd/muster
+/cmd/muster/muster
 .next/
 .astro/
 .turbo/

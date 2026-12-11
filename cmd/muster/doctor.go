@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"net/url"
@@ -23,6 +24,7 @@ import (
 	"github.com/futurelastic/muster/internal/drivers/opencode"
 	tmuxdriver "github.com/futurelastic/muster/internal/drivers/tmux"
 	"github.com/futurelastic/muster/internal/grant"
+	"github.com/futurelastic/muster/internal/humanproof"
 	"github.com/futurelastic/muster/internal/inboxclient"
 	"github.com/futurelastic/muster/internal/peerkey"
 	"github.com/futurelastic/muster/internal/privfs"
@@ -459,8 +461,11 @@ func runChecks(ctx context.Context, env doctorEnv) []doctorRow {
 
 	// --- which launchd domain the service is in (macOS only) -----------------------
 	// A copy in gui/<uid> breaks the next update; see doctor_servicedomain.go.
-	if d, ok := doctorServiceDomain(); ok {
+	if d, ok := doctorServiceDomain(getenv); ok {
 		c.add(judgeServiceDomain(d)) // add turns it into a skip row when --skip names it
+	}
+	if u, ok := doctorServiceUnit(); ok {
+		c.add(judgeServiceUnit(u))
 	}
 
 	// --- grants -------------------------------------------------------------
@@ -514,6 +519,12 @@ func runChecks(ctx context.Context, env doctorEnv) []doctorRow {
 	c.add(checkHumanRelay(runtime, getenv("FLEET_INBOX_INDEX"), cfgFailed, cfg != nil, principals))
 	if row, ok := checkHumanRelayFor(cfgFailed, principals); ok {
 		c.add(row)
+	}
+	// --- signed human proofs (#565) -------------------------------------------
+	if !cfgFailed && cfg != nil && cfg.HumanProof != nil {
+		for _, row := range checkHumanProof(cfg.HumanProof.Trust) {
+			c.add(row)
+		}
 	}
 
 	// --- this machine's own credential for peer reads (#98) -------------------
@@ -2521,4 +2532,40 @@ func allPeersSign(peers []doctorPeer) bool {
 		}
 	}
 	return len(peers) > 0
+}
+
+// checkHumanProof is one row per trust file named in humanProof.trust (muster
+// #565). A file that is missing or unreadable trusts nothing, so every proof meant
+// to rest on it is refused and its input arrives labelled: the safe direction, but
+// not what the operator wrote down, and the reason a person's messages read as an
+// agent's. A file that is readable but holds no usable key trusts nothing too,
+// which is only a warning: it is also what a list looks like mid-rotation.
+func checkHumanProof(paths []string) []doctorRow {
+	var rows []doctorRow
+	for i, st := range humanproof.NewTrust(paths).Status() {
+		row := doctorRow{ID: fmt.Sprintf("humanProof.%d", i+1), Refs: []int{565}}
+		switch {
+		case st.Err != nil:
+			row.Status = statusFail
+			row.Summary = "trust file " + st.Path + " cannot be read — it trusts nothing"
+			row.Detail = redactPathErr(st.Err) + "; proofs signed by its keys are refused and their inputs arrive labelled"
+		case st.Keys == 0:
+			row.Status = statusWarn
+			row.Summary = "trust file " + st.Path + " holds no usable Ed25519 key — it trusts nothing"
+			row.Detail = "the file must read {\"v\": 1, \"keys\": [{\"alg\": \"ed25519\", \"publicKey\": \"<base64url SPKI>\"}]}"
+		default:
+			row.Status = statusPass
+			row.Summary = fmt.Sprintf("trust file %s holds %d key(s)", st.Path, st.Keys)
+		}
+		rows = append(rows, row)
+	}
+	return rows
+}
+
+func redactPathErr(err error) string {
+	var pe *fs.PathError
+	if errors.As(err, &pe) {
+		return pe.Err.Error()
+	}
+	return err.Error()
 }

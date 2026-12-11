@@ -107,7 +107,8 @@ func usageService() string {
 		"  status     unit present, loaded, healthy, and which binary it runs; exits 1 unless all hold",
 		"  restore    put the installed unit back: load it into the Background domain (moving a copy out of",
 		"             gui/<uid> first), start it if it is stopped, check /v1/health; rewrites no unit or",
-		"             configuration. On macOS install also writes a login item that does the load at each",
+		"             configuration, except that on macOS it puts LimitLoadToSessionType=Background back in a unit",
+		"             that lost it (launchd refuses the load without it). On macOS install also writes a login item that does the load at each",
 		"             GUI login, which is how the service comes back after a reboot",
 		"  uninstall  unload and remove the unit; configuration, tokens, state and the binary stay",
 		"  --purge    with uninstall: also delete them (the tokens go too)",
@@ -772,7 +773,15 @@ func (e svcEnv) load(ctx context.Context, p svcPaths) error {
 			if e.state(ctx).Loaded {
 				return nil
 			}
-			return e.managerErr("launchctl bootstrap", out, err)
+			err = e.managerErr("launchctl bootstrap", out, err)
+			// The usual cause of an I/O error here, and the one a person would not
+			// guess: name it (muster #567).
+			if raw, rerr := os.ReadFile(p.Unit); rerr == nil && !unitLimitsToBackground(string(raw)) {
+				err = fmt.Errorf("%w\n  the unit %s does not say LimitLoadToSessionType=Background, and launchd refuses the load "+
+					"into %s without it: `muster service restore` puts it back, or add the key by hand "+
+					"(plutil -insert LimitLoadToSessionType -string Background %s)", err, p.Unit, e.domain(), p.Unit)
+			}
+			return err
 		}
 	default:
 		if out, err := e.run(ctx, "systemctl", "--user", "enable", "--now", svcUnitName); err != nil {
@@ -866,20 +875,77 @@ func (e svcEnv) restart(ctx context.Context, p svcPaths) error {
 // be read is refused the same way. The refusal names the command that does it, for
 // the person who accepts what it ends.
 func (e svcEnv) evictGuiCopy(ctx context.Context) (moved bool, err error) {
+	if err := e.guiMoveRefusal(ctx); err != nil {
+		return false, err
+	}
 	if !e.guiCopy(ctx) {
 		return false, nil
 	}
 	target := e.guiDomain() + "/" + svcLabel
-	if !e.guiCopyAbandonsProcessGroup(ctx) {
-		return false, fmt.Errorf("the unit is loaded in %s as a job that does not leave its processes alone when it stops, "+
-			"so moving it would end every session on this machine. Nothing was changed. When that is acceptable, "+
-			"run `launchctl bootout %s`, then run this again", e.guiDomain(), target)
-	}
 	e.bootout(ctx, e.guiDomain(), svcLabel)
 	if e.guiCopy(ctx) {
 		return false, fmt.Errorf("the unit is loaded in %s and launchctl bootout did not remove it: run `launchctl bootout %s` and try again", e.guiDomain(), target)
 	}
 	return true, nil
+}
+
+// guiMoveRefusal says why a copy in gui/<uid> must not be moved, or nil. It only
+// reads, so a caller can ask before it writes anything: a refusal found after the
+// installed binary was replaced leaves a copy that restarts onto the new build in
+// the desktop context, where every session create is refused (muster #567). The
+// reason is that the copy would take its sessions with it when it stops.
+func (e svcEnv) guiMoveRefusal(ctx context.Context) error {
+	if !e.guiCopy(ctx) {
+		return nil
+	}
+	if !e.guiCopyAbandonsProcessGroup(ctx) {
+		target := e.guiDomain() + "/" + svcLabel
+		return fmt.Errorf("the unit is loaded in %s as a job that does not leave its processes alone when it stops, "+
+			"so moving it would end every session on this machine. Nothing was changed. When that is acceptable, "+
+			"run `launchctl bootout %s`, then run this again", e.guiDomain(), target)
+	}
+	return nil
+}
+
+// The unit must carry LimitLoadToSessionType=Background (muster #567). Without it
+// launchd refuses `launchctl bootstrap user/<uid>` with "5: Input/output error" from
+// any shell, the unit stays in gui/<uid>, and the desktop context refuses every
+// session create. A rewrite of the plist that dropped the key was the whole cause on
+// the machine this was found on.
+const (
+	unitLimitKey  = "<key>LimitLoadToSessionType</key>"
+	unitLimitLine = "\t" + unitLimitKey + "\n\t<string>Background</string>\n"
+)
+
+var unitLimitRE = regexp.MustCompile(`<key>LimitLoadToSessionType</key>\s*<string>\s*([^<]*?)\s*</string>`)
+
+// unitLimitsToBackground reports whether a launchd unit says Background and only
+// Background. Any other value, a key of another shape, or no key at all is false.
+func unitLimitsToBackground(text string) bool {
+	m := unitLimitRE.FindStringSubmatch(text)
+	return m != nil && m[1] == "Background"
+}
+
+// withBackgroundLimit returns the plist with the key set to Background and whether
+// that changed it: a wrong value is replaced, a missing key is added before the end
+// of the top-level dict. Nothing else in the text moves, so a PATH or any variable
+// an operator set stays. A text that is not a plist it can place the key in is
+// returned as it was, changed false.
+func withBackgroundLimit(text string) (string, bool) {
+	if unitLimitsToBackground(text) {
+		return text, false
+	}
+	if unitLimitRE.MatchString(text) {
+		return unitLimitRE.ReplaceAllString(text, unitLimitKey+"\n\t<string>Background</string>"), true
+	}
+	if strings.Contains(text, unitLimitKey) {
+		return text, false // the key is there in a shape this does not rewrite
+	}
+	i := strings.LastIndex(text, "</dict>")
+	if i < 0 {
+		return text, false
+	}
+	return text[:i] + unitLimitLine + text[i:], true
 }
 
 // guiCopyAbandonsProcessGroup reads the loaded job's properties line, which names
@@ -1139,6 +1205,16 @@ func svcInstall(ctx context.Context, e svcEnv, o svcInstallOpts) (err error) {
 		return fmt.Errorf("--tmux %q is not an absolute path to an executable file", s.Tmux)
 	}
 
+	// A copy in gui/<uid> that cannot be moved is refused here, with nothing written
+	// yet, and not later at the load: by then the installed binary is the new one,
+	// and a restart of that copy (its KeepAlive) runs the new build in the desktop
+	// context, where every session create is refused (muster #567).
+	if !o.NoStart {
+		if err := e.guiMoveRefusal(ctx); err != nil {
+			return err
+		}
+	}
+
 	rep := &svcReport{w: e.Out}
 	fmt.Fprintf(e.Out, "muster service install (%s, machine %q, %s)\n", e.GOOS, s.Machine, s.Addr)
 	for _, n := range notes {
@@ -1216,6 +1292,12 @@ func svcInstall(ctx context.Context, e svcEnv, o svcInstallOpts) (err error) {
 
 	// doctor, as the unit will run: its environment and nothing else.
 	args := []string{"doctor", "--offline"}
+	if e.GOOS == "darwin" {
+		// service.domain fails for a copy in gui/<uid> with no session server, and this
+		// command is what moves that copy (or has just refused to, above): a row that
+		// stops the repair would keep the fault.
+		args = append(args, "--skip=service.domain")
+	}
 	if hasPrincipal(p) {
 		args = append(args, "--principal="+svcPrincipal)
 	}
@@ -1514,8 +1596,8 @@ func (e svcEnv) waitHealthy(ctx context.Context, addr, token string) (healthBuil
 
 // svcRestore puts an installed unit back where it belongs and checks it came up:
 // the recovery command, and what the login item runs at every GUI login (muster
-// #480). It writes no file, so it is safe to run at any time and as often as you
-// like: a unit that is already loaded in the Background domain and running is
+// #480). It writes no file but one key (a unit that lost LimitLoadToSessionType, #567),
+// so it is safe to run at any time and as often as you like: a unit that is already loaded in the Background domain and running is
 // reported and left alone.
 func svcRestore(ctx context.Context, e svcEnv) error {
 	p, err := svcLayout(e.GOOS, e.Home)
@@ -1536,6 +1618,21 @@ func svcRestore(ctx context.Context, e svcEnv) error {
 	if e.GOOS == "linux" {
 		if out, err := e.run(ctx, "systemctl", "--user", "daemon-reload"); err != nil {
 			return e.managerErr("systemctl --user daemon-reload", out, err)
+		}
+	}
+	// A unit that lost its Background limit cannot be bootstrapped into user/<uid>
+	// from any shell (muster #567), so the one thing restore writes is that key back.
+	// Nothing else in the unit is touched.
+	if e.GOOS == "darwin" {
+		fixed, changed := withBackgroundLimit(string(raw))
+		switch {
+		case changed:
+			if _, err := writeIfChanged(p.Unit, fixed); err != nil {
+				return fmt.Errorf("putting LimitLoadToSessionType back in %s: %w", p.Unit, err)
+			}
+			rep.line("unit", true, "put LimitLoadToSessionType=Background back in "+p.Unit+": without it launchd refuses the load into "+e.domain())
+		case !unitLimitsToBackground(string(raw)):
+			return fmt.Errorf("%s names LimitLoadToSessionType in a shape restore does not rewrite: run `muster service install`, which writes the unit afresh", p.Unit)
 		}
 	}
 	if err := e.bringUp(ctx, p, false, rep); err != nil {
@@ -1608,6 +1705,12 @@ func svcStatus(ctx context.Context, e svcEnv) error {
 				"`muster service restore` moves it")
 		case st.Loaded:
 			row("domain", true, e.domain()+" (Background)")
+		}
+		if unitLimitsToBackground(string(raw)) {
+			row("limit", true, "the unit loads only in the Background session")
+		} else {
+			row("limit", false, "the unit does not say LimitLoadToSessionType=Background: launchd refuses to load it into "+e.domain()+
+				" (I/O error), so it stays in the desktop context, where no session can be created; muster service restore puts the key back")
 		}
 		if _, err := os.Stat(p.LoginUnit); err != nil {
 			row("login", false, "no login item at "+p.LoginUnit+": after a reboot on a Mac with a GUI login nothing loads the service; muster service install writes it")
