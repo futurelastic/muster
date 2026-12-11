@@ -55,6 +55,7 @@ type fakeMenu struct {
 	chosen         int // 1-based confirmed row; 0 while the menu is up
 	swallowArrows  bool
 	burstKeepsLast bool
+	footer         string // empty means the pre-2.1.345 capitalised footer
 }
 
 // pressBurst is how the fake mux hands over several keys sent in one
@@ -98,6 +99,10 @@ func (m *fakeMenu) screen() string {
 	if m.chosen != 0 {
 		return idleFixtureFor("answered")
 	}
+	footer := m.footer
+	if footer == "" {
+		footer = "Enter to confirm · Esc to cancel"
+	}
 	var b strings.Builder
 	b.WriteString("\n" + rule + "\n Quick safety check: Is this a project you created or one you trust?\n\n Security guide\n\n")
 	for i, o := range m.options {
@@ -107,7 +112,7 @@ func (m *fakeMenu) screen() string {
 			fmt.Fprintf(&b, "   %s\n", o)
 		}
 	}
-	b.WriteString("\n Enter to confirm · Esc to cancel\n")
+	fmt.Fprintf(&b, "\n %s\n", footer)
 	return b.String()
 }
 
@@ -134,6 +139,51 @@ func TestUnnumberedTrustMenuIsAPrompt(t *testing.T) {
 	}
 	if got, ok := affirmativeOption(p); !ok || got != 2 {
 		t.Errorf("affirmativeOption = %d, %v; want 2 — the trust row is second on this menu", got, ok)
+	}
+}
+
+// muster#542: Claude Code 2.1.345 paints this same folder-trust menu under
+// the lower-case footer "enter to confirm · esc to cancel". The menu's option
+// rows are what the reader parses, but the footer is what told #171 this is a
+// menu at all, and the old case-sensitive match lost it. The lower-case
+// screen must read exactly like the capitalised one, and a redaction must
+// keep the footer row the corpus needs.
+func TestLowercaseTrustMenuIsReadLikeTheCapitalisedOne(t *testing.T) {
+	lowered := strings.ReplaceAll(fixtureTrustMenuUnnumbered,
+		"Enter to confirm · Esc to cancel", "enter to confirm · esc to cancel")
+
+	if strings.Contains(lowered, "Enter to confirm") {
+		t.Fatal("the fixture still carries the capitalised footer")
+	}
+	redacted := RedactCapture(lowered)
+	if !strings.Contains(redacted, "enter to confirm · esc to cancel") {
+		t.Errorf("redaction discarded the lower-case footer:\n%s", redacted)
+	}
+
+	p, unnumbered := parsePromptMenu(newScreen(redacted))
+	if p == nil {
+		t.Fatalf("the lower-case folder-trust menu is not recognised as a prompt:\n%s", redacted)
+	}
+	if !unnumbered {
+		t.Error("unnumbered = false; Respond would send a digit, which this menu ignores")
+	}
+	if want := []string{"No, exit", "Yes, I trust this folder"}; fmt.Sprint(p.Options) != fmt.Sprint(want) {
+		t.Errorf("options = %q, want %q", p.Options, want)
+	}
+	if p.Selected != 1 {
+		t.Errorf("selected = %d, want 1", p.Selected)
+	}
+	p.Kind = classifyPromptKind(p)
+	if p.Kind != fleet.PromptFolderTrust {
+		t.Errorf("kind = %q, want %q", p.Kind, fleet.PromptFolderTrust)
+	}
+	if got, ok := affirmativeOption(p); !ok || got != 2 {
+		t.Errorf("affirmativeOption = %d, %v; want 2", got, ok)
+	}
+
+	st := classify(lowered, true)
+	if st.Status != fleet.StatusWaitingInput || st.Prompt == nil || st.Prompt.Kind != fleet.PromptFolderTrust {
+		t.Errorf("state = %q, prompt = %+v; want waiting_input with a folder-trust prompt", st.Status, st.Prompt)
 	}
 }
 
@@ -214,6 +264,25 @@ func TestRespondWalksAnUnnumberedMenuThenConfirms(t *testing.T) {
 	}
 	if !strings.Contains(got.Reason, "Yes, I trust this folder") {
 		t.Errorf("receipt = %q; must name the option chosen", got.Reason)
+	}
+}
+
+// muster#542: the 2.1.345 spelling of the footer must be answerable through
+// Respond, not merely readable: the reported failure was that respond refused
+// with "not waiting on a prompt" because the prompt was never produced.
+func TestRespondAnswersALowercaseTrustMenu(t *testing.T) {
+	f := twoSessions()
+	m := newTrustMenu()
+	m.footer = "enter to confirm · esc to cancel"
+	armDialog(f, "%1", m)
+	d := newTestDriver(f)
+
+	got := respondWithNonce(t, d, f, 2)
+	if got.Outcome != fleet.OutcomeSubmitted {
+		t.Fatalf("respond = %q (%s), want submitted", got.Outcome, got.Reason)
+	}
+	if m.chosen != 2 {
+		t.Errorf("confirmed row = %d, want 2", m.chosen)
 	}
 }
 

@@ -822,6 +822,44 @@ func TestShotPromptIsReadFromItsOwnCapture(t *testing.T) {
 	}
 }
 
+// muster#542: F-TRUST is the check a 2.1.345 build must fail if the lower-case
+// footer still leaves its trust dialog unclassified. The measured capture and
+// the 2.1.345 spelling both pass; a numbered menu and an idle composer fail
+// with the reasons the run needs.
+func TestFTrustJudgesTheDialogItIsShown(t *testing.T) {
+	lower := strings.Replace(compatTrustDialog,
+		" Enter to confirm · Esc to cancel", " enter to confirm · esc to cancel", 1)
+	numbered := strings.Replace(compatTrustDialog,
+		" ❯ No, exit\n   Yes, I trust this folder",
+		" ❯ 1. No, exit\n   2. Yes, I trust this folder", 1)
+
+	for _, tc := range []struct {
+		name   string
+		screen string
+		pass   bool
+		want   []string
+	}{
+		{"the measured dialog", compatTrustDialog, true, []string{"folder-trust dialog", "unnumbered menu", "affirmative option (#2 of 2)", "never answered"}},
+		{"2.1.345's lower-case footer", lower, true, []string{"folder-trust dialog", "unnumbered menu", "affirmative option (#2 of 2)"}},
+		{"no dialog at all", compatIdleScreen, false, []string{"no dialog appeared"}},
+		{"a numbered menu, where a digit would choose", numbered, false, []string{"numbered"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := &compatHarness{}
+			h.ev.u = compatBoot{ran: true, shot: shotOf(tc.screen)}
+			v := evalCheck(t, h, "F-TRUST")
+			if v.Pass != tc.pass || v.Err {
+				t.Fatalf("verdict = %+v, want pass=%v and not an error", v, tc.pass)
+			}
+			for _, w := range tc.want {
+				if !strings.Contains(v.Detail, w) {
+					t.Errorf("detail %q does not say %q", v.Detail, w)
+				}
+			}
+		})
+	}
+}
+
 // Shell mode replaces the prompt glyph, so a leading "!" is recognised by the row
 // that replaces it, never by the text a plain prompt happens to contain.
 func TestShellModeDetection(t *testing.T) {

@@ -430,9 +430,13 @@ func TestNormalIntensityInputIsStillProtected(t *testing.T) {
 // and a resume prompt as unknown, which reads as "cannot determine" rather
 // than "blocked on a human" — so a supervisor waits forever.
 func TestBothMenuFootersAreRecognised(t *testing.T) {
+	// Case is not part of the contract: 2.1.345 paints the footers in lower
+	// case (muster#542). Every spelling below is one release or another's.
 	for _, footer := range []string{
 		"Enter to select · Tab/Arrow keys to navigate · Esc to cancel",
+		"enter to select · tab/arrow keys to navigate · esc to cancel",
 		"Enter to confirm · Esc to cancel",
+		"enter to confirm · esc to cancel",
 	} {
 		f := "  Some question?\n❯ 1. Yes, the recommended one\n  2. No\n" + footer
 		option, blocked := selectionPrompt(newScreen(f))
@@ -621,6 +625,69 @@ func TestPermissionDialogIsDetectedWithoutAKnownFooter(t *testing.T) {
 	}
 	if got := classify(fixturePermissionDialog, true); got.Status != fleet.StatusWaitingInput {
 		t.Errorf("status = %q, want waiting_input", got.Status)
+	}
+}
+
+// muster#542: Claude Code 2.1.345 paints the menu footers in lower case, and
+// the driver used to match their words case-sensitively. A folder-trust
+// dialog is the case that was reported, but every menu that shares a footer
+// must survive the same release — a resume chooser, a selection menu, and a
+// tool-permission dialog whose footer is the `Tab to amend` row.
+func TestLowercaseFootersDoNotHideAMenu(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		screen  string
+		want    fleet.PromptKind
+		options int
+	}{
+		{
+			"resume chooser",
+			"  Resume?\n❯ 1. Resume from summary (recommended)\n  2. Full\nenter to confirm · esc to cancel",
+			fleet.PromptResumeChooser,
+			2,
+		},
+		{
+			// Unnumbered, so the footer is load-bearing: without it there
+			// is no structural detail left to read the menu from, and the
+			// screen classifies unknown rather than waiting_input.
+			"unnumbered selection menu with no recognised kind",
+			rule + "\n❯ Alpha\n  Beta\nenter to select · tab/arrow keys to navigate · esc to cancel",
+			"",
+			2,
+		},
+		{
+			"tool permission",
+			strings.NewReplacer("Esc to cancel · Tab to amend", "esc to cancel · tab to amend").
+				Replace(fixturePermissionDialog),
+			"",
+			3,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := parsePrompt(newScreen(tc.screen))
+			if p == nil {
+				t.Fatalf("a lower-case footer hid the menu:\n%s", tc.screen)
+			}
+			if len(p.Options) != tc.options {
+				t.Errorf("options = %v, want %d", p.Options, tc.options)
+			}
+			if got := classifyPromptKind(p); got != tc.want {
+				t.Errorf("kind = %q, want %q", got, tc.want)
+			}
+			if got := classify(tc.screen, true); got.Status != fleet.StatusWaitingInput {
+				t.Errorf("status = %q, want waiting_input (evidence %q)", got.Status, got.Evidence)
+			}
+			// The remembering path is the one a caller actually reads: a
+			// structural match with an unnamed kind is held at unknown
+			// until a footer corroborates it (#58), so the lower-case
+			// footer is what lets the first observation answer.
+			now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+			remembered, _ := classifyPaneRemembering(tc.screen, true, true, false, paneMemory{}, now)
+			if remembered.Status != fleet.StatusWaitingInput {
+				t.Errorf("first remembered observation = %q, want waiting_input (evidence %q)",
+					remembered.Status, remembered.Evidence)
+			}
+		})
 	}
 }
 

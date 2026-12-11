@@ -139,6 +139,32 @@ const (
 	responseBullet = "⏺"
 )
 
+// menuFooterNeedles are the menu footers folded once, for hasMenuFooter.
+//
+// The footers are fixed UI chrome, and their capitalisation is not a contract:
+// Claude Code 2.1.345 paints "enter to confirm" where earlier builds painted
+// "Enter to confirm" (muster#542). Matching the words case-sensitively made a
+// folder-trust dialog, a resume chooser and every other confirm menu read as
+// unknown on that build. This is the one place the classifier's comparison
+// lives, so a future spelling change is handled everywhere at once.
+var menuFooterNeedles = []string{
+	strings.ToLower(selectFooter),
+	strings.ToLower(confirmFooter),
+	strings.ToLower(amendFooter),
+}
+
+// hasMenuFooter reports whether a row carries one of the runtime's menu
+// footers, ignoring case.
+func hasMenuFooter(line string) bool {
+	lower := strings.ToLower(line)
+	for _, needle := range menuFooterNeedles {
+		if strings.Contains(lower, needle) {
+			return true
+		}
+	}
+	return false
+}
+
 // screen is a pane's captured text, split into non-empty trailing lines
 // with trailing whitespace removed. The classifier only ever looks at the
 // tail: scrollback above the composer is transcript, and transcript is
@@ -1054,8 +1080,7 @@ func parseMenuShape(s screen) (p *fleet.SessionPrompt, shape menuShape) {
 			}
 			continue
 		}
-		if strings.Contains(line, selectFooter) || strings.Contains(line, confirmFooter) ||
-			strings.Contains(line, amendFooter) {
+		if hasMenuFooter(line) {
 			footer = true
 			footerAdjacent, footerStray = len(p.Options) > 0 && !stray, len(p.Options) > 0 && stray
 			continue
@@ -1389,7 +1414,7 @@ func dialogTop(lines []string, from int) int {
 			return from
 		}
 		if _, _, numbered := numberedOption(strings.TrimSpace(strings.TrimPrefix(line, composerRuneMarker))); numbered ||
-			strings.Contains(line, selectFooter) || strings.Contains(line, confirmFooter) || strings.Contains(line, amendFooter) {
+			hasMenuFooter(line) {
 			opens = true
 			break
 		}
@@ -1614,8 +1639,7 @@ func unnumberedMenu(lines []string) *fleet.SessionPrompt {
 	footer := -1
 	for i := len(lines) - 1; i >= 0; i-- {
 		line := strings.TrimSpace(lines[i])
-		if strings.Contains(line, selectFooter) || strings.Contains(line, confirmFooter) ||
-			strings.Contains(line, amendFooter) {
+		if hasMenuFooter(line) {
 			footer = i
 			break
 		}
@@ -1748,8 +1772,7 @@ func promptFooterPresent(s screen) bool {
 	}
 	for _, raw := range s.lines[from:] {
 		line := strings.TrimSpace(raw)
-		if strings.Contains(line, selectFooter) || strings.Contains(line, confirmFooter) ||
-			strings.Contains(line, amendFooter) {
+		if hasMenuFooter(line) {
 			return true
 		}
 	}

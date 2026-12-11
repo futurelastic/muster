@@ -568,9 +568,16 @@ var knownFooterPhrases = []string{
 // isKnownFooter matches the runtime's fixed menu/status footers. Every
 // phrase here is UI chrome with no variable content — see classify.go's own
 // constants for the two that are load-bearing for prompt detection.
+//
+// Matched case-insensitively: the runtime capitalises the menu footers
+// differently across releases (2.1.345 paints "enter to confirm", earlier
+// builds "Enter to confirm", muster#542), and a footer row that fails this
+// check is discarded as unrecognised — which would leave the committed
+// fixture unable to exercise the very row the classifier reads.
 func isKnownFooter(content string) bool {
+	lower := strings.ToLower(content)
 	for _, phrase := range knownFooterPhrases {
-		if strings.Contains(content, phrase) {
+		if strings.Contains(lower, strings.ToLower(phrase)) {
 			return true
 		}
 	}
