@@ -104,6 +104,12 @@ func runtimeTrimCutset(r rune) bool {
 // beginning with "!" is read as a shell command to run directly, no
 // approval prompt, the same shape #53 measured elsewhere and the reason
 // this seam exists at all. Nothing else is added on suspicion.
+//
+// This guard refuses text on the way in. It is not what notices a composer
+// already in shell mode: the classifier reads that composer as holding input
+// (muster#569), so send refuses it as unsent input and discard leaves the mode.
+// The two do not depend on each other, and compat check G6 holds both
+// assumptions against the runtime.
 var nonMessagePatterns = []nonMessageInput{
 	{
 		name: "bash-mode",

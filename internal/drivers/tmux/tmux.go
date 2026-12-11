@@ -2458,6 +2458,7 @@ func (d *Driver) List(ctx context.Context, req fleet.Request, filter driver.List
 			st.Evidence += "; " + driftSentence(nd.want, r.session)
 		}
 		digestSince := d.digestSinceLocked(r.session, digest, now)
+		d.noteComposerAbsentLocked(r.session, st, c, captured, digest)
 		d.recordObservationLocked(r.session, observation{
 			created: r.created, cwd: r.cwd, at: now,
 			status: st.Status, statusSince: *st.Since, digest: digest,
@@ -2865,6 +2866,7 @@ func (d *Driver) State(ctx context.Context, req fleet.Request, ref fleet.Session
 			st.StrandedDelivery = d.ownDeliveryLocked(r.session, r.cwd, c, captured)
 		}
 		digestSince := d.digestSinceLocked(r.session, digest, now)
+		d.noteComposerAbsentLocked(r.session, st, c, captured, digest)
 		d.recordObservationLocked(r.session, observation{
 			created: r.created, cwd: r.cwd, at: now,
 			status: st.Status, statusSince: *st.Since, digest: digest,
@@ -3262,12 +3264,15 @@ func noComposerReason(young bool) string {
 	}
 	return "session is not able to receive input yet: no composer has been " +
 		"painted, and the session is old enough that this is unlikely to be " +
-		"ordinary startup. That could still mean the runtime is slow to start, " +
-		"or it could mean the runtime is showing a full-screen interface with " +
-		"no composer of its own — a dialog, for one — which this driver cannot " +
-		"tell apart from here. Delivering now would render the text and lose " +
-		"the submit. If the session does not settle to idle on its own, keys() " +
-		"can still reach the screen directly (deliversRawKeys: true)"
+		"ordinary startup. This driver cannot tell why no composer is visible: " +
+		"the runtime may be slow to start, or it may be showing a full-screen " +
+		"interface with no composer of its own (a dialog, a picker, an editor), " +
+		"or a screen this driver does not recognise. Delivering now would render " +
+		"the text and lose the submit. If the session does not settle to idle on " +
+		"its own, keys() can still reach the screen directly (deliversRawKeys: " +
+		"true), or close the session and create it again with resume set to its " +
+		"conversation id, which brings the same conversation back with a fresh " +
+		"screen (muster#569)"
 }
 
 // clippedComposerReason is the refusal every path gives a composer this
@@ -8466,6 +8471,28 @@ func (d *Driver) attachBin() string {
 
 // memoryLocked returns what the driver remembers of a pane's last screen.
 // Caller holds d.mu.
+// noteComposerAbsentLocked logs, once per distinct screen, the row shape of a
+// session that reads unknown because no composer was found on it (muster#569).
+// The shape is structure only (screenShape): no row's text reaches the log, and
+// nothing is exposed to a client. A screen that stays unchanged is not logged
+// again, so a session parked on one for hours costs one line. Caller holds d.mu
+// and calls this before recording the observation, which is what makes
+// "unchanged" mean unchanged since the last read.
+func (d *Driver) noteComposerAbsentLocked(id string, st fleet.SessionState, c paneCapture, captured bool, digest string) {
+	if !captured || st.Status != fleet.StatusUnknown || digest == "" {
+		return
+	}
+	if prior, ok := d.observed[id]; ok && prior.digest == digest {
+		return
+	}
+	shape, ok := composerAbsentShape(c)
+	if !ok {
+		return
+	}
+	log.Printf("tmux: session %q reads unknown with no composer on screen: shape=%s digest=%s",
+		id, shape, digest)
+}
+
 func (d *Driver) memoryLocked(id string) paneMemory {
 	prior, ok := d.observed[id]
 	if !ok || prior.digest == "" {
