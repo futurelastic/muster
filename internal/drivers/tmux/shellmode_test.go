@@ -212,7 +212,7 @@ func TestSendRefusesAShellModeComposerAndDiscardLeavesTheMode(t *testing.T) {
 
 // G6 holds the runtime to what the classifier and the input guard assume about
 // the prompt-mode characters. Since #569 that includes the driver finding a
-// composer in shell mode and reading it as holding "!".
+// composer in shell mode and reading it as holding input that opens with "!".
 func g6Harness(bangScreen string, bangComposer string, bangScan composerScan) *compatHarness {
 	h := &compatHarness{}
 	sc := newScreen(bangScreen)
@@ -229,13 +229,14 @@ func g6Harness(bangScreen string, bangComposer string, bangScan composerScan) *c
 	return h
 }
 
-func TestG6PassesWhenShellModeIsAComposerHoldingTheBang(t *testing.T) {
-	h := g6Harness(shellModeFixture(""), "!", composerFound)
+func TestG6PassesWhenShellModeIsAComposerHoldingInputOpeningWithTheBang(t *testing.T) {
+	// The probe types "!cfc-shape", so the composer reads as "! cfc-shape".
+	h := g6Harness(shellModeFixture("cfc-shape"), "! cfc-shape", composerFound)
 	v := evalCheck(t, h, "G6")
 	if !v.Pass || v.Err {
 		t.Fatalf("verdict = %+v, want a pass", v)
 	}
-	if !strings.Contains(v.Detail, `holding "!"`) {
+	if !strings.Contains(v.Detail, "opens with") {
 		t.Errorf("detail %q does not say how the driver reads shell mode", v.Detail)
 	}
 }
@@ -248,8 +249,8 @@ func TestG6FailsWhenShellModeStopsReadingAsAComposer(t *testing.T) {
 	}
 }
 
-func TestG6FailsWhenAnEmptyShellModeComposerReadsAsEmpty(t *testing.T) {
-	h := g6Harness(shellModeFixture(""), "", composerFound)
+func TestG6FailsWhenAShellModeComposerReadsAsEmpty(t *testing.T) {
+	h := g6Harness(shellModeFixture("cfc-shape"), "", composerFound)
 	v := evalCheck(t, h, "G6")
 	if v.Pass || !strings.Contains(v.Detail, "unsent input") {
 		t.Fatalf("verdict = %+v, want a failure: an empty-reading shell-mode composer would take a send", v)

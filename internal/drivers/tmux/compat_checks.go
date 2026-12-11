@@ -470,8 +470,8 @@ func (h *compatHarness) addComposerChecks(s *compat.Suite) {
 				bad = append(bad, "a leading ! in an empty composer no longer enters shell mode, so the input guard refuses text it need not (the pane shows: "+screenTail(bang.shot.sc, 4)+")")
 			} else if bang.shot.scan != composerFound {
 				bad = append(bad, "in shell mode the driver no longer finds a composer, so a session left in shell mode reads unknown and refuses input as if it had none (#569)")
-			} else if bang.shot.composer != "!" {
-				bad = append(bad, fmt.Sprintf("an empty shell-mode composer should read as holding %q (the mode is itself unsent input, so send refuses it and discard clears it), the composer reads %q", "!", bang.shot.composer))
+			} else if !strings.HasPrefix(bang.shot.composer, "!") {
+				bad = append(bad, fmt.Sprintf("a shell-mode composer should read as holding input that opens with \"!\" (the mode is itself unsent input, so send refuses it and discard clears it), the composer reads %q", bang.shot.composer))
 			}
 			for _, shape := range []struct{ name, want string }{{"space-bang", "!cfc-shape"}, {"space-slash", "/cfc-shape"}} {
 				d := h.draftOf(shape.name)
@@ -489,7 +489,7 @@ func (h *compatHarness) addComposerChecks(s *compat.Suite) {
 			if len(bad) > 0 {
 				return compat.Failed(strings.Join(bad, "; "))
 			}
-			return compat.Passed("a leading ! enters shell mode (the driver reads that composer as holding \"!\", so a session left in it is waiting on unsent input, not composer-less); the same text after a space, and a slash after a space, stay plain prompts")
+			return compat.Passed("a leading ! enters shell mode (the driver reads that composer as holding input that opens with \"!\", so a session left in it is waiting on unsent input, not composer-less); the same text after a space, and a slash after a space, stay plain prompts")
 		}},
 	)
 }
