@@ -18,8 +18,8 @@ raised. The parser did not know it, counted it as a stray row, and refused the
 dialog: `state.prompt` null, status unknown, `respond` refused, and the session
 held until someone answered at the terminal.
 
-The footer was never the problem. #542 and the issue's own first guess both
-looked at the footer's wording, which already matched.
+The footer was never the problem: the issue's own first guess was its wording,
+which already matched.
 
 ## The rule
 
