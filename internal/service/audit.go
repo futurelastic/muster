@@ -59,6 +59,38 @@ type auditWriter struct {
 	// writeError notes it here; the audit line prints its kind and a bounded
 	// message, because the status alone says "refused" and never why.
 	refusal *errorNote
+	// outcome overrides the status-derived outcome when a handler answered a
+	// 2xx whose receipt says nothing was delivered (muster #551). api-http.md
+	// §3.3 requires a refused send to be 200, so the status cannot carry the
+	// distinction: without this a refusal audits as `performed`.
+	outcome string
+}
+
+// noteOutcome is how a handler that answers 200 with a refusal receipt tells
+// the audit line what actually happened (#551). Only the first note wins:
+// the handler's own receipt is the fact, and nothing later should overwrite
+// it.
+func (w *auditWriter) noteOutcome(outcome string) {
+	if w.outcome == "" {
+		w.outcome = outcome
+	}
+}
+
+// noteAuditOutcome reaches the audit writer through any response wrappers a
+// handler was given and records the receipt's outcome. A handler that is not
+// under an auditWriter simply does nothing.
+func noteAuditOutcome(w http.ResponseWriter, outcome string) {
+	for {
+		if n, ok := w.(interface{ noteOutcome(string) }); ok {
+			n.noteOutcome(outcome)
+			return
+		}
+		u, ok := w.(interface{ Unwrap() http.ResponseWriter })
+		if !ok {
+			return
+		}
+		w = u.Unwrap()
+	}
 }
 
 // noteError is how writeError tells the audit writer which error it is about to
@@ -300,8 +332,14 @@ func logMutation(p Principal, g Grant, target fleet.MachineId, r *http.Request, 
 	if g == GrantRead {
 		return // reads are not mutations; logging them would drown the signal
 	}
+	outcome := outcomeOf(aw.status)
+	if aw.outcome != "" {
+		// A handler answered 2xx but its receipt says nothing was delivered
+		// (#551): §3.3 requires the 200, so the status is not the outcome.
+		outcome = aw.outcome
+	}
 	line := fmt.Sprintf("audit: actor=%q verb=%s route=%s target=%s/%s outcome=%s status=%d",
-		actorOf(p, r), g, routeOf(r), target, r.PathValue("id"), outcomeOf(aw.status), aw.status)
+		actorOf(p, r), g, routeOf(r), target, r.PathValue("id"), outcome, aw.status)
 	if t, ok := timingOf(r); ok {
 		line += " took=" + strconv.FormatInt(driver.Millis(time.Since(t.start)), 10)
 		if f := t.phases.Fields(); f != "" {

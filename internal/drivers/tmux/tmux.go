@@ -3159,6 +3159,47 @@ func (d *Driver) send(ctx context.Context, req fleet.Request, ref fleet.SessionR
 	return res.Receipt.WithRoute(fleet.RouteTerminal), nil
 }
 
+// noComposerReason is the refusal every path that would write into a session
+// gives when its screen paints no composer this driver can read (#64, #551).
+//
+// young only changes the wording. A session created moments ago is plausibly
+// still starting; an older one is more likely to be showing a full-screen
+// interface with no composer of its own. Both are the same observation — "no
+// composer" — and both refuse, because delivering into a runtime that is not
+// listening renders the text and loses the submit.
+//
+// It lives here rather than inline in deliverViaPane because #551 is precisely
+// two paths making different decisions about one screen: the terminal path
+// refused, and the module lane, which skipped this read, accepted. One function
+// keeps the sentence — and the decision — in one place.
+func noComposerReason(young bool) string {
+	if young {
+		return "session is not able to receive input yet: no composer has been " +
+			"painted, and the session is young enough to still be starting. " +
+			"Delivering now would render the text and lose the submit. Wait for " +
+			"the session to report idle, then send again"
+	}
+	return "session is not able to receive input yet: no composer has been " +
+		"painted, and the session is old enough that this is unlikely to be " +
+		"ordinary startup. That could still mean the runtime is slow to start, " +
+		"or it could mean the runtime is showing a full-screen interface with " +
+		"no composer of its own — a dialog, for one — which this driver cannot " +
+		"tell apart from here. Delivering now would render the text and lose " +
+		"the submit. If the session does not settle to idle on its own, keys() " +
+		"can still reach the screen directly (deliversRawKeys: true)"
+}
+
+// clippedComposerReason is the refusal every path gives a composer this
+// driver's own capture cut off (#134, #216, #551). It cannot confirm the
+// composer is empty, so it fails closed rather than risk concatenating onto
+// text it never saw.
+func clippedComposerReason(s screen) string {
+	return "session's composer " + composerClippedCause(s) + ", " +
+		"so it cannot confirm the composer is empty before delivering; " +
+		"sending now risks concatenating onto text it cannot see (§2.4). " +
+		clippedComposerRemedy
+}
+
 // deliverViaPane is the built-in tmux delivery module's mechanism (#180):
 // terminal path v2 — a bracketed, sanitised paste into the session's
 // composer, a composer-region landed check, the wake-key submit, and
@@ -3237,25 +3278,9 @@ func (d *Driver) deliverViaPane(ctx context.Context, ref fleet.SessionRef, text 
 		// than invented, so the two places that hit this shape stay
 		// consistent rather than developing their own private judgment calls.
 		young := d.now().Sub(target.created) < startingWindow
-		if young {
-			return fleet.DeliveryReceipt{
-				Outcome: fleet.OutcomeRefused,
-				Reason: "session is not able to receive input yet: no composer has been " +
-					"painted, and the session is young enough to still be starting. " +
-					"Delivering now would render the text and lose the submit. Wait for " +
-					"the session to report idle, then send again",
-			}, nil
-		}
 		return fleet.DeliveryReceipt{
 			Outcome: fleet.OutcomeRefused,
-			Reason: "session is not able to receive input yet: no composer has been " +
-				"painted, and the session is old enough that this is unlikely to be " +
-				"ordinary startup. That could still mean the runtime is slow to start, " +
-				"or it could mean the runtime is showing a full-screen interface with " +
-				"no composer of its own — a dialog, for one — which this driver cannot " +
-				"tell apart from here. Delivering now would render the text and lose " +
-				"the submit. If the session does not settle to idle on its own, keys() " +
-				"can still reach the screen directly (deliversRawKeys: true)",
+			Reason:  noComposerReason(young),
 		}, nil
 	}
 
@@ -3307,10 +3332,7 @@ func (d *Driver) deliverViaPane(ctx context.Context, ref fleet.SessionRef, text 
 		d.countClippedCause(screenNow)
 		return fleet.DeliveryReceipt{
 			Outcome: fleet.OutcomeRefused,
-			Reason: "session's composer " + composerClippedCause(screenNow) + ", " +
-				"so it cannot confirm the composer is empty before delivering; " +
-				"sending now risks concatenating onto text it cannot see (§2.4). " +
-				clippedComposerRemedy,
+			Reason:  clippedComposerReason(screenNow),
 		}, nil
 	}
 	// muster#215, #217: with the runtime's feedback-draft card on screen — in
