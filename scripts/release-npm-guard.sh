@@ -27,7 +27,7 @@
 #       unfinished publish. An unreadable registry fails; it never reads as
 #       "published" or as "missing".
 #
-# FOUR OUTCOMES, NAMED IN THE LOG (every line starts with its class)
+# FIVE OUTCOMES, NAMED IN THE LOG (every line starts with its class)
 #
 #   transient         a 5xx, a 429, a dropped connection or a timeout. Retried,
 #                     bounded, with a growing pause. If the retries then succeed
@@ -46,6 +46,16 @@
 #                     fatal: the launcher is published after the platform
 #                     packages, and skipping a package that is not on the
 #                     registry would publish a launcher that depends on it.
+#   provenance log    (publish only, exit 3) the TRANSPARENCY LOG that signs the
+#   unavailable       provenance entry kept answering 5xx/429 for the whole
+#                     retry budget (#560). It is an upstream outage, not a fault
+#                     in the release, so it is not a generic "persistent error".
+#                     The caller decides the severity: release-npm.yml reports a
+#                     CANDIDATE as "provenance log unavailable" and keeps the
+#                     lane green, stops before the launcher (never publish it
+#                     over a missing platform package), and names the re-dispatch
+#                     that finishes the version; a FINAL stays red. Nothing is
+#                     ever published without provenance.
 #
 # Fail-closed is unchanged from before the retries: nothing is ever treated as
 # "public" except an explicit `false` read from the API.
@@ -103,16 +113,21 @@ visibility() {
 	return 1
 }
 
+# npm_provenance_outage <output>: 0 when the failure is the transparency log that
+# signs the provenance entry answering 5xx/429. npm reports its status in
+# parentheses on a line of its own, after a code that is not a status
+# ("TLOG_CREATE_ENTRY_ERROR", then "error creating tlog entry - (500) unexpected
+# result from transparency log"), so the code and the status are two separate
+# matches (#550). A 4xx there is an answer, not a blip.
+npm_provenance_outage() {
+	printf '%s\n' "$1" | grep -qiE 'tlog|transparency log|sigstore|fulcio|rekor' &&
+		printf '%s\n' "$1" | grep -qE '\((5[0-9][0-9]|429)\)|HTTP (5[0-9][0-9]|429)'
+}
+
 # Network-shaped npm failures worth another try.
 npm_transient() {
 	printf '%s\n' "$1" | grep -qE 'E(5[0-9][0-9]|429|TIMEDOUT|CONNRESET|CONNREFUSED|AI_AGAIN|NOTFOUND|SOCKETTIMEDOUT)|socket hang up|network (error|request)' && return 0
-	# The signing / provenance path (#550). npm reports its status in parentheses on
-	# a line of its own, after a code that is not a status ("TLOG_CREATE_ENTRY_ERROR",
-	# then "error creating tlog entry - (500) unexpected result from transparency
-	# log"), so the code and the status are two separate matches. A 4xx there is an
-	# answer, not a blip, and falls through to persistent.
-	printf '%s\n' "$1" | grep -qiE 'tlog|transparency log|sigstore|fulcio|rekor' &&
-		printf '%s\n' "$1" | grep -qE '\((5[0-9][0-9]|429)\)|HTTP (5[0-9][0-9]|429)'
+	npm_provenance_outage "$1"
 }
 
 # npm_staged <output>: 0 when the registry refused the publish because the
@@ -185,6 +200,17 @@ publish() {
 		echo "transient: npm publish of $spec failed (attempt $attempt of $RETRY_MAX); checking the registry before trying again"
 		pause "$attempt"
 	done
+	# The budget ran out on a transparency-log 5xx/429 (#560): the signing service
+	# behind provenance is down longer than one run can wait. That is not the same
+	# as the release being wrong, so it gets its own class and exit code; the
+	# caller decides whether a candidate is reported without a red lane or a final
+	# is failed. The package is genuinely NOT published, so this must never read as
+	# success: the launcher that follows would depend on a missing package.
+	if npm_provenance_outage "$out"; then
+		echo "::warning::provenance log unavailable: $spec was not published: the transparency log that signs provenance kept answering 5xx/429 for $RETRY_MAX attempts, which is an upstream outage, not a fault in the release. Nothing after $spec was published."
+		echo "::warning::provenance log unavailable: once the log recovers, re-dispatch release-auto.yml with publish-tag. The packages already on npm are skipped, so a package the log alone prevented is published then, not republished; a package the failed attempt left STAGED is still the #553 manual step, not something the re-dispatch can clear."
+		return 3
+	fi
 	echo "::error::persistent error: npm publish of $spec kept failing for $RETRY_MAX attempts."
 	return 1
 }
