@@ -968,8 +968,9 @@ func main() {
 				if idleStop > 0 {
 					opts = append(opts, opencode.WithIdleStop(idleStop))
 				}
-				// muster #534: stop a session's runtime that holds more than this much
-				// resident memory; the next input starts it again. Off unless set; needs
+				// muster #534, #541: stop a session's runtime that holds more than this
+				// much resident memory; the next input starts it again. On by default
+				// at 25% of physical memory, `0`/`off` to disable; needs
 				// FLEET_STATE_DIR, and measures on Linux only.
 				if memLimit > 0 {
 					opts = append(opts, opencode.WithMemoryLimit(memLimit))

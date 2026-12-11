@@ -895,7 +895,7 @@ func New(ctx context.Context, machine fleet.MachineId, opts ...Option) (*Driver,
 		d.idleStop = 0
 	}
 	if d.store == nil && d.memLimit > 0 {
-		d.say("opencode: a memory limit was configured but there is no state directory, so a stopped session could not be " +
+		d.say("opencode: a memory limit is in force but there is no state directory, so a stopped session could not be " +
 			"started again; no session will be stopped for its memory")
 		d.memLimit = 0
 	}

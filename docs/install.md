@@ -52,10 +52,15 @@ and restarts the service when it exits.
   process in its cgroup is killed for memory, taking every other session with it. An
   already-installed unit keeps systemd's default until `muster service install` is
   run again. `FLEET_OPENCODE_MEMORY_LIMIT` bounds one opencode session's resident
-  memory — a size of at least `1G` (`8G`, `8192M`); unset, `0` or `off` sets none, it
-  needs `FLEET_STATE_DIR`, and it measures on Linux only. A runtime over the limit is
+  memory — a size of at least `1G` (`8G`, `8192M`). **It is on by default**: unset or
+  empty means 25% of the machine's physical memory, never below `1G`, and `0` or `off`
+  turns it off. An explicit size wins. Where physical memory cannot be read, the
+  startup log says so and no bound is applied. It needs `FLEET_STATE_DIR`, and it
+  measures on Linux only. A runtime over the limit is
   stopped, and its next input starts it again on a fresh process; a runtime the kernel
-  killed for memory is treated as that same stop instead of as a death. See
+  killed for memory is treated as that same stop instead of as a death. The startup log
+  names the effective limit and whether it came from the default or the variable, and
+  each session's `state.memory.limit` carries the same figure. See
   [`deploy.md`](deploy.md) for the full behaviour.
 - **Idempotent.** A second run changes nothing and says `Nothing to change`. After
   an npm upgrade it replaces the installed binary and restarts the service. It

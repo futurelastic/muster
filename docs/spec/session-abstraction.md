@@ -433,6 +433,7 @@ ScratchUsage {
 ResidentMemory {
   bytes    : integer       // the resident memory of the runtime's whole process group, in bytes — the same figure FLEET_OPENCODE_MEMORY_LIMIT compares against (#534); a parked or dead session has no process of its own, so the block is absent, never zero
   asOf     : Timestamp     // when the process group was measured, not when this state was read — a driver reuses a figure a few seconds old rather than walk /proc on every request
+  limit?   : integer       // the effective per-session bound in bytes (#541), the figure `bytes` is compared against; absent = no bound is in force
 }
 
 Usage {
@@ -761,7 +762,10 @@ Stall {
 > the tools it started that stayed in its group — as the kernel reports them. On Linux
 > that is `/proc`, the same measurement the limit compares against, so a reader sees
 > growth toward exactly the number the stop is decided on. It is measured on Linux
-> only; elsewhere the block is absent.
+> only; elsewhere the block is absent. `limit` (#541) is the effective per-session
+> bound in bytes, beside the figure so a reader can see how close a session is to
+> the stop; it is absent when no bound is in force. The bound is on by default at a
+> quarter of physical memory, never below 1 GiB, and `0` or `off` turns it off.
 >
 > It is **measured, not live**: a driver reuses a figure a few seconds old rather than
 > walk `/proc` on every request, so `asOf` says when the figure was taken, and a reader

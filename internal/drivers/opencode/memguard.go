@@ -21,8 +21,10 @@ import (
 //     resident memory of each running server's process group and, over the limit, stops
 //     it. That is a stop in the sense park.go already has: the session keeps its record
 //     and its directory, a state read says why it is stopped, and the NEXT INPUT starts
-//     it again on a fresh process. Measured on Linux only; elsewhere nothing measures
-//     and the limit is reported as not enforced.
+//     it again on a fresh process. The service sets the limit on by default at a quarter
+//     of physical memory (muster #541); this driver enforces whatever it is given, and
+//     zero means none. Measured on Linux only; elsewhere nothing measures and the limit
+//     is reported as not enforced.
 //   - A runtime the kernel killed for memory is told from one that died for another
 //     reason by two facts together: it ended on SIGKILL while nothing here was stopping
 //     it, and the service's cgroup counted one more oom_kill than when the server started.
@@ -47,8 +49,9 @@ const (
 const defaultMemorySweepEvery = 15 * time.Second
 
 // WithMemoryLimit sets the most resident memory, in bytes, one session's runtime (its
-// whole process group) may hold before this driver stops it. Zero, the default, sets no
-// limit. It applies only with a state directory, because the stopped session is started
+// whole process group) may hold before this driver stops it. Zero sets no limit; the
+// service computes its default from physical memory (muster #541) and passes it here.
+// It applies only with a state directory, because the stopped session is started
 // again from its record, and only where the platform lets resident memory be measured
 // (Linux).
 func WithMemoryLimit(bytes int64) Option { return func(d *Driver) { d.memLimit = bytes } }
@@ -106,7 +109,7 @@ func (d *Driver) startMemorySweep() {
 		return
 	}
 	if _, ok := d.measureRSS(1); !ok && d.rssOf == nil {
-		d.say("opencode: a memory limit was configured but this platform cannot measure a process group's resident memory, " +
+		d.say("opencode: a memory limit is in force but this platform cannot measure a process group's resident memory, " +
 			"so it is not enforced")
 		return
 	}

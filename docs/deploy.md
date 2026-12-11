@@ -346,12 +346,18 @@ already far outside one. The quiet clock is the service's own memory and starts
 again after a restart, so right after a deploy a session that was already hung
 reads stalled only once the bound has elapsed since the restart.
 
-`FLEET_OPENCODE_MEMORY_LIMIT` (#534) bounds one opencode session's memory: a runtime
-whose process group holds more resident memory than the limit is stopped, and the next
-`input` starts it again on a fresh process (the session, its conversation and its
-directory are kept; a turn that was running is lost and the state says so). A size of
-at least `1G` (`8G`, `8192M`); unset, `0` or `off` sets none, and an unparsable value is
-logged and ignored. It needs `FLEET_STATE_DIR`, and it measures on Linux only (the
+`FLEET_OPENCODE_MEMORY_LIMIT` (#534, #541) bounds one opencode session's memory: a
+runtime whose process group holds more resident memory than the limit is stopped, and
+the next `input` starts it again on a fresh process (the session, its conversation and
+its directory are kept; a turn that was running is lost and the state says so). **The
+bound is on by default at 25% of the machine's physical memory, never below `1G`;**
+unset or empty takes that default, `0` or `off` turns it off, and an explicit size of at
+least `1G` (`8G`, `8192M`) wins. Where physical memory cannot be read, the startup log
+says so and no bound is applied rather than guessing one. An unparsable value is logged
+and ignored, and no bound is applied, rather than stopping a session on a bound nobody
+wrote. The startup log names the effective limit and
+whether it came from the default or the variable; each session's `state.memory.limit`
+carries the same figure. It needs `FLEET_STATE_DIR`, and it measures on Linux only (the
 log says so elsewhere). A session left stopped this way stays stopped across a service
 restart whatever the idle bound is; one created with caller-supplied environment cannot
 wait for an input, so it is listed `unknown` and its caller brings it back with a
