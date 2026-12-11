@@ -1,0 +1,35 @@
+{
+  "name": "a proof signed by the second key of the list is accepted (rotation: old and new both listed)",
+  "op": "humanProofVerify",
+  "input": {
+    "aud": "alpha",
+    "target": "session-1",
+    "verb": "input",
+    "body": "continue with the next step",
+    "nowMs": 1797076800000,
+    "seen": [],
+    "proof": "eyJ2IjoxLCJ0eXAiOiJodW1hbi1wcm9vZiIsImlzcyI6IlNIQTI1Njp0TUhzNkpqczRrNGs1Z0VqTDVYR29ZbHhhSm9OMW1ubTE0SVlVM3dodzRrIiwicGVyc29uIjoiYm9zcyIsImFwcCI6InZpZXdlciIsInNpZCI6InNlc18wMDAxIiwiYXVkIjoiYWxwaGEiLCJ0YXJnZXQiOiJzZXNzaW9uLTEiLCJ2ZXJiIjoiaW5wdXQiLCJib2R5SGFzaCI6InNoYTI1Njo5ZWYxZWY0OTNhMzY4ZjBlNGU5OTc1OGY1ODA0Y2IzNjI3MzE4MGY4ODY2MmJmMTA4YTA3MTdkMWEzYzdiM2EwIiwiaWF0IjoxNzk3MDc2NzkwMDAwLCJleHAiOjE3OTcwNzY4MjAwMDAsImlkIjoiaHAtMDAwMS1hYWFhYWFhYWFhYWFhYWFhIn0.Cdl-4GpZsahRVM807SbldzN8mC9o5AKIcOWWfu0BdHNctLRT9-I7wb441NTVbuh34jqTfR97_HRmUgG5oFa0Aw",
+    "keys": {
+      "v": 1,
+      "keys": [
+        {
+          "fingerprint": "SHA256:sUcFiI9KaDkaCapZaN0l0Ww7unuzttFb81TY3KroWkc",
+          "publicKey": "MCowBQYDK2VwAyEA11l5O7wTooGagnx2rbb7qKSa7gB_SfLQmS2ZuCWtLEg",
+          "alg": "ed25519"
+        },
+        {
+          "fingerprint": "SHA256:tMHs6Jjs4k4k5gEjL5XGoYlxaJoN1mnm14IYU3whw4k",
+          "publicKey": "MCowBQYDK2VwAyEAxoImN8fTEOxXYnvgC6JZ0lN0n0qvZERwz_vlOjX3MkI",
+          "alg": "ed25519"
+        }
+      ]
+    }
+  },
+  "expect": {
+    "ok": true,
+    "subset": {
+      "person": "boss",
+      "iss": "SHA256:tMHs6Jjs4k4k5gEjL5XGoYlxaJoN1mnm14IYU3whw4k"
+    }
+  }
+}

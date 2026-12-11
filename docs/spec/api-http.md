@@ -3995,7 +3995,9 @@ the only one, which is why the list has no `since=`.
   lowercase hex sha256 of the body, the **receiving** machine's id, the sender's
   id, ts, nonce, and the values (empty when absent) of `Fleet-On-Behalf-Of`,
   `Fleet-Human-Relay`, `Fleet-Remote-Control`, `Fleet-Acting-Person`,
-  `Fleet-Acting-Issuer`. A verifier MUST refuse, with `401 unauthorized` and
+  `Fleet-Acting-Issuer`, and then, **only when the request carries one**, the value
+  of `Fleet-Human-Proof` (#565) as a further line. An absent proof adds no line, so
+  a request without one is signed exactly as before the header existed. A verifier MUST refuse, with `401 unauthorized` and
   without performing the request: a ts more than 60 s from its own clock in
   either direction; a nonce already used by that sender within the window (a
   verifier that cannot remember another nonce MUST fail closed, not forget); a

@@ -94,6 +94,7 @@ func TestRefusals(t *testing.T) {
 		{"tampered method", func(r *http.Request) []byte { r.Method = "DELETE"; return body }, "beta", keys, time.Now(), ErrBadSig},
 		{"swapped on-behalf-of", func(r *http.Request) []byte { r.Header.Set("Fleet-On-Behalf-Of", "attacker"); return body }, "beta", keys, time.Now(), ErrBadSig},
 		{"injected human-relay assertion", func(r *http.Request) []byte { r.Header.Set("Fleet-Human-Relay", "1"); return body }, "beta", keys, time.Now(), ErrBadSig},
+		{"injected human proof", func(r *http.Request) []byte { r.Header.Set("Fleet-Human-Proof", "a.b"); return body }, "beta", keys, time.Now(), ErrBadSig},
 		{"expired", func(r *http.Request) []byte { return body }, "beta", keys, time.Now().Add(MaxSkew + 5*time.Second), ErrExpired},
 		{"from the future", func(r *http.Request) []byte { return body }, "beta", keys, time.Now().Add(-MaxSkew - 5*time.Second), ErrExpired},
 		{"no keys", func(r *http.Request) []byte { return body }, "beta", nil, time.Now(), ErrBadSig},
@@ -348,5 +349,31 @@ func TestVerifyHeadersRefusesAMalformedDigestHeader(t *testing.T) {
 				t.Fatalf("err = %v, want ErrDigest", err)
 			}
 		})
+	}
+}
+
+// muster #565: the human proof is covered by the signature when present, and a
+// request without one signs exactly as it did before the header existed, so a peer
+// built earlier still verifies every request that carries none.
+func TestHumanProofIsCoveredOnlyWhenPresent(t *testing.T) {
+	plain := assertionsOf(http.Header{"Fleet-On-Behalf-Of": {"x"}})
+	if len(plain) != legacyAssertions {
+		t.Fatalf("a request with no proof signs %d assertion lines, want the %d it always did", len(plain), legacyAssertions)
+	}
+	with := assertionsOf(http.Header{"Fleet-Human-Proof": {"p.q"}})
+	if len(with) != legacyAssertions+1 || with[legacyAssertions] != "p.q" {
+		t.Fatalf("a request with a proof signs %q", with)
+	}
+	pub, path := newKey(t)
+	s, _ := NewSigner(path, "alpha")
+	body := []byte(`{"text":"hi"}`)
+	r := signed(t, s, "POST", "/v1/machines/beta/sessions/s1/input", body, "beta", map[string]string{"Fleet-Human-Proof": "p.q"})
+	if err := verify(t, r, body, "beta", []ed25519.PublicKey{pub}, time.Now(), NewReplayCache(10)); err != nil {
+		t.Fatal(err)
+	}
+	r = signed(t, s, "POST", "/v1/machines/beta/sessions/s1/input", body, "beta", map[string]string{"Fleet-Human-Proof": "p.q"})
+	r.Header.Del("Fleet-Human-Proof")
+	if err := verify(t, r, body, "beta", []ed25519.PublicKey{pub}, time.Now(), NewReplayCache(10)); !errors.Is(err, ErrBadSig) {
+		t.Fatalf("a proof stripped in transit: %v, want a bad signature", err)
 	}
 }

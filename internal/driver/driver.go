@@ -162,6 +162,13 @@ type SendOptions struct {
 	// whenever HumanRelay is false.
 	HumanRelayPerson bool
 
+	// HumanProof is the Fleet-Human-Proof header as the caller sent it, set only
+	// when this call is for a session another machine owns (muster #565). The
+	// owning machine checks it against its own key list and its own id; a driver
+	// that forwards the call to it puts it on the request unchanged, and every
+	// other driver ignores it.
+	HumanProof string
+
 	// RemoteControl says the service established that this call is made with
 	// authority over the session's remote control: the caller holds the
 	// remote-control grant, or a peer this service trusts to relay asserted

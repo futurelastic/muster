@@ -700,6 +700,63 @@ from a configured peer that holds `acting-person` there. The principal must hold
 `principals.human-relay-for`) warns when it does not. The key is read on a config
 reload, no restart.
 
+### Signed human proof (`Fleet-Human-Proof`)
+
+A grant or a list says which *client* may pass an input off as a person's own;
+it cannot say that a person is there. A **signed human proof** can: an identity
+service on the machine mints a short-lived proof for a person with a live
+sign-in, and this machine checks it itself, offline, against the key list its
+operator trusts. The proof, not the client, decides (#565).
+
+`input` (and so `/rc` and `/remote-control` through it, and every slash command)
+may carry one header:
+
+```
+Fleet-Human-Proof: <base64url(claims JSON)>.<base64url(Ed25519 signature over the first part as sent)>
+```
+
+The claims are the issuer's contract: `v` = 1, `typ` = `"human-proof"`, `iss` (the
+fingerprint of the signing key, `SHA256:` and the base64 of the SHA-256 of its raw
+32 bytes), `person`, `app`, `sid`, `aud`, `target`, `verb`, `bodyHash`, `iat`,
+`exp` (milliseconds, `0 < exp - iat <= 60000`) and `id`. Unknown claims are
+ignored. The checks run in this order and the first failure wins: shape; type;
+issuer in the trust list; signature under that key alone; `aud` equals **this
+machine's id**; `target` equals the session in the path; `verb` is `input`;
+`bodyHash` is `sha256:` and the hex SHA-256 of the exact text bytes; lifetime; the
+window, with 5000 ms of skew; and the `id` has not been used. The codes are
+`human-proof-malformed`, `-type-wrong`, `-issuer-unknown`, `-signature-invalid`,
+`-audience-mismatch`, `-target-mismatch`, `-verb-mismatch`, `-body-mismatch`,
+`-lifetime-invalid`, `-not-yet-valid`, `-expired` and `-replayed`; a seen-id
+cache with no room left refuses with `human-proof-replay-cache-full` rather than
+forget an id. The codes are recorded and never echoed to the caller.
+
+**Trust.** `humanProof.trust` in the config file is a list of absolute paths of key
+lists, `{"v": 1, "keys": [{"alg": "ed25519", "publicKey": "<base64url SPKI>"}]}`.
+Each file is re-read whenever it changes, so rotating a key is an edit of the file;
+a file that is missing, unreadable or empty trusts nothing from it, and with no
+`humanProof` block no proof verifies. Which files are listed is read at start (a
+reload that changes it says a restart is needed). `muster doctor` has one row per
+file (`humanProof.<n>`): `fail` when it cannot be read, `warn` when it holds no
+usable key.
+
+**A valid proof** makes the input the user's own turn: delivered with no
+`[from: …]` line, slash commands allowed, and its audit row reads
+`humanRelay: true`, `person` (the proof's person), `issuer` (the key's fingerprint)
+and `via: "proof"`. The proof is good for that one input, once.
+
+**A missing or invalid proof** changes nothing but the label: the input is
+delivered **labelled**, as one from a client without a grant, never dropped, and
+its audit row carries `proofRefused: <code>`. A proof never widens or narrows a
+principal's verb grants, and a principal that holds `human-relay` (or a listed
+person, #524) is still a human relay when its proof is wrong; the grant paths work
+as before.
+
+**Across a relay** the entering machine forwards the header unchanged and does not
+judge it (its audience is the owner's id); the owning machine runs every check
+itself against its own trust list and its own id. The header is covered by the peer
+signature (see the spec, §6). Until the owning machine is built with this header it
+ignores it and the input arrives labelled, the safe direction.
+
 ### `GET /v1/machines/{machine}/input-audit`
 
 Parameters: at least one of `session`, `sha256` (64 lowercase hex: the sha256 of
@@ -726,8 +783,14 @@ for — `person` or `personDropped` (below).
   why, with the claim as made. `person` is then empty. A dropped claim is
   recorded rather than ignored, so a client that thinks it attributed a call can
   find out it did not.
+- **`via`**, **`issuer`**, **`proofRefused`** (#565): `via: "proof"` says a signed
+  human proof, verified on this machine, made the call the user's own turn; `person`
+  is then the proof's person (the bare id it signed) and `issuer` the fingerprint of
+  the key that signed it. `proofRefused` is the first check a proof that was sent
+  failed (see *Signed human proof*); the call was delivered labelled.
 - **`humanRelay`** is the fact the service itself computed: the caller holds the
-  `human-relay` grant (or a configured peer asserted it did). `true` means the
+  `human-relay` grant (or a configured peer asserted it did), or a signed human
+  proof verified here. `true` means the
   message was delivered unlabelled as a person's own words; `false` means it
   was labelled as an agent's. Nothing the caller sends can set it.
 - **`direction`**: `local` (this machine owns the session), `relayed-out` (this

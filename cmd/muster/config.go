@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 
 	fleet "github.com/futurelastic/muster"
@@ -306,10 +307,41 @@ type fileConfig struct {
 	// identify its callers.
 	RefuseRecordReads bool `json:"refuseRecordReads,omitempty"`
 
+	// HumanProof names the key lists whose signed human proofs this machine
+	// believes (muster #565, ADR 565). A valid proof on an input makes it the
+	// user's own turn. Absent means no proof verifies here and inputs are judged by
+	// their grants as before. Config-file-only and per machine, like the settings
+	// above: the files are named at start, but each is re-read whenever it changes,
+	// so rotating a key is an edit of the list and not a restart.
+	HumanProof *humanProofConfig `json:"humanProof,omitempty"`
+
 	// MachineList points at an owner-signed list of the fleet's machines that
 	// the service reads in place of (or over) hand-written peers (muster #351).
 	// Absent means off. See machinelist.go for the modes.
 	MachineList *machineListConfig `json:"machineList,omitempty"`
+}
+
+// humanProofConfig is the humanProof block of the config file.
+type humanProofConfig struct {
+	// Trust lists key-list files, `{"v": 1, "keys": [...]}`, as an issuer publishes
+	// them. Absolute paths: a relative one would mean whatever the service's
+	// working directory happens to be.
+	Trust []string `json:"trust"`
+}
+
+func (h *humanProofConfig) validate() error {
+	if h == nil {
+		return nil
+	}
+	if len(h.Trust) == 0 {
+		return fmt.Errorf("humanProof.trust is empty: name at least one key-list file, or remove humanProof")
+	}
+	for i, p := range h.Trust {
+		if !filepath.IsAbs(p) {
+			return fmt.Errorf("humanProof.trust[%d] %q is not an absolute path", i, p)
+		}
+	}
+	return nil
 }
 
 func loadConfig(path string) (*fileConfig, error) {
@@ -370,6 +402,9 @@ func parseConfig(path string, raw []byte) (*fileConfig, error) {
 		}
 	}
 	if err := c.MachineList.validate(); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	if err := c.HumanProof.validate(); err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	// The tool-server setting is compared as written by a reload (restartOnly), so a

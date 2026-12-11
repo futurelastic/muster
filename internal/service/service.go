@@ -25,6 +25,7 @@ import (
 	"github.com/futurelastic/muster/internal/createpolicy"
 	"github.com/futurelastic/muster/internal/delivery"
 	"github.com/futurelastic/muster/internal/driver"
+	"github.com/futurelastic/muster/internal/humanproof"
 	"github.com/futurelastic/muster/internal/peerkey"
 	"github.com/futurelastic/muster/internal/state"
 	"github.com/futurelastic/muster/internal/telemetry"
@@ -123,6 +124,10 @@ type Service struct {
 	// inputAudit keeps one record per /input call for a bounded time (muster
 	// #330) — see inputaudit.go.
 	inputAudit *inputAuditStore
+
+	// humanProof verifies the Fleet-Human-Proof header on /input (muster #565).
+	// Nil means no key list is trusted here, so no proof verifies.
+	humanProof *humanproof.Verifier
 
 	// lists keeps the last listing it built for each distinct question, so a read
 	// with no change since can be answered without enumerating (muster #464) —
