@@ -124,7 +124,12 @@ func handleRecord(svc *Service, refuse bool) http.HandlerFunc {
 			return
 		}
 
+		// The read is split in two so the metrics say where its time goes (#555): finding
+		// which driver owns the session, and that driver reading the record. A
+		// relayed read's second part is the peer's whole answer.
+		endResolve := svc.metrics.Loop("record.resolve")
 		d, resolvedRuntime, via, resErr := svc.resolveSessionDriver(r.Context(), req, machine, id, fleet.RuntimeId(query.Get("runtime")), parseDeadline(r))
+		endResolve()
 		if resErr != nil {
 			writeError(w, resErr)
 			return
@@ -144,7 +149,9 @@ func handleRecord(svc *Service, refuse bool) http.HandlerFunc {
 		ctx, cancel := context.WithTimeout(r.Context(), deadline)
 		defer cancel()
 
+		endRead := svc.metrics.Loop("record.driver-read " + string(resolvedRuntime))
 		page, err := reader.Record(ctx, req, fleet.SessionRef{Machine: machine, ID: id}, q)
+		endRead()
 		if err != nil {
 			writeDriverError(w, machine, deadline, err)
 			return

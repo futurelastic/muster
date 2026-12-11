@@ -3,6 +3,7 @@ package opencode
 import (
 	"context"
 	"fmt"
+	"github.com/futurelastic/muster/internal/telemetry"
 	"syscall"
 	"time"
 
@@ -153,6 +154,7 @@ func (d *Driver) stopMemorySweep() {
 // checkMemory is one pass: every running server whose process group holds more than the
 // limit is stopped.
 func (d *Driver) checkMemory(stop <-chan struct{}) {
+	defer telemetry.Loop("opencode.memory-sweep")() // #555
 	for _, k := range d.knownIDs() {
 		select {
 		case <-stop:

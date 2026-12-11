@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/futurelastic/muster/internal/telemetry"
 	"io"
 	"net/http"
 	"strings"
@@ -158,6 +159,9 @@ type wireMessage struct {
 // response that merely looks empty, which is the distinction §5.7 and
 // #55's second trap both turn on.
 func (d *Driver) do(ctx context.Context, srv *server, method, path string, body, out any) error {
+	// Every call this driver makes to one of its engines, by method and path with
+	// the ids and the query left out of the key by engineCallName (#555).
+	defer telemetry.Loop(engineCallName(method, path))()
 	var rdr io.Reader
 	if body != nil {
 		raw, err := json.Marshal(body)
@@ -310,4 +314,17 @@ func sourceStateFor(err error) fleet.SourceState {
 		return fleet.SourceUnreachable
 	}
 	return fleet.SourceDegraded
+}
+
+// engineCallName is the name an engine call is timed under: the method and the
+// path with every id-shaped segment replaced, so the key set is the size of the
+// engine's route table and not of the session list (#555).
+func engineCallName(method, path string) string {
+	segs := strings.Split(strings.TrimPrefix(pathOnly(path), "/"), "/")
+	for i, s := range segs {
+		if i > 0 && (strings.HasPrefix(s, "ses_") || strings.HasPrefix(s, "msg_") || strings.HasPrefix(s, "prt_") || len(s) > 20) {
+			segs[i] = ":id"
+		}
+	}
+	return "opencode.engine " + method + " /" + strings.Join(segs, "/")
 }

@@ -27,6 +27,7 @@ import (
 	"github.com/futurelastic/muster/internal/driver"
 	"github.com/futurelastic/muster/internal/peerkey"
 	"github.com/futurelastic/muster/internal/state"
+	"github.com/futurelastic/muster/internal/telemetry"
 )
 
 // eventSequence is what §7.3 needs to survive a restart.
@@ -127,6 +128,9 @@ type Service struct {
 	// with no change since can be answered without enumerating (muster #464) —
 	// see listsnapshot.go for what "no change" is allowed to mean.
 	lists *listSnapshots
+
+	// metrics is where every route and loop records how long it took (#555).
+	metrics *telemetry.Registry
 
 	// peerKeys is the rotation overlay for principals that sign (muster #350),
 	// and sigReplay the nonces of the signatures already accepted.
@@ -360,6 +364,7 @@ func newService(self fleet.MachineId) *Service {
 		history:    newHistoryStore(self),
 		inputAudit: newInputAuditStore(),
 		lists:      newListSnapshots(),
+		metrics:    telemetry.Default(),
 		peerKeys:   newPeerKeyStore(),
 		sigReplay:  peerkey.NewReplayCache(maxSignedNonces),
 		// #130: every instance starts with the shipped default in force,
@@ -928,7 +933,11 @@ func (s *Service) callList(ctx context.Context, req fleet.Request, machine fleet
 	callCtx, cancel := context.WithTimeout(ctx, deadline)
 	defer cancel()
 
+	// One driver's answer to a listing, local or a peer's: the part of a list read
+	// that is not the service's own (#555).
+	endList := s.metrics.Loop("driver.list " + string(machine))
 	col, err := d.List(callCtx, req, filter)
+	endList()
 	now := time.Now()
 
 	if err == nil {

@@ -101,7 +101,12 @@ type Config struct {
 // working driver behind it — that boundary is the task's, and it is drawn
 // here, not faked by half-real handlers.
 func NewMux(svc *Service, cfg Config) *http.ServeMux {
-	mux := http.NewServeMux()
+	return buildMux(svc, cfg).ServeMux
+}
+
+func buildMux(svc *Service, cfg Config) *timedMux {
+	// Every route registered on this mux is timed (muster #555; metrics.go).
+	mux := &timedMux{ServeMux: http.NewServeMux(), svc: svc}
 	// The self item of GET /v1/machines reports what this machine's own
 	// model grants the credential it presents to peers (#154); the model is
 	// cfg, which only the mux holds.
@@ -169,6 +174,8 @@ func NewMux(svc *Service, cfg Config) *http.ServeMux {
 	// offers it at all.
 	mux.HandleFunc("GET /v1/debug/pprof/{$}", withAuth(svc, cfg, debugGate(svc, cfg, handleDebugIndex())))
 	mux.HandleFunc("GET /v1/debug/pprof/{name}", withAuth(svc, cfg, debugGate(svc, cfg, handleDebugProfile(svc))))
+	// Latency of every route and loop, per caller (#555).
+	mux.HandleFunc("GET /v1/metrics", withAuth(svc, cfg, reading(handleMetrics(svc))))
 
 	return mux
 }
@@ -255,6 +262,7 @@ type bodyUncheckedKey struct{}
 type principalKey struct{}
 
 func withPrincipal(ctx context.Context, p Principal) context.Context {
+	notePrincipal(ctx, p.Name) // tells the route timer above authentication who this is (#555)
 	return context.WithValue(ctx, principalKey{}, p)
 }
 
