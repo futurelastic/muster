@@ -193,10 +193,12 @@ func newCompatSuite(h *compatHarness) compat.Suite {
 	h.addDrafts(&s)
 	h.addSends(&s)
 	h.addRename(&s)
+	h.addMuxSend(&s)
 	h.addBootChecks(&s)
 	h.addComposerChecks(&s)
 	h.addSendChecks(&s)
 	h.addRenameChecks(&s)
+	h.addMuxSendChecks(&s)
 	return s
 }
 

@@ -165,6 +165,62 @@ func hasMenuFooter(line string) bool {
 	return false
 }
 
+// hasAmendFooter reports whether a row carries the tool-permission dialog's
+// footer. It is the one footer no other menu paints (see amendFooter), which is
+// what lets a numbered Yes/No menu under it be named a tool permission.
+func hasAmendFooter(line string) bool {
+	return strings.Contains(strings.ToLower(line), strings.ToLower(amendFooter))
+}
+
+// dialogOverflowRow is the row a dialog paints between its options and its
+// footer when what it asks about is longer than it shows:
+//
+//	↑ 85 more lines · flagged by a hook
+//
+// The runtime draws it for a write a hook flagged (muster#544). It says how
+// much of the preview above the question is cut off and why the dialog was
+// raised; it is neither an option, nor a description, nor a question.
+var dialogOverflowRow = regexp.MustCompile(`^[↑↓] \d+ more lines?(?: · (.+))?$`)
+
+// dialogNoticeSuffixes are the reasons the runtime appends to the overflow row.
+// They are fixed wording, listed because a row that ends in anything else is
+// not read as chrome: the compat check F-DIALOG fails when the runtime stops
+// printing one, which is how a reworded notice is found instead of
+// rediscovered as a stuck session.
+var dialogNoticeSuffixes = []string{"flagged by a hook"}
+
+// isDialogOverflowNotice reports whether a row is the dialog's overflow notice:
+// an arrow, a count and "more lines", then at most one known reason.
+func isDialogOverflowNotice(line string) bool {
+	m := dialogOverflowRow.FindStringSubmatch(line)
+	if m == nil {
+		return false
+	}
+	if m[1] == "" {
+		return true
+	}
+	for _, suffix := range dialogNoticeSuffixes {
+		if strings.EqualFold(m[1], suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+// isYesNoMenu reports whether a menu's options read as a runtime permission
+// dialog: it opens with a plain "Yes" and closes with a plain "No", whatever
+// grants sit between them ("allow all edits this session"). A question an
+// agent asked never has this shape — the runtime appends its own free-text and
+// chat rows to those, so the last option is never "No".
+func isYesNoMenu(options []string) bool {
+	if len(options) < 2 {
+		return false
+	}
+	first := strings.ToLower(strings.TrimSpace(options[0]))
+	last := strings.ToLower(strings.TrimSpace(options[len(options)-1]))
+	return first == "yes" && last == "no"
+}
+
 // screen is a pane's captured text, split into non-empty trailing lines
 // with trailing whitespace removed. The classifier only ever looks at the
 // tail: scrollback above the composer is transcript, and transcript is
@@ -873,6 +929,14 @@ func readPrompt(s screen) (*fleet.SessionPrompt, menuShape) {
 	p, shape := parsePromptShape(s)
 	if p != nil {
 		p.Kind = classifyPromptKind(p)
+		if p.Kind == "" && shape.amend && !shape.unnumbered && isYesNoMenu(p.Options) {
+			// A write-permission dialog offers only "Yes" and "No" (muster#544):
+			// no "don't ask again" row for classifyPromptKind to key on, and its
+			// question names the file, which that function never reads. What
+			// names it is the footer only a tool-permission dialog paints, plus
+			// options that open with Yes and close with No.
+			p.Kind = fleet.PromptToolPermission
+		}
 	}
 	return p, shape
 }
@@ -893,6 +957,8 @@ func parseMenuShape(s screen) (p *fleet.SessionPrompt, shape menuShape) {
 	// highlighted. That is the question, and it is what a caller has to answer.
 	p = &fleet.SessionPrompt{}
 	footer := false
+	// amend: the footer read was the tool-permission dialog's (muster#544).
+	amend := false
 	tabBar := false
 	var question []string
 	from := 0
@@ -1041,7 +1107,7 @@ func parseMenuShape(s screen) (p *fleet.SessionPrompt, shape menuShape) {
 				// since its last option are the new menu's question.
 				p.Options, p.Selected = nil, 0
 				descs = nil
-				footer, tabBar = false, false
+				footer, amend, tabBar = false, false, false
 				header, headerRow = "", -1
 				question = since
 				bodyStart, dividerSeen, ruleSeen = 0, false, false
@@ -1082,7 +1148,15 @@ func parseMenuShape(s screen) (p *fleet.SessionPrompt, shape menuShape) {
 		}
 		if hasMenuFooter(line) {
 			footer = true
+			amend = amend || hasAmendFooter(line)
 			footerAdjacent, footerStray = len(p.Options) > 0 && !stray, len(p.Options) > 0 && stray
+			continue
+		}
+		if len(p.Options) > 0 && isDialogOverflowNotice(line) {
+			// The dialog's own chrome under its options (muster#544), read
+			// like a rule: not an option, not a description, and not a row
+			// that came between the run and its footer. Counted as stray, it
+			// made every hook-flagged write dialog read as no prompt at all.
 			continue
 		}
 		if len(p.Options) == 0 && (isDialogTabBar(line) || (wasRule && isDialogChip(line))) {
@@ -1317,6 +1391,7 @@ func parseMenuShape(s screen) (p *fleet.SessionPrompt, shape menuShape) {
 		preview = panePreview(s.lines, pane)
 	}
 	p.OptionDetails = optionDetails(p.Options, descs, preview, p.Selected)
+	shape.amend = amend
 	return p, shape
 }
 

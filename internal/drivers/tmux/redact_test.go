@@ -227,3 +227,33 @@ func TestRedactCaptureDoesNotKeepAFooterOutsideACard(t *testing.T) {
 		t.Errorf("a footer with no card around it survived:\n%s", got)
 	}
 }
+
+// muster#544: a hook-flagged write dialog's chrome survives redaction — its two
+// options, the overflow row and the footer — and what it asks about does not.
+func TestRedactionKeepsAHookFlaggedWriteDialogsChrome(t *testing.T) {
+	raw := " Create file\n" +
+		" secret-name.md\n" +
+		" Do you want to create secret-name.md?\n" +
+		" ❯ 1. Yes\n" +
+		"   2. No\n" +
+		" ↑ 85 more lines · flagged by a hook\n" +
+		" Tab to amend · ctrl+x ctrl+k twice to stop background agents · Esc to cancel"
+	got := RedactCapture(raw)
+	for _, want := range []string{" ❯ 1. Yes", "   2. No", " ↑ 85 more lines · flagged by a hook",
+		" Tab to amend · ctrl+x ctrl+k twice to stop background agents · Esc to cancel"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("redaction lost %q:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "secret-name") {
+		t.Errorf("a file name survived redaction:\n%s", got)
+	}
+	// A row that merely resembles the notice is the agent's, and goes.
+	if got := RedactCapture(" ↑ 85 more lines · secret reason"); strings.Contains(got, "secret") {
+		t.Errorf("an unrecognised reason survived: %q", got)
+	}
+	// Idempotent, as the corpus requires.
+	if again := RedactCapture(got); again != got {
+		t.Errorf("redaction is not a fixed point:\n%s\n---\n%s", got, again)
+	}
+}

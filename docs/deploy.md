@@ -392,6 +392,19 @@ with no bound, or a lower one, the parked ones too. A session left parked report
 caller-supplied environment is never stopped, since it could not be started again as
 it was created.
 
+`FLEET_OPENCODE_LIST_BUDGET` (#549) is how long one listing waits for one opencode
+server's status before it answers from the last state it read. A Go duration; unset
+or empty takes `5s`. An unparsable value, zero or a negative duration is logged at
+startup and ignored, leaving the default. This bounds a listing per server instead of
+letting one busy server spend the 30 s driver deadline: when a server misses the
+budget, the sessions it holds are reported from their last observed state, with
+`confidence: inferred` and evidence naming how old that read is, and the machine's
+source reads `degraded` (`complete: false`). It is not a substitute for
+`FLEET_STALL_AFTER`; it only keeps a slow status read from stalling every other
+session on the machine. An answered failure is still reported as `unknown`, never as
+the last known state (§5.7 of the
+[session abstraction spec](spec/session-abstraction.md)).
+
 ## Running it
 
 ```sh

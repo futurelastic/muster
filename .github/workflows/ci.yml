@@ -365,6 +365,56 @@ jobs:
           sudo apt-get install -y tmux
           FLEET_TMUX_INTEGRATION=1 go test ./internal/drivers/tmux -run 'LiveLinux|LinuxSandbox' -count=1 -v
 
+  # The multiplexer's own version decides whether a send is refused (#543). From
+  # 3.7 a bare `send-keys` borrows the most recently active attached client as its
+  # target, and refuses with "client is read-only" when that client is read-only —
+  # as the service's own control clients are. The distribution's tmux is older and
+  # never shows it, so each version is built from its release tarball: 3.6 (the
+  # last without the check) and 3.7c (the one it was measured on). `muster compat
+  # --only M-SEND-RO` is the same probe an operator runs against a machine.
+  tmux-versions:
+    name: A send with a read-only client attached (tmux ${{ matrix.tmux }})
+    needs: dedupe
+    if: ${{ !cancelled() && needs.dedupe.outputs.tested != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        tmux: ["3.6a", "3.7c"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Build tmux ${{ matrix.tmux }} from its release tarball
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libevent-dev libncurses-dev bison
+          curl -fsSL -o "$RUNNER_TEMP/tmux.tgz" "https://github.com/tmux/tmux/releases/download/${{ matrix.tmux }}/tmux-${{ matrix.tmux }}.tar.gz"
+          tar -xzf "$RUNNER_TEMP/tmux.tgz" -C "$RUNNER_TEMP"
+          cd "$RUNNER_TEMP/tmux-${{ matrix.tmux }}"
+          ./configure --prefix="$RUNNER_TEMP/mux"
+          make -j2
+          make install
+          # The version under test is the one asked for, not whatever is on PATH.
+          "$RUNNER_TEMP/mux/bin/tmux" -V | tee /dev/stderr | grep -F "${{ matrix.tmux }}"
+          echo "FLEET_TMUX_BIN=$RUNNER_TEMP/mux/bin/tmux" >> "$GITHUB_ENV"
+      - name: sends with the service's control clients and a read-only watch attached
+        env:
+          FLEET_TMUX_INTEGRATION: "1"
+        run: |
+          set -o pipefail
+          go test ./internal/drivers/tmux -run 'SendKeys|SubmitIntoFresh' -count=1 -v | tee "$RUNNER_TEMP/sends.log"
+          # A skip is not a pass: the probe must have actually run.
+          grep -F -- '--- PASS: TestSendKeysWithReadOnlyClientsAttachedLiveLinux' "$RUNNER_TEMP/sends.log"
+      - name: muster compat --only M-SEND-RO
+        run: |
+          go build -o "$RUNNER_TEMP/muster" ./cmd/muster
+          printf '#!/bin/sh\necho "2.1.0 (CI stand-in)"\n' > "$RUNNER_TEMP/candidate"
+          chmod +x "$RUNNER_TEMP/candidate"
+          "$RUNNER_TEMP/muster" compat --claude "$RUNNER_TEMP/candidate" --only M-SEND-RO
+
   # The macOS half stops short of loading: a Background launchd job needs a login
   # session a hosted runner does not give. It does run the real install path as
   # far as the unit and lint what was written.

@@ -58,6 +58,12 @@ var catalogue = []Spec{
 		ReliedOn: []string{"internal/drivers/tmux/usagerecord.go#usageEntry"},
 	},
 	{
+		ID:       "F-DIALOG",
+		Gate:     GateWarn,
+		Asserts:  "The candidate still contains the reason the runtime prints on the overflow row of a write-permission dialog a hook flagged, which the classifier needs to read past that row to the dialog's footer. Static text only: no probe can make a hook flag a write, and the footer's own words are composed at run time and cannot be searched.",
+		ReliedOn: []string{"internal/drivers/tmux/classify.go#isDialogOverflowNotice"},
+	},
+	{
 		ID:       "F-MODE",
 		Gate:     GateWarn,
 		Asserts:  "The driver reads the permission mode a live session shows: a session started in the default mode reads as default and one started in bypass-permissions mode reads as bypass, and the candidate still contains the wording of the accept-edits, plan and auto indicator rows. The other three modes cannot be entered without pressing keys in a session other checks share, so their wording is checked statically.",
@@ -206,6 +212,12 @@ var catalogue = []Spec{
 		Gate:     GateWarn,
 		Asserts:  "Whether, and after how long, a programmatic rename — the driver's own Rename followed by its own SyncTitle, delivered via the composer exactly as the service delivers it — is followed by a custom-title transcript entry naming the session's new id. SyncTitle already degrades honestly to pending when this has not happened within its own four-second window; this is warn-only because that degradation, not this finding, is what the driver relies on. It reads for far longer than that window so a runtime that is merely slow to write the entry is not reported the same as one that never does.",
 		ReliedOn: []string{"internal/drivers/tmux/titlesync.go#transcriptTitleScan"},
+	},
+	{
+		ID:       "M-SEND-RO",
+		Gate:     GateMust,
+		Asserts:  "A send into a session delivers while a read-only client is attached to the multiplexer, as the service's own control clients are and as a person's read-only watch is. On tmux 3.7c a send that names no client of its own is refused with \"client is read-only\" whenever one is attached, which is every send to every session (#543). This judges the multiplexer, not the candidate, so run it against each multiplexer the service is deployed on, with `FLEET_TMUX_BIN` pointing at it.",
+		ReliedOn: []string{"internal/drivers/tmux/cmdchannel.go#withoutTargetClient"},
 	},
 }
 
