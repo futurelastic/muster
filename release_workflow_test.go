@@ -264,6 +264,9 @@ func TestPublishDoesNotRetryATransparencyLogAnswerThatIsNotAServerError(t *testi
 	if !strings.Contains(out, "persistent error") {
 		t.Errorf("log must say persistent error:\n%s", out)
 	}
+	if code == 3 {
+		t.Errorf("a 4xx from the log is an answer, not an outage, so it must not get exit 3 (#560):\n%s", out)
+	}
 }
 
 func TestPublishNamesAStagedVersionAndDoesNotRetryIt(t *testing.T) {
@@ -347,6 +350,38 @@ func TestPublishFailsAfterTheRetryBudgetOnAPersistentOutage(t *testing.T) {
 	}
 	if !strings.Contains(out, "persistent error") {
 		t.Errorf("log must say persistent error:\n%s", out)
+	}
+	if code == 3 {
+		t.Errorf("a registry 503 is not a transparency-log outage, so it must not get exit 3 (#560):\n%s", out)
+	}
+}
+
+// An outage that outlasts the retry budget is the case #560 exists for: the
+// package was never published, but the cause is the upstream signing service,
+// not the release. The guard names it and hands the severity to the caller with
+// exit 3, distinct from a generic persistent error so a candidate need not paint
+// the trunk release lane red. Every view answers 404 (not listed) and every
+// publish repeats the transparency-log 500, for longer than RETRY_MAX.
+func TestPublishNamesATransparencyLogOutageThatOutlastsTheBudget(t *testing.T) {
+	requireBash(t)
+	dir := t.TempDir()
+	replies := make([]string, 0, 24)
+	for i := 0; i < 12; i++ { // more than any RETRY_MAX a caller would set
+		replies = append(replies, npm404, tlog500)
+	}
+	fakeTool(t, dir, "npm", replies...)
+	out, code := runGuard(t, dir, publishArgs(dir)...)
+	if code != 3 {
+		t.Fatalf("a transparency-log outage that never recovers must exit 3 (candidate severity is the caller's call), got %d:\n%s", code, out)
+	}
+	if !strings.Contains(out, "provenance log unavailable") || !strings.Contains(out, "publish-tag") {
+		t.Errorf("log must name the outage and the re-dispatch that finishes the version:\n%s", out)
+	}
+	if strings.Contains(out, "persistent error") {
+		t.Errorf("a transparency-log outage is not a generic persistent error (#560):\n%s", out)
+	}
+	if strings.Contains(out, "is already on npm") || strings.Contains(out, "Published ") {
+		t.Errorf("nothing was published, so the log must not read as success:\n%s", out)
 	}
 }
 
@@ -792,6 +827,58 @@ func TestReleaseNpmPublishRequiresTheWindowsRun(t *testing.T) {
 	npm := jobBlock(t, wf, "npm")
 	if !regexp.MustCompile(`(?m)^    needs:.*\bverify-windows\b`).MatchString(npm) {
 		t.Error("the publish job must need verify-windows")
+	}
+}
+
+// A transparency-log outage longer than the retry budget (#560) is reported by
+// the guard with its own exit code, because the workflow, not the guard, decides
+// the severity: a candidate keeps the trunk lane green and names the re-dispatch
+// that finishes the version, while a final stays red. The publish step must also
+// STOP at the package that is not published — never publish the launcher after it
+// — and must publish the outcome to the install job.
+func TestReleaseNpmPublishNamesAProvenanceOutage(t *testing.T) {
+	npm := jobBlock(t, releaseNpmWorkflow(t), "npm")
+	publish := npm
+	if i := strings.Index(npm, "- name: Publish (platform packages first, launcher last)"); i >= 0 {
+		publish = npm[i:]
+	} else {
+		t.Fatal("the npm job no longer has the publish step this test pins")
+	}
+
+	for _, want := range []string{
+		"scripts/release-npm-guard.sh publish", // the tested classifier, not a second copy
+		`[ "$rc" -eq 3 ]`,                      // the guard's outage class, not a generic failure
+		`[ "$DIST" = "next" ]`,                 // candidate severity is chosen by the dist-tag
+		"provenance_outage=true",               // install-windows must learn the version is unfinished
+		"publish-tag=$TAG",                     // the re-dispatch that finishes it is named
+		"exit 0",                               // a candidate: reported, lane green
+		"exit 1",                               // a final: red
+	} {
+		if !strings.Contains(publish, want) {
+			t.Errorf("the publish step must carry %q", want)
+		}
+	}
+	if !strings.Contains(npm, "provenance_outage: ${{ steps.publish.outputs.provenance_outage }}") {
+		t.Error("the npm job must expose the publish step's provenance_outage output")
+	}
+	// The status must survive the tee that streams the retries. That needs
+	// pipefail and the `|| rc=$?` capture; without both, `rc` is tee's 0 and the
+	// guard's exit 3 would read as a successful publish.
+	if !strings.Contains(publish, "set -euo pipefail") {
+		t.Error("the publish step must set pipefail so the guard's status survives the tee pipeline")
+	}
+	if !strings.Contains(publish, `| tee -a "$GITHUB_STEP_SUMMARY" || rc=$?`) {
+		t.Error("the guard's exit status must be captured after tee, or a transparency-log outage reads as success")
+	}
+}
+
+// After a transparency-log outage the registry has nothing of this version, so the
+// Windows install check must not run: it would wait out its whole deadline on a
+// package that will never be listed (#560).
+func TestReleaseNpmInstallSkipsAProvenanceOutage(t *testing.T) {
+	install := jobBlock(t, releaseNpmWorkflow(t), "install-windows")
+	if !regexp.MustCompile(`(?m)^    if:.*needs\.npm\.outputs\.provenance_outage != 'true'`).MatchString(install) {
+		t.Error("install-windows must not run when the npm job reports that a provenance outage left the version unfinished")
 	}
 }
 

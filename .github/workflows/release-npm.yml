@@ -61,6 +61,19 @@ name: Release npm
 # pushed or tagged. A version already on npm is skipped, so re-running a failed
 # run finishes the publish instead of failing on the package that already went.
 #
+# A TRANSPARENCY-LOG OUTAGE (#560). Provenance is signed by an upstream log, and
+# an outage can outlast a run's retry budget (#550). scripts/release-npm-guard.sh
+# then names it "provenance log unavailable" and exit 3 instead of a generic
+# persistent error. The publish step stops at that package — it never publishes
+# the launcher over a missing platform package — and the caller sets the
+# severity: a CANDIDATE is reported once and the lane stays green (the run would
+# otherwise be red on every trunk commit while the log is down), and
+# install-windows does not run because nothing is on the registry; a FINAL stays
+# red, because `latest` is a release and not a candidate. Either way the version
+# is resumable: re-dispatch release-auto.yml with publish-tag=<tag> when the log
+# is back, and the packages already on npm are skipped. Nothing is ever
+# published without provenance.
+#
 # DRY RUN. `dry_run: true` builds, assembles, runs the packaging tests and
 # `npm publish --dry-run` on every package. It needs no npm identity and
 # publishes nothing, so it is how a change to this file is proven.
@@ -262,6 +275,11 @@ jobs:
     permissions:
       contents: read # read the repository's visibility
       id-token: write # the OIDC token npm exchanges for a one-time publish credential
+    outputs:
+      # Set only when the transparency-log outage stopped a CANDIDATE's publish
+      # (#560). install-windows reads it to stay off the registry, which has
+      # nothing of this version to install.
+      provenance_outage: ${{ steps.publish.outputs.provenance_outage }}
     env:
       GH_TOKEN: ${{ github.token }}
       REPO: ${{ github.repository }}
@@ -320,6 +338,7 @@ jobs:
           node --test npm/test/npm.test.mjs
 
       - name: Publish (platform packages first, launcher last)
+        id: publish
         run: |
           set -euo pipefail
           VERSION="${TAG#v}"
@@ -336,13 +355,40 @@ jobs:
             fi
             # Skips a version already on npm, retries a transient registry error, and
             # counts a publish that lost a race to an earlier attempt as done (#261).
-            scripts/release-npm-guard.sh publish "$NAME" "$VERSION" "$DIST" "$RUNNER_TEMP/pkgs/$dir" | tee -a "$GITHUB_STEP_SUMMARY"
+            # Exit 3 is a transparency-log outage that outlasted the run's budget
+            # (#560): the package is NOT published, so stop here — publishing the
+            # launcher that follows would make it depend on a missing platform package.
+            # The tee streams the retries live; pipefail (above) keeps the guard's
+            # status, so `rc` is 3 and not tee's 0.
+            rc=0
+            scripts/release-npm-guard.sh publish "$NAME" "$VERSION" "$DIST" "$RUNNER_TEMP/pkgs/$dir" 2>&1 \
+              | tee -a "$GITHUB_STEP_SUMMARY" || rc=$?
+            if [ "$rc" -eq 3 ]; then
+              {
+                echo "### Provenance log unavailable — $TAG not fully published"
+                echo
+                echo "The transparency log that signs provenance kept answering 5xx/429 for the whole retry budget, so \`$NAME@$VERSION\` and everything after it were not published (the packages before it are on npm)."
+                echo "Re-dispatch \`release-auto.yml\` with \`publish-tag=$TAG\` once the log is back: the packages already on npm are skipped, so what the log alone blocked is published then. A package the failed attempt left STAGED is still the #553 manual step."
+              } >> "$GITHUB_STEP_SUMMARY"
+              if [ "$DIST" = "next" ]; then
+                # A candidate: report it and keep the trunk release lane green. A red
+                # run on every trunk commit during the outage only mints another rc.
+                echo "provenance_outage=true" >> "$GITHUB_OUTPUT"
+                echo "::warning::provenance log unavailable: candidate $TAG is not fully published; re-dispatch publish-tag=$TAG when the log recovers."
+                exit 0
+              fi
+              echo "::error::provenance log unavailable: the final $TAG is not fully published; re-dispatch publish-tag=$TAG when the log recovers."
+              exit 1
+            fi
+            [ "$rc" -eq 0 ] || exit "$rc"
           done < "$RUNNER_TEMP/pkgs/PUBLISH_ORDER"
 
   # What a Windows user does, against what was just published (#309): install
   # the launcher from the registry and run it. It runs only after a real
   # publish (a dry run has nothing on the registry), and on the same two
-  # runners as verify-windows.
+  # runners as verify-windows. It also stays off a version a transparency-log
+  # outage left unfinished (#560): the npm job reports `provenance_outage`, and
+  # there is nothing of this version on the registry to install.
   #
   # The registry's read path is eventually consistent: a version the publish
   # call has just returned for can go unserved for longer than five minutes
@@ -360,7 +406,7 @@ jobs:
   install-windows:
     name: Install from npm on Windows (${{ matrix.arch }})
     needs: [binaries, npm]
-    if: ${{ !inputs.dry_run }}
+    if: ${{ !inputs.dry_run && needs.npm.outputs.provenance_outage != 'true' }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 25 # the deadline below, plus one slow npm call, plus the setup
     permissions: {}

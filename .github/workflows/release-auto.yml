@@ -190,7 +190,10 @@ jobs:
   # Publishes what the release job tagged, in this same run: the candidate to
   # `next`, then the final to `latest` (a run can create both). Each is a call
   # to release-npm.yml, which skips a version already on npm, so re-running a
-  # failed run finishes the publish.
+  # failed run finishes the publish. A transparency-log outage that outlasts the
+  # retry budget (#560) is green for a candidate (release-npm.yml reports it and
+  # names the `publish-tag` re-dispatch) and red for a final; that severity lives
+  # in release-npm.yml, so this caller needs no special case.
   publish-candidate:
     name: Publish the candidate
     needs: release
