@@ -233,6 +233,8 @@ type compatEvidence struct {
 	// (muster #227). It runs last, after every send, because it changes
 	// session A's own id.
 	rename compatRename
+	// muxSend is what a send showed while a read-only client was attached (#543).
+	muxSend compatMuxSend
 }
 
 func (h *compatHarness) draftOf(name string) *compatDraft {
