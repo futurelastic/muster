@@ -1,0 +1,61 @@
+name: CI macOS
+
+# The macOS half of the platform checks, in its own workflow so that a hosted
+# macOS runner that never comes cannot turn the `CI` run red (#568).
+#
+# Why a workflow of its own: when the provider has no macOS arm64 capacity a job
+# is never acquired by a runner, and GitHub ends it `cancelled`. One cancelled job
+# ends the whole run `failure`, and every reader of the `CI` run (the ship gate,
+# release-auto.yml's `workflow_run` trigger) then reads a queue as a code defect.
+#
+# What keeps a REAL plist failure red: this workflow is set aside by the ship
+# gate (`ship-ignore-workflows` in .github/project.yml), and the `muster service
+# plist` job of ci.yml reads THIS run at the same sha (scripts/ci-macos-verdict.sh).
+# A job that ran and failed fails that job, so `CI` goes red; a job that never got
+# a runner is a warning, not a result. The script is the one classifier; it has
+# tests (ci_macos_verdict_test.go).
+#
+# Same triggers as ci.yml, because the verdict looks for a run of the same event at
+# the same sha. A run of this workflow that fails on its own is a failure worth
+# reading; it just is not what the ship gate waits on.
+on:
+  push:
+    branches:
+      - main
+      - master
+      - "feat/**"
+      - "fix/**"
+      - "docs/**"
+      - "chore/**"
+      - "refactor/**"
+      - "test/**"
+      - "perf/**"
+      - "design/**"
+  pull_request:
+
+jobs:
+  # The macOS half stops short of loading: a Background launchd job needs a login
+  # session a hosted runner does not give. It does run the real install path as
+  # far as the unit and lint what was written.
+  service-macos:
+    name: muster service plist (macOS)
+    # A pull request from this repository is tested by its push run, as in ci.yml.
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository }}
+    runs-on: macos-latest
+    # A job that gets a runner finishes well inside this; the queue is not counted.
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Build
+        run: go build -o "$RUNNER_TEMP/muster" ./cmd/muster
+      - name: install --no-start, lint the plist, second install, uninstall
+        run: ./scripts/e2e-service.sh lint "$RUNNER_TEMP/muster"
+      # The package-cache copy (#433) reaches clonefileat(2) by a literal system
+      # call number, which nothing promises and which the Linux job cannot run.
+      # macos-latest is arm64, the architecture a developer machine cannot prove;
+      # these tests fail, not skip, when the host answers EINVAL or ENOSYS to it.
+      - name: package-cache clone (clonefileat by number)
+        run: go test ./internal/drivers/opencode -run 'CloneDirectory|CopyTree' -count=1 -v
