@@ -1,0 +1,13 @@
+  [redacted]
+     [redacted]
+  [redacted]
+     [redacted]
+[redacted]
+ [redacted]
+ ❯ 1. Yes
+   2. No
+ ↑ 85 more lines · flagged by a hook
+ Tab to amend · ctrl+x ctrl+k twice to stop background agents · Esc to cancel
+────────────────────────────────────────────────────────────────────── <session> ─
+
+

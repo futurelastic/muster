@@ -158,6 +158,13 @@ func TestStaticMarkersAreTiedToTheClassifier(t *testing.T) {
 			_, ok := liveFeedbackPanel(newScreen(feedbackPanelScreen(false)))
 			return ok && strings.Contains(strings.ToLower(feedbackPanelTitle), "feedback drafts")
 		},
+		// isDialogOverflowNotice (#544): the reason the overflow row may end in. Read
+		// through the classifier, so the vocabulary cannot drift from it: the row
+		// reads with the reason and stops reading when the reason is something else.
+		"flagged by a hook": func() bool {
+			return isDialogOverflowNotice("↑ 85 more lines · flagged by a hook") &&
+				!isDialogOverflowNotice("↑ 85 more lines · flagged by a person")
+		},
 		// controlStateIn
 		"/rc active": func() bool {
 			st, ok := controlStateIn("/rc active")
@@ -399,7 +406,7 @@ func TestRunCompatStaticChecks(t *testing.T) {
 // suite. Live checks belong behind FLEET_TMUX_INTEGRATION.
 func TestStaticCheckSetNeedsNoMultiplexer(t *testing.T) {
 	suite := newCompatSuite(&compatHarness{})
-	static := map[string]bool{"F-LIMIT": true, "F-APIERR": true, "H-RC": true, "H-RCREC": true, "F-USAGE": true}
+	static := map[string]bool{"F-LIMIT": true, "F-APIERR": true, "H-RC": true, "H-RCREC": true, "F-USAGE": true, "F-DIALOG": true}
 	probesOf := map[string][]string{}
 	for _, c := range suite.Checks {
 		probesOf[c.ID] = c.Probes

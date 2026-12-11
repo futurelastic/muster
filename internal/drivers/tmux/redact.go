@@ -272,6 +272,14 @@ func redactRow(raw string, afterRule bool) string {
 		return stripped
 	}
 
+	// The overflow notice a dialog paints under its options (muster#544) is
+	// fixed wording around a count, and isDialogOverflowNotice admits only a
+	// reason from its closed list, so a row it accepts carries nothing of the
+	// session's. Kept whole: the classifier reads it, as it reads the footer.
+	if isDialogOverflowNotice(content) {
+		return stripped
+	}
+
 	if red, ok := redactModelLine(content); ok {
 		return leading + red
 	}
@@ -538,6 +546,14 @@ func redactOption(n int, text string) string {
 	// "Cancel" as a prefix would keep any agent-written option that merely
 	// begins with the word.
 	for _, exact := range reviewOptions {
+		if strings.TrimSpace(text) == exact {
+			return strconv.Itoa(n) + ". " + exact
+		}
+	}
+	// A write-permission dialog's two options (muster#544) match EXACTLY for
+	// the same reason: as prefixes, "Yes" and "No" would keep any option that
+	// merely begins with them, such as one that names a command.
+	for _, exact := range []string{"Yes", "No"} {
 		if strings.TrimSpace(text) == exact {
 			return strconv.Itoa(n) + ". " + exact
 		}
