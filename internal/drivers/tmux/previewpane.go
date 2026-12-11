@@ -437,6 +437,9 @@ type menuShape struct {
 	// (muster#215). Nil for every menu, where a digit is the option's
 	// number.
 	shortcuts []string
+	// amend: the footer under the menu was the tool-permission dialog's
+	// ("Tab to amend"), the one footer no other menu paints (muster#544).
+	amend bool
 }
 
 // panePreview is the text a preview pane shows, one row per pane row: the cells

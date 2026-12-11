@@ -1662,3 +1662,109 @@ func TestReviewScreenLookalikesStayHeld(t *testing.T) {
 		}
 	}
 }
+
+// muster#544: the write-permission dialog Claude Code raises when a hook flags
+// a file write. Between its last option and its footer it paints a row saying
+// how much of the preview is cut off and why the dialog was raised. That row
+// counted as a row of the dialog's own standing between the options and the
+// footer, so the footer was no longer "directly under the run" (#382) and the
+// whole dialog read as no prompt: status unknown, respond refused.
+const fixtureHookFlaggedWrite = "⏺ Write(notes.md)\n" +
+	"────────────────────────────────────────────────────────────\n" +
+	" Create file\n" +
+	" notes.md\n" +
+	"╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌\n" +
+	"  1 the first row of the file\n" +
+	"╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌\n" +
+	" Do you want to create notes.md?\n" +
+	" ❯ 1. Yes\n" +
+	"   2. No\n" +
+	" ↑ 85 more lines · flagged by a hook\n" +
+	" Tab to amend · ctrl+x ctrl+k twice to stop background agents · Esc to cancel\n" +
+	"────────────────────────────────────────────────────────────────── name ─"
+
+func TestHookFlaggedWriteDialogIsAToolPermission(t *testing.T) {
+	p, _ := readPrompt(newScreen(fixtureHookFlaggedWrite))
+	if p == nil {
+		t.Fatal("the dialog was not read as a prompt: a session blocked on it reads unknown and " +
+			"respond refuses it")
+	}
+	if len(p.Options) != 2 || p.Options[0] != "Yes" || p.Options[1] != "No" || p.Selected != 1 {
+		t.Errorf("options = %q selected = %d; want [Yes No] with the first highlighted", p.Options, p.Selected)
+	}
+	if !strings.Contains(p.Question, "Do you want to create notes.md?") {
+		t.Errorf("question = %q; want the dialog's own ask", p.Question)
+	}
+	if strings.Contains(p.Question, "more lines") {
+		t.Errorf("question = %q carries the overflow row", p.Question)
+	}
+	if p.Kind != fleet.PromptToolPermission {
+		t.Errorf("kind = %q, want %q", p.Kind, fleet.PromptToolPermission)
+	}
+	st := classify(fixtureHookFlaggedWrite, true)
+	if st.Status != fleet.StatusWaitingInput || st.Prompt == nil || st.Prompt.Kind != fleet.PromptToolPermission {
+		t.Errorf("state = %s with prompt %+v; want waiting_input on a tool permission", st.Status, st.Prompt)
+	}
+}
+
+// The row is chrome only with its known reasons. One that ends in anything else
+// is a row the classifier has not been measured on, so it still stands between
+// the run and its footer and the screen reads as no prompt rather than as a
+// guessed one (#382).
+func TestAnUnknownOverflowReasonStillHidesTheDialog(t *testing.T) {
+	screen := strings.Replace(fixtureHookFlaggedWrite, "flagged by a hook", "flagged by a person", 1)
+	if p, _ := readPrompt(newScreen(screen)); p != nil {
+		t.Errorf("prompt = %+v; a row with an unmeasured reason must not be read past", p)
+	}
+}
+
+// What names the dialog a tool permission is the footer only it paints, not the
+// options alone: the same Yes/No under a select footer is not claimed.
+func TestAYesNoMenuUnderAnotherFooterIsNotAToolPermission(t *testing.T) {
+	screen := strings.Replace(fixtureHookFlaggedWrite,
+		"Tab to amend · ctrl+x ctrl+k twice to stop background agents · Esc to cancel",
+		"Enter to select · Esc to cancel", 1)
+	p, _ := readPrompt(newScreen(screen))
+	if p == nil {
+		t.Fatal("not read as a prompt")
+	}
+	if p.Kind != "" {
+		t.Errorf("kind = %q, want none", p.Kind)
+	}
+}
+
+// An agent's own question carries the runtime's free-text and chat rows, so it
+// never closes on "No" and is never named a permission, whatever its footer.
+func TestAnAgentQuestionUnderTheAmendFooterIsNotAToolPermission(t *testing.T) {
+	screen := " Which one?\n" +
+		" ❯ 1. Yes\n" +
+		"   2. Type something.\n" +
+		"   3. Chat about this\n" +
+		" Tab to amend · Esc to cancel"
+	p, _ := readPrompt(newScreen(screen))
+	if p != nil && p.Kind != "" {
+		t.Errorf("kind = %q, want none", p.Kind)
+	}
+}
+
+func TestIsDialogOverflowNotice(t *testing.T) {
+	for _, tc := range []struct {
+		line string
+		want bool
+	}{
+		{"↑ 85 more lines · flagged by a hook", true},
+		{"↑ 85 more lines · Flagged By A Hook", true},
+		{"↓ 1 more line", true},
+		{"↑ 3 more lines", true},
+		{"85 more lines", false},
+		{"↑ more lines", false},
+		{"↑ 85 more lines · flagged by a hook now", false},
+		{"↑ 85 more lines · other", false},
+		{"the ↑ 85 more lines row", false},
+		{"", false},
+	} {
+		if got := isDialogOverflowNotice(tc.line); got != tc.want {
+			t.Errorf("isDialogOverflowNotice(%q) = %v, want %v", tc.line, got, tc.want)
+		}
+	}
+}
