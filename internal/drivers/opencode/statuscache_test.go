@@ -376,6 +376,167 @@ func TestList_ACallerThatGivesUpDoesNotFailTheOthers(t *testing.T) {
 	}
 }
 
+// muster #549: one server that does not answer must not spend the listing's whole
+// deadline. After a budget shorter than the driver's deadline, the listing answers
+// from the last state it read, says the answer is inferred and how old it is, and
+// marks the machine's source degraded (complete: false).
+func TestList_AStatusReadThatMissesItsBudgetAnswersFromTheLastState(t *testing.T) {
+	f := newFakeServer(t)
+	clk := newStepClock()
+	d, err := newDriverWithOptions(t, f, withClock(clk.now), WithListBudget(120*time.Millisecond))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ref := createOne(t, d, "/work/x", "key-1")
+	clk.advance(writeSettle + time.Second)
+
+	// A real read first: this is the state the listing will fall back to.
+	if got := listAll(t, d)[ref.ID].State.Status; got != fleet.StatusIdle {
+		t.Fatalf("first listing = %q, want idle", got)
+	}
+	clk.advance(3 * time.Second)
+
+	// The server stops answering status, as a busy host does.
+	hold := make(chan struct{})
+	f.mu.Lock()
+	f.statusHold = hold
+	f.mu.Unlock()
+	defer func() {
+		f.mu.Lock()
+		f.statusHold = nil
+		f.mu.Unlock()
+		close(hold)
+	}()
+
+	started := time.Now()
+	col, err := d.List(context.Background(), testReq, driver.ListFilter{})
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if took := time.Since(started); took > 2*time.Second {
+		t.Fatalf("List took %s with a 120ms budget", took)
+	}
+	items := col.Items()
+	if len(items) != 1 {
+		t.Fatalf("listing returned %d sessions, want 1", len(items))
+	}
+	st := items[0].State
+	if st.Status != fleet.StatusIdle {
+		t.Errorf("status = %q, want idle: the last state read", st.Status)
+	}
+	if st.Confidence != fleet.ConfidenceInferred {
+		t.Errorf("confidence = %q, want inferred: the answer is not fresh", st.Confidence)
+	}
+	if !strings.Contains(st.Evidence, "last known state") || !strings.Contains(st.Evidence, "3s") {
+		t.Errorf("evidence = %q, want it to name the last known state and its age", st.Evidence)
+	}
+	if col.Complete() {
+		t.Error("Complete() = true, want false: the source did not answer")
+	}
+	if got := col.Sources()[0].Status; got != fleet.SourceDegraded {
+		t.Errorf("source = %q, want degraded", got)
+	}
+}
+
+// §5.7: a read the runtime ANSWERED with an error is a failure, never the last
+// good state — even when one exists (muster #549).
+func TestList_AStatusReadTheRuntimeAnsweredIsNeverReplacedByTheLastState(t *testing.T) {
+	f := newFakeServer(t)
+	d, clk := cachedDriver(t, f)
+	ref := createOne(t, d, "/work/x", "key-1")
+	clk.advance(writeSettle + time.Second)
+	if got := listAll(t, d)[ref.ID].State.Status; got != fleet.StatusIdle {
+		t.Fatalf("first listing = %q, want idle", got)
+	}
+	clk.advance(statusTTLBare + time.Second)
+
+	f.mu.Lock()
+	f.failAll = true
+	f.mu.Unlock()
+	col, err := d.List(context.Background(), testReq, driver.ListFilter{})
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if got := col.Items()[0].State.Status; got != fleet.StatusUnknown {
+		t.Errorf("status after an answered failure = %q, want unknown (not the last known idle)", got)
+	}
+}
+
+// A caller's own deadline is not the listing's budget: it gets the error it gave
+// up waiting for, not a stale success (muster #549).
+func TestList_ACallerThatGivesUpGetsNoStaleAnswer(t *testing.T) {
+	f := newFakeServer(t)
+	d := newTestDriver(t, f)
+	ref := createOne(t, d, "/work/x", "key-1")
+	if got := listAll(t, d)[ref.ID].State.Status; got != fleet.StatusIdle {
+		t.Fatalf("first listing = %q, want idle", got)
+	}
+
+	hold := make(chan struct{})
+	f.mu.Lock()
+	f.statusHold = hold
+	f.mu.Unlock()
+	defer func() {
+		f.mu.Lock()
+		f.statusHold = nil
+		f.mu.Unlock()
+		close(hold)
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+	defer cancel()
+	col, err := d.List(ctx, testReq, driver.ListFilter{})
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if got := col.Items()[0].State.Status; got != fleet.StatusUnknown {
+		t.Errorf("status = %q, want unknown: the caller's deadline ended, not the listing's budget", got)
+	}
+}
+
+// muster #549: the reported wait was suspected to be a lock a create holds across
+// its requests. It is not — the session map is written, never held — and a listing
+// must keep answering while a create is in flight.
+func TestList_DoesNotWaitForACreateInFlight(t *testing.T) {
+	f := newFakeServer(t)
+	d := newTestDriver(t, f)
+	createOne(t, d, "/work/a", "key-a")
+
+	hold := make(chan struct{})
+	f.mu.Lock()
+	f.createHold = hold
+	f.mu.Unlock()
+	closed := false
+	defer func() {
+		if !closed {
+			close(hold)
+		}
+	}()
+
+	created := make(chan error, 1)
+	before := readsOf(f, "POST", "/session", false)
+	go func() {
+		_, err := d.Create(context.Background(), testReq, "key-b",
+			fleet.SessionSpec{Cwd: fleet.AbsolutePath("/work/b"), Name: "b"})
+		created <- err
+	}()
+	waitFor(t, "the create to reach the runtime", func() bool {
+		return readsOf(f, "POST", "/session", false) > before
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if _, err := d.List(ctx, testReq, driver.ListFilter{}); err != nil {
+		t.Fatalf("List while a create is in flight: %v", err)
+	}
+
+	close(hold)
+	closed = true
+	if err := <-created; err != nil {
+		t.Errorf("the held create: %v", err)
+	}
+}
+
 func TestState_AnIdleSessionIsConfirmedOncePerWindow(t *testing.T) {
 	f := newFakeServer(t)
 	d, clk := cachedDriver(t, f)
