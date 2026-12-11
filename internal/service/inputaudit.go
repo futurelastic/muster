@@ -142,6 +142,17 @@ type InputRecord struct {
 	// than ignored so a client that thinks it attributed a call can find out it
 	// did not.
 	PersonDropped string `json:"personDropped,omitempty"`
+	// Via is "proof" when a signed human proof, verified here, made the call the
+	// user's own turn (muster #565); empty otherwise (a grant, a listed person, or
+	// nothing). With it, Person is the proof's person (the bare id the issuer
+	// signed, not "<id>@<issuer>") and Issuer the fingerprint of the key that
+	// signed it.
+	Via    string `json:"via,omitempty"`
+	Issuer string `json:"issuer,omitempty"`
+	// ProofRefused is the code of the first check a proof failed, when the call
+	// carried one that did not verify (#565). The input was delivered labelled, as
+	// without a proof; the caller was never told the code.
+	ProofRefused string `json:"proofRefused,omitempty"`
 }
 
 // withActing copies a request's acting-person decision into the record.

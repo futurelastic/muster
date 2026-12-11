@@ -85,7 +85,16 @@ var AssertionHeaders = []string{
 	"Fleet-Remote-Control",
 	"Fleet-Acting-Person",
 	"Fleet-Acting-Issuer",
+	// Fleet-Human-Proof (muster #565) is an extension: see legacyAssertions.
+	"Fleet-Human-Proof",
 }
+
+// legacyAssertions is how many of AssertionHeaders every build signs, present or
+// not. A header after them signs only when it is on the request, so a request
+// without it has the canonical string it had before the header existed and a peer
+// built earlier still verifies it. A request that carries one is unreadable to
+// that peer, which refuses it: the safe direction for a claim about a person.
+const legacyAssertions = 5
 
 // Why a signature was refused. The service turns these into a 401 whose message
 // says which, because "unauthorized" alone sends an operator to compare keys
@@ -194,6 +203,9 @@ func assertionsOf(h http.Header) []string {
 	out := make([]string, len(AssertionHeaders))
 	for i, name := range AssertionHeaders {
 		out[i] = h.Get(name)
+	}
+	for n := len(out); n > legacyAssertions && out[n-1] == ""; n-- {
+		out = out[:n-1]
 	}
 	return out
 }

@@ -1,0 +1,27 @@
+{
+  "name": "an audience that differs only by case is another machine",
+  "op": "humanProofVerify",
+  "input": {
+    "aud": "alpha",
+    "target": "session-1",
+    "verb": "input",
+    "body": "continue with the next step",
+    "nowMs": 1797076800000,
+    "seen": [],
+    "proof": "eyJ2IjoxLCJ0eXAiOiJodW1hbi1wcm9vZiIsImlzcyI6IlNIQTI1NjpzVWNGaUk5S2FEa2FDYXBaYU4wbDBXdzd1bnV6dHRGYjgxVFkzS3JvV2tjIiwicGVyc29uIjoiYm9zcyIsImFwcCI6InZpZXdlciIsInNpZCI6InNlc18wMDAxIiwiYXVkIjoiQWxwaGEiLCJ0YXJnZXQiOiJzZXNzaW9uLTEiLCJ2ZXJiIjoiaW5wdXQiLCJib2R5SGFzaCI6InNoYTI1Njo5ZWYxZWY0OTNhMzY4ZjBlNGU5OTc1OGY1ODA0Y2IzNjI3MzE4MGY4ODY2MmJmMTA4YTA3MTdkMWEzYzdiM2EwIiwiaWF0IjoxNzk3MDc2NzkwMDAwLCJleHAiOjE3OTcwNzY4MjAwMDAsImlkIjoiaHAtMDAwMS1hYWFhYWFhYWFhYWFhYWFhIn0.fPwLZsw6esbw1LTlsqQSmb9O3uEKcPixIpKlAkVPScZw7lMIVmnZgUYM2SYVRQbCszsVMtWuQxSUDZxyhOUBCA",
+    "keys": {
+      "v": 1,
+      "keys": [
+        {
+          "fingerprint": "SHA256:sUcFiI9KaDkaCapZaN0l0Ww7unuzttFb81TY3KroWkc",
+          "publicKey": "MCowBQYDK2VwAyEA11l5O7wTooGagnx2rbb7qKSa7gB_SfLQmS2ZuCWtLEg",
+          "alg": "ed25519"
+        }
+      ]
+    }
+  },
+  "expect": {
+    "ok": false,
+    "code": "human-proof-audience-mismatch"
+  }
+}
