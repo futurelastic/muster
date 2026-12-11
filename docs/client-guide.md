@@ -693,7 +693,9 @@ receipt to see which path carried it. Reach for `route: "inbox"` only when the
 message must not go through the composer: it is **refused, with nothing
 written**, when the session cannot take it — never downgraded. And do not try to
 look like a human: no header, no `from` and no `relayOfHuman` changes which path
-a message takes; only the principal's own grant does.
+a message takes; only the principal's own grant does — and on a machine in
+`humanRelay: "proof-only"` even that does not: only a signed proof makes the input
+human, and everything else is labelled (#566).
 
 **Two behaviours changed in #257 (breaking for some callers).** An absent
 `submit` used to mean `false`: a caller that relied on that to stage text

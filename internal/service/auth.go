@@ -554,39 +554,49 @@ func (svc *Service) relayTrusted(r *http.Request) bool {
 const humanRelayPerson = "person"
 
 // humanRelay reports whether this /input call relays a human's own message, and
-// whether that is by a listed person rather than a grant (muster #524):
+// through which path (muster #524, #566):
 //
-//   - the caller holds GrantHumanRelay here;
+//   - the caller holds GrantHumanRelay here (via "grant");
 //   - the caller entered here directly, its acting-person claim was honoured and
-//     names someone in the principal's HumanRelayFor;
+//     names someone in the principal's HumanRelayFor (via "list");
 //   - a trusted relay asserted either of the above where the request entered the
-//     fleet. The person form is honoured only when the claim is honoured here too.
+//     fleet (via "peer"). The person form is honoured only when the claim is
+//     honoured here too.
+//
+// Under humanRelay: "proof-only" all of them are retired: the answer is false
+// and only a valid Fleet-Human-Proof makes the input human (humanproof.go).
 //
 // Nothing the caller sends decides it: a raw header on a principal that holds no
 // acting-person grant is dropped by resolveActing before it gets here.
-func (svc *Service) humanRelay(r *http.Request) (relay, byPerson bool) {
+func (svc *Service) humanRelay(r *http.Request) (relay, byPerson bool, via string) {
+	if svc.relayProofOnly() {
+		return false, false, ""
+	}
 	p, ok := principalOf(r)
 	if ok && p.Allows(GrantHumanRelay) {
-		return true, false
+		return true, false, inputViaGrant
 	}
 	if r.Header.Get(onBehalfOfHeader) == "" {
 		if ok && p.RelaysPerson(actingOf(r).Person) {
-			return true, true
+			return true, true, inputViaList
 		}
-		return false, false
+		return false, false, ""
 	}
 	if !svc.relayTrusted(r) {
-		return false, false
+		return false, false, ""
 	}
 	switch r.Header.Get(humanRelayHeader) {
 	case "1":
-		return true, false
+		return true, false, inputViaPeer
 	case humanRelayPerson:
 		if actingOf(r).Person != nil {
-			return true, true
+			// byPerson is preserved across another hop: the "person" form asks
+			// more of the next owner (the claim must be honoured there too), and
+			// downgrading it to "1" would drop that check (#524).
+			return true, true, inputViaPeer
 		}
 	}
-	return false, false
+	return false, false, ""
 }
 
 // remoteControlHeader carries, across a peer relay, the entering machine's

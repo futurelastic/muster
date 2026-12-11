@@ -707,7 +707,8 @@ to it.
   `models` ([the model lists a client may offer](#models-a-client-may-offer-for-a-create)),
   `efforts` (the effort levels a client may switch a running session to, `POST …/effort`),
   `maxInputBytes`, `gateRemoteControlInput`, `closedRetentionDays`,
-  `inputAuditRetentionDays`, `profilingEndpoint`, `refuseRecordReads` and `machineList` are read at start, so an edit that
+  `inputAuditRetentionDays`, `profilingEndpoint`, `refuseRecordReads`, `humanProof`,
+  `humanRelay` and `machineList` are read at start, so an edit that
   changes one of them is **refused whole**, naming it, and none of that edit —
   principals and peers included — is applied until the service restarts. The
   refusal also says whether the restart it points to would work: it runs the same

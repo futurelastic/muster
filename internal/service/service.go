@@ -129,6 +129,11 @@ type Service struct {
 	// Nil means no key list is trusted here, so no proof verifies.
 	humanProof *humanproof.Verifier
 
+	// humanRelayProofOnly retires every client-vouched path to human relay when
+	// set (muster #566): only a valid signed proof makes an input a person's own
+	// turn. Guarded by mu, set once at start.
+	humanRelayProofOnly bool
+
 	// lists keeps the last listing it built for each distinct question, so a read
 	// with no change since can be answered without enumerating (muster #464) —
 	// see listsnapshot.go for what "no change" is allowed to mean.

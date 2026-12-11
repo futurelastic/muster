@@ -1131,6 +1131,12 @@ func main() {
 		svc.SetHumanProof(humanproof.NewVerifier(cfgFile.HumanProof.Trust))
 		log.Printf("muster: signed human proofs trusted from %d key list(s) (#565)", len(cfgFile.HumanProof.Trust))
 	}
+	// #566: proof-only retires the grant, humanRelayFor and peer assertions, so
+	// only a valid proof above makes an input the user's own turn.
+	if cfgFile.humanRelayProofOnly() {
+		svc.SetHumanRelayProofOnly(true)
+		log.Printf("muster: human relay is proof-only: only a signed human proof makes an input a person's own (#566)")
+	}
 
 	// --- peers ---------------------------------------------------------
 	//

@@ -41,6 +41,22 @@ func (s *Service) humanProofVerifier() *humanproof.Verifier {
 	return s.humanProof
 }
 
+// SetHumanRelayProofOnly retires the client-vouched paths to human relay
+// (muster #566): with it on, the human-relay grant, humanRelayFor and a trusted
+// peer's assertion no longer make an input the user's own turn — only a valid
+// Fleet-Human-Proof does. Set at start, before the service takes requests.
+func (s *Service) SetHumanRelayProofOnly(on bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.humanRelayProofOnly = on
+}
+
+func (s *Service) relayProofOnly() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.humanRelayProofOnly
+}
+
 // proofDecision is what this machine concluded about an /input call's proof.
 type proofDecision struct {
 	// Header is the value as sent ("" when the call carried none).
@@ -95,7 +111,3 @@ func (rec InputRecord) withProof(p proofDecision) InputRecord {
 	}
 	return rec
 }
-
-// inputViaProof is the value of a record's `via` when a signed proof made the
-// input the user's own turn.
-const inputViaProof = "proof"

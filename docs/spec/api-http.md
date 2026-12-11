@@ -1270,6 +1270,10 @@ controls any label in the text.
   statement. `principal` is the credential that authenticated; for a relayed
   call it is `<asserted principal> via <relaying peer>`, and an assertion from a
   caller that is not a configured peer is not repeated.
+- `via` names the path that made the call a human relay — `proof`, `grant`,
+  `list` or `peer` — and is empty when the call was labelled. `issuer` and
+  `proofRefused` belong to a signed human proof (§3.3); both are absent
+  otherwise (muster #565, #566).
 - `direction` is `local`, `relayed-out` or `relayed-in`. A relayed call is
   recorded on both ends; the machine it entered holds the original principal.
 - A record is appended **before** the driver is asked to deliver and completed
@@ -2214,6 +2218,19 @@ asking for the terminal.
   can never match (`doctor` row `principals.human-relay-for` says so), and on a
   principal that already holds `human-relay` it narrows nothing. A machine with
   no principal table drops every claim, so it never takes this path.
+- **A machine may retire every vouched path (`humanRelay`, muster #566).** The
+  config file's per-machine `humanRelay` is `"grant"` (the default, and what an
+  absent key means) or `"proof-only"`; any other value is refused at start, as
+  is `"proof-only"` with no `humanProof` block (nothing would verify). Under
+  `"proof-only"` the `human-relay` grant, every `humanRelayFor` entry, a trusted
+  relay's `Fleet-Human-Relay` assertion (both `1` and `person`) and the
+  shared-token relay of a machine with no principal table are **retired**: none
+  makes an input a human relay, and the two human-relay rows of the route table
+  above no longer match (the input is labelled). Only a valid
+  `Fleet-Human-Proof` (§3.3) makes an input the user's own turn. Verb grants are
+  unchanged, and the `remote-control` grant still unlocks `/rc` and
+  `/remote-control` through `input`. The mode is read at start; changing it
+  needs a restart.
 - **An explicit `inbox` is refused when the session cannot take it, and nothing
   is written.** The receipt is `refused`, names `delivery.route: "inbox"`, and
   its `reason` says what stopped it: no inbox configured, no index entry, no
@@ -2231,9 +2248,11 @@ asking for the terminal.
   live lane, else its terminal. (Before #257 the entering machine rewrote it to
   `terminal`, so it could never reach a lane on another machine.) A listed person's input (#524) crosses as `Fleet-Human-Relay: person`: the
   entering machine's own `humanRelayFor` decided, and `1` stays the form for the
-  grant. The owning machine honours `person` only when the claim travelling with
-  it is honoured there as well — the relaying machine must be a configured peer
-  **and** hold `acting-person` on the owner. A peer without it has the claim
+  grant. Under `humanRelay: "proof-only"` the owner ignores either assertion (an
+  entering machine in that mode sends neither), and only a proof travels, which
+  the owner verifies itself. The owning machine honours `person` only when the
+  claim travelling with it is honoured there as well — the relaying machine must
+  be a configured peer **and** hold `acting-person` on the owner. A peer without it has the claim
   dropped and the input is labelled; a peer built before #524 does not know the
   value, ignores it, and labels the input. A peer built
   before #257 receives the same `auto` plus the assertion; an entering machine

@@ -96,6 +96,12 @@ signed human proof for exactly that input verifies (#565, `docs/api.md`,
 - a valid proof is recorded on the owning machine (`via: "proof"`), a refused one
   as `proofRefused`; the entering machine records only that it relayed the call.
 
+- a machine in `humanRelay: "proof-only"` retires the client-vouched paths (#566):
+  it does not send `Fleet-Human-Relay` and ignores one arriving from a peer, so
+  only a proof makes the input human. The modes need not match across a fleet; the
+  owning machine's policy decides, and an input it labels is delivered, not
+  refused.
+
 ## Many machines: an owner-signed list
 
 Writing every machine into every other does not scale past a few. An owner can

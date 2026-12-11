@@ -315,6 +315,16 @@ type fileConfig struct {
 	// so rotating a key is an edit of the list and not a restart.
 	HumanProof *humanProofConfig `json:"humanProof,omitempty"`
 
+	// HumanRelay chooses how an input is judged to be a person's own turn
+	// (muster #566): "grant" (the default, and what an absent key means) keeps
+	// the human-relay grant, a principal's humanRelayFor and a trusted peer's
+	// Fleet-Human-Relay assertion; "proof-only" retires all of them and trusts
+	// only a valid Fleet-Human-Proof, so a caller that cannot show a signed
+	// proof is labelled. The remote-control grant still unlocks /rc and
+	// /remote-control through input either way. Config-file-only and per
+	// machine, read at start: changing it needs a restart.
+	HumanRelay string `json:"humanRelay,omitempty"`
+
 	// MachineList points at an owner-signed list of the fleet's machines that
 	// the service reads in place of (or over) hand-written peers (muster #351).
 	// Absent means off. See machinelist.go for the modes.
@@ -342,6 +352,20 @@ func (h *humanProofConfig) validate() error {
 		}
 	}
 	return nil
+}
+
+// The two values humanRelay accepts (muster #566). "grant" is the default, so
+// an absent key and the word said aloud mean the same thing.
+const (
+	humanRelayModeGrant     = "grant"
+	humanRelayModeProofOnly = "proof-only"
+)
+
+// humanRelayProofOnly reports whether this machine trusts only signed proofs
+// for the human-relay fact. Safe on a nil receiver (no config file at all):
+// that machine keeps today's grant behaviour.
+func (c *fileConfig) humanRelayProofOnly() bool {
+	return c != nil && c.HumanRelay == humanRelayModeProofOnly
 }
 
 func loadConfig(path string) (*fileConfig, error) {
@@ -406,6 +430,20 @@ func parseConfig(path string, raw []byte) (*fileConfig, error) {
 	}
 	if err := c.HumanProof.validate(); err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	// #566: a closed set, so a typo ("proof_only", "proof") cannot silently keep
+	// the wide grant behaviour an operator meant to retire.
+	switch c.HumanRelay {
+	case "", humanRelayModeGrant, humanRelayModeProofOnly:
+	default:
+		return nil, fmt.Errorf("%s: humanRelay %q is not %q or %q", path, c.HumanRelay, humanRelayModeGrant, humanRelayModeProofOnly)
+	}
+	// Proof-only with nothing trusted would label every input and lock every
+	// slash command, including a machine's own: there is no vouching path left.
+	// That is a configuration mistake, not a mode, so the start refuses it and
+	// the doctor's config.load row says so.
+	if c.humanRelayProofOnly() && c.HumanProof == nil {
+		return nil, fmt.Errorf("%s: humanRelay %q needs humanProof.trust: with no trusted key list no input can ever be a person's own turn", path, humanRelayModeProofOnly)
 	}
 	// The tool-server setting is compared as written by a reload (restartOnly), so a
 	// reformatted file must not read as a change that needs a restart (muster #466).

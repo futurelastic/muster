@@ -217,7 +217,7 @@ func TestHumanProof_NeverNarrowsAGrant(t *testing.T) {
 	if got := d.last(t); !got.HumanRelay {
 		t.Fatal("a bad proof narrowed a grant")
 	}
-	if r := recordFor(t, srv, "g"); !r.HumanRelay || r.Via != "" || r.ProofRefused != humanproof.CodeMalformed {
+	if r := recordFor(t, srv, "g"); !r.HumanRelay || r.Via != inputViaGrant || r.ProofRefused != humanproof.CodeMalformed {
 		t.Errorf("record = %+v", r)
 	}
 }

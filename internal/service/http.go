@@ -1880,10 +1880,10 @@ func handleSendInput(svc *Service) http.HandlerFunc {
 			return
 		}
 		from := svc.stampSender(r, body.From)
-		humanRelay, humanRelayByPerson := svc.humanRelay(r)
+		humanRelay, humanRelayByPerson, humanRelayVia := svc.humanRelay(r)
 		// #565: a signed proof for this exact input makes it the user's own turn,
 		// whatever the client holds. It never narrows: a grant that already made
-		// the call a human relay still does.
+		// the call a human relay still does. Under proof-only it is the only path.
 		proof := svc.humanProofOf(r, string(machine), id, body.Text)
 		if proof.Valid {
 			humanRelay, humanRelayByPerson = true, false
@@ -1998,6 +1998,7 @@ func handleSendInput(svc *Service) http.HandlerFunc {
 			SHA256:     textSHA256(body.Text),
 			Bytes:      len(body.Text),
 			HumanRelay: humanRelay,
+			Via:        humanRelayVia,
 			Route:      body.Route,
 			Direction:  svc.directionOf(r, machine),
 		}.withActing(actingOf(r)).withProof(proof))
