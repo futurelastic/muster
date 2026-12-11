@@ -1,0 +1,10 @@
+{
+  "name": "shell-mode-composer-empty",
+  "for": "A finished turn whose composer is in shell mode: a leading '!' was typed into the empty composer, so the runtime draws '!' where the prompt marker was, repaints both rules in another colour and puts a shell-mode hint in the footer. composerSpan looked for a row opening with the prompt marker between the two rules, met the other rule first and returned composerAbsent, so the state read said 'turn finished; no composer found in the pane' (unknown) and every send was refused with 'no composer has been painted' — for a composer that was there, and into which a pasted message would have run as a shell command. This case pins that the screen is a composer holding input: waiting_input, from the first look, because the mode is itself unsent input. A first C-u on the empty row leaves the mode, so the existing discard clears it.",
+  "source": "#569",
+  "redactedFrom": "real capture, redacted by corpus-redact from a Claude Code 2.1.345 session on a scratch multiplexer server, a turn finished and '!' typed into the composer",
+  "alive": true,
+  "observations": [
+    { "afterSeconds": 0, "young": false, "want": "waiting_input" }
+  ]
+}

@@ -75,6 +75,13 @@ const (
 const (
 	// composerRuneMarker begins the composer (input) line of the TUI.
 	composerRuneMarker = "❯"
+
+	// shellModeMarker is what the runtime draws in place of composerRuneMarker
+	// when the composer is in shell mode — a leading "!" typed or pasted into it
+	// (muster#569). The rest of the composer is unchanged: the same two rules, in
+	// another colour, with the row between them. Text sent into it would run as a
+	// shell command, so it is a composer holding input, not a screen without one.
+	shellModeMarker = "!"
 	// ruleRune is the box-drawing character the TUI fences the composer
 	// with. Matching a run of them, rather than an exact width, keeps this
 	// independent of terminal width.
@@ -539,14 +546,27 @@ func composerSpan(s screen) (prompt, last int, scan composerScan) {
 
 	// Find a prompt-marked line above it, stopping at another rule.
 	prompt = -1
+	// shell is the topmost shell-mode row seen on the way up (muster#569). A
+	// ❯ row anywhere above it in the same box wins, so a continuation row of a
+	// ❯ composer that happens to open with "!" is never taken for a prompt row.
+	shell := -1
 	for i := last - 1; i >= 0; i-- {
 		if isRule(s.lines[i]) {
-			return 0, 0, composerAbsent // opening rule reached with no composer between
+			if shell < 0 {
+				return 0, 0, composerAbsent // opening rule reached with no composer between
+			}
+			break
 		}
 		if strings.HasPrefix(strings.TrimSpace(s.lines[i]), composerRuneMarker) {
 			prompt = i
 			break
 		}
+		if isShellModeRow(s.lines[i]) {
+			shell = i
+		}
+	}
+	if prompt < 0 {
+		prompt = shell
 	}
 	if prompt < 0 {
 		// Ran off the top of the CAPTURE without hitting either a rule
@@ -651,7 +671,7 @@ func bottomCutComposer(s screen) bool {
 		return false
 	}
 	row := strings.TrimSpace(s.lines[n-1])
-	if !strings.HasPrefix(row, composerRuneMarker) {
+	if !strings.HasPrefix(row, composerRuneMarker) && !isShellModeRow(s.lines[n-1]) {
 		return false
 	}
 	if _, _, numbered := numberedOption(strings.TrimSpace(strings.TrimPrefix(row, composerRuneMarker))); numbered {
@@ -662,6 +682,71 @@ func bottomCutComposer(s screen) bool {
 		return false
 	}
 	return !strings.ContainsAny(s.lines[fence], "╭╮╰╯│")
+}
+
+// isShellModeRow reports whether a screen row is the prompt row of a composer
+// in shell mode: the shell marker in the first column, then nothing or a space
+// (the runtime follows it with a no-break space). Column zero is what keeps
+// this narrow — a continuation row of a wrapped composer is indented, and so is
+// everything the runtime prints under the composer.
+//
+// The composer text read from such a row keeps its "!": composerText strips
+// only the ❯ marker, so an empty shell-mode composer reads as holding "!". That
+// is the honest answer — the mode is itself unsent input — and it is what keeps
+// send out (text pasted there is run, not sent) and lets discard finish the
+// clear, since the first C-u on an empty shell-mode row leaves the mode
+// (muster#569).
+func isShellModeRow(line string) bool {
+	if !strings.HasPrefix(line, shellModeMarker) {
+		return false
+	}
+	rest := line[len(shellModeMarker):]
+	if rest == "" {
+		return true
+	}
+	r, _ := utf8.DecodeRuneInString(rest)
+	return unicode.IsSpace(r)
+}
+
+// screenShape is the row-by-row structure of a screen with every character of
+// its text left out: R a rule, P a row opening with the ❯ marker, S a
+// shell-mode row, X a row carrying box-drawing other than a rule, B a blank row
+// between content rows, T any other row. It is the one thing the service logs
+// about a screen that reads composer-absent (muster#569): enough to say which
+// shape the runtime drew, nothing a person or an agent wrote. The rows the
+// capture ended on blank are counted, not drawn.
+func screenShape(s screen) string {
+	var b strings.Builder
+	for _, line := range s.lines {
+		trimmed := strings.TrimSpace(line)
+		switch {
+		case trimmed == "":
+			b.WriteByte('B')
+		case isRule(line):
+			b.WriteByte('R')
+		case strings.HasPrefix(trimmed, composerRuneMarker):
+			b.WriteByte('P')
+		case isShellModeRow(line):
+			b.WriteByte('S')
+		case strings.ContainsAny(line, otherBoxDrawing):
+			b.WriteByte('X')
+		default:
+			b.WriteByte('T')
+		}
+	}
+	return b.String()
+}
+
+// composerAbsentShape is screenShape for a capture whose composer reads
+// composerAbsent, and nothing for any other verdict: it is asked only to name
+// the screens the classifier could not attribute, so the next one can be told
+// apart from the shapes it already knows (muster#569).
+func composerAbsentShape(c paneCapture) (shape string, ok bool) {
+	s := newScreenVisible(c.text, c.height)
+	if _, _, scan := composerSpan(s); scan != composerAbsent {
+		return "", false
+	}
+	return screenShape(s) + " below=" + strconv.Itoa(s.blankBelow) + " top=" + strconv.Itoa(s.visibleTop), true
 }
 
 // composerClippedCause names, for a refusal or a state read's evidence, why a

@@ -150,8 +150,8 @@ var catalogue = []Spec{
 	{
 		ID:       "G6",
 		Gate:     GateMust,
-		Asserts:  "The prompt-mode characters behave as the input guard assumes: a leading ! in an empty composer enters shell mode, while the same text after a space, and a slash after a space, stay plain prompt text.",
-		ReliedOn: []string{"internal/drivers/tmux/inputguard.go#refuseAsRuntimeSyntax"},
+		Asserts:  "The prompt-mode characters behave as the input guard and the classifier assume: a leading ! in an empty composer enters shell mode, which the driver reads as a composer holding \"!\" (unsent input), while the same text after a space, and a slash after a space, stay plain prompt text.",
+		ReliedOn: []string{"internal/drivers/tmux/inputguard.go#refuseAsRuntimeSyntax", "internal/drivers/tmux/classify.go#isShellModeRow"},
 	},
 	{
 		ID:       "G1",

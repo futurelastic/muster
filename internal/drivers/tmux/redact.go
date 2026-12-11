@@ -202,6 +202,15 @@ func redactRow(raw string, afterRule bool) string {
 	// exactly, because getting it backwards would send a selected option's
 	// real text through composer redaction instead of option redaction (or
 	// vice versa) and corrupt what the corpus is testing.
+	// A composer in shell mode (muster#569) opens its row with "!" where the
+	// marker would be. What follows is typed text, so it goes the way a composer's
+	// text goes: kept only as the placeholder, never as written.
+	if isShellModeRow(trimmed) {
+		if content == shellModeMarker {
+			return shellModeMarker
+		}
+		return shellModeMarker + " " + inputPlaceholder
+	}
 	selected := strings.HasPrefix(content, composerRuneMarker)
 	body := content
 	if selected {
