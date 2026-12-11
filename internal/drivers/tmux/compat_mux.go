@@ -93,7 +93,7 @@ func (h *compatHarness) muxSendProbe(ctx context.Context) error {
 	}
 	deadline := time.Now().Add(compatMuxLand)
 	for time.Now().Before(deadline) && ctx.Err() == nil {
-		if got, _ := w.tmux(ctx, "capture-pane", "-p", "-t", pane); strings.Contains(got, token) {
+		if sc, ok := w.d.captureForClassify(ctx, pane); ok && strings.Contains(strings.Join(sc.lines, "\n"), token) {
 			ev.delivered = true
 			break
 		}
