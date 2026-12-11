@@ -934,6 +934,24 @@ or refused by the driver — is
 It names what was done and to which provider and kind, and never a value, a code or an
 attempt id.
 
+### 3.1.4 The metrics endpoint
+
+The service times every route it serves and its own internal loops, per caller,
+and reports the last hour and the last day. It needs the **`read`** grant (§5)
+and is local: the path names no machine, so it is never relayed and always
+reports the process that was addressed. Every figure resets on a restart.
+
+```
+GET /v1/metrics[?format=json|prometheus]
+→ 200 <JSON by default; Prometheus text with ?format=prometheus or Accept: text/plain>
+→ 400 invalid      — `format` is anything but `json` or `prometheus`
+→ 401 unauthorized — no credential, or the principal lacks `read`
+```
+
+The fields — `rows`, `process`, `engines`, the two windows, and how `p50`/`p95`
+are read — are defined in [`metrics.md`](../metrics.md); this specification
+repeats none of them.
+
 ### 3.2 Sessions
 
 ```

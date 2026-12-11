@@ -162,6 +162,7 @@ every configured peer, exactly one hop — peers never recurse.
 | `PUT` · `DELETE` | `/v1/runtimes/{runtime}/credentials/{provider}/api-key` | Link (store, or rotate) · unlink a provider API key for a runtime; the value is passed once and never readable back | `credentials` | this machine only |
 | `POST` · `GET` · `DELETE` | `/v1/runtimes/{runtime}/credentials/{provider}/subscription/login` · `…/login/{id}` · `…/subscription` | Start the ChatGPT sign-in (the address and code to show a person) · poll it · sign out | `credentials` | this machine only |
 | `GET` | `/v1/debug/pprof/` · `…/{name}` | Profile this service's own process (CPU, trace, heap, goroutines); off unless the machine's config switches it on | `debug` | this machine only |
+| `GET` | `/v1/metrics` | Per-route and per-loop latency, per caller, over the last hour and the last day — JSON, or Prometheus text with `?format=prometheus` | `read` | this machine only |
 
 ⚠️ = the specification requires `read`; the implementation does not check it yet.
 
@@ -325,6 +326,16 @@ lists the names. Every request is audited as `verb=debug`, and a served one ends
 with `took=` — for a timed profile, the length of the sample. The route has no
 `{machine}` segment and is never relayed. Full contract:
 [`spec/api-http.md`](spec/api-http.md) §3.1.2.
+
+### `GET /v1/metrics` (#555)
+
+Per-route and per-loop latency, per caller, over the last hour and the last
+day. Needs the **`read`** grant. JSON by default; `?format=prometheus` (or
+`Accept: text/plain`) gives Prometheus text. The route has no `{machine}`
+segment and is never relayed: it reports the process that answered, and every
+figure resets on a restart. The fields — rows, process stats, the engines'
+memory, and how `p50`/`p95` are read — are defined in
+[`metrics.md`](metrics.md), not repeated here.
 
 ### `GET /v1/whoami`
 
