@@ -11,14 +11,14 @@ import (
 // what doctor says about each trust file.
 
 func TestHumanProofConfig_ReadAndValidated(t *testing.T) {
-	cfg := loadStartupDoc(t, startupDoc(map[string]any{"humanProof": map[string]any{"trust": []any{"/etc/muster/issuer-keys.json"}}}))
+	cfg := loadStartupDoc(t, startupDoc(map[string]any{"humanProof": map[string]any{"trust": []any{filepath.Join(t.TempDir(), "issuer-keys.json")}}}))
 	if cfg.HumanProof == nil || len(cfg.HumanProof.Trust) != 1 {
 		t.Fatalf("humanProof = %+v", cfg.HumanProof)
 	}
 	for name, hp := range map[string]any{
 		"an empty list":    map[string]any{"trust": []any{}},
 		"a relative path":  map[string]any{"trust": []any{"keys.json"}},
-		"an unknown field": map[string]any{"trust": []any{"/a"}, "shared": true},
+		"an unknown field": map[string]any{"trust": []any{filepath.Join(t.TempDir(), "a")}, "shared": true},
 	} {
 		path := filepath.Join(t.TempDir(), "fleet.json")
 		putCfg(t, path, startupDoc(map[string]any{"humanProof": hp}))
@@ -30,7 +30,7 @@ func TestHumanProofConfig_ReadAndValidated(t *testing.T) {
 
 func TestHumanProofConfig_ChangingItNeedsARestart(t *testing.T) {
 	a := loadStartupDoc(t, startupDoc(nil))
-	b := loadStartupDoc(t, startupDoc(map[string]any{"humanProof": map[string]any{"trust": []any{"/etc/k.json"}}}))
+	b := loadStartupDoc(t, startupDoc(map[string]any{"humanProof": map[string]any{"trust": []any{filepath.Join(t.TempDir(), "k.json")}}}))
 	found := false
 	for _, n := range restartOnly(a, b) {
 		found = found || n == "humanProof"
