@@ -2,7 +2,11 @@ package opencode
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net"
+	"os/exec"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -51,6 +55,29 @@ import (
 //   - A server whose failures are the moved-directory cause (muster #474) is not
 //     wedged: replacing it would not help and that cause is named already.
 //
+// # A runtime that accepts and never answers (muster #563)
+//
+// A runtime spinning at full CPU, or stuck behind its own memory, accepts a
+// connection and never answers: there is no 5xx to count, only requests that wait
+// until the caller's bound ends them. The memory guard does not see it either when
+// its limit is a share of a large machine's memory.
+//
+// So a request that ran out of time without any answer is evidence too
+// (noteTimeout), and the evidence is a run, like the one above:
+//
+//   - A timeout counts only when it waited at least wedgeAnswerWait: a request given
+//     a sliver of a larger budget that ran out says nothing about the runtime.
+//   - ANY answer ends the run, whatever its status and whichever path: a runtime that
+//     answers is not stuck, however unwell. The event bus's own connection counts on
+//     both sides: accepted and answered ends a run, accepted and never answered adds
+//     to it.
+//   - The run decides when it is wedgeTimeoutRun long AND has lasted
+//     wedgeTimeoutSpan on the driver's clock, and the process is alive.
+//
+// What follows is the restart below, with a cause that says it was replaced for not
+// answering and carries the process group's resident memory and CPU at that moment,
+// which is what the next capture needs to tell a runaway from a slow turn.
+//
 // # What a restart does
 //
 // It is its own goroutine under the session's lifecycle lock (lockLifecycle), never
@@ -93,6 +120,11 @@ const (
 	wedgeSpan         = 20 * time.Second
 	wedgeBudgetMax    = 3
 	wedgeBudgetWindow = time.Hour
+
+	// muster #563: see "A runtime that accepts and never answers".
+	wedgeTimeoutRun  = 3
+	wedgeTimeoutSpan = 45 * time.Second
+	wedgeAnswerWait  = 3 * time.Second
 )
 
 // wedgeNote is what a server remembers of why it is being replaced. It is never
@@ -118,6 +150,30 @@ type wedgeHealth struct {
 	first time.Time
 	// ioerrBase is how many I/O failure lines the log had when the store last answered.
 	ioerrBase int64
+
+	// tRun and tFirst are the run of requests that ran out of time with no answer
+	// between them (muster #563).
+	tRun   int
+	tFirst time.Time
+}
+
+// answered ends the run of timeouts: the runtime said something.
+func (h *wedgeHealth) answered() {
+	h.mu.Lock()
+	h.tRun, h.tFirst = 0, time.Time{}
+	h.mu.Unlock()
+}
+
+// timedOut adds one request that ran out of time at now and reports the run and how
+// long it has lasted.
+func (h *wedgeHealth) timedOut(now time.Time) (run int, span time.Duration) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.tRun == 0 {
+		h.tFirst = now
+	}
+	h.tRun++
+	return h.tRun, now.Sub(h.tFirst)
 }
 
 // healthy ends the run: the store answered.
@@ -162,6 +218,7 @@ func (d *Driver) noteAnswer(srv *server, path string, status int) {
 	if srv == nil || d.shared != nil || d.store == nil {
 		return // nothing to restart it from: the session's record is what a start needs
 	}
+	srv.health.answered() // muster #563: it answered, so it is not one that never does
 	if !storeBacked(path) {
 		return // evidence about the store only: see "What counts as wedged"
 	}
@@ -179,6 +236,45 @@ func (d *Driver) noteAnswer(srv *server, path string, status int) {
 	if d.cwdMoved(srv) != "" {
 		return // muster #474 names that cause, and a new process would fail the same way
 	}
+	d.startReplace(srv, func() string { return wedgeCause(io, run, span) })
+}
+
+// noteAnswered is called by a reader of the server that is not noteAnswer's own
+// (the event bus's connection): the runtime answered.
+func (d *Driver) noteAnswered(srv *server) {
+	if srv != nil {
+		srv.health.answered()
+	}
+}
+
+// noteTimeout is called with every request to the server that ran out of time with
+// no answer, after waiting elapsed. See "A runtime that accepts and never answers".
+func (d *Driver) noteTimeout(srv *server, elapsed time.Duration) {
+	if srv == nil || d.shared != nil || d.store == nil || elapsed < d.wedgeAnswerWait {
+		return
+	}
+	if !srv.persisted.Load() || srv.stopping.Load() || srv.wedge.Load() != nil || srv.park.Load() != nil || srv.restarting.Load() {
+		return
+	}
+	if srv.proc == nil || srv.proc.exited() {
+		return // a dead process is the exit path's to report, and cannot be replaced for being stuck
+	}
+	run, span := srv.health.timedOut(d.now())
+	if run < d.wedgeTimeoutRun || span < d.wedgeTimeoutSpan {
+		return
+	}
+	if d.cwdMoved(srv) != "" {
+		return // muster #474 names that cause, and a new process would fail the same way
+	}
+	d.startReplace(srv, func() string {
+		return fmt.Sprintf("runtime did not answer: %d requests in a row timed out over %s%s",
+			run, span.Round(time.Second), d.resourceNote(srv))
+	})
+}
+
+// startReplace starts the one restart of srv, if none is under way. cause is called
+// on the restart's own goroutine, so a measurement it takes is never on a request.
+func (d *Driver) startReplace(srv *server, cause func() string) {
 	if !srv.restarting.CompareAndSwap(false, true) {
 		return
 	}
@@ -191,11 +287,41 @@ func (d *Driver) noteAnswer(srv *server, path string, status int) {
 	if closed {
 		return
 	}
-	cause := wedgeCause(io, run, span)
 	go func() {
 		defer d.wedgeWG.Done()
-		d.restartWedged(srv, cause)
+		d.restartWedged(srv, cause())
 	}()
+}
+
+// isTimeout reports whether err is a request that ran out of time.
+func isTimeout(err error) bool {
+	var ne net.Error
+	return errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &ne) && ne.Timeout())
+}
+
+// resourceNote is what the process behind srv holds, for the cause of a replacement:
+// the resident memory of its process group, and the CPU `ps` reports for the leader.
+// Best effort, and empty when neither can be read.
+func (d *Driver) resourceNote(srv *server) string {
+	if srv.proc == nil || srv.proc.cmd == nil || srv.proc.cmd.Process == nil {
+		return ""
+	}
+	pid := srv.proc.cmd.Process.Pid
+	var parts []string
+	if rss, ok := d.measureRSS(pid); ok {
+		parts = append(parts, fmt.Sprintf("resident memory %.1f GB", float64(rss)/(1<<30)))
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if out, err := exec.CommandContext(ctx, "ps", "-o", "pcpu=", "-p", strconv.Itoa(pid)).Output(); err == nil {
+		if cpu := strings.TrimSpace(string(out)); cpu != "" {
+			parts = append(parts, "cpu "+cpu+"%")
+		}
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return " (" + strings.Join(parts, ", ") + " at that moment)"
 }
 
 // sessionOf is the session srv serves: in the isolated mode one server is one session.
@@ -300,7 +426,11 @@ func (d *Driver) restartWedged(srv *server, cause string) {
 	}
 	if interrupted != nil {
 		cut := *interrupted
-		cut.Reason = "the runtime was restarted after it failed every request (" + cause + "); that turn did not finish"
+		why := "it failed every request"
+		if strings.HasPrefix(cause, "runtime did not answer") {
+			why = "it stopped answering"
+		}
+		cut.Reason = "the runtime was restarted after " + why + " (" + cause + "); that turn did not finish"
 		interrupted = &cut
 	}
 

@@ -394,7 +394,7 @@ func (d *Driver) announceRevived(srv *server, info knownSession, ref fleet.Sessi
 		if !s.filter.Matches(ref.ID, string(info.cwd)) {
 			continue
 		}
-		if err := s.attach(srv); err != nil {
+		if _, err := s.attachOrRetry(srv); err != nil {
 			// The session is fine; this stream is the one that cannot follow it, and
 			// says so by ending, so its consumer reads again from a fresh baseline.
 			s.fail(err)

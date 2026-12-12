@@ -279,6 +279,11 @@ type server struct {
 	health     wedgeHealth
 	restarting atomic.Bool
 
+	// feed is the one connection to this server's event bus, and who follows it
+	// (bus.go, muster #563). Made on first use, under feedMu.
+	feedMu sync.Mutex
+	feed   *busFeed
+
 	// oomBase is how many processes the service's cgroup had had killed for memory when
 	// this server started, and oomBaseOK whether that could be read (muster #534;
 	// memguard.go). A server that dies of SIGKILL with the figure higher was killed

@@ -410,7 +410,8 @@ func TestSubscribe_TheFilterNarrowsWhichSessionsPass(t *testing.T) {
 
 	byID := subscribe(t, d, driver.SubscribeFilter{Sessions: []string{b.ID}})
 	byCwd := subscribe(t, d, driver.SubscribeFilter{CwdPrefix: "/work"})
-	waitFor(t, "both connections", func() bool { return f.busConns() == 2 })
+	// Two subscriptions follow the one connection the runtime has (muster #563).
+	waitFor(t, "the connection", func() bool { return f.busConns() == 1 })
 
 	f.emit("session.status", status(a.ID, "busy"))
 	f.emit("session.status", status(b.ID, "busy"))

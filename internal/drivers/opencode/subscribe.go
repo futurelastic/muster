@@ -27,14 +27,20 @@ import (
 // look, so this driver maps it directly instead of re-reading state on every
 // notification.
 //
-// # One connection per session process
+// # One connection per session process, owned by the server, not the subscription
 //
-// Each session has its own server (muster #280), so a subscription holds one
-// bus connection per server that has a session the filter admits, and fans them
-// into one stream. Sessions created while the subscription is open attach the
-// moment they exist (announceCreated, before the opening prompt is sent), so
-// nothing the new session does is missed. In shared mode — the test seam — there
-// is one connection for all.
+// Each session has its own server (muster #280), and each server has ONE bus
+// connection, kept by the driver for as long as the server lives (bus.go, muster
+// #563). A subscription follows every server that has a session the filter admits
+// by joining that connection, and fans them into one stream; ending the
+// subscription, or a consumer falling behind, never drops a runtime's connection.
+// Sessions created while the subscription is open attach the moment they exist
+// (announceCreated, before the opening prompt is sent), so nothing the new session
+// does is missed. In shared mode — the test seam — there is one connection for all.
+//
+// A server that cannot be attached does not end the subscription: it is retried on
+// its own, with a back-off, and when it attaches the sessions on it are reported as
+// they stand (resync), because what they did meanwhile was not seen.
 //
 // # Mapping (§5.6: map what has an honest analogue, drop the rest)
 //
@@ -98,11 +104,12 @@ import (
 //
 // # A dropped bus is a gap, never silence (§5.7)
 //
-// When a bus connection ends while its server is still alive, the stream ends
-// with an error. The service reads that as a gap — it announces control.resync
+// When a bus connection ends while its server is still alive, every stream
+// following it ends with an error (the feed opens the next connection itself, at a
+// bounded rate). The service reads that as a gap — it announces control.resync
 // with feed_gap and subscribes again from a fresh baseline — so a consumer is
 // told it missed something rather than left to take quiet for idleness. The same
-// happens when a consumer falls behind the stream's buffer.
+// happens to a consumer that falls behind its buffer, and to it alone.
 //
 // Not detected: a connection that stays open but stops delivering. The runtime
 // sends a periodic heartbeat that would expose it, but not every release does,
@@ -153,7 +160,8 @@ func (d *Driver) Subscribe(ctx context.Context, req fleet.Request, filter driver
 		cancel:   cancel,
 		out:      make(chan fleet.Event, subBuffer),
 		failed:   make(chan struct{}),
-		attached: map[*server]struct{}{},
+		attached: map[*server]*busTap{},
+		retrying: map[*server]struct{}{},
 		track:    map[string]*sessionTrack{},
 	}
 	d.subMu.Lock()
@@ -172,14 +180,39 @@ func (d *Driver) Subscribe(ctx context.Context, req fleet.Request, filter driver
 		}
 		servers[info.srv] = struct{}{}
 	}
+	// Each server on its own, and at once: one that cannot be reached must neither
+	// end the feed of the others (muster #563) nor make them wait for it in turn.
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var hard, soft error
+	followed := 0
 	for srv := range servers {
-		if err := s.attach(srv); err != nil {
-			if p := d.phaseOf(srv); p == phaseParked || p == phaseWedged {
-				continue // parked (muster #421) or replaced (muster #513) between the snapshot and the connect: nothing to follow
+		wg.Add(1)
+		go func(srv *server) {
+			defer wg.Done()
+			sErr, hErr := s.attachOrRetry(srv)
+			mu.Lock()
+			defer mu.Unlock()
+			switch {
+			case hErr != nil:
+				hard = hErr
+			case sErr != nil:
+				soft = sErr
+			default:
+				followed++
 			}
-			_ = s.Close()
-			return nil, err
-		}
+		}(srv)
+	}
+	wg.Wait()
+	// Not even one server is followed, and one could not be: this subscription would
+	// be silent, and the service must be told so it announces the feed as down. A
+	// subscription that follows any of them goes on, the others retried on their own.
+	if hard == nil && followed == 0 {
+		hard = soft
+	}
+	if hard != nil {
+		_ = s.Close()
+		return nil, hard
 	}
 	return s, nil
 }
@@ -209,8 +242,11 @@ type subscription struct {
 	failed   chan struct{}
 	failErr  error
 
-	mu       sync.Mutex
-	attached map[*server]struct{}
+	mu sync.Mutex
+	// attached is the follow this subscription has of each server's bus feed
+	// (bus.go); retrying holds the servers whose attach is being retried on its own.
+	attached map[*server]*busTap
+	retrying map[*server]struct{}
 	track    map[string]*sessionTrack
 }
 
@@ -256,7 +292,22 @@ func (s *subscription) Close() error {
 	delete(s.d.subs, s)
 	s.d.subMu.Unlock()
 	s.cancel()
+	s.leaveAll()
 	return nil
+}
+
+// leaveAll stops following every server's bus. The connections stay with their
+// feeds (bus.go).
+func (s *subscription) leaveAll() {
+	s.mu.Lock()
+	taps := make([]*busTap, 0, len(s.attached))
+	for _, t := range s.attached {
+		taps = append(taps, t)
+	}
+	s.mu.Unlock()
+	for _, t := range taps {
+		t.feed.leave(s)
+	}
 }
 
 // fail ends the stream with err, once. The service treats the end of a stream
@@ -265,9 +316,10 @@ func (s *subscription) fail(err error) {
 	s.failOnce.Do(func() {
 		s.failErr = err
 		close(s.failed)
-		// A dead stream holds no connections: the service closes it, but a
-		// connection kept until then is a connection to a runtime nobody reads.
+		// A dead stream follows nothing: the service closes it, but a follow kept
+		// until then is a queue nobody reads.
 		s.cancel()
+		s.leaveAll()
 	})
 }
 
@@ -286,35 +338,127 @@ func (s *subscription) push(ev fleet.Event) {
 	}
 }
 
-// attach opens the bus of srv for this subscription, once per server.
+// attach follows srv's bus for this subscription, once per server: it joins the
+// server's feed, which holds the one connection (bus.go).
 func (s *subscription) attach(srv *server) error {
 	s.mu.Lock()
 	if _, ok := s.attached[srv]; ok {
 		s.mu.Unlock()
 		return nil
 	}
-	s.attached[srv] = struct{}{}
 	s.mu.Unlock()
-
-	body, err := s.d.openBus(s.ctx, srv)
+	if s.ctx.Err() != nil {
+		return s.ctx.Err()
+	}
+	tap, err := s.d.joinBus(s.ctx, srv, s)
 	if err != nil {
-		s.mu.Lock()
-		delete(s.attached, srv)
-		s.mu.Unlock()
 		return err
 	}
-	// muster #419: the server's status may be kept for longer while a stream
-	// announces its changes (statuscache.go).
-	srv.status.attached()
-	go s.read(srv, body)
+	s.mu.Lock()
+	if s.ctx.Err() != nil {
+		s.mu.Unlock()
+		tap.feed.leave(s)
+		return s.ctx.Err()
+	}
+	s.attached[srv] = tap
+	s.mu.Unlock()
 	return nil
+}
+
+// attachOrRetry is attach for one server among others: a server that cannot be
+// reached now is retried on its own, and the subscription goes on without it
+// (muster #563). It returns soft, the reason a server is not followed yet (nil when
+// it is, or when there is nothing to follow), and hard, an error that asking again
+// cannot change — a runtime with no event bus at all.
+func (s *subscription) attachOrRetry(srv *server) (soft, hard error) {
+	err := s.attach(srv)
+	if err == nil || s.ctx.Err() != nil {
+		return nil, nil
+	}
+	if p := s.d.phaseOf(srv); p != phaseRunning {
+		return nil, nil // parked (muster #421) or replaced (muster #513) between the snapshot and the connect: nothing to follow
+	}
+	if errors.Is(err, driver.ErrUnsupported) {
+		return nil, err
+	}
+	s.mu.Lock()
+	if _, ok := s.retrying[srv]; ok {
+		s.mu.Unlock()
+		return err, nil
+	}
+	s.retrying[srv] = struct{}{}
+	s.mu.Unlock()
+	s.d.say("opencode: the event bus of session %s could not be attached (%v); it is retried on its own and the other sessions' feed goes on",
+		s.d.runtimeName(srv), err)
+	go s.retryAttach(srv)
+	return err, nil
+}
+
+// retryAttach attaches one server that could not be, with a back-off of its own,
+// and then tells the consumer where that server's sessions stand: whatever they did
+// before the attach was not seen.
+func (s *subscription) retryAttach(srv *server) {
+	defer func() {
+		s.mu.Lock()
+		delete(s.retrying, srv)
+		s.mu.Unlock()
+	}()
+	wait := busReopenMin
+	for {
+		t := time.NewTimer(wait)
+		select {
+		case <-s.ctx.Done():
+			t.Stop()
+			return
+		case <-t.C:
+		}
+		if s.d.phaseOf(srv) != phaseRunning {
+			return
+		}
+		err := s.attach(srv)
+		if err == nil {
+			s.resync(srv)
+			return
+		}
+		if errors.Is(err, driver.ErrUnsupported) {
+			return
+		}
+		wait = doubled(wait)
+	}
+}
+
+// resync reports the current state and record head of every session on srv this
+// subscription follows, as news: the stream was not attached while they changed.
+func (s *subscription) resync(srv *server) {
+	for id, info := range s.d.knownIDs() {
+		if info.srv != srv || !s.filter.Matches(id, string(info.cwd)) {
+			continue
+		}
+		ref := fleet.SessionRef{Machine: s.d.machine, ID: id, Name: info.name}
+		s.mu.Lock()
+		if t := s.track[id]; t != nil {
+			t.last = ""
+		}
+		s.mu.Unlock()
+		s.reportState(ref, srv, true)
+		s.recordGrew(ref)
+	}
+}
+
+// parseBusEvent decodes one event's data. An event with no type is not one.
+func parseBusEvent(data []byte) (busEvent, bool) {
+	var ev busEvent
+	if json.Unmarshal(data, &ev) != nil || ev.Type == "" {
+		return busEvent{}, false
+	}
+	return ev, true
 }
 
 // openBus connects to srv's event stream and returns its body once the runtime
 // has accepted the connection.
 func (d *Driver) openBus(ctx context.Context, srv *server) (io.ReadCloser, error) {
 	rctx, cancel := context.WithCancel(ctx)
-	timer := time.AfterFunc(busConnectTimeout, cancel)
+	timer := time.AfterFunc(d.busConnect, cancel)
 	req, err := http.NewRequestWithContext(rctx, http.MethodGet, srv.baseURL+"/event", nil)
 	if err != nil {
 		timer.Stop()
@@ -323,9 +467,15 @@ func (d *Driver) openBus(ctx context.Context, srv *server) (io.ReadCloser, error
 	}
 	req.SetBasicAuth(srv.username, srv.password)
 	req.Header.Set("Accept", "text/event-stream")
+	started := time.Now()
 	resp, err := d.client.Do(req)
 	timer.Stop()
 	if err != nil {
+		// A connection that was accepted and never answered is the signature of a
+		// runtime that is alive and stuck (muster #563); the caller leaving is not.
+		if ctx.Err() == nil && (rctx.Err() != nil || isTimeout(err)) {
+			d.noteTimeout(srv, time.Since(started))
+		}
 		cancel()
 		return nil, &fleet.Error{
 			Kind:      fleet.ErrorUnreachable,
@@ -334,6 +484,7 @@ func (d *Driver) openBus(ctx context.Context, srv *server) (io.ReadCloser, error
 			Retryable: true,
 		}
 	}
+	d.noteAnswered(srv) // muster #563: the runtime answered; whatever it said
 	switch {
 	case resp.StatusCode == http.StatusOK:
 		return &busBody{ReadCloser: resp.Body, cancel: cancel}, nil
@@ -390,26 +541,6 @@ type busProps struct {
 	} `json:"info"`
 	Status *wireStatus         `json:"status"`
 	Error  *wireAssistantError `json:"error"`
-}
-
-// read consumes one server's bus until it ends, then decides whether the end
-// was a gap.
-func (s *subscription) read(srv *server, body io.ReadCloser) {
-	defer body.Close()
-	err := readSSE(body, busMaxEventBytes, func(data []byte) {
-		var ev busEvent
-		if json.Unmarshal(data, &ev) != nil || ev.Type == "" {
-			return
-		}
-		s.handle(srv, ev)
-	})
-	// Before the wait busEnded makes: from here nothing announces this server's
-	// changes any more.
-	srv.status.detached()
-	if s.ctx.Err() != nil {
-		return
-	}
-	s.d.busEnded(s, srv, err)
 }
 
 // readSSE parses a server-sent-events body, calling emit once per event with its
@@ -474,20 +605,9 @@ func readBoundedLine(br *bufio.Reader, limit int) ([]byte, error) {
 
 // handle maps one bus event. It runs on the reader goroutine of its server.
 func (s *subscription) handle(srv *server, ev busEvent) {
-	// muster #419: first, and for every session on the server whether or not this
-	// subscription follows it — what the driver has read of the server is the
-	// server's, not the subscription's. Reads made below (the idle and permission
-	// handlers) therefore see the change they were told about.
-	if busEventMovesRecord(ev.Type) {
-		srv.status.recordMoved() // muster #558
-	}
-	if busEventDrops(ev.Type) {
-		srv.status.invalidate()
-		// muster #421: the same events mean the session is doing something. Heartbeats
-		// and the connection notice are not among them: a stream the service keeps
-		// open would otherwise keep every server awake for ever.
-		srv.touch(s.d.now())
-	}
+	// What the driver has read of the server (the status cache, the record head, the
+	// server's activity) is the server's, not the subscription's, and was moved by the
+	// feed before this event reached any follower (bus.go, dispatch).
 	var p busProps
 	if len(ev.Properties) > 0 {
 		_ = json.Unmarshal(ev.Properties, &p)
@@ -561,6 +681,13 @@ func (s *subscription) handle(srv *server, ev busEvent) {
 // fact; the same one re-announced is not). One that is no longer blocked reports
 // whatever it is now: working again, or idle if its turn ended meanwhile.
 func (s *subscription) permissionChanged(ref fleet.SessionRef, srv *server) {
+	s.reportState(ref, srv, false)
+}
+
+// reportState is permissionChanged's read and report. announceIdle says whether a
+// session found idle is news even though this stream has said nothing of it yet,
+// which is the case after a late attach (resync).
+func (s *subscription) reportState(ref fleet.SessionRef, srv *server, announceIdle bool) {
 	ctx, cancel := context.WithTimeout(s.ctx, busReadTimeout)
 	defer cancel()
 	st, err := s.d.readState(ctx, ref)
@@ -600,7 +727,7 @@ func (s *subscription) permissionChanged(ref fleet.SessionRef, srv *server) {
 		// not a change to announce: there is no earlier state for it to follow.
 		s.mu.Lock()
 		t := s.track[ref.ID]
-		seen := t != nil && t.last != ""
+		seen := announceIdle || (t != nil && t.last != "")
 		s.mu.Unlock()
 		if seen {
 			s.idle(ref, srv)
@@ -728,49 +855,6 @@ func (d *Driver) turnFailure(ctx context.Context, srv *server, e *wireAssistantE
 	return &fleet.TurnEnd{Outcome: "failed", Reason: reason, Retryable: retryable}
 }
 
-// busEnded decides what the end of srv's bus connection means.
-func (d *Driver) busEnded(s *subscription, srv *server, cause error) {
-	if d.shared == nil && srv.proc != nil {
-		// The connection ends when the process does. Wait briefly for the
-		// process to be reaped so a close or a crash is not mistaken for a gap.
-		select {
-		case <-srv.proc.done:
-		case <-time.After(busExitWait):
-		case <-s.ctx.Done():
-			return
-		}
-		if srv.stoppedOnPurpose() {
-			// muster #421: stopped on purpose, to be started again by the next input; or
-			// (muster #513) replaced because it answered every read with a 5xx.
-			// Not a gap and not a closed session: the stream was told the session was
-			// idle and it still is. It is attached to the new server when there is one.
-			s.mu.Lock()
-			delete(s.attached, srv)
-			s.mu.Unlock()
-			return
-		}
-		d.mu.RLock()
-		shut := d.closed
-		d.mu.RUnlock()
-		switch {
-		case srv.gone.Load() || shut:
-			return // closed on purpose, announced by whoever closed it
-		case srv.proc.exited():
-			d.announceProcessGone(srv)
-			return
-		}
-	}
-	if errors.Is(cause, io.EOF) || cause == nil {
-		cause = errors.New("the server closed the stream")
-	}
-	s.fail(&fleet.Error{
-		Kind:      fleet.ErrorUnreachable,
-		Message:   fmt.Sprintf("the runtime's event bus connection ended (%v); changes after this point were not seen", cause),
-		Machine:   d.machine,
-		Retryable: true,
-	})
-}
-
 // publish hands ev to every open subscription whose filter admits the session,
 // and forgets what each remembered about a session that closed.
 func (d *Driver) publish(known knownSession, ref fleet.SessionRef, ev fleet.Event) {
@@ -824,9 +908,11 @@ func (d *Driver) announceCreated(srv *server, info knownSession, ref fleet.Sessi
 		if !s.filter.Matches(ref.ID, string(info.cwd)) {
 			continue
 		}
-		if err := s.attach(srv); err != nil {
-			// Not Create's failure: the session exists. The subscription is the
-			// one that cannot see it, and says so by ending.
+		if _, err := s.attachOrRetry(srv); err != nil {
+			// Not Create's failure: the session exists. A runtime with no event bus
+			// is the one case the subscription cannot follow at all, and says so by
+			// ending. A server that merely could not be reached is retried on its
+			// own, and its sessions are reported as they stand once it attaches.
 			s.fail(err)
 			continue
 		}
@@ -879,6 +965,7 @@ func (d *Driver) announceProcessGone(srv *server) {
 
 // endSubscriptions ends every open stream; Shutdown calls it.
 func (d *Driver) endSubscriptions() {
+	d.stopFeeds() // muster #563: the connections belong to the driver, so they end with it
 	d.subMu.Lock()
 	subs := make([]*subscription, 0, len(d.subs))
 	for s := range d.subs {
