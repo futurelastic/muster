@@ -179,9 +179,39 @@ func TestIntegration_ARuntimeLogHoldsNoCommandText(t *testing.T) {
 		wantMode(t, p, 0o600)
 	}
 	wantMode(t, logDir, 0o700)
-	if name := srv.logs.errorName(time.Time{}); name != "" {
+	if name := errorNameBeyondBootstrap(srv.logs); name != "" {
 		t.Errorf("the capture read error name %q from a run that logged none", name)
 	}
+}
+
+// bootstrapErrorNames are error names the runtime logs about its own package
+// fetch, not about anything a session did. 1.19.x tries an npm install when it
+// starts (and when it loads a provider it does not bundle), and where the
+// registry cannot be reached it logs NpmInstallFailedError at ERROR, which the
+// capped log keeps by design (#288). The run above has no use for the network
+// (the provider is the scripted local endpoint above), so the line says nothing
+// about the property under test: that the log holds no command text. Reading it
+// as "an error this run logged" made the test fail on 1.19.6 on a machine whose
+// registry was unreachable, and pass on one whose registry was (#561).
+//
+// The privacy assertion above does not look at names, so it is as strict as it
+// was. The driver is left alone: a failed package fetch is a true reason a
+// provider fails to load, and errorName should keep naming it when a turn fails.
+var bootstrapErrorNames = map[string]bool{"NpmInstallFailedError": true}
+
+// errorNameBeyondBootstrap is errorName with bootstrapErrorNames skipped: the
+// most recent specific error name in the capture that is not one of them.
+func errorNameBeyondBootstrap(l *logCapture) string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for i := len(l.lines) - 1; i >= 0; i-- {
+		for _, name := range errorNameRE.FindAllString(l.lines[i].text, -1) {
+			if !genericErrorNames[name] && !bootstrapErrorNames[name] {
+				return name
+			}
+		}
+	}
+	return ""
 }
 
 // The cap must keep what #288 reads. A model the runtime does not know is
@@ -241,5 +271,20 @@ func TestIntegration_ACappedRuntimeLogStillNamesAnError(t *testing.T) {
 	name := srv.logs.waitErrorName(ctx, time.Time{}, 5*time.Second)
 	if name != "ProviderModelNotFoundError" {
 		t.Fatalf("error name from the capped log = %q, want ProviderModelNotFoundError (#288)", name)
+	}
+}
+
+// Not gated: it needs no runtime. The skip must pass the runtime's own package
+// fetch failure and still see a real one (#561).
+func TestErrorNameBeyondBootstrap(t *testing.T) {
+	l := newLogCapture()
+	_, _ = l.Write([]byte("ERROR service=npm NpmInstallFailedError: cannot reach the registry\n"))
+	if got := errorNameBeyondBootstrap(l); got != "" {
+		t.Errorf("a package-fetch failure alone read as %q", got)
+	}
+	_, _ = l.Write([]byte("ERROR service=provider ProviderModelNotFoundError: model x\n"))
+	_, _ = l.Write([]byte("ERROR service=npm NpmInstallFailedError: again\n"))
+	if got := errorNameBeyondBootstrap(l); got != "ProviderModelNotFoundError" {
+		t.Errorf("got %q, want the real error behind the later package-fetch line", got)
 	}
 }

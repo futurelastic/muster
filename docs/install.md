@@ -791,6 +791,34 @@ Three places say what is actually in force:
   changed. A folder the service declined to seed (outside every root, or one that
   resolves to home) is logged as a `trust-seed` refusal, as before.
 
+### Which opencode runtime version to install
+
+The supported runtime is **opencode 1.19.6**, the version the gated integration
+test (`FLEET_OPENCODE_INTEGRATION=1`) is run against. The minimum is the first
+1.19.x release built on Bun 1.4.2 or later (1.19.4, by the upstream release notes;
+1.19.6 embeds Bun 1.4.4, read from its official builds). Releases of the 1.18 line
+are built on an older Bun and are not supported for long-lived sessions.
+
+Why the floor is a Bun version and not a feature: on the older Bun, a `node:http`
+response never emits `close` when its client drops. The runtime frees an event
+stream only on that event, so each `/event` connection a client drops (a service
+restart, a network cut) leaves a stream that never ends, and its per-subscriber
+queue grows without bound until the process is restarted. Those streams add up to
+the resident-memory growth of a long session. Bun 1.4 also fixed allocator
+retention after very large strings. Any runtime built on Bun 1.4.2 or later has
+both fixes; the 2.x line adds a bounded per-subscriber queue and is the target
+after 1.19.6 (muster #561).
+
+The statements elsewhere in this page that name opencode 1.18 (how an operator
+agent merges with a project agent, how the instruction files combine) were
+measured on it and are kept as written. Re-measure them before relying on them for
+1.19.6: the gated integration test checks them, and three of its tests fail on a
+machine whose provider allowlist excludes the test's own provider, on 1.18.3 and
+1.19.6 alike. A runtime that cannot reach the npm registry logs
+`NpmInstallFailedError` at ERROR for its own package fetch; that line is the
+runtime's bootstrap, not a session's failure, and the capped log keeps it by
+design (#288).
+
 ### Agents every opencode session on this machine receives
 
 An `opencode` session runs with a home and configuration directories of its own,
