@@ -1327,6 +1327,10 @@ func (d *Driver) List(ctx context.Context, req fleet.Request, filter driver.List
 		// the last state this driver successfully read, at staleAt.
 		stale   bool
 		staleAt time.Time
+		// refreshing is set when stale came from an earlier listing's missed
+		// budget and a read is running behind this one (muster #572): this
+		// listing did not wait at all.
+		refreshing bool
 	}
 	reads := make(map[*server]*statusRead)
 	for id, info := range known {
@@ -1349,7 +1353,7 @@ func (d *Driver) List(ctx context.Context, req fleet.Request, filter driver.List
 		wg.Add(1)
 		go func(srv *server, r *statusRead) {
 			defer wg.Done()
-			r.statuses, r.staleAt, r.stale, r.err = d.statusForListing(r.budget, ctx, srv)
+			r.statuses, r.staleAt, r.stale, r.refreshing, r.err = d.statusForListing(r.budget, ctx, srv)
 			if r.stale {
 				// The map is last known, not current: nothing in it may be
 				// observed as today's state (muster #549).
@@ -1399,18 +1403,24 @@ func (d *Driver) List(ctx context.Context, req fleet.Request, filter driver.List
 		case d.phaseOf(info.srv) == phaseExited:
 			st = fleet.InferredState(fleet.StatusDead, d.exitedEvidence(info.srv), nil)
 		case r.stale:
-			// The server did not answer within the listing's budget, so this is
+			// The server did not answer within a listing's budget, so this is
 			// the last state a read actually observed — served so one busy
 			// server does not stall the list, and marked inferred and degraded
 			// so no caller takes it for a fresh answer (muster #549, §5.7).
+			// When r.refreshing is set the wait was an earlier listing's: this
+			// one served the state at once while a read runs behind it (#572).
 			if firstErr == nil {
-				firstErr = fmt.Errorf("no status answer within the listing's %s budget; reporting the last state read", d.listWait())
+				if r.refreshing {
+					firstErr = fmt.Errorf("the server missed an earlier listing's budget; reporting the last state read while it is refreshed in the background")
+				} else {
+					firstErr = fmt.Errorf("no status answer within the listing's %s budget; reporting the last state read", d.listWait())
+				}
 			}
 			sourceStatus = fleet.SourceDegraded
 			ws, present := r.statuses[id]
 			st = classify(present, ws)
 			st.Confidence = fleet.ConfidenceInferred
-			st.Evidence = staleStatusEvidence(d.now().Sub(r.staleAt), d.listWait(), present)
+			st.Evidence = staleStatusEvidence(d.now().Sub(r.staleAt), d.listWait(), present, r.refreshing)
 			if !present {
 				st.LastTurn = d.recordedTurn(id)
 			}
@@ -1505,18 +1515,29 @@ func (d *Driver) List(ctx context.Context, req fleet.Request, filter driver.List
 }
 
 // staleStatusEvidence words a row a listing served from the last state it read
-// when a fresh read missed the listing's budget (muster #549). Whether the row
-// is busy or idle, it must not read as current: the age says how old the answer
-// is, and the absent case says what a missing key does and does not mean.
-func staleStatusEvidence(age, budget time.Duration, present bool) string {
+// when a fresh read missed a listing's budget (muster #549). Whether the row is
+// busy or idle, it must not read as current: the age says how old the answer is,
+// and the absent case says what a missing key does and does not mean.
+//
+// refreshing says the budget this listing missed was an earlier listing's: it
+// served the last state at once and a read is running behind it (muster #572).
+// The wording must not claim this listing waited, because it did not.
+func staleStatusEvidence(age, budget time.Duration, present, refreshing bool) string {
 	if age < 0 {
 		age = 0
 	}
-	if present {
-		return fmt.Sprintf("last known state, read %s before this listing; a fresh read did not answer within %s",
-			age.Round(time.Millisecond), budget)
+	state := fmt.Sprintf("last known state, read %s before this listing",
+		age.Round(time.Millisecond))
+	if refreshing {
+		if present {
+			return state + "; the server missed an earlier listing's budget and a read is refreshing it in the background"
+		}
+		return state + "; the server missed an earlier listing's budget and a read is refreshing it in the background, " +
+			"so its absence from that map is not evidence the session is idle now"
 	}
-	return fmt.Sprintf("last known state, read %s before this listing; a fresh read did not answer within %s, "+
-		"so its absence from that map is not evidence the session is idle now",
-		age.Round(time.Millisecond), budget)
+	if present {
+		return fmt.Sprintf("%s; a fresh read did not answer within %s", state, budget)
+	}
+	return fmt.Sprintf("%s; a fresh read did not answer within %s, "+
+		"so its absence from that map is not evidence the session is idle now", state, budget)
 }

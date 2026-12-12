@@ -48,6 +48,13 @@ import (
 // window by the length of one request. A caller that needs a fresh answer about a
 // change this driver did not cause and no stream announced waits at most the
 // window for it — 2 s with no stream, 30 s with a silent one.
+//
+// A listing gives one server's read a budget shorter than the driver's deadline
+// (#549). A server that misses it is marked, and later listings serve its last
+// state at once while a read refreshes it behind them (#572): without that mark a
+// server that is merely slow — a fresh runtime pins a core for a minute or two —
+// would cost every listing the full budget for as long as it stayed slow. A
+// listing waits only for a server it has no state for at all.
 const (
 	// statusTTLBus is the longest a status read is reused while an event stream is
 	// attached to the server.
@@ -97,10 +104,18 @@ type statusCache struct {
 	// lastStatus and lastAt are the most recent status read that succeeded,
 	// kept even when the cache drops it or its window expires. A listing that
 	// cannot get an answer may still report what it last knew (muster #549);
-	// only a listing does this, and only when its budget ran out — an answered
-	// failure stays a failure (§5.7).
+	// only a listing does this, and only when its budget ran out or an earlier
+	// listing's did — an answered failure stays a failure (§5.7).
 	lastStatus statusMap
 	lastAt     time.Time
+
+	// missedBudget is set when a listing's status read ran out its budget before
+	// answering. While it is set and lastStatus holds a state, a listing serves
+	// that state at once and starts a refresh behind it (muster #572), so one
+	// slow server costs one listing its budget rather than every listing after
+	// it. A read that concludes — succeeds, or answers with an error — clears the
+	// mark; only a read that is still too slow keeps it.
+	missedBudget bool
 }
 
 // readCell is one kept read of one server, with the read in flight for it.
@@ -124,10 +139,13 @@ func (c *readCell[T]) reset() {
 }
 
 // keepLast records a status read that succeeded, whatever the cache's windows
-// say. at is the driver's clock, not the wall clock.
+// say. at is the driver's clock, not the wall clock. A success clears the
+// missed-budget mark (muster #572): the server answered, so the next listing may
+// wait on it again.
 func (c *statusCache) keepLast(m statusMap, at time.Time) {
 	c.mu.Lock()
 	c.lastStatus, c.lastAt = m, at
+	c.missedBudget = false
 	c.mu.Unlock()
 }
 
@@ -136,6 +154,40 @@ func (c *statusCache) last() (statusMap, time.Time, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.lastStatus, c.lastAt, c.lastStatus != nil
+}
+
+// noteMissedBudget marks this server as one that missed a listing's budget
+// (muster #572).
+func (c *statusCache) noteMissedBudget() {
+	c.mu.Lock()
+	c.missedBudget = true
+	c.mu.Unlock()
+}
+
+// clearMissedBudget drops the mark because a read concluded: it answered, even
+// if the answer was an error, so waiting again is cheap (§5.7).
+func (c *statusCache) clearMissedBudget() {
+	c.mu.Lock()
+	c.missedBudget = false
+	c.mu.Unlock()
+}
+
+// missedSnapshot is the last state to serve at once because an earlier listing's
+// read missed its budget (muster #572). ok is false when there is no mark or no
+// state to serve at all — a server the cache has never read still has to be
+// waited for. If the cache has meanwhile become fresh again, the mark is cleared
+// and ok is false, so the caller serves that answer as current.
+func (c *statusCache) missedSnapshot(now time.Time, w statusTTLs) (statusMap, time.Time, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.missedBudget || c.lastStatus == nil {
+		return nil, time.Time{}, false
+	}
+	if ttl := c.ttlLocked(w); c.status.have && ttl > 0 && now.Sub(c.status.at) < ttl {
+		c.missedBudget = false
+		return nil, time.Time{}, false
+	}
+	return c.lastStatus, c.lastAt, true
 }
 
 // idleMemo is what confirming one idle session read: the session's own record, the
@@ -265,29 +317,7 @@ func readThroughWait[T any](ctx context.Context, d *Driver, srv *server, cell fu
 		c.mu.Unlock()
 		return v, nil, false
 	}
-	f := cl.flight
-	if f == nil {
-		f = &readFlight[T]{done: make(chan struct{})}
-		cl.flight = f
-		g0 := c.gen
-		go func() {
-			fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), d.deadline)
-			defer cancel()
-			v, err := fetch(fctx)
-			at := d.now()
-			c.mu.Lock()
-			cl := cell(c)
-			if err == nil && c.gen == g0 && !at.Before(c.holdUntil) {
-				cl.have, cl.at, cl.val = true, at, v
-			}
-			if cl.flight == f {
-				cl.flight = nil
-			}
-			f.val, f.err = v, err
-			c.mu.Unlock()
-			close(f.done)
-		}()
-	}
+	f := startReadLocked(ctx, d, c, cl, fetch)
 	c.mu.Unlock()
 
 	select {
@@ -297,6 +327,40 @@ func readThroughWait[T any](ctx context.Context, d *Driver, srv *server, cell fu
 		var zero T
 		return zero, d.noAnswer(ctx.Err()), true
 	}
+}
+
+// startReadLocked starts a read of cl unless one is already in flight and returns
+// that flight. c.mu must be held.
+//
+// The read runs detached from the caller that starts it, under the driver's own
+// deadline: if it ran under that caller's context, one caller giving up would fail
+// every caller waiting on the same read. A caller that does not want to wait for it
+// can call this and return, which is the "revalidate" half of the stale-while-
+// revalidate a listing does for a server that missed an earlier budget (#572).
+func startReadLocked[T any](ctx context.Context, d *Driver, c *statusCache, cl *readCell[T], fetch func(context.Context) (T, error)) *readFlight[T] {
+	if cl.flight != nil {
+		return cl.flight
+	}
+	f := &readFlight[T]{done: make(chan struct{})}
+	cl.flight = f
+	g0 := c.gen
+	go func() {
+		fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), d.deadline)
+		defer cancel()
+		v, err := fetch(fctx)
+		at := d.now()
+		c.mu.Lock()
+		if err == nil && c.gen == g0 && !at.Before(c.holdUntil) {
+			cl.have, cl.at, cl.val = true, at, v
+		}
+		if cl.flight == f {
+			cl.flight = nil
+		}
+		f.val, f.err = v, err
+		c.mu.Unlock()
+		close(f.done)
+	}()
+	return f
 }
 
 // statusOf is GET /session/status for srv, shared (see the package notes above).
@@ -311,35 +375,72 @@ func (d *Driver) statusOf(ctx context.Context, srv *server) (statusMap, error) {
 // status read that succeeded and when it was read, so the listing can report what
 // it knew instead of waiting out the driver's whole deadline for one busy server.
 //
+// A server that missed the budget on an earlier listing is served from that last
+// state at once, with a refresh started behind it (muster #572): the budget then
+// bounds one listing per slow server, not every listing while it stays slow. Only
+// a server with no state at all is waited for.
+//
+// refreshing reports that the answer came from that earlier miss and a background
+// read is running for it, which is different evidence from a read that just missed
+// this listing's budget.
+//
 // parent is the request's context: if IT ended, the caller or the request deadline
 // gave up, and the listing answers that as an error rather than inventing a stale
 // success. A read the runtime answered with an error is returned as that error:
 // only the listing's own budget running out falls back (§5.7).
-func (d *Driver) statusForListing(ctx, parent context.Context, srv *server) (statusMap, time.Time, bool, error) {
+func (d *Driver) statusForListing(ctx, parent context.Context, srv *server) (m statusMap, at time.Time, stale, refreshing bool, err error) {
+	if last, readAt, ok := srv.status.missedSnapshot(d.now(), d.statusTTL); ok {
+		d.startStatusRefresh(ctx, srv)
+		return last, readAt, true, true, nil
+	}
 	m, err, waited := d.statusRead(ctx, srv)
 	if !waited || parent.Err() != nil {
-		return m, time.Time{}, false, err
+		return m, time.Time{}, false, false, err
 	}
-	if last, at, ok := srv.status.last(); ok {
-		return last, at, true, nil
+	// The listing's own budget ended before the shared read answered. Mark it so
+	// the next listing takes the last state at once instead of spending another
+	// budget on a server that is still slow.
+	srv.status.noteMissedBudget()
+	if last, readAt, ok := srv.status.last(); ok {
+		return last, readAt, true, false, nil
 	}
-	return m, time.Time{}, false, err
+	return m, time.Time{}, false, false, err
+}
+
+// startStatusRefresh starts or joins the shared status read for srv without waiting
+// for it (muster #572). It is the stale-while-revalidate step: a listing that has a
+// last state to serve lets the refresh happen behind it.
+func (d *Driver) startStatusRefresh(ctx context.Context, srv *server) {
+	c := &srv.status
+	c.mu.Lock()
+	startReadLocked(ctx, d, c, &c.status, func(ctx context.Context) (statusMap, error) {
+		return d.fetchStatus(ctx, srv)
+	})
+	c.mu.Unlock()
+}
+
+// fetchStatus is GET /session/status for srv. A success is kept beyond the cache's
+// window and its drops (muster #549); either way it clears the missed-budget mark,
+// because the server answered and the next listing can afford to wait again — an
+// answered failure stays that listing's answer, not a stale success (§5.7). Only a
+// read that ran out of time (ctx ended) keeps the mark.
+func (d *Driver) fetchStatus(ctx context.Context, srv *server) (statusMap, error) {
+	var m statusMap
+	err := d.do(ctx, srv, "GET", "/session/status", nil, &m)
+	if err == nil {
+		// A read that raced a drop is still a true observation, so it is kept
+		// here regardless of gen.
+		srv.status.keepLast(m, d.now())
+	} else if ctx.Err() == nil {
+		srv.status.clearMissedBudget()
+	}
+	return m, err
 }
 
 func (d *Driver) statusRead(ctx context.Context, srv *server) (statusMap, error, bool) {
 	return readThroughWait(ctx, d, srv,
 		func(c *statusCache) *readCell[statusMap] { return &c.status },
-		func(ctx context.Context) (statusMap, error) {
-			var m statusMap
-			err := d.do(ctx, srv, "GET", "/session/status", nil, &m)
-			if err == nil {
-				// The last successful observation outlives the cache's window
-				// and its drops (muster #549). A read that raced a drop is still
-				// a true observation, so it is kept here regardless of gen.
-				srv.status.keepLast(m, d.now())
-			}
-			return m, err
-		})
+		func(ctx context.Context) (statusMap, error) { return d.fetchStatus(ctx, srv) })
 }
 
 // asksOf is GET /permission for srv, shared the same way: a session parked on an
