@@ -29,6 +29,12 @@ gate:
 # go test -race ./...) on a hosted runner. gate.sh stays the one full-gate file
 # CI calls, so a hand-run and CI answer the same question (#233).
 
+# (#568) `CI macOS` (ci-macos.yml) holds the macOS plist job, which a hosted runner can
+# leave queued and then cancel: a cancelled job ends its run `failure`. Its own run is set
+# aside here; the `muster service plist` job of `CI` reads it (scripts/ci-macos-verdict.sh)
+# and fails when the job RAN and failed, so a broken plist still turns the gating run red.
+ship-ignore-workflows: ["CI macOS"]
+
 release:
   # (2026-10-02, #250) public-tool: every green trunk head gets a candidate (rc -> npm `next`).
   # (2026-10-15, #325) The final is a human act: `final: human` with `test-period: 0d` (0d is valid

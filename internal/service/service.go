@@ -25,6 +25,7 @@ import (
 	"github.com/futurelastic/muster/internal/createpolicy"
 	"github.com/futurelastic/muster/internal/delivery"
 	"github.com/futurelastic/muster/internal/driver"
+	"github.com/futurelastic/muster/internal/humanproof"
 	"github.com/futurelastic/muster/internal/peerkey"
 	"github.com/futurelastic/muster/internal/state"
 	"github.com/futurelastic/muster/internal/telemetry"
@@ -123,6 +124,15 @@ type Service struct {
 	// inputAudit keeps one record per /input call for a bounded time (muster
 	// #330) — see inputaudit.go.
 	inputAudit *inputAuditStore
+
+	// humanProof verifies the Fleet-Human-Proof header on /input (muster #565).
+	// Nil means no key list is trusted here, so no proof verifies.
+	humanProof *humanproof.Verifier
+
+	// humanRelayProofOnly retires every client-vouched path to human relay when
+	// set (muster #566): only a valid signed proof makes an input a person's own
+	// turn. Guarded by mu, set once at start.
+	humanRelayProofOnly bool
 
 	// lists keeps the last listing it built for each distinct question, so a read
 	// with no change since can be answered without enumerating (muster #464) —
@@ -447,6 +457,22 @@ func (s *Service) FeedPosition() (cursor int64, epoch string, resumable bool) {
 // request about this machine from one destined for a peer — two different
 // permissions (§6, §14 D6).
 func (s *Service) Self() fleet.MachineId { return s.self }
+
+// KnownMachine reports whether name is a machine a read at this scope can be
+// narrowed to (muster #574): this machine, or — for a fleet read — one of its
+// configured peers. An empty name narrows nothing and is always known.
+func (s *Service) KnownMachine(name fleet.MachineId, scope Scope) bool {
+	if name == "" || name == s.self {
+		return true
+	}
+	if scope != ScopeFleet {
+		return false
+	}
+	s.mu.RLock()
+	_, ok := s.peers[name]
+	s.mu.RUnlock()
+	return ok
+}
 
 // RegisterLocalDriver adds a driver for one runtime on this machine. It
 // rejects a driver whose declared capabilities fail Validate (§4.4) — an
@@ -797,6 +823,13 @@ func (s *Service) listSessions(ctx context.Context, req fleet.Request, scope Sco
 	}
 	pending := s.retryingRuntimesLocked()
 	s.mu.RUnlock()
+	// ?machine= names the one source to read (muster #574): a machine other
+	// than this one is not asked of this machine's drivers, and this machine is
+	// not asked of any peer. Skipping is the point — a filter applied to what
+	// was already read would still have paid for the read.
+	if filter.Machine != "" && filter.Machine != s.self {
+		local, pending = nil, nil
+	}
 	for rt, d := range local {
 		listedAt := time.Now()
 		its, srcs := s.callList(ctx, req, s.self, d, filter, callerDeadline)
@@ -851,6 +884,9 @@ func (s *Service) listSessions(ctx context.Context, req fleet.Request, scope Sco
 
 	if scope == ScopeFleet {
 		for machine, d := range s.peerDrivers() {
+			if filter.Machine != "" && filter.Machine != machine {
+				continue // not asked for, so not read (muster #574)
+			}
 			its, srcs := s.callList(ctx, req, machine, d, filter, callerDeadline)
 			items = append(items, its...)
 			sources = append(sources, srcs...)

@@ -116,6 +116,20 @@ type SessionStatePayload struct {
 	// is "not known", never zero. A separate key from State.Usage on purpose:
 	// that block is a live sample, and this one is the last word.
 	FinalUsage *ClosedUsage `json:"finalUsage,omitempty"`
+
+	// Agent and Pins are the session's APPLIED agent and its pin outcomes at
+	// the moment a session.state was sent because the agent was first observed
+	// or changed (muster #573). The agent is read from the runtime's own
+	// process some moments after the session appears, and nothing in `state`
+	// moves when it is — without these a client that listed once and follows
+	// the feed would not learn it until the next unrelated state change.
+	//
+	// Present means "this is the session's agent now" and absent means "not
+	// stated by this frame", never "none": a frame sent for a state change
+	// leaves them out. Same values and meaning as Session.agent and
+	// Session.pins; the agent is still only ever the observed one.
+	Agent AgentId     `json:"agent,omitempty"`
+	Pins  *PinOutcome `json:"pins,omitempty"`
 }
 
 // SessionLabelsPayload is session.labels' payload (muster #153): the

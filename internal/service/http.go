@@ -844,14 +844,24 @@ func handleListSessions(svc *Service) http.HandlerFunc {
 			Status:    fleet.Status(q.Get("status")),
 			Agent:     fleet.AgentId(q.Get("agent")),
 			CwdPrefix: q.Get("cwdPrefix"),
+			Machine:   fleet.MachineId(q.Get("machine")),
 			Labels:    labels,
+		}
+		if !svc.KnownMachine(filter.Machine, scope) {
+			writeError(w, unknownMachineFilter(filter.Machine))
+			return
+		}
+		detail, derr := ParseListDetail(q.Get("detail"))
+		if derr != nil {
+			writeError(w, &fleet.Error{Kind: fleet.ErrorInvalid, Message: derr.Error()})
+			return
 		}
 
 		// An unchanged read is answered from the snapshot, and a conditional one
 		// with no body at all (muster #464; listsnapshot.go for what unchanged may
 		// mean and when this declines). Declining is not an error: the read below
 		// is exactly what every read used to be.
-		served, serr := svc.listFromSnapshot(r.Context(), requestFrom(r), scope, filter, parseDeadline(r),
+		served, serr := svc.listFromSnapshot(r.Context(), requestFrom(r), scope, filter, detail, parseDeadline(r),
 			strings.Join(r.Header.Values("If-None-Match"), ","))
 		if serr != nil {
 			writeError(w, &fleet.Error{Kind: fleet.ErrorInvalid, Message: serr.Error()})
@@ -876,8 +886,26 @@ func handleListSessions(svc *Service) http.HandlerFunc {
 		if resumable {
 			col = col.WithFeed(cursor, epoch)
 		}
+		if detail == DetailSummary {
+			body, err := encodeList(col, detail)
+			if err != nil {
+				writeError(w, &fleet.Error{Kind: fleet.ErrorInvalid, Message: err.Error()})
+				return
+			}
+			w.Header().Set("Fleet-Clock", time.Now().Format(time.RFC3339Nano))
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(body)
+			return
+		}
 		writeJSON(w, http.StatusOK, col)
 	}
+}
+
+// unknownMachineFilter is the answer to ?machine= naming a machine this read
+// cannot reach — the same not_found a path naming an unknown machine gets.
+func unknownMachineFilter(m fleet.MachineId) *fleet.Error {
+	return &fleet.Error{Kind: fleet.ErrorNotFound, Message: "unknown machine", Machine: m}
 }
 
 // handleListClosedSessions answers GET /v1/sessions/closed (muster
@@ -1016,7 +1044,12 @@ func handleWatchSessions(svc *Service) http.HandlerFunc {
 		}
 		scope = scopeFor(r, scope) // a principal pinned to this machine is answered locally (#395)
 
-		filter := driver.SubscribeFilter{Sessions: q["session"], CwdPrefix: q.Get("cwdPrefix")}
+		filter := driver.SubscribeFilter{Sessions: q["session"], CwdPrefix: q.Get("cwdPrefix"),
+			Machine: fleet.MachineId(q.Get("machine"))}
+		if !svc.KnownMachine(filter.Machine, scope) {
+			writeError(w, unknownMachineFilter(filter.Machine))
+			return
+		}
 
 		var since int64
 		if raw := q.Get("since"); raw != "" {
@@ -1880,7 +1913,14 @@ func handleSendInput(svc *Service) http.HandlerFunc {
 			return
 		}
 		from := svc.stampSender(r, body.From)
-		humanRelay, humanRelayByPerson := svc.humanRelay(r)
+		humanRelay, humanRelayByPerson, humanRelayVia := svc.humanRelay(r)
+		// #565: a signed proof for this exact input makes it the user's own turn,
+		// whatever the client holds. It never narrows: a grant that already made
+		// the call a human relay still does. Under proof-only it is the only path.
+		proof := svc.humanProofOf(r, string(machine), id, body.Text)
+		if proof.Valid {
+			humanRelay, humanRelayByPerson = true, false
+		}
 		submit := body.Submit == nil || *body.Submit
 
 		if ferr := rejectOverLength("text", body.Text, machine, svc.MaxInputBytes()); ferr != nil {
@@ -1964,7 +2004,9 @@ func handleSendInput(svc *Service) http.HandlerFunc {
 		// actually knows when the caller said nothing, on every route. The
 		// decision reads the principal's own grant (or a trusted relay's
 		// assertion of it), never a header or a `from` a caller set.
-		if !humanRelay {
+		// A proof for a session another machine owns is that machine's to judge, so
+		// this one does not label ahead of it: the owner labels when it refuses.
+		if !humanRelay && !proof.Forward {
 			from = svc.labelledSender(r, from)
 		}
 
@@ -1989,10 +2031,15 @@ func handleSendInput(svc *Service) http.HandlerFunc {
 			SHA256:     textSHA256(body.Text),
 			Bytes:      len(body.Text),
 			HumanRelay: humanRelay,
+			Via:        humanRelayVia,
 			Route:      body.Route,
 			Direction:  svc.directionOf(r, machine),
-		}.withActing(actingOf(r)))
-		receipt, err := d.Send(ctx, req, fleet.SessionRef{Machine: machine, ID: id}, body.Text, driver.SendOptions{Submit: submit, ResumeIfStranded: body.ResumeIfStranded, ReplaceIfStranded: body.ReplaceIfStranded, ExpectComposerDigest: body.Expect, From: from, Route: route, HumanRelay: humanRelay, HumanRelayPerson: humanRelay && humanRelayByPerson, RemoteControl: svc.remoteControl(r), LiveLaneOnly: true})
+		}.withActing(actingOf(r)).withProof(proof))
+		forwardProof := ""
+		if proof.Forward {
+			forwardProof = proof.Header
+		}
+		receipt, err := d.Send(ctx, req, fleet.SessionRef{Machine: machine, ID: id}, body.Text, driver.SendOptions{HumanProof: forwardProof, Submit: submit, ResumeIfStranded: body.ResumeIfStranded, ReplaceIfStranded: body.ReplaceIfStranded, ExpectComposerDigest: body.Expect, From: from, Route: route, HumanRelay: humanRelay, HumanRelayPerson: humanRelay && humanRelayByPerson, RemoteControl: svc.remoteControl(r), LiveLaneOnly: true})
 		if err != nil {
 			svc.inputAudit.finish(auditID, inputOutcomeError)
 			// A refusal from the driver is not this branch — Send returns
@@ -2737,6 +2784,7 @@ func handleEvents(svc *Service) http.HandlerFunc {
 		filter := driver.SubscribeFilter{
 			Sessions:  q["session"],
 			CwdPrefix: q.Get("cwdPrefix"),
+			Machine:   fleet.MachineId(q.Get("machine")),
 		}
 		fromCursor, _ := strconv.ParseInt(q.Get("cursor"), 10, 64)
 		fromEpoch := q.Get("epoch")
@@ -2757,6 +2805,10 @@ func handleEvents(svc *Service) http.HandlerFunc {
 			scope = ScopeLocal
 		}
 		scope = scopeFor(r, scope) // a principal pinned to this machine is answered locally (#395)
+		if !svc.KnownMachine(filter.Machine, scope) {
+			writeError(w, unknownMachineFilter(filter.Machine))
+			return
+		}
 		// Bound to the caller's credential: revoking it closes this stream (#347).
 		ctx, release := svc.streamContext(r, scope)
 		defer release()

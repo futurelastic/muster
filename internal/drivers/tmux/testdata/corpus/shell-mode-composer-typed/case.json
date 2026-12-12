@@ -1,0 +1,10 @@
+{
+  "name": "shell-mode-composer-typed",
+  "for": "The same shell-mode composer as shell-mode-composer-empty with a command typed after the '!'. It must read as unsent input from the first look: text pasted into this composer is run as a shell command rather than sent as a message, so send has to refuse it as it refuses any draft, and the typed text is redacted like any composer text.",
+  "source": "#569",
+  "redactedFrom": "real capture, redacted by corpus-redact from a Claude Code 2.1.345 session on a scratch multiplexer server, a turn finished and '!ls -la' typed into the composer",
+  "alive": true,
+  "observations": [
+    { "afterSeconds": 0, "young": false, "want": "waiting_input" }
+  ]
+}

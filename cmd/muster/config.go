@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 
 	fleet "github.com/futurelastic/muster"
@@ -306,10 +307,65 @@ type fileConfig struct {
 	// identify its callers.
 	RefuseRecordReads bool `json:"refuseRecordReads,omitempty"`
 
+	// HumanProof names the key lists whose signed human proofs this machine
+	// believes (muster #565, ADR 565). A valid proof on an input makes it the
+	// user's own turn. Absent means no proof verifies here and inputs are judged by
+	// their grants as before. Config-file-only and per machine, like the settings
+	// above: the files are named at start, but each is re-read whenever it changes,
+	// so rotating a key is an edit of the list and not a restart.
+	HumanProof *humanProofConfig `json:"humanProof,omitempty"`
+
+	// HumanRelay chooses how an input is judged to be a person's own turn
+	// (muster #566): "grant" (the default, and what an absent key means) keeps
+	// the human-relay grant, a principal's humanRelayFor and a trusted peer's
+	// Fleet-Human-Relay assertion; "proof-only" retires all of them and trusts
+	// only a valid Fleet-Human-Proof, so a caller that cannot show a signed
+	// proof is labelled. The remote-control grant still unlocks /rc and
+	// /remote-control through input either way. Config-file-only and per
+	// machine, read at start: changing it needs a restart.
+	HumanRelay string `json:"humanRelay,omitempty"`
+
 	// MachineList points at an owner-signed list of the fleet's machines that
 	// the service reads in place of (or over) hand-written peers (muster #351).
 	// Absent means off. See machinelist.go for the modes.
 	MachineList *machineListConfig `json:"machineList,omitempty"`
+}
+
+// humanProofConfig is the humanProof block of the config file.
+type humanProofConfig struct {
+	// Trust lists key-list files, `{"v": 1, "keys": [...]}`, as an issuer publishes
+	// them. Absolute paths: a relative one would mean whatever the service's
+	// working directory happens to be.
+	Trust []string `json:"trust"`
+}
+
+func (h *humanProofConfig) validate() error {
+	if h == nil {
+		return nil
+	}
+	if len(h.Trust) == 0 {
+		return fmt.Errorf("humanProof.trust is empty: name at least one key-list file, or remove humanProof")
+	}
+	for i, p := range h.Trust {
+		if !filepath.IsAbs(p) {
+			return fmt.Errorf("humanProof.trust[%d] %q is not an absolute path", i, p)
+		}
+	}
+	return nil
+}
+
+// The two values humanRelay accepts (muster #566). "grant" is the default, so
+// an absent key and the word said aloud mean the same thing.
+const (
+	humanRelayModeGrant     = "grant"
+	humanRelayModeProofOnly = "proof-only"
+)
+
+// humanRelayProofOnly reports whether this machine trusts only signed proofs
+// for the human-relay fact. Safe on a nil receiver (no config file at all):
+// that machine keeps today's grant behaviour.
+func (c *fileConfig) humanRelayProofOnly() bool {
+	return c != nil && c.HumanRelay == humanRelayModeProofOnly
 }
 
 func loadConfig(path string) (*fileConfig, error) {
@@ -371,6 +427,23 @@ func parseConfig(path string, raw []byte) (*fileConfig, error) {
 	}
 	if err := c.MachineList.validate(); err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	if err := c.HumanProof.validate(); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	// #566: a closed set, so a typo ("proof_only", "proof") cannot silently keep
+	// the wide grant behaviour an operator meant to retire.
+	switch c.HumanRelay {
+	case "", humanRelayModeGrant, humanRelayModeProofOnly:
+	default:
+		return nil, fmt.Errorf("%s: humanRelay %q is not %q or %q", path, c.HumanRelay, humanRelayModeGrant, humanRelayModeProofOnly)
+	}
+	// Proof-only with nothing trusted would label every input and lock every
+	// slash command, including a machine's own: there is no vouching path left.
+	// That is a configuration mistake, not a mode, so the start refuses it and
+	// the doctor's config.load row says so.
+	if c.humanRelayProofOnly() && c.HumanProof == nil {
+		return nil, fmt.Errorf("%s: humanRelay %q needs humanProof.trust: with no trusted key list no input can ever be a person's own turn", path, humanRelayModeProofOnly)
 	}
 	// The tool-server setting is compared as written by a reload (restartOnly), so a
 	// reformatted file must not read as a change that needs a restart (muster #466).

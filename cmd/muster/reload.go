@@ -337,6 +337,13 @@ func restartOnly(running, next *fileConfig) []string {
 	check("gateRemoteControlInput", running.gatesRemoteControlInput(), next.gatesRemoteControlInput())
 	check("closedRetentionDays", running.ClosedRetentionDays, next.ClosedRetentionDays)
 	check("inputAuditRetentionDays", running.InputAuditRetentionDays, next.InputAuditRetentionDays)
+	// The list of key files (#565) is handed to the service once, at start; the
+	// files themselves are re-read, but which files is not.
+	check("humanProof", running.HumanProof, next.HumanProof)
+	// The relay mode (#566) is handed to the service once, at start; a live edit
+	// would read as applied while every input kept the old decision. Compared by
+	// meaning: an absent key and an explicit "grant" are the same mode.
+	check("humanRelay", running.humanRelayProofOnly(), next.humanRelayProofOnly())
 	// The profiling endpoint (#450) is wired into the mux at start, so an edit that
 	// flipped it would otherwise read as applied while changing nothing. Compared
 	// by meaning: the key written false and the key absent are the same switch.

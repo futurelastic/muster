@@ -76,6 +76,32 @@ it at the next restart.
 If a private key may have leaked, do not wait for the next rotation: rotate now,
 and the retired key is useless ten minutes later.
 
+## A person's own input across a relay: signed human proofs
+
+An input is "the user's own turn" (unlabelled, slash commands allowed) when a
+signed human proof for exactly that input verifies (#565, `docs/api.md`,
+*Signed human proof*). Across a relay:
+
+- the machine the client talks to forwards `Fleet-Human-Proof` **unchanged** and
+  does not label the input itself when the session is a peer's;
+- the machine that **owns** the session runs the checks, against **its own** trust
+  list (`humanProof.trust`) and with **its own id** as the audience, so a proof
+  minted for one machine cannot be spent on another and each machine decides who it
+  believes;
+- the header joins the headers the peer signature covers, so a request that swaps,
+  adds or strips a proof is refused. A request with no proof is signed exactly as
+  before, so a peer built earlier still accepts it; one carrying a proof is refused
+  by such a peer, which is why every machine of a fleet that uses proofs needs the
+  build that knows the header;
+- a valid proof is recorded on the owning machine (`via: "proof"`), a refused one
+  as `proofRefused`; the entering machine records only that it relayed the call.
+
+- a machine in `humanRelay: "proof-only"` retires the client-vouched paths (#566):
+  it does not send `Fleet-Human-Relay` and ignores one arriving from a peer, so
+  only a proof makes the input human. The modes need not match across a fleet; the
+  owning machine's policy decides, and an input it labels is delivered, not
+  refused.
+
 ## Many machines: an owner-signed list
 
 Writing every machine into every other does not scale past a few. An owner can

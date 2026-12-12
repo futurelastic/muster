@@ -53,8 +53,8 @@ The reboot itself was not run; it is a `Human verify:` row.
   `install`, so an update and a recovery take one path.
 - **A copy in `gui/<uid>` is seen and moved.** `install` and `restore` boot it out
   before they bootstrap; `status` has a `domain` row (exit 1) and `doctor` a
-  `service.domain` row (a `warn`, never a `fail`: install runs doctor before it
-  moves the copy, and a failing row would stop it). The row exists on every macOS
+  `service.domain` row (a `warn`; a `fail` for a copy with no session server since
+  #567 — see ADR 567: install runs doctor with the row skipped, because it moves the copy). The row exists on every macOS
   host, as a skip when the unit is loaded nowhere, so `--skip=service.domain` means
   the same on all of them.
 - **The move is refused when it would end the sessions.** Booting out a job that

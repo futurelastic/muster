@@ -142,7 +142,30 @@ type InputRecord struct {
 	// than ignored so a client that thinks it attributed a call can find out it
 	// did not.
 	PersonDropped string `json:"personDropped,omitempty"`
+	// Via names the path that made the call a human relay (muster #566): "proof"
+	// when a signed human proof verified here, "grant" when the caller holds the
+	// human-relay grant, "list" when its honoured person is in its
+	// humanRelayFor, and "peer" when a trusted relay asserted it. Empty when the
+	// call was labelled. With "proof", Person is the proof's person (the bare id
+	// the issuer signed, not "<id>@<issuer>") and Issuer the fingerprint of the
+	// key that signed it.
+	Via    string `json:"via,omitempty"`
+	Issuer string `json:"issuer,omitempty"`
+	// ProofRefused is the code of the first check a proof failed, when the call
+	// carried one that did not verify (#565). The input was delivered labelled, as
+	// without a proof; the caller was never told the code.
+	ProofRefused string `json:"proofRefused,omitempty"`
 }
+
+// The values of InputRecord.Via (muster #566). They name the path that made a
+// call a human relay: a signed proof, the principal's grant, a listed person, or
+// a trusted peer's assertion.
+const (
+	inputViaProof = "proof"
+	inputViaGrant = "grant"
+	inputViaList  = "list"
+	inputViaPeer  = "peer"
+)
 
 // withActing copies a request's acting-person decision into the record.
 func (rec InputRecord) withActing(a actingResult) InputRecord {

@@ -599,6 +599,21 @@ before any side effect. A create into a server that already exists starts
 nothing and is not refused. An operator may override the refusal only with an
 explicit setting (`FLEET_TMUX_ALLOW_DESKTOP_SERVER=1`), never by default.
 
+Since the sessions run on a server of their own (muster #545), "a server that
+already exists" means *that* server. A service in the desktop context whose own
+server is not there (an update that moved it off the default server, a server that
+ended) can therefore create nothing at all, while the sessions already running
+keep working: the outage is silent until something needs a new session (muster
+#567). Four things make it visible and name the way out, and none of them
+loosens the refusal: the `message` names `muster service restore` and the `muster
+doctor` rows `service.domain` and `service.unit`; `service.domain` **fails**, not
+warns, when the unit is loaded only in `gui/<uid>` and no session server is running;
+`service.unit` fails when the installed unit lacks `LimitLoadToSessionType=Background`,
+the usual reason launchd refuses the load into the Background domain with an I/O error
+(`muster service status` has the same `limit` row); and `muster service install`
+refuses, before it writes anything or replaces the installed binary, to update a unit
+in `gui/<uid>` that it cannot move.
+
 **`deliversToInbox` is how an operator confirms muster #119's inbox
 delivery path is actually live on a machine, without inferring it from a
 delivery receipt's wording** (muster #122). `false` means every send on
@@ -955,7 +970,7 @@ repeats none of them.
 ### 3.2 Sessions
 
 ```
-GET /v1/sessions?scope=fleet|local&machine=&status=&agent=&cwdPrefix=&label=key:value
+GET /v1/sessions?scope=fleet|local&machine=&status=&agent=&cwdPrefix=&label=key:value&detail=summary|full
 → 200 Collection<Session>
 ```
 
@@ -1000,6 +1015,29 @@ does not have. That runtime is on `GET /v1/runtimes` and `GET /v1/health` with
 its cause. With no registered driver at all, the service's own `ok` source
 (*"nothing here"*) is withheld while a runtime is pending: the one source is
 the degraded one.
+
+**`machine=` keeps only the sessions of that machine, and reads no other**
+(muster #574). It names this machine or, for a fleet read, one of its
+configured peers; naming a machine the read cannot reach — one nobody
+configured, or a peer under `scope=local`, which never reads one — is `404
+not_found`, as it is on a path (§3.3). The point is the read it saves, not the
+rows it hides: a machine that was not named is not asked, so it contributes no
+source to `sources` and the answer's `complete` says nothing about it. A
+fleet read naming this machine therefore asks no peer at all. It composes with
+the other filters by AND. An empty `machine` narrows nothing.
+
+**`detail=summary` leaves out what a list that is only drawn does not use**
+(muster #574): every `evidence` sentence, wherever a row carries one (the
+state's, and each record's — a pin, an identity assertion, a delivery lane, a
+resume outcome, …), and `attach`, whose two argv arrays are repeated per
+session. Every other field of the row, and the envelope, are as in the full
+answer; a `label` keyed `evidence` is the caller's and stays. `detail=full`, or
+no `detail`, is the whole row — the default, so a client that reads `evidence`
+or `attach` from the list is not broken by this existing. The single-session
+read (§3.3) is always the whole record. The two shapes have their own
+validators (below). Any other value is `400 invalid`. A client that needs less
+than this still pays for the rest of a row: `state.usage`, `state.sandbox` and
+the conversation, identity and delivery records are the largest of what stays.
 
 **`label=key:value` keeps only sessions carrying that pair** (muster
 #153). Repeatable, and every pair must match; exact on key and value; the split
@@ -1066,7 +1104,8 @@ GET /v1/sessions?...                          If-None-Match: "<validator>"
 A response MAY carry a strong `ETag`. It is opaque — send it back, do not read
 it — and it names one built answer to one question: the scope and the filter are
 part of it, so a request with another `status`, `agent`, `cwdPrefix` or `label`
-set has another validator, and one question's validator never matches another's.
+set has another validator — as has one with another `machine` or `detail` — and
+one question's validator never matches another's.
 A request whose `If-None-Match` names the **current** validator is answered `304
 Not Modified` with the `ETag` and no body, and the service does not enumerate
 its drivers to say so. The header may be a list (`"a", "b"`), `*` matches any
@@ -1255,6 +1294,10 @@ controls any label in the text.
   statement. `principal` is the credential that authenticated; for a relayed
   call it is `<asserted principal> via <relaying peer>`, and an assertion from a
   caller that is not a configured peer is not repeated.
+- `via` names the path that made the call a human relay — `proof`, `grant`,
+  `list` or `peer` — and is empty when the call was labelled. `issuer` and
+  `proofRefused` belong to a signed human proof (§3.3); both are absent
+  otherwise (muster #565, #566).
 - `direction` is `local`, `relayed-out` or `relayed-in`. A relayed call is
   recorded on both ends; the machine it entered holds the original principal.
 - A record is appended **before** the driver is asked to deliver and completed
@@ -2199,6 +2242,19 @@ asking for the terminal.
   can never match (`doctor` row `principals.human-relay-for` says so), and on a
   principal that already holds `human-relay` it narrows nothing. A machine with
   no principal table drops every claim, so it never takes this path.
+- **A machine may retire every vouched path (`humanRelay`, muster #566).** The
+  config file's per-machine `humanRelay` is `"grant"` (the default, and what an
+  absent key means) or `"proof-only"`; any other value is refused at start, as
+  is `"proof-only"` with no `humanProof` block (nothing would verify). Under
+  `"proof-only"` the `human-relay` grant, every `humanRelayFor` entry, a trusted
+  relay's `Fleet-Human-Relay` assertion (both `1` and `person`) and the
+  shared-token relay of a machine with no principal table are **retired**: none
+  makes an input a human relay, and the two human-relay rows of the route table
+  above no longer match (the input is labelled). Only a valid
+  `Fleet-Human-Proof` (§3.3) makes an input the user's own turn. Verb grants are
+  unchanged, and the `remote-control` grant still unlocks `/rc` and
+  `/remote-control` through `input`. The mode is read at start; changing it
+  needs a restart.
 - **An explicit `inbox` is refused when the session cannot take it, and nothing
   is written.** The receipt is `refused`, names `delivery.route: "inbox"`, and
   its `reason` says what stopped it: no inbox configured, no index entry, no
@@ -2216,9 +2272,11 @@ asking for the terminal.
   live lane, else its terminal. (Before #257 the entering machine rewrote it to
   `terminal`, so it could never reach a lane on another machine.) A listed person's input (#524) crosses as `Fleet-Human-Relay: person`: the
   entering machine's own `humanRelayFor` decided, and `1` stays the form for the
-  grant. The owning machine honours `person` only when the claim travelling with
-  it is honoured there as well — the relaying machine must be a configured peer
-  **and** hold `acting-person` on the owner. A peer without it has the claim
+  grant. Under `humanRelay: "proof-only"` the owner ignores either assertion (an
+  entering machine in that mode sends neither), and only a proof travels, which
+  the owner verifies itself. The owning machine honours `person` only when the
+  claim travelling with it is honoured there as well — the relaying machine must
+  be a configured peer **and** hold `acting-person` on the owner. A peer without it has the claim
   dropped and the input is labelled; a peer built before #524 does not know the
   value, ignores it, and labels the input. A peer built
   before #257 receives the same `auto` plus the assertion; an entering machine
@@ -3546,7 +3604,7 @@ remains the answer only when no runtime holds the id and one could not be asked.
 ## 4. Events
 
 ```
-GET /v1/events?cursor=<last-seen>&epoch=<last-seen>&session=&cwdPrefix=
+GET /v1/events?cursor=<last-seen>&epoch=<last-seen>&session=&cwdPrefix=&machine=
 Accept: text/event-stream
 ```
 
@@ -3555,7 +3613,17 @@ compose with AND. Naming is not sugar over `cwdPrefix`: a substrate may charge
 per watched session, in which case a caller that can only describe what it
 wants pays for every match (§5.5).
 
-Both selectors apply to every frame that is about one session —
+`machine` keeps only the frames of that machine (muster #574): it names this
+machine or a configured peer, and anything else is `404 not_found`, exactly as
+for `GET /v1/sessions`. A frame with no machine of its own is this machine's. It
+applies to every frame but `control.resync` — a `source.status`, `machine.quota`
+or `machine.account` frame is about a machine, and is kept or dropped on it. It
+is also what the service streams from: a peer that no fleet-scoped subscriber
+names is not subscribed to (a subscriber naming this machine asks for no peer
+at all), and one that a later subscriber needs is added without restarting the
+rest. It composes with the other selectors by AND.
+
+Both selectors above apply to every frame that is about one session —
 `session.created`, `session.state`, `session.closed`, `session.labels`,
 `session.record` — whether that session runs on this machine or the frame was
 relayed from a peer. Only
@@ -3601,7 +3669,7 @@ resumption needs no client code. The server honours that header when no
 | Event | Payload |
 |---|---|
 | `session.created` | full session |
-| `session.state` | ref + `SessionState` — fired on any **material** change, not only a change of `status` |
+| `session.state` | ref + `SessionState` — fired on any **material** change, not only a change of `status`. It is also fired when a session's `agent` is first observed or changes (muster #573) even though nothing in `state` moved: the runtime shows its `--agent` only once it is running, some moments after the session appears. That frame (and a state frame sent at the same moment) adds `agent` and `pins`, the same values as the session's own fields; they are **absent, never empty, on every other frame** — absent means "not stated here", not "none" |
 | `session.closed` | ref + final state, plus `finalUsage` (muster #485) when the driver read a figure: the same object as a closed record's `usage`, so a consumer summing spend off the feed does not wait for a listing. It is a separate key from `state.usage` on purpose — that block is a live sample, this is the last word — and is absent, never zero, when nothing was read |
 | `session.renamed` | `{ "machine", "from", "to", "startedAt"?, "corroboration" }` — a session's **id** changed (session-abstraction.md §3's `rename`); a subscriber filtering by id must re-key on `to` or it silently stops matching a session that is still alive |
 | `session.labels` | `{ "ref", "startedAt"?, "labels" }` — a session's labels changed, or a create carried some; `labels` is the **whole** map after the change, never the patch (muster #153). A driver's own `session.created` can be observed before a create's labels are stored and carry `{}`; this event is the guarantee |
@@ -3803,7 +3871,7 @@ cannot tell deaf from quiet.
 
 ```
 GET /v1/sessions/watch?since=<cursor>&epoch=<epoch>&wait=<ms>
-                      &scope=fleet|local&session=&cwdPrefix=
+                      &scope=fleet|local&session=&cwdPrefix=&machine=
 
 → 200 { "cursor": 12931, "epoch": "...", "events": [ {...}, {...} ] }
 ```
@@ -3980,7 +4048,9 @@ the only one, which is why the list has no `since=`.
   lowercase hex sha256 of the body, the **receiving** machine's id, the sender's
   id, ts, nonce, and the values (empty when absent) of `Fleet-On-Behalf-Of`,
   `Fleet-Human-Relay`, `Fleet-Remote-Control`, `Fleet-Acting-Person`,
-  `Fleet-Acting-Issuer`. A verifier MUST refuse, with `401 unauthorized` and
+  `Fleet-Acting-Issuer`, and then, **only when the request carries one**, the value
+  of `Fleet-Human-Proof` (#565) as a further line. An absent proof adds no line, so
+  a request without one is signed exactly as before the header existed. A verifier MUST refuse, with `401 unauthorized` and
   without performing the request: a ts more than 60 s from its own clock in
   either direction; a nonce already used by that sender within the window (a
   verifier that cannot remember another nonce MUST fail closed, not forget); a

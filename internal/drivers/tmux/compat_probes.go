@@ -457,8 +457,11 @@ func (h *compatHarness) addDrafts(s *compat.Suite) {
 		// A leading space defuses the prompt-mode characters, on this runtime.
 		draft("draft.space-bang", "space-bang", func() string { return " !cfc-shape" }),
 		draft("draft.space-slash", "space-slash", func() string { return " /cfc-shape" }),
-		// A leading "!" enters shell mode, which leaves the composer unreadable
-		// by design — so it gets a session of its own and is never reused.
+		// A leading "!" enters shell mode. The driver reads that composer as
+		// holding input that opens with "!" (muster#569), so a session left in it
+		// is waiting on unsent input — but the mode is the one thing a draft
+		// cannot be cleared out of by the ordinary draft probes, so it gets a
+		// session of its own and is never reused.
 		compat.Probe{ID: "draft.bang", Stage: 3, Needs: []string{"world.up"}, Budget: 60 * time.Second, Run: func(ctx context.Context) error {
 			w := h.world
 			if err := h.boot(ctx, &h.ev.bang, "bang", "a", nil, compatReady, compatBootWait); err != nil {

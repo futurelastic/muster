@@ -452,6 +452,15 @@ func (f *fakeServer) handleStatus(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	// A request held across failAll being set answers the 500, not the status
+	// it was about to read: the runtime broke before it answered.
+	f.mu.Lock()
+	failAll := f.failAll
+	f.mu.Unlock()
+	if failAll {
+		http.Error(w, "the server is broken", http.StatusInternalServerError)
+		return
+	}
 	if down {
 		hj, ok := w.(http.Hijacker)
 		if ok {

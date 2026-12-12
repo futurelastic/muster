@@ -185,15 +185,27 @@ func (d *Driver) processAgents(ctx context.Context, rows []paneRow) (agents map[
 		return nil, true
 	}
 	roots := make(map[string]int, len(rows))
+	var awaiting map[string]int
+	now := d.now()
 	for _, r := range rows {
 		if !r.dead && r.pid > 0 {
 			roots[r.session] = r.pid
+			// muster #573: a session created here with an agent whose runtime
+			// has not shown it yet. See processtable.go.
+			if now.Sub(r.created) < startingWindow {
+				if rec, ok := d.createRecordFor(r.session, r.cwd); ok && rec.Agent != "" {
+					if awaiting == nil {
+						awaiting = map[string]int{}
+					}
+					awaiting[r.session] = r.pid
+				}
+			}
 		}
 	}
 	if len(roots) == 0 {
 		return nil, true
 	}
-	idx, err := d.processTable(ctx, roots)
+	idx, err := d.processTable(ctx, roots, awaiting)
 	if err != nil {
 		d.counters.incr(counterAgentUnread)
 		return nil, false

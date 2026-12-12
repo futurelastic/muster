@@ -446,10 +446,13 @@ startup and ignored, leaving the default. This bounds a listing per server inste
 letting one busy server spend the 30 s driver deadline: when a server misses the
 budget, the sessions it holds are reported from their last observed state, with
 `confidence: inferred` and evidence naming how old that read is, and the machine's
-source reads `degraded` (`complete: false`). It is not a substitute for
-`FLEET_STALL_AFTER`; it only keeps a slow status read from stalling every other
-session on the machine. An answered failure is still reported as `unknown`, never as
-the last known state (§5.7 of the
+source reads `degraded` (`complete: false`). A server that missed its budget is
+served that way at once on later listings too, with a fresh read started behind it,
+until a read answers again (#572) — so the budget bounds one listing per slow
+server, not every listing while it stays slow. Only a server with no observed state
+at all is waited for. It is not a substitute for `FLEET_STALL_AFTER`; it only keeps
+a slow status read from stalling every other session on the machine. An answered
+failure is still reported as `unknown`, never as the last known state (§5.7 of the
 [session abstraction spec](spec/session-abstraction.md)).
 
 ## Running it

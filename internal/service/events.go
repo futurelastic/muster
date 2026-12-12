@@ -185,8 +185,12 @@ type hub struct {
 	peerCancel   context.CancelFunc
 	peerFilter   driver.SubscribeFilter
 	peerOn       bool
-	linger       time.Duration
-	lingerTimer  *time.Timer
+	// peerAll and peerSet say which peers the running peer lane streams from
+	// (muster #574): every one, or just the set. Guarded by mu, like the rest.
+	peerAll     bool
+	peerSet     map[fleet.MachineId]struct{}
+	linger      time.Duration
+	lingerTimer *time.Timer
 
 	// laneGen counts the times the LOCAL lane has started or stopped, and
 	// localPumps holds one token per driver the running lane is pumping (see
@@ -293,7 +297,7 @@ func (h *hub) publish(ev fleet.Event) {
 		if s.scope == ScopeLocal && ev.Machine != "" && ev.Machine != h.self {
 			continue
 		}
-		if !matchesFact(s.filter, ev, fact) {
+		if !matchesFact(s.filter, ev, fact) || !h.machineWants(s.filter, ev) {
 			continue
 		}
 		select {
@@ -450,7 +454,7 @@ func (h *hub) add(scope Scope, filter driver.SubscribeFilter, fromCursor int64, 
 		return s, nil, true // fell off the retained window
 	}
 	for i, ev := range h.ring {
-		if ev.Cursor > fromCursor && matchesFact(filter, ev, h.ringFacts[i]) {
+		if ev.Cursor > fromCursor && matchesFact(filter, ev, h.ringFacts[i]) && h.machineWants(filter, ev) {
 			backlog = append(backlog, ev)
 		}
 	}
@@ -668,7 +672,8 @@ func (h *hub) wantsPeers() bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	for _, s := range h.subs {
-		if s.scope == ScopeFleet {
+		// A subscriber that names this machine asks for no peer (muster #574).
+		if s.scope == ScopeFleet && s.filter.Machine != h.self {
 			return true
 		}
 	}
@@ -974,7 +979,8 @@ func (s *Service) ensureStreamForce(ctx context.Context, force bool) {
 	// subscriber.scope: a peer's own scope=local subscription must not make
 	// us open streams back to our peers (§13.1).
 	wantPeers := h.wantsPeers()
-	if force || (wantPeers && (!peerOn || !covers(peerCur, wantPeer))) {
+	wantAll, wantSet := h.wantedPeers()
+	if force || (wantPeers && (!peerOn || !covers(peerCur, wantPeer) || !h.peerSetCovers(wantAll, wantSet))) {
 		if peerOn {
 			peerCancel()
 			h.mu.Lock()
@@ -985,9 +991,13 @@ func (s *Service) ensureStreamForce(ctx context.Context, force bool) {
 			peerCtx, newCancel := context.WithCancel(context.WithoutCancel(ctx))
 			h.mu.Lock()
 			h.peerOn, h.peerFilter, h.peerCancel = true, wantPeer, newCancel
+			h.peerAll, h.peerSet = wantAll, wantSet
 			h.mu.Unlock()
 
 			for m, d := range s.peerDrivers() {
+				if !peerWanted(wantAll, wantSet, m) {
+					continue // nobody asked for this machine's frames (muster #574)
+				}
 				// Peers need an authority a local driver does not: see
 				// Service.peerCredential for why this is the service's own and
 				// not some subscriber's.

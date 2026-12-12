@@ -438,6 +438,127 @@ func TestList_AStatusReadThatMissesItsBudgetAnswersFromTheLastState(t *testing.T
 	}
 }
 
+// muster #572: a server that missed a listing's budget must not spend every later
+// listing's budget too. The next listing serves the last state at once — it does
+// not wait, and it makes no second request while the first refresh is still in
+// flight — and the state clears once a read answers.
+func TestList_AServerThatMissedItsBudgetIsServedAtOnceOnLaterListings(t *testing.T) {
+	f := newFakeServer(t)
+	clk := newStepClock()
+	d, err := newDriverWithOptions(t, f, withClock(clk.now),
+		withStatusTTL(statusTTLBare, statusTTLBare), WithListBudget(500*time.Millisecond))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ref := createOne(t, d, "/work/x", "key-1")
+	clk.advance(writeSettle + time.Second)
+
+	// A real read first: this is the state later listings fall back to.
+	if got := listAll(t, d)[ref.ID].State.Status; got != fleet.StatusIdle {
+		t.Fatalf("first listing = %q, want idle", got)
+	}
+	clk.advance(statusTTLBare + time.Second)
+
+	hold := make(chan struct{})
+	f.mu.Lock()
+	f.statusHold = hold
+	f.mu.Unlock()
+	releaseHold := sync.OnceFunc(func() {
+		f.mu.Lock()
+		f.statusHold = nil
+		f.mu.Unlock()
+		close(hold)
+	})
+	defer releaseHold()
+
+	// The first listing to meet the slow server spends one budget and answers
+	// from the last state.
+	started := time.Now()
+	if got := listAll(t, d)[ref.ID].State.Status; got != fleet.StatusIdle {
+		t.Fatalf("the listing that missed its budget = %q, want the last state idle", got)
+	}
+	if took := time.Since(started); took < 300*time.Millisecond {
+		t.Fatalf("the first slow listing took %s with a 500ms budget; want it to have waited", took)
+	}
+	before := statusReads(f)
+
+	// The next listing is served at once: no second budget, no second request.
+	started = time.Now()
+	col, err := d.List(context.Background(), testReq, driver.ListFilter{})
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if took := time.Since(started); took > 250*time.Millisecond {
+		t.Fatalf("the next listing took %s; a server that already missed its budget must be served at once", took)
+	}
+	st := col.Items()[0].State
+	if st.Status != fleet.StatusIdle || st.Confidence != fleet.ConfidenceInferred {
+		t.Errorf("state = %q/%q, want idle/inferred: the last state read", st.Status, st.Confidence)
+	}
+	if !strings.Contains(st.Evidence, "last known state") {
+		t.Errorf("evidence = %q, want it to name the last known state", st.Evidence)
+	}
+	if !strings.Contains(st.Evidence, "background") {
+		t.Errorf("evidence = %q, want it to name the background refresh", st.Evidence)
+	}
+	if strings.Contains(st.Evidence, "did not answer within") {
+		t.Errorf("evidence = %q, want no claim that this listing waited", st.Evidence)
+	}
+	if got := statusReads(f) - before; got != 0 {
+		t.Errorf("%d new status reads, want 0: the first refresh is still in flight and is joined", got)
+	}
+	if got := col.Sources()[0].Status; got != fleet.SourceDegraded {
+		t.Errorf("source = %q, want degraded", got)
+	}
+
+	// Let the refresh answer. The next listing then reads a current state again.
+	releaseHold()
+	waitFor(t, "the refresh behind the stale answer to succeed", func() bool {
+		s, ok := listAll(t, d)[ref.ID]
+		return ok && s.State.Status == fleet.StatusIdle && s.State.Confidence != fleet.ConfidenceInferred
+	})
+}
+
+// §5.7 with #572: a refresh the runtime ANSWERS with an error clears the stale
+// mark, so the next listing reports the failure instead of serving the last state
+// forever.
+func TestList_AnAnsweredFailureAfterAMissedBudgetIsReported(t *testing.T) {
+	f := newFakeServer(t)
+	clk := newStepClock()
+	d, err := newDriverWithOptions(t, f, withClock(clk.now),
+		withStatusTTL(statusTTLBare, statusTTLBare), WithListBudget(200*time.Millisecond))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ref := createOne(t, d, "/work/x", "key-1")
+	clk.advance(writeSettle + time.Second)
+	if got := listAll(t, d)[ref.ID].State.Status; got != fleet.StatusIdle {
+		t.Fatalf("first listing = %q, want idle", got)
+	}
+	clk.advance(statusTTLBare + time.Second)
+
+	hold := make(chan struct{})
+	f.mu.Lock()
+	f.statusHold = hold
+	f.mu.Unlock()
+	if got := listAll(t, d)[ref.ID].State.Status; got != fleet.StatusIdle {
+		t.Fatalf("the listing that missed its budget = %q, want the last state idle", got)
+	}
+
+	// The runtime is now answering — with a 500. The in-flight refresh concludes
+	// with an answered error, which must clear the stale mark.
+	f.mu.Lock()
+	f.failAll = true
+	f.statusHold = nil
+	f.mu.Unlock()
+	close(hold)
+
+	waitFor(t, "the answered failure to be reported", func() bool {
+		s, ok := listAll(t, d)[ref.ID]
+		return ok && s.State.Status == fleet.StatusUnknown
+	})
+}
+
 // §5.7: a read the runtime ANSWERED with an error is a failure, never the last
 // good state — even when one exists (muster #549).
 func TestList_AStatusReadTheRuntimeAnsweredIsNeverReplacedByTheLastState(t *testing.T) {

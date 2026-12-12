@@ -386,6 +386,7 @@ import (
 	"github.com/futurelastic/muster/internal/drivers/stub"
 	"github.com/futurelastic/muster/internal/drivers/tmux"
 	"github.com/futurelastic/muster/internal/grant"
+	"github.com/futurelastic/muster/internal/humanproof"
 	"github.com/futurelastic/muster/internal/sandbox"
 	"github.com/futurelastic/muster/internal/service"
 	"github.com/futurelastic/muster/internal/sessionenv"
@@ -1121,6 +1122,20 @@ func main() {
 	if cfgFile != nil && cfgFile.InputAuditRetentionDays != 0 {
 		svc.SetInputAuditRetention(time.Duration(cfgFile.InputAuditRetentionDays) * 24 * time.Hour)
 		log.Printf("muster: input audit records kept %d days (#330)", cfgFile.InputAuditRetentionDays)
+	}
+
+	// #565: the key lists whose signed human proofs make an input the user's own
+	// turn. Each file is re-read when it changes, so only the list of files is
+	// fixed here.
+	if cfgFile != nil && cfgFile.HumanProof != nil {
+		svc.SetHumanProof(humanproof.NewVerifier(cfgFile.HumanProof.Trust))
+		log.Printf("muster: signed human proofs trusted from %d key list(s) (#565)", len(cfgFile.HumanProof.Trust))
+	}
+	// #566: proof-only retires the grant, humanRelayFor and peer assertions, so
+	// only a valid proof above makes an input the user's own turn.
+	if cfgFile.humanRelayProofOnly() {
+		svc.SetHumanRelayProofOnly(true)
+		log.Printf("muster: human relay is proof-only: only a signed human proof makes an input a person's own (#566)")
 	}
 
 	// --- peers ---------------------------------------------------------

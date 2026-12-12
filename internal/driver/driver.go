@@ -162,6 +162,13 @@ type SendOptions struct {
 	// whenever HumanRelay is false.
 	HumanRelayPerson bool
 
+	// HumanProof is the Fleet-Human-Proof header as the caller sent it, set only
+	// when this call is for a session another machine owns (muster #565). The
+	// owning machine checks it against its own key list and its own id; a driver
+	// that forwards the call to it puts it on the request unchanged, and every
+	// other driver ignores it.
+	HumanProof string
+
 	// RemoteControl says the service established that this call is made with
 	// authority over the session's remote control: the caller holds the
 	// remote-control grant, or a peer this service trusts to relay asserted
@@ -289,6 +296,13 @@ type ListFilter struct {
 	Agent     fleet.AgentId
 	CwdPrefix string
 
+	// Machine keeps only the sessions of this machine (muster #574). It is the
+	// SERVICE's filter, not a driver's: the service reads only the sources the
+	// name selects (a peer that is not named is not asked), and a driver, which
+	// lists one machine's sessions, ignores it. The remote driver does not send
+	// it on, because the peer it fronts answers for itself.
+	Machine fleet.MachineId
+
 	// Labels keeps only sessions carrying every pair (muster #153).
 	// Local drivers ignore it: labels are stored by the service, not by the
 	// driver, so the service applies this itself. The remote driver forwards
@@ -315,7 +329,7 @@ type ListFilter struct {
 // IsZero reports whether the filter narrows nothing — the one listing whose
 // result is the complete set of a driver's sessions.
 func (f ListFilter) IsZero() bool {
-	return f.Status == "" && f.Agent == "" && f.CwdPrefix == "" && len(f.Labels) == 0 && f.ID == ""
+	return f.Status == "" && f.Agent == "" && f.CwdPrefix == "" && f.Machine == "" && len(f.Labels) == 0 && f.ID == ""
 }
 
 // RecordHolder is an OPTIONAL capability: a driver that keeps its own record of
@@ -563,6 +577,12 @@ type SubscribeFilter struct {
 	Sessions []string
 
 	CwdPrefix string
+
+	// Machine keeps only frames about this machine's sessions (muster #574).
+	// Like ListFilter.Machine it is applied by the service, where the machine of
+	// a frame is known, and decides which peers the service streams from at all:
+	// Matches, which sees a session and not a machine, ignores it.
+	Machine fleet.MachineId
 }
 
 // Matches reports whether a session satisfies this filter.

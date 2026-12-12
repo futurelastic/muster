@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"net/url"
@@ -23,6 +24,7 @@ import (
 	"github.com/futurelastic/muster/internal/drivers/opencode"
 	tmuxdriver "github.com/futurelastic/muster/internal/drivers/tmux"
 	"github.com/futurelastic/muster/internal/grant"
+	"github.com/futurelastic/muster/internal/humanproof"
 	"github.com/futurelastic/muster/internal/inboxclient"
 	"github.com/futurelastic/muster/internal/peerkey"
 	"github.com/futurelastic/muster/internal/privfs"
@@ -459,8 +461,11 @@ func runChecks(ctx context.Context, env doctorEnv) []doctorRow {
 
 	// --- which launchd domain the service is in (macOS only) -----------------------
 	// A copy in gui/<uid> breaks the next update; see doctor_servicedomain.go.
-	if d, ok := doctorServiceDomain(); ok {
+	if d, ok := doctorServiceDomain(getenv); ok {
 		c.add(judgeServiceDomain(d)) // add turns it into a skip row when --skip names it
+	}
+	if u, ok := doctorServiceUnit(); ok {
+		c.add(judgeServiceUnit(u))
 	}
 
 	// --- grants -------------------------------------------------------------
@@ -514,6 +519,20 @@ func runChecks(ctx context.Context, env doctorEnv) []doctorRow {
 	c.add(checkHumanRelay(runtime, getenv("FLEET_INBOX_INDEX"), cfgFailed, cfg != nil, principals))
 	if row, ok := checkHumanRelayFor(cfgFailed, principals); ok {
 		c.add(row)
+	}
+	// --- signed human proofs (#565) -------------------------------------------
+	if !cfgFailed && cfg != nil && cfg.HumanProof != nil {
+		for _, row := range checkHumanProof(cfg.HumanProof.Trust) {
+			c.add(row)
+		}
+	}
+	// --- the human-relay setting (#566) ---------------------------------------
+	switch {
+	case cfg != nil:
+		c.add(checkHumanRelayMode(cfg, principals))
+	case cfgFailed:
+		c.add(doctorRow{ID: "humanRelay", Status: statusSkip,
+			Summary: "undecidable until config.load passes", Refs: []int{566, 565, 524}})
 	}
 
 	// --- this machine's own credential for peer reads (#98) -------------------
@@ -1193,6 +1212,70 @@ func checkHumanRelayFor(cfgFailed bool, principals []service.Principal) (doctorR
 		return row, false
 	}
 	return row, true
+}
+
+// checkHumanRelayMode reports where this machine stands on the humanRelay
+// setting (muster #566). It is the migration row: a human-relay grant or a
+// humanRelayFor entry is a client vouching for a person with nothing the
+// service can check, and the operator is being asked to move to signed proofs.
+//
+// Under "grant" (the default, and what an absent key means) it WARNS, naming
+// every principal that still vouches that way: nothing is broken — this is
+// today's behaviour — but a fleet that ships proofs wants to know what is left
+// to retire. Under "proof-only" the same entries are inert, which is a warning
+// too, because an operator who expected them to work has a surprise; there is
+// no failure, since the mode is doing what it says.
+//
+// The other failure shape — "proof-only" with nothing trusted — is refused by
+// parseConfig, so it is the config.load row that fails and names it. A machine
+// with no config file gets no row.
+func checkHumanRelayMode(cfg *fileConfig, principals []service.Principal) doctorRow {
+	row := doctorRow{ID: "humanRelay", Refs: []int{566, 565, 524}}
+	var grants, lists []string
+	for _, p := range principals {
+		if p.Allows(service.GrantHumanRelay) {
+			grants = append(grants, p.Name)
+		}
+		if len(p.HumanRelayFor) > 0 {
+			lists = append(lists, p.Name)
+		}
+	}
+	vouchers := func() string {
+		var parts []string
+		if len(grants) > 0 {
+			parts = append(parts, "human-relay on "+quoteAll(grants))
+		}
+		if len(lists) > 0 {
+			parts = append(parts, "humanRelayFor on "+quoteAll(lists))
+		}
+		return strings.Join(parts, " and ")
+	}
+	if cfg.humanRelayProofOnly() {
+		if len(grants) == 0 && len(lists) == 0 {
+			row.Status = statusPass
+			row.Summary = "humanRelay is \"proof-only\": only a valid signed human proof makes an input a person's own"
+			return row
+		}
+		row.Status = statusWarn
+		row.Summary = "humanRelay is \"proof-only\": " + vouchers() + " — inert now"
+		row.Detail = "only a valid Fleet-Human-Proof makes an input unlabelled or unlocks a slash command on this " +
+			"machine; the grant, the list and a peer's assertion no longer do. Remove the entries (or set " +
+			"humanRelay back to \"grant\") once every client forwards a proof"
+		return row
+	}
+	if len(grants) == 0 && len(lists) == 0 {
+		row.Status = statusPass
+		row.Summary = "humanRelay is \"grant\" (the default): no principal vouches for a person without a proof"
+		row.Detail = "ship clients that forward Fleet-Human-Proof, check the input audit shows via \"proof\", then set " +
+			"humanRelay: \"proof-only\" and drop the grants"
+		return row
+	}
+	row.Status = statusWarn
+	row.Summary = "humanRelay is \"grant\" (the default): " + vouchers() + " vouch for a person without a proof"
+	row.Detail = "the service cannot check a grant or a list, so a script holding that credential passes as the " +
+		"person. Ship clients that forward Fleet-Human-Proof, check the input audit shows via \"proof\", then set " +
+		"humanRelay: \"proof-only\" and drop the grants"
+	return row
 }
 
 func checkBind(raw string) doctorRow { return checkBindWith(raw, localAddrPresent) }
@@ -2521,4 +2604,40 @@ func allPeersSign(peers []doctorPeer) bool {
 		}
 	}
 	return len(peers) > 0
+}
+
+// checkHumanProof is one row per trust file named in humanProof.trust (muster
+// #565). A file that is missing or unreadable trusts nothing, so every proof meant
+// to rest on it is refused and its input arrives labelled: the safe direction, but
+// not what the operator wrote down, and the reason a person's messages read as an
+// agent's. A file that is readable but holds no usable key trusts nothing too,
+// which is only a warning: it is also what a list looks like mid-rotation.
+func checkHumanProof(paths []string) []doctorRow {
+	var rows []doctorRow
+	for i, st := range humanproof.NewTrust(paths).Status() {
+		row := doctorRow{ID: fmt.Sprintf("humanProof.%d", i+1), Refs: []int{565}}
+		switch {
+		case st.Err != nil:
+			row.Status = statusFail
+			row.Summary = "trust file " + st.Path + " cannot be read — it trusts nothing"
+			row.Detail = redactPathErr(st.Err) + "; proofs signed by its keys are refused and their inputs arrive labelled"
+		case st.Keys == 0:
+			row.Status = statusWarn
+			row.Summary = "trust file " + st.Path + " holds no usable Ed25519 key — it trusts nothing"
+			row.Detail = "the file must read {\"v\": 1, \"keys\": [{\"alg\": \"ed25519\", \"publicKey\": \"<base64url SPKI>\"}]}"
+		default:
+			row.Status = statusPass
+			row.Summary = fmt.Sprintf("trust file %s holds %d key(s)", st.Path, st.Keys)
+		}
+		rows = append(rows, row)
+	}
+	return rows
+}
+
+func redactPathErr(err error) string {
+	var pe *fs.PathError
+	if errors.As(err, &pe) {
+		return pe.Err.Error()
+	}
+	return err.Error()
 }

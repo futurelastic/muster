@@ -141,6 +141,12 @@ func wantUnsafeContext(t *testing.T, err error) {
 	if !strings.Contains(fe.Message, "FLEET_TMUX_ALLOW_DESKTOP_SERVER") {
 		t.Errorf("message must name the override: %q", fe.Message)
 	}
+	// muster #567: it also names the fix.
+	for _, want := range []string{"muster service restore", "LimitLoadToSessionType", "service.domain"} {
+		if !strings.Contains(fe.Message, want) {
+			t.Errorf("message must name %q: %q", want, fe.Message)
+		}
+	}
 }
 
 // muster #336, done-when 1: a launchctl that says Aqua, no server running —

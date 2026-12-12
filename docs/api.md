@@ -571,7 +571,19 @@ are open sets: compare strings, and ignore a value you do not know.
 
 ### `GET /v1/sessions`
 
-Filters: `status`, `agent`, `cwdPrefix`, `label`, and `scope`.
+Filters: `status`, `agent`, `cwdPrefix`, `label`, `machine`, and `scope`.
+
+`machine=<name>` keeps one machine's sessions **and does not read the others**:
+a peer you did not name is not asked, so it is not in `sources` either. Naming
+this machine asks no peer at all. A machine this read cannot reach is `404`
+(including a peer under `scope=local`).
+
+`detail=summary` is the lean list: no `evidence` sentences and no `attach`
+argv, every other field as in the full row (`detail=full`, the default). Measured
+on a live list, that is about 40% off the body; `state.usage`,
+`state.sandbox` and the conversation, identity and delivery records are the
+weight that remains, and `GET …/sessions/{id}` keeps the whole record. The two
+shapes have their own `ETag`.
 
 `label=key:value` keeps sessions carrying that exact pair; repeat it and every
 pair must match. It is the answer to "is any machine already working on X" —
@@ -700,6 +712,98 @@ from a configured peer that holds `acting-person` there. The principal must hold
 `principals.human-relay-for`) warns when it does not. The key is read on a config
 reload, no restart.
 
+### Retiring the vouched paths (`humanRelay`)
+
+A grant, a `humanRelayFor` list and a peer's `Fleet-Human-Relay` assertion are all
+a client saying that a person is there. A deploy that ships signed proofs can
+decide that none of them is enough. A per-machine mode in the config file does
+that:
+
+```json
+{ "humanRelay": "proof-only",
+  "humanProof": { "trust": ["/etc/muster/human-proof-keys.json"] } }
+```
+
+The two values are `"grant"` (the default, and what an absent key means: today's
+behaviour) and `"proof-only"`; anything else is refused at start. `"proof-only"`
+retires the `human-relay` grant, every `humanRelayFor` entry, a trusted peer's
+`Fleet-Human-Relay` assertion (both `1` and `person`) and the shared-token relay
+of a machine with no principal table. Only a valid `Fleet-Human-Proof` then makes
+an input the user's own turn. An input without one is delivered labelled, never
+dropped, and its audit row reads `humanRelay: false` with no `via`.
+
+It narrows the human-relay fact only. Verb grants are unchanged, and the
+`remote-control` grant still unlocks `/rc` and `/remote-control` through `input`.
+`"proof-only"` with no `humanProof` block is refused at start: nothing would
+verify, so every input would be labelled and only the session-management slash
+commands (`/rename`, `/rc`, `/remote-control`, the last two also needing
+`remote-control`) would still be delivered. The mode is read at start, so
+changing it needs a restart. The doctor's `humanRelay` row says which mode is on
+and names the principals whose grant or list is still live (`"grant"`) or now
+inert (`"proof-only"`).
+
+The migration it supports is: ship clients that forward a proof, check the input
+audit shows `via: "proof"` for the calls that should be unlabelled, set
+`"proof-only"`, then drop the grants and the lists.
+
+### Signed human proof (`Fleet-Human-Proof`)
+
+A grant or a list says which *client* may pass an input off as a person's own;
+it cannot say that a person is there. A **signed human proof** can: an identity
+service on the machine mints a short-lived proof for a person with a live
+sign-in, and this machine checks it itself, offline, against the key list its
+operator trusts. The proof, not the client, decides (#565).
+
+`input` (and so `/rc` and `/remote-control` through it, and every slash command)
+may carry one header:
+
+```
+Fleet-Human-Proof: <base64url(claims JSON)>.<base64url(Ed25519 signature over the first part as sent)>
+```
+
+The claims are the issuer's contract: `v` = 1, `typ` = `"human-proof"`, `iss` (the
+fingerprint of the signing key, `SHA256:` and the base64 of the SHA-256 of its raw
+32 bytes), `person`, `app`, `sid`, `aud`, `target`, `verb`, `bodyHash`, `iat`,
+`exp` (milliseconds, `0 < exp - iat <= 60000`) and `id`. Unknown claims are
+ignored. The checks run in this order and the first failure wins: shape; type;
+issuer in the trust list; signature under that key alone; `aud` equals **this
+machine's id**; `target` equals the session in the path; `verb` is `input`;
+`bodyHash` is `sha256:` and the hex SHA-256 of the exact text bytes; lifetime; the
+window, with 5000 ms of skew; and the `id` has not been used. The codes are
+`human-proof-malformed`, `-type-wrong`, `-issuer-unknown`, `-signature-invalid`,
+`-audience-mismatch`, `-target-mismatch`, `-verb-mismatch`, `-body-mismatch`,
+`-lifetime-invalid`, `-not-yet-valid`, `-expired` and `-replayed`; a seen-id
+cache with no room left refuses with `human-proof-replay-cache-full` rather than
+forget an id. The codes are recorded and never echoed to the caller.
+
+**Trust.** `humanProof.trust` in the config file is a list of absolute paths of key
+lists, `{"v": 1, "keys": [{"alg": "ed25519", "publicKey": "<base64url SPKI>"}]}`.
+Each file is re-read whenever it changes, so rotating a key is an edit of the file;
+a file that is missing, unreadable or empty trusts nothing from it, and with no
+`humanProof` block no proof verifies. Which files are listed is read at start (a
+reload that changes it says a restart is needed). `muster doctor` has one row per
+file (`humanProof.<n>`): `fail` when it cannot be read, `warn` when it holds no
+usable key.
+
+**A valid proof** makes the input the user's own turn: delivered with no
+`[from: …]` line, slash commands allowed, and its audit row reads
+`humanRelay: true`, `person` (the proof's person), `issuer` (the key's fingerprint)
+and `via: "proof"`. The proof is good for that one input, once.
+
+**A missing or invalid proof** changes nothing but the label: the input is
+delivered **labelled**, as one from a client without a grant, never dropped, and
+its audit row carries `proofRefused: <code>`. A proof never widens or narrows a
+principal's verb grants, and a principal that holds `human-relay` (or a listed
+person, #524) is still a human relay when its proof is wrong — unless the machine
+is in `"proof-only"` mode (above), where those paths are retired and only a valid
+proof makes the input human.
+
+**Across a relay** the entering machine forwards the header unchanged and does not
+judge it (its audience is the owner's id); the owning machine runs every check
+itself against its own trust list and its own id. The header is covered by the peer
+signature (see the spec, §6). Until the owning machine is built with this header it
+ignores it and the input arrives labelled, the safe direction.
+
 ### `GET /v1/machines/{machine}/input-audit`
 
 Parameters: at least one of `session`, `sha256` (64 lowercase hex: the sha256 of
@@ -726,10 +830,20 @@ for — `person` or `personDropped` (below).
   why, with the claim as made. `person` is then empty. A dropped claim is
   recorded rather than ignored, so a client that thinks it attributed a call can
   find out it did not.
+- **`via`**, **`issuer`**, **`proofRefused`** (#565, #566): `via` names the path
+  that made the call a human relay — `"proof"` (a signed human proof verified on
+  this machine), `"grant"` (the caller holds `human-relay`), `"list"` (its honoured
+  person is in its `humanRelayFor`) or `"peer"` (a trusted peer asserted it). It is
+  empty when the call was labelled. With `"proof"`, `person` is the proof's person
+  (the bare id it signed) and `issuer` the fingerprint of the key that signed it.
+  `proofRefused` is the first check a proof that was sent failed (see *Signed human
+  proof*); the call was delivered labelled.
 - **`humanRelay`** is the fact the service itself computed: the caller holds the
-  `human-relay` grant (or a configured peer asserted it did). `true` means the
-  message was delivered unlabelled as a person's own words; `false` means it
-  was labelled as an agent's. Nothing the caller sends can set it.
+  `human-relay` grant, its honoured person is in its `humanRelayFor`, a configured
+  peer asserted it, or a signed human proof verified here. `via` says which.
+  `true` means the message was delivered unlabelled as a person's own words;
+  `false` means it was labelled as an agent's. Nothing the caller sends can set
+  it, and under `"proof-only"` only the proof path is left.
 - **`direction`**: `local` (this machine owns the session), `relayed-out` (this
   machine forwarded the call to a peer) or `relayed-in` (a configured peer
   forwarded it here). A relayed call is recorded on both machines; ask the
@@ -2446,7 +2560,8 @@ Two transports, one feed.
   Returns a batch, not one event per poll.
 
 Filters on both: `session` (repeatable — name the ones you care about),
-`cwdPrefix`, `scope`.
+`cwdPrefix`, `machine`, `scope`. `machine=<name>` keeps that machine's frames
+and subscribes to no peer that nobody named.
 
 **Kinds:** `session.created`, `session.state`, `session.closed`,
 `session.renamed`, `session.labels`, `session.record`, `source.status`, `machine.quota`,

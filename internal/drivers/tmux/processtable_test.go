@@ -232,7 +232,7 @@ func TestProcessTableAWaiterHonoursItsOwnContext(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
 	defer cancel()
-	if _, err := e.d.processTable(ctx, map[string]int{"a": 100}); !errors.Is(err, context.DeadlineExceeded) {
+	if _, err := e.d.processTable(ctx, map[string]int{"a": 100}, nil); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("a waiter past its deadline got %v, want its own deadline error", err)
 	}
 }
@@ -255,5 +255,59 @@ func TestListsInsideOneLifetimeShareOneProcessTableRead(t *testing.T) {
 	}
 	if n := atomic.LoadInt32(&calls); n != 1 {
 		t.Fatalf("six listings took %d process-table reads, want 1", n)
+	}
+}
+
+// muster #573: a pane whose root is still the login shell, in a session created
+// with an agent, is in a snapshot that cannot answer yet — the runtime replaces
+// the shell a moment later. That snapshot is retaken once it is procTableMinAge
+// old, not held for the whole of procTableTTL; and a session that asked for no
+// agent never causes the extra read.
+func TestProcessTableIsRetakenForARuntimeThatHasNotStarted(t *testing.T) {
+	const shellRoot = "100 1 100 100 /bin/zsh -lic script muster claude --agent x\n"
+	for _, tc := range []struct {
+		name      string
+		requested string
+		age       time.Duration // of the pane at the first read
+		wantReads int
+		wantAgent string
+	}{
+		{"created with an agent", "x", time.Second, 2, "x"},
+		{"created without an agent", "", time.Second, 1, ""},
+		{"older than the starting window", "x", startingWindow + time.Second, 1, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newTableEnv(t, shellRoot)
+			now := e.d.now()
+			rows := []paneRow{{session: "a", pid: 100, cwd: "/w", created: now.Add(-tc.age)}}
+			e.d.createRecords = map[string]createRecord{"a": {Cwd: "/w", At: now, Agent: tc.requested}}
+
+			if got, _ := e.d.processAgents(context.Background(), rows); got["a"] != "" {
+				t.Fatalf("a login shell reported agent %q: nothing runs it yet", got["a"])
+			}
+			// The runtime takes the pane over; a second later the next listing asks.
+			e.set(oneAgent, nil)
+			e.advance(procTableMinAge)
+			got, _ := e.d.processAgents(context.Background(), rows)
+			if got["a"] != tc.wantAgent || e.reads() != tc.wantReads {
+				t.Fatalf("agent = %q after %d reads, want %q after %d", got["a"], e.reads(), tc.wantAgent, tc.wantReads)
+			}
+		})
+	}
+}
+
+// A listing inside the minimum age shares the snapshot even for an awaiting
+// pane: the retake is bounded to one read a second however often it is asked.
+func TestProcessTableRetakeForAnAwaitingPaneIsRateLimited(t *testing.T) {
+	e := newTableEnv(t, "100 1 100 100 /bin/zsh -lic script muster claude --agent x\n")
+	now := e.d.now()
+	rows := []paneRow{{session: "a", pid: 100, cwd: "/w", created: now}}
+	e.d.createRecords = map[string]createRecord{"a": {Cwd: "/w", At: now, Agent: "x"}}
+	for i := 0; i < 20; i++ {
+		e.d.processAgents(context.Background(), rows)
+		e.advance(procTableMinAge / 20)
+	}
+	if n := e.reads(); n > 2 {
+		t.Fatalf("%d reads in one second, want at most 2", n)
 	}
 }

@@ -4,6 +4,8 @@ import (
 	"context"
 	"net"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -317,6 +319,12 @@ func TestServiceDomainRow(t *testing.T) {
 		has  string
 	}{
 		{"a copy in gui/<uid> is a warning that names the fix", serviceDomains{UID: 501, GUI: true}, statusWarn, "muster service restore"},
+		{"a copy in gui/<uid> with the session server running is still only a warning", serviceDomains{UID: 501, GUI: true, Server: serverRunning}, statusWarn, "muster service restore"},
+		{"a copy in gui/<uid> and a server that could not be asked about is a warning", serviceDomains{UID: 501, GUI: true, Server: serverUnknown}, statusWarn, "muster service restore"},
+		{"in both, a missing server is not the failure: the Background copy serves", serviceDomains{UID: 501, GUI: true, User: true, Server: serverAbsent}, statusWarn, "gui/501"},
+		// muster #567: the service is in the desktop context and has no server to
+		// create into, so every create is refused. Nothing else shows it.
+		{"a copy in gui/<uid> with no session server FAILS and names the fix", serviceDomains{UID: 501, GUI: true, Server: serverAbsent}, statusFail, "muster service restore"},
 		{"in both, the gui copy is what is wrong", serviceDomains{UID: 501, GUI: true, User: true}, statusWarn, "gui/501"},
 		{"only in user/<uid> is right", serviceDomains{UID: 501, User: true}, statusPass, "user/501"},
 		{"loaded nowhere is a skip, so the row exists wherever launchd does", serviceDomains{UID: 501}, statusSkip, "not loaded in either"},
@@ -330,19 +338,19 @@ func TestServiceDomainRow(t *testing.T) {
 	}
 }
 
-// A warning is not an exit code: install runs doctor before it moves the copy, and
-// a failing row would stop it. And the row is there on every macOS host, so that
-// `--skip=service.domain` means the same on all of them.
-func TestServiceDomainRowSitsInTheRunAndNeverFailsIt(t *testing.T) {
+// The row is there on every macOS host, so that `--skip=service.domain` means the
+// same on all of them. It fails only for a copy in gui/<uid> with no session server
+// (muster #567); install skips it, being the command that moves the copy.
+func TestServiceDomainRowSitsInTheRun(t *testing.T) {
 	old := doctorServiceDomain
 	defer func() { doctorServiceDomain = old }()
-	doctorServiceDomain = func() (serviceDomains, bool) { return serviceDomains{UID: 501, GUI: true}, true }
+	doctorServiceDomain = func(func(string) string) (serviceDomains, bool) { return serviceDomains{UID: 501, GUI: true}, true }
 	rows := runChecks(context.Background(), testDoctorEnv(nil))
 	if row := rowByID(t, rows, "service.domain"); row.Status != statusWarn {
 		t.Errorf("through runChecks: %+v", row)
 	}
 
-	doctorServiceDomain = func() (serviceDomains, bool) { return serviceDomains{UID: 501}, true }
+	doctorServiceDomain = func(func(string) string) (serviceDomains, bool) { return serviceDomains{UID: 501}, true }
 	if row := rowByID(t, runChecks(context.Background(), testDoctorEnv(nil)), "service.domain"); row.Status != statusSkip {
 		t.Errorf("loaded nowhere: %+v", row)
 	}
@@ -352,8 +360,19 @@ func TestServiceDomainRowSitsInTheRunAndNeverFailsIt(t *testing.T) {
 		t.Errorf("--skip: %+v", row)
 	}
 
+	// The failing state fails the run, and --skip still hides it.
+	doctorServiceDomain = func(func(string) string) (serviceDomains, bool) {
+		return serviceDomains{UID: 501, GUI: true, Server: serverAbsent}, true
+	}
+	if row := rowByID(t, runChecks(context.Background(), testDoctorEnv(nil)), "service.domain"); row.Status != statusFail {
+		t.Errorf("a gui copy with no server: %+v", row)
+	}
+	if row := rowByID(t, runChecks(context.Background(), env), "service.domain"); row.Status != statusSkip {
+		t.Errorf("--skip of the failing row: %+v", row)
+	}
+
 	// A host that is not macOS has no such row (as service.task has none off Windows).
-	doctorServiceDomain = func() (serviceDomains, bool) { return serviceDomains{}, false }
+	doctorServiceDomain = func(func(string) string) (serviceDomains, bool) { return serviceDomains{}, false }
 	for _, r := range runChecks(context.Background(), testDoctorEnv(nil)) {
 		if r.ID == "service.domain" {
 			t.Errorf("a host with no launchd got the row: %+v", r)
@@ -373,14 +392,16 @@ func TestAGuiCopyThatWouldEndTheSessionsIsNotMoved(t *testing.T) {
 			}
 			f.mgr.loaded, f.mgr.active, f.mgr.guiLoaded, f.mgr.guiLeaves = false, false, true, true
 			f.mgr.reset()
-			var code int
+			// install refuses before its first write (status 3: the release installer
+			// then skips its rollback); the others are plain failures.
+			var code, want int
 			if verb == "install" {
-				code = f.install(t)
+				code, want = f.install(t), svcExitNothingChanged
 			} else {
-				code = f.run(t, verb)
+				code, want = f.run(t, verb), 1
 			}
 			msg := f.errb.String()
-			if code != 1 || !strings.Contains(msg, "end every session") || !strings.Contains(msg, "launchctl bootout gui/501/"+svcLabel) {
+			if code != want || !strings.Contains(msg, "end every session") || !strings.Contains(msg, "launchctl bootout gui/501/"+svcLabel) {
 				t.Errorf("exit %d, stderr: %s", code, msg)
 			}
 			if strings.Contains(f.seq(), "bootout") || strings.Contains(f.seq(), "bootstrap") {
@@ -460,5 +481,281 @@ func TestShQuote(t *testing.T) {
 		if got := shQuote(in); got != want {
 			t.Errorf("shQuote(%q) = %s, want %s", in, got, want)
 		}
+	}
+}
+
+// muster #567: a unit that lost LimitLoadToSessionType=Background cannot be
+// bootstrapped into user/<uid> from any shell (launchd answers with an I/O error), so it
+// stays in gui/<uid>. restore writes the key back, and only that.
+func TestWithBackgroundLimit(t *testing.T) {
+	const head = "<?xml version=\"1.0\"?>\n<plist version=\"1.0\">\n<dict>\n\t<key>Label</key>\n\t<string>x</string>\n"
+	const tail = "\t<key>RunAtLoad</key>\n\t<true/>\n</dict>\n</plist>\n"
+	limit := func(v string) string { return "\t<key>LimitLoadToSessionType</key>\n\t<string>" + v + "</string>\n" }
+	for name, tc := range map[string]struct {
+		in, want string
+		changed  bool
+	}{
+		"missing: added before the end of the dict": {head + tail, head + tail[:0] + "\t<key>RunAtLoad</key>\n\t<true/>\n" + limit("Background") + "</dict>\n</plist>\n", true},
+		"wrong value: replaced":                     {head + limit("Aqua") + tail, head + limit("Background") + tail, true},
+		"present: untouched":                        {head + limit("Background") + tail, head + limit("Background") + tail, false},
+		"no dict to place it in: untouched":         {"not a plist", "not a plist", false},
+		"another shape: untouched":                  {head + "\t<key>LimitLoadToSessionType</key>\n\t<array/>\n" + tail, head + "\t<key>LimitLoadToSessionType</key>\n\t<array/>\n" + tail, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, changed := withBackgroundLimit(tc.in)
+			if got != tc.want || changed != tc.changed {
+				t.Errorf("changed=%v want %v\n got: %q\nwant: %q", changed, tc.changed, got, tc.want)
+			}
+		})
+	}
+	if unitLimitsToBackground(head+tail) || unitLimitsToBackground(head+limit("Aqua")+tail) || !unitLimitsToBackground(head+limit("Background")+tail) {
+		t.Error("unitLimitsToBackground misreads the key")
+	}
+	// What install writes is what the check accepts.
+	f := newSvcFixture(t, "darwin")
+	if !unitLimitsToBackground(renderLaunchdPlist(f.p, svcSettings{Machine: "m", Addr: "127.0.0.1:1", Tmux: "/x/tmux"})) {
+		t.Error("the unit install writes does not pass its own check")
+	}
+}
+
+// stripLimit takes the key out of the installed unit, the way the incident's rewrite did.
+func stripLimit(t *testing.T, path string) string {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := strings.Replace(string(raw), unitLimitLine, "", 1)
+	if text == string(raw) {
+		t.Fatal("the unit has no limit line to strip")
+	}
+	if err := os.WriteFile(path, []byte(text), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return text
+}
+
+// restore from a unit with no key: it writes the key back before it loads, nothing
+// else in the unit moves, and the move out of gui/<uid> then goes through.
+func TestRestorePutsTheBackgroundLimitBack(t *testing.T) {
+	f := newSvcFixture(t, "darwin")
+	if code := f.install(t); code != 0 {
+		t.Fatalf("install: %d\n%s%s", code, f.out, f.errb)
+	}
+	stripped := stripLimit(t, f.p.Unit)
+	f.mgr.loaded, f.mgr.active, f.mgr.guiLoaded = false, false, true
+	f.mgr.reset()
+	if code := f.run(t, "restore"); code != 0 {
+		t.Fatalf("restore: %d\n%s%s", code, f.out, f.errb)
+	}
+	got, _ := os.ReadFile(f.p.Unit)
+	want, changed := withBackgroundLimit(stripped)
+	if string(got) != want || !changed || !unitLimitsToBackground(string(got)) {
+		t.Errorf("the unit after restore:\n%s", got)
+	}
+	if !strings.Contains(f.out.String(), "unit") || !strings.Contains(f.out.String(), "LimitLoadToSessionType=Background") {
+		t.Errorf("restore did not say it:\n%s", f.out)
+	}
+	if f.mgr.guiLoaded || !f.mgr.loaded {
+		t.Errorf("the unit was not moved: gui=%v loaded=%v", f.mgr.guiLoaded, f.mgr.loaded)
+	}
+	// With the key already there restore writes no file, as before.
+	f.mgr.reset()
+	before, _ := os.ReadFile(f.p.Unit)
+	if code := f.run(t, "restore"); code != 0 {
+		t.Fatalf("second restore: %d\n%s%s", code, f.out, f.errb)
+	}
+	if after, _ := os.ReadFile(f.p.Unit); string(after) != string(before) || strings.Contains(f.out.String(), "LimitLoadToSessionType") {
+		t.Errorf("a unit with the key was written:\n%s", f.out)
+	}
+}
+
+// install rewrites the whole unit, so a unit that lost the key comes back with it.
+func TestInstallRewritesAUnitThatLostTheBackgroundLimit(t *testing.T) {
+	f := newSvcFixture(t, "darwin")
+	if code := f.install(t); code != 0 {
+		t.Fatalf("install: %d\n%s%s", code, f.out, f.errb)
+	}
+	stripLimit(t, f.p.Unit)
+	if code := f.install(t); code != 0 {
+		t.Fatalf("install: %d\n%s%s", code, f.out, f.errb)
+	}
+	if raw, _ := os.ReadFile(f.p.Unit); !unitLimitsToBackground(string(raw)) {
+		t.Errorf("the unit still lacks the key:\n%s", raw)
+	}
+}
+
+// A refused bootstrap names the missing key as the cause: it is the one reason a person
+// would not guess from "Input/output error".
+func TestARefusedBootstrapNamesAMissingBackgroundLimit(t *testing.T) {
+	f := newSvcFixture(t, "darwin")
+	if code := f.install(t); code != 0 {
+		t.Fatalf("install: %d\n%s%s", code, f.out, f.errb)
+	}
+	f.mgr.loaded, f.mgr.active = false, false
+	f.mgr.failOn = "launchctl bootstrap user/"
+	err := f.env.load(context.Background(), f.p)
+	if err == nil || strings.Contains(err.Error(), "LimitLoadToSessionType") {
+		t.Fatalf("with the key present: %v", err)
+	}
+	stripLimit(t, f.p.Unit)
+	err = f.env.load(context.Background(), f.p)
+	if err == nil || !strings.Contains(err.Error(), "LimitLoadToSessionType=Background") || !strings.Contains(err.Error(), "muster service restore") {
+		t.Errorf("with the key missing: %v", err)
+	}
+}
+
+func TestStatusFlagsAUnitWithNoBackgroundLimit(t *testing.T) {
+	f := newSvcFixture(t, "darwin")
+	if code := f.install(t); code != 0 {
+		t.Fatalf("install: %d\n%s%s", code, f.out, f.errb)
+	}
+	f.run(t, "status")
+	if !strings.Contains(f.out.String(), "limit     ok") {
+		t.Errorf("status with the key:\n%s", f.out)
+	}
+	stripLimit(t, f.p.Unit)
+	if code := f.run(t, "status"); code != 1 || !strings.Contains(f.out.String(), "limit     NOT OK") || !strings.Contains(f.out.String(), "LimitLoadToSessionType=Background") {
+		t.Errorf("status without it: exit %d\n%s", code, f.out)
+	}
+}
+
+func TestServiceUnitRow(t *testing.T) {
+	for name, tc := range map[string]struct {
+		u    unitLimit
+		want rowStatus
+	}{
+		"no unit is a skip, so the row exists on every macOS host": {unitLimit{}, statusSkip},
+		"the key is there":                       {unitLimit{Present: true, Limited: true}, statusPass},
+		"the key is gone: a fail naming the fix": {unitLimit{Present: true}, statusFail},
+	} {
+		t.Run(name, func(t *testing.T) {
+			row := judgeServiceUnit(tc.u)
+			if row.ID != "service.unit" || row.Status != tc.want {
+				t.Errorf("row %+v, want %s", row, tc.want)
+			}
+			if tc.want == statusFail && !strings.Contains(row.Summary+row.Detail, "muster service restore") {
+				t.Errorf("a fail must name the fix: %+v", row)
+			}
+		})
+	}
+	old := doctorServiceUnit
+	defer func() { doctorServiceUnit = old }()
+	doctorServiceUnit = func() (unitLimit, bool) { return unitLimit{Present: true}, true }
+	if row := rowByID(t, runChecks(context.Background(), testDoctorEnv(nil)), "service.unit"); row.Status != statusFail {
+		t.Errorf("through runChecks: %+v", row)
+	}
+	doctorServiceUnit = func() (unitLimit, bool) { return unitLimit{}, false }
+	for _, r := range runChecks(context.Background(), testDoctorEnv(nil)) {
+		if r.ID == "service.unit" {
+			t.Errorf("a host with no launchd got the row: %+v", r)
+		}
+	}
+}
+
+// Install is the command that moves the copy, so the doctor it runs first must not
+// stop it on the row that fails for a copy in gui/<uid> (muster #567).
+func TestInstallRunsDoctorWithTheServiceDomainRowSkippedOnMacOnly(t *testing.T) {
+	for goos, want := range map[string]bool{"darwin": true, "linux": false} {
+		f := newSvcFixture(t, goos)
+		if code := f.install(t); code != 0 {
+			t.Fatalf("%s install: %d\n%s%s", goos, code, f.out, f.errb)
+		}
+		got := strings.Contains(strings.Join(f.mgr.doctorArgs, " "), "--skip=service.domain")
+		if got != want {
+			t.Errorf("%s: doctor args %v, skip=%v want %v", goos, f.mgr.doctorArgs, got, want)
+		}
+	}
+}
+
+// The refusal for a copy that cannot be moved used to come from the load, after the
+// binary was replaced; the copy's own restart then ran the new build in the desktop
+// context. It is found first now.
+func TestAnUnmovableGuiCopyIsRefusedBeforeTheBinaryIsReplaced(t *testing.T) {
+	f := newSvcFixture(t, "darwin")
+	if code := f.install(t); code != 0 {
+		t.Fatalf("install: %d\n%s%s", code, f.out, f.errb)
+	}
+	f.mgr.loaded, f.mgr.active, f.mgr.guiLoaded, f.mgr.guiLeaves = false, false, true, true
+	installed, _ := os.ReadFile(f.p.Bin)
+	if err := os.WriteFile(f.exe, []byte("binary v2"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if code := f.install(t); code != svcExitNothingChanged {
+		t.Fatalf("install: %d\n%s%s", code, f.out, f.errb)
+	}
+	if got, _ := os.ReadFile(f.p.Bin); string(got) != string(installed) {
+		t.Errorf("the installed binary was replaced: %q", got)
+	}
+}
+
+// probeTmuxServer says "absent" only for the multiplexer's own "no server" answer,
+// and always names the server (-L), so it can never land on the one the caller sits in.
+func TestProbeTmuxServer(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the stand-in multiplexer is a shell script, and only macOS and Linux have a session server to ask")
+	}
+	script := func(body string) string {
+		p := filepath.Join(t.TempDir(), "tmux")
+		if err := os.WriteFile(p, []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	args := filepath.Join(t.TempDir(), "args")
+	for name, tc := range map[string]struct {
+		body string
+		want serverState
+	}{
+		"it answers":                   {`echo "$@" >` + args + `; echo '$0'`, serverRunning},
+		"no server":                    {`echo "no server running on /tmp/tmux-1/muster-ab" >&2; exit 1`, serverAbsent},
+		"no socket":                    {`echo "error connecting to /tmp/tmux-1/x (No such file or directory)" >&2; exit 1`, serverAbsent},
+		"any other failure is unknown": {`echo "server exited unexpectedly" >&2; exit 1`, serverUnknown},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got := probeTmuxServer(script(tc.body), "muster-ab"); got != tc.want {
+				t.Errorf("got %v, want %v", got, tc.want)
+			}
+		})
+	}
+	if b, _ := os.ReadFile(args); !strings.HasPrefix(string(b), "-L muster-ab list-sessions") {
+		t.Errorf("the probe did not name the server first: %q", b)
+	}
+	if got := probeTmuxServer("", "muster-ab"); got != serverUnknown {
+		t.Errorf("no binary: %v", got)
+	}
+	if got := probeTmuxServer(filepath.Join(t.TempDir(), "missing"), "x"); got != serverUnknown {
+		t.Errorf("a binary that cannot run: %v", got)
+	}
+}
+
+// A doctor run from a shell has none of the unit's variables; the server it asks
+// about is the one the installed unit names, not a default that was never used.
+func TestSessionServerComesFromTheUnitWhenTheShellHasNone(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	p, err := svcLayout(hostOS(), home)
+	if err != nil {
+		t.Skip(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(p.Unit), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	unit := renderSystemdUnit(p, svcSettings{Machine: "m", Addr: "127.0.0.1:1", Tmux: "/opt/x/tmux"})
+	if hostOS() == "darwin" {
+		unit = renderLaunchdPlist(p, svcSettings{Machine: "m", Addr: "127.0.0.1:1", Tmux: "/opt/x/tmux"})
+	}
+	if err := os.WriteFile(p.Unit, []byte(unit), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	none := func(string) string { return "" }
+	bin, name := sessionServerOf(none)
+	if bin != "/opt/x/tmux" || name != tmuxServerName(p.StateDir, "") {
+		t.Errorf("from the unit: bin %q name %q (want /opt/x/tmux, %q)", bin, name, tmuxServerName(p.StateDir, ""))
+	}
+	// What the environment sets wins.
+	env := map[string]string{"FLEET_TMUX_BIN": "/e/tmux", "FLEET_STATE_DIR": "/e/state", "FLEET_TMUX_SERVER": "mine"}
+	if bin, name := sessionServerOf(func(k string) string { return env[k] }); bin != "/e/tmux" || name != "mine" {
+		t.Errorf("from the environment: bin %q name %q", bin, name)
 	}
 }
