@@ -580,7 +580,7 @@ this machine asks no peer at all. A machine this read cannot reach is `404`
 
 `detail=summary` is the lean list: no `evidence` sentences and no `attach`
 argv, every other field as in the full row (`detail=full`, the default). Measured
-on a live list, that is roughly a third off the body; `state.usage`,
+on a live list, that is about 40% off the body; `state.usage`,
 `state.sandbox` and the conversation, identity and delivery records are the
 weight that remains, and `GET …/sessions/{id}` keeps the whole record. The two
 shapes have their own `ETag`.
