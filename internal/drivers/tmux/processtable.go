@@ -46,6 +46,29 @@ import (
 // old is retaken when it lacks a live pane's root. The minimum age is what keeps
 // that rule bounded: the worst case is one read a second, not one per call.
 //
+// # A runtime that has not started yet (muster #573)
+//
+// A session this service just created has, for its first moments, a login shell
+// as its pane's root: the shell runs the user's startup files, then replaces
+// itself with the runtime (`exec`), and only then is there a process whose
+// command line carries `--agent`. A snapshot taken in that window contains the
+// root, so the rule above does not retake it, and it answers "no agent" for the
+// whole of procTableTTL even though the runtime may have started a moment after
+// the read. Measured: a create with `--agent x` listed `agent:x` only when the
+// five-second snapshot expired, however fast the runtime started.
+//
+// So a root that is AWAITING its agent — young, created here with an agent
+// requested, and showing none in this snapshot — makes the snapshot retakable
+// once it is procTableMinAge old, exactly as a missing root does. The set is
+// narrow on purpose: a session started without an agent, a session older than
+// startingWindow, and one whose create record has expired never ask, so a
+// machine of such sessions still costs one read per procTableTTL.
+//
+// What this does not do: it never reports a value before the runtime has one.
+// The login shell's own arguments name the runtime it is about to start, and
+// they are not read — an agent is what a process IS running, not what is about
+// to be (#301, #84).
+//
 // # A failed read
 //
 // A read that failed is remembered for procTableErrTTL, long enough that a burst
@@ -87,6 +110,21 @@ func indexProcessTable(table []processRow) *procIndex {
 	return idx
 }
 
+// stillAwaiting reports whether some root that is waiting for its agent
+// (processAgents' awaiting set) still shows none in this snapshot.
+func (x *procIndex) stillAwaiting(awaiting map[string]int) bool {
+	if len(awaiting) == 0 {
+		return false
+	}
+	got := agentsFromIndex(x, awaiting)
+	for session := range awaiting {
+		if _, ok := got[session]; !ok {
+			return true
+		}
+	}
+	return false
+}
+
 // lacksAny reports whether some root pid is not in the snapshot.
 func (x *procIndex) lacksAny(roots map[string]int) bool {
 	for _, pid := range roots {
@@ -109,9 +147,10 @@ type procTableCache struct {
 }
 
 // processTable returns the machine's process table for a listing whose live
-// panes have these root pids. See the file comment for when a held snapshot is
+// panes have these root pids, and of which `awaiting` are still waiting for
+// their agent to show. See the file comment for when a held snapshot is
 // reused and when it is retaken.
-func (d *Driver) processTable(ctx context.Context, roots map[string]int) (*procIndex, error) {
+func (d *Driver) processTable(ctx context.Context, roots, awaiting map[string]int) (*procIndex, error) {
 	c := &d.procTable
 	for {
 		c.mu.Lock()
@@ -124,7 +163,7 @@ func (d *Driver) processTable(ctx context.Context, roots map[string]int) (*procI
 					c.mu.Unlock()
 					return nil, err
 				}
-			case age >= 0 && age < procTableTTL && !(age >= procTableMinAge && c.idx.lacksAny(roots)):
+			case age >= 0 && age < procTableTTL && !(age >= procTableMinAge && (c.idx.lacksAny(roots) || c.idx.stillAwaiting(awaiting))):
 				idx := c.idx
 				c.mu.Unlock()
 				return idx, nil
