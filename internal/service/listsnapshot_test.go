@@ -700,7 +700,7 @@ func TestListSnapshot_FilterIsPartOfTheKey(t *testing.T) {
 	// The key is the parsed filter: label order and parameters the list does not
 	// read neither split nor merge anything.
 	a := listGet(t, rig.srv, "?scope=local&label=a:1&label=b:2", nil)
-	b := listGet(t, rig.srv, "?scope=local&label=b:2&label=a:1&machine=x&runtime=y", nil)
+	b := listGet(t, rig.srv, "?scope=local&label=b:2&label=a:1&runtime=y", nil)
 	if a.etag() == "" || a.etag() != b.etag() {
 		t.Fatalf("the same labels in another order and extra parameters: %q / %q", a.etag(), b.etag())
 	}
@@ -711,14 +711,14 @@ func TestListSnapshot_FilterIsPartOfTheKey(t *testing.T) {
 
 func TestListKey_IsUnambiguous(t *testing.T) {
 	// Length-prefixed fields: two different filters cannot spell the same key.
-	a := newListKey(ScopeLocal, driver.ListFilter{CwdPrefix: "ab", Agent: "c"})
-	b := newListKey(ScopeLocal, driver.ListFilter{CwdPrefix: "a", Agent: "bc"})
-	c := newListKey(ScopeLocal, driver.ListFilter{Labels: map[string]string{"a": "b|1:c"}})
-	d := newListKey(ScopeLocal, driver.ListFilter{Labels: map[string]string{"a": "b", "1": "c"}})
+	a := newListKey(ScopeLocal, driver.ListFilter{CwdPrefix: "ab", Agent: "c"}, DetailFull)
+	b := newListKey(ScopeLocal, driver.ListFilter{CwdPrefix: "a", Agent: "bc"}, DetailFull)
+	c := newListKey(ScopeLocal, driver.ListFilter{Labels: map[string]string{"a": "b|1:c"}}, DetailFull)
+	d := newListKey(ScopeLocal, driver.ListFilter{Labels: map[string]string{"a": "b", "1": "c"}}, DetailFull)
 	if a == b || c == d || a == c {
 		t.Fatalf("colliding keys: %q %q %q %q", a, b, c, d)
 	}
-	if newListKey(ScopeLocal, driver.ListFilter{}) == newListKey(ScopeFleet, driver.ListFilter{}) {
+	if newListKey(ScopeLocal, driver.ListFilter{}, DetailFull) == newListKey(ScopeFleet, driver.ListFilter{}, DetailFull) {
 		t.Fatal("scope is not part of the key")
 	}
 }

@@ -85,15 +85,19 @@ type listRevision struct {
 	gen     uint64 // the service's own writes and registrations
 }
 
-// listKey identifies one question: the effective scope and the parsed filter.
-// It is built from the PARSED filter, never the raw query, so a parameter the
-// list does not read cannot split the cache.
+// listKey identifies one question: the effective scope, the parsed filter and
+// how much of each row is asked for. It is built from the PARSED filter, never
+// the raw query, so a parameter the list does not read cannot split the cache —
+// and one it does read (`machine`, `detail`; muster #574) must, or a lean body
+// would be served to a caller that asked for the full one.
 type listKey string
 
-func newListKey(scope Scope, f driver.ListFilter) listKey {
+func newListKey(scope Scope, f driver.ListFilter, detail listDetail) listKey {
 	var b strings.Builder
 	field := func(v string) { fmt.Fprintf(&b, "%d:%s|", len(v), v) }
 	field(string(scope))
+	field(string(f.Machine))
+	field(string(detail))
 	field(string(f.Status))
 	field(string(f.Agent))
 	field(f.CwdPrefix)
@@ -344,9 +348,14 @@ func (s *Service) listRevisionNow() (rev listRevision, peers int, covered bool) 
 // listFromSnapshot answers a list read from the snapshot when it may, and
 // reports (nil, nil) when it may not — the caller then does exactly what it did
 // before this existed. ifNoneMatch is the request's If-None-Match, joined.
-func (s *Service) listFromSnapshot(ctx context.Context, req fleet.Request, scope Scope, filter driver.ListFilter, deadline time.Duration, ifNoneMatch string) (*listServed, error) {
+func (s *Service) listFromSnapshot(ctx context.Context, req fleet.Request, scope Scope, filter driver.ListFilter, detail listDetail, deadline time.Duration, ifNoneMatch string) (*listServed, error) {
 	c := s.lists
 	rev, peers, covered := s.listRevisionNow()
+	// A fleet read that names this machine reads no peer (muster #574): it is
+	// the local question, and may be kept like one.
+	if scope == ScopeFleet && filter.Machine == s.self {
+		scope = ScopeLocal
+	}
 	if !covered || (scope == ScopeFleet && peers > 0) {
 		c.bypassed.Add(1)
 		return nil, nil
@@ -354,7 +363,7 @@ func (s *Service) listFromSnapshot(ctx context.Context, req fleet.Request, scope
 	if scope == ScopeFleet {
 		scope = ScopeLocal // no peer configured: the same question, the same answer
 	}
-	key := newListKey(scope, filter)
+	key := newListKey(scope, filter, detail)
 
 	if e := c.get(key, rev); e != nil {
 		c.served.Add(1)
@@ -389,7 +398,7 @@ func (s *Service) listFromSnapshot(ctx context.Context, req fleet.Request, scope
 			return servedFrom(e, ifNoneMatch), nil
 		}
 	}
-	entry, storable, err := s.buildListEntry(ctx, req, scope, filter, deadline, rev, key)
+	entry, storable, err := s.buildListEntry(ctx, req, scope, filter, detail, deadline, rev, key)
 	if err != nil {
 		return nil, err
 	}
@@ -403,7 +412,7 @@ func (s *Service) listFromSnapshot(ctx context.Context, req fleet.Request, scope
 // every driver that was asked answered ok is given a validator and kept: a
 // degraded read is a statement about a moment, not about the fleet, and nothing
 // the revision tracks would ever correct it.
-func (s *Service) buildListEntry(ctx context.Context, req fleet.Request, scope Scope, filter driver.ListFilter, deadline time.Duration, rev listRevision, key listKey) (*listEntry, bool, error) {
+func (s *Service) buildListEntry(ctx context.Context, req fleet.Request, scope Scope, filter driver.ListFilter, detail listDetail, deadline time.Duration, rev listRevision, key listKey) (*listEntry, bool, error) {
 	c := s.lists
 	c.built.Add(1)
 	col, driversOK, err := s.listSessions(ctx, req, scope, filter, deadline)
@@ -413,11 +422,11 @@ func (s *Service) buildListEntry(ctx context.Context, req fleet.Request, scope S
 	// The lane was covering when rev was captured, so the cursor in rev IS a
 	// resume point (the same fact FeedPosition reports as `resumable`).
 	col = col.WithFeed(rev.cursor, s.epoch)
-	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(col); err != nil {
+	body, err := encodeList(col, detail)
+	if err != nil {
 		return nil, false, err
 	}
-	entry := &listEntry{rev: rev, key: key, body: buf.Bytes(), builtAt: c.clock()}
+	entry := &listEntry{rev: rev, key: key, body: body, builtAt: c.clock()}
 	if !driversOK {
 		return entry, false, nil
 	}
@@ -447,4 +456,21 @@ func writeListServed(w http.ResponseWriter, sv *listServed) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(sv.body)
+}
+
+// encodeList is the one place a list answer becomes bytes, so the cached read
+// and the uncached one cannot disagree about what a detail level leaves out.
+func encodeList(col fleet.Collection[fleet.Session], detail listDetail) ([]byte, error) {
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(col); err != nil {
+		return nil, err
+	}
+	if detail != DetailSummary {
+		return buf.Bytes(), nil
+	}
+	lean, err := leanBody(buf.Bytes())
+	if err != nil {
+		return nil, err
+	}
+	return append(lean, '\n'), nil
 }

@@ -198,7 +198,7 @@ func (s *Service) engineStats(ctx context.Context, req fleet.Request) *engineSta
 }
 
 func (s *Service) localListBody(ctx context.Context, req fleet.Request) ([]byte, error) {
-	served, err := s.listFromSnapshot(ctx, req, ScopeLocal, driver.ListFilter{}, 0, "")
+	served, err := s.listFromSnapshot(ctx, req, ScopeLocal, driver.ListFilter{}, DetailFull, 0, "")
 	if err == nil && served != nil && !served.notModified {
 		return served.body, nil
 	}
