@@ -3635,7 +3635,7 @@ resumption needs no client code. The server honours that header when no
 | Event | Payload |
 |---|---|
 | `session.created` | full session |
-| `session.state` | ref + `SessionState` — fired on any **material** change, not only a change of `status` |
+| `session.state` | ref + `SessionState` — fired on any **material** change, not only a change of `status`. It is also fired when a session's `agent` is first observed or changes (muster #573) even though nothing in `state` moved: the runtime shows its `--agent` only once it is running, some moments after the session appears. That frame (and a state frame sent at the same moment) adds `agent` and `pins`, the same values as the session's own fields; they are **absent, never empty, on every other frame** — absent means "not stated here", not "none" |
 | `session.closed` | ref + final state, plus `finalUsage` (muster #485) when the driver read a figure: the same object as a closed record's `usage`, so a consumer summing spend off the feed does not wait for a listing. It is a separate key from `state.usage` on purpose — that block is a live sample, this is the last word — and is absent, never zero, when nothing was read |
 | `session.renamed` | `{ "machine", "from", "to", "startedAt"?, "corroboration" }` — a session's **id** changed (session-abstraction.md §3's `rename`); a subscriber filtering by id must re-key on `to` or it silently stops matching a session that is still alive |
 | `session.labels` | `{ "ref", "startedAt"?, "labels" }` — a session's labels changed, or a create carried some; `labels` is the **whole** map after the change, never the patch (muster #153). A driver's own `session.created` can be observed before a create's labels are stored and carry `{}`; this event is the guarantee |

@@ -1457,3 +1457,63 @@ func TestBackstopArmsNothingWhenEverySessionHasAClient(t *testing.T) {
 		t.Errorf("a fleet with a client per session made %d multiplexer calls with no notification", after-before)
 	}
 }
+
+// muster #573: a session created with an agent lists none until its runtime
+// has replaced the login shell, and nothing the multiplexer notifies about
+// marks that moment. A client that listed once and follows the feed must be
+// told, with no notification anywhere: the session is re-read on the follow-up
+// schedule while it waits, and the observed agent goes out on a session.state
+// frame of its own — the state beside it does not move.
+func TestSubscribeAnnouncesAnAgentObservedAfterTheSessionAppeared(t *testing.T) {
+	var (
+		mu    sync.Mutex
+		clock = time.Unix(1785760000, 0)
+		table = "100 1 100 100 /bin/zsh -lic exec-the-runtime muster claude --agent x\n"
+	)
+	f := &fakeMux{
+		sessions: []fakeSession{{name: "a", paneID: "%1", cwd: "/w", pid: 100, created: 1785759990, title: "2_1_220"}},
+		captures: map[string]string{"%1": idleFixtureFor("a")},
+	}
+	r := &ctlRegistry{}
+	d := New("testbox",
+		withExec(f.exec),
+		withCtlDialer(r.dial),
+		withNonce(func() string { return testNonce }),
+		withClock(func() time.Time { mu.Lock(); defer mu.Unlock(); return clock }),
+		withPSExec(func(context.Context, string, ...string) ([]byte, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			return []byte(table), nil
+		}),
+		WithProcessAgent(),
+		withSettleDelays(20*time.Millisecond, 20*time.Millisecond, 20*time.Millisecond, 20*time.Millisecond),
+	)
+	d.createRecords = map[string]createRecord{"a": {Cwd: "/w", At: time.Unix(1785759990, 0), Agent: "x"}}
+
+	s, err := d.Subscribe(context.Background(), testCaller, driver.SubscribeFilter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	// The runtime takes over the pane: no notification, only the process table.
+	mu.Lock()
+	clock = clock.Add(2 * time.Second)
+	table = "100 1 100 100 claude --agent x\n"
+	mu.Unlock()
+
+	ev, ok := nextWithin(t, s, 3*time.Second)
+	if !ok {
+		t.Fatal("no frame when only the agent appeared")
+	}
+	p, isState := ev.Payload.(fleet.SessionStatePayload)
+	if ev.Kind != fleet.EventSessionState || !isState || p.Ref.ID != "a" {
+		t.Fatalf("want session.state for a, got %q %+v", ev.Kind, ev.Payload)
+	}
+	if p.Agent != "x" {
+		t.Errorf("agent on the frame = %q, want x", p.Agent)
+	}
+	if p.Pins == nil || p.Pins.Agent == nil || p.Pins.Agent.Source != fleet.PinObserved {
+		t.Errorf("the frame must carry the pin resolved as observed, got %+v", p.Pins)
+	}
+}

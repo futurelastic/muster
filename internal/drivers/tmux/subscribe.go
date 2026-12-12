@@ -184,6 +184,19 @@ var defaultSettleDelays = []time.Duration{
 // rather than the load.
 const defaultBackstopInterval = 10 * time.Second
 
+// sessionSettled is settled for a whole session: its state has finished its
+// startup AND an agent it was created with has been observed (muster #573).
+// The agent shows up some moments after the session does, when the login shell
+// has become the runtime, and nothing the multiplexer notifies about marks it —
+// so a session still waiting for it is re-read on the same bounded schedule a
+// session still starting is, instead of waiting for an unrelated notification.
+func sessionSettled(s fleet.Session) bool {
+	if s.Agent == "" && s.Pins != nil && s.Pins.Agent != nil {
+		return false
+	}
+	return settled(s.State)
+}
+
 // settled reports whether a state has finished its startup: a status the
 // driver could actually read, and a control channel that is not mid-handshake
 // (connecting, or up without the bridge id a viewer is opened with). A nil or
@@ -811,7 +824,7 @@ func (s *eventStream) run(ctx context.Context, trigger <-chan struct{}, known ma
 		})
 	}
 	for id, sess := range known {
-		if !settled(sess.State) {
+		if !sessionSettled(sess) {
 			settling[id] = 0
 		}
 	}
@@ -951,7 +964,7 @@ func (s *eventStream) run(ctx context.Context, trigger <-chan struct{}, known ma
 					Payload: sess,
 				})
 				s.attachContent(ctx, sess)
-				if !settled(sess.State) {
+				if !sessionSettled(sess) {
 					settling[sess.ID] = 0
 				}
 			case sess.State.MateriallyDiffers(prev.State):
@@ -966,7 +979,19 @@ func (s *eventStream) run(ctx context.Context, trigger <-chan struct{}, known ma
 				s.emit(ctx, fleet.Event{
 					Machine: s.d.machine,
 					Kind:    fleet.EventSessionState,
-					Payload: fleet.SessionStatePayload{Ref: sess.SessionRef, State: sess.State},
+					Payload: fleet.SessionStatePayload{Ref: sess.SessionRef, State: sess.State,
+						Agent: agentIfChanged(sess, prev), Pins: pinsIfAgentChanged(sess, prev)},
+				})
+			case sess.Agent != "" && sess.Agent != prev.Agent:
+				// muster #573: the agent was observed (or changed) while nothing in
+				// the state moved. Said on its own frame, or a client that listed
+				// before the runtime started would hold "no agent" until the next
+				// state change.
+				s.emit(ctx, fleet.Event{
+					Machine: s.d.machine,
+					Kind:    fleet.EventSessionState,
+					Payload: fleet.SessionStatePayload{Ref: sess.SessionRef, State: sess.State,
+						Agent: sess.Agent, Pins: sess.Pins},
 				})
 			}
 			// A content client that died on its own leaves a mark (#172), and
@@ -987,7 +1012,7 @@ func (s *eventStream) run(ctx context.Context, trigger <-chan struct{}, known ma
 			// before the record growth that came with it.
 			s.noteRecord(ctx, sess, !had)
 			known[sess.ID] = sess
-			if settled(sess.State) {
+			if sessionSettled(sess) {
 				delete(settling, sess.ID)
 			}
 		}
@@ -1019,6 +1044,24 @@ func (s *eventStream) run(ctx context.Context, trigger <-chan struct{}, known ma
 		}
 		rearm()
 	}
+}
+
+// agentIfChanged is the agent a state frame should carry: the new one when it
+// was observed or changed since the previous read, otherwise nothing (absent is
+// "not stated", see fleet.SessionStatePayload).
+func agentIfChanged(cur, prev fleet.Session) fleet.AgentId {
+	if cur.Agent != "" && cur.Agent != prev.Agent {
+		return cur.Agent
+	}
+	return ""
+}
+
+// pinsIfAgentChanged is the pin outcomes to send with an agent that changed.
+func pinsIfAgentChanged(cur, prev fleet.Session) *fleet.PinOutcome {
+	if agentIfChanged(cur, prev) == "" {
+		return nil
+	}
+	return cur.Pins
 }
 
 // backstopEvery is the quiet interval after which the stream runs a pass on its
