@@ -571,7 +571,19 @@ are open sets: compare strings, and ignore a value you do not know.
 
 ### `GET /v1/sessions`
 
-Filters: `status`, `agent`, `cwdPrefix`, `label`, and `scope`.
+Filters: `status`, `agent`, `cwdPrefix`, `label`, `machine`, and `scope`.
+
+`machine=<name>` keeps one machine's sessions **and does not read the others**:
+a peer you did not name is not asked, so it is not in `sources` either. Naming
+this machine asks no peer at all. A machine this read cannot reach is `404`
+(including a peer under `scope=local`).
+
+`detail=summary` is the lean list: no `evidence` sentences and no `attach`
+argv, every other field as in the full row (`detail=full`, the default). Measured
+on a live list, that is roughly a third off the body; `state.usage`,
+`state.sandbox` and the conversation, identity and delivery records are the
+weight that remains, and `GET …/sessions/{id}` keeps the whole record. The two
+shapes have their own `ETag`.
 
 `label=key:value` keeps sessions carrying that exact pair; repeat it and every
 pair must match. It is the answer to "is any machine already working on X" —
@@ -2548,7 +2560,8 @@ Two transports, one feed.
   Returns a batch, not one event per poll.
 
 Filters on both: `session` (repeatable — name the ones you care about),
-`cwdPrefix`, `scope`.
+`cwdPrefix`, `machine`, `scope`. `machine=<name>` keeps that machine's frames
+and subscribes to no peer that nobody named.
 
 **Kinds:** `session.created`, `session.state`, `session.closed`,
 `session.renamed`, `session.labels`, `session.record`, `source.status`, `machine.quota`,

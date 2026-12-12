@@ -970,7 +970,7 @@ repeats none of them.
 ### 3.2 Sessions
 
 ```
-GET /v1/sessions?scope=fleet|local&machine=&status=&agent=&cwdPrefix=&label=key:value
+GET /v1/sessions?scope=fleet|local&machine=&status=&agent=&cwdPrefix=&label=key:value&detail=summary|full
 → 200 Collection<Session>
 ```
 
@@ -1015,6 +1015,29 @@ does not have. That runtime is on `GET /v1/runtimes` and `GET /v1/health` with
 its cause. With no registered driver at all, the service's own `ok` source
 (*"nothing here"*) is withheld while a runtime is pending: the one source is
 the degraded one.
+
+**`machine=` keeps only the sessions of that machine, and reads no other**
+(muster #574). It names this machine or, for a fleet read, one of its
+configured peers; naming a machine the read cannot reach — one nobody
+configured, or a peer under `scope=local`, which never reads one — is `404
+not_found`, as it is on a path (§3.3). The point is the read it saves, not the
+rows it hides: a machine that was not named is not asked, so it contributes no
+source to `sources` and the answer's `complete` says nothing about it. A
+fleet read naming this machine therefore asks no peer at all. It composes with
+the other filters by AND. An empty `machine` narrows nothing.
+
+**`detail=summary` leaves out what a list that is only drawn does not use**
+(muster #574): every `evidence` sentence, wherever a row carries one (the
+state's, and each record's — a pin, an identity assertion, a delivery lane, a
+resume outcome, …), and `attach`, whose two argv arrays are repeated per
+session. Every other field of the row, and the envelope, are as in the full
+answer; a `label` keyed `evidence` is the caller's and stays. `detail=full`, or
+no `detail`, is the whole row — the default, so a client that reads `evidence`
+or `attach` from the list is not broken by this existing. The single-session
+read (§3.3) is always the whole record. The two shapes have their own
+validators (below). Any other value is `400 invalid`. A client that needs less
+than this still pays for the rest of a row: `state.usage`, `state.sandbox` and
+the conversation, identity and delivery records are the largest of what stays.
 
 **`label=key:value` keeps only sessions carrying that pair** (muster
 #153). Repeatable, and every pair must match; exact on key and value; the split
@@ -1081,7 +1104,8 @@ GET /v1/sessions?...                          If-None-Match: "<validator>"
 A response MAY carry a strong `ETag`. It is opaque — send it back, do not read
 it — and it names one built answer to one question: the scope and the filter are
 part of it, so a request with another `status`, `agent`, `cwdPrefix` or `label`
-set has another validator, and one question's validator never matches another's.
+set has another validator — as has one with another `machine` or `detail` — and
+one question's validator never matches another's.
 A request whose `If-None-Match` names the **current** validator is answered `304
 Not Modified` with the `ETag` and no body, and the service does not enumerate
 its drivers to say so. The header may be a list (`"a", "b"`), `*` matches any
@@ -3580,7 +3604,7 @@ remains the answer only when no runtime holds the id and one could not be asked.
 ## 4. Events
 
 ```
-GET /v1/events?cursor=<last-seen>&epoch=<last-seen>&session=&cwdPrefix=
+GET /v1/events?cursor=<last-seen>&epoch=<last-seen>&session=&cwdPrefix=&machine=
 Accept: text/event-stream
 ```
 
@@ -3589,7 +3613,17 @@ compose with AND. Naming is not sugar over `cwdPrefix`: a substrate may charge
 per watched session, in which case a caller that can only describe what it
 wants pays for every match (§5.5).
 
-Both selectors apply to every frame that is about one session —
+`machine` keeps only the frames of that machine (muster #574): it names this
+machine or a configured peer, and anything else is `404 not_found`, exactly as
+for `GET /v1/sessions`. A frame with no machine of its own is this machine's. It
+applies to every frame but `control.resync` — a `source.status`, `machine.quota`
+or `machine.account` frame is about a machine, and is kept or dropped on it. It
+is also what the service streams from: a peer that no fleet-scoped subscriber
+names is not subscribed to (a subscriber naming this machine asks for no peer
+at all), and one that a later subscriber needs is added without restarting the
+rest. It composes with the other selectors by AND.
+
+Both selectors above apply to every frame that is about one session —
 `session.created`, `session.state`, `session.closed`, `session.labels`,
 `session.record` — whether that session runs on this machine or the frame was
 relayed from a peer. Only
@@ -3837,7 +3871,7 @@ cannot tell deaf from quiet.
 
 ```
 GET /v1/sessions/watch?since=<cursor>&epoch=<epoch>&wait=<ms>
-                      &scope=fleet|local&session=&cwdPrefix=
+                      &scope=fleet|local&session=&cwdPrefix=&machine=
 
 → 200 { "cursor": 12931, "epoch": "...", "events": [ {...}, {...} ] }
 ```

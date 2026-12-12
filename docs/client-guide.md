@@ -203,7 +203,9 @@ one of them for you.
 GET /v1/sessions?scope=fleet
 ```
 
-Optional filters: `machine`, `status`, `agent`, `cwdPrefix`.
+Optional filters: `machine`, `status`, `agent`, `cwdPrefix`. `machine` reads
+only the machine you name (a peer you did not name is not asked). Add
+`detail=summary` for the lean list — no `evidence` prose, no `attach` argv.
 
 ```json
 {
@@ -1548,7 +1550,7 @@ GET /v1/events
 Accept: text/event-stream
 ```
 
-Filters: `session` (repeatable), `cwdPrefix`, plus `cursor` and `epoch` to
+Filters: `session` (repeatable), `cwdPrefix`, `machine`, plus `cursor` and `epoch` to
 resume. `cwdPrefix` narrows every frame about a session — its state changes and
 its close as well as its creation — including frames relayed from peers. A frame
 for a session whose directory the service cannot learn is delivered rather than
