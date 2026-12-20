@@ -1232,7 +1232,7 @@ the same fact. And anything about the *target*, which stays an argument.
 SessionPrompt {
   question?: string
   questionLines?   : string[]  // question split into the rows the screen drew it on, line breaks kept; fails to absent; not in nonce
-  questionPartial? : boolean   // question's top was above the capture and earlier rows are missing; fails to absent
+  questionPartial? : boolean   // the start of the question was cut off (above the capture or by the unanchored row bound); fails to absent
   options  : string[]      // in order, 1-based when referenced
   selected?: number        // the highlighted option
   nonce    : string        // changes when the prompt changes

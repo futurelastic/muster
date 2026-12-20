@@ -3471,8 +3471,8 @@ unchanged; `questionLines` carries the same rows with their line breaks (muster
 opening rule is above the capture is still anchored by its footer: `question`
 keeps the rows from the top of the capture down to the options, bounded by the
 driver's question row limit from the options' side, with the runtime's hook
-settings hint row omitted. `questionPartial: true` reports that the top was cut
-off; absent means the driver did not report it as partial. Neither field is in
+settings hint row omitted. `questionPartial: true` reports that the start of the question was cut
+off (above the capture or by the unanchored row bound); absent means the driver did not report it as partial. Neither field is in
 `nonce`.
 
 Answer it with `{"choices": [...], "nonce": "..."}`: exactly the options that

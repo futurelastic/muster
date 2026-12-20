@@ -123,3 +123,40 @@ func TestTheReviewScreensWholeBlockStillEndsOnItsConfirmation(t *testing.T) {
 		t.Errorf("question = %q\nwant       %q", p.Question, want)
 	}
 }
+
+func TestQuestionPartialOnUnanchoredBound(t *testing.T) {
+	t.Run("sets questionPartial when unanchored bound drops rows above the kept three", func(t *testing.T) {
+		screen := "  transcript 1\n  transcript 2\n  transcript 3\n  transcript 4\n  Do you want to proceed?\n" +
+			"  ❯ 1. Yes\n    2. No\n\n  Esc to cancel · Tab to amend"
+		p := parsePrompt(newScreen(screen))
+		if p == nil {
+			t.Fatal("expected prompt")
+		}
+		if !p.QuestionPartial {
+			t.Errorf("QuestionPartial = false, want true when unanchored bound dropped rows (question=%q)", p.Question)
+		}
+	})
+
+	t.Run("does not set questionPartial when unanchored rows fit within the bound", func(t *testing.T) {
+		screen := "  Line one\n  Do you want to proceed?\n" +
+			"  ❯ 1. Yes\n    2. No\n\n  Esc to cancel · Tab to amend"
+		p := parsePrompt(newScreen(screen))
+		if p == nil {
+			t.Fatal("expected prompt")
+		}
+		if p.QuestionPartial {
+			t.Errorf("QuestionPartial = true, want false when all rows fit within unanchored bound")
+		}
+	})
+
+	t.Run("does not set questionPartial when header anchors the question", func(t *testing.T) {
+		dialog := wrappedMultiSelect(true, 6, 2)
+		p := parsePrompt(newScreen(dialog))
+		if p == nil {
+			t.Fatal("expected prompt")
+		}
+		if p.QuestionPartial {
+			t.Errorf("QuestionPartial = true, want false for header-anchored dialog")
+		}
+	})
+}
