@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -325,6 +326,117 @@ func TestSpool_WithdrawAndTakeCannotBothWin(t *testing.T) {
 		if withdrawn == (len(taken) == 1) {
 			t.Fatalf("run %d: withdrawn %v, taken %d", i, withdrawn, len(taken))
 		}
+	}
+}
+
+// A message put back to wait while it is being withdrawn is missed by one look:
+// it was not in wait/ yet when that was read, and no longer in taken/ after.
+// This one has no mark, as when the service stopped before writing it.
+func TestSpool_AWithdrawalDoesNotBelieveOneLook(t *testing.T) {
+	s := Spool{Dir: t.TempDir()}
+	if err := s.Stage(Message{ID: "m", Seq: 1, Text: "x"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.Take(now, Taken{}, nil); len(got) != 1 {
+		t.Fatalf("setup: taken %d", len(got))
+	}
+	if err := os.Remove(filepath.Join(s.Dir, stagedName("m"))); err != nil {
+		t.Fatal(err)
+	}
+	looks := 0
+	lookedInWait = func() {
+		if looks++; looks == 1 {
+			if err := s.Return(Taken{Message: Message{ID: "m", Seq: 1, Text: "x"}}); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+	defer func() { lookedInWait = func() {} }()
+	if !s.Withdraw("m") {
+		t.Fatal("not withdrawn")
+	}
+	if got := s.Take(now, Taken{}, nil); len(got) != 0 || s.Waiting() != 0 {
+		t.Fatalf("answered as withdrawn and still there: taken %d, waiting %d", len(got), s.Waiting())
+	}
+}
+
+// One that was staged, or seen waiting, and then cannot be found has moved, not
+// been absent: it is not reported as never written, nor queued a second time.
+func TestSpool_AKnownMessageThatCannotBeFoundIsNotAbsent(t *testing.T) {
+	msg := Message{ID: "m", Seq: 1, Text: "x"}
+	for name, marked := range map[string]bool{"staged": true, "seen waiting": false} {
+		s := Spool{Dir: t.TempDir()}
+		if err := s.Stage(msg); err != nil {
+			t.Fatal(err)
+		}
+		file := filepath.Join(s.Dir, waitDir, fileName(1, "m"))
+		lose := func() {
+			if err := os.Remove(file); err != nil {
+				t.Error(err)
+			}
+		}
+		if marked {
+			lose() // every look misses it
+		} else {
+			if err := os.Remove(filepath.Join(s.Dir, stagedName("m"))); err != nil {
+				t.Fatal(err)
+			}
+			looks := 0
+			lookedInWait = func() {
+				if looks++; looks == 1 {
+					lose() // seen by this look, missed by every later one
+				}
+			}
+		}
+		ok := s.Withdraw("m")
+		lookedInWait = func() {}
+		if ok {
+			t.Errorf("%s: reported as never written", name)
+		}
+		if marked {
+			if err := s.Stage(msg); err != nil || s.Waiting() != 0 {
+				t.Errorf("queued a second time: %v, waiting %d", err, s.Waiting())
+			}
+		}
+	}
+}
+
+// A folder of a spool that cannot be searched may hold something: a spool is
+// removed only when it does not.
+func TestSpool_AFolderThatCannotBeSearchedMayHold(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("file modes do not stop this user from listing")
+	}
+	s := Spool{Dir: t.TempDir()}
+	if err := s.Prepare(); err != nil {
+		t.Fatal(err)
+	}
+	if s.Holds() || (Spool{Dir: filepath.Join(s.Dir, "gone")}).Holds() {
+		t.Fatal("an empty spool, or none, holds something")
+	}
+	wait := filepath.Join(s.Dir, waitDir)
+	if err := os.Chmod(wait, 0o300); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chmod(wait, 0o700) }()
+	if !s.Holds() {
+		t.Fatal("a folder that cannot be listed reads as empty")
+	}
+}
+
+// A close takes a message back and may then be refused: the same message is
+// queued again.
+func TestSpool_AWithdrawnMessageCanBeStagedAgain(t *testing.T) {
+	s := Spool{Dir: t.TempDir()}
+	msg := Message{ID: "m", Seq: 1, Text: "x"}
+	if err := s.Stage(msg); err != nil {
+		t.Fatal(err)
+	}
+	if !s.Withdraw("m") || s.Waiting() != 0 {
+		t.Fatal("not withdrawn")
+	}
+	if err := s.Stage(msg); err != nil || s.Waiting() != 1 {
+		t.Fatalf("staged again: %v, waiting %d", err, s.Waiting())
 	}
 }
 

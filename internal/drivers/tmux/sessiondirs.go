@@ -185,13 +185,17 @@ func (d *Driver) dirRoots() []string {
 	return roots
 }
 
-// anySessionDir is whether any session has a directory at all. Without one there
-// is nothing a start command could name, so none is read.
+// anySessionDir is whether any session may have a directory. Without one there
+// is nothing a start command could name, so none is read. A root that cannot be
+// listed may hold one: only "not there" is none.
 func (d *Driver) anySessionDir() bool {
 	for _, root := range d.dirRoots() {
 		entries, err := os.ReadDir(root)
-		if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
 			continue
+		}
+		if err != nil {
+			return true
 		}
 		for _, e := range entries {
 			if e.IsDir() && isDirID(e.Name()) {

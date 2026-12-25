@@ -13,6 +13,10 @@
 //	box/taken/  claimed for a write. Not yet proven to have reached the session.
 //	box/done/   the result, kept until the service has read it.
 //
+// A listing of a folder can miss a file that is being renamed, so "it is in none
+// of them" does not say there never was such a message. box/staged-<id> does: it
+// is written once the message is queued, and no step moves it.
+//
 // A message expired in wait/ is never taken. A message in taken/ is past the
 // point of being withdrawn, and is never offered more than MaxOffers times.
 //
@@ -159,8 +163,30 @@ func writeJSON(r *os.Root, name string, v any) error {
 	return writeFile(r, name, raw)
 }
 
-// Stage puts a message in the queue. Staging one that is already anywhere in
-// the spool does nothing, so it may be repeated after a restart.
+// stagedName marks that a message was queued here. It is never renamed, so it
+// is found by its own name whatever the message is doing.
+func stagedName(id string) string { return boxName + "/staged-" + id }
+
+// wasStaged reports whether id's message was queued and is not yet dropped. The
+// error is a box that could not be looked at.
+func wasStaged(r *os.Root, id string) (bool, error) {
+	_, err := r.Lstat(stagedName(id))
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// markStaged records that id's message is queued.
+func markStaged(r *os.Root, id string) error {
+	if err := createFile(r, stagedName(id), nil); err != nil && !errors.Is(err, fs.ErrExist) {
+		return fmt.Errorf("nextturn: staging: %w", err)
+	}
+	return nil
+}
+
+// Stage puts a message in the queue. Staging one that was queued here does
+// nothing, so it may be repeated, after a restart too.
 func (s Spool) Stage(m Message) error {
 	if err := s.Prepare(); err != nil {
 		return err
@@ -170,44 +196,70 @@ func (s Spool) Stage(m Message) error {
 		return fmt.Errorf("nextturn: staging: %w", err)
 	}
 	defer r.Close()
+	switch staged, err := wasStaged(r, m.ID); {
+	case err != nil:
+		return fmt.Errorf("nextturn: staging: %w", err)
+	case staged:
+		return nil
+	}
+	// One queued and not marked, by a service that stopped between the two.
 	for _, dir := range []string{waitDir, takenDir, doneDir} {
 		name, err := find(r, dir, m.ID)
 		if err != nil {
 			return fmt.Errorf("nextturn: staging: %w", err)
 		}
 		if name != "" {
-			return nil
+			return markStaged(r, m.ID)
 		}
 	}
 	if err := writeJSON(r, waitDir+"/"+fileName(m.Seq, m.ID), m); err != nil {
 		return fmt.Errorf("nextturn: staging: %w", err)
 	}
-	return nil
+	return markStaged(r, m.ID)
 }
+
+// lookedInWait runs between Withdraw's looks. Only a test sets it, to move a
+// message while it is looked for.
+var lookedInWait = func() {}
 
 // Withdraw removes a message that has not been taken. True means it was never
 // written and now never will be; a spool that cannot be searched is false.
 //
 // The message may be moving while it is looked for: taken, or put back by
-// Return from another process. A look that finds it nowhere is therefore
-// repeated once before it is believed.
+// Return from another process, and a message that keeps moving can be missed any
+// number of times. One that was staged, or seen waiting here, is therefore never
+// believed gone: only this call's own rename says it was not written. For one
+// with neither, a look that finds it nowhere is repeated once before it is
+// believed.
+//
+// The file is renamed out of wait/ before it is removed, so that the same step
+// decides here and in Take. Removing it in place does not: on macOS an unlink
+// and a rename of one file can both succeed.
 func (s Spool) Withdraw(id string) bool {
 	r, err := s.open()
 	if err != nil {
 		return false
 	}
 	defer r.Close()
+	known, err := wasStaged(r, id)
+	if err != nil {
+		return false
+	}
 	nowhere := 0
 	for look := 0; look < 8; look++ {
 		waiting, err := find(r, waitDir, id)
 		if err != nil {
 			return false
 		}
+		lookedInWait()
 		if waiting != "" {
-			if r.Remove(waiting) == nil {
+			gone := boxName + "/" + NewID("withdrawn-")
+			if r.Rename(waiting, gone) == nil {
+				_ = r.Remove(gone) // one left behind is read by nothing
+				_ = r.Remove(stagedName(id))
 				return true
 			}
-			nowhere = 0
+			known = true
 			continue
 		}
 		for _, dir := range []string{takenDir, doneDir} {
@@ -215,7 +267,7 @@ func (s Spool) Withdraw(id string) bool {
 				return false
 			}
 		}
-		if nowhere++; nowhere == 2 {
+		if nowhere++; nowhere == 2 && !known {
 			return true
 		}
 	}
@@ -377,6 +429,7 @@ func (s Spool) Forget(id string) {
 			_ = r.Remove(name)
 		}
 	}
+	_ = r.Remove(stagedName(id))
 }
 
 // Waiting is the number of messages staged and not taken.
@@ -390,15 +443,17 @@ func (s Spool) Waiting() int {
 	return len(names)
 }
 
-// Holds reports whether the spool still has a message or a result in it.
+// Holds reports whether the spool may still have a message or a result in it.
+// One that cannot be searched may: only "not there" is nothing.
 func (s Spool) Holds() bool {
 	r, err := s.open()
 	if err != nil {
-		return false
+		return !errors.Is(err, fs.ErrNotExist)
 	}
 	defer r.Close()
 	for _, dir := range []string{waitDir, takenDir, doneDir} {
-		if names, _ := list(r, dir); len(names) > 0 {
+		names, err := list(r, dir)
+		if len(names) > 0 || err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return true
 		}
 	}

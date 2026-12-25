@@ -20,7 +20,10 @@ delivers it inside a turn something else starts.
 - **The driver delivers, the service keeps.** `driver.NextTurnDeliverer` is optional. A runtime without it
   is refused; nothing is turned into an ordinary send.
 - **Files between the service and whoever delivers** (`internal/nextturn`): a message is waiting, taken or
-  done, and every step is a rename. Withdrawing a waiting one is final; a taken one can only end.
+  done, and every step is a rename. Withdrawing a waiting one is final; a taken one can only end. A
+  withdrawal renames the file away before removing it, so that it and a take are decided by the same step.
+  A listing can miss a file that is being renamed, so a queued message also has a mark that never moves:
+  one that is marked and found nowhere is neither reported as never written nor queued a second time.
 - **A relaying machine sends the choice on only to a peer whose health says it carries it.** The same
   check covers a session's `GET …/holds` across a relay: an older peer would hand it every caller's list.
 - **A session's own credential may read `…/holds`** (this widens ADR 637's list by one read). A sender
@@ -169,7 +172,7 @@ machine, with or without such a post).
   session was renamed on the multiplexer itself, one without ended `ended`, and a new session under the old
   name kept a directory of its own.
 - The terminal runtime's hook inside the Linux sandbox (`FLEET_TMUX_INTEGRATION=1`): it is handed what
-  waits, and the session can write neither the directory's owner file nor its settings, nor read another
+  waits, and the session can write neither the directory's run token nor its settings, nor read another
   session's box.
 - `opencode` 1.19.6 and 2.6.6, at the driver (`FLEET_OPENCODE_INTEGRATION=1`): nothing is posted to an
   idle session, the next prompt carries it, and a running tool call reads it.

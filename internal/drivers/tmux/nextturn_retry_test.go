@@ -10,6 +10,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -489,6 +490,57 @@ func TestNextTurn_AStartThatArrivedIsNotAwaited(t *testing.T) {
 			t.Fatalf("still awaited after it arrived: %v", err)
 		}
 	})
+}
+
+// A start the multiplexer refused never arrives: its directory goes with it,
+// without waiting for a sweep.
+func TestNextTurn_ARefusedCreateDropsItsDirectory(t *testing.T) {
+	eachRelay(t, func(t *testing.T, r *retryEnv) {
+		r.plans = []startPlan{startRefused}
+		if _, err := r.create("k", plainSpec(r, "gamma")); err == nil {
+			t.Fatal("setup: the start should be refused")
+		}
+		entries, err := os.ReadDir(r.d.nextTurnRoot())
+		if err != nil || len(entries) != 0 {
+			t.Fatalf("left behind: %v, %v", entries, err)
+		}
+	})
+}
+
+// A hooks' root that cannot be listed says nothing about which sessions have
+// one: a session is not taken to be without, or gone.
+func TestNextTurn_ARootThatCannotBeListedIsNotNoHooks(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("file modes do not stop this user from listing")
+	}
+	r := newRetryEnv(t, WithNextTurnHook(testHookExe), WithStatusLineRelay("/opt/muster/muster", false))
+	if _, err := r.create("k", plainSpec(r, "gamma")); err != nil {
+		t.Fatal(err)
+	}
+	takesAWaitingMessage(t, r, r.startArgs(0), "gamma")
+	instance := instanceIn(t, hookDirOf(t, r.startArgs(0)))
+	root := r.d.nextTurnRoot()
+	defer func() { _ = os.Chmod(root, 0o700) }()
+	ctx, ref := context.Background(), fleet.SessionRef{ID: "gamma"}
+	for _, mode := range []os.FileMode{0o300, 0o000} {
+		r.restart() // nothing remembered
+		if err := os.Chmod(root, mode); err != nil {
+			t.Fatal(err)
+		}
+		_, perr := r.d.NextTurnPoll(ctx, ref, instance)
+		target, why, cerr := r.d.NextTurnCheck(ctx, ref)
+		// With search permission the directory can still be read; without it
+		// nothing can be said.
+		if mode == 0o300 && (perr != nil || cerr != nil || why != "" || target.Instance != instance) {
+			t.Errorf("%v: poll %v; check %+v %q %v", mode, perr, target, why, cerr)
+		}
+		if mode == 0 && (perr == nil || cerr == nil || errors.Is(perr, fleet.ErrNoSuchSession) || errors.Is(cerr, fleet.ErrNoSuchSession)) {
+			t.Errorf("%v: poll %v; check %q %v", mode, perr, why, cerr)
+		}
+		if err := os.Chmod(root, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
 }
 
 // The unanswered start arrives, is given a message and ends, and the same key
