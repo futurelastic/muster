@@ -1830,8 +1830,10 @@ settled sessions still produces no reads.
 
 **A burst of `session.state` after a `machine.account` event is expected.**
 `credentialGeneration` is part of every session's state and is re-stamped from
-the credential store on each read, so when the store changes, every session's
-state differs at once and each one is announced.
+the sign-in the session runs on at each read, so when the machine's store
+changes, the state of every session on it differs at once and each one is
+announced. A sign-in in an account folder does the same for that folder's
+sessions, with no `machine.account` before it.
 
 ### Long-polling instead, if a stream is the wrong shape
 
@@ -1956,8 +1958,8 @@ credential clears nothing.
 
 ### `machine.account` tells you which identity, never whether it still works
 
-When the local credential material changes, every session started before
-that moment is bound to the old one. `machine.account` fires once at the
+When the local credential material of the machine's own sign-in changes, every
+session on that sign-in that started before that moment is bound to the old one. `machine.account` fires once at the
 transition and carries `generation` — the credential store's new
 modification time, an identity marker only. It says which generation is now
 in force; it never says a session's binding to it still answers, and you
@@ -1972,10 +1974,18 @@ session started with none of its own shares (`"default"` in `machine.quota`); a
 token a create handed a session is not in that store, and rotating it raises
 nothing here.
 
-Join it against a session's own `credentialGeneration` (on `SessionState`,
-present on every read) or `startedAt` (on `Session`) to answer "did this
-session start under the credential now in force" — the only predicate this
-event exists to make askable. **This layer reports the transition and stops
+**A session on an account folder has its own** (muster #833). It signs in from
+that folder, so its `credentialGeneration` is the folder's, a sign-in there
+raises no `machine.account`, and a new sign-in to the machine's own account does
+not move it. The field is absent when the folder has no sign-in to read. Where
+the runtime keeps the sign-in in a file (Linux) the folder's value is that
+file's time; elsewhere it is the newer of the folder's state file and sign-in
+file, and the state file also changes without a sign-in.
+
+Join a session's `startedAt` (on `Session`) against its own
+`credentialGeneration` (on `SessionState`) to answer "did this session start
+under the credential now in force" — the only predicate this event exists to
+make askable. **This layer reports the transition and stops
 there.** It does not rebind anything, and it does not change a session's
 `status`: the session genuinely remains locally dispatchable, and the fact is
 account-level, not a property of any one session's screen. Repair is a
