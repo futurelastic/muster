@@ -26,10 +26,10 @@ import (
 // caller still has the values, so the caller hands them back. Nothing is persisted
 // and no secret is kept here to do it with.
 //
-// It needs the create grant (grantForVerb): it starts a process on this machine with
-// caller-supplied environment, which is what the create grant is. A session created
-// in the permission-bypass posture is started only for a caller who also holds
-// `send`, the same pairing a create asking for that posture has.
+// It needs the create grant (grantForVerb), because it starts a process on this
+// machine, and `send` beside it, because it hands that process the caller's
+// environment: the same pairing a create carrying `env` has (muster #858). `env`
+// is required, so every revive needs both.
 //
 // # What this layer decides, and what the driver does
 //
@@ -44,7 +44,7 @@ import (
 // # Relay
 //
 // mutating() has already required the `relay` grant for a peer target, and the peer
-// applies its own `create` grant, its own `send` pairing and its own checks to this
+// applies its own `create` and `send` grants and its own checks to this
 // service's credential. The environment is forwarded as a create's is. A peer built
 // before the route answers with its router's bare 404, which the remote driver
 // reports as unsupported, never as a missing session.
@@ -79,6 +79,14 @@ func handleRevive(svc *Service) http.HandlerFunc {
 				Message: "revive needs `env`: the environment the session was created with. A session is not " +
 					"relaunched with less than it was created with"})
 			return
+		}
+		// muster #858: `env` takes `send`, as on a create. A relayed revive is the
+		// owning machine's to judge, against its own table.
+		if machine == svc.Self() {
+			if p, ok := principalOf(r); ok && !p.Allows(GrantSend) {
+				writeError(w, sendRefusal(p, "env", machine))
+				return
+			}
 		}
 
 		req := requestFrom(r)
@@ -128,11 +136,10 @@ func handleRevive(svc *Service) http.HandlerFunc {
 				writeError(w, &fleet.Error{Kind: fleet.ErrorInvalid, Message: err.Error() + " (#637)", Machine: machine})
 				return
 			}
-			// Whether this caller may start a session created in the bypass posture or
-			// in `auto`: the `send` grant, as for the create that asked for it. Without a
-			// principal table (the legacy flag) mutating() has already decided.
-			p, hasPrincipal := principalOf(r)
-			spec.MayBypass = !hasPrincipal || p.Allows(GrantSend)
+			// A session created in the bypass posture or in `auto` needs `send`, which
+			// every caller that got this far holds (or there is no principal table and
+			// mutating() has already decided).
+			spec.MayBypass = true
 		}
 
 		deadline := effectiveDeadline(d.Capabilities().DeadlineMs, parseDeadline(r))

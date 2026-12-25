@@ -1672,6 +1672,10 @@ func (d *Driver) enumerateServer(ctx context.Context, want paneSelect, reuseIdle
 	nonce := d.nonce()
 	sep := nonce + "F"
 	mark := nonce + "P"
+	// muster #830: each row ends in a mark of its own, not in the line break the
+	// multiplexer prints after it. A session option and a working directory are
+	// printed as they are, line breaks and all.
+	end := nonce + "R"
 
 	// Restrict to the active pane of the active window: one row per
 	// session. A session with several windows is still one session.
@@ -1711,7 +1715,7 @@ func (d *Driver) enumerateServer(ctx context.Context, want paneSelect, reuseIdle
 	if d.reuse != nil {
 		fields = append(fields, captureReuseFormat...)
 	}
-	format := strings.Join(fields, sep)
+	format := strings.Join(fields, sep) + end
 
 	args := []string{"list-panes", "-a", "-f", activeOnly, "-F", format}
 
@@ -1752,7 +1756,7 @@ func (d *Driver) enumerateServer(ctx context.Context, want paneSelect, reuseIdle
 		return nil, nil, fmt.Errorf("enumerate: listing sessions: %w", err)
 	}
 	d.noteSlowInvocation("listing", listWall, 0)
-	rows, err := parseRows(string(out), sep)
+	rows, err := parseRows(string(out), sep, end)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -2385,9 +2389,20 @@ func chunkPaneRows(rows []paneRow) [][]indexedPaneRow {
 	return chunks
 }
 
-func parseRows(out, sep string) ([]paneRow, error) {
+// parseRows reads the listing enumerateServer asked for: rows that each end in
+// end, their fields parted by sep. A value may hold line breaks, so they part
+// nothing (#830).
+func parseRows(out, sep, end string) ([]paneRow, error) {
 	var rows []paneRow
-	for _, line := range strings.Split(strings.TrimRight(out, "\n"), "\n") {
+	lines := strings.Split(out, end)
+	// Every row ends in the mark, so anything after the last one is a row cut
+	// short: the answer is not all of it, and a session may be missing.
+	if strings.TrimSpace(lines[len(lines)-1]) != "" {
+		return nil, errors.New("parseRows: the listing was cut short")
+	}
+	for _, line := range lines[:len(lines)-1] {
+		// The line break the multiplexer printed after the row before this one.
+		line = strings.TrimLeft(line, "\r\n")
 		if strings.TrimSpace(line) == "" {
 			continue
 		}

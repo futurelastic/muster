@@ -144,7 +144,7 @@ func TestHealth_OmitsNeedsRecreationWhenTheStartLeftNothing(t *testing.T) {
 }
 
 // serveFor puts a real service in front of d and returns a caller for it, with the
-// grants these tests use: read, create (a revive needs it) and close.
+// grants these tests use: read, create and send (a revive needs both) and close.
 func serveFor(t *testing.T, d *Driver) func(method, path, body string) (int, string) {
 	t.Helper()
 	svc := service.New("test-machine")
@@ -152,7 +152,7 @@ func serveFor(t *testing.T, d *Driver) func(method, path, body string) (int, str
 		t.Fatal(err)
 	}
 	srv := httptest.NewServer(service.NewMux(svc, service.Config{Principals: []service.Principal{
-		{Name: "ops", Token: "tok-ops", Grants: []service.Grant{service.GrantRead, service.GrantCreate, service.GrantClose}},
+		{Name: "ops", Token: "tok-ops", Grants: []service.Grant{service.GrantRead, service.GrantCreate, service.GrantSend, service.GrantClose}},
 	}}))
 	t.Cleanup(srv.Close)
 	return func(method, path, body string) (int, string) {

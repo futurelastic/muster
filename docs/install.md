@@ -943,7 +943,8 @@ second configuration folder, and the service keeps such folders under `<FLEET_ST
 one directory per account. Without a state directory there are none.
 
 To start a session on one, set `CLAUDE_CONFIG_DIR` to that directory in the create's `env` (or with a
-`sessionEnv` entry on this machine, which reads the path from a file):
+`sessionEnv` entry on this machine, which reads the path from a file). A create that carries `env`
+needs the `send` grant as well as `create`:
 
 ```json
 {"cwd": "/path/to/work", "name": "example", "env": {"CLAUDE_CONFIG_DIR": "/path/to/state/accounts/second"}}
