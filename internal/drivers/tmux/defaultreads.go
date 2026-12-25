@@ -222,8 +222,11 @@ func (d *Driver) readDefault(ctx context.Context, name string, args ...string) (
 		}()
 		// Without the caller's cancel: the caller leaving must not kill a
 		// client the server may yet answer. The gate's own cancel still does,
-		// so a stopping service leaves nothing behind.
-		runCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+		// so a stopping service leaves nothing behind. The read is marked for
+		// the default server here, not only by the caller, so runExec sets
+		// WaitDelay: a stopped server that holds the killed client's pipe
+		// cannot keep this goroutine for good (muster #857, #868).
+		runCtx, cancel := context.WithCancel(forDefaultServer(context.WithoutCancel(ctx), args))
 		defer cancel()
 		stop := context.AfterFunc(g.gateCtx, cancel)
 		defer stop()

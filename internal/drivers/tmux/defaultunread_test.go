@@ -521,6 +521,35 @@ func TestOnlyReadsGiveUpOnOutput(t *testing.T) {
 	}
 }
 
+// muster #868: the goroutine that runs a read of the default server marks the
+// context it runs the client under for abandoned output, so runExec sets
+// WaitDelay even when the caller did not mark it. A stopped server that keeps
+// the killed client's pipe cannot then keep that goroutine -- and its gate
+// slot -- for good. Without the mark a stopped server held the read in flight
+// past StopDefaultReads, which is the failure this guards.
+func TestReadOfTheDefaultServerMarksItsClientForAbandonedOutput(t *testing.T) {
+	var mu sync.Mutex
+	var marked []bool
+	d := gateDriver(t, withExec(func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		mu.Lock()
+		marked = append(marked, outputMayBeAbandoned(ctx))
+		mu.Unlock()
+		return []byte("ok"), nil
+	}))
+
+	// An unmarked caller, as a direct readDefault call is.
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if out, err := d.readDefault(ctx, "tmux", "list-panes", "-a"); err != nil || string(out) != "ok" {
+		t.Fatalf("read: %q %v", out, err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(marked) != 1 || !marked[0] {
+		t.Errorf("the read ran its client with abandon=%v, want exactly one marked run", marked)
+	}
+}
+
 // gateDriver is a driver beside a named server, with a usable deadline and the
 // reads of the default server replaced by the given stand-in. The gate's reads
 // outlive their caller, so they are stopped when the test ends.
