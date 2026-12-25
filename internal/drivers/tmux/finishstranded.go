@@ -80,7 +80,7 @@ func (d *Driver) holdsDeliveryMemory(id string) bool {
 func (d *Driver) provenStrandedText(ctx context.Context, ref fleet.SessionRef) (string, bool) {
 	ctx, cancel := d.bounded(ctx)
 	defer cancel()
-	rows, err := d.enumerateRows(ctx, driver.PassSend)
+	rows, err := d.enumerateRowsOf(ctx, driver.PassSend, ref.ID)
 	if err != nil {
 		return "", false
 	}

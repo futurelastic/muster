@@ -60,15 +60,28 @@ name: Release (auto)
 # hosted Mac never came — a red `main` would stop every landing, and #865 exists
 # to make landings faster — so the refusal to release without one is here.
 # scripts/release-macos-guard.sh, run before the cut and before the final, passes
-# only when a ci-macos.yml job at the commit really ran and succeeded. No result:
-# it starts the job again and cuts nothing this time (the daily run or a run by
-# hand picks it up); a job that ran and failed makes the run red. The `release`
-# job holds `actions: write` for that start-again. A PR from a fork gets a
-# read-only token whatever is written here, so this is not a reason to widen it.
+# only when a ci-macos.yml job at the commit really ran and succeeded. No result —
+# the run never started, or its job never got a runner — cuts nothing this time and
+# starts the job again only when that run is already finished; a job that ran and
+# failed makes the run red. The `release` job holds `actions: write` for that
+# start-again. A PR from a fork gets a read-only token whatever is written here, so
+# this is not a reason to widen it.
+#
+# BOTH `CI` AND `CI macOS` WAKE A RELEASE (#865), and the two wakes for one commit
+# must not cut two candidates: the `release-auto` concurrency group serialises them,
+# and the cut is `release cut --auto`, which does nothing when the head is already a
+# candidate.
 
 on:
   workflow_run:
-    workflows: ["CI"]
+    # BOTH workflows wake a release (#865): trunk's `CI` ends in seconds, before its
+    # macOS verdict job, so `CI` alone would leave a candidate waiting for the daily
+    # run. `CI macOS` finishing is the other wake.
+    #
+    # `conclusion == 'success'` (below) is also what stops a loop: a `CI macOS` run
+    # that never got a runner ends cancelled/failed, so it does not wake a release run
+    # that would start it again.
+    workflows: ["CI", "CI macOS"]
     types: [completed]
     branches: [main]
   schedule:

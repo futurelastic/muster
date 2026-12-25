@@ -47,9 +47,13 @@
 # A RE-RUN IS NOT VISIBLE AT ONCE (#865). `gh run rerun` keeps the old
 # `run_attempt` until the new one is queued, and the run still reads `completed`
 # with the old result. wait_run remembers the attempt it is waiting past, so the
-# start-again is not spent reading the first result a second time. And a dispatch
-# (`gh workflow run --ref main`) runs at the TIP of trunk, which may have moved
-# past $SHA: no run for THIS commit is a missing result, not an error.
+# start-again is not spent reading the first result a second time — but only once
+# the rerun was ACCEPTED: a refused rerun dispatches a `workflow_dispatch`
+# instead, and that is the run looked for next. A new attempt that never shows,
+# like a moved-tip dispatch, is a missing result: on trunk it ends neutral with
+# the warning, never red. And a dispatch (`gh workflow run --ref main`) runs at
+# the TIP of trunk, which may have moved past $SHA: no run for THIS commit is a
+# missing result, not an error.
 #
 # FEWER JOBS FOR THE FEW MACS (#865)
 #
@@ -211,16 +215,24 @@ superseded() {
 }
 
 # Start the macOS job again rather than lose this commit's result. A run that
-# never got a runner is re-run in place; a run that never started is dispatched.
-# A re-run of the same run is not visible until run_attempt grows, so remember
-# which attempt we are waiting past (#865). Best effort: the caller re-reads.
+# never got a runner is re-run in place; a run that never started, or whose
+# re-run was REFUSED, is dispatched. A re-run is not visible until run_attempt
+# grows, so remember which attempt we are waiting past — but only once the
+# re-run was ACCEPTED: setting it before that left the loop waiting for a second
+# attempt that would never come, and the run went red (#865). A dispatch runs a
+# `workflow_dispatch`, so that is what the caller looks for next. Best effort:
+# the caller re-reads.
 start_again() {
-	if [ -n "$RUN_ID" ]; then
+	if [ -n "$RUN_ID" ] && gh run rerun "$RUN_ID" >/dev/null 2>&1; then
 		rerun_id="$RUN_ID"
 		rerun_attempt=$((${RUN_ATTEMPT:-1} + 1))
-		gh run rerun "$RUN_ID" >/dev/null 2>&1 && return 0
+		search_event="$EVENT"
+		return 0
 	fi
+	rerun_id=
+	rerun_attempt=0
 	gh workflow run "$WORKFLOW" --ref "${REF:-$TRUNK}" >/dev/null 2>&1 || true
+	search_event=workflow_dispatch
 }
 
 RUN_ATTEMPT=1
@@ -235,11 +247,10 @@ url=
 while :; do
 	if ! find_run "$search_event"; then
 		if [ "$on_trunk" = true ] && [ "$attempt" -lt "$ATTEMPTS" ]; then
-			echo "No run of $WORKFLOW at $SHA yet; starting it again (#865)."
-			start_again
-			search_event=workflow_dispatch
-			attempt=$((attempt + 1))
-			continue
+		echo "No run of $WORKFLOW at $SHA yet; starting it again (#865)."
+		start_again
+		attempt=$((attempt + 1))
+		continue
 		fi
 		if [ "$on_trunk" = true ]; then
 			# The start-again dispatched this workflow at the tip of trunk, which
@@ -259,6 +270,16 @@ while :; do
 	# read as they stand: a job still queued with no runner is the capacity case, a
 	# job still running is not.
 	if ! wait_run; then
+		if [ "$on_trunk" = true ]; then
+			# A started job's new attempt may never show, or the jobs API kept
+			# failing: that is a missing result, not a defect — trunk stays
+			# neutral with the warning like any other miss (#865), and the
+			# release gate is what refuses a release without a result.
+			kind=neutral
+			why="run $RUN_ID was not readable, or its new attempt never showed, within ${RUN_WAIT}s"
+			url=
+			break
+		fi
 		echo "::error title=macOS plist::Could not read the jobs of run $RUN_ID."
 		exit 1
 	fi

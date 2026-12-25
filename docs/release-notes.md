@@ -22,6 +22,17 @@ every entry sits under the release that actually carries it.
   **What to do:** nothing; sessions started before the upgrade refuse
   `turn: "next"` until they are started again.
 
+- **`muster compat --claude` gains a `must` check that a permission row keeps
+  taking text after `Tab`** (muster #846): `F-PERM` starts a trusted directory
+  whose home directory is its own, with `--permission-mode default` against a
+  loopback model, and opens a real tool-permission dialog by asking for a run
+  the model can request but not perform — no account is used and nothing is
+  spent. It presses `Tab` on the highlighted `Yes` and fails when the row the
+  driver now types into (the row that draws the one-cell reverse-video cursor
+  that tells a row taking text from a chosen one) draws no cursor, the reading
+  session input relies on (#837). **What to do:** nothing; a build where the
+  check fails would type an answer into the wrong row.
+
 - **A close or an interrupt of a session that does not exist answers `404
   not_found`, not `400 invalid`** (muster #845, terminal runtime): the second
   close of a session read as a mistake in the caller's request, so a close that
@@ -32,6 +43,30 @@ every entry sits under the release that actually carries it.
   relay passes its answer on unchanged. A client that reads `400` with the
   message `tmux: no such session` as "already gone" should read the `404`
   instead, and keep the old test while some machine is not upgraded.
+
+- **An empty multiplexer server on the default socket no longer hides every
+  session after a restart** (muster #857, terminal runtime): a server left
+  running there with no session answers a listing with `no current target`,
+  which was read as a failed listing of the whole machine. After a restart or an
+  update the machine read `unreachable` and no session could be listed, read or
+  sent to. It is now read as holding no session. A listing of the default server
+  that fails for any other reason no longer hides the service's own sessions
+  either: they are listed, the source reads `degraded` and `complete` is false,
+  and the default server's sessions are left out as unknown, with their saved
+  records kept. That holds too for a server that is running but does not answer:
+  reading it is now given up, where it used to block the listing and a restart.
+  That holds while such a server is stopped for a short time; one that stays
+  stopped long enough can come to read as empty, and its sessions are then given
+  up (muster #868). While that lasts a rename is refused, and a new session is
+  not given a name last seen there. **What to do:** upgrade.
+  A machine that reads `unreachable` for this reason recovers on the update; the
+  empty server can be left running.
+
+- **A line break in a session option or a working directory no longer hides
+  every session** (muster #830, terminal runtime): the listing was split on line
+  breaks, so one such value in one session made the whole server's listing
+  unreadable and the machine read `unreachable`. The session is listed with the
+  value as it is. **What to do:** nothing beyond upgrading.
 
 - **A create that carries `env` needs the `send` grant as well as `create`**
   (muster #858): the environment a new session starts with can do as much as the

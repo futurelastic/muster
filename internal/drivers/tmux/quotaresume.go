@@ -134,7 +134,7 @@ func (d *Driver) ReleaseResume(id string, startedAt, refusal time.Time) {
 func (d *Driver) ResumeVerdict(ctx context.Context, id string, since time.Time) (driver.ResumeVerdict, error) {
 	listCtx, cancel := d.bounded(ctx)
 	defer cancel()
-	rows, err := d.enumerateRows(listCtx, driver.PassReasonOf(ctx, driver.PassResume))
+	rows, err := d.enumerateRowsOf(listCtx, driver.PassReasonOf(ctx, driver.PassResume), id)
 	if err != nil {
 		return driver.ResumePending, err
 	}

@@ -2,9 +2,16 @@ package tmux
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	fleet "github.com/futurelastic/muster"
@@ -230,6 +237,8 @@ type compatEvidence struct {
 	rename compatRename
 	// muxSend is what a send showed while a read-only client was attached (#543).
 	muxSend compatMuxSend
+	// perm is what the permission-dialog probe recorded (#846).
+	perm compatPerm
 }
 
 func (h *compatHarness) draftOf(name string) *compatDraft {
@@ -460,4 +469,275 @@ func (h *compatHarness) addDrafts(s *compat.Suite) {
 			return nil
 		}},
 	)
+}
+
+// # F-PERM: the permission dialog's highlighted row keeps the cursor after Tab (#846)
+//
+// A tool-permission dialog takes typed text on the row that has the highlight
+// once Tab is pressed: the highlight is a text field, and a digit sent to answer
+// the dialog would be typed into it instead of choosing another row. The runtime
+// marks that field with a one-cell reverse-video cursor, and the driver leans on
+// exactly that: textCursorOnHighlight is how respond decides a row is taking text
+// and presses Up to leave it before it commits an answer (muster#837).
+//
+// So this opens such a dialog for real, presses Tab on "Yes", and reads the
+// screen with the same parser respond uses. The candidate is run against a
+// stand-in model endpoint on loopback that answers the marked prompt with one
+// Bash tool call: that call is what makes the runtime ask permission for it. No
+// account, no spend, and a home directory of its own.
+//
+// The check fails when, after Tab, the highlighted row draws no one-cell reverse
+// run — respond would then answer with a digit typed into the wrong place — or
+// when a row that is NOT highlighted draws one, which is the same misreading from
+// the other side.
+
+const compatPermMark = "CFCPERM-8a1d3e"
+
+// compatPermKey is the stand-in credential the permission probe signs its scratch
+// home in with. One constant serves both sides of the sign-in: it is written into
+// the home's approved-key list and passed as ANTHROPIC_API_KEY, so the synthetic
+// runtime can insist that a home which has not approved exactly this key is not a
+// signed-in home (#846).
+const compatPermKey = "sk-ant-stand-in"
+
+// compatPermModel is the stand-in model endpoint. It counts what it was asked so
+// the report can tell "the prompt never reached the model" from "the runtime got
+// the tool call and never asked permission", and answers the marked prompt with a
+// single Bash tool call.
+type compatPermModel struct {
+	mu       sync.Mutex
+	requests int
+	marked   bool
+}
+
+// counts returns the request tally and whether any request carried the marker.
+func (m *compatPermModel) counts() (requests int, marked bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.requests, m.marked
+}
+
+func (m *compatPermModel) ServeHTTP(w http.ResponseWriter, req *http.Request) {
+	if req.Method != http.MethodPost {
+		http.NotFound(w, req)
+		return
+	}
+	body, _ := io.ReadAll(io.LimitReader(req.Body, 16<<20))
+	if strings.Contains(req.URL.Path, "count_tokens") {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"input_tokens":1}`)
+		return
+	}
+	var ask struct {
+		Model     string `json:"model"`
+		Stream    bool   `json:"stream"`
+		MaxTokens int    `json:"max_tokens"`
+	}
+	_ = json.Unmarshal(body, &ask)
+	marked := strings.Contains(string(body), compatPermMark)
+	m.mu.Lock()
+	m.requests++
+	m.marked = m.marked || marked
+	m.mu.Unlock()
+
+	// A tool call only for the marked turn. Title generation and every other
+	// small request gets plain text: answering those with a tool call would make
+	// the runtime try to run it, which is not the turn under test.
+	tool := marked && ask.MaxTokens > 128
+	message := map[string]any{"id": "msg_1", "type": "message", "role": "assistant", "model": ask.Model,
+		"content": []any{}, "stop_reason": nil, "stop_sequence": nil,
+		"usage": map[string]any{"input_tokens": 1, "output_tokens": 1}}
+	toolUse := map[string]any{"type": "tool_use", "id": "toolu_1", "name": "Bash",
+		"input": map[string]any{"command": "touch cfc-perm-probe"}}
+
+	if !ask.Stream {
+		if tool {
+			message["content"], message["stop_reason"] = []any{toolUse}, "tool_use"
+		} else {
+			message["content"], message["stop_reason"] = []any{map[string]any{"type": "text", "text": "ok"}}, "end_turn"
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(message)
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	if !tool {
+		for _, ev := range []map[string]any{
+			{"type": "message_start", "message": message},
+			{"type": "content_block_start", "index": 0, "content_block": map[string]any{"type": "text", "text": ""}},
+			{"type": "content_block_delta", "index": 0, "delta": map[string]any{"type": "text_delta", "text": "ok"}},
+			{"type": "content_block_stop", "index": 0},
+			{"type": "message_delta", "delta": map[string]any{"stop_reason": "end_turn", "stop_sequence": nil},
+				"usage": map[string]any{"output_tokens": 1}},
+			{"type": "message_stop"},
+		} {
+			raw, _ := json.Marshal(ev)
+			fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev["type"], raw)
+		}
+		return
+	}
+	partial, _ := json.Marshal(toolUse["input"])
+	for _, ev := range []map[string]any{
+		{"type": "message_start", "message": message},
+		{"type": "content_block_start", "index": 0, "content_block": map[string]any{"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": map[string]any{}}},
+		{"type": "content_block_delta", "index": 0, "delta": map[string]any{"type": "input_json_delta", "partial_json": string(partial)}},
+		{"type": "content_block_stop", "index": 0},
+		{"type": "message_delta", "delta": map[string]any{"stop_reason": "tool_use", "stop_sequence": nil},
+			"usage": map[string]any{"output_tokens": 1}},
+		{"type": "message_stop"},
+	} {
+		raw, _ := json.Marshal(ev)
+		fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev["type"], raw)
+	}
+}
+
+// compatPerm is what the permission-dialog probe recorded.
+type compatPerm struct {
+	model compatPermModel
+	ran   bool
+	ref   fleet.SessionRef
+	ready bool
+	// homeless says why nothing was judged, when nothing was: the session never
+	// reached a composer, or a first-run dialog stood in its place. Evidence, not
+	// a probe error.
+	homeless string
+	// arrival is the shot the session came up on, kept for the reason above.
+	arrival compatShot
+	// before is the dialog as it stood before Tab, and beforeOK that it stood on
+	// a Yes/No menu highlighted on Yes with Tab to amend.
+	before   compatShot
+	beforeOK bool
+	tabSent  bool
+	// after is the dialog after Tab. Whether Tab actually changed it is read
+	// from the shot itself, not from a separate flag: a Tab that did nothing
+	// leaves a readable pane whose highlight no longer draws a cursor, which is
+	// the failure the check reports — not an environment error (#846).
+	after compatShot
+}
+
+// addPermission registers the probe that opens a permission dialog and the check
+// that reads the cursor on it.
+func (h *compatHarness) addPermission(s *compat.Suite) {
+	const probe = "perm.dialog"
+	s.Probes = append(s.Probes, compat.Probe{ID: probe, Stage: 2, Needs: []string{"world.up"}, Budget: 2 * time.Minute, Run: h.probePermission})
+	s.Checks = append(s.Checks, compat.Check{ID: "F-PERM", Probes: []string{probe}, Eval: h.evalPermission})
+}
+
+func (h *compatHarness) probePermission(ctx context.Context) error {
+	r := &h.ev.perm
+	w := h.world
+
+	// A stand-in model on loopback: the marked prompt gets one Bash tool call,
+	// which is what makes the runtime ask permission for it.
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return fmt.Errorf("stand-in model endpoint: %w", err)
+	}
+	srv := &http.Server{Handler: &r.model, ReadHeaderTimeout: 10 * time.Second}
+	go func() { _ = srv.Serve(l) }()
+	defer srv.Close()
+
+	// A scratch home of its own, so the loopback model can be signed in to
+	// without touching the operator's account. It is written the way a real home
+	// is after onboarding (accounts_test.go): complete, and trusting the working
+	// directory, and with an API key the sign-in screen is skipped entirely.
+	home := filepath.Join(w.scratch, "permhome")
+	if err := os.MkdirAll(home, 0o700); err != nil {
+		return fmt.Errorf("scratch home: %w", err)
+	}
+	cwd := w.dirs["p"]
+	seed, err := json.Marshal(map[string]any{
+		"hasCompletedOnboarding": true,
+		"projects":               map[string]any{cwd: map[string]any{"hasTrustDialogAccepted": true}},
+		// The stand-in key is already approved, the way a real home that has
+		// signed in once is: without this the runtime stops on the key question
+		// and never reaches a composer, which is what the synthetic runtime
+		// checks for (#846).
+		"customApiKeyResponses": map[string]any{"approved": []string{compatPermKey}},
+	})
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(home, ".claude.json"), append(seed, '\n'), 0o600); err != nil {
+		return fmt.Errorf("seeding the scratch home: %w", err)
+	}
+
+	env := []string{
+		"HOME=" + home,
+		"CLAUDE_CONFIG_DIR=" + home,
+		"ANTHROPIC_BASE_URL=http://" + l.Addr().String(),
+		"ANTHROPIC_API_KEY=" + compatPermKey,
+		"NO_PROXY=127.0.0.1",
+		"DISABLE_TELEMETRY=1",
+		"DISABLE_ERROR_REPORTING=1",
+		"CLAUDE_CODE_MAX_RETRIES=0",
+		"SHELL=/bin/sh",
+	}
+	ref, err := w.createEnv(ctx, "perm", "p", env, func(sp *fleet.SessionSpec) {
+		// The dialog only exists in the default mode: a session left to its own
+		// devices comes up in auto mode, where a tool call is not asked about
+		// first and no Yes/No menu ever stands. Name the default explicitly so
+		// the launched command carries --permission-mode default (#846).
+		sp.PermissionMode = string(fleet.PermissionModeDefault)
+	})
+	if err != nil {
+		return fmt.Errorf("creating the permission session: %w", err)
+	}
+	r.ran, r.ref = true, ref
+
+	// Come up: the composer, or a first-run dialog the scratch home failed to
+	// satisfy. Either is evidence; only an environment failure would be an error.
+	shot, ok := w.waitShot(ctx, ref, compatBootWait, func(s compatShot) bool {
+		p, _ := s.prompt()
+		return compatReady(s) || p != nil
+	})
+	r.arrival = shot
+	switch {
+	case !ok:
+		r.homeless = "the session never showed a composer or a dialog on the scratch home"
+		return nil
+	case !compatReady(shot):
+		p, _ := shot.prompt()
+		r.homeless = "the session showed " + describePrompt(p) + " instead of a composer (the scratch home was not accepted)"
+		return nil
+	}
+	r.ready = true
+
+	row, ok := w.paneOf(ctx, ref)
+	if !ok {
+		return errors.New("the permission session is gone")
+	}
+	// Ask for a tool call.
+	if out, err := w.tmux(ctx, "send-keys", "-t", row.paneID, "-l", compatPermMark); err != nil {
+		return fmt.Errorf("typing the marker prompt: %v: %s", err, strings.TrimSpace(out))
+	}
+	if out, err := w.tmux(ctx, "send-keys", "-t", row.paneID, "C-m"); err != nil {
+		return fmt.Errorf("submitting the marker prompt: %v: %s", err, strings.TrimSpace(out))
+	}
+
+	// The permission dialog, standing on a Yes/No menu with Tab offered.
+	r.before, r.beforeOK = w.waitShot(ctx, ref, compatDialogWait, func(s compatShot) bool {
+		_, _, ok := permDialogStanding(s)
+		return ok
+	})
+	if !r.beforeOK {
+		return nil // evidence: the check reads it and says what it saw
+	}
+
+	// Tab on "Yes", then the row becomes a text field: the footer stops offering
+	// Tab, and the row draws its cursor. Wait for either, so the shot judged is
+	// the post-Tab state and not a repaint that raced the key.
+	if out, err := w.tmux(ctx, "send-keys", "-t", row.paneID, "Tab"); err != nil {
+		return fmt.Errorf("pressing Tab: %v: %s", err, strings.TrimSpace(out))
+	}
+	r.tabSent = true
+	r.after, _ = w.waitShot(ctx, ref, compatDialogWait, func(s compatShot) bool {
+		p, shape := readPrompt(s.sc)
+		if p == nil {
+			return false
+		}
+		return !shape.amend || textCursorOnHighlight(s.sc, p, shape)
+	})
+	return nil
 }

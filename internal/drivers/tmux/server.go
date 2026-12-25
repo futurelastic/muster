@@ -2,9 +2,12 @@ package tmux
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync/atomic"
+	"time"
 )
 
 // muster #545: which multiplexer server the sessions live on.
@@ -175,6 +178,38 @@ func (s *defaultServerState) renamed(from, to string) {
 // setNames replaces the set of default-server session names.
 func (s *defaultServerState) setNames(names map[string]bool) { s.names.Store(&names) }
 
+// defaultUnreadError says the service's own server was listed and the default
+// one was not (muster #857), so the rows that come with it are all of the
+// first's sessions and none of the second's. A caller that does not look for it
+// fails as on any listing error. One that does may use the rows, and may judge
+// nothing gone by what is not in them: an unread server's sessions are unknown.
+type defaultUnreadError struct{ err error }
+
+func (e *defaultUnreadError) Error() string {
+	return "the default multiplexer server could not be listed, so its sessions are unknown: " + e.err.Error()
+}
+
+func (e *defaultUnreadError) Unwrap() error { return e.err }
+
+func isDefaultUnread(err error) bool {
+	var unread *defaultUnreadError
+	return errors.As(err, &unread)
+}
+
+// foundDespiteUnread drops that error for a caller that asked about one session
+// and was given its row. A session not in the rows keeps the error: it may be on
+// the server that was not read, so it is not "no such session".
+func foundDespiteUnread(rows []paneRow, id string, err error) error {
+	if isDefaultUnread(err) {
+		for _, r := range rows {
+			if r.session == id {
+				return nil
+			}
+		}
+	}
+	return err
+}
+
 // routeArgs decides which server one invocation is for and, for the default
 // server, returns its arguments with the pane qualification removed. A chain of
 // commands (separated by ";") goes to one server: a chain that names targets on
@@ -288,14 +323,90 @@ func (d *Driver) installServerRoute() {
 				// default server may still: the name set is only as fresh as the last
 				// listing (a restart, a session started by someone else). The failed
 				// call did nothing, so asking the other server is safe.
-				if o2, e2 := d.rawRun(ctx, name, stripped...); e2 == nil {
+				if o2, e2 := d.rawRun(forDefaultServer(ctx, stripped), name, stripped...); e2 == nil {
 					return o2, nil
 				}
 			}
 			return out, err
 		}
-		return d.rawRun(ctx, name, stripped...)
+		return d.rawRun(forDefaultServer(ctx, stripped), name, stripped...)
 	}
+}
+
+// abandonOutputAfter is how long after a read of the default server has been
+// killed, or has ended, its output pipes are waited for.
+const abandonOutputAfter = 500 * time.Millisecond
+
+type abandonOutputKey struct{}
+
+// forDefaultServer marks a command for the default server that only reads, so
+// that the runner gives up on its output rather than wait on the server. A
+// command that changes something is left alone: the same limit also runs after
+// a normal end, and one that had worked could then read as failed (#828).
+func forDefaultServer(ctx context.Context, args []string) context.Context {
+	if !onlyReads(args) {
+		return ctx
+	}
+	return context.WithValue(ctx, abandonOutputKey{}, true)
+}
+
+func outputMayBeAbandoned(ctx context.Context) bool {
+	v, _ := ctx.Value(abandonOutputKey{}).(bool)
+	return v
+}
+
+// onlyReads reports whether every command of one invocation only reads. A
+// command not known here counts as one that changes something.
+func onlyReads(args []string) bool {
+	rest := args[globalFlagLen(args):]
+	for len(rest) > 0 {
+		end := slices.Index(rest, ";")
+		if end < 0 {
+			end = len(rest)
+		}
+		cmd := rest[:end]
+		rest = rest[min(end+1, len(rest)):]
+		if len(cmd) == 0 {
+			continue
+		}
+		switch cmd[0] {
+		case "list-sessions", "list-panes", "list-clients", "has-session":
+		case readCaptureCommand, "display-message":
+			// Without -p these write a buffer or a client's screen.
+			if !slices.Contains(cmd, "-p") {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// defaultReadContext gives a read of the default server at most half of what is
+// left of the call (muster #857), so one that does not answer leaves the rest
+// for the service's own sessions.
+func defaultReadContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if deadline, ok := ctx.Deadline(); ok && serverTagOf(ctx) == tagDefault {
+		return context.WithTimeout(ctx, time.Until(deadline)/2)
+	}
+	return ctx, func() {}
+}
+
+type skipDefaultKey struct{}
+
+var errDefaultNotReadAgain = errors.New("not read again, as the listing just before could not read it")
+
+// withoutDefaultRead makes the listings under ctx report the default server as
+// unread without asking it: for a second read within one pass, where asking
+// again only spends the call's time (muster #857).
+func withoutDefaultRead(ctx context.Context) context.Context {
+	return context.WithValue(ctx, skipDefaultKey{}, true)
+}
+
+func skipsDefaultRead(ctx context.Context) bool {
+	v, _ := ctx.Value(skipDefaultKey{}).(bool)
+	return v
 }
 
 // serverFor names the server a session lives on, for the commands handed to a

@@ -425,7 +425,7 @@ func (s *idemStore) saveLocked() error {
 // against? A non-nil error means the listing itself failed, not that the
 // session is absent (§5.7) — the caller must not treat the two alike.
 func (d *Driver) sessionLive(ctx context.Context, id string) (bool, error) {
-	rows, err := d.enumerateRows(ctx, driver.PassCreate)
+	rows, err := d.enumerateRowsOf(ctx, driver.PassCreate, id)
 	if err != nil {
 		return false, err
 	}

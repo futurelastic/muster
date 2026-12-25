@@ -500,16 +500,17 @@ jobs:
   # one place a release is cut: release-auto.yml, via scripts/release-macos-guard.sh.
   # A job that ran and failed is still red here, on trunk too.
   #
-  # On trunk the dedupe gate is lifted (#865) so this job runs even for a reused run:
-  # a reused run's macOS job may itself be the neutral warning, which is not a result.
-  # (`github.ref_name == github.event.repository.default_branch` is trunk.)
+  # release-auto.yml wakes on BOTH `CI` and `CI macOS` (#865), so trunk's `CI` — which
+  # finishes in seconds, before this job — no longer leaves a release waiting for the
+  # daily run. The dedupe gate stays on trunk too, so this job does not read a tree it
+  # already read.
   #
   # `actions: write` is what the start-again call needs. A pull request from a fork
   # gets a read-only token whatever is written here, so that is not a reason to widen it.
   service-macos:
     name: muster service plist
     needs: dedupe
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository) && (needs.dedupe.outputs.tested != 'true' || github.ref_name == github.event.repository.default_branch) }}
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository) && needs.dedupe.outputs.tested != 'true' }}
     runs-on: ubuntu-latest
     # A branch push: a 3-minute grace, then a started job under 20. On trunk the
     # provider gives up at ~15 min and the job is started again once — two such

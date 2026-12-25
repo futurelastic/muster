@@ -96,6 +96,41 @@ func TestReleaseMacOSGuardRefusesAJobThatRanAndFailed(t *testing.T) {
 	}
 }
 
+// #865: a job that has not finished is a MISSING result, never a failure — and
+// nothing is started again, because the job's own completion wakes release-auto.yml
+// (`workflow_run` on `CI macOS`). After item 1 (`CI` finishes before its macOS
+// verdict job) this is the ordinary case, so calling it a failure would put a red
+// release run on most landings.
+func TestReleaseMacOSGuardWaitsForAJobStillRunning(t *testing.T) {
+	dir := t.TempDir()
+	fakeTool(t, dir, "gh", releaseRunsOne, jobsJSON(jobRunning))
+	stdout, stderr, code := runReleaseMacOSGuard(t, dir, "abc")
+	if code != 0 || strings.TrimSpace(stdout) != "missing" {
+		t.Fatalf("a running job is a missing result; exit %d, stdout %q, stderr %q", code, stdout, stderr)
+	}
+	b, _ := os.ReadFile(filepath.Join(dir, "gh.args"))
+	if strings.Contains(string(b), "run rerun 200") || strings.Contains(string(b), "workflow run ci-macos.yml") {
+		t.Errorf("a running job must not be started again:\n%s", b)
+	}
+	if !strings.Contains(stderr, "has not finished") {
+		t.Errorf("the warning must say the job has not finished:\n%s", stderr)
+	}
+}
+
+// #865: the same for a job still queued — missing, and nothing started again.
+func TestReleaseMacOSGuardWaitsForAJobStillQueued(t *testing.T) {
+	dir := t.TempDir()
+	fakeTool(t, dir, "gh", releaseRunsOne, jobsJSON(jobStillQueued))
+	stdout, stderr, code := runReleaseMacOSGuard(t, dir, "abc")
+	if code != 0 || strings.TrimSpace(stdout) != "missing" {
+		t.Fatalf("a queued job is a missing result; exit %d, stdout %q, stderr %q", code, stdout, stderr)
+	}
+	b, _ := os.ReadFile(filepath.Join(dir, "gh.args"))
+	if strings.Contains(string(b), "run rerun 200") || strings.Contains(string(b), "workflow run ci-macos.yml") {
+		t.Errorf("a queued job must not be started again:\n%s", b)
+	}
+}
+
 // #865: a success at the commit wins even when a NEWER run at the same commit
 // never ran — ci-macos.yml can be dispatched more than once for one sha.
 func TestReleaseMacOSGuardTakesASuccessAtTheCommit(t *testing.T) {

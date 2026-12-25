@@ -310,7 +310,7 @@ func (d *Driver) NextTurnCheck(ctx context.Context, ref fleet.SessionRef) (drive
 	}
 	ctx, cancel := d.bounded(ctx)
 	defer cancel()
-	rows, err := d.enumerateRows(ctx, driver.PassVerb)
+	rows, err := d.enumerateRowsOf(ctx, driver.PassVerb, ref.ID)
 	if err != nil {
 		return none, "", err
 	}
@@ -384,7 +384,7 @@ func (d *Driver) NextTurnPoll(ctx context.Context, ref fleet.SessionRef, instanc
 	}
 	lctx, cancel := d.bounded(ctx)
 	defer cancel()
-	rows, listErr := d.enumerateRows(lctx, driver.PassHold)
+	rows, listErr := d.enumerateRowsOf(lctx, driver.PassHold, ref.ID)
 	row := rowOfSession(rows, ref.ID)
 	current, known := false, true
 	if listErr == nil && row != nil {

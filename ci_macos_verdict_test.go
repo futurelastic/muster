@@ -236,6 +236,63 @@ func TestMacOSVerdictWaitsPastTheOldAttemptAfterARerun(t *testing.T) {
 	}
 }
 
+// #865: a refused `gh run rerun` must not leave the loop waiting for a second
+// attempt of the old run — that ended with "Could not read the jobs of run N",
+// exit 1, and turned trunk red. It dispatches a fresh run instead, looks for the
+// workflow_dispatch run, and — that run not appearing — ends neutral, not red.
+func TestMacOSVerdictDispatchesWhenTheRerunIsRefused(t *testing.T) {
+	dir := t.TempDir()
+	fakeTool(t, dir, "gh",
+		"0|"+verdictRuns,
+		verdictRunAttempt("completed", "cancelled", 1),
+		jobsJSON(jobNotAcquired),
+		"1|", // gh run rerun — REFUSED
+		"0|", // gh workflow run — the dispatch that replaces it
+		`0|{"workflow_runs":[]}`,
+	)
+	out, code := runVerdict(t, dir, "REF=main", "TRUNK=main")
+	if code != 0 {
+		t.Fatalf("a refused rerun that dispatches must end neutral, not red; exit %d:\n%s", code, out)
+	}
+	if !strings.Contains(out, "::warning title=macOS plist not run::") {
+		t.Fatalf("trunk must warn about the missing macOS result:\n%s", out)
+	}
+	b, _ := os.ReadFile(filepath.Join(dir, "gh.args"))
+	if !strings.Contains(string(b), "run rerun 101") {
+		t.Errorf("the never-acquired run must be tried first:\n%s", b)
+	}
+	if !strings.Contains(string(b), "workflow run ci-macos.yml") {
+		t.Errorf("a refused rerun must fall through to a dispatch:\n%s", b)
+	}
+	if strings.Contains(out, "Could not read the jobs") {
+		t.Errorf("a refused rerun must not end in the unreadable-run error:\n%s", out)
+	}
+}
+
+// #865: a re-run whose new attempt never shows is a missing result, not a red
+// run: on trunk it ends neutral with the warning, like any other miss.
+func TestMacOSVerdictEndsNeutralWhenTheNewAttemptNeverShows(t *testing.T) {
+	dir := t.TempDir()
+	fakeTool(t, dir, "gh",
+		"0|"+verdictRuns,
+		verdictRunAttempt("completed", "cancelled", 1),
+		jobsJSON(jobNotAcquired),
+		"0|", // gh run rerun — accepted
+		"0|"+verdictRuns,
+		verdictRunAttempt("completed", "cancelled", 1), // never grows past attempt 1
+	)
+	out, code := runVerdict(t, dir, "REF=main", "TRUNK=main", "RUN_WAIT=0")
+	if code != 0 {
+		t.Fatalf("a new attempt that never shows must end neutral on trunk, not red; exit %d:\n%s", code, out)
+	}
+	if !strings.Contains(out, "::warning title=macOS plist not run::") {
+		t.Fatalf("trunk must warn about the missing macOS result:\n%s", out)
+	}
+	if strings.Contains(out, "Could not read the jobs") {
+		t.Errorf("a new attempt that never shows must not print the hard error:\n%s", out)
+	}
+}
+
 // #865: a trunk push whose macOS workflow never started is dispatched and read.
 func TestMacOSVerdictDispatchesAMissingTrunkRun(t *testing.T) {
 	dir := t.TempDir()
@@ -381,11 +438,14 @@ func TestMacOSVerdictWorkflowWiring(t *testing.T) {
 	if !strings.Contains(ci, "actions: write") {
 		t.Error("ci.yml's plist job must hold actions: write to start the macOS job again on trunk (#865)")
 	}
-	// #865: a reused run's macOS job may itself be the neutral warning, so on trunk
-	// the plist job must run even when dedupe says the tree was tested — a release
-	// must not be cut without a macOS result.
-	if !strings.Contains(ci, "needs.dedupe.outputs.tested != 'true' || github.ref_name == github.event.repository.default_branch") {
-		t.Error("ci.yml's plist job must run on trunk even when dedupe reused a run, or a release can go out with no macOS result (#865)")
+	// #865: the plist job keeps its dedupe gate on trunk too — a tree already read
+	// is not read again. It is release-auto.yml, not `CI`, that waits for a macOS
+	// result, so the lift is gone.
+	if strings.Contains(ci, "tested != 'true' || github.ref_name") {
+		t.Error("ci.yml's plist job must NOT lift the dedupe gate on trunk; release-auto.yml waits for the macOS result instead (#865)")
+	}
+	if !strings.Contains(ci, "needs.dedupe.outputs.tested != 'true'") {
+		t.Error("ci.yml's plist job must still run behind the dedupe gate (#865)")
 	}
 	if !strings.Contains(mac, "name: CI macOS\n") || !strings.Contains(mac, "runs-on: macos-latest") || !strings.Contains(mac, "e2e-service.sh lint") || !strings.Contains(mac, "CloneDirectory|CopyTree") {
 		t.Error("ci-macos.yml must hold the plist lint and the clonefileat tests")
@@ -408,6 +468,23 @@ func TestMacOSVerdictWorkflowWiring(t *testing.T) {
 	// final on it.
 	if !strings.Contains(release, "scripts/release-macos-guard.sh") || !strings.Contains(release, "steps.macos.outputs.result == 'pass'") {
 		t.Error("release-auto.yml must require a macOS result before cutting a candidate or a final (#865)")
+	}
+	// #865: both `CI` and `CI macOS` wake a release, so trunk's fast `CI` no longer
+	// leaves a candidate waiting for the daily run. `conclusion == 'success'` stops a
+	// macOS run that never got a runner (cancelled/failed) from waking a release that
+	// would start it again. One commit's two wakes must not cut two candidates: the
+	// release-auto group serialises them, and `release cut --auto` is idempotent.
+	if !strings.Contains(release, `workflows: ["CI", "CI macOS"]`) {
+		t.Error("release-auto.yml must wake on both `CI` and `CI macOS`, or a candidate waits for the daily run (#865)")
+	}
+	if !strings.Contains(release, "github.event.workflow_run.conclusion == 'success'") {
+		t.Error("release-auto.yml must keep the success-gated workflow_run, or a macOS run with no runner wakes a release that starts it again (#865)")
+	}
+	if !strings.Contains(release, "group: release-auto") {
+		t.Error("release-auto.yml must serialise its runs, so two wakes for one commit do not cut two candidates (#865)")
+	}
+	if !strings.Contains(release, "release cut --auto") {
+		t.Error("release-auto.yml's cut must stay `release cut --auto`, which does nothing when the head is already a candidate (#865)")
 	}
 	// The record file-change backend is kqueue on macOS and runs nowhere else:
 	// the step must stay, with the race detector and with a skip for want of a

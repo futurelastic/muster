@@ -691,8 +691,19 @@ order of this page and the order of its output are the same.
      - **Updating over running sessions**: sessions started before the update are on
        the default server and stay there; the service lists, reads and sends to them
        as before (their pane ids show as `%dN` internally, never in the API), and
-       gives up reading the default server the first time it is found empty. New
-       sessions go to the named server. Until the last old session ends, a bare
+       gives up reading the default server the first time it is found empty (not
+       running, or running with no session). While it cannot be listed for another
+       reason, including a server that is running but does not answer, the
+       service's own sessions are still listed, read and sent to, this
+       machine's source reads `degraded` with the reason, and the default server's
+       sessions are left out as unknown: their saved records stay, and they are not
+       reported closed. A rename is refused then, because the new name cannot be
+       shown free, and a new session is not given a name last seen there. A send
+       or other change already on its way to a server that does not answer can
+       still wait on it. That holds while such a server is stopped for a short
+       time; one that stays stopped long enough can come to read as empty, and
+       its sessions are then given up (muster #868). New sessions go to the
+       named server. Until the last old session ends, a bare
        `kill-server` run from inside an *old* session still ends the old ones: they
        were started with the address in their environment, and a restart cannot take
        it back out.

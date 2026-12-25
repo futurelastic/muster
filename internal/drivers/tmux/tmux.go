@@ -1239,7 +1239,15 @@ func runReal(ctx context.Context, name string, args ...string) ([]byte, error) {
 }
 
 func runExec(ctx context.Context, name string, args ...string) ([]byte, error) {
-	out, err := exec.CommandContext(ctx, name, args...).Output()
+	cmd := exec.CommandContext(ctx, name, args...)
+	if outputMayBeAbandoned(ctx) {
+		// muster #857: a server that is stopped keeps the pipe of the client it
+		// was given, and Output would wait for it long after the client was
+		// killed. A client that ends well with the pipe still held answers
+		// exec.ErrWaitDelay: what it wrote may be cut short, so the read failed.
+		cmd.WaitDelay = abandonOutputAfter
+	}
+	out, err := cmd.Output()
 	var exitErr *exec.ExitError
 	if errors.As(err, &exitErr) && len(bytes.TrimSpace(exitErr.Stderr)) > 0 {
 		return out, &stderrExitError{ExitError: exitErr}
@@ -1267,6 +1275,28 @@ func (e *stderrExitError) Error() string {
 }
 
 func (e *stderrExitError) Unwrap() error { return e.ExitError }
+
+// noSessionsListed reports whether a listing failed only because there is no
+// session to list: there is no server (noServerRunning), or one runs and holds
+// none (muster #857). Such a server, kept running with `exit-empty off` or left
+// by a test run, answers a listing of its panes with "no current target"
+// (measured on 3.3a and 3.6). It is read the same way: the multiplexer's own line, from
+// a process that ran and exited.
+func noSessionsListed(err error) bool {
+	if noServerRunning(err) {
+		return true
+	}
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) {
+		return false
+	}
+	for _, line := range strings.Split(string(exitErr.Stderr), "\n") {
+		if strings.TrimSpace(line) == "no current target" {
+			return true
+		}
+	}
+	return false
+}
 
 // noServerRunning reports whether err is the multiplexer itself saying there
 // is no server to ask — as opposed to the invocation failing (muster#157).
@@ -1577,6 +1607,14 @@ func (d *Driver) enumerateRows(ctx context.Context, def driver.PassReason) ([]pa
 	return rows, err
 }
 
+// enumerateRowsOf is enumerateRows for a caller that asked about one session, or
+// acts on one: it is answered while the default server cannot be listed, as long
+// as the service's own server listed that session (foundDespiteUnread).
+func (d *Driver) enumerateRowsOf(ctx context.Context, def driver.PassReason, id string) ([]paneRow, error) {
+	rows, err := d.enumerateRows(ctx, def)
+	return rows, foundDespiteUnread(rows, id, err)
+}
+
 // enumerateScreens is a pass for a caller that classifies from the captures: the
 // listing, then one batched screen capture per chunk, delimited by a per-call
 // nonce. A chunk whose invocation was killed at its slice and left panes unread
@@ -1594,7 +1632,8 @@ func (d *Driver) enumerateScreens(ctx context.Context, def driver.PassReason) ([
 // session, or acts on one: every row, and the screen of that session's pane only
 // (muster #729, #767).
 func (d *Driver) enumerateScreenOf(ctx context.Context, def driver.PassReason, id string) ([]paneRow, map[string]paneCapture, error) {
-	return d.enumerateWith(ctx, def, onlySession(id), false)
+	rows, caps, err := d.enumerateWith(ctx, def, onlySession(id), false)
+	return rows, caps, foundDespiteUnread(rows, id, err)
 }
 
 // enumerateScreensReusing is the pass for the periodic read (List): a selected
@@ -1640,9 +1679,15 @@ func (d *Driver) enumerateWith(ctx context.Context, def driver.PassReason, want 
 	if d.def.drained.Load() {
 		return rows, caps, nil
 	}
+	if skipsDefaultRead(ctx) {
+		return rows, caps, &defaultUnreadError{errDefaultNotReadAgain}
+	}
 	drows, dcaps, derr := d.enumerateServer(withServerTag(ctx, tagDefault), want, reuseIdle, &captured)
 	if derr != nil {
-		return nil, nil, derr
+		// muster #857: the service's own sessions were read, and are returned.
+		// The default server's are unknown, so nothing about it is settled
+		// here: not drained, and its names stay as last seen.
+		return rows, caps, &defaultUnreadError{derr}
 	}
 	if len(drows) == 0 {
 		d.def.drained.Store(true)
@@ -1737,7 +1782,12 @@ func (d *Driver) enumerateServer(ctx context.Context, want paneSelect, reuseIdle
 	// The driver's clock at the moment the listing was asked for: the time the
 	// activity fingerprint below is as of (capturereuse.go, #449).
 	listedAt := d.now()
-	out, err := d.run(ctx, d.bin, args...)
+	// muster #857: the default server's listing gets at most half of what is
+	// left of the call, so one that does not answer leaves the rest for the
+	// service's own sessions.
+	listCtx, cancel := defaultReadContext(ctx)
+	defer cancel()
+	out, err := d.run(listCtx, d.bin, args...)
 	listWall := time.Since(listStart)
 	if err != nil {
 		// muster#157: a machine whose multiplexer has no server is a
@@ -1752,7 +1802,7 @@ func (d *Driver) enumerateServer(ctx context.Context, want paneSelect, reuseIdle
 		// deadline has passed says nothing about what the multiplexer
 		// already answered, and coupling the verdict to the clock would make
 		// it depend on when it was asked rather than on what was said.
-		if noServerRunning(err) {
+		if noSessionsListed(err) {
 			d.reuse.emptied(serverTagOf(ctx))
 			return nil, map[string]paneCapture{}, nil
 		}
@@ -2512,6 +2562,25 @@ const paneHeightFormat = "#{pane_height}"
 // SourceStatus — this machine's own — because even a single machine
 // answering for itself must say who answered (§9, api-http.md §3.2).
 func (d *Driver) List(ctx context.Context, req fleet.Request, filter driver.ListFilter) (fleet.Collection[fleet.Session], error) {
+	col, _, err := d.list(ctx, req, filter)
+	return col, err
+}
+
+// listGap says what a listing that answered did not answer for.
+type listGap struct {
+	// defaultUnread: the default server could not be listed, so a session absent
+	// from the answer may be on it (muster #857).
+	defaultUnread bool
+	// other: something else was missed too (a screen, the process table).
+	other bool
+}
+
+func (g listGap) onlyDefaultUnread() bool { return g.defaultUnread && !g.other }
+
+// list is List, saying also where its answer is incomplete: the event stream and
+// the startup reconcile judge sessions gone by absence, and must not where the
+// absence is a server nobody read.
+func (d *Driver) list(ctx context.Context, req fleet.Request, filter driver.ListFilter) (fleet.Collection[fleet.Session], listGap, error) {
 	ctx, cancel := d.bounded(ctx)
 	defer cancel()
 
@@ -2527,6 +2596,11 @@ func (d *Driver) List(ctx context.Context, req fleet.Request, filter driver.List
 		want = onlySession(filter.ID)
 	}
 	rows, captures, err := d.enumerateScreensReusing(ctx, driver.PassList, want)
+	var unread error
+	if isDefaultUnread(err) {
+		unread, err = err, nil // the service's own sessions are answered below
+	}
+	gap := listGap{defaultUnread: unread != nil}
 	if err != nil {
 		// §5.7: a failed read is never an empty result. Report the source
 		// as unreachable and let the envelope carry the failure.
@@ -2552,7 +2626,8 @@ func (d *Driver) List(ctx context.Context, req fleet.Request, filter driver.List
 			// just failed.
 			Quotas: d.quotaBlocks(),
 		}
-		return fleet.NewCollection([]fleet.Session{}, []fleet.SourceStatus{src})
+		col, err := fleet.NewCollection([]fleet.Session{}, []fleet.SourceStatus{src})
+		return col, gap, err
 	}
 
 	// muster #235: reap what this SAME enumeration already found dead,
@@ -2568,9 +2643,13 @@ func (d *Driver) List(ctx context.Context, req fleet.Request, filter driver.List
 	driver.NotePhase(ctx, "list.enumerate", phase)
 	phase = time.Now()
 	rows = d.reapDeadRows(ctx, rows, captures, want)
-	d.sweepSessionDirs(ctx, rows) // muster #345, #509, #577, #755: private directories nobody is started with
-	d.sweepRecordIndexes(rows)    // muster #651: and record offset indexes
-	d.idem.sweep()                // muster #757: and expired create keys, with their staged files
+	// muster #857: what is swept for being absent from the listing is left while
+	// the listing does not cover every server.
+	if unread == nil {
+		d.sweepSessionDirs(ctx, rows) // muster #345, #509, #577, #755: private directories nobody is started with
+		d.sweepRecordIndexes(rows)    // muster #651: and record offset indexes
+	}
+	d.idem.sweep() // muster #757: and expired create keys, with their staged files
 	driver.NotePhase(ctx, "list.reap", phase)
 	phase = time.Now()
 
@@ -2622,7 +2701,7 @@ func (d *Driver) List(ctx context.Context, req fleet.Request, filter driver.List
 	assertedByRun := indexByPaneCreated(priorRecords)
 
 	if !holding {
-		d.noteSessionSet(rows, priorRecords)
+		d.noteSessionSet(rows, priorRecords, unread != nil)
 	}
 	driver.NotePhase(ctx, "list.records", phase)
 
@@ -2803,7 +2882,9 @@ func (d *Driver) List(ctx context.Context, req fleet.Request, filter driver.List
 	// A name drift seen in the window is still said in the read's evidence above;
 	// the repair waits for the first read after the reconcile, as it writes the
 	// record store too.
-	if !holding {
+	// Nor while a server is unread: the wanted name cannot be shown free there
+	// (muster #857).
+	if !holding && unread == nil {
 		d.reassertNames(ctx, rows, drift)
 	}
 	driver.NotePhase(ctx, "list.statuses", phase)
@@ -2959,7 +3040,9 @@ func (d *Driver) List(ctx context.Context, req fleet.Request, filter driver.List
 	// #622: forget cut-offs whose session is gone or whose id now holds a
 	// different process, off the UNFILTERED rows — a caller's list filter must
 	// not be able to forget a session's refusal.
-	d.pruneCutOffs(rows)
+	if unread == nil {
+		d.pruneCutOffs(rows)
+	}
 	d.settleQuota(sessions, creds, now)
 	driver.NotePhase(ctx, "list.recordfacts", phase)
 
@@ -3007,7 +3090,18 @@ func (d *Driver) List(ctx context.Context, req fleet.Request, filter driver.List
 		}
 		src.Status = fleet.SourceDegraded
 	}
-	return fleet.NewCollection(sessions, []fleet.SourceStatus{src})
+	gap.other = src.Status != fleet.SourceOK
+	if unread != nil {
+		// muster #857: every session here is the service's own and was read;
+		// what is missing is the default server's, which may hold some.
+		msg := unread.Error()
+		if src.Error != "" {
+			msg = src.Error + "; " + msg
+		}
+		src.Error, src.Status = msg, fleet.SourceDegraded
+	}
+	col, err := fleet.NewCollection(sessions, []fleet.SourceStatus{src})
+	return col, gap, err
 }
 
 // maxNameReasserts bounds how many times reassertNames will put an asserted
@@ -4534,7 +4628,7 @@ func (d *Driver) Interrupt(ctx context.Context, req fleet.Request, ref fleet.Ses
 	ctx, cancel := d.bounded(ctx)
 	defer cancel()
 
-	rows, err := d.enumerateRows(ctx, driver.PassVerb)
+	rows, err := d.enumerateRowsOf(ctx, driver.PassVerb, ref.ID)
 	if err != nil {
 		return fleet.Ack{}, err
 	}
@@ -4584,7 +4678,7 @@ func (d *Driver) Close(ctx context.Context, req fleet.Request, ref fleet.Session
 	ctx, cancel := d.bounded(ctx)
 	defer cancel()
 
-	rows, err := d.enumerateRows(ctx, driver.PassVerb)
+	rows, err := d.enumerateRowsOf(ctx, driver.PassVerb, ref.ID)
 	if err != nil {
 		return fleet.Ack{}, err
 	}

@@ -125,6 +125,18 @@ func (p *compatPack) writeEvidence(h *compatHarness) error {
 			return e
 		}
 	}
+	// The permission dialog the F-PERM cursor check reads (#846): the screen the
+	// session came up on, the dialog before Tab, and the dialog after it.
+	for name, s := range map[string]compatShot{
+		"perm-arrival": h.ev.perm.arrival,
+		"perm-dialog":  h.ev.perm.before,
+		"perm-after":   h.ev.perm.after,
+	} {
+		rel, err := p.packState(name, s)
+		if e := add(rel, err); e != nil {
+			return e
+		}
+	}
 	for name, d := range h.ev.drafts {
 		rel, err := p.packState("draft-"+name, d.shot)
 		if e := add(rel, err); e != nil {

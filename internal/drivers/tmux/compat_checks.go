@@ -515,3 +515,96 @@ func collapseFindings(d40, d900 *compatDraft) []string {
 	}
 	return bad
 }
+
+// permDialogStanding reads a screen that stands on a tool-permission dialog: a
+// Yes/No numbered menu, highlighted on Yes, with Tab to amend offered. It is the
+// state the check presses Tab in, and the shape the cursor read is judged
+// against afterwards.
+func permDialogStanding(s compatShot) (*fleet.SessionPrompt, menuShape, bool) {
+	p, shape := readPrompt(s.sc)
+	if p == nil || len(p.Options) < 2 || shape.unnumbered || shape.preview || p.Selected != 1 {
+		return p, shape, false
+	}
+	if !opensWith(p.Options[0], "Yes") || !opensWith(p.Options[len(p.Options)-1], "No") {
+		return p, shape, false
+	}
+	return p, shape, shape.amend
+}
+
+// optionRows maps each option number of the live menu to the LAST screen row
+// that carried it, so a numbered list higher in the transcript is not mistaken
+// for the menu (the same keep-the-lowest reading muster#322 uses).
+func optionRows(s screen, p *fleet.SessionPrompt) map[int]int {
+	rows := map[int]int{}
+	for i, line := range s.lines {
+		body := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), composerRuneMarker))
+		n, _, ok := numberedOption(body)
+		if !ok || n < 1 || n > len(p.Options) {
+			continue
+		}
+		rows[n] = i
+	}
+	return rows
+}
+
+// rowsDrawingCursor returns, in rising order, the option numbers of the live menu
+// whose own row draws a one-cell reverse run. textCursorOnHighlight only asks
+// about the highlighted row and scans from it to the dialog's end, so it cannot
+// see a stray cursor on a row below the highlight; this does.
+func rowsDrawingCursor(s screen, p *fleet.SessionPrompt) []int {
+	rows := optionRows(s, p)
+	var out []int
+	for n := 1; n <= len(p.Options); n++ {
+		i, ok := rows[n]
+		if !ok || i >= len(s.raw) {
+			continue
+		}
+		if drawsCursor(s.raw[i]) {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+// evalPermission judges what the permission-dialog probe saw.
+func (h *compatHarness) evalPermission() compat.Verdict {
+	r := &h.ev.perm
+	requests, marked := r.model.counts()
+	switch {
+	case !r.ran:
+		return compat.Errored("no permission session ran")
+	case !r.ready:
+		if r.homeless == "" {
+			r.homeless = "the session never reached a composer"
+		}
+		return compat.Errored(r.homeless)
+	case !r.beforeOK:
+		if marked {
+			return compat.Failed(fmt.Sprintf("the marked prompt reached the model, which answered with a Bash tool call, but no permission dialog of the expected shape stood within %s: none showed a Yes/No menu highlighted on Yes with Tab to amend, so the runtime either no longer asks permission for a tool before running it or words that dialog differently (the pane shows: %s)",
+				compatDialogWait, screenTail(r.before.sc, 4)))
+		}
+		return compat.Errored(fmt.Sprintf("the marked prompt never reached the stand-in model endpoint (%d request(s) seen), so the permission dialog was never asked for (the pane shows: %s)",
+			requests, screenTail(r.before.sc, 4)))
+	case !r.tabSent || !r.after.ok:
+		return compat.Errored("Tab was pressed but the pane could not be read back")
+	}
+	p, shape := readPrompt(r.after.sc)
+	if p == nil || len(p.Options) < 2 || p.Selected < 1 {
+		return compat.Failed("after Tab on \"Yes\" the permission dialog no longer reads as a numbered menu with a highlighted option (" +
+			describePrompt(p) + "; the pane shows: " + screenTail(r.after.sc, 4) + ")")
+	}
+	if !textCursorOnHighlight(r.after.sc, p, shape) {
+		return compat.Failed("after Tab on \"Yes\" the highlighted row draws no one-cell reverse run, so a digit sent to answer would be typed into a row that is not taking text (the pane shows: " + screenTail(r.after.sc, 4) + ")")
+	}
+	rows := rowsDrawingCursor(r.after.sc, p)
+	if len(rows) == 0 {
+		return compat.Failed("after Tab on \"Yes\" no option row draws the one-cell reverse run: the cursor textCursorOnHighlight reads is not on any row of the menu, so a digit sent to answer would be typed somewhere that is not an option (the pane shows: " + screenTail(r.after.sc, 4) + ")")
+	}
+	for _, n := range rows {
+		if n != p.Selected {
+			return compat.Failed(fmt.Sprintf("after Tab on \"Yes\" a row that is not taking text draws the one-cell reverse run (the rows drawing it are %v, the highlighted row is %d)", rows, p.Selected))
+		}
+	}
+	return compat.Passed(fmt.Sprintf("after Tab on \"Yes\" the highlighted row (%d of %d) is the only one drawing a one-cell reverse run, which is what respond reads to know the row is taking text",
+		p.Selected, len(p.Options)))
+}

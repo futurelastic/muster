@@ -193,7 +193,7 @@ func (d *Driver) startCommands(ctx context.Context) ([]startedPane, error) {
 	format := "#{session_name}" + sep + "#{session_created}" + sep + "#{pane_start_command}" + end
 	out, err := d.run(ctx, d.bin, "list-panes", "-a", "-F", format)
 	if err != nil {
-		if noServerRunning(err) {
+		if noSessionsListed(err) {
 			return nil, nil
 		}
 		return nil, err
@@ -224,7 +224,7 @@ func (d *Driver) startCommands(ctx context.Context) ([]startedPane, error) {
 
 // lookByName is lookForStarted for a record with no mark.
 func (d *Driver) lookByName(ctx context.Context, rec idemRecord) (*startedSession, error) {
-	rows, err := d.enumerateRows(ctx, driver.PassCreate)
+	rows, err := d.enumerateRowsOf(ctx, driver.PassCreate, rec.Name)
 	if err != nil {
 		return nil, fmt.Errorf("looking for the session: %w", err)
 	}
