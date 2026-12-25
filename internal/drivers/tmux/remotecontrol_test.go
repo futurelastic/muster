@@ -507,7 +507,7 @@ func TestParseRows_AcceptsTheListingWithAndWithoutTheLaunchField(t *testing.T) {
 	nine := strings.Join([]string{"s", "%1", "/w", "1", "1785600000", "0", "0", "t", "1"}, sep)
 	ten := nine + sep + "0"
 	for _, c := range []struct{ in, want string }{{nine, ""}, {ten, "0"}} {
-		rows, err := parseRows(c.in+"\n", sep)
+		rows, err := parseRows(c.in+"¶\n", sep, "¶")
 		if err != nil || len(rows) != 1 || rows[0].launchRC != c.want || !rows[0].managed {
 			t.Fatalf("%q → %+v err=%v", c.in, rows, err)
 		}

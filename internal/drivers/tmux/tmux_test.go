@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -608,6 +609,10 @@ func (f *fakeMux) exec(ctx context.Context, name string, args ...string) ([]byte
 			}
 			return nil, errors.New("can't find session: " + name)
 		}
+		// What follows the last expansion in the format is printed after every
+		// row, before the line break, as the real multiplexer does.
+		format := args[len(args)-1]
+		end := format[strings.LastIndex(format, "}")+1:]
 		var b strings.Builder
 		for _, s := range f.sessions {
 			dead := "0"
@@ -642,7 +647,7 @@ func (f *fakeMux) exec(ctx context.Context, name string, args ...string) ([]byte
 				}
 			}
 			b.WriteString(strings.Join(fields, sep))
-			b.WriteString("\n")
+			b.WriteString(end + "\n")
 		}
 		return []byte(b.String()), nil
 	case "list-sessions":
@@ -6367,5 +6372,63 @@ func TestAffirmativeOptionReadsTheOptionsOnly(t *testing.T) {
 	if _, ok := affirmativeOption(reworded); ok {
 		t.Error("an ambiguous rewording was answered anyway; one of the two matches " +
 			"means the opposite of consent")
+	}
+}
+
+// muster #830: the multiplexer prints a value's line breaks as they are, so a
+// session option or a working directory holding one spans several lines of the
+// listing. Every session is still listed, the one holding it included.
+func TestListSurvivesALineBreakInARowValue(t *testing.T) {
+	for name, set := range map[string]func(*fakeSession){
+		"credential":                   func(s *fakeSession) { s.credential = "c-a\nb" },
+		"account":                      func(s *fakeSession) { s.account = "a\n\nb\n" },
+		"remote-control option":        func(s *fakeSession) { s.launchRC = "1\n" },
+		"working directory":            func(s *fakeSession) { s.cwd = "/work/line\nbreak" },
+		"a value that is a line break": func(s *fakeSession) { s.credential = "\n" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := twoSessions()
+			f.sessions = append(f.sessions, fakeSession{name: "gamma", paneID: "%3", cwd: "/work/gamma", pid: 300, created: 1785600002, title: "2_1_220"})
+			set(&f.sessions[1])
+			col, err := newTestDriver(f).List(context.Background(), testCaller, driver.ListFilter{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, src := range col.Sources() {
+				if src.Error != "" {
+					t.Fatalf("source %s: %s: %s", src.Machine, src.Status, src.Error)
+				}
+			}
+			cwds := map[string]string{}
+			for _, s := range col.Items() {
+				cwds[s.ID] = string(s.Cwd)
+			}
+			want := map[string]string{"alpha💬": "/work/alpha", "beta": f.sessions[1].cwd, "gamma": "/work/gamma"}
+			if !maps.Equal(cwds, want) {
+				t.Fatalf("listed %q, want %q", cwds, want)
+			}
+		})
+	}
+}
+
+// A listing whose last row has no end mark was cut short: a session may be
+// missing from it, so it is no answer rather than a shorter one.
+func TestListRefusesAListingThatWasCutShort(t *testing.T) {
+	f := twoSessions()
+	d := newTestDriver(f)
+	run := d.run
+	d.run = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		out, err := run(ctx, name, args...)
+		if len(args) > 0 && args[0] == "list-panes" {
+			out = out[:len(out)-6]
+		}
+		return out, err
+	}
+	col, err := d.List(context.Background(), testCaller, driver.ListFilter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(col.Items()) != 0 || len(col.Sources()) != 1 || col.Sources()[0].Error == "" {
+		t.Fatalf("items=%d sources=%+v, want an unreadable source", len(col.Items()), col.Sources())
 	}
 }
