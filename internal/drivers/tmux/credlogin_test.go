@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -684,6 +685,118 @@ func TestASignInWhoseCLINeverStartedIsNotApproved(t *testing.T) {
 	}
 	if out.State != fleet.LoginFailed || !strings.Contains(out.Reason, "without starting the CLI") {
 		t.Fatalf("StartLogin = %+v; want a failure that says the CLI never started", out)
+	}
+}
+
+// scratchServer is a multiplexer that can make a scratch session and still
+// answer the call with an error, as a failed second command of the chain or a
+// client cut off does (muster #844). It holds the sessions it has made until
+// each is killed. A status read it does not fail answers "signed out".
+type scratchServer struct {
+	fakeMux
+	// failMade says which new-session calls fail after the session is made.
+	failMade func(args []string) bool
+	// onFail runs just before such a call answers.
+	onFail func()
+
+	liveMu sync.Mutex
+	live   map[string]bool
+}
+
+func (s *scratchServer) exec(ctx context.Context, name string, args ...string) ([]byte, error) {
+	switch {
+	case len(args) > 0 && args[0] == "new-session":
+		session := ""
+		for i := 0; i+1 < len(args); i++ {
+			if args[i] == "-s" {
+				session = args[i+1]
+				break
+			}
+		}
+		s.liveMu.Lock()
+		if s.live == nil {
+			s.live = map[string]bool{}
+		}
+		s.live[session] = true
+		s.liveMu.Unlock()
+		if s.failMade != nil && s.failMade(args) {
+			if s.onFail != nil {
+				s.onFail()
+			}
+			return nil, errors.New("exit status 1")
+		}
+		if out, rc := signInRunPaths(args); out != "" {
+			_ = os.WriteFile(out, []byte(`{"loggedIn":false}`), 0o600)
+			_ = os.WriteFile(rc, []byte("0"), 0o600)
+		}
+		return nil, nil
+	case len(args) == 3 && args[0] == "kill-session":
+		// A real client given a context that has ended never runs.
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		s.liveMu.Lock()
+		delete(s.live, args[2])
+		s.liveMu.Unlock()
+		return nil, nil
+	}
+	return s.fakeMux.exec(ctx, name, args...)
+}
+
+func (s *scratchServer) left() []string {
+	s.liveMu.Lock()
+	defer s.liveMu.Unlock()
+	var names []string
+	for n := range s.live {
+		names = append(names, n)
+	}
+	return names
+}
+
+// muster #844: a sign-in start that answers an error leaves no scratch session
+// behind, though the multiplexer had made it.
+func TestAFailedSignInStartLeavesNoScratchSession(t *testing.T) {
+	cases := []struct {
+		name string
+		fail func(args []string) bool
+	}{
+		{"the sign-in session", func(args []string) bool {
+			return strings.Contains(strings.Join(args, " "), "auth login")
+		}},
+		{"the status read before it", func(args []string) bool {
+			return strings.Contains(strings.Join(args, " "), "auth status")
+		}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			f := &scratchServer{failMade: c.fail}
+			d := steppedDriver(f.exec, time.Second, withGOOS("linux"))
+
+			_, err := d.StartLogin("anthropic")
+			var fe *fleet.Error
+			if !errors.As(err, &fe) || fe.Kind != fleet.ErrorUnreachable || !fe.Retryable {
+				t.Fatalf("StartLogin = %v, want a retryable unreachable", err)
+			}
+			if left := f.left(); len(left) != 0 {
+				t.Errorf("sessions left running: %q", left)
+			}
+		})
+	}
+}
+
+// muster #844: the call can fail because the caller's context ended, and the
+// session is ended all the same.
+func TestARunInContextCutOffAtItsStartLeavesNoScratchSession(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	f := &scratchServer{failMade: func([]string) bool { return true }, onFail: cancel}
+	d := steppedDriver(f.exec, time.Second, withGOOS("linux"))
+
+	if _, _, err := d.runInContext(ctx, []string{"true"}, nil, time.Minute); err == nil {
+		t.Fatal("runInContext answered no error for a start that failed")
+	}
+	if left := f.left(); len(left) != 0 {
+		t.Errorf("sessions left running: %q", left)
 	}
 }
 

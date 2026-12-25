@@ -552,7 +552,8 @@ func (d *Driver) runProof(ctx context.Context, env map[string]string) *fleet.Cre
 	return &fleet.CredentialProof{State: fleet.ProofPassed, At: &at}
 }
 
-// startSignInSession starts the scratch session running the CLI's sign-in.
+// startSignInSession starts the scratch session running the CLI's sign-in. An
+// error leaves no session behind.
 func (d *Driver) startSignInSession(ctx context.Context, att *signInAttempt, env map[string]string) error {
 	clone := map[string]string{"BROWSER": "true"}
 	for k, v := range env {
@@ -584,6 +585,10 @@ func (d *Driver) startSignInSession(ctx context.Context, att *signInAttempt, env
 	args := append([]string{"new-session", "-d", "-x", "1000", "-s", att.name, "-c", cwd, "--"}, argv...)
 	args = append(args, ";", "set-option", "-t", att.name, "remain-on-exit", "on")
 	if _, err := d.newSession(ctx, att.name, args); err != nil {
+		// The multiplexer may have made the session and still answered an
+		// error, and the sweep of leftover sessions runs once per process
+		// (muster #844). ctx may be what ended, so the kill gets its own.
+		d.killSignInSession(context.Background(), att.name)
 		if envPath != "" {
 			_ = os.Remove(envPath)
 		}
@@ -784,8 +789,8 @@ func (d *Driver) resolveExpired(ctx context.Context, att *signInAttempt) {
 // runInContext runs argv once in a throwaway session on the sessions' own
 // context, returning its stdout and exit code. stdout and the exit code are
 // written to a fresh 0700 directory, stderr is dropped and stdin is /dev/null.
-// The session is killed on the way out, whether it finished or the timeout
-// fired.
+// The session is killed on the way out, whether it failed to start, finished or
+// the timeout fired.
 func (d *Driver) runInContext(ctx context.Context, argv []string, env map[string]string, timeout time.Duration) ([]byte, int, error) {
 	if err := d.guardServerStart(ctx); err != nil {
 		return nil, 0, err
@@ -814,10 +819,12 @@ func (d *Driver) runInContext(ctx context.Context, argv []string, env map[string
 	name := reservedSignInPrefix + d.nonce()
 	args := append([]string{"new-session", "-d", "-x", "1000", "-s", name, "-c", dir, "--"}, wrapped...)
 	args = append(args, ";", "set-option", "-t", name, "remain-on-exit", "on")
+	// Registered before the start: a call that answers an error can still have
+	// made the session (muster #844).
+	defer d.killSignInSession(context.Background(), name)
 	if _, err := d.newSession(ctx, name, args); err != nil {
 		return nil, 0, err
 	}
-	defer d.killSignInSession(context.Background(), name)
 
 	deadline := d.now().Add(timeout)
 	for {
