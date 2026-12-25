@@ -558,7 +558,7 @@ SessionState {
   lastTurn?       : TurnEnd       // how the most recent turn ended, if the driver knows
   stalled?        : Stall         // status is `working` and nothing has been drawn for the whole stall bound (#391); only from a driver declaring observesStall (§4.3); absent = not judged stalled, never "healthy"
   turns?          : integer       // agent turns completed since the most recent prompt delivery (#111); 0 is a finding, absent means the driver could not count
-  credentialGeneration?: Timestamp // this machine's local credential generation at read time (#12)
+  credentialGeneration?: Timestamp // when the local sign-in THIS session runs on was last written, read at read time (#12): its account folder's own for a session on one (#833), else the machine's; absent = could not tell
   controlChannel?: ControlChannel  // what the RUNTIME says about its own remote-control channel (#48)
   permissionMode?: PermissionMode  // the permission mode the runtime shows the session to be in, when the driver can read it (#194); absent = nothing was read
   sandbox?       : SandboxState    // the profile the session runs under (#281): mechanism, denied classes, network, granted paths (defaults included), package cache; absent = not sandboxed

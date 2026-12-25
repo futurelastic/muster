@@ -463,7 +463,7 @@ func (s *recIndexStore) drop(session string) {
 }
 
 // sweep removes the on-disk indexes no live session owns and forgets the
-// in-memory ones, as sweepStatusLines does for its own directories.
+// in-memory ones, as sweepSessionDirs does for its own directories.
 func (s *recIndexStore) sweep(live map[string]bool, now time.Time) {
 	entries, err := os.ReadDir(s.dir)
 	if err == nil {
@@ -559,7 +559,7 @@ func (d *Driver) dropRecordIndex(session string) {
 }
 
 // sweepRecordIndexes removes the indexes no live session owns, as
-// sweepStatusLines does for its own directories, throttled by
+// sweepSessionDirs does for its own directories, throttled by
 // recordIndexSweepEvery under sandboxMu.
 func (d *Driver) sweepRecordIndexes(rows []paneRow) {
 	if d.recIndex == nil {

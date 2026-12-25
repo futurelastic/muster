@@ -785,11 +785,16 @@ func (d *Driver) noteStatuses(obs map[string]observation) {
 	changed := false
 	for id, rec := range prior {
 		o, live := obs[id]
-		// A sighting (noteSighting) has no status to record over the kept one,
-		// and a status seen on another run of the name is not this record's: a
+		// Only an observation that read a screen replaces the kept status. A
+		// sighting (noteSighting) read none, and neither did a capture that
+		// failed before this process had read one: its `unknown` is the
+		// driver's malfunction, not the session's status, and saving it would
+		// restart the age at the next good read (muster #842). Both have no
+		// digest.
+		// And a status seen on another run of the name is not this record's: a
 		// listing that read only other sessions still holds the old run's
 		// (muster #771).
-		if !live || o.status == "" || !o.created.Equal(rec.Created) {
+		if !live || o.digest == "" || !o.created.Equal(rec.Created) {
 			// Keep the record: a session missing from THIS read may simply
 			// have been filtered out, and §12 decides what absence means, not
 			// this function.

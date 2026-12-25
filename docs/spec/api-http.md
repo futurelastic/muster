@@ -2088,22 +2088,18 @@ its own service credential. The key is remembered for 30 minutes from the last
 unanswered call. A start the multiplexer clearly refused frees the key at once,
 as before, unless an earlier call under it is still unanswered.
 
-**Which session a listed `sandbox` describes (muster #834, #838).** What is kept
-about a session's confinement is kept under its name, and a name is reused. So
-`sandbox` is listed only for a session that was started under the private
-directory the report sits in, which the session's start command names. It stays
-listed through a restart of the service. A session made by hand under the name
-is listed without it, whether it follows a confined session that ended by itself
-or an unanswered confined create. Where the start commands cannot be read,
-`sandbox` is left out of that answer and read again for the next one.
-
-**After an unanswered create** the report is also withheld wherever it could
-describe an unconfined session. While an unanswered call under a name asked for
-no sandbox, a later confined call's report is not kept unless that call is
-answered; adopting the confined session puts it back. A repeat that finds the
-name held by a session its key did not start forgets the report its own call
-wrote, and leaves another create's. So a confined session can read as unconfined
-until a repeat adopts it.
+**Which session a listed `sandbox` describes (muster #834, #838, #755).** What
+this service keeps for a confined session is kept in a private directory of its
+own, which the command the session was started with names. `sandbox` is listed
+only for a session started that way. So it stays listed through a `rename`
+(§4) and a restart of the service, and a session made by hand under an earlier
+session's name is listed without it. A create never reads or writes what an
+earlier session or an unanswered create left, whatever name it takes. A working
+directory inside another session's private directory does not make a session one
+of its kind. Where two sessions started by an earlier build share a directory,
+the one that started before the report in it was written is listed without
+`sandbox`. Where the start commands cannot be read, `sandbox` is left out of that answer and read
+again for the next one.
 
 **A `prompt` may carry a signed human proof (`Fleet-Human-Proof`, muster
 #743).** The header is read and judged exactly as it is on `input` — the same
@@ -5172,7 +5168,7 @@ resumption needs no client code. The server honours that header when no
 | `session.resumed` | `{ "ref", "startedAt"?, "credential", "cutOffAt", "runId", "role": "probe"\|"paced", "trigger": "auto"\|"manual", "outcome" }` — a usage-limit resume sent to a session, or may have (muster #623, §3.6): one per send. `cutOffAt` is the refusal it answers. **Never the text** |
 | `source.status` | a machine's reachability changed |
 | `machine.quota` | `{ "machine", "credential", "blocked": bool, "quota"?, "quotas": [...] }` — one **credential** on this machine started or stopped refusing work (muster #490); `quota` is that credential's block while it is blocked, and `quotas` is every credential blocked once this change is applied (empty, never absent, when none is) |
-| `machine.account` | `{ "machine", "generation" }` — this machine's local **credential material** changed |
+| `machine.account` | `{ "machine", "generation" }` — the local **credential material** of this machine's own sign-in changed (an account folder's sign-in raises nothing, muster #833) |
 | `control.resync` | `{ "reason": "epoch_changed" \| "cursor_expired" \| "feed_gap" }` |
 
 **`session.record` says a record grew, with a cursor and never content** (muster #444;
@@ -5282,14 +5278,17 @@ signal available — the runtime prints no warning before it refuses, so the
 first refusal is the notice.
 
 `machine.account` is the sibling of `machine.quota` for a different
-account-level fact (#12): the local credential material itself changed, so
-every session started before that moment is bound to an identity that is no
-longer the one in force. It fires once at the transition. Unlike
+account-level fact (#12): the local credential material of the machine's own
+sign-in changed, so every session on that sign-in started before that moment is
+bound to an identity that is no longer the one in force. A session on an account
+folder signs in from the folder: its `SessionState.CredentialGeneration` is that
+folder's own (muster #833), a sign-in there raises no `machine.account`, and this
+event's `generation` says nothing about it. It fires once at the transition. Unlike
 `machine.quota` it is **not** re-announced to a subscriber that joins after
 the fact — every machine has some generation the moment a credential store
 exists, so there is no "already in force and worth repeating" case the way a
-block has; a joining subscriber instead reads `generation` directly off each
-session (`SessionState.CredentialGeneration`).
+block has; a joining subscriber instead reads `credentialGeneration` directly off
+each session (`SessionState.CredentialGeneration`).
 
 `generation` is an identity marker, not a health claim: it says which
 credential this machine now has, never that any particular session's binding

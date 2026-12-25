@@ -35,4 +35,8 @@ credential of their own were used, so one account was shown.
 - In the credentials view an address a folder was signed in to earlier has no row: only the
   machine's own sign-in keeps one per past address.
 - Figures live with the session that reported them and go when it does, as before.
-- A session's `credentialGeneration` is still read from the machine's own store, on every account.
+- A session's `credentialGeneration` was still read from the machine's own store, on every account.
+  muster #833 changed that: a session on an account folder reports that folder's sign-in, read from
+  the files a refused account is measured by (ADR 792), and nothing when the folder has none. A
+  folder that is signed out answers absent, not the fixed time the refused block uses. Outside
+  Linux the folder's state file is one of those files, and it also changes without a sign-in.

@@ -1,15 +1,12 @@
 package tmux
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
-	"time"
 
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/agentdef"
@@ -67,12 +64,6 @@ const (
 	agentSpecPlugin = "muster-session"
 	// agentSpecDirName is where the plugin directories live, under the state directory.
 	agentSpecDirName = "agentspec"
-	// agentSpecDirGrace is how long a plugin directory with no live session is kept,
-	// so a session created a moment ago and not yet in the multiplexer's listing is
-	// not swept from under its own launch (the sandbox directories' rule).
-	agentSpecDirGrace = 10 * time.Minute
-	// agentSpecSweepEvery bounds how often the sweep reads the directory.
-	agentSpecSweepEvery = time.Minute
 )
 
 // agentSpecRef is the reference the CLI is given for a definition's agent.
@@ -90,13 +81,6 @@ func (d *Driver) agentSpecRoot() (string, string) {
 		return "", "this driver has no state directory to hold a session's agent definition"
 	}
 	return filepath.Join(d.store.Dir(), agentSpecDirName), ""
-}
-
-// agentSpecDirFor is a session's plugin directory. Named by a hash of the session
-// name, like the sandbox's, so the name never has to be a safe path component.
-func agentSpecDirFor(root, session string) string {
-	sum := sha256.Sum256([]byte(session))
-	return filepath.Join(root, "s-"+hex.EncodeToString(sum[:])[:24])
 }
 
 // supportsAgentSpec is whether this driver can translate a definition: only the
@@ -165,11 +149,11 @@ type agentSpecPrep struct {
 	drop func()
 }
 
-// prepareAgentSpec renders the definition for the session called name: reads the
-// knowledge index, writes the plugin directory, and returns the flags that load it.
+// prepareAgentSpec renders the definition for one create: reads the knowledge
+// index, writes the plugin directory called id, and returns the flags that load it.
 // built.Agent is set to the plugin's own reference, so the default builder's
 // `--agent` is the namespaced one; the create's pin (spec.Agent) stays the bare name.
-func (d *Driver) prepareAgentSpec(spec fleet.SessionSpec, name string, built *fleet.SessionSpec) (*agentSpecPrep, error) {
+func (d *Driver) prepareAgentSpec(spec fleet.SessionSpec, id string, built *fleet.SessionSpec) (*agentSpecPrep, error) {
 	def := *spec.AgentSpec
 	root, why := d.agentSpecRoot()
 	if why != "" {
@@ -184,10 +168,10 @@ func (d *Driver) prepareAgentSpec(spec fleet.SessionSpec, name string, built *fl
 		}
 		index = text
 	}
-	dir := agentSpecDirFor(root, name)
-	// Rebuilt from nothing: a name reused after a session ended must not inherit the
-	// files of the one before it.
-	_ = os.RemoveAll(dir)
+	dir, err := makeSessionDir(root, id)
+	if err != nil {
+		return nil, fmt.Errorf("create: rendering the agent definition: %w", err)
+	}
 	if err := writeAgentPlugin(dir, def, index); err != nil {
 		_ = os.RemoveAll(dir)
 		return nil, fmt.Errorf("create: rendering the agent definition: %w", err)
@@ -295,52 +279,4 @@ func withKnowledgeGrant(sb *fleet.SandboxSpec, def fleet.AgentSpec, pluginDir st
 		}
 	}
 	return &out
-}
-
-// dropAgentSpec removes a session's plugin directory: it has no reader left.
-func (d *Driver) dropAgentSpec(session string) {
-	if root, why := d.agentSpecRoot(); why == "" {
-		_ = os.RemoveAll(agentSpecDirFor(root, session))
-	}
-}
-
-// sweepAgentSpecs removes plugin directories no live session owns: a session that
-// ended without Close (its process exited and was reaped by another path, the
-// service was down). A directory is kept for a grace period, as the sandbox's are.
-func (d *Driver) sweepAgentSpecs(rows []paneRow) {
-	root, why := d.agentSpecRoot()
-	if why != "" {
-		return
-	}
-	now := d.now()
-	d.sandboxMu.Lock()
-	if now.Sub(d.agentSpecSwept) < agentSpecSweepEvery {
-		d.sandboxMu.Unlock()
-		return
-	}
-	d.agentSpecSwept = now
-	d.sandboxMu.Unlock()
-
-	entries, err := os.ReadDir(root)
-	if err != nil {
-		return
-	}
-	live := map[string]bool{}
-	for _, r := range rows {
-		live[agentSpecDirFor(root, r.session)] = true
-	}
-	for _, e := range entries {
-		if !e.IsDir() {
-			continue
-		}
-		dir := filepath.Join(root, e.Name())
-		if live[dir] {
-			continue
-		}
-		info, err := e.Info()
-		if err != nil || now.Sub(info.ModTime()) < agentSpecDirGrace {
-			continue
-		}
-		_ = os.RemoveAll(dir)
-	}
 }

@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	fleet "github.com/futurelastic/muster"
@@ -244,11 +245,32 @@ func (d *Driver) storedSignIn(stateFile string, follow bool, configDir string) (
 // itself a change: an account just signed out has not signed in again.
 var signedOut = time.Unix(0, 0)
 
+// folderSignInTime is when the sign-in of the account folder was last written:
+// the modification time of its sign-in file where the runtime keeps one, else of
+// its state file. The error matches fs.ErrNotExist when the file is not there.
+func (d *Driver) folderSignInTime(folder string) (time.Time, error) {
+	file := accountfolder.StateFileIn(folder)
+	if d.signInInFile {
+		file = accountfolder.SignInFileIn(folder)
+	}
+	info, err := os.Lstat(file)
+	if err != nil {
+		return time.Time{}, err
+	}
+	t := info.ModTime()
+	// Elsewhere the sign-in file counts too: an add that renews an account
+	// replaces only that file (muster #794).
+	if !d.signInInFile {
+		if renewed, err := os.Lstat(accountfolder.SignInFileIn(folder)); err == nil && renewed.ModTime().After(t) {
+			t = renewed.ModTime()
+		}
+	}
+	return t, nil
+}
+
 // refusalGeneration is what a refused block on credential measures a new sign-in
-// against: the modification time of the files that credential signs in from. For
-// an account folder that is its sign-in file where the runtime keeps one, else
-// its state file; for any other credential, the machine's own store
-// (credentialGeneration). nil when it cannot be told.
+// against: for an account folder, folderSignInTime; for any other credential,
+// the machine's own store (credentialGeneration). nil when it cannot be told.
 func (d *Driver) refusalGeneration(credential string) *fleet.Timestamp {
 	if credential == credentialDefault {
 		return d.credentialGeneration()
@@ -261,29 +283,83 @@ func (d *Driver) refusalGeneration(credential string) *fleet.Timestamp {
 		if a.folder == "" || a.digest != credential {
 			continue
 		}
-		file := accountfolder.StateFileIn(a.folder)
-		if d.signInInFile {
-			file = accountfolder.SignInFileIn(a.folder)
-		}
-		info, err := os.Lstat(file)
+		t, err := d.folderSignInTime(a.folder)
 		switch {
 		case d.signInInFile && errors.Is(err, fs.ErrNotExist):
-			t := signedOut
-			return &t
+			t = signedOut
 		case err != nil:
 			return nil
-		}
-		t := info.ModTime()
-		// Elsewhere the sign-in file counts too: an add that renews an account
-		// replaces only that file (muster #794).
-		if !d.signInInFile {
-			if renewed, err := os.Lstat(accountfolder.SignInFileIn(a.folder)); err == nil && renewed.ModTime().After(t) {
-				t = renewed.ModTime()
-			}
 		}
 		return &t
 	}
 	return d.credentialGeneration()
+}
+
+// sessionGenerations is each row's SessionState.CredentialGeneration, by pane id
+// (muster #833): for a session on an account folder, folderSignInTime of that
+// folder; for every other, the machine's own store (credentialGeneration). A row
+// with no entry is one this read cannot tell: its folder has no sign-in to stat,
+// is no longer held, or the folders could not be read. Never the machine's own
+// generation in its place.
+//
+// Each file is stat'ed once per call, so sessions on one account answer the same
+// instant, and the folders are not read at all when no row names a credential.
+func (d *Driver) sessionGenerations(rows []paneRow) map[string]*fleet.Timestamp {
+	out := make(map[string]*fleet.Timestamp, len(rows))
+	// No credential store configured switches the field off (#12), folders too.
+	if d.credentialPath == "" {
+		return out
+	}
+	machine := d.credentialGeneration()
+	var (
+		held    []heldAccount
+		heldErr error
+		listed  bool
+		folders map[string]*fleet.Timestamp
+	)
+	for _, r := range rows {
+		credential := rowCredential(r)
+		if r.account == primaryAccountID || (r.account == "" && credential == credentialDefault) {
+			out[r.paneID] = machine
+			continue
+		}
+		if !listed {
+			held, heldErr = d.heldAccounts()
+			listed, folders = true, map[string]*fleet.Timestamp{}
+		}
+		if heldErr != nil {
+			continue
+		}
+		// The account Create recorded, else the folder the credential names —
+		// the rule sessionsPerAccount counts by.
+		i := slices.IndexFunc(held, func(a heldAccount) bool {
+			if a.folder == "" {
+				return false
+			}
+			if r.account != "" {
+				return a.id == r.account
+			}
+			return a.digest == credential
+		})
+		if i < 0 {
+			// A token, or a configuration folder that is not one of this
+			// machine's accounts. A recorded account that is gone has no answer.
+			if r.account == "" {
+				out[r.paneID] = machine
+			}
+			continue
+		}
+		a := held[i]
+		t, seen := folders[a.id]
+		if !seen {
+			if at, err := d.folderSignInTime(a.folder); err == nil {
+				t = &at
+			}
+			folders[a.id] = t
+		}
+		out[r.paneID] = t
+	}
+	return out
 }
 
 var _ driver.AccountManager = (*Driver)(nil)

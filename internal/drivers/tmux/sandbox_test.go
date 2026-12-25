@@ -755,7 +755,8 @@ func TestCloseRemovesThePrivateDirectoryAndASweepRemovesOrphans(t *testing.T) {
 	if _, err := os.Stat(layout.dir); err != nil {
 		t.Fatal(err)
 	}
-	e.f.addSession(fakeSession{name: "gamma", paneID: "%gamma", cwd: e.cwd, pid: 900, created: 1785760000, title: "2_1_220"}, idleFixtureFor("gamma"))
+	e.f.addSession(fakeSession{name: "gamma", paneID: "%gamma", cwd: e.cwd, pid: 900, created: 1785760000,
+		title: "2_1_220", startCmd: strings.Join(launchArgv(t, e.f), " ")}, idleFixtureFor("gamma"))
 	started := time.Unix(1785760000, 0)
 	closeReq := testCaller
 	closeReq.Expect.StartedAt = &started
@@ -772,7 +773,7 @@ func TestCloseRemovesThePrivateDirectoryAndASweepRemovesOrphans(t *testing.T) {
 	if err := os.MkdirAll(orphan.work, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	e.d.sweepSandbox(nil)
+	e.d.sweepSessionDirs(context.Background(), nil)
 	if _, err := os.Stat(orphan.dir); err != nil {
 		t.Fatalf("a directory inside its grace period was swept: %v", err)
 	}
@@ -781,7 +782,7 @@ func TestCloseRemovesThePrivateDirectoryAndASweepRemovesOrphans(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.advance(sandboxSweepEvery + time.Second)
-	e.d.sweepSandbox(nil)
+	sweepListed(t, e.d)
 	if _, err := os.Stat(orphan.dir); !os.IsNotExist(err) {
 		t.Errorf("an orphan past its grace period was kept: %v", err)
 	}
@@ -794,7 +795,14 @@ func TestCloseRemovesThePrivateDirectoryAndASweepRemovesOrphans(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.advance(sandboxSweepEvery + time.Second)
-	e.d.sweepSandbox([]paneRow{{session: "alpha💬"}})
+	e.f.mu.Lock()
+	for i := range e.f.sessions {
+		if e.f.sessions[i].name == "alpha💬" {
+			e.f.sessions[i].startCmd = "/usr/bin/env TMPDIR=" + live.tmp + " agent"
+		}
+	}
+	e.f.mu.Unlock()
+	sweepListed(t, e.d)
 	if _, err := os.Stat(live.dir); err != nil {
 		t.Errorf("a live session's directory was swept: %v", err)
 	}

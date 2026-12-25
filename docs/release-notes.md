@@ -15,6 +15,37 @@ every entry sits under the release that actually carries it.
   work to a busy session. **What to do:** upgrade the machines. A client that
   debounces these changes can stop doing so.
 
+- **A session on an account folder reports its own folder's credential
+  generation** (muster #833): `credentialGeneration` was the modification time
+  of the machine's own sign-in store for every session, so a new sign-in to the
+  default account made a folder session look out of date, and a new sign-in in
+  its folder was not seen. It is now the folder's sign-in, and is absent when
+  the folder has none to read. `machine.account` still speaks of the machine's
+  own sign-in only. **What to do:** compare a session's `startedAt` with its own
+  `credentialGeneration`, not with `machine.account`'s `generation`, and treat an
+  absent value as unknown. Outside Linux a folder's value is the newer of its
+  state file and sign-in file, so it can move without a sign-in.
+
+- **A failed screen read just after a restart no longer resets a session's
+  `state.since`** (muster #842): when the first read a restarted service made of
+  a session was a listing whose screen capture failed, the listing saved
+  `unknown` over the status kept on disk, so a session idle for hours read as
+  idle for no time at all. A read that captured no screen now saves nothing.
+  **What to do:** nothing.
+
+- **A renamed session keeps its private directories** (muster #755, terminal
+  runtime): after a `rename`, the session's sandbox, agent-definition and
+  status-line directories were removed about ten minutes later while it still
+  ran, it was listed without its `sandbox`, and a new session under its old name
+  took them over. A directory now belongs to the session started with it,
+  whatever it is called. **What to do:** upgrade the machines. Sessions already
+  running keep their directories where they are; one whose directories were
+  already removed does not get them back. A create left unanswered by the older
+  build and adopted after the upgrade can read as unconfined for up to 30
+  minutes after that call. **On a rollback,** an older build removes, after its
+  grace period, the directories of a session renamed since it started, and of one
+  started under a name that still had a directory.
+
 - **A session whose login shell is too slow no longer starts without its
   environment** (muster #836): the staged variables are withdrawn 20 s after the
   session is made, and a shell slower than that started the agent with none of

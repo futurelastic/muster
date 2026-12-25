@@ -226,6 +226,14 @@ func TestARestartStillCarriesTheSameSessionsAge(t *testing.T) {
 			}
 			r.failCap = false
 		},
+		// muster #842: unlike a state read, a listing saves what it read.
+		"a listing whose capture failed": func(r *sameNameRig, d *Driver) {
+			r.failCap = true
+			if got := r.list(d, driver.ListFilter{})[id]; got.Status != fleet.StatusUnknown {
+				r.t.Fatalf("setup: a failed capture lists %s", got.Status)
+			}
+			r.failCap = false
+		},
 	}
 	for name, first := range firsts {
 		t.Run(name, func(t *testing.T) {

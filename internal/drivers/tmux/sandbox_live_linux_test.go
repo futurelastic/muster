@@ -14,6 +14,7 @@ import (
 	"time"
 
 	fleet "github.com/futurelastic/muster"
+	"github.com/futurelastic/muster/internal/driver"
 	"github.com/futurelastic/muster/internal/sandbox"
 	"github.com/futurelastic/muster/internal/sessioncred"
 	"github.com/futurelastic/muster/internal/state"
@@ -232,8 +233,33 @@ echo done > "$R/done"
 	if after, err := restarted().State(ctx, testCaller, ref.SessionRef); err != nil || after.Sandbox == nil {
 		t.Fatalf("after a restart: state.sandbox = %+v, %v", after.Sandbox, err)
 	}
+	// muster #755: a rename keeps the start command, so the renamed session is
+	// still listed as confined, and a sweep past the grace period keeps its
+	// private directory.
+	if _, err := d.List(ctx, testCaller, driver.ListFilter{}); err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	if _, err := d.Rename(ctx, testCaller, ref.SessionRef, "renamed"); err != nil {
+		t.Fatalf("rename: %v", err)
+	}
+	old := time.Now().Add(-2 * sandboxDirGrace)
+	if err := os.Chtimes(layout.dir, old, old); err != nil {
+		t.Fatal(err)
+	}
+	fresh := restarted()
+	if _, err := fresh.List(ctx, testCaller, driver.ListFilter{}); err != nil { // its first listing sweeps
+		t.Fatalf("list after a restart: %v", err)
+	}
+	if _, err := os.Stat(layout.report); err != nil {
+		t.Fatalf("the renamed session's private directory was swept: %v", err)
+	}
+	renamed := fleet.SessionRef{Machine: "testbox", ID: "renamed", Name: "renamed"}
+	if after, err := fresh.State(ctx, testCaller, renamed); err != nil || after.Sandbox == nil {
+		t.Fatalf("renamed: state.sandbox = %+v, %v", after.Sandbox, err)
+	}
+
 	// It ends without Close, so its report stays.
-	if out, err := exec_(wrapper, "kill-session", "-t", "="+ref.ID); err != nil {
+	if out, err := exec_(wrapper, "kill-session", "-t", "=renamed"); err != nil {
 		t.Fatalf("ending the confined session: %v (%s)", err, out)
 	}
 	if out, err := exec_(wrapper, "new-session", "-d", "-s", ref.ID, "-c", work, "sleep", "60"); err != nil {
