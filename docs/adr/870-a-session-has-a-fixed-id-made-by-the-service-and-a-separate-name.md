@@ -250,19 +250,26 @@ service ids and does not know them. It serves a fixed-id session by the name it
 sees (the driver's substrate handle): reads, sends, state, list and close by that
 name work as they always did; a call addressed by the fixed id answers
 `not_found`, because that build has never seen the string. Its `rename` moves the
-name and leaves the fixed id alone (it does not track it). The fixed id is
-unchanged when the machine is forward again: the service re-attaches it to the
-session at reconciliation (§12) by finding the session's id **in either place it
-is stored** — on the multiplexer session itself (the substrate handle the driver
-moves) and in the service's own state — never by a name alone and never by
-`startedAt`, which is §5.4's corroborating attribute for a destructive call, not an
-identity. When the two copies disagree — the substrate's handle names a session the
-service's state does not hold, or the reverse — the service treats the mapping as
-unproven and reconciles the session as `unknown` rather than serve a session under
-a fixed id it cannot confirm; when both are missing there is no session to
-re-attach, and the marker is dropped. A rollback must never serve a different
-session under a fixed id or lose the mapping; that is the one thing the marker in
-the service's own state exists to protect.
+name and leaves the fixed id alone (it does not track it).
+
+The id is a value stored in **two places** — on the multiplexer session itself,
+as a value the driver reads and writes and **never the session's name**, and in
+the service's own state. The fixed id is unchanged when the machine is forward
+again: the service re-attaches it to the session at reconciliation (§12) by
+finding it **in either place**, never by a name and never by `startedAt`, which is
+§5.4's corroborating attribute for a destructive call, not an identity.
+
+- **Either copy alone is enough.** One copy finds the session, and the missing
+  copy is written again.
+- **Only two copies that name different ids are a disagreement.** Then the
+  mapping is unproven and the session is reconciled `unknown`, rather than served
+  under a fixed id the service cannot confirm.
+- **A live session with neither copy is adopted** like any session the service
+  did not start, and gets an id then, under the rules of #873.
+
+A rollback must never serve a different session under a fixed id or lose the
+mapping; that is the one thing the marker in the service's own state exists to
+protect.
 
 ## The options this rejects, and the one exception
 
@@ -300,7 +307,10 @@ than mint a new one over it — replacing an id that never had the problem would
 churn the addresses of sessions that never moved. Such a session's
 `session.renamed` takes the **fixed form** (unchanged `id`, both names) whatever
 the setting, because that id does not move; the setting only decides whether the
-terminal runtime, which has no id of its own, mints one.
+terminal runtime, which has no id of its own, mints one. The fixed form arrives
+with **#872** for such a runtime and with **#873** for the terminal runtime while
+the setting is on; every other session keeps `from`/`to`, and **#871 does not
+change the event**.
 
 ## Consequences
 
@@ -332,6 +342,8 @@ terminal runtime, which has no id of its own, mints one.
   where there is no substrate handle to move — with the runtime's own title set
   where it has one.
 - #873: the setting (off by default), the id form, and the minting and mapping.
-- The `session.renamed` payload, `previousNames`, `Fleet-Name-Moved`; the
+- The `session.renamed` payload in its fixed form — served by #872 for a runtime
+  whose id is already fixed and by #873 for the terminal runtime, while #871
+  leaves the event alone — plus `previousNames` and `Fleet-Name-Moved`; the
   create/rename numbering against current names only, the hold binding, and the
   discard of a name history at close.

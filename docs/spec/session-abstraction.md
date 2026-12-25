@@ -2870,14 +2870,17 @@ Four consequences are normative:
   than a wrong close and no less bad: it succeeds silently on a session the
   caller never meant, and leaves that session wearing a name belonging to
   somebody else's work.
-- **Accepted, not built (#871).** **The service emits `session.renamed` carrying
-  the unchanging id and both names** (`id`, `name`, `previousName`; api-http.md
-  §4). It must not reuse
+- **Accepted, not built (#872 / #873).** **The service emits `session.renamed`
+  carrying the unchanging id and both names** (`id`, `name`, `previousName`;
+  api-http.md §4). It must not reuse
   `from`/`to`: those named the id that changed, and a subscriber built before
   this contract re-keys on them, so a name in `to` would make it read the frame
   as a new session. With the id carried and unchanged, a subscriber filtering
   by id needs no re-key at all, and one filtering by name updates from
-  `previousName` to `name`. Until #871 lands the event keeps `from`/`to`.
+  `previousName` to `name`. The fixed form arrives with **#872** for a session
+  whose id is already fixed (the subprocess runtime) and with **#873** for the
+  terminal runtime while the setting is on; **every other session keeps
+  `from`/`to`**. **#871 does not change the event.**
 - **Accepted, not built (#871).** **An old name is an address, not an identity.**
   The service resolves a
   session-addressed call by id first, then the current name, then an old name,
