@@ -774,4 +774,3 @@ func TestListKeepsACreateRecordWrittenAfterItsSessionRead(t *testing.T) {
 		t.Errorf("the surviving record lost its asserted identity: %+v", rec)
 	}
 }
-
