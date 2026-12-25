@@ -216,6 +216,14 @@ type DeliveryReceipt struct {
 	// every other receipt.
 	HoldID string `json:"holdId,omitempty"`
 
+	// Limited is set on an OutcomeDeferred receipt when the reason this
+	// message is waiting is the receiver's session-message bound (muster
+	// #750), not a passing session state. The message is kept for the
+	// receiving session's next turn like any other waiting message; this says
+	// which cause held it, so a sender learns the limit was reached rather than
+	// reading it as a transient refusal.
+	Limited bool `json:"limited,omitempty"`
+
 	// Reply says how the receiving session can answer this message (muster
 	// #638). Set only on a send a session made with its own credential that was
 	// meant to be answered: it names the request recorded and the number the

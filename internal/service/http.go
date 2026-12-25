@@ -2122,6 +2122,7 @@ func (s *Service) completeCreate(ctx context.Context, r *http.Request, d driver.
 		// its own create ends that record and not an earlier one.
 		s.drainCreateExits(d, rt)
 		s.history.describe(rt, sess)
+		s.stampMessageLimit(rt, sess.ID, &sess.State)
 		if added {
 			s.publishLabels(s.Self(), *sess)
 		}
@@ -2169,6 +2170,16 @@ func (s *Service) drainCreateExits(d driver.Driver, rt fleet.RuntimeId) {
 	}
 	if s.sessionCreds != nil {
 		for _, e := range exits {
+			// muster #750: a captured exit ends the session's count at the
+			// time the exit happened, so a session that took the name after
+			// it keeps its own.
+			if s.turnLimit != nil {
+				if s.relaunch.markedID(e.ID) {
+					s.turnLimit.spare(rt, e.ID)
+				} else {
+					s.endTurnLimitAt(rt, e.ID, e.Exit.At)
+				}
+			}
 			s.sessionCreds.End(rt, e.ID, e.Exit.At)
 		}
 	}
@@ -2277,6 +2288,7 @@ func handleGetSession(svc *Service) http.HandlerFunc {
 					s.Labels = svc.labels.get(resolvedRuntime, s.ID, s.StartedAt)
 					svc.settleSwitches(ctx, resolvedRuntime, d, id, []fleet.Session{s}) // muster #775
 					svc.history.describe(resolvedRuntime, &s)
+					svc.stampMessageLimit(resolvedRuntime, s.ID, &s.State)
 				}
 				writeJSON(w, http.StatusOK, s)
 				return
@@ -2290,7 +2302,11 @@ func handleGetSession(svc *Service) http.HandlerFunc {
 			writeDriverError(w, machine, deadline, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, fleet.Session{SessionRef: ref, Runtime: resolvedRuntime, State: state})
+		fallback := fleet.Session{SessionRef: ref, Runtime: resolvedRuntime, State: state}
+		if via != resolvedPeer {
+			svc.stampMessageLimit(resolvedRuntime, id, &fallback.State)
+		}
+		writeJSON(w, http.StatusOK, fallback)
 	}
 }
 
@@ -2647,10 +2663,14 @@ func (svc *Service) serveSend(w http.ResponseWriter, r *http.Request, cfg Config
 	// again on the release path if `done` was set while the hold was open
 	// (#683, holds.go's finishHold): `done` set after a send was held must
 	// not survive the release that delivers it.
+	// limited is set when the receiver's message bound keeps this send
+	// (muster #750); like a waiting message, it starts nothing.
+	limited := false
 	clearDone := func() {
 		// muster #749: a waiting message starts nothing, so it is not new work
-		// until it is delivered — finishHold clears then.
-		if via != resolvedPeer && !waits {
+		// until it is delivered — finishHold clears then. A limited message is
+		// the same (#750).
+		if via != resolvedPeer && !waits && !limited {
 			svc.clearDoneOnAcceptedInput(machine, resolvedRuntime, id, nil)
 		}
 	}
@@ -2699,6 +2719,15 @@ func (svc *Service) serveSend(w http.ResponseWriter, r *http.Request, cfg Config
 	// #738: who sent it, as this service established it. The record entry this
 	// call's text becomes reads it from here.
 	caller := svc.sendCallerFacts(r)
+	// muster #750: who is a session and who is a person, decided once. A
+	// session's own message is never a person's, even behind a peer whose
+	// principal holds the human-relay grant (auth.go): otherwise a loop across
+	// that peer would clear its own count. A reply is always a session's.
+	behalf := r.Header.Get(onBehalfOfHeader)
+	fromSession := reply != nil || (!proof.Valid && (caller.Kind == fleet.OpenerSession ||
+		(behalf != "" && svc.relayTrusted(r) && strings.HasPrefix(behalf, sessionPrincipalPrefix))))
+	byPerson := humanRelay && !fromSession
+	counted := fromSession && submit && !waits && via != resolvedPeer
 	auditRec.Sender = svc.recordSender(caller, proof, from)
 	auditID := svc.inputAudit.begin(auditRec)
 	// begin takes the record by value, and a hold keeps this copy: its release
@@ -2716,7 +2745,7 @@ func (svc *Service) serveSend(w http.ResponseWriter, r *http.Request, cfg Config
 			From: from, Person: person, RepeatPerson: repeatPerson,
 			ReplyTo: replyTo, SenderHandle: senderHandle, TargetHandle: sr.target, Reply: sr.reply,
 			Route: route, HumanRelay: humanRelay, HumanRelayPerson: humanRelay && humanRelayByPerson,
-			RemoteControl: svc.remoteControl(r), Audit: auditRec, Reason: reason,
+			ByPerson: byPerson, RemoteControl: svc.remoteControl(r), Audit: auditRec, Reason: reason,
 		}
 	}
 	// kept is the receipt of a message a queue has taken in.
@@ -2725,24 +2754,49 @@ func (svc *Service) serveSend(w http.ResponseWriter, r *http.Request, cfg Config
 		svc.publishHold(h, fleet.EventDeliveryDeferred, fleet.HoldOpen, "", reason)
 		svc.kickHolds()
 		noteAuditOutcome(w, string(fleet.OutcomeDeferred))
-		return fleet.DeliveryReceipt{Outcome: fleet.OutcomeDeferred, Reason: reason, HoldID: h.ID}
+		return fleet.DeliveryReceipt{Outcome: fleet.OutcomeDeferred, Reason: reason, HoldID: h.ID, Limited: h.Limited}
 	}
 	hold := func(reason string) fleet.DeliveryReceipt {
 		return kept(svc.holds.add(record("", reason), began), reason)
 	}
 	var receipt fleet.DeliveryReceipt
 	var err error
-	// muster #749: what a waiting message needs to know before it is counted or
-	// kept. A repeat of one already waiting is the same send, answered here so it
-	// takes no place in the hourly bound below.
+	// A waiting message needs this read before it is queued; a limited message
+	// is queued by the same mechanism and needs it too (muster #750).
 	var (
 		instance, cannot string
 		cerr             error
 	)
-	if waits {
+	// 1. A repeat of a limited message already waiting is the same send.
+	// Answered before a place is taken, or a retry after the window moved
+	// would be delivered twice.
+	if counted {
+		current, _ := svc.sessionCredentialStore().HandleOf(resolvedRuntime, id)
+		if dup, ok := svc.waiting.duplicate(id, holdPrincipal, textSHA256(body.Text), holdKey, repeatPerson,
+			proof.repeatLapsed(), replyTo, current,
+			func(h holdRecord) bool { return h.Limited }); ok {
+			svc.replyAccepted(r, machine, replyTo, fleet.OutcomeDeferred, via)
+			noteAuditOutcome(w, string(fleet.OutcomeDeferred))
+			writeJSON(w, http.StatusOK, fleet.DeliveryReceipt{Outcome: fleet.OutcomeDeferred, Reason: dup.Reason, HoldID: dup.ID, Limited: true, Reply: dup.Reply})
+			return
+		}
+	}
+	// 2. Take a place in the hour, under one lock and before the driver is
+	// asked. A held send is counted once, here; its release is not counted
+	// again.
+	release := func() {}
+	opened := false
+	if counted {
+		var ok bool
+		release, ok, opened = svc.turnLimit.reserve(resolvedRuntime, id, auditID)
+		limited = !ok
+	}
+	// 3. What a waiting message needs to know before it is kept. A limited
+	// message is queued the same way.
+	if waits || limited {
 		ref := fleet.SessionRef{Machine: machine, ID: id}
 		instance, cannot, cerr = svc.nextTurnCheck(ctx, d, ref, driver.LabelledBlock(body.Text, from, person, sr.number))
-		if cerr == nil {
+		if cerr == nil && waits {
 			// One kept for an earlier run of the name is not this send.
 			current, _ := svc.sessionCredentialStore().HandleOf(resolvedRuntime, id)
 			if dup, ok := svc.waiting.duplicate(id, holdPrincipal, textSHA256(body.Text), holdKey, repeatPerson,
@@ -2755,20 +2809,48 @@ func (svc *Service) serveSend(w http.ResponseWriter, r *http.Request, cfg Config
 			}
 		}
 	}
-	// muster #639, until #750: a session takes only so many messages from
-	// sessions within an hour. Counted by the machine that owns the receiver,
-	// when the send is taken, so a held send is counted once and its release
-	// not again.
-	release, limited := func() {}, false
-	// A proven person is a human relay too (above), so one flag exempts both.
-	if caller.Kind == fleet.OpenerSession && submit && !humanRelay && via != resolvedPeer {
-		var ok bool
-		release, ok = svc.sessionRate.reserve(svc.sessionRateKey(resolvedRuntime, id))
-		limited = !ok
+	// limitedReason names the bound and, when keeping failed, the cause too:
+	// a refusal must never be silent about which one it is.
+	limitedReason := func(cause string) string {
+		why := turnLimitKeptReason(svc.turnLimit.bound())
+		if cause != "" {
+			why += "; " + cause
+		}
+		return why
 	}
-	if limited {
-		receipt = fleet.DeliveryReceipt{Outcome: fleet.OutcomeRefused, Reason: sessionRateRefusal()}
-	} else if waits {
+	switch {
+	case limited:
+		switch {
+		case cerr != nil:
+			err = cerr
+		case cannot != "":
+			release()
+			receipt = fleet.DeliveryReceipt{Outcome: fleet.OutcomeRefused, Reason: limitedReason(cannot)}
+		default:
+			// The kept record is always labelled with its sender, and is
+			// nobody's person: no person line, no route, no clear of `done`.
+			rec := record(turnNext, limitedReason(""))
+			rec.Instance = instance
+			rec.Limited = true
+			rec.From = svc.labelledSender(r, from)
+			rec.Person = ""
+			rec.RepeatPerson = ""
+			rec.HumanRelay = false
+			rec.HumanRelayPerson = false
+			rec.ByPerson = false
+			rec.Route = ""
+			if senderHandle != "" {
+				// A reply follows the session it answers through a rename.
+				rec.TargetHandle = senderHandle
+			}
+			if h, full := svc.waiting.addWaiting(rec, began); full != "" {
+				release()
+				receipt = fleet.DeliveryReceipt{Outcome: fleet.OutcomeRefused, Reason: limitedReason(full)}
+			} else {
+				receipt = kept(h, limitedReason(""))
+			}
+		}
+	case waits:
 		// muster #749: nothing is written, whatever the session is doing. It is
 		// kept once the driver says this session can take it.
 		switch {
@@ -2785,11 +2867,11 @@ func (svc *Service) serveSend(w http.ResponseWriter, r *http.Request, cfg Config
 				receipt = kept(h, waitingReason)
 			}
 		}
-	} else if deferrable && svc.holds.openFor(id) {
+	case deferrable && svc.holds.openFor(id):
 		// FIFO: an earlier send of this session is waiting, so this one goes
 		// behind it even if the session could take it now.
 		receipt = hold("an earlier send to this session is held ahead of this one; held sends are delivered in order")
-	} else {
+	default:
 		receipt, err = d.Send(ctx, req, fleet.SessionRef{Machine: machine, ID: id}, body.Text, driver.SendOptions{DeliveryID: auditID, Sender: &caller, PersonID: repeatPerson, PersonLapsed: proof.repeatLapsed(), ReplyNumber: sr.number, ReplyRequest: sr.forward, ReplyTo: replyTo, HumanProof: forwardProof, Submit: submit, ResumeIfStranded: body.ResumeIfStranded, ReplaceIfStranded: body.ReplaceIfStranded, ExpectComposerDigest: body.Expect, From: from, Person: person, Route: route, HumanRelay: humanRelay, HumanRelayPerson: humanRelay && humanRelayByPerson, RemoteControl: svc.remoteControl(r), LiveLaneOnly: true, NextTurn: nextTurn})
 		switch {
 		case deferrable && err == nil && receipt.Outcome == fleet.OutcomeRefused && receipt.ClearsByItself:
@@ -2797,6 +2879,9 @@ func (svc *Service) serveSend(w http.ResponseWriter, r *http.Request, cfg Config
 		case deferrable && errors.Is(err, driver.ErrSessionNotReady):
 			receipt, err = hold("the session is not ready to take input yet: its delivery lane is still coming up"), nil
 		}
+	}
+	if opened {
+		svc.publishSessionLimited(resolvedRuntime, id)
 	}
 	// A message that did not arrive is not counted. `unknown` may have
 	// arrived, so it stays counted.
@@ -2811,6 +2896,13 @@ func (svc *Service) serveSend(w http.ResponseWriter, r *http.Request, cfg Config
 		// reaches here.
 		writeDriverError(w, machine, deadline, err)
 		return
+	}
+	// muster #750: a person's message is never counted and clears what the
+	// sessions had used up. A held one clears on release (finishHold), and a
+	// `turn: "next"` one never clears.
+	if byPerson && ((receipt.Outcome.Accepted() && receipt.Outcome != fleet.OutcomeDeferred) ||
+		receipt.Outcome == fleet.OutcomeUnknown) {
+		svc.clearMessageLimit(resolvedRuntime, id)
 	}
 	// #609: an accepted receipt — submitted, queued, delivered, or a held
 	// `deferred` — is new input, so the `done` label goes. A refusal,
@@ -3087,6 +3179,18 @@ func handleClose(svc *Service) http.HandlerFunc {
 // record that claimed the name after it.
 func (s *Service) afterLocalClose(d driver.Driver, runtime fleet.RuntimeId, id string, at time.Time) {
 	s.labels.remove(runtime, id, at)
+	// muster #750: a session's count ends with it, but what a paced relaunch
+	// will bring back keeps it: spare moves it to the id key for the new
+	// credential to adopt. Both read the handle BEFORE End, and the end reads
+	// the time the close was accepted so a session that claimed the name after
+	// it keeps its own count.
+	if s.turnLimit != nil {
+		if s.relaunch.markedID(id) {
+			s.turnLimit.spare(runtime, id)
+		} else {
+			s.endTurnLimitAt(runtime, id, at)
+		}
+	}
 	if s.sessionCreds != nil {
 		s.sessionCreds.End(runtime, id, at)
 	}
@@ -3260,6 +3364,7 @@ func handleRename(svc *Service) http.HandlerFunc {
 			// muster #638: a held send follows its session to the new id.
 			svc.holds.rekey(resolvedRuntime, id, name)
 			svc.waiting.rekey(resolvedRuntime, id, name)
+			svc.turnLimit.rekey(resolvedRuntime, id, name)
 			renamed()
 			ack.Title = syncTitle(ctx, d, req, fleet.SessionRef{Machine: machine, ID: name})
 		}
@@ -3384,6 +3489,7 @@ func handleLabels(svc *Service) http.HandlerFunc {
 		svc.history.relabel(resolvedRuntime, *live, began)
 		svc.settleSwitches(ctx, resolvedRuntime, d, id, []fleet.Session{*live}) // muster #775
 		svc.history.describe(resolvedRuntime, live)
+		svc.stampMessageLimit(resolvedRuntime, id, &live.State)
 		svc.publishLabels(machine, *live)
 		writeJSON(w, http.StatusOK, *live)
 	}

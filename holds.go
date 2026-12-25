@@ -41,6 +41,10 @@ type Hold struct {
 	// Turn is "next" for a message waiting for the session's next turn (muster
 	// #749), empty for a deferred send.
 	Turn string `json:"turn,omitempty"`
+	// Limited says this waiting message was kept because the receiving
+	// session's message bound was reached (muster #750), not because its state
+	// did not take it.
+	Limited bool `json:"limited,omitempty"`
 }
 
 // DeliveryHoldPayload is the payload of delivery.deferred, delivery.released and
@@ -57,6 +61,9 @@ type DeliveryHoldPayload struct {
 	SHA256  string  `json:"sha256,omitempty"`
 	// Turn is "next" for a message waiting for the session's next turn.
 	Turn string `json:"turn,omitempty"`
+	// Limited says the message was kept by the receiving session's message
+	// bound (muster #750).
+	Limited bool `json:"limited,omitempty"`
 }
 
 // HoldList is GET …/sessions/{id}/holds' answer.

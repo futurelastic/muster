@@ -104,6 +104,12 @@ type holdRecord struct {
 	// Turn is "next" for a message that waits for the session's next turn
 	// (muster #749, waiting.go), empty for a deferred send.
 	Turn string `json:"turn,omitempty"`
+	// Limited marks a waiting message kept because the receiving session's
+	// message bound was reached (muster #750). It is never a person's message.
+	Limited bool `json:"limited,omitempty"`
+	// ByPerson marks a hold that carries a person's own message (muster #750):
+	// its release clears the receiving session's count and open occurrence.
+	ByPerson bool `json:"byPerson,omitempty"`
 	// Instance names the run of the session a waiting message was accepted for
 	// (driver.NextTurnTarget); a later session of the same name is not it.
 	Instance string `json:"instance,omitempty"`
@@ -442,6 +448,20 @@ func (hs *holdStore) queueOf(session string) []holdRecord {
 	hs.mu.Lock()
 	defer hs.mu.Unlock()
 	return hs.queueLocked(session)
+}
+
+// limitedOf counts the messages the bound is holding for a session (muster
+// #750). Only the waiting queue ever marks a record Limited.
+func (hs *holdStore) limitedOf(session string) int {
+	hs.mu.Lock()
+	defer hs.mu.Unlock()
+	n := 0
+	for _, r := range hs.recs {
+		if r.Session == session && r.Limited {
+			n++
+		}
+	}
+	return n
 }
 
 func (hs *holdStore) queueLocked(session string) []holdRecord {
@@ -803,6 +823,13 @@ func (s *Service) finishHold(h holdRecord, state string, outcome fleet.Outcome, 
 	id := s.inputAudit.begin(rec)
 	s.inputAudit.finish(id, string(outcome))
 	s.publishHold(h, fleet.EventDeliveryReleased, state, outcome, reason)
+	// muster #750: a person's held message clears the sessions' count when it
+	// reaches them. It was never counted itself (serveSend), and a release
+	// that ended `unknown` reached nothing, so it does not clear.
+	if h.ByPerson && h.Turn != turnNext &&
+		((outcome.Accepted() && outcome != fleet.OutcomeDeferred) || outcome == fleet.OutcomeUnknown) {
+		s.clearMessageLimit(h.Runtime, h.Session)
+	}
 	if outcome.Accepted() {
 		s.clearDoneOnAcceptedInput(s.self, h.Runtime, h.Session, nil)
 		// muster #638: a held reply has now reached the sending session.
@@ -852,6 +879,7 @@ func (s *Service) publishHold(h holdRecord, kind fleet.EventKind, state string, 
 			Reason:  reason,
 			SHA256:  h.SHA256,
 			Turn:    h.Turn,
+			Limited: h.Limited,
 		},
 	})
 }
@@ -877,6 +905,7 @@ func holdWire(machine fleet.MachineId, r holdRecord, position int) fleet.Hold {
 		CreatedAt: r.CreatedAt,
 		ExpiresAt: r.ExpiresAt,
 		Turn:      r.Turn,
+		Limited:   r.Limited,
 	}
 }
 
@@ -894,6 +923,13 @@ func (s *Service) SetHoldExpiry(d time.Duration) {
 		hs.expiry = d
 		hs.mu.Unlock()
 	}
+}
+
+// SetSessionMessagesPerHour configures how many messages from other sessions
+// may start one session's turns in an hour (muster #750). Zero switches the
+// bound off. It is meant to be called once at startup, like SetHoldExpiry.
+func (s *Service) SetSessionMessagesPerHour(n int) {
+	s.turnLimit.setPerHour(n)
 }
 
 // callerIsSession reports whether the call is a session's own, by its

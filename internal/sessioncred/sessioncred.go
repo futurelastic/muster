@@ -431,6 +431,35 @@ func (s *Store) HandleOf(rt fleet.RuntimeId, id string) (string, bool) {
 	return best.File, true
 }
 
+// HandleAt returns the handle of the session at (rt, id) as it stood at at:
+// the newest settled record claimed no later than at, else the newest open one.
+// It exists for a caller closing or removing bookkeeping read BEFORE a driver
+// acted (muster #750): a create may already have claimed the same name, and
+// that session's handle must not be mistaken for the one being ended.
+func (s *Store) HandleAt(rt fleet.RuntimeId, id string, at time.Time) (string, bool) {
+	if s == nil {
+		return "", false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var best *record
+	for _, r := range s.recs {
+		if r.Runtime != rt || r.ID != id || r.ClaimedAt.After(at) {
+			continue
+		}
+		switch {
+		case best == nil, best.open && !r.open:
+			best = r
+		case best.open == r.open && r.ClaimedAt.After(best.ClaimedAt):
+			best = r
+		}
+	}
+	if best == nil {
+		return "", false
+	}
+	return best.File, true
+}
+
 // Resolve returns the session a handle names, with the id it has now. It reports
 // false once the record has ended: that session is closed.
 func (s *Store) Resolve(handle string) (Identity, bool) {

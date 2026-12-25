@@ -158,6 +158,7 @@ func handleRevive(svc *Service) http.HandlerFunc {
 			svc.restoreLabels(svc.history.resume(resolvedRuntime, sess.ID, sess.StartedAt, began))
 			sess.Labels = svc.labels.get(resolvedRuntime, sess.ID, sess.StartedAt)
 			svc.history.describe(resolvedRuntime, &sess)
+			svc.stampMessageLimit(resolvedRuntime, sess.ID, &sess.State)
 		}
 		writeJSON(w, http.StatusOK, sess)
 	}
