@@ -7,6 +7,14 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **A working session no longer flickers out of `working` on one frame of the
+  spinner** (muster #839): on Linux one frame of the runtime's spinner is an
+  ASCII `*`, which was not read. About one read in eight of a running turn then
+  said `idle` (under an earlier finished turn) or `unknown`, so a watcher saw the
+  status change back and forth all turn long, and a caller could be told to send
+  work to a busy session. **What to do:** upgrade the machines. A client that
+  debounces these changes can stop doing so.
+
 - **A session whose login shell is too slow no longer starts without its
   environment** (muster #836): the staged variables are withdrawn 20 s after the
   session is made, and a shell slower than that started the agent with none of

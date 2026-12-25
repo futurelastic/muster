@@ -1,0 +1,19 @@
+{
+  "name": "linux-spinner-asterisk-frame-below-finished-turn",
+  "for": "The same frame under an earlier finished turn: the upward scan passed the running row, read the finished one and reported idle (#839).",
+  "source": "#839",
+  "redactedFrom": "real capture of runtime 2.1.358 on Linux, run on a private multiplexer server against a local stand-in API, redacted by corpus-redact",
+  "alive": true,
+  "observations": [
+    {
+      "afterSeconds": 0,
+      "young": true,
+      "want": "working"
+    },
+    {
+      "afterSeconds": 5,
+      "young": false,
+      "want": "working"
+    }
+  ]
+}

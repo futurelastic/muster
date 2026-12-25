@@ -5759,6 +5759,17 @@ drawn in the glyph's own colour, and a row the agent wrote is not. Where the
 bullet has no colour, only one word and its ellipsis, or a phrase with the
 elapsed time after it, is read.
 
+**One animation frame of the spinner is an ASCII `*`** (muster#839), about one
+capture in eight of a running turn on the Linux runtime measured. ASCII
+punctuation is not admitted as a status glyph, because prose rows open with it,
+so on that frame the upward scan passed the running line and a session with a
+finished turn above it read `idle`. The row is read on its own terms: it opens in
+the first column, where nothing the agent wrote is drawn, and its verb is painted
+in the glyph's own colour. A shimmer repaints a few letters at a time, so one
+letter in that colour is enough. With no colour on the glyph, the elapsed time
+has to follow the ellipsis; the few frames a turn draws before it counts any
+time are then missed.
+
 **While a request is retried, a countdown stands where the status line was**
 (muster#835): `✻ 529 Overloaded · retrying in 3s · attempt 4/10`, or `✻ Waiting
 for API response · will retry in 4m 11s · check your network`. The turn is still
