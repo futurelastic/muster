@@ -331,9 +331,6 @@ const (
 // driver.
 var ErrAmbiguousTarget = fmt.Errorf("tmux: refusing a destructive operation: %w", fleet.ErrAmbiguousTarget)
 
-// ErrNotFound is returned when no session matches a ref.
-var ErrNotFound = errors.New("tmux: no such session")
-
 // execFunc runs the multiplexer binary and returns its stdout. Injected so
 // tests can drive the driver without a live multiplexer.
 type execFunc func(ctx context.Context, name string, args ...string) ([]byte, error)
@@ -4549,7 +4546,7 @@ func (d *Driver) Interrupt(ctx context.Context, req fleet.Request, ref fleet.Ses
 			return fleet.Ack{Accepted: true}, nil
 		}
 	}
-	return fleet.Ack{}, ErrNotFound
+	return fleet.Ack{}, d.noSuchSession(ctx, rows, ref.ID)
 }
 
 // Close destroys a session (§3) — and is the operation where §5.4 does not
@@ -4599,7 +4596,7 @@ func (d *Driver) Close(ctx context.Context, req fleet.Request, ref fleet.Session
 		}
 	}
 	if live == nil {
-		return fleet.Ack{}, ErrNotFound
+		return fleet.Ack{}, d.noSuchSession(ctx, rows, ref.ID)
 	}
 
 	// The strong guarantee: compare against what the CALLER observed.

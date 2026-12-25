@@ -400,10 +400,8 @@ func TestScratchSignInSessionsAreInvisibleAndUncreatable(t *testing.T) {
 	} else if got.Outcome != fleet.OutcomeRefused {
 		t.Errorf("Send to a scratch session = %+v, want a refusal", got)
 	}
-	// Close predates the fleet-wide not-found shape and answers the package's
-	// own sentinel, so both spellings are "not found" here.
-	if _, err := d.Close(ctx, testCaller, scratch); !errors.Is(err, ErrNotFound) && !errors.Is(err, fleet.ErrNoSuchSession) {
-		t.Errorf("Close on a scratch session = %v, want not-found", err)
+	if _, err := d.Close(ctx, testCaller, scratch); !errors.Is(err, fleet.ErrNoSuchSession) {
+		t.Errorf("Close on a scratch session = %v, want no-such-session", err)
 	}
 	if _, err := d.Rename(ctx, testCaller, scratch, "adopted"); !errors.Is(err, fleet.ErrNoSuchSession) {
 		t.Errorf("Rename of a scratch session = %v, want no-such-session", err)
