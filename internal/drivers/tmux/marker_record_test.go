@@ -2,6 +2,7 @@ package tmux
 
 import (
 	"context"
+	"slices"
 	"testing"
 	"time"
 
@@ -185,5 +186,70 @@ func TestPublishedMarkerFromARecordThatPredatesTheField(t *testing.T) {
 	}
 	if got := (sessionRecord{Marker: "💬"}).publishedMarker(); got != "" {
 		t.Errorf("an older record that did not apply its marker published %q", got)
+	}
+}
+
+// removeLive ends a session the fake multiplexer enumerates.
+func removeLive(f *fakeMux, name string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.sessions = slices.DeleteFunc(f.sessions, func(s fakeSession) bool { return s.name == name })
+}
+
+// muster #843: a session ends, no listing runs, and a create takes its name. The
+// old run's record is still on file. The new session must not merge into it, or
+// the next listing, which sees another start time, drops the new session's facts.
+func TestACreateThatReusesANameKeepsItsFacts(t *testing.T) {
+	for _, restart := range []bool{false, true} {
+		name := "same process"
+		if restart {
+			name = "after a restart"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			f := twoSessions()
+			dir := t.TempDir()
+			d := stateDriver(t, f, dir)
+			spec := fleet.SessionSpec{Name: "fresh", Marker: "💬", Cwd: "/work/new"}
+
+			old, err := d.Create(ctx, testCaller, "key-1", spec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			addLive(f, old.ID, "%9", markerTestCreated)
+			if _, err := d.List(ctx, testCaller, listAll()); err != nil {
+				t.Fatal(err)
+			}
+			removeLive(f, old.ID)
+			if restart {
+				d = stateDriver(t, f, dir)
+			}
+
+			created, err := d.Create(ctx, testCaller, "key-2", spec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if created.ID != old.ID {
+				t.Fatalf("setup: the name was not reused: %q then %q", old.ID, created.ID)
+			}
+			addLive(f, created.ID, "%10", markerTestCreated+50)
+
+			for _, read := range []string{"the first listing", "a later listing"} {
+				col, err := d.List(ctx, testCaller, listAll())
+				if err != nil {
+					t.Fatal(err)
+				}
+				s, ok := sessionByID(col, created.ID)
+				if !ok {
+					t.Fatalf("%s: session missing: %v", read, idsOf(col))
+				}
+				if s.Marker != "💬" {
+					t.Errorf("%s: marker = %q, want 💬", read, s.Marker)
+				}
+				if a := s.IdentityAssertion; a == nil || a.Asserted != created.ID {
+					t.Errorf("%s: identity assertion = %+v, want %q asserted", read, a, created.ID)
+				}
+			}
+		})
 	}
 }

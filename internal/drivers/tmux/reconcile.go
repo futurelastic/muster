@@ -659,18 +659,47 @@ func (d *Driver) identityAssertionForCreate(name string) *fleet.IdentityAssertio
 	return fleet.IdentityUncorroborated(rec.Name, rec.NameAssertedAt, uncorroboratedSentence(rec.Name))
 }
 
+// createRun says which run of a name a create's facts are about, so that they
+// are merged only into a record of that run (muster #843).
+type createRun struct {
+	// adopted: an earlier attempt under the key started the session, so what is
+	// on file under its name may already be its own.
+	adopted bool
+	// started is the adopted session's start time, zero when unreadable.
+	started time.Time
+}
+
+// owns reports whether rec, found under the name, is kept for this run. A record
+// no listing has matched to a run yet is. For a session this call started, one
+// with a start time is not: it describes an ended run, or a listing wrote it in
+// the moments since the start and the next listing fills it in again.
+func (c createRun) owns(rec sessionRecord) bool {
+	switch {
+	case rec.Created.IsZero():
+		return true
+	case !c.adopted:
+		return false
+	default:
+		return c.started.IsZero() || rec.Created.Equal(c.started)
+	}
+}
+
 // noteAssertedName records the identity a Create just resolved — muster
 // #96's marker fact, and the first half of #97's durable record (the second
-// half is a Rename actually changing it; see noteRenamed). Merged into
-// whatever the store already holds under key, so a later List's own
+// half is a Rename actually changing it; see noteRenamed). Merged into what the
+// store holds under key when that is this run's, so a later List's own
 // Created/Pane/LastSeen fields (noteSessionSet, above) never race this and
-// clobber it, or vice versa.
-func (d *Driver) noteAssertedName(key, cwd, name, marker string, applied bool) {
+// clobber it, or vice versa. Another run's record is replaced: kept, its start
+// time would make the next listing drop what is asserted here (muster #843).
+func (d *Driver) noteAssertedName(key, cwd, name, marker string, applied bool, run createRun) {
 	if d.store == nil {
 		return
 	}
 	recs := d.loadRecords()
 	rec := recs[key] // zero value if this is the session's first record
+	if !run.owns(rec) {
+		rec = sessionRecord{}
+	}
 	now := d.now()
 	rec.Cwd = cwd
 	rec.Name = name

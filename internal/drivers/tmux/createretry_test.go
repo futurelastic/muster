@@ -795,6 +795,78 @@ func TestAdoptionFinishesTheSession(t *testing.T) {
 	}
 }
 
+// muster #843: adoption keeps what is on file about the adopted run, its saved
+// status age among it.
+func TestAdoptionKeepsTheSavedStatusAgeOfItsOwnRun(t *testing.T) {
+	r := newRetryEnv(t)
+	r.plans = []startPlan{startLostKilled}
+	spec := plainSpec(r, "gamma")
+	spec.Marker = "💬"
+	_, err := r.create("k", spec)
+	unknownOutcome(t, err)
+	first := r.listed("gamma💬")
+	if first.State.Since == nil {
+		t.Fatalf("setup: no since: %+v", first.State)
+	}
+
+	r.advance(5 * time.Minute)
+	r.restart()
+	got, err := r.create("k", spec)
+	if err != nil || got.ID != "gamma💬" || got.Adopted == nil {
+		t.Fatalf("retry = %+v, %v; want gamma💬 adopted", got, err)
+	}
+	s := r.listed("gamma💬")
+	if s.State.Since == nil || !s.State.Since.Equal(*first.State.Since) {
+		t.Errorf("since = %v, want the saved %v (evidence: %s)", s.State.Since, first.State.Since, s.State.Evidence)
+	}
+	if s.Marker != "💬" {
+		t.Errorf("marker = %q, want 💬", s.Marker)
+	}
+}
+
+// muster #843: adoption takes nothing from the record of an earlier run of the
+// name, so the adopted session's facts survive the first listing.
+func TestAdoptionDoesNotInheritAnEarlierRunsRecord(t *testing.T) {
+	r := newRetryEnv(t)
+	r.plans = []startPlan{startOK, startLostKilled}
+	spec := plainSpec(r, "gamma")
+	spec.Marker = "💬"
+	if _, err := r.create("old", spec); err != nil {
+		t.Fatal(err)
+	}
+	r.listed("gamma💬")
+	r.remove("gamma💬")
+	r.advance(5 * time.Minute)
+
+	_, err := r.create("k", spec)
+	unknownOutcome(t, err)
+	got, err := r.create("k", spec)
+	if err != nil || got.ID != "gamma💬" || got.Adopted == nil {
+		t.Fatalf("retry = %+v, %v; want gamma💬 adopted", got, err)
+	}
+	s := r.listed("gamma💬")
+	if s.Marker != "💬" {
+		t.Errorf("marker = %q, want 💬", s.Marker)
+	}
+	if a := s.IdentityAssertion; a == nil || a.Asserted != "gamma💬" {
+		t.Errorf("identity assertion = %+v, want gamma💬 asserted", a)
+	}
+}
+
+// listed is the session named id as a listing reports it.
+func (r *retryEnv) listed(id string) fleet.Session {
+	r.t.Helper()
+	col, err := r.d.List(context.Background(), testCaller, listAll())
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	s, ok := sessionByID(col, id)
+	if !ok {
+		r.t.Fatalf("session %q missing: %v", id, idsOf(col))
+	}
+	return s
+}
+
 // ---- the staged environment file ------------------------------------------
 
 func stagedFiles(t *testing.T, dir string) []string {

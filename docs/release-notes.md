@@ -7,6 +7,13 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **A create that reuses a name keeps its marker and asserted name** (muster
+  #843): when a session had ended and no listing had run since, a create taking
+  its name merged into the old record, and the first listing then dropped the new
+  session's marker and identity assertion, on this and every later read. **What
+  to do:** nothing beyond upgrading. A session that already lost them does not
+  get them back.
+
 - **A session whose login shell is too slow no longer starts without its
   environment** (muster #836): the staged variables are withdrawn 20 s after the
   session is made, and a shell slower than that started the agent with none of
