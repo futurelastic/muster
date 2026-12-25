@@ -41,8 +41,8 @@ type ProcessIdentity struct {
 // VerifyProcessIdentity whenever a process identity cannot be established
 // with confidence — never in place of a best guess. Every wrapped instance
 // gives a caller `errors.Is(err, ErrProcessIdentityUnresolved)` as a stable
-// way to branch, the same shape ErrNotFound already gives this package's
-// other callers.
+// way to branch, the same shape ErrAmbiguousTarget already gives this
+// package's other callers.
 var ErrProcessIdentityUnresolved = errors.New(
 	"tmux: could not establish an authoritative process identity for this session")
 

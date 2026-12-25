@@ -469,7 +469,7 @@ about the same as a single read.
 
 | you get | it means | do |
 |---|---|---|
-| `404 not_found` | the machine answered; there is no such session, and there never was | treat as gone |
+| `404 not_found` | the machine answered; there is no such session | treat as gone |
 | `200` with `state.status: "dead"` | the machine had this session and it has ended | treat as finished |
 | `504 unreachable` | **the machine did not answer. Nothing is known.** | retry; never report the work as gone |
 | `504 unreachable`, `reason: "runtime-silent"` | the machine answered — it is up and serving its other sessions — but **this session's own runtime** did not (#673) | show the *session's runtime* as silent, not the machine; retry |
@@ -972,6 +972,15 @@ DELETE /v1/machines/aurora/sessions/alpha?startedAt=2026-08-01T23%3A14%3A01%2B07
 Omitting it is allowed and gives you a weaker guarantee — the driver
 corroborates against its own sightings instead of against what *you* saw — and
 the refusal tells you which one you got.
+
+**A `404 not_found` on a close means the session is gone** (muster #845), so a
+second close of the same session is not a failure: treat it as done. `interrupt`
+answers the same way. It speaks of the address you sent, so check two things
+before you rely on it. A machine or `?runtime=` that does not exist is also a
+`404`. And `reason: "conversation-id"` means you used a live session's
+*conversation* id: nothing was closed, so retry with one of `sessionIds`. A
+machine that runs more than one runtime with no default configured answers
+`400 invalid` for an id none of them holds, to a close as to a read.
 
 ### A session whose runtime was stopped to save memory
 
