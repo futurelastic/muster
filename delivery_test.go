@@ -370,6 +370,7 @@ func TestDeliveryReceipt_EveryWireFieldRoundTrips(t *testing.T) {
 		Delivery:   &DeliveryPath{Route: RouteModule, Module: "a-module"},
 		SessionIds: []string{"alpha", "beta"},
 		HoldID:     "hold-1",
+		Limited:    true,
 		Reply:      &ReplyReceipt{Request: "request-1", Number: 3, Reason: "why not"},
 	}
 	requireWireFieldsFilled(t, "DeliveryReceipt", reflect.ValueOf(want))

@@ -58,14 +58,17 @@ Measured on the two supported runtime lines (1.19.6 and 2.6.6):
    state says when that no longer reaches the service.
 5. **An interim bound of 30 messages an hour per receiving session.** The issue
    allowed landing after #750 or before it with a bound #750 replaces; #750 was
-   not planned yet, so this lands before. In memory, refused and not held, and it
-   counts only messages made with a session's own credential.
+   not planned yet, so this landed before. **Superseded by
+   [ADR 750](750-messages-from-sessions-are-limited-per-hour.md):** the bound is
+   now 20 by default, kept rather than refused, persisted, and configurable.
 
 ## Consequences
 
 - On a machine with `sessionCredentials` off, which is the default, nothing
   changes except that opencode sessions say why they are without the tool.
-- Until #750, two sessions answering each other can still cost about sixty turns
-  an hour, and a restart forgets the count.
+- Two sessions answering each other are bounded in the turns they are made to
+  *start*: the message over the bound in ADR 750 waits for the receiver's next
+  turn instead of being refused. That is not a promise that a loop always stops
+  — a waiting message can extend a turn already running (ADR 750, Risks).
 - The session's own agent holds the token, so it can work out the name and write
   it into the project; that gives it nothing its own token does not already give.

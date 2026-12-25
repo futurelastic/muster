@@ -2483,9 +2483,17 @@ A token that has just been minted, for a session that does not have an id yet,
 may connect and list the tools; a tool call with it answers a tool result of kind
 `unreachable` saying the session is still starting.
 
-**A bound on messages between sessions, until muster #750.** A session accepts at
-most 30 messages an hour from other sessions. One more gets a receipt of outcome
-`refused` with the reason, and is not held.
+**A bound on messages between sessions (muster #750).** The machine that owns a
+session accepts at most `sessionMessagesPerHour` messages (default 20) into it
+from other sessions in a rolling hour. One more is kept for the session's next
+turn with a receipt of outcome `deferred`, `limited: true` and a `holdId`; the
+reason names the bound. The receiving session's `state.messageLimit` says when
+the bound was reached and how many messages are kept, and one `session.limited`
+event announces the occurrence. A person's message is not counted, goes at once,
+and clears the count. The bound counts only sends made with a session's own
+credential, so it does nothing while `sessionCredentials` is off. Set the bound
+per machine in the config file as a whole number `1`–`1000` or `"off"`; it is
+read at start.
 
 ### `POST …/{id}/respond` — answer a blocked session
 
@@ -3393,7 +3401,7 @@ Filters on both: `session` (repeatable — name the ones you care about),
 and subscribes to no peer that nobody named.
 
 **Kinds:** `session.created`, `session.state`, `session.closed`,
-`session.renamed`, `session.labels`, `session.record`, `source.status`, `machine.quota`,
+`session.renamed`, `session.labels`, `session.record`, `session.limited`, `source.status`, `machine.quota`,
 `machine.account`, `session.resumed` (#623: a usage-limit resume sent to a session,
 never carrying the text), `control.resync`.
 

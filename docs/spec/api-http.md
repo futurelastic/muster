@@ -5016,13 +5016,36 @@ can assert a person or a relayed caller. A delivery receipt of any outcome is an
 ordinary tool result; an error answer is a tool result with `isError`, carrying
 `kind`, `reason`, `message` and `machine`.
 
-**Interim bound (muster #639, replaced by #750).** The machine that owns the
-receiving session accepts at most 30 submitted sends and replies an hour into it
-from senders that are sessions, local or relayed. One over the bound is a receipt
-of outcome `refused` with the reason; it is not held, so it is not delivered
-later. The hour slides, so a send made after older ones have aged out of it is
-accepted again. A send that was not accepted is not counted. The count is kept in
-memory.
+**The message bound (muster #750).** The machine that owns the receiving session
+accepts at most `sessionMessagesPerHour` submitted sends and replies an hour into
+it from senders that are sessions, local or relayed. The default is 20; the
+config file takes a whole number from 1 to 1000, or `"off"`, per machine, and it
+is read at start. An accepted send takes one place. A send over the bound is
+kept for the receiver's next turn: its receipt is `deferred` with
+`limited: true`, a `holdId`, and a reason naming the bound. It is never delivered
+as an ordinary send. A send that was not accepted — `refused`, `stalled`,
+`ended`, or a driver error — gives its place back; `unknown` keeps it, because it
+may have arrived. A held send (#588) is counted once when taken and gives its
+place back if that hold ends undelivered. A repeat of an open hold is not
+counted, `submit: false` is not counted, and `turn: "next"` is not counted
+because it starts no turn.
+
+The occurrence is one per reaching: it opens with the first message the bound
+really keeps, and closes at a person's message, the session's close, the setting
+being switched off, or an hour after the last message it stopped. While open it
+is `state.messageLimit = { perHour, reachedAt, lastAt, kept }` on every read of
+the session and is announced once as a `session.limited` event with the same
+payload shape as `{ ref, messageLimit }`. `kept` is how many limited messages are
+waiting now.
+
+A person's message — a human-relay grant or list, or a valid proof — is not
+counted, goes at once, and clears the count. A `turn: "next"` message from a
+person never clears it. A message typed straight into a terminal does not pass
+the service, so it neither counts nor clears. The count is kept in the state
+directory (`session-turns`) and follows a rename and a paced relaunch; a restart
+restores it, including an open occurrence, so it does not announce that
+occurrence again. It does nothing while `sessionCredentials` is off, because then
+no caller is a session.
 
 ### 3.5 The paced relaunch (muster #714)
 

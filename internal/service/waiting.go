@@ -487,16 +487,29 @@ func (s *Service) landCarried(ctx context.Context, req fleet.Request, h holdReco
 // renumber gives a carried message its number in the new run, whose credential
 // is another one. A message that cannot have one goes without.
 func (s *Service) renumber(h holdRecord, runtime fleet.RuntimeId) (handle string, reply *fleet.ReplyReceipt) {
-	if h.TargetHandle == "" || h.replyNumber() == 0 {
-		return h.TargetHandle, h.Reply
-	}
-	unbound := func() (string, *fleet.ReplyReceipt) {
-		return "", &fleet.ReplyReceipt{Reason: "the session was relaunched, so this message carries no reply number"}
+	if h.TargetHandle == "" {
+		return "", h.Reply
 	}
 	if h.Runtime != "" {
 		runtime = h.Runtime
 	}
 	creds := s.sessionCredentialStore()
+	if h.replyNumber() == 0 {
+		// muster #750: a reply with no number still follows the session it
+		// answers. The handle it had is dead after a paced relaunch, so it
+		// takes the new run's, or none.
+		if creds == nil {
+			return "", h.Reply
+		}
+		handle, ok := creds.HandleOf(runtime, h.Session)
+		if !ok {
+			return "", h.Reply
+		}
+		return handle, h.Reply
+	}
+	unbound := func() (string, *fleet.ReplyReceipt) {
+		return "", &fleet.ReplyReceipt{Reason: "the session was relaunched, so this message carries no reply number"}
+	}
 	if creds == nil {
 		return unbound()
 	}

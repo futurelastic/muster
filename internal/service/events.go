@@ -812,6 +812,8 @@ func eventSubject(ev fleet.Event) (id, cwd string, hasCwd bool) {
 		return p.Ref.ID, "", false
 	case fleet.SessionRecordPayload:
 		return p.Ref.ID, "", false
+	case fleet.SessionLimitedPayload:
+		return p.Ref.ID, "", false
 	case fleet.DeliveryHoldPayload:
 		return p.Ref.ID, "", false
 	case fleet.SessionResumedPayload:
@@ -823,6 +825,7 @@ func eventSubject(ev fleet.Event) (id, cwd string, hasCwd bool) {
 			cwd, hasCwd = p["cwd"].(string)
 			return id, cwd, hasCwd && id != ""
 		case fleet.EventSessionState, fleet.EventSessionClosed, fleet.EventSessionLabels, fleet.EventSessionRecord,
+			fleet.EventSessionLimited,
 			fleet.EventDeliveryDeferred, fleet.EventDeliveryReleased, fleet.EventDeliveryEnded,
 			fleet.EventSessionResumed:
 			ref, _ := p["ref"].(map[string]any)
@@ -1098,7 +1101,7 @@ func (s *Service) pump(ctx context.Context, machine fleet.MachineId, d driver.Dr
 		// that lasted, below.
 		opened := time.Now()
 
-		err = s.drainStream(ctx, stream, func(ev fleet.Event) {
+		err = s.drainStream(ctx, stream, tokRuntime(tok), func(ev fleet.Event) {
 			s.resolveCwd(ctx, machine, d, req, ev)
 		})
 		_ = stream.Close()
@@ -1123,10 +1126,20 @@ func (s *Service) pump(ctx context.Context, machine fleet.MachineId, d driver.Dr
 	}
 }
 
+// tokRuntime is the runtime a pump's seat stands for; a peer's pump has none.
+func tokRuntime(tok *pumpTok) fleet.RuntimeId {
+	if tok == nil {
+		return ""
+	}
+	return tok.rt
+}
+
 // drainStream forwards a live stream into the hub until it ends. resolve is
 // given each event before it is published, and may learn what the hub needs to
-// filter it (resolveCwd).
-func (s *Service) drainStream(ctx context.Context, stream driver.EventStream, resolve func(fleet.Event)) error {
+// filter it (resolveCwd). rt is the local runtime the stream belongs to, empty
+// for a peer's: only this machine's own session states carry its bound
+// (muster #750).
+func (s *Service) drainStream(ctx context.Context, stream driver.EventStream, rt fleet.RuntimeId, resolve func(fleet.Event)) error {
 	for {
 		ev, err := stream.Next(ctx)
 		if err != nil {
@@ -1154,7 +1167,17 @@ func (s *Service) drainStream(ctx context.Context, stream driver.EventStream, re
 			if sess, ok := ev.Payload.(fleet.Session); ok {
 				sess.Labels = s.labels.get(sess.Runtime, sess.ID, sess.StartedAt)
 				s.history.describe(sess.Runtime, &sess)
+				s.stampMessageLimit(sess.Runtime, sess.ID, &sess.State)
 				ev.Payload = sess
+			}
+		}
+		// muster #750: only the machine that owns a session counts its messages,
+		// so a local state frame carries the bound's occurrence and a peer's is
+		// relayed as received.
+		if ev.Kind == fleet.EventSessionState && (ev.Machine == "" || ev.Machine == s.self) && rt != "" {
+			if p, ok := ev.Payload.(fleet.SessionStatePayload); ok {
+				s.stampMessageLimit(rt, p.Ref.ID, &p.State)
+				ev.Payload = p
 			}
 		}
 		// A local session gone from the stream is either an end or a rename's

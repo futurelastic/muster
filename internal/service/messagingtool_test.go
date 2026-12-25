@@ -118,11 +118,17 @@ func TestMessagingTool_BeforeTheServiceIsReadyOnlyTheHandshakeIsAnswered(t *test
 	}
 }
 
-func TestSessionRate_CountsAWindowAndGivesBackWhatDidNotArrive(t *testing.T) {
+// muster #750: a receiving session takes a set number of messages from
+// sessions in a rolling hour. The default is 20; these tests set a smaller one.
+const testMessageBound = 3
+
+func TestTurnLimit_CountsAWindowAndGivesBackWhatDidNotArrive(t *testing.T) {
 	now := time.Unix(1_000_000, 0)
-	r := &sessionRate{now: func() time.Time { return now }}
-	for i := 0; i < sessionMessagesPerHour; i++ {
-		release, ok := r.reserve("a")
+	r := newTurnLimitStore()
+	r.perHour = testMessageBound
+	r.now = func() time.Time { return now }
+	for i, id := range []string{"m1", "m2", "m3"} {
+		release, ok := r.reserve("fake", "a", id)
 		if !ok {
 			t.Fatalf("message %d was refused", i+1)
 		}
@@ -131,123 +137,130 @@ func TestSessionRate_CountsAWindowAndGivesBackWhatDidNotArrive(t *testing.T) {
 		}
 		now = now.Add(time.Second)
 	}
-	if _, ok := r.reserve("a"); !ok {
+	// The released message gave its place back.
+	if _, ok := r.reserve("fake", "a", "again"); !ok {
 		t.Fatal("a released message stayed counted")
 	}
-	if _, ok := r.reserve("a"); ok {
-		t.Fatal("a message over the bound was let through")
+	// A message over the bound opens nothing until it is really kept.
+	if _, ok := r.reserve("fake", "a", "over"); ok {
+		t.Fatal("a message over the bound took a place")
 	}
-	if _, ok := r.reserve("b"); !ok {
+	if _, ok := r.snapshot("fake", "a", 0); ok {
+		t.Fatal("an unkept message opened an occurrence")
+	}
+	if !r.noteStopped("fake", "a") {
+		t.Fatal("the first kept message did not open an occurrence")
+	}
+	if _, ok := r.reserve("fake", "a", "also over"); ok {
+		t.Fatal("a second message over the bound took a place")
+	}
+	if r.noteStopped("fake", "a") {
+		t.Fatal("a second kept message opened another occurrence")
+	}
+	if _, ok := r.reserve("fake", "b", "other"); !ok {
 		t.Fatal("another session shares the count")
 	}
-	now = now.Add(sessionRateWindow)
-	if _, ok := r.reserve("a"); !ok {
+	now = now.Add(turnLimitWindow)
+	if _, ok := r.reserve("fake", "a", "later"); !ok {
 		t.Fatal("the window never empties")
 	}
-	if len(r.seen) != 1 {
-		t.Errorf("%d sessions are still remembered, want the one just counted", len(r.seen))
-	}
 }
 
-func TestSessionRate_ASessionTakesOnlySoManyMessagesFromSessions(t *testing.T) {
-	one, two := chatPair(t, false)
-	alice := one.join(t, "alice")
-	one.join(t, "bob")
-	carol := two.join(t, "carol")
-
-	// A refused message is not counted.
-	one.d.setMode("bob", "refused")
-	for i := 0; i < 3; i++ {
-		one.send(t, alice, one, "bob", "refused")
-	}
-	one.d.setMode("bob", "")
-
-	// Sessions of this machine and of a peer count against the one receiver.
-	for i := 0; i < sessionMessagesPerHour-1; i++ {
-		if got := one.send(t, alice, one, "bob", "hi"); got.isError {
-			t.Fatalf("message %d = %+v", i+1, got)
-		}
-	}
-	if got := two.send(t, carol, one, "bob", "hi from a peer"); got.isError {
-		t.Fatalf("the peer's message within the bound = %+v", got)
-	}
-	for name, got := range map[string]toolAnswer{
-		"a local session":  one.send(t, alice, one, "bob", "over"),
-		"a peer's session": two.send(t, carol, one, "bob", "over"),
-	} {
-		if got.Outcome != fleet.OutcomeRefused || !strings.Contains(got.Reason, "within the last hour") {
-			t.Errorf("%s over the bound = %+v, want refused with the reason", name, got)
-		}
-	}
-	if n := len(one.d.got("bob")); n != sessionMessagesPerHour {
-		t.Errorf("%d messages arrived, want %d", n, sessionMessagesPerHour)
-	}
-	// What is not from a session is not bounded.
-	one.op(t, http.MethodPost, "/v1/machines/one/sessions/bob/input", map[string]any{"text": "from the operator", "submit": true})
-	if n := len(one.d.got("bob")); n != sessionMessagesPerHour+1 {
-		t.Errorf("the operator's message did not arrive: %d", n)
-	}
-	// A send that is held arrives later, so it is counted when it is taken.
-	one.join(t, "dan")
-	one.d.setMode("dan", "busy")
-	if got := one.send(t, alice, one, "dan", "later"); got.Outcome != fleet.OutcomeDeferred {
-		t.Fatalf("a send to a busy session = %+v", got)
-	}
-	one.svc.sessionRate.mu.Lock()
-	defer one.svc.sessionRate.mu.Unlock()
-	if n := len(one.svc.sessionRate.seen[one.svc.sessionRateKey("fake", "dan")]); n != 1 {
-		t.Errorf("a held send is counted %d times, want 1", n)
-	}
+// boundRig is a pair with sessions that can keep a next-turn message, and a
+// small bound on both machines.
+func boundRig(t *testing.T, edit ...func(one, two *Config)) (*chatMachine, *chatMachine) {
+	t.Helper()
+	one, two := chatPair(t, false, edit...)
+	one.d.takeTurns(t)
+	two.d.takeTurns(t)
+	one.svc.SetSessionMessagesPerHour(testMessageBound)
+	two.svc.SetSessionMessagesPerHour(testMessageBound)
+	return one, two
 }
 
-// overTheBound fills bob's hour from alice, on bob's own machine.
+// overTheBound fills bob's hour from alice, and checks the next one is kept.
 func overTheBound(t *testing.T, one *chatMachine, alice string) {
 	t.Helper()
-	for i := 0; i < sessionMessagesPerHour; i++ {
-		if got := one.send(t, alice, one, "bob", "hi"); got.isError || got.Outcome == fleet.OutcomeRefused {
+	for i := 0; i < testMessageBound; i++ {
+		if got := one.send(t, alice, one, "bob", "hi"); got.isError || got.Outcome == fleet.OutcomeRefused || got.Outcome == fleet.OutcomeDeferred {
 			t.Fatalf("message %d = %+v", i+1, got)
 		}
 	}
-	if got := one.send(t, alice, one, "bob", "over"); got.Outcome != fleet.OutcomeRefused {
+	if got := one.send(t, alice, one, "bob", "over"); got.Outcome != fleet.OutcomeDeferred || !got.Limited || got.HoldID == "" {
 		t.Fatalf("the bound is not reached: %+v", got)
 	}
 }
 
-// Who the bound does not count, each on its own: every case here is exempt for
-// that one reason and would be refused without it.
-func TestSessionRate_WhoIsNotCounted(t *testing.T) {
-	bobsInput := "/v1/machines/one/sessions/bob/input"
+func TestTurnLimit_ASessionTakesOnlySoManyMessagesFromSessions(t *testing.T) {
+	one, _ := boundRig(t)
+	alice := one.join(t, "alice")
+	one.join(t, "bob")
 
+	// A refused message is not counted.
+	one.d.setMode("bob", "refused")
+	for i := 0; i < 3; i++ {
+		if got := one.send(t, alice, one, "bob", "refused"); got.Outcome != fleet.OutcomeRefused {
+			t.Fatalf("a refused message = %+v", got)
+		}
+	}
+	one.d.setMode("bob", "")
+
+	overTheBound(t, one, alice)
+	if n := len(one.d.got("bob")); n != testMessageBound {
+		t.Errorf("%d messages arrived, want %d: a limited one was written", n, testMessageBound)
+	}
+	// A repeat of the kept message is the same hold, not a second one.
+	if again := one.send(t, alice, one, "bob", "over"); again.HoldID == "" || again.HoldID != one.send(t, alice, one, "bob", "over").HoldID {
+		t.Fatalf("a repeat at the bound = %+v", again)
+	}
+	// A message that is not submitted is not counted either.
+	bobsInput := "/v1/machines/one/sessions/bob/input"
+	for i := 0; i < 3; i++ {
+		code, raw := labelCall(t, http.MethodPost, one.srv.URL+bobsInput, alice,
+			map[string]any{"text": "a draft", "submit": false}, nil)
+		if code != http.StatusOK {
+			t.Fatalf("an unsubmitted send = %d %s", code, raw)
+		}
+	}
+	// A person's message is delivered at once and clears the count, so the
+	// next session message is let through.
+	iss := newProofIssuer(t)
+	keys := filepath.Join(t.TempDir(), "keys.json")
+	iss.keyList(t, keys)
+	one.svc.SetHumanProof(humanproof.NewVerifier([]string{keys}))
+	text := "a person typed this"
+	proof := iss.mint(t, proofFor{aud: "one", target: "bob", text: text, id: "hp-turnlimit"})
+	code, raw := labelCall(t, http.MethodPost, one.srv.URL+bobsInput, alice,
+		map[string]any{"text": text, "submit": true}, proofHeader(proof))
+	if code != http.StatusOK {
+		t.Fatalf("a proven person's send = %d %s", code, raw)
+	}
+	before := len(one.d.got("bob"))
+	if got := one.send(t, alice, one, "bob", "after the person"); got.isError || got.Outcome == fleet.OutcomeRefused || got.Outcome == fleet.OutcomeDeferred {
+		t.Fatalf("a message after the person cleared the count = %+v", got)
+	}
+	if n := len(one.d.got("bob")); n != before+1 {
+		t.Errorf("the message after the person did not arrive: %d", n)
+	}
+}
+
+// Who the bound does not count, each on its own: every case here is exempt for
+// that one reason and would be limited without it.
+func TestTurnLimit_WhoIsNotCounted(t *testing.T) {
 	t.Run("a caller that is not a session", func(t *testing.T) {
-		// No human-relay grant: only not being a session exempts it.
-		one, _ := chatPair(t, false, func(c, _ *Config) {
-			c.Principals = append(c.Principals, Principal{Name: "bot", Token: "bot-token", Grants: []Grant{GrantRead, GrantSend}})
+		one, _ := boundRig(t, func(o, _ *Config) {
+			o.Principals = append(o.Principals, Principal{Name: "bot", Token: "bot-token", Grants: []Grant{GrantRead, GrantSend}})
 		})
 		alice := one.join(t, "alice")
 		one.join(t, "bob")
 		overTheBound(t, one, alice)
-		code, raw := labelCall(t, http.MethodPost, one.srv.URL+bobsInput, "bot-token",
+		code, raw := labelCall(t, http.MethodPost, one.srv.URL+"/v1/machines/one/sessions/bob/input", "bot-token",
 			map[string]any{"text": "from a bot", "submit": true}, nil)
-		if code != http.StatusOK || strings.Contains(string(raw), "within the last hour") {
+		if code != http.StatusOK || strings.Contains(string(raw), turnLimitKeptReason(testMessageBound)) {
 			t.Fatalf("a service's send = %d %s", code, raw)
 		}
-		if n := len(one.d.got("bob")); n != sessionMessagesPerHour+1 {
+		if n := len(one.d.got("bob")); n != testMessageBound+1 {
 			t.Errorf("%d messages arrived, want the service's one too", n)
-		}
-	})
-
-	t.Run("a human relay", func(t *testing.T) {
-		// The peer holds the human-relay grant, so what one of its sessions
-		// sends is a person's: a session, relayed, and still not counted.
-		one, two := chatPair(t, false, func(c, _ *Config) {
-			c.Principals[0].Grants = append(c.Principals[0].Grants, GrantHumanRelay)
-		})
-		alice := one.join(t, "alice")
-		one.join(t, "bob")
-		carol := two.join(t, "carol")
-		overTheBound(t, one, alice)
-		if got := two.send(t, carol, one, "bob", "a person said"); got.isError || got.Outcome == fleet.OutcomeRefused {
-			t.Fatalf("a human relay's send = %+v", got)
 		}
 	})
 
@@ -255,29 +268,26 @@ func TestSessionRate_WhoIsNotCounted(t *testing.T) {
 		iss := newProofIssuer(t)
 		keys := filepath.Join(t.TempDir(), "keys.json")
 		iss.keyList(t, keys)
-		one, _ := chatPair(t, false)
+		one, _ := boundRig(t)
 		one.svc.SetHumanProof(humanproof.NewVerifier([]string{keys}))
 		alice := one.join(t, "alice")
 		one.join(t, "bob")
 		overTheBound(t, one, alice)
 		text := "a person typed this"
-		proof := iss.mint(t, proofFor{aud: "one", target: "bob", text: text, id: "hp-rate"})
-		code, raw := labelCall(t, http.MethodPost, one.srv.URL+bobsInput, alice,
+		proof := iss.mint(t, proofFor{aud: "one", target: "bob", text: text, id: "hp-not-counted"})
+		code, raw := labelCall(t, http.MethodPost, one.srv.URL+"/v1/machines/one/sessions/bob/input", alice,
 			map[string]any{"text": text, "submit": true}, proofHeader(proof))
-		if code != http.StatusOK || strings.Contains(string(raw), "within the last hour") {
+		if code != http.StatusOK || strings.Contains(string(raw), turnLimitKeptReason(testMessageBound)) {
 			t.Fatalf("a proven person's send = %d %s", code, raw)
-		}
-		if n := len(one.d.got("bob")); n != sessionMessagesPerHour+1 {
-			t.Errorf("%d messages arrived, want the person's one too", n)
 		}
 	})
 
 	t.Run("text that is not submitted", func(t *testing.T) {
-		one, _ := chatPair(t, false)
+		one, _ := boundRig(t)
 		alice := one.join(t, "alice")
 		one.join(t, "bob")
 		for i := 0; i < 3; i++ {
-			code, raw := labelCall(t, http.MethodPost, one.srv.URL+bobsInput, alice,
+			code, raw := labelCall(t, http.MethodPost, one.srv.URL+"/v1/machines/one/sessions/bob/input", alice,
 				map[string]any{"text": "a draft", "submit": false}, nil)
 			if code != http.StatusOK {
 				t.Fatalf("an unsubmitted send = %d %s", code, raw)
@@ -291,16 +301,33 @@ func TestSessionRate_WhoIsNotCounted(t *testing.T) {
 		// The machine that owns the receiver counts; the one passing it on
 		// keeps no count, or a message would be counted twice and against a
 		// session that is not its own.
-		one, two := chatPair(t, false)
+		one, two := boundRig(t)
+		alice := one.join(t, "alice")
 		one.join(t, "bob")
 		carol := two.join(t, "carol")
-		if got := two.send(t, carol, one, "bob", "hi"); got.isError {
-			t.Fatalf("send = %+v", got)
+		overTheBound(t, one, alice)
+		if got := two.send(t, carol, one, "bob", "from a peer"); got.Outcome != fleet.OutcomeDeferred || !got.Limited {
+			t.Fatalf("a peer's message over the bound = %+v", got)
 		}
-		two.svc.sessionRate.mu.Lock()
-		defer two.svc.sessionRate.mu.Unlock()
-		if n := len(two.svc.sessionRate.seen); n != 0 {
-			t.Errorf("the relaying machine counted: %v", two.svc.sessionRate.seen)
+		two.svc.turnLimit.mu.Lock()
+		defer two.svc.turnLimit.mu.Unlock()
+		if n := len(two.svc.turnLimit.recs); n != 0 {
+			t.Errorf("the relaying machine counted %d sessions", n)
+		}
+	})
+
+	t.Run("a session behind a human-relay peer", func(t *testing.T) {
+		// humanRelay is true for everything a peer holding the grant relays.
+		// Its sessions are still sessions: exempting them would let a loop
+		// across that peer clear its own count.
+		one, two := boundRig(t, func(o, _ *Config) {
+			o.Principals[0].Grants = append(o.Principals[0].Grants, GrantHumanRelay)
+		})
+		one.join(t, "bob")
+		carol := two.join(t, "carol")
+		overTheBound(t, one, one.join(t, "alice"))
+		if got := two.send(t, carol, one, "bob", "a session behind a relay"); got.Outcome != fleet.OutcomeDeferred || !got.Limited {
+			t.Fatalf("a human-relay peer's session over the bound = %+v", got)
 		}
 	})
 }

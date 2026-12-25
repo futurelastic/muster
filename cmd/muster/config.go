@@ -331,6 +331,17 @@ type fileConfig struct {
 	// like InputAuditRetentionDays. A negative value is refused at startup.
 	DeferredExpiryHours int `json:"deferredExpiryHours,omitempty"`
 
+	// SessionMessagesPerHour is how many messages from other sessions may start
+	// one session's turns in a rolling hour (muster #750). It is written as a
+	// whole number from 1 to 1000, or "off". Absent means the shipped default
+	// (service.DefaultSessionMessagesPerHour, 20). Zero is refused rather than
+	// read as "off", because everywhere else in this file zero means "the
+	// default"; an operator who wants no bound writes "off". Config-file-only and
+	// per machine, read at start: changing it needs a restart. The bound counts
+	// only sends made with a session credential, so it does nothing while
+	// sessionCredentials is off.
+	SessionMessagesPerHour sessionMessagesPerHour `json:"sessionMessagesPerHour,omitempty"`
+
 	// Quota is what this machine does about sessions a usage limit cut off
 	// (muster #623). Absent means it resumes none by itself. Config-file-only
 	// and per machine: it is read at start, so changing it needs a restart.
@@ -460,6 +471,46 @@ func loadConfigRaw(path string) (*fileConfig, []byte, error) {
 	}
 	c, err := parseConfig(path, raw)
 	return c, raw, err
+}
+
+// sessionMessagesPerHour is the on-disk form of the per-receiver bound
+// (muster #750): a whole number from 1 to 1000, or the word "off". A struct
+// rather than an int so an absent key (use the default) can be told from an
+// explicit "off" (zero).
+type sessionMessagesPerHour struct {
+	perHour int
+	set     bool
+}
+
+// UnmarshalJSON accepts a whole number or "off" and refuses everything else,
+// including 0. The parse is where an operator learns a bad value: a number
+// outside the range must not become a silently different bound.
+func (m *sessionMessagesPerHour) UnmarshalJSON(raw []byte) error {
+	if string(raw) == `"off"` {
+		m.perHour, m.set = 0, true
+		return nil
+	}
+	var n int
+	if err := json.Unmarshal(raw, &n); err != nil {
+		return fmt.Errorf("sessionMessagesPerHour %s is not a whole number from 1 to 1000 or \"off\"", raw)
+	}
+	switch {
+	case n == 0:
+		return fmt.Errorf("sessionMessagesPerHour 0 is not valid; write \"off\" to switch the bound off")
+	case n < 1 || n > 1000:
+		return fmt.Errorf("sessionMessagesPerHour %d is not between 1 and 1000; write \"off\" to switch the bound off", n)
+	}
+	m.perHour, m.set = n, true
+	return nil
+}
+
+// sessionMessagesPerHour is the bound the file asks for, with the default
+// filled in. Safe on a nil config.
+func (c *fileConfig) sessionMessagesPerHour() int {
+	if c == nil || !c.SessionMessagesPerHour.set {
+		return service.DefaultSessionMessagesPerHour
+	}
+	return c.SessionMessagesPerHour.perHour
 }
 
 // quotaConfig is the `quota` object (muster #623).

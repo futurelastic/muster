@@ -711,8 +711,11 @@ all) is `refused` too.
 (`opencode` sessions, muster #639), with the reason when it cannot. On the 1.x
 line the reason can be that the runtime has not answered yet, and a later
 `session.state` event replaces it. And a session
-takes at most 30 messages an hour from other sessions: a send over that bound is
-`refused`, with the reason, and is not kept.
+takes at most 20 messages an hour from other sessions by default: a send over
+that bound is `deferred` with `limited: true` and a `holdId`, and waits for the
+receiver's next turn. The reason names the bound. `state.messageLimit` and a
+`session.limited` event carry the occurrence; a person's message goes at once
+and clears it. The setting is `sessionMessagesPerHour` (a number, or `"off"`).
 
 **The message goes in `text`, and only `text` — a body that gets this wrong is
 a `400` and nothing is delivered.** `input` does not take `prompt`, the field

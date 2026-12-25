@@ -580,6 +580,15 @@ func (s *Service) endRow(run *relaunchRun, i int, st fleet.RelaunchRowState, rea
 	// the name.
 	if st != fleet.RelaunchRowResumed && st != fleet.RelaunchRowHeld {
 		s.dropCarried(row.ID)
+		// muster #750: a session that did not come back takes its count along;
+		// one that came back under another id keeps it there.
+		if s.turnLimit != nil && s.turnLimit.forgetID(run.Runtime, row.ID) {
+			s.lists.invalidate()
+		}
+	} else if st == fleet.RelaunchRowResumed && row.NewID != "" && row.NewID != row.ID {
+		if s.turnLimit != nil && s.turnLimit.rekey(run.Runtime, row.ID, row.NewID) {
+			s.lists.invalidate()
+		}
 	}
 	rr.unmark(run.Runtime, row.ID)
 	rr.update(func() {

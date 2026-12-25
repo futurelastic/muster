@@ -750,12 +750,23 @@ every entry sits under the release that actually carries it.
   `sessionCredentials` on, a session the `opencode` runtime starts in isolated
   mode is given the tool that lists sessions, sends to one and answers one, and
   its state says so in `messagingTool`, or says why not. With the setting off,
-  the default, those states carry `messagingTool.available: false`. The same
-  change bounds messages between sessions on **both** runtimes: a session takes
-  at most 30 an hour from other sessions, and one more is `refused` with the
-  reason (until muster #750 replaces the bound). **What to do:** nothing to
-  switch on beyond `sessionCredentials`; give `FLEET_ADDR` a fixed port; a
-  session that was already running gets the tool when its runtime next starts.
+  the default, those states carry `messagingTool.available: false`. **What to
+  do:** nothing to switch on beyond `sessionCredentials`; give `FLEET_ADDR` a
+  fixed port; a session that was already running gets the tool when its runtime
+  next starts.
+
+- **Messages from sessions are bounded per receiving session, and the excess
+  waits** (muster #750): a machine accepts at most 20 messages an hour into one
+  of its sessions from other sessions. One more is kept for that session's next
+  turn, with a `deferred` receipt carrying `limited: true` and a `holdId`, not
+  refused. A person's message goes at once and clears the count. The count is
+  in the state directory, so it survives a restart and follows a rename. The
+  receiving session's `state.messageLimit` carries the occurrence and one
+  `session.limited` event announces it. Set the bound per machine with
+  `sessionMessagesPerHour` (a whole number from 1 to 1000, or `"off"`); it is
+  read at start. **What to do:** nothing. A sender that used to see `refused`
+  at the old interim bound now sees `deferred` with `limited: true`; do not
+  resend it.
 
 ## v0.28.1
 

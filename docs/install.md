@@ -1979,12 +1979,31 @@ A session that needs a proxy (`HTTP_PROXY` or one of its variants in
 cover loopback, the state says the tool did not connect.
 
 **Two sessions can wake each other without end, and every wake is a paid turn.**
-Until [muster #750](https://github.com/futurelastic/muster/issues/750) replaces
-it, the machine that owns a session accepts at most **30 messages an hour** into
-it from other sessions (sends and answers made with a session's own credential,
-local or relayed). One more is refused with the reason; it is not held. The count
-is in memory, so a restart starts it again. The reasoning is in
-[ADR 639](adr/639-every-opencode-session-starts-with-the-messaging-tool.md).
+The machine that owns a session accepts at most **20 messages an hour** into it
+from other sessions by default (sends and answers made with a session's own
+credential, local or relayed). One more is kept for the session's next turn with
+a `deferred`/`limited` receipt, and the reason names the bound. The count is in
+the state directory, so it survives a restart and follows a rename. A person's
+message goes at once and clears it. The bound does nothing while
+`sessionCredentials` is off, because then no caller is a session.
+
+Set it per machine in the config file:
+
+```json
+{ "sessionMessagesPerHour": 20 }
+```
+
+A whole number from 1 to 1000, or `"off"`. Absent means 20. It is read at start;
+a change needs a restart. The reasoning is in
+[ADR 750](adr/750-messages-from-sessions-are-limited-per-hour.md).
+
+This bounds turns a session is made to start. It does not bound `turn: "next"`
+messages, which start no turn by themselves, and it does not bound the work a
+message it *kept* can add: both go to the waiting queue, and on `opencode` a
+waiting message can extend a turn already running (the driver's `watchForTurn`
+hands it to the turn it sees start). So two busy sessions can still add work to
+each other through the waiting queue. The queue's own limits cap how many wait,
+not how often one arrives.
 
 ## Windows
 

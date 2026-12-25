@@ -35,7 +35,17 @@ const (
 	// window is one event, so two events for one session are never closer than
 	// that driver's window, and a client must not rely on a number.
 	EventSessionRecord EventKind = "session.record"
-	EventSourceStatus  EventKind = "source.status"
+	// EventSessionLimited says the operator-set bound on how often messages
+	// from other sessions may start this session's turns has been reached
+	// (muster #750). It is sent once when an occurrence opens: a message the
+	// bound stopped is kept for the session's next turn, and the event says
+	// which occurrence that was and how many messages are waiting.
+	//
+	// It is deliberately not sent for every kept message. ReachedAt and LastAt
+	// in the payload let a subscriber see that more arrived without a second
+	// event, and the state field carries the same occurrence on every read.
+	EventSessionLimited EventKind = "session.limited"
+	EventSourceStatus   EventKind = "source.status"
 	// EventMachineQuota reports that one CREDENTIAL on this machine started or
 	// stopped refusing work (muster #490) — a fact about the credential, not
 	// about any one session, and the only event here whose subject is not a
@@ -156,6 +166,14 @@ type SessionStatePayload struct {
 	Principal string `json:"principal,omitempty"`
 }
 
+// SessionLimitedPayload is session.limited's payload (muster #750): the
+// session whose turn the bound is keeping messages from, and the occurrence
+// as it stood when the event was sent.
+type SessionLimitedPayload struct {
+	Ref          SessionRef        `json:"ref"`
+	MessageLimit MessageLimitState `json:"messageLimit"`
+}
+
 // SessionLabelsPayload is session.labels' payload (muster #153): the
 // session, when it started (so a subscriber can tell a recycled id apart,
 // §5.4), and its complete label map after the change.
@@ -248,6 +266,7 @@ type MachineAccountPayload struct {
 //   - EventSessionState, EventSessionClosed -> SessionStatePayload
 //   - EventSessionLabels -> SessionLabelsPayload
 //   - EventSessionRecord -> SessionRecordPayload
+//   - EventSessionLimited -> SessionLimitedPayload
 //   - EventSourceStatus -> SourceStatus
 //   - EventMachineQuota -> MachineQuotaPayload
 //   - EventMachineAccount -> MachineAccountPayload

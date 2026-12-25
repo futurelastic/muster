@@ -369,6 +369,9 @@ func restartOnly(running, next *fileConfig) []string {
 	check("closedRetentionDays", running.ClosedRetentionDays, next.ClosedRetentionDays)
 	check("inputAuditRetentionDays", running.InputAuditRetentionDays, next.InputAuditRetentionDays)
 	check("deferredExpiryHours", running.DeferredExpiryHours, next.DeferredExpiryHours)
+	// The message bound (#750) is handed to the service once, at start. Compared
+	// by meaning: an absent key and an explicit 20 are the same bound.
+	check("sessionMessagesPerHour", running.sessionMessagesPerHour(), next.sessionMessagesPerHour())
 	// The resume settings (muster #623) are handed to the service once, at
 	// start. Compared by meaning: an absent object and an explicit "off" with
 	// the default text are the same.

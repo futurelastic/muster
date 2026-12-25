@@ -146,9 +146,10 @@ type Service struct {
 	// waitClosing counts, under waitMu, the closes now taking a session's
 	// waiting messages back.
 	waitClosing map[string]int
-	// sessionRate bounds the messages a session takes from other sessions
-	// (muster #639, until #750).
-	sessionRate sessionRate
+	// turnLimit bounds how often messages from other sessions may start this
+	// session's turns (muster #750), and remembers an open occurrence of the
+	// bound being reached — see turnlimit.go.
+	turnLimit *turnLimitStore
 	// relaunch holds the paced relaunch runs and the sessions they hold (muster #714).
 	relaunch *relaunchRunner
 	// requests keeps what a session's sends asked to have answered, and the
@@ -387,6 +388,12 @@ func NewWithState(self fleet.MachineId, st *state.Store) (*Service, error) {
 	if _, err := svc.waiting.load(st); err != nil {
 		return nil, err
 	}
+	// muster #750: the messages counted against each session's hour, and any
+	// occurrence of the bound that was open when the last process stopped. An
+	// open occurrence is loaded open, so a restart does not announce it again.
+	if err := svc.turnLimit.load(st); err != nil {
+		return nil, err
+	}
 	// The rest wait for StartHolds.
 	svc.holds.restored = len(svc.holds.recs) > 0 || len(svc.waiting.recs) > 0
 	// muster #714: a run left by the last process. Its marks are in force from
@@ -451,6 +458,7 @@ func newService(self fleet.MachineId) *Service {
 		inputAudit: newInputAuditStore(),
 		holds:      newHoldStore(),
 		waiting:    newWaitingStore(),
+		turnLimit:  newTurnLimitStore(),
 		// muster #749.
 		waitClosing: map[string]int{},
 		relaunch:    newRelaunchRunner(),
@@ -464,6 +472,12 @@ func newService(self fleet.MachineId) *Service {
 		// not a zero value a caller could mistake for "no limit" — see the
 		// field's own doc comment.
 		maxInputBytes: defaultMaxInputBytes,
+	}
+	svc.turnLimit.handleOf = func(rt fleet.RuntimeId, id string) (string, bool) {
+		if creds := svc.sessionCredentialStore(); creds != nil {
+			return creds.HandleOf(rt, id)
+		}
+		return "", false
 	}
 	svc.requests = newRequestStore()
 	svc.quotaResume = newQuotaResumer()
@@ -1027,6 +1041,18 @@ func (s *Service) listNarrowed(ctx context.Context, req fleet.Request, only flee
 		// it runs BEFORE the Retain below, so a dead session's record is gone
 		// before any move could hand it to somebody else (revision 2, order
 		// note).
+		// muster #750: a captured exit ends the exited session's count at the
+		// exact time it ended, whatever the credential store is doing, so a
+		// session that claimed the name afterwards keeps its own.
+		if s.turnLimit != nil {
+			for _, e := range exits {
+				if s.relaunch.markedID(e.ID) {
+					s.turnLimit.spare(rt, e.ID)
+				} else {
+					s.endTurnLimitAt(rt, e.ID, e.Exit.At)
+				}
+			}
+		}
 		if s.sessionCreds != nil {
 			for _, e := range exits {
 				s.sessionCreds.End(rt, e.ID, e.Exit.At)
@@ -1072,6 +1098,7 @@ func (s *Service) listNarrowed(ctx context.Context, req fleet.Request, only flee
 		}
 		for i := range its {
 			s.history.describe(rt, &its[i])
+			s.stampMessageLimit(rt, its[i].ID, &its[i].State)
 		}
 		items = append(items, its...)
 		sources = append(sources, srcs...)

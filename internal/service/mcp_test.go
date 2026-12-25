@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -31,7 +32,8 @@ import (
 // chatDriver is a runtime whose sessions record what reaches them. mode says how
 // a session takes input: "" accepts it, "busy" refuses for a cause that clears
 // (so the service holds the send), "refused" refuses for good, "unknown" takes
-// it without being able to say so.
+// it without being able to say so, "stalled" and "ended" end the delivery without
+// taking it, and "error" fails the call (no receipt at all).
 type chatDriver struct {
 	*labelDriver
 	machine fleet.MachineId
@@ -93,6 +95,12 @@ func (d *chatDriver) Send(_ context.Context, _ fleet.Request, ref fleet.SessionR
 		return fleet.DeliveryReceipt{Outcome: fleet.OutcomeRefused, Reason: "composer holds unsent input"}.Clearing(), nil
 	case "refused":
 		return fleet.DeliveryReceipt{Outcome: fleet.OutcomeRefused, Reason: "the composer will not take it"}, nil
+	case "stalled":
+		return fleet.DeliveryReceipt{Outcome: fleet.OutcomeStalled, Reason: "the session stalled"}, nil
+	case "ended":
+		return fleet.DeliveryReceipt{Outcome: fleet.OutcomeEnded, Reason: "the session ended"}, nil
+	case "error":
+		return fleet.DeliveryReceipt{}, errors.New("the runtime did not answer")
 	}
 	d.sent = append(d.sent, chatSend{to: ref.ID, text: text, opts: opts})
 	if d.mode[ref.ID] == "unknown" {
@@ -340,6 +348,7 @@ type toolAnswer struct {
 	// The rest is the structured content: a delivery, a list or an error.
 	Outcome  fleet.Outcome       `json:"outcome"`
 	HoldID   string              `json:"holdId"`
+	Limited  bool                `json:"limited"`
 	Reply    *fleet.ReplyReceipt `json:"reply"`
 	Kind     fleet.ErrorKind     `json:"kind"`
 	Reason   string              `json:"reason"`

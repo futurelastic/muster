@@ -614,6 +614,14 @@ SessionState {
   scratch?       : ScratchUsage    // how much the session's scratch directory holds (#419, #431); absent = no such directory, or not measured yet — never zero
   memory?        : ResidentMemory  // the resident memory the session's runtime process group holds (#535); Linux only; absent = no process of the session's own to measure, or not measured yet — never zero
   messagingTool? : MessagingTool   // whether the session was started with the service's messaging tool (#639); absent = the driver does not say, never "it has none"
+  messageLimit?  : MessageLimitState // the open occurrence of the per-session message bound (#750); absent = no occurrence is open, never "nothing has arrived"
+}
+
+MessageLimitState {
+  perHour   : integer      // the bound in force when this state was read
+  reachedAt? : Timestamp   // when this occurrence opened; stays put while it is open
+  lastAt?    : Timestamp   // when the bound last stopped a message; the occurrence closes an hour after this
+  kept      : integer      // limited messages now waiting for this session's next turn
 }
 
 MessagingTool {
@@ -1221,6 +1229,7 @@ DeliveryReceipt {
   holdId? : string           // deferred only: the hold the service keeps the text under (api-http.md §3.3)
   delivery? : DeliveryPath
   sessionIds? : string[]     // refused only: the address was a conversation id, and these are the live sessions holding it (api-http.md §2)
+  limited? : boolean         // deferred only: the receiver's hourly bound kept it, not a busy session or a `turn: "next"` wait (muster #750)
   reply?  : ReplyReceipt     // only on a session's own send that expects an answer (muster #638)
 }
 

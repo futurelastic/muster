@@ -302,6 +302,8 @@ const mcpOutcomes = "The result's `outcome` says what happened to the text: " +
 	"`stalled` — nothing was delivered, the session has stopped responding; " +
 	"`ended` — the session's process exited during delivery; " +
 	"`unknown` — it may or may not have arrived, do not assume either and do not blindly resend. " +
+	"A `limited: true` on a deferred result says the receiving session had already taken its hour's " +
+	"messages from sessions, so this one waits for its next turn; do not resend it. " +
 	"An error marked `unreachable` may also have arrived."
 
 type mcpTool struct {
@@ -420,6 +422,7 @@ type mcpDelivery struct {
 	Outcome fleet.Outcome       `json:"outcome"`
 	Reason  string              `json:"reason,omitempty"`
 	HoldID  string              `json:"holdId,omitempty"`
+	Limited bool                `json:"limited,omitempty"`
 	Reply   *fleet.ReplyReceipt `json:"reply,omitempty"`
 	You     mcpSelf             `json:"you"`
 }
@@ -548,7 +551,8 @@ func (m *mcpServer) deliver(w http.ResponseWriter, r *http.Request, id json.RawM
 		return
 	}
 	writeRPCResult(w, id, toolResult(mcpDelivery{
-		Outcome: receipt.Outcome, Reason: receipt.Reason, HoldID: receipt.HoldID, Reply: receipt.Reply, You: you,
+		Outcome: receipt.Outcome, Reason: receipt.Reason, HoldID: receipt.HoldID,
+		Limited: receipt.Limited, Reply: receipt.Reply, You: you,
 	}, false))
 }
 

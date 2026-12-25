@@ -914,6 +914,41 @@ type SessionState struct {
 	// A session on an account folder also answers nil when that folder has no
 	// sign-in to stat or cannot be read, never the machine's own generation.
 	CredentialGeneration *Timestamp `json:"credentialGeneration,omitempty"`
+
+	// MessageLimit is present only while this session is being kept from
+	// starting turns too often by messages from other sessions (muster #750).
+	// It is stamped by the service, not reported by a driver, and describes
+	// the occurrence that is open right now: messages that did not fit the
+	// hour are waiting for this session's next turn rather than lost.
+	//
+	// Nil means no occurrence is open — either no message has been kept, or a
+	// person's message, this session's close, the setting being switched off,
+	// or an hour without another kept message closed it. A message that is
+	// kept while an occurrence is open keeps the SAME field rather than
+	// moving ReachedAt.
+	MessageLimit *MessageLimitState `json:"messageLimit,omitempty"`
+}
+
+// MessageLimitState is the operator-set bound on how often messages from
+// other sessions may start a receiving session's turns (muster #750), as it
+// stands for one session at one moment.
+type MessageLimitState struct {
+	// PerHour is the bound in force when this state was read. 0 would mean the
+	// bound is off, which is never accompanied by an open occurrence.
+	PerHour int `json:"perHour"`
+
+	// ReachedAt is when this occurrence opened: the first message the bound
+	// stopped. It stays put for as long as the occurrence is open, so two
+	// reads a minute apart agree on when it began.
+	ReachedAt *Timestamp `json:"reachedAt,omitempty"`
+
+	// LastAt is when the bound last stopped a message in this occurrence. The
+	// occurrence closes one hour after it unless something closes it first.
+	LastAt *Timestamp `json:"lastAt,omitempty"`
+
+	// Kept is how many messages the bound is currently holding for this
+	// session: counted, waiting, and not yet delivered, expired or ended.
+	Kept int `json:"kept"`
 }
 
 // ObservedState constructs a SessionState a driver reports from a
