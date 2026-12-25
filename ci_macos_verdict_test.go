@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -15,7 +16,12 @@ import (
 //
 // #865 added a stranded runner's own answer: a branch push waits GRACE_WAIT for
 // a runner and then hands back the neutral warning, while trunk waits the full
-// time and starts the job again if it never ran.
+// time and starts the job again if it never ran — but ends NEUTRAL too, because a
+// red `main` stops every landing. The refusal lives at the release
+// (.github/workflows/release-auto.yml, scripts/release-macos-guard.sh), tested in
+// release_macos_test.go. A re-run is waited past by its run_attempt, and a trunk
+// dispatch that ran at a tip moved past the commit is a missing result, not an
+// error (#865).
 
 const verdictRuns = `{"workflow_runs":[{"id":100,"created_at":"2026-12-11T10:00:00Z"},{"id":101,"created_at":"2026-12-11T11:00:00Z"}]}`
 
@@ -27,6 +33,13 @@ func verdictRun(status string) string {
 // a runner is a real failure, cancelled with a newer run is a superseded push.
 func verdictRunConclusion(status, conclusion string) string {
 	return `0|{"id":101,"status":"` + status + `","conclusion":"` + conclusion + `"}`
+}
+
+// verdictRunAttempt is a run read that names its attempt, so a test can replay
+// the stale read a `gh run rerun` leaves behind: the same run id still reports
+// the old attempt after the re-run is requested (#865).
+func verdictRunAttempt(status, conclusion string, attempt int) string {
+	return `0|{"id":101,"status":"` + status + `","conclusion":"` + conclusion + `","run_attempt":` + strconv.Itoa(attempt) + `}`
 }
 
 // The branch listing the superseded check reads. noNewerRun holds only this run,
@@ -181,11 +194,11 @@ func TestMacOSVerdictStartsATrunkJobAgainWhenItNeverRan(t *testing.T) {
 	dir := t.TempDir()
 	fakeTool(t, dir, "gh",
 		"0|"+verdictRuns,
-		verdictRunConclusion("completed", "cancelled"),
+		verdictRunAttempt("completed", "cancelled", 1),
 		jobsJSON(jobNotAcquired),
 		"0|", // gh run rerun
 		"0|"+verdictRuns,
-		verdictRunConclusion("completed", "success"),
+		verdictRunAttempt("completed", "success", 2),
 		jobsJSON(jobSucceeded),
 	)
 	out, code := runVerdict(t, dir, "REF=main", "TRUNK=main")
@@ -194,6 +207,32 @@ func TestMacOSVerdictStartsATrunkJobAgainWhenItNeverRan(t *testing.T) {
 	}
 	if b, _ := os.ReadFile(filepath.Join(dir, "gh.args")); !strings.Contains(string(b), "run rerun 101") {
 		t.Errorf("the cancelled run must be started again:\n%s", b)
+	}
+}
+
+// #865: after `gh run rerun` the same run id reads `completed` with the OLD
+// attempt until the new one is queued. The loop must wait past that read, not
+// spend the second try on the first result twice.
+func TestMacOSVerdictWaitsPastTheOldAttemptAfterARerun(t *testing.T) {
+	dir := t.TempDir()
+	// find_run, then attempt 1 (never ran) and its jobs, the re-run, then find_run
+	// again, then a STALE read still on attempt 1, then the new attempt.
+	fakeTool(t, dir, "gh",
+		"0|"+verdictRuns,
+		verdictRunAttempt("completed", "cancelled", 1),
+		jobsJSON(jobNotAcquired),
+		"0|",
+		"0|"+verdictRuns,
+		verdictRunAttempt("completed", "cancelled", 1),
+		verdictRunAttempt("completed", "success", 2),
+		jobsJSON(jobSucceeded),
+	)
+	out, code := runVerdict(t, dir, "REF=main", "TRUNK=main", "RUN_WAIT=30")
+	if code != 0 || !strings.Contains(out, "every macOS job succeeded") {
+		t.Fatalf("a stale attempt read must be waited past; exit %d:\n%s", code, out)
+	}
+	if b, _ := os.ReadFile(filepath.Join(dir, "gh.args")); !strings.Contains(string(b), "run rerun 101") {
+		t.Errorf("the run must have been started again:\n%s", b)
 	}
 }
 
@@ -216,22 +255,68 @@ func TestMacOSVerdictDispatchesAMissingTrunkRun(t *testing.T) {
 	}
 }
 
-// #865: if no runner ever comes on trunk, the verdict refuses rather than let a
-// release go out without a macOS result.
-func TestMacOSVerdictRefusesToReleaseWithoutAResult(t *testing.T) {
+// #865: a dispatch runs at the TIP of trunk (`gh workflow run --ref main`), which
+// may have moved past this commit. No run for THIS sha is a missing result — a
+// warning, not an error — so the verdict ends neutral.
+func TestMacOSVerdictEndsNeutralWhenATrunkDispatchMovedPastTheCommit(t *testing.T) {
+	dir := t.TempDir()
+	// find_run finds nothing at this sha, the start-again dispatches at trunk's tip,
+	// and the search for a run of THAT dispatch finds nothing at this sha either.
+	fakeTool(t, dir, "gh",
+		`0|{"workflow_runs":[]}`,
+		"0|",
+		`0|{"workflow_runs":[]}`,
+	)
+	out, code := runVerdict(t, dir, "REF=main", "TRUNK=main")
+	if code != 0 || !strings.Contains(out, "::warning title=macOS plist not run::no ci-macos.yml run for this commit") {
+		t.Fatalf("a dispatch at a moved tip is a missing result, not an error; exit %d:\n%s", code, out)
+	}
+	if b, _ := os.ReadFile(filepath.Join(dir, "gh.args")); !strings.Contains(string(b), "workflow run ci-macos.yml") {
+		t.Errorf("the missing run must still have been dispatched:\n%s", b)
+	}
+}
+
+// #865: if no runner ever comes on trunk — even after the start-again — the
+// verdict ends NEUTRAL, not red. A missing Mac must not turn `main` red and stop
+// every landing; the release gate is what refuses a release without a result.
+func TestMacOSVerdictEndsNeutralOnTrunkAfterTwoMisses(t *testing.T) {
 	dir := t.TempDir()
 	fakeTool(t, dir, "gh",
 		"0|"+verdictRuns,
-		verdictRunConclusion("completed", "cancelled"),
+		verdictRunAttempt("completed", "cancelled", 1),
 		jobsJSON(jobNotAcquired),
 		"0|", // gh run rerun
 		"0|"+verdictRuns,
-		verdictRunConclusion("completed", "cancelled"),
+		verdictRunAttempt("completed", "cancelled", 2),
 		jobsJSON(jobNotAcquired),
 	)
 	out, code := runVerdict(t, dir, "REF=main", "TRUNK=main")
-	if code != 1 || !strings.Contains(out, "No macOS result") {
-		t.Fatalf("trunk must refuse without a macOS result; exit %d:\n%s", code, out)
+	if code != 0 {
+		t.Fatalf("two misses on trunk must end neutral, not red; exit %d:\n%s", code, out)
+	}
+	if !strings.Contains(out, "::warning title=macOS plist not run::never got a macOS runner") {
+		t.Fatalf("trunk must warn about the missing macOS result:\n%s", out)
+	}
+	if b, _ := os.ReadFile(filepath.Join(dir, "gh.args")); !strings.Contains(string(b), "run rerun 101") {
+		t.Errorf("trunk must have started the job again once:\n%s", b)
+	}
+}
+
+// #865: a job that RAN and failed on trunk still turns the run red — the rework
+// must not lose the real defect while making the queue neutral.
+func TestMacOSVerdictFailsARealTrunkFailure(t *testing.T) {
+	dir := t.TempDir()
+	fakeTool(t, dir, "gh",
+		"0|"+verdictRuns,
+		verdictRunConclusion("completed", "failure"),
+		jobsJSON(jobPlistBroken),
+	)
+	out, code := runVerdict(t, dir, "REF=main", "TRUNK=main")
+	if code != 1 || !strings.Contains(out, "did not succeed") {
+		t.Fatalf("a broken plist on trunk must fail; exit %d:\n%s", code, out)
+	}
+	if b, _ := os.ReadFile(filepath.Join(dir, "gh.args")); strings.Contains(string(b), "run rerun 101") {
+		t.Errorf("a job that ran and failed must not be started again:\n%s", b)
 	}
 }
 
@@ -281,6 +366,7 @@ func TestMacOSVerdictWorkflowWiring(t *testing.T) {
 		return string(b)
 	}
 	ci, mac, project := read(".github/workflows/ci.yml"), read(".github/workflows/ci-macos.yml"), read(".github/project.yml")
+	release := read(".github/workflows/release-auto.yml")
 	if strings.Contains(ci, "macos-latest") {
 		t.Error("ci.yml must not hold a macOS job: a runner that never comes would turn the whole run red (#568)")
 	}
@@ -310,6 +396,18 @@ func TestMacOSVerdictWorkflowWiring(t *testing.T) {
 	}
 	if !strings.Contains(mac, "concurrency:") || !strings.Contains(mac, "cancel-in-progress:") {
 		t.Error("ci-macos.yml must cancel the older run of a branch so fewer jobs compete for the Macs (#865)")
+	}
+	// #865: a group holds only ONE waiting run, so a shared trunk group would have
+	// a newer landing cancel a run that is still waiting for a runner. Trunk must
+	// carry the commit sha, so each landing is its own group.
+	if !strings.Contains(mac, "format('-{0}', github.sha)") {
+		t.Error("ci-macos.yml must give trunk a per-commit concurrency group, or a newer landing cancels a run still waiting for a runner (#865)")
+	}
+	// #865: the refusal to release without a macOS result lives at the release, not
+	// on trunk's `CI`. release-auto.yml must run the guard and gate the cut and the
+	// final on it.
+	if !strings.Contains(release, "scripts/release-macos-guard.sh") || !strings.Contains(release, "steps.macos.outputs.result == 'pass'") {
+		t.Error("release-auto.yml must require a macOS result before cutting a candidate or a final (#865)")
 	}
 	// The record file-change backend is kqueue on macOS and runs nowhere else:
 	// the step must stay, with the race detector and with a skip for want of a

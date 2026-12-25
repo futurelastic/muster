@@ -17,7 +17,9 @@ name: CI macOS
 #
 # Branch pushes do not wait out the provider's ~15-minute give-up (#865): the
 # verdict job waits 3 minutes for a runner, then hands back the neutral warning.
-# Trunk waits the full time and starts the job again if it never ran.
+# Trunk waits the full time and starts the job again if it never ran, but still
+# ends neutral — a missing hosted Mac must not turn `main` red. What refuses a
+# release with no macOS result is release-auto.yml (scripts/release-macos-guard.sh).
 #
 # Same triggers as ci.yml, because the verdict looks for a run of the same event at
 # the same sha (`ship-batch/**` included). A run of this workflow that fails on
@@ -45,10 +47,15 @@ on:
 
 # One macOS run per branch (#865). Several quick pushes to the same branch used
 # to queue several jobs for the few hosted Macs; the newest push is the one that
-# matters, so it cancels the older run. Trunk is never cancelled: a release is
-# cut from a green `CI` on trunk and needs that run's result.
+# matters, so on a branch the newer run cancels the older one.
+#
+# Trunk is NOT shared that way: a release is cut from a green `CI` on trunk and
+# needs THAT commit's result, so trunk gets a group of its own PER COMMIT — the
+# sha is in the group name. `cancel-in-progress: false` alone is not enough: a
+# group holds only ONE waiting run, so a newer push into a shared trunk group
+# would cancel the older run that is still waiting for a runner (#865).
 concurrency:
-  group: ci-macos-${{ github.ref }}
+  group: ci-macos-${{ github.ref }}${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && format('-{0}', github.sha) || '' }}
   cancel-in-progress: ${{ github.ref != format('refs/heads/{0}', github.event.repository.default_branch) }}
 
 jobs:

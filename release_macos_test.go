@@ -1,0 +1,130 @@
+package fleet_test
+
+import (
+	"bytes"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// scripts/release-macos-guard.sh is the refusal #865 moved off trunk: a release
+// needs a ci-macos.yml run at the commit it tags whose job really ran and
+// succeeded. These tests drive it with the same fake `gh` the verdict tests use
+// (jobsJSON/jobSucceeded/jobNotAcquired/jobPlistBroken live in
+// ci_macos_verdict_test.go): the run lookup, then a jobs read per run.
+
+// runReleaseMacOSGuard runs the guard with `gh` (and nothing else) read from dir.
+// stdout and stderr are kept apart so a test can assert the ONE WORD the caller
+// reads into a step output is the whole of stdout.
+func runReleaseMacOSGuard(t *testing.T, dir, sha string) (stdout, stderr string, code int) {
+	t.Helper()
+	requireBash(t)
+	if _, err := exec.LookPath("jq"); err != nil {
+		t.Skip("jq is not installed; the CI runner has it")
+	}
+	cmd := exec.Command("bash", "scripts/release-macos-guard.sh", sha)
+	cmd.Env = append(os.Environ(),
+		"PATH="+dir+":"+os.Getenv("PATH"),
+		"REPO=owner/repo", "WORKFLOW=ci-macos.yml", "TRUNK=main")
+	var out, errb bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &errb
+	err := cmd.Run()
+	code = 0
+	if ee, ok := err.(*exec.ExitError); ok {
+		code = ee.ExitCode()
+	} else if err != nil {
+		t.Fatal(err)
+	}
+	return out.String(), errb.String(), code
+}
+
+const releaseRunsOne = `0|{"workflow_runs":[{"id":200,"created_at":"2026-12-11T11:00:00Z"}]}`
+
+// #865: a job that ran and succeeded is a pass, and stdout is exactly that word.
+func TestReleaseMacOSGuardPassesWithARealResult(t *testing.T) {
+	dir := t.TempDir()
+	fakeTool(t, dir, "gh", releaseRunsOne, jobsJSON(jobSucceeded))
+	stdout, _, code := runReleaseMacOSGuard(t, dir, "abc")
+	if code != 0 || strings.TrimSpace(stdout) != "pass" {
+		t.Fatalf("a real success must be a pass; exit %d, stdout %q", code, stdout)
+	}
+}
+
+// #865: no result — a job that never got a runner — starts it again and cuts
+// nothing this time. The caller reads `missing` and skips the cut.
+func TestReleaseMacOSGuardStartsTheJobAgainWhenNoneRan(t *testing.T) {
+	dir := t.TempDir()
+	fakeTool(t, dir, "gh", releaseRunsOne, jobsJSON(jobNotAcquired), "0|") // the last reply is `gh run rerun`
+	stdout, stderr, code := runReleaseMacOSGuard(t, dir, "abc")
+	if code != 0 || strings.TrimSpace(stdout) != "missing" {
+		t.Fatalf("a job that never ran is a missing result, not a failure; exit %d, stdout %q, stderr %q", code, stdout, stderr)
+	}
+	if b, _ := os.ReadFile(filepath.Join(dir, "gh.args")); !strings.Contains(string(b), "run rerun 200") {
+		t.Errorf("the never-acquired run must be started again:\n%s", b)
+	}
+	if !strings.Contains(stderr, "Not cutting a release without a macOS result") {
+		t.Errorf("the warning must say why nothing is cut:\n%s", stderr)
+	}
+}
+
+// #865: no run at all at this commit — dispatch one at trunk, cut nothing.
+func TestReleaseMacOSGuardDispatchesWhenNoRunExists(t *testing.T) {
+	dir := t.TempDir()
+	fakeTool(t, dir, "gh", `0|{"workflow_runs":[]}`, "0|") // the last reply is `gh workflow run`
+	stdout, _, code := runReleaseMacOSGuard(t, dir, "abc")
+	if code != 0 || strings.TrimSpace(stdout) != "missing" {
+		t.Fatalf("no run is a missing result; exit %d, stdout %q", code, stdout)
+	}
+	if b, _ := os.ReadFile(filepath.Join(dir, "gh.args")); !strings.Contains(string(b), "workflow run ci-macos.yml") {
+		t.Errorf("a missing run must be dispatched:\n%s", b)
+	}
+}
+
+// #865: a job that RAN and failed is a real defect — the run goes red, and
+// nothing is started again.
+func TestReleaseMacOSGuardRefusesAJobThatRanAndFailed(t *testing.T) {
+	dir := t.TempDir()
+	fakeTool(t, dir, "gh", releaseRunsOne, jobsJSON(jobPlistBroken))
+	_, stderr, code := runReleaseMacOSGuard(t, dir, "abc")
+	if code != 1 || !strings.Contains(stderr, "ran and did not succeed") {
+		t.Fatalf("a broken plist must refuse the release; exit %d, stderr %q", code, stderr)
+	}
+	if b, _ := os.ReadFile(filepath.Join(dir, "gh.args")); strings.Contains(string(b), "run rerun 200") {
+		t.Errorf("a job that ran and failed must not be started again:\n%s", b)
+	}
+}
+
+// #865: a success at the commit wins even when a NEWER run at the same commit
+// never ran — ci-macos.yml can be dispatched more than once for one sha.
+func TestReleaseMacOSGuardTakesASuccessAtTheCommit(t *testing.T) {
+	dir := t.TempDir()
+	runs := `0|{"workflow_runs":[{"id":201,"created_at":"2026-12-11T12:00:00Z"},{"id":200,"created_at":"2026-12-11T11:00:00Z"}]}`
+	// Newest first: 201 never ran (neutral), then 200 succeeded.
+	fakeTool(t, dir, "gh", runs, jobsJSON(jobNotAcquired), jobsJSON(jobSucceeded))
+	stdout, _, code := runReleaseMacOSGuard(t, dir, "abc")
+	if code != 0 || strings.TrimSpace(stdout) != "pass" {
+		t.Fatalf("a success at the commit is a pass; exit %d, stdout %q", code, stdout)
+	}
+}
+
+// The release workflow must keep the guard wired before both the cut and the
+// final: a rename or a dropped `if:` would let a release go out with no macOS
+// result, which is exactly what #865 moves here.
+func TestReleaseMacOSGuardWiring(t *testing.T) {
+	b, err := os.ReadFile(".github/workflows/release-auto.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	release := string(b)
+	if !strings.Contains(release, "scripts/release-macos-guard.sh") {
+		t.Error("release-auto.yml must run scripts/release-macos-guard.sh (#865)")
+	}
+	if !strings.Contains(release, "if: steps.macos.outputs.result == 'pass'") {
+		t.Error("release-auto.yml must gate the cut and the final on a macOS result (#865)")
+	}
+	if !strings.Contains(release, "id: macos") {
+		t.Error("release-auto.yml needs the gate step to be readable as steps.macos.outputs.result (#865)")
+	}
+}

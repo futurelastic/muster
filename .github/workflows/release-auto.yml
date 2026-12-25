@@ -55,6 +55,16 @@ name: Release (auto)
 #
 # IT NEVER WRITES A COMMIT. The only refs pushed are the annotated tags
 # `colab release cut` / `finalize` create.
+#
+# A MACOS RESULT BEFORE A RELEASE (#865). Trunk's `CI` no longer goes red when a
+# hosted Mac never came — a red `main` would stop every landing, and #865 exists
+# to make landings faster — so the refusal to release without one is here.
+# scripts/release-macos-guard.sh, run before the cut and before the final, passes
+# only when a ci-macos.yml job at the commit really ran and succeeded. No result:
+# it starts the job again and cuts nothing this time (the daily run or a run by
+# hand picks it up); a job that ran and failed makes the run red. The `release`
+# job holds `actions: write` for that start-again. A PR from a fork gets a
+# read-only token whatever is written here, so this is not a reason to widen it.
 
 on:
   workflow_run:
@@ -101,7 +111,7 @@ jobs:
     permissions:
       contents: write # push the tags
       issues: write # finalize opens / comments on / closes the "release: vX.Y.Z" tracking issue
-      actions: write # read the runs at a commit (ci-green, trunk-green)
+      actions: write # read the runs at a commit (ci-green, trunk-green), and start the macOS run again (#865)
     outputs:
       cut-tag: ${{ steps.cut.outputs.tag }}
       final-tag: ${{ steps.finalize.outputs.tag }}
@@ -124,8 +134,27 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
+      # A release needs a macOS result at the commit it tags (#865). Trunk's own
+      # `CI` no longer fails when a hosted Mac never came (a red `main` would stop
+      # every landing), so the refusal lives here, where a release is made: this
+      # step is `pass` only when a ci-macos.yml job at this commit really ran and
+      # succeeded. `missing` starts the job again and cuts nothing this time; a
+      # job that ran and failed makes this step — and the run — red.
+      - name: Require a macOS result for this commit (#865)
+        id: macos
+        env:
+          REPO: ${{ github.repository }}
+        run: |
+          set -uo pipefail
+          SHA="$(git rev-parse HEAD)"
+          rc=0
+          result="$(scripts/release-macos-guard.sh "$SHA")" || rc=$?
+          echo "result=$result" >> "$GITHUB_OUTPUT"
+          exit "$rc"
+
       - name: Cut a candidate (colab release cut --auto)
         id: cut
+        if: steps.macos.outputs.result == 'pass'
         run: |
           set -uo pipefail
           OUT="$RUNNER_TEMP/cut.json"
@@ -158,7 +187,7 @@ jobs:
 
       - name: Finalize the newest clean candidate (colab release finalize --auto)
         id: finalize
-        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        if: steps.macos.outputs.result == 'pass' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
         run: |
           set -uo pipefail
           OUT="$RUNNER_TEMP/finalize.json"

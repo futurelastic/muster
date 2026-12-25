@@ -490,16 +490,22 @@ jobs:
   # not read twice.
   #
   # The wait is not the same everywhere (#865): a branch push gives a runner 3
-  # minutes before the neutral warning, while trunk waits the full time and, if
-  # the job never ran, is started again — a release is cut from a green `CI` on
-  # trunk, and it must not go out without a macOS result. `actions: write` is
-  # what the start-again call needs.
+  # minutes before the neutral warning, while trunk waits the full time and, if the
+  # job never ran, is started again.
   #
-  # On trunk the dedupe gate is lifted (#865). A reused run's macOS job may itself be
-  # the neutral "no runner" warning, which is not a result, and a release must not be
-  # cut without one. On trunk this job runs anyway: it reads the reused run's result
-  # when there is one and starts one when there is not. On a branch it stays behind
-  # dedupe. (`github.ref_name == github.event.repository.default_branch` is trunk.)
+  # Where `CI` may END is the same everywhere, though: a job that never got a runner —
+  # or a trunk run whose start-again dispatched at a tip that had moved past this sha —
+  # is NEUTRAL here, not a failure. A red `main` would stop every landing, and #865
+  # exists to make landings faster. What refuses a release with no macOS result is the
+  # one place a release is cut: release-auto.yml, via scripts/release-macos-guard.sh.
+  # A job that ran and failed is still red here, on trunk too.
+  #
+  # On trunk the dedupe gate is lifted (#865) so this job runs even for a reused run:
+  # a reused run's macOS job may itself be the neutral warning, which is not a result.
+  # (`github.ref_name == github.event.repository.default_branch` is trunk.)
+  #
+  # `actions: write` is what the start-again call needs. A pull request from a fork
+  # gets a read-only token whatever is written here, so that is not a reason to widen it.
   service-macos:
     name: muster service plist
     needs: dedupe
@@ -507,11 +513,10 @@ jobs:
     runs-on: ubuntu-latest
     # A branch push: a 3-minute grace, then a started job under 20. On trunk the
     # provider gives up at ~15 min and the job is started again once — two such
-    # waits fit here. Past this the job fails, which is what #865 wants: never a
-    # release without a macOS result.
+    # waits fit here. A job that never got a runner ends neutral either way (#865).
     timeout-minutes: 40
     permissions:
-      actions: write # re-run / dispatch ci-macos.yml when a trunk job never got a runner (#865)
+      actions: write # start ci-macos.yml again when a trunk job never got a runner (#865)
       contents: read
     steps:
       - uses: actions/checkout@v4

@@ -17,9 +17,10 @@
 # workflow's run at this sha, waits for it, and reads its jobs:
 #
 #   every job succeeded or skipped            -> pass
-#   a job ran and did not succeed             -> FAIL  (the run goes red)
-#   the run has no jobs, or never appears     -> FAIL  (a workflow that does not start is not a pass)
+#   a job ran and did not succeed             -> FAIL  (the run goes red, trunk too)
 #   a job NEVER GOT A RUNNER                  -> neutral: a warning, exit 0
+#   no run at all for a branch                -> FAIL  (a workflow that does not start is not a pass)
+#   no run at all for a dispatched trunk push -> neutral: the dispatch ran at trunk's tip (#865)
 #
 # "Never got a runner" is the exact signature of the capacity failure and
 # nothing broader: the job was cancelled (or is still queued when this script
@@ -36,18 +37,28 @@
 #   a runner takes it   -> the real result is read, however long it runs (RUN_WAIT)
 #   no runner by then   -> today's neutral warning, 3 minutes in
 #
-# Trunk is not shortened. It waits RUN_WAIT and, if the job never ran, starts it
-# again rather than let a release go out without a macOS result: a green `CI`
-# run on trunk is what release-auto.yml cuts a candidate from, so a neutral here
-# would be a release with no macOS result at all.
+# Trunk is not shortened: it waits RUN_WAIT and, if the job never ran, starts it
+# again once. But a hosted Mac that never came is the provider's queue, not a
+# result, so trunk ends NEUTRAL with the same warning — a red `main` would stop
+# every landing, and this issue exists to make landings faster. What refuses a
+# release with no macOS result is release-auto.yml (scripts/release-macos-guard.sh),
+# the one place a release is cut. A job that ran and failed is still red here.
+#
+# A RE-RUN IS NOT VISIBLE AT ONCE (#865). `gh run rerun` keeps the old
+# `run_attempt` until the new one is queued, and the run still reads `completed`
+# with the old result. wait_run remembers the attempt it is waiting past, so the
+# start-again is not spent reading the first result a second time. And a dispatch
+# (`gh workflow run --ref main`) runs at the TIP of trunk, which may have moved
+# past $SHA: no run for THIS commit is a missing result, not an error.
 #
 # FEWER JOBS FOR THE FEW MACS (#865)
 #
-# ci-macos.yml cancels the older run of a branch when a newer push arrives
-# (concurrency, cancel-in-progress). Such a run is `cancelled`, which would read
-# as a defect; it is not one, so a cancellation that has a NEWER run on the same
-# branch is neutral here. A job a runner took and then cancelled (a timeout) has
-# no newer run and stays a failure.
+# ci-macos.yml cancels the older pending run of a branch when a newer push
+# arrives (concurrency, cancel-in-progress). Trunk's group carries the commit sha
+# so two quick landings do not cancel each other. Such a branch run is
+# `cancelled`, which would read as a defect; it is not one, so a cancellation
+# that has a NEWER run on the same branch is neutral here. A job a runner took
+# and then cancelled (a timeout) has no newer run and stays a failure.
 #
 # Driven by a fake `gh` in ci_macos_verdict_test.go, the way the release guards
 # are, so the classification is tested without a runner.
@@ -62,7 +73,7 @@
 #   GRACE_WAIT seconds a branch waits for a runner        (default 180)
 #   TRUNK      the trunk branch name                      (default main)
 #   REF        the ref the run is on (github.ref_name); trunk when it is TRUNK
-#   ATTEMPTS   tries before a trunk push gives up  (default 2: run, then start again)
+#   ATTEMPTS   tries before a trunk push stops starting it again (default 2: run, then start again)
 #   POLL       seconds between reads                      (default 20)
 #   GH_TOKEN   for `gh`
 set -eu
@@ -113,6 +124,17 @@ classify() {
 	  else "pass\tevery macOS job succeeded or was skipped" end'
 }
 
+# The neutral answer, said the same way wherever it comes from: a warning for the
+# run, a line in the step summary. $1 is why, $2 is the run's url (may be empty).
+neutral_result() {
+	echo "::warning title=macOS plist not run::$1${2:+ ($2)}. This is a queue on the hosting provider, not a plist result: the lint did not run, so nothing here says it passed."
+	if [ -n "${2:-}" ]; then
+		echo "macOS plist lint **did not run**: $1 — [the run]($2). Treated as neutral (#568); release-auto.yml refuses a release without a macOS result (#865)."
+	else
+		echo "macOS plist lint **did not run**: $1. Treated as neutral (#568); release-auto.yml refuses a release without a macOS result (#865)."
+	fi >>"${GITHUB_STEP_SUMMARY:-/dev/null}"
+}
+
 # find_run <event> -> sets RUN_ID; returns 1 if no run appears within FIND_WAIT.
 # The newest run at this sha wins, so a re-run of the whole macOS workflow is the
 # one read. A trunk push that never started one is searched for by its
@@ -132,22 +154,35 @@ find_run() {
 	done
 }
 
-# wait_run -> sets RUN_STATUS, RUN_CONCLUSION, RUN_HEAD_BRANCH and JOBS. A job a
-# runner has taken (in_progress) switches the deadline from ACQUIRE_WAIT to
-# RUN_WAIT, so a started job is waited out. When the acquisition deadline passes
-# with the job still queued the jobs are read as they stand: an unacquired job
-# is the capacity case. Returns 1 when the jobs could not be read by the deadline.
+# wait_run -> sets RUN_STATUS, RUN_CONCLUSION, RUN_ATTEMPT, RUN_HEAD_BRANCH and
+# JOBS. A job a runner has taken (in_progress) switches the deadline from
+# ACQUIRE_WAIT to RUN_WAIT, so a started job is waited out. When the acquisition
+# deadline passes with the job still queued the jobs are read as they stand: an
+# unacquired job is the capacity case. A run that was re-run is not judged until
+# its run_attempt grows past the one we waited on (the old attempt still reads
+# `completed`). Returns 1 when the jobs could not be read by the deadline.
 wait_run() {
 	run_deadline=$(($(now) + RUN_WAIT))
 	acquire_deadline=$(($(now) + ACQUIRE_WAIT))
 	while :; do
 		RUN_STATUS=
 		RUN_CONCLUSION=
+		RUN_ATTEMPT=
 		RUN_HEAD_BRANCH=
 		if run="$(gh api "repos/$REPO/actions/runs/$RUN_ID" 2>/dev/null)"; then
 			RUN_STATUS="$(printf '%s' "$run" | jq -r '.status // empty' 2>/dev/null || true)"
 			RUN_CONCLUSION="$(printf '%s' "$run" | jq -r '.conclusion // empty' 2>/dev/null || true)"
+			RUN_ATTEMPT="$(printf '%s' "$run" | jq -r '.run_attempt // empty' 2>/dev/null || true)"
 			RUN_HEAD_BRANCH="$(printf '%s' "$run" | jq -r '.head_branch // empty' 2>/dev/null || true)"
+		fi
+		# Still the attempt we already read before the re-run: there is no new
+		# result to judge yet (#865), only the old one the rerun is replacing.
+		if [ -n "$RUN_ATTEMPT" ] && [ "$RUN_ID" = "$rerun_id" ] && [ "$RUN_ATTEMPT" -lt "$rerun_attempt" ]; then
+			if [ "$(now)" -ge "$run_deadline" ]; then
+				return 1
+			fi
+			sleep "$POLL"
+			continue
 		fi
 		deadline="$acquire_deadline"
 		[ "$RUN_STATUS" = in_progress ] && deadline="$run_deadline"
@@ -166,7 +201,8 @@ wait_run() {
 # This run was cancelled because ci-macos.yml's concurrency started a newer run
 # for the same branch (a quick second push). That says nothing about the code,
 # unlike a job a runner took and then cancelled (a real timeout). Only ever
-# asked on a branch: trunk never cancels (cancel-in-progress is off there).
+# asked on a branch: trunk's concurrency group carries the commit sha, so a later
+# push is a different group and does not cancel this run (#865).
 superseded() {
 	[ "$RUN_CONCLUSION" = cancelled ] || return 1
 	[ -n "$RUN_ID" ] || return 1
@@ -174,19 +210,28 @@ superseded() {
 		jq -e --argjson id "$RUN_ID" '[.workflow_runs[] | select(.id > $id)] | length > 0' >/dev/null 2>&1
 }
 
-# Start the macOS job again rather than let a release go out without a result.
-# A run that never got a runner is re-run in place; a run that never started is
-# dispatched. Both are best effort: the caller re-reads and, if there is still
-# no result, refuses.
+# Start the macOS job again rather than lose this commit's result. A run that
+# never got a runner is re-run in place; a run that never started is dispatched.
+# A re-run of the same run is not visible until run_attempt grows, so remember
+# which attempt we are waiting past (#865). Best effort: the caller re-reads.
 start_again() {
 	if [ -n "$RUN_ID" ]; then
+		rerun_id="$RUN_ID"
+		rerun_attempt=$((${RUN_ATTEMPT:-1} + 1))
 		gh run rerun "$RUN_ID" >/dev/null 2>&1 && return 0
 	fi
 	gh workflow run "$WORKFLOW" --ref "${REF:-$TRUNK}" >/dev/null 2>&1 || true
 }
 
+RUN_ATTEMPT=1
+rerun_id=
+rerun_attempt=0
+
 attempt=1
 search_event="$EVENT"
+kind=
+why=
+url=
 while :; do
 	if ! find_run "$search_event"; then
 		if [ "$on_trunk" = true ] && [ "$attempt" -lt "$ATTEMPTS" ]; then
@@ -196,14 +241,23 @@ while :; do
 			attempt=$((attempt + 1))
 			continue
 		fi
+		if [ "$on_trunk" = true ]; then
+			# The start-again dispatched this workflow at the tip of trunk, which
+			# may have moved past $SHA: no run for THIS commit is a missing result,
+			# not an error (#865). Keep it neutral, and let the release gate refuse.
+			kind=neutral
+			why="no $WORKFLOW run for this commit (a dispatch runs at the tip of $TRUNK, which may have moved past it)"
+			url=
+			break
+		fi
 		echo "::error title=macOS plist::No run of $WORKFLOW at $SHA after ${FIND_WAIT}s. A workflow that did not start is not a pass; push again or run it by hand."
 		exit 1
 	fi
 	echo "Reading $WORKFLOW run $RUN_ID at $SHA."
 
-	# 2. Wait for it to finish, then read its jobs. When the wait runs out the jobs are
-	#    read as they stand: a job still queued with no runner is the capacity case, a
-	#    job still running is not.
+	# Wait for it to finish, then read its jobs. When the wait runs out the jobs are
+	# read as they stand: a job still queued with no runner is the capacity case, a
+	# job still running is not.
 	if ! wait_run; then
 		echo "::error title=macOS plist::Could not read the jobs of run $RUN_ID."
 		exit 1
@@ -220,8 +274,8 @@ while :; do
 		why="superseded by a newer push to ${RUN_HEAD_BRANCH:-$REF}: $why"
 	fi
 
-	# Trunk: a neutral means no macOS result yet. Start it again before letting a
-	# release go out without one (#865).
+	# Trunk: a neutral means no macOS result yet. Start it again once, then end
+	# neutral with the warning — a missing Mac must not turn `main` red (#865).
 	if [ "$kind" = neutral ] && [ "$on_trunk" = true ] && [ "$attempt" -lt "$ATTEMPTS" ]; then
 		echo "Trunk: the macOS job never ran ($why); starting it again (#865)."
 		start_again
@@ -236,15 +290,10 @@ pass)
 	echo "macOS plist: $why ($url)."
 	;;
 neutral)
-	# Trunk exhausted its tries: a release must not go out without a macOS result.
-	if [ "$on_trunk" = true ]; then
-		echo "::error title=macOS plist::No macOS result for $SHA after ${ATTEMPTS} tries: $why ($url). A release must not go without one; push again or run the workflow by hand."
-		exit 1
-	fi
-	echo "::warning title=macOS plist not run::$why ($url). This is a queue on the hosting provider, not a plist result: the lint did not run, so nothing here says it passed."
-	{
-		echo "macOS plist lint **did not run**: $why — [the run]($url). Treated as neutral (#568); re-run that workflow when a runner is free."
-	} >>"${GITHUB_STEP_SUMMARY:-/dev/null}"
+	# A missing hosted Mac is the provider's queue, not a result. The release gate
+	# (release-auto.yml, scripts/release-macos-guard.sh) is what refuses a release
+	# without a macOS result; this gate stays green so landings keep moving (#865).
+	neutral_result "$why" "${url:-}"
 	;;
 *)
 	echo "::error title=macOS plist::$why ($url)"
