@@ -374,7 +374,7 @@ func TestPreExistingSessionsAreLocatedOnTheirFirstFrame(t *testing.T) {
 				stateEventOn("testbox", fleet.EventSessionState, "out1"),
 				stateEventOn("testbox", fleet.EventSessionClosed, "in1"),
 			}}
-			_ = svc.drainStream(context.Background(), stream, func(ev fleet.Event) {
+			_ = svc.drainStream(context.Background(), stream, "", func(ev fleet.Event) {
 				svc.resolveCwd(context.Background(), "testbox", d, fleet.SystemRequest(), ev)
 			})
 

@@ -812,6 +812,8 @@ func eventSubject(ev fleet.Event) (id, cwd string, hasCwd bool) {
 		return p.Ref.ID, "", false
 	case fleet.SessionRecordPayload:
 		return p.Ref.ID, "", false
+	case fleet.SessionLimitedPayload:
+		return p.Ref.ID, "", false
 	case fleet.DeliveryHoldPayload:
 		return p.Ref.ID, "", false
 	case fleet.SessionResumedPayload:
@@ -823,6 +825,7 @@ func eventSubject(ev fleet.Event) (id, cwd string, hasCwd bool) {
 			cwd, hasCwd = p["cwd"].(string)
 			return id, cwd, hasCwd && id != ""
 		case fleet.EventSessionState, fleet.EventSessionClosed, fleet.EventSessionLabels, fleet.EventSessionRecord,
+			fleet.EventSessionLimited,
 			fleet.EventDeliveryDeferred, fleet.EventDeliveryReleased, fleet.EventDeliveryEnded,
 			fleet.EventSessionResumed:
 			ref, _ := p["ref"].(map[string]any)
@@ -1171,7 +1174,7 @@ func (s *Service) drainStream(ctx context.Context, stream driver.EventStream, rt
 		// muster #750: only the machine that owns a session counts its messages,
 		// so a local state frame carries the bound's occurrence and a peer's is
 		// relayed as received.
-		if ev.Kind == fleet.EventSessionState && (ev.Machine == "" || ev.Machine == s.self) {
+		if ev.Kind == fleet.EventSessionState && (ev.Machine == "" || ev.Machine == s.self) && rt != "" {
 			if p, ok := ev.Payload.(fleet.SessionStatePayload); ok {
 				s.stampMessageLimit(rt, p.Ref.ID, &p.State)
 				ev.Payload = p

@@ -197,18 +197,18 @@ func (s *turnLimitStore) pruneLocked(rec *turnLimitRec, now time.Time) bool {
 }
 
 // reserve takes one place in the receiving session's hour. ok is false when
-// the bound stopped this message; opened says this is the first message the
-// bound stopped in the current occurrence, which is when the event is sent.
+// the bound stopped this message; the caller then keeps it and calls
+// noteStopped, which opens the occurrence only once the message is really kept.
 //
 // release gives the place back when the message did not arrive. The caller
 // gives it back only for an outcome that did not submit a turn (a refused or
 // ended send), never for one that may have.
-func (s *turnLimitStore) reserve(rt fleet.RuntimeId, id, deliveryID string) (release func(), ok, opened bool) {
+func (s *turnLimitStore) reserve(rt fleet.RuntimeId, id, deliveryID string) (release func(), ok bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	noop := func() {}
 	if s.perHour <= 0 {
-		return noop, true, false
+		return noop, true
 	}
 	now := s.nowTime()
 	key := s.keyLocked(rt, id)
@@ -219,21 +219,40 @@ func (s *turnLimitStore) reserve(rt fleet.RuntimeId, id, deliveryID string) (rel
 	}
 	s.pruneLocked(rec, now)
 	if len(rec.Entries) >= s.perHour {
-		// One occurrence: the first stopped message opens it, and it closes at
-		// a person's message, the session's close, the setting being off, or an
-		// hour after the last message it stopped. These two lines are what
-		// "an hour after the last message it stopped" reads.
-		opened = rec.ReachedAt.IsZero() || now.Sub(rec.LastAt) >= turnLimitWindow
-		if opened {
-			rec.ReachedAt = now
-		}
-		rec.LastAt = now
-		s.saveLocked()
-		return noop, false, opened
+		return noop, false
 	}
 	rec.Entries = append(rec.Entries, turnLimitEntry{ID: deliveryID, At: now})
 	s.saveLocked()
-	return func() { s.release(deliveryID) }, true, false
+	return func() { s.release(deliveryID) }, true
+}
+
+// noteStopped records that a message the bound stopped has now been kept for
+// the session's next turn. It opens the occurrence (and so asks for one event)
+// only for the first stopped message that was really kept; a message that
+// could not be kept never opens one.
+func (s *turnLimitStore) noteStopped(rt fleet.RuntimeId, id string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.perHour <= 0 {
+		return false
+	}
+	now := s.nowTime()
+	key := s.keyLocked(rt, id)
+	rec := s.recs[key]
+	if rec == nil {
+		rec = &turnLimitRec{}
+		s.recs[key] = rec
+	}
+	// One occurrence: the first stopped message opens it, and it closes at a
+	// person's message, the session's close, the setting being off, or an hour
+	// after the last message it stopped.
+	opened := rec.ReachedAt.IsZero() || now.Sub(rec.LastAt) >= turnLimitWindow
+	if opened {
+		rec.ReachedAt = now
+	}
+	rec.LastAt = now
+	s.saveLocked()
+	return opened
 }
 
 // release gives a counted message's place back. It searches every record by
@@ -390,20 +409,22 @@ func (s *turnLimitStore) spare(rt fleet.RuntimeId, id string) {
 }
 
 // rekey moves a session's record to a new id, as its holds do (muster #638).
-func (s *turnLimitStore) rekey(rt fleet.RuntimeId, from, to string) {
+// It reports whether a record moved.
+func (s *turnLimitStore) rekey(rt fleet.RuntimeId, from, to string) bool {
 	if from == to {
-		return
+		return false
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	fk, tk := idTurnKey(rt, from), idTurnKey(rt, to)
 	rec := s.recs[fk]
 	if rec == nil {
-		return
+		return false
 	}
 	s.mergeLocked(tk, rec)
 	delete(s.recs, fk)
 	s.saveLocked()
+	return true
 }
 
 // saveLocked writes the whole document. A failed write is logged and does not
@@ -424,7 +445,11 @@ func (s *turnLimitStore) saveLocked() {
 
 // turnLimitKeptReason is what a sender is told when the bound kept its message.
 func turnLimitKeptReason(perHour int) string {
-	return fmt.Sprintf("the receiving session is limited to %d messages from other sessions per hour; this one waits for its next turn", perHour)
+	noun := "messages"
+	if perHour == 1 {
+		noun = "message"
+	}
+	return fmt.Sprintf("the receiving session is limited to %d %s from other sessions per hour; this one waits for its next turn", perHour, noun)
 }
 
 // turnLimitEntries is the sorted view used by tests and diagnostics.
@@ -456,7 +481,11 @@ func (s *Service) stampMessageLimit(rt fleet.RuntimeId, id string, st *fleet.Ses
 	}
 	if ml, ok := s.messageLimitOf(rt, id); ok {
 		st.MessageLimit = &ml
+		return
 	}
+	// A state built from a session the driver did not make (a sparse state in
+	// a stream or a fallback answer) could still carry another occurrence.
+	st.MessageLimit = nil
 }
 
 // clearMessageLimit closes an open occurrence and drops the count because a
@@ -484,6 +513,18 @@ func (s *Service) publishSessionLimited(rt fleet.RuntimeId, id string) {
 		},
 	})
 	s.lists.invalidate()
+}
+
+// releaseTurnLimit gives a held message's place in the hour back when that
+// hold ends without delivering it (muster #750): a refusal, a stall, an end, an
+// expiry or a cancel. An accepted or unknown outcome keeps the place, because
+// the turn may have started; a waiting message never took one, so the release
+// is a no-op there. The audit id is the reservation's id, and it stays with the
+// record through a rename or a relaunch.
+func (s *Service) releaseTurnLimit(h holdRecord) {
+	if s.turnLimit != nil && h.Audit.ID != "" {
+		s.turnLimit.release(h.Audit.ID)
+	}
 }
 
 // endTurnLimitAt removes the count for a session that ended, reading the

@@ -340,6 +340,7 @@ type toolAnswer struct {
 	// The rest is the structured content: a delivery, a list or an error.
 	Outcome  fleet.Outcome       `json:"outcome"`
 	HoldID   string              `json:"holdId"`
+	Limited  bool                `json:"limited"`
 	Reply    *fleet.ReplyReceipt `json:"reply"`
 	Kind     fleet.ErrorKind     `json:"kind"`
 	Reason   string              `json:"reason"`

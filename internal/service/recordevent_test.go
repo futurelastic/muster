@@ -135,7 +135,7 @@ func TestSessionRecordFramesAreNotPublishedWhileTheRecordSwitchIsOn(t *testing.T
 				recordEventOn("peerbox", "peer", "c2"),
 				stateEventOn("testbox", fleet.EventSessionState, "own"),
 			}}
-			_ = svc.drainStream(context.Background(), stream, func(fleet.Event) {})
+			_ = svc.drainStream(context.Background(), stream, "", func(fleet.Event) {})
 
 			got := pending(sub.ch)
 			if g := kinds(got); !sameStrings(g, tc.want) {

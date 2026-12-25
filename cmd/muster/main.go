@@ -1229,6 +1229,18 @@ func main() {
 		log.Printf("muster: deferred sends kept %d hours (#588)", cfgFile.DeferredExpiryHours)
 	}
 
+	// muster #750: how often messages from other sessions may start one
+	// session's turns. The service starts with the default in force; the file
+	// changes it only when it says so, including "off".
+	if cfgFile != nil && cfgFile.SessionMessagesPerHour.set {
+		svc.SetSessionMessagesPerHour(cfgFile.SessionMessagesPerHour.perHour)
+		if n := cfgFile.SessionMessagesPerHour.perHour; n == 0 {
+			log.Printf("muster: messages from other sessions do not start a session's turns (#750): bound off")
+		} else {
+			log.Printf("muster: a session takes %d messages from other sessions per hour (#750)", n)
+		}
+	}
+
 	// muster #623: resuming the sessions a usage limit cut off. Off by default;
 	// the manual call works either way.
 	quotaMode, quotaText := cfgFile.quotaResume()

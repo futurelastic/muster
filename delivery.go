@@ -348,6 +348,7 @@ func (r *DeliveryReceipt) UnmarshalJSON(b []byte) error {
 		Reason     string   `json:"reason,omitempty"`
 		SessionIds []string `json:"sessionIds,omitempty"`
 		HoldID     string   `json:"holdId,omitempty"`
+		Limited    bool     `json:"limited,omitempty"`
 		Delivery   *struct {
 			Route  Route  `json:"route"`
 			Module string `json:"module,omitempty"`
@@ -358,7 +359,7 @@ func (r *DeliveryReceipt) UnmarshalJSON(b []byte) error {
 	if err := json.Unmarshal(b, &w); err != nil {
 		return err
 	}
-	*r = DeliveryReceipt{Outcome: w.Outcome, Reason: w.Reason, SessionIds: w.SessionIds, HoldID: w.HoldID, Reply: w.Reply}
+	*r = DeliveryReceipt{Outcome: w.Outcome, Reason: w.Reason, SessionIds: w.SessionIds, HoldID: w.HoldID, Limited: w.Limited, Reply: w.Reply}
 	if w.Delivery != nil && w.Delivery.Route.IsPath() {
 		switch {
 		case w.Delivery.Route == RouteModule && w.Delivery.Module != "":

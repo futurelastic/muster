@@ -335,3 +335,117 @@ func TestNextTurn_AMessageSurvivesARestartInTheMiddleOfARelaunch(t *testing.T) {
 		t.Fatalf("state = %q", st)
 	}
 }
+
+// A message the bound keeps is a reply like any other: after a paced relaunch it
+// follows the session it answers, and its number is given again on the new run
+// (muster #750).
+func TestTurnLimit_AKeptReplyFollowsARenameAndARelaunch(t *testing.T) {
+	r := newRlWaitingRig(t)
+	mint := func(name string) string {
+		p, err := r.creds.Mint(rlKind)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := p.Bind(name); err != nil {
+			t.Fatal(err)
+		}
+		p.Keep()
+		return readTokenFile(t, p.Path())
+	}
+	r.create("s02", "")
+	mint("s01")
+	sender := mint("s02")
+	r.d.afterCreate = func(prev func(string)) func(string) {
+		return func(name string) {
+			prev(name)
+			mint(name)
+		}
+	}(r.d.afterCreate)
+
+	send := func(text string) fleet.DeliveryReceipt {
+		t.Helper()
+		code, raw := r.call(http.MethodPost, "/v1/machines/testbox/sessions/s01/input", sender,
+			`{"text":`+strconv.Quote(text)+`}`, nil)
+		var out fleet.DeliveryReceipt
+		if code != http.StatusOK || json.Unmarshal(raw, &out) != nil {
+			t.Fatalf("send %q = %d %s", text, code, raw)
+		}
+		return out
+	}
+	// The rig's driver takes no ordinary send, so the hour is filled by taking
+	// its one place directly; the reply that arrives is what the bound keeps.
+	r.svc.SetSessionMessagesPerHour(1)
+	if _, ok := r.svc.turnLimit.reserve(rlKind, "s01", "the-only-place"); !ok {
+		t.Fatal("the hour's only place was not taken")
+	}
+	got := send("answer me")
+	if got.Outcome != fleet.OutcomeDeferred || !got.Limited || got.Reply == nil || got.Reply.Number == 0 {
+		t.Fatalf("a reply over the limit = %+v", got)
+	}
+	holdWait(t, "staged", func() bool { return r.waiting() == 1 })
+	handle, _ := r.creds.HandleOf(rlKind, "s01")
+
+	r.finish(r.start(`{"sessions":["s01"]}`).ID)
+	holdWait(t, "staged for the resumed session", func() bool { return r.waiting() == 1 })
+	now, ok := r.creds.HandleOf(rlKind, "s01")
+	if !ok || now == handle {
+		t.Fatalf("handle = %q then %q", handle, now)
+	}
+	var h holdRecord
+	for _, rec := range r.svc.waiting.queueOf("s01") {
+		h = rec
+	}
+	// The number is given again on the new run, so it need not equal the old
+	// one; what matters is that it answers a request on the new handle.
+	if !h.Limited || h.TargetHandle != now || h.replyNumber() == 0 {
+		t.Fatalf("the kept reply is bound to %q number %d, want the new handle %q",
+			h.TargetHandle, h.replyNumber(), now)
+	}
+	if _, ok := r.svc.requests.byNumber(now, h.replyNumber()); !ok {
+		t.Fatal("its number answers nothing after the relaunch")
+	}
+}
+
+// The hour a session has used follows it across a paced relaunch: the resumed
+// run has another credential, and what it already took from sessions still
+// counts against it (muster #750).
+func TestTurnLimit_TheCountSurvivesAPacedRelaunch(t *testing.T) {
+	r := newRlWaitingRig(t)
+	mint := func(name string) string {
+		p, err := r.creds.Mint(rlKind)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := p.Bind(name); err != nil {
+			t.Fatal(err)
+		}
+		p.Keep()
+		return readTokenFile(t, p.Path())
+	}
+	r.create("s02", "")
+	mint("s01")
+	sender := mint("s02")
+
+	r.svc.SetSessionMessagesPerHour(1)
+	if _, ok := r.svc.turnLimit.reserve(rlKind, "s01", "the-only-place"); !ok {
+		t.Fatal("the hour's only place was not taken")
+	}
+	before, _ := r.creds.HandleOf(rlKind, "s01")
+	r.finish(r.start(`{"sessions":["s01"]}`).ID)
+	// The resumed run's credential appears after the close was settled, as a
+	// launcher provides it; the count must adopt the new handle, not start over.
+	now := mint("s01")
+	if now == before {
+		t.Fatalf("handle = %q then %q", before, now)
+	}
+	code, raw := r.call(http.MethodPost, "/v1/machines/testbox/sessions/s01/input", sender,
+		`{"text":"after the relaunch"}`, nil)
+	var got fleet.DeliveryReceipt
+	if code != http.StatusOK || json.Unmarshal(raw, &got) != nil {
+		t.Fatalf("send after the relaunch = %d %s", code, raw)
+	}
+	if got.Outcome != fleet.OutcomeDeferred || !got.Limited {
+		t.Fatalf("what the new run already took = %+v, want a limited deferred message", got)
+	}
+	holdWait(t, "staged for the resumed session", func() bool { return r.waiting() == 1 })
+}

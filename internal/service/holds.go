@@ -830,6 +830,12 @@ func (s *Service) finishHold(h holdRecord, state string, outcome fleet.Outcome, 
 		((outcome.Accepted() && outcome != fleet.OutcomeDeferred) || outcome == fleet.OutcomeUnknown) {
 		s.clearMessageLimit(h.Runtime, h.Session)
 	}
+	// A state-based hold was counted when it arrived, so an ending that
+	// delivered nothing (ended, stalled, refused) gives that place back. An
+	// accepted or unknown release keeps it: the turn may have started.
+	if !outcome.Accepted() && outcome != fleet.OutcomeUnknown {
+		s.releaseTurnLimit(h)
+	}
 	if outcome.Accepted() {
 		s.clearDoneOnAcceptedInput(s.self, h.Runtime, h.Session, nil)
 		// muster #638: a held reply has now reached the sending session.
@@ -853,6 +859,7 @@ func (s *Service) endGoneHold(h holdRecord) bool {
 	if !s.storeOf(h).removeGone(h.ID, h.Session) {
 		return false
 	}
+	s.releaseTurnLimit(h)
 	s.settled(h, fleet.HoldEnded, "", "the session ended before the text could be delivered")
 	s.publishHold(h, fleet.EventDeliveryEnded, fleet.HoldEnded, "", "the session ended before the text could be delivered")
 	return true
@@ -863,6 +870,7 @@ func (s *Service) endHold(h holdRecord, state string, outcome fleet.Outcome, rea
 	if _, ok := s.storeOf(h).remove(h.ID); !ok {
 		return
 	}
+	s.releaseTurnLimit(h)
 	s.settled(h, state, outcome, reason)
 	s.publishHold(h, fleet.EventDeliveryEnded, state, outcome, reason)
 }
@@ -1120,6 +1128,8 @@ func handleCancelHold(svc *Service) http.HandlerFunc {
 				Message: "this hold is being delivered right now and cannot be cancelled; read the session's events for how it ended"})
 			return
 		}
+		// A cancel delivered nothing, so a counted hold gives its place back.
+		svc.releaseTurnLimit(rec)
 		svc.publishHold(rec, fleet.EventDeliveryEnded, fleet.HoldCancelled, "", "cancelled by the sender")
 		h := holdWire(svc.Self(), rec, 0)
 		h.State = fleet.HoldCancelled

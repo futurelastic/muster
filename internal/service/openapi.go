@@ -167,6 +167,7 @@ var eventPayloads = []struct {
 	{[]fleet.EventKind{fleet.EventSessionRenamed}, reflect.TypeFor[fleet.SessionRenamed]()},
 	{[]fleet.EventKind{fleet.EventSessionLabels}, reflect.TypeFor[fleet.SessionLabelsPayload]()},
 	{[]fleet.EventKind{fleet.EventSessionRecord}, reflect.TypeFor[fleet.SessionRecordPayload]()},
+	{[]fleet.EventKind{fleet.EventSessionLimited}, reflect.TypeFor[fleet.SessionLimitedPayload]()},
 	{[]fleet.EventKind{fleet.EventSourceStatus}, reflect.TypeFor[fleet.SourceStatus]()},
 	{[]fleet.EventKind{fleet.EventMachineQuota}, reflect.TypeFor[fleet.MachineQuotaPayload]()},
 	{[]fleet.EventKind{fleet.EventMachineAccount}, reflect.TypeFor[fleet.MachineAccountPayload]()},

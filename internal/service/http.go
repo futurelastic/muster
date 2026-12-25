@@ -2168,18 +2168,19 @@ func (s *Service) drainCreateExits(d driver.Driver, rt fleet.RuntimeId) {
 	if len(exits) == 0 {
 		return
 	}
+	// muster #750: a captured exit ends the session's count at the time the
+	// exit happened, so a session that took the name after it keeps its own.
+	if s.turnLimit != nil {
+		for _, e := range exits {
+			if s.relaunch.markedID(e.ID) {
+				s.turnLimit.spare(rt, e.ID)
+			} else {
+				s.endTurnLimitAt(rt, e.ID, e.Exit.At)
+			}
+		}
+	}
 	if s.sessionCreds != nil {
 		for _, e := range exits {
-			// muster #750: a captured exit ends the session's count at the
-			// time the exit happened, so a session that took the name after
-			// it keeps its own.
-			if s.turnLimit != nil {
-				if s.relaunch.markedID(e.ID) {
-					s.turnLimit.spare(rt, e.ID)
-				} else {
-					s.endTurnLimitAt(rt, e.ID, e.Exit.At)
-				}
-			}
 			s.sessionCreds.End(rt, e.ID, e.Exit.At)
 		}
 	}
@@ -2785,10 +2786,9 @@ func (svc *Service) serveSend(w http.ResponseWriter, r *http.Request, cfg Config
 	// asked. A held send is counted once, here; its release is not counted
 	// again.
 	release := func() {}
-	opened := false
 	if counted {
 		var ok bool
-		release, ok, opened = svc.turnLimit.reserve(resolvedRuntime, id, auditID)
+		release, ok = svc.turnLimit.reserve(resolvedRuntime, id, auditID)
 		limited = !ok
 	}
 	// 3. What a waiting message needs to know before it is kept. A limited
@@ -2822,7 +2822,12 @@ func (svc *Service) serveSend(w http.ResponseWriter, r *http.Request, cfg Config
 	case limited:
 		switch {
 		case cerr != nil:
-			err = cerr
+			// The bound stopped this message but it cannot be kept here (a
+			// runtime without next-turn delivery, a session that is gone, a
+			// deadline). The sender is refused with the limit and the cause in
+			// the reason, rather than an HTTP error that never mentions it.
+			release()
+			receipt = fleet.DeliveryReceipt{Outcome: fleet.OutcomeRefused, Reason: limitedReason(cerr.Error())}
 		case cannot != "":
 			release()
 			receipt = fleet.DeliveryReceipt{Outcome: fleet.OutcomeRefused, Reason: limitedReason(cannot)}
@@ -2847,6 +2852,9 @@ func (svc *Service) serveSend(w http.ResponseWriter, r *http.Request, cfg Config
 				release()
 				receipt = fleet.DeliveryReceipt{Outcome: fleet.OutcomeRefused, Reason: limitedReason(full)}
 			} else {
+				if svc.turnLimit.noteStopped(resolvedRuntime, id) {
+					svc.publishSessionLimited(resolvedRuntime, id)
+				}
 				receipt = kept(h, limitedReason(""))
 			}
 		}
@@ -2879,9 +2887,6 @@ func (svc *Service) serveSend(w http.ResponseWriter, r *http.Request, cfg Config
 		case deferrable && errors.Is(err, driver.ErrSessionNotReady):
 			receipt, err = hold("the session is not ready to take input yet: its delivery lane is still coming up"), nil
 		}
-	}
-	if opened {
-		svc.publishSessionLimited(resolvedRuntime, id)
 	}
 	// A message that did not arrive is not counted. `unknown` may have
 	// arrived, so it stays counted.

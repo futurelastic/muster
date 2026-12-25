@@ -1041,18 +1041,20 @@ func (s *Service) listNarrowed(ctx context.Context, req fleet.Request, only flee
 		// it runs BEFORE the Retain below, so a dead session's record is gone
 		// before any move could hand it to somebody else (revision 2, order
 		// note).
+		// muster #750: a captured exit ends the exited session's count at the
+		// exact time it ended, whatever the credential store is doing, so a
+		// session that claimed the name afterwards keeps its own.
+		if s.turnLimit != nil {
+			for _, e := range exits {
+				if s.relaunch.markedID(e.ID) {
+					s.turnLimit.spare(rt, e.ID)
+				} else {
+					s.endTurnLimitAt(rt, e.ID, e.Exit.At)
+				}
+			}
+		}
 		if s.sessionCreds != nil {
 			for _, e := range exits {
-				// muster #750: the same captured-exit time guard as the
-				// credential's, so a session that claimed the name after this
-				// exit keeps its own count.
-				if s.turnLimit != nil {
-					if s.relaunch.markedID(e.ID) {
-						s.turnLimit.spare(rt, e.ID)
-					} else {
-						s.endTurnLimitAt(rt, e.ID, e.Exit.At)
-					}
-				}
 				s.sessionCreds.End(rt, e.ID, e.Exit.At)
 			}
 		}

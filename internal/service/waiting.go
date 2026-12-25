@@ -488,7 +488,7 @@ func (s *Service) landCarried(ctx context.Context, req fleet.Request, h holdReco
 // is another one. A message that cannot have one goes without.
 func (s *Service) renumber(h holdRecord, runtime fleet.RuntimeId) (handle string, reply *fleet.ReplyReceipt) {
 	if h.TargetHandle == "" {
-		return "", nil
+		return "", h.Reply
 	}
 	if h.Runtime != "" {
 		runtime = h.Runtime

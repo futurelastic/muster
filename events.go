@@ -45,7 +45,7 @@ const (
 	// in the payload let a subscriber see that more arrived without a second
 	// event, and the state field carries the same occurrence on every read.
 	EventSessionLimited EventKind = "session.limited"
-	EventSourceStatus  EventKind = "source.status"
+	EventSourceStatus   EventKind = "source.status"
 	// EventMachineQuota reports that one CREDENTIAL on this machine started or
 	// stopped refusing work (muster #490) — a fact about the credential, not
 	// about any one session, and the only event here whose subject is not a
