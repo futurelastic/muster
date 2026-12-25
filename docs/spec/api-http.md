@@ -2489,6 +2489,15 @@ invented out of value content. Violations are `invalid`, never truncated. A driv
 with no out-of-band channel refuses the create rather than starting a session
 missing its identity.
 
+**A non-empty `env` requires the `send` grant in addition to `create`** (§6,
+muster #858). The environment a process is started with can do as much as any
+other field that takes `send` — it can change which programs run, which settings
+and credentials they read, and what runs before the agent does — and no list of
+the harmful names is ever complete, so the grant is by field, not by name. An
+absent, `null` or empty `env` needs `create` alone. The refusal names the field.
+On a relayed create the peer serving it judges, against its own grants for the
+relaying machine, as for every other field that takes `send`.
+
 **A session with staged variables does not run without them** (muster #836). The
 terminal runtime keeps the staged file for 20 s after the session is made and then
 withdraws it, so that a file of values does not wait for a shell that may never
@@ -3642,8 +3651,7 @@ POST /v1/machines/{machine}/sessions/{id}/revive?runtime=
       session was created with, or names one the service owns or a delivery module
       reserves; or "contextRef" is not the file the session was created with; or a
       field this verb does not define is present
-→ 401 unauthorized without the `create` grant (and, for a session created in the
-      permission-bypass posture or in `auto`, without `send`)
+→ 401 unauthorized without the `create` grant, or without `send`
 → 404 not_found if the machine has no session with that id
 → 409 conflict, reason `not-revivable`, not retryable — the session is not one a revive
       can bring back (see below)
@@ -3698,12 +3706,13 @@ started; a close that wins first removes the session, and the revive that was wa
 answers `404`. A `send` to the session before the revive has finished is refused as it
 is for any `unknown` session.
 
-It needs the **`create` grant** (§5): it starts a process on this machine with
-caller-supplied environment, which is what the create grant means. A session created in
-the permission-bypass posture, or in `auto`, is started only for a caller who also holds
-**`send`**, the pairing a create asking for either has, so a principal that may only create cannot
-start what only a sender could have created. A call to a peer additionally needs `relay`,
-and the peer applies its own `create` and `send` to this service's credential; the
+It needs the **`create` and `send` grants** (§5): it starts a process on this machine,
+which is what the create grant means, and hands it the caller's environment, which takes
+`send` exactly as `env` on a create does (muster #858). So a principal that may only
+create can neither start what only a sender could have created, a bypass or `auto`
+session included, nor hand a waiting session an environment of its own. A call to a peer
+additionally needs `relay`, and the peer applies its own `create` and `send` to this
+service's credential; the
 environment is forwarded exactly as a create's is. A peer on a build without the route
 answers with its router's `404` (§2); a relaying service **must** report that as
 `unsupported`, never as `not_found`.
@@ -5435,7 +5444,7 @@ the only one, which is why the list has no `since=`.
   configuration in which authentication is off — not for loopback, not for
   development.
 - Permissions are **per verb, per machine**. `list` and `state` may be granted
-  broadly; `create` (which also gates `revive`, muster #427; a paced relaunch, §3.5, needs `close`, `create` and `send` together; a usage-limit resume, §3.6, needs `send`), `input`, `interrupt`, `close`, `rename`, `discard`, `keys`,
+  broadly; `create` (which also gates `revive`, muster #427; a create with `env`, and a revive, need `send` too, muster #858; a paced relaunch, §3.5, needs `close`, `create` and `send` together; a usage-limit resume, §3.6, needs `send`), `input`, `interrupt`, `close`, `rename`, `discard`, `keys`,
   `label`, `remote-control`, `model`, `effort`, `push-list`, `debug`, `record`, `credentials` and `acting-person` are granted per peer and default to denied. That default is deliberate
   and applies to a fresh deployment as much as an established one — no grant is
   implied by anything else, including a runtime advertising the capability the
