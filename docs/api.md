@@ -35,7 +35,19 @@ and relaying mutations to a peer.
 **Relaying.** A mutation aimed at a machine other than the one you are talking
 to requires the `relay` grant on the service you called *and* the verb grant on
 the machine that actually performs it. Those are two separate refusals and you
-will meet them one at a time.
+will meet them one at a time. The two grants belong to two different names. The
+service you called checks **your** `relay` grant and none of your others. The
+machine that performs the change checks what it grants **the relaying
+machine**, which authenticates there as itself and names you for the audit trail
+only. (Where the two machines share one token, yours is forwarded instead.)
+
+> ⚠️ **`relay` is as strong as the most any peer grants this machine.** A caller
+> holding `relay` alone can create a session with every field on a peer that
+> gives the relaying machine `create` and `send` (some fields also need `read`
+> there, to ask the peer whether it supports them). To narrow that, narrow what
+> each peer grants the relaying machine; this narrows every caller that comes
+> through it alike. To keep one caller off the peers altogether, do not give it
+> `relay`. ([ADR 860](adr/860-a-relayed-call-is-judged-by-what-the-peer-grants-the-relaying-machine.md).)
 
 > **What `read` now exposes (muster #276).** `read` is the weakest grant and the
 > one most principals hold, and two things reachable with it are not ordinary
@@ -1506,8 +1518,8 @@ machine the list also names still keeps that grant in `prefer` and `only` when t
 key is the same (muster #502; `docs/machine-list.md`). Without a principal table a
 valid token is the credential, exactly as for `turns`. For a peer target it does
 **not** also require `relay`; the machine that owns the session applies its own
-table to the asserted caller, so a read relayed through machine A needs `record`
-on A's principal **and** on the owner, for the principal A relays as.
+table to the relaying machine, so a read relayed through machine A needs `record`
+for the caller on A **and**, on the owner, for the principal A authenticates as.
 
 **The switch.** `"refuseRecordReads": true` in the config file refuses the route
 wholesale on that machine, read at start: every call — local, peer target or

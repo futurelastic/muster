@@ -1378,7 +1378,7 @@ Request {
 
 Caller {
   principal  : string       // who is asking — audit trail (§6)
-  credential : string       // authority to present onward when proxying (§13)
+  credential : string       // what the caller presented; forwarded to a peer only under one shared token (§6)
   person?    : Person       // the human the caller acts for — attribution only, never authorization (muster #349)
 }
 
@@ -1407,9 +1407,12 @@ So caller-side context is one parameter with room to grow. The next thing a
 caller must tell an operation is a field here, not another break of every
 signature in §3.
 
-`credential` is what a remote driver presents to a peer. **A driver that finds
-it empty refuses**, and never substitutes its own — the strongest form of that
-rule, which the first remote driver adopts, is to hold no credential at all.
+`credential` is what a remote driver presents to a peer **under one shared
+token**. **A driver that finds it empty there refuses**, and never substitutes
+its own. A driver that holds a credential of its own on the peer authenticates
+with that instead, and sends `principal` beside it as an assertion: the peer
+records it and does not authorize by it (§6, *How a proxied request presents
+authority, revised*).
 
 `expect` is optional, and its absence is meaningful. A caller that supplies
 `startedAt` gets §5.4's real guarantee: *destroy the session I looked at.* A
@@ -2719,8 +2722,10 @@ runtime brings its own patterns rather than inheriting this one's.
 
 Every operation carries a `Request` (§2.6), reads included. A driver cannot
 compile without deciding what to do with it, which is the point: the rule it
-serves — §13's "a proxy presents the original caller's authority, never its
-own" — is unenforceable if the operations have nowhere to carry a principal.
+serves — §13's "a relaying service authenticates to the peer as itself, the
+peer authorizes that, and the original caller travels as an assertion for the
+audit trail" — is unenforceable if the operations have nowhere to carry a
+principal.
 
 `send` may carry **resumeIfStranded**, which completes a delivery this service
 already made and could not confirm. §2.4's refusal is what makes it necessary:
@@ -3662,9 +3667,9 @@ mourned.
 **Caller authority is a parameter of every operation (§2.6, §3).** Requirement
 3 above and §13's "proxying does not launder authorization" are enforceable
 because the authority cannot be omitted: a driver does not compile without it,
-and a proxy that holds no credential of its own has nothing to substitute.
-This was open defect D1; how it failed before, and what proving the fix
-required, is Appendix A, F14.
+and under one shared token a proxy that holds no credential of its own has
+nothing to substitute. This was open defect D1; how it failed before, and what
+proving the fix required, is Appendix A, F14.
 
 **Authorization is per principal, per verb.** Each caller — peer or client —
 presents its own credential and holds a set of grants: `read`, and one per
@@ -3683,7 +3688,7 @@ answers *where from* and never *who*. With principals the actor is a name, and
 a relayed request names both the original asker and the machine that relayed
 it, because a line reading "the peer did it" cannot answer who asked the peer.
 
-**How a proxied request presents authority, revised.** §13 requires the
+**How a proxied request presents authority, revised.** §13 first required the
 original caller's authority to reach the peer. Under one shared secret that was
 literal — forward the caller's credential, and the peer accepts it because it
 is the peer's credential too. Per-peer credentials remove that coincidence: a
@@ -4258,9 +4263,16 @@ resync. A peer's events do not yet arrive, because a remote driver cannot
 subscribe — see §14 D8. Until it can, the event plane delivers push exactly
 where §5.5 says it matters least.
 
-**Proxying does not launder authorization.** A service forwarding a peer's
-request presents the *original* caller's authority, never its own. Otherwise
-every machine becomes a confused deputy for every other.
+**Proxying does not launder authorization.** A service forwarding a request to
+a peer authenticates as **itself**, with the credential it holds on that peer,
+and that is what the peer authorizes. The original caller travels as an
+assertion, for the audit trail: naming a caller grants nothing, and a relay
+never obtains more than the peer granted it, whatever principal it names. For a
+change to a session, the entry machine (the one the caller asked) checks the
+caller's `relay` grant and no other, so a caller may do through a peer what it
+may not do on that machine: `relay` is as strong as the most any peer grants the
+relaying machine (§6; ADR 860). Where the relaying service holds no credential of its own on the
+peer (one shared token), it forwards the caller's.
 
 ### 13.1 A proxied request asks for the peer's LOCAL view only
 
@@ -4325,6 +4337,10 @@ no credential of its own — so the confused-deputy fallback is not merely
 forbidden, it is unrepresentable. Reads are included, because "which sessions
 exist, in which directories, on which machine" is exactly the reconnaissance an
 unauthorized caller wants.
+
+Per-peer credentials later changed the mechanism and kept the rule: a driver
+that holds one authenticates as this machine and sends the caller as an
+assertion (§6; Appendix A, F27).
 
 Full account, including what the fix cost and what proving it required:
 Appendix A, F14.
