@@ -7,6 +7,17 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **A session on an account folder reports its own folder's credential
+  generation** (muster #833): `credentialGeneration` was the modification time
+  of the machine's own sign-in store for every session, so a new sign-in to the
+  default account made a folder session look out of date, and a new sign-in in
+  its folder was not seen. It is now the folder's sign-in, and is absent when
+  the folder has none to read. `machine.account` still speaks of the machine's
+  own sign-in only. **What to do:** compare a session's `startedAt` with its own
+  `credentialGeneration`, not with `machine.account`'s `generation`, and treat an
+  absent value as unknown. Outside Linux a folder's value is the newer of its
+  state file and sign-in file, so it can move without a sign-in.
+
 - **A session whose login shell is too slow no longer starts without its
   environment** (muster #836): the staged variables are withdrawn 20 s after the
   session is made, and a shell slower than that started the agent with none of

@@ -488,3 +488,131 @@ func TestTheMachinesOwnSignInWithNoAccountNamedIsUnknown(t *testing.T) {
 	e.d.mu.Unlock()
 	want("refused", fleet.AccountSignInRequired)
 }
+
+// sessionGenerationsOf lists the sessions and gives the generation each one
+// reports.
+func sessionGenerationsOf(t *testing.T, e *sandboxEnv) map[string]*fleet.Timestamp {
+	t.Helper()
+	col, err := e.d.List(context.Background(), testCaller, driver.ListFilter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := map[string]*fleet.Timestamp{}
+	for _, s := range col.Items() {
+		out[s.ID] = s.State.CredentialGeneration
+	}
+	return out
+}
+
+func wantGeneration(t *testing.T, who string, got *fleet.Timestamp, want time.Time) {
+	t.Helper()
+	switch {
+	case want.IsZero() && got != nil:
+		t.Errorf("%s: credentialGeneration = %v, want absent", who, got)
+	case !want.IsZero() && (got == nil || !got.Equal(want)):
+		t.Errorf("%s: credentialGeneration = %v, want %v", who, got, want)
+	}
+}
+
+// muster #833: a session on an account folder reports when its own folder was
+// signed in, and a session on the machine's own sign-in reports the machine's.
+func TestASessionOnAnAccountFolderReportsItsOwnSignInGeneration(t *testing.T) {
+	for name, inFile := range folderSignInLayouts {
+		t.Run(name, func(t *testing.T) {
+			e, work, other := accountListEnv(t)
+			e.d.signInInFile = inFile
+			machine := filepath.Join(e.home, ".claude.json")
+			own := filepath.Join(other, ".claude.json")
+			if inFile {
+				own = filepath.Join(other, ".credentials.json")
+				if err := os.WriteFile(own, []byte(`{}`), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			touch := func(path string, at time.Time) {
+				t.Helper()
+				if err := os.Chtimes(path, at, at); err != nil {
+					t.Fatal(err)
+				}
+			}
+			machineAt, ownAt := time.Unix(1785100000, 0), time.Unix(1785200000, 0)
+			touch(machine, machineAt)
+			touch(own, ownAt)
+
+			startOn(t, e, "on-primary", nil)
+			startOn(t, e, "on-other", map[string]string{configDirVar: other})
+			startOn(t, e, "token-on-other", map[string]string{configDirVar: other, "CLAUDE_CODE_OAUTH_TOKEN": "t"})
+			startOn(t, e, "token-only", map[string]string{"CLAUDE_CODE_OAUTH_TOKEN": "t"})
+			startOn(t, e, "on-work", map[string]string{configDirVar: work})
+			e.f.sessions = append(e.f.sessions,
+				// Started before the account option existed: found by its credential.
+				fakeSession{name: "older", paneID: "%older", managed: true,
+					credential: credentialIdentity(map[string]string{configDirVar: other})},
+				// On a folder this machine no longer holds.
+				fakeSession{name: "removed", paneID: "%removed", managed: true, account: "removed"})
+
+			// Leave work with no sign-in file and no state file (Create wrote
+			// one): nobody can tell when it was signed in.
+			if err := os.Remove(filepath.Join(work, ".claude.json")); err != nil && !errors.Is(err, os.ErrNotExist) {
+				t.Fatal(err)
+			}
+			check := func(machineAt, ownAt time.Time) {
+				t.Helper()
+				got := sessionGenerationsOf(t, e)
+				for _, id := range []string{"on-primary", "token-only"} {
+					wantGeneration(t, id, got[id], machineAt)
+				}
+				for _, id := range []string{"on-other", "token-on-other", "older"} {
+					wantGeneration(t, id, got[id], ownAt)
+					st, err := e.d.State(context.Background(), testCaller, fleet.SessionRef{Machine: "testbox", ID: id})
+					if err != nil {
+						t.Fatal(err)
+					}
+					wantGeneration(t, "State "+id, st.CredentialGeneration, ownAt)
+				}
+				wantGeneration(t, "on-work", got["on-work"], time.Time{})
+				wantGeneration(t, "removed", got["removed"], time.Time{})
+			}
+			check(machineAt, ownAt)
+
+			// A new sign-in to the machine's own account is not one of the folder's.
+			machineAt = machineAt.Add(48 * time.Hour)
+			touch(machine, machineAt)
+			check(machineAt, ownAt)
+
+			// A new sign-in in the folder is seen.
+			ownAt = ownAt.Add(96 * time.Hour)
+			touch(own, ownAt)
+			check(machineAt, ownAt)
+
+			// The feature switched off is off for every session.
+			e.d.credentialPath = ""
+			for id, g := range sessionGenerationsOf(t, e) {
+				wantGeneration(t, "switched off "+id, g, time.Time{})
+			}
+		})
+	}
+}
+
+// muster #833: folders that cannot be read are "cannot tell", never the
+// machine's own generation.
+func TestAFolderSessionReportsNoGenerationWhenTheFoldersCannotBeRead(t *testing.T) {
+	e, _, other := accountListEnv(t)
+	machineAt := time.Unix(1785100000, 0)
+	machine := filepath.Join(e.home, ".claude.json")
+	if err := os.Chtimes(machine, machineAt, machineAt); err != nil {
+		t.Fatal(err)
+	}
+	startOn(t, e, "on-primary", nil)
+	startOn(t, e, "on-other", map[string]string{configDirVar: other})
+	root := filepath.Dir(other)
+	if err := os.RemoveAll(root); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(root, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got := sessionGenerationsOf(t, e)
+	wantGeneration(t, "on-primary", got["on-primary"], machineAt)
+	wantGeneration(t, "on-other", got["on-other"], time.Time{})
+}
