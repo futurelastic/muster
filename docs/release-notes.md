@@ -22,6 +22,17 @@ every entry sits under the release that actually carries it.
   **What to do:** nothing; sessions started before the upgrade refuse
   `turn: "next"` until they are started again.
 
+- **`muster compat --claude` gains a `must` check that a permission row keeps
+  taking text after `Tab`** (muster #846): `F-PERM` starts a trusted directory
+  whose home directory is its own, with `--permission-mode default` against a
+  loopback model, and opens a real tool-permission dialog by asking for a run
+  the model can request but not perform — no account is used and nothing is
+  spent. It presses `Tab` on the highlighted `Yes` and fails when the row the
+  driver now types into (the row that draws the one-cell reverse-video cursor
+  that tells a row taking text from a chosen one) draws no cursor, the reading
+  session input relies on (#837). **What to do:** nothing; a build where the
+  check fails would type an answer into the wrong row.
+
 - **A close or an interrupt of a session that does not exist answers `404
   not_found`, not `400 invalid`** (muster #845, terminal runtime): the second
   close of a session read as a mistake in the caller's request, so a close that

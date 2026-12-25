@@ -99,16 +99,6 @@ id_rsa*
 .claude/plans/
 .claude/briefs/
 
-# ─── A session end's wrap scratch — only its report is committable ───
-# Ending a session writes .hangar/report.md next to its credential shims
-# (.hangar/credentials/) and its done-call (.hangar/wrap.sh). Some checkouts
-# also carry a machine-local `.hangar/` exclude; the directory is re-included
-# here so the wrapper can stage its report, while the credentials and every
-# other .hangar/ file stay ignored on every machine.
-!.hangar/
-.hangar/*
-!.hangar/report.md
-
 # ─── Raw pane captures (by suffix — never a directory, never committed) ───
 # testdata/corpus/README.md's curation path saves a raw capture to a scratch
 # file before redact.go's RedactCapture ever sees it. That file must never

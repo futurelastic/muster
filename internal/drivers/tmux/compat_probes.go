@@ -493,6 +493,13 @@ func (h *compatHarness) addDrafts(s *compat.Suite) {
 
 const compatPermMark = "CFCPERM-8a1d3e"
 
+// compatPermKey is the stand-in credential the permission probe signs its scratch
+// home in with. One constant serves both sides of the sign-in: it is written into
+// the home's approved-key list and passed as ANTHROPIC_API_KEY, so the synthetic
+// runtime can insist that a home which has not approved exactly this key is not a
+// signed-in home (#846).
+const compatPermKey = "sk-ant-stand-in"
+
 // compatPermModel is the stand-in model endpoint. It counts what it was asked so
 // the report can tell "the prompt never reached the model" from "the runtime got
 // the tool call and never asked permission", and answers the marked prompt with a
@@ -602,9 +609,11 @@ type compatPerm struct {
 	before   compatShot
 	beforeOK bool
 	tabSent  bool
-	// after is the dialog after Tab.
-	after   compatShot
-	afterOK bool
+	// after is the dialog after Tab. Whether Tab actually changed it is read
+	// from the shot itself, not from a separate flag: a Tab that did nothing
+	// leaves a readable pane whose highlight no longer draws a cursor, which is
+	// the failure the check reports — not an environment error (#846).
+	after compatShot
 }
 
 // addPermission registers the probe that opens a permission dialog and the check
@@ -641,6 +650,11 @@ func (h *compatHarness) probePermission(ctx context.Context) error {
 	seed, err := json.Marshal(map[string]any{
 		"hasCompletedOnboarding": true,
 		"projects":               map[string]any{cwd: map[string]any{"hasTrustDialogAccepted": true}},
+		// The stand-in key is already approved, the way a real home that has
+		// signed in once is: without this the runtime stops on the key question
+		// and never reaches a composer, which is what the synthetic runtime
+		// checks for (#846).
+		"customApiKeyResponses": map[string]any{"approved": []string{compatPermKey}},
 	})
 	if err != nil {
 		return err
@@ -653,14 +667,20 @@ func (h *compatHarness) probePermission(ctx context.Context) error {
 		"HOME=" + home,
 		"CLAUDE_CONFIG_DIR=" + home,
 		"ANTHROPIC_BASE_URL=http://" + l.Addr().String(),
-		"ANTHROPIC_API_KEY=sk-ant-stand-in",
+		"ANTHROPIC_API_KEY=" + compatPermKey,
 		"NO_PROXY=127.0.0.1",
 		"DISABLE_TELEMETRY=1",
 		"DISABLE_ERROR_REPORTING=1",
 		"CLAUDE_CODE_MAX_RETRIES=0",
 		"SHELL=/bin/sh",
 	}
-	ref, err := w.createEnv(ctx, "perm", "p", env, nil)
+	ref, err := w.createEnv(ctx, "perm", "p", env, func(sp *fleet.SessionSpec) {
+		// The dialog only exists in the default mode: a session left to its own
+		// devices comes up in auto mode, where a tool call is not asked about
+		// first and no Yes/No menu ever stands. Name the default explicitly so
+		// the launched command carries --permission-mode default (#846).
+		sp.PermissionMode = string(fleet.PermissionModeDefault)
+	})
 	if err != nil {
 		return fmt.Errorf("creating the permission session: %w", err)
 	}
@@ -712,7 +732,7 @@ func (h *compatHarness) probePermission(ctx context.Context) error {
 		return fmt.Errorf("pressing Tab: %v: %s", err, strings.TrimSpace(out))
 	}
 	r.tabSent = true
-	r.after, r.afterOK = w.waitShot(ctx, ref, compatDialogWait, func(s compatShot) bool {
+	r.after, _ = w.waitShot(ctx, ref, compatDialogWait, func(s compatShot) bool {
 		p, shape := readPrompt(s.sc)
 		if p == nil {
 			return false

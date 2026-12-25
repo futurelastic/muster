@@ -38,7 +38,15 @@ highlighted "Yes" row into a text field that draws a one-cell reverse-video curs
 and drops "Tab to amend" from the footer; every other row stays plain. Two knobs
 model a runtime that has broken that: FAKE_PERMISSION=no-cursor paints no cursor on
 the highlighted row, and FAKE_PERMISSION=wrong-row paints one on a row that is NOT
-highlighted. Absent or any other value paints the healthy dialog."""
+highlighted. Absent or any other value paints the healthy dialog.
+
+The dialog only exists in the runtime's default mode, and only for a home that has
+approved its API key (#846). So this runtime insists on both, the way the real one
+does: with ANTHROPIC_API_KEY set but not listed in the home's
+customApiKeyResponses.approved, it stops on a Yes/No API-key question and never
+reaches a composer; and it paints the permission dialog only for a launch that
+carries --permission-mode default. Other tests set neither, so nothing changes for
+them."""
 import os, sys, tty, termios, codecs, shutil, json
 SWALLOW = int(os.environ.get("FAKE_SWALLOW", "0"))
 LOG = os.environ.get("FAKE_LOG", "")
@@ -48,6 +56,19 @@ PLACEHOLDER = os.environ.get("FAKE_PLACEHOLDER", "")
 MODES = os.environ.get("FAKE_MODES", "") == "1"
 PERMISSION = os.environ.get("FAKE_PERMISSION", "")
 BASE_URL = os.environ.get("ANTHROPIC_BASE_URL", "")
+API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
+
+def permission_mode():
+    """The value of --permission-mode on this launch, or "" (#846)."""
+    args = sys.argv[1:]
+    for i, a in enumerate(args):
+        if a == "--permission-mode" and i + 1 < len(args):
+            return args[i + 1]
+        if a.startswith("--permission-mode="):
+            return a.split("=", 1)[1]
+    return ""
+
+PERM_MODE = permission_mode()
 # The footer rows are what a real runtime build (2.1.282) painted after each press
 # of Shift+Tab, measured in #194. The default mode is NOT a bare "? for shortcuts":
 # it says "manual mode on", and the "(shift+tab to cycle)" hint appears only in
@@ -78,6 +99,23 @@ def external_imports():
     paths = [l[1:].strip() for l in lines if l.startswith("@")]
     return [p for p in paths if os.path.isabs(p) and not p.startswith(cwd + os.sep)]
 
+def api_key_approved():
+    """True when this home has approved the API key it was launched with (#846)."""
+    if not API_KEY:
+        return True
+    home = os.environ.get("CLAUDE_CONFIG_DIR") or os.environ.get("HOME", "")
+    try:
+        with open(os.path.join(home, ".claude.json")) as f:
+            approved = json.load(f).get("customApiKeyResponses", {}).get("approved", [])
+    except (OSError, ValueError):
+        return False
+    return API_KEY in approved
+
+def api_key_question_open():
+    """True when the runtime would stop on the API-key question: a key was set,
+    but this home has not approved it (#846)."""
+    return bool(API_KEY) and not api_key_approved()
+
 def imports_question_open():
     """True when the runtime would ask whether it may follow those imports."""
     if not IMPORTS or not external_imports():
@@ -106,6 +144,18 @@ def render_imports_dialog():
     for i, o in enumerate(options):
         body.append(("  \u276f " if i == sel else "    ") + o)
     body += ["", "  Enter to confirm \u00b7 Esc to cancel"]
+    room = lines - len(body)
+    frame = [""] * max(0, room) + body
+    os.write(1, ("\x1b[H\x1b[2J" + "\r\n".join(frame[-lines:])).encode())
+
+def render_api_key_dialog():
+    """The Yes/No question a runtime stops on when its key is not approved (#846)."""
+    cols, lines = shutil.get_terminal_size((80, 24))
+    shown = API_KEY[:12] + "\u2026" if len(API_KEY) > 12 else API_KEY
+    body = ["", "─" * cols, "  Do you want to use this API key?", "",
+            "  " + shown, "", "  1. Yes",
+            "  2. No, and tell me how to use a different key", "",
+            "  Enter to confirm"]
     room = lines - len(body)
     frame = [""] * max(0, room) + body
     os.write(1, ("\x1b[H\x1b[2J" + "\r\n".join(frame[-lines:])).encode())
@@ -198,8 +248,10 @@ def submit():
         return
     # The marked prompt a real session answers with a tool call: paint the
     # permission dialog it makes the runtime ask, instead of taking a turn. Only
-    # when this session was launched against a model endpoint (the probe does).
-    if perm == "none" and BASE_URL:
+    # when this session was launched against a model endpoint (the probe does) and
+    # in the default mode: any other mode asks about no tool before running it, so
+    # no dialog stands and the turn is taken as usual (#846).
+    if perm == "none" and BASE_URL and PERM_MODE == "default":
         perm = "dialog"
         buf = ""
         return
@@ -224,6 +276,17 @@ def main():
     in_paste = False
     pbuf = ""
     try:
+        if api_key_question_open():
+            # The runtime stops on the API-key question until it is answered: it
+            # never reaches a composer, the way a home that has not approved its
+            # key does (#846). Never answered here: it stays until the process is
+            # killed, so a probe expecting a composer records why it did not.
+            render_api_key_dialog()
+            while True:
+                chunk = os.read(fd, 65536)
+                if not chunk or b"\x03" in chunk:
+                    return
+                render_api_key_dialog()
         if imports_question_open():
             # The dialog is never answered: it stays until the process is killed.
             render_imports_dialog()

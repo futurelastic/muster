@@ -33,6 +33,10 @@ func permAfterScreen(mode string) string {
 		switch {
 		case n == 1 && mode == "no-cursor":
 			row = head + label + ", " + tdPlain + "and tell Claude what to do next" + "\x1b[0m"
+		case n == 1 && mode == "continuation":
+			// The cursor is on the row the label wraps onto, not on the numbered
+			// row itself: textCursorOnHighlight finds it, but no option row does.
+			row = head + label + ",\n    " + tdPlain + "\x1b[7m" + tdPlain + "a" + "\x1b[0;2m" + "nd tell Claude what to do next" + "\x1b[0m"
 		case n == 1:
 			row = head + label + ", " + "\x1b[7m" + tdPlain + "a" + "\x1b[0;2m" + "nd tell Claude what to do next" + "\x1b[0m"
 		case n == 2 && mode == "wrong-row":
@@ -48,8 +52,8 @@ func TestCompatPermission_OnlyTheHighlightedRowPasses(t *testing.T) {
 	arm := func(mode string) *compatHarness {
 		h := &compatHarness{}
 		r := &h.ev.perm
-		r.ran, r.ready, r.beforeOK, r.tabSent, r.afterOK = true, true, true, true, true
-		r.after = compatShot{sc: splitScreen(permAfterScreen(mode))}
+		r.ran, r.ready, r.beforeOK, r.tabSent = true, true, true, true
+		r.after = compatShot{ok: true, sc: splitScreen(permAfterScreen(mode))}
 		return h
 	}
 
@@ -61,6 +65,10 @@ func TestCompatPermission_OnlyTheHighlightedRowPasses(t *testing.T) {
 		"the highlighted row draws it": {"", compat.Passed(""), "the only one drawing a one-cell reverse run"},
 		"no row draws it":              {"no-cursor", compat.Failed(""), "the highlighted row draws no one-cell reverse run"},
 		"a row below draws it too":     {"wrong-row", compat.Failed(""), "a row that is not taking text draws the one-cell reverse run"},
+		// muster #846: the cursor can sit on the row the highlighted label wraps
+		// onto, which no option row owns. The check must call that out rather than
+		// credit the numbered row.
+		"the cursor is on a continuation row, not an option row": {"continuation", compat.Failed(""), "no option row draws the one-cell reverse run"},
 	} {
 		got := arm(tc.mode).evalPermission()
 		if got.Pass != tc.want.Pass || got.Err != tc.want.Err {
@@ -89,8 +97,12 @@ func TestCompatPermission_NothingJudgedSaysWhy(t *testing.T) {
 			r.ran, r.ready, r.beforeOK = true, true, false
 			r.model.marked = true
 		}, compat.Failed("")},
-		"Tab was pressed but nothing read back": {func(r *compatPerm) {
+		"Tab was never sent": {func(r *compatPerm) {
 			r.ran, r.ready, r.beforeOK, r.tabSent = true, true, true, false
+		}, compat.Errored("")},
+		"Tab was pressed but the pane could not be read back": {func(r *compatPerm) {
+			r.ran, r.ready, r.beforeOK, r.tabSent = true, true, true, true
+			r.after = compatShot{ok: false}
 		}, compat.Errored("")},
 	} {
 		h := &compatHarness{}

@@ -580,12 +580,12 @@ func (h *compatHarness) evalPermission() compat.Verdict {
 		return compat.Errored(r.homeless)
 	case !r.beforeOK:
 		if marked {
-			return compat.Failed(fmt.Sprintf("the marked prompt reached the model, which answered with a Bash tool call, but no permission dialog stood on a Yes/No menu within %s: the runtime no longer asks permission for a tool before running it (the pane shows: %s)",
+			return compat.Failed(fmt.Sprintf("the marked prompt reached the model, which answered with a Bash tool call, but no permission dialog of the expected shape stood within %s: none showed a Yes/No menu highlighted on Yes with Tab to amend, so the runtime either no longer asks permission for a tool before running it or words that dialog differently (the pane shows: %s)",
 				compatDialogWait, screenTail(r.before.sc, 4)))
 		}
 		return compat.Errored(fmt.Sprintf("the marked prompt never reached the stand-in model endpoint (%d request(s) seen), so the permission dialog was never asked for (the pane shows: %s)",
 			requests, screenTail(r.before.sc, 4)))
-	case !r.tabSent || !r.afterOK:
+	case !r.tabSent || !r.after.ok:
 		return compat.Errored("Tab was pressed but the pane could not be read back")
 	}
 	p, shape := readPrompt(r.after.sc)
@@ -597,6 +597,9 @@ func (h *compatHarness) evalPermission() compat.Verdict {
 		return compat.Failed("after Tab on \"Yes\" the highlighted row draws no one-cell reverse run, so a digit sent to answer would be typed into a row that is not taking text (the pane shows: " + screenTail(r.after.sc, 4) + ")")
 	}
 	rows := rowsDrawingCursor(r.after.sc, p)
+	if len(rows) == 0 {
+		return compat.Failed("after Tab on \"Yes\" no option row draws the one-cell reverse run: the cursor textCursorOnHighlight reads is not on any row of the menu, so a digit sent to answer would be typed somewhere that is not an option (the pane shows: " + screenTail(r.after.sc, 4) + ")")
+	}
 	for _, n := range rows {
 		if n != p.Selected {
 			return compat.Failed(fmt.Sprintf("after Tab on \"Yes\" a row that is not taking text draws the one-cell reverse run (the rows drawing it are %v, the highlighted row is %d)", rows, p.Selected))
