@@ -33,7 +33,7 @@ The owner ruled: **a create that carries `env` needs `send` as well as
   refused `401`. It needs `send`, or must stop passing `env`.
 - A relayed call is judged as every send-gated field is: by the machine that owns
   the session, against the grants it gives the relaying machine. The entering
-  machine checks only the route's own grant and `relay`, so what a caller gets
-  through a peer is bounded by what that peer gives the relaying machine, not by
-  the caller's own `send` here. This decision does not change that.
+  machine checks `relay` alone, not the route's grant or `send`; what a caller
+  gets through a peer is bounded by what that peer gives the relaying machine.
+  This decision does not change that.
 - A machine with no principal table is unaffected.

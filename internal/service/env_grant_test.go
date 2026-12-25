@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +11,7 @@ import (
 	"testing"
 
 	fleet "github.com/futurelastic/muster"
+	"github.com/futurelastic/muster/internal/driver"
 	"github.com/futurelastic/muster/internal/drivers/remote"
 	"github.com/futurelastic/muster/internal/drivers/stub"
 )
@@ -102,22 +104,39 @@ func TestCreateEnvNeedsSend(t *testing.T) {
 	checkEnvCreates(t, srv, "tok-cs", "testbox", d, true)
 }
 
-// envRelay wires an entering machine to an owning one, the caller holding the
-// same session grants on the first as the relaying machine holds on the second.
-func envRelay(t *testing.T, grants []Grant, owned *envDriver, revivable *reviveDriver) *httptest.Server {
+// relayGrants is who holds what across one relay: the caller on the machine it
+// talks to, and that machine on the one that owns the session. accepted is
+// whether a body carrying an environment gets through.
+type relayGrants struct {
+	name            string
+	caller, machine []Grant
+	accepted        bool
+}
+
+var (
+	createOnly    = []Grant{GrantRead, GrantCreate}
+	createAndSend = []Grant{GrantRead, GrantCreate, GrantSend}
+)
+
+// The unequal rows are what place the check: the owning machine judges, against
+// the relaying machine's grants. A check on the entering machine would answer
+// both of them the other way.
+var envRelayCases = []relayGrants{
+	{"neither holds send", createOnly, createOnly, false},
+	{"both hold send", createAndSend, createAndSend, true},
+	{"only the caller holds send", createAndSend, createOnly, false},
+	{"only the relaying machine holds send", createOnly, createAndSend, true},
+}
+
+// envRelay wires an entering machine to an owning one that runs owned.
+func envRelay(t *testing.T, g relayGrants, owned driver.Driver) *httptest.Server {
 	t.Helper()
 	ownerSvc := New("owner")
-	var err error
-	if revivable != nil {
-		err = ownerSvc.RegisterLocalDriver("stub", revivable)
-	} else {
-		err = ownerSvc.RegisterLocalDriver("stub", owned)
-	}
-	if err != nil {
+	if err := ownerSvc.RegisterLocalDriver("stub", owned); err != nil {
 		t.Fatal(err)
 	}
 	owner := httptest.NewServer(NewMux(ownerSvc, Config{Principals: []Principal{
-		{Name: "entrybox", Token: "peer-token", Grants: grants},
+		{Name: "entrybox", Token: "peer-token", Grants: g.machine},
 	}}))
 	t.Cleanup(owner.Close)
 
@@ -127,70 +146,100 @@ func envRelay(t *testing.T, grants []Grant, owned *envDriver, revivable *reviveD
 		t.Fatal(err)
 	}
 	entry := httptest.NewServer(NewMux(entrySvc, Config{Principals: []Principal{
-		{Name: "caller", Token: "caller-token", Grants: append([]Grant{GrantRelay}, grants...)},
+		{Name: "caller", Token: "caller-token", Grants: append([]Grant{GrantRelay}, g.caller...)},
 	}}))
 	t.Cleanup(entry.Close)
 	return entry
 }
 
 func TestCreateEnvNeedsSend_Relayed(t *testing.T) {
-	for _, tc := range []struct {
-		name      string
-		grants    []Grant
-		holdsSend bool
-	}{
-		{"create only", []Grant{GrantRead, GrantCreate}, false},
-		{"create and send", []Grant{GrantRead, GrantCreate, GrantSend}, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
+	for _, g := range envRelayCases {
+		t.Run(g.name, func(t *testing.T) {
 			d := &envDriver{Driver: stub.Driver{DeadlineMs: 1000}}
-			entry := envRelay(t, tc.grants, d, nil)
-			checkEnvCreates(t, entry, "caller-token", "owner", d, tc.holdsSend)
+			checkEnvCreates(t, envRelay(t, g, d), "caller-token", "owner", d, g.accepted)
 		})
+	}
+}
+
+// checkEnvRevive revives once and holds the driver to having been asked only if
+// the call was to be accepted.
+func checkEnvRevive(t *testing.T, srv *httptest.Server, token, machine string, d *reviveDriver, accepted bool) {
+	t.Helper()
+	code, raw := reviveRequest(t, srv, token, machine, `{"env":{"MODEL_KEY":"v1"}}`)
+	if !accepted {
+		if code != http.StatusUnauthorized || !strings.Contains(raw, "send grant, which env requires") {
+			t.Errorf("revive without send → %d %s; want 401 naming env and the send grant", code, raw)
+		}
+		if len(d.calls) != 0 {
+			t.Errorf("a refused revive reached the driver: %v", d.calls)
+		}
+		return
+	}
+	if code != http.StatusOK || len(d.calls) != 1 {
+		t.Fatalf("revive with send → %d %s, %d driver calls; want 200 and one", code, raw, len(d.calls))
+	}
+	// A caller that got here holds send, so a bypass or `auto` session comes
+	// back too.
+	if !d.calls[0].MayBypass {
+		t.Error("revive with send: MayBypass = false")
 	}
 }
 
 // A revive hands a new process an environment, so it takes the same pair of
 // grants a create carrying one does, served here or by a peer.
 func TestReviveNeedsSend(t *testing.T) {
-	const body = `{"env":{"MODEL_KEY":"v1"}}`
 	for _, tc := range []struct {
-		name      string
-		grants    []Grant
-		holdsSend bool
+		name     string
+		grants   []Grant
+		accepted bool
 	}{
-		{"create only", []Grant{GrantRead, GrantCreate}, false},
-		{"create and send", []Grant{GrantRead, GrantCreate, GrantSend}, true},
+		{"create only", createOnly, false},
+		{"create and send", createAndSend, true},
 	} {
-		check := func(t *testing.T, srv *httptest.Server, token, machine string, d *reviveDriver) {
-			t.Helper()
-			code, raw := reviveRequest(t, srv, token, machine, body)
-			if !tc.holdsSend {
-				if code != http.StatusUnauthorized || !strings.Contains(raw, "send grant, which env requires") {
-					t.Errorf("revive without send → %d %s; want 401 naming env and the send grant", code, raw)
-				}
-				if len(d.calls) != 0 {
-					t.Errorf("a refused revive reached the driver: %v", d.calls)
-				}
-				return
-			}
-			if code != http.StatusOK || len(d.calls) != 1 {
-				t.Fatalf("revive with both → %d %s, %d driver calls; want 200 and one", code, raw, len(d.calls))
-			}
-			// A caller that got here holds send, so a bypass or `auto` session
-			// comes back too.
-			if !d.calls[0].MayBypass {
-				t.Error("revive with both: MayBypass = false")
-			}
-		}
-		t.Run(tc.name+", local", func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			d := newReviveDriver()
 			srv := rcServer(t, d, Config{Principals: []Principal{{Name: "caller", Token: "caller-token", Grants: tc.grants}}})
-			check(t, srv, "caller-token", "testbox", d)
+			checkEnvRevive(t, srv, "caller-token", "testbox", d, tc.accepted)
 		})
-		t.Run(tc.name+", relayed", func(t *testing.T) {
+	}
+}
+
+func TestReviveNeedsSend_Relayed(t *testing.T) {
+	for _, g := range envRelayCases {
+		t.Run(g.name, func(t *testing.T) {
 			d := newReviveDriver()
-			check(t, envRelay(t, tc.grants, nil, d), "caller-token", "owner", d)
+			checkEnvRevive(t, envRelay(t, g, d), "caller-token", "owner", d, g.accepted)
 		})
+	}
+}
+
+// The served description is where a client that holds only the service learns
+// which grants a route takes.
+func TestAPIDescriptionNamesTheSendGrant(t *testing.T) {
+	raw, err := buildOpenAPI(apiRoutes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Paths map[string]map[string]json.RawMessage `json:"paths"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	for path, want := range map[string][]string{
+		"/v1/machines/{machine}/sessions":             {"`env`", "`send`"},
+		"/v1/machines/{machine}/sessions/{id}/revive": {"`env`", "`send`"},
+	} {
+		var op struct {
+			Description string `json:"description"`
+		}
+		if err := json.Unmarshal(doc.Paths[path]["post"], &op); err != nil {
+			t.Fatalf("POST %s is not described: %v", path, err)
+		}
+		for _, w := range want {
+			if !strings.Contains(op.Description, w) {
+				t.Errorf("POST %s: description %q does not name %s", path, op.Description, w)
+			}
+		}
 	}
 }

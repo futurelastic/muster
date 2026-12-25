@@ -10,7 +10,8 @@
 talked to — reaching another machine to change its state is treated as its
 own privilege, separate from being allowed to make that change at all
 (muster #68's federated-keypress finding is the same shape: a proxied
-mutation needs both the local verb grant and `relay`).
+mutation needs `relay` on the machine the caller talked to and the verb grant on
+the machine that performs it).
 
 Closing #80 added `reading()`, the read-side counterpart that finally checks
 `GrantRead` on every read route — until then any authenticated principal

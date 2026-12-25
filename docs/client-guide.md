@@ -1454,6 +1454,8 @@ not show up at creation, only later, somewhere else.
 
 **`env`** is how the agent inside identifies itself to your tooling: which
 session it is, where its context is staged, which bridge it is re-attaching to.
+A create that carries it needs the **`send` grant as well as `create`**, and so
+does `revive` (muster #858).
 Values are staged in a 0600 file the session reads and unlinks, and a session
 that cannot read it in time, or cannot set one of them, does not start its agent
 (api-http.md, `env`) —
