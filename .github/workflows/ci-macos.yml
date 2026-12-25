@@ -15,9 +15,15 @@ name: CI macOS
 # a runner is a warning, not a result. The script is the one classifier; it has
 # tests (ci_macos_verdict_test.go).
 #
+# Branch pushes do not wait out the provider's ~15-minute give-up (#865): the
+# verdict job waits 3 minutes for a runner, then hands back the neutral warning.
+# Trunk waits the full time and starts the job again if it never ran.
+#
 # Same triggers as ci.yml, because the verdict looks for a run of the same event at
 # the same sha (`ship-batch/**` included). A run of this workflow that fails on
 # its own is a failure worth reading; it just is not what the ship gate waits on.
+# `workflow_dispatch` is the start-again path a trunk push uses when its job never
+# got a runner.
 on:
   push:
     branches:
@@ -33,6 +39,17 @@ on:
       - "design/**"
       - "ship-batch/**"
   pull_request:
+  # A trunk push whose job never got a runner is started again from ci.yml's
+  # verdict job (scripts/ci-macos-verdict.sh), which dispatches this workflow.
+  workflow_dispatch:
+
+# One macOS run per branch (#865). Several quick pushes to the same branch used
+# to queue several jobs for the few hosted Macs; the newest push is the one that
+# matters, so it cancels the older run. Trunk is never cancelled: a release is
+# cut from a green `CI` on trunk and needs that run's result.
+concurrency:
+  group: ci-macos-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != format('refs/heads/{0}', github.event.repository.default_branch) }}
 
 jobs:
   # The macOS half stops short of loading: a Background launchd job needs a login

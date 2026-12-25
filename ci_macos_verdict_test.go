@@ -12,11 +12,48 @@ import (
 // through scripts/ci-macos-verdict.sh (#568). These tests drive that script with
 // a fake `gh` that replays the API's JSON, call by call: the run lookup, then
 // one run read and one jobs read per poll.
+//
+// #865 added a stranded runner's own answer: a branch push waits GRACE_WAIT for
+// a runner and then hands back the neutral warning, while trunk waits the full
+// time and starts the job again if it never ran.
 
 const verdictRuns = `{"workflow_runs":[{"id":100,"created_at":"2026-12-11T10:00:00Z"},{"id":101,"created_at":"2026-12-11T11:00:00Z"}]}`
 
 func verdictRun(status string) string {
 	return `0|{"id":101,"status":"` + status + `"}`
+}
+
+// verdictRunConclusion is for a run whose cancel reason matters: cancelled with
+// a runner is a real failure, cancelled with a newer run is a superseded push.
+func verdictRunConclusion(status, conclusion string) string {
+	return `0|{"id":101,"status":"` + status + `","conclusion":"` + conclusion + `"}`
+}
+
+// The branch listing the superseded check reads. noNewerRun holds only this run,
+// so a cancellation stays a failure; aNewerRun adds one created after it (a quick
+// second push to the same branch, which ci-macos.yml's concurrency cancelled).
+const (
+	noNewerRun = `{"workflow_runs":[{"id":101,"created_at":"2026-12-11T11:00:00Z"}]}`
+	aNewerRun  = `{"workflow_runs":[{"id":101,"created_at":"2026-12-11T11:00:00Z"},{"id":102,"created_at":"2026-12-11T11:05:00Z"}]}`
+)
+
+// mergeEnv overlays the caller's NAME=value pairs on the base set by name, so a
+// test's own RUN_WAIT replaces the default rather than being shadowed by it.
+func mergeEnv(base, override []string) []string {
+	kv := map[string]string{}
+	var order []string
+	for _, e := range append(append([]string{}, base...), override...) {
+		name, _, _ := strings.Cut(e, "=")
+		if _, ok := kv[name]; !ok {
+			order = append(order, name)
+		}
+		kv[name] = e
+	}
+	out := make([]string, 0, len(order))
+	for _, n := range order {
+		out = append(out, kv[n])
+	}
+	return out
 }
 
 func runVerdict(t *testing.T, dir string, env ...string) (string, int) {
@@ -29,9 +66,9 @@ func runVerdict(t *testing.T, dir string, env ...string) (string, int) {
 		t.Fatal(err)
 	}
 	cmd := exec.Command("sh", script)
-	cmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"), "REPO=owner/repo", "SHA=abc", "EVENT=push",
-		"POLL=0", "FIND_WAIT=0", "RUN_WAIT=0", "GITHUB_STEP_SUMMARY="+filepath.Join(dir, "summary"))
-	cmd.Env = append(cmd.Env, env...)
+	base := []string{"PATH=" + dir + ":" + os.Getenv("PATH"), "REPO=owner/repo", "SHA=abc", "EVENT=push",
+		"POLL=0", "FIND_WAIT=0", "RUN_WAIT=0", "GRACE_WAIT=0", "GITHUB_STEP_SUMMARY=" + filepath.Join(dir, "summary")}
+	cmd.Env = append(os.Environ(), mergeEnv(base, env)...)
 	out, err := cmd.CombinedOutput()
 	code := 0
 	if ee, ok := err.(*exec.ExitError); ok {
@@ -57,26 +94,28 @@ const (
 
 func TestMacOSVerdictOutcomes(t *testing.T) {
 	cases := []struct {
-		name     string
-		run, job string
-		runWait  string
-		wantCode int
-		wantOut  string
+		name       string
+		run        string // the run's status
+		conclusion string // the run's conclusion
+		job        string
+		runWait    string
+		wantCode   int
+		wantOut    string
 	}{
-		{"a job that succeeded passes", "completed", jobSucceeded, "0", 0, "every macOS job succeeded"},
+		{"a job that succeeded passes", "completed", "success", jobSucceeded, "0", 0, "every macOS job succeeded"},
 		// The done-when: a run whose only non-success job was never acquired does not fail the gate.
-		{"a job never acquired is a warning, not a failure", "completed", jobNotAcquired, "0", 0, "::warning title=macOS plist not run::never got a macOS runner"},
-		{"a job still queued when the wait ends is the same case", "queued", jobStillQueued, "0", 0, "::warning title=macOS plist not run::"},
+		{"a job never acquired is a warning, not a failure", "completed", "cancelled", jobNotAcquired, "0", 0, "::warning title=macOS plist not run::never got a macOS runner"},
+		{"a job still queued when the wait ends is the same case", "queued", "", jobStillQueued, "0", 0, "::warning title=macOS plist not run::"},
 		// The other half of the done-when: a real plist failure still fails.
-		{"a broken plist fails", "completed", jobPlistBroken, "0", 1, "::error title=macOS plist::did not succeed"},
-		{"a job that ran and was cancelled (a timeout) fails", "completed", jobTimedOut, "0", 1, "did not succeed"},
-		{"a failure with no steps is not the capacity signature", "completed", jobNoRunnerBad, "0", 1, "did not succeed"},
-		{"a job still running when the wait ends fails", "in_progress", jobRunning, "0", 1, "did not succeed"},
+		{"a broken plist fails", "completed", "failure", jobPlistBroken, "0", 1, "::error title=macOS plist::did not succeed"},
+		{"a job that ran and was cancelled (a timeout) fails", "completed", "cancelled", jobTimedOut, "0", 1, "did not succeed"},
+		{"a failure with no steps is not the capacity signature", "completed", "failure", jobNoRunnerBad, "0", 1, "did not succeed"},
+		{"a job still running when the wait ends fails", "in_progress", "", jobRunning, "0", 1, "did not succeed"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			dir := t.TempDir()
-			fakeTool(t, dir, "gh", "0|"+verdictRuns, verdictRun(c.run), jobsJSON(c.job))
+			fakeTool(t, dir, "gh", "0|"+verdictRuns, verdictRunConclusion(c.run, c.conclusion), jobsJSON(c.job), "0|"+noNewerRun)
 			out, code := runVerdict(t, dir, "RUN_WAIT="+c.runWait)
 			if code != c.wantCode || !strings.Contains(out, c.wantOut) {
 				t.Fatalf("exit %d, want %d, output must contain %q:\n%s", code, c.wantCode, c.wantOut, out)
@@ -95,6 +134,104 @@ func TestMacOSVerdictWaitsForTheRunToFinish(t *testing.T) {
 	out, code := runVerdict(t, dir, "RUN_WAIT=60")
 	if code != 0 || !strings.Contains(out, "every macOS job succeeded") || calls(t, dir, "gh") != 4 {
 		t.Fatalf("exit %d, %d gh calls:\n%s", code, calls(t, dir, "gh"), out)
+	}
+}
+
+// #865: a branch push waits GRACE_WAIT for a runner and then hands back today's
+// neutral warning. The wait that used to run to the provider's ~15-minute
+// give-up is bounded here; RUN_WAIT is left large on purpose, so only the grace
+// can be what ends it.
+func TestMacOSVerdictGivesUpOnABranchAfterTheGrace(t *testing.T) {
+	dir := t.TempDir()
+	fakeTool(t, dir, "gh", "0|"+verdictRuns, verdictRun("queued"), jobsJSON(jobStillQueued))
+	out, code := runVerdict(t, dir, "RUN_WAIT=1800", "GRACE_WAIT=0")
+	if code != 0 || !strings.Contains(out, "::warning title=macOS plist not run::") {
+		t.Fatalf("a branch with no runner is neutral after the grace; exit %d:\n%s", code, out)
+	}
+	if !strings.Contains(out, "run 101") {
+		t.Errorf("the run must have been read:\n%s", out)
+	}
+}
+
+// #865: ci-macos.yml's concurrency cancels the older run of a branch on a quick
+// second push. That cancellation carries a runner, so without the newer-run
+// check it would read as a defect; it is neutral.
+func TestMacOSVerdictNeutralisesASupersededBranchCancellation(t *testing.T) {
+	dir := t.TempDir()
+	fakeTool(t, dir, "gh", "0|"+verdictRuns, verdictRunConclusion("completed", "cancelled"), jobsJSON(jobTimedOut), "0|"+aNewerRun)
+	out, code := runVerdict(t, dir)
+	if code != 0 || !strings.Contains(out, "superseded by a newer push") {
+		t.Fatalf("a superseded branch run must be neutral; exit %d:\n%s", code, out)
+	}
+}
+
+// #865: a cancellation with NO newer run is a real timeout and still fails.
+func TestMacOSVerdictFailsARealCancellationOnABranch(t *testing.T) {
+	dir := t.TempDir()
+	fakeTool(t, dir, "gh", "0|"+verdictRuns, verdictRunConclusion("completed", "cancelled"), jobsJSON(jobTimedOut), "0|"+noNewerRun)
+	out, code := runVerdict(t, dir)
+	if code != 1 || !strings.Contains(out, "did not succeed") {
+		t.Fatalf("a timeout with no newer run must fail; exit %d:\n%s", code, out)
+	}
+}
+
+// #865: on trunk a job that never got a runner is started again, and the second
+// run's real result is the one that counts.
+func TestMacOSVerdictStartsATrunkJobAgainWhenItNeverRan(t *testing.T) {
+	dir := t.TempDir()
+	fakeTool(t, dir, "gh",
+		"0|"+verdictRuns,
+		verdictRunConclusion("completed", "cancelled"),
+		jobsJSON(jobNotAcquired),
+		"0|", // gh run rerun
+		"0|"+verdictRuns,
+		verdictRunConclusion("completed", "success"),
+		jobsJSON(jobSucceeded),
+	)
+	out, code := runVerdict(t, dir, "REF=main", "TRUNK=main")
+	if code != 0 || !strings.Contains(out, "starting it again") || !strings.Contains(out, "every macOS job succeeded") {
+		t.Fatalf("trunk must start the job again and read the second result; exit %d:\n%s", code, out)
+	}
+	if b, _ := os.ReadFile(filepath.Join(dir, "gh.args")); !strings.Contains(string(b), "run rerun 101") {
+		t.Errorf("the cancelled run must be started again:\n%s", b)
+	}
+}
+
+// #865: a trunk push whose macOS workflow never started is dispatched and read.
+func TestMacOSVerdictDispatchesAMissingTrunkRun(t *testing.T) {
+	dir := t.TempDir()
+	fakeTool(t, dir, "gh",
+		`0|{"workflow_runs":[]}`,
+		"0|", // gh workflow run
+		"0|"+verdictRuns,
+		verdictRunConclusion("completed", "success"),
+		jobsJSON(jobSucceeded),
+	)
+	out, code := runVerdict(t, dir, "REF=main", "TRUNK=main")
+	if code != 0 || !strings.Contains(out, "every macOS job succeeded") {
+		t.Fatalf("a dispatched trunk run must be read; exit %d:\n%s", code, out)
+	}
+	if b, _ := os.ReadFile(filepath.Join(dir, "gh.args")); !strings.Contains(string(b), "workflow run ci-macos.yml") {
+		t.Errorf("the missing run must be dispatched:\n%s", b)
+	}
+}
+
+// #865: if no runner ever comes on trunk, the verdict refuses rather than let a
+// release go out without a macOS result.
+func TestMacOSVerdictRefusesToReleaseWithoutAResult(t *testing.T) {
+	dir := t.TempDir()
+	fakeTool(t, dir, "gh",
+		"0|"+verdictRuns,
+		verdictRunConclusion("completed", "cancelled"),
+		jobsJSON(jobNotAcquired),
+		"0|", // gh run rerun
+		"0|"+verdictRuns,
+		verdictRunConclusion("completed", "cancelled"),
+		jobsJSON(jobNotAcquired),
+	)
+	out, code := runVerdict(t, dir, "REF=main", "TRUNK=main")
+	if code != 1 || !strings.Contains(out, "No macOS result") {
+		t.Fatalf("trunk must refuse without a macOS result; exit %d:\n%s", code, out)
 	}
 }
 
@@ -150,8 +287,29 @@ func TestMacOSVerdictWorkflowWiring(t *testing.T) {
 	if !strings.Contains(ci, "./scripts/ci-macos-verdict.sh") || !strings.Contains(ci, "name: muster service plist\n") {
 		t.Error("ci.yml's plist job must run the verdict script")
 	}
+	// #865: the verdict needs to tell trunk from a branch, and to start the job
+	// again on trunk, so ci.yml must hand it the ref and hold actions: write.
+	if !strings.Contains(ci, "REF: ${{ github.ref_name }}") || !strings.Contains(ci, "TRUNK: ${{ github.event.repository.default_branch }}") {
+		t.Error("ci.yml must pass REF and TRUNK to the verdict so trunk is not shortened (#865)")
+	}
+	if !strings.Contains(ci, "actions: write") {
+		t.Error("ci.yml's plist job must hold actions: write to start the macOS job again on trunk (#865)")
+	}
+	// #865: a reused run's macOS job may itself be the neutral warning, so on trunk
+	// the plist job must run even when dedupe says the tree was tested — a release
+	// must not be cut without a macOS result.
+	if !strings.Contains(ci, "needs.dedupe.outputs.tested != 'true' || github.ref_name == github.event.repository.default_branch") {
+		t.Error("ci.yml's plist job must run on trunk even when dedupe reused a run, or a release can go out with no macOS result (#865)")
+	}
 	if !strings.Contains(mac, "name: CI macOS\n") || !strings.Contains(mac, "runs-on: macos-latest") || !strings.Contains(mac, "e2e-service.sh lint") || !strings.Contains(mac, "CloneDirectory|CopyTree") {
 		t.Error("ci-macos.yml must hold the plist lint and the clonefileat tests")
+	}
+	// #865: one macOS run per branch, and a dispatch path for a trunk start-again.
+	if !strings.Contains(mac, "workflow_dispatch:") {
+		t.Error("ci-macos.yml must be dispatchable, for a trunk start-again (#865)")
+	}
+	if !strings.Contains(mac, "concurrency:") || !strings.Contains(mac, "cancel-in-progress:") {
+		t.Error("ci-macos.yml must cancel the older run of a branch so fewer jobs compete for the Macs (#865)")
 	}
 	// The record file-change backend is kqueue on macOS and runs nowhere else:
 	// the step must stay, with the race detector and with a skip for want of a

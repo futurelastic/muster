@@ -486,16 +486,32 @@ jobs:
   # a ship. This job is the run's answer about it: it finds that workflow's run at this
   # sha and reads its jobs. A job that ran and failed fails this one; a job that never
   # got a runner is a warning (scripts/ci-macos-verdict.sh says exactly which is which).
-  # It keeps its old name, and keeps the dedupe gate so a tree already tested is not read twice.
+  # It keeps its old name, and the dedupe gate on a branch so a tree already tested is
+  # not read twice.
+  #
+  # The wait is not the same everywhere (#865): a branch push gives a runner 3
+  # minutes before the neutral warning, while trunk waits the full time and, if
+  # the job never ran, is started again — a release is cut from a green `CI` on
+  # trunk, and it must not go out without a macOS result. `actions: write` is
+  # what the start-again call needs.
+  #
+  # On trunk the dedupe gate is lifted (#865). A reused run's macOS job may itself be
+  # the neutral "no runner" warning, which is not a result, and a release must not be
+  # cut without one. On trunk this job runs anyway: it reads the reused run's result
+  # when there is one and starts one when there is not. On a branch it stays behind
+  # dedupe. (`github.ref_name == github.event.repository.default_branch` is trunk.)
   service-macos:
     name: muster service plist
     needs: dedupe
-    if: ${{ !cancelled() && needs.dedupe.outputs.tested != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository) }}
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository) && (needs.dedupe.outputs.tested != 'true' || github.ref_name == github.event.repository.default_branch) }}
     runs-on: ubuntu-latest
-    # The macOS job queues up to ~15 minutes before it is given up on, then runs under 20.
+    # A branch push: a 3-minute grace, then a started job under 20. On trunk the
+    # provider gives up at ~15 min and the job is started again once — two such
+    # waits fit here. Past this the job fails, which is what #865 wants: never a
+    # release without a macOS result.
     timeout-minutes: 40
     permissions:
-      actions: read
+      actions: write # re-run / dispatch ci-macos.yml when a trunk job never got a runner (#865)
       contents: read
     steps:
       - uses: actions/checkout@v4
@@ -505,4 +521,6 @@ jobs:
           REPO: ${{ github.repository }}
           SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref_name }}
+          TRUNK: ${{ github.event.repository.default_branch }}
         run: ./scripts/ci-macos-verdict.sh
