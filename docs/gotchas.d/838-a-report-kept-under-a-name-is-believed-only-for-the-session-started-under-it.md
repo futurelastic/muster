@@ -12,13 +12,5 @@ path). The call that makes the session sets it, so there is no second write that
 can fail, it stays through a rename and a restart, and sessions already running
 carry it.
 
-The rules new per-session directories must follow:
-
-- **A read** of what is kept under a name asks the session, not the name
-  (`sandboxStatesFor`). `sandboxStateFor` is only "what the file says".
-- **Read every pane.** Someone who attaches and opens a window makes another
-  pane the active one, and the listing shows that one.
-- **Match the directory's own name**, not the whole path: the multiplexer quotes
-  and escapes the command it gives back.
-- **Keying a directory by something else than the name** (#755, a rename) can
-  take the key from the same place.
+Since #755 a directory is not looked up by name at all: the start command says
+which one is the session's. The rules for that are in the #755 entry here.

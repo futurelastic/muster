@@ -419,21 +419,23 @@ type Driver struct {
 	// nil unless the composition root enabled it (WithSandbox); whether it is
 	// then OFFERED is the host's answer, measured and cached in sandboxMeasured.
 	// sandboxHost is the host probe, a field so a test needs no real host.
-	// sandboxStates is what each live sandboxed session runs under, filled by
-	// Create and, after a restart, from each session's report file.
+	// sandboxReports is the report of each private directory, by its id, filled by
+	// Create and, after a restart, from the report file.
 	sandboxCfg      *SandboxOptions
 	sandboxHost     func() (*fleet.SandboxSupport, string)
 	sandboxGo       func(func()) // runs a background refresh; nil means a goroutine
 	sandboxMeasured sandboxMeasurement
 	sandboxMu       sync.Mutex
-	sandboxStates   map[string]*fleet.SandboxState
-	sandboxRuns     map[string]sandboxRun // muster #838
-	sandboxSwept    time.Time
-	agentSpecSwept  time.Time // muster #509: the last sweep of agent definitions, under sandboxMu
-	// statusLine is the opt-in to relaying the engine's status line (muster #577);
-	// statusLineSwept is the last sweep of its directories, under sandboxMu.
-	statusLine      statusLineConfig
-	statusLineSwept time.Time
+	sandboxReports  map[string]*sandboxRecord
+	// sessionRuns is the directories each listed pane's session is started with,
+	// dirsHeld the ids a running create, sweep or close has (holdDirLocked), and
+	// dirsSwept the last sweep of the per-session directories: all muster #755
+	// (#838), under sandboxMu.
+	sessionRuns map[string]sessionRun
+	dirsHeld    map[string]bool
+	dirsSwept   time.Time
+	// statusLine is the opt-in to relaying the engine's status line (muster #577).
+	statusLine statusLineConfig
 	// recIndex is the append-only offset index of each conversation's record
 	// (muster #651); recIndexSwept is the last sweep of its directory, under
 	// sandboxMu. Nil when there is no state directory to keep an index in.
@@ -2548,11 +2550,9 @@ func (d *Driver) List(ctx context.Context, req fleet.Request, filter driver.List
 	driver.NotePhase(ctx, "list.enumerate", phase)
 	phase = time.Now()
 	rows = d.reapDeadRows(ctx, rows, captures, want)
-	d.sweepSandbox(rows)       // muster #345: private directories nobody owns any more
-	d.sweepAgentSpecs(rows)    // muster #509: and agent definitions
-	d.sweepStatusLines(rows)   // muster #577: and status line figures
-	d.sweepRecordIndexes(rows) // muster #651: and record offset indexes
-	d.idem.sweep()             // muster #757: and expired create keys, with their staged files
+	d.sweepSessionDirs(ctx, rows) // muster #345, #509, #577, #755: private directories nobody is started with
+	d.sweepRecordIndexes(rows)    // muster #651: and record offset indexes
+	d.idem.sweep()                // muster #757: and expired create keys, with their staged files
 	driver.NotePhase(ctx, "list.reap", phase)
 	phase = time.Now()
 
@@ -2812,7 +2812,8 @@ func (d *Driver) List(ctx context.Context, req fleet.Request, filter driver.List
 		conv := d.conversations.lookup(p.key, p.cwd, p.name, p.started, processGeneration{pid: p.pid},
 			d.liveConversationSourceWith(ctx, p.pid, p.cwd, starts.startedAt))
 		sessions[p.index].Conversation = conv
-		d.noteStatusLineOptIn(p.name, conv) // muster #594: a resume of this conversation keeps the relay
+		// muster #594: a resume of this conversation keeps the relay.
+		d.noteStatusLineOptIn(d.relayedDirs(p.key.pane, p.started, p.pid), conv)
 		// #72: a session whose CREATE asked to resume a conversation gets
 		// that intent compared against what actually resolved, so a resume
 		// silently downgraded to a fresh conversation is reported rather
@@ -5625,6 +5626,9 @@ func (d *Driver) Rename(ctx context.Context, req fleet.Request, ref fleet.Sessio
 }
 
 func (d *Driver) killCorroborated(ctx context.Context, ref fleet.SessionRef) (fleet.Ack, error) {
+	// muster #755: which directories are this session's is read before it goes.
+	dirs := d.closingDirs(ctx, ref.ID)
+	defer d.releaseDirs(dirs) // held until they are removed, or the kill fails
 	if _, err := d.run(ctx, d.bin, "kill-session", "-t", ref.ID); err != nil {
 		return fleet.Ack{}, fmt.Errorf("close: %w", err)
 	}
@@ -5648,10 +5652,8 @@ func (d *Driver) killCorroborated(ctx context.Context, ref fleet.SessionRef) (fl
 	// above is the authority; a failure here never blocks it and is retried
 	// when the module is next ready.
 	d.mods.closeLane(ref.ID)
-	// muster #345: a destroyed session's private directory has no reader left.
-	d.dropSandbox(ref.ID)
-	d.dropAgentSpec(ref.ID)   // muster #509: and its agent definition
-	d.dropStatusLine(ref.ID)  // muster #577: and its relayed plan usage
+	// muster #345, #509, #577: a destroyed session's directories have no reader left.
+	d.removeSessionDirs(dirs)
 	d.dropRecordIndex(ref.ID) // muster #651: and its record's offset index
 	return fleet.Ack{Accepted: true}, nil
 }
@@ -6164,9 +6166,10 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	if err := d.guardServerStart(ctx); err != nil {
 		return fleet.Session{}, err
 	}
-	// muster #717: what an earlier session left under this name is not this one's.
-	writesByName := spec.Sandbox != nil || spec.AgentSpec != nil || d.statusLineWanted(spec)
-	if err := d.clearNameLeftovers(ctx, name, claim.listed, writesByName); err != nil {
+	// muster #717: a create that keeps files must not start where a live session
+	// may hold the name.
+	keepsFiles := spec.Sandbox != nil || spec.AgentSpec != nil || d.statusLineWanted(spec)
+	if err := d.checkNameFree(ctx, name, claim.listed, keepsFiles); err != nil {
 		if prior == nil {
 			return fleet.Session{}, err
 		}
@@ -6225,29 +6228,24 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	// The builder sees the RESOLVED name, not the requested one — see above.
 	built := spec
 	built.Name = name
+	// muster #755: this create's own directories, one id for all of them. What an
+	// earlier session or attempt left is never touched.
+	dirID := ""
+	if keepsFiles {
+		id, release, err := d.claimDirID(name)
+		if err != nil {
+			return fleet.Session{}, fmt.Errorf("create: naming the session's private directories: %w", err)
+		}
+		dirID = id
+		defer release() // registered first, so it runs after the drops below
+	}
 	// muster #509: the definition is rendered into this session's own plugin
 	// directory and the CLI is told to load it; the directory goes again if the
-	// session never starts (agentSpecKept is set once it has).
+	// session never starts (agentSpecKept is set once it has, or may have).
 	var agentPlugin *agentSpecPrep
-	// muster #757: an earlier attempt still open under this very name may yet
-	// start, and would read what is kept under it. So none of that is removed
-	// when this attempt fails, and the sweeps take it once no listed session
-	// carries the name. The sandbox report is kept only for an attempt that was
-	// confined: it is a statement about whatever session holds the name.
-	// muster #834: nor may a report be read while an open attempt under this name
-	// was not confined, since that may be the session which holds it.
-	openHere, openConfined, openUnconfined := false, false, false
-	if prior != nil {
-		for _, a := range prior.Attempts {
-			if a.Name == name {
-				openHere, openConfined = true, openConfined || a.Confined
-				openUnconfined = openUnconfined || !a.Confined
-			}
-		}
-	}
-	agentSpecKept := openHere
+	agentSpecKept := false
 	if spec.AgentSpec != nil {
-		prep, err := d.prepareAgentSpec(spec, name, &built)
+		prep, err := d.prepareAgentSpec(spec, dirID, &built)
 		if err != nil {
 			return fleet.Session{}, err
 		}
@@ -6261,9 +6259,9 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	// muster #577: with the opt-in on, the create's launch settings and the relay
 	// are one settings file, and that file is the session's only --settings.
 	var statusRelay *statusLinePrep
-	statusRelayKept := openHere
+	statusRelayKept := false
 	{
-		prep, err := d.prepareStatusLine(spec, name, &built)
+		prep, err := d.prepareStatusLine(spec, dirID, &built)
 		if err != nil {
 			return fleet.Session{}, err
 		}
@@ -6286,8 +6284,7 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	// muster #345: confine the agent. Wrapped BEFORE the login shell, so the
 	// shell (which only reads the startup files, enters the directory and execs)
 	// stays outside and everything the agent starts is inside.
-	sandboxOK := openConfined
-	var report *sandboxRecord
+	sandboxOK := false
 	if spec.Sandbox != nil {
 		sandboxed := spec
 		if statusRelay != nil {
@@ -6302,7 +6299,7 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 			// token file, so the file is added to a copy of the read paths.
 			sandboxed.Sandbox = withCredentialGrant(sandboxed.Sandbox, credential.Path())
 		}
-		wrapped, drop, err := d.prepareSandbox(sandboxed, name, sandboxProg, sandboxMech, argv)
+		wrapped, drop, err := d.prepareSandbox(sandboxed, name, dirID, sandboxProg, sandboxMech, argv)
 		if err != nil {
 			return fleet.Session{}, err
 		}
@@ -6312,12 +6309,6 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 				drop()
 			}
 		}()
-		// muster #834: kept with the attempt, and put back once the session is
-		// known to be this one. Until then the name may be the unconfined one's.
-		report = d.readSandboxReport(name)
-		if openUnconfined {
-			d.dropSandboxReport(name)
-		}
 	}
 
 	// Wrap the agent in a login+interactive shell so it inherits the same
@@ -6407,7 +6398,7 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 		Marker: sanitizeName(spec.Marker), MarkerApplied: markerApplied,
 		PermissionMode: spec.PermissionMode, TrustCwd: spec.TrustCwd, Consents: spec.Consents,
 		LaunchRemoteControl: launchRC, Credential: credentialIdentity(spec.Env),
-		Confined: spec.Sandbox != nil, Report: report,
+		Confined: spec.Sandbox != nil,
 	}
 	if account != "" {
 		attempt.Account = filepath.Base(account)
@@ -6445,9 +6436,8 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 			if credential != nil {
 				credential.Leave()
 			}
-			// muster #717: the same doubt covers the directories kept under the
-			// name. They stay, and the sweeps remove them once no listed session
-			// carries it.
+			// muster #717: the same doubt covers this create's directories. They
+			// stay, and the sweep removes them once no session is started with them.
 			sandboxOK, agentSpecKept, statusRelayKept = true, true, true
 			// The staged environment is the session's variables, read by its
 			// shell: it stays until the key is settled. Outside the state
@@ -6471,25 +6461,16 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 				defer cancelLook()
 				hit, err := d.lookForStarted(look, *prior)
 				if err != nil {
-					// Who holds the name is not known, so nothing may go on saying
-					// it is confined. Its directory may be in use, and stays.
-					d.dropSandboxReport(name)
 					d.idem.drop(key, mark)
 					return fleet.Session{}, d.createOutcomeUnknown(
 						"the recorded session name is taken and the sessions could not be read", 0, false)
 				}
 				if hit != nil {
 					d.idem.drop(key, mark)
-					// Ours under another name: somebody else holds this one.
-					if hit.name != name {
-						d.dropSandboxReport(name)
-					}
 					return d.adoptStarted(look, req, key, *prior, hit, spec)
 				}
 			}
-			// Somebody else holds the name: what this attempt wrote under it would
-			// describe their session.
-			sandboxOK, agentSpecKept, statusRelayKept = false, false, false
+			// Nothing was started, so this attempt's directories go (the defers).
 			if d.idem.drop(key, mark) > 0 {
 				return fleet.Session{}, d.createOutcomeUnknown(
 					"the recorded session name is taken by a session this key did not start", 0, false)
@@ -6517,9 +6498,6 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	sandboxOK = true
 	agentSpecKept = true
 	statusRelayKept = true
-	if openUnconfined {
-		d.restoreSandboxReport(report)
-	}
 	// The server may be new; do not let a health read keep reporting "no
 	// server" for the rest of the cache window (muster #336).
 	d.forgetServerContext()

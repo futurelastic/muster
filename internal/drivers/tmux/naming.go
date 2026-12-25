@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"unicode"
@@ -383,64 +384,44 @@ func (d *Driver) claimName(ctx context.Context, requested, marker string) (claim
 // it ran (claimName).
 type nameRead struct{ names map[string]bool }
 
-// clearNameLeftovers removes what is still kept under name from an earlier
-// session, before a create that holds the name uses it (muster #717). A create
-// whose outcome was never learned leaves its directories to the sweeps, and the
-// next session of that name must not be read as theirs: an unconfined one would
-// be reported as confined for as long as it lived.
+// checkNameFree refuses a create when the names could not be read and the name
+// may be a live session's (muster #717): a create that keeps files acts on things
+// kept by name before the multiplexer can refuse a duplicate, and a session of
+// that name on the other server is one it would not refuse at all (#545). A
+// create that keeps none looks only when something is left under the name.
 //
-// listed is nameClaim.listed, and writes is whether this create keeps files
-// under the name. When the names could not be read, those files and any left
-// ones may be a live session's, so it looks before touching either and refuses
-// the create where it finds one or cannot tell: written under a live unconfined
-// session, a sandbox report would describe it.
-func (d *Driver) clearNameLeftovers(ctx context.Context, name string, listed, writes bool) error {
-	if !listed {
-		if !writes && !d.hasNameLeftovers(name) {
-			return nil
-		}
-		live, err := d.sessionLive(ctx, name)
-		if err != nil {
-			return &fleet.Error{
-				Kind: fleet.ErrorUnreachable,
-				Message: fmt.Sprintf("create: the session names could not be read, so %q is not known to be free; "+
-					"refusing rather than write over what a live session may be using: %v", name, err),
-				Machine:   d.machine,
-				Retryable: true,
-			}
-		}
-		if live {
-			return &fleet.Error{
-				Kind:    fleet.ErrorConflict,
-				Message: fmt.Sprintf("create: a session named %q is already running", name),
-				Machine: d.machine,
-			}
+// listed is nameClaim.listed. It removes nothing: a create's directories are its
+// own (claimDirID, muster #755).
+func (d *Driver) checkNameFree(ctx context.Context, name string, listed, keepsFiles bool) error {
+	if listed || !keepsFiles && !d.hasNameLeftovers(name) {
+		return nil
+	}
+	live, err := d.sessionLive(ctx, name)
+	if err != nil {
+		return &fleet.Error{
+			Kind: fleet.ErrorUnreachable,
+			Message: fmt.Sprintf("create: the session names could not be read, so %q is not known to be free; "+
+				"refusing rather than act on what a live session may be using: %v", name, err),
+			Machine:   d.machine,
+			Retryable: true,
 		}
 	}
-	d.dropSandbox(name)
-	d.dropAgentSpec(name)
-	d.dropStatusLine(name)
+	if live {
+		return &fleet.Error{
+			Kind:    fleet.ErrorConflict,
+			Message: fmt.Sprintf("create: a session named %q is already running", name),
+			Machine: d.machine,
+		}
+	}
 	return nil
 }
 
-// hasNameLeftovers is whether any per-session directory may exist under name. A
+// hasNameLeftovers is whether any directory may exist under name's own id. A
 // stat that fails for another reason than absence counts as one: unknown is not
 // "nothing there".
 func (d *Driver) hasNameLeftovers(name string) bool {
-	var dirs []string
-	if d.sandboxCfg != nil {
-		if root, why := d.sandboxRoot(); why == "" {
-			dirs = append(dirs, newSandboxLayout(root, name).dir)
-		}
-	}
-	if root, why := d.agentSpecRoot(); why == "" {
-		dirs = append(dirs, agentSpecDirFor(root, name))
-	}
-	if root, why := d.statusLineRoot(); why == "" {
-		dirs = append(dirs, statusLineDirFor(root, name))
-	}
-	for _, dir := range dirs {
-		if _, err := os.Stat(dir); !errors.Is(err, fs.ErrNotExist) {
+	for _, root := range d.dirRoots() {
+		if _, err := os.Stat(filepath.Join(root, nameDirID(name))); !errors.Is(err, fs.ErrNotExist) {
 			return true
 		}
 	}
