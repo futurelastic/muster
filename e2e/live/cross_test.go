@@ -1306,21 +1306,11 @@ func equalStrings(a, b []string) bool {
 	return true
 }
 
-// receiptFieldNames is the documented set of a receipt's top-level fields
-// (delivery.go). A runtime that answers /input with any other field is not
-// speaking the receipt contract the rest of the fleet speaks.
-var receiptFieldNames = map[string]bool{
-	"outcome":    true,
-	"reason":     true,
-	"delivery":   true,
-	"sessionIds": true,
-	"holdId":     true,
-}
-
-// receiptShape requires a receipt to carry `outcome` and no undocumented
-// field. The optional fields are omitted when empty (`omitempty`) and
-// `delivery` is present only when the driver names a path, so the field SET
-// legitimately varies by outcome and runtime; what must not vary is the type.
+// receiptShape requires a receipt to carry `outcome` and no field outside
+// receiptFieldNames (wire_test.go). The optional fields are omitted when empty
+// (`omitempty`) and `delivery` is present only when the driver names a path, so
+// the field SET legitimately varies by outcome and runtime; what must not vary
+// is the type.
 func receiptShape(fields map[string]any, keys []string) error {
 	if _, ok := fields["outcome"]; !ok {
 		return fmt.Errorf("receipt has no outcome: [%s]", strings.Join(keys, ","))

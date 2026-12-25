@@ -24,6 +24,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -478,6 +480,46 @@ func TestWireReceipt(t *testing.T) {
 	}
 	if got.Delivery.Route != "" {
 		t.Errorf("a refusal with no delivery decoded a route %q", got.Delivery.Route)
+	}
+}
+
+// receiptFieldNames is the documented set of a receipt's top-level fields
+// (delivery.go, api-http.md). receiptShape (cross_test.go) fails a runtime that
+// answers /input with any other. It is a hand-written copy, like the kit's
+// shapes, and lives here so the ordinary suite can check it.
+var receiptFieldNames = map[string]bool{
+	"outcome":    true,
+	"reason":     true,
+	"delivery":   true,
+	"sessionIds": true,
+	"holdId":     true,
+	"reply":      true,
+}
+
+// TestWireReceiptFields holds receiptFieldNames to the fields a DeliveryReceipt
+// serialises: a new or renamed one fails here, not on a live run.
+func TestWireReceiptFields(t *testing.T) {
+	serialised := map[string]bool{}
+	typ := reflect.TypeOf(fleet.DeliveryReceipt{})
+	for i := 0; i < typ.NumField(); i++ {
+		f := typ.Field(i)
+		tag := f.Tag.Get("json")
+		if !f.IsExported() || tag == "-" {
+			continue
+		}
+		name, _, _ := strings.Cut(tag, ",")
+		if name == "" {
+			name = f.Name
+		}
+		serialised[name] = true
+		if !receiptFieldNames[name] {
+			t.Errorf("DeliveryReceipt serialises %q, which receiptFieldNames lacks", name)
+		}
+	}
+	for name := range receiptFieldNames {
+		if !serialised[name] {
+			t.Errorf("receiptFieldNames has %q, which DeliveryReceipt does not serialise", name)
+		}
 	}
 }
 
