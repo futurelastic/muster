@@ -693,11 +693,14 @@ order of this page and the order of its output are the same.
        as before (their pane ids show as `%dN` internally, never in the API), and
        gives up reading the default server the first time it is found empty (not
        running, or running with no session). While it cannot be listed for another
-       reason, the service's own sessions are still listed, read and sent to, this
+       reason, including a server that is running but does not answer, the
+       service's own sessions are still listed, read and sent to, this
        machine's source reads `degraded` with the reason, and the default server's
        sessions are left out as unknown: their saved records stay, and they are not
        reported closed. A rename is refused then, because the new name cannot be
-       shown free. New sessions go to the named server. Until the last old session ends, a bare
+       shown free, and a new session is not given a name last seen there. A send
+       or other change already on its way to a server that does not answer can
+       still wait on it. New sessions go to the named server. Until the last old session ends, a bare
        `kill-server` run from inside an *old* session still ends the old ones: they
        were started with the address in their environment, and a restart cannot take
        it back out.

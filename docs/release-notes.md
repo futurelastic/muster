@@ -27,7 +27,10 @@ every entry sits under the release that actually carries it.
   that fails for any other reason no longer hides the service's own sessions
   either: they are listed, the source reads `degraded` and `complete` is false,
   and the default server's sessions are left out as unknown, with their saved
-  records kept. A rename is refused while that lasts. **What to do:** upgrade.
+  records kept. That holds too for a server that is running but does not answer:
+  reading it is now given up, where it used to block the listing and a restart.
+  While that lasts a rename is refused, and a new session is not given a name
+  last seen there. **What to do:** upgrade.
   A machine that reads `unreachable` for this reason recovers on the update; the
   empty server can be left running.
 

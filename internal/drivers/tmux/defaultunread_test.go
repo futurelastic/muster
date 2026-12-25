@@ -3,7 +3,9 @@ package tmux
 import (
 	"context"
 	"errors"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -35,6 +37,8 @@ type twoServerMux struct {
 	defSays string
 	// defHangs holds its listing until the call's context ends.
 	defHangs bool
+	// defListings counts the listings the default server was asked for.
+	defListings int
 }
 
 func newTwoServerMux(t *testing.T) *twoServerMux {
@@ -60,10 +64,14 @@ func (m *twoServerMux) exec(ctx context.Context, name string, args ...string) ([
 	if len(args) > 2 && args[0] == "-L" {
 		return m.own.exec(ctx, name, args[2:]...)
 	}
+	listing := len(args) > 0 && (args[0] == "list-panes" || args[0] == "list-sessions")
 	m.mu.Lock()
 	says, hangs := m.defSays, m.defHangs
+	if listing {
+		m.defListings++
+	}
 	m.mu.Unlock()
-	if len(args) > 0 && (args[0] == "list-panes" || args[0] == "list-sessions") {
+	if listing {
 		if hangs {
 			<-ctx.Done()
 			return nil, ctx.Err()
@@ -324,6 +332,8 @@ func TestSubscribeWithTheDefaultListingFailing(t *testing.T) {
 	var closed []string
 	sawSource := false
 	for {
+		// Until the stream is quiet: a close that should not be there may
+		// follow the ones that should.
 		ev, ok := nextWithin(t, s, 2*time.Second)
 		if !ok {
 			break
@@ -335,9 +345,6 @@ func TestSubscribeWithTheDefaultListingFailing(t *testing.T) {
 			if ev.Kind == fleet.EventSessionClosed {
 				closed = append(closed, p.Ref.ID)
 			}
-		}
-		if len(closed) > 0 && sawSource {
-			break
 		}
 	}
 	if !sawSource {
@@ -360,4 +367,148 @@ func TestSubscribeOpensWhileTheDefaultListingFails(t *testing.T) {
 		t.Fatalf("subscribe: %v", err)
 	}
 	defer s.Close()
+}
+
+// While the default server cannot be listed, the names last seen there stay
+// taken: a new session of one of them would be one name on two servers, and a
+// command by name would reach the old one. A restart remembers them by the
+// saved records.
+func TestUnreadDefaultNamesStayTaken(t *testing.T) {
+	st, err := state.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := newTwoServerMux(t)
+	stayed := m.driver(WithState(st))
+	listedIDs(t, stayed)
+	m.say(brokenServerAnswer)
+
+	for what, d := range map[string]*Driver{"the service that saw it": stayed, "a restarted one": m.driver(WithState(st))} {
+		claim, release, ok := d.claimName(context.Background(), "legacy", "")
+		if !ok {
+			t.Fatalf("%s: no name", what)
+		}
+		if claim.name == "legacy" || claim.listed {
+			t.Errorf("%s: claim = %+v, want another name, unlisted", what, claim)
+		}
+		release()
+	}
+}
+
+// A default server that never answers takes no more than its half of a create's
+// time when the names are read.
+func TestHungDefaultNamesReadLeavesTime(t *testing.T) {
+	m := newTwoServerMux(t)
+	m.defHangs = true
+	d := m.driver()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	names, listed := d.liveNames(ctx)
+	if listed || !names["beta"] {
+		t.Errorf("names = %v listed=%v", names, listed)
+	}
+	if ctx.Err() != nil {
+		t.Error("the default names read spent the whole deadline")
+	}
+}
+
+// A reconcile asks a server it could not list once, not again for start times.
+func TestReconcileAsksAnUnreadServerOnce(t *testing.T) {
+	st, err := state.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := newTwoServerMux(t)
+	m.say(brokenServerAnswer)
+	d := m.driver(WithState(st))
+	d.BeginReconcile()
+	got, err := d.Reconcile(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.defListings != 1 {
+		t.Errorf("the default server was listed %d times", m.defListings)
+	}
+	if !strings.Contains(got.Unread, "Permission denied") || got.Unjudged != 0 || len(got.Orphaned) != 2 {
+		t.Errorf("reconcile = %+v", got)
+	}
+}
+
+// Nothing is removed for being absent from a listing that does not cover every
+// server: private directories, record indexes and remembered cut-offs stay, and
+// go once every server has answered.
+func TestNothingIsSweptWhileTheDefaultServerIsUnread(t *testing.T) {
+	st, err := state.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(1785760000, 0)
+	m := newTwoServerMux(t)
+	m.say(brokenServerAnswer)
+	d := m.driver(WithState(st), withClock(func() time.Time { return now }))
+
+	old := now.Add(-time.Hour)
+	dir := filepath.Join(st.Dir(), agentSpecDirName, nameDirID("unseen"))
+	index := recordIndexPathFor(d.recIndex.dir, "unseen")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(index), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(index, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{dir, index} {
+		if err := os.Chtimes(path, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	d.mu.Lock()
+	d.cutOffs = map[string]*quotaCutOff{"unseen": {}}
+	d.mu.Unlock()
+
+	left := func() (dirLeft, indexLeft, cutOffLeft bool) {
+		_, dirErr := os.Stat(dir)
+		_, indexErr := os.Stat(index)
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		return dirErr == nil, indexErr == nil, d.cutOffs["unseen"] != nil
+	}
+	listedIDs(t, d)
+	if a, b, c := left(); !a || !b || !c {
+		t.Fatalf("swept beside an unread server: directory left=%v index left=%v cut-off left=%v", a, b, c)
+	}
+
+	m.say(emptyServerAnswer)
+	now = now.Add(2 * time.Minute)
+	listedIDs(t, d)
+	if a, b, c := left(); a || b || c {
+		t.Errorf("not swept once every server answered: directory left=%v index left=%v cut-off left=%v", a, b, c)
+	}
+}
+
+// Only a command that reads is given up on; one that changes something is waited
+// for, so that one that worked cannot read as failed.
+func TestOnlyReadsGiveUpOnOutput(t *testing.T) {
+	cases := []struct {
+		args []string
+		want bool
+	}{
+		{[]string{"list-panes", "-a", "-F", "x"}, true},
+		{[]string{"list-sessions"}, true},
+		{[]string{"has-session", "-t", "=a"}, true},
+		{[]string{"display-message", "-t", "%1", "-p", "x", ";", "capture-pane", "-p", "-t", "%1"}, true},
+		{[]string{"capture-pane", "-t", "%1"}, false},
+		{[]string{"send-keys", "-t", "%1", "Enter"}, false},
+		{[]string{"new-session", "-d"}, false},
+		{[]string{"kill-session", "-t", "=a"}, false},
+		{[]string{"list-panes", ";", "kill-server"}, false},
+	}
+	for _, tc := range cases {
+		if got := outputMayBeAbandoned(forDefaultServer(context.Background(), tc.args)); got != tc.want {
+			t.Errorf("%v: %v, want %v", tc.args, got, tc.want)
+		}
+	}
 }

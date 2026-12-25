@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync/atomic"
+	"time"
 )
 
 // muster #545: which multiplexer server the sessions live on.
@@ -321,14 +323,90 @@ func (d *Driver) installServerRoute() {
 				// default server may still: the name set is only as fresh as the last
 				// listing (a restart, a session started by someone else). The failed
 				// call did nothing, so asking the other server is safe.
-				if o2, e2 := d.rawRun(ctx, name, stripped...); e2 == nil {
+				if o2, e2 := d.rawRun(forDefaultServer(ctx, stripped), name, stripped...); e2 == nil {
 					return o2, nil
 				}
 			}
 			return out, err
 		}
-		return d.rawRun(ctx, name, stripped...)
+		return d.rawRun(forDefaultServer(ctx, stripped), name, stripped...)
 	}
+}
+
+// abandonOutputAfter is how long after a read of the default server has been
+// killed, or has ended, its output pipes are waited for.
+const abandonOutputAfter = 500 * time.Millisecond
+
+type abandonOutputKey struct{}
+
+// forDefaultServer marks a command for the default server that only reads, so
+// that the runner gives up on its output rather than wait on the server. A
+// command that changes something is left alone: the same limit also runs after
+// a normal end, and one that had worked could then read as failed (#828).
+func forDefaultServer(ctx context.Context, args []string) context.Context {
+	if !onlyReads(args) {
+		return ctx
+	}
+	return context.WithValue(ctx, abandonOutputKey{}, true)
+}
+
+func outputMayBeAbandoned(ctx context.Context) bool {
+	v, _ := ctx.Value(abandonOutputKey{}).(bool)
+	return v
+}
+
+// onlyReads reports whether every command of one invocation only reads. A
+// command not known here counts as one that changes something.
+func onlyReads(args []string) bool {
+	rest := args[globalFlagLen(args):]
+	for len(rest) > 0 {
+		end := slices.Index(rest, ";")
+		if end < 0 {
+			end = len(rest)
+		}
+		cmd := rest[:end]
+		rest = rest[min(end+1, len(rest)):]
+		if len(cmd) == 0 {
+			continue
+		}
+		switch cmd[0] {
+		case "list-sessions", "list-panes", "list-clients", "has-session":
+		case readCaptureCommand, "display-message":
+			// Without -p these write a buffer or a client's screen.
+			if !slices.Contains(cmd, "-p") {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// defaultReadContext gives a read of the default server at most half of what is
+// left of the call (muster #857), so one that does not answer leaves the rest
+// for the service's own sessions.
+func defaultReadContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if deadline, ok := ctx.Deadline(); ok && serverTagOf(ctx) == tagDefault {
+		return context.WithTimeout(ctx, time.Until(deadline)/2)
+	}
+	return ctx, func() {}
+}
+
+type skipDefaultKey struct{}
+
+var errDefaultNotReadAgain = errors.New("not read again, as the listing just before could not read it")
+
+// withoutDefaultRead makes the listings under ctx report the default server as
+// unread without asking it: for a second read within one pass, where asking
+// again only spends the call's time (muster #857).
+func withoutDefaultRead(ctx context.Context) context.Context {
+	return context.WithValue(ctx, skipDefaultKey{}, true)
+}
+
+func skipsDefaultRead(ctx context.Context) bool {
+	v, _ := ctx.Value(skipDefaultKey{}).(bool)
+	return v
 }
 
 // serverFor names the server a session lives on, for the commands handed to a

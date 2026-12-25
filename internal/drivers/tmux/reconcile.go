@@ -257,6 +257,9 @@ func (d *Driver) Reconcile(ctx context.Context) (Reconciliation, error) {
 	phase = time.Now()
 	for attempt := 0; attempt < 2; attempt++ {
 		ctxB, cancel := d.bounded(ctx)
+		if gap.defaultUnread {
+			ctxB = withoutDefaultRead(ctxB)
+		}
 		rows, rowErr = d.enumerateRows(ctxB, driver.PassReconcile)
 		cancel()
 		if rowErr == nil || ctx.Err() != nil {
@@ -279,8 +282,8 @@ func (d *Driver) Reconcile(ctx context.Context) (Reconciliation, error) {
 	case rowErr != nil:
 		out.ReadErr = rowErr.Error()
 	}
-	if gap.defaultUnread && out.Unread == "" {
-		// The listing missed it and the second read did not.
+	if gap.defaultUnread {
+		// The listing's own words for why: this read did not ask again.
 		out.Unread = live.Sources()[0].Error
 	}
 
@@ -758,6 +761,10 @@ func (d *Driver) noteAssertedName(key, cwd, name, marker string, applied bool, r
 		rec.FirstSeen = now
 	}
 	rec.LastSeen = now
+	// A create starts its session on the service's own server, so it is not one
+	// of the default server's before any listing has said so (muster #857). One
+	// of that name seen there is left to the listing.
+	rec.OwnServer = d.server != "" && !d.def.hasName(key)
 	recs[key] = rec
 	d.saveRecords(recs)
 }

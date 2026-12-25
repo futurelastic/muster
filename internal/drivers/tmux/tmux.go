@@ -1235,7 +1235,15 @@ func runReal(ctx context.Context, name string, args ...string) ([]byte, error) {
 }
 
 func runExec(ctx context.Context, name string, args ...string) ([]byte, error) {
-	out, err := exec.CommandContext(ctx, name, args...).Output()
+	cmd := exec.CommandContext(ctx, name, args...)
+	if outputMayBeAbandoned(ctx) {
+		// muster #857: a server that is stopped keeps the pipe of the client it
+		// was given, and Output would wait for it long after the client was
+		// killed. A client that ends well with the pipe still held answers
+		// exec.ErrWaitDelay: what it wrote may be cut short, so the read failed.
+		cmd.WaitDelay = abandonOutputAfter
+	}
+	out, err := cmd.Output()
 	var exitErr *exec.ExitError
 	if errors.As(err, &exitErr) && len(bytes.TrimSpace(exitErr.Stderr)) > 0 {
 		return out, &stderrExitError{ExitError: exitErr}
@@ -1665,6 +1673,9 @@ func (d *Driver) enumerateWith(ctx context.Context, def driver.PassReason, want 
 	if d.def.drained.Load() {
 		return rows, caps, nil
 	}
+	if skipsDefaultRead(ctx) {
+		return rows, caps, &defaultUnreadError{errDefaultNotReadAgain}
+	}
 	drows, dcaps, derr := d.enumerateServer(withServerTag(ctx, tagDefault), want, reuseIdle, &captured)
 	if derr != nil {
 		// muster #857: the service's own sessions were read, and are returned.
@@ -1768,12 +1779,8 @@ func (d *Driver) enumerateServer(ctx context.Context, want paneSelect, reuseIdle
 	// muster #857: the default server's listing gets at most half of what is
 	// left of the call, so one that does not answer leaves the rest for the
 	// service's own sessions.
-	listCtx := ctx
-	if deadline, ok := ctx.Deadline(); ok && serverTagOf(ctx) == tagDefault {
-		var cancel context.CancelFunc
-		listCtx, cancel = context.WithTimeout(ctx, time.Until(deadline)/2)
-		defer cancel()
-	}
+	listCtx, cancel := defaultReadContext(ctx)
+	defer cancel()
 	out, err := d.run(listCtx, d.bin, args...)
 	listWall := time.Since(listStart)
 	if err != nil {
