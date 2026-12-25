@@ -128,9 +128,6 @@ func (d *Driver) StartAccountLogin(added func(digest string)) (fleet.CredentialL
 				", which would shadow a subscription sign-in"})
 	}
 	if err := d.startSignInSession(ctx, att, addEnv); err != nil {
-		// The multiplexer may have made the session and still answered an error,
-		// and the sweep of leftover sessions runs once per process.
-		d.killSignInSession(ctx, att.name)
 		return abandon(err)
 	}
 	go d.watchSignIn(att)
