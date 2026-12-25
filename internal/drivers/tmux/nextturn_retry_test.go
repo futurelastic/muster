@@ -8,6 +8,7 @@ package tmux
 import (
 	"context"
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -591,6 +592,7 @@ func TestNextTurn_WorksWhileTheDefaultListingFails(t *testing.T) {
 		captures: map[string]string{"%1": idleFixtureFor("legacy")},
 	}
 	var broken atomic.Bool
+	var refusal atomic.Bool
 	r.setMux(func(ctx context.Context, args []string) ([]byte, error, bool) {
 		if len(args) > 2 && args[0] == "-L" {
 			if out, err, handled := r.mux(ctx, args[2:]); handled {
@@ -599,7 +601,10 @@ func TestNextTurn_WorksWhileTheDefaultListingFails(t *testing.T) {
 			out, err := r.f.exec(ctx, "tmux", args[2:]...)
 			return out, err, true
 		}
-		if broken.Load() && (args[0] == "list-panes" || args[0] == "list-sessions") {
+		if (broken.Load() || refusal.Load()) && (args[0] == "list-panes" || args[0] == "list-sessions") {
+			if refusal.Load() {
+				return nil, errors.New("no server running on /tmp/tmux-501/default"), true
+			}
 			return nil, errors.New("server exited unexpectedly"), true
 		}
 		out, err := legacy.exec(ctx, "tmux", args...)
@@ -629,5 +634,25 @@ func TestNextTurn_WorksWhileTheDefaultListingFails(t *testing.T) {
 	}
 	if _, err := r.d.NextTurnPoll(ctx, gone, msg.Instance); !isDefaultUnread(err) {
 		t.Errorf("poll of a session that may be on the unread server: %v", err)
+	}
+
+	// Now the listing refuses the way a default server that has gone away does:
+	// `no server running on <path>`. On macOS that refusal is believed gone
+	// only when the kernel's socket table no longer shows the path; here the
+	// path is still there, so the refusal is unproven and the session stays
+	// unknown, not gone (muster #868).
+	refusal.Store(true)
+	r.d.goos = "darwin"
+	r.d.socketControl = func() (net.Listener, string, func(), error) {
+		return nopListener{"/c0ntrol-868"}, "/c0ntrol-868", nil, nil
+	}
+	r.d.socketTableRun = func(context.Context, string) ([]byte, error) {
+		return []byte("/c0ntrol-868\n/tmp/tmux-501/default\n"), nil
+	}
+	if _, _, err := r.d.NextTurnCheck(ctx, gone); !isDefaultUnread(err) || errors.Is(err, fleet.ErrNoSuchSession) {
+		t.Errorf("check of a session whose server refused: %v", err)
+	}
+	if _, err := r.d.NextTurnPoll(ctx, gone, msg.Instance); !isDefaultUnread(err) {
+		t.Errorf("poll of a session whose server refused: %v", err)
 	}
 }

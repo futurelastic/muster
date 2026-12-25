@@ -166,7 +166,7 @@ func TestAStartCommandReadThatFailsClaimsNothingAndIsNotRemembered(t *testing.T)
 // A confined session on the default server, from before the service had a server
 // of its own, is read from that server.
 func TestAConfinedSessionOnTheDefaultServerIsListedAsConfined(t *testing.T) {
-	e := newSandboxEnv(t, WithServer("muster-x"))
+	e := newSandboxEnv(t, WithServer("muster-x"), liveDeadline())
 	named := &fakeMux{captures: map[string]string{}}
 	e.mux = func(ctx context.Context, args []string) ([]byte, error, bool) {
 		if args[0] == "-L" {

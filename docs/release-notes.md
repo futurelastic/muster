@@ -80,11 +80,15 @@ every entry sits under the release that actually carries it.
   either: they are listed, the source reads `degraded` and `complete` is false,
   and the default server's sessions are left out as unknown, with their saved
   records kept. That holds too for a server that is running but does not answer:
-  reading it is now given up, where it used to block the listing and a restart.
-  That holds while such a server is stopped for a short time; one that stays
-  stopped long enough can come to read as empty, and its sessions are then given
-  up (muster #868). While that lasts a rename is refused, and a new session is
-  not given a name last seen there. **What to do:** upgrade.
+  reading it is now given up, where it used to block the listing and a restart,
+  and that holds however long it stays stopped. A default server is given up only
+  once it is really gone — a missing socket file, or an empty listing — or, on
+  macOS, a refusal the kernel's socket table agrees the path has gone. A server
+  that stays stopped is never read as empty, and its sessions stay unknown, not
+  given up, until it answers again (muster #868). At most eight reads of it wait
+  at once, and a service that stops kills the clients still waiting, so no
+  orphaned client is left behind. While a server is unknown a rename is refused,
+  and a new session is not given a name last seen there. **What to do:** upgrade.
   A machine that reads `unreachable` for this reason recovers on the update; the
   empty server can be left running.
 

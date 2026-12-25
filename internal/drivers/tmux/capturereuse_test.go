@@ -88,6 +88,10 @@ func startReuseRig(t *testing.T, r *reuseRig, opts ...Option) *reuseRig {
 		}),
 		withNonce(func() string { return testNonce }),
 		withClock(func() time.Time { r.mu.Lock(); defer r.mu.Unlock(); return r.now }),
+		// muster #868: reads of the default server honour the call's deadline,
+		// and these fixtures run on a clock fixed in the past, so the deadline
+		// must be kept far ahead of it or every read answers unread at once.
+		liveDeadline(),
 	}, opts...)
 	r.d = New("testbox", all...)
 	return r

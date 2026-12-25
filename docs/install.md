@@ -700,9 +700,14 @@ order of this page and the order of its output are the same.
        reported closed. A rename is refused then, because the new name cannot be
        shown free, and a new session is not given a name last seen there. A send
        or other change already on its way to a server that does not answer can
-       still wait on it. That holds while such a server is stopped for a short
-       time; one that stays stopped long enough can come to read as empty, and
-       its sessions are then given up (muster #868). New sessions go to the
+       still wait on it. That holds however long such a server is stopped: one
+       that stays stopped is never read as empty, and its sessions stay unknown,
+       not given up, until it answers again (muster #868). A default server is
+       given up only once it is really gone — a missing socket file, or an empty
+       listing — or, on macOS, a refusal that the kernel's socket table agrees
+       the path has gone. At most eight reads of the default server wait at once,
+       and a service that stops kills the clients still waiting, so a stopped
+       server accumulates no orphaned client. New sessions go to the
        named server. Until the last old session ends, a bare
        `kill-server` run from inside an *old* session still ends the old ones: they
        were started with the address in their environment, and a restart cannot take

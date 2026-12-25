@@ -1461,16 +1461,10 @@ func main() {
 	case <-time.After(5 * time.Second):
 	}
 
-	// #525: detach the control clients the driver kept for its reads.
-	if cc, ok := localDriver.(interface{ CloseCommandChannel() }); ok {
-		cc.CloseCommandChannel()
-	}
-
-	// #185: closing a module's stdin makes it drop its connections and keep
-	// its on-disk state, so the next start can re-attach.
-	if sm, ok := localDriver.(interface{ StopDeliveryModules() }); ok {
-		sm.StopDeliveryModules()
-	}
+	// #868, then #525, then #185: the local driver's substitute readers and
+	// writers, in the order they must go. A driver without any of these
+	// interfaces is left alone.
+	stopLocalDriver(localDriver)
 
 	// This process spawned an opencode server for each live session (#280);
 	// nothing else will stop them.
@@ -1491,6 +1485,25 @@ func main() {
 	// every subscriber refetches.
 	if err := svc.Close(); err != nil {
 		log.Printf("muster: persisting the exact event cursor on stop: %v — the next start will ask subscribers to resync", err)
+	}
+}
+
+// stopLocalDriver takes down a local driver's substitute readers and writers
+// before the process exits, in the order they must go: the reads of the default
+// server still waiting on a stopped one are refused and their clients killed
+// first (muster #868), then the clients kept for the multiplexer's command
+// channel are detached (#525), and last the delivery modules' stdin is closed
+// so they keep their on-disk state (#185). Anything that does not implement an
+// interface is left alone.
+func stopLocalDriver(localDriver any) {
+	if dr, ok := localDriver.(interface{ StopDefaultReads() }); ok {
+		dr.StopDefaultReads()
+	}
+	if cc, ok := localDriver.(interface{ CloseCommandChannel() }); ok {
+		cc.CloseCommandChannel()
+	}
+	if sm, ok := localDriver.(interface{ StopDeliveryModules() }); ok {
+		sm.StopDeliveryModules()
 	}
 }
 

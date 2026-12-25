@@ -373,6 +373,16 @@ type Driver struct {
 	server string
 	rawRun execFunc
 	def    defaultServerState
+	// defaultReads owns every read of the default server, so a stopped one
+	// cannot fill its accept queue and cannot be mistaken for empty (muster
+	// #868, defaultreads.go). Zero value is ready to use. socketTableRun, when
+	// non-nil, replaces the command that reads the kernel's unix-socket table
+	// (defaultgone.go); tests only.
+	defaultReads   defaultReadGate
+	socketTableRun socketTableRunFunc
+	// socketControl, when non-nil, replaces the control listener the socket
+	// table must be able to name (defaultgone.go); tests only.
+	socketControl socketControlFunc
 	// slice places the multiplexer server this driver starts in the machine's
 	// session slice (sessionslice.go, muster #706). Nil places nothing.
 	slice        *sessionslice.Launcher

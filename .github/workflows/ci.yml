@@ -438,6 +438,25 @@ jobs:
             exit 1
           fi
           grep -F -- '--- PASS: TestCreateMarkLiveRealMultiplexer' "$RUNNER_TEMP/createmark.log"
+      # muster #868: a default server that stays stopped must read as unread,
+      # never empty, however many listings are made and whatever state its accept
+      # queue is in, and its sessions must come back once it answers. The real
+      # tests stop, fill and kill a private default server; the moved ones prove
+      # the listing beside it still works. A skip is not a pass.
+      - name: a stopped default server stays unread
+        env:
+          FLEET_TMUX_INTEGRATION: "1"
+        run: |
+          set -o pipefail
+          go test ./internal/drivers/tmux -run 'TestStoppedDefaultServerStaysUnread|TestFullQueueReadsUnread|TestStaleSocketReadsEmpty|TestStopDefaultReadsEndsWaitingClients|TestStoppedDefaultServerDoesNotBlockTheService|TestSessionsOnTheDefaultServerSurviveTheMove' -count=1 -v -timeout 8m | tee "$RUNNER_TEMP/unread.log"
+          # A skip is not a pass: every one of these must have actually run.
+          if grep -F -- '--- SKIP' "$RUNNER_TEMP/unread.log"; then
+            echo "a #868 default-server test was skipped; it must run against a real multiplexer" >&2
+            exit 1
+          fi
+          for name in TestStoppedDefaultServerStaysUnread TestFullQueueReadsUnread TestStaleSocketReadsEmpty TestStopDefaultReadsEndsWaitingClients TestStoppedDefaultServerDoesNotBlockTheService TestSessionsOnTheDefaultServerSurviveTheMove; do
+            grep -F -- "--- PASS: $name" "$RUNNER_TEMP/unread.log"
+          done
       - name: muster compat --only M-SEND-RO
         run: |
           go build -o "$RUNNER_TEMP/muster" ./cmd/muster

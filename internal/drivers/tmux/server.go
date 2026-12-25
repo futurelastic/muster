@@ -323,13 +323,20 @@ func (d *Driver) installServerRoute() {
 				// default server may still: the name set is only as fresh as the last
 				// listing (a restart, a session started by someone else). The failed
 				// call did nothing, so asking the other server is safe.
-				if o2, e2 := d.rawRun(forDefaultServer(ctx, stripped), name, stripped...); e2 == nil {
+				o2, e2 := d.runDefault(forDefaultServer(ctx, stripped), name, stripped)
+				if e2 == nil {
 					return o2, nil
+				}
+				if isDefaultUnanswered(e2) {
+					// muster #868: a default server that did not answer is unread,
+					// not empty. The named server's "can't find session" says nothing
+					// about it, so the session is unknown, never gone.
+					return nil, &defaultUnreadError{e2}
 				}
 			}
 			return out, err
 		}
-		return d.rawRun(forDefaultServer(ctx, stripped), name, stripped...)
+		return d.runDefault(forDefaultServer(ctx, stripped), name, stripped)
 	}
 }
 

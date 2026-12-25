@@ -3,6 +3,7 @@ package tmux
 import (
 	"context"
 	"errors"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -91,7 +92,12 @@ func (m *twoServerMux) driver(opts ...Option) *Driver {
 		withExec(m.exec),
 		WithServer("muster-x"),
 		withNonce(func() string { return testNonce }),
-		withClock(func() time.Time { return time.Unix(1785760000, 0) }),
+		// muster #868: the reads of the default server now go through a gate
+		// that honours the call's deadline, so the fixture needs a usable one --
+		// else d.bounded hands the gate a deadline already in the past and every
+		// read answers unread at once. liveDeadline keeps that deadline far
+		// ahead while the fixed clock behind it stays in the past.
+		liveDeadline(),
 	}, opts...)
 	return New("testbox", all...)
 }
@@ -207,6 +213,7 @@ func TestHungDefaultListingKeepsOwnSessions(t *testing.T) {
 	m := newTwoServerMux(t)
 	m.defHangs = true
 	d := m.driver()
+	t.Cleanup(d.StopDefaultReads)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
@@ -401,6 +408,7 @@ func TestHungDefaultNamesReadLeavesTime(t *testing.T) {
 	m := newTwoServerMux(t)
 	m.defHangs = true
 	d := m.driver()
+	t.Cleanup(d.StopDefaultReads)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
@@ -510,5 +518,327 @@ func TestOnlyReadsGiveUpOnOutput(t *testing.T) {
 		if got := outputMayBeAbandoned(forDefaultServer(context.Background(), tc.args)); got != tc.want {
 			t.Errorf("%v: %v, want %v", tc.args, got, tc.want)
 		}
+	}
+}
+
+// gateDriver is a driver beside a named server, with a usable deadline and the
+// reads of the default server replaced by the given stand-in. The gate's reads
+// outlive their caller, so they are stopped when the test ends.
+func gateDriver(t *testing.T, opts ...Option) *Driver {
+	t.Helper()
+	all := append([]Option{
+		WithServer("muster-x"),
+		withNonce(func() string { return testNonce }),
+		liveDeadline(),
+	}, opts...)
+	d := New("testbox", all...)
+	t.Cleanup(d.StopDefaultReads)
+	return d
+}
+
+// muster #868: however many reads of a stopped default server are made, in turn
+// or at once, no more than the cap are unfinished at any moment and every caller
+// returns by its own deadline.
+func TestUnansweredReadsAreCapped(t *testing.T) {
+	var mu sync.Mutex
+	cur, worst := 0, 0
+	d := gateDriver(t, withExec(func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		mu.Lock()
+		cur++
+		if cur > worst {
+			worst = cur
+		}
+		mu.Unlock()
+		defer func() {
+			mu.Lock()
+			cur--
+			mu.Unlock()
+		}()
+		// A stopped server: the client waits until the gate closes it.
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}))
+
+	read := func(most time.Duration) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), most)
+		defer cancel()
+		begun := time.Now()
+		_, err := d.readDefault(ctx, "tmux", "list-panes", "-a")
+		if !isDefaultUnanswered(err) {
+			t.Errorf("a read of a stopped server: %v", err)
+		}
+		if took := time.Since(begun); took > most+2*time.Second {
+			t.Errorf("a read took %s with a limit of %s", took.Round(time.Millisecond), most)
+		}
+	}
+	for i := 0; i < 20; i++ {
+		read(20 * time.Millisecond) // in turn
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 128; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			read(60 * time.Millisecond) // at once
+		}()
+	}
+	wg.Wait()
+
+	mu.Lock()
+	top, left := worst, cur
+	mu.Unlock()
+	if top > defaultReadCap {
+		t.Errorf("%d reads were unfinished at once, over the cap of %d", top, defaultReadCap)
+	}
+	if left > defaultReadCap {
+		t.Errorf("%d reads are still unfinished, over the cap of %d", left, defaultReadCap)
+	}
+	if got := d.defaultReads.inflightCount(); got > defaultReadCap {
+		t.Errorf("%d reads are in flight, over the cap of %d", got, defaultReadCap)
+	}
+}
+
+// muster #868: a default server that answers slowly is not a stopped one. Every
+// read of it gets its answer.
+func TestSlowDefaultServerIsNotUnread(t *testing.T) {
+	var mu sync.Mutex
+	calls := 0
+	d := gateDriver(t, withExec(func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		select {
+		case <-time.After(30 * time.Millisecond):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		mu.Lock()
+		calls++
+		mu.Unlock()
+		return []byte("ok"), nil
+	}))
+
+	const n = 20
+	var wg sync.WaitGroup
+	outs := make([][]byte, n)
+	errs := make([]error, n)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			outs[i], errs[i] = d.readDefault(ctx, "tmux", "list-panes", "-a")
+		}(i)
+	}
+	wg.Wait()
+	for i := 0; i < n; i++ {
+		if errs[i] != nil || string(outs[i]) != "ok" {
+			t.Errorf("read %d of a slow but healthy server: %q %v", i, outs[i], errs[i])
+		}
+	}
+	if got := d.defaultReads.inflightCount(); got != 0 {
+		t.Errorf("%d reads are left in flight of a server that answered", got)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if calls != n {
+		t.Errorf("the server was read %d times, want %d", calls, n)
+	}
+}
+
+// muster #868: once a caller has left, its read is held and the gate degrades;
+// when that read finally answers, the answer is discarded and the gate reopens.
+func TestLateAnswerReopensTheGate(t *testing.T) {
+	var mu sync.Mutex
+	now := time.Unix(1785760000, 0)
+	calls := 0
+	first := make(chan struct{})
+	d := gateDriver(t,
+		withClock(func() time.Time { mu.Lock(); defer mu.Unlock(); return now }),
+		withExec(func(ctx context.Context, name string, args ...string) ([]byte, error) {
+			mu.Lock()
+			calls++
+			n := calls
+			mu.Unlock()
+			if n == 1 {
+				<-first // held until the caller has left
+				return []byte("late"), nil
+			}
+			return []byte("ok"), nil
+		}))
+
+	// The caller leaves while the read is still in flight.
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	_, err := d.readDefault(ctx, "tmux", "list-panes", "-a")
+	cancel()
+	if !isDefaultUnanswered(err) {
+		t.Fatalf("a read whose caller left: %v", err)
+	}
+
+	// The abandoned read is old now: new reads refuse at once, starting no
+	// client.
+	mu.Lock()
+	now = now.Add(2 * time.Second)
+	mu.Unlock()
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 2*time.Second)
+	_, err = d.readDefault(ctx2, "tmux", "list-panes", "-a")
+	cancel2()
+	if !isDefaultUnanswered(err) {
+		t.Fatalf("an abandoned read did not degrade the gate: %v", err)
+	}
+	mu.Lock()
+	got := calls
+	mu.Unlock()
+	if got != 1 {
+		t.Fatalf("a degraded gate started a client: %d calls", got)
+	}
+
+	// The late answer arrives: it is discarded, and the next read asks afresh.
+	close(first)
+	if !cmdWaitFor(2*time.Second, func() bool { return d.defaultReads.inflightCount() == 0 }) {
+		t.Fatal("the late read never left")
+	}
+	ctx3, cancel3 := context.WithTimeout(context.Background(), 2*time.Second)
+	out, err := d.readDefault(ctx3, "tmux", "list-panes", "-a")
+	cancel3()
+	if err != nil || string(out) != "ok" {
+		t.Fatalf("the gate did not reopen: %q %v", out, err)
+	}
+}
+
+// muster #868: a caller that cancels does not take the gate with it. The next
+// read is served.
+func TestCancelledCallerDoesNotBlockReads(t *testing.T) {
+	var mu sync.Mutex
+	now := time.Unix(1785760000, 0)
+	d := gateDriver(t,
+		withClock(func() time.Time { mu.Lock(); defer mu.Unlock(); return now }),
+		withExec(func(ctx context.Context, name string, args ...string) ([]byte, error) {
+			select {
+			case <-time.After(40 * time.Millisecond):
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			return []byte("ok"), nil
+		}))
+
+	gone, cancel := context.WithCancel(context.Background())
+	answered := make(chan error, 1)
+	go func() {
+		_, err := d.readDefault(gone, "tmux", "list-panes", "-a")
+		answered <- err
+	}()
+	time.Sleep(10 * time.Millisecond)
+	cancel()
+	if err := <-answered; !isDefaultUnanswered(err) {
+		t.Fatalf("a cancelled call: %v", err)
+	}
+
+	ctx, cancel2 := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel2()
+	out, err := d.readDefault(ctx, "tmux", "list-panes", "-a")
+	if err != nil || string(out) != "ok" {
+		t.Fatalf("a read after a cancelled one: %q %v", out, err)
+	}
+}
+
+// nopListener is a net.Listener the socket-table test uses as the control: only
+// its path is read.
+type nopListener struct{ path string }
+
+func (l nopListener) Accept() (net.Conn, error) { return nil, errors.New("nop") }
+func (l nopListener) Close() error              { return nil }
+func (l nopListener) Addr() net.Addr            { return &net.UnixAddr{Name: l.path, Net: "unix"} }
+
+// muster #868: a `no server running on <path>` refusal is believed only with
+// evidence the server is gone. On macOS that evidence is the kernel's socket
+// table no longer naming the path, and only when the same table shows a
+// listener the check opened itself. On other platforms the refusal is believed.
+func TestRefusalNeedsEvidence(t *testing.T) {
+	const server = "/tmp/tmux-501/default"
+	refusal := exitError(t, "no server running on "+server)
+
+	// The table names $C where the check's own control listener is, and $S
+	// where the server's path is. A $C-less table is one that cannot be trusted.
+	rule := func(says string, fails bool) socketTableRunFunc {
+		return func(ctx context.Context, control string) ([]byte, error) {
+			if fails {
+				return nil, errors.New("netstat: not found")
+			}
+			t := strings.ReplaceAll(says, "$C", control)
+			return []byte(strings.ReplaceAll(t, "$S", server)), nil
+		}
+	}
+	// The real control listener is a unix socket, whose path is capped near 104
+	// bytes; a long TMPDIR would make binding it fail and hide this logic. Stand
+	// in for it with a listener whose path the stub can name.
+	const control = "/c0ntrol-868"
+
+	cases := []struct {
+		name     string
+		goos     string
+		says     string
+		fails    bool
+		wantGone bool
+	}{
+		{"macOS, the path is still bound", "darwin", "$C\n$S\n", false, false},
+		{"macOS, the path is gone", "darwin", "$C\n", false, true},
+		{"macOS, the control is missing", "darwin", "$S\n", false, false},
+		{"macOS, the table cannot be read", "darwin", "", true, false},
+		{"Linux, the refusal is believed", "linux", "", true, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			d := New("testbox", WithServer("muster-x"), withGOOS(tc.goos))
+			d.socketControl = func() (net.Listener, string, func(), error) {
+				return nopListener{control}, control, nil, nil
+			}
+			d.socketTableRun = rule(tc.says, tc.fails)
+			ctx := context.Background()
+			if got := d.defaultServerGone(ctx, server); got != tc.wantGone {
+				t.Errorf("gone = %v, want %v", got, tc.wantGone)
+			}
+			_, err := d.judgeDefaultAnswer(ctx, defaultAnswer{err: refusal})
+			if tc.wantGone {
+				if err == nil || isDefaultUnanswered(err) {
+					t.Errorf("a proven-gone refusal was not kept: %v", err)
+				}
+				return
+			}
+			if !isDefaultUnanswered(err) {
+				t.Errorf("an unproven refusal was believed: %v", err)
+			}
+		})
+	}
+}
+
+// muster #868: a read by name that the named server does not hold falls through
+// to the default server (server.go). When that read does not answer, the session
+// is unknown, not "no such session" -- the fallback site reports it unread.
+func TestFallbackReportsUnread(t *testing.T) {
+	m := newTwoServerMux(t)
+	d := m.driver()
+	t.Cleanup(d.StopDefaultReads)
+
+	// The default server refuses with `no server running on <path>`, the
+	// ambiguous refusal. On macOS it is believed gone only if the kernel's
+	// socket table no longer shows the path; here the path is present, so the
+	// refusal is unproven and the read is unread.
+	d.goos = "darwin"
+	d.socketControl = func() (net.Listener, string, func(), error) {
+		return nopListener{"/c0ntrol-868"}, "/c0ntrol-868", nil, nil
+	}
+	d.socketTableRun = func(context.Context, string) ([]byte, error) {
+		return []byte("/c0ntrol-868\n/tmp/tmux-501/default\n"), nil
+	}
+	m.say("no server running on /tmp/tmux-501/default")
+
+	// A read by name: the named server has no such session, so the driver asks
+	// the default server, whose refusal is not proven.
+	_, err := d.run(context.Background(), d.bin, "list-panes", "-t", "=legacy", "-F", "#{session_name}")
+	if !isDefaultUnread(err) {
+		t.Fatalf("a read by name of a session on an unread server: %v", err)
+	}
+	if errors.Is(err, fleet.ErrNoSuchSession) {
+		t.Errorf("an unread server's session reads as no such session: %v", err)
 	}
 }

@@ -95,6 +95,27 @@ jobs:
         run: go test -race ./internal/drivers/tmux -run '^(TestSubscribe(EmitsRecordEventFromTheWatch|ServesTheWatch|CoalescesRecordGrowth|AddsNoWatch|FallsBackToThePassWhenTheWatch|RewatchesARecord|RetriesTheWatch|LogsAFailedWatch|ForgetsAFailedWatch)|TestWatchHub|TestRecordWatcher)' -count=1 -v
         env:
           MUSTER_TMUX_WATCH_REQUIRE: "1"
+      # muster #868: on macOS a full accept queue refuses a connect, so a
+      # `no server running on <path>` refusal is believed gone only if the
+      # kernel's unix-socket table no longer shows the path. No Linux job can
+      # run that branch, so it is measured here, against a real multiplexer: a
+      # stopped server with a full queue stays unread, a killed one whose socket
+      # file is left behind drains. A skip is not a pass.
+      - name: a default server that stays stopped (socket table)
+        run: |
+          set -o pipefail
+          command -v tmux >/dev/null || brew install tmux
+          tmux -V
+          echo "unix sockets in the kernel's table: $(/usr/sbin/netstat -an -f unix | grep -c / || true)"
+          FLEET_TMUX_INTEGRATION=1 go test ./internal/drivers/tmux -run 'TestStoppedDefaultServerStaysUnread|TestFullQueueReadsUnread|TestStaleSocketReadsEmpty|TestStopDefaultReadsEndsWaitingClients' -count=1 -v -timeout 8m | tee "$RUNNER_TEMP/unread-macos.log"
+          # A skip is not a pass: every one of these must have actually run.
+          if grep -F -- '--- SKIP' "$RUNNER_TEMP/unread-macos.log"; then
+            echo "a #868 default-server test was skipped; it must run against a real multiplexer" >&2
+            exit 1
+          fi
+          for name in TestStoppedDefaultServerStaysUnread TestFullQueueReadsUnread TestStaleSocketReadsEmpty TestStopDefaultReadsEndsWaitingClients; do
+            grep -F -- "--- PASS: $name" "$RUNNER_TEMP/unread-macos.log"
+          done
       # muster #749: a withdrawn waiting message is never taken. An unlink and a
       # rename of one file can both succeed here and not on Linux, so only this
       # job can see a withdrawal that loses to a take. Repeated, because one run
