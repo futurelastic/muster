@@ -101,7 +101,7 @@ func (d *Driver) recentExit(id string) (fleet.SessionExit, bool) {
 // during it. The receipt says exactly that and nothing about whether the text
 // was read.
 func (d *Driver) endedReceipt(ctx context.Context, ref fleet.SessionRef) (fleet.DeliveryReceipt, bool) {
-	rows, err := d.enumerateRows(ctx, driver.PassSend)
+	rows, err := d.enumerateRowsOf(ctx, driver.PassSend, ref.ID)
 	if err != nil {
 		return fleet.DeliveryReceipt{}, false
 	}

@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -578,4 +579,55 @@ func TestNextTurn_ASecondRunUnderTheKeyIsNotGivenTheFirstRunsMessage(t *testing.
 			t.Errorf("the first run is still polled as there: %v", err)
 		}
 	})
+}
+
+// A message that waits on a session of the service's own is still taken and
+// followed while the default server cannot be listed (muster #857). A session
+// that is not on the service's own server stays unknown, not gone.
+func TestNextTurn_WorksWhileTheDefaultListingFails(t *testing.T) {
+	r := newRetryEnv(t, WithNextTurnHook(testHookExe), WithServer("muster-x"))
+	legacy := &fakeMux{
+		sessions: []fakeSession{{name: "legacy", paneID: "%1", cwd: "/work/legacy", pid: 300, created: 1785600002, title: "2_1_220"}},
+		captures: map[string]string{"%1": idleFixtureFor("legacy")},
+	}
+	var broken atomic.Bool
+	r.setMux(func(ctx context.Context, args []string) ([]byte, error, bool) {
+		if len(args) > 2 && args[0] == "-L" {
+			if out, err, handled := r.mux(ctx, args[2:]); handled {
+				return out, err, true
+			}
+			out, err := r.f.exec(ctx, "tmux", args[2:]...)
+			return out, err, true
+		}
+		if broken.Load() && (args[0] == "list-panes" || args[0] == "list-sessions") {
+			return nil, errors.New("server exited unexpectedly"), true
+		}
+		out, err := legacy.exec(ctx, "tmux", args...)
+		return out, err, true
+	})
+	if _, err := r.create("k", plainSpec(r, "gamma")); err != nil {
+		t.Fatal(err)
+	}
+	dir := hookDirOf(t, r.startArgs(0))
+	broken.Store(true)
+
+	takesAWaitingMessage(t, r, r.startArgs(0), "gamma")
+	ctx := context.Background()
+	ref := fleet.SessionRef{ID: "gamma"}
+	msg := driver.NextTurnMessage{ID: "m1", Seq: 1, Text: "hello", Instance: instanceIn(t, dir),
+		ExpiresAt: fleet.Timestamp(time.Now().Add(time.Hour))}
+	if err := r.d.StageNextTurn(ctx, ref, msg); err != nil {
+		t.Fatalf("stage: %v", err)
+	}
+	if _, err := r.d.NextTurnPoll(ctx, ref, msg.Instance); err != nil {
+		t.Errorf("poll of the service's own session: %v", err)
+	}
+
+	gone := fleet.SessionRef{ID: "legacy"}
+	if _, _, err := r.d.NextTurnCheck(ctx, gone); !isDefaultUnread(err) || errors.Is(err, fleet.ErrNoSuchSession) {
+		t.Errorf("check of a session that may be on the unread server: %v", err)
+	}
+	if _, err := r.d.NextTurnPoll(ctx, gone, msg.Instance); !isDefaultUnread(err) {
+		t.Errorf("poll of a session that may be on the unread server: %v", err)
+	}
 }

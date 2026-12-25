@@ -55,7 +55,7 @@ func (d *Driver) newSession(ctx context.Context, name string, args []string) ([]
 	_, has := d.run(ctx, d.bin, "has-session", "-t", "="+name)
 	// After a refusal there is usually no server at all, which the multiplexer
 	// says in other words than "no such session".
-	if ctx.Err() == nil && has != nil && (noServerRunning(has) || namesNoSuchSession(has)) {
+	if ctx.Err() == nil && has != nil && (noSessionsListed(has) || namesNoSuchSession(has)) {
 		return d.run(ctx, d.bin, args...)
 	}
 	return out, fmt.Errorf("%w: %w", errStartUnsure, err)

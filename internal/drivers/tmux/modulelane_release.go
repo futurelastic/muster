@@ -118,7 +118,7 @@ type laneLocation struct {
 func (d *Driver) laneLocate(ctx context.Context, ref fleet.SessionRef) (l laneLocation) {
 	ctx, cancel := context.WithTimeout(ctx, laneSourceBound)
 	defer cancel()
-	rows, err := d.enumerateRows(ctx, driver.PassLane)
+	rows, err := d.enumerateRowsOf(ctx, driver.PassLane, ref.ID)
 	if err != nil {
 		return l
 	}

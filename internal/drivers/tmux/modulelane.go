@@ -927,19 +927,21 @@ func (h *moduleHost) launched(id string) {
 }
 
 // panePID finds the session's pane process. found=false with ok=true means the
-// multiplexer answered and the session is not there.
+// multiplexer answered and the session is not there. While the default server
+// cannot be listed the rows are still returned, with ok=false: what is in them
+// is there, and what is not may be on the unread server (muster #857).
 func (h *moduleHost) paneRows(ctx context.Context) (map[string]paneRow, bool) {
 	ctx, cancel := h.d.bounded(ctx)
 	defer cancel()
 	rows, err := h.d.enumerateRows(ctx, driver.PassLane)
-	if err != nil {
+	if err != nil && !isDefaultUnread(err) {
 		return nil, false
 	}
 	out := make(map[string]paneRow, len(rows))
 	for _, r := range rows {
 		out[r.session] = r
 	}
-	return out, true
+	return out, err == nil
 }
 
 // attachPoll runs the attach for a fresh session: repeat while the module says

@@ -560,7 +560,9 @@ func (d *Driver) Subscribe(ctx context.Context, req fleet.Request, filter driver
 	listCtx, cancelList := d.bounded(ctx)
 	rows, err := d.enumerateRows(listCtx, driver.PassStream)
 	cancelList()
-	if err != nil {
+	// muster #857: an unread default server does not stop a subscription to the
+	// sessions that were listed.
+	if err != nil && !(isDefaultUnread(err) && len(rows) > 0) {
 		return nil, fmt.Errorf("subscribe: enumerating: %w", err)
 	}
 	if len(rows) == 0 {
@@ -786,7 +788,7 @@ func (s *eventStream) reattachLifecycle(ctx context.Context) (ctlConn, error) {
 		listCtx, cancel := s.d.bounded(ctx)
 		rows, err := s.d.enumerateRows(listCtx, driver.PassStream)
 		cancel()
-		if err == nil {
+		if err == nil || isDefaultUnread(err) {
 			for _, r := range rows {
 				if conn, derr := s.d.dial(s.d.dialCtx(ctx, r.session), s.d.bin, r.session); derr == nil {
 					return conn, nil
@@ -1083,6 +1085,7 @@ func (s *eventStream) run(ctx context.Context, trigger <-chan struct{}, known ma
 		var resC <-chan listing
 		var cur fleet.Collection[fleet.Session]
 		var err error
+		var gap listGap
 		var listCost time.Duration
 	waiting:
 		for {
@@ -1098,7 +1101,7 @@ func (s *eventStream) run(ctx context.Context, trigger <-chan struct{}, known ma
 				drain(trigger)
 				resC = s.startListing(ctx)
 			case r := <-resC:
-				cur, err, listCost = r.cur, r.err, r.cost
+				cur, gap, err, listCost = r.cur, r.gap, r.err, r.cost
 				break waiting
 			case <-watchChannel():
 				takeWatchPaths()
@@ -1126,8 +1129,13 @@ func (s *eventStream) run(ctx context.Context, trigger <-chan struct{}, known ma
 					})
 				}
 			}
-			rearm()
-			continue
+			// muster #857: a gap that is only the unread default server is
+			// still diffed, so the service's own sessions keep reporting; the
+			// default server's are held below.
+			if !gap.onlyDefaultUnread() {
+				rearm()
+				continue
+			}
 		}
 
 		// The account's own state, before the per-session diff. A supervisor
@@ -1256,6 +1264,11 @@ func (s *eventStream) run(ctx context.Context, trigger <-chan struct{}, known ma
 			if seen[id] {
 				continue
 			}
+			// muster #857: a session of a server that was not read is unknown,
+			// not gone.
+			if gap.defaultUnread && s.d.def.hasName(id) {
+				continue
+			}
 			s.emit(ctx, fleet.Event{
 				Machine: s.d.machine,
 				Kind:    fleet.EventSessionClosed,
@@ -1291,6 +1304,7 @@ func (s *eventStream) run(ctx context.Context, trigger <-chan struct{}, known ma
 // does not inflate it.
 type listing struct {
 	cur  fleet.Collection[fleet.Session]
+	gap  listGap
 	err  error
 	cost time.Duration
 }
@@ -1303,8 +1317,8 @@ func (s *eventStream) startListing(ctx context.Context) <-chan listing {
 	resC := make(chan listing, 1)
 	go func() {
 		start := time.Now()
-		cur, err := s.d.List(ctx, s.req, driver.ListFilter{CwdPrefix: s.filter.CwdPrefix, RecordMaxAge: streamRecordMaxAge})
-		resC <- listing{cur: cur, err: err, cost: time.Since(start)}
+		cur, gap, err := s.d.list(ctx, s.req, driver.ListFilter{CwdPrefix: s.filter.CwdPrefix, RecordMaxAge: streamRecordMaxAge})
+		resC <- listing{cur: cur, gap: gap, err: err, cost: time.Since(start)}
 	}()
 	return resC
 }

@@ -101,7 +101,7 @@ func (d *Driver) ResolveProcessIdentity(ctx context.Context, ref fleet.SessionRe
 	ctx, cancel := d.bounded(ctx)
 	defer cancel()
 
-	rows, err := d.enumerateRows(ctx, driver.PassProbe)
+	rows, err := d.enumerateRowsOf(ctx, driver.PassProbe, ref.ID)
 	if err != nil {
 		return ProcessIdentity{}, fmt.Errorf("resolving process identity for %q: %w", ref.ID, err)
 	}

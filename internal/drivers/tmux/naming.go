@@ -234,27 +234,51 @@ func numberedName(name string, n int) string {
 // which is an answer.
 func (d *Driver) liveNames(ctx context.Context) (names map[string]bool, listed bool) {
 	names, listed = map[string]bool{}, true
-	read := func(ctx context.Context) {
+	read := func(ctx context.Context) bool {
+		ctx, cancel := defaultReadContext(ctx)
+		defer cancel()
 		out, err := d.run(ctx, d.bin, "list-sessions", "-F", "#{session_name}")
 		if err != nil {
-			if !noServerRunning(err) {
+			if !noSessionsListed(err) {
 				listed = false
+				return false
 			}
-			return
+			return true
 		}
 		for _, line := range strings.Split(string(out), "\n") {
 			if line = strings.TrimSpace(line); line != "" {
 				names[line] = true
 			}
 		}
+		return true
 	}
 	read(ctx)
 	if d.server != "" && !d.def.drained.Load() {
 		// muster #545: a name held on the default server is taken too, or a new
 		// session could share it and one name would route to two servers.
-		read(withServerTag(ctx, tagDefault))
+		if !read(withServerTag(ctx, tagDefault)) {
+			d.addDefaultNamesLastSeen(names)
+		}
 	}
 	return names, listed
+}
+
+// addDefaultNamesLastSeen keeps taken the names the default server was last
+// seen holding, when it cannot be asked (muster #857): a new session under one
+// of them would be one name on two servers, and a command by name would then
+// reach the old one. After a restart only the saved records remember them: those
+// not known to be on the service's own server.
+func (d *Driver) addDefaultNamesLastSeen(names map[string]bool) {
+	if seen := d.def.names.Load(); seen != nil {
+		for name := range *seen {
+			names[name] = true
+		}
+	}
+	for name, rec := range d.loadRecords() {
+		if !rec.OwnServer {
+			names[name] = true
+		}
+	}
 }
 
 // maxNameAttempts bounds the collision search. A machine with this many

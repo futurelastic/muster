@@ -4,15 +4,20 @@ package tmux
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/driver"
+	"github.com/futurelastic/muster/internal/state"
 )
 
 // serverRig is a private multiplexer machine: its own socket directory, so its
@@ -260,5 +265,189 @@ func TestSessionsOnTheDefaultServerSurviveTheMove(t *testing.T) {
 	}
 	if !d.def.drained.Load() {
 		t.Fatal("the default server was empty and was not given up")
+	}
+}
+
+// muster #857: a service restarted while an empty server runs on the default
+// socket still lists, reads and writes to its own sessions.
+func TestRestartBesideARunningEmptyDefaultServer(t *testing.T) {
+	r := newServerRig(t)
+	// A default server that stays up with no session.
+	for _, args := range [][]string{
+		{"new-session", "-d", "-s", "seed", "exec cat"},
+		{"set-option", "-s", "exit-empty", "off"},
+		{"kill-session", "-t", "=seed"},
+	} {
+		if o, err := r.mux(args...); err != nil {
+			t.Skipf("could not leave an empty default server running: %v: %v %s", args, err, o)
+		}
+	}
+	// What this multiplexer version answers there, for the log.
+	for _, cmd := range []string{"list-panes", "list-sessions"} {
+		o, err := r.mux(cmd, "-a")
+		if cmd == "list-sessions" {
+			o, err = r.mux(cmd)
+		}
+		t.Logf("empty server, %s: err=%v %q", cmd, err, strings.TrimSpace(o))
+	}
+	version, _ := r.mux("-V")
+	t.Logf("multiplexer: %s", strings.TrimSpace(version))
+
+	start := func() *Driver {
+		return New("testbox", WithBinary(r.wrapper), WithServer(r.name),
+			WithCommandBuilder(func(fleet.SessionSpec, string) []string { return []string{"sh", "-c", "exec cat"} }))
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	ref, err := start().Create(ctx, testCaller, "u1", fleet.SessionSpec{Name: "kept", Cwd: fleet.AbsolutePath(t.TempDir())})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+
+	d := start() // the restart
+	got, err := d.List(ctx, testCaller, driver.ListFilter{})
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	if len(got.Items()) != 1 || got.Items()[0].ID != ref.ID || !got.Complete() {
+		t.Fatalf("listed %+v, sources %+v", got.Items(), got.Sources())
+	}
+	if _, err := d.State(ctx, testCaller, ref.SessionRef); err != nil {
+		t.Errorf("state by id: %v", err)
+	}
+	if _, err := d.run(ctx, d.bin, "send-keys", "-t", ref.ID, "-l", "marker857"); err != nil {
+		t.Errorf("send by id: %v", err)
+	}
+	if _, err := d.serverStartCommands(ctx, tagDefault); err != nil {
+		t.Errorf("start commands of the empty server: %v", err)
+	}
+}
+
+// The client of a stopped server leaves its output pipe with that server. A
+// read gives up on the pipe once its own time is over; this needs no
+// multiplexer: a child that keeps the pipe stands for the server.
+func TestAbandonedReadDoesNotWaitForAHeldPipe(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err := runExec(forDefaultServer(ctx, []string{"list-sessions"}), "sh", "-c", "sleep 5 & wait")
+	if err == nil {
+		t.Error("a read that was killed read as done")
+	}
+	if took := time.Since(start); took > 3*time.Second {
+		t.Errorf("the read took %s", took)
+	}
+
+	// Ended well, with the pipe still held: the answer may be cut short.
+	start = time.Now()
+	_, err = runExec(forDefaultServer(context.Background(), []string{"list-sessions"}), "sh", "-c", "sleep 5 & echo x")
+	if !errors.Is(err, exec.ErrWaitDelay) {
+		t.Errorf("err = %v, want exec.ErrWaitDelay", err)
+	}
+	if took := time.Since(start); took > 3*time.Second {
+		t.Errorf("the read took %s", took)
+	}
+}
+
+// A default server that is running and answers nothing (#857): its process is
+// stopped, so a client connects and waits. Listing, reconcile and create must
+// come back in their own time with the service's sessions, and a new session
+// must not take the name of one that lives there.
+func TestStoppedDefaultServerDoesNotBlockTheService(t *testing.T) {
+	r := newServerRig(t)
+	if o, err := r.mux("new-session", "-d", "-s", "old1", "exec cat"); err != nil {
+		t.Fatalf("default server: %v %s", err, o)
+	}
+	o, err := r.mux("display-message", "-p", "#{pid} #{socket_path}")
+	if err != nil {
+		t.Fatalf("%v %s", err, o)
+	}
+	f := strings.Fields(o)
+	pid, _ := strconv.Atoi(f[0])
+	if pid < 2 || !strings.Contains(f[1], "fl-srv-") {
+		t.Fatalf("not the private server: %q", o)
+	}
+	resume := func() { _ = syscall.Kill(pid, syscall.SIGCONT) }
+	// Registered after the rig's cleanup, so it runs before it: ending a
+	// stopped server would hang.
+	t.Cleanup(resume)
+
+	st, err := state.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const limit = 4 * time.Second
+	start := func() *Driver {
+		return New("testbox", WithBinary(r.wrapper), WithServer(r.name), WithState(st), WithDeadline(limit),
+			WithCommandBuilder(func(fleet.SessionSpec, string) []string { return []string{"sh", "-c", "exec cat"} }))
+	}
+	ctx := context.Background()
+	create := func(d *Driver, key, name string) fleet.Session {
+		t.Helper()
+		s, err := d.Create(ctx, testCaller, key, fleet.SessionSpec{Name: name, Cwd: fleet.AbsolutePath(t.TempDir())})
+		if err != nil {
+			t.Fatalf("create %s: %v", name, err)
+		}
+		return s
+	}
+	before := start()
+	create(before, "k1", "own1")
+	if ids, src := listedIDs(t, before); !slices.Equal(ids, []string{"old1", "own1"}) {
+		t.Fatalf("before: %v %+v", ids, src)
+	}
+
+	if err := syscall.Kill(pid, syscall.SIGSTOP); err != nil {
+		t.Fatal(err)
+	}
+	watchdog := time.AfterFunc(60*time.Second, resume) // so this test always ends
+	defer watchdog.Stop()
+
+	within := func(what string, most time.Duration, run func()) {
+		t.Helper()
+		begun := time.Now()
+		run()
+		took := time.Since(begun)
+		t.Logf("%s took %s", what, took.Round(100*time.Millisecond))
+		if took > most {
+			t.Errorf("%s took %s with a limit of %s on each call", what, took.Round(100*time.Millisecond), limit)
+		}
+	}
+	d := start() // the restart
+	d.BeginReconcile()
+	within("reconcile", limit+2*time.Second, func() {
+		got, err := d.Reconcile(ctx)
+		if err != nil || got.Unread == "" || len(got.Vanished) != 0 || len(got.Adopted) != 1 {
+			t.Errorf("reconcile = %v err=%v", got, err)
+		}
+	})
+	within("list", limit+2*time.Second, func() {
+		ids, src := listedIDs(t, d)
+		if !slices.Equal(ids, []string{"own1"}) || src.Status != fleet.SourceDegraded {
+			t.Errorf("listed %v %+v", ids, src)
+		}
+	})
+	within("create, list and close", 2*limit+2*time.Second, func() {
+		s := create(d, "k2", "old1")
+		if s.ID == "old1" {
+			t.Error("the new session took the name of one on the unread server")
+		}
+		col, err := d.List(ctx, testCaller, driver.ListFilter{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := testCaller
+		for _, x := range col.Items() {
+			if x.ID == s.ID {
+				req.Expect.StartedAt = x.StartedAt
+			}
+		}
+		if _, err := d.Close(ctx, req, s.SessionRef); err != nil {
+			t.Errorf("close %s: %v", s.ID, err)
+		}
+	})
+
+	resume()
+	if ids, src := listedIDs(t, d); !slices.Equal(ids, []string{"old1", "own1"}) || src.Status != fleet.SourceOK {
+		t.Errorf("after: %v %+v", ids, src)
 	}
 }
