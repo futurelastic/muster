@@ -75,6 +75,13 @@ type sessionRecord struct {
 	// as "cannot corroborate", never as a match against another blank one.
 	Pane string `json:"pane,omitempty"`
 
+	// OwnServer says a listing saw this session on the server this service runs
+	// its sessions on (muster #857). False is "not known", which includes every
+	// default-server session and every record from before the field: while the
+	// default server cannot be listed, only a record with it true may be judged
+	// gone by its absence.
+	OwnServer bool `json:"ownServer,omitempty"`
+
 	// Name is the name THIS DRIVER last asserted for this session — set at
 	// Create and at Rename, never re-derived from a read. The map key this
 	// record sits under is whatever the runtime carried at the last read;
@@ -146,6 +153,10 @@ type Reconciliation struct {
 	// carried on the result because this driver has no logger of its own; the
 	// startup line that prints the result is what surfaces it.
 	ReadErr string
+	// Unread is why the default server was not listed, empty when every server
+	// was. Its sessions were not judged: their records stay, and none of them is
+	// in Vanished (muster #857).
+	Unread string
 	// Took is how long the whole pass took, and Phases says where it went: one
 	// `phase.<name>=<ms>` token per step, in the order they finished, the listing's
 	// own steps (`phase.list.*`) among them. Carried on the result for the same
@@ -211,7 +222,7 @@ func (d *Driver) Reconcile(ctx context.Context) (Reconciliation, error) {
 	driver.NotePhase(ctx, "records", phase)
 
 	phase = time.Now()
-	live, err := d.List(ctx, fleet.SystemRequest(), driver.ListFilter{})
+	live, gap, err := d.list(ctx, fleet.SystemRequest(), driver.ListFilter{})
 	driver.NotePhase(ctx, "list", phase)
 	if err != nil {
 		return Reconciliation{}, err
@@ -256,13 +267,21 @@ func (d *Driver) Reconcile(ctx context.Context) (Reconciliation, error) {
 	phase = time.Now()
 	created := map[string]time.Time{}
 	cwds := map[string]string{}
-	if rowErr == nil {
+	if rowErr == nil || isDefaultUnread(rowErr) {
 		for _, r := range rows {
 			created[r.session] = r.created
 			cwds[r.session] = r.cwd
 		}
-	} else {
+	}
+	switch {
+	case isDefaultUnread(rowErr):
+		out.Unread = rowErr.Error()
+	case rowErr != nil:
 		out.ReadErr = rowErr.Error()
+	}
+	if gap.defaultUnread && out.Unread == "" {
+		// The listing missed it and the second read did not.
+		out.Unread = live.Sources()[0].Error
 	}
 
 	for _, s := range live.Items() {
@@ -326,6 +345,12 @@ func (d *Driver) Reconcile(ctx context.Context) (Reconciliation, error) {
 		if _, still := seen[id]; still {
 			continue
 		}
+		// muster #857: it may be on the server that was not listed, so it is
+		// unknown, not gone, and its record stays.
+		if gap.defaultUnread && !rec.OwnServer {
+			seen[id] = rec
+			continue
+		}
 		out.Vanished = append(out.Vanished, vanishedSession(d.machine, id, rec,
 			"present at "+rec.LastSeen.Format(time.RFC3339)+", absent now"))
 	}
@@ -373,13 +398,15 @@ func (d *Driver) saveRecords(recs map[string]sessionRecord) {
 // prior is the caller's own already-loaded snapshot (List loads it once, for
 // this and for identityDrift both — muster #96/#97 — rather than
 // reading the store twice per listing).
-func (d *Driver) noteSessionSet(rows []paneRow, prior map[string]sessionRecord) {
+// partial says the default server was not listed (muster #857): a record absent
+// from rows is kept unless its session is known to be on the service's own.
+func (d *Driver) noteSessionSet(rows []paneRow, prior map[string]sessionRecord, partial bool) {
 	if d.store == nil {
 		return
 	}
 	now := d.now()
 	next := make(map[string]sessionRecord, len(rows))
-	changed := len(prior) != len(rows)
+	changed := false
 	// Indexed once, for the case below where a row's own key carries no
 	// record: the record for its RUN may still exist, filed under a
 	// different key (muster #97 — a rename, or the runtime undoing
@@ -424,8 +451,27 @@ func (d *Driver) noteSessionSet(rows []paneRow, prior map[string]sessionRecord) 
 			}
 			changed = true
 		}
+		if own := d.rowServer(r) == tagNamed; rec.OwnServer != own {
+			rec.OwnServer = own
+			changed = true
+		}
 		rec.LastSeen = now
 		next[r.session] = rec
+	}
+	if partial {
+		// Not a run already listed under another name: that record moved.
+		moved := indexByPaneCreated(next)
+		for name, rec := range prior {
+			_, listed := next[name]
+			_, renamed := moved[paneCreatedOf(rec.Pane, rec.Created)]
+			if !listed && !renamed && !rec.OwnServer {
+				next[name] = rec
+			}
+		}
+	}
+	// A row that is new or changed was marked above; this is what left.
+	if len(next) != len(prior) {
+		changed = true
 	}
 	if !changed {
 		return
@@ -856,6 +902,9 @@ func (r Reconciliation) String() string {
 	}
 	if r.Phases != "" {
 		out += " " + r.Phases
+	}
+	if r.Unread != "" {
+		out += fmt.Sprintf(" (not judged gone: %s)", r.Unread)
 	}
 	if r.ReadErr != "" {
 		out += fmt.Sprintf(" (start-time read failed, identity not judged: %s)", r.ReadErr)

@@ -126,7 +126,7 @@ func (d *Driver) Turns(ctx context.Context, req fleet.Request, ref fleet.Session
 // and the record must be identifiable (ErrNoTurnRecord). Turns and Record share
 // it so the two routes cannot drift on what "this session's record" means.
 func (d *Driver) sessionRecordSource(ctx context.Context, req fleet.Request, ref fleet.SessionRef) (transcriptSource, *paneRow, error) {
-	rows, err := d.enumerateRows(ctx, driver.PassRecord)
+	rows, err := d.enumerateRowsOf(ctx, driver.PassRecord, ref.ID)
 	if err != nil {
 		return transcriptSource{}, nil, err
 	}

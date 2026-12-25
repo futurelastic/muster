@@ -237,7 +237,7 @@ func (d *Driver) liveNames(ctx context.Context) (names map[string]bool, listed b
 	read := func(ctx context.Context) {
 		out, err := d.run(ctx, d.bin, "list-sessions", "-F", "#{session_name}")
 		if err != nil {
-			if !noServerRunning(err) {
+			if !noSessionsListed(err) {
 				listed = false
 			}
 			return

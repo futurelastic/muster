@@ -71,7 +71,7 @@ func (d *Driver) SyncTitle(ctx context.Context, req fleet.Request, ref fleet.Ses
 	}
 	text := "/rename " + name
 
-	rows, err := d.enumerateRows(ctx, driver.PassVerb)
+	rows, err := d.enumerateRowsOf(ctx, driver.PassVerb, name)
 	if err != nil {
 		d.counters.incr(counterTitleSyncFailed)
 		return fleet.TitleSyncFailed("could not enumerate sessions to sync the title on: "+err.Error(), nil)

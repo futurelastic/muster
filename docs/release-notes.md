@@ -7,6 +7,25 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **An empty multiplexer server on the default socket no longer hides every
+  session after a restart** (muster #857, terminal runtime): a server left
+  running there with no session answers a listing with `no current target`,
+  which was read as a failed listing of the whole machine. After a restart or an
+  update the machine read `unreachable` and no session could be listed, read or
+  sent to. It is now read as holding no session. A listing of the default server
+  that fails for any other reason no longer hides the service's own sessions
+  either: they are listed, the source reads `degraded` and `complete` is false,
+  and the default server's sessions are left out as unknown, with their saved
+  records kept. A rename is refused while that lasts. **What to do:** upgrade.
+  A machine that reads `unreachable` for this reason recovers on the update; the
+  empty server can be left running.
+
+- **A line break in a session option or a working directory no longer hides
+  every session** (muster #830, terminal runtime): the listing was split on line
+  breaks, so one such value in one session made the whole server's listing
+  unreadable and the machine read `unreachable`. The session is listed with the
+  value as it is. **What to do:** nothing beyond upgrading.
+
 - **A create that carries `env` needs the `send` grant as well as `create`**
   (muster #858): the environment a new session starts with can do as much as the
   fields that already took `send`, and a caller holding `create` alone could pass

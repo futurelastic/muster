@@ -2,6 +2,7 @@ package tmux
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync/atomic"
@@ -174,6 +175,38 @@ func (s *defaultServerState) renamed(from, to string) {
 
 // setNames replaces the set of default-server session names.
 func (s *defaultServerState) setNames(names map[string]bool) { s.names.Store(&names) }
+
+// defaultUnreadError says the service's own server was listed and the default
+// one was not (muster #857), so the rows that come with it are all of the
+// first's sessions and none of the second's. A caller that does not look for it
+// fails as on any listing error. One that does may use the rows, and may judge
+// nothing gone by what is not in them: an unread server's sessions are unknown.
+type defaultUnreadError struct{ err error }
+
+func (e *defaultUnreadError) Error() string {
+	return "the default multiplexer server could not be listed, so its sessions are unknown: " + e.err.Error()
+}
+
+func (e *defaultUnreadError) Unwrap() error { return e.err }
+
+func isDefaultUnread(err error) bool {
+	var unread *defaultUnreadError
+	return errors.As(err, &unread)
+}
+
+// foundDespiteUnread drops that error for a caller that asked about one session
+// and was given its row. A session not in the rows keeps the error: it may be on
+// the server that was not read, so it is not "no such session".
+func foundDespiteUnread(rows []paneRow, id string, err error) error {
+	if isDefaultUnread(err) {
+		for _, r := range rows {
+			if r.session == id {
+				return nil
+			}
+		}
+	}
+	return err
+}
 
 // routeArgs decides which server one invocation is for and, for the default
 // server, returns its arguments with the pane qualification removed. A chain of

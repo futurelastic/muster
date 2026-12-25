@@ -262,3 +262,58 @@ func TestSessionsOnTheDefaultServerSurviveTheMove(t *testing.T) {
 		t.Fatal("the default server was empty and was not given up")
 	}
 }
+
+// muster #857: a service restarted while an empty server runs on the default
+// socket still lists, reads and writes to its own sessions.
+func TestRestartBesideARunningEmptyDefaultServer(t *testing.T) {
+	r := newServerRig(t)
+	// A default server that stays up with no session.
+	for _, args := range [][]string{
+		{"new-session", "-d", "-s", "seed", "exec cat"},
+		{"set-option", "-s", "exit-empty", "off"},
+		{"kill-session", "-t", "=seed"},
+	} {
+		if o, err := r.mux(args...); err != nil {
+			t.Skipf("could not leave an empty default server running: %v: %v %s", args, err, o)
+		}
+	}
+	// What this multiplexer version answers there, for the log.
+	for _, cmd := range []string{"list-panes", "list-sessions"} {
+		o, err := r.mux(cmd, "-a")
+		if cmd == "list-sessions" {
+			o, err = r.mux(cmd)
+		}
+		t.Logf("empty server, %s: err=%v %q", cmd, err, strings.TrimSpace(o))
+	}
+	version, _ := r.mux("-V")
+	t.Logf("multiplexer: %s", strings.TrimSpace(version))
+
+	start := func() *Driver {
+		return New("testbox", WithBinary(r.wrapper), WithServer(r.name),
+			WithCommandBuilder(func(fleet.SessionSpec, string) []string { return []string{"sh", "-c", "exec cat"} }))
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	ref, err := start().Create(ctx, testCaller, "u1", fleet.SessionSpec{Name: "kept", Cwd: fleet.AbsolutePath(t.TempDir())})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+
+	d := start() // the restart
+	got, err := d.List(ctx, testCaller, driver.ListFilter{})
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	if len(got.Items()) != 1 || got.Items()[0].ID != ref.ID || !got.Complete() {
+		t.Fatalf("listed %+v, sources %+v", got.Items(), got.Sources())
+	}
+	if _, err := d.State(ctx, testCaller, ref.SessionRef); err != nil {
+		t.Errorf("state by id: %v", err)
+	}
+	if _, err := d.run(ctx, d.bin, "send-keys", "-t", ref.ID, "-l", "marker857"); err != nil {
+		t.Errorf("send by id: %v", err)
+	}
+	if _, err := d.serverStartCommands(ctx, tagDefault); err != nil {
+		t.Errorf("start commands of the empty server: %v", err)
+	}
+}
