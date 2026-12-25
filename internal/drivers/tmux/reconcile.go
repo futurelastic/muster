@@ -395,19 +395,27 @@ func (d *Driver) saveRecords(recs map[string]sessionRecord) {
 	_ = d.store.Save(sessionsFileName, sessionsFile{Sessions: recs})
 }
 
-// stubStoodBefore reports whether the stub currently under name is the very
-// one that was already in before — same asserted name, same assertion instant
-// — rather than a fresh stub a Create wrote while this listing was in flight.
-// Only a stub that stood before the read may be completed from a row: a stub
-// written mid-listing names a DIFFERENT run than the row this read matched,
-// and stamping it with that row's start time is the recycled-name corruption
-// muster #855 is about. See noteSessionSet's own case.
-func stubStoodBefore(before map[string]sessionRecord, name string, rec sessionRecord) bool {
+// stoodBefore reports whether the record currently under name is the very one
+// that was already in before — same Created, same asserted name, same
+// assertion instant — rather than one another writer (a Create, a Rename, a
+// concurrent listing) put there while this listing was in flight. A listing
+// may drop or replace a record only when it stood before its read; otherwise
+// it leaves the record as it is and the next listing settles it (muster #855).
+//
+// A stub a Create wrote before this session was ever enumerated (zero Created,
+// Name/Marker already known — muster #96/#97) is one such record: only a stub
+// that stood before the read may be completed from a row. A stub written
+// mid-listing names a DIFFERENT run than the row this read matched, and
+// stamping it with that row's start time is the recycled-name corruption
+// muster #855 is about. See noteSessionSet's own cases.
+func stoodBefore(before map[string]sessionRecord, name string, rec sessionRecord) bool {
 	prior, ok := before[name]
-	if !ok || !prior.Created.IsZero() {
+	if !ok {
 		return false
 	}
-	return prior.Name == rec.Name && prior.NameAssertedAt.Equal(rec.NameAssertedAt)
+	return prior.Created.Equal(rec.Created) &&
+		prior.Name == rec.Name &&
+		prior.NameAssertedAt.Equal(rec.NameAssertedAt)
 }
 
 // noteSessionSet records the live set when it CHANGES, so reconciliation has
@@ -424,9 +432,11 @@ func stubStoodBefore(before map[string]sessionRecord, name string, rec sessionRe
 // muster #855: the store is read again INSIDE the lock, and that current set is
 // what the save is built from, so a record another writer — a Create, a Rename,
 // a concurrent listing — wrote since `before` is carried into the save rather
-// than overwritten by it. A record that was not in `before` did not exist when
-// this listing read, so this listing may not judge it gone: only a record its
-// own read could have seen is dropped for being absent from it.
+// than overwritten by it. The one rule, for both a record absent from rows and
+// a name live under a different run: this listing may drop or replace a record
+// only when that SAME record was in `before` (same Created, Name and
+// NameAssertedAt — see stoodBefore). Anything else, it leaves exactly as some
+// other writer left it, and the next listing settles it.
 func (d *Driver) noteSessionSet(rows []paneRow, before map[string]sessionRecord, partial bool) {
 	if d.store == nil {
 		return
@@ -455,7 +465,7 @@ func (d *Driver) noteSessionSet(rows []paneRow, before map[string]sessionRecord,
 		listed[r.session] = true
 		rec, had := current[r.session]
 		switch {
-		case had && rec.Created.IsZero() && stubStoodBefore(before, r.session, rec):
+		case had && rec.Created.IsZero() && stoodBefore(before, r.session, rec):
 			// A stub a Create wrote before this session was ever
 			// enumerated (muster #96/#97: Name/Marker/MarkerApplied
 			// were already known then; Created/Pane were not). Fill in
@@ -481,13 +491,20 @@ func (d *Driver) noteSessionSet(rows []paneRow, before map[string]sessionRecord,
 				rec.Pane = r.paneID
 				changed = true
 			}
-		case had:
+		case had && stoodBefore(before, r.session, rec):
 			// The id is remembered but now holds something that started at
-			// a different time: a recycled name (§5.4). Nothing about the
-			// old occupant — including any asserted-name fact — describes
-			// this one.
+			// a different time: a recycled name (§5.4). Only a record this
+			// listing actually READ may be replaced; one that stood before
+			// the read is the old occupant, and nothing about it — including
+			// any asserted-name fact — describes this one.
 			changed = true
 			rec = sessionRecord{Created: r.created, Cwd: r.cwd, Pane: r.paneID, FirstSeen: now}
+		case had:
+			// The record under this name was written WHILE this listing was
+			// in flight — a Create's new run, or a record a concurrent
+			// listing has since filled in. This listing's read never saw
+			// it, so it may not replace it with an empty record for the run
+			// it did read; the next listing settles it (muster #855).
 		default:
 			// No record under this exact key. Before minting a fresh one,
 			// look for the SAME RUN under a DIFFERENT key — see
@@ -520,10 +537,11 @@ func (d *Driver) noteSessionSet(rows []paneRow, before map[string]sessionRecord,
 			changed = true
 			continue
 		}
-		if _, existed := before[name]; !existed {
-			// Written while this listing was in flight — a Create's record.
-			// This listing's read never saw it and may not judge it gone
-			// (muster #855).
+		if !stoodBefore(before, name, rec) {
+			// The record under this name was written or replaced while this
+			// listing was in flight — a Create's record, or one a concurrent
+			// listing has since filled in. This listing's read never saw this
+			// exact record and may not judge it gone (muster #855).
 			continue
 		}
 		if partial && !rec.OwnServer {
