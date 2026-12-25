@@ -528,18 +528,153 @@ func TestPaneDeadReadsAnEmptyAnswerAsASessionThatIsGone(t *testing.T) {
 	d := newTestDriver(f)
 	ctx := context.Background()
 
-	if dead, _, ok := d.paneDead(ctx, "%1", ""); !ok || dead {
+	if dead, _, _, ok := d.paneDead(ctx, "%1", ""); !ok || dead {
 		t.Errorf("a live pane = (dead=%v ok=%v), want live", dead, ok)
 	}
-	if dead, status, ok := d.paneDead(ctx, "%2", ""); !ok || !dead || status != 3 {
-		t.Errorf("a dead pane = (dead=%v status=%d ok=%v), want dead with status 3", dead, status, ok)
+	if dead, status, read, ok := d.paneDead(ctx, "%2", ""); !ok || !dead || !read || status != 3 {
+		t.Errorf("a dead pane = (dead=%v status=%d read=%v ok=%v), want dead with status 3", dead, status, read, ok)
 	}
 	// The lane asks by session name, so a name has to resolve the same way.
-	if dead, status, ok := d.paneDead(ctx, "", "beta"); !ok || !dead || status != 3 {
-		t.Errorf("a dead session by name = (dead=%v status=%d ok=%v), want dead with status 3", dead, status, ok)
+	if dead, status, read, ok := d.paneDead(ctx, "", "beta"); !ok || !dead || !read || status != 3 {
+		t.Errorf("a dead session by name = (dead=%v status=%d read=%v ok=%v), want dead with status 3", dead, status, read, ok)
 	}
-	if dead, _, ok := d.paneDead(ctx, "", "no-such-session"); ok || dead {
+	if dead, _, _, ok := d.paneDead(ctx, "", "no-such-session"); ok || dead {
 		t.Errorf("a session that is not there = (dead=%v ok=%v), want ok=false", dead, ok)
+	}
+}
+
+// muster #850: a pane the multiplexer has marked dead can carry an EMPTY
+// `pane_dead_status` until it collects the pane's child. Reading that empty
+// field as 0 called a failed sign-in CLI a success — on a machine already
+// signed in, the checks that follow could answer `approved` from the older
+// sign-in. It must be read again after the server is given a child to collect,
+// and if the status is still not there be reported unread, never as 0.
+func TestADeadPaneWithNoExitStatusIsNotReadAsSuccess(t *testing.T) {
+	old := paneStatusPokeGap
+	paneStatusPokeGap = time.Millisecond
+	t.Cleanup(func() { paneStatusPokeGap = old })
+
+	f := twoSessions()
+	f.sessions[1].dead = true
+	poked := 0
+	wrapped := func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		if len(args) > 0 && args[0] == "run-shell" {
+			poked++
+			return nil, nil
+		}
+		if len(args) == 5 && args[0] == "display-message" && args[4] == paneDeadFormat {
+			// Dead forever, and the exit status never lands.
+			return []byte("1\t\n"), nil
+		}
+		return f.exec(ctx, name, args...)
+	}
+	d := New("testbox",
+		withExec(wrapped),
+		withNonce(func() string { return testNonce }),
+		withClock(func() time.Time { return time.Unix(1785760000, 0) }),
+	)
+
+	dead, status, read, ok := d.paneDead(context.Background(), "%2", "")
+	if !ok || !dead {
+		t.Fatalf("paneDead = (dead=%v ok=%v); want a dead, resolvable pane", dead, ok)
+	}
+	if read || status != 0 {
+		t.Errorf("an empty exit status = (status=%d read=%v); want it reported unread, never 0", status, read)
+	}
+	if poked == 0 {
+		t.Errorf("the server was given no child to collect (no run-shell); the status cannot be filled")
+	}
+}
+
+// The re-read after the poke is what reads #850's status: the first read sees
+// the empty field, the poke gives the server a child, and the next read sees
+// the real exit status.
+func TestPaneDeadReadsTheStatusThatLandsAfterTheChildIsCollected(t *testing.T) {
+	old := paneStatusPokeGap
+	paneStatusPokeGap = time.Millisecond
+	t.Cleanup(func() { paneStatusPokeGap = old })
+
+	f := twoSessions()
+	f.sessions[1].dead = true
+	reads := 0
+	poked := false
+	wrapped := func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		if len(args) > 0 && args[0] == "run-shell" {
+			poked = true
+			return nil, nil
+		}
+		if len(args) == 5 && args[0] == "display-message" && args[4] == paneDeadFormat {
+			reads++
+			if !poked {
+				return []byte("1\t\n"), nil // empty until the poke
+			}
+			return []byte("1\t3\n"), nil
+		}
+		return f.exec(ctx, name, args...)
+	}
+	d := New("testbox",
+		withExec(wrapped),
+		withNonce(func() string { return testNonce }),
+		withClock(func() time.Time { return time.Unix(1785760000, 0) }),
+	)
+
+	dead, status, read, ok := d.paneDead(context.Background(), "%2", "")
+	if !ok || !dead || !read || status != 3 {
+		t.Fatalf("paneDead = (dead=%v status=%d read=%v ok=%v); want dead with status 3 read after the poke", dead, status, read, ok)
+	}
+	if reads < 2 {
+		t.Errorf("the status was read %d time(s); it must be read again after the poke", reads)
+	}
+}
+
+// The done-when at the watcher: a dead pane with no readable status must not
+// resolve the attempt as approved, and once the server has a child and the real
+// status lands, the watcher settles the attempt on that status.
+func TestADeadPaneWithNoExitStatusIsNotApprovedAndSettlesOnTheRealStatus(t *testing.T) {
+	old := paneStatusPokeGap
+	paneStatusPokeGap = time.Millisecond
+	t.Cleanup(func() { paneStatusPokeGap = old })
+
+	f := &fakeMux{}
+	reads := 0
+	wrapped := func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		if len(args) > 0 && args[0] == "new-session" {
+			// The runtime is already signed in with a subscription, so the
+			// status read StartLogin makes first answers cleanly and the sign-in
+			// is not shadowed. No wrapper record is written, so a status of 0
+			// would read "the CLI never started" — status 3 must not.
+			if out, rc := signInRunPaths(args); out != "" {
+				_ = os.WriteFile(out, []byte(`{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","subscriptionType":"max"}`), 0o600)
+				_ = os.WriteFile(rc, []byte("0"), 0o600)
+			}
+		}
+		// Only the sign-in session's own reads carry the empty status: the
+		// status reads of StartLogin's own context session must keep answering
+		// "live", or they would be read as a session that ended.
+		if len(args) == 5 && args[0] == "display-message" && args[4] == paneDeadFormat &&
+			strings.HasPrefix(args[3], reservedSignInPrefix) {
+			reads++
+			if reads <= 1+paneStatusPokeTries {
+				// Poll 1: dead, and no exit status yet — the unread case. The
+				// watcher must not spend it as a success.
+				return []byte("1\t\n"), nil
+			}
+			// Poll 2: the CLI refused; the exit status has landed.
+			return []byte("1\t3\n"), nil
+		}
+		return f.exec(ctx, name, args...)
+	}
+	d := steppedDriver(wrapped, time.Second)
+
+	out, err := d.StartLogin("anthropic")
+	if err != nil {
+		t.Fatalf("StartLogin = %v", err)
+	}
+	if out.State == fleet.LoginApproved {
+		t.Fatalf("a dead pane with no exit status was read as a success: %+v", out)
+	}
+	if out.State != fleet.LoginFailed || !strings.Contains(out.Reason, "did not accept the sign-in") {
+		t.Fatalf("StartLogin = %+v; want the status that landed after the poke (3) to fail it", out)
 	}
 }
 

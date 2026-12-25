@@ -532,14 +532,20 @@ func (d *Driver) planSandbox(spec fleet.SessionSpec, prog, configDir string, lay
 	for _, wd := range []string{cwd, string(spec.Cwd)} {
 		transcripts = append(transcripts, filepath.Join(projects, recordDirFor(wd)))
 	}
-	if linux {
-		if create {
-			if err := sandbox.EnsureDirs(transcripts); err != nil {
-				return nil, &fleet.Error{Kind: fleet.ErrorUnreachable, Message: "create: making the session's transcript directory: " + err.Error(), Machine: d.machine}
-			}
-		} else {
-			transcripts = sandbox.PruneMissing(transcripts)
+	// The directories the runtime writes its transcripts to must exist before
+	// the profile that names them is applied — on every mechanism, not only
+	// Linux. A macOS profile grants only the session's own directory under
+	// `projects`, and in a home where that folder is missing the runtime writes
+	// no transcript at all; the message that waited for the turn then reads as
+	// if it never arrived and is offered twice (muster #878).
+	if create {
+		if err := sandbox.EnsureDirs(transcripts); err != nil {
+			return nil, &fleet.Error{Kind: fleet.ErrorUnreachable, Message: "create: making the session's transcript directory: " + err.Error(), Machine: d.machine}
 		}
+	} else if linux {
+		// A measurement must not make a directory in the user's transcript tree,
+		// and a Linux rule can only be attached to a path that already exists.
+		transcripts = sandbox.PruneMissing(transcripts)
 	}
 	write = append(write, transcripts...)
 

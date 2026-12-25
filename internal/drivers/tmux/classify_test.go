@@ -1434,6 +1434,87 @@ func TestFailedTurnIsNotedWithoutLyingAboutTheStatus(t *testing.T) {
 	}
 }
 
+// muster#821: a sign-in refused on a session's first turn leaves a screen with
+// no spinner line at all — the runtime writes its refusal and settles, so the
+// branch that looks for a failed turn after a FINISHED spinner line is never
+// reached and the refusal goes unrecorded. Both no-spinner, empty-composer
+// readings must carry the footnote the finished-turn branch carries.
+func TestRefusedFirstTurnIsNotedWithoutASpinnerLine(t *testing.T) {
+	const rule = "────────────────────"
+	// The runtime's own record for the refusal — an assistant row with
+	// isApiErrorMessage, drawn under the result bullet — with an empty
+	// composer and NO status line above it: the refusal was immediate.
+	refused := "  ⏺ Please run /login · API Error: 401 OAuth access token is invalid.\n" +
+		rule + "\n❯ \n" + rule + "\n"
+
+	// The young reading: the session has not outlived startingWindow, so it
+	// falls to the "interface painted, no turn yet" branch.
+	t.Run("young", func(t *testing.T) {
+		st := classifyAged(refused, true, true)
+		if st.Status != fleet.StatusIdle {
+			t.Fatalf("status = %s, want idle — the session is up and will take input", st.Status)
+		}
+		assertRefusedTurn(t, st)
+	})
+
+	// The aged reading: the screen has held still long enough that
+	// resolveAmbiguity settles the no-spinner emptiness to idle — the second
+	// evidence string the issue measured ("unchanged after 38s").
+	t.Run("aged", func(t *testing.T) {
+		now := time.Unix(1785760000, 0)
+		prior := paneMemory{known: true, digest: screenDigest(refused), at: now.Add(-38 * time.Second)}
+		st, _ := classifyPaneRemembering(refused, true, true, false, prior, now)
+		if st.Status != fleet.StatusIdle {
+			t.Fatalf("status = %s, want idle", st.Status)
+		}
+		if !strings.Contains(st.Evidence, "unchanged after") {
+			t.Errorf("evidence = %q, want the settled no-spinner reading", st.Evidence)
+		}
+		assertRefusedTurn(t, st)
+	})
+}
+
+// assertRefusedTurn checks the failed-turn footnote a refused credential must
+// carry: the runtime's own refusal, and not retryable — a bad token is not
+// something a supervisor may simply poke.
+func assertRefusedTurn(t *testing.T, st fleet.SessionState) {
+	t.Helper()
+	if st.LastTurn == nil {
+		t.Fatal("the turn was refused and nothing recorded it; this is the point of #821")
+	}
+	if st.LastTurn.Outcome != "failed" {
+		t.Errorf("outcome = %q, want failed", st.LastTurn.Outcome)
+	}
+	if st.LastTurn.Retryable {
+		t.Error("a refused credential is not retryable")
+	}
+	lower := strings.ToLower(st.LastTurn.Reason)
+	if !strings.Contains(lower, "401") || !strings.Contains(lower, "oauth") {
+		t.Errorf("reason must name the refusal, got %q", st.LastTurn.Reason)
+	}
+}
+
+// muster#821, the trap the accept review measured: lastTurnFailed reads the
+// words "api error" anywhere in the last rows, so a human's own prompt echo —
+// ❯-prefixed, above the composer — can carry them. A screen that has had NO
+// turn (only the prompt a human typed) must not be given a failed-turn
+// footnote: there is no runtime record yet to correct it.
+func TestAPromptEchoIsNotARefusedTurn(t *testing.T) {
+	const rule = "────────────────────"
+	echoed := "❯ why do I get API Error: 500 here\n" +
+		rule + "\n❯ \n" + rule + "\n"
+
+	if st := classifyAged(echoed, true, true); st.LastTurn != nil {
+		t.Errorf("a prompt echo was read as a failed turn: %+v", st.LastTurn)
+	}
+	now := time.Unix(1785760000, 0)
+	prior := paneMemory{known: true, digest: screenDigest(echoed), at: now.Add(-38 * time.Second)}
+	st, _ := classifyPaneRemembering(echoed, true, true, false, prior, now)
+	if st.LastTurn != nil {
+		t.Errorf("a prompt echo was read as a failed turn once settled: %+v", st.LastTurn)
+	}
+}
+
 // A session that finished cleanly must NOT carry the footnote, or every idle
 // session grows one and it stops meaning anything.
 func TestCleanTurnHasNoFootnote(t *testing.T) {

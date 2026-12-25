@@ -202,14 +202,22 @@ func (s Spool) Confirm(transcript string) {
 // the handover was made: its row and the answer to it follow at once.
 const maxTranscriptScan = 16 << 20
 
+// errNoTranscript says the transcript the caller named is not there. Its
+// absence is not evidence a handed-over message did not arrive: a sandboxed
+// session in a home with no transcript folder writes no record at all (muster
+// #878), so a look that finds no file cannot tell whether the message landed.
+// The caller leaves the message as it is — neither delivered nor offered again.
+var errNoTranscript = errors.New("nextturn: no transcript to read")
+
 // shownIn reads the transcript from offset. shown is that it records marker as
 // hook feedback to the model; answered is that the model has responded after
 // that, which is what shows it read it. The error says the transcript could not
-// be read, which is not an answer.
+// be read, which is not an answer — errNoTranscript when there is no file at
+// all, which means the same thing and not that the message was lost.
 func shownIn(path string, offset int64, marker string) (shown, answered bool, err error) {
 	f, err := os.OpenFile(path, os.O_RDONLY|openNoWait, 0)
 	if errors.Is(err, fs.ErrNotExist) {
-		return false, false, nil
+		return false, false, errNoTranscript
 	}
 	if err != nil {
 		return false, false, err

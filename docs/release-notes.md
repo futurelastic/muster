@@ -7,6 +7,31 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **A dead pane with no exit status is no longer read as a successful sign-in**
+  (muster #850, terminal runtime): a multiplexer can leave a dead pane's exit
+  status empty until it has collected the pane's child. That empty field was read
+  as `0`, so a sign-in whose CLI failed could read as one that succeeded and, on
+  a machine already signed in, answer `approved`. The status is now read again
+  after the server is given a child to collect, and reported unknown if it still
+  does not appear. **What to do:** nothing beyond upgrading.
+
+- **A session whose sign-in is refused on its first turn reads with a failed
+  `lastTurn`** (muster #821, terminal runtime): a turn refused at once leaves no
+  finished-spinner line, so its refusal notice was never read and the session
+  read as idle with no turn at all — indistinguishable from one that was never
+  given work. It now reads `lastTurn.outcome: "failed"`, with a reason naming the
+  refusal and `retryable: false`; a session that has had no turn still reads with
+  no `lastTurn`. **What to do:** nothing beyond upgrading.
+
+- **A sandboxed session in a home with no transcript folder reads a waiting
+  message once** (muster #878, terminal runtime): the runtime writes no
+  transcript where `~/.claude/projects` is missing, and that absence was read as
+  "the message did not arrive", so the message was offered again and its hold
+  ended `unknown`. The session's transcript directory is now made before a
+  sandboxed start on every mechanism, and a missing transcript is read as
+  "cannot tell" rather than as proof the message was lost. **What to do:**
+  nothing beyond upgrading.
+
 - **A message can wait for the receiver's next turn instead of starting one**
   (muster #749): `POST …/input` and the `send_message` tool take
   `turn: "next"`. The answer is `deferred`; the session reads the message inside

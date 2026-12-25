@@ -158,6 +158,34 @@ func TestHook_WhatDidNotArriveIsOfferedOnceMoreThenUnknown(t *testing.T) {
 	}
 }
 
+// muster #878: a sandboxed session in a home with no transcript folder writes
+// no record. That absence is not proof the message did not arrive, so the
+// message is not offered a second time, and the absence does not end the hold
+// `unknown`. The folder is made before a start (see the driver's own test); this
+// guards the message reading if a home without it happens anyway.
+func TestHook_AHomeWithNoTranscriptDoesNotOfferTheMessageTwice(t *testing.T) {
+	r := newRig(t)
+	r.stage(1, "a", "no record here")
+	// The transcript is under a folder that does not exist, which is the home
+	// without `projects`.
+	home := filepath.Join(t.TempDir(), "home-no-projects")
+	missing := filepath.Join(home, "t.jsonl")
+	first := string(r.s.Hook(HookInput{Event: "Stop", Transcript: missing}, now))
+	if !strings.Contains(first, "no record here") {
+		t.Fatalf("nothing was handed over: %q", first)
+	}
+	second := string(r.s.Hook(HookInput{Event: "Stop", Transcript: missing}, now))
+	if strings.Contains(second, "no record here") {
+		t.Fatalf("the message was offered twice with no transcript: %q", second)
+	}
+	if got := r.results(); got["a"] == fleet.OutcomeUnknown {
+		t.Fatalf("the missing transcript was read as proof it did not arrive: %v", got)
+	}
+	if len(r.s.Claimed()) != 1 {
+		t.Fatalf("the message is no longer claimed: %d", len(r.s.Claimed()))
+	}
+}
+
 func TestHook_AMessageThatDoesNotFitIsNotOvertaken(t *testing.T) {
 	r := newRig(t)
 	if err := r.s.Stage(Message{ID: "old", Seq: 1, Text: "stale", ExpiresAt: now}); err != nil {
@@ -499,9 +527,10 @@ func TestSpool_WithdrawWhileAMessageMoves(t *testing.T) {
 	}
 }
 
-// A transcript that cannot be read, is not there, or has lost the rows proves
-// nothing. One that cannot be read also gives nothing back: what it shows is not
-// known.
+// A transcript that cannot be read or is not there proves nothing, and gives
+// nothing back: what it would show is not known, so the message is left as it
+// is. A transcript that is there and has lost the rows is different — the
+// message really did not arrive and is offered again (muster #878).
 func TestConfirm_ATranscriptThatCannotBeReadIsNeverProof(t *testing.T) {
 	for name, damage := range map[string]func(path string) error{
 		"missing": os.Remove,
@@ -529,8 +558,18 @@ func TestConfirm_ATranscriptThatCannotBeReadIsNeverProof(t *testing.T) {
 				t.Fatalf("it proved something: %v", got)
 			}
 			again := r.stop()
-			if name == "unreadable" && (again != "" || len(r.s.Claimed()) != 1) {
-				t.Fatalf("given back on what cannot be read: %q, claimed %d", again, len(r.s.Claimed()))
+			switch name {
+			case "missing", "unreadable":
+				// Its absence, or a read that failed, cannot tell whether the
+				// message arrived, so it is not taken as proof it did not.
+				if again != "" || len(r.s.Claimed()) != 1 {
+					t.Fatalf("given back on what cannot be read: %q, claimed %d", again, len(r.s.Claimed()))
+				}
+			default:
+				// The file is there and lost the rows: it did not arrive.
+				if again == "" {
+					t.Fatal("a message the transcript does not show was not offered again")
+				}
 			}
 			r.s.Confirm(r.transcript)
 			if got := r.results(); got["a"] == fleet.OutcomeDelivered {

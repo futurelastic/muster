@@ -541,6 +541,25 @@ func TestSandboxedCreateWritesAProfileThatGrantsOnlyWhatTheAgentNeeds(t *testing
 	}
 }
 
+// muster #878: a create makes the session's transcript directory on EVERY
+// mechanism, not only Linux. A macOS profile grants only the session's own
+// directory under `projects`, and in a home where that folder is missing the
+// runtime writes no transcript — the message that waited for the turn then
+// reads as if it never arrived and is offered twice.
+func TestASandboxedCreateMakesTheTranscriptFolderOnEveryMechanism(t *testing.T) {
+	e := newSandboxEnv(t)
+	folder := filepath.Join(e.cfg, "projects", recordDirFor(e.cwd))
+	if _, err := os.Stat(folder); err == nil {
+		t.Fatalf("setup: the transcript folder already exists at %s", folder)
+	}
+	if _, err := e.create("k1", "gamma", &fleet.SandboxSpec{}); err != nil {
+		t.Fatal(err)
+	}
+	if fi, err := os.Stat(folder); err != nil || !fi.IsDir() {
+		t.Fatalf("the session's transcript folder was not made before the start: %v", err)
+	}
+}
+
 var subpathRE = regexp.MustCompile(`\(subpath "([^"]*)"`)
 
 // profileBlock returns the paths of every `(allow <op> …)` form in a profile.

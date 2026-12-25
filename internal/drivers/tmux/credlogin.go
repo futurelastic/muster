@@ -657,12 +657,21 @@ func (d *Driver) watchSignIn(att *signInAttempt) {
 			d.resolveExpired(ctx, att)
 			return
 		}
-		dead, status, ok := d.paneDead(ctx, att.pane, att.name)
+		dead, status, statusRead, ok := d.paneDead(ctx, att.pane, att.name)
 		switch {
 		case !ok:
 			// The session is gone: nothing to read from it any more.
 			d.resolveFailed(ctx, att, "the sign-in session ended before the CLI reported a result")
 			return
+		case dead && !statusRead:
+			// muster #850: the pane is dead but the multiplexer has not filled
+			// its exit status, so nothing here can settle the attempt. Reading
+			// that empty field as 0 would call a failed CLI a success, and on a
+			// machine already signed in the checks that follow could answer
+			// `approved` from the older sign-in. paneDead has already given the
+			// server a child to collect and read again; leave the attempt
+			// pending and let a later poll — or the deadline — settle it,
+			// rather than guess.
 		case dead:
 			_, ran := os.Stat(att.record)
 			dropRecord()
@@ -832,7 +841,10 @@ func (d *Driver) runInContext(ctx context.Context, argv []string, env map[string
 			out, _ := os.ReadFile(outPath)
 			return out, rc, nil
 		}
-		if dead, _, live := d.paneDead(ctx, "", name); !live || dead {
+		// A single read, no retry: this loop only needs to know the pane is
+		// gone, not its exit status, so it does not pay paneDead's child-poke
+		// for an empty status (muster #850).
+		if dead, _, _, live := d.readPaneDead(ctx, name); !live || dead {
 			// The program can finish between the read above and this liveness
 			// check — it writes the exit code and then exits, and the pane is
 			// only marked dead after that — so read the exit code once more
@@ -877,39 +889,104 @@ func readRC(path string) (int, bool) {
 
 // paneDead reports whether the pane is dead and, if so, the process's exit
 // status. ok is false when the target does not resolve: the session is gone.
-// status is only meaningful when dead is true and ok is true; a multiplexer too
-// old to report an exit status yields status 0.
+// status and statusRead are meaningful only when dead and ok are true:
+// statusRead is false when the multiplexer has not yet filled the exit status,
+// which is NOT the same fact as an exit status of 0 (muster #850).
 //
 // A target that is not there is answered with EMPTY fields and exit 0 — not an
 // error — so the emptiness is what says the session is gone. Reading only the
 // "1" would call a vanished session alive for as long as any other session
 // exists on the server (muster #617 rework 1, item 2). A live pane prints 0.
-func (d *Driver) paneDead(ctx context.Context, pane, name string) (dead bool, status int, ok bool) {
+//
+// # Why an empty exit status is not read as 0 (muster #850)
+//
+// A pane marked dead can carry an EMPTY `pane_dead_status` for a while: the
+// multiplexer fills it only when it collects the pane's child, and it has been
+// measured to leave it empty until ANOTHER child of its server ends (about one
+// pane in a hundred that ends within milliseconds). Defaulting that empty field
+// to 0 read a sign-in CLI that FAILED as one that succeeded, which on an
+// already-signed-in machine can answer `approved`. So when the field is empty
+// this gives the server such a child and reads again; if the status is still not
+// there it is reported as unread (statusRead false), never as 0.
+func (d *Driver) paneDead(ctx context.Context, pane, name string) (dead bool, status int, statusRead bool, ok bool) {
 	target := pane
 	if target == "" {
 		target = name
 	}
 	if target == "" {
-		return false, 0, false
+		return false, 0, false, false
 	}
+	dead, status, statusRead, ok = d.readPaneDead(ctx, target)
+	if !ok || !dead || statusRead {
+		return
+	}
+	// Give the server a child to collect (a backgrounded, silent, exit-0 job —
+	// the shape probeServerContext uses; a foreground `run-shell` whose client
+	// dies can crash the server and every session on it, muster #389), then
+	// read the status again a bounded number of times.
+	d.pokeServerForChild()
+	for i := 0; i < paneStatusPokeTries; i++ {
+		time.Sleep(paneStatusPokeGap)
+		dead, status, statusRead, ok = d.readPaneDead(ctx, target)
+		if !ok || !dead || statusRead {
+			return
+		}
+	}
+	return
+}
+
+// readPaneDead is one read of a pane's dead flag and exit status, with no
+// retry. See paneDead for what statusRead means.
+func (d *Driver) readPaneDead(ctx context.Context, target string) (dead bool, status int, statusRead bool, ok bool) {
 	out, err := d.run(ctx, d.bin, "display-message", "-p", "-t", target, paneDeadFormat)
 	if err != nil {
-		return false, 0, false
+		return false, 0, false, false
 	}
 	fields := strings.SplitN(strings.TrimSpace(string(out)), "\t", 2)
 	if len(fields) == 0 || strings.TrimSpace(fields[0]) == "" {
-		return false, 0, false
+		return false, 0, false, false
 	}
 	if fields[0] != "1" {
-		return false, 0, true
+		return false, 0, false, true
 	}
-	status = 0
 	if len(fields) == 2 {
 		if n, err := readInt(fields[1]); err == nil {
-			status = n
+			return true, n, true, true
 		}
 	}
-	return true, status, true
+	// Dead, but the exit status is not (yet) readable: not 0.
+	return true, 0, false, true
+}
+
+const (
+	// paneStatusPokeTries is how many times paneDead re-reads a dead pane's
+	// exit status after giving the multiplexer a child to collect.
+	paneStatusPokeTries = 4
+)
+
+// paneStatusPokeGap is how long paneDead waits between reads of an unread exit
+// status. A variable so a test can shorten it.
+var paneStatusPokeGap = 50 * time.Millisecond
+
+// paneStatusPokeTimeout bounds the poked `run-shell -b` client. The job itself
+// is backgrounded so the client returns at once; this is only a guard against a
+// client that cannot reach the server at all, and is deliberately generous so a
+// healthy poke always gets through.
+const paneStatusPokeTimeout = 2 * time.Second
+
+// pokeServerForChild runs one backgrounded, silent, exit-0 job on the
+// multiplexer's server, so that it collects a child and fills the exit status
+// of a pane it has left empty (muster #850). It is never a foreground
+// `run-shell`: the server prints a foreground job's output to the client that
+// asked, and killing that client when the job outlives it once crashed the
+// server and every session on it (muster #389). Backgrounded, silent and
+// exit-0 there is nothing to print. Best effort: nothing here depends on the
+// job's own result.
+func (d *Driver) pokeServerForChild() {
+	ctx, cancel := context.WithTimeout(context.Background(), paneStatusPokeTimeout)
+	defer cancel()
+	script := "/bin/sh -c 'exit 0' >/dev/null 2>&1; exit 0"
+	_, _ = d.run(ctx, d.bin, "run-shell", "-b", script)
 }
 
 // readInt parses a small non-negative integer.
