@@ -959,19 +959,22 @@ and the ordinary pass deserves the chance to work first. **Do not reach for
 the conversation, the bridge, and any in-flight work along with it, and
 `force` exists specifically so that trade is no longer necessary.
 
-**`rename` changes the id.** `POST …/sessions/{id}/rename` with `{"name":"…"}`,
-and carry `?startedAt=` exactly as you would for a delete — renaming the wrong
-session does not fail loudly, it succeeds and leaves that session named after
-somebody else's work. Afterwards, **the id you hold is stale**: use the new one,
-and if you are subscribed, re-key on `session.renamed` rather than concluding
-the old id died.
+**`rename` changes the name, not the id.** `POST …/sessions/{id}/rename` with
+`{"name":"…"}`, and carry `?startedAt=` exactly as you would for a delete —
+renaming the wrong session does not fail loudly, it succeeds and leaves that
+session named after somebody else's work. The id is made by the service and is
+fixed for the session's life (muster #870,
+[ADR 870](adr/870-a-session-has-a-fixed-id-made-by-the-service-and-a-separate-name.md)):
+**the id you hold is still current**; if you track the name, take the new one from
+`session.renamed` (whose `previousName` is the old one) rather than concluding
+the old name died.
 
 Read the `202` body's `title` field (muster#222) if you ever reconcile a
 session's name against anything the runtime itself reports — its own title is
 brought along automatically, but honestly: `"pending"`/`"failed"` mean it has
 not (yet), and re-`POST`ing the identical `name` retries just that half. Do
 not build your own reconciler that trusts the runtime's title over this API's
-`to` without reading this field first — that is exactly the loop muster#222
+name without reading this field first — that is exactly the loop muster#222
 closed.
 
 **`DELETE` should carry `?startedAt=`** from the session you read. Ids are

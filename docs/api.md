@@ -173,7 +173,7 @@ the same on every machine running one build.
 | `POST` | `…/{id}/keys` | Deliver one raw key to the screen (incl. `BTab`: cycles the permission mode) | `keys` ⚠️ | yes |
 | `POST` | `…/{id}/interrupt` | The equivalent of Ctrl-C | `interrupt` | yes |
 | `POST` | `…/{id}/discard` | Clear unsent composer text without sending it | `discard` | yes |
-| `POST` | `…/{id}/rename` | Change the session's id, and the runtime's own title if it keeps one | `rename` | yes |
+| `POST` | `…/{id}/rename` | Change the session's name, and the runtime's own title if it keeps one | `rename` | yes |
 | `POST` | `…/{id}/labels` | Set or delete caller-supplied labels | `label` | yes |
 | `POST` | `…/{id}/remote-control` | Turn a running session's remote control on or off | `remote-control` ⚠️ | yes |
 | `POST` | `…/{id}/model` | Switch a running session's model, to a value the runtime advertises | `model` | yes |
@@ -2805,11 +2805,15 @@ and have a person read or clear the composer at the pane (muster#149,
 ### `POST …/{id}/rename`
 
 ```json
-{ "name": "new-id" }
+{ "name": "new-name" }
 ```
 
-Changes the session's **id**, not a display label. Announced as
-`session.renamed` so subscribers can re-key. `202`, with the id half and the
+Changes the session's **name**, not its id — the id is made by the service at
+create and is fixed for the session's life (muster #870,
+[ADR 870](adr/870-a-session-has-a-fixed-id-made-by-the-service-and-a-separate-name.md)).
+Announced as `session.renamed`, carrying the unchanging `id` and both names, so a
+subscriber filtering by id needs no re-key and one filtering by name updates from
+`previousName` to `name`. `202`, with the name half and the
 title half reported separately:
 
 ```json
@@ -2819,9 +2823,9 @@ title half reported separately:
 }
 ```
 
-The id half (`accepted`) is unconditional and synchronous. `title` is a
+The name half (`accepted`) is unconditional and synchronous. `title` is a
 SEPARATE fact (muster#222): on a runtime that keeps its own idea of a
-title apart from the id — the transcript a title-reconciling client would
+title apart from the name — the transcript a title-reconciling client would
 otherwise trust more than this API — whether that title was brought to the
 new name too, confirmed from the runtime's own record, never the screen.
 Four states, and a caller must treat them differently:
@@ -2829,13 +2833,13 @@ Four states, and a caller must treat them differently:
 - `"synced"` — done; nothing further to do.
 - `"pending"` — sent, not yet confirmed either way within this call's own
   time budget. Retry by **renaming to the same name again** — that
-  re-attempts only the title half, since the id has nothing left to change.
+  re-attempts only the title half, since the name has nothing left to change.
 - `"failed"` — did not happen and will not without acting again: most often
   a busy or stranded composer refused the delivery under the same rules
   `/input` already applies (nothing a person typed is ever overwritten —
   see `receipt.reason`). Retry the same way as `pending`.
 - `"not_applicable"` — this session's runtime keeps no title of its own
-  apart from its id; there is nothing for this half to do.
+  apart from its name; there is nothing for this half to do.
 
 `title` **absent** (the key missing entirely) means nothing is stated about
 the runtime's title at all — a peer built before this field existed. Never

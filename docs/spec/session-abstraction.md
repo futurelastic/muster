@@ -530,15 +530,45 @@ as above.
 
 ```
 SessionRef {
-  machine : MachineId
-  id      : string        // opaque, scoped to (machine, runtime)
-  name?   : string
+  machine       : MachineId
+  id            : string        // opaque, made by the service, scoped to (machine, runtime); fixed for the session's life
+  name?         : string        // the session's current, human-facing handle; separate from the id
 }
 ```
 
-Ids are **machine-scoped and potentially recyclable**. A caller must never
-treat an id as a globally unique identity, and must never act destructively on
-an id match alone — see §5.4.
+A session also carries **`previousNames`** — the names this open session held
+earlier, newest first, absent when there are none — so a caller that addressed it
+by a name it used to hold can see the string it used in the answer (api-http.md
+§3). It is stated here and not in the block above because the block is held to
+the shape the code has today (`spec_fields_test.go`) and the field is built by
+muster #871–#873; the contract is this paragraph and
+`docs/adr/870-a-session-has-a-fixed-id-made-by-the-service-and-a-separate-name.md`.
+
+**The id is made by the service and does not change; the `name` is a separate,
+mutable handle.** At create the service mints an opaque id and the driver
+resolves the requested `name` into the substrate handle — the multiplexer
+session's name, the runtime's own title — which is the `name` here. A `rename`
+(§3) changes the name and nothing else, so the id is **fixed for the session's
+life**: it is the same before and after a rename, and a caller that holds it
+never has to re-key. The name follows the rules it always did — the driver owns
+sanitizing and numbering (api-http.md §3.1) — but it is no longer the id.
+
+Ids are still **machine-scoped and potentially recyclable**: a fixed id is fixed
+for the life of *one* session, not forever, and may be reused after that session
+closes. A caller must never treat an id as a globally unique identity, and must
+never act destructively on an id match alone — see §5.4.
+
+A session is addressed by its id first, then its current name, then an old name;
+a live session's conversation id is not an address and keeps its own refusal
+(api-http.md §2). Authority does not depend on which of these was used: the
+service resolves the address to a session and runs every check on **that
+session**. The decision is muster #870
+(`docs/adr/870-a-session-has-a-fixed-id-made-by-the-service-and-a-separate-name.md`).
+
+**A session made before this contract keeps the old behaviour until it closes.**
+Its id is the resolved name and a rename moves it; the new build adopts such a
+session without rewriting its id. Only a session created by a build that
+understands this contract has a fixed id separate from a name.
 
 ### 2.3 SessionState
 
@@ -1313,16 +1343,16 @@ TitleSync {
 ```
 
 `rename` (§3) does not return the bare `Ack` above, for a reason that is not
-symmetry-breaking for its own sake: `rename`'s id half is not intent-only.
-By the time a driver's `rename` returns, the multiplexer-level id change has
-already happened or it has not — unlike `interrupt`/`close`, whose real
-completion is confirmed later, only, on the event stream (§4). Squeezing a
-second, genuinely-synchronous fact into `Ack` would violate §2.5's own
-doctrine; giving `rename` its own response type, with a field that can
-honestly say "pending", does not.
+symmetry-breaking for its own sake: `rename`'s name half is not intent-only.
+By the time a driver's `rename` returns, the name change at the multiplexer has
+already happened or it has not (the service's id does not move, §2.2) — unlike
+`interrupt`/`close`, whose real completion is confirmed later, only, on the
+event stream (§4). Squeezing a second, genuinely-synchronous fact into `Ack`
+would violate §2.5's own doctrine; giving `rename` its own response type, with
+a field that can honestly say "pending", does not.
 
 `title` is that second fact (muster #222): on a substrate whose runtime
-keeps its own idea of a title apart from the id — the transcript a
+keeps its own idea of a title apart from the name — the transcript a
 title-reconciling client would otherwise trust more than this API — this is
 whether that title was brought to the new name too. Four states, and they
 are not interchangeable:
@@ -1341,7 +1371,7 @@ are not interchangeable:
   being false, or the call erroring outright, before a title sync is ever
   attempted.
 - `not_applicable` — this session's runtime keeps no title of its own apart
-  from its id, so there is nothing for this half to do. Produced only by
+  from its name, so there is nothing for this half to do. Produced only by
   the service, for a driver that does not implement the optional
   title-syncing capability — never by a driver claiming it for its own
   runtime, which always resolves to one of the three states above.
@@ -2801,33 +2831,46 @@ driver may ignore `force` (treat it as unset) before a prior call has proven
 this residue futile; forcing is a remedy for proven futility, not a shortcut
 around attempting the ordinary pass first.
 
-`rename` changes a session's **id**, and that is not a slip of wording. On a
-substrate where the id is the name an operator sees and every command targets,
-a "label" stored beside it would rename the session in this API and leave the
-human's terminal saying the old thing — solving nothing. So the handle itself
-moves.
+`rename` changes a session's **name**, not its id. On a substrate where the
+name is what an operator sees and every command targets, the name is the
+substrate handle — but the id the service minted at create is a separate,
+opaque string (§2.2), and it does not move. A caller that holds the id keeps
+holding it across any number of renames; a caller that holds the name updates
+it from the event below.
 
-That makes ids **mutable as well as recyclable**, which sounds alarming until
-you notice §5.4 already forbids acting on an id alone. `startedAt` is the
-stable identity and it survives a rename; a mutable id is the same rule with a
-sharper edge, not a new hazard.
+That is the whole of the change: the id is no longer **mutable**. It is still
+**recyclable** (§2.2), and §5.4 still forbids acting on an id alone, so
+`startedAt` remains the corroborating identity. What used to be a rename's
+address change is now a rename of a handle beside a fixed address.
 
-Three consequences are normative:
+Four consequences are normative:
 
 - **`rename` is corroborated exactly as `close` is.** Its failure is quieter
   than a wrong close and no less bad: it succeeds silently on a session the
   caller never meant, and leaves that session wearing a name belonging to
   somebody else's work.
-- **The service emits `session.renamed` carrying both ids.** Without it, a
-  subscriber filtering by id sees the old id go quiet and a stranger appear —
-  indistinguishable from a death and a birth, which is the one reading a
-  rename must never produce.
-- **A driver whose runtime keeps its own title follows the id with it**
-  (muster #222; RenameAck.Title above). The three names a session
-  carries from birth — its multiplexer id, its remote-control binding, and
-  the runtime's own idea of its title — are one string by construction
+- **The service emits `session.renamed` carrying the unchanging id and both
+  names** (`id`, `name`, `previousName`; api-http.md §4). It must not reuse
+  `from`/`to`: those named the id that changed, and a subscriber built before
+  this contract re-keys on them, so a name in `to` would make it read the frame
+  as a new session. With the id carried and unchanged, a subscriber filtering
+  by id needs no re-key at all, and one filtering by name updates from
+  `previousName` to `name`.
+- **An old name is an address, not an identity.** The service resolves a
+  session-addressed call by id first, then the current name, then an old name,
+  and runs every check on the session it found — an old name opens nothing its
+  caller could not address by the present id. A **destructive** verb (`close`,
+  and any verb the spec marks destructive) addressed through an old name is
+  refused `conflict`, `reason: "stale-name"`: destruction rests on the session
+  the address resolved to, corroborated by §5.4, never on the text of the name.
+  An old name lives for the open session only; after the close it resolves to
+  nothing (api-http.md §3).
+- **A driver whose runtime keeps its own title follows the name with it**
+  (muster #222; RenameAck.Title above). The two names a session carries on a
+  substrate that keeps its own title — its multiplexer name and the runtime's
+  own idea of its title — are one string by construction
   (`internal/drivers/tmux/naming.go`'s own invariant). A rename that moves
-  only the multiplexer's half of that leaves the other two drifted apart,
+  only the multiplexer's half of that leaves the two drifted apart,
   and a client that trusts the runtime's own record over the multiplexer's —
   a title-reconciling client is exactly this — "corrects" the disagreement
   by reverting the rename it never saw confirmed. `rename` bringing the
