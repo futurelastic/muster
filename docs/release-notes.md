@@ -44,8 +44,10 @@ every entry sits under the release that actually carries it.
   and the default server's sessions are left out as unknown, with their saved
   records kept. That holds too for a server that is running but does not answer:
   reading it is now given up, where it used to block the listing and a restart.
-  While that lasts a rename is refused, and a new session is not given a name
-  last seen there. **What to do:** upgrade.
+  That holds while such a server is stopped for a short time; one that stays
+  stopped long enough can come to read as empty, and its sessions are then given
+  up (muster #868). While that lasts a rename is refused, and a new session is
+  not given a name last seen there. **What to do:** upgrade.
   A machine that reads `unreachable` for this reason recovers on the update; the
   empty server can be left running.
 
