@@ -144,6 +144,10 @@ type parkNote struct {
 	// the runtime's memory (muster #534; memguard.go): causeMemoryLimit or causeOOMKill.
 	// detail is what the session's state says of it. Empty for an idle park.
 	cause, detail string
+	// moving is the size of the history being moved to the runtime's 2.x store while
+	// this session's server is being started again (muster #770; move.go). Zero when
+	// no move is under way. It is not kept on disk: a move never outlives the driver.
+	moving int64
 }
 
 // record is the part of the note that is kept on disk, under the bound that decided
@@ -188,6 +192,10 @@ func (d *Driver) parkedState(id string, k knownSession) fleet.SessionState {
 		if note.cause != "" {
 			// Not idle: this driver stopped it, or the kernel did, for the memory it held (muster #534).
 			ev = "stopped: " + note.detail + "; the session and its conversation are kept, and the next input starts it again"
+		}
+		if note.moving > 0 {
+			// muster #770: the session is being started again, and this start is a move.
+			ev += "; " + movingEvidence(note.moving)
 		}
 		if note.restored {
 			ev += "; the service has restarted since and left it stopped"
@@ -301,7 +309,7 @@ func (d *Driver) liveFor(ctx context.Context, id string) (knownSession, func(), 
 		return knownSession{}, nil, d.wedgedError("this session")
 	}
 	if d.phaseOf(k.srv) == phaseParked {
-		nk, err := d.revive(ctx, id, k)
+		nk, err := d.revive(ctx, id, k, &unlock)
 		if err != nil {
 			unlock()
 			return knownSession{}, nil, err
@@ -313,7 +321,9 @@ func (d *Driver) liveFor(ctx context.Context, id string) (knownSession, func(), 
 }
 
 // revive starts a parked session's server again, on the directory it kept, and puts
-// it in the place of the stopped one. The caller holds the session's lock.
+// it in the place of the stopped one. The caller holds the session's lock, and
+// hands in the function that releases it (unlock), because a start that is a move
+// (muster #770) releases the lock to wait and takes it again before it returns.
 //
 // If it cannot be started the session STAYS parked — idle, with the failure in its
 // evidence — and the write that needed it fails with a retryable error and nothing
@@ -321,7 +331,7 @@ func (d *Driver) liveFor(ctx context.Context, id string) (knownSession, func(), 
 // every reason a start fails here is either passing (a port taken, the runtime slow)
 // or something the operator can fix without one (an agents file, a sessionEnv file),
 // so the next write simply tries again.
-func (d *Driver) revive(ctx context.Context, id string, k knownSession) (knownSession, error) {
+func (d *Driver) revive(ctx context.Context, id string, k knownSession, unlock *func()) (knownSession, error) {
 	old := k.srv
 	fail := func(cause string) (knownSession, error) {
 		d.noteReviveFailure(old, cause)
@@ -338,6 +348,11 @@ func (d *Driver) revive(ctx context.Context, id string, k knownSession) (knownSe
 	rec := d.store.load(id)
 	if rec == nil {
 		return fail("its record is gone")
+	}
+	// muster #770: a start that is a move is too long for this request's deadline, so
+	// it runs detached and this call waits only as long as it may.
+	if bound, size, moving := d.moveBudget(ctx, rec); moving {
+		return d.reviveParkedMove(ctx, id, old, rec, bound, size, unlock)
 	}
 	rctx, cancel := d.bounded(ctx)
 	defer cancel()
@@ -378,6 +393,95 @@ func (d *Driver) revive(ctx context.Context, id string, k knownSession) (knownSe
 	return cur, nil
 }
 
+// reviveParkedMove starts (or joins) a move that starts a parked session's server
+// again, and waits for it only as long as this caller's context allows (muster
+// #770). It holds the session's lock on entry and takes it again before returning,
+// through unlock, so liveFor's caller finds the same contract on both paths.
+//
+// The parked state says the history is being moved while it runs. A caller that
+// runs out of time gets the retryable "being moved" answer and the move goes on;
+// a repeat joins the same move. A move the driver ended on purpose (a close, a
+// shutdown) leaves the session as it was.
+func (d *Driver) reviveParkedMove(ctx context.Context, id string, old *server, rec *sessionRecord, bound time.Duration, size int64, unlock *func()) (knownSession, error) {
+	m := d.startMove(rec, nil, bound, size, func(srv *server, interrupted *fleet.TurnEnd, err error) {
+		d.finishWake(id, old, srv, err)
+	})
+	if m == nil {
+		return knownSession{}, &fleet.Error{Kind: fleet.ErrorUnreachable, Message: "this driver has been shut down", Machine: d.machine}
+	}
+	d.noteMoving(old, size)
+	// Nobody waits for a move while holding the lifecycle lock.
+	(*unlock)()
+	*unlock = func() {}
+	out := waitMove(ctx, m)
+	*unlock = d.lockLifecycle(id)
+	switch {
+	case out.timedOut:
+		return knownSession{}, d.beingMovedError(size)
+	case moveCancelled(out.err):
+		if _, ok := d.wasSeen(id); !ok {
+			return knownSession{}, fmt.Errorf("%w: %q", fleet.ErrNoSuchSession, id)
+		}
+		return knownSession{}, &fleet.Error{
+			Kind: fleet.ErrorUnreachable, Retryable: true, Machine: d.machine,
+			Message: "this session changed while it was being started again; nothing was done; ask again",
+		}
+	case out.err != nil:
+		return knownSession{}, &fleet.Error{
+			Kind: fleet.ErrorUnreachable, Retryable: true, Machine: d.machine,
+			Message: "this session was parked after being idle and could not be started again: " + out.err.Error() + "; nothing was done",
+		}
+	}
+	cur, ok := d.wasSeen(id)
+	if !ok || cur.srv == nil {
+		return knownSession{}, fmt.Errorf("%w: %q", fleet.ErrNoSuchSession, id)
+	}
+	return cur, nil
+}
+
+// finishWake is what a parked session's move runs, under the session's lifecycle
+// lock, when it settles: place the new server in the place of the parked one, or
+// record the failure on the parked server so the session stays parked.
+func (d *Driver) finishWake(id string, old *server, srv *server, err error) {
+	if err != nil {
+		if srv != nil {
+			srv.pauseForShutdown()
+		}
+		if moveCancelled(err) {
+			return
+		}
+		d.noteReviveFailure(old, err.Error())
+		return
+	}
+	place := false
+	var cur knownSession
+	d.mu.Lock()
+	c, still := d.seen[id]
+	closed := d.closed
+	if still && !closed && c.srv == old {
+		c.srv = srv
+		c.interrupted = nil
+		if n := old.park.Load(); n != nil && n.restored {
+			// relaunch read the session back by this id, which is the confirmation a
+			// session left parked by a restart was waiting for (muster #423).
+			c.conversation = confirmedAfterRestart(id)
+		}
+		d.seen[id] = c
+		place = true
+	}
+	cur = c
+	d.mu.Unlock()
+	if !place {
+		if srv != nil {
+			srv.pauseForShutdown()
+		}
+		return
+	}
+	srv.touch(d.now())
+	d.announceRevived(srv, cur, fleet.SessionRef{Machine: d.machine, ID: id, Name: cur.name})
+	d.say("opencode: started parked session %s again for an incoming request", id)
+}
+
 // noteReviveFailure keeps the failure on the parked server, as a new note.
 func (d *Driver) noteReviveFailure(srv *server, cause string) {
 	prev := srv.park.Load()
@@ -386,6 +490,7 @@ func (d *Driver) noteReviveFailure(srv *server, cause string) {
 		next = *prev
 	}
 	next.reviveErr, next.reviveAt = cause, d.now()
+	next.moving = 0
 	srv.park.Store(&next)
 }
 

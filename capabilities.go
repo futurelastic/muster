@@ -321,7 +321,7 @@ type DriverCapabilities struct {
 	// (§4.3, D3).
 	ReportsContext bool `json:"reportsContext"`
 	// ReportsMemory reports whether the driver measures the resident memory of
-	// a session's runtime process group (SessionState.Memory, muster #535).
+	// a session's runtime processes (SessionState.Memory, muster #535).
 	//
 	// It exists so an absent Memory is answerable: on a driver declaring this it
 	// means there is no process of the session's own to measure (the session is

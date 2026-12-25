@@ -636,11 +636,11 @@ func isTimeout(err error) bool {
 }
 
 // resourceNote is what the process behind srv holds, for the cause of a replacement:
-// the resident memory of its process group, its CPU over the silence just judged
-// (cpuNote, from busyNow) — or, where that could not be measured, the average `ps`
-// reports for the leader, which on Linux is over the process's whole life and says so
-// — and waitingOn, what the bus measured about an announced message (muster #626). Best
-// effort, and empty when none can be read.
+// the resident memory of the session's runtime (rss_linux.go, muster #770), its CPU
+// over the silence just judged (cpuNote, from busyNow) — or, where that could not be
+// measured, the average `ps` reports for the leader, which on Linux is over the
+// process's whole life and says so — and waitingOn, what the bus measured about an
+// announced message (muster #626). Best effort, and empty when none can be read.
 func (d *Driver) resourceNote(srv *server, cpuNote, waitingOn string) string {
 	pid := srv.proc.pid()
 	if pid == 0 {
@@ -650,7 +650,7 @@ func (d *Driver) resourceNote(srv *server, cpuNote, waitingOn string) string {
 		return " (" + waitingOn + ")"
 	}
 	var parts []string
-	if rss, ok := d.measureRSS(pid); ok {
+	if rss, ok := d.measureRSS(srv); ok {
 		parts = append(parts, fmt.Sprintf("resident memory %.1f GB", float64(rss)/(1<<30)))
 	}
 	if cpuNote != "" {
@@ -791,6 +791,16 @@ func (d *Driver) restartWedged(srv *server, cause string) {
 	wr.RestartsMs = append(wr.RestartsMs, now.UnixMilli())
 	wr.GaveUpAtMs = 0
 	srv.pauseForShutdown()
+
+	// muster #770: when the session's history is still on the 1.x store and the
+	// runtime is 2.x, this start is a move — too long for the bounded relaunch. It
+	// runs detached, and this function releases the session's lock on return.
+	if bound, size, moving := d.moveBudget(context.Background(), rec); moving {
+		d.writeWedgeRecord(rec)
+		d.startWedgedMove(id, srv, rec, ref, cause, wr, bound, size)
+		return
+	}
+
 	rctx, cancel := d.bounded(context.Background())
 	nsrv, interrupted, err := d.relaunch(rctx, rec)
 	cancel()
@@ -801,6 +811,48 @@ func (d *Driver) restartWedged(srv *server, cause string) {
 		d.say("opencode: could not replace the runtime of session %s (%s): %v", id, cause, err)
 		return
 	}
+	d.wedgedPlace(id, srv, nsrv, interrupted, cause, wr, ref)
+}
+
+// startWedgedMove replaces a wedged server through a detached move (muster #770):
+// the session's history is still being moved to the runtime's 2.x store, so the
+// start is too long for restartWedged's own bound. The session's lock is held on
+// entry; the move releases it, and finishWedgedMove takes it again.
+func (d *Driver) startWedgedMove(id string, old *server, rec *sessionRecord, ref fleet.SessionRef, cause string, wr *wedgeRecord, bound time.Duration, size int64) {
+	m := d.startMove(rec, nil, bound, size, func(srv *server, interrupted *fleet.TurnEnd, err error) {
+		d.finishWedgedMove(id, old, rec, ref, cause, wr, srv, interrupted, err)
+	})
+	if m == nil {
+		// Shut down before the move started: nothing runs, and the session is left as
+		// a failed relaunch, exactly as the inline path would leave it.
+		d.noteRelaunch(rec, true)
+		d.listWedged(id, old, ref, recreateRelaunchFailed, cause+"; this driver has been shut down")
+	}
+}
+
+// finishWedgedMove is what a wedged server's move runs, under the session's
+// lifecycle lock, when it settles.
+func (d *Driver) finishWedgedMove(id string, old *server, rec *sessionRecord, ref fleet.SessionRef, cause string, wr *wedgeRecord, srv *server, interrupted *fleet.TurnEnd, err error) {
+	if err != nil {
+		if srv != nil {
+			srv.pauseForShutdown()
+		}
+		if moveCancelled(err) {
+			return
+		}
+		d.writeWedgeRecord(rec)
+		d.noteRelaunch(rec, true)
+		d.listWedged(id, old, ref, recreateRelaunchFailed, cause+"; replacing its runtime process failed: "+err.Error())
+		d.say("opencode: could not replace the runtime of session %s (%s): %v", id, cause, err)
+		return
+	}
+	d.wedgedPlace(id, old, srv, interrupted, cause, wr, ref)
+}
+
+// wedgedPlace puts a newly started server in the place of a wedged one, when the
+// session still holds the old one; otherwise the new server is stopped. It is
+// shared by the inline restart and the detached move (muster #770).
+func (d *Driver) wedgedPlace(id string, old *server, nsrv *server, interrupted *fleet.TurnEnd, cause string, wr *wedgeRecord, ref fleet.SessionRef) {
 	if interrupted != nil {
 		cut := *interrupted
 		why := "it failed every request"
@@ -810,11 +862,10 @@ func (d *Driver) restartWedged(srv *server, cause string) {
 		cut.Reason = "the runtime was restarted after " + why + " (" + cause + "); that turn did not finish"
 		interrupted = &cut
 	}
-
 	d.mu.Lock()
 	cur, still := d.seen[id]
-	closed = d.closed
-	if still && !closed && cur.srv == srv {
+	closed := d.closed
+	if still && !closed && cur.srv == old {
 		cur.srv = nsrv
 		cur.interrupted = interrupted
 		d.seen[id] = cur

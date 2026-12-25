@@ -25,8 +25,9 @@ import (
 // started again at once, growing again. This file is the driver's half of the answer:
 //
 //   - A memory limit (WithMemoryLimit, FLEET_OPENCODE_MEMORY_LIMIT). A sweep measures the
-//     resident memory of each running server's process group and, over the limit, stops
-//     it. That is a stop in the sense park.go already has: the session keeps its record
+//     resident memory of the processes that make up each running server's session — the
+//     runtime and its helpers, not the commands a turn runs (muster #770; rss_linux.go)
+//     — and, over the limit, stops it. That is a stop in the sense park.go already has: the session keeps its record
 //     and its directory, a state read says why it is stopped, and the NEXT INPUT starts
 //     it again on a fresh process. The service sets the limit on by default at a quarter
 //     of physical memory (muster #541); this driver enforces whatever it is given, and
@@ -75,26 +76,29 @@ const defaultMemorySweepEvery = 15 * time.Second
 // Linux for the measurement.
 func WithMemoryBudget(bytes int64) Option { return func(d *Driver) { d.memBudget = bytes } }
 
-// WithMemoryLimit sets the most resident memory, in bytes, one session's runtime (its
-// whole process group) may hold before this driver stops it. Zero sets no limit; the
-// service computes its default from physical memory (muster #541) and passes it here.
-// It applies only with a state directory, because the stopped session is started
-// again from its record, and only where the platform lets resident memory be measured
-// (Linux).
+// WithMemoryLimit sets the most resident memory, in bytes, one session's runtime (the
+// processes that make it up — see rss_linux.go, muster #770) may hold before this driver
+// stops it. Zero sets no limit; the service computes its default from physical memory
+// (muster #541) and passes it here. It applies only with a state directory, because the
+// stopped session is started again from its record, and only where the platform lets
+// resident memory be measured (Linux).
 func WithMemoryLimit(bytes int64) Option { return func(d *Driver) { d.memLimit = bytes } }
 
 // withMemorySweep, withRSS and withOOMKills are test seams.
 func withMemorySweep(every time.Duration) Option { return func(d *Driver) { d.memSweepEvery = every } }
-func withRSS(f func(pgid int) (int64, bool)) Option {
+func withRSS(f func(pid int) (int64, bool)) Option {
 	return func(d *Driver) { d.rssOf = f }
 }
 func withOOMKills(f func() (int64, bool)) Option { return func(d *Driver) { d.oomKills = f } }
 
-func (d *Driver) measureRSS(pgid int) (int64, bool) {
+func (d *Driver) measureRSS(srv *server) (int64, bool) {
 	if d.rssOf != nil {
-		return d.rssOf(pgid)
+		if srv == nil || srv.proc == nil {
+			return 0, false
+		}
+		return d.rssOf(srv.proc.pid())
 	}
-	return groupRSS(pgid)
+	return groupRSS(srv)
 }
 
 func (d *Driver) countOOMKills(dir string) (int64, bool) {
@@ -180,9 +184,9 @@ func (d *Driver) startMemorySweep() {
 	if (d.memLimit <= 0 && d.memBudget <= 0) || d.store == nil || d.shared != nil || d.memStopCh != nil {
 		return
 	}
-	if _, ok := d.measureRSS(1); !ok && d.rssOf == nil {
-		d.say("opencode: a memory limit or budget is in force but this platform cannot measure a process group's resident " +
-			"memory, so it is not enforced")
+	if !rssAvailable && d.rssOf == nil {
+		d.say("opencode: a memory limit or budget is in force but this platform cannot measure a session's " +
+			"resident memory, so it is not enforced")
 		return
 	}
 	every := d.memSweepEvery
@@ -230,7 +234,7 @@ type memSample struct {
 	rss int64
 }
 
-// checkMemory is one pass: every running server whose process group holds more than the
+// checkMemory is one pass: every running server whose session holds more than the
 // per-session limit is stopped; then, when the servers left together hold more than the
 // budget, one of them is stopped to give memory back.
 func (d *Driver) checkMemory(stop <-chan struct{}) {
@@ -247,7 +251,7 @@ func (d *Driver) checkMemory(stop <-chan struct{}) {
 		if d.phaseOf(srv) != phaseRunning || srv.proc.pid() == 0 {
 			continue
 		}
-		rss, ok := d.measureRSS(srv.proc.pid())
+		rss, ok := d.measureRSS(srv)
 		if !ok {
 			continue
 		}

@@ -4,8 +4,10 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net"
 	"net/http"
@@ -785,6 +787,60 @@ func readyRoute(wire wireProtocol) string {
 	return "/session"
 }
 
+// migrationRoute is the 2.x route that reports the progress of the move of a
+// 1.x history into the runtime's own store (muster #770). It is experimental —
+// the runtime is free to move or drop it — so nothing here depends on its
+// presence: a 404, any other non-200, or a body this driver cannot read leaves
+// the readiness wait to decide on `/api/info` alone.
+const migrationRoute = "/api/experimental/migration/v1"
+
+// migrationRunning reports whether a 2.x server is still moving a 1.x history
+// into its own store, from one read of migrationRoute (muster #770).
+//
+// True keeps the readiness wait polling: `/api/info` answers before the move is
+// done, and until the move completes a session that was just moved reads as not
+// found (the measured 78 s 404 window), so creating against the server then
+// would miss the history the caller handed it. False ends the wait as ready,
+// and is what a non-200 or a body that is not the expected object gives — the
+// route is experimental, so the ONE thing that may hold a start is an explicit
+// "running", never the shape of the answer. A request that errors or times out
+// keeps polling: it says nothing about the move, and the readiness budget bounds
+// how long that can go on.
+func migrationRunning(cctx context.Context, client *http.Client, baseURL, username, password string) bool {
+	req, err := http.NewRequestWithContext(cctx, http.MethodGet, baseURL+migrationRoute, nil)
+	if err != nil {
+		return false
+	}
+	req.SetBasicAuth(username, password)
+	resp, err := client.Do(req)
+	if err != nil {
+		return true
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return false
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return true
+	}
+	return migrationStatus(body) == "running"
+}
+
+// migrationStatus reads the move's state from a migrationRoute answer (muster
+// #770): the `status` field, with the 2.x `{data: ...}` wrapper stripped first
+// if it is there (wire2Unwrap), so an answer either way is read the same. An
+// answer that is not an object, or has no status, reports "" — which
+// migrationRunning reads as "not running".
+func migrationStatus(body []byte) string {
+	var m map[string]any
+	if err := json.Unmarshal(wire2Unwrap(body), &m); err != nil {
+		return ""
+	}
+	s, _ := m["status"].(string)
+	return s
+}
+
 // waitReadyWire is waitReady for a server on w (muster #696): the readiness
 // route is the line's own. Everything else — the budget, the 401/5xx reading,
 // the exit and timeout answers — is the same, because it is about the process
@@ -823,9 +879,23 @@ func waitReadyWire(ctx context.Context, baseURL, username, password string, wire
 						}
 					}
 					resp.Body.Close()
-					return nil
+					// On 2.x the readiness route answers before the runtime has
+					// finished moving a 1.x history into its own store: until that
+					// move completes a session that was just moved reads as not
+					// found, so a create against this server would miss the history
+					// it was handed (muster #770). While the migration route says
+					// the move is still running, keep polling rather than return
+					// ready. Every other answer — the route absent, a non-200, a
+					// body of another shape — is ready, so this can never hang a
+					// start on an experimental route's shape.
+					if wire == wire2 && migrationRunning(cctx, client, baseURL, username, password) {
+						// fall through to the poll ticker
+					} else {
+						return nil
+					}
+				} else {
+					resp.Body.Close()
 				}
-				resp.Body.Close()
 			}
 		}
 		select {

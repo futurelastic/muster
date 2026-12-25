@@ -529,6 +529,20 @@ func runFakeOpencode(args []string) {
 				return
 			}
 			writeJSON(w, statusMap{})
+		case path == "/api/info":
+			// muster #770: the 2.x readiness route. The stand-in reports the
+			// version it was told to report, so a 2.x start checks it the way it
+			// checks a real binary's.
+			version := os.Getenv("FAKE_OPENCODE_VERSION")
+			if version == "" {
+				version = "1.19.6"
+			}
+			writeJSON(w, map[string]any{"version": version})
+		case path == "/api/experimental/migration/v1":
+			// muster #770: the 2.x move-progress route. The stand-in has no 1.x
+			// history to move, so it is always done; the readiness wait reads it
+			// and only an explicit "running" holds a start.
+			writeJSON(w, map[string]any{"status": "completed"})
 		case path == "/config/providers" && r.Method == http.MethodGet && fileExists(".fake-providers.json"):
 			// muster #496: the catalog the stand-in lists is whatever is in the marker file
 			// in its working directory, served as it stands, so a test can make one server

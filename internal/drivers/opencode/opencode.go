@@ -520,12 +520,12 @@ type Driver struct {
 	idleStopCh     chan struct{}
 	idleDone       chan struct{}
 	idleStopOnce   sync.Once
-	// memLimit is the most resident memory one session's runtime (its whole process
-	// group) may hold before this driver stops it and starts it again on the next
-	// input (muster #534; memguard.go). Zero is off, and it stays off without a state
-	// directory. memSweepEvery is how often it is measured (a test seam), memStopCh and
-	// memDone are the measuring goroutine's stop and end, and rssOf and oomKills are the
-	// measurements themselves, seams for a test.
+	// memLimit is the most resident memory one session's runtime (the processes that
+	// make it up — rss_linux.go, muster #770) may hold before this driver stops it and
+	// starts it again on the next input (muster #534; memguard.go). Zero is off, and it
+	// stays off without a state directory. memSweepEvery is how often it is measured (a
+	// test seam), memStopCh and memDone are the measuring goroutine's stop and end, and
+	// rssOf and oomKills are the measurements themselves, seams for a test.
 	memLimit int64
 	// memBudget is the most resident memory all the sessions' runtimes may hold together
 	// (muster #554): over it, one session is stopped per sweep pass. Zero is off.
@@ -534,7 +534,7 @@ type Driver struct {
 	memStopCh     chan struct{}
 	memDone       chan struct{}
 	memStopOnce   sync.Once
-	rssOf         func(pgid int) (int64, bool)
+	rssOf         func(pid int) (int64, bool)
 	oomKills      func() (int64, bool)
 	// slice places every server this driver starts in the machine's session slice
 	// (muster #706). Nil places nothing.
@@ -546,6 +546,15 @@ type Driver struct {
 	// is a leaf.
 	lifeMu sync.Mutex
 	life   map[string]*sync.Mutex
+
+	// moves are the detached relaunches under way (muster #770; move.go): a 1.x
+	// history being moved to the runtime's 2.x store, longer than any caller's
+	// deadline. moves is guarded by mu; moveSem bounds how many run at once and is
+	// made once by moveSemOnce. moveStart is a test seam for the start a move runs.
+	moves       map[string]*move
+	moveSem     chan struct{}
+	moveSemOnce sync.Once
+	moveStart   func(ctx context.Context, rec *sessionRecord, env map[string]string) (*server, *fleet.TurnEnd, error)
 
 	// scratchLimits bound the measurement of a session's scratch directory
 	// (scratch.go). The zero value means the production bounds.
@@ -1153,6 +1162,10 @@ func (d *Driver) Shutdown() error {
 	if d.sends != nil {
 		d.sends.shutdown()
 	}
+	// muster #770: a move under way is cancelled and waited for here, right after
+	// the sends, so its start does not outlive the driver and its finish (which takes
+	// the session's lock and may place a server) runs while d.closed is already true.
+	d.cancelMoves()
 	d.stopNextTurn() // muster #749: after the sends, so no watcher is left waiting on one
 	// Before the servers are paused: no sweep may be listing or removing
 	// directories while they are being stopped (muster #419).
@@ -1298,7 +1311,7 @@ func (d *Driver) Capabilities() fleet.DriverCapabilities {
 		// muster #285: tokens and cost are read from the runtime's own message
 		// record, summed over every step.
 		ReportsUsage: true,
-		// muster #535: the resident memory of a session's process group, on the
+		// muster #535: the resident memory of a session's processes, on the
 		// state a poller reads. True where a per-session process exists to
 		// measure and the platform can read it; shared mode has no per-session
 		// process, and elsewhere there is no /proc. The test seam can measure

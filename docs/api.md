@@ -3294,11 +3294,14 @@ when the close returns, its contents deleted in the background afterwards (#436)
 the space follows a little later. Not a material change: it moves with every file
 written, so it does not fire `session.state`.
 
-**`memory`** (#535) — the resident memory the session's runtime process group holds,
+**`memory`** (#535) — the resident memory the session's runtime processes hold,
 so a session growing toward the operator's bound (`FLEET_OPENCODE_MEMORY_LIMIT`,
 `docs/install.md`) can be seen before its runtime is stopped. `bytes` is the sum of
-the resident set sizes of every process in the runtime's group, the same figure the
-limit compares against, and `asOf` is when the group was measured, which a driver
+the resident set sizes of the processes that make up the runtime — the 1.x line's
+process group, joined on the 2.x line by the runtime's descendants down to, but not
+below, the terminal daemon, since each tool server there is in a group of its own
+(#770) — the same figure the
+limit compares against, and `asOf` is when the runtime was measured, which a driver
 reuses for a few seconds rather than walk `/proc` on every request. `limit` (#541) is
 the effective per-session bound in bytes beside it, so a client can compare the two;
 it is absent when no bound is in force. **The bound is on by default at a quarter of

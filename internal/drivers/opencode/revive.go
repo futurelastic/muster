@@ -118,7 +118,10 @@ func (d *Driver) Revive(ctx context.Context, req fleet.Request, ref fleet.Sessio
 	}
 
 	unlock := d.lockLifecycle(ref.ID)
-	defer unlock()
+	// Called through a closure, not `defer unlock()`: a move (muster #770) hands
+	// unlock to reviveMove, which releases it to wait and takes it again before it
+	// returns, so the value deferred must be the one that is current at return.
+	defer func() { unlock() }()
 	known, ok := d.wasSeen(ref.ID)
 	if !ok {
 		return fleet.Session{}, fmt.Errorf("%w: %q", fleet.ErrNoSuchSession, ref.ID)
@@ -183,6 +186,11 @@ func (d *Driver) Revive(ctx context.Context, req fleet.Request, ref fleet.Sessio
 		return fleet.Session{}, d.notRevivable("%s", err.Error())
 	}
 
+	// muster #770: a start that is a move is longer than this request's deadline, so
+	// it runs detached; this call waits only as long as its own context allows.
+	if bound, size, moving := d.moveBudget(ctx, rec); moving {
+		return d.reviveMove(ctx, req, ref, rec, folded, recorded, contextText, known.unknown, bound, size, &unlock)
+	}
 	rctx, cancel := d.bounded(ctx)
 	srv, interrupted, err := d.relaunchWith(rctx, rec, folded)
 	cancel()
@@ -232,6 +240,131 @@ func (d *Driver) Revive(ctx context.Context, req fleet.Request, ref fleet.Sessio
 	// A count and never a name or a value: the log is not a place for the environment.
 	d.say("opencode: revived session %s with caller-supplied environment (%d variables)", ref.ID, len(folded))
 
+	lctx, lcancel := d.bounded(ctx)
+	defer lcancel()
+	col, err := d.List(lctx, req, driver.ListFilter{ID: ref.ID})
+	if err == nil {
+		for _, s := range col.Items() {
+			if s.ID == ref.ID {
+				return s, nil
+			}
+		}
+	}
+	// The session is revived and the read that describes it failed: say what is known
+	// without it rather than report a failure for a success.
+	started := cur.startedAt
+	return fleet.Session{
+		SessionRef: ref, StartedAt: &started, Runtime: d.runtime, Cwd: cur.cwd, Agent: fleet.AgentId(cur.agent),
+		State: st, Conversation: cur.conversationRef(),
+	}, nil
+}
+
+// reviveMove runs a revive whose start is a move: it starts (or joins) the move,
+// says in the listing that the history is being moved, releases the session's lock
+// to wait, and takes it again before returning (muster #770). It holds the lock on
+// entry, and the value unlock names is the lock the caller's defer releases.
+//
+// A caller whose own context ends first gets the retryable "being moved" answer
+// and the move goes on; a repeat joins the same move. A move the driver ended on
+// purpose (a close, a shutdown) is reported as "the session changed".
+func (d *Driver) reviveMove(ctx context.Context, req fleet.Request, ref fleet.SessionRef, rec *sessionRecord, env map[string]string, recorded fleet.AbsolutePath, contextText, origUnknown string, bound time.Duration, size int64, unlock *func()) (fleet.Session, error) {
+	m := d.startMove(rec, env, bound, size, func(srv *server, interrupted *fleet.TurnEnd, err error) {
+		d.finishRevive(ref.ID, rec, recorded, contextText, origUnknown, interrupted, srv, err)
+	})
+	if m == nil {
+		return fleet.Session{}, &fleet.Error{Kind: fleet.ErrorUnreachable, Message: "revive: this driver has been shut down", Machine: d.machine}
+	}
+	d.refreshSeen(ref.ID, func(k *knownSession) {
+		k.unknown = movingEvidence(size)
+	})
+	// Nobody waits for a move while holding the lifecycle lock.
+	(*unlock)()
+	*unlock = func() {}
+	out := waitMove(ctx, m)
+	*unlock = d.lockLifecycle(ref.ID)
+	switch {
+	case out.timedOut:
+		return fleet.Session{}, d.beingMovedError(size)
+	case moveCancelled(out.err):
+		return fleet.Session{}, d.notRevivable("the session changed while it was being revived")
+	case out.err != nil:
+		return fleet.Session{}, d.reviveRelaunchError(out.err)
+	}
+	cur, ok := d.wasSeen(ref.ID)
+	if !ok || cur.srv == nil {
+		return fleet.Session{}, fmt.Errorf("%w: %q", fleet.ErrNoSuchSession, ref.ID)
+	}
+	return d.reviveAnswer(ctx, req, ref, cur, out.interrupted)
+}
+
+// finishRevive is what a move's revive runs, under the session's lifecycle lock,
+// when it settles: place the new server in the place of the unknown session, or
+// record the failure and leave the session as it was.
+func (d *Driver) finishRevive(id string, rec *sessionRecord, recorded fleet.AbsolutePath, contextText, origUnknown string, interrupted *fleet.TurnEnd, srv *server, err error) {
+	if err != nil {
+		if srv != nil {
+			srv.pauseForShutdown()
+		}
+		if moveCancelled(err) {
+			return
+		}
+		// The move failed: restore the reason the listing had before this revive said
+		// "being moved". recreate is left as it was, so the session stays revivable —
+		// exactly what a failed inline revive leaves behind.
+		d.refreshSeen(id, func(k *knownSession) {
+			if k.srv == nil {
+				k.unknown = origUnknown
+			}
+		})
+		return
+	}
+	place := false
+	var cur knownSession
+	d.mu.Lock()
+	c, still := d.seen[id]
+	closed := d.closed
+	if still && !closed && c.srv == nil && (c.recreate == recreateCallerEnv || c.recreate == recreateWedgedCallerEnv) {
+		c.srv = srv
+		c.unknown = ""
+		c.recreate = recreateNone
+		c.interrupted = interrupted
+		c.contextRef, c.context = recorded, contextText
+		c.conversation = confirmedAfterRevive(id)
+		d.seen[id] = c
+		place = true
+	}
+	cur = c
+	d.mu.Unlock()
+	if !place {
+		if srv != nil {
+			srv.pauseForShutdown()
+		}
+		return
+	}
+	ref := fleet.SessionRef{Machine: d.machine, ID: id, Name: cur.name}
+	d.announceRevived(srv, cur, ref)
+	st := d.stampSince(id, classify(false, wireStatus{})) // muster #733
+	st.LastTurn = interrupted
+	st.Sandbox, st.PermissionMode = srv.sandbox, srv.permission
+	st.MessagingTool = srv.messagingTool()
+	d.publish(cur, ref, fleet.Event{
+		Machine: d.machine,
+		Kind:    fleet.EventSessionState,
+		Payload: fleet.SessionStatePayload{Ref: ref, State: st},
+	})
+	// A count and never a name or a value: the log is not a place for the environment.
+	d.say("opencode: revived session %s with caller-supplied environment (%d variables)", id, len(rec.EnvNames))
+}
+
+// reviveAnswer describes a session a move has just brought back, the way Revive
+// describes a session it started inline: the listing's own entry when the read
+// works, and what is known without it when it does not.
+func (d *Driver) reviveAnswer(ctx context.Context, req fleet.Request, ref fleet.SessionRef, cur knownSession, interrupted *fleet.TurnEnd) (fleet.Session, error) {
+	ref.Name = cur.name
+	st := d.stampSince(ref.ID, classify(false, wireStatus{})) // muster #733
+	st.LastTurn = interrupted
+	st.Sandbox, st.PermissionMode = cur.srv.sandbox, cur.srv.permission
+	st.MessagingTool = cur.srv.messagingTool()
 	lctx, lcancel := d.bounded(ctx)
 	defer lcancel()
 	col, err := d.List(lctx, req, driver.ListFilter{ID: ref.ID})

@@ -4,11 +4,14 @@ package opencode
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"testing"
@@ -167,4 +170,248 @@ func TestRealSlice_AnOOMKillOfAToolLeavesTheRuntimeUp(t *testing.T) {
 	if _, err := os.Stat("/proc/" + strconv.Itoa(pid)); err != nil {
 		t.Fatal("the runtime is gone")
 	}
+}
+
+// muster #770 point 4, against this host's own user manager and the REAL 2.6.6:
+// a tool server that ignores its closed input survives a group kill of the
+// engine, so it is the stray sweep — and only the stray sweep — that clears the
+// slice. Each case leaves the slice empty.
+//
+//	FLEET_SLICE_INTEGRATION=1        this host's user systemd manager
+//	FLEET_OPENCODE_INTEGRATION=1     the real-runtime gate
+//	FLEET_OPENCODE_V2_BIN=<path>     a 2.x binary (the recorded run used 2.6.6)
+
+// sliceProbe is one operator tool server for these tests: the `__mcp` probe
+// speaks the protocol, and once its input closes the shell execs a long sleep, so
+// on 2.6.6 the server outlives a group kill of the engine unless the stray sweep
+// reaches it. The report path is unique per test, which is how the probe's own
+// process is found afterwards.
+func sliceProbe(t *testing.T, name, report string) string {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	argv, err := json.Marshal([]string{"/bin/sh", "-c", `"$0" "$@"; exec sleep 600`, exe, "__mcp", report})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return `"` + name + `":{"type":"local","command":` + string(argv) + `}`
+}
+
+// sliceProbeServers parses the one probe server above.
+func sliceProbeServers(t *testing.T, report string) OperatorToolServers {
+	t.Helper()
+	defs, err := ParseOperatorToolServers(json.RawMessage(`{` + sliceProbe(t, "probe", report) + `}`))
+	if err != nil {
+		t.Fatalf("parsing the tool server: %v", err)
+	}
+	return defs
+}
+
+// sliceCreate creates a session with the time a real 2.x runtime needs, not the
+// 20 s a stand-in takes.
+func sliceCreate(t *testing.T, d *Driver, key string) fleet.Session {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+	sess, err := d.Create(ctx, testReq, key, fleet.SessionSpec{Cwd: fleet.AbsolutePath(t.TempDir())})
+	if err != nil {
+		t.Fatalf("Create(%s): %v", key, err)
+	}
+	return sess
+}
+
+// pidsWithMarker is every process whose command line carries marker.
+func pidsWithMarker(marker string) []int {
+	var out []int
+	entries, _ := os.ReadDir("/proc")
+	for _, e := range entries {
+		pid, err := strconv.Atoi(e.Name())
+		if err != nil {
+			continue
+		}
+		raw, err := os.ReadFile("/proc/" + e.Name() + "/cmdline")
+		if err != nil {
+			continue
+		}
+		if strings.Contains(strings.ReplaceAll(string(raw), "\x00", " "), marker) {
+			out = append(out, pid)
+		}
+	}
+	return out
+}
+
+// waitMarker waits for a process carrying marker to appear.
+func waitMarker(t *testing.T, marker string) []int {
+	t.Helper()
+	deadline := time.Now().Add(30 * time.Second)
+	for time.Now().Before(deadline) {
+		if pids := pidsWithMarker(marker); len(pids) > 0 {
+			return pids
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	t.Fatalf("no process carries %s", marker)
+	return nil
+}
+
+// anyInSlice reports whether any of pids is in the named slice.
+func anyInSlice(pids []int, name string) bool {
+	for _, pid := range pids {
+		raw, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/cgroup")
+		if err != nil {
+			continue
+		}
+		if strings.Contains(slicetest.Group(string(raw)), "/"+name+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// slicePids is every process in the named slice's cgroup tree: the slice's own
+// cgroup.procs and those of every scope under it. A transient slice started with
+// --collect is gone once its last scope exits, and a missing control group reads
+// as none.
+func slicePids(t *testing.T, name string) []int {
+	t.Helper()
+	out, err := exec.Command("systemctl", "--user", "show", "--value", "-p", "ControlGroup", name).CombinedOutput()
+	if err != nil {
+		return nil
+	}
+	group := strings.TrimSpace(string(out))
+	if group == "" {
+		return nil
+	}
+	var pids []int
+	_ = filepath.WalkDir("/sys/fs/cgroup"+group, func(p string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() || d.Name() != "cgroup.procs" {
+			return nil
+		}
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			return nil
+		}
+		for _, f := range strings.Fields(string(raw)) {
+			if pid, err := strconv.Atoi(f); err == nil {
+				pids = append(pids, pid)
+			}
+		}
+		return nil
+	})
+	sort.Ints(pids)
+	return pids
+}
+
+// waitSliceEmpty waits for the slice to hold nothing, up to 10 s.
+func waitSliceEmpty(t *testing.T, name string) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	var pids []int
+	for time.Now().Before(deadline) {
+		if pids = slicePids(t, name); len(pids) == 0 {
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	t.Fatalf("slice %s still holds %v", name, pids)
+}
+
+// A tool server that ignores its closed input: the positive control, then a
+// close that leaves the slice empty. With the stray sweep off (withoutStraySweep)
+// the tool server survives the group kill and this case fails, which is what
+// proves the sweep is what clears the slice.
+func TestRealSlice_AToolServerThatIgnoresItsClosedInputLeavesTheSlice(t *testing.T) {
+	bin := requireV2Probe(t)
+	name := slicetest.Real(t)
+	report := filepath.Join(t.TempDir(), "report")
+	d := v2StateDriver(t, bin, t.TempDir(),
+		WithProviders([]string{builtinProvider}),
+		WithSessionSlice(sessionslice.New(name, sessionslice.WithLogf(t.Logf))), withStraySweep(),
+		WithOperatorToolServers(sliceProbeServers(t, report)))
+	t.Cleanup(func() { _ = d.Shutdown() })
+
+	sess := sliceCreate(t, d, "placed")
+	probe := waitMarker(t, report)
+	if !anyInSlice(probe, name) {
+		t.Fatalf("the tool server %v is not in the slice %s", probe, name)
+	}
+	t.Logf("the tool server %v is in %s", probe, name)
+
+	if _, err := d.Close(t.Context(), testReq, sess.SessionRef); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	waitSliceEmpty(t, name)
+}
+
+// A refused create: a second tool server exits at once, so the runtime cannot
+// connect it and the create is refused. What the engine and the probe it started
+// leave behind must be swept, and the slice must empty.
+func TestRealSlice_ARefusedCreateLeavesTheSliceEmpty(t *testing.T) {
+	bin := requireV2Probe(t)
+	name := slicetest.Real(t)
+	report := filepath.Join(t.TempDir(), "report")
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dead, err := json.Marshal([]string{exe, "__exit"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defs, err := ParseOperatorToolServers(json.RawMessage(
+		`{` + sliceProbe(t, "probe", report) + `,"dead":{"type":"local","command":` + string(dead) + `}}`))
+	if err != nil {
+		t.Fatalf("parsing the tool servers: %v", err)
+	}
+	d := v2StateDriver(t, bin, t.TempDir(),
+		WithProviders([]string{builtinProvider}),
+		WithSessionSlice(sessionslice.New(name, sessionslice.WithLogf(t.Logf))), withStraySweep(),
+		WithOperatorToolServers(defs))
+	t.Cleanup(func() { _ = d.Shutdown() })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+	if _, err := d.Create(ctx, testReq, "refused", fleet.SessionSpec{Cwd: fleet.AbsolutePath(t.TempDir())}); err == nil {
+		t.Fatal("a create with a tool server that exits at once succeeded")
+	}
+	waitSliceEmpty(t, name)
+}
+
+// An engine left behind: a clean stop with adoption on leaves the engine (and
+// its tool server) running; a second driver with adoption off, over the same
+// state, stops them and its close leaves the slice empty.
+func TestRealSlice_AnEngineLeftBehindIsStoppedAndTheSliceEmpties(t *testing.T) {
+	bin := requireV2Probe(t)
+	name := slicetest.Real(t)
+	report := filepath.Join(t.TempDir(), "report")
+	state := t.TempDir()
+	launcher := sessionslice.New(name, sessionslice.WithLogf(t.Logf))
+	open := func(adopt bool) *Driver {
+		return v2StateDriver(t, bin, state,
+			WithProviders([]string{builtinProvider}), WithAdoption(adopt),
+			WithSessionSlice(launcher), withStraySweep(),
+			WithOperatorToolServers(sliceProbeServers(t, report)))
+	}
+	d1 := open(true)
+	sess := sliceCreate(t, d1, "left")
+	if len(slicePids(t, name)) == 0 {
+		t.Fatal("nothing is in the slice before the shutdown, so this proves nothing")
+	}
+	if err := d1.Shutdown(); err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+	time.Sleep(2 * time.Second)
+	if len(slicePids(t, name)) == 0 {
+		t.Fatal("adoption left nothing behind, so this proves nothing")
+	}
+	t.Logf("the engine and its tool server outlived the service: %v", slicePids(t, name))
+
+	d2 := open(false)
+	t.Cleanup(func() { _ = d2.Shutdown() })
+	if _, err := d2.Close(t.Context(), testReq, sess.SessionRef); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	waitSliceEmpty(t, name)
 }

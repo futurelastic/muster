@@ -1072,6 +1072,28 @@ before any process exists, and it names the line the record holds and the line
 installed; the 1.x to 2.x move is not refused — it goes ahead at that first
 relaunch.
 
+The move happens when the service first starts a 2.6.6 runtime for a session, not
+before. At a service start that is every session with no running or parked runtime;
+a runtime left running by the previous service (the default) or a parked session
+moves at its next start, and a session created with a caller-supplied environment
+moves on its `revive` (muster #770). To move everything at one chosen moment,
+restart once with `FLEET_OPENCODE_ADOPT=off` — running turns are interrupted, and
+parked sessions and caller-environment sessions still move on their next input or
+`revive`.
+
+A move is bounded by the size of the history (1 s per 4 MB, capped at 10 minutes)
+rather than the ordinary relaunch deadline, so a large session finishes instead of
+failing. It needs about three times the database in free disk and more memory than
+usual; measured on one host, a history of 30,000 messages moves in about 6 s and
+60,000 in about 20 s, growing faster than the size. While it moves, the session
+reads `unknown` ("its history is being moved to the runtime's 2.x store"), a send
+is refused, and a `revive`, interrupt or restart answers retryable — ask again. A
+move that needs more than 10 minutes never finishes; nothing past 1.3 GB has been
+measured. While a move runs, the `muster doctor` row `runtime.opencode.servers`
+can count the moving engine as a server no record names, because the record that
+names it is written only once the move ends — a warning, not a fault. Do not stop
+that engine by hand: doing so sends the move back to zero (muster #770).
+
 The statements elsewhere in this page that name opencode 1.18 (how an operator
 agent merges with a project agent, how the instruction files combine) were
 measured on it and are kept as written. Re-measure them before relying on them for

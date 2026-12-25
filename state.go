@@ -851,7 +851,7 @@ type SessionState struct {
 	// Not a material change: it moves with every file written.
 	Scratch *ScratchUsage `json:"scratch,omitempty"`
 
-	// Memory is the resident memory the session's runtime process group holds
+	// Memory is the resident memory the session's runtime processes hold
 	// (muster #535; see ResidentMemory), so a client can see a session grow
 	// before its runtime is stopped at the configured memory limit (#534). Its
 	// Limit carries the effective bound beside it (#541). Absent when there is

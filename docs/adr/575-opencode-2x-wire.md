@@ -369,8 +369,30 @@ listed, its messages were read (six: the idle marker is one), and a new prompt c
 it. The 2.x migration reports `{"status":"completed"}` at `GET /api/experimental/migration/v1`.
 The same directory opened again on 1.19.6 afterwards still started and read its five
 messages, as did an untouched copy. Forward-only migrations were the worry in the 2.6.0
-notes; for this size of session nothing was lost in either direction. A session with
-many messages, large tool outputs or an attachment was not tried.
+notes; for this size of session nothing was lost in either direction.
+
+**A large session** (muster #770, first author's runs). Histories of synthetic
+user/assistant messages of 8,000 characters each, moved by 2.6.6 through the driver:
+
+| messages / database | move |
+|---|---|
+| 30,000 / 328 MB | relaunched, 6.2 s |
+| 60,000 / 657 MB | relaunched, 19.6 s |
+| 120,000 / 1.3 GB | **failed every time** at the ~24 s relaunch deadline |
+
+Outside the driver that 1.3 GB move took 78 s, with a peak engine RSS of 2.9 GB and the
+session's directory growing to about 2.8 times the database. 2.6.6 mostly answers nothing
+while it moves; once `/api/info` answered first and the session then read `404` for 78 s.
+**An interrupted move keeps nothing**: after the killed starts the new tables held 0 rows
+and the old messages were intact, so every retry starts from zero.
+
+So a first move is now given a budget sized to the history — 1 s per 4 MB of
+`opencode.db` + `opencode.db-wal`, capped at 10 minutes — instead of the ordinary relaunch
+deadline, and the move runs detached from the request that started it. While it runs the
+session reads `unknown`, "its history is being moved to the runtime's 2.x store", a send
+is refused with that cause, and a revive, interrupt or restart answers retryable (a repeat
+joins the move). A move that needs more than 10 minutes still never finishes; nothing past
+1.3 GB was measured. See `docs/install.md`.
 
 ## Decision: where 2.x is translated
 

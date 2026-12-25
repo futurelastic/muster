@@ -220,7 +220,7 @@ again after a restart, so right after a deploy a session that was already hung
 reads stalled only once the bound has elapsed since the restart.
 
 `FLEET_OPENCODE_MEMORY_LIMIT` (#534, #541) bounds one opencode session's memory: a
-runtime whose process group holds more resident memory than the limit is stopped, and
+runtime whose processes hold more resident memory than the limit is stopped, and
 the next `input` starts it again on a fresh process (the session, its conversation and
 its directory are kept; a turn that was running is lost and the state says so). **The
 bound is on by default at 25% of the machine's physical memory, never below `1G`;**

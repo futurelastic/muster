@@ -3809,7 +3809,22 @@ bring back — and a client whose response to a revive was lost reads the sessio
 the environment has nothing to do with (its relaunch failed for a reason a later start
 may clear, its record cannot be read, its context file is gone), its directory is gone,
 or the runtime started and no longer holds the session. A second revive of the same
-session while the first runs, or after it, is the first of these.
+session while the first runs, or after it, is the first of these — unless the first is
+still moving the session's history, where the second joins it (below).
+
+**Being moved.** When a session recorded on the 1.x line is first started on a 2.x
+runtime its history is moved into the 2.x store, and that move is bounded by the size
+of the history rather than an ordinary relaunch deadline (muster #770). A revive that
+starts or joins such a move reads the session `unknown`, "its history is being moved to
+the runtime's 2.x store", while it runs, and a send is refused with that same cause. If
+the caller's own time runs out first the revive answers `504 unreachable`, retryable,
+with that message: nothing was done and the move goes on, so a repeat joins the same
+move and returns the session, or the same answer while it is still running. A repeat
+that carries **different** caller-supplied values joins the move too, but the first
+call's values are the ones the move uses — a caller that renewed a token in between
+does not get the new one in use, even though it gets the session back (muster #770).
+Once the move finishes and no caller is waiting, a further revive finds the session
+running and is `not-revivable`, as a lost response is.
 
 The session reads `idle`. One that was in the middle of a turn when the service stopped
 reads `idle` with `lastTurn.outcome: "interrupted"`, as any relaunched session does.
@@ -3817,8 +3832,9 @@ reads `idle` with `lastTurn.outcome: "interrupted"`, as any relaunched session d
 **One session, one lifecycle.** A revive and a `close` of the same session do not
 interleave: the close waits for a revive in progress and then closes the session it
 started; a close that wins first removes the session, and the revive that was waiting
-answers `404`. A `send` to the session before the revive has finished is refused as it
-is for any `unknown` session.
+answers `404`. A close **ends** a move of the session's history in progress rather than
+waiting for it (muster #770). A `send` to the session before the revive has finished is
+refused as it is for any `unknown` session.
 
 It needs the **`create` and `send` grants** (§5): it starts a process on this machine,
 which is what the create grant means, and hands it the caller's environment, which takes
@@ -4402,12 +4418,15 @@ bounds. A session that is `dead` still has a figure while its directory exists.
 through untouched. It is **not** a material change (§4): it moves with every file
 written, so a feed that fired on it would storm.
 
-`state.memory` — when present — is the resident memory the session's runtime process
-group holds (muster #535): `{"bytes":1717986918,"asOf":"…","limit":17179869184}`.
-`bytes` is the sum of the resident set sizes of every process in the runtime's group,
-the same figure `FLEET_OPENCODE_MEMORY_LIMIT` compares against (#534), so a client can
-see a session grow before it is stopped; `asOf` is when the group was measured, which a
-driver reuses for a few seconds rather than walk `/proc` on every request. `limit`
+`state.memory` — when present — is the resident memory the session's runtime processes
+hold (muster #535): `{"bytes":1717986918,"asOf":"…","limit":17179869184}`.
+`bytes` is the sum of the resident set sizes of the processes that make up the runtime
+— the 1.x line's process group, joined on the 2.x line by the runtime's descendants down
+to, but not below, the terminal daemon, since each tool server there is in a group of its
+own (#770) — the same figure `FLEET_OPENCODE_MEMORY_LIMIT` compares against (#534), so a
+client can see a session grow before it is stopped; `asOf` is when the runtime was
+measured, which a driver reuses for a few seconds rather than walk `/proc` on every
+request. `limit`
 (#541) is the effective per-session bound in bytes beside it, so a client can compare
 the two; it is absent when no bound is in force. The bound is on by default at a
 quarter of physical memory, never below 1 GiB, and `0` or `off` turns it off.

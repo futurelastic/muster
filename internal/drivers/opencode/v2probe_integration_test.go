@@ -1246,6 +1246,7 @@ func TestV2Probe_ToolProcessesDieWithServer(t *testing.T) {
 				sid, _ := jsonGet(rt.must("POST", "/api/session", map[string]any{"title": "p", "model": map[string]any{"providerID": "stub", "id": "m"}}), "data", "id").(string)
 				rt.must("POST", "/api/session/"+sid+"/prompt", map[string]any{"text": "TOOL:shell " + cmd})
 			}
+			appeared := time.Now()
 			deadline := time.Now().Add(30 * time.Second)
 			for !(v2Alive(fg) && v2Alive(bg) && v2Alive(dt)) && time.Now().Before(deadline) {
 				time.Sleep(100 * time.Millisecond)
@@ -1253,18 +1254,23 @@ func TestV2Probe_ToolProcessesDieWithServer(t *testing.T) {
 			if !v2Alive(fg) {
 				t.Fatal("the model's foreground process never started")
 			}
+			t.Logf("%s: the three processes appeared within %s of the last prompt (muster #770)",
+				mode, time.Since(appeared).Round(time.Millisecond))
 			if mode == "sigkill-group" {
 				_ = syscall.Kill(-rt.cmd.Process.Pid, syscall.SIGKILL)
 			} else {
 				_ = rt.cmd.Process.Signal(syscall.SIGTERM)
 			}
 			<-rt.done
+			ended := time.Now()
 			// Time for what the server ended to be gone. A foreground process that
 			// should have died is given longer before it counts as a survivor.
 			time.Sleep(2 * time.Second)
 			for deadline := time.Now().Add(30 * time.Second); v2Alive(fg) && time.Now().Before(deadline); {
 				time.Sleep(100 * time.Millisecond)
 			}
+			t.Logf("%s: the foreground process was gone %s after the server ended (the 2s settle included, muster #770)",
+				mode, time.Since(ended).Round(time.Millisecond))
 			t.Logf("%s: after the server ended — foreground survives: %v, backgrounded with &: %v, detached: %v",
 				mode, v2Alive(fg), v2Alive(bg), v2Alive(dt))
 			if v2Alive(fg) {
@@ -1778,19 +1784,24 @@ func TestV2Probe_SessionDataBothWays(t *testing.T) {
 	if _, raw, _ := r2.call("GET", "/api/experimental/migration/v1", nil); len(raw) > 0 {
 		t.Logf("2.x migration status: %s", truncate(raw, 300))
 	}
-	// The 1.x data is moved over after the server answers, at its own pace.
+	// The server may answer before the move is done, but mostly answers nothing
+	// while it runs; until GET /api/experimental/migration/v1 says "completed" a
+	// moved session can read as not found, and an interrupted move starts again
+	// from zero. So "the move is complete before the server answers" is not a
+	// guarantee (muster #770).
 	var (
 		code   int
 		raw    []byte
 		listed bool
 	)
+	listedSince := time.Now()
 	for deadline := time.Now().Add(60 * time.Second); ; time.Sleep(200 * time.Millisecond) {
 		code, raw, _ = r2.call("GET", "/api/session", nil)
 		if listed = strings.Contains(string(raw), sid); listed || time.Now().After(deadline) {
 			break
 		}
 	}
-	t.Logf("2.x lists the 1.x session: %v (status %d)", listed, code)
+	t.Logf("2.x lists the 1.x session: %v (status %d) after %s", listed, code, time.Since(listedSince).Round(time.Millisecond))
 	n2 := v2MessageCount(r2, sid)
 	t.Logf("2.x reads %d messages of the session (1.x wrote %d)", n2, n1)
 	ev2 := r2.subscribe()

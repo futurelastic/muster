@@ -403,7 +403,13 @@ func (l *sendLedger) leave(ctx context.Context, e *sendEntry) (fleet.DeliveryRec
 		e.cancelled = true
 		l.removeLocked(e)
 		l.mu.Unlock()
-		return fleet.DeliveryReceipt{}, l.d.nothingSentError(ctx, e.id, nil)
+		// muster #770: a send that gave up while a move was starting its session is
+		// answered "being moved", so the caller knows a retry joins the same move.
+		var cause error
+		if m := l.d.moveFor(e.id); m != nil {
+			cause = l.d.beingMovedError(m.size)
+		}
+		return fleet.DeliveryReceipt{}, l.d.nothingSentError(ctx, e.id, cause)
 	default:
 		if !mayHaveSent {
 			// Past liveFor but before the connection: cancel the post and wait for

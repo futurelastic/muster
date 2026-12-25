@@ -207,7 +207,9 @@ func (d *Driver) resumeOne(ctx context.Context, it loaded) bool {
 		d.say("opencode: session %s was parked before the restart and is left parked; its next input starts it", rec.ID)
 		return false
 	}
-	rctx, cancel := d.bounded(ctx)
+	// muster #770: a start that is a move gets a budget sized to the history, and
+	// logs it; nothing waits on this one, so it is not detached.
+	rctx, cancel := d.relaunchContext(ctx, rec)
 	defer cancel()
 	srv, interrupted, err := d.relaunch(rctx, rec)
 	if err != nil {
@@ -281,21 +283,28 @@ func (d *Driver) relaunchWith(ctx context.Context, rec *sessionRecord, env map[s
 	if err != nil {
 		return nil, nil, err
 	}
+	// muster #770: only the start and the readiness wait get the (possibly long)
+	// move budget ctx carries; the checks and reads that follow are quick and get
+	// the driver's own deadline, so a move does not hold the session's lock for
+	// minutes once the runtime is answering. On an ordinary relaunch this is the
+	// same deadline ctx already had.
+	rctx, rcancel := context.WithTimeout(ctx, d.deadline)
+	defer rcancel()
 	// muster #466: a relaunch applies the operator's tool servers as they are now, and
 	// is not accepted unless the runtime connected every one it was configured with.
 	// muster #704 finding 4: the record keeps the path as the caller gave it, and the
 	// 2.x question asks with that same path — exchangeWire2 resolves it to the real
 	// directory behind any link at the one seam every 2.x request passes; the 1.x
 	// line asks with the path as given, exactly as its create did.
-	if err := d.checkToolServers(ctx, srv, spec.Cwd); err != nil {
+	if err := d.checkToolServers(rctx, srv, spec.Cwd); err != nil {
 		srv.pauseForShutdown()
 		return nil, nil, err
 	}
 	// muster #639: asked about again on every relaunch and wake, and never a reason
 	// to fail one.
-	d.checkMessagingTool(ctx, srv, spec.Cwd)
+	d.checkMessagingTool(rctx, srv, spec.Cwd)
 	var sess wireSession
-	if err := d.do(ctx, srv, "GET", "/session/"+url.PathEscape(rec.ID), nil, &sess); err != nil {
+	if err := d.do(rctx, srv, "GET", "/session/"+url.PathEscape(rec.ID), nil, &sess); err != nil {
 		srv.pauseForShutdown()
 		if isNotFound(err) {
 			return nil, nil, errRuntimeLostSession
@@ -310,7 +319,7 @@ func (d *Driver) relaunchWith(ctx context.Context, rec *sessionRecord, env map[s
 	// 2.x server has rules to re-apply — a 1.x relaunch must never call it — so it
 	// is gated on the wire, exactly like the start hook in afterStart.
 	if wire2RelaunchHook != nil && srv.wire == wire2 {
-		if err := wire2RelaunchHook(ctx, d, srv, rec); err != nil {
+		if err := wire2RelaunchHook(rctx, d, srv, rec); err != nil {
 			srv.pauseForShutdown()
 			return nil, nil, err
 		}
@@ -325,7 +334,7 @@ func (d *Driver) relaunchWith(ctx context.Context, rec *sessionRecord, env map[s
 		srv.pauseForShutdown()
 		return nil, nil, err
 	}
-	return srv, d.interruptedTurn(ctx, srv, rec.ID), nil
+	return srv, d.interruptedTurn(rctx, srv, rec.ID), nil
 }
 
 // errRuntimeLostSession is relaunch's answer when the runtime it started does not

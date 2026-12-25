@@ -7,6 +7,29 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **The first move of a large 1.x history now gets time to finish, and a request
+  made while it runs answers "being moved"** (muster #770, opencode runtime): a
+  history written by the 1.x runtime is moved to the 2.x store the first time a
+  2.6.6 runtime is started for that session. That move is now bounded by the size
+  of the history (1 s per 4 MB, capped at 10 minutes) instead of the ordinary
+  relaunch deadline, so a session too large for the old ~24 s bound finishes
+  rather than failing every time. While it runs the session reads `unknown` with
+  the reason "its history is being moved to the runtime's 2.x store"; a send is
+  refused with that cause, and a revive, interrupt or restart answers retryable —
+  ask again. A move that needs more than 10 minutes still never finishes.
+  **What to do:** nothing beyond upgrading; a service start on a machine with very
+  large sessions can now take minutes, once, while their histories move.
+
+- **`state.memory.bytes` now counts a 2.x runtime's tool servers** (muster #770,
+  opencode runtime): on the 1.x runtime a tool server stays in the runtime's own
+  process group and was already counted; on 2.6.6 each tool server is in a group
+  of its own, so it was missed and the figure read low. The figure is now the
+  runtime's group plus, on 2.x, its descendants down to the terminal daemon, so
+  the per-session limit (`FLEET_OPENCODE_MEMORY_LIMIT`) and the total budget
+  (`FLEET_OPENCODE_MEMORY_BUDGET`) can stop a session earlier than before.
+  **What to do:** nothing; if a 2.x session now stops at the memory limit that it
+  did not before, the figure is the corrected one.
+
 - **A dead pane with no exit status is no longer read as a successful sign-in**
   (muster #850, terminal runtime): a multiplexer can leave a dead pane's exit
   status empty until it has collected the pane's child. That empty field was read

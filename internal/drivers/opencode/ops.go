@@ -766,7 +766,7 @@ func (d *Driver) State(ctx context.Context, req fleet.Request, ref fleet.Session
 		// figure while its directory exists — it stays until the session is closed.
 		// The last walk's figure, never a wait.
 		st.Scratch = d.scratchOf(known.srv)
-		// muster #535: the resident memory of the session's own process group,
+		// muster #535: the resident memory of the session's own processes,
 		// measured here (or reused if fresher than rssRefresh). nil when there is
 		// no process to measure — parked, dead, or shared mode.
 		st.Memory = d.residentMemory(known.srv)
@@ -1041,6 +1041,13 @@ func (d *Driver) Close(ctx context.Context, req fleet.Request, ref fleet.Session
 	// entry past GotConn is left alone: its lock is already free.
 	if d.sends != nil {
 		d.sends.interrupt(ref.ID)
+	}
+	// muster #770: a move under way for this session is cancelled and waited for
+	// before the lock, because a move's finish takes that lock (so waiting while
+	// holding it would deadlock) and because a close must not race a start.
+	if m := d.moveFor(ref.ID); m != nil && d.closeNamesMove(req, ref) {
+		m.cancel()
+		<-m.done
 	}
 	// muster #421: under the session's lock, so a close and a park or a start of the
 	// same session do not interleave. muster #427: taken with or without an idle
