@@ -22,6 +22,59 @@ every entry sits under the release that actually carries it.
   **What to do:** nothing; sessions started before the upgrade refuse
   `turn: "next"` until they are started again.
 
+- **A renamed session keeps its private directories** (muster #755, terminal
+  runtime): after a `rename`, the session's sandbox, agent-definition and
+  status-line directories were removed about ten minutes later while it still
+  ran, it was listed without its `sandbox`, and a new session under its old name
+  took them over. A directory now belongs to the session started with it,
+  whatever it is called. **What to do:** upgrade the machines. Sessions already
+  running keep their directories where they are; one whose directories were
+  already removed does not get them back. A create left unanswered by the older
+  build and adopted after the upgrade can read as unconfined for up to 30
+  minutes after that call. **On a rollback,** an older build removes, after its
+  grace period, the directories of a session renamed since it started, and of one
+  started under a name that still had a directory.
+
+- **A session whose login shell is too slow no longer starts without its
+  environment** (muster #836): the staged variables are withdrawn 20 s after the
+  session is made, and a shell slower than that started the agent with none of
+  them, including the account folder, so it ran on the machine's own account and
+  nothing said so. It now ends with exit status 78 before the agent starts, the
+  pane says why, and the session's environment read reports it. The same holds
+  for one variable the shell will not set: the pane names it. A shell holds some
+  names read-only itself (bash: `UID`, `EUID`, `PPID`, `SHELLOPTS`, `BASHOPTS`,
+  `BASH_VERSINFO`; bash 3.2 also `GROUPS` and `FUNCNAME`), and a startup file can
+  make any name so. A create that passes one used to start without it in bash and
+  is now refused, so a client must not copy a whole environment into `env`. A
+  sign-in behaves the same way and answers `failed`, and a sign-in whose program
+  never started is no longer read as `approved`. Variable names beginning
+  `fleet_env_` are now refused. **What to do:** upgrade the machines, and pass
+  only the variables a session needs. If sessions on a machine start ending with
+  status 78, read the pane: either its shell startup takes more than 20 s, or a
+  name is read-only there.
+
+- **The machine list says when a peer's values were learned, and a restarted
+  peer is read again at once** (muster #592): for up to five minutes after a
+  peer restarted onto a new build, `GET /v1/machines` could show the old build
+  beside a fresh `observedAt`. `build.observedAt` and
+  `maxInputBytesObservedAt` are new, and the entry's `observedAt` dates only its
+  `status`. A peer is now read again within seconds of answering, while there is
+  traffic or an event subscriber. **What to do:** upgrade the machine that
+  answers the list; nothing is needed on the peer. A rollout check should read
+  `build.observedAt`.
+
+- **A create's audit record shows what became of its prompt** (muster #751): it
+  read `pending` on the terminal runtime and `unknown` on `opencode` whatever
+  happened to the prompt, and a relayed create left less on the machine it
+  entered. The record now takes the settled outcome, a relayed create is recorded
+  on both machines, a caller who is human by the `human-relay` grant is recorded
+  so on the owning machine, and a retry links a failed create's record to the
+  session when the driver knows that call delivered. An `opencode` create's `201`
+  now carries `promptDelivery`, as the terminal runtime's does. **What to do:**
+  upgrade the machines; until both ends of a relay run it, the entry machine
+  records as before. A client that took a missing `promptDelivery` on an
+  `opencode` create to mean no prompt was sent already had it wrong.
+
 - **A model or effort switch the runtime applies later is now recorded** (muster
   #775, terminal runtime): one made before the first turn, or accepted by a
   person at the runtime's own prompt, left `model` / `effort` on the old value.

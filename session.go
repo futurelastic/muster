@@ -696,6 +696,15 @@ type Session struct {
 	// it false.
 	Replayed bool `json:"-"`
 
+	// DeliveredBy, on a Replayed answer, is the Request.DeliveryID of the call
+	// whose prompt this session was handed (muster #751), empty when the driver
+	// cannot say: no call delivered one, or the delivery predates this field.
+	// ReplayUnsaid is set by a remote driver whose peer does not say whether a
+	// create was a replay, so Replayed false means nothing. Neither is a JSON
+	// field: both are facts about the call.
+	DeliveredBy  string `json:"-"`
+	ReplayUnsaid bool   `json:"-"`
+
 	// Adopted is set on a Replayed answer that adopted a session an earlier call
 	// with the same key started without learning that it had (muster #757). Like
 	// Replayed it is not a JSON field: it tells the service that owns the session

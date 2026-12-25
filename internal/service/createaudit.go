@@ -3,6 +3,7 @@ package service
 import (
 	"log"
 	"strconv"
+	"strings"
 	"time"
 
 	fleet "github.com/futurelastic/muster"
@@ -36,10 +37,24 @@ import (
 // outcome, and the session if one was made.
 //
 // So a create that failed or timed out after it may have delivered keeps a
-// record with no session id, even when a retry later replays the session it
-// made. A replay says which session the key has, not which call's text reached
-// it: completing an earlier record from it has recorded sessions as proven that
-// a create without a proof delivered. A missing session id is the better error.
+// record with no session id, unless a later replay names that very call as the
+// one whose prompt the session was handed (Session.DeliveredBy, muster #751). A
+// replay alone says which session the key has, not which call's text reached it:
+// completing an earlier record from that has recorded sessions as proven that a
+// create without a proof delivered. A missing session id is the better error.
+//
+// # What became of the prompt
+//
+// A create answers before its prompt is delivered. The record takes the answer's
+// outcome, and the driver reports the real one under the record's id when it
+// settles (PromptSettled), before or after the answer.
+//
+// # A create relayed to a peer
+//
+// Both machines claim and settle their own record. The entry machine gives the
+// owner its record's id and the owner's answer says whether the call was a
+// replay and, if so, whose delivery the session has, in the entry machine's own
+// ids.
 //
 // # A person's own retry
 //
@@ -142,6 +157,11 @@ func (a *inputAuditStore) claimCreate(machine fleet.MachineId, key, hash, header
 
 // settleCreate finishes a claim once the driver has answered. replayed means the
 // driver handed nothing over.
+//
+// The driver may already have reported the prompt's outcome (PromptSettled), or
+// a replay may already have linked the record (linkDelivery): neither is
+// overwritten. outcome is what the answer knew, so it is taken only while the
+// record still reads pending, and an answer without a session never removes one.
 func (a *inputAuditStore) settleCreate(c createClaim, session, outcome string, replayed bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -159,12 +179,120 @@ func (a *inputAuditStore) settleCreate(c createClaim, session, outcome string, r
 	}
 	if session != "" && c.open != nil {
 		if c.first != nil && !c.open.delivered {
-			*r = *c.first
+			lent := *c.first
+			lent.Session, lent.Outcome = r.Session, r.Outcome
+			*r = lent
 		}
 		c.open.delivered = true
 	}
-	r.Session, r.Outcome = session, outcome
+	if r.Session == "" {
+		r.Session = session
+	}
+	if r.Outcome == inputOutcomePending {
+		r.Outcome = outcome
+	}
 	a.appendLocked(*r, false, a.now())
+}
+
+// PromptSettled implements driver.PromptOutcomes (muster #751): what became of a
+// create's prompt replaces what the record read while nobody knew. It never
+// touches the session.
+func (a *inputAuditStore) PromptSettled(deliveryID string, outcome fleet.Outcome) {
+	if deliveryID == "" || outcome == "" {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	r, ok := a.byID[deliveryID]
+	if !ok || !outcomeOpen(r.Outcome) {
+		return
+	}
+	r.Outcome = string(outcome)
+	a.appendLocked(*r, false, a.now())
+}
+
+// outcomeOpen reports whether a create record's outcome still says that what
+// became of the prompt is not known.
+func outcomeOpen(outcome string) bool {
+	switch outcome {
+	case inputOutcomePending, inputOutcomeError, inputOutcomeUnknown:
+		return true
+	}
+	return false
+}
+
+// linkDelivery gives the record of the call that delivered a create's prompt the
+// session a later replay answered with (muster #751). by is the delivery id the
+// driver named; own is the replaying call's claim, "" when it made none.
+//
+// The record holds the proof judged for its own call's text, and the driver says
+// that call's text is what the session was given, so the rule at the head of
+// this file holds. Nothing is matched by name or text, a session already there
+// is never changed, and a prompt already known to be refused, by the record or
+// by the replay, links nothing.
+func (a *inputAuditStore) linkDelivery(by, own string, machine fleet.MachineId, session string, prompt *fleet.PromptDelivery) {
+	if by == "" || by == own || session == "" {
+		return
+	}
+	said := ""
+	if prompt != nil && prompt.Outcome != nil {
+		said = string(*prompt.Outcome)
+	}
+	if said == string(fleet.OutcomeRefused) {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	r, ok := a.byID[by]
+	if !ok || r.Machine != machine || r.Session != "" || r.Outcome == string(fleet.OutcomeRefused) {
+		return
+	}
+	r.Session = session
+	if said != "" && outcomeOpen(r.Outcome) {
+		r.Outcome = said
+	}
+	a.appendLocked(*r, false, a.now())
+}
+
+// relayedDelivery is the delivery id peer gave the record id of this machine's
+// log, "" unless that record names session and came from that peer. Two peers'
+// records can share a local id (createRecordID), so the peer is checked.
+func (a *inputAuditStore) relayedDelivery(id, peer, session string) string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	r, ok := a.byID[id]
+	if !ok || session == "" || r.Session != session {
+		return ""
+	}
+	theirs, ok := strings.CutPrefix(r.RelayedID, peer+"/")
+	if !ok {
+		return ""
+	}
+	return theirs
+}
+
+// settleUnmarked finishes the claim of a create relayed to a peer that does not
+// say whether it was a replay (built before muster #751). The record takes the
+// session only when it is the key's first record here; a repeat of a key whose
+// first record has a session adds nothing, as before; and any other repeat keeps
+// its record without a session. It reads the log, not openCreate, so the answer
+// is the same after a restart.
+func (a *inputAuditStore) settleUnmarked(c createClaim, session, outcome string) {
+	switch {
+	case c.id == c.keyID:
+		a.settleCreate(c, session, outcome, false)
+	case a.recordHasSession(c.keyID):
+		a.settleCreate(c, session, outcome, true)
+	default:
+		a.settleCreate(c, "", inputOutcomeUnknown, false)
+	}
+}
+
+func (a *inputAuditStore) recordHasSession(id string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	r, ok := a.byID[id]
+	return ok && r.Session != ""
 }
 
 // dropClaim removes the record of a call that asked the runtime for nothing and

@@ -211,8 +211,10 @@ GET /v1/machines[?verify=1]
                      "observedAt": "...",
                      "build": { "known": true, "revision": "...",
                                 "modified": false, "time": "...",
-                                "go": "go1.26.5" },
+                                "go": "go1.26.5",
+                                "observedAt": "..." },   ← when this build was learned (#592)
                      "maxInputBytes": 32768,
+                     "maxInputBytesObservedAt": "...",   ← when this limit was learned (#592)
                      "address": "http://...",   ← a peer configured with several only
                      "peer": { "listsMeBack": true,
                                "grantsToMe": ["read", "send"],
@@ -889,6 +891,34 @@ cannot report one, its entry carries the zero value (`known: false`) — that
 means "not yet observed", the same meaning `assumed` carries elsewhere on
 this page, not "running old code."
 
+**An entry's `observedAt` dates its `status`, and nothing else in it** (muster
+#592). A peer's `build` and `maxInputBytes` are read from what an earlier probe
+learned, so each carries its own time: `build.observedAt` and
+`maxInputBytesObservedAt`, on the answering machine's clock, being when the
+health answer carrying the value arrived. A time the peer wrote itself is
+discarded. For self both are the time of the read. They are absent when nothing
+was learned: a peer never reached, or a driver that cannot say. `known: false`
+*with* a time means the peer answered and its build is unstamped. A peer
+reported `unreachable` keeps its last known values with their old times.
+`GET /v1/health` states its own `build` without `observedAt`.
+
+So **a client checking a rollout compares `build` and reads `build.observedAt`,
+not the entry's `observedAt`**: an old build beside a time from before the
+restart means "not read again yet", not "still on the old version".
+
+**A peer that restarts is read again** (muster #592; the rule is
+`session-abstraction.md` §4.3). The service compares the `startedAt` of the
+peer's `GET /v1/health` with the one it last read: when a run of failed calls
+ends, when its event stream to the peer reconnects, and when a call reaches the
+peer more than 5 s after its health was last read. A changed value re-reads
+health and capabilities. With traffic, polling or a live stream, the new build
+therefore shows within seconds of the peer answering again; after an outage long
+enough to mark the peer down, up to one backoff interval more. Where nothing has
+reached the peer since it restarted, the first read may still show the old
+build, with its old time, and that read starts the check. A check the peer does
+not answer is retried after 0.5, 1 and 2 s, and never counts toward marking the
+peer down.
+
 **`maxInputBytes` is this machine's effective limit on `prompt` (create) and
 `text` (input)** (muster #130) — the same ask-do-not-infer move #121
 made for `build`, applied to the length cap §3.3 documents below: a caller
@@ -898,7 +928,8 @@ and can differ across the fleet — a caller talking to two machines cannot
 assume one number. `GET /v1/health` reports this machine's own value
 directly; `/v1/machines` carries it per entry the same way it carries
 `build`: self is always known and positive, a peer is whatever the last
-successful probe learned. Unlike `build`, an unanswered peer's entry needs
+successful probe learned, dated by `maxInputBytesObservedAt` (absent whenever
+`maxInputBytes` is). Unlike `build`, an unanswered peer's entry needs
 no separate `known` flag — a real effective limit is never zero, so the
 zero value is unambiguous on its own as "not yet observed."
 
@@ -953,6 +984,14 @@ machine's own table grants the credential it presents to its peers —
 fact is comparable when read from either machine. `?verify=1` re-probes every
 peer before answering instead of using the cached cycle; concurrent verifies
 are serialized, so a caller holding only `read` cannot multiply probes.
+
+`?verify=1` is **not** by itself a rollout check (muster #592). It is opt-in, so
+whatever polls the plain route does not get it; a probe that fails is not
+reported, so the old build is returned beside a fresh entry `observedAt`; a peer
+whose `/v1/runtimes` fails or lists no available runtime, as one still starting
+may, is not asked for its health by it; and it does not dial a peer marked down.
+It is the one-shot "ask now" read, and `build.observedAt` says whether the answer
+is fresh.
 
 **`labels` on `/v1/health` is the bounds this machine enforces on session
 labels** (muster #153; §3.3's `labels`), and its presence is how a
@@ -1221,7 +1260,9 @@ polling.
   run is in flight. Another method fails the attempt with a reason naming it, and
   `shadowed` (below) carries that `authMethod`. A code the runtime rejects, and a sign-in
   session that ends before the runtime reports anything, are `failed` too — the reason for a
-  rejected code says to start again for a new address. `expired` is 15 minutes. The scratch
+  rejected code says to start again for a new address. So is a sign-in whose login shell
+  ended without starting the runtime's program, whatever status it ended with and whatever
+  the machine's sign-in already was (muster #836). `expired` is 15 minutes. The scratch
   session is ended in every case, and the service never runs the runtime's **sign-out**
   program.
 - **The id-less `GET` never waits for a proof.** A live attempt is answered as it is;
@@ -1771,10 +1812,12 @@ it made): `id`, `at`,
 `principal`, `machine`, `session`, `sha256` and `bytes` of the delivered text
 (never the text), `humanRelay`, `route`, `direction`, `outcome`, and, when the
 caller named the person it acted for, `person` or `personDropped` (§5, *Acting
-person*). A create's `outcome` is its initial prompt's own `promptDelivery` as
-the driver reported it at the `201`: `pending` on the terminal runtime (not
-updated when the prompt later settles, and read as `unknown` after a restart) and
-`unknown` on `opencode` even when the prompt was delivered; its
+person*). A create's `outcome` is its initial prompt's own delivery: the
+`promptDelivery` the driver reported at the `201`, replaced by what the driver
+reported when the prompt settled later (muster #751). On the terminal runtime it
+reads `pending` until then, and `unknown` if the service restarts first; on
+`opencode` it is `queued`, `refused` or `unknown` as the runtime answered, and a
+runtime failure answered after the text was written stays `error`. Its
 `route` and `direction` are the create's; and a proof it carries names `verb`
 `create` and targets the request's `Idempotency-Key`, not a session, because the
 session has no id yet (§3.3). It exists so a
@@ -1803,27 +1846,30 @@ controls any label in the text.
   prompt is handed over (the key's first create under an id derived from the
   request's `Idempotency-Key`, since a session has no id yet; a later one under
   a fresh id), and completed with the new
-  session's id and the initial prompt's `promptDelivery` as the driver reported
-  it at the `201` — `pending` on the terminal runtime and `unknown` on
-  `opencode`, the record not updated when the prompt later settles — so
-  a create whose prompt never reached a driver still leaves a record (`error` if
-  the driver failed after the attempt, `unknown` if the process died). A replay
-  of a spent key hands nothing over, leaves no new record and never completes or
-  changes an earlier one (§3.3; the entry machine of a relayed create differs,
-  see below). A create refused for its own shape (a
-  missing `Idempotency-Key`, a prompt over the cap, an unresolvable runtime)
-  never reaches a driver and leaves none.
-- **A relayed create is thinner than a relayed `input`.** On the entry machine
-  the record is written once, on success, under the key's id: a relayed create
-  the peer refused leaves **no** entry-machine record, and a key whose memory has
-  lapsed on the peer and started a new session gets no second one. The owning
-  machine writes the one that follows the delivery. This is the limit of "both
-  ends" on the create path; the `input` path records both ends as above.
-  On the entry machine of a relayed create the replay mark does not travel. If
-  that machine has no record for the key yet, a replayed answer is recorded
-  there against the returned session, although this call delivered nothing and
-  the session may have received other text. Such a record never says
-  `via: "proof"`; ask the owning machine what was delivered.
+  session's id and the initial prompt's delivery as above — so a create whose
+  prompt never reached a driver still leaves a record (`error` if the driver
+  failed after the attempt, `unknown` if the process died). A replay of a spent
+  key hands nothing over and leaves no record of its own. It changes an earlier
+  one only when the driver names that call as the one whose prompt the session
+  was handed: a record with no session id then gets it, and the replay's settled
+  outcome if it had none. A record whose prompt is already known to be `refused`
+  (by the record or by the replay), a call that delivered nothing, and any call
+  behind an adopted session (§3.3) are never linked, and a session id once set
+  never changes. A replay made while the prompt is still in flight can link a
+  record that reads `refused` later. A create refused for its own
+  shape (a missing `Idempotency-Key`, a prompt over the cap, an unresolvable
+  runtime) never reaches a driver and leaves none.
+- **A relayed create is recorded on both ends, as a relayed `input` is** (muster
+  #751). The entry machine writes its record before forwarding and completes it
+  with the answer, and records nothing for a call the owner says was a replay or
+  asked nothing (the headers: §5). The owner also tells it which of its own
+  records delivered the session's prompt. The entry machine records what the
+  answer said, as for an `input`: a prompt still `pending` there is settled only
+  on the owner. An owner built before this says neither: the entry machine then
+  records the session against a create only when it had no record for the key,
+  adds nothing when the key's first record there has a session, and otherwise
+  keeps a repeat's record with outcome `unknown` and no session id. An entry
+  machine built before it records as it did: once, on success.
 - `coveredFrom` is the earliest instant the record is complete for. An empty
   answer to a window that begins before it is **not** an absence proof. It moves
   forward with retention, with a record cap, and with any write the service
@@ -1863,6 +1909,8 @@ a peer that went dark is marked down even when every caller gives up sooner
 than the service's bound, while a slow peer that answers inside the service's
 own budget is never marked down, whatever its callers' timeouts. `scope=local`
 never touches a peer in any state. The wire shape is unchanged; only the wait is.
+An answer that ends a run of failures also prompts the service to check whether
+the peer is a new process, and to read it again if it is (#592; §3.1).
 While a peer is marked down, mutations to it are refused the same way, so a
 false positive costs at most one backoff interval.
 
@@ -2043,22 +2091,18 @@ its own service credential. The key is remembered for 30 minutes from the last
 unanswered call. A start the multiplexer clearly refused frees the key at once,
 as before, unless an earlier call under it is still unanswered.
 
-**Which session a listed `sandbox` describes (muster #834, #838).** What is kept
-about a session's confinement is kept under its name, and a name is reused. So
-`sandbox` is listed only for a session that was started under the private
-directory the report sits in, which the session's start command names. It stays
-listed through a restart of the service. A session made by hand under the name
-is listed without it, whether it follows a confined session that ended by itself
-or an unanswered confined create. Where the start commands cannot be read,
-`sandbox` is left out of that answer and read again for the next one.
-
-**After an unanswered create** the report is also withheld wherever it could
-describe an unconfined session. While an unanswered call under a name asked for
-no sandbox, a later confined call's report is not kept unless that call is
-answered; adopting the confined session puts it back. A repeat that finds the
-name held by a session its key did not start forgets the report its own call
-wrote, and leaves another create's. So a confined session can read as unconfined
-until a repeat adopts it.
+**Which session a listed `sandbox` describes (muster #834, #838, #755).** What
+this service keeps for a confined session is kept in a private directory of its
+own, which the command the session was started with names. `sandbox` is listed
+only for a session started that way. So it stays listed through a `rename`
+(§4) and a restart of the service, and a session made by hand under an earlier
+session's name is listed without it. A create never reads or writes what an
+earlier session or an unanswered create left, whatever name it takes. A working
+directory inside another session's private directory does not make a session one
+of its kind. Where two sessions started by an earlier build share a directory,
+the one that started before the report in it was written is listed without
+`sandbox`. Where the start commands cannot be read, `sandbox` is left out of that answer and read
+again for the next one.
 
 **A `prompt` may carry a signed human proof (`Fleet-Human-Proof`, muster
 #743).** The header is read and judged exactly as it is on `input` — the same
@@ -2075,18 +2119,16 @@ one, and only the record differs (`proofRefused: <code>`). Across a relay the
 header is forwarded unchanged and the machine that will own the session judges
 it against its own trust list and its own id, as for `input`. The record is
 written before the prompt is handed to the driver and completed with the new
-session's id and the initial prompt's `promptDelivery` as the driver reported it
-at the `201` (`pending` on the terminal runtime, `unknown` on `opencode`; not
-updated when the prompt later settles), so a create that fails after the
-handover still leaves an `error` record. A replay of a spent `Idempotency-Key`
-hands nothing over: its own pending record is dropped, and **no earlier record
-is completed or changed** (on the owning machine; for the entry machine of a
-relayed create see §3.2, *Input audit*). A create that failed or timed out after possible
-delivery therefore keeps its record (text hash, its own judged proof, outcome
-`error` or `unknown`, **no session id**), also when an exact retry later replays
-the session. The reason: a replay says which session the key has, not which
-call's text reached it, and a missing session id is a smaller error than a
-session recorded as proven when a create without a proof delivered it. A repeat
+session's id and the initial prompt's delivery, at the `201` or when it settles
+(§3.2, *Input audit*), so a create that fails after the handover still leaves an
+`error` record. A replay of a spent `Idempotency-Key` hands nothing over: its own
+pending record is dropped. A create that failed or timed out after possible
+delivery keeps its record (text hash, its own judged proof, outcome `error` or
+`unknown`, no session id) until a replay names that very call as the one whose
+prompt the session was handed (muster #751). A replay alone says which session
+the key has, not which call's text reached it, and a missing session id is a
+smaller error than a session recorded as proven when a create without a proof
+delivered it. A repeat
 that asked the runtime for nothing (`create-outcome-unknown` before any new
 start, or one that gave up waiting for the first call) leaves no record and does
 not use up the first create's decision, unless the record it holds is the key's
@@ -2443,11 +2485,37 @@ that ignores the setting or shows the screen anyway.
 **`env` is delivered out of band, never on a command line.** Values are staged in
 a 0600 file the session reads and unlinks; nothing reaches an argv, because the
 payload likeliest to be a credential must not be the one exception to §5.3. Names
-must look like variable names, and a value may not contain a newline or NUL — the
+must look like variable names and may not begin `fleet_env_` (the create
+wrapper's own), and a value may not contain a newline or NUL — the
 staging format is line-oriented, and a newline would arrive as a second variable
 invented out of value content. Violations are `invalid`, never truncated. A driver
 with no out-of-band channel refuses the create rather than starting a session
 missing its identity.
+
+**A session with staged variables does not run without them** (muster #836). The
+terminal runtime keeps the staged file for 20 s after the session is made and then
+withdraws it, so that a file of values does not wait for a shell that may never
+come. A login shell whose startup takes longer than that — a slow startup file, or
+a loaded machine — finds nothing, and does not start the agent: the pane says why
+and the process ends with exit status 78. Until then it was started with none of
+the variables, which for an account folder meant running on the machine's own
+account. The same holds for one variable the shell will not set, where the agent
+would run on the machine's own value: the pane names the variable, never its
+value, and the status is 78. A shell holds some names read-only itself (bash:
+`UID`, `EUID`, `PPID`, `SHELLOPTS`, `BASHOPTS`, `BASH_VERSINFO`; bash 3.2 also
+`GROUPS` and `FUNCNAME`; other shells have their own, such as `status` in zsh),
+and a startup file can make any name read-only. A create that passes such a name
+is refused this way, so **a client must not copy a whole environment into
+`env`**: pass the variables the session needs. The
+`201` has been answered before the shell runs, so it cannot carry either. A
+caller learns a late shell from the session's environment read below, whose `reason`
+says the environment was withdrawn, and from the session's closed record, whose
+exit status is 78; a variable that could not be set is told by that status and the
+pane, and the environment read does not name it. "Staged" is everything that travels in the file: the caller's
+`env`, the operator's `sessionEnv`, an account folder, and what the service adds
+for a session credential or a delivery module. A session with none of these has
+nothing to wait for. A service that restarts inside the window withdraws the file
+the same way, and the exit status is then the whole report.
 
 **`resume` continues a prior conversation.** Not to be confused with
 `supportsResume` in `/v1/runtimes`, which answers whether sessions survive a
@@ -2693,6 +2761,9 @@ will start normally and fail at its first tool call.
 
 `known: false` is an ordinary 200 (§5.7). "The session had no environment" and
 "we never found out" are opposite answers, and a driver must not collapse them.
+A third is said the same way, with its own `reason`: the session's environment was
+withdrawn before its login shell read it, so the agent does not start (muster
+#836, under `env` on the create above).
 
 ```
 GET /v1/machines/{machine}/sessions/{id}/turns?since=&limit=&startedAt=&runtime=
@@ -5591,8 +5662,21 @@ the only one, which is why the list has no `since=`.
   rather than refuse a send over it. A call is relayed when it carries `Fleet-On-Behalf-Of` **or** its
   principal is named after a configured peer. A peer built before these headers
   ignores them and accepts the create.
-- **A header that signs itself** (muster #638: `Fleet-Reply-Request`, and the
-  two above) is **not**
+- **What a relayed create says about its prompt** (muster #751). Beside
+  `Fleet-Human-Relay`, sent under the same rules as for a send, the entering
+  machine sends `Fleet-Delivery-Id`, a header that signs itself: the id of its own
+  input-audit record, at most 128 bytes without control characters. It is read
+  only from a principal named after a configured peer, and the owner only keeps
+  it to hand back to that peer. The owner answers a relayed create with
+  `Fleet-Create-Delivery`: `own` (this call was handed to the runtime),
+  `replayed` (the key had been honoured; nothing was delivered), or, on an error,
+  `nothing` (the runtime was asked for nothing). With `replayed` it may add
+  `Fleet-Create-Delivered-By`, the asking peer's own record id of the call whose
+  prompt the session was handed, never another peer's. They are response headers
+  and not body fields because they are facts about the call. A peer built before
+  them ignores the request headers it does not know and sends none back.
+- **A header that signs itself** (muster #638: `Fleet-Reply-Request`,
+  `Fleet-Delivery-Id`, and the two on a create above) is **not**
   in that signed text, so that a peer built before it still verifies the request
   and serves it. Its value reads `v=<base64url>; sig=<base64url>`,
   the signature being over `muster-ext-v1`, then one per line: the header's name,

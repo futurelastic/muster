@@ -64,13 +64,33 @@ func getTurns(t *testing.T, srv *httptest.Server, token, query string) (*http.Re
 	return resp, buf.Bytes()
 }
 
-func captureLog(t *testing.T) *bytes.Buffer {
+func captureLog(t *testing.T) *lockedLog {
 	t.Helper()
-	var buf bytes.Buffer
+	buf := &lockedLog{}
 	old := log.Writer()
-	log.SetOutput(&buf)
+	log.SetOutput(buf)
 	t.Cleanup(func() { log.SetOutput(old) })
-	return &buf
+	return buf
+}
+
+// lockedLog is a captured log that may be read while something still writes to
+// it: a peer driver's background probe (muster #592) can reach a test server,
+// and be logged there, after the call under test has been answered.
+type lockedLog struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (l *lockedLog) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.Write(p)
+}
+
+func (l *lockedLog) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.String()
 }
 
 func TestTurns_ServesThePageAndForwardsTheQuery(t *testing.T) {

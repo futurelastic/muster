@@ -120,9 +120,13 @@ type replayCreateDriver struct {
 	forget            map[string]bool
 	// ended makes a replay of the key answer what the terminal runtime
 	// answers once the recorded session is gone: 409, nothing handed over.
-	ended   map[string]bool
-	entered chan string
-	hold    chan struct{}
+	ended map[string]bool
+	// names makes a replay say whose prompt the session was handed, as the real
+	// drivers do (muster #751); delivery holds that call's id per key.
+	names    bool
+	delivery map[string]string
+	entered  chan string
+	hold     chan struct{}
 }
 
 type replayedDelivery struct {
@@ -136,10 +140,11 @@ func newReplayCreateDriver() *replayCreateDriver {
 		failOnce:          map[string]bool{},
 		forget:            map[string]bool{},
 		ended:             map[string]bool{},
+		delivery:          map[string]string{},
 	}
 }
 
-func (d *replayCreateDriver) Create(_ context.Context, _ fleet.Request, key string, spec fleet.SessionSpec) (fleet.Session, error) {
+func (d *replayCreateDriver) Create(_ context.Context, req fleet.Request, key string, spec fleet.SessionSpec) (fleet.Session, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.calls++
@@ -176,6 +181,9 @@ func (d *replayCreateDriver) Create(_ context.Context, _ fleet.Request, key stri
 			}
 		}
 		sess.Replayed = true
+		if d.names {
+			sess.DeliveredBy = d.delivery[key]
+		}
 		return sess, nil
 	}
 	d.n++
@@ -187,6 +195,7 @@ func (d *replayCreateDriver) Create(_ context.Context, _ fleet.Request, key stri
 	sess.State = fleet.ObservedState(fleet.StatusIdle, "replayCreate fixture", nil)
 	if spec.Prompt != "" {
 		d.delivered = append(d.delivered, replayedDelivery{key: key, session: id, text: spec.Prompt})
+		d.delivery[key] = req.DeliveryID
 		sess.PromptDelivery = fleet.PromptPending(fleet.WaitingStarting, "the composer has not painted yet")
 	}
 	d.created = append(d.created, id)
@@ -937,31 +946,6 @@ func TestCreateRecordID_IsDeterministicAndPrefixed(t *testing.T) {
 	}
 	if !strings.HasPrefix(a, "create-") {
 		t.Errorf("id = %q, want a create- prefix", a)
-	}
-}
-
-// recordOnce writes once per id and reports whether it wrote; the store then
-// holds exactly one record for a replay.
-func TestInputAudit_RecordOnceDedupesByID(t *testing.T) {
-	st := newInputAuditStore()
-	at := time.Now()
-	rec := InputRecord{Machine: "owner", Session: "s1", SHA256: textSHA256("x"), Bytes: 1, Outcome: inputOutcomePending}
-
-	if !st.recordOnce("create-x", rec, at) {
-		t.Fatal("the first write reported nothing written")
-	}
-	if !st.hasRecord("create-x") {
-		t.Fatal("hasRecord false after a write")
-	}
-	if st.recordOnce("create-x", rec, at) {
-		t.Fatal("a replay reported a write")
-	}
-	page := st.query(inputAuditQuery{Session: "s1"})
-	if len(page.Records) != 1 {
-		t.Fatalf("records = %+v, want exactly one", page.Records)
-	}
-	if got := page.Records[0]; got.ID != "create-x" || got.At.IsZero() {
-		t.Errorf("record = %+v, want the id and the call's own time", got)
 	}
 }
 

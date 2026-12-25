@@ -423,16 +423,6 @@ func (s Spool) Retired() bool {
 	return err == nil
 }
 
-// Revive takes a retirement back: the run it was for turns out to be the
-// session's.
-func (s Spool) Revive() error {
-	err := os.Remove(filepath.Join(s.Dir, retiredName))
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil
-	}
-	return err
-}
-
 // Unsettled reports whether a spool still holds something the service has to
 // read. A retired one is kept for that only for unsettledFor, counted from when
 // its run ended: how old the folder is says nothing about what is in it.

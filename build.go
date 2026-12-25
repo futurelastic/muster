@@ -68,6 +68,14 @@ type Build struct {
 	// Version plays no part in SameAs: two builds at one revision are the
 	// same code whatever their stamps say, and Revision stays the identity.
 	Version *string `json:"version"`
+	// ObservedAt is when this service learned these values, on its own clock
+	// (muster #592). GET /v1/machines sets it: for a peer it is when the probe
+	// that answered ran, which can be long before the list was read, and for
+	// the machine answering it is the time of the read. Absent when nobody has
+	// learned a build, and absent from GET /v1/health, where a process states
+	// its own build. It is not part of the build's identity: SameAs and
+	// DifferenceFrom ignore it.
+	ObservedAt *Timestamp `json:"observedAt,omitempty"`
 }
 
 // version is set at link time by scripts/deploy.sh:

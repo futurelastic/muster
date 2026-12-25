@@ -105,7 +105,31 @@ const ReplyRequestHeader = "Fleet-Reply-Request"
 // sig=<base64url>`. The signature covers ExtensionMessage, which holds the
 // request's time and nonce, so the header cannot be moved to another request,
 // machine or header name.
-var ExtensionHeaders = []string{ReplyRequestHeader, ActingSessionHeader, SenderHeader}
+var ExtensionHeaders = []string{ReplyRequestHeader, ActingSessionHeader, SenderHeader, DeliveryIDHeader}
+
+// DeliveryIDHeader carries, on a relayed create, the id of the input-audit
+// record the entering machine wrote for its prompt (muster #751). The owner only
+// keeps it, to hand it back to that peer on a replay.
+const DeliveryIDHeader = "Fleet-Delivery-Id"
+
+// What the owner of a relayed create says about the call, on its answer (muster
+// #751). They are response headers, not body fields, because they are facts
+// about the call and not about the session. A peer built before them sends
+// neither.
+const (
+	// CreateDeliveryHeader is one of the three values below.
+	CreateDeliveryHeader = "Fleet-Create-Delivery"
+	// CreateDeliveryOwn: this call was handed to the runtime.
+	CreateDeliveryOwn = "own"
+	// CreateDeliveryReplayed: the key had been honoured; nothing was delivered.
+	CreateDeliveryReplayed = "replayed"
+	// CreateDeliveryNothing: the call failed having asked the runtime for
+	// nothing.
+	CreateDeliveryNothing = "nothing"
+	// CreateDeliveredByHeader names, on a replay, the entering machine's own
+	// record whose prompt the session was handed.
+	CreateDeliveredByHeader = "Fleet-Create-Delivered-By"
+)
 
 // The headers a relayed create carries about its caller (muster #612).
 const (

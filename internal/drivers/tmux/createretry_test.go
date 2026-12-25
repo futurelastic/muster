@@ -49,6 +49,7 @@ type retryEnv struct {
 
 	fmu      sync.Mutex
 	cmds     map[string]string // start command by session name
+	panes    map[string]bool   // pane ids handed out: none is ever given twice
 	created  map[string]int64
 	starts   [][]string // every new-session asked
 	plans    []startPlan
@@ -62,7 +63,7 @@ type retryEnv struct {
 func newRetryEnv(t *testing.T, extra ...Option) *retryEnv {
 	t.Helper()
 	def, _ := defWithMemory(t, "remember this\n")
-	r := &retryEnv{def: def, cmds: map[string]string{}, created: map[string]int64{}}
+	r := &retryEnv{def: def, cmds: map[string]string{}, created: map[string]int64{}, panes: map[string]bool{}}
 	r.extra = append([]Option{
 		WithStatusLineRelay("/opt/muster/muster", true), liveDeadline(),
 		withNonce(func() string { return "n" + strconv.FormatInt(1000+r.nonces.Add(1), 10) }),
@@ -113,7 +114,14 @@ func (r *retryEnv) addStarted(args []string) bool {
 	r.mu.Lock()
 	at := r.now.Unix()
 	r.mu.Unlock()
-	r.f.addSession(fakeSession{name: name, paneID: "%" + name, cwd: r.cwd, pid: 900, created: at, title: "2_1_220"}, idleFixtureFor(name))
+	r.fmu.Lock()
+	pane := "%" + name
+	for r.panes[pane] {
+		pane += "'"
+	}
+	r.panes[pane] = true
+	r.fmu.Unlock()
+	r.f.addSession(fakeSession{name: name, paneID: pane, cwd: r.cwd, pid: 900, created: at, title: "2_1_220"}, idleFixtureFor(name))
 	r.fmu.Lock()
 	r.cmds[name], r.created[name] = strings.Join(args, " "), at
 	r.fmu.Unlock()
@@ -504,7 +512,7 @@ func TestAnUnconfinedAttemptIsNotReportedConfinedByAnotherKeysLeftovers(t *testi
 	if err != nil || got.ID != "gamma" {
 		t.Fatalf("retry = %+v, %v", got, err)
 	}
-	if st := r.d.sandboxStateFor("gamma"); st != nil {
+	if st := sandboxOf(t, r.d, "gamma"); st != nil {
 		t.Errorf("the unconfined session is reported as sandboxed: %s", st.Mechanism)
 	}
 	// The status line folder is the second attempt's own; the other two are not.
@@ -1221,10 +1229,10 @@ func (r *retryEnv) stranger(name string) {
 	r.f.addSession(fakeSession{name: name, paneID: "%" + name, cwd: r.cwd, pid: 1, created: 1785760000, title: "2_1_220"}, idleFixtureFor(name))
 }
 
-// notConfined asserts name is not reported as running under a sandbox.
+// notConfined asserts name is not listed as running under a sandbox.
 func (r *retryEnv) notConfined(t *testing.T, name string) {
 	t.Helper()
-	if st := r.d.sandboxStateFor(name); st != nil {
+	if st := sandboxOf(t, r.d, name); st != nil {
 		t.Errorf("%s runs unconfined and is reported as %s", name, st.Mechanism)
 	}
 }
@@ -1422,7 +1430,7 @@ func TestAnAdoptedConfinedSessionIsStillReportedConfined(t *testing.T) {
 			if got, err := r.create("k", r.spec("gamma")); err != nil || got.ID != "gamma" {
 				t.Fatalf("adoption = %+v, %v", got, err)
 			}
-			if r.d.sandboxStateFor("gamma") == nil {
+			if sandboxOf(t, r.d, "gamma") == nil {
 				t.Error("the confined session is reported as not confined")
 			}
 		})
@@ -1461,11 +1469,11 @@ func TestAConfinedSessionBesideAnUnconfinedAttemptIsReportedConfined(t *testing.
 			if got, err := r.create("k", confined(r)); err != nil || got.ID != "gamma" {
 				t.Fatalf("adoption = %+v, %v", got, err)
 			}
-			if r.d.sandboxStateFor("gamma") == nil {
+			if sandboxOf(t, r.d, "gamma") == nil {
 				t.Error("the adopted confined session is reported as not confined")
 			}
 			r.restart()
-			if r.d.sandboxStateFor("gamma") == nil {
+			if sandboxOf(t, r.d, "gamma") == nil {
 				t.Error("after a restart the adopted confined session is reported as not confined")
 			}
 		})
@@ -1481,7 +1489,7 @@ func TestAConfinedSessionBesideAnUnconfinedAttemptIsReportedConfined(t *testing.
 			t.Fatalf("retry = %+v, %v", got, err)
 		}
 		r.restart()
-		if r.d.sandboxStateFor("gamma") == nil {
+		if sandboxOf(t, r.d, "gamma") == nil {
 			t.Error("the confined session is reported as not confined")
 		}
 	})
@@ -1502,7 +1510,7 @@ func TestARepeatLeavesAnotherKeysConfinedReport(t *testing.T) {
 	if got, err := r.create("a", r.spec("gamma")); err != nil || got.ID != "gamma-2" {
 		t.Fatalf("retry = %+v, %v", got, err)
 	}
-	if r.d.sandboxStateFor("gamma") == nil {
+	if sandboxOf(t, r.d, "gamma") == nil {
 		t.Error("another key's confined session is reported as not confined")
 	}
 }

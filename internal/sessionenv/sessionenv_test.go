@@ -46,6 +46,8 @@ func TestValidate(t *testing.T) {
 		"reserved":         {[]Entry{{Name: sessioncred.EnvName, FromFile: good.FromFile}}, true},
 		"reserved, cased":  {[]Entry{{Name: strings.ToLower(sessioncred.EnvName), FromFile: good.FromFile}}, true},
 		"not the reserved": {[]Entry{{Name: sessioncred.EnvName + "_X", FromFile: good.FromFile}}, false},
+		"wrapper's own":    {[]Entry{{Name: WrapperPrefix + "bad", FromFile: good.FromFile}}, true},
+		"cased otherwise":  {[]Entry{{Name: "FLEET_ENV_BAD", FromFile: good.FromFile}}, false},
 	} {
 		if err := Validate(c.in, nil); (err != nil) != c.wantErr {
 			t.Errorf("%s: err = %v, wantErr %v", name, err, c.wantErr)

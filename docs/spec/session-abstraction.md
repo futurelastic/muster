@@ -1371,6 +1371,9 @@ Request {
   actingSession? : ParentSession  // the session a create was made from, verified where the call entered (muster #612)
   sender?        : Opener         // what the entering machine verified its caller to be; id is the principal's name
   bodyDigest?    : string         // identifies a create's body as the caller sent it, stored with its idempotency key (muster #758, §10)
+  deliveryID?    : string         // the input-audit record of a create's initial prompt (muster #751)
+  humanRelay?    : boolean        // a create's prompt is a person's own message, as the entering machine found (muster #751)
+  humanRelayPerson? : boolean     // ... on the strength of a listed acting person, not of a grant
 }
 
 Caller {
@@ -1445,6 +1448,18 @@ owning machine judges them again (§2.12a).
 before its own policies rewrite anything. A driver stores it with the
 idempotency key and refuses a repeat whose digest differs (§10). It is not
 forwarded to a peer: the owning machine takes its own from the body it receives.
+
+`deliveryID` is set only on a `create` that carries a prompt. It names the
+record the service wrote for that call, and nothing else: it selects nothing and
+grants nothing. A driver that learns what became of the prompt after it has
+answered reports it under this id, and on a replay names the id of the call whose
+prompt the session was handed, or none when it cannot say. A driver keeps it with
+the key; a remote driver sends it to the peer, which only hands it back.
+
+`humanRelay` and `humanRelayPerson` are set only on a `create` forwarded to a
+peer. They are asserted as a send's are ([`api-http.md`](api-http.md) §3.3) and
+judged again by the owning machine. They reach its audit record only: delivery
+of an initial prompt does not change.
 
 **What does not belong here:** deadlines, which the context already carries and
 §4.4 already governs — a second field would be a second source of truth about
@@ -3285,6 +3300,22 @@ never receives an operation still degrades to `assumed` on the schedule
 above; a peer under real traffic reconverges for free, off the round trips
 that were happening anyway.
 
+**A peer that restarted is read again, whatever the age of the cache (muster
+#592).** The cache describes one process, and the peer says which process it is:
+`startedAt` in its `GET /v1/health`, compared only for equality, never with a
+clock of the reading machine. The driver asks when something suggests the
+process may have changed: a run of failures ended; its event stream to the peer
+reconnected, which is not a session operation and is the only sign there is
+where there is a subscriber and no other traffic; or ordinary traffic reached
+the peer more than five seconds after health was last read. None of these is
+proof, because a network blip looks the same. A changed `startedAt` re-reads
+the capabilities; an unchanged one costs that single health read. A check the
+peer does not answer yet is retried three times, after 0.5, 1 and 2 seconds,
+and then left to later traffic. There is still no periodic refresh: a peer with
+no traffic and no subscriber is not asked. So each value learned this way is
+reported with the time it was learned (`api-http.md` §3.1), and one not yet
+read again is visibly old.
+
 A driver must never silently emulate a capability it lacks.
 
 > **Partly resolved (D3).** `source` now separates "nobody has told me" from
@@ -4346,6 +4377,10 @@ degrades on its own past a fixed staleness window (closing the first), and
 every ordinary operation that reaches the peer opportunistically re-probes
 capabilities that are unseen or past that window (closing the second, and in
 the common case pre-empting the first). See Appendix A, F58.
+
+A third case came later (muster #592): a peer whose process identity changed is
+read again whatever the age of the cache, and a reconnecting event stream, which
+is not an operation, also prompts that check. See §4.3.
 
 The proposed fix above is not this — capability discovery is still a cached
 property read, not a fallible, context-taking operation a caller can invoke

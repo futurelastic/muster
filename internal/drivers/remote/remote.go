@@ -122,6 +122,12 @@ const defaultDeadlineMs = 3000
 // well under the ceiling.
 const capabilityStaleness = 5 * time.Minute
 
+// processCheckInterval bounds how often ordinary traffic asks a peer which
+// process it is (muster #592): a contact more than this long after the last
+// health read starts one more. It is what finds a restart that no call saw
+// fail, so it is short; it is one small GET, and only while there is traffic.
+const processCheckInterval = 5 * time.Second
+
 // ErrNoCallerAuthority is returned when there is no credential to present to
 // the peer: the driver was built with neither WithIdentity nor WithSigner, and
 // the request carries no caller credential to forward. Every operation checks
@@ -180,10 +186,32 @@ type Driver struct {
 	// models a create may name (muster #400). Nil when the peer's row carried
 	// none: a peer that predates the field has not said "no model works".
 	models *fleet.RuntimeModels
-	// refreshing is true while a capability probe triggered by
-	// noteSuccessfulContact is in flight, so a burst of concurrent traffic
-	// triggers at most one probe rather than one per call.
+	// refreshing is true while reprobe, the one background refresher, is
+	// running, so a burst of concurrent traffic triggers at most one probe
+	// rather than one per call.
 	refreshing bool
+	// What tells one peer process from the next (muster #592). peerStartedAt is
+	// the startedAt of the last health answer learned: an opaque string, only
+	// ever compared for equality, never with a clock of this machine.
+	// healthObservedAt is when that answer arrived, healthAskedAt when its
+	// request left (so a late answer cannot replace a newer one), and
+	// healthTriedAt when health was last asked, answered or not.
+	peerStartedAt    string
+	healthObservedAt time.Time
+	healthAskedAt    time.Time
+	healthTriedAt    time.Time
+	// hinted asks reprobe to check the process now: something suggests the peer
+	// may have restarted. restarted says a health answer showed that it did and
+	// the capabilities have not been re-read since. loggedStartedAt keeps the
+	// log to one line per new process.
+	hinted          bool
+	restarted       bool
+	loggedStartedAt string
+	// recheckWaits are the pauses between the passes of one reprobe run, and
+	// their number caps it. streamBackoffMin is the first wait before an event
+	// stream reconnects. Both are set by New; tests shrink them.
+	recheckWaits     []time.Duration
+	streamBackoffMin time.Duration
 	// runtime is the peer's own runtime id, learned on the same probe as
 	// caps. Empty until the peer has answered — which is honest, and is
 	// distinguishable because the cached capabilities say `assumed` in
@@ -404,6 +432,9 @@ func New(machine fleet.MachineId, base string, opts ...Option) *Driver {
 		margin:   2 * time.Second,
 		now:      time.Now,
 		downPol:  defaultDownPolicy(),
+
+		recheckWaits:     []time.Duration{500 * time.Millisecond, time.Second, 2 * time.Second},
+		streamBackoffMin: 500 * time.Millisecond,
 	}
 	d.bases = []string{d.base}
 	for _, o := range opts {
@@ -695,6 +726,11 @@ func (d *Driver) PeerRuntimes() []driver.PeerRuntime {
 // both, rather than a probe per fact, because they are learned the same way
 // and go stale the same way.
 type peerHealthBody struct {
+	// StartedAt identifies the peer process that answered (muster #592).
+	StartedAt string `json:"startedAt"`
+	// askedAt is when the request left, on this machine's clock. Not part of
+	// the answer: learnHealthLocked orders answers by it.
+	askedAt       time.Time
 	Build         fleet.Build `json:"build"`
 	MaxInputBytes int         `json:"maxInputBytes"`
 	// Labels is absent on a peer that predates session labels (#153).
@@ -738,7 +774,21 @@ type peerHealthBody struct {
 // caches. The caller holds d.mu. One place, so a capability added later cannot be
 // learned at the startup probe and missed by a refusal's re-ask (muster #594).
 func (d *Driver) learnHealthLocked(h peerHealthBody) {
+	// A late answer from a process that has since been replaced must not
+	// overwrite the newer one.
+	if h.askedAt.Before(d.healthAskedAt) {
+		return
+	}
+	if !d.healthObservedAt.IsZero() && h.StartedAt != d.peerStartedAt {
+		d.restarted = true
+	}
+	d.healthAskedAt = h.askedAt
+	d.peerStartedAt = h.StartedAt
+	d.healthObservedAt = d.now()
 	d.build = h.Build
+	// A time the peer wrote would be on the peer's clock (§11): Build stamps
+	// this machine's own.
+	d.build.ObservedAt = nil
 	d.maxInputBytes = h.MaxInputBytes
 	d.labelLimits = h.Labels
 	d.supportsConversationId = h.SupportsConversationId
@@ -772,9 +822,7 @@ func (d *Driver) requireLabels(ctx context.Context, req fleet.Request) error {
 		return fmt.Errorf("remote: could not confirm %s carries session labels, so the labelled request was not sent: %w", d.machine, err)
 	}
 	d.mu.Lock()
-	d.build = h.Build
-	d.maxInputBytes = h.MaxInputBytes
-	d.labelLimits = h.Labels
+	d.learnHealthLocked(h)
 	d.mu.Unlock()
 	if h.Labels == nil {
 		return &fleet.Error{
@@ -1073,10 +1121,22 @@ func (d *Driver) requireLaunchSettings(ctx context.Context, req fleet.Request, s
 // caches.
 func (d *Driver) peerHealth(ctx context.Context, req fleet.Request) (peerHealthBody, error) {
 	var body peerHealthBody
+	asked := d.noteHealthAsked()
 	if err := d.do(ctx, req, http.MethodGet, "/v1/health", nil, &body); err != nil {
 		return peerHealthBody{}, err
 	}
+	body.askedAt = asked
 	return body, nil
+}
+
+// noteHealthAsked records that the peer's health is being asked now, and
+// returns that moment.
+func (d *Driver) noteHealthAsked() time.Time {
+	now := d.now()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.healthTriedAt = now
+	return now
 }
 
 // noteSuccessfulContact opportunistically re-probes this peer's capabilities
@@ -1088,7 +1148,8 @@ func (d *Driver) peerHealth(ctx context.Context, req fleet.Request) (peerHealthB
 // the protocol, and this is the cheapest moment to use that proof: the round
 // trip already happened.
 //
-// Two situations warrant a refresh, and both are #67's reported bad states:
+// Two situations warrant a capability refresh, and both are #67's reported bad
+// states:
 //
 //   - capabilities have never been observed (capsSeen is false): the peer
 //     may have been down, or on an older build, the one time this driver
@@ -1101,31 +1162,142 @@ func (d *Driver) peerHealth(ctx context.Context, req fleet.Request) (peerHealthB
 //     degrading it to `assumed` on read (see above); refreshing it is what
 //     lets `observed` come back rather than staying degraded indefinitely.
 //
-// Runs in its own goroutine against its own bounded context: the operation
-// that discovered the staleness must not wait on the probe it triggers, and
-// must not hand the probe a context this call is about to cancel on return.
-// The refreshing flag keeps concurrent traffic to one in-flight probe.
+// A third is a peer that restarted (muster #592): a contact more than
+// processCheckInterval after the last health read asks which process answers
+// now, and a changed one has its capabilities re-read whatever their age.
+//
+// The work runs in reprobe, in its own goroutine against its own bounded
+// context: the operation that triggered it must not wait on it, and must not
+// hand it a context this call is about to cancel on return. The refreshing flag
+// keeps concurrent traffic to one in-flight run.
 func (d *Driver) noteSuccessfulContact(req fleet.Request) {
 	d.mu.Lock()
-	stale := !d.capsSeen || d.caps.ObservedAt == nil ||
-		d.now().Sub(*d.caps.ObservedAt) > capabilityStaleness
-	if !stale || d.refreshing {
+	if d.refreshing || !(d.capsStaleLocked() || d.healthDueLocked()) {
 		d.mu.Unlock()
 		return
 	}
 	d.refreshing = true
 	d.mu.Unlock()
+	go d.reprobe(req)
+}
 
-	go func() {
-		defer func() {
-			d.mu.Lock()
+// capsStaleLocked says whether the capabilities are unseen or past
+// capabilityStaleness. The caller holds d.mu.
+func (d *Driver) capsStaleLocked() bool {
+	return !d.capsSeen || d.caps.ObservedAt == nil ||
+		d.now().Sub(*d.caps.ObservedAt) > capabilityStaleness
+}
+
+// healthDueLocked says whether the peer's health was last asked long enough ago
+// to ask again. The caller holds d.mu.
+func (d *Driver) healthDueLocked() bool {
+	return d.now().Sub(d.healthTriedAt) >= processCheckInterval
+}
+
+// hintRestart is called when something suggests the peer may be a different
+// process from the one last heard from (muster #592): a run of failures ended,
+// or its event stream reconnected. A hint proves nothing by itself — a network
+// blip looks the same — so it only has reprobe ask now instead of waiting for
+// processCheckInterval.
+func (d *Driver) hintRestart(req fleet.Request) {
+	d.mu.Lock()
+	d.hinted = true
+	if d.refreshing {
+		d.mu.Unlock()
+		return
+	}
+	d.refreshing = true
+	d.mu.Unlock()
+	go d.reprobe(req)
+}
+
+// reprobe is the only background refresher. One run asks the peer which process
+// it is, when hinted or due, and re-reads the capabilities when they are stale
+// or the process changed. A check the peer did not answer yet — it is still
+// starting — is retried after each of recheckWaits.
+//
+// There is one way back to the top, through a wait that uses up one of them, so
+// a run makes at most 1+len(recheckWaits) passes whatever hints it. That matters
+// because a run can hint itself: a probe whose first call fails in transport and
+// whose second answers ends a failure streak.
+//
+// d.refreshing is set by the caller and cleared here, in the same critical
+// section that decides to stop, so a hint cannot fall between the two.
+func (d *Driver) reprobe(req fleet.Request) {
+	stop, closed := d.stopSignal()
+	for n := 0; !closed; n++ {
+		d.mu.Lock()
+		wasHinted := d.hinted
+		d.hinted = false
+		check := wasHinted || d.healthDueLocked()
+		d.mu.Unlock()
+		ok := true
+		if check {
+			ok = d.checkProcess(req)
+		}
+
+		d.mu.Lock()
+		wasRestarted := d.restarted
+		d.restarted = false
+		full := wasRestarted || d.capsStaleLocked()
+		logIt := wasRestarted && d.peerStartedAt != d.loggedStartedAt
+		if logIt {
+			d.loggedStartedAt = d.peerStartedAt
+		}
+		d.mu.Unlock()
+		if logIt {
+			log.Printf("remote: peer %s is a new process; re-reading what it can do", d.machine)
+		}
+		if full {
+			ctx, cancel := context.WithTimeout(context.Background(), d.deadline)
+			err := d.RefreshCapabilities(ctx, req)
+			cancel()
+			if err != nil && wasRestarted {
+				d.mu.Lock()
+				d.restarted = true
+				d.mu.Unlock()
+				ok = false
+			}
+		}
+
+		d.mu.Lock()
+		again := d.hinted || (!ok && (wasHinted || d.restarted))
+		if !again || n >= len(d.recheckWaits) {
 			d.refreshing = false
 			d.mu.Unlock()
-		}()
-		ctx, cancel := context.WithTimeout(context.Background(), d.deadline)
-		defer cancel()
-		_ = d.RefreshCapabilities(ctx, req)
-	}()
+			return
+		}
+		d.mu.Unlock()
+		select {
+		case <-stop:
+			closed = true
+		case <-time.After(d.recheckWaits[n]):
+			d.mu.Lock()
+			d.hinted = true
+			d.mu.Unlock()
+		}
+	}
+	d.mu.Lock()
+	d.refreshing = false
+	d.mu.Unlock()
+}
+
+// checkProcess asks the peer's health, which names the process answering, and
+// learns what it says. It goes round do(), so admit cannot refuse it, and it
+// records neither a failure nor an answer in the down state: a background
+// question must not be what marks a peer down. It reports whether a health
+// answer was read.
+func (d *Driver) checkProcess(req fleet.Request) bool {
+	asked := d.noteHealthAsked()
+	var h peerHealthBody
+	if _, _, read := d.askHealth(req, &h); !read {
+		return false
+	}
+	h.askedAt = asked
+	d.mu.Lock()
+	d.learnHealthLocked(h)
+	d.mu.Unlock()
+	return true
 }
 
 // refreshStanding asks the peer what it makes of THIS machine: whether its
@@ -1230,10 +1402,18 @@ func (d *Driver) Runtime() fleet.RuntimeId {
 //
 // An unknown build and a matching build must not be conflated — see
 // fleet.Build.SameAs, which refuses to call anything unknown "the same".
+//
+// ObservedAt is when the health answer carrying it arrived (muster #592), and
+// is absent until one has.
 func (d *Driver) Build() fleet.Build {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
-	return d.build
+	b := d.build
+	if !d.healthObservedAt.IsZero() {
+		at := d.healthObservedAt
+		b.ObservedAt = &at
+	}
+	return b
 }
 
 // MaxInputBytes reports what the peer said its own effective input-length
@@ -1242,11 +1422,16 @@ func (d *Driver) Build() fleet.Build {
 // it per peer on GET /v1/machines.
 //
 // Zero means "never answered" — see fleet.MachineInfo.MaxInputBytes for why
-// that reading is unambiguous here without a separate Known flag.
-func (d *Driver) MaxInputBytes() int {
+// that reading is unambiguous here without a separate Known flag. observedAt is
+// when the answer carrying the limit arrived, nil when the limit is zero.
+func (d *Driver) MaxInputBytes() (limit int, observedAt *fleet.Timestamp) {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
-	return d.maxInputBytes
+	if d.maxInputBytes == 0 {
+		return 0, nil
+	}
+	at := d.healthObservedAt
+	return d.maxInputBytes, &at
 }
 
 // CapabilitiesKnown reports whether the peer has ever answered. It is the
@@ -1415,7 +1600,7 @@ func (d *Driver) doWithHeaders(ctx context.Context, req fleet.Request, method, p
 		return d.transportFailure(ctx, req, method, path, behalf, started, err)
 	}
 	defer resp.Body.Close()
-	d.noteReached()
+	d.noteReached(req)
 
 	// A response is a domain answer, whatever the status: the peer is up
 	// and speaking the protocol (muster #67). Excluded here are the two
@@ -1882,8 +2067,19 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	}
 	var out fleet.Session
 	path := "/v1/machines/" + url.PathEscape(string(d.machine)) + "/sessions"
-	if err := d.doWithKey(ctx, req, http.MethodPost, path, body, key, &out); err != nil {
+	said, err := d.doWithKey(ctx, req, http.MethodPost, path, body, key, &out)
+	if err != nil {
 		return fleet.Session{}, err
+	}
+	// muster #751: whether the peer replayed the key, and whose delivery the
+	// session has. A peer built before it says neither.
+	switch said.Get(peerkey.CreateDeliveryHeader) {
+	case peerkey.CreateDeliveryOwn:
+	case peerkey.CreateDeliveryReplayed:
+		out.Replayed = true
+		out.DeliveredBy = said.Get(peerkey.CreateDeliveredByHeader)
+	default:
+		out.ReplayUnsaid = true
 	}
 	// muster #84/#85/#86: adopt the peer's own answer whole, the same
 	// §13.2 rule List already follows for a relayed read — this machine never
@@ -2027,21 +2223,21 @@ const (
 )
 
 // doWithKey is do() plus the Idempotency-Key header.
-func (d *Driver) doWithKey(ctx context.Context, req fleet.Request, method, path string, body any, key string, out any) error {
+func (d *Driver) doWithKey(ctx context.Context, req fleet.Request, method, path string, body any, key string, out any) (http.Header, error) {
 	token, behalf, ok := d.bearerFor(req)
 	if !ok {
-		return ErrNoCallerAuthority
+		return nil, ErrNoCallerAuthority
 	}
 	if ferr := d.admit(); ferr != nil {
-		return ferr
+		return nil, ferr
 	}
 	raw, err := json.Marshal(body)
 	if err != nil {
-		return fmt.Errorf("remote: encoding request: %w", err)
+		return nil, fmt.Errorf("remote: encoding request: %w", err)
 	}
 	httpReq, err := http.NewRequestWithContext(ctx, method, d.current()+path, bytes.NewReader(raw))
 	if err != nil {
-		return fmt.Errorf("remote: building request: %w", err)
+		return nil, fmt.Errorf("remote: building request: %w", err)
 	}
 	httpReq.Header.Set("Authorization", "Bearer "+token)
 	if behalf != "" {
@@ -2057,7 +2253,7 @@ func (d *Driver) doWithKey(ctx context.Context, req fleet.Request, method, path 
 	}
 	if parent := req.ActingSession; parent != nil {
 		if err := setExtension(httpReq, peerkey.ActingSessionHeader, parent); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	if from := req.Sender; from != nil {
@@ -2072,7 +2268,7 @@ func (d *Driver) doWithKey(ctx context.Context, req fleet.Request, method, path 
 			said.Name = ""
 		}
 		if err := setExtension(httpReq, peerkey.SenderHeader, said); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	// muster #743: a proof for a create's initial prompt travels to the owning
@@ -2083,15 +2279,28 @@ func (d *Driver) doWithKey(ctx context.Context, req fleet.Request, method, path 
 	if req.HumanProof != "" {
 		httpReq.Header.Set("Fleet-Human-Proof", req.HumanProof)
 	}
+	// muster #751: the same human-relay assertion a send carries, for the
+	// owner's audit record, and this machine's record id, which the owner hands
+	// back on a replay. The id is an extension header: an older peer ignores it.
+	if req.HumanRelay {
+		v := "1"
+		if req.HumanRelayPerson {
+			v = "person"
+		}
+		httpReq.Header.Set("Fleet-Human-Relay", v)
+	}
+	if req.DeliveryID != "" {
+		httpReq.Header.Set(peerkey.DeliveryIDHeader, peerkey.EncodeExtension([]byte(req.DeliveryID)))
+	}
 	announceDeadline(ctx, httpReq.Header)
 
 	started := d.now()
 	resp, err := d.roundTrip(httpReq, path)
 	if err != nil {
-		return d.transportFailure(ctx, req, method, path, behalf, started, err)
+		return nil, d.transportFailure(ctx, req, method, path, behalf, started, err)
 	}
 	defer resp.Body.Close()
-	d.noteReached()
+	d.noteReached(req)
 
 	// Same reasoning as do(): a response, whatever the status, is a domain
 	// answer and proof the peer is up (muster #67). doWithKey's only
@@ -2100,12 +2309,18 @@ func (d *Driver) doWithKey(ctx context.Context, req fleet.Request, method, path 
 	d.noteSuccessfulContact(req)
 
 	if resp.StatusCode >= 400 {
-		return decodeError(resp, d.machine)
+		err := decodeError(resp, d.machine)
+		// muster #751: a fact about the call, so it is not in the body.
+		var ferr *fleet.Error
+		if errors.As(err, &ferr) && resp.Header.Get(peerkey.CreateDeliveryHeader) == peerkey.CreateDeliveryNothing {
+			ferr.AskedNothing = true
+		}
+		return resp.Header, err
 	}
 	if out == nil {
-		return nil
+		return resp.Header, nil
 	}
-	return json.NewDecoder(resp.Body).Decode(out)
+	return resp.Header, json.NewDecoder(resp.Body).Decode(out)
 }
 
 // Send delivers input to a session on the peer.

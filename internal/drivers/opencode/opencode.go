@@ -577,6 +577,10 @@ type Driver struct {
 	idem     map[string]idemEntry
 	inflight map[string]chan struct{} // idempotency key -> closed when the create holding it finishes
 
+	// promptOutcomes is told what became of each create's prompt (muster #751),
+	// nil when nothing is listening.
+	promptOutcomes driver.PromptOutcomes
+
 	// sends is the in-memory ledger of detached sends (muster #670; sendledger.go).
 	sends *sendLedger
 	// sendBound, sendHoldFor and abandonRetain override the ledger's windows for a
@@ -672,6 +676,9 @@ type idemEntry struct {
 	// bodyDigest is the create's Request.BodyDigest; a repeat carrying another
 	// one is refused (muster #758).
 	bodyDigest string
+	// opening is the first create's opening prompt, nil when it carried none
+	// (muster #751).
+	opening *openingReport
 }
 
 // idempotencyRetention mirrors the tmux driver's window: long enough to
@@ -1398,10 +1405,10 @@ func (d *Driver) idemLookup(key string) (idemEntry, bool) {
 	return e, true
 }
 
-func (d *Driver) idemStore(key string, ref fleet.SessionRef, bodyDigest string) {
+func (d *Driver) idemStore(key string, ref fleet.SessionRef, bodyDigest string, opening *openingReport) {
 	d.idemMu.Lock()
 	defer d.idemMu.Unlock()
-	d.idem[key] = idemEntry{ref: ref, created: d.now(), bodyDigest: bodyDigest}
+	d.idem[key] = idemEntry{ref: ref, created: d.now(), bodyDigest: bodyDigest, opening: opening}
 }
 
 // markSeen records what this driver knows about id — see the package doc's

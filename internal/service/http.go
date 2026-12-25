@@ -1848,11 +1848,11 @@ func handleCreateSession(svc *Service) http.HandlerFunc {
 		// The record follows the DRIVER'S DELIVERY, not the key (createaudit.go).
 		auditAt := time.Now()
 		ownClaim, haveClaim := createClaim{}, false
-		var relayRec InputRecord
-		var relayProof proofDecision
-		haveRelay := false
+		var judged proofDecision
+		humanRelay, humanRelayByPerson := false, false
 		if body.Prompt != "" {
-			humanRelay, _, humanRelayVia := svc.humanRelay(r)
+			var humanRelayVia string
+			humanRelay, humanRelayByPerson, humanRelayVia = svc.humanRelay(r)
 			base := InputRecord{
 				Principal:  svc.auditPrincipal(r),
 				Machine:    machine,
@@ -1861,23 +1861,19 @@ func handleCreateSession(svc *Service) http.HandlerFunc {
 				HumanRelay: humanRelay,
 				Via:        humanRelayVia,
 				Direction:  svc.directionOf(r, machine),
+				RelayedID:  svc.relayedDeliveryID(r),
 			}.withActing(actingOf(r))
-			if machine == svc.Self() {
-				// The proof header this call carries, hashed, is what tells an
-				// exact retry of the key's first create apart (createaudit.go).
-				headerHash := ""
-				if h := r.Header.Get(humanProofHeader); h != "" {
-					headerHash = textSHA256(h)
-				}
-				ownClaim = svc.inputAudit.claimCreate(machine, key, base.SHA256, headerHash, auditAt, base, func() proofDecision {
-					return svc.humanProofForCreate(r, string(machine), key, body.Prompt)
-				})
-				haveClaim = true
-			} else {
-				relayProof = svc.humanProofForCreate(r, string(machine), key, body.Prompt)
-				relayRec = createRecord(base, relayProof)
-				haveRelay = true
+			// The proof header this call carries, hashed, is what tells an
+			// exact retry of the key's first create apart (createaudit.go).
+			headerHash := ""
+			if h := r.Header.Get(humanProofHeader); h != "" {
+				headerHash = textSHA256(h)
 			}
+			ownClaim = svc.inputAudit.claimCreate(machine, key, base.SHA256, headerHash, auditAt, base, func() proofDecision {
+				judged = svc.humanProofForCreate(r, string(machine), key, body.Prompt)
+				return judged
+			})
+			haveClaim = true
 		}
 
 		// A proof for a session another machine owns is forwarded unchanged,
@@ -1886,8 +1882,17 @@ func handleCreateSession(svc *Service) http.HandlerFunc {
 		// a legitimate retry its person's own turn.
 		req := requestFrom(r)
 		req.BodyDigest = bodyDigest
-		if haveRelay && relayProof.Forward {
-			req.HumanProof = relayProof.Header
+		if haveClaim {
+			// muster #751: the driver reports the prompt's outcome, and names this
+			// call on a later replay, under the record's id.
+			req.DeliveryID = ownClaim.id
+		}
+		if via == resolvedPeer {
+			if judged.Forward {
+				req.HumanProof = judged.Header
+			}
+			// muster #751: asserted to the owner under the same rules as a send.
+			req.HumanRelay, req.HumanRelayPerson = humanRelay, humanRelay && humanRelayByPerson
 		}
 		// muster #450: the phases a slow create can be explained by. `create` is
 		// the driver's whole Create — starting the runtime, or the round trip to
@@ -1910,16 +1915,17 @@ func handleCreateSession(svc *Service) http.HandlerFunc {
 		if err != nil {
 			// The prompt may have been handed over before the failure (a runtime
 			// whose opening message "may still arrive"): record that, exactly as
-			// an input would. A relayed create records nothing here — whether
-			// the peer delivered is the peer's to say, and it does.
+			// an input would. The entry machine of a relay records it too; what
+			// the owner knows better arrives with a replay.
+			var fe *fleet.Error
+			errors.As(err, &fe)
 			if haveClaim {
 				// An ended session's replay handed nothing over, and neither did
 				// a repeat that could not yet settle an earlier call (#757): that
 				// one leaves the key as it was, and the earlier call's record
 				// stays. Any other failure may have delivered.
-				var fe *fleet.Error
 				switch {
-				case errors.As(err, &fe) && fe.Reason == fleet.ReasonIdempotencyKeyReused:
+				case fe != nil && fe.Reason == fleet.ReasonIdempotencyKeyReused:
 					svc.inputAudit.refuseClaim(ownClaim)
 				case fe != nil && fe.AskedNothing:
 					svc.inputAudit.dropClaim(ownClaim)
@@ -1928,25 +1934,49 @@ func handleCreateSession(svc *Service) http.HandlerFunc {
 					svc.inputAudit.settleCreate(ownClaim, "", inputOutcomeError, ended)
 				}
 			}
+			if fe != nil && fe.AskedNothing && svc.relayedCall(r) {
+				w.Header().Set(peerkey.CreateDeliveryHeader, peerkey.CreateDeliveryNothing)
+			}
 			writeDriverError(w, machine, deadline, err)
 			return
 		}
 
 		svc.completeCreate(ctx, r, d, &sess, spec, resolvedRuntime, via != resolvedPeer, launch, made)
 		// muster #743: settle what the claim reserved with what the driver did. A
-		// replay handed nothing over, so its pending record is dropped. A relayed
-		// create writes here that it forwarded the call; the machine that OWNS the
-		// session records there what it concluded about the proof (as with an
-		// input, both machines write their own log).
+		// replay handed nothing over, so its pending record is dropped. Both
+		// machines of a relayed create write their own log, as with an input.
 		if haveClaim {
-			svc.inputAudit.settleCreate(ownClaim, sess.ID, createPromptOutcome(sess), sess.Replayed)
+			if via == resolvedPeer && sess.ReplayUnsaid {
+				svc.inputAudit.settleUnmarked(ownClaim, sess.ID, createPromptOutcome(sess))
+			} else {
+				svc.inputAudit.settleCreate(ownClaim, sess.ID, createPromptOutcome(sess), sess.Replayed)
+			}
 		}
-		if haveRelay {
-			relayRec.Session = sess.ID
-			relayRec.Outcome = createPromptOutcome(sess)
-			svc.inputAudit.recordOnce(createRecordID(machine, key), relayRec, auditAt)
+		// muster #751: the driver names the call whose prompt this session was
+		// handed; a record of it that never got a session id gets this one.
+		if sess.Replayed {
+			svc.inputAudit.linkDelivery(sess.DeliveredBy, ownClaim.id, machine, sess.ID, sess.PromptDelivery)
+		}
+		if via != resolvedPeer && svc.relayedCall(r) {
+			svc.sayCreateDelivery(w, r, sess)
 		}
 		writeJSON(w, http.StatusCreated, sess)
+	}
+}
+
+// sayCreateDelivery tells the peer that relayed a create whether this call was a
+// replay, so that it records nothing for one, and, when a call of its own
+// delivered the prompt, which (muster #751).
+func (s *Service) sayCreateDelivery(w http.ResponseWriter, r *http.Request, sess fleet.Session) {
+	if !sess.Replayed {
+		w.Header().Set(peerkey.CreateDeliveryHeader, peerkey.CreateDeliveryOwn)
+		return
+	}
+	w.Header().Set(peerkey.CreateDeliveryHeader, peerkey.CreateDeliveryReplayed)
+	if p, ok := principalOf(r); ok {
+		if id := s.inputAudit.relayedDelivery(sess.DeliveredBy, p.Name, sess.ID); id != "" {
+			w.Header().Set(peerkey.CreateDeliveredByHeader, id)
+		}
 	}
 }
 

@@ -66,6 +66,33 @@ type peerStream struct {
 	filter driver.SubscribeFilter
 	out    chan fleet.Event
 	cancel context.CancelFunc
+
+	// Owned by the run goroutine. connected is set once the peer has accepted a
+	// connection, so a later one is known to be a reconnect; acceptedAt is when
+	// the current attempt was accepted, zero while it has not been.
+	connected  bool
+	acceptedAt time.Time
+}
+
+// The reconnect wait: it doubles from the driver's streamBackoffMin until it
+// reaches streamBackoffCap, and starts over after a connection that stayed up
+// for streamStable — the rule the service's event pump uses (pumpStable).
+const (
+	streamBackoffCap = 15 * time.Second
+	streamStable     = 30 * time.Second
+)
+
+// nextStreamBackoff is how long to wait before the next connection, given the
+// wait before this one (zero before the first reconnect) and how long this
+// connection stayed accepted.
+func nextStreamBackoff(prev, lasted, floor time.Duration) time.Duration {
+	switch {
+	case prev <= 0 || lasted >= streamStable:
+		return floor
+	case prev < streamBackoffCap:
+		return prev * 2
+	}
+	return prev
 }
 
 func (s *peerStream) Next(ctx context.Context) (fleet.Event, error) {
@@ -90,12 +117,13 @@ func (s *peerStream) run(ctx context.Context) {
 	defer close(s.out)
 	var lastCursor int64
 	var lastEpoch string
-	backoff := 500 * time.Millisecond
+	var backoff time.Duration
 
 	for {
 		if ctx.Err() != nil {
 			return
 		}
+		s.acceptedAt = time.Time{}
 		cursor, epoch, err := s.consume(ctx, lastCursor, lastEpoch)
 		if cursor > 0 {
 			lastCursor, lastEpoch = cursor, epoch
@@ -115,13 +143,15 @@ func (s *peerStream) run(ctx context.Context) {
 				ObservedAt: s.d.now(),
 			},
 		})
+		var lasted time.Duration
+		if !s.acceptedAt.IsZero() {
+			lasted = time.Since(s.acceptedAt)
+		}
+		backoff = nextStreamBackoff(backoff, lasted, s.d.streamBackoffMin)
 		select {
 		case <-ctx.Done():
 			return
 		case <-time.After(backoff):
-		}
-		if backoff < 15*time.Second {
-			backoff *= 2
 		}
 	}
 }
@@ -165,9 +195,16 @@ func (s *peerStream) consume(ctx context.Context, fromCursor int64, fromEpoch st
 		return 0, "", err
 	}
 	defer resp.Body.Close()
+	s.d.noteReached(s.req)
 	if resp.StatusCode >= 400 {
 		return 0, "", decodeError(resp, s.d.machine)
 	}
+	// A reconnect is a sign the peer may have restarted (muster #592): with a
+	// subscriber and no other traffic, it is the only one there is.
+	if s.connected {
+		s.d.hintRestart(s.req)
+	}
+	s.connected, s.acceptedAt = true, time.Now()
 
 	var lastCursor int64
 	var lastEpoch string

@@ -4,6 +4,7 @@ import (
 	"time"
 
 	fleet "github.com/futurelastic/muster"
+	"github.com/futurelastic/muster/internal/driver"
 )
 
 // Remembering what a create asked for and what became of it (muster
@@ -148,7 +149,12 @@ func (d *Driver) createRecordForLocked(id, cwd string) (createRecord, bool) {
 // Called from every settleNewSession/deliverInitialPrompt exit that could
 // otherwise leave PromptCarried true with no Outcome — see tmux.go's own
 // call sites for the full table of exits this must cover.
-func (d *Driver) notePromptDelivered(id string, outcome fleet.Outcome, evidence string) {
+//
+// deliveryID is the create call's Request.DeliveryID: the service is told the
+// outcome under it (muster #751), before the record below is looked at, because
+// a prompt can wait at a dialog for longer than the record is kept.
+func (d *Driver) notePromptDelivered(id, deliveryID string, outcome fleet.Outcome, evidence string) {
+	d.reportPrompt(deliveryID, outcome)
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	rec, ok := d.createRecords[id]
@@ -164,6 +170,18 @@ func (d *Driver) notePromptDelivered(id string, outcome fleet.Outcome, evidence 
 	rec.PromptEvidence = evidence
 	d.createRecords[id] = rec
 	d.saveCreateRecordsLocked()
+}
+
+// SetPromptOutcomes implements driver.PromptOutcomeReporter. Set before the
+// driver takes a call.
+func (d *Driver) SetPromptOutcomes(p driver.PromptOutcomes) { d.promptOutcomes = p }
+
+// reportPrompt tells the service what became of the prompt of the create call
+// deliveryID names (muster #751). Never called holding d.mu.
+func (d *Driver) reportPrompt(deliveryID string, outcome fleet.Outcome) {
+	if d.promptOutcomes != nil && deliveryID != "" {
+		d.promptOutcomes.PromptSettled(deliveryID, outcome)
+	}
 }
 
 // notePromptPending updates the LIVE reason a still-undelivered prompt has

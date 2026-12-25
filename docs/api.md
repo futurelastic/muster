@@ -265,10 +265,22 @@ stamps say.
 
 ### `GET /v1/machines`
 
-`{items: [{machine, self, status, observedAt, build, maxInputBytes, peer}],
-sources, complete}`. Always probes peers; there is no `scope` here. A principal
-pinned to this machine (`"scope": "local"`, see *Scope* under *Grants*) is
-answered with the `self` item alone and no peer is probed.
+`{items: [{machine, self, status, observedAt, build, maxInputBytes,
+maxInputBytesObservedAt, peer}], sources, complete}`. Always probes peers; there
+is no `scope` here. A principal pinned to this machine (`"scope": "local"`, see
+*Scope* under *Grants*) is answered with the `self` item alone and no peer is
+probed.
+
+An item's `observedAt` dates its `status` only. A peer's `build` and
+`maxInputBytes` were learned by an earlier probe and say when:
+`build.observedAt` and `maxInputBytesObservedAt` (this machine's clock; the time
+of the read for `self`; absent when nothing was learned). **To check a rollout,
+compare `build` and read `build.observedAt`**: an old build with a time from
+before the restart has not been read again yet. A restarted peer is read again
+when a run of failed calls ends, when the event stream reconnects, or on a call
+more than 5 s after its health was last read, so polling this route shows the
+new build within seconds. `?verify=1` alone is not the check: a probe that fails
+leaves the old values, with their old times.
 
 `peer` is this service's own standing on each machine:
 `{listsMeBack, grantsToMe, source, observedAt?, auth}` — `auth` is `"key"` when
@@ -1097,26 +1109,38 @@ under the id of the session it made: `id`, `at`, `principal` (who authenticated;
 reads `<asserted principal> via <peer>`), `machine`, `session`, `sha256` and
 `bytes` of the text exactly as sent (never the text), `humanRelay`, `route`,
 `direction` and `outcome`, and — when the caller named the person it acted
-for — `person` or `personDropped` (below). For a create, `outcome` is the initial
-prompt's own delivery as the driver reported it when the session was created, and
-it is not updated when the prompt later settles: on the terminal runtime that is
-`pending` (the opening prompt is handed over asynchronously), which reads
-`unknown` after a restart of the service, and on `opencode` it is `unknown` even
-when the prompt was delivered. And — because a create has no
+for — `person` or `personDropped` (below). For a create, `outcome` is the
+initial prompt's own delivery: what the driver reported when the session was
+created, replaced by what became of the prompt if that was settled later (muster
+#751). On the terminal runtime it reads `pending` until the prompt is delivered —
+it can wait at a dialog — then the delivery's outcome, and `unknown` if the
+service restarts first. On `opencode` it is `queued` once the runtime accepts the
+prompt, `refused` when the runtime refused it or was handed nothing, and
+`unknown` when it did not answer, or when the session was ended while the runtime
+still had the prompt; a failure the runtime answered after reading the text stays
+`error`. And — because a create has no
 session id yet — a proof it carries names `verb: "create"` and targets the
 request's `Idempotency-Key`, not a session. A create's record is written before
 its prompt is handed to the driver and completed with the new session's id once
 the driver answers, so a create that fails after the handover still leaves an
 `error` record — the same two-phase rule an `input` follows. An
-`Idempotency-Key` replay hands nothing over: it leaves no record of its own (the
-entry machine of a relayed create differs, see `direction` below) and
-never completes or changes an earlier one. So a create that failed or timed out
-after it may have delivered keeps its record — the text's hash, its own judged
-proof, outcome `error` or `unknown`, **no session id** — even when a retry later
-returns the session it made. A replay says which session the key has, not which
-call's text reached it, and a missing session id is better than a session wrongly
-recorded as proven. A query by `session` does not find such a record; query by
-the text's `sha256`. A repeat that asked the runtime for nothing (it answered
+`Idempotency-Key` replay hands nothing over: it leaves no record of its own, on
+either machine of a relay.
+
+A create that failed or timed out after it may have delivered keeps its record —
+the text's hash, its own judged proof, outcome `error` or `unknown`, and no
+session id. A later replay links it to the session only when the driver names
+that very call as the one whose prompt the session was handed: a replay alone
+says which session the key has, not which call's text reached it, and a missing
+session id is better than a session wrongly recorded as proven. So a record is
+never linked when its call delivered nothing, when its prompt is already known to
+be `refused`, or
+when the session was adopted (below, *Idempotency*): an adopted create types no
+prompt, and on the terminal runtime the record of the call that started it then
+reads `refused`. A query by `session` does not find an unlinked record; query by
+the text's `sha256`. A retry made while the prompt is still in flight can link
+its record; if the runtime then refuses the prompt, that record reads `refused`
+with the session. A repeat that asked the runtime for nothing (it answered
 `create-outcome-unknown` before any new start, or gave up waiting for the first
 call) leaves no record either, and does not use up the first create's decision.
 One case keeps a record: a call that asked for nothing but holds the key's first
@@ -1168,14 +1192,18 @@ service, and not once the header has expired.
   it had held; the record repeats the original call's facts) or `finished`
   (#589: the service submitted its own stranded delivery with no request behind
   it, so the record has no principal and no text hash). A relayed call is recorded on both machines; ask the
-  machine it entered for the original principal. A relayed **create** is thinner
-  on the entry machine: its record is written once, on success, so a relayed
-  create the peer refused leaves none there (see the create case above).
-  On the entry machine of a relayed create the replay mark does not travel. If
-  that machine has no record for the key yet, a replayed answer is recorded
-  there against the returned session, although this call delivered nothing and
-  the session may have received other text. Such a record never says
-  `via: "proof"`; ask the owning machine what was delivered.
+  machine it entered for the original principal. A relayed **create** is recorded
+  as a relayed `input` is (muster #751): the entry machine writes its record
+  before forwarding the call and completes it with the answer, and the owner
+  tells it when the call was a replay — nothing is recorded then — and which of
+  its own records delivered the session's prompt. As for an `input`, the entry
+  machine records what the answer said: a terminal-runtime prompt still `pending`
+  in the answer is settled only on the owner, so ask the owner what became of it.
+  An owner built before this says none of that: the entry machine records the
+  session against a create only when it had no record for the key, adds nothing
+  when the key's first record there has a session, and otherwise keeps a repeat's
+  record with outcome `unknown` and no session. An entry machine built before
+  it records as it did then.
 - **`holdId`** (#588) is on the record of a call answered `deferred`, and on the
   record the service writes when it releases that hold (`direction: "released"`,
   with the outcome the delivery got), so a held send reads `deferred` → `queued`.
@@ -1185,7 +1213,7 @@ service, and not once the header has expired.
   call was attempted (the text may
   have arrived), or `unknown` when the driver gave no outcome the service could
   read — a call the process died in the middle of, or a create's opening prompt
-  the driver did not report on (see the create case above).
+  the driver has not settled (see the create case above).
   A request refused for its own shape (empty text, unknown field) never reached
   a driver and leaves no record.
 
@@ -1204,10 +1232,9 @@ written before the driver is asked to deliver and completed after, so a crash
 mid-delivery leaves an `unknown` record rather than none. A create that carried a
 `prompt` is written the same way — before its prompt is handed to the driver
 (the key's first create under an id derived from its `Idempotency-Key`), and completed with the new
-session's id and the prompt's own delivery (muster #743) — so a create that fails
-after the handover still leaves an `error` record; a replay of a spent key adds
-no record (except on the entry machine of a relayed create, see `direction` in
-the read below). The session is
+session's id and the prompt's own delivery, at the answer or when it settles
+(muster #743, #751) — so a create that fails after the handover still leaves an
+`error` record; a replay of a spent key adds no record. The session is
 recorded under the id the caller used; a query uses the same id.
 
 The `sha256` is of the text as the caller sent it. On the `opencode` runtime a
@@ -1651,16 +1678,15 @@ fails after the handover still leaves an `error` record. A proof for `input` is
 refused on a create and the
 reverse — the two verbs never stand in for each other. Across a relay the header
 is forwarded unchanged and the machine that will own the session judges it. An
-`Idempotency-Key` replay leaves no record and changes none on the owning machine
-(the entry machine of a relayed create differs, see the input audit's
-`direction`). A proof is judged
+`Idempotency-Key` replay leaves no record of its own on either machine, and
+links an earlier record to the session only as the input audit says (below,
+`GET …/input-audit`). A proof is judged
 before the driver is asked, so a replay does not undo that: an exact retry with
 the same header spends nothing new, while a different valid proof sent with a
-replay is spent. One
-limit: a relayed create does **not** carry the `Fleet-Human-Relay` assertion, so a
-caller whose turn is human only by its own `human-relay` grant — not by a signed
-proof — is recorded labelled on the owning machine. A signed proof is the only
-path that makes a relayed create's prompt the user's own turn.
+replay is spent. A relayed create carries the `Fleet-Human-Relay` assertion as a
+send does (muster #751), so a caller whose turn is human by its `human-relay`
+grant, or as a listed acting person, is recorded so on the owning machine. It
+changes the record only: a create's prompt is delivered the same either way.
 
 **`settings`** (#247) is a JSON object passed to the agent CLI at launch as
 `--settings '<json>'`, for settings the CLI reads only at boot and from no

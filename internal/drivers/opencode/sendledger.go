@@ -282,8 +282,8 @@ func (l *sendLedger) send(ctx context.Context, req fleet.Request, id, text strin
 
 // opening is Create's opening prompt: an opening entry keyed by the session, the
 // creating principal and the text.
-func (l *sendLedger) opening(ctx context.Context, caller fleet.Caller, id, text string) (fleet.DeliveryReceipt, error) {
-	return l.submit(ctx, id, text, openingSendKey(id, caller, text), postLink{})
+func (l *sendLedger) opening(ctx context.Context, caller fleet.Caller, id, text string, report *openingReport) (fleet.DeliveryReceipt, error) {
+	return l.submit(ctx, id, text, openingSendKey(id, caller, text), postLink{opening: report})
 }
 
 // postLink is what a post's delivery link is made from (muster #738); the zero
@@ -292,6 +292,9 @@ func (l *sendLedger) opening(ctx context.Context, caller fleet.Caller, id, text 
 type postLink struct {
 	delivery string
 	labelled bool
+	// opening is set for a create's opening prompt, to report how its post ends
+	// (muster #751). It is not a delivery link's.
+	opening *openingReport
 }
 
 // submit joins the entry stored under key, or else the first under join ("" is
@@ -440,7 +443,7 @@ func (l *sendLedger) run(e *sendEntry, text string, post postLink) {
 	// be set after liveFor, while the lock is held.
 	e.probe.onWritten = release
 
-	if !l.enterPosting(e) {
+	if !l.enterPosting(e, post.opening) {
 		release()
 		return
 	}
@@ -467,13 +470,17 @@ func (l *sendLedger) run(e *sendEntry, text string, post postLink) {
 	}
 	l.d.invalidateStatus(known.srv)
 	release()
+	// Before the waiters wake, so a create's answer reads it (muster #751).
+	if post.opening != nil {
+		l.d.openingPosted(post.opening, perr, e.probe.mayHaveSent())
+	}
 	l.settlePost(e, perr)
 }
 
 // enterPosting moves the entry from lockWait to posting, or refuses when the
 // entry was cancelled or interrupted while it waited for the lock. It settles
 // the "nothing was sent" row itself when it refuses.
-func (l *sendLedger) enterPosting(e *sendEntry) bool {
+func (l *sendLedger) enterPosting(e *sendEntry, opening *openingReport) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if e.cancelled || e.interrupted || e.ctx.Err() != nil {
@@ -485,6 +492,10 @@ func (l *sendLedger) enterPosting(e *sendEntry) bool {
 		return false
 	}
 	e.stage = sendPosting
+	if opening != nil {
+		// Under l.mu, so forget and leave see the mark, or the post never starts.
+		opening.markPosting()
+	}
 	return true
 }
 

@@ -153,6 +153,9 @@ func (c *playedCLI) run(ctx context.Context, args []string) ([]byte, error, bool
 		c.sessions[name] = s
 		fails := login && c.startFails
 		c.mu.Unlock()
+		if login && !fails {
+			wrapperStarted(args)
+		}
 		if fails {
 			return nil, errors.New("exit status 1"), true
 		}
@@ -549,8 +552,10 @@ func TestAccountAddRefusesTheMachinesOwnAddress(t *testing.T) {
 	}
 }
 
-// A login shell slower than the staged environment's life starts the CLI without
-// it. The folder is on the command, so the machine's own sign-in is not touched.
+// The folder is on the command as well as in the staged environment, so a CLI
+// that ran without that environment would still not touch the machine's own
+// sign-in. The wrapper no longer starts it at all (muster #836); this is the
+// second guard.
 func TestAccountAddSignsInToTheStagedFolderWithoutTheStagedEnvironment(t *testing.T) {
 	a := newAddEnv(t)
 	a.cli.envLostTo = a.cfg
@@ -569,6 +574,12 @@ func TestAccountAddSignsInToTheStagedFolderWithoutTheStagedEnvironment(t *testin
 	defer a.cli.mu.Unlock()
 	if !slices.Contains(a.cli.loginArgs, "BROWSER=true") {
 		t.Errorf("sign-in command = %q", a.cli.loginArgs)
+	}
+	// muster #836: the record that says the CLI was started is gone by the time
+	// the attempt reads settled, so no later attempt can lose its own to it.
+	record := a.cli.loginArgs[slices.Index(a.cli.loginArgs, "muster")+1]
+	if _, err := os.Stat(record); record == "" || !os.IsNotExist(err) {
+		t.Errorf("the sign-in's record %q is left behind: %v", record, err)
 	}
 }
 

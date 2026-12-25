@@ -72,6 +72,23 @@ type Request struct {
 	// call made before this field existed.
 	HumanProof string
 
+	// DeliveryID is the id of the input-audit record the calling service wrote
+	// for a create's initial prompt (muster #751), empty when the create carries
+	// none. A driver reports under it what became of the prompt
+	// (driver.PromptOutcomes), and names it on a replay as the call that
+	// delivered (Session.DeliveredBy). A remote driver carries it to the peer,
+	// which only hands it back. It selects nothing and grants nothing.
+	DeliveryID string
+
+	// HumanRelay is what the entering machine found about a create's caller,
+	// for a remote driver to assert to the owning machine as a send does (muster
+	// #751): the prompt is a person's own message. HumanRelayPerson says the
+	// finding rests on the acting person being listed for the caller, not on a
+	// grant. It affects the owner's audit record only, never delivery, and is
+	// false on every other operation.
+	HumanRelay       bool
+	HumanRelayPerson bool
+
 	// ActingSession and Sender are what a create's entering machine verified
 	// about its caller, for a remote driver to forward beside Caller.Person
 	// (muster #612): the session the caller acts for, and the caller itself,

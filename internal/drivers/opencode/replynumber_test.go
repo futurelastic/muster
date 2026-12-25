@@ -79,7 +79,7 @@ func TestSend_SameWordsToTwoRequestsPostTwice(t *testing.T) {
 	opened := make(chan struct{})
 	go func() {
 		defer close(opened)
-		_, _ = d.sends.opening(ctx, ledgerCaller, ref.ID, "done")
+		_, _ = d.sends.opening(ctx, ledgerCaller, ref.ID, "done", nil)
 	}()
 	waitFor(t, "the opening prompt to reach the runtime", func() bool { return len(f.promptsFor(ref.ID)) == 1 })
 	cancel()

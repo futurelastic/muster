@@ -252,7 +252,7 @@ func TestAgentSpec_CloseRemovesTheSessionsDefinition(t *testing.T) {
 	if _, err := os.Stat(dir); err != nil {
 		t.Fatalf("the definition is not where the session's name says: %v", err)
 	}
-	d.dropAgentSpec(sessionNameOf(newSessionArgv(f)))
+	closeStarted(t, d, f)
 	if _, err := os.Stat(dir); !os.IsNotExist(err) {
 		t.Errorf("the definition outlived its session: %v", err)
 	}
@@ -277,7 +277,9 @@ func TestAgentSpec_TheSweepRemovesOnlyWhatNoLiveSessionOwnsAndIsPastTheGrace(t *
 	live := mk("live", time.Hour)
 	young := mk("young", time.Minute)
 	orphan := mk("orphan", time.Hour)
-	d.sweepAgentSpecs([]paneRow{{session: "live"}})
+	f.addSession(fakeSession{name: "live", paneID: "%live", cwd: "/work/x", pid: 900, created: 1785760000,
+		title: "2_1_220", startCmd: "agent --plugin-dir " + live}, idleFixtureFor("live"))
+	sweepListed(t, d)
 	for name, c := range map[string]struct {
 		dir  string
 		kept bool

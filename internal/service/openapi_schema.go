@@ -333,7 +333,8 @@ func jsonFields(t reflect.Type) []jsonField {
 	for i := range t.NumField() {
 		f := t.Field(i)
 		tag := f.Tag.Get("json")
-		if tag == "-" {
+		// openapi:"-" is a field the service stores and never serves.
+		if tag == "-" || f.Tag.Get("openapi") == "-" {
 			continue
 		}
 		name, opts, _ := strings.Cut(tag, ",")

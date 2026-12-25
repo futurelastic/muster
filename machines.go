@@ -2,10 +2,14 @@ package fleet
 
 // MachineInfo is one entry of GET /v1/machines (api-http.md §3.1).
 type MachineInfo struct {
-	Machine    MachineId   `json:"machine"`
-	Self       bool        `json:"self"`
-	Status     SourceState `json:"status"`
-	ObservedAt Timestamp   `json:"observedAt"`
+	Machine MachineId   `json:"machine"`
+	Self    bool        `json:"self"`
+	Status  SourceState `json:"status"`
+	// ObservedAt dates Status, and nothing else in this entry: it is when this
+	// read asked (or answered from the live down state). The values a probe
+	// learned earlier carry their own times (muster #592): Build.ObservedAt,
+	// MaxInputBytesObservedAt and Peer.ObservedAt.
+	ObservedAt Timestamp `json:"observedAt"`
 	// Build identifies the code this machine is running — muster #121.
 	// For self it is always known (fleet.SelfBuild(), read once at startup).
 	// For a peer it is whatever the last successful probe learned; absent a
@@ -33,6 +37,10 @@ type MachineInfo struct {
 	// §5.7's "absence and failure are different answers" holds here by
 	// construction rather than by an extra field.
 	MaxInputBytes int `json:"maxInputBytes,omitempty"`
+	// MaxInputBytesObservedAt is when this service learned MaxInputBytes, on
+	// its own clock (muster #592): the probe's time for a peer, the read's for
+	// this machine. Absent whenever MaxInputBytes is.
+	MaxInputBytesObservedAt *Timestamp `json:"maxInputBytesObservedAt,omitempty"`
 	// Address is the address this service is currently using to reach that
 	// machine — the last one that answered — and is present only when the peer
 	// is configured with more than one (muster #335), so a reader can tell

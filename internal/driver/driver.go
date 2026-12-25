@@ -1296,8 +1296,12 @@ type PeerDownReporter interface {
 // zero value, 0) to its caller — fleet.MachineInfo.MaxInputBytes documents
 // why zero alone is enough here, unlike Build's separate Known flag: a real
 // effective limit is always positive, so it can never be mistaken for one.
+//
+// observedAt is when the limit was learned, on this machine's clock, and is nil
+// when limit is zero (muster #592). One call returns both, so a probe cannot
+// land between reading the value and reading its time.
 type MaxInputBytesReporter interface {
-	MaxInputBytes() int
+	MaxInputBytes() (limit int, observedAt *fleet.Timestamp)
 }
 
 // PeerStandingReporter is another OPTIONAL capability, same shape again: a

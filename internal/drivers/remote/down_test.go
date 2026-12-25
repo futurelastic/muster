@@ -185,12 +185,26 @@ func TestASuccessResetsTheFailureStreak(t *testing.T) {
 	listOnce(t, d)
 	g.up.Store(true)
 	listOnce(t, d) // answers
+	// The answer ends the streak and starts a background check of the peer
+	// (muster #592). Let it finish while the peer still answers: a late answer
+	// to it would end the streak built below.
+	waitRefreshIdle(t, d)
 	g.up.Store(false)
 	listOnce(t, d)
 	listOnce(t, d)
 	if down, _, f := d.PeerDown(); down || f != 2 {
 		t.Fatalf("down=%v failures=%d; want a fresh streak of 2, not down", down, f)
 	}
+}
+
+// waitRefreshIdle waits for the driver's background refresher to finish.
+func waitRefreshIdle(t *testing.T, d *Driver) {
+	t.Helper()
+	eventually(t, 5*time.Second, "the background refresher idle", func() bool {
+		d.mu.RLock()
+		defer d.mu.RUnlock()
+		return !d.refreshing
+	})
 }
 
 // A deadline the CALLER chose, shorter than this driver's own bound, is no

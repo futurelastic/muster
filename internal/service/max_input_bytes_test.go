@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/drivers/stub"
@@ -234,7 +235,13 @@ type peerMaxInputBytesDriver struct {
 	max int
 }
 
-func (p *peerMaxInputBytesDriver) MaxInputBytes() int { return p.max }
+func (p *peerMaxInputBytesDriver) MaxInputBytes() (int, *fleet.Timestamp) {
+	if p.max == 0 {
+		return 0, nil
+	}
+	at := time.Now()
+	return p.max, &at
+}
 
 // TestMachinesIncludesPeerMaxInputBytesWhenDriverReportsIt mirrors
 // TestMachinesIncludesPeerBuildWhenDriverReportsIt (#121) for #130: a

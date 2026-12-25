@@ -89,46 +89,59 @@ record of that finding.
    100000 records.
 7. **A create's initial prompt is recorded too (#743).** A create that carries a
    `prompt` takes the same two phases as an `input`, completed with the new
-   session's id and the initial prompt's `promptDelivery` as the driver reported
-   it at the `201` (`pending` on the terminal runtime, read as `unknown` after a
-   restart; `unknown` on `opencode`; the record is not updated when the prompt
-   later settles). A session has no id before the create, so the key's first
-   create is recorded under an id derived from the request's `Idempotency-Key`
-   and every later one under a fresh id. The record follows the delivery, not the
-   key: every create writes its own pending record before the driver runs, and it
-   is dropped only when the driver says it replayed the key and handed nothing
-   over. A create's proof is judged with `verb: "create"` and targets the
-   `Idempotency-Key`, before the driver answers, so a valid proof sent with what
-   turns out to be a replay is spent. On the
-   owning machine a replay never completes or changes a record: it only drops its
-   own (the entry machine of a relayed create differs, below). The drop line is
-   not synced, like every other line that settles a call: if the machine (not
-   just the service) dies before the next synced append, the dropped record is
-   read back as `unknown` with no session, which is how a create that died in the
-   driver reads. If the line cannot be written at all, the file is rewritten
+   session's id and the initial prompt's delivery. A session has no id before the
+   create, so the key's first create is recorded under an id derived from the
+   request's `Idempotency-Key` and every later one under a fresh id. The record
+   follows the delivery, not the key: every create writes its own pending record
+   before the driver runs, and it is dropped only when the driver says it
+   replayed the key and handed nothing over. A create's proof is judged with
+   `verb: "create"` and targets the `Idempotency-Key`, before the driver answers,
+   so a valid proof sent with what turns out to be a replay is spent. The drop
+   line is not synced, like every other line that settles a call: if the machine
+   (not just the service) dies before the next synced append, the dropped record
+   is read back as `unknown` with no session, which is how a create that died in
+   the driver reads. If the line cannot be written at all, the file is rewritten
    without the record; while the log stays closed that rewrite waits (decision
    2), and after close there is none. If no rewrite happens before the process
    ends, the dropped record is again read back as `unknown` with no session
-   (#782). So a create
-   that failed or timed out after possible delivery keeps its record, with its
-   text hash and its own judged proof, outcome `error` or `unknown`, and no
-   session id, also when a retry later replays the session. That is all the
-   service knows: a replay names the key's session, not the call whose text
-   reached it, and completing an earlier record from it recorded sessions as
-   proven that a proofless create had delivered. A false `proof` for a session is
-   worse than a missing session id. Only an exact retry of the key's first create
-   (same text and header) that itself delivers, while the key has not been seen
-   to have a session, may take that first decision in place of "this proof's id
-   is spent"; it rests on memory the service does not keep across a restart. A relayed create is recorded on the
-   owning machine, and on the entry machine only once, on success: a relayed
-   create the peer refused, and a key whose memory has lapsed on the peer, leave
-   no entry-machine record — the limit of "both ends" on this path.
-   On the entry machine of a relayed create the replay mark does not travel. If
-   that machine has no record for the key yet, a replayed answer is recorded
-   there against the returned session, although this call delivered nothing and
-   the session may have received other text. Such a record never says
-   `via: "proof"`; ask the owning machine what was delivered. The create
-   side lives in `internal/service/createaudit.go`.
+   (#782). Only an exact retry of the key's first create (same text and header)
+   that itself delivers, while the key has not been seen to have a session, may
+   take that first decision in place of "this proof's id is spent"; it rests on
+   memory the service does not keep across a restart. The create side lives in
+   `internal/service/createaudit.go`.
+8. **The outcome is what became of the prompt (#751).** A create answers before
+   its prompt is delivered, so the driver reports the outcome later, under an id
+   the service gave it with the create: the id of the call's own record
+   (`driver.PromptOutcomes`). Session events were not used: they are keyed on the
+   session and name no call. A report replaces `pending`, `error` or `unknown`,
+   never a settled outcome, and never touches the session. So `refused` must be
+   true when said: on `opencode`, once a post has begun only the post reports how
+   it ended, since a create can be answered first by the session being ended. Nothing new is kept
+   across a restart: a record still pending reads `unknown`.
+9. **A record is linked after the fact only when the driver names its call
+   (#751).** A create that failed or timed out after possible delivery keeps its
+   record with no session id, because a replay says which session the key has and
+   not whose text reached it; completing an earlier record from that alone
+   recorded sessions as proven that a proofless create had delivered, and a false
+   `proof` is worse than a missing session id. The driver now keeps, with the
+   key, the delivery id of the call whose prompt it handed over, and returns it on
+   a replay. That record, if it has no session and its prompt is not known to
+   be refused, gets this one. A replay made while the prompt is in flight can
+   therefore link a record that reads `refused` afterwards; waiting for a settled
+   prompt would leave the usual retry unlinked. Matching by text hash or session name was rejected as unsafe.
+   An adopted session (§10) was handed no prompt, so no call is named for it.
+10. **A relayed create is recorded on both ends (#751).** The entry machine claims
+    and settles its own record as for any create. The owner says on the answer
+    whether the call was a replay and, to the peer that made it, which of that
+    peer's records delivered: response headers, since they are facts about the
+    call. The delivery id travels in a header that signs itself, so an older peer
+    ignores it. With an older owner nothing says whether a call was a replay, and
+    the entry machine adds a session only to a key's first record there, read from
+    the log so that a restart changes nothing; no
+    capability check refuses the create, because an audit detail must not fail
+    one. `Fleet-Human-Relay` now crosses on a create as on a send, for the record
+    only. Not covered: the entry machine of a relayed create learns no outcome
+    later than the answer, as for an `input`; ask the owner.
 
 ## Choices the issue left open, taken here
 

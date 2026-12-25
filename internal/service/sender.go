@@ -69,6 +69,25 @@ func (svc *Service) relayedSender(r *http.Request) (senderFacts, bool) {
 	return said, true
 }
 
+// relayedDeliveryID reads the Fleet-Delivery-Id of a relayed create and returns
+// "<peer>/<id>", "" when the call did not come from a configured peer or carries
+// none (muster #751). The peer's name is this machine's own finding; only the id
+// is the peer's word, and it is only ever handed back to that peer.
+func (svc *Service) relayedDeliveryID(r *http.Request) string {
+	p, ok := principalOf(r)
+	if !ok || p.isSession() {
+		return ""
+	}
+	if _, isPeer := svc.peerDrivers()[fleet.MachineId(p.Name)]; !isPeer {
+		return ""
+	}
+	id, state := relayExtension(r, peerkey.DeliveryIDHeader)
+	if state != extensionHonoured || !plainValue(id, maxActingPartBytes) {
+		return ""
+	}
+	return p.Name + "/" + id
+}
+
 // relayedPrincipal accepts what a peer says of a service or a channel: a peer
 // can relay what its operator configured, and no more.
 func relayedPrincipal(said senderFacts) (senderFacts, bool) {

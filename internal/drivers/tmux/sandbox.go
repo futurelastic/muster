@@ -2,11 +2,8 @@ package tmux
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,7 +12,6 @@ import (
 	"time"
 
 	fleet "github.com/futurelastic/muster"
-	"github.com/futurelastic/muster/internal/logtext"
 	"github.com/futurelastic/muster/internal/sandbox"
 )
 
@@ -120,11 +116,12 @@ const (
 	sandboxProbeBegin = "MUSTER_SANDBOX_PROBE_BEGIN"
 	agentPathMark     = "MUSTER_AGENT_PATH="
 
-	// sandboxDirGrace is how long a private directory with no live session is
-	// kept before the sweep removes it: a session just created is not yet in
-	// the multiplexer's listing.
+	// sandboxDirGrace is how long a directory no live session is started with
+	// is kept before the sweep removes it: a session just created is not yet in
+	// the multiplexer's listing. It covers every per-session directory, not the
+	// sandbox's alone (sweepSessionDirs), and so does sandboxSweepEvery.
 	sandboxDirGrace = 10 * time.Minute
-	// sandboxSweepEvery bounds how often a listing walks the root.
+	// sandboxSweepEvery bounds how often a listing walks the roots.
 	sandboxSweepEvery = time.Minute
 	// sandboxProbeDirGrace is how long a probe directory a crashed service left
 	// behind is kept.
@@ -372,9 +369,9 @@ func (l sandboxLayout) policyFile(plan *sandbox.Plan) string {
 	return filepath.Join(l.dir, plan.ProfileFileName())
 }
 
-func newSandboxLayout(root, session string) sandboxLayout {
-	sum := sha256.Sum256([]byte(session))
-	dir := filepath.Join(root, "s-"+hex.EncodeToString(sum[:])[:24])
+// sandboxLayoutAt is the layout of the directory called id (muster #755).
+func sandboxLayoutAt(root, id string) sandboxLayout {
+	dir := filepath.Join(root, id)
 	return sandboxLayout{
 		dir:     dir,
 		work:    filepath.Join(dir, "work"),
@@ -640,15 +637,9 @@ func sandboxLaunchArgv(layout sandboxLayout, plan *sandbox.Plan, prog string, ag
 	return append([]string{"/usr/bin/env", "TMPDIR=" + layout.tmp, "CLAUDE_CODE_TMPDIR=" + layout.tmp}, wrapped...), nil
 }
 
-// writeSandboxFiles makes the private directory, writes the profile (or, on
-// Linux, the policy document) and the report, and returns the plan's state.
-func writeSandboxFiles(layout sandboxLayout, plan *sandbox.Plan, session string, now time.Time) (*fleet.SandboxState, error) {
-	if err := os.RemoveAll(layout.dir); err != nil {
-		return nil, err
-	}
-	if err := os.MkdirAll(layout.tmp, 0o700); err != nil {
-		return nil, err
-	}
+// writeSandboxFiles writes the profile (or, on Linux, the policy document) and
+// the report into the create's own private directory, and returns the report.
+func writeSandboxFiles(layout sandboxLayout, plan *sandbox.Plan, session string, now time.Time) (*sandboxRecord, error) {
 	policy, err := plan.Policy()
 	if err != nil {
 		return nil, err
@@ -656,21 +647,21 @@ func writeSandboxFiles(layout sandboxLayout, plan *sandbox.Plan, session string,
 	if err := os.WriteFile(layout.policyFile(plan), policy, 0o600); err != nil {
 		return nil, err
 	}
-	st := plan.State()
-	b, err := json.Marshal(sandboxRecord{Session: session, Created: now, State: st})
+	rec := &sandboxRecord{Session: session, Created: now, State: plan.State()}
+	b, err := json.Marshal(rec)
 	if err != nil {
 		return nil, err
 	}
 	if err := os.WriteFile(layout.report, b, 0o600); err != nil {
 		return nil, err
 	}
-	return st, nil
+	return rec, nil
 }
 
-// prepareSandbox builds the private directory and profile for a session and
-// returns the agent argv wrapped to run under it, plus a function that undoes
-// it for a create that fails after this point.
-func (d *Driver) prepareSandbox(spec fleet.SessionSpec, name, prog, mechanism string, argv []string) ([]string, func(), error) {
+// prepareSandbox builds the private directory called id and the profile for a
+// session, and returns the agent argv wrapped to run under it, plus a function
+// that undoes it for a create that fails after this point.
+func (d *Driver) prepareSandbox(spec fleet.SessionSpec, name, id, prog, mechanism string, argv []string) ([]string, func(), error) {
 	root, why := d.sandboxRoot()
 	if why != "" {
 		return nil, nil, d.refuseSandbox(why)
@@ -687,257 +678,120 @@ func (d *Driver) prepareSandbox(spec fleet.SessionSpec, name, prog, mechanism st
 	if account != "" {
 		configDir = account
 	}
-	if err := os.MkdirAll(root, 0o700); err != nil {
-		return nil, nil, fmt.Errorf("create: making the sandbox directory: %w", err)
+	if _, err := makeSessionDir(root, id); err != nil {
+		return nil, nil, fmt.Errorf("create: making the session's private directory: %w", err)
 	}
-	layout := newSandboxLayout(root, name)
+	layout := sandboxLayoutAt(root, id)
+	drop := func() {
+		d.sandboxMu.Lock()
+		delete(d.sandboxReports, id)
+		d.sandboxMu.Unlock()
+		_ = os.RemoveAll(layout.dir)
+	}
 	// work must exist before the plan resolves it: the profile matches real paths.
 	if err := os.MkdirAll(layout.tmp, 0o700); err != nil {
+		drop()
 		return nil, nil, fmt.Errorf("create: making the session's private directory: %w", err)
 	}
 	plan, err := d.planSandbox(spec, prog, configDir, layout, mechanism, true)
 	if err != nil {
-		_ = os.RemoveAll(layout.dir)
+		drop()
 		return nil, nil, err
 	}
-	st, err := writeSandboxFiles(layout, plan, name, d.now())
+	rec, err := writeSandboxFiles(layout, plan, name, d.now())
 	if err != nil {
-		_ = os.RemoveAll(layout.dir)
+		drop()
 		return nil, nil, fmt.Errorf("create: writing the sandbox profile: %w", err)
 	}
 	d.sandboxMu.Lock()
-	if d.sandboxStates == nil {
-		d.sandboxStates = map[string]*fleet.SandboxState{}
+	if d.sandboxReports == nil {
+		d.sandboxReports = map[string]*sandboxRecord{}
 	}
-	d.sandboxStates[name] = st
+	d.sandboxReports[id] = rec
 	d.sandboxMu.Unlock()
 	wrapped, err := sandboxLaunchArgv(layout, plan, prog, argv)
 	if err != nil {
-		d.dropSandbox(name)
+		drop()
 		return nil, nil, d.refuseSandbox(err.Error())
 	}
-	return wrapped, func() { d.dropSandbox(name) }, nil
+	return wrapped, drop, nil
 }
 
-// dropSandbox forgets a session's sandbox and removes its private directory.
-func (d *Driver) dropSandbox(session string) {
-	if d.sandboxCfg == nil {
-		return
-	}
-	d.sandboxMu.Lock()
-	delete(d.sandboxStates, session)
-	delete(d.sandboxRuns, session)
-	d.sandboxMu.Unlock()
-	if root, why := d.sandboxRoot(); why == "" {
-		_ = os.RemoveAll(newSandboxLayout(root, session).dir)
-	}
-}
-
-// dropSandboxReport forgets what is recorded about how a session is confined and
-// leaves its private directory, which a running session may be using (muster
-// #757). The session then reads as not confined.
-func (d *Driver) dropSandboxReport(session string) {
-	if d.sandboxCfg == nil {
-		return
-	}
-	d.sandboxMu.Lock()
-	delete(d.sandboxStates, session)
-	d.sandboxMu.Unlock()
-	if root, why := d.sandboxRoot(); why == "" {
-		_ = os.Remove(newSandboxLayout(root, session).report)
-	}
-}
-
-// sandboxStateFor is the report kept under a session's name, or nil when there
-// is none. It says nothing about which session holds the name: a read of one asks
-// sandboxStatesFor. The map is filled by Create; after a restart it is filled
-// from the report file, and a name with none is remembered as having none.
-func (d *Driver) sandboxStateFor(session string) *fleet.SandboxState {
+// sandboxReportOf is the report kept in the directory called id, or nil when
+// there is none. It says nothing about which session runs under it: a read of a
+// session asks sandboxStatesFor. The map is filled by Create; after a restart it
+// is filled from the report file, and an id with none is remembered as having
+// none. A report is never changed once it is in the map.
+func (d *Driver) sandboxReportOf(id string) *sandboxRecord {
 	if d.sandboxCfg == nil {
 		return nil
 	}
 	d.sandboxMu.Lock()
 	defer d.sandboxMu.Unlock()
-	if st, ok := d.sandboxStates[session]; ok {
-		return copySandboxState(st)
+	if rec, ok := d.sandboxReports[id]; ok {
+		return rec
 	}
-	if d.sandboxStates == nil {
-		d.sandboxStates = map[string]*fleet.SandboxState{}
+	if d.sandboxReports == nil {
+		d.sandboxReports = map[string]*sandboxRecord{}
 	}
-	var st *fleet.SandboxState
-	if rec := d.readSandboxReport(session); rec != nil {
-		st = rec.State
-	}
-	d.sandboxStates[session] = st
-	return copySandboxState(st)
+	rec := d.readSandboxReport(id)
+	d.sandboxReports[id] = rec
+	return rec
 }
 
-// sandboxRun is one run of the pane a listing shows for a session, and whether
-// that session was found to be started under its name's private directory
-// (muster #838). The start time is in whole seconds and a pane's process can be
-// replaced, so all three are compared.
-type sandboxRun struct {
-	created time.Time
-	paneID  string
-	pid     int
-	under   bool
-}
-
-func (v sandboxRun) is(r paneRow) bool {
-	return v.created.Equal(r.created) && v.paneID == r.paneID && v.pid == r.pid
+// canBeOf is whether the report can be about a session started at started, which
+// the multiplexer gives in whole seconds. A create writes its report before it
+// starts its session, so a later one is another create's: under a build that
+// named directories by session name, a create wrote over the report of a renamed
+// session whose old name it took (muster #755).
+func (r *sandboxRecord) canBeOf(started time.Time) bool {
+	return started.IsZero() || r.Created.Before(started.Add(time.Second))
 }
 
 // sandboxStatesFor is the sandbox each row of want is listed with, by pane id.
 //
-// A report is kept under a session's name and a name is reused, so it is believed
-// only for a session that was started under the report's private directory: the
-// start command of one of its panes names it (muster #838). The call that makes
-// the session sets that command, it stays through a rename and a restart of this
-// service, and a session somebody made by hand does not have it.
+// A session is confined when a start command of one of its panes names the
+// policy file in a private directory that holds a report (muster #838, #755).
+// The call that makes the session sets that command, it stays through a rename
+// and a restart of this service, and a session somebody made by hand does not
+// have it. The name is not asked: a rename changes it, and another session can
+// take it.
 //
-// A run with no verdict yet costs a listing of start commands, one per server for
-// all such rows together. Where that cannot be read, or shows another session
-// than the row's, nothing is claimed and nothing is remembered. It may run the
-// multiplexer, so d.mu must not be held.
+// It reads the start commands of a run not seen before (sessionDirsFor), so
+// d.mu must not be held.
 func (d *Driver) sandboxStatesFor(ctx context.Context, rows []paneRow, want paneSelect) map[string]*fleet.SandboxState {
+	dirs := d.sessionDirsFor(ctx, rows, want)
 	if d.sandboxCfg == nil {
 		return nil
 	}
 	states := map[string]*fleet.SandboxState{}
-	ask := map[serverTag][]paneRow{}
 	for _, r := range rows {
-		if !want.selects(r) {
-			continue
-		}
-		st := d.sandboxStateFor(r.session)
-		if st == nil {
-			continue
-		}
-		states[r.paneID] = st
-		d.sandboxMu.Lock()
-		v, seen := d.sandboxRuns[r.session]
-		d.sandboxMu.Unlock()
-		if seen && v.is(r) {
-			if !v.under {
-				delete(states, r.paneID)
+		for _, id := range dirs[r.paneID].confined {
+			if rec := d.sandboxReportOf(id); rec != nil && rec.canBeOf(r.created) {
+				states[r.paneID] = copySandboxState(rec.State)
+				break
 			}
-			continue
-		}
-		tag := tagNamed
-		if strings.HasPrefix(r.paneID, defaultPanePrefix) {
-			tag = tagDefault
-		}
-		ask[tag] = append(ask[tag], r)
-	}
-	for tag, unread := range ask {
-		sctx := ctx
-		if d.server != "" {
-			sctx = withServerTag(ctx, tag)
-		}
-		panes, err := d.startCommands(sctx)
-		if err != nil {
-			log.Printf("tmux: sandbox: the start commands could not be read, so %d session(s) are not listed as confined this time: %s",
-				len(unread), logtext.Text(err.Error(), logErrorMax))
-		}
-		for _, r := range unread {
-			// The directory's own name, which is plain hex: the path before it
-			// may come back quoted or escaped.
-			mark := "/" + newSandboxLayout("", r.session).dir + "/"
-			found, under := false, false
-			for _, p := range panes {
-				if p.session != r.session || !p.created.Equal(r.created) {
-					continue
-				}
-				found = true
-				under = under || strings.Contains(p.command, mark)
-			}
-			if !under {
-				delete(states, r.paneID)
-			}
-			if !found {
-				continue
-			}
-			d.sandboxMu.Lock()
-			if d.sandboxRuns == nil {
-				d.sandboxRuns = map[string]sandboxRun{}
-			}
-			d.sandboxRuns[r.session] = sandboxRun{created: r.created, paneID: r.paneID, pid: r.pid, under: under}
-			d.sandboxMu.Unlock()
 		}
 	}
 	return states
 }
 
-// readSandboxReport is the report kept on disk for session, or nil when there
-// is none that can be read.
-func (d *Driver) readSandboxReport(session string) *sandboxRecord {
+// readSandboxReport is the report kept on disk in the directory called id, or
+// nil when there is none that can be read.
+func (d *Driver) readSandboxReport(id string) *sandboxRecord {
 	root, why := d.sandboxRoot()
 	if why != "" {
 		return nil
 	}
-	b, err := os.ReadFile(newSandboxLayout(root, session).report)
+	b, err := os.ReadFile(sandboxLayoutAt(root, id).report)
 	if err != nil {
 		return nil
 	}
 	var rec sandboxRecord
-	// The session name is inside the record: two names that hashed alike would
-	// otherwise read each other's.
-	if json.Unmarshal(b, &rec) != nil || rec.Session != session {
+	if json.Unmarshal(b, &rec) != nil {
 		return nil
 	}
 	return &rec
-}
-
-// restoreSandboxReport puts back the report a create wrote for its session,
-// once that session is known to be the one running (muster #834). A failed
-// write is logged: the session then reads as not confined after a restart.
-func (d *Driver) restoreSandboxReport(rec *sandboxRecord) {
-	if d.sandboxCfg == nil || rec == nil || rec.State == nil {
-		return
-	}
-	d.sandboxMu.Lock()
-	if d.sandboxStates == nil {
-		d.sandboxStates = map[string]*fleet.SandboxState{}
-	}
-	d.sandboxStates[rec.Session] = copySandboxState(rec.State)
-	d.sandboxMu.Unlock()
-	root, why := d.sandboxRoot()
-	if why != "" {
-		return
-	}
-	layout := newSandboxLayout(root, rec.Session)
-	b, err := json.Marshal(rec)
-	if err == nil {
-		err = os.MkdirAll(layout.dir, 0o700)
-	}
-	if err == nil {
-		err = os.WriteFile(layout.report, b, 0o600)
-	}
-	if err != nil {
-		log.Printf("tmux: create %q: could not restore its sandbox report: %s", rec.Session, logtext.Text(err.Error(), logErrorMax))
-	}
-}
-
-// forgetTakenReports drops the report an open attempt of rec wrote under a name
-// that a live session now holds. Only for a look that found nothing of rec's, so
-// that session is not this key's (muster #834). Another create's report under
-// the name is left: it describes that create's session.
-func (d *Driver) forgetTakenReports(ctx context.Context, rec idemRecord) {
-	if d.sandboxCfg == nil {
-		return
-	}
-	for _, a := range rec.Attempts {
-		if !a.Confined {
-			continue
-		}
-		on := d.readSandboxReport(a.Name)
-		if on == nil || (a.Report != nil && !on.Created.Equal(a.Report.Created)) {
-			continue
-		}
-		if live, err := d.sessionLive(ctx, a.Name); err == nil && live {
-			d.dropSandboxReport(a.Name)
-		}
-	}
 }
 
 func copySandboxState(st *fleet.SandboxState) *fleet.SandboxState {
@@ -953,65 +807,6 @@ func copySandboxState(st *fleet.SandboxState) *fleet.SandboxState {
 		c.PackageCache = &pc
 	}
 	return &c
-}
-
-// sweepSandbox removes private directories no live session owns: a session that
-// ended without Close (its process exited and was reaped by another path, the
-// service was down), or a create whose outcome was never learned and that turns
-// out not to have started one (muster #717). A directory is kept for a grace period so a session created
-// a moment ago, not yet in the multiplexer's listing, is not swept from under
-// its own launch.
-func (d *Driver) sweepSandbox(rows []paneRow) {
-	if d.sandboxCfg == nil {
-		return
-	}
-	now := d.now()
-	d.sandboxMu.Lock()
-	if now.Sub(d.sandboxSwept) < sandboxSweepEvery {
-		d.sandboxMu.Unlock()
-		return
-	}
-	d.sandboxSwept = now
-	d.sandboxMu.Unlock()
-
-	root, why := d.sandboxRoot()
-	if why != "" {
-		return
-	}
-	entries, err := os.ReadDir(root)
-	if err != nil {
-		return
-	}
-	live := map[string]bool{}
-	for _, r := range rows {
-		live[newSandboxLayout(root, r.session).dir] = true
-	}
-	for _, e := range entries {
-		if !e.IsDir() {
-			continue
-		}
-		dir := filepath.Join(root, e.Name())
-		if live[dir] {
-			continue
-		}
-		grace := sandboxDirGrace
-		if strings.HasPrefix(e.Name(), "probe-") {
-			grace = sandboxProbeDirGrace
-		}
-		info, err := e.Info()
-		if err != nil || now.Sub(info.ModTime()) < grace {
-			continue
-		}
-		_ = os.RemoveAll(dir)
-		d.sandboxMu.Lock()
-		for name := range d.sandboxStates {
-			if newSandboxLayout(root, name).dir == dir {
-				delete(d.sandboxStates, name)
-				delete(d.sandboxRuns, name)
-			}
-		}
-		d.sandboxMu.Unlock()
-	}
 }
 
 // measureSandbox is the measurement: it declares the capability only when the

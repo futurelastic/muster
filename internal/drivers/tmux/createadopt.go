@@ -198,8 +198,14 @@ func (d *Driver) startCommands(ctx context.Context) ([]startedPane, error) {
 		}
 		return nil, err
 	}
+	rows := strings.Split(string(out), end)
+	// Every row ends in the mark, so anything after the last one is a row cut
+	// short: the answer is not all of it, and a session may be missing.
+	if strings.TrimSpace(rows[len(rows)-1]) != "" {
+		return nil, errors.New("the listing was cut short")
+	}
 	var panes []startedPane
-	for _, row := range strings.Split(string(out), end) {
+	for _, row := range rows {
 		fields := strings.SplitN(strings.TrimLeft(row, "\r\n"), sep, 3)
 		if len(fields) != 3 {
 			if strings.TrimSpace(row) != "" {
@@ -368,6 +374,8 @@ func (d *Driver) replayOf(ref fleet.SessionRef, rec idemRecord, spec fleet.Sessi
 		// muster #743: this call started nothing and delivered nothing, so its
 		// prompt and proof must not be attributed to this session.
 		Replayed: true,
+		// muster #751: whose prompt it was, if any call's was handed over.
+		DeliveredBy: rec.DeliveredBy,
 	}
 }
 
@@ -386,20 +394,6 @@ func (d *Driver) adoptStarted(ctx context.Context, req fleet.Request, key string
 	// Only a mark proves the session is this create's, so only then is anything
 	// written on it or about it.
 	if marked {
-		// A later attempt under the same name may have left its sandbox report,
-		// which this session does not run under.
-		switch {
-		case !a.Confined:
-			d.dropSandbox(name)
-		case renamed:
-			// muster #834: whoever holds the recorded name now is not this
-			// session, and must not be read by its report.
-			d.forgetTakenReports(ctx, idemRecord{Attempts: []idemAttempt{a}})
-		default:
-			// It may have been dropped while another attempt could have been
-			// the one holding the name (muster #834).
-			d.restoreSandboxReport(a.Report)
-		}
 		d.finishStarted(ctx, name, a)
 		if hit.latest {
 			d.mods.launched(name)
@@ -410,16 +404,22 @@ func (d *Driver) adoptStarted(ctx context.Context, req fleet.Request, key string
 		if !hit.latest || renamed {
 			d.closeStaleLane(ctx, a.Name, name)
 		}
+		d.beginEnvironment(name, a.EnvPath)
 		d.adoptStagedFiles(rec, a)
-		d.adoptNextTurn(name, rec, a) // muster #749
 		if a.RecordPath != "" {
 			go d.captureEnvironment(name, a.RecordPath)
 		}
 		d.forgetServerContext()
 		d.noteStartFacts(name, cwd, a, rec.PromptCarried, fleet.OutcomeRefused, renamed)
 	}
-	if err := d.idem.complete(key, ref); err != nil {
+	// An adopted session's prompt is never typed, so no call delivered it.
+	if err := d.idem.complete(key, ref, ""); err != nil {
 		return fleet.Session{}, fmt.Errorf("create: recording result: %w", err)
+	}
+	// muster #751: the call that started it was answered before anyone knew
+	// what became of its prompt. It is known now.
+	if marked && a.PromptCarried {
+		d.reportPrompt(a.Delivery, fleet.OutcomeRefused)
 	}
 	// The boot questions were consented to by the create that started the
 	// session; an answer is bound to the live screen's nonce. No prompt.
@@ -474,9 +474,6 @@ func (d *Driver) settlePending(ctx context.Context, req fleet.Request, key strin
 		s, err := d.adoptStarted(ctx, req, key, rec, hit, spec)
 		return s, nil, true, err
 	}
-	// muster #834: a name an attempt wrote a report under may now be another
-	// session's, and this call may answer or start under a different name.
-	d.forgetTakenReports(ctx, rec)
 	if wait := createSettleQuiet - d.now().Sub(rec.unknownSince()); wait > 0 {
 		return fleet.Session{}, nil, true, d.createOutcomeUnknown(
 			"an earlier call with this key got no answer from the multiplexer and may still start its session",
@@ -503,7 +500,7 @@ func (d *Driver) adoptStagedFiles(rec idemRecord, adopted idemAttempt) {
 		d.removeAttemptFiles(a)
 	}
 	if adopted.EnvPath != "" {
-		go d.sweepStagedEnv(adopted.EnvPath)
+		go d.withdrawStagedEnv(adopted.EnvPath)
 	}
 }
 

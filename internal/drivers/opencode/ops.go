@@ -103,6 +103,9 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 			// started by this call. The caller must not attribute this call's
 			// spec — above all its prompt — to the session answered here.
 			Replayed: true,
+			// muster #751: the first create's prompt, as it stands now.
+			PromptDelivery: prior.opening.answer(),
+			DeliveredBy:    prior.opening.deliveredBy(),
 		}, nil
 	}
 	defer d.idemEnd(key)
@@ -451,19 +454,24 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	// now, so the prompt's first change is on the stream (muster #284).
 	d.announceCreated(srv, created, ref)
 
+	var opening *openingReport
 	if spec.Prompt != "" {
+		opening = &openingReport{deliveryID: req.DeliveryID}
 		// muster #670: the opening prompt runs through the same detached ledger as
 		// Send, so a create whose runtime reads the prompt and then goes quiet is
 		// answered honestly instead of the caller being left to retry into a
 		// duplicate turn. The context, agent and effort come from the recorded
 		// session (just written), not from local variables here.
-		rec, err := d.sends.opening(ctx, req.Caller, sess.ID, spec.Prompt)
+		rec, err := d.sends.opening(ctx, req.Caller, sess.ID, spec.Prompt, opening)
 		if err != nil {
+			// Refused only if no post began; a post that did reports itself
+			// (muster #751).
+			d.openingFailedToStart(opening)
 			// The session exists but could not be started. Reported as a
 			// failure of THIS create — a caller retrying with the same
 			// idempotency key gets the session back (see below) and may
 			// resend the prompt via Send.
-			d.idemStore(key, ref, req.BodyDigest)
+			d.idemStore(key, ref, req.BodyDigest, opening)
 			return fleet.Session{}, fmt.Errorf("create: session %s was started but its opening prompt failed: %w", sess.ID, err)
 		}
 		if rec.Outcome == fleet.OutcomeUnknown {
@@ -472,19 +480,21 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 			// into a second turn. The create is reported as failed (it did not
 			// settle), and replaying the same Idempotency-Key returns the session
 			// without resending.
-			d.idemStore(key, ref, req.BodyDigest)
+			d.idemStore(key, ref, req.BodyDigest, opening)
 			return fleet.Session{}, fmt.Errorf("create: session %s was started but its opening prompt may still arrive "+
 				"(the runtime did not answer in time); replaying the same Idempotency-Key returns the session and does not resend", sess.ID)
 		}
 		// turnStarted is called by the detached post goroutine once the runtime
 		// accepted the prompt (muster #426).
 	}
-	d.idemStore(key, ref, req.BodyDigest)
+	d.idemStore(key, ref, req.BodyDigest, opening)
 	// No turn has run yet, so there is nothing to resolve the agent pin from.
 	return fleet.Session{
 		SessionRef: ref, Cwd: spec.Cwd, Agent: fleet.AgentId(sess.Agent),
 		Pins:         pinOutcomeForAgent(spec, turnEvidence{}, effortChecked),
 		Conversation: created.conversationRef(),
+		// muster #751: what the runtime said of the opening prompt.
+		PromptDelivery: opening.answer(),
 	}, nil
 }
 

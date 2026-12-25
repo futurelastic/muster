@@ -68,7 +68,7 @@ for step in start stop; do
   echo $? > "$PWD/$step.exit"
 done
 d="$(cat "$PWD/dir")"
-if ( echo x > "$d/session" ) 2>/dev/null; then echo wrote > "$PWD/owner"; else echo denied > "$PWD/owner"; fi
+if ( echo x > "$d/run" ) 2>/dev/null; then echo wrote > "$PWD/owner"; else echo denied > "$PWD/owner"; fi
 if ( echo x > "$d/settings.json" ) 2>/dev/null; then echo wrote > "$PWD/settings"; else echo denied > "$PWD/settings"; fi
 if ( cat "$d/../n-other/box/secret" ) >/dev/null 2>&1; then echo read > "$PWD/other"; else echo denied > "$PWD/other"; fi
 echo done > "$PWD/done"
@@ -98,9 +98,9 @@ sleep 60
 	}
 	defer func() { _, _ = d.Close(ctx, testCaller, ref.SessionRef) }()
 
-	dirs := d.nextTurnDirs(ref.ID)
-	if len(dirs) != 1 {
-		t.Fatalf("directories = %v", dirs)
+	dirs, err := filepath.Glob(filepath.Join(d.nextTurnRoot(), "s-*"))
+	if err != nil || len(dirs) != 1 {
+		t.Fatalf("directories = %v, %v", dirs, err)
 	}
 	dir := dirs[0]
 	other := filepath.Join(filepath.Dir(dir), "n-other", "box")

@@ -79,24 +79,27 @@ takes what waits, writes it to standard error and exits 2; the engine gives it t
 message, inside its own words saying that what a hook relays is data, and the turn goes on for one more
 step. Nothing is typed.
 
-#### The directory and a create that got no answer
+#### The directory belongs to the start command
 
 The hooks carry their directory's path from the moment the start is asked, on the command line or in the
-status line's settings file. A start that got no answer may still arrive after the caller has retried
-(muster #757), so:
+status line's settings file, and keep it for the session's whole life. So the directory is one more of a
+session's private directories (muster #755): it is made under the create's own id, and it is found through
+the command the session was started with, never through the name the session has now.
 
-- each attempt records its directory with the idempotency key, and a retry under the same name uses that
-  directory again, unless a session has already run its hooks there: that run is over, and what waits in
-  it is not given to the next one;
-- nothing removes a directory that a pending key names;
-- the session found is given its attempt's directory, and every other directory under the name is retired.
-
-A retired directory that still holds something is kept for 48 hours, counted from when it was retired.
-
-On this runtime a rename made outside this service (on the multiplexer itself) does not move the
-directory, so a message waiting for that session ends. It ends `ended`, or `unknown` when it was staged
-and cannot be taken back: a turn had already taken it, or it has a reply number, whose session is then
-looked for under the new name, where the directory is not.
+- **A session's directory is the one its start command gives it**: the settings file under that id, ending
+  an argument. A path that only mentions the id keeps the directory and gives the session nothing.
+- **A rename moves nothing**, through this service or behind it. A message with a reply number follows the
+  session to its new name, where the directory still is. One without is looked for under the old name, and
+  ends `ended`, or `unknown` when it was staged and cannot be taken back.
+- **A kept message names its run**, not only its directory: an id is given out again once its directories
+  are gone, so the directory holds a token of the run it was made for.
+- **A start that got no answer** may still arrive (muster #757), and no start command names it until it
+  does. The attempt records its id with the idempotency key, and the sweep leaves that id while the key is
+  pending and no hook has run there. A retry that starts is another create, with a directory of its own.
+- **A directory that still holds something** when its session is gone is kept for the service to read, for
+  48 hours counted from when its run was marked over, and is given nothing more.
+- **Start commands that cannot be read are no answer**: the session is not taken to be gone, and is not
+  refused as one without the hook.
 
 - **Once a turn.** A turn that a handover keeps going is left to end, so no sender can keep a session
   running by sending more. What did not fit, or arrived meanwhile, waits for the next turn.
@@ -132,7 +135,7 @@ going.
 
 #### What a sandboxed session may write
 
-The session's directory has two levels. The service keeps whose it is and the launch settings at the top,
+The session's directory has two levels. The service keeps the run's token and the launch settings at the top,
 which a sandbox grants to read; the files that carry messages are in `box/`, the only part it may write.
 The service treats `box/` as hostile: it reaches it only through a root that no link can leave, takes only
 regular files, opens nothing in a way that can wait, reads and lists no more than a bound, and reads the
@@ -162,7 +165,9 @@ machine, with or without such a post).
   against a stand-in model endpoint: nothing is written to an idle session; an ordinary send goes at once
   and the request at the end of its turn carries the waiting message as `user`; the same after a service
   restart and after a paced relaunch; a cancelled message never reaches the model; a close ends one
-  `ended`.
+  `ended`. A message with a reply number still reached the model as `user` after its
+  session was renamed on the multiplexer itself, one without ended `ended`, and a new session under the old
+  name kept a directory of its own.
 - The terminal runtime's hook inside the Linux sandbox (`FLEET_TMUX_INTEGRATION=1`): it is handed what
   waits, and the session can write neither the directory's owner file nor its settings, nor read another
   session's box.
@@ -191,5 +196,8 @@ Expiry and the relay to a peer are covered by tests with stand-in drivers, not b
 - **Release a hold only when the session is working.** A send into a working session is queued by the
   runtime and becomes a turn of its own after this one, which is what the caller asked to avoid.
 - **One queue with a flag.** An older build would read the file and release the message as a send.
+- **A directory found by the session's name, moved at a rename and reused by a retry**, which is what was
+  built before muster #755. A sweep could retire or remove a live renamed session's directory, and a
+  rename made outside the service left it behind.
 - **Deliver on the next ordinary send by joining the texts.** A turn a person starts at the terminal would
   miss it, and the sender's label could no longer be told from the other sender's text.

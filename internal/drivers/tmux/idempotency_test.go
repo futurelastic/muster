@@ -251,7 +251,7 @@ func TestExpiredKeysAreSweptOnLoad(t *testing.T) {
 	st, _ := state.Open(dir)
 	old := time.Unix(1785000000, 0)
 	idem, _ := newIdemStore(st, time.Minute, func() time.Time { return old })
-	if err := idem.complete("stale", fleet.SessionRef{Machine: "testbox", ID: "x"}); err != nil {
+	if err := idem.complete("stale", fleet.SessionRef{Machine: "testbox", ID: "x"}, ""); err != nil {
 		t.Fatal(err)
 	}
 	// Reload much later.

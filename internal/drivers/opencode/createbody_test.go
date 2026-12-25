@@ -56,7 +56,7 @@ func TestCreate_ASecondBodyUnderAKeyIsRefused(t *testing.T) {
 		t.Errorf("an exact repeat = %q replayed=%v, %v; want %q", again.ID, again.Replayed, err, first.ID)
 	}
 	// A record with no digest answers as before.
-	d.idemStore("key-old", first.SessionRef, "")
+	d.idemStore("key-old", first.SessionRef, "", nil)
 	old, err := d.Create(context.Background(), bodyCaller("two"), "key-old", spec)
 	if err != nil || old.ID != first.ID {
 		t.Errorf("a record with no digest = %q, %v; want %q", old.ID, err, first.ID)

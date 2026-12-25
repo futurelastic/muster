@@ -625,6 +625,7 @@ func TestStartLoginDoesNotWriteATimeoutOverAnAttemptTheWatcherSettled(t *testing
 	f := &fakeMux{}
 	wrapped := func(ctx context.Context, name string, args ...string) ([]byte, error) {
 		if len(args) > 0 && args[0] == "new-session" {
+			wrapperStarted(args)
 			if joined := strings.Join(args, " "); strings.Contains(joined, "auth status") {
 				// The status read answers, and answers "signed out": the
 				// watcher's own pass then settles the attempt as failed. The
@@ -655,6 +656,44 @@ func TestStartLoginDoesNotWriteATimeoutOverAnAttemptTheWatcherSettled(t *testing
 	}
 	if out.State != fleet.LoginFailed || !strings.Contains(out.Reason, "did not store a credential") {
 		t.Fatalf("StartLogin = %+v; want the watcher's own failure", out)
+	}
+}
+
+// muster #836: status 0 alone is not a sign-in. A login shell that ends 0
+// without reaching the CLI leaves no record, and the machine's sign-in from
+// before must not be read as this attempt's.
+func TestASignInWhoseCLINeverStartedIsNotApproved(t *testing.T) {
+	f := &fakeMux{}
+	wrapped := func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		if len(args) > 0 && args[0] == "new-session" {
+			if out, rc := signInRunPaths(args); out != "" {
+				_ = os.WriteFile(out, []byte(`{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","subscriptionType":"max"}`), 0o600)
+				_ = os.WriteFile(rc, []byte("0"), 0o600)
+			}
+		}
+		if len(args) == 5 && args[0] == "display-message" && args[4] == paneDeadFormat {
+			return []byte("1\t0\n"), nil
+		}
+		return f.exec(ctx, name, args...)
+	}
+	d := steppedDriver(wrapped, time.Second)
+
+	out, err := d.StartLogin("anthropic")
+	if err != nil {
+		t.Fatalf("StartLogin = %v", err)
+	}
+	if out.State != fleet.LoginFailed || !strings.Contains(out.Reason, "without starting the CLI") {
+		t.Fatalf("StartLogin = %+v; want a failure that says the CLI never started", out)
+	}
+}
+
+// wrapperStarted writes the record a real wrapper writes just before it starts
+// the program of a new-session, when the command names one.
+func wrapperStarted(args []string) {
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] == "muster" && args[i+1] != "" {
+			_ = os.WriteFile(args[i+1], []byte("/usr/bin\n"), 0o600)
+		}
 	}
 }
 

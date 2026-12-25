@@ -789,7 +789,7 @@ func TestRefreshCapabilitiesAdoptsPeerMaxInputBytes(t *testing.T) {
 	if err := d.RefreshCapabilities(context.Background(), caller); err != nil {
 		t.Fatal(err)
 	}
-	if got := d.MaxInputBytes(); got != 4096 {
+	if got, _ := d.MaxInputBytes(); got != 4096 {
 		t.Errorf("MaxInputBytes() = %d, want 4096 (#130 — learned on the same /v1/health probe as build)", got)
 	}
 }
@@ -1375,5 +1375,27 @@ func TestSender_ALongNameNeverRefusesASend(t *testing.T) {
 	huge := senderExtension(driver.SenderFacts{Kind: fleet.OpenerSession, Session: strings.Repeat(`"`, 4096), Machine: "entry"})
 	if huge != "" {
 		t.Error("a value no signer could sign was sent anyway")
+	}
+}
+
+// muster #751: a create carries the human-relay assertion as a send does. A
+// listed person's must cross as "person": "1" would have the owner check the
+// acting person again, as for a grant.
+func TestCreateCarriesTheHumanRelayAssertion(t *testing.T) {
+	for _, tc := range []struct {
+		human, person bool
+		want          string
+	}{{true, true, "person"}, {true, false, "1"}, {false, false, ""}} {
+		var rec capture
+		srv := peerServing(t, 201, map[string]any{"machine": "peerbox", "id": "s1"}, &rec)
+		req := caller
+		req.HumanRelay, req.HumanRelayPerson = tc.human, tc.person
+		if _, err := New("peerbox", srv.URL).Create(context.Background(), req, "k",
+			fleet.SessionSpec{Cwd: "/work/x", Prompt: "a message"}); err != nil {
+			t.Fatal(err)
+		}
+		if rec.humanRelay != tc.want {
+			t.Errorf("human=%v person=%v: Fleet-Human-Relay = %q, want %q", tc.human, tc.person, rec.humanRelay, tc.want)
+		}
 	}
 }

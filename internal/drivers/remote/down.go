@@ -2,7 +2,9 @@ package remote
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"sync"
@@ -86,6 +88,9 @@ const (
 	// downProbeTimeout caps one probe. It is bounded by the driver's own
 	// floor when that is shorter.
 	downProbeTimeout = 5 * time.Second
+	// maxHealthBytes caps the health body a probe decodes. A real one is a few
+	// kilobytes.
+	maxHealthBytes = 1 << 20
 )
 
 // downState is the driver's memory of how its peer has been answering.
@@ -153,6 +158,17 @@ func (d *Driver) PeerDown() (down bool, since time.Time, failures int) {
 }
 
 var _ driver.PeerDownReporter = (*Driver)(nil)
+
+// stopSignal is the channel Shutdown closes, made on first use, and whether it
+// already has.
+func (d *Driver) stopSignal() (stop <-chan struct{}, closed bool) {
+	d.down.mu.Lock()
+	defer d.down.mu.Unlock()
+	if d.down.stop == nil {
+		d.down.stop = make(chan struct{})
+	}
+	return d.down.stop, d.down.closed
+}
 
 // Shutdown stops the background probe, if one is running. The daemon never
 // calls it (a peer driver lives as long as the process); it exists so a test
@@ -246,8 +262,10 @@ func (d *Driver) noteFailure(req fleet.Request, started time.Time) {
 }
 
 // noteReached records that the peer answered — any HTTP response — and clears
-// the down state. It reports whether the peer had been marked down.
-func (d *Driver) noteReached() bool {
+// the down state. It reports whether the peer had been marked down. An answer
+// that ends a run of failures is also a sign the peer may have restarted during
+// it (muster #592), so reprobe is asked to look, with req's authority.
+func (d *Driver) noteReached(req fleet.Request) bool {
 	d.down.mu.Lock()
 	if d.down.fails == 0 && !d.down.down {
 		d.down.mu.Unlock()
@@ -261,6 +279,8 @@ func (d *Driver) noteReached() bool {
 		log.Printf("remote: peer %s answered again after being down since %s",
 			d.machine, since.UTC().Format(time.RFC3339))
 	}
+	// After the unlock: d.down.mu and d.mu are never held together.
+	d.hintRestart(req)
 	return wasDown
 }
 
@@ -315,9 +335,9 @@ func (d *Driver) endProbe(force bool) bool {
 // a different problem from a peer that is not there. Marks the peer reachable
 // on any answer.
 func (d *Driver) probeOnce(req fleet.Request) bool {
-	answered, _ := d.askHealth(req)
+	answered, _, _ := d.askHealth(req, nil)
 	if answered {
-		d.noteReached()
+		d.noteReached(req)
 	}
 	return answered
 }
@@ -326,11 +346,12 @@ func (d *Driver) probeOnce(req fleet.Request) bool {
 // this driver's own budget, never a caller's. answered reports whether any
 // HTTP response came back; asked is false when no request could be made at
 // all (no credential to present), which says nothing about the peer either
-// way and must not be counted as a miss.
-func (d *Driver) askHealth(req fleet.Request) (answered, asked bool) {
+// way and must not be counted as a miss. With body set, the body of a 200 is
+// decoded into it, and read reports that it was.
+func (d *Driver) askHealth(req fleet.Request, body *peerHealthBody) (answered, asked, read bool) {
 	token, behalf, ok := d.bearerFor(req)
 	if !ok {
-		return false, false
+		return false, false, false
 	}
 	timeout := downProbeTimeout
 	if d.deadline > 0 && d.deadline < timeout {
@@ -340,7 +361,7 @@ func (d *Driver) askHealth(req fleet.Request) (answered, asked bool) {
 	defer cancel()
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, d.current()+"/v1/health", nil)
 	if err != nil {
-		return false, false
+		return false, false, false
 	}
 	httpReq.Header.Set("Authorization", "Bearer "+token)
 	if behalf != "" {
@@ -348,10 +369,13 @@ func (d *Driver) askHealth(req fleet.Request) (answered, asked bool) {
 	}
 	resp, err := d.roundTrip(httpReq, "/v1/health")
 	if err != nil {
-		return false, true
+		return false, true, false
 	}
-	_ = resp.Body.Close()
-	return true, true
+	defer func() { _ = resp.Body.Close() }()
+	if body != nil && resp.StatusCode == http.StatusOK {
+		read = json.NewDecoder(io.LimitReader(resp.Body, maxHealthBytes)).Decode(body) == nil
+	}
+	return true, true, read
 }
 
 // probeAfterMiss is called for a failed call that is NOT evidence about the
@@ -378,7 +402,7 @@ func (d *Driver) probeAfterMiss(req fleet.Request) {
 // of any kind clears the streak, a miss is one genuine failure of the K.
 func (d *Driver) checkPeer(req fleet.Request) {
 	started := d.now()
-	answered, asked := d.askHealth(req)
+	answered, asked, _ := d.askHealth(req, nil)
 	d.down.mu.Lock()
 	closed := d.down.closed
 	d.down.mu.Unlock()
@@ -386,7 +410,7 @@ func (d *Driver) checkPeer(req fleet.Request) {
 	case !asked || closed:
 		// Nothing was asked, or the driver is shutting down: no evidence.
 	case answered:
-		d.noteReached()
+		d.noteReached(req)
 	default:
 		d.noteFailure(req, started)
 	}

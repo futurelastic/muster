@@ -156,7 +156,8 @@ func TestCredentialLoginLiveAccountAddListsOnlyOnceProved(t *testing.T) {
 }
 
 // The login shell removes the staged environment file before the sign-in reads
-// it, as the service does once a shell is slower than the file's life.
+// it, as the service does once a shell is slower than the file's life. The CLI
+// is not started without it (muster #836), and the attempt says so.
 func TestCredentialLoginLiveAccountAddWithoutItsStagedEnvironment(t *testing.T) {
 	r := newAccountAddRig(t)
 	shell := filepath.Join(t.TempDir(), "lateshell")
@@ -170,17 +171,26 @@ func TestCredentialLoginLiveAccountAddWithoutItsStagedEnvironment(t *testing.T) 
 	}
 	r.d.shell = shell
 
-	start := r.start(t, func(string) {})
-	if _, err := r.d.SubmitAccountLoginCode(start.ID, []byte("ABCD-1234#WXYZ-5678")); err != nil {
-		t.Fatal(err)
+	got, err := r.d.StartAccountLogin(func(string) { t.Error("added was called") })
+	if err != nil {
+		t.Fatalf("start: %v", err)
 	}
-	got := r.wait(t, start.ID)
-	if r.exists(r.marker("signed-in")) {
-		t.Error("the sign-in landed in the default folder")
+	if got.State == fleet.LoginPending {
+		got = r.wait(t, got.ID)
 	}
-	if got.State != fleet.LoginApproved {
+	if got.State != fleet.LoginFailed || !strings.Contains(got.Reason, "did not start") {
 		t.Errorf("outcome = %+v", got)
 	}
+	if r.exists(r.marker("signed-in")) {
+		t.Error("the CLI ran the sign-in without its environment")
+	}
+	if b, err := os.ReadFile(r.defaultSignIn); err != nil || string(b) != `{"signIn":"the machine's own"}` {
+		t.Errorf("the machine's own sign-in = %q %v", b, err)
+	}
+	if staged, _ := r.d.accounts.Staged(); len(staged) != 0 {
+		t.Errorf("staging left: %v", staged)
+	}
+	assertNothingLeft(t, r.signInRig)
 }
 
 func TestCredentialLoginLiveAccountAddThatIsAbandonedLeavesNothing(t *testing.T) {

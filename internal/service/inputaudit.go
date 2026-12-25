@@ -110,12 +110,12 @@ const (
 	inputOutcomeError = "error"
 )
 
-// createPromptOutcome is the delivery outcome recorded for a create's initial
-// prompt (muster #743). A create's prompt is delivered asynchronously — the
-// driver answers 201 as soon as the session exists, while the prompt reaches a
-// composer later (see fleet.PromptDelivery) — so at the moment the record is
-// written the receipt is usually still pending. It reads the same vocabulary an
-// input's outcome does.
+// createPromptOutcome is what a create's answer says of its initial prompt
+// (muster #743). A create's prompt is delivered asynchronously — the driver
+// answers 201 as soon as the session exists, while the prompt reaches a composer
+// later (see fleet.PromptDelivery) — so the answer's outcome is often still
+// pending, and the driver reports the real one later (PromptSettled, #751). It
+// reads the same vocabulary an input's outcome does.
 func createPromptOutcome(sess fleet.Session) string {
 	if sess.PromptDelivery == nil {
 		return inputOutcomeUnknown
@@ -198,6 +198,11 @@ type InputRecord struct {
 	// #738). The input-audit route does not return it: that route needs only the
 	// read grant, and the record has its own.
 	Sender *fleet.RecordSender `json:"sender,omitempty"`
+	// RelayedID is, on the record of a relayed-in create, "<peer>/<id>": the id
+	// the entry machine gave its own record of the call (muster #751). It lets a
+	// later replay tell that peer which of its records delivered. The
+	// input-audit route does not return it.
+	RelayedID string `json:"relayedId,omitempty" openapi:"-"`
 }
 
 // The values of InputRecord.Via (muster #566). They name the path that made a
@@ -642,33 +647,6 @@ func (a *inputAuditStore) hasRecord(id string) bool {
 	return ok
 }
 
-// recordOnce writes a create's prompt record under a caller-chosen id and
-// reports whether it wrote anything (false when the id is already present).
-//
-// The id is derived from the create's own identity (see createRecordID), so this
-// is the Idempotency-Key dedupe for the audit stream: a replay must not write a
-// second record. The write is synced for the same reason begin's is — a record
-// that exists only in the page cache is not a record of a session that already
-// exists. at is when the service accepted the call, so the record's time is the
-// call's, not the moment its idempotency was resolved.
-func (a *inputAuditStore) recordOnce(id string, rec InputRecord, at time.Time) bool {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if _, ok := a.byID[id]; ok {
-		return false
-	}
-	now := a.now()
-	if at.IsZero() {
-		at = now
-	}
-	rec.ID = id
-	rec.At = at.UTC()
-	a.adoptLocked(rec)
-	a.appendLocked(rec, true, now)
-	a.pruneLocked(now)
-	return true
-}
-
 // appendLocked writes one record line. A failure is logged and moves
 // coveredFrom past this instant: the log can no longer vouch for it.
 func (a *inputAuditStore) appendLocked(r InputRecord, sync bool, now time.Time) {
@@ -993,9 +971,10 @@ func handleInputAudit(svc *Service) http.HandlerFunc {
 			return
 		}
 		page := svc.inputAudit.query(query)
-		// Who sent is the record's to say, under its own grant (muster #738).
+		// Who sent is the record's to say, under its own grant (muster #738),
+		// and a peer's record id is only for that peer (#751).
 		for i := range page.Records {
-			page.Records[i].Sender = nil
+			page.Records[i].Sender, page.Records[i].RelayedID = nil, ""
 		}
 		writeJSON(w, http.StatusOK, page)
 	}

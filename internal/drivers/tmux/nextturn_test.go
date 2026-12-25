@@ -93,95 +93,53 @@ func TestNextTurn_WithoutABinaryNothingChangesAndAMessageIsRefused(t *testing.T)
 	}
 }
 
-func TestNextTurn_OnlyASessionWhoseHooksRanTakesAMessageAndARenameKeepsIt(t *testing.T) {
+func TestNextTurn_OnlyASessionWhoseHooksRanTakesAMessage(t *testing.T) {
 	ctx := context.Background()
-	f := twoSessions()
-	d, _ := specDriver(t, f, WithNextTurnHook(testHookExe))
+	r := newRetryEnv(t, WithNextTurnHook(testHookExe))
 	ref := func(id string) fleet.SessionRef { return fleet.SessionRef{ID: id} }
 
-	if _, refusal, err := d.NextTurnCheck(ctx, ref("beta")); err != nil || !strings.Contains(refusal, "without the hook") {
+	if _, refusal, err := r.d.NextTurnCheck(ctx, ref("beta")); err != nil || !strings.Contains(refusal, "without the hook") {
 		t.Errorf("a session this driver did not start: %q %v", refusal, err)
 	}
-	if _, _, err := d.NextTurnCheck(ctx, ref("nobody")); !errors.Is(err, fleet.ErrNoSuchSession) {
+	if _, _, err := r.d.NextTurnCheck(ctx, ref("nobody")); !errors.Is(err, fleet.ErrNoSuchSession) {
 		t.Errorf("no such session: %v", err)
 	}
 
-	// The directory a create makes, for a session the listing has.
-	dir := filepath.Join(d.nextTurnRoot(), "n-1")
+	if _, err := r.create("k", plainSpec(r, "gamma")); err != nil {
+		t.Fatal(err)
+	}
+	dir := hookDirOf(t, r.startArgs(0))
 	spool := nextturn.Spool{Dir: dir}
-	if err := spool.Prepare(); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, nextTurnSessionFile), []byte("beta"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, refusal, _ := d.NextTurnCheck(ctx, ref("beta")); !strings.Contains(refusal, "has not run") {
+	if _, refusal, _ := r.d.NextTurnCheck(ctx, ref("gamma")); !strings.Contains(refusal, "has not run") {
 		t.Errorf("before any hook ran: %q", refusal)
 	}
 	spool.Hook(nextturn.HookInput{Event: "SessionStart"}, time.Now())
-	target, refusal, err := d.NextTurnCheck(ctx, ref("beta"))
-	if err != nil || refusal != "" || target.MaxChars != nextturn.MaxMessageChars || target.Instance != "n-1" {
+	target, refusal, err := r.d.NextTurnCheck(ctx, ref("gamma"))
+	if err != nil || refusal != "" || target.MaxChars != nextturn.MaxMessageChars || target.Instance != instanceIn(t, dir) {
 		t.Fatalf("check = %+v %q %v", target, refusal, err)
 	}
 
-	msg := driver.NextTurnMessage{ID: "h1", Seq: 1, Instance: "n-1", Text: "[from: x]\nhello", ExpiresAt: time.Now().Add(time.Hour)}
-	if err := d.StageNextTurn(ctx, ref("beta"), msg); err != nil {
+	msg := driver.NextTurnMessage{ID: "h1", Seq: 1, Instance: target.Instance, Text: "[from: x]\nhello", ExpiresAt: time.Now().Add(time.Hour)}
+	if err := r.d.StageNextTurn(ctx, ref("gamma"), msg); err != nil {
 		t.Fatal(err)
 	}
-	d.renameNextTurn("beta", "gamma")
-	if len(d.nextTurnDirs("beta")) != 0 || len(d.nextTurnDirs("gamma")) != 1 {
-		t.Fatal("the directory did not follow the rename")
+	// Nothing is taken back for another run, or for what names no directory of
+	// this driver's.
+	id := filepath.Base(dir)
+	for _, instance := range []string{id, id + ".r-other", "../" + target.Instance, "nobody." + id} {
+		if r.d.WithdrawNextTurn(ref("gamma"), instance, "h1") {
+			t.Fatalf("withdrawn for %q", instance)
+		}
 	}
 	if spool.Waiting() != 1 {
 		t.Fatalf("waiting = %d", spool.Waiting())
 	}
-	// Nothing is taken back, or given, for a run under another name or for a
-	// name that is no directory of this driver's.
-	if d.WithdrawNextTurn(ref("beta"), "n-1", "h1") || d.WithdrawNextTurn(ref("gamma"), "../n-1", "h1") {
-		t.Fatal("withdrawn by a name that is not this run's")
-	}
-	if err := d.StageNextTurn(ctx, ref("beta"), msg); !errors.Is(err, fleet.ErrNoSuchSession) {
-		t.Errorf("staged for the old name: %v", err)
-	}
-	if !d.WithdrawNextTurn(ref("gamma"), "n-1", "h1") || spool.Waiting() != 0 {
+	if !r.d.WithdrawNextTurn(ref("gamma"), target.Instance, "h1") || spool.Waiting() != 0 {
 		t.Fatal("not withdrawn")
 	}
-	if _, err := d.NextTurnPoll(ctx, ref("gamma"), "n-1"); !errors.Is(err, fleet.ErrNoSuchSession) {
+	r.remove("gamma")
+	if _, err := r.d.NextTurnPoll(ctx, ref("gamma"), target.Instance); !errors.Is(err, fleet.ErrNoSuchSession) {
 		t.Errorf("a session the listing does not have: %v", err)
-	}
-	d.dropNextTurn("gamma")
-	if _, err := os.Stat(dir); !os.IsNotExist(err) {
-		t.Errorf("the directory outlived its session: %v", err)
-	}
-}
-
-// A run that ended with something still to be read is kept for the service, and
-// is given nothing more.
-func TestNextTurn_ADirectoryWithSomethingLeftIsRetiredNotRemoved(t *testing.T) {
-	ctx := context.Background()
-	f := twoSessions()
-	d, _ := specDriver(t, f, WithNextTurnHook(testHookExe))
-	dir := filepath.Join(d.nextTurnRoot(), "n-1")
-	spool := nextturn.Spool{Dir: dir}
-	if err := spool.Prepare(); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, nextTurnSessionFile), []byte("beta"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := spool.Stage(nextturn.Message{ID: "h1", Seq: 1, Text: "x"}); err != nil {
-		t.Fatal(err)
-	}
-	d.dropNextTurn("beta")
-	if len(d.nextTurnDirs("beta")) != 0 || !nextTurnRetired(dir) {
-		t.Fatal("not retired")
-	}
-	err := d.StageNextTurn(ctx, fleet.SessionRef{ID: "beta"}, driver.NextTurnMessage{ID: "h2", Instance: "n-1", Text: "y"})
-	if !errors.Is(err, fleet.ErrNoSuchSession) {
-		t.Errorf("a retired run was given a message: %v", err)
-	}
-	if !d.WithdrawNextTurn(fleet.SessionRef{ID: "beta"}, "n-1", "h1") {
-		t.Error("what it still held cannot be taken back")
 	}
 }
 
