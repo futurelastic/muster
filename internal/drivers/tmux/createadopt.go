@@ -404,6 +404,7 @@ func (d *Driver) adoptStarted(ctx context.Context, req fleet.Request, key string
 		if !hit.latest || renamed {
 			d.closeStaleLane(ctx, a.Name, name)
 		}
+		d.beginEnvironment(name, a.EnvPath)
 		d.adoptStagedFiles(rec, a)
 		if a.RecordPath != "" {
 			go d.captureEnvironment(name, a.RecordPath)
@@ -499,7 +500,7 @@ func (d *Driver) adoptStagedFiles(rec idemRecord, adopted idemAttempt) {
 		d.removeAttemptFiles(a)
 	}
 	if adopted.EnvPath != "" {
-		go d.sweepStagedEnv(adopted.EnvPath)
+		go d.withdrawStagedEnv(adopted.EnvPath)
 	}
 }
 

@@ -364,7 +364,8 @@ jobs:
         run: go test ./internal/drivers/opencode -run 'LinuxSandbox|LinuxPrivate|SandboxMeasured|StartServer' -count=1 -v
       - name: the multiplexer driver, on a real multiplexer
         run: |
-          sudo apt-get install -y tmux
+          # zsh: the create wrapper is run under it too (muster #836).
+          sudo apt-get install -y tmux zsh
           FLEET_TMUX_INTEGRATION=1 go test ./internal/drivers/tmux -run 'LiveLinux|LinuxSandbox' -count=1 -v
 
   # The multiplexer's own version decides whether a send is refused (#543). From

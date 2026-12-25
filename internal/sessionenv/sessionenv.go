@@ -278,6 +278,9 @@ func Validate(entries []Entry, knownRuntimes []fleet.RuntimeId) error {
 		if strings.EqualFold(e.Name, sessioncred.EnvName) {
 			return fmt.Errorf("sessionEnv: %q is reserved by muster for the session's own credential", e.Name)
 		}
+		if strings.HasPrefix(e.Name, WrapperPrefix) {
+			return fmt.Errorf("sessionEnv: %q is reserved by muster: names beginning %q are the create wrapper's own", e.Name, WrapperPrefix)
+		}
 		switch {
 		case e.FromFile != "" && e.FromSession != "":
 			return fmt.Errorf("sessionEnv: %q declares both fromFile and fromSession; "+
@@ -374,6 +377,12 @@ func joinRuntimes(known []fleet.RuntimeId) string {
 	}
 	return strings.Join(names, ", ")
 }
+
+// WrapperPrefix begins the names of the create wrapper's own shell variables
+// (muster #836). A caller's or an operator's variable of one of those names
+// would be read by the wrapper as its own state, and could be printed by it, so
+// none is accepted.
+const WrapperPrefix = "fleet_env_"
 
 // ValidName reports whether name is usable as an environment variable name:
 // letters, digits and underscore, not starting with a digit.

@@ -20,6 +20,24 @@ every entry sits under the release that actually carries it.
   grace period, the directories of a session renamed since it started, and of one
   started under a name that still had a directory.
 
+- **A session whose login shell is too slow no longer starts without its
+  environment** (muster #836): the staged variables are withdrawn 20 s after the
+  session is made, and a shell slower than that started the agent with none of
+  them, including the account folder, so it ran on the machine's own account and
+  nothing said so. It now ends with exit status 78 before the agent starts, the
+  pane says why, and the session's environment read reports it. The same holds
+  for one variable the shell will not set: the pane names it. A shell holds some
+  names read-only itself (bash: `UID`, `EUID`, `PPID`, `SHELLOPTS`, `BASHOPTS`,
+  `BASH_VERSINFO`; bash 3.2 also `GROUPS` and `FUNCNAME`), and a startup file can
+  make any name so. A create that passes one used to start without it in bash and
+  is now refused, so a client must not copy a whole environment into `env`. A
+  sign-in behaves the same way and answers `failed`, and a sign-in whose program
+  never started is no longer read as `approved`. Variable names beginning
+  `fleet_env_` are now refused. **What to do:** upgrade the machines, and pass
+  only the variables a session needs. If sessions on a machine start ending with
+  status 78, read the pane: either its shell startup takes more than 20 s, or a
+  name is read-only there.
+
 - **The machine list says when a peer's values were learned, and a restarted
   peer is read again at once** (muster #592): for up to five minutes after a
   peer restarted onto a new build, `GET /v1/machines` could show the old build

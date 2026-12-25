@@ -636,6 +636,12 @@ type Driver struct {
 	// Environment.
 	environments map[string]fleet.SessionEnvironment
 
+	// envRuns names, per staged environment file still to be withdrawn, the
+	// session it was staged for. A later run of the name drops the entry, so
+	// what is learned late about an earlier run is not said of it (muster #771,
+	// #836).
+	envRuns map[string]string
+
 	// futile remembers, per session, that Discard's clear loop already
 	// spent a full pass against a specific composer residue and produced
 	// no movement at all (#87). In memory only, like environments: this is
@@ -6437,7 +6443,8 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 			// shell: it stays until the key is settled. Outside the state
 			// directory nothing would ever find it again, so it goes as usual.
 			if envPath != "" && !d.keepsStagedEnv(envPath) {
-				go d.sweepStagedEnv(envPath)
+				d.beginEnvironment(name, envPath)
+				go d.withdrawStagedEnv(envPath)
 			}
 			return fleet.Session{}, d.createOutcomeUnknown(
 				"the multiplexer gave no answer, so whether the session started is not known", 0, false)
@@ -6494,11 +6501,13 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	// The server may be new; do not let a health read keep reporting "no
 	// server" for the rest of the cache window (muster #336).
 	d.forgetServerContext()
+	d.beginEnvironment(name, envPath)
 	if envPath != "" {
 		// The wrapper unlinks it the moment it has read it. This is the case
-		// where it never does — the shell died, the agent binary was missing —
-		// and a file of values must not outlive the session it was staged for.
-		go d.sweepStagedEnv(envPath)
+		// where it never does — the shell died or is still starting — and a
+		// file of values must not wait for it without end. A shell that arrives
+		// later does not start the agent (muster #836).
+		go d.withdrawStagedEnv(envPath)
 	}
 	if prior != nil {
 		for _, a := range prior.Attempts {
@@ -9067,6 +9076,8 @@ func (d *Driver) rekeySessionState(from, to string) {
 	// #622: a cut-off belongs to the process, not the name, like the lane
 	// records above.
 	d.moveCutOffLocked(from, to)
+	// muster #836: so does what its environment was.
+	d.moveEnvironmentLocked(from, to)
 }
 
 // sweepStrandedLocked drops records older than strandedRetention. Caller

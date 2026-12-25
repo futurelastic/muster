@@ -29,7 +29,7 @@ func TestEnvScriptDropsTheCredentialBeforeStaging(t *testing.T) {
 	if i < 0 {
 		t.Fatalf("the wrapper must unset %s", sessioncred.EnvName)
 	}
-	stage := strings.Index(envRecordScript, "done < \"$2\"")
+	stage := strings.Index(envRecordScript, `export "$fleet_env_line"`)
 	if stage < 0 {
 		t.Fatal("the wrapper must apply the staged environment")
 	}

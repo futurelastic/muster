@@ -164,6 +164,9 @@ type signInAttempt struct {
 	// sign-in; added is told the account's digest once an add has listed it.
 	folder string
 	added  func(digest string)
+	// record is what the sign-in's wrapper writes just before it starts the
+	// CLI (muster #836).
+	record string
 }
 
 // signIn returns this driver's sign-in manager, allocating it on first use.
@@ -566,11 +569,18 @@ func (d *Driver) startSignInSession(ctx context.Context, att *signInAttempt, env
 	command := d.signInArgv()
 	if att.folder != "" {
 		// The staged file is removed after envCaptureWindow, and a login shell
-		// slower than that starts the CLI without it. An add's folder goes on the
-		// command itself, so its sign-in never lands in the machine's own.
+		// slower than that does not start the CLI (muster #836). An add's folder
+		// goes on the command itself as well, so its sign-in cannot land in the
+		// machine's own whatever the file held.
 		command = append([]string{"/usr/bin/env", "BROWSER=true", configDirVar + "=" + att.folder}, command...)
 	}
-	argv := loginWrap(d.loginShell(), "", envPath, cwd, command)
+	// muster #836: the wrapper writes this just before it starts the CLI, so
+	// watchSignIn can tell a CLI that exited 0 from a shell that ended 0 without
+	// ever starting it.
+	// A name of its own: a created session's record has a reader that removes
+	// it, and that reader must never find this one.
+	att.record = d.envRecordPath() + "-signin"
+	argv := loginWrap(d.loginShell(), att.record, envPath, cwd, command)
 	args := append([]string{"new-session", "-d", "-x", "1000", "-s", att.name, "-c", cwd, "--"}, argv...)
 	args = append(args, ";", "set-option", "-t", att.name, "remain-on-exit", "on")
 	if _, err := d.newSession(ctx, att.name, args); err != nil {
@@ -625,6 +635,10 @@ func (d *Driver) waitForURL(ctx context.Context, att *signInAttempt) string {
 // expires, a vanished session fails.
 func (d *Driver) watchSignIn(att *signInAttempt) {
 	ctx := context.Background()
+	// The wrapper's record goes before the attempt is reported settled, and
+	// only once: nothing done for this attempt afterwards can touch the next.
+	dropRecord := sync.OnceFunc(func() { _ = os.Remove(att.record) })
+	defer dropRecord()
 	for {
 		m := d.signIn()
 		m.mu.Lock()
@@ -645,8 +659,18 @@ func (d *Driver) watchSignIn(att *signInAttempt) {
 			d.resolveFailed(ctx, att, "the sign-in session ended before the CLI reported a result")
 			return
 		case dead:
+			_, ran := os.Stat(att.record)
+			dropRecord()
+			if status == envRefusedStatus {
+				d.resolveFailed(ctx, att, "the sign-in did not start: its login shell did not get the whole environment (it was gone, or a name is read-only); start again")
+				return
+			}
 			if status != 0 {
 				d.resolveFailed(ctx, att, "the CLI did not accept the sign-in; start again for a new address")
+				return
+			}
+			if ran != nil {
+				d.resolveFailed(ctx, att, "the sign-in did not start: the login shell ended without starting the CLI; start again")
 				return
 			}
 			if att.folder != "" {

@@ -1257,7 +1257,9 @@ polling.
   run is in flight. Another method fails the attempt with a reason naming it, and
   `shadowed` (below) carries that `authMethod`. A code the runtime rejects, and a sign-in
   session that ends before the runtime reports anything, are `failed` too — the reason for a
-  rejected code says to start again for a new address. `expired` is 15 minutes. The scratch
+  rejected code says to start again for a new address. So is a sign-in whose login shell
+  ended without starting the runtime's program, whatever status it ended with and whatever
+  the machine's sign-in already was (muster #836). `expired` is 15 minutes. The scratch
   session is ended in every case, and the service never runs the runtime's **sign-out**
   program.
 - **The id-less `GET` never waits for a proof.** A live attempt is answered as it is;
@@ -2480,11 +2482,37 @@ that ignores the setting or shows the screen anyway.
 **`env` is delivered out of band, never on a command line.** Values are staged in
 a 0600 file the session reads and unlinks; nothing reaches an argv, because the
 payload likeliest to be a credential must not be the one exception to §5.3. Names
-must look like variable names, and a value may not contain a newline or NUL — the
+must look like variable names and may not begin `fleet_env_` (the create
+wrapper's own), and a value may not contain a newline or NUL — the
 staging format is line-oriented, and a newline would arrive as a second variable
 invented out of value content. Violations are `invalid`, never truncated. A driver
 with no out-of-band channel refuses the create rather than starting a session
 missing its identity.
+
+**A session with staged variables does not run without them** (muster #836). The
+terminal runtime keeps the staged file for 20 s after the session is made and then
+withdraws it, so that a file of values does not wait for a shell that may never
+come. A login shell whose startup takes longer than that — a slow startup file, or
+a loaded machine — finds nothing, and does not start the agent: the pane says why
+and the process ends with exit status 78. Until then it was started with none of
+the variables, which for an account folder meant running on the machine's own
+account. The same holds for one variable the shell will not set, where the agent
+would run on the machine's own value: the pane names the variable, never its
+value, and the status is 78. A shell holds some names read-only itself (bash:
+`UID`, `EUID`, `PPID`, `SHELLOPTS`, `BASHOPTS`, `BASH_VERSINFO`; bash 3.2 also
+`GROUPS` and `FUNCNAME`; other shells have their own, such as `status` in zsh),
+and a startup file can make any name read-only. A create that passes such a name
+is refused this way, so **a client must not copy a whole environment into
+`env`**: pass the variables the session needs. The
+`201` has been answered before the shell runs, so it cannot carry either. A
+caller learns a late shell from the session's environment read below, whose `reason`
+says the environment was withdrawn, and from the session's closed record, whose
+exit status is 78; a variable that could not be set is told by that status and the
+pane, and the environment read does not name it. "Staged" is everything that travels in the file: the caller's
+`env`, the operator's `sessionEnv`, an account folder, and what the service adds
+for a session credential or a delivery module. A session with none of these has
+nothing to wait for. A service that restarts inside the window withdraws the file
+the same way, and the exit status is then the whole report.
 
 **`resume` continues a prior conversation.** Not to be confused with
 `supportsResume` in `/v1/runtimes`, which answers whether sessions survive a
@@ -2730,6 +2758,9 @@ will start normally and fail at its first tool call.
 
 `known: false` is an ordinary 200 (§5.7). "The session had no environment" and
 "we never found out" are opposite answers, and a driver must not collapse them.
+A third is said the same way, with its own `reason`: the session's environment was
+withdrawn before its login shell read it, so the agent does not start (muster
+#836, under `env` on the create above).
 
 ```
 GET /v1/machines/{machine}/sessions/{id}/turns?since=&limit=&startedAt=&runtime=
