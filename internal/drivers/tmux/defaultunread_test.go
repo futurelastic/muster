@@ -185,7 +185,7 @@ func TestFailedDefaultListingKeepsOwnSessions(t *testing.T) {
 	if _, err := d.State(ctx, testCaller, gone); err == nil || !isDefaultUnread(err) {
 		t.Errorf("state of an unread session: %v", err)
 	}
-	if _, err := d.Close(ctx, testCaller, gone); errors.Is(err, ErrNotFound) || !isDefaultUnread(err) {
+	if _, err := d.Close(ctx, testCaller, gone); errors.Is(err, fleet.ErrNoSuchSession) || !isDefaultUnread(err) {
 		t.Errorf("close of an unread session: %v", err)
 	}
 	// A new name cannot be shown free while one server is unread.
