@@ -116,9 +116,9 @@ out on directly is held to.
 ### Why no `fleet.Request` parameter
 
 `internal/driver/driver.go`'s own doc comment requires every `Driver`
-interface method to carry the caller's authority, because a proxying
-service must present the ORIGINAL caller's credential to a peer, and a
-remote driver must refuse rather than substitute its own. These three
+interface method to carry the caller's authority, because a proxied
+call has to say who asked and, under one shared token, has to present the
+caller's own credential to the peer (spec §6). These three
 methods are not part of that interface and are not independently
 network-reachable; they are an internal capability this driver's own
 already-authorized operations (a future #119's `Send`) will call from

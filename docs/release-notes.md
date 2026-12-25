@@ -7,6 +7,18 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **A create that carries `env` needs the `send` grant as well as `create`**
+  (muster #858): the environment a new session starts with can do as much as the
+  fields that already took `send`, and a caller holding `create` alone could pass
+  it. Such a create is now refused `401`, naming `env`; an absent or empty `env`
+  needs nothing more than before. **`POST …/revive` needs `send` too**, since it
+  always carries `env`. A relayed call is judged by the machine that owns the
+  session, by the grants it gives the relaying machine. A machine with no
+  principal table is unaffected. **What to do:** grant `send` to a client that
+  passes `env` or revives sessions (`muster principal grant`), or have it stop
+  passing `env`. For a client that reaches another machine through a peer, check
+  the grants that machine gives the relaying one.
+
 - **A create that reuses a name keeps its marker and asserted name** (muster
   #843): when a session had ended and no listing had run since, a create taking
   its name merged into the old record, and the first listing then dropped the new

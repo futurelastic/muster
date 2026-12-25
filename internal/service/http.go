@@ -1427,7 +1427,7 @@ type createSessionBody struct {
 	// supervisor driving the substrate directly instead of this API: a session
 	// created here could not carry its identity, continue a conversation, or be
 	// started in a non-default permission posture. See fleet.SessionSpec for
-	// each, and handleCreateSession for which of them need the send grant.
+	// each, and createNeedsSend for which of them need the send grant.
 	Env            map[string]string  `json:"env"`
 	Resume         string             `json:"resume"`
 	PermissionMode string             `json:"permissionMode"`
@@ -1528,8 +1528,24 @@ func createNeedsSend(body createSessionBody) string {
 		// allow-listed key widens nothing, but the field's grant is by field, not
 		// by key, so a client's authority does not depend on what it put in it.
 		return "settings"
+	case len(body.Env) > 0:
+		// Caller environment reaches the agent's process and can do as much as
+		// any field above (#858). By field, not by variable name: a list of the
+		// harmful names is never complete.
+		return "env"
 	}
 	return ""
+}
+
+// sendRefusal is the answer to a caller that holds the verb's own grant and
+// asked for something that also takes `send`. field is what asked.
+func sendRefusal(p Principal, field string, machine fleet.MachineId) *fleet.Error {
+	return &fleet.Error{
+		Kind: fleet.ErrorUnauthorized,
+		Message: "principal " + p.Name + " does not hold the " +
+			string(GrantSend) + " grant, which " + field + " requires (§6)",
+		Machine: machine,
+	}
 }
 
 // defaultMaxInputBytes bounds `prompt` on create and `text` on input
@@ -1674,7 +1690,7 @@ func handleCreateSession(svc *Service) http.HandlerFunc {
 			return
 		}
 
-		// Two things in this body ask for more than a create.
+		// Parts of this body ask for more than a create.
 		//
 		// A CONSENT (`trustCwd`, `consents`) asks the driver to produce a
 		// KEYPRESS on the caller's behalf, which is what `respond` does and what
@@ -1688,7 +1704,10 @@ func handleCreateSession(svc *Service) http.HandlerFunc {
 		// needs no permission for anything", the second is plainly the larger
 		// authority.
 		//
-		// Folding either into `create` would be the sort of quiet privilege
+		// The rest (createNeedsSend) reach as far: tool servers, launch settings,
+		// and the environment the process is started with (#858).
+		//
+		// Folding any of them into `create` would be the sort of quiet privilege
 		// widening that is invisible until it is someone's incident: nobody
 		// reviewing a grants table would see it.
 		//
@@ -1699,12 +1718,7 @@ func handleCreateSession(svc *Service) http.HandlerFunc {
 		// the host that actually holds the session.
 		if elevated := createNeedsSend(body); elevated != "" && (machine == "" || machine == svc.Self()) {
 			if p, ok := principalOf(r); ok && !p.Allows(GrantSend) {
-				writeError(w, &fleet.Error{
-					Kind: fleet.ErrorUnauthorized,
-					Message: "principal " + p.Name + " does not hold the " +
-						string(GrantSend) + " grant, which " + elevated + " requires (§6)",
-					Machine: machine,
-				})
+				writeError(w, sendRefusal(p, elevated, machine))
 				return
 			}
 		}

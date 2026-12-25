@@ -284,13 +284,12 @@ Stated plainly so nobody rediscovers them the expensive way.
   safely, so the cost is diagnostic rather than correctness: a misconfigured
   peer looks like a minimal one forever. This is §5.7 a third time; see spec
   §14 D3.
-- **A subscription's authority is the service's, not the subscriber's.** A
+- **A subscription to a peer is in the service's name, not a subscriber's.** A
   multiplexed stream serves many callers at once and outlives any of them, so
-  there is no single "original caller" whose credential it could present — the
-  assumption §13's rule was written on. The service subscribes to peers as
-  itself, over a read path only, which bounds the widening to reads but does
-  not remove it: a subscriber sees a peer under the service's authority rather
-  than its own. See spec §14 D9.
+  there is no single caller it can name. The service subscribes to peers as
+  itself, over a read path only. The peer judges the stream by what it grants
+  this machine, as it does any relayed call, but unlike a one-off call its log
+  cannot say which subscriber was reading. See spec §14 D9.
 - **Auth has no rotation or expiry.** Credentials are per principal with
   per-verb grants and an audited outcome, and enrolment is now a command
   (`muster principal add`) that mints a token and validates grants before

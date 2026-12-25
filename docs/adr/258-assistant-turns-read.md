@@ -47,7 +47,7 @@ a peer like every other session route.
   governs speaking to a session also governs reading what it said back. `relay`
   is not additionally required for a peer target (the same ruling #81 made for
   reads — reaching is not changing); the owning machine applies its own table to
-  the asserted caller (§13). Without a principal table a valid token is the
+  the relaying machine (§13). Without a principal table a valid token is the
   credential, as for every other read.
 - **Corroboration.** `?startedAt=` is checked against the live session before
   anything is read, and a disagreement is `conflict` — a recycled id must not

@@ -230,7 +230,8 @@ fleetctl_new() {
   local a
   # --env may repeat; values never reach a command line ON THE SERVICE side, but
   # they DO sit in this client's argv, which is visible in `ps`. For anything
-  # secret, post the JSON body yourself rather than typing it here.
+  # secret, post the JSON body yourself rather than typing it here. A create that
+  # carries any needs the `send` grant as well as `create`.
   while (( $# )); do
     case $1 in
       --trust-cwd)      trust=1 ;;

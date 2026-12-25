@@ -65,9 +65,12 @@ type apiMedia struct {
 type apiRoute struct {
 	pattern string
 	summary string
-	params  []apiParam
-	body    *apiBody
-	answers []apiAnswer
+	// description says what the summary cannot, such as which grants a route
+	// takes beyond the obvious one.
+	description string
+	params      []apiParam
+	body        *apiBody
+	answers     []apiAnswer
 	// open routes do not authenticate with a bearer token.
 	open string
 }
@@ -253,6 +256,9 @@ func apiRoutes() []apiRoute {
 				inQuery("wait", "The longest to wait, in milliseconds.").as(integerSchema), pDeadline),
 			answers: okJSON[watchResponse]()},
 		{pattern: "POST " + machinePath + "/sessions", summary: "Create a session",
+			description: "Takes the `create` grant. A body with `env`, `trustCwd`, `consents`, `mcpConfig` or " +
+				"`settings`, or one whose `permissionMode`, `posture` or `agentSpec` lets the session act without " +
+				"asking, takes `send` as well; the refusal names the field. An empty `env` takes nothing more.",
 			params: []apiParam{pIdemKey.must(), pHumanProof, pDeadline, pActingPerson, pActingIssuer},
 			body:   jsonBody[createSessionBody]("cwd"), answers: []apiAnswer{answers[fleet.Session](http.StatusCreated, "Created")}},
 		{pattern: "GET " + sessionPath, summary: "One session", params: onSession, answers: okJSON[fleet.Session]()},
@@ -307,7 +313,8 @@ func apiRoutes() []apiRoute {
 		{pattern: "POST " + sessionPath + "/effort", summary: "Switch a running session's effort",
 			params: onChange, body: jsonBody[switchEffortBody]("effort"), answers: okJSON[fleet.DeliveryReceipt]()},
 		{pattern: "POST " + sessionPath + "/revive", summary: "Start a lost session again",
-			params: onChange, body: strictBody[fleet.ReviveRequest]("env"), answers: okJSON[fleet.Session]()},
+			description: "Takes the `create` and `send` grants: it starts a process with the caller's `env`.",
+			params:      onChange, body: strictBody[fleet.ReviveRequest]("env"), answers: okJSON[fleet.Session]()},
 		{pattern: "DELETE " + sessionPath, summary: "Close a session",
 			params: onChange, answers: accepted[fleet.Ack]()},
 
@@ -448,6 +455,9 @@ func buildOpenAPI(routes []apiRoute) ([]byte, error) {
 
 		if b := route.body; b != nil {
 			op["requestBody"] = g.requestBody(b)
+		}
+		if route.description != "" {
+			op["description"] = route.description
 		}
 		if route.open != "" {
 			op["security"] = []any{map[string]any{"peerSignature": []any{}}}

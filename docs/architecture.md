@@ -49,11 +49,12 @@ this order:
    it can change sessions only if the operator set `FLEET_ALLOW_MUTATIONS`, and
    relay to a peer only with `FLEET_ALLOW_RELAY`.
 
-A request that targets another machine needs the relay grant as well as the
-verb's own. With a principal table, every mutation is logged with the principal,
-the grant used and what happened; a denial is logged too. Input is also recorded
-in a durable input audit: a `pending` row before the driver is called, the
-outcome after.
+A change aimed at another machine needs the relay grant here. That machine then
+checks the verb's own grant against what it grants the relaying machine, not the
+caller. With a principal table, every mutation is logged with the principal, the
+grant used and what happened; a denial is logged too. Input is also recorded in
+a durable input audit: a `pending` row before the driver is called, the outcome
+after.
 
 ## 3. The path of one message
 

@@ -1651,10 +1651,11 @@ built — when:
 - **a driver that was asked did not answer `ok`**, including one the caller's
   `Fleet-Deadline-Ms` cost it. Only a clean answer is kept; a later reader never
   inherits a degraded one;
-- **`scope=fleet` and at least one peer is configured.** A peer's rows are
-  fetched with the caller's own credential (§13), so one kept answer cannot be
-  shared between callers, and this service hears a peer's changes only while a
-  fleet-scoped watcher exists, so it could not promise that the validator moves
+- **`scope=fleet` and at least one peer is configured.** A peer is asked
+  afresh each time, on the caller's behalf (under one shared token, with the
+  caller's own credential; session-abstraction.md §13), so one kept answer is
+  not shared between callers, and this service hears a peer's changes only while
+  a fleet-scoped watcher exists, so it could not promise that the validator moves
   when a peer's row does. With no peer configured a fleet read **is** the local
   read, and carries the same validator as `scope=local`.
 
@@ -2448,8 +2449,9 @@ already gets.
 It requires the **`send` grant in addition to `create`** (§6): answering a
 dialog is a keypress, it is the same blast radius as `respond`, and folding it
 into `create` would make this route a second, unreviewed way to drive a
-session. On a relayed create the check belongs to the peer serving it, against
-the same credential — §13's "proxying does not launder authorization".
+session. On a relayed create the check belongs to the peer serving it, by the
+grants it gives the relaying machine; the entry machine checks `relay` alone
+(§5).
 
 **`consents` generalises `trustCwd`**, which remains valid and means exactly
 `["folder-trust"]`. Each entry is a `PromptKind` the driver can RECOGNISE; the
@@ -2488,6 +2490,15 @@ staging format is line-oriented, and a newline would arrive as a second variable
 invented out of value content. Violations are `invalid`, never truncated. A driver
 with no out-of-band channel refuses the create rather than starting a session
 missing its identity.
+
+**A non-empty `env` requires the `send` grant in addition to `create`** (§6,
+muster #858). The environment a process is started with can do as much as any
+other field that takes `send` — it can change which programs run, which settings
+and credentials they read, and what runs before the agent does — and no list of
+the harmful names is ever complete, so the grant is by field, not by name. An
+absent, `null` or empty `env` needs `create` alone. The refusal names the field.
+On a relayed create the peer serving it judges, against its own grants for the
+relaying machine, as for every other field that takes `send`.
 
 **A session with staged variables does not run without them** (muster #836). The
 terminal runtime keeps the staged file for 20 s after the session is made and then
@@ -2828,8 +2839,8 @@ until `next` stops moving. A turn longer than 64 KiB is cut and carries
 on `DELETE`; omitted, the read has the weaker id-only guarantee. **Authority:**
 with a principal table the `send` grant — the one `input` and `respond` require —
 and not `relay` for a peer target; the owning machine applies its own table to the
-asserted caller. Each read is audited (caller, session, number of turns **in that
-page**, outcome, whether the read carried a cursor — `from=tail|cursor` — and, for a
+relaying machine (§5). Each read is audited (caller, session, number of turns
+**in that page**, outcome, whether the read carried a cursor — `from=tail|cursor` — and, for a
 cursor read that was answered, whether the cursor moved — `moved=0|1` — and `took`
 in milliseconds), never the text and never the cursor. A read with `since` returns
 only what is new, so `turns=0` on a cursor read means nothing new, not turns lost.
@@ -2956,7 +2967,7 @@ One image of a session's record (muster #442; session-abstraction.md §2.17), by
 sibling and shares everything with it: the **`record` grant** (nothing else stands in
 for it, and a principal that holds only `record` is served), **the switch** (`refuseRecordReads`),
 `startedAt` corroboration and the relay (the owning machine applies its own table to the
-asserted caller, and a relay passes the bytes only after checking they are an image of
+relaying machine, and a relay passes the bytes only after checking they are an image of
 a type named above, at most 16 MiB). **Audit:** every read writes one `audit: content-read`
 line with `route=GET …/record/media/{ref}` — the route pattern, never the reference —
 `entries=1` when an image left, `0` otherwise, and `bytes=` the image's size when one
@@ -2970,7 +2981,7 @@ other way it can fail.
 **Authority.** With a principal table the `record` grant (§5) — not `read`, not
 `send`, not `relay` — and nothing is implied by anything else. Without one a valid
 token is the credential, as for `turns`. The owning machine applies its own table to
-the asserted caller. **The switch:** `"refuseRecordReads": true` in the config file
+the relaying machine. **The switch:** `"refuseRecordReads": true` in the config file
 (read at start) refuses the route wholesale on that machine — local, peer target and
 relayed in alike, whatever the caller holds — with `501`, `reason: "record-off"`; the
 grant is checked first. **Audit:** every read writes one `audit: content-read` line —
@@ -3642,8 +3653,7 @@ POST /v1/machines/{machine}/sessions/{id}/revive?runtime=
       session was created with, or names one the service owns or a delivery module
       reserves; or "contextRef" is not the file the session was created with; or a
       field this verb does not define is present
-→ 401 unauthorized without the `create` grant (and, for a session created in the
-      permission-bypass posture or in `auto`, without `send`)
+→ 401 unauthorized without the `create` grant, or without `send`
 → 404 not_found if the machine has no session with that id
 → 409 conflict, reason `not-revivable`, not retryable — the session is not one a revive
       can bring back (see below)
@@ -3698,12 +3708,13 @@ started; a close that wins first removes the session, and the revive that was wa
 answers `404`. A `send` to the session before the revive has finished is refused as it
 is for any `unknown` session.
 
-It needs the **`create` grant** (§5): it starts a process on this machine with
-caller-supplied environment, which is what the create grant means. A session created in
-the permission-bypass posture, or in `auto`, is started only for a caller who also holds
-**`send`**, the pairing a create asking for either has, so a principal that may only create cannot
-start what only a sender could have created. A call to a peer additionally needs `relay`,
-and the peer applies its own `create` and `send` to this service's credential; the
+It needs the **`create` and `send` grants** (§5): it starts a process on this machine,
+which is what the create grant means, and hands it the caller's environment, which takes
+`send` exactly as `env` on a create does (muster #858). So a principal that may only
+create can neither start what only a sender could have created, a bypass or `auto`
+session included, nor hand a waiting session an environment of its own. A call to a peer
+additionally needs `relay`, and the peer applies its own `create` and `send` to this
+service's credential; the
 environment is forwarded exactly as a create's is. A peer on a build without the route
 answers with its router's `404` (§2); a relaying service **must** report that as
 `unsupported`, never as `not_found`.
@@ -5438,7 +5449,7 @@ the only one, which is why the list has no `since=`.
   configuration in which authentication is off — not for loopback, not for
   development.
 - Permissions are **per verb, per machine**. `list` and `state` may be granted
-  broadly; `create` (which also gates `revive`, muster #427; a paced relaunch, §3.5, needs `close`, `create` and `send` together; a usage-limit resume, §3.6, needs `send`), `input`, `interrupt`, `close`, `rename`, `discard`, `keys`,
+  broadly; `create` (which also gates `revive`, muster #427; a create with `env`, and a revive, need `send` too, muster #858; a paced relaunch, §3.5, needs `close`, `create` and `send` together; a usage-limit resume, §3.6, needs `send`), `input`, `interrupt`, `close`, `rename`, `discard`, `keys`,
   `label`, `remote-control`, `model`, `effort`, `push-list`, `debug`, `record`, `credentials` and `acting-person` are granted per peer and default to denied. That default is deliberate
   and applies to a fresh deployment as much as an established one — no grant is
   implied by anything else, including a runtime advertising the capability the
@@ -5518,9 +5529,10 @@ the only one, which is why the list has no `since=`.
   operator's local grants — `record` included — are carried across when the key is
   the same (muster #502). For a peer target it does not also require
   `relay` (muster #81); the machine that owns the
-  session applies its own table to the asserted caller, so a relayed read needs
-  `record` on the entry machine's principal and on the owner, for the principal the
-  entry machine relays as. A grant is not the only lock: the machine's operator may
+  session applies its own table to the relaying machine, so a relayed read needs
+  `record` on the entry machine for the caller, and on the owner for the principal
+  the entry machine authenticates as there. A grant is not the only lock: the
+  machine's operator may
   refuse the route wholesale (`refuseRecordReads`, §3.2), which on a machine with no
   principal table — where a valid token is the credential — is the only one.
 - **`acting-person` is attribution, not a verb** (muster #349). A mutating
@@ -5652,9 +5664,11 @@ the only one, which is why the list has no `since=`.
   `Fleet-On-Behalf-Of`. A caller's own credential is not meaningful on another
   machine once credentials are per peer, so authority travels as identity plus
   assertion; the peer trusts the assertion as far as it trusts the relay, and a
-  relay never obtains more than it was granted. A peer authorizes the principal who initiated the request. A
-  service that substituted its own identity would make every machine a confused
-  deputy for every other.
+  relay never obtains more than it was granted. **The peer authorizes the relaying
+  service, by the grants it gives that service**; it records the asserted
+  principal and does not look it up in its grants. For a mutation the entry
+  machine checks the caller's `relay` grant and no other, so `relay` is as strong
+  as the most any peer grants the relaying machine (ADR 860).
 - **A principal can be pinned to this machine (`"scope": "local"`, muster
   #395).** It is a field on the principal, not a grant: a grant adds a
   permission and defaults to denied, so one that removed reach would read
