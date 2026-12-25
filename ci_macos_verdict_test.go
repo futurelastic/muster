@@ -159,6 +159,11 @@ func TestMacOSVerdictWorkflowWiring(t *testing.T) {
 	if !strings.Contains(mac, "-race ./internal/drivers/tmux") || !strings.Contains(mac, "MUSTER_TMUX_WATCH_REQUIRE") {
 		t.Error("ci-macos.yml must run the record file-change watch tests with the race detector and a skip that fails (#685)")
 	}
+	// A withdrawal that deletes instead of renaming loses to a take on macOS and
+	// nowhere else (muster #749).
+	if !strings.Contains(mac, "go test ./internal/nextturn -count=") {
+		t.Error("ci-macos.yml must run the waiting-message handover tests, repeated (#749)")
+	}
 	if !strings.Contains(project, `ship-ignore-workflows: ["CI macOS"]`) {
 		t.Error(`project.yml must set "CI macOS" aside for the ship gate; its own run can be cancelled by a queue`)
 	}

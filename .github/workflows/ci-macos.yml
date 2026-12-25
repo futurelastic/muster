@@ -71,6 +71,12 @@ jobs:
         run: go test -race ./internal/drivers/tmux -run '^(TestSubscribe(EmitsRecordEventFromTheWatch|ServesTheWatch|CoalescesRecordGrowth|AddsNoWatch|FallsBackToThePassWhenTheWatch|RewatchesARecord|RetriesTheWatch|LogsAFailedWatch|ForgetsAFailedWatch)|TestWatchHub|TestRecordWatcher)' -count=1 -v
         env:
           MUSTER_TMUX_WATCH_REQUIRE: "1"
+      # muster #749: a withdrawn waiting message is never taken. An unlink and a
+      # rename of one file can both succeed here and not on Linux, so only this
+      # job can see a withdrawal that loses to a take. Repeated, because one run
+      # of that race can pass by luck.
+      - name: waiting message handover (a withdrawal is final)
+        run: go test ./internal/nextturn -count=50
       # Account folders (#790) are links, a state file and a sandbox grant made
       # on resolved paths, and macOS resolves paths differently (a temporary
       # directory is itself behind a link there). Named narrowly, like the step
