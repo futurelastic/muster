@@ -159,6 +159,18 @@ type compatWorld struct {
 	// extraArgs adds arguments to one session's command line, keyed by
 	// session name. Used for a single session that needs a different setting.
 	extraArgs map[string][]string
+
+	// sessionEnv adds environment variables to one session's launched command,
+	// keyed by session name. It is the only door this harness has for a single
+	// session's environment: the driver's Create refuses both IsolateEnvironment
+	// and a spec.Env under bareExec, so the variables are injected by prefixing
+	// the command line with `env NAME=VALUE …` in commandBuilder instead. Under
+	// bareExec the multiplexer execs argv directly with no shell between, so no
+	// value needs quoting.
+	sessionEnv map[string][]string
+	// envBin is the resolved `env(1)` the prefix runs; PathLookup at world
+	// start, with a conventional fallback so a bare PATH still finds it.
+	envBin string
 }
 
 type compatCreated struct {
@@ -182,6 +194,8 @@ var compatRequest = fleet.Request{Caller: fleet.Caller{Principal: "compat"}}
 //	   approved to import from outside, and its instruction file does, so the
 //	   external-imports dialog appears (F-IMPORTS, #212). Outside the trust root,
 //	   so the driver's own seeder — which would write both answers — refuses it
+//	p  trusted, plain, with a scratch HOME of its own so a loopback model can
+//	   be signed in to for the permission-dialog check (F-PERM, #846)
 func compatDirs(scratch string) map[string]string {
 	return map[string]string{
 		"a": filepath.Join(scratch, "t", "c.d_e f", "ñ"),
@@ -192,6 +206,10 @@ func compatDirs(scratch string) map[string]string {
 		// session started with isolateConfiguration and its control (B-CONFIG, #392).
 		"g":  filepath.Join(scratch, "t", "g"),
 		"gc": filepath.Join(scratch, "t", "gc"),
+		// p is a trusted, plain directory whose session is started with a
+		// scratch HOME of its own, so a loopback model can be signed in to
+		// without touching the operator's account (F-PERM, #846).
+		"p": filepath.Join(scratch, "t", "p"),
 	}
 }
 
@@ -289,7 +307,17 @@ func (h *compatHarness) startWorld(ctx context.Context) (err error) {
 	w := &compatWorld{
 		nonce: nonce, scratch: scratch, label: "cfc-" + nonce, tmuxBin: tmuxBin,
 		store: store, resolved: h.cand.Resolved, dirs: compatDirs(scratch),
-		extraArgs: map[string][]string{},
+		extraArgs: map[string][]string{}, sessionEnv: map[string][]string{},
+	}
+	// The program the per-session `env` prefix runs. `env` is coreutils, present
+	// everywhere a session can run, but it is looked up rather than assumed: a
+	// bare PATH on some hosts omits /usr/bin, and the launch would then fail
+	// with "no such file or directory" naming a program the harness never
+	// meant to require.
+	if p, e := exec.LookPath("env"); e == nil {
+		w.envBin = p
+	} else {
+		w.envBin = "/usr/bin/env"
 	}
 	// The world is registered before anything else can fail, so that teardown
 	// — deferred by RunCompat — always sees what needs removing.
@@ -417,10 +445,11 @@ func (w *compatWorld) tmux(ctx context.Context, args ...string) (string, error) 
 
 // commandBuilder returns the driver's own command line for a session, with the
 // candidate as argv[0]. It is the driver's real builder — the point is to check
-// what it would run — changed in exactly two ways: the binary is the resolved
+// what it would run — changed in exactly three ways: the binary is the resolved
 // candidate rather than the word `claude` (which a login shell would look up on
-// PATH), and the session's name is passed with -n even though remote control is
-// off, so naming can be checked without registering a bridge.
+// PATH), the session's name is passed with -n even though remote control is
+// off, so naming can be checked without registering a bridge, and a session
+// with its own environment is prefixed with `env(1)` (see compatWorld.sessionEnv).
 func (w *compatWorld) commandBuilder() CommandBuilder {
 	return func(spec fleet.SessionSpec, contextFile string) []string {
 		argv := claudeCodeCommand(spec, contextFile)
@@ -429,7 +458,17 @@ func (w *compatWorld) commandBuilder() CommandBuilder {
 			rest := append([]string{"-n", spec.Name}, argv[1:]...)
 			argv = append([]string{argv[0]}, rest...)
 		}
-		return append(argv, w.extraArgs[spec.Name]...)
+		argv = append(argv, w.extraArgs[spec.Name]...)
+		// A session's own environment, when it asks for one, goes in front of
+		// the command the driver would run. Create wraps this whole argv under
+		// bareExec as `env -u TMUX -u TMUX_PANE -- <marker>=<nonce> …`, so the
+		// prefix sits after that and runs before the candidate: exactly where a
+		// per-session variable must be to reach the candidate without leaking
+		// onto any other session on the same server.
+		if env := w.sessionEnv[spec.Name]; len(env) > 0 {
+			argv = append(append(append([]string{}, w.envBin), env...), argv...)
+		}
+		return argv
 	}
 }
 
@@ -467,6 +506,20 @@ func (w *compatWorld) create(ctx context.Context, label, dirRole string, mutate 
 	}
 	w.created = append(w.created, compatCreated{label: label, ref: sess.SessionRef, cwd: cwd, at: time.Now()})
 	return sess.SessionRef, nil
+}
+
+// createEnv starts a session exactly as create, but with an extra environment for
+// its process: the variables are injected as a prefix on the command line (see
+// compatWorld.sessionEnv), so they reach this session and no other on the server.
+func (w *compatWorld) createEnv(ctx context.Context, label, dirRole string, env []string, mutate func(*fleet.SessionSpec)) (fleet.SessionRef, error) {
+	name := w.label + "-" + label
+	w.sessionEnv[name] = env
+	ref, err := w.create(ctx, label, dirRole, mutate)
+	if err != nil {
+		delete(w.sessionEnv, name)
+		return fleet.SessionRef{}, err
+	}
+	return ref, nil
 }
 
 // paneProcesses lists the process ids of the panes on OUR server. It asks the

@@ -577,3 +577,47 @@ func TestCompatImportsChecksCanFail(t *testing.T) {
 		}
 	})
 }
+
+// #846: a tool-permission dialog takes typed text on the highlighted row once
+// Tab is pressed, and the driver reads that row by the one-cell reverse-video
+// cursor it draws. F-PERM opens such a dialog and judges that cursor. It has to
+// PASS on a runtime that draws it and FAIL, naming the misreading, on the two
+// ways a runtime can stop drawing it — and the FAKE_PERMISSION knobs are those
+// two ways: no cursor on the highlighted row, or a cursor on a row that is not
+// taking text.
+func TestCompatPermissionChecksCanFail(t *testing.T) {
+	_, python := compatIntegration(t)
+
+	t.Run("a runtime that draws the cursor on the highlighted row only passes", func(t *testing.T) {
+		rep, exit := runFake(t, python, nil, "F-PERM")
+		if !strings.HasPrefix(rep["F-PERM"], "pass") ||
+			!strings.Contains(rep["F-PERM"], "the only one drawing a one-cell reverse run") {
+			t.Errorf("F-PERM = %s, want a pass saying the highlighted row is the only one drawing the cursor", rep["F-PERM"])
+		}
+		if exit != 0 {
+			t.Errorf("exit %d, want 0", exit)
+		}
+	})
+
+	t.Run("a runtime that stops drawing the cursor on the highlighted row fails F-PERM", func(t *testing.T) {
+		rep, exit := runFake(t, python, map[string]string{"FAKE_PERMISSION": "no-cursor"}, "F-PERM")
+		if !strings.HasPrefix(rep["F-PERM"], "fail") ||
+			!strings.Contains(rep["F-PERM"], "the highlighted row draws no one-cell reverse run") {
+			t.Errorf("F-PERM = %s, want a failure saying the highlighted row draws no cursor", rep["F-PERM"])
+		}
+		if exit != 1 {
+			t.Errorf("exit %d, want 1 (F-PERM is a must check)", exit)
+		}
+	})
+
+	t.Run("a runtime that draws the cursor on a row not taking text fails F-PERM", func(t *testing.T) {
+		rep, exit := runFake(t, python, map[string]string{"FAKE_PERMISSION": "wrong-row"}, "F-PERM")
+		if !strings.HasPrefix(rep["F-PERM"], "fail") ||
+			!strings.Contains(rep["F-PERM"], "a row that is not taking text draws the one-cell reverse run") {
+			t.Errorf("F-PERM = %s, want a failure saying a non-highlighted row draws the cursor", rep["F-PERM"])
+		}
+		if exit != 1 {
+			t.Errorf("exit %d, want 1 (F-PERM is a must check)", exit)
+		}
+	})
+}

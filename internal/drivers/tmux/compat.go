@@ -189,6 +189,7 @@ func newCompatSuite(h *compatHarness) compat.Suite {
 	h.addStatic(&s)
 	h.addHookRole(&s)
 	h.addWorld(&s)
+	h.addPermission(&s)
 	h.addBoot(&s)
 	h.addConfiguration(&s)
 	h.addDrafts(&s)

@@ -92,6 +92,12 @@ var catalogue = []Spec{
 		ReliedOn: []string{"internal/nextturn/hook.go#isStopFeedback", "internal/drivers/tmux/nextturn.go#nextTurnCommand"},
 	},
 	{
+		ID:       "F-PERM",
+		Gate:     GateMust,
+		Asserts:  "After Tab on the highlighted \"Yes\" of a tool-permission dialog, that row — and no other — draws the one-cell reverse-video cursor by which respond tells a text row from a chosen one (#846). The candidate is run against a stand-in model endpoint on loopback that answers a marked prompt with one Bash tool call, so the runtime asks permission for it; the session gets a home directory of its own, so no account is used and nothing is spent.",
+		ReliedOn: []string{"internal/drivers/tmux/respond_freetext.go#textCursorOnHighlight", "internal/drivers/tmux/respond_freetext.go#drawsCursor"},
+	},
+	{
 		ID:       "F-MODE",
 		Gate:     GateWarn,
 		Asserts:  "The driver reads the permission mode a live session shows: a session started in the default mode reads as default and one started in bypass-permissions mode reads as bypass, and the candidate still contains the wording of the accept-edits, plan and auto indicator rows. The other three modes cannot be entered without pressing keys in a session other checks share, so their wording is checked statically.",

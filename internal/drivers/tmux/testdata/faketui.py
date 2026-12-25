@@ -28,7 +28,17 @@ FAKE_MODES=1 (#188) makes Shift+Tab (ESC[Z) cycle the mode and repaint that row,
 way the real runtime rewrites its indicator: manual -> accept edits -> plan -> auto
 -> manual for a default launch; bypass -> auto -> manual -> accept edits -> plan ->
 bypass for a bypass launch (the ring measured on a real build). Off by default, so a
-test that does not press the key never sees the mode move."""
+test that does not press the key never sees the mode move.
+
+When ANTHROPIC_BASE_URL is in the environment (#846), the first submit paints a
+tool-permission dialog instead of taking a turn — the marked prompt a real session
+would answer with a Bash tool call, drawn here so the check that reads its cursor
+can run against this synthetic runtime with no model at all. Tab turns the
+highlighted "Yes" row into a text field that draws a one-cell reverse-video cursor
+and drops "Tab to amend" from the footer; every other row stays plain. Two knobs
+model a runtime that has broken that: FAKE_PERMISSION=no-cursor paints no cursor on
+the highlighted row, and FAKE_PERMISSION=wrong-row paints one on a row that is NOT
+highlighted. Absent or any other value paints the healthy dialog."""
 import os, sys, tty, termios, codecs, shutil, json
 SWALLOW = int(os.environ.get("FAKE_SWALLOW", "0"))
 LOG = os.environ.get("FAKE_LOG", "")
@@ -36,6 +46,8 @@ GLYPH = os.environ.get("FAKE_GLYPH", "❯")
 NO_BRACKET = os.environ.get("FAKE_NO_BRACKET", "") == "1"
 PLACEHOLDER = os.environ.get("FAKE_PLACEHOLDER", "")
 MODES = os.environ.get("FAKE_MODES", "") == "1"
+PERMISSION = os.environ.get("FAKE_PERMISSION", "")
+BASE_URL = os.environ.get("ANTHROPIC_BASE_URL", "")
 # The footer rows are what a real runtime build (2.1.282) painted after each press
 # of Shift+Tab, measured in #194. The default mode is NOT a bare "? for shortcuts":
 # it says "manual mode on", and the "(shift+tab to cycle)" hint appears only in
@@ -108,8 +120,55 @@ transcript = ["fake tui ready (synthetic, not the real runtime)"]
 buf = ""
 pastes = {}
 n_paste = 0
+# The permission dialog's state. "none" until the marked prompt is submitted
+# (#846), then "dialog" (options, highlighted on Yes, Tab to amend offered) or
+# "field" (the highlighted row is a text field and the footer dropped Tab).
+perm = "none"
+
+# The measured permission dialog (2.1.358, dark theme): four options, the first
+# highlighted, and — after Tab — the highlighted row becomes a text field whose
+# one-cell reverse-video cursor sits over the first letter of its placeholder.
+PERM_LABELS = ["Yes", "Yes, and switch to auto mode", "Yes, and allow it here", "No"]
+TD_ACCENT = "\x1b[38;2;177;185;249m"
+TD_GREY = "\x1b[38;2;168;168;168m"
+TD_PLAIN = "\x1b[39m"
+
+def perm_row(n):
+    label = PERM_LABELS[n - 1]
+    head = "   " + TD_GREY + str(n) + ". " + TD_PLAIN
+    if n == 1:
+        head = " " + TD_ACCENT + "\u276f" + TD_PLAIN + " " + TD_GREY + str(n) + ". " + TD_ACCENT
+    if perm == "field" and n == 1:
+        # "Yes, and tell Claude what to do next": the first word stays, the rest
+        # is the placeholder the cursor sits on.
+        lead, rest = label + ", ", "and tell Claude what to do next"
+        if PERMISSION == "no-cursor":
+            # A runtime that has stopped drawing the cursor: nothing to amend.
+            return head + lead + TD_PLAIN + rest + "\x1b[0m"
+        return head + lead + "\x1b[7m" + TD_PLAIN + rest[:1] + "\x1b[0;2m" + rest[1:] + "\x1b[0m"
+    if PERMISSION == "wrong-row" and perm == "field" and n == 2:
+        # A cursor on a row that is NOT taking text: the footer no longer offers
+        # Tab, but the highlight is on row 1.
+        return head + label + "\x1b[7m \x1b[0m"
+    return head + label + TD_PLAIN
+
+def render_permission():
+    """The permission dialog, with no composer under it (a dialog replaces it)."""
+    cols, lines = shutil.get_terminal_size((80, 24))
+    footer = "esc to cancel \u00b7 tab to amend" if perm == "dialog" else "esc to cancel"
+    body = [" Bash command", " touch cfc-perm-probe", " Do you want to proceed?"]
+    body += [perm_row(n) for n in range(1, len(PERM_LABELS) + 1)]
+    body += ["", " " + TD_GREY + footer + TD_PLAIN]
+    rule = "\u2500" * cols
+    head = ["  fake tui ready (synthetic, not the real runtime)", rule]
+    room = lines - len(head) - len(body)
+    frame = head + [""] * max(0, room) + body
+    os.write(1, ("\x1b[H\x1b[2J" + "\r\n".join(frame[-lines:])).encode())
 
 def render():
+    if perm != "none":
+        render_permission()
+        return
     cols, lines = shutil.get_terminal_size((80, 24))
     width = cols - 4
     rows = []
@@ -133,9 +192,16 @@ def render():
     os.write(1, ("\x1b[H\x1b[2J" + "\r\n".join(frame[-lines:])).encode())
 
 def submit():
-    global buf, SWALLOW
+    global buf, SWALLOW, perm
     if SWALLOW > 0:
         SWALLOW -= 1
+        return
+    # The marked prompt a real session answers with a tool call: paint the
+    # permission dialog it makes the runtime ask, instead of taking a turn. Only
+    # when this session was launched against a model endpoint (the probe does).
+    if perm == "none" and BASE_URL:
+        perm = "dialog"
+        buf = ""
         return
     text = buf
     for k, v in pastes.items():
@@ -147,7 +213,7 @@ def submit():
     buf = ""
 
 def main():
-    global buf, n_paste, mode
+    global buf, n_paste, mode, perm
     fd = 0
     old = termios.tcgetattr(fd)
     tty.setraw(fd)
@@ -206,6 +272,10 @@ def main():
                     i = j + 1; continue
                 if c == "\r":
                     submit()
+                elif c == "\t" and perm == "dialog":
+                    # Tab on "Yes" turns the highlighted row into a text field
+                    # and drops "Tab to amend" from the footer.
+                    perm = "field"
                 elif c == "\x15":
                     buf = ""
                 elif c == "\x7f":
