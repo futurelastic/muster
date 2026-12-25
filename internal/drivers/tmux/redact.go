@@ -243,6 +243,14 @@ const placeholderToken = "[redacted]"
 var reducedMotionKept = regexp.MustCompile(`^● (?:\p{Lu}[\p{L}'-]*|Compacting conversation)…` +
 	`(?: \((?:\d+[dhms] ?)+(?: · [↓↑] [\d.]+k? tokens)?(?: · (?:still )?thinking)?\))?$`)
 
+// asteriskStatusKept is the spinner's ASCII frame made of the runtime's words
+// only: one built-in verb, or the compaction line, then the meter (muster#839).
+// The meter is required, as the classifier requires it of a row with no colour,
+// which is what a redacted row is. Anything else that opens with `*` is
+// discarded.
+var asteriskStatusKept = regexp.MustCompile(`^\* (?:\p{Lu}[\p{L}'-]*|Compacting conversation)…` +
+	` \((?:\d+[dhms] ?)+(?: · [↓↑] [\d.]+k? tokens)?(?: · (?:still )?thinking)?\)$`)
+
 // retryKept is a retry status row made of the runtime's words only, joined back
 // from the rows it wrapped onto (muster#835). The words before the countdown can
 // be an endpoint's own error text, so only the measured ones are kept.
@@ -316,7 +324,7 @@ func redactRow(raw string, afterRule bool) string {
 	// running line is `● Verb…` (muster#832). It is kept only when the whole row
 	// is the runtime's own words, so nothing the agent wrote behind the same
 	// bullet rides along. A multi-word verb a user configured is discarded.
-	if reducedMotionKept.MatchString(trimmed) {
+	if reducedMotionKept.MatchString(trimmed) || asteriskStatusKept.MatchString(trimmed) {
 		return trimmed
 	}
 

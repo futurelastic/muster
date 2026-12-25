@@ -14,6 +14,25 @@ every entry sits under the release that actually carries it.
   to do:** nothing beyond upgrading. A session that already lost them does not
   get them back.
 
+- **A working session no longer flickers out of `working` on one frame of the
+  spinner** (muster #839): on Linux one frame of the runtime's spinner is an
+  ASCII `*`, which was not read. About one read in eight of a running turn then
+  said `idle` (under an earlier finished turn) or `unknown`, so a watcher saw the
+  status change back and forth all turn long, and a caller could be told to send
+  work to a busy session. **What to do:** upgrade the machines. A client that
+  debounces these changes can stop doing so.
+
+- **A session on an account folder reports its own folder's credential
+  generation** (muster #833): `credentialGeneration` was the modification time
+  of the machine's own sign-in store for every session, so a new sign-in to the
+  default account made a folder session look out of date, and a new sign-in in
+  its folder was not seen. It is now the folder's sign-in, and is absent when
+  the folder has none to read. `machine.account` still speaks of the machine's
+  own sign-in only. **What to do:** compare a session's `startedAt` with its own
+  `credentialGeneration`, not with `machine.account`'s `generation`, and treat an
+  absent value as unknown. Outside Linux a folder's value is the newer of its
+  state file and sign-in file, so it can move without a sign-in.
+
 - **A failed screen read just after a restart no longer resets a session's
   `state.since`** (muster #842): when the first read a restarted service made of
   a session was a listing whose screen capture failed, the listing saved

@@ -870,6 +870,12 @@ type SessionState struct {
 	// CredentialGeneration is the local credential store's own modification
 	// time, as read at the moment this state was produced (#12).
 	//
+	// The store is the one this session signs in from. For a session on an
+	// account folder it is that folder's own sign-in (muster #833): the
+	// sign-in file where the runtime keeps one, else the newer of the folder's
+	// state file and sign-in file. For every other session it is the store of
+	// the machine's own sign-in, the one machine.account reports.
+	//
 	// # What it answers, and what it does not
 	//
 	// It answers "which identity was locally in force when this state was
@@ -905,6 +911,8 @@ type SessionState struct {
 	// Nil means no credential store is configured, or the stat failed —
 	// §5.7's rule applied here: this driver looked and could not tell, which
 	// is a different fact from "the generation is unknown to have changed".
+	// A session on an account folder also answers nil when that folder has no
+	// sign-in to stat or cannot be read, never the machine's own generation.
 	CredentialGeneration *Timestamp `json:"credentialGeneration,omitempty"`
 }
 

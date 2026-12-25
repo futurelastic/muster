@@ -5168,7 +5168,7 @@ resumption needs no client code. The server honours that header when no
 | `session.resumed` | `{ "ref", "startedAt"?, "credential", "cutOffAt", "runId", "role": "probe"\|"paced", "trigger": "auto"\|"manual", "outcome" }` — a usage-limit resume sent to a session, or may have (muster #623, §3.6): one per send. `cutOffAt` is the refusal it answers. **Never the text** |
 | `source.status` | a machine's reachability changed |
 | `machine.quota` | `{ "machine", "credential", "blocked": bool, "quota"?, "quotas": [...] }` — one **credential** on this machine started or stopped refusing work (muster #490); `quota` is that credential's block while it is blocked, and `quotas` is every credential blocked once this change is applied (empty, never absent, when none is) |
-| `machine.account` | `{ "machine", "generation" }` — this machine's local **credential material** changed |
+| `machine.account` | `{ "machine", "generation" }` — the local **credential material** of this machine's own sign-in changed (an account folder's sign-in raises nothing, muster #833) |
 | `control.resync` | `{ "reason": "epoch_changed" \| "cursor_expired" \| "feed_gap" }` |
 
 **`session.record` says a record grew, with a cursor and never content** (muster #444;
@@ -5278,14 +5278,17 @@ signal available — the runtime prints no warning before it refuses, so the
 first refusal is the notice.
 
 `machine.account` is the sibling of `machine.quota` for a different
-account-level fact (#12): the local credential material itself changed, so
-every session started before that moment is bound to an identity that is no
-longer the one in force. It fires once at the transition. Unlike
+account-level fact (#12): the local credential material of the machine's own
+sign-in changed, so every session on that sign-in started before that moment is
+bound to an identity that is no longer the one in force. A session on an account
+folder signs in from the folder: its `SessionState.CredentialGeneration` is that
+folder's own (muster #833), a sign-in there raises no `machine.account`, and this
+event's `generation` says nothing about it. It fires once at the transition. Unlike
 `machine.quota` it is **not** re-announced to a subscriber that joins after
 the fact — every machine has some generation the moment a credential store
 exists, so there is no "already in force and worth repeating" case the way a
-block has; a joining subscriber instead reads `generation` directly off each
-session (`SessionState.CredentialGeneration`).
+block has; a joining subscriber instead reads `credentialGeneration` directly off
+each session (`SessionState.CredentialGeneration`).
 
 `generation` is an identity marker, not a health claim: it says which
 credential this machine now has, never that any particular session's binding
