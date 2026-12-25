@@ -2088,22 +2088,18 @@ its own service credential. The key is remembered for 30 minutes from the last
 unanswered call. A start the multiplexer clearly refused frees the key at once,
 as before, unless an earlier call under it is still unanswered.
 
-**Which session a listed `sandbox` describes (muster #834, #838).** What is kept
-about a session's confinement is kept under its name, and a name is reused. So
-`sandbox` is listed only for a session that was started under the private
-directory the report sits in, which the session's start command names. It stays
-listed through a restart of the service. A session made by hand under the name
-is listed without it, whether it follows a confined session that ended by itself
-or an unanswered confined create. Where the start commands cannot be read,
-`sandbox` is left out of that answer and read again for the next one.
-
-**After an unanswered create** the report is also withheld wherever it could
-describe an unconfined session. While an unanswered call under a name asked for
-no sandbox, a later confined call's report is not kept unless that call is
-answered; adopting the confined session puts it back. A repeat that finds the
-name held by a session its key did not start forgets the report its own call
-wrote, and leaves another create's. So a confined session can read as unconfined
-until a repeat adopts it.
+**Which session a listed `sandbox` describes (muster #834, #838, #755).** What
+this service keeps for a confined session is kept in a private directory of its
+own, which the command the session was started with names. `sandbox` is listed
+only for a session started that way. So it stays listed through a `rename`
+(§4) and a restart of the service, and a session made by hand under an earlier
+session's name is listed without it. A create never reads or writes what an
+earlier session or an unanswered create left, whatever name it takes. A working
+directory inside another session's private directory does not make a session one
+of its kind. Where two sessions started by an earlier build share a directory,
+the one that started before the report in it was written is listed without
+`sandbox`. Where the start commands cannot be read, `sandbox` is left out of that answer and read
+again for the next one.
 
 **A `prompt` may carry a signed human proof (`Fleet-Human-Proof`, muster
 #743).** The header is read and judged exactly as it is on `input` — the same

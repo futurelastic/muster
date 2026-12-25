@@ -1,8 +1,6 @@
 package tmux
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -49,12 +47,6 @@ const (
 	// statusLineDirName is where the per-session directories live, under the state
 	// directory.
 	statusLineDirName = "statusline"
-	// statusLineDirGrace is how long a directory with no live session is kept, so a
-	// session created a moment ago and not yet in the multiplexer's listing is not
-	// swept from under its own launch.
-	statusLineDirGrace = 10 * time.Minute
-	// statusLineSweepEvery bounds how often the sweep reads the directory.
-	statusLineSweepEvery = time.Minute
 
 	// statusLineProvider is the id the terminal runtime's credential row carries.
 	statusLineProvider = "anthropic"
@@ -98,13 +90,6 @@ func (d *Driver) statusLineRoot() (string, string) {
 		return "", "this driver has no state directory to keep a session's plan usage in"
 	}
 	return filepath.Join(d.store.Dir(), statusLineDirName), ""
-}
-
-// statusLineDirFor is a session's directory, named by a hash of the session name
-// for the reason the sandbox's is.
-func statusLineDirFor(root, session string) string {
-	sum := sha256.Sum256([]byte(session))
-	return filepath.Join(root, "s-"+hex.EncodeToString(sum[:])[:24])
 }
 
 // canRelayStatusLine is whether this driver can start a session with the relay: it
@@ -170,17 +155,16 @@ type statusLinePrep struct {
 	drop func()
 }
 
-// prepareStatusLine writes the session's settings file and returns the flag that
-// loads it, or nil when this session is not relayed. built.Settings is cleared
+// prepareStatusLine writes the session's settings file into the directory called
+// id and returns the flag that loads it, or nil when this session is not relayed. built.Settings is cleared
 // because the file carries them. isolated is the create's isolateConfiguration.
-func (d *Driver) prepareStatusLine(spec fleet.SessionSpec, name string, built *fleet.SessionSpec) (*statusLinePrep, error) {
+func (d *Driver) prepareStatusLine(spec fleet.SessionSpec, id string, built *fleet.SessionSpec) (*statusLinePrep, error) {
 	if !d.statusLineWanted(spec) || !d.canRelayStatusLine() {
 		return nil, nil
 	}
 	root, _ := d.statusLineRoot()
-	dir := statusLineDirFor(root, name)
-	_ = os.RemoveAll(dir)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	dir, err := makeSessionDir(root, id)
+	if err != nil {
 		return nil, fmt.Errorf("create: preparing the status line relay: %w", err)
 	}
 	drop := func() { _ = os.RemoveAll(dir) }
@@ -261,53 +245,6 @@ func withStatusLineGrant(sb *fleet.SandboxSpec, exe, dir string) *fleet.SandboxS
 		out.WritePaths = append(out.WritePaths, fleet.AbsolutePath(dir))
 	}
 	return &out
-}
-
-// dropStatusLine removes a session's directory: it has no reader left.
-func (d *Driver) dropStatusLine(session string) {
-	if root, why := d.statusLineRoot(); why == "" {
-		_ = os.RemoveAll(statusLineDirFor(root, session))
-	}
-}
-
-// sweepStatusLines removes directories no live session owns, as sweepAgentSpecs
-// does for its own.
-func (d *Driver) sweepStatusLines(rows []paneRow) {
-	root, why := d.statusLineRoot()
-	if why != "" {
-		return
-	}
-	now := d.now()
-	d.sandboxMu.Lock()
-	if now.Sub(d.statusLineSwept) < statusLineSweepEvery {
-		d.sandboxMu.Unlock()
-		return
-	}
-	d.statusLineSwept = now
-	d.sandboxMu.Unlock()
-
-	entries, err := os.ReadDir(root)
-	if err != nil {
-		return
-	}
-	live := map[string]bool{}
-	for _, r := range rows {
-		live[statusLineDirFor(root, r.session)] = true
-	}
-	for _, e := range entries {
-		if !e.IsDir() {
-			continue
-		}
-		dir := filepath.Join(root, e.Name())
-		if live[dir] {
-			continue
-		}
-		info, err := e.Info()
-		if err != nil || now.Sub(info.ModTime()) < statusLineDirGrace {
-			continue
-		}
-		_ = os.RemoveAll(dir)
-	}
 }
 
 // sessionFigures is what the relayed sessions' files say.

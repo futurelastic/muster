@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -38,7 +39,7 @@ func TestStatusLine_AResumeKeepsTheOptInItsConversationWasCreatedWith(t *testing
 		t.Fatal(err)
 	}
 	// A listing resolves the session's conversation; that is what writes it down.
-	d.noteStatusLineOptIn("first", &fleet.ConversationRef{Known: true, ID: "conv-1"})
+	d.noteStatusLineOptIn([]string{nameDirID("first")}, &fleet.ConversationRef{Known: true, ID: "conv-1"})
 
 	n := 0
 	resume := func(spec fleet.SessionSpec) (*fakeMux, error) {
@@ -82,9 +83,9 @@ func TestStatusLine_OnlyASessionStartedWithTheRelayIsRemembered(t *testing.T) {
 	if _, err := d.Create(context.Background(), testCaller, "k", fleet.SessionSpec{Name: "plain", Cwd: "/work/x"}); err != nil {
 		t.Fatal(err)
 	}
-	d.noteStatusLineOptIn("plain", &fleet.ConversationRef{Known: true, ID: "conv-plain"})
-	d.noteStatusLineOptIn("nobody", &fleet.ConversationRef{Known: true, ID: "conv-nobody"})
-	d.noteStatusLineOptIn("plain", &fleet.ConversationRef{Known: false})
+	d.noteStatusLineOptIn([]string{nameDirID("plain")}, &fleet.ConversationRef{Known: true, ID: "conv-plain"})
+	d.noteStatusLineOptIn([]string{nameDirID("nobody")}, &fleet.ConversationRef{Known: true, ID: "conv-nobody"})
+	d.noteStatusLineOptIn([]string{nameDirID("plain")}, &fleet.ConversationRef{Known: false})
 	for _, id := range []string{"conv-plain", "conv-nobody", ""} {
 		if d.statusLineOptInFor(id) {
 			t.Errorf("conversation %q was remembered as opted in", id)
@@ -98,7 +99,7 @@ func TestStatusLine_AResumeIsNotRefusedWhereTheDriverCannotRelay(t *testing.T) {
 	if _, err := d.Create(context.Background(), testCaller, "k", fleet.SessionSpec{Name: "first", Cwd: "/work/x"}); err != nil {
 		t.Fatal(err)
 	}
-	d.noteStatusLineOptIn("first", &fleet.ConversationRef{Known: true, ID: "conv-1"})
+	d.noteStatusLineOptIn([]string{nameDirID("first")}, &fleet.ConversationRef{Known: true, ID: "conv-1"})
 
 	// The same state, a build that cannot relay: the remembered opt-in is "when you can".
 	f := twoSessions()
@@ -122,7 +123,7 @@ func TestStatusLine_ARememberedOptInExpires(t *testing.T) {
 	if _, err := d.Create(context.Background(), testCaller, "k", fleet.SessionSpec{Name: "first", Cwd: "/work/x", StatusLinePlanLimits: boolPtr(true)}); err != nil {
 		t.Fatal(err)
 	}
-	d.noteStatusLineOptIn("first", &fleet.ConversationRef{Known: true, ID: "conv-1"})
+	d.noteStatusLineOptIn([]string{nameDirID("first")}, &fleet.ConversationRef{Known: true, ID: "conv-1"})
 	late := optInDriver(t, dir, twoSessions(), false, statusLineNow.Add(statusLineOptInRetention+time.Hour))
 	if late.statusLineOptInFor("conv-1") {
 		t.Error("an opt-in past its retention was still remembered")
@@ -147,8 +148,8 @@ func TestStatusLine_AListingRemembersTheConversationOfARelayedSession(t *testing
 		fleet.SessionSpec{Name: "r", Cwd: "/work/r", StatusLinePlanLimits: boolPtr(true)}); err != nil {
 		t.Fatalf("create: %v", err)
 	}
-	f.addSession(fakeSession{name: "r", paneID: "%r", cwd: "/work/r",
-		pid: 900, created: created.Unix(), title: "2_1_220"}, idleFixtureFor("r"))
+	f.addSession(fakeSession{name: "r", paneID: "%r", cwd: "/work/r", pid: 900, created: created.Unix(),
+		title: "2_1_220", startCmd: strings.Join(agentArgv(newSessionArgv(f)), " ")}, idleFixtureFor("r"))
 	writeRecord(t, root, "/work/r", "conv-listed", "r", created.Add(time.Second))
 
 	if d.statusLineOptInFor("conv-listed") {

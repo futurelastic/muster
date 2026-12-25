@@ -63,9 +63,10 @@ type statusLineOptInFile struct {
 }
 
 // noteStatusLineOptIn records the conversation a listed session resolved to, when
-// that session was started with the relay. Called from List with the session's name
-// and the conversation just resolved.
-func (d *Driver) noteStatusLineOptIn(session string, conv *fleet.ConversationRef) {
+// that session was started with the relay. Called from List with the relay
+// directories the session's start command names (relayedDirs, muster #755) and
+// the conversation just resolved.
+func (d *Driver) noteStatusLineOptIn(dirs []string, conv *fleet.ConversationRef) {
 	if conv == nil || !conv.Known || conv.ID == "" {
 		return
 	}
@@ -73,7 +74,10 @@ func (d *Driver) noteStatusLineOptIn(session string, conv *fleet.ConversationRef
 	if why != "" {
 		return
 	}
-	if _, err := os.Stat(filepath.Join(statusLineDirFor(root, session), "settings.json")); err != nil {
+	if !slices.ContainsFunc(dirs, func(id string) bool {
+		_, err := os.Stat(filepath.Join(root, id, "settings.json"))
+		return err == nil
+	}) {
 		return
 	}
 	d.mu.Lock()
