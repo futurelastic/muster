@@ -14,6 +14,13 @@ every entry sits under the release that actually carries it.
   to do:** nothing beyond upgrading. A session that already lost them does not
   get them back.
 
+- **A failed screen read just after a restart no longer resets a session's
+  `state.since`** (muster #842): when the first read a restarted service made of
+  a session was a listing whose screen capture failed, the listing saved
+  `unknown` over the status kept on disk, so a session idle for hours read as
+  idle for no time at all. A read that captured no screen now saves nothing.
+  **What to do:** nothing.
+
 - **A renamed session keeps its private directories** (muster #755, terminal
   runtime): after a `rename`, the session's sandbox, agent-definition and
   status-line directories were removed about ten minutes later while it still
