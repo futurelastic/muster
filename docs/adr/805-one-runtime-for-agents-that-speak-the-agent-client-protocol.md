@@ -99,17 +99,20 @@ the ruling leaves to a driver of its own.
 | `List` | served | the driver's own records; no call to any agent |
 | `Subscribe` | served | frames from the driver's record as it grows; nothing is polled from the agent |
 
-**The session id is the service's — not the agent's, and not the agent's id.**
-The id a `session/new`, `session/resume` or `session/load` returns is the
-**runtime's own session id**: a separate fact, neither the session's id (the
-service mints that, fixed for the session's life — muster #870; ADR
-`870-a-session-has-a-fixed-id-made-by-the-service-and-a-separate-name`) nor the
-session's `name`. This profile has no readable substrate handle, so the name
+**The session id is fixed and is never the name; here the service adopts the
+runtime's own session id.** The id a `session/new`, `session/resume` or
+`session/load` returns is the **runtime's own session id**, which does not move on
+a rename and is already separate from the session's `name`. Because this runtime's
+sessions already have a fixed id of their own, the service **adopts it** as the
+session's id rather than mint one over it — the exception to "the service mints
+the id" (muster #870; ADR
+`870-a-session-has-a-fixed-id-made-by-the-service-and-a-separate-name`, *Each
+runtime's own id*). This profile has no readable substrate handle, so the name
 lives only in the service. `rename` is therefore served by the **service**, not
 the driver — the service changes the name it holds — and the runtime's own title
 is set where it has one. The driver's `Rename` stays `unsupported` because there
 is nothing at the substrate to rename; that does not stop the service's rename.
-The driver never reports the agent's id as the session's id or as the name.
+The driver never reports the runtime's own session id as the name.
 
 A create serves `cwd`, `name`, `marker`, `labels`, `prompt`, `model`, `effort` (where
 listed), `env`, `isolateEnvironment`, `sandbox` and `permissionMode`. It refuses

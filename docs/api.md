@@ -173,7 +173,7 @@ the same on every machine running one build.
 | `POST` | `…/{id}/keys` | Deliver one raw key to the screen (incl. `BTab`: cycles the permission mode) | `keys` ⚠️ | yes |
 | `POST` | `…/{id}/interrupt` | The equivalent of Ctrl-C | `interrupt` | yes |
 | `POST` | `…/{id}/discard` | Clear unsent composer text without sending it | `discard` | yes |
-| `POST` | `…/{id}/rename` | Change the session's name, and the runtime's own title if it keeps one | `rename` | yes |
+| `POST` | `…/{id}/rename` | Change the session's name, and the runtime's own title if it keeps one (today the id moves with it — see the section) | `rename` | yes |
 | `POST` | `…/{id}/labels` | Set or delete caller-supplied labels | `label` | yes |
 | `POST` | `…/{id}/remote-control` | Turn a running session's remote control on or off | `remote-control` ⚠️ | yes |
 | `POST` | `…/{id}/model` | Switch a running session's model, to a value the runtime advertises | `model` | yes |
@@ -2808,16 +2808,23 @@ and have a person read or clear the composer at the pane (muster#149,
 { "name": "new-name" }
 ```
 
-Changes the session's **name**, not its id — the id is made by the service at
-create and, for a session made with the fixed-id setting on, is fixed for the
-session's life (muster #870, #873,
-[ADR 870](adr/870-a-session-has-a-fixed-id-made-by-the-service-and-a-separate-name.md));
-with the setting off (the default) nothing on the wire changes and a rename still
-moves the id, as today. Announced as `session.renamed`: a fixed-id session's event
-carries the unchanging `id` and both names (so a subscriber filtering by id needs
-no re-key and one filtering by name updates from `previousName` to `name`), an
-old-shape session's carries `from`/`to` as before. A call addressed through a name
-the session used to hold is refused for `close`, `discard`, `keys` and `rename`.
+Changes the session's **name**. **As built today the resolved name *is* the id, so
+a rename moves the id too** — a subscriber filtering by id must re-key, and the
+old id can be taken again by a later session, so a client that keeps addressing
+the id it held loses the session. Carry `?startedAt=` exactly as you would for a
+delete. Announced as `session.renamed` carrying `from`/`to`, the id that changed.
+
+> **Accepted, not built.** A contract that makes the id service-minted, opaque,
+> fixed for the session's life, and separate from the name — so a rename changes
+> only the name and a subscriber that filters by id never re-keys — is recorded
+> in [ADR 870](adr/870-a-session-has-a-fixed-id-made-by-the-service-and-a-separate-name.md)
+> and built by #871–#873. Under it a session's `session.renamed` carries the
+> unchanging `id` and both names (`name`, `previousName`) instead of `from`/`to`,
+> and a call addressed through a name the session used to hold is refused for
+> `close`, `discard`, `keys`, `rename` and `interrupt` (the other verbs act). This
+> page keeps describing the build today; the sentence above changes when that
+> lands.
+
 `202`, with the name half and the title half reported separately:
 
 ```json

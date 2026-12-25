@@ -41,9 +41,11 @@ does. `rename` changes the name and nothing else.
   the multiplexer session's name, the runtime's own title — the driver moves that
   handle to match, but the name is the service's to keep; on a runtime with no
   readable handle (an agent runtime that speaks a protocol, ADR 805) the name
-  lives only in the service. The driver no longer decides the id, and the
-  runtime's own session id (an agent's `session/new` id) is a **separate fact** —
-  neither the name nor the session's id.
+  lives only in the service. The driver no longer decides the id; where a runtime
+  already addresses its sessions by a fixed id of its own (the subprocess
+  runtime), the service adopts that id rather than mint one over it, and elsewhere
+  the id is the service's (see *Each runtime's own id*). The runtime's own session
+  id is never the name.
 - The id has a fixed form: **10 characters, lower-case letters and digits,
   URL-safe** (muster #869). It is opaque — a caller must never parse it and must
   never treat it as globally unique — but it is **never given to another
@@ -143,12 +145,22 @@ nothing.
 
 ### The refusal reason for the verbs that may not act through an old name
 
-The four verbs that must not act through an old name — `close`, `discard`,
-`keys` and `rename` (#869, #871) — addressed through an **old name** are refused
+The five verbs that must not act through an old name — `close`, `discard`,
+`keys`, `rename` and `interrupt` (#869, #871) — addressed through an **old name**
+are refused
 `conflict` (409), `reason: "stale-name"`, and the message names the session's
 **id** (and its current name). Nothing is destroyed or changed. The caller
 re-addresses by the id (or the current name) and corroborates with `startedAt` as
 §5.4 requires.
+
+**The other verbs act.** `interrupt` joins the refused set because it destroys
+work in progress, and §5.4's corroboration cannot undo a killed turn. The rest — a
+`respond` to a request a session sent, setting or deleting `label`s, a switch of
+`model` or `effort`, and toggling `remote-control` — act on the session the
+address resolved to, because each carries its own guard on what it acts on: a
+`respond` a request **nonce**, a label the session it is bound to, a
+`remote-control` toggle its own nonce and a state that can be turned back off.
+None of them needs the name to be current, so none is refused for the name alone.
 
 The rule is deliberately not "the name looked current enough": it is that
 **the action rests on the session the address was resolved to, checked by §5.4's
@@ -169,6 +181,17 @@ of the live sessions the string names, newest first. The caller re-addresses by 
 specific id. Only sessions the caller may see appear in `candidates` (the rule
 above): a caller that may see none is answered the same `not_found` a string
 matching no live session gets.
+
+### Through a peer
+
+- The machine that **owns** the session resolves the address — id, current name or
+  old name — and runs every check on the session it found; a relay does no
+  resolution of its own.
+- A refusal the owner produces passes through the relay **unchanged**:
+  `Fleet-Name-Moved`, `stale-name` and `ambiguous-name` (with `candidates`) reach
+  the caller exactly as the owner sent them.
+- An **older peer** that predates this contract knows no old names, so a call
+  addressed by one is answered `not_found`, as today.
 
 ### Old names: given again, and how long they live
 
@@ -204,7 +227,7 @@ Fixed ids on the terminal runtime come behind a **setting, off by default**
 old shape — its id is the resolved name, a rename moves it, and `session.renamed`
 carries `from`/`to` — and a caller sees today's behaviour.
 
-- **Holds without the setting:** tracking earlier names and refusing the four
+- **Holds without the setting:** tracking earlier names and refusing the five
   verbs through one (#871), and `rename` being served on every runtime by the
   service (#872).
 - **Needs the setting:** a service-minted fixed id separate from the name, on the
@@ -229,12 +252,19 @@ name work as they always did; a call addressed by the fixed id answers
 `not_found`, because that build has never seen the string. Its `rename` moves the
 name and leaves the fixed id alone (it does not track it). The fixed id is
 unchanged when the machine is forward again: the service re-attaches it to the
-session at reconciliation (§12), matched by the session's `startedAt` (§5.4),
-never by a name alone. A rollback must never serve a different session under a
-fixed id or lose the mapping; that is the one thing the marker in the service's
-own state exists to protect.
+session at reconciliation (§12) by finding the session's id **in either place it
+is stored** — on the multiplexer session itself (the substrate handle the driver
+moves) and in the service's own state — never by a name alone and never by
+`startedAt`, which is §5.4's corroborating attribute for a destructive call, not an
+identity. When the two copies disagree — the substrate's handle names a session the
+service's state does not hold, or the reverse — the service treats the mapping as
+unproven and reconciles the session as `unknown` rather than serve a session under
+a fixed id it cannot confirm; when both are missing there is no session to
+re-attach, and the marker is dropped. A rollback must never serve a different
+session under a fixed id or lose the mapping; that is the one thing the marker in
+the service's own state exists to protect.
 
-## The four options this rejects
+## The options this rejects, and the one exception
 
 **The conversation id as the id.** A conversation outlives a session: resume it
 and the new session keeps the conversation id (ADR 182). So two sessions — the
@@ -245,7 +275,8 @@ thing the service recognises and refuses as an address (above).
 **The start time as the id.** Live sessions share a start time: 7 pairs on one
 fleet were measured starting in the same second. An id two live sessions can
 share cannot address one of them. `startedAt` stays what it is: §5.4's
-corroborating attribute, and the identity a rename is matched against.
+corroborating attribute for a destructive call — never an identity a session is
+found by.
 
 **A second field beside today's id.** Keeping the mutable id and adding a fixed
 one beside it gives every session **two addresses for ever**: every holder must
@@ -257,14 +288,25 @@ aspirational.
 **Each runtime's own id.** Letting each driver name its own id brings each
 runtime's own rules for what an id is, how it is made and when it changes — the
 exact per-substrate divergence this contract exists to remove. The service mints
-the id uniformly; a driver supplies only the name it can move (the substrate
-handle), and where it has none the name is the service's alone.
+the id where a runtime has none of its own; a driver supplies only the name it can
+move (the substrate handle), and where it has none the name is the service's alone.
+
+**The exception: a runtime whose sessions already have a fixed id of their own
+keeps it.** What is rejected is each driver *defining* the rules for an id, not
+using one a runtime already has. The subprocess runtime is the case in hand: its
+session is addressed by the runtime's own session id, which does not move on a
+rename and is already separate from the name, so the service adopts that id rather
+than mint a new one over it — replacing an id that never had the problem would
+churn the addresses of sessions that never moved. Such a session's
+`session.renamed` takes the **fixed form** (unchanged `id`, both names) whatever
+the setting, because that id does not move; the setting only decides whether the
+terminal runtime, which has no id of its own, mints one.
 
 ## Consequences
 
 - `SessionRef` and the session body gain `previousNames` (absent when none); the
   wire form of `session.renamed` changes as above; a new response header
-  `Fleet-Name-Moved` and two new error reasons — `stale-name` (the four verbs
+  `Fleet-Name-Moved` and two new error reasons — `stale-name` (the five verbs
   through an old name) and `ambiguous-name` (an old name fitting several live
   sessions, with `candidates`) — are added. All are additive except
   `session.renamed`'s payload, whose `from`/`to` are removed for a fixed-id
@@ -284,7 +326,7 @@ handle), and where it has none the name is the service's alone.
 ## What #871–#873 build from this
 
 - #871: tracking earlier names durably for the life of a session; resolving id →
-  current name → old name; the `stale-name` refusal for the four verbs; the
+  current name → old name; the `stale-name` refusal for the five verbs; the
   `ambiguous-name` refusal with `candidates`.
 - #872: `rename` served by the service on every runtime — the name changes even
   where there is no substrate handle to move — with the runtime's own title set

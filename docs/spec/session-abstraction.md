@@ -540,12 +540,14 @@ A session also carries **`previousNames`** — the names this open session held
 earlier, newest first, absent when there are none — so a caller that addressed it
 by a name it used to hold can see the string it used in the answer (api-http.md
 §3). The list is kept durably for the life of the session, across a restart of the
-service (muster #871). It is stated here and not in the block above because the
+service (**accepted, not built: #871**). It is stated here and not in the block
+above because the
 block is held to the shape the code has today (`spec_fields_test.go`) and the
 field is built by muster #871–#873; the contract is this paragraph and
 `docs/adr/870-a-session-has-a-fixed-id-made-by-the-service-and-a-separate-name.md`.
 
-**The id is made by the service and does not change; the `name` is a separate,
+**Accepted, not built (#873).** **The id is made by the service and does not
+change; the `name` is a separate,
 mutable handle.** At create the service mints an opaque id — 10 characters,
 lower-case letters and digits, URL-safe (muster #869) — and the `name` follows the
 rules it always did, the driver owning sanitizing and numbering (api-http.md
@@ -554,10 +556,15 @@ for the session's life**: it is the same before and after a rename, and a caller
 that holds it never has to re-key. Where a runtime has its own substrate handle —
 the multiplexer session's name, the runtime's own title — the driver moves it to
 match; where it has none (an agent runtime that speaks a protocol, ADR 805) the
-name is the service's alone. The runtime's own session id (an agent's
-`session/new` id) is a separate fact, neither the name nor the id.
+name is the service's alone. Where a runtime already addresses its sessions by a
+fixed id of its own — the subprocess runtime, whose session id does not move on a
+rename — the service **adopts that id** rather than mint one over it, and such a
+session's `session.renamed` takes the fixed form whatever the setting (§3). The
+runtime's own session id is never the name. As built today
+the resolved name *is* the id and a rename moves it.
 
-**A service-made id is never given to another session.** It is machine-scoped, so
+**Accepted, not built (#870).** **A service-made id is never given to another
+session.** It is machine-scoped, so
 a caller must never treat it as a globally unique identity, but it does not
 recur: once a session closes, its id is not handed to a new one. Only ids minted
 before this contract — which *were* the resolved name — can recur, because a name
@@ -571,7 +578,8 @@ service resolves the address to a session and runs every check on **that
 session**. The decision is muster #870
 (`docs/adr/870-a-session-has-a-fixed-id-made-by-the-service-and-a-separate-name.md`).
 
-**Fixed ids come behind a setting, off by default** (muster #873): with it off
+**Accepted, not built (#873).** **Fixed ids come behind a setting, off by
+default**: with it off
 nothing on the wire changes, and a session created with it off has the old shape —
 its id is the resolved name, a rename moves it, and `session.renamed` carries
 `from`/`to` (api-http.md §4). Tracking earlier names (muster #871) and serving
@@ -2840,12 +2848,15 @@ driver may ignore `force` (treat it as unset) before a prior call has proven
 this residue futile; forcing is a remedy for proven futility, not a shortcut
 around attempting the ordinary pass first.
 
-`rename` changes a session's **name**, not its id. On a substrate where the
+**Accepted, not built (#870 / #871 / #872 / #873).** `rename` changes a session's
+**name**, not its id. On a substrate where the
 name is what an operator sees and every command targets, the name is the
 substrate handle — but the id the service minted at create is a separate,
 opaque string (§2.2), and it does not move. A caller that holds the id keeps
 holding it across any number of renames; a caller that holds the name updates
-it from the event below.
+it from the event below. **As built today the resolved name *is* the id**, so a
+rename moves it; this paragraph is the contract those issues build, not the
+behaviour to rely on now.
 
 That is the whole of the change: the id is no longer **mutable**, and a
 service-made id is never given to another session (§2.2) — §5.4 still forbids
@@ -2859,24 +2870,30 @@ Four consequences are normative:
   than a wrong close and no less bad: it succeeds silently on a session the
   caller never meant, and leaves that session wearing a name belonging to
   somebody else's work.
-- **The service emits `session.renamed` carrying the unchanging id and both
-  names** (`id`, `name`, `previousName`; api-http.md §4). It must not reuse
+- **Accepted, not built (#871).** **The service emits `session.renamed` carrying
+  the unchanging id and both names** (`id`, `name`, `previousName`; api-http.md
+  §4). It must not reuse
   `from`/`to`: those named the id that changed, and a subscriber built before
   this contract re-keys on them, so a name in `to` would make it read the frame
   as a new session. With the id carried and unchanged, a subscriber filtering
   by id needs no re-key at all, and one filtering by name updates from
-  `previousName` to `name`.
-- **An old name is an address, not an identity.** The service resolves a
+  `previousName` to `name`. Until #871 lands the event keeps `from`/`to`.
+- **Accepted, not built (#871).** **An old name is an address, not an identity.**
+  The service resolves a
   session-addressed call by id first, then the current name, then an old name,
   and runs every check on the session it found — an old name opens nothing its
-  caller could not address by the present id. Four verbs — `close`, `discard`,
-  `keys` and `rename` — addressed through an old name are refused `conflict`,
+  caller could not address by the present id. Five verbs — `close`, `discard`,
+  `keys`, `rename` and `interrupt` — addressed through an old name are refused `conflict`,
   `reason: "stale-name"` (the message naming the session's id), and an old name
   that fits several live sessions is refused `conflict`, `reason:
   "ambiguous-name"` with the candidates: the action rests on the session the
   address resolved to, corroborated by §5.4, never on the text of the name. An
   old name lives for the open session only; after the close it resolves to
-  nothing (api-http.md §3).
+  nothing (api-http.md §3). `interrupt` is in this set because it destroys work
+  in progress; the other verbs act through an old name — a `respond`, setting or
+  deleting `label`s, a switch of `model` or `effort`, and toggling
+  `remote-control` — each carrying its own guard on what it acts on (a request
+  nonce, the session a label is bound to, a toggle that can be turned back off).
 - **A driver whose runtime keeps its own title follows the name with it**
   (muster #222; RenameAck.Title above). The two names a session carries on a
   substrate that keeps its own title — its multiplexer name and the runtime's
@@ -2889,7 +2906,7 @@ Four consequences are normative:
   title along too is what keeps that invariant true across a rename and not
   merely at birth.
 
-**`rename` is served on every runtime** (muster #872). Where the substrate has a
+**Accepted, not built (#872).** **`rename` is served on every runtime**. Where the substrate has a
 handle to move, the driver moves it; where it has none — an agent runtime that
 speaks a protocol, or one whose substrate offers no renaming — the service
 changes the name it holds and the driver's own `Rename` returns `unsupported`
@@ -3517,7 +3534,8 @@ independent attribute (working directory, start time, name). Matching an address
 alone is not identification.
 
 **The rule does not rest on a service-made id being reused.** A service-made id
-is never given to another session (§2.2, muster #870), so it is not reuse the
+is never given to another session (§2.2, **accepted, not built: #870**), so it is
+not reuse the
 rule guards against: it guards against a **stale belief**. The caller's sighting
 of the session is separated from the destroy by time and, when the session is on
 another machine, by a round trip; the session it saw may have ended in between,
@@ -3576,8 +3594,9 @@ published up to one interval late, instead of unboundedly late.
 
 Naming a session by a **name** inherits the reuse a name has — a subscription to
 a name that dies and is recreated will carry events for the new session. (A
-service-made **id** is never given to another session, §2.2, so a subscription
-that names an id does not change subject.) The name case is safe only because the
+service-made **id** is never given to another session, §2.2 — **accepted, not
+built: #870** — so a subscription that names an id does not change subject.) The
+name case is safe only because the
 discontinuity is **announced**: the subscriber sees `session.closed` then
 `session.created` and can tell. A stream that silently swapped subjects would be
 §7.3's silent gap in another costume. This was open defect D4; see Appendix A, F22.
@@ -4907,7 +4926,8 @@ connections rather than correctness.
 One consequence had to be reasoned about rather than measured: naming a session
 by a **name** inherits the reuse a name has, so a subscription can silently change
 subject when a name is taken again. (A service-made id is never given to another
-session, §2.2, so an id-named subscription does not.) It is acceptable here only
+session, §2.2 — **accepted, not built: #870** — so an id-named subscription does
+not.) It is acceptable here only
 because the stream announces the change — closed, then created — which is the same
 property §7.3 demands of reconnection. Had the stream not already been obliged to
 announce, this fix would have introduced a silent gap while closing a cost

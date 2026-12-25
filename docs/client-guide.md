@@ -959,19 +959,24 @@ and the ordinary pass deserves the chance to work first. **Do not reach for
 the conversation, the bridge, and any in-flight work along with it, and
 `force` exists specifically so that trade is no longer necessary.
 
-**`rename` changes the name, not the id.** `POST …/sessions/{id}/rename` with
-`{"name":"…"}`, and carry `?startedAt=` exactly as you would for a delete —
-renaming the wrong session does not fail loudly, it succeeds and leaves that
-session named after somebody else's work. The id is made by the service and, for
-a session made with the fixed-id setting on, is fixed for the session's life
-(muster #870, #873,
-[ADR 870](adr/870-a-session-has-a-fixed-id-made-by-the-service-and-a-separate-name.md)):
-**the id you hold is still current**; if you track the name, take the new one from
-`session.renamed` (whose `previousName` is the old one) rather than concluding
-the old name died. With the setting off — the default, where nothing on the wire
-changes — a rename still moves the id, as it does today, and the event carries
-`from`/`to`. Renaming is one of the four verbs (`close`, `discard`, `keys`,
-`rename`) refused when you address the session through a name it used to hold.
+**`rename` changes the session's name — and, as built today, its id.** `POST
+…/sessions/{id}/rename` with `{"name":"…"}`, and carry `?startedAt=` exactly as
+you would for a delete — renaming the wrong session does not fail loudly, it
+succeeds and leaves that session named after somebody else's work. The resolved
+name *is* the id today, so **the id you held is gone after a rename**: a
+subscriber filtering by id must re-key on `session.renamed`'s `to`, and the old
+id can be taken again by a later session. If you track the name, take the new one
+from `from`/`to` rather than concluding the old name died.
+
+> **Accepted, not built.** A contract that separates the id from the name — the
+> service mints the id, fixed for the session's life, so a rename changes only
+> the name — is recorded in
+> [ADR 870](adr/870-a-session-has-a-fixed-id-made-by-the-service-and-a-separate-name.md)
+> and built by #871–#873. Under it `session.renamed` carries the unchanging `id`
+> and both names (`name`, `previousName`) instead of `from`/`to`, and renaming
+> through a name the session used to hold is refused (`close`, `discard`, `keys`,
+> `rename` and `interrupt` are the five; the rest act, each carrying its own
+> check). This guide describes the build today.
 
 Read the `202` body's `title` field (muster#222) if you ever reconcile a
 session's name against anything the runtime itself reports — its own title is
@@ -981,11 +986,10 @@ not build your own reconciler that trusts the runtime's title over this API's
 name without reading this field first — that is exactly the loop muster#222
 closed.
 
-**`DELETE` should carry `?startedAt=`** from the session you read. Without
-corroboration you may destroy a *different* session than you meant: a name you
-hold can have been taken by another session, and even a service-made id — never
-given to another session — leaves your belief stale if the session ended since
-you looked. A mismatch answers `409 conflict`, which means your belief is
+**`DELETE` should carry `?startedAt=`** from the session you read. Ids are
+recyclable today — the resolved name *is* the id, so a later session can take an
+id you hold — and without corroboration you may destroy a *different* session
+than you meant. A mismatch answers `409 conflict`, which means your belief is
 stale — re-read and decide, do not retry.
 
 Send the timestamp exactly as the read returned it, URL-encoded (it contains
