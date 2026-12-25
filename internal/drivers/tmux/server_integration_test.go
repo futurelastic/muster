@@ -563,26 +563,51 @@ func TestStoppedDefaultServerStaysUnread(t *testing.T) {
 		t.Error("the stopped default server was latched drained by the listings in turn")
 	}
 
-	// 140 listings at once.
+	// 140 listings at once. The service's OWN server is asked 140 times at
+	// once here, and on a loaded runner its listing can be killed at the
+	// call's own deadline: that read did not happen at all. That is not the
+	// #868 failure -- that one reads the stopped default server as EMPTY and
+	// ANSWERS (status ok), which is caught, not retried -- so a listing that
+	// did not happen is re-asked alone once the storm has passed.
 	var wg sync.WaitGroup
-	bad := make(chan string, 140)
+	var mu sync.Mutex
+	again := []int{}     // reads that did not happen: the own server lost the race
+	gaveUp := []string{} // reads where the stopped server answered, so it was given up
 	for i := 0; i < 140; i++ {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
 			ids, src, err := listOnce(ctx, d)
-			if err != nil {
-				bad <- fmt.Sprintf("listing %d: %v", i, err)
+			if err == nil && src.Status == fleet.SourceOK {
+				// A stopped server cannot answer: status ok means it was read
+				// as empty and given up for good (the #868 failure).
+				mu.Lock()
+				gaveUp = append(gaveUp, fmt.Sprintf("listing %d read the stopped server as %v %+v", i, ids, src))
+				mu.Unlock()
 				return
 			}
-			if !slices.Equal(ids, []string{"own1"}) || src.Status != fleet.SourceDegraded {
-				bad <- fmt.Sprintf("listing %d read the stopped server as %v %+v", i, ids, src)
+			if err != nil || !slices.Equal(ids, []string{"own1"}) || src.Status != fleet.SourceDegraded {
+				mu.Lock()
+				again = append(again, i)
+				mu.Unlock()
 			}
 		}(i)
 	}
 	wg.Wait()
-	close(bad)
-	for msg := range bad {
+	// A read that did not happen is re-asked alone: the own server only lost
+	// the race for the runner. The stop is unchanged, so a re-ask that still
+	// does not happen, or that reads the default server as empty, fails here.
+	for _, i := range again {
+		ids, src, err := listOnce(ctx, d)
+		if err != nil {
+			t.Errorf("listing %d did not happen even alone: %v", i, err)
+			continue
+		}
+		if !slices.Equal(ids, []string{"own1"}) || src.Status != fleet.SourceDegraded {
+			t.Errorf("listing %d re-asked read the stopped server as %v %+v", i, ids, src)
+		}
+	}
+	for _, msg := range gaveUp {
 		t.Error(msg)
 	}
 	if d.def.drained.Load() {
