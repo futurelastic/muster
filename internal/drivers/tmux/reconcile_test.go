@@ -774,3 +774,133 @@ func TestListKeepsACreateRecordWrittenAfterItsSessionRead(t *testing.T) {
 		t.Errorf("the surviving record lost its asserted identity: %+v", rec)
 	}
 }
+
+// muster #855, the regression the first shape of this fix introduced. Judging
+// drift against the snapshot taken BEFORE the read made a rename that completed
+// mid-listing look like drift, and reassertNames renamed the session BACK to
+// its old name. The identity and marker decision must be made against the
+// records as of the END of the read, so a rename that landed in the window is
+// seen at its new name and left alone.
+func TestListDoesNotUndoARenameCompletedInFlight(t *testing.T) {
+	ctx := context.Background()
+	started := time.Unix(1785600001, 0) // beta's own created time, from twoSessions
+
+	dir := remembered(t)
+	f := twoSessions()
+	d := stateDriver(t, f, dir)
+
+	// Establish an asserted name, beta-x, on the beta run.
+	if _, err := d.List(ctx, fleet.SystemRequest(), listAll()); err != nil {
+		t.Fatal(err)
+	}
+	req := testCaller
+	req.Expect.StartedAt = &started
+	if _, err := d.Rename(ctx, req, fleet.SessionRef{Machine: "testbox", ID: "beta"}, "beta-x"); err != nil {
+		t.Fatalf("rename: %v", err)
+	}
+
+	// A rename from beta-x to beta-y completes between the listing's early
+	// snapshot and its own multiplexer read: the runtime carries beta-y, and
+	// the record moves with it.
+	base := d.run
+	var once sync.Once
+	d.run = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		if len(args) > 0 && args[0] == "list-panes" {
+			once.Do(func() {
+				f.renameSession("beta-x", "beta-y")
+				d.noteRenamed("beta-x", "beta-y", "/work/beta", "%2", started)
+			})
+		}
+		return base(ctx, name, args...)
+	}
+
+	baseline := len(f.callsSnapshot())
+	if _, err := d.List(ctx, fleet.SystemRequest(), listAll()); err != nil {
+		t.Fatal(err)
+	}
+
+	// The listing must not have put the old name back.
+	for _, c := range f.callsSnapshot()[baseline:] {
+		if len(c) > 0 && c[0] == "rename-session" {
+			t.Fatalf("a listing in flight renamed the session back to its old name — "+
+				"the rename that completed in the window was read as drift: %v", c)
+		}
+	}
+	// The record still describes the name the runtime actually carries.
+	recs := d.loadRecords()
+	if rec, ok := recs["beta-y"]; !ok || rec.Name != "beta-y" {
+		t.Errorf("the record did not follow the completed rename: %+v", recs)
+	}
+}
+
+// muster #855, the reused-name half the rework named. A listing reads the old
+// run of a name; that run ends and a Create writes a stub for the name while
+// the listing is in flight. The listing must not complete that stub from the
+// OLD run it happened to read — doing so stamps the new record with the old
+// start time, which the next listing reads as a recycled name and answers by
+// dropping the asserted name and marker.
+func TestListDoesNotStampACreateStubWithAnOldRun(t *testing.T) {
+	dir := remembered(t)
+	f := twoSessions()
+	d := stateDriver(t, f, dir)
+
+	if _, err := d.List(context.Background(), fleet.SystemRequest(), listAll()); err != nil {
+		t.Fatal(err)
+	}
+
+	entered, release := f.holdListings()
+	t.Cleanup(release)
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := d.List(context.Background(), fleet.SystemRequest(), listAll())
+		done <- err
+	}()
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the listing never reached the gate")
+	}
+
+	// The old run ends and a Create writes a stub for the same name while the
+	// listing is in flight. The listing's own read still holds the old run.
+	d.noteAssertedName("beta", "/work/beta", "beta", "💬", true, createRun{})
+
+	release()
+	if err := <-done; err != nil {
+		t.Fatalf("the held listing failed: %v", err)
+	}
+
+	// The stub must be exactly as the Create wrote it — not stamped with the
+	// old run's start time.
+	rec := d.loadRecords()["beta"]
+	if !rec.Created.IsZero() {
+		t.Fatalf("the listing stamped the Create's stub with the old run's start time %s: %+v", rec.Created, rec)
+	}
+	if rec.Name != "beta" || rec.publishedMarker() != "💬" {
+		t.Errorf("the stub lost the identity the Create asserted: %+v", rec)
+	}
+
+	// The Create's own run is now what is live. The next listing, which sees
+	// the stub in its own "before", completes it from the NEW run and keeps
+	// the asserted name and marker.
+	f.dropSession("beta")
+	f.addSession(fakeSession{name: "beta", paneID: "%3", cwd: "/work/beta",
+		pid: 300, created: 1785760000, title: "2_1_220"}, idleFixtureFor("beta"))
+
+	col, err := d.List(context.Background(), fleet.SystemRequest(), listAll())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec = d.loadRecords()["beta"]
+	if rec.Name != "beta" || rec.publishedMarker() != "💬" {
+		t.Fatalf("the next listing dropped the identity the Create asserted: %+v", rec)
+	}
+	s, ok := sessionByID(col, "beta")
+	if !ok {
+		t.Fatalf("the created session is missing from the read: %v", idsOf(col))
+	}
+	if s.Marker != "💬" {
+		t.Errorf("the created session lost its marker: got %q, want 💬", s.Marker)
+	}
+}

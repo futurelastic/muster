@@ -395,14 +395,31 @@ func (d *Driver) saveRecords(recs map[string]sessionRecord) {
 	_ = d.store.Save(sessionsFileName, sessionsFile{Sessions: recs})
 }
 
+// stubStoodBefore reports whether the stub currently under name is the very
+// one that was already in before — same asserted name, same assertion instant
+// — rather than a fresh stub a Create wrote while this listing was in flight.
+// Only a stub that stood before the read may be completed from a row: a stub
+// written mid-listing names a DIFFERENT run than the row this read matched,
+// and stamping it with that row's start time is the recycled-name corruption
+// muster #855 is about. See noteSessionSet's own case.
+func stubStoodBefore(before map[string]sessionRecord, name string, rec sessionRecord) bool {
+	prior, ok := before[name]
+	if !ok || !prior.Created.IsZero() {
+		return false
+	}
+	return prior.Name == rec.Name && prior.NameAssertedAt.Equal(rec.NameAssertedAt)
+}
+
 // noteSessionSet records the live set when it CHANGES, so reconciliation has
 // something to compare against without turning every read into a write.
 //
 // before is the caller's own snapshot, taken BEFORE it enumerated the runtime
-// (List loads it once, for this and for identityDrift both — muster #96/#97,
-// #855). partial says the default server was not listed (muster #857): a record
-// absent from rows is kept unless its session is known to be on the service's
-// own.
+// (muster #855) — the records that existed when the read began, not the ones
+// the rest of the listing judges against (List reloads those after the
+// enumeration, so a rename mid-read is seen at its new name — muster
+// #96/#97). partial says the default server was not listed (muster #857): a
+// record absent from rows is kept unless its session is known to be on the
+// service's own.
 //
 // muster #855: the store is read again INSIDE the lock, and that current set is
 // what the save is built from, so a record another writer — a Create, a Rename,
@@ -438,7 +455,7 @@ func (d *Driver) noteSessionSet(rows []paneRow, before map[string]sessionRecord,
 		listed[r.session] = true
 		rec, had := current[r.session]
 		switch {
-		case had && rec.Created.IsZero():
+		case had && rec.Created.IsZero() && stubStoodBefore(before, r.session, rec):
 			// A stub a Create wrote before this session was ever
 			// enumerated (muster #96/#97: Name/Marker/MarkerApplied
 			// were already known then; Created/Pane were not). Fill in
@@ -448,6 +465,16 @@ func (d *Driver) noteSessionSet(rows []paneRow, before map[string]sessionRecord,
 			rec.Cwd = r.cwd
 			rec.Pane = r.paneID
 			changed = true
+		case had && rec.Created.IsZero():
+			// A stub a Create wrote WHILE this listing was in flight
+			// (muster #855). The row matched here is a different run under
+			// the same name — the old occupant this listing actually read —
+			// so filling the stub from it would stamp the new record with
+			// the OLD run's start time. The next listing would then read
+			// that as a recycled name and drop the asserted name and marker
+			// the Create had just written. Leave the stub exactly as Create
+			// wrote it; the next listing, which sees it in its own `before`,
+			// completes it from the new run.
 		case had && rec.Created.Equal(r.created):
 			// Same id, same start time: this is the session we remembered.
 			if rec.Pane != r.paneID {

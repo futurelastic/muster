@@ -2612,23 +2612,22 @@ func (d *Driver) list(ctx context.Context, req fleet.Request, filter driver.List
 	// that saw it true never writes.
 	holding := d.reconciling.Load()
 
-	// Loaded once and shared by noteSessionSet and identityDrift both
-	// (muster #96/#97), rather than reading the store twice per
-	// listing. Nil when unconfigured — every reader downstream already
+	// muster #855: the records that existed when this read BEGAN, taken
+	// BEFORE the enumeration below. This is the listing's "before", and
+	// noteSessionSet uses it alone to tell a record this read could have
+	// seen from one a Create wrote while the read was in flight — the latter
+	// must not be saved over. Nil when unconfigured; every reader downstream
 	// treats a nil/empty map as "nothing asserted", the same honest default
 	// every other durable record in this driver uses.
 	//
-	// muster #855: taken BEFORE the enumeration below, deliberately. This
-	// snapshot is the listing's "before" — the records that existed when its read
-	// began. A Create that writes a record while this listing is in flight is not
-	// in it, so noteSessionSet can tell that record apart from one this listing's
-	// read positively showed gone, and must not save over it. Loading after the
-	// enumeration (as this once did) made the snapshot already contain the
-	// Create's write, and noteSessionSet — which then kept only the rows it was
-	// handed — dropped it.
-	var priorRecords map[string]sessionRecord
+	// Deliberately NOT the snapshot the rest of this listing judges against:
+	// a rename that completes between this load and the enumeration's own
+	// read would still be the OLD name here, which identityDrift would read
+	// as drift and reassertNames would put back. priorRecords is loaded
+	// again after the enumeration for exactly that reason (muster #96/#97).
+	var before map[string]sessionRecord
 	if d.store != nil {
-		priorRecords = d.loadRecords()
+		before = d.loadRecords()
 	}
 
 	rows, captures, err := d.enumerateScreensReusing(ctx, driver.PassList, want)
@@ -2707,6 +2706,19 @@ func (d *Driver) list(ctx context.Context, req fleet.Request, filter driver.List
 		}
 	}
 
+	// muster #855: the records as of the END of this read, judged against
+	// below. Loaded AFTER the enumeration so a rename that completed while
+	// this listing was in flight is seen at its new name — judging against
+	// the `before` snapshot above made that rename look like drift and had
+	// reassertNames rename it back. `before` remains noteSessionSet's input
+	// (it alone can tell a Create's mid-read write from a record this read
+	// could have seen); this later load is
+	// identityDrift/identityAssertionFor/markerFor's.
+	priorRecords := before
+	if d.store != nil {
+		priorRecords = d.loadRecords()
+	}
+
 	drift := identityDrift(rows, priorRecords)
 	driftBySession := make(map[string]nameDrift, len(drift))
 	for _, nd := range drift {
@@ -2721,7 +2733,7 @@ func (d *Driver) list(ctx context.Context, req fleet.Request, filter driver.List
 	assertedByRun := indexByPaneCreated(priorRecords)
 
 	if !holding {
-		d.noteSessionSet(rows, priorRecords, unread != nil)
+		d.noteSessionSet(rows, before, unread != nil)
 	}
 	driver.NotePhase(ctx, "list.records", phase)
 
