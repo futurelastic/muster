@@ -137,7 +137,7 @@ func TestRevive_NeedsTheCreateGrant(t *testing.T) {
 	d := newReviveDriver()
 	srv := rcServer(t, d, Config{Principals: []Principal{
 		{Name: "no-create", Token: "tok-other", Grants: grantsWithout(GrantCreate)},
-		{Name: "creator", Token: "tok-create", Grants: []Grant{GrantRead, GrantCreate}},
+		{Name: "creator", Token: "tok-create", Grants: []Grant{GrantRead, GrantCreate, GrantSend}},
 	}})
 
 	code, raw := reviveRequest(t, srv, "tok-other", "testbox", `{"env":{"A":"b"}}`)
@@ -218,21 +218,6 @@ func TestRevive_ReservedEnvIsRefusedBeforeTheDriver(t *testing.T) {
 	}
 }
 
-// A session created in the permission-bypass posture is started only for a caller who
-// may send; the service says which, and the driver enforces it.
-func TestRevive_MayBypassFollowsTheSendGrant(t *testing.T) {
-	d := newReviveDriver()
-	srv := rcServer(t, d, Config{Principals: []Principal{
-		{Name: "create-only", Token: "tok-c", Grants: []Grant{GrantRead, GrantCreate}},
-		{Name: "create-send", Token: "tok-cs", Grants: []Grant{GrantRead, GrantCreate, GrantSend}},
-	}})
-	reviveRequest(t, srv, "tok-c", "testbox", `{"env":{"A":"b"}}`)
-	reviveRequest(t, srv, "tok-cs", "testbox", `{"env":{"A":"b"}}`)
-	if len(d.calls) != 2 || d.calls[0].MayBypass || !d.calls[1].MayBypass {
-		t.Fatalf("MayBypass per call = %+v; want false for create-only, true with send", d.calls)
-	}
-}
-
 // A revive for a session on a peer needs the relay grant, as every relayed mutation
 // does; the create grant is the PEER's to check against its own table.
 func TestRevive_ATargetOnAPeerNeedsRelay(t *testing.T) {
@@ -256,7 +241,7 @@ func TestRevive_NoValueReachesTheAuditLineOrTheAnswer(t *testing.T) {
 	logs := captureCredLog(t)
 	d := newReviveDriver()
 	srv := rcServer(t, d, Config{Principals: []Principal{
-		{Name: "creator", Token: "tok-c", Grants: []Grant{GrantRead, GrantCreate}},
+		{Name: "creator", Token: "tok-c", Grants: []Grant{GrantRead, GrantCreate, GrantSend}},
 	}})
 
 	var answers []string

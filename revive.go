@@ -11,8 +11,9 @@ package fleet
 // Revive is the caller giving the environment back. The service keeps no secret to
 // do it with and persists nothing; the request carries the same `env` a create takes
 // and the driver relaunches the session's own server on the directory it already
-// holds. The verb is a create-grant act, because it starts a process with
-// caller-supplied environment on this machine, which is what the create grant means.
+// holds. The verb takes the `create` grant, because it starts a process on this
+// machine, and `send` beside it, because it hands that process the caller's
+// environment (muster #858).
 
 // ReasonNotRevivable marks the conflict (409, non-retryable) a revive returns when
 // the session is not one a revive can bring back: it is already running, or it is

@@ -23,7 +23,7 @@ open.
 with its own credential and its own list of grants: `read`, `create`, `send`,
 `interrupt`, `close`, `rename`, `discard`, `keys`, `label`, `remote-control`, `model`, `effort`, `relay`,
 `push-list`, `debug`, `record`, `credentials`. (`create` also gates `…/revive`: it starts a process with
-caller-supplied environment, and a bypass or `auto` session needs `send` as well. A paced relaunch needs
+caller-supplied environment, which needs `send` as well, as a create with `env` does. A paced relaunch needs
 `close`, `create` and `send` together.)
 Every grant defaults to denied. ⚠️ `record` reads a session's **whole record**, and
 nothing implies it — see `GET …/record` below. ⚠️ `keys` is the one that can **escalate** a session (it delivers
@@ -35,7 +35,19 @@ and relaying mutations to a peer.
 **Relaying.** A mutation aimed at a machine other than the one you are talking
 to requires the `relay` grant on the service you called *and* the verb grant on
 the machine that actually performs it. Those are two separate refusals and you
-will meet them one at a time.
+will meet them one at a time. The two grants belong to two different names. The
+service you called checks **your** `relay` grant and none of your others. The
+machine that performs the change checks what it grants **the relaying
+machine**, which authenticates there as itself and names you for the audit trail
+only. (Where the two machines share one token, yours is forwarded instead.)
+
+> ⚠️ **`relay` is as strong as the most any peer grants this machine.** A caller
+> holding `relay` alone can create a session with every field on a peer that
+> gives the relaying machine `create` and `send` (some fields also need `read`
+> there, to ask the peer whether it supports them). To narrow that, narrow what
+> each peer grants the relaying machine; this narrows every caller that comes
+> through it alike. To keep one caller off the peers altogether, do not give it
+> `relay`. ([ADR 860](adr/860-a-relayed-call-is-judged-by-what-the-peer-grants-the-relaying-machine.md).)
 
 > **What `read` now exposes (muster #276).** `read` is the weakest grant and the
 > one most principals hold, and two things reachable with it are not ordinary
@@ -146,7 +158,7 @@ the same on every machine running one build.
 | `GET` | `/v1/sessions/closed` | Sessions that ended within the retention window | — ⚠️ | `scope` |
 | `GET` | `/v1/sessions/watch` | Long-poll the event feed | — ⚠️ | `scope` |
 | `GET` | `/v1/events` | Same feed as SSE | — ⚠️ | `scope` |
-| `POST` | `/v1/machines/{machine}/sessions` | Start a session | `create` | yes |
+| `POST` | `/v1/machines/{machine}/sessions` | Start a session | `create` (and `send` for `env` and the other fields its section lists) | yes |
 | `GET` | `/v1/machines/{machine}/sessions/{id}` | Read one session | — ⚠️ | yes |
 | `GET` | `…/{id}/environment` | What environment the process actually got | — ⚠️ | yes |
 | `GET` | `…/{id}/turns` | What the session's agent wrote — assistant turns only | `send` | yes |
@@ -166,7 +178,7 @@ the same on every machine running one build.
 | `POST` | `…/{id}/remote-control` | Turn a running session's remote control on or off | `remote-control` ⚠️ | yes |
 | `POST` | `…/{id}/model` | Switch a running session's model, to a value the runtime advertises | `model` | yes |
 | `POST` | `…/{id}/effort` | Switch a running session's effort level, to a value the runtime advertises | `effort` | yes |
-| `POST` | `…/{id}/revive` | Bring a session a restart left `unknown` back, handing over the environment it was created with | `create` (and `send` for a bypass or `auto` session) ⚠️ | yes |
+| `POST` | `…/{id}/revive` | Bring a session a restart left `unknown` back, handing over the environment it was created with | `create` and `send` ⚠️ | yes |
 | `DELETE` | `/v1/machines/{machine}/sessions/{id}` | Destroy the session | `close` | yes |
 | `POST` · `GET` · `DELETE` | `/v1/runtimes/{runtime}/relaunch` · `…/relaunch/{id}` | Close and resume every session of a runtime, a few at a time · read the run · cancel what is not closed yet | `close` + `create` + `send` · `read` · `close` | this machine only |
 | `GET` | `/v1/machine-list` | The owner-signed machine list this machine has in force, byte for byte | `read` | this machine only |
@@ -1506,8 +1518,8 @@ machine the list also names still keeps that grant in `prefer` and `only` when t
 key is the same (muster #502; `docs/machine-list.md`). Without a principal table a
 valid token is the credential, exactly as for `turns`. For a peer target it does
 **not** also require `relay`; the machine that owns the session applies its own
-table to the asserted caller, so a read relayed through machine A needs `record`
-on A's principal **and** on the owner, for the principal A relays as.
+table to the relaying machine, so a read relayed through machine A needs `record`
+for the caller on A **and**, on the owner, for the principal A authenticates as.
 
 **The switch.** `"refuseRecordReads": true` in the config file refuses the route
 wholesale on that machine, read at start: every call — local, peer target or
@@ -1657,10 +1669,17 @@ only to a create whose `agentSpec.plugins` names a plugin the machine's operator
 configured, at least one of them with a `tool.execute.before` hook; a create
 without one is refused `unsupported`.
 
-`201` with the session. Five fields — `trustCwd`, `consents`, `permissionMode`,
+`201` with the session. Six fields — `env`, `trustCwd`, `consents`, `permissionMode`,
 `mcpConfig`, `settings` — additionally require the `send` grant on top of `create`, because
 each one hands the new session authority its creator would otherwise have to
-grant interactively.
+grant interactively. An `unattended` `posture` and an `agentSpec.access` that lets the
+session act without asking need it too. The refusal names the field.
+
+**`env`** (#858) needs `send` whenever it names at least one variable, whatever the
+variable: the environment the agent is started with can do as much as any field
+above. An absent, `null` or empty `env` needs nothing more than `create`. On a
+relayed create the machine that will own the session judges it, by the grants it
+gives the relaying machine, as it does `settings`.
 
 **A create's `prompt` may carry a signed human proof** (muster #743). The
 `Fleet-Human-Proof` header (*Signed human proof*, above) is judged for the
@@ -2963,11 +2982,10 @@ each one with the values it already holds.
   program is missing. A peer built before the route answers the same way, never `404`.
 - **`504` `unreachable`, retryable** when the runtime could not be started now or time ran out.
   Nothing changed; the session is as the restart left it, and asking again is right.
-- **Grant: `create`** — it starts a process on this machine with caller-supplied environment,
-  which is what the create grant means. A session created in the permission-bypass posture is
-  started only for a caller who also holds **`send`**, the pairing a create asking for that
-  posture has. A call to a peer additionally needs `relay`, and the peer applies its own `create`
-  and `send` to your credential.
+- **Grants: `create` and `send`** — it starts a process on this machine, which is what the create
+  grant means, and hands it your environment, which takes `send` as a create's `env` does (#858).
+  A revive always carries `env`, so it always needs both. A call to a peer additionally needs
+  `relay`, and the peer applies its own `create` and `send`.
 
 ### `POST /v1/runtimes/{runtime}/relaunch` (and `GET` / `DELETE …/relaunch/{id}`) (#714)
 

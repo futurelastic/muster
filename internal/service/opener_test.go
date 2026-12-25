@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -720,7 +721,13 @@ func TestRevive_AnEndedSessionAnswersWithItsFields(t *testing.T) {
 	if err := svc.RegisterLocalDriver("fake", d); err != nil {
 		t.Fatal(err)
 	}
-	srv := httptest.NewServer(NewMux(svc, Config{AllowLocalMutations: true, Principals: openerPrincipals}))
+	// A revive carries `env`, which takes `send` beside `create` (muster #858).
+	var ps []Principal
+	for _, p := range openerPrincipals {
+		p.Grants = append(slices.Clone(p.Grants), GrantSend)
+		ps = append(ps, p)
+	}
+	srv := httptest.NewServer(NewMux(svc, Config{AllowLocalMutations: true, Principals: ps}))
 	t.Cleanup(srv.Close)
 	call := func(method, path string, body any, h map[string]string) (int, []byte) {
 		t.Helper()

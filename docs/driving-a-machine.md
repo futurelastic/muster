@@ -99,7 +99,8 @@ answer is refused rather than applied to a different question.
 | Forward writes to a peer | `FLEET_ALLOW_RELAY=1` | — |
 
 With a principal table those two booleans become per-identity grants: the caller
-needs `relay` on machine-a, and the verb grant (`send`) is checked on machine-b.
+needs `relay` on machine-a, and machine-b checks the verb grant (`send`) against
+what it grants machine-a, not the caller.
 They are separate refusals and you meet them one at a time. Both default to
 denied, on a fresh deployment as much as an established one.
 

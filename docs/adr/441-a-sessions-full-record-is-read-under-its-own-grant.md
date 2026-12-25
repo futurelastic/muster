@@ -59,8 +59,8 @@ not a wider `turns`: `turns` keeps its shape, its boundary and its grant.
   peer target it does not also require
   `relay` (the ruling of [#81](81-relay-grant-not-required-for-reads.md): reaching
   is not changing); the machine that owns the session applies its own table to the
-  asserted caller. A read relayed through machine A therefore needs `record` on
-  A's principal and, on the owner, on the principal A relays as.
+  relaying machine. A read relayed through machine A therefore needs `record` for
+  the caller on A and, on the owner, for the principal A authenticates as.
 - **The shape is versioned by `format`** (1). One message is
   `{at, kind, role, text?, tool?, parent?, model?, media?, truncated?}`:
   `kind` is one of `text`, `reasoning`, `tool`, `image`, `summary`, `system`;

@@ -476,10 +476,10 @@ func grantForVerb(r *http.Request) Grant {
 	case r.Method == http.MethodPost && strings.HasSuffix(path, "/effort"):
 		return GrantEffort
 	case r.Method == http.MethodPost && strings.HasSuffix(path, "/revive"):
-		// Starts a process on this machine with caller-supplied environment, which is
-		// what the create grant means: a revive is a create of the same session,
-		// handed its environment again (muster #427). Not a read, which is what an
-		// unlisted route would be.
+		// Starts a process on this machine, which is what the create grant means: a
+		// revive is a create of the same session, handed its environment again
+		// (muster #427). The environment takes `send` on top, which handleRevive
+		// checks (muster #858). Not a read, which is what an unlisted route would be.
 		return GrantCreate
 	case r.Method == http.MethodPut && path == "/v1/machine-list":
 		// Not routed through mutating() (it would let any caller in when the

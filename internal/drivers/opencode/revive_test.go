@@ -564,7 +564,8 @@ func TestRevive_CapabilityIsDeclaredWithAStateDirectoryAndIsolation(t *testing.T
 // The issue's oracle over the wire: a real service in front of the real driver. A
 // session created with caller env, a restart, `unknown` on a read, then
 // POST …/revive with the env — idle, `conversation.known`, the same id, its turns
-// readable. Without env, or for a principal without the create grant, refused.
+// readable. Without env, or for a principal without the create or the send grant,
+// refused.
 func TestRevive_OverHTTPBringsTheSessionBackAndRefusesWithoutEnvOrGrant(t *testing.T) {
 	state := t.TempDir()
 	env := map[string]string{"MODEL_KEY": reviveSecret}
@@ -575,8 +576,9 @@ func TestRevive_OverHTTPBringsTheSessionBackAndRefusesWithoutEnvOrGrant(t *testi
 		t.Fatal(err)
 	}
 	srv := httptest.NewServer(service.NewMux(svc, service.Config{Principals: []service.Principal{
-		{Name: "creator", Token: "tok-create", Grants: []service.Grant{service.GrantRead, service.GrantCreate}},
+		{Name: "creator", Token: "tok-create", Grants: []service.Grant{service.GrantRead, service.GrantCreate, service.GrantSend}},
 		{Name: "sender", Token: "tok-send", Grants: []service.Grant{service.GrantRead, service.GrantSend}},
+		{Name: "create-only", Token: "tok-only", Grants: []service.Grant{service.GrantRead, service.GrantCreate}},
 	}}))
 	t.Cleanup(srv.Close)
 
@@ -606,6 +608,9 @@ func TestRevive_OverHTTPBringsTheSessionBackAndRefusesWithoutEnvOrGrant(t *testi
 	}
 	if code, raw := do("POST", one+"/revive", "tok-send", `{"env":{"MODEL_KEY":"`+reviveSecret+`"}}`); code != http.StatusUnauthorized || !strings.Contains(raw, "create grant") {
 		t.Fatalf("revive without the create grant: %d %s; want 401 naming it", code, raw)
+	}
+	if code, raw := do("POST", one+"/revive", "tok-only", `{"env":{"MODEL_KEY":"`+reviveSecret+`"}}`); code != http.StatusUnauthorized || !strings.Contains(raw, "send grant, which env requires") {
+		t.Fatalf("revive without the send grant: %d %s; want 401 naming env and the grant", code, raw)
 	}
 	if k, _ := d2.wasSeen(sess.ID); k.srv != nil {
 		t.Fatal("a refused revive started a server")
