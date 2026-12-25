@@ -824,8 +824,9 @@ func (s *Service) finishHold(h holdRecord, state string, outcome fleet.Outcome, 
 	s.inputAudit.finish(id, string(outcome))
 	s.publishHold(h, fleet.EventDeliveryReleased, state, outcome, reason)
 	// muster #750: a person's held message clears the sessions' count when it
-	// reaches them. It was never counted itself (serveSend), and a release
-	// that ended `unknown` reached nothing, so it does not clear.
+	// reaches them. It was never counted itself (serveSend). An `unknown`
+	// release clears too, because the text may have reached the session; only a
+	// release that delivered nothing (ended, stalled, refused) leaves the count.
 	if h.ByPerson && h.Turn != turnNext &&
 		((outcome.Accepted() && outcome != fleet.OutcomeDeferred) || outcome == fleet.OutcomeUnknown) {
 		s.clearMessageLimit(h.Runtime, h.Session)

@@ -134,30 +134,46 @@ func TestTurnLimit_APersonsMessageGoesAtOnceAndClears(t *testing.T) {
 	}
 }
 
+// The count is keyed by the session's credential handle when it has one, and by
+// its runtime and id otherwise (turnlimit.go keyLocked). Both keys must survive
+// a restart and a rename (muster #750).
 func TestTurnLimit_SurvivesARestartAndARename(t *testing.T) {
-	one, _ := boundRig(t)
-	alice := one.join(t, "alice")
-	one.join(t, "bob")
-	overTheBound(t, one, alice)
+	for _, withHandle := range []bool{true, false} {
+		name := "with a credential handle"
+		if !withHandle {
+			name = "without a handle"
+		}
+		t.Run(name, func(t *testing.T) {
+			one, _ := boundRig(t)
+			alice := one.join(t, "alice")
+			if withHandle {
+				one.join(t, "bob")
+			} else {
+				// bob is in the runtime with no credential of its own.
+				one.d.put("bob")
+			}
+			overTheBound(t, one, alice)
 
-	one.restart(t)
-	one.svc.SetSessionMessagesPerHour(testMessageBound)
-	// The open occurrence came back with the count, so this does not announce
-	// the same occurrence again.
-	if got := one.send(t, alice, one, "bob", "after restart"); got.Outcome != fleet.OutcomeDeferred || !got.Limited {
-		t.Fatalf("the bound did not survive the restart: %+v", got)
-	}
-	if evs := sessionLimitedEvents(one.svc); len(evs) != 0 {
-		t.Errorf("a restart sent %d more session.limited events", len(evs))
-	}
+			one.restart(t)
+			one.svc.SetSessionMessagesPerHour(testMessageBound)
+			// The open occurrence came back with the count, so this does not
+			// announce the same occurrence again.
+			if got := one.send(t, alice, one, "bob", "after restart"); got.Outcome != fleet.OutcomeDeferred || !got.Limited {
+				t.Fatalf("the bound did not survive the restart: %+v", got)
+			}
+			if evs := sessionLimitedEvents(one.svc); len(evs) != 0 {
+				t.Errorf("a restart sent %d more session.limited events", len(evs))
+			}
 
-	one.rename(t, "bob", "robert")
-	state := sessionOf(t, one, "robert")
-	if state.State.MessageLimit == nil {
-		t.Fatal("the count did not follow the rename")
-	}
-	if got := one.send(t, alice, one, "robert", "after rename"); got.Outcome != fleet.OutcomeDeferred || !got.Limited {
-		t.Fatalf("the bound did not follow the rename: %+v", got)
+			one.rename(t, "bob", "robert")
+			state := sessionOf(t, one, "robert")
+			if state.State.MessageLimit == nil {
+				t.Fatal("the count did not follow the rename")
+			}
+			if got := one.send(t, alice, one, "robert", "after rename"); got.Outcome != fleet.OutcomeDeferred || !got.Limited {
+				t.Fatalf("the bound did not follow the rename: %+v", got)
+			}
+		})
 	}
 }
 
@@ -184,29 +200,149 @@ func TestTurnLimit_OffCountsAndHoldsNothing(t *testing.T) {
 	}
 }
 
+// The causes in the plan's §3: a message over the bound that cannot be kept is
+// refused with the bound and the cause, it never claims the message waits, and
+// nothing reaches the driver or the waiting queue (muster #750).
 func TestTurnLimit_WhatCannotBeKeptIsRefusedAndSaysWhy(t *testing.T) {
-	one, _ := chatPair(t, false) // no next-turn capability
-	one.svc.SetSessionMessagesPerHour(1)
-	alice := one.join(t, "alice")
-	one.join(t, "bob")
+	// assertRefused checks a refusal names the bound and the cause, and never
+	// says the message waits.
+	assertRefused := func(t *testing.T, outcome fleet.Outcome, limited bool, holdID, reason, cause string) {
+		t.Helper()
+		if outcome != fleet.OutcomeRefused || limited || holdID != "" {
+			t.Fatalf("a message that cannot be kept = %s limited=%v hold=%q, want a plain refusal", outcome, limited, holdID)
+		}
+		if !strings.Contains(reason, "limited to 1 message") {
+			t.Errorf("reason = %q, want the bound", reason)
+		}
+		if !strings.Contains(reason, cause) {
+			t.Errorf("reason = %q, want the cause %q", reason, cause)
+		}
+		if strings.Contains(reason, "this one waits for its next turn") {
+			t.Errorf("a refusal says the message waits: %q", reason)
+		}
+	}
+	// refuse checks a send from a session was refused for the given cause.
+	refuse := func(t *testing.T, got toolAnswer, cause string) {
+		t.Helper()
+		if got.isError {
+			t.Fatalf("the send errored: %+v", got)
+		}
+		assertRefused(t, got.Outcome, got.Limited, got.HoldID, got.Reason, cause)
+	}
+	// fill sends one message, taking the hour's only place.
+	fill := func(t *testing.T, one *chatMachine, alice string) int {
+		t.Helper()
+		one.svc.SetSessionMessagesPerHour(1)
+		if got := one.send(t, alice, one, "bob", "first"); got.isError || got.Outcome == fleet.OutcomeRefused {
+			t.Fatalf("the first message = %+v", got)
+		}
+		return len(one.d.got("bob"))
+	}
 
-	if got := one.send(t, alice, one, "bob", "first"); got.isError || got.Outcome == fleet.OutcomeRefused {
-		t.Fatalf("the first message = %+v", got)
-	}
-	before := len(one.d.got("bob"))
-	got := one.send(t, alice, one, "bob", "over")
-	if got.isError || got.Outcome != fleet.OutcomeRefused || got.Limited {
-		t.Fatalf("a message that cannot be kept = %+v, want a plain refusal", got)
-	}
-	if !strings.Contains(got.Reason, "limited to 1 message") || !strings.Contains(got.Reason, "not supported") {
-		t.Errorf("reason = %q, want the bound and the cause", got.Reason)
-	}
-	if n := len(one.d.got("bob")); n != before {
-		t.Errorf("a refused message reached the driver: %d, want %d", n, before)
-	}
-	if evs := sessionLimitedEvents(one.svc); len(evs) != 0 {
-		t.Errorf("a message that was not kept opened %d occurrences", len(evs))
-	}
+	t.Run("a runtime that cannot keep it", func(t *testing.T) {
+		one, _ := chatPair(t, false) // no next-turn capability
+		alice := one.join(t, "alice")
+		one.join(t, "bob")
+		before := fill(t, one, alice)
+		refuse(t, one.send(t, alice, one, "bob", "over"), "not supported")
+		if n := len(one.d.got("bob")); n != before {
+			t.Errorf("a refused message reached the driver: %d, want %d", n, before)
+		}
+		if q := len(one.svc.waiting.queueOf("bob")); q != 0 {
+			t.Errorf("a refused message was queued: %d waiting", q)
+		}
+		if evs := sessionLimitedEvents(one.svc); len(evs) != 0 {
+			t.Errorf("a message that was not kept opened %d occurrences", len(evs))
+		}
+	})
+
+	t.Run("the runtime's own refusal", func(t *testing.T) {
+		one, _ := boundRig(t)
+		alice := one.join(t, "alice")
+		one.join(t, "bob")
+		before := fill(t, one, alice)
+		one.d.turns.set(func() { one.d.turns.refusal = "the session is still starting; it has no turn yet" })
+		refuse(t, one.send(t, alice, one, "bob", "over"), "still starting")
+		if n := len(one.d.got("bob")); n != before {
+			t.Errorf("a refused message reached the driver: %d, want %d", n, before)
+		}
+		if q := len(one.svc.waiting.queueOf("bob")); q != 0 {
+			t.Errorf("a refused message was queued: %d waiting", q)
+		}
+	})
+
+	t.Run("text over the runtime's size", func(t *testing.T) {
+		one, _ := boundRig(t)
+		alice := one.join(t, "alice")
+		one.join(t, "bob")
+		before := fill(t, one, alice)
+		one.d.turns.set(func() { one.d.turns.max = 5 })
+		refuse(t, one.send(t, alice, one, "bob", "over"), "at most 5 characters")
+		if n := len(one.d.got("bob")); n != before {
+			t.Errorf("a refused message reached the driver: %d, want %d", n, before)
+		}
+		if q := len(one.svc.waiting.queueOf("bob")); q != 0 {
+			t.Errorf("a refused message was queued: %d waiting", q)
+		}
+	})
+
+	t.Run("a full queue", func(t *testing.T) {
+		one, _ := boundRig(t)
+		alice := one.join(t, "alice")
+		one.join(t, "bob")
+		before := fill(t, one, alice)
+		// Fill alice's share of what may wait for bob; a limited message then
+		// has no place in the queue.
+		for i := 0; i < waitingMaxShare; i++ {
+			if r := one.waitFor(t, alice, one, "bob", fmt.Sprintf("filler %d", i)); r.Outcome != fleet.OutcomeDeferred || r.Limited {
+				t.Fatalf("filler %d = %+v", i, r)
+			}
+		}
+		refuse(t, one.send(t, alice, one, "bob", "over"), "the most")
+		if n := len(one.d.got("bob")); n != before {
+			t.Errorf("a refused message reached the driver: %d, want %d", n, before)
+		}
+		if q := len(one.svc.waiting.queueOf("bob")); q != waitingMaxShare {
+			t.Errorf("the refused message joined the queue: %d waiting, want %d", q, waitingMaxShare)
+		}
+	})
+
+	t.Run("bound to the composer", func(t *testing.T) {
+		one, _ := boundRig(t)
+		alice := one.join(t, "alice")
+		one.join(t, "bob")
+		before := fill(t, one, alice)
+		// A resume, a replace or an expect digest is bound to the composer as
+		// it is right now, so the bound refuses it rather than keeping it.
+		for _, f := range []struct {
+			field, want string
+			value       any
+		}{
+			{"resumeIfStranded", "resumeIfStranded", true},
+			{"replaceIfStranded", "replaceIfStranded", true},
+			{"expect", "expect", "0123456789abcdef"},
+		} {
+			body := map[string]any{"text": "bound to the composer " + f.field, "submit": true, f.field: f.value}
+			code, raw := labelCall(t, http.MethodPost, one.srv.URL+"/v1/machines/one/sessions/bob/input", alice, body, nil)
+			if code != http.StatusOK {
+				t.Fatalf("%s = %d %s", f.field, code, raw)
+			}
+			var got fleet.DeliveryReceipt
+			if err := json.Unmarshal(raw, &got); err != nil {
+				t.Fatalf("%s: %v in %s", f.field, err, raw)
+			}
+			assertRefused(t, got.Outcome, got.Limited, got.HoldID, got.Reason, f.want)
+		}
+		if n := len(one.d.got("bob")); n != before {
+			t.Errorf("a composer-bound message reached the driver: %d, want %d", n, before)
+		}
+		if q := len(one.svc.waiting.queueOf("bob")); q != 0 {
+			t.Errorf("a composer-bound message was queued: %d waiting", q)
+		}
+		if evs := sessionLimitedEvents(one.svc); len(evs) != 0 {
+			t.Errorf("a composer-bound refusal opened %d occurrences", len(evs))
+		}
+	})
 }
 
 func TestTurnLimit_ARepeatOfAKeptMessageIsTheSameHold(t *testing.T) {
@@ -432,6 +568,54 @@ func TestTurnLimit_WhatIsCounted(t *testing.T) {
 			t.Fatalf("a message after %d next-turn ones = %+v", testMessageBound, got)
 		}
 	})
+
+	// A send that ends without being taken gives its place back (plan §1,
+	// `stalled`, `ended`, driver error). Each sends more than the bound with the
+	// bad outcome, then fills the hour again: if the bad ones had counted, the
+	// fill would be short by that many.
+	notCounted := func(t *testing.T, mode string, bad func(t *testing.T, got toolAnswer)) {
+		t.Helper()
+		one, _ := boundRig(t)
+		alice := one.join(t, "alice")
+		one.join(t, "bob")
+		one.d.setMode("bob", mode)
+		for i := 0; i < testMessageBound+2; i++ {
+			bad(t, one.send(t, alice, one, "bob", fmt.Sprintf("%s %d", mode, i)))
+		}
+		one.d.setMode("bob", "")
+		for i := 0; i < testMessageBound; i++ {
+			if got := one.send(t, alice, one, "bob", fmt.Sprintf("ordinary %d", i)); got.isError || got.Outcome == fleet.OutcomeRefused || got.Outcome == fleet.OutcomeDeferred {
+				t.Fatalf("ordinary message %d after %d %s = %+v", i, testMessageBound+2, mode, got)
+			}
+		}
+		if got := one.send(t, alice, one, "bob", "over"); got.Outcome != fleet.OutcomeDeferred || !got.Limited {
+			t.Fatalf("a message after %d %s ones = %+v", testMessageBound+2, mode, got)
+		}
+	}
+
+	t.Run("stalled gives the place back", func(t *testing.T) {
+		notCounted(t, "stalled", func(t *testing.T, got toolAnswer) {
+			if got.isError || got.Outcome != fleet.OutcomeStalled {
+				t.Fatalf("a stalled send = %+v", got)
+			}
+		})
+	})
+
+	t.Run("ended gives the place back", func(t *testing.T) {
+		notCounted(t, "ended", func(t *testing.T, got toolAnswer) {
+			if got.isError || got.Outcome != fleet.OutcomeEnded {
+				t.Fatalf("an ended send = %+v", got)
+			}
+		})
+	})
+
+	t.Run("a driver error gives the place back", func(t *testing.T) {
+		notCounted(t, "error", func(t *testing.T, got toolAnswer) {
+			if !got.isError {
+				t.Fatalf("a driver error = %+v, want a tool error", got)
+			}
+		})
+	})
 }
 
 // A send that was held (#588) took its place in the hour when it arrived. If
@@ -502,5 +686,85 @@ func TestTurnLimit_AHeldSendThatIsGivenUpGivesItsPlaceBack(t *testing.T) {
 			return true
 		})
 		accepted(t, one, alice, "after the expiries")
+	})
+
+	t.Run("an operator's cancel", func(t *testing.T) {
+		// A counted hold belongs to the session that sent it, and the cancel
+		// route shows a principal only its own holds (#749): the operator cannot
+		// take a session's hold back, so the place stays spent until it ends.
+		one, _ := boundRig(t)
+		alice := one.join(t, "alice")
+		one.join(t, "bob")
+		for _, id := range fill(t, one, alice) {
+			code, raw := labelCall(t, http.MethodDelete, one.srv.URL+"/v1/machines/one/sessions/bob/holds/"+id, "op-token", nil, nil)
+			if code != http.StatusNotFound {
+				t.Fatalf("the operator's cancel of a session's hold = %d %s", code, raw)
+			}
+		}
+		if got := one.send(t, alice, one, "bob", "still over"); got.Outcome != fleet.OutcomeDeferred || !got.Limited {
+			t.Fatalf("the place came back without the hold ending: %+v", got)
+		}
+		// The hold the operator can cancel is its own. A person's send is never
+		// counted, so it took no place: its cancel returns none, and the hour is
+		// left exactly as it was.
+		code, raw := labelCall(t, http.MethodPost, one.srv.URL+"/v1/machines/one/sessions/bob/input", "op-token",
+			map[string]any{"text": "a person's held send", "submit": true}, nil)
+		if code != http.StatusOK {
+			t.Fatalf("the operator's send = %d %s", code, raw)
+		}
+		var r fleet.DeliveryReceipt
+		if err := json.Unmarshal(raw, &r); err != nil || r.Outcome != fleet.OutcomeDeferred || r.HoldID == "" || r.Limited {
+			t.Fatalf("the operator's held send = %+v (%v)", r, err)
+		}
+		// The release loop may be attempting this very hold (409, "being
+		// delivered right now"); retry until the cancel lands.
+		holdWait(t, "the operator's own cancel to land", func() bool {
+			code, raw = labelCall(t, http.MethodDelete, one.srv.URL+"/v1/machines/one/sessions/bob/holds/"+r.HoldID, "op-token", nil, nil)
+			return code == http.StatusOK
+		})
+		if code != http.StatusOK {
+			t.Fatalf("the operator's own cancel = %d %s", code, raw)
+		}
+	})
+
+	t.Run("cancelled by the relaying peer", func(t *testing.T) {
+		// A counted hold that can be cancelled is a peer's session's: the machine
+		// that relayed the send relays the cancel under the same principal, and
+		// the place comes back. This is the route the plan's "cancelled" case can
+		// reach — the session's own credential may not call the cancel (#749).
+		one, two := boundRig(t)
+		one.join(t, "bob")
+		carol := two.join(t, "carol")
+		one.d.setMode("bob", "busy")
+		h := two.send(t, carol, one, "bob", "carol's held send")
+		if h.Outcome != fleet.OutcomeDeferred || h.HoldID == "" {
+			t.Fatalf("carol's held send = %+v", h)
+		}
+		// Adding the hold wakes the release loop, which may be trying to deliver
+		// it at this very instant; the route answers 409 then ("being delivered
+		// right now"). The loop settles between attempts, so a cancel that loses
+		// that race is simply retried until it lands.
+		var (
+			code int
+			raw  []byte
+		)
+		holdWait(t, "the relaying peer's cancel to land", func() bool {
+			code, raw = labelCall(t, http.MethodDelete, one.srv.URL+"/v1/machines/one/sessions/bob/holds/"+h.HoldID,
+				"two-token", nil, map[string]string{onBehalfOfHeader: sessionPrincipalPrefix + "two/carol"})
+			return code == http.StatusOK
+		})
+		if code != http.StatusOK {
+			t.Fatalf("the relaying peer's cancel = %d %s", code, raw)
+		}
+		// The place carol's held send took is back: she fills the whole hour.
+		one.d.setMode("bob", "")
+		for i := 0; i < testMessageBound; i++ {
+			if got := two.send(t, carol, one, "bob", fmt.Sprintf("carol %d", i)); got.isError || got.Outcome == fleet.OutcomeRefused || got.Outcome == fleet.OutcomeDeferred {
+				t.Fatalf("carol's message %d after the cancel = %+v", i, got)
+			}
+		}
+		if got := two.send(t, carol, one, "bob", "over"); got.Outcome != fleet.OutcomeDeferred || !got.Limited {
+			t.Fatalf("carol's message after the cancel = %+v", got)
+		}
 	})
 }

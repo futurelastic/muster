@@ -2390,6 +2390,21 @@ type sendBody struct {
 	Turn string `json:"turn,omitempty"`
 }
 
+// composerBoundCause names the field that ties a send to the composer as it is
+// right now, so a refusal over the message bound can say why it could not be
+// kept (muster #750, plan §3). The caller checks composerBound first, so one of
+// the three is set.
+func composerBoundCause(b sendBody) string {
+	switch {
+	case b.ResumeIfStranded:
+		return "the send uses resumeIfStranded, which is bound to the composer and cannot be kept"
+	case b.ReplaceIfStranded:
+		return "the send uses replaceIfStranded, which is bound to the composer and cannot be kept"
+	default:
+		return "the send uses expect, which is bound to the composer and cannot be kept"
+	}
+}
+
 func handleSendInput(svc *Service, cfg Config) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		machine := fleet.MachineId(r.PathValue("machine"))
@@ -2651,6 +2666,11 @@ func (svc *Service) serveSend(w http.ResponseWriter, r *http.Request, cfg Config
 	// held.
 	deferrable := via != resolvedPeer && submit && !body.ResumeIfStranded && !body.ReplaceIfStranded &&
 		body.Expect == "" && !nextTurn
+	// A send whose meaning is bound to the composer as it is right now — a
+	// resume, a replace, or an expect digest — cannot be handed to a later turn.
+	// When the bound is reached it is refused, never kept, and it is never
+	// answered with another message's hold (muster #750, plan §3).
+	composerBound := body.ResumeIfStranded || body.ReplaceIfStranded || body.Expect != ""
 	// muster #749: the machine that owns the session keeps a waiting message; a
 	// relayed one only carries the choice across.
 	waits := nextTurn && via != resolvedPeer
@@ -2770,8 +2790,9 @@ func (svc *Service) serveSend(w http.ResponseWriter, r *http.Request, cfg Config
 	)
 	// 1. A repeat of a limited message already waiting is the same send.
 	// Answered before a place is taken, or a retry after the window moved
-	// would be delivered twice.
-	if counted {
+	// would be delivered twice. A composer-bound send is never kept, so it is
+	// never answered with a hold either (muster #750).
+	if counted && !composerBound {
 		current, _ := svc.sessionCredentialStore().HandleOf(resolvedRuntime, id)
 		if dup, ok := svc.waiting.duplicate(id, holdPrincipal, textSHA256(body.Text), holdKey, repeatPerson,
 			proof.repeatLapsed(), replyTo, current,
@@ -2792,8 +2813,9 @@ func (svc *Service) serveSend(w http.ResponseWriter, r *http.Request, cfg Config
 		limited = !ok
 	}
 	// 3. What a waiting message needs to know before it is kept. A limited
-	// message is queued the same way.
-	if waits || limited {
+	// message is queued the same way — but a composer-bound one is refused, not
+	// kept, so it needs no check (muster #750).
+	if (waits || limited) && !(limited && composerBound) {
 		ref := fleet.SessionRef{Machine: machine, ID: id}
 		instance, cannot, cerr = svc.nextTurnCheck(ctx, d, ref, driver.LabelledBlock(body.Text, from, person, sr.number))
 		if cerr == nil && waits {
@@ -2809,32 +2831,38 @@ func (svc *Service) serveSend(w http.ResponseWriter, r *http.Request, cfg Config
 			}
 		}
 	}
-	// limitedReason names the bound and, when keeping failed, the cause too:
-	// a refusal must never be silent about which one it is.
-	limitedReason := func(cause string) string {
-		why := turnLimitKeptReason(svc.turnLimit.bound())
-		if cause != "" {
-			why += "; " + cause
-		}
-		return why
+	// The kept text says the message waits; a refusal says it was not delivered
+	// or kept and, when keeping failed, names the cause too. A refusal must
+	// never be silent about which one it is, and must never claim a lost
+	// message is queued (muster #750).
+	keptReason := turnLimitKeptReason(svc.turnLimit.bound())
+	refusedReason := func(cause string) string {
+		return turnLimitRefusedReason(svc.turnLimit.bound(), cause)
 	}
 	switch {
 	case limited:
 		switch {
+		case composerBound:
+			// The send is bound to the composer as it is right now, so it
+			// cannot be kept for a later turn: refused with the bound and that
+			// cause, never queued. The repeat lookup above was skipped for it,
+			// so it is never answered with another message's hold.
+			release()
+			receipt = fleet.DeliveryReceipt{Outcome: fleet.OutcomeRefused, Reason: refusedReason(composerBoundCause(body))}
 		case cerr != nil:
 			// The bound stopped this message but it cannot be kept here (a
 			// runtime without next-turn delivery, a session that is gone, a
 			// deadline). The sender is refused with the limit and the cause in
 			// the reason, rather than an HTTP error that never mentions it.
 			release()
-			receipt = fleet.DeliveryReceipt{Outcome: fleet.OutcomeRefused, Reason: limitedReason(cerr.Error())}
+			receipt = fleet.DeliveryReceipt{Outcome: fleet.OutcomeRefused, Reason: refusedReason(cerr.Error())}
 		case cannot != "":
 			release()
-			receipt = fleet.DeliveryReceipt{Outcome: fleet.OutcomeRefused, Reason: limitedReason(cannot)}
+			receipt = fleet.DeliveryReceipt{Outcome: fleet.OutcomeRefused, Reason: refusedReason(cannot)}
 		default:
 			// The kept record is always labelled with its sender, and is
 			// nobody's person: no person line, no route, no clear of `done`.
-			rec := record(turnNext, limitedReason(""))
+			rec := record(turnNext, keptReason)
 			rec.Instance = instance
 			rec.Limited = true
 			rec.From = svc.labelledSender(r, from)
@@ -2850,12 +2878,12 @@ func (svc *Service) serveSend(w http.ResponseWriter, r *http.Request, cfg Config
 			}
 			if h, full := svc.waiting.addWaiting(rec, began); full != "" {
 				release()
-				receipt = fleet.DeliveryReceipt{Outcome: fleet.OutcomeRefused, Reason: limitedReason(full)}
+				receipt = fleet.DeliveryReceipt{Outcome: fleet.OutcomeRefused, Reason: refusedReason(full)}
 			} else {
 				if svc.turnLimit.noteStopped(resolvedRuntime, id) {
 					svc.publishSessionLimited(resolvedRuntime, id)
 				}
-				receipt = kept(h, limitedReason(""))
+				receipt = kept(h, keptReason)
 			}
 		}
 	case waits:

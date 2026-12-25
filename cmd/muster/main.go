@@ -1235,7 +1235,7 @@ func main() {
 	if cfgFile != nil && cfgFile.SessionMessagesPerHour.set {
 		svc.SetSessionMessagesPerHour(cfgFile.SessionMessagesPerHour.perHour)
 		if n := cfgFile.SessionMessagesPerHour.perHour; n == 0 {
-			log.Printf("muster: messages from other sessions do not start a session's turns (#750): bound off")
+			log.Printf("muster: no bound on messages from other sessions (#750): they are neither counted nor kept")
 		} else {
 			log.Printf("muster: a session takes %d messages from other sessions per hour (#750)", n)
 		}

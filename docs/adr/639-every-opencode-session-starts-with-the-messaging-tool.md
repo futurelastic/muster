@@ -66,7 +66,9 @@ Measured on the two supported runtime lines (1.19.6 and 2.6.6):
 
 - On a machine with `sessionCredentials` off, which is the default, nothing
   changes except that opencode sessions say why they are without the tool.
-- Two sessions answering each other now stop at the bound in ADR 750; the
-  message over it waits for the receiver's next turn instead of being refused.
+- Two sessions answering each other are bounded in the turns they are made to
+  *start*: the message over the bound in ADR 750 waits for the receiver's next
+  turn instead of being refused. That is not a promise that a loop always stops
+  — a waiting message can extend a turn already running (ADR 750, Risks).
 - The session's own agent holds the token, so it can work out the name and write
   it into the project; that gives it nothing its own token does not already give.

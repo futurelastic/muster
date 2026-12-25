@@ -443,13 +443,31 @@ func (s *turnLimitStore) saveLocked() {
 	}
 }
 
-// turnLimitKeptReason is what a sender is told when the bound kept its message.
-func turnLimitKeptReason(perHour int) string {
+// turnLimitBoundReason names the bound itself, without saying what became of the
+// message: the kept and the refused texts differ only there (muster #750).
+func turnLimitBoundReason(perHour int) string {
 	noun := "messages"
 	if perHour == 1 {
 		noun = "message"
 	}
-	return fmt.Sprintf("the receiving session is limited to %d %s from other sessions per hour; this one waits for its next turn", perHour, noun)
+	return fmt.Sprintf("the receiving session is limited to %d %s from other sessions per hour", perHour, noun)
+}
+
+// turnLimitKeptReason is what a sender is told when the bound kept its message
+// for the receiving session's next turn.
+func turnLimitKeptReason(perHour int) string {
+	return turnLimitBoundReason(perHour) + "; this one waits for its next turn"
+}
+
+// turnLimitRefusedReason is what a sender is told when the bound stopped its
+// message but it could not be kept: the bound, that nothing happened to it, and
+// the cause. It never says the message waits, because it does not.
+func turnLimitRefusedReason(perHour int, cause string) string {
+	why := turnLimitBoundReason(perHour) + "; this one was not delivered or kept"
+	if cause != "" {
+		why += "; " + cause
+	}
+	return why
 }
 
 // turnLimitEntries is the sorted view used by tests and diagnostics.

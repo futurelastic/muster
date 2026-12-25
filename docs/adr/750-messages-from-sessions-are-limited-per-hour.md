@@ -62,9 +62,11 @@ start, so a change needs a restart.
 
 ## Risks
 
-- **A `turn: "next"` message is not counted, so it has no rate bound.** It starts no turn by itself,
-  but on a runtime whose waiting message can extend a running turn (opencode) two sessions that are
-  both busy could in theory feed each other through the waiting queue. The queue's own bounds limit
-  how many messages wait, not how often they are added, so the bound protects started turns, not the
-  work a waiting message can extend. Left as is on purpose; solving it means bounding waiting
-  messages too, which this decision does not do.
+- **The bound caps turns a session is made to *start*, not the work a waiting message can add to a
+  turn already running.** A `turn: "next"` message starts no turn by itself and is not counted, and a
+  message the bound *kept* takes the same waiting path. On a runtime whose waiting message can extend
+  a running turn (opencode, whose `watchForTurn` hands the spool to a turn as it sees one start), two
+  sessions that are both busy could in theory feed each other through the waiting queue. The queue's
+  own bounds limit how many messages wait, not how often they are added, so the bound protects started
+  turns, not the work a waiting message can extend. Left as is on purpose; solving it means bounding
+  waiting messages too, which this decision does not do.

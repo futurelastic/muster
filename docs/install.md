@@ -1993,10 +1993,12 @@ a change needs a restart. The reasoning is in
 [ADR 750](adr/750-messages-from-sessions-are-limited-per-hour.md).
 
 This bounds turns a session is made to start. It does not bound `turn: "next"`
-messages, which start no turn by themselves: on `opencode` a waiting message can
-extend a turn already running, so two busy sessions can still add work to each
-other through the waiting queue. The queue's own limits cap how many wait, not
-how often one arrives.
+messages, which start no turn by themselves, and it does not bound the work a
+message it *kept* can add: both go to the waiting queue, and on `opencode` a
+waiting message can extend a turn already running (the driver's `watchForTurn`
+hands it to the turn it sees start). So two busy sessions can still add work to
+each other through the waiting queue. The queue's own limits cap how many wait,
+not how often one arrives.
 
 ## Windows
 
