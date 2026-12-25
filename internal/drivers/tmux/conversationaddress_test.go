@@ -97,6 +97,28 @@ func TestStateByConversationIdNamesTheSessionId(t *testing.T) {
 	mustNameSession(t, ce.Error(), ce.SessionIds, "alpha💬")
 }
 
+// muster #845: close and interrupt answer the same way as the reads, and touch
+// no session.
+func TestCloseAndInterruptByConversationIdNameTheSessionId(t *testing.T) {
+	d, f := conversationAddressRig(t)
+	ref := fleet.SessionRef{Machine: "testbox", ID: convAlpha}
+	for name, verb := range map[string]func(context.Context, fleet.Request, fleet.SessionRef) (fleet.Ack, error){
+		"close": d.Close, "interrupt": d.Interrupt,
+	} {
+		_, err := verb(context.Background(), testCaller, ref)
+		var ce *fleet.ConversationIdError
+		if !errors.As(err, &ce) {
+			t.Fatalf("%s: err = %v, want a ConversationIdError", name, err)
+		}
+		mustNameSession(t, ce.Error(), ce.SessionIds, "alpha💬")
+	}
+	for _, c := range f.callsSnapshot() {
+		if c[0] == "send-keys" || c[0] == "kill-session" {
+			t.Errorf("a refused address must touch nothing; saw %v", c)
+		}
+	}
+}
+
 // An id that matches neither a session id nor a live conversation keeps
 // today's reason and carries no ids — including a UUID that is nobody's.
 func TestUnknownIdKeepsTodaysRefusal(t *testing.T) {

@@ -7,6 +7,17 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **A close or an interrupt of a session that does not exist answers `404
+  not_found`, not `400 invalid`** (muster #845, terminal runtime): the second
+  close of a session read as a mistake in the caller's request, so a close that
+  had worked was reported as a failure. A read of the same id already answered
+  `404`, and so did the `opencode` runtime. Addressed by a live session's
+  conversation id, both verbs now also carry `reason: "conversation-id"` and
+  `sessionIds`. **What to do:** upgrade the machine that owns the sessions; a
+  relay passes its answer on unchanged. A client that reads `400` with the
+  message `tmux: no such session` as "already gone" should read the `404`
+  instead, and keep the old test while some machine is not upgraded.
+
 - **A create that carries `env` needs the `send` grant as well as `create`**
   (muster #858): the environment a new session starts with can do as much as the
   fields that already took `send`, and a caller holding `create` alone could pass

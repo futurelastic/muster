@@ -157,7 +157,7 @@ says so and names the id to use. It applies to every route keyed by a session id
   a conversation id and naming the session id(s); the same ids arrive in
   `sessionIds` (sorted, every candidate when several sessions hold the
   conversation). Retry with one of them.
-- A **read** (the single-session GET, `/turns`, `/keys`, close, rename) is still
+- A **read** (the single-session GET, `/turns`, `/keys`, close, interrupt, rename) is still
   `404 not_found`, with `reason: "conversation-id"` and `sessionIds`.
 - An id that matches neither a session id nor a live session's conversation —
   including a UUID that is nobody's — keeps today's answer: reason
