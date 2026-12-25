@@ -389,6 +389,19 @@ func (f *fakeMux) dropSession(name string) {
 	}
 }
 
+// renameSession renames a live session in place, the way the multiplexer
+// itself does: the pane, the pid and the start time are untouched, only the
+// name the session answers to changes (muster #97/#855).
+func (f *fakeMux) renameSession(from, to string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i := range f.sessions {
+		if f.sessions[i].name == from {
+			f.sessions[i].name = to
+		}
+	}
+}
+
 func (f *fakeMux) setFailList(v bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

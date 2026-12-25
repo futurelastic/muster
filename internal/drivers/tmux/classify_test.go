@@ -1498,21 +1498,47 @@ func assertRefusedTurn(t *testing.T, st fleet.SessionState) {
 // words "api error" anywhere in the last rows, so a human's own prompt echo —
 // ❯-prefixed, above the composer — can carry them. A screen that has had NO
 // turn (only the prompt a human typed) must not be given a failed-turn
-// footnote: there is no runtime record yet to correct it.
+// footnote: there is no runtime record yet to correct it. The echo is more than
+// its first row: a prompt long enough to wrap, or one carrying a line break, is
+// drawn as continuation rows indented two spaces (see
+// testdata/corpus/numbered-list-echo-over-running-turn), and those must be left
+// out too.
 func TestAPromptEchoIsNotARefusedTurn(t *testing.T) {
 	const rule = "────────────────────"
-	echoed := "❯ why do I get API Error: 500 here\n" +
-		rule + "\n❯ \n" + rule + "\n"
+	echoes := map[string]string{
+		"one row": "❯ why do I get API Error: 500 here\n" +
+			rule + "\n❯ \n" + rule + "\n",
+		"wrapped": "❯ please look at the log of the last deploy and tell me why I get\n" +
+			"  API Error: 500 here\n" +
+			rule + "\n❯ \n" + rule + "\n",
+		"line break": "❯ please look at the log of the last deploy\n" +
+			"  and tell me why I get API Error: 500 here\n" +
+			rule + "\n❯ \n" + rule + "\n",
+	}
+	for name, echoed := range echoes {
+		t.Run(name, func(t *testing.T) {
+			if st := classifyAged(echoed, true, true); st.LastTurn != nil {
+				t.Errorf("a prompt echo was read as a failed turn: %+v", st.LastTurn)
+			}
+			now := time.Unix(1785760000, 0)
+			prior := paneMemory{known: true, digest: screenDigest(echoed), at: now.Add(-38 * time.Second)}
+			st, _ := classifyPaneRemembering(echoed, true, true, false, prior, now)
+			if st.LastTurn != nil {
+				t.Errorf("a prompt echo was read as a failed turn once settled: %+v", st.LastTurn)
+			}
+		})
+	}
 
-	if st := classifyAged(echoed, true, true); st.LastTurn != nil {
-		t.Errorf("a prompt echo was read as a failed turn: %+v", st.LastTurn)
-	}
-	now := time.Unix(1785760000, 0)
-	prior := paneMemory{known: true, digest: screenDigest(echoed), at: now.Add(-38 * time.Second)}
-	st, _ := classifyPaneRemembering(echoed, true, true, false, prior, now)
-	if st.LastTurn != nil {
-		t.Errorf("a prompt echo was read as a failed turn once settled: %+v", st.LastTurn)
-	}
+	// The other direction, and why the whole echo is left out rather than the
+	// scan aborted at it: the runtime's own refusal is drawn at the left margin
+	// BELOW the echo, and leaving the echo out must not hide it.
+	t.Run("refusal below a wrapped echo is still found", func(t *testing.T) {
+		screen := "❯ please look at the log of the last deploy and tell me why I get\n" +
+			"  API Error: 500 here\n" +
+			"⏺ Please run /login · API Error: 401 OAuth access token is invalid.\n" +
+			rule + "\n❯ \n" + rule + "\n"
+		assertRefusedTurn(t, classifyAged(screen, true, true))
+	})
 }
 
 // A session that finished cleanly must NOT carry the footnote, or every idle

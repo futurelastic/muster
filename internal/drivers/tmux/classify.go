@@ -2648,6 +2648,42 @@ func trimToSentence(s string, max int) string {
 	return s
 }
 
+// promptEchoRows returns the rows of the runtime's echo of the user's own
+// prompt, above the composer: the ❯-prefixed first row and the rows that
+// continue it, up to the blank row or the runtime's own gutter row that ends
+// it. A prompt long enough to wrap (or one carrying a line break) is drawn as
+// continuation rows indented by two spaces — `testdata/corpus/
+// numbered-list-echo-over-running-turn` shows it — so leaving out only the ❯
+// row is not enough.
+//
+// muster#821: a human asking "why do I get API Error: 500 here" puts the very
+// words lastTurnFailed reads as a runtime notice into that echo, and the
+// runtime's own refusal is never on an echo row — it is drawn under the result
+// or retry gutter at the left margin. So every echo row must be left out of the
+// window; the refusal below (or above) it is still found.
+func promptEchoRows(s screen, end int) map[int]bool {
+	rows := map[int]bool{}
+	for i := 0; i < end; i++ {
+		if !strings.HasPrefix(strings.TrimSpace(s.lines[i]), composerRuneMarker) {
+			continue
+		}
+		rows[i] = true
+		for j := i + 1; j < end; j++ {
+			// A continuation row is indented by two spaces and carries text. A
+			// blank row, a rule, or a gutter row at the left margin
+			// (⏺/✻/✳) ends the echo.
+			if !strings.HasPrefix(s.lines[j], "  ") {
+				break
+			}
+			if strings.TrimSpace(s.lines[j]) == "" || isRule(s.lines[j]) {
+				break
+			}
+			rows[j] = true
+		}
+	}
+	return rows
+}
+
 // lastTurnFailed reports whether the live region shows the most recent turn
 // ending in an error, and what the runtime said about it.
 //
@@ -2685,6 +2721,7 @@ func lastTurnFailed(s screen) (*fleet.TurnEnd, bool) {
 	if c, ok := liveFeedbackCard(s); ok && c.top < end {
 		end = c.top
 	}
+	echo := promptEchoRows(s, end)
 	const window = 6
 	var seen []string
 	for i := end - 1; i >= 0 && len(seen) < window; i-- {
@@ -2695,11 +2732,11 @@ func lastTurnFailed(s screen) (*fleet.TurnEnd, bool) {
 		// muster#821: the TUI echoes the user's OWN prompt above the
 		// composer, ❯-prefixed, and a human asking "why do I get API Error:
 		// 500" puts the very words this reads as a runtime notice into that
-		// echo. The runtime's own refusal is never on an ❯ row — it is drawn
-		// under the result gutter — so an ❯ row is the user's prompt, not the
-		// turn's error, and matching it would call a turn failed before one
-		// had answered, with no runtime record yet to correct it.
-		if strings.HasPrefix(line, composerRuneMarker) {
+		// echo. The whole echo is left out — not only its first row — because a
+		// prompt long enough to wrap (or one with a line break) is drawn as
+		// continuation rows, and matching one would call a turn failed before
+		// one had answered, with no runtime record yet to correct it.
+		if echo[i] {
 			continue
 		}
 		seen = append([]string{line}, seen...)

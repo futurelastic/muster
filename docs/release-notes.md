@@ -12,8 +12,9 @@ every entry sits under the release that actually carries it.
   status empty until it has collected the pane's child. That empty field was read
   as `0`, so a sign-in whose CLI failed could read as one that succeeded and, on
   a machine already signed in, answer `approved`. The status is now read again
-  after the server is given a child to collect, and reported unknown if it still
-  does not appear. **What to do:** nothing beyond upgrading.
+  after the server is given a child to collect; if it still does not appear the
+  attempt is left **pending** — never read as a success — until a later read or
+  the deadline settles it. **What to do:** nothing beyond upgrading.
 
 - **A session whose sign-in is refused on its first turn reads with a failed
   `lastTurn`** (muster #821, terminal runtime): a turn refused at once leaves no
