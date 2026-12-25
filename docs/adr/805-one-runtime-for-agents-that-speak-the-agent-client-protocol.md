@@ -95,18 +95,21 @@ the ruling leaves to a driver of its own.
 | `Interrupt` | served | `session/cancel`, and every pending permission request answered `cancelled`. A turn that has not settled within the deadline: the process is stopped and the session resumed |
 | `Close` | served | `session/close` where declared, then the process group is stopped. It closes even when the agent cannot be asked, and the `Ack` says so (ADR 473) |
 | `Discard` | unsupported | no composer |
-| `Rename` | unsupported | as the native opencode driver; there is no rename of the substrate handle, and the service's id (below) is unaffected either way (muster #870) |
+| `Rename` | unsupported | no substrate handle to rename; `rename` is served by the service, which changes the name it holds (muster #870) |
 | `List` | served | the driver's own records; no call to any agent |
 | `Subscribe` | served | frames from the driver's record as it grows; nothing is polled from the agent |
 
-**The session id is the service's, not the agent's.** The `session/new` id (and the
-id a `session/resume` or `session/load` returns) is the driver's **substrate
-handle** — the name an operator sees and every command targets — and the service
-mints the session's own opaque id beside it, fixed for the session's life
-(muster #870; ADR
-`870-a-session-has-a-fixed-id-made-by-the-service-and-a-separate-name`). Were a
-profile ever to offer a rename, it would move the handle and not the id. The
-driver never reports the agent's id as the session's id.
+**The session id is the service's — not the agent's, and not the agent's id.**
+The id a `session/new`, `session/resume` or `session/load` returns is the
+**runtime's own session id**: a separate fact, neither the session's id (the
+service mints that, fixed for the session's life — muster #870; ADR
+`870-a-session-has-a-fixed-id-made-by-the-service-and-a-separate-name`) nor the
+session's `name`. This profile has no readable substrate handle, so the name
+lives only in the service. `rename` is therefore served by the **service**, not
+the driver — the service changes the name it holds — and the runtime's own title
+is set where it has one. The driver's `Rename` stays `unsupported` because there
+is nothing at the substrate to rename; that does not stop the service's rename.
+The driver never reports the agent's id as the session's id or as the name.
 
 A create serves `cwd`, `name`, `marker`, `labels`, `prompt`, `model`, `effort` (where
 listed), `env`, `isolateEnvironment`, `sandbox` and `permissionMode`. It refuses

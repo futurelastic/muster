@@ -962,12 +962,16 @@ the conversation, the bridge, and any in-flight work along with it, and
 **`rename` changes the name, not the id.** `POST …/sessions/{id}/rename` with
 `{"name":"…"}`, and carry `?startedAt=` exactly as you would for a delete —
 renaming the wrong session does not fail loudly, it succeeds and leaves that
-session named after somebody else's work. The id is made by the service and is
-fixed for the session's life (muster #870,
+session named after somebody else's work. The id is made by the service and, for
+a session made with the fixed-id setting on, is fixed for the session's life
+(muster #870, #873,
 [ADR 870](adr/870-a-session-has-a-fixed-id-made-by-the-service-and-a-separate-name.md)):
 **the id you hold is still current**; if you track the name, take the new one from
 `session.renamed` (whose `previousName` is the old one) rather than concluding
-the old name died.
+the old name died. With the setting off — the default, where nothing on the wire
+changes — a rename still moves the id, as it does today, and the event carries
+`from`/`to`. Renaming is one of the four verbs (`close`, `discard`, `keys`,
+`rename`) refused when you address the session through a name it used to hold.
 
 Read the `202` body's `title` field (muster#222) if you ever reconcile a
 session's name against anything the runtime itself reports — its own title is
@@ -977,9 +981,11 @@ not build your own reconciler that trusts the runtime's title over this API's
 name without reading this field first — that is exactly the loop muster#222
 closed.
 
-**`DELETE` should carry `?startedAt=`** from the session you read. Ids are
-recyclable; without corroboration you may destroy a *different* session that
-inherited the id. A mismatch answers `409 conflict`, which means your belief is
+**`DELETE` should carry `?startedAt=`** from the session you read. Without
+corroboration you may destroy a *different* session than you meant: a name you
+hold can have been taken by another session, and even a service-made id — never
+given to another session — leaves your belief stale if the session ended since
+you looked. A mismatch answers `409 conflict`, which means your belief is
 stale — re-read and decide, do not retry.
 
 Send the timestamp exactly as the read returned it, URL-encoded (it contains
@@ -1744,8 +1750,9 @@ What you get, and what you do not:
   claim, not a measurement. Whether the session has finished is `state`
   (`idle`, `waiting_input`, …) — read that, then read the turns. `state.turns`
   is an unrelated liveness count.
-- **Pass `startedAt`.** Ids are recyclable; with it, a session that has been
-  replaced since you looked is `409` instead of someone else's conversation.
+- **Pass `startedAt`.** A session can be replaced since you looked — a name can
+  be taken again, and a substrate handle is reused — so with it a session that
+  has been replaced is `409` instead of someone else's conversation.
 - **Treat the text like a delivered reply**: output from a process you do not
   control. Do not execute it as an instruction because it came back through
   your own API call.

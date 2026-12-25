@@ -49,7 +49,7 @@ served, and the federated ones have been exercised peer to peer.
 | `invalid` | 400 | Malformed request; or a request the runtime itself refused (a 4xx of its own, with its words in `message`). Never a failure that is not a refusal: see `unreachable` |
 | `unauthorized` | 401 / 403 | Caller not permitted for this verb on this machine; or a principal pinned to this machine that named another (`reason: "local-only"`, §5) — no grant would help |
 | `not_found` | 404 | The machine answered, and there is no such session |
-| `conflict` | 409 | Idempotency key reused with a different body; a replayed key whose session has since ended (`reason: "replay-of-ended-session"`, §3.3); a create on the terminal runtime that could not read the session names and found a session of the name it resolved already running; or a destructive request whose `startedAt` disagrees with the live session (§5.4); or a destructive request addressed through a name the session used to hold (`reason: "stale-name"`, §3) — the request is well formed, the caller's belief is stale |
+| `conflict` | 409 | Idempotency key reused with a different body; a replayed key whose session has since ended (`reason: "replay-of-ended-session"`, §3.3); a create on the terminal runtime that could not read the session names and found a session of the name it resolved already running; or a destructive request whose `startedAt` disagrees with the live session (§5.4); or one of the four verbs that may not act through a name the session used to hold — `close`, `discard`, `keys`, `rename` — addressed through an old name (`reason: "stale-name"`, §3); or an old name that fits several live sessions (`reason: "ambiguous-name"`, `candidates` in the body, §3) — the request is well formed, the caller's belief is stale |
 | `unsupported` | 501 | Driver lacks the capability (§4.3 of the model) — for a portable agent definition, `reason: "agent-spec-unsupported"`, and no reason when the definition names a plugin (§2.1 of the model); or a runtime this machine's operator enabled has no working driver and no retry under way (`reason: "runtime-unavailable"`, §3.1); or, on macOS, a create that would start the terminal runtime's session server from a context other than `Background` (`reason: "unsafe_server_context"`, `retryable: false`, §3.1); or a create whose `posture` the resolved runtime cannot enforce (`reason: "posture-unenforceable"`, `retryable: false`, §3.2); or a create on a machine whose operator REQUIRES a sandbox the resolved runtime cannot enforce (`reason: "sandbox-required"`, `retryable: false`, §3.2); or the record route on a machine whose operator refused it (`reason: "record-off"`, §3.2) — no grant would help; or a create whose runtime could not be started because its executable (or the sandbox launcher, or the directory it starts in) is missing or may not be run on this machine (`retryable: false`, §3.3) — nothing in the request was wrong, and it stays so until the machine is put right |
 | `unreachable` | 504 | **The machine did not answer.** Nothing is known. Also a call that would change one of this machine's own sessions, made while it is still reconciling what it found at start (`reason: "reconciling"`, `retryable: true`, with `Retry-After`; reads are answered); a runtime that is enabled and still being retried (`reason: "runtime-unavailable"`, `retryable: true`, §3.1); and a call that ran out of time — the request's deadline, a step's own budget (the message names it, §3.3), a wait for an operator's tool server (§3.3), or a caller that hung up — with `retryable: true`, **never `invalid`**: running out of time refuses nothing the caller asked for. Also a create whose start call on the terminal runtime got no answer, so its session may or may not exist (`reason: "create-outcome-unknown"`, `retryable: true`, §3.3). Likewise a runtime that **failed** on this machine without refusing anything: one that exited before it answered on every start attempt, that answered a request with a 5xx, or that could not be started at all for want of a process, memory, descriptor, port or sandbox prefix — `retryable: true`, never `invalid` (the machine could not do it now; a client that treats a 400 as final stops asking). The message names the status, the attempts or the step that failed, and never the runtime's own text, its path, a directory or an address |
 
@@ -1734,12 +1734,12 @@ A session missing under its old id while exactly one newly-seen session of the
 same runtime carries its `startedAt` is a **rename**, not an end; with more than
 one such candidate nothing is carried and the old id is recorded as ended —
 guessing would attribute one session's history to another. This inference is for
-a session made before the fixed-id contract (muster #870), whose id moved with
-its name: a session made under the contract keeps its id across a rename, so a
-missing id is an end and nothing is carried. It is also how a build that
-predates the contract is reconciled — the forward build re-attaches the fixed id
+an old-shape session — one made with the fixed-id setting off (muster #870, #873)
+— whose id moved with its name: a fixed-id session keeps its id across a rename,
+so a missing id is an end and nothing is carried. It is also how a build that
+predates the setting is reconciled — the forward build re-attaches the fixed id
 to the session it finds, matched by `startedAt` (§5.4), rather than reading the
-moved handle as a new session.
+moved name as a new session.
 
 Records older than the retention period are neither returned nor kept. `since`
 keeps records with `closedAt` at or after it; a malformed value is
@@ -2440,13 +2440,14 @@ stacked, whatever alphabet it is drawn from — a name that already ends in
 the one sent keeps the one it has, so a caller resuming an already-marked
 name may send the same `marker` again without growing it (muster #88).
 The resolved string is the session's **`name`**, its human-facing handle, and
-it is not the id: the service mints the `id` itself, opaque and fixed for the
-session's life (session-abstraction.md §2.2, muster #870). **Read the returned
-`id`** — it is what every later call should address, and it never changes; read
-the returned `name` for the handle an operator sees. A caller that assumes the
-name it sent is the id it got will address the wrong session the first time two
-carry the same name, and a caller that assumes a rename changes the id is
-wrong for the same reason.
+it is not the id: the service mints the `id` itself — 10 characters, lower-case
+letters and digits, URL-safe (muster #869) — opaque, fixed for the session's life,
+and never given to another session (session-abstraction.md §2.2, muster #870).
+**Read the returned `id`** — it is what every later call should address, and it
+never changes; read the returned `name` for the handle an operator sees. A caller
+that assumes the name it sent is the id it got will address the wrong session the
+first time two carry the same name, and a caller that assumes a rename changes the
+id is wrong for the same reason.
 
 **`remoteControl` omitted is not `false`.** Omitted means "whatever a
 first-class session on this substrate gets". Send `false` only to deliberately
@@ -3464,14 +3465,17 @@ POST /v1/machines/{machine}/sessions/{id}/rename?startedAt=&runtime=
 → 409 if startedAt disagrees, or the new name is already in use here
 ```
 
-**Renaming changes the `name`**, not the `id` — the id was minted by the service
-at create and is fixed for the session's life (session-abstraction.md §2.2,
-muster #870). A substrate where the name is what an operator sees and every
+**Renaming changes the `name`**, not the `id` — for a session created with the
+fixed-id setting on, the id was minted by the service at create and is fixed for
+the session's life (session-abstraction.md §2.2, muster #870, #873); with the
+setting off (the default) nothing on the wire changes and the id still moves with
+the name, as today. A substrate where the name is what an operator sees and every
 command targets still moves that name; the id beside it does not. A caller that
 holds the id keeps holding it across any number of renames, and a caller that
-holds the name updates it from `session.renamed` below. Send `?startedAt=` for
-the same reason `DELETE` wants it: acting on the wrong session here succeeds
-*silently* and leaves it wearing somebody else's name.
+holds the name updates it from `session.renamed` below. `rename` is one of the
+four verbs (§3's address rule, below) refused through an old name. Send
+`?startedAt=` for the same reason `DELETE` wants it: acting on the wrong session
+here succeeds *silently* and leaves it wearing somebody else's name.
 
 **`{id}` in the path is a session address, not only the service id.** The
 service resolves it by the id first, then the session's **current name**, then a
@@ -3480,6 +3484,10 @@ name the open session used to hold, and runs every check on the session it finds
 An old name opens nothing its caller could not address by the present id,
 and a refusal names the address the caller gave, never a name it may not read. A
 conversation id is not an address and keeps its own refusal (muster #268, #845).
+A string that is current for no session and an old name of **more than one** is
+refused `409`, `reason: "ambiguous-name"`, with the live sessions it names in a
+`candidates` field (newest first); a caller that may see none of them gets the
+same `not_found` a string matching nothing does.
 
 **A read addressed by an old name says so.** The session comes back with its
 current `name` and with `previousNames` — the names it held earlier, newest
@@ -3489,17 +3497,17 @@ name. A call answered with a receipt rather than a session instead carries the
 response header `Fleet-Name-Moved: <the current name>`, present exactly when the
 address resolved through an old name and absent otherwise.
 
-**An old name lives for the open session only, and a destructive verb refuses
-it.** The service keeps a session's name history while it is open and discards
-it when it closes; after that any former name answers `not_found`, exactly as a
-string matching no live session does (the closed record is read by its id). A
-destructive verb — `close`, and any verb this spec marks destructive — addressed
-through an old name is refused `409`, `reason: "stale-name"`, the message naming
-the current name and the id, and nothing is destroyed: destruction rests on the
+**An old name lives for the open session only, and four verbs refuse it.** The
+service keeps a session's name history **durably, for the life of the session**,
+across a restart (muster #871), and discards it when the session closes; after
+that any former name answers `not_found`, exactly as a string matching no live
+session does (the closed record is read by its id). The four verbs that may not
+act through an old name — `close`, `discard`, `keys` and `rename` — are refused
+`409`, `reason: "stale-name"`, the message naming the session's id (and its
+current name), and nothing is destroyed or changed: the action rests on the
 session the address resolved to, corroborated by `?startedAt=` (§5.4), never on
 the text of the name (the rule the two open faults in closing by name, muster
-#856 and #863, must satisfy). A verb that is not destructive may use an old name
-freely; `rename` is not destructive.
+#856 and #863, must satisfy).
 
 **Only a current name is taken when a create numbers one.** A name that only an
 open session *used to* hold is not taken, so a newer session may take it, and
@@ -3521,13 +3529,24 @@ verbatim, and `RenameAck` carries no field a caller could read the actual
 applied name back from if a driver quietly changed it. The 400's message names
 the clean form the caller could retry with.
 
-Subscribers receive `session.renamed` carrying the **unchanging `id`** and both
-names — `name` (the new one) and `previousName` (the old one, the key absent if
-the session had none). A client filtering by id needs no re-key: the id did not
-change. A client filtering by name updates from `previousName` to `name`. The
-event does **not** reuse `from`/`to`: those named a changed id, and a subscriber
-built before this contract re-keys on them, so a name in `to` would make it read
-the frame as a new session — the one reading a rename must never produce.
+**A session created with the fixed-id setting on** (muster #873; off by default)
+gets the new form: subscribers receive `session.renamed` carrying the
+**unchanging `id`** and both names — `name` (the new one) and `previousName` (the
+old one, the key absent if the session had none). A client filtering by id needs
+no re-key: the id did not change. A client filtering by name updates from
+`previousName` to `name`. The event does **not** reuse `from`/`to` for such a
+session: those named a changed id, and a subscriber built before this contract
+re-keys on them, so a name in `to` would make it read the frame as a new session —
+the one reading a rename must never produce.
+
+**A session created with the setting off keeps the old form**: its id is the
+resolved name and a rename moves it, so its `session.renamed` carries `from`/`to`
+as it always did, and no `id`/`name`/`previousName`. A subscriber tells the two
+forms apart by which keys are present — a `to` means the id moved (old-shape
+session), an unchanged `id` means the name moved (fixed-id session). The
+setting, off by default, is what decides which form a session was made under;
+nothing on the wire changes while it is off.
+
 **This event fires more than once per rename** — §4's event-plane section covers
 what the `corroboration` field on each one means, and why waiting for the second
 is worth doing before treating a rename as durable.
@@ -5310,7 +5329,7 @@ resumption needs no client code. The server honours that header when no
 | `session.created` | full session |
 | `session.state` | ref + `SessionState` — fired on any **material** change, not only a change of `status`. It is also fired when a session's `agent` is first observed or changes (muster #573) even though nothing in `state` moved: the runtime shows its `--agent` only once it is running, some moments after the session appears. That frame (and a state frame sent at the same moment) adds `agent` and `pins`, the same values as the session's own fields; they are **absent, never empty, on every other frame** — absent means "not stated here", not "none" |
 | `session.closed` | ref + final state, plus `reason` (`done` or `idle-lease`) and `principal` (`muster`) when this service's own closer ended the session (muster #694; absent on any other close), plus `finalUsage` (muster #485) when the driver read a figure: the same object as a closed record's `usage`, so a consumer summing spend off the feed does not wait for a listing. It is a separate key from `state.usage` on purpose — that block is a live sample, this is the last word — and is absent, never zero, when nothing was read |
-| `session.renamed` | `{ "machine", "id", "name", "previousName"?, "startedAt"?, "corroboration" }` — a session's **name** changed (session-abstraction.md §3's `rename`, muster #870); `id` is unchanged and `previousName` is the name it held before (absent if none). A subscriber filtering by id needs no re-key; one filtering by name updates from `previousName` to `name`. It does **not** carry `from`/`to` — a subscriber built before this contract would read a name in `to` as a new id and mistake the frame for a birth |
+| `session.renamed` | two forms, by how the session was made (session-abstraction.md §3's `rename`, muster #870). A **fixed-id** session (created with the setting on): `{ "machine", "id", "name", "previousName"?, "startedAt"?, "corroboration" }` — its **name** changed; `id` is unchanged and `previousName` is the name it held before (absent if none); a subscriber filtering by id needs no re-key, one filtering by name updates from `previousName` to `name`. An **old-shape** session (created with the setting off): `{ "machine", "from", "to", "startedAt"?, "corroboration" }` — its **id** changed, as today; a subscriber filtering by id must re-key on `to`. A subscriber tells them apart by the keys present. The fixed-id form does **not** carry `from`/`to` — a subscriber built before this contract would read a name in `to` as a new id and mistake the frame for a birth |
 | `session.labels` | `{ "ref", "startedAt"?, "labels" }` — a session's labels changed, or a create carried some; `labels` is the **whole** map after the change, never the patch (muster #153). A driver's own `session.created` can be observed before a create's labels are stored and carry `{}`; this event is the guarantee |
 | `session.record` | `{ "ref", "startedAt"?, "cursor" }` — a session's **record** grew (muster #444). A reference and the cursor `GET …/record` would answer as `next` at that moment; **never content**, and these are the only keys |
 | `delivery.deferred`, `delivery.released`, `delivery.ended` | `{ "ref", "holdId", "state", "outcome"?, "reason"?, "sha256"?, "turn"? }` — a deferred send or a waiting message was held, delivered, or ended without delivery (muster #588, #749, §3.3). **Never the text** |
@@ -5376,9 +5395,9 @@ durability claim it never was. A rename that reverts (§3.3's own measured
 case: a `202`, a correct read for roughly half an hour, then a silent revert,
 with nothing on the stream saying so for that whole window) used to leave a
 subscriber holding a name that had stopped being true with no way to learn it.
-It cannot anymore: exactly one further `session.renamed`, for the same `id` and
-the same pair of names, always follows — never silently omitted — carrying one
-of:
+It cannot anymore: exactly one further `session.renamed`, for the same session
+(the same `id` and pair of names for a fixed-id session; the same `from`/`to` for
+an old-shape one), always follows — never silently omitted — carrying one of:
 
 - **`"corroborated"`** — a later, independent observation found the new name
   still resolving, with no sign of a revert.

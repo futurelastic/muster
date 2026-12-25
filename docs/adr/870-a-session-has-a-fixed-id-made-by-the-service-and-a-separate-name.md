@@ -37,13 +37,21 @@ fixed for the session's life; the `name` is a separate, mutable, human-facing
 handle.** The id is not derived from the name and does not change when the name
 does. `rename` changes the name and nothing else.
 
-- The driver keeps the substrate handle — the multiplexer session's name, the
-  runtime's own title — and that handle is the `name`. The driver no longer
-  decides the id.
-- The service keeps the mapping `id ↔ substrate handle` in its own durable
-  state. An id is opaque: a caller must never parse it, and must never treat it
-  as globally unique (§2.2 — a fixed id is fixed for the life of the session,
-  not forever; it may be recycled after the session closes).
+- The service holds the `name`. Where a runtime has its own substrate handle —
+  the multiplexer session's name, the runtime's own title — the driver moves that
+  handle to match, but the name is the service's to keep; on a runtime with no
+  readable handle (an agent runtime that speaks a protocol, ADR 805) the name
+  lives only in the service. The driver no longer decides the id, and the
+  runtime's own session id (an agent's `session/new` id) is a **separate fact** —
+  neither the name nor the session's id.
+- The id has a fixed form: **10 characters, lower-case letters and digits,
+  URL-safe** (muster #869). It is opaque — a caller must never parse it and must
+  never treat it as globally unique — but it is **never given to another
+  session**: once a session closes, its id is not reused. Only ids minted before
+  this contract (which *were* the resolved name) can recur, because a name can be
+  taken again (§2.2). §5.4 still forbids destroying on an id match alone, but
+  that rule rests on an id not being an identity a caller can corroborate by
+  itself, not on a service-made id being reused.
 - The name still follows the rules it always did: the driver owns sanitizing
   and numbering (api-http.md §3.1), a create that finds its name taken appends a
   number, and a rename's name is refused rather than mangled (muster #223).
@@ -133,22 +141,34 @@ nothing.
   resolved through an old name. Its presence is the signal; the value is the
   name to use from now on.
 
-### The refusal reason for a destructive verb
+### The refusal reason for the verbs that may not act through an old name
 
-A **destructive** verb — today `close`, and any verb the spec marks destructive
-— addressed through an **old name** is refused `conflict` (409), `reason:
-"stale-name"`, and the message names the session's current name and its id.
-Nothing is destroyed. The caller re-addresses by the id (or the current name)
-and corroborates with `startedAt` as §5.4 requires.
+The four verbs that must not act through an old name — `close`, `discard`,
+`keys` and `rename` (#869, #871) — addressed through an **old name** are refused
+`conflict` (409), `reason: "stale-name"`, and the message names the session's
+**id** (and its current name). Nothing is destroyed or changed. The caller
+re-addresses by the id (or the current name) and corroborates with `startedAt` as
+§5.4 requires.
 
 The rule is deliberately not "the name looked current enough": it is that
-**destruction rests on the session the address was resolved to, checked by
-§5.4's corroboration, and never on the text of the name.** A name is a handle,
-not an identity, and a name that is no longer current is exactly the weak
-address §5.4 forbids acting on. This is the rule that #856 and #863 (two open
-faults in closing by name) must be built to satisfy: a close by any name
-resolves to a session and then corroborates against **that session**; it never
-destroys from a name-string match.
+**the action rests on the session the address was resolved to, checked by §5.4's
+corroboration, and never on the text of the name.** A name is a handle, not an
+identity, and a name that is no longer current is exactly the weak address §5.4
+forbids acting on. This is the rule that #856 and #863 (two open faults in closing
+by name) must be built to satisfy: a close by any name resolves to a session and
+then corroborates against **that session**; it never destroys from a name-string
+match.
+
+### An old name that fits several live sessions
+
+Because a name an open session has moved off can be taken by a newer one, one
+string can be an **old name of more than one open session** at once. A call
+addressed by such a string is refused `conflict` (409), `reason:
+"ambiguous-name"`, with the candidates in a `candidates` field — the `SessionRef`s
+of the live sessions the string names, newest first. The caller re-addresses by a
+specific id. Only sessions the caller may see appear in `candidates` (the rule
+above): a caller that may see none is answered the same `not_found` a string
+matching no live session gets.
 
 ### Old names: given again, and how long they live
 
@@ -160,41 +180,59 @@ destroys from a name-string match.
 - **A current name wins over an old one.** When a newer session takes a name an
   open session left, that name resolves to the newer session, and the older
   session's old name is shadowed. The older session stays addressable by its id
-  and by its current name.
+  and by its current name. Only a string that is current for **no** session and
+  an old name of **more than one** is refused as ambiguous (above).
 - **A held message does not move.** A message already held for the old name
   stays bound to the session it was held for — a hold is bound to the session,
   not to its name (api-http.md §3.2) — and is never re-pointed to the session
   that later takes the name.
 - **An old name lives for the open session only.** The service keeps a session's
-  name history while it is open and discards it when the session closes. After
-  the close, a name resolves to nothing: a read by any of the session's former
-  names answers `not_found`, exactly as any string matching no live session
-  does. Names do not address closed records; the record is read by id. The
-  closed record keeps the session's final name as it does today, but not the
-  chain of names before it. Answering `dead` for a name is wrong here: `dead` is
+  name history while it is open and discards it when the session closes. It is
+  kept **durably, for the life of the session, across a restart** of the service
+  (muster #871). After the close, a name resolves to nothing: a read by any of the
+  session's former names answers `not_found`, exactly as any string matching no
+  live session does. Names do not address closed records; the record is read by
+  id. The closed record keeps the session's final name as it does today, but not
+  the chain of names before it. Answering `dead` for a name is wrong here: `dead` is
   a claim about a session's history (§2, `ErrNoSuchSession`), and a name is not
   a history.
 
-### A session made before this contract, and a rolled-back build
+### The setting
 
-**A session is old-contract or new-contract by when it was made, and it stays
-that way until it closes.** A session created before the upgrade keeps the old
-behaviour: its id is the resolved name, and a rename moves it. The new build
-adopts such a session without rewriting its id, so its existing id simply
-becomes the fixed id it is read under from then on. Only sessions created by a
-build that understands this contract have a fixed id separate from a name.
+Fixed ids on the terminal runtime come behind a **setting, off by default**
+(muster #873). With it off, **nothing on the wire changes**: a session keeps the
+old shape — its id is the resolved name, a rename moves it, and `session.renamed`
+carries `from`/`to` — and a caller sees today's behaviour.
+
+- **Holds without the setting:** tracking earlier names and refusing the four
+  verbs through one (#871), and `rename` being served on every runtime by the
+  service (#872).
+- **Needs the setting:** a service-minted fixed id separate from the name, on the
+  terminal runtime.
+- **Ids already fixed stay fixed.** A session created while the setting was on
+  keeps its fixed id; turning the setting off does not un-fix it.
+
+### A session made before the setting, and a rolled-back build
+
+**A session is old-shape or fixed-id by when it was made, and it stays that way
+until it closes.** A session created with the setting off keeps the old
+behaviour: its id is the resolved name, and a rename moves it. Such a session's
+`session.renamed` therefore carries `from`/`to` (the id did change), **not**
+`id`/`name`/`previousName`; a subscriber tells the two forms apart by which keys
+are present. The service never rewrites such a session's id; only a session
+created while the setting was on has a fixed id separate from a name.
 
 **A rolled-back build.** A build that predates this contract does not mint
-service ids and does not know them. It serves a fixed-id session by its driver
-handle — its name: reads, sends, state, list and close by that name work as they
-always did; a call addressed by the fixed id answers `not_found`, because that
-build has never seen the string. Its `rename` moves the handle, which is the
-name, and leaves the fixed id alone (it does not track it). The fixed id is
+service ids and does not know them. It serves a fixed-id session by the name it
+sees (the driver's substrate handle): reads, sends, state, list and close by that
+name work as they always did; a call addressed by the fixed id answers
+`not_found`, because that build has never seen the string. Its `rename` moves the
+name and leaves the fixed id alone (it does not track it). The fixed id is
 unchanged when the machine is forward again: the service re-attaches it to the
-substrate handle at reconciliation (§12), matched by the session's `startedAt`
-(§5.4), never by a name alone. A rollback must never serve a different session
-under a fixed id or lose the mapping; that is the one thing the marker in the
-service's own state exists to protect.
+session at reconciliation (§12), matched by the session's `startedAt` (§5.4),
+never by a name alone. A rollback must never serve a different session under a
+fixed id or lose the mapping; that is the one thing the marker in the service's
+own state exists to protect.
 
 ## The four options this rejects
 
@@ -219,40 +257,39 @@ aspirational.
 **Each runtime's own id.** Letting each driver name its own id brings each
 runtime's own rules for what an id is, how it is made and when it changes — the
 exact per-substrate divergence this contract exists to remove. The service mints
-the id uniformly; a driver supplies only the substrate handle, which is the
-name.
+the id uniformly; a driver supplies only the name it can move (the substrate
+handle), and where it has none the name is the service's alone.
 
 ## Consequences
 
 - `SessionRef` and the session body gain `previousNames` (absent when none); the
   wire form of `session.renamed` changes as above; a new response header
-  `Fleet-Name-Moved` and a new error reason `stale-name` are added. All are
-  additive except `session.renamed`'s payload, whose `from`/`to` are removed —
-  see the older-subscriber rule above for why that is safe.
+  `Fleet-Name-Moved` and two new error reasons — `stale-name` (the four verbs
+  through an old name) and `ambiguous-name` (an old name fitting several live
+  sessions, with `candidates`) — are added. All are additive except
+  `session.renamed`'s payload, whose `from`/`to` are removed for a fixed-id
+  session — see the older-subscriber rule above for why that is safe.
 - `rename`'s `202` `RenameAck` no longer reports an id change; its `accepted`
   half is the name change and its `title` half is unchanged (§2.5a).
 - The id is stable, so a subscriber that filters by id never re-keys again; a
   client that keys by name updates on `session.renamed`.
-- The service, not the driver, owns id minting and the `id ↔ handle` mapping;
-  this is new service state, built by #871–#873.
-- Sessions made before the upgrade keep the old behaviour until they close, so
-  the change is rolled out per session, not per machine.
+- The service, not the driver, owns the name, id minting and the mapping; this is
+  new service state, built by #871–#873.
+- Fixed ids come behind a setting, off by default, so a session made with it off
+  keeps the old behaviour until it closes and the change is rolled out per
+  session, not per machine; an id already fixed stays fixed.
 - ADR 805 is amended: its driver table has `Rename` as unsupported and did not
   say where the session id comes from.
 
 ## What #871–#873 build from this
 
-- The minting and the mapping, and the read/send/list paths that resolve id →
-  current name → old name, with the conversation-id refusal unchanged.
-- The `session.renamed` payload, `previousNames`, `Fleet-Name-Moved`, and the
-  `stale-name` refusal on a destructive verb.
-- The create/rename numbering against current names only, the hold binding, and
-  the discard of a name history at close.
-
-## Open questions
-
-- Whether the name history survives a restart of the service while the session
-  stays open, or is only as durable as the process that saw the rename. Nothing
-  in #871–#873 needs the answer; the safe degradation is that an old name is
-  simply unknown after a restart, while the id and the current name still work.
-  Noted for whoever builds the mapping.
+- #871: tracking earlier names durably for the life of a session; resolving id →
+  current name → old name; the `stale-name` refusal for the four verbs; the
+  `ambiguous-name` refusal with `candidates`.
+- #872: `rename` served by the service on every runtime — the name changes even
+  where there is no substrate handle to move — with the runtime's own title set
+  where it has one.
+- #873: the setting (off by default), the id form, and the minting and mapping.
+- The `session.renamed` payload, `previousNames`, `Fleet-Name-Moved`; the
+  create/rename numbering against current names only, the hold binding, and the
+  discard of a name history at close.

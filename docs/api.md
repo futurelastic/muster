@@ -1269,7 +1269,7 @@ finished is `state`. Not to be confused with `state.turns`, the liveness count.
 |---|---|
 | `since` | A `next` from an earlier page. Omit it for the most recent `limit` turns. |
 | `limit` | 1–100, default 20. Over 100 is refused, not clamped. |
-| `startedAt` | The `startedAt` you saw. A recycled id is `409` instead of someone else's words. |
+| `startedAt` | The `startedAt` you saw. A session replaced since you looked is `409` instead of someone else's words. |
 
 `next` is returned even when `turns` is empty, so a poller always has a place to
 resume; call again until it stops moving. A poller that keeps `next` and sends it as
@@ -1356,7 +1356,7 @@ grant, **`record`**, which nothing implies and nobody holds by default.
 | `since` | A `next` from an earlier page of **this route**. Omit it for the most recent `limit` entries. A `turns` cursor is not accepted here (`400`), and this one is not accepted there. |
 | `before` | A `prev` from an earlier page: read the `limit` entries **before** it (muster #529). Not combinable with `since` (`400`); a `next` is not accepted here and a `prev` is not accepted as `since`. |
 | `limit` | 1–100, default 20. Over 100 is refused, not clamped. |
-| `startedAt` | The `startedAt` you saw. A recycled id is `409` instead of someone else's record. |
+| `startedAt` | The `startedAt` you saw. A session replaced since you looked is `409` instead of someone else's record. |
 
 **Reading back.** Open on the newest page (no `since`), then follow `prev` while `hasOlder` is
 true: `GET …/record?before=<prev>`. A page read this way carries its own `hasOlder` and `prev`, so
@@ -2809,12 +2809,16 @@ and have a person read or clear the composer at the pane (muster#149,
 ```
 
 Changes the session's **name**, not its id — the id is made by the service at
-create and is fixed for the session's life (muster #870,
-[ADR 870](adr/870-a-session-has-a-fixed-id-made-by-the-service-and-a-separate-name.md)).
-Announced as `session.renamed`, carrying the unchanging `id` and both names, so a
-subscriber filtering by id needs no re-key and one filtering by name updates from
-`previousName` to `name`. `202`, with the name half and the
-title half reported separately:
+create and, for a session made with the fixed-id setting on, is fixed for the
+session's life (muster #870, #873,
+[ADR 870](adr/870-a-session-has-a-fixed-id-made-by-the-service-and-a-separate-name.md));
+with the setting off (the default) nothing on the wire changes and a rename still
+moves the id, as today. Announced as `session.renamed`: a fixed-id session's event
+carries the unchanging `id` and both names (so a subscriber filtering by id needs
+no re-key and one filtering by name updates from `previousName` to `name`), an
+old-shape session's carries `from`/`to` as before. A call addressed through a name
+the session used to hold is refused for `close`, `discard`, `keys` and `rename`.
+`202`, with the name half and the title half reported separately:
 
 ```json
 {
@@ -2858,8 +2862,9 @@ unusable name, or no session found to address).
 ```
 
 Merges: a string sets a key, `null` deletes it, anything not named stays. The
-bounds apply to the result. Send `?startedAt=` so a recycled id is refused
-`409` instead of silently labelled. Needs the `label` grant — not `rename`.
+bounds apply to the result. Send `?startedAt=` so a session replaced since you
+looked is refused `409` instead of silently labelled. Needs the `label` grant —
+not `rename`.
 `200` with the whole session. Announced as `session.labels` with the complete
 map. Labels follow a rename and are forgotten when the session closes.
 
