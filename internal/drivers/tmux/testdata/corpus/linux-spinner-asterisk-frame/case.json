@@ -1,0 +1,19 @@
+{
+  "name": "linux-spinner-asterisk-frame",
+  "for": "A first turn caught on the spinner's ASCII * frame. It was no status line, so the session read idle while young and unknown after (#839).",
+  "source": "#839",
+  "redactedFrom": "real capture of runtime 2.1.358 on Linux, run on a private multiplexer server against a local stand-in API, redacted by corpus-redact",
+  "alive": true,
+  "observations": [
+    {
+      "afterSeconds": 0,
+      "young": true,
+      "want": "working"
+    },
+    {
+      "afterSeconds": 5,
+      "young": false,
+      "want": "working"
+    }
+  ]
+}

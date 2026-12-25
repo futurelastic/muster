@@ -310,8 +310,9 @@ func (d *Driver) finishStarted(ctx context.Context, name string, a idemAttempt) 
 // the key is marked complete: the next repeat and every listing then read the
 // same answer. delivery is the prompt's settled outcome for an adopted session,
 // and empty for one whose delivery is about to start. A renamed session keeps
-// the name it has: asserting the recorded one would rename it back.
-func (d *Driver) noteStartFacts(name, cwd string, a idemAttempt, promptCarried bool, delivery fleet.Outcome, renamed bool) {
+// the name it has: asserting the recorded one would rename it back. run says
+// whether this call started the session or adopted it (muster #843).
+func (d *Driver) noteStartFacts(name, cwd string, a idemAttempt, promptCarried bool, delivery fleet.Outcome, renamed bool, run createRun) {
 	if a.Resume != "" {
 		// #72: recorded now, before there is any way yet to tell whether
 		// the runtime actually honoured it — see resumeintent.go.
@@ -339,7 +340,7 @@ func (d *Driver) noteStartFacts(name, cwd string, a idemAttempt, promptCarried b
 	// Cwd/Pane/Created are filled in by noteSessionSet on this session's
 	// first List.
 	if !renamed {
-		d.noteAssertedName(name, cwd, name, a.Marker, a.MarkerApplied)
+		d.noteAssertedName(name, cwd, name, a.Marker, a.MarkerApplied, run)
 	}
 }
 
@@ -410,7 +411,8 @@ func (d *Driver) adoptStarted(ctx context.Context, req fleet.Request, key string
 			go d.captureEnvironment(name, a.RecordPath)
 		}
 		d.forgetServerContext()
-		d.noteStartFacts(name, cwd, a, rec.PromptCarried, fleet.OutcomeRefused, renamed)
+		d.noteStartFacts(name, cwd, a, rec.PromptCarried, fleet.OutcomeRefused, renamed,
+			createRun{adopted: true, started: hit.created})
 	}
 	// An adopted session's prompt is never typed, so no call delivered it.
 	if err := d.idem.complete(key, ref, ""); err != nil {

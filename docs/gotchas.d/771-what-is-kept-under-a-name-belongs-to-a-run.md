@@ -19,3 +19,6 @@ The rules new per-name state must follow:
   run's screen, and the saved status is from before this process started. A
   rename made outside the service moves the record to the new name and leaves
   the memory behind, so the first condition alone is not enough.
+- **A create's write** merges into the saved record only when that record is
+  this run's (`createRun`, #843). A record with another start time, merged into,
+  is replaced whole by the next listing, and the new session's facts go with it.

@@ -6525,7 +6525,7 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	ref := fleet.SessionRef{Machine: d.machine, ID: name, Name: name}
 	// Written before the key is marked complete (muster #757), so a repeat that
 	// finds the key complete finds these.
-	d.noteStartFacts(name, string(spec.Cwd), attempt, attempt.PromptCarried, "", false)
+	d.noteStartFacts(name, string(spec.Cwd), attempt, attempt.PromptCarried, "", false, createRun{})
 	// muster #751: the call whose prompt this session is handed, which is what a
 	// later repeat may name as having delivered.
 	deliveredBy := ""
