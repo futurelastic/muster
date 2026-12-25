@@ -90,6 +90,8 @@ type rlDriver struct {
 	// envMarker is a marker this machine's environment is scoped to.
 	envMarker   string
 	createFails func(fleet.SessionSpec) error
+	// closeFails, when set, is what a close answers, with nothing closed.
+	closeFails error
 	// onStart sets the state a new session is read in.
 	onStart func(name string, st *fleet.SessionState)
 	// onRespond, when set, decides what an answer does; by default the prompt
@@ -252,6 +254,9 @@ func (d *rlDriver) Close(ctx context.Context, req fleet.Request, ref fleet.Sessi
 	d.saw(ctx)
 	if d.beforeClose != nil {
 		d.beforeClose(ref.ID)
+	}
+	if d.closeFails != nil {
+		return fleet.Ack{}, d.closeFails
 	}
 	d.mu.Lock()
 	s, ok := d.sessions[ref.ID]

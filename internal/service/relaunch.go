@@ -575,6 +575,12 @@ func (s *Service) skipRow(run *relaunchRun, i int, reason, errText string) {
 func (s *Service) endRow(run *relaunchRun, i int, st fleet.RelaunchRowState, reason, errText string) {
 	rr := s.relaunch
 	row := run.Rows[i]
+	// muster #749: a session that did not come back takes what waited for it
+	// along. Before the mark is lifted, so nothing is given to whoever else holds
+	// the name.
+	if st != fleet.RelaunchRowResumed && st != fleet.RelaunchRowHeld {
+		s.dropCarried(row.ID)
+	}
 	rr.unmark(run.Runtime, row.ID)
 	rr.update(func() {
 		row.State, row.Reason, row.Error = st, reason, errText
@@ -1072,7 +1078,7 @@ func (s *Service) launchRow(ctx context.Context, run *relaunchRun, d driver.Driv
 
 	req := s.relaunchCaller(run)
 	req.Expect.StartedAt = row.StartedAt
-	err := s.closeLocalSession(ctx, req, row.ID, run.Runtime)
+	err := s.closeForRelaunch(ctx, req, row.ID, run.Runtime)
 	s.lists.invalidate()
 	s.auditRelaunch(run, GrantClose, row.ID, err)
 	rr.update(func() { run.Open, run.LastLaunch = true, rr.now() })
@@ -1215,6 +1221,9 @@ func (s *Service) createRow(ctx context.Context, run *relaunchRun, d driver.Driv
 	if !complete {
 		return
 	}
+	// muster #749: a close this process did not finish (the service restarted in
+	// the middle of it) has taken nothing back yet.
+	s.closeWaiting(ctx, d, row.ID).carried()
 	for _, it := range items {
 		if it.ID != row.ID {
 			continue

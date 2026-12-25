@@ -138,6 +138,14 @@ type Service struct {
 	// holds keeps the sends a session could not take yet, and the loop that
 	// delivers them (muster #588) — see holds.go.
 	holds *holdStore
+	// waiting is the queue of messages waiting for a session's next turn
+	// (muster #749); waitMu serialises the pass over it with a cancel and a
+	// close, so a message taken back is never staged again.
+	waiting *holdStore
+	waitMu  sync.Mutex
+	// waitClosing counts, under waitMu, the closes now taking a session's
+	// waiting messages back.
+	waitClosing map[string]int
 	// sessionRate bounds the messages a session takes from other sessions
 	// (muster #639, until #750).
 	sessionRate sessionRate
@@ -374,8 +382,13 @@ func NewWithState(self fleet.MachineId, st *state.Store) (*Service, error) {
 		svc.finishHold(h, fleet.HoldReleased, fleet.OutcomeUnknown,
 			"the service stopped while this text was being delivered; it may have reached the session and is not sent again")
 	}
+	// muster #749: the messages waiting for a next turn. A driver is given
+	// them again once it is registered; it knows the ones it already has.
+	if _, err := svc.waiting.load(st); err != nil {
+		return nil, err
+	}
 	// The rest wait for StartHolds.
-	svc.holds.restored = len(svc.holds.recs) > 0
+	svc.holds.restored = len(svc.holds.recs) > 0 || len(svc.waiting.recs) > 0
 	// muster #714: a run left by the last process. Its marks are in force from
 	// here; the loop starts when ResumeRelaunches is called, after the drivers
 	// are registered and reconciled.
@@ -437,13 +450,16 @@ func newService(self fleet.MachineId) *Service {
 		history:    newHistoryStore(self),
 		inputAudit: newInputAuditStore(),
 		holds:      newHoldStore(),
-		relaunch:   newRelaunchRunner(),
-		strands:    newStrandStore(),
-		closer:     newCloserState(),
-		lists:      newListSnapshots(),
-		metrics:    telemetry.Default(),
-		peerKeys:   newPeerKeyStore(),
-		sigReplay:  peerkey.NewReplayCache(maxSignedNonces),
+		waiting:    newWaitingStore(),
+		// muster #749.
+		waitClosing: map[string]int{},
+		relaunch:    newRelaunchRunner(),
+		strands:     newStrandStore(),
+		closer:      newCloserState(),
+		lists:       newListSnapshots(),
+		metrics:     telemetry.Default(),
+		peerKeys:    newPeerKeyStore(),
+		sigReplay:   peerkey.NewReplayCache(maxSignedNonces),
 		// #130: every instance starts with the shipped default in force,
 		// not a zero value a caller could mistake for "no limit" — see the
 		// field's own doc comment.

@@ -281,6 +281,13 @@ type Driver struct {
 	links  driver.DeliveryLinks
 	msgIDs messageIDs
 
+	// waitFollow holds the watcher of each session a message waits for the next
+	// turn of (muster #749, nextturn.go), under waitMu; waitWG counts them.
+	waitMu     sync.Mutex
+	waitFollow map[string]context.CancelFunc
+	waitClosed bool
+	waitWG     sync.WaitGroup
+
 	machine  fleet.MachineId
 	runtime  fleet.RuntimeId
 	bin      string
@@ -1146,6 +1153,7 @@ func (d *Driver) Shutdown() error {
 	if d.sends != nil {
 		d.sends.shutdown()
 	}
+	d.stopNextTurn() // muster #749: after the sends, so no watcher is left waiting on one
 	// Before the servers are paused: no sweep may be listing or removing
 	// directories while they are being stopped (muster #419).
 	d.stopDirSweep()
@@ -1253,6 +1261,8 @@ func (d *Driver) Capabilities() fleet.DriverCapabilities {
 		ObservesState:    true,
 		DeliversRawKeys:  false,
 		ConfirmsDelivery: false,
+		// muster #749: needs the state directory the spool lives in.
+		DeliversNextTurn: d.nextTurnRoot() != "",
 		// True only with a state directory (muster #282): every session is then
 		// remembered, relaunched at start and confirmed by id, and one that cannot
 		// be relaunched faithfully is listed unknown with the reason.
@@ -1462,6 +1472,7 @@ func (d *Driver) forgetSeen(id string) {
 	delete(d.seen, id)
 	d.mu.Unlock()
 	d.forgetIdle(gone.srv, id) // muster #419
+	d.dropNextTurn(id)         // muster #749
 	var cred fleet.CredentialKind
 	if gone.srv != nil {
 		// The seen entry is already deleted, so credentialOf(id) would say "": the

@@ -2887,6 +2887,7 @@ DriverCapabilities {
   sandbox?        : SandboxSupport  // can wrap a session in an OS sandbox (§2.1 `sandbox`, muster #281): { mechanism, denies[], network[], packageCache[] }; absent = cannot, and a create asking for one is refused `unsupported`
   sandboxUnavailable? : string      // why `sandbox` is absent on a driver that could offer one (muster #345): no mechanism on the host, the service already inside a profile, or the runtime's CLI did not start and authenticate under the profile when measured here; informational, the refusal is decided by `sandbox` alone
   confirmsDelivery: boolean   // can distinguish submitted from queued
+  deliversNextTurn?: boolean  // can give a session a message inside a turn something else starts, never starting one (api-http.md §3.3 `turn: "next"`, muster #749); absent = cannot, and such a send is refused `unsupported`, never delivered as an ordinary one
   supportsResume  : boolean   // sessions survive a service restart
   supportsPin     : { model: boolean, effort: boolean, agent: boolean }
   validatesModel  : boolean   // checks `model` against the runtime's own list at create and refuses an unknown id `invalid` (§4.3, muster #287)

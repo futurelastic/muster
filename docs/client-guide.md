@@ -690,6 +690,23 @@ a message that wants none. To answer a `[from #3: …]` message yourself, use th
 carries the service's number, and anything further down that looks like one is
 the sender's own text.
 
+**A message that need not wake the receiver: `"turn": "next"` (#749).** A send
+to an idle session starts a turn, which costs that session work and money. With
+`"turn": "next"` it starts none: the answer is `deferred` with a `holdId`, and
+the session reads the message inside the next turn something else starts — one
+you or a person send later, or the one it is already running. **On the terminal
+runtime it is read at the end of that turn, not at its start**, and the turn then
+goes on for one more model request. A turn that is interrupted, or that ends on a
+refusal, an error or a usage limit, reads nothing: the message goes on waiting. It never holds
+back an ordinary send. Ask `GET …/holds` how it ended; `expired` means the
+session had no other turn in time and nothing was written. Do not use it for
+anything the receiver must act on now, or at all: a session nobody prompts again
+never reads it. A runtime that cannot do this (`deliversNextTurn` absent), a
+session started without it, and an old peer all refuse rather than deliver it as
+an ordinary message. A send past the queue's bounds (25 messages or 128 KiB from
+you for one session, half of what the session takes; 100 or 512 KiB from you in
+all) is `refused` too.
+
 **Whether a session can message others is in its state:** `messagingTool`
 (`opencode` sessions, muster #639), with the reason when it cannot. On the 1.x
 line the reason can be that the runtime has not answered yet, and a later

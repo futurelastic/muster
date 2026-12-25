@@ -64,13 +64,16 @@ func (svc *Service) sessionPrincipal(cfg Config, id sessioncred.Identity) Princi
 			grants = append(grants, GrantRelay)
 		}
 	}
-	name := "session:" + string(svc.Self()) + "/" + id.ID
+	name := sessionPrincipalPrefix + string(svc.Self()) + "/" + id.ID
 	return Principal{
 		Name:    name,
 		Grants:  grants,
 		session: &sessionIdentity{Runtime: id.Runtime, ID: id.ID, Handle: id.Handle},
 	}
 }
+
+// sessionPrincipalPrefix opens the name of a session acting as itself.
+const sessionPrincipalPrefix = "session:"
 
 // sessionGate is the narrowing field Decision 1 adds: it admits a session to
 // exactly the routes whose authority is "list and send": listing, sending input,
@@ -93,6 +96,9 @@ func (svc *Service) sessionGate(p Principal, r *http.Request) *fleet.Error {
 	switch r.Pattern {
 	case "GET /v1/sessions",
 		"POST /v1/machines/{machine}/sessions/{id}/input",
+		// muster #749: a sender reads how its own held and waiting messages
+		// ended. The route lists only the caller's own, and carries no text.
+		"GET /v1/machines/{machine}/sessions/{id}/holds",
 		"GET /v1/whoami",
 		"GET " + openAPIPath,
 		mcpPattern:

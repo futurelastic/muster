@@ -268,6 +268,10 @@ type subscription struct {
 	attached map[*server]*busTap
 	retrying map[*server]struct{}
 	track    map[string]*sessionTrack
+
+	// watch, when set, is the whole of what this follow does with an event: it
+	// is not a subscription anyone reads (muster #749, nextturn.go).
+	watch func(busEvent)
 }
 
 // Next implements driver.EventStream. Events already buffered are delivered
@@ -634,6 +638,10 @@ func readBoundedLine(br *bufio.Reader, limit int) ([]byte, error) {
 
 // handle maps one bus event. It runs on the reader goroutine of its server.
 func (s *subscription) handle(srv *server, ev busEvent) {
+	if s.watch != nil {
+		s.watch(ev)
+		return
+	}
 	// What the driver has read of the server (the status cache, the record head, the
 	// server's activity) is the server's, not the subscription's, and was moved by the
 	// feed before this event reached any follower (bus.go, dispatch).

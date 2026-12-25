@@ -30,6 +30,13 @@ The rules a new per-session directory must follow:
   multiplexer between deciding and removing. Without the hold the directory goes,
   the id reads as free, a create takes it, and the second removal takes the new
   session's files. A party that finds an id held leaves it.
+- **A start that got no answer is named by nothing yet.** The hooks' directory
+  (muster #749) is held back from the sweep while its create's key is pending and
+  no hook has run there (`awaitedStartDirs`).
+- **An id comes back** once its directories are gone. Whatever outlives a
+  directory and points at it needs a token of its own (the hooks' `run` file).
+- **Remove through `removeSessionDir`.** A directory holding something the service
+  has yet to read is marked over and kept.
 
 ## "Names it" and "runs under it" are two questions
 

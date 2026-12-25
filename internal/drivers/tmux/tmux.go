@@ -433,6 +433,10 @@ type Driver struct {
 	dirsSwept   time.Time
 	// statusLine is the opt-in to relaying the engine's status line (muster #577).
 	statusLine statusLineConfig
+	// nextTurnExe is the service's own binary, which a session's hooks run so a
+	// waiting message reaches it (muster #749, WithNextTurnHook). Empty
+	// refuses such a message.
+	nextTurnExe string
 	// recIndex is the append-only offset index of each conversation's record
 	// (muster #651); recIndexSwept is the last sweep of its directory, under
 	// sandboxMu. Nil when there is no state directory to keep an index in.
@@ -1411,8 +1415,10 @@ func (d *Driver) Capabilities() fleet.DriverCapabilities {
 		// --strict-mcp-config for IsolateConfiguration; a caller's own builder
 		// is not promised to.
 		IsolatesConfiguration: d.buildsClaudeArgv,
-		ConfirmsDelivery:      false,
-		SupportsResume:        true,
+		// muster #749: the session's own hooks take what waits for a next turn.
+		DeliversNextTurn: d.nextTurnRoot() != "",
+		ConfirmsDelivery: false,
+		SupportsResume:   true,
 		SupportsPin: fleet.PinSupport{
 			Model:  true,
 			Effort: true,
@@ -6337,7 +6343,8 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	// muster #755: this create's own directories, one id for all of them. What an
 	// earlier session or attempt left is never touched.
 	dirID := ""
-	if keepsFiles {
+	// muster #749: the hooks' directory is one of them.
+	if keepsFiles || d.nextTurnRoot() != "" {
 		id, release, err := d.claimDirID(name)
 		if err != nil {
 			return fleet.Session{}, fmt.Errorf("create: naming the session's private directories: %w", err)
@@ -6380,7 +6387,21 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 			}()
 		}
 	}
+	// muster #749: the hooks that deliver a waiting message, in the same one
+	// settings file.
+	nextTurnKept := false
+	waiting := d.prepareNextTurn(name, dirID, &built, statusRelay)
+	if waiting != nil {
+		defer func() {
+			if !nextTurnKept {
+				waiting.drop()
+			}
+		}()
+	}
 	argv := d.build(built, contextFile)
+	if waiting != nil {
+		argv = insertAfterProgram(argv, waiting.args)
+	}
 	if agentPlugin != nil {
 		argv = insertAfterProgram(argv, agentPlugin.args)
 	}
@@ -6395,6 +6416,10 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 		sandboxed := spec
 		if statusRelay != nil {
 			sandboxed.Sandbox = withStatusLineGrant(sandboxed.Sandbox, d.statusLine.exe, statusRelay.dir)
+		}
+		if waiting != nil {
+			// muster #749: the hook runs the binary and writes its box.
+			sandboxed.Sandbox = withNextTurnGrant(sandboxed.Sandbox, d.nextTurnExe, waiting.dir)
 		}
 		if agentPlugin != nil {
 			// The plugin directory, and the knowledge home, are readable inside it.
@@ -6506,6 +6531,9 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 		LaunchRemoteControl: launchRC, Credential: credentialIdentity(spec.Env),
 		Confined: spec.Sandbox != nil,
 	}
+	if waiting != nil {
+		attempt.NextTurnDir = waiting.id
+	}
 	if account != "" {
 		attempt.Account = filepath.Base(account)
 	}
@@ -6545,6 +6573,8 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 			// muster #717: the same doubt covers this create's directories. They
 			// stay, and the sweep removes them once no session is started with them.
 			sandboxOK, agentSpecKept, statusRelayKept = true, true, true
+			// muster #749: and the hooks' directory, which it points at.
+			nextTurnKept = true
 			// The staged environment is the session's variables, read by its
 			// shell: it stays until the key is settled. Outside the state
 			// directory nothing would ever find it again, so it goes as usual.
@@ -6604,6 +6634,7 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	sandboxOK = true
 	agentSpecKept = true
 	statusRelayKept = true
+	nextTurnKept = true // muster #749
 	// The server may be new; do not let a health read keep reporting "no
 	// server" for the rest of the cache window (muster #336).
 	d.forgetServerContext()

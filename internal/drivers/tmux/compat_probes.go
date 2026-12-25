@@ -208,6 +208,8 @@ type compatDraft struct {
 
 // compatEvidence is everything the boot and draft probes recorded.
 type compatEvidence struct {
+	// hookRole is what the stand-in model endpoint was sent (#749).
+	hookRole compatHookRole
 	// a, b, c, u and i are the five boot sessions; i is the one that meets the
 	// external-imports dialog (#212).
 	a, b, c, u, i compatBoot

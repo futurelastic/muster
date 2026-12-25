@@ -782,27 +782,31 @@ func parseDeadline(r *http.Request) time.Duration {
 // key that is always written here stays without omitempty, and the four that are
 // written only when there is something to say keep it.
 type healthAnswer struct {
-	Epoch                        string                               `json:"epoch"`
-	Cursor                       int64                                `json:"cursor"`
-	StartedAt                    string                               `json:"startedAt"`
-	Build                        fleet.Build                          `json:"build"`
-	MaxInputBytes                int                                  `json:"maxInputBytes"`
-	Labels                       fleet.LabelLimits                    `json:"labels"`
-	SupportsConversationId       bool                                 `json:"supportsConversationId"`
-	SupportsIsolateEnvironment   bool                                 `json:"supportsIsolateEnvironment"`
-	SupportsIsolateConfiguration bool                                 `json:"supportsIsolateConfiguration"`
-	SupportsSandbox              bool                                 `json:"supportsSandbox"`
-	SupportsLaunchSettings       bool                                 `json:"supportsLaunchSettings"`
-	SupportsStatusLinePlanLimits bool                                 `json:"supportsStatusLinePlanLimits"`
-	LaunchSettingsOutsideBypass  []string                             `json:"launchSettingsOutsideBypass"`
-	Drivers                      []driverSummary                      `json:"drivers"`
-	QuotaResume                  fleet.QuotaResumeHealth              `json:"quotaResume"`
-	Counters                     map[fleet.RuntimeId]map[string]int64 `json:"counters"`
-	ListSnapshot                 map[string]int64                     `json:"listSnapshot"`
-	Modules                      *DeliveryModulesStatus               `json:"modules,omitempty"`
-	NeedsRecreation              map[fleet.RuntimeId]recreationHealth `json:"needsRecreation,omitempty"`
-	StateBehind                  map[string]behindHealth              `json:"stateBehind,omitempty"`
-	Closer                       *CloserReport                        `json:"closer,omitempty"`
+	Epoch                        string            `json:"epoch"`
+	Cursor                       int64             `json:"cursor"`
+	StartedAt                    string            `json:"startedAt"`
+	Build                        fleet.Build       `json:"build"`
+	MaxInputBytes                int               `json:"maxInputBytes"`
+	Labels                       fleet.LabelLimits `json:"labels"`
+	SupportsConversationId       bool              `json:"supportsConversationId"`
+	SupportsIsolateEnvironment   bool              `json:"supportsIsolateEnvironment"`
+	SupportsIsolateConfiguration bool              `json:"supportsIsolateConfiguration"`
+	SupportsSandbox              bool              `json:"supportsSandbox"`
+	SupportsLaunchSettings       bool              `json:"supportsLaunchSettings"`
+	SupportsStatusLinePlanLimits bool              `json:"supportsStatusLinePlanLimits"`
+	// SupportsNextTurn says this service honours a send's `turn: "next"` (muster
+	// #749). A peer asks before it relays one, so an older build is never handed
+	// a message it would deliver as an ordinary send.
+	SupportsNextTurn            bool                                 `json:"supportsNextTurn"`
+	LaunchSettingsOutsideBypass []string                             `json:"launchSettingsOutsideBypass"`
+	Drivers                     []driverSummary                      `json:"drivers"`
+	QuotaResume                 fleet.QuotaResumeHealth              `json:"quotaResume"`
+	Counters                    map[fleet.RuntimeId]map[string]int64 `json:"counters"`
+	ListSnapshot                map[string]int64                     `json:"listSnapshot"`
+	Modules                     *DeliveryModulesStatus               `json:"modules,omitempty"`
+	NeedsRecreation             map[fleet.RuntimeId]recreationHealth `json:"needsRecreation,omitempty"`
+	StateBehind                 map[string]behindHealth              `json:"stateBehind,omitempty"`
+	Closer                      *CloserReport                        `json:"closer,omitempty"`
 }
 
 func handleHealth(svc *Service) http.HandlerFunc {
@@ -872,6 +876,7 @@ func handleHealth(svc *Service) http.HandlerFunc {
 			// relay, which reads as the opt-in being off. Whether THIS machine's driver can
 			// relay is a different fact, and is the driver's own refusal.
 			SupportsStatusLinePlanLimits: true,
+			SupportsNextTurn:             true,
 			// The keys a session NOT in bypass mode may carry in `settings`
 			// (muster #254). Absent on a peer that carries only #247, whose
 			// `settings` is bypass-only, so a relaying peer reads absence as
@@ -2362,6 +2367,10 @@ type sendBody struct {
 	// is read on the machine the send enters and changes nothing for any other
 	// caller.
 	ExpectsReply *bool `json:"expectsReply,omitempty"`
+	// Turn (muster #749) says whether the message may start a turn: "" or
+	// "start" delivers it as ever; "next" keeps it for a turn something else
+	// starts (waiting.go).
+	Turn string `json:"turn,omitempty"`
 }
 
 func handleSendInput(svc *Service, cfg Config) http.HandlerFunc {
@@ -2383,7 +2392,7 @@ func handleSendInput(svc *Service, cfg Config) http.HandlerFunc {
 			if field, ok := strings.CutPrefix(err.Error(), "json: unknown field "); ok {
 				msg = fmt.Sprintf("unknown field %s: a send's message goes in \"text\", and the "+
 					"only other fields are submit, resumeIfStranded, replaceIfStranded, expect, "+
-					"from, route and expectsReply", field)
+					"from, route, expectsReply and turn", field)
 			}
 			writeError(w, &fleet.Error{Kind: fleet.ErrorInvalid, Message: msg, Machine: machine})
 			return
@@ -2478,6 +2487,36 @@ func (svc *Service) serveSend(w http.ResponseWriter, r *http.Request, cfg Config
 		}
 	}
 	submit := body.Submit == nil || *body.Submit
+
+	// muster #749: whether the message may start a turn. Refused here for every
+	// shape that names something a waiting message does not have: the composer or
+	// a lane. It is nobody's own turn either, whatever grant or proof the caller
+	// holds: it is read beside whatever does start the turn, so it is labelled
+	// with its sender like any other message.
+	nextTurn := false
+	switch body.Turn {
+	case "", turnStart:
+	case turnNext:
+		var why string
+		switch {
+		case !submit || body.ResumeIfStranded || body.ReplaceIfStranded || body.Expect != "":
+			why = "turn \"next\" writes nothing into the composer: it cannot be combined with submit:false, " +
+				"resumeIfStranded, replaceIfStranded or expect"
+		case body.Route != "" && fleet.Route(body.Route) != fleet.RouteAuto:
+			why = "turn \"next\" has one way in: leave route out"
+		}
+		if why != "" {
+			writeError(w, &fleet.Error{Kind: fleet.ErrorInvalid, Machine: machine, Message: why + ": nothing was delivered"})
+			return
+		}
+		nextTurn = true
+		humanRelay, humanRelayByPerson, humanRelayVia = false, false, ""
+	default:
+		writeError(w, &fleet.Error{Kind: fleet.ErrorInvalid, Machine: machine,
+			Message: fmt.Sprintf("turn %q is not recognised; the accepted values are \"start\" (or omitted) and \"next\": "+
+				"nothing was delivered", body.Turn)})
+		return
+	}
 
 	if ferr := rejectOverLength("text", body.Text, machine, svc.MaxInputBytes()); ferr != nil {
 		writeError(w, ferr)
@@ -2594,7 +2633,10 @@ func (svc *Service) serveSend(w http.ResponseWriter, r *http.Request, cfg Config
 	// (a resume, a replace, an expect digest, staging without a submit) is not
 	// held.
 	deferrable := via != resolvedPeer && submit && !body.ResumeIfStranded && !body.ReplaceIfStranded &&
-		body.Expect == ""
+		body.Expect == "" && !nextTurn
+	// muster #749: the machine that owns the session keeps a waiting message; a
+	// relayed one only carries the choice across.
+	waits := nextTurn && via != resolvedPeer
 	holdPrincipal := svc.auditPrincipal(r)
 	holdKey := r.Header.Get("Idempotency-Key")
 	// #609: input the service accepts is new work, so it clears the
@@ -2606,7 +2648,9 @@ func (svc *Service) serveSend(w http.ResponseWriter, r *http.Request, cfg Config
 	// (#683, holds.go's finishHold): `done` set after a send was held must
 	// not survive the release that delivers it.
 	clearDone := func() {
-		if via != resolvedPeer {
+		// muster #749: a waiting message starts nothing, so it is not new work
+		// until it is delivered — finishHold clears then.
+		if via != resolvedPeer && !waits {
 			svc.clearDoneOnAcceptedInput(machine, resolvedRuntime, id, nil)
 		}
 	}
@@ -2664,23 +2708,53 @@ func (svc *Service) serveSend(w http.ResponseWriter, r *http.Request, cfg Config
 	if proof.Forward {
 		forwardProof = proof.Header
 	}
-	hold := func(reason string) fleet.DeliveryReceipt {
-		h := svc.holds.add(holdRecord{
+	record := func(turn, reason string) holdRecord {
+		return holdRecord{
+			Turn:    turn,
 			Runtime: resolvedRuntime, Session: id, Principal: holdPrincipal, Key: holdKey,
 			Text: body.Text, SHA256: auditRec.SHA256, Bytes: auditRec.Bytes,
 			From: from, Person: person, RepeatPerson: repeatPerson,
 			ReplyTo: replyTo, SenderHandle: senderHandle, TargetHandle: sr.target, Reply: sr.reply,
 			Route: route, HumanRelay: humanRelay, HumanRelayPerson: humanRelay && humanRelayByPerson,
 			RemoteControl: svc.remoteControl(r), Audit: auditRec, Reason: reason,
-		}, began)
+		}
+	}
+	// kept is the receipt of a message a queue has taken in.
+	kept := func(h holdRecord, reason string) fleet.DeliveryReceipt {
 		svc.inputAudit.finishHeld(auditID, string(fleet.OutcomeDeferred), h.ID)
 		svc.publishHold(h, fleet.EventDeliveryDeferred, fleet.HoldOpen, "", reason)
 		svc.kickHolds()
 		noteAuditOutcome(w, string(fleet.OutcomeDeferred))
 		return fleet.DeliveryReceipt{Outcome: fleet.OutcomeDeferred, Reason: reason, HoldID: h.ID}
 	}
+	hold := func(reason string) fleet.DeliveryReceipt {
+		return kept(svc.holds.add(record("", reason), began), reason)
+	}
 	var receipt fleet.DeliveryReceipt
 	var err error
+	// muster #749: what a waiting message needs to know before it is counted or
+	// kept. A repeat of one already waiting is the same send, answered here so it
+	// takes no place in the hourly bound below.
+	var (
+		instance, cannot string
+		cerr             error
+	)
+	if waits {
+		ref := fleet.SessionRef{Machine: machine, ID: id}
+		instance, cannot, cerr = svc.nextTurnCheck(ctx, d, ref, driver.LabelledBlock(body.Text, from, person, sr.number))
+		if cerr == nil {
+			// One kept for an earlier run of the name is not this send.
+			current, _ := svc.sessionCredentialStore().HandleOf(resolvedRuntime, id)
+			if dup, ok := svc.waiting.duplicate(id, holdPrincipal, textSHA256(body.Text), holdKey, repeatPerson,
+				proof.repeatLapsed(), replyTo, current,
+				func(h holdRecord) bool { return h.Carrying || h.Instance == instance }); ok {
+				svc.replyAccepted(r, machine, replyTo, fleet.OutcomeDeferred, via)
+				noteAuditOutcome(w, string(fleet.OutcomeDeferred))
+				writeJSON(w, http.StatusOK, fleet.DeliveryReceipt{Outcome: fleet.OutcomeDeferred, Reason: dup.Reason, HoldID: dup.ID, Reply: dup.Reply})
+				return
+			}
+		}
+	}
 	// muster #639, until #750: a session takes only so many messages from
 	// sessions within an hour. Counted by the machine that owns the receiver,
 	// when the send is taken, so a held send is counted once and its release
@@ -2694,12 +2768,29 @@ func (svc *Service) serveSend(w http.ResponseWriter, r *http.Request, cfg Config
 	}
 	if limited {
 		receipt = fleet.DeliveryReceipt{Outcome: fleet.OutcomeRefused, Reason: sessionRateRefusal()}
+	} else if waits {
+		// muster #749: nothing is written, whatever the session is doing. It is
+		// kept once the driver says this session can take it.
+		switch {
+		case cerr != nil:
+			err = cerr
+		case cannot != "":
+			receipt = fleet.DeliveryReceipt{Outcome: fleet.OutcomeRefused, Reason: cannot}
+		default:
+			rec := record(turnNext, waitingReason)
+			rec.Instance = instance
+			if h, full := svc.waiting.addWaiting(rec, began); full != "" {
+				receipt = fleet.DeliveryReceipt{Outcome: fleet.OutcomeRefused, Reason: full}
+			} else {
+				receipt = kept(h, waitingReason)
+			}
+		}
 	} else if deferrable && svc.holds.openFor(id) {
 		// FIFO: an earlier send of this session is waiting, so this one goes
 		// behind it even if the session could take it now.
 		receipt = hold("an earlier send to this session is held ahead of this one; held sends are delivered in order")
 	} else {
-		receipt, err = d.Send(ctx, req, fleet.SessionRef{Machine: machine, ID: id}, body.Text, driver.SendOptions{DeliveryID: auditID, Sender: &caller, PersonID: repeatPerson, PersonLapsed: proof.repeatLapsed(), ReplyNumber: sr.number, ReplyRequest: sr.forward, ReplyTo: replyTo, HumanProof: forwardProof, Submit: submit, ResumeIfStranded: body.ResumeIfStranded, ReplaceIfStranded: body.ReplaceIfStranded, ExpectComposerDigest: body.Expect, From: from, Person: person, Route: route, HumanRelay: humanRelay, HumanRelayPerson: humanRelay && humanRelayByPerson, RemoteControl: svc.remoteControl(r), LiveLaneOnly: true})
+		receipt, err = d.Send(ctx, req, fleet.SessionRef{Machine: machine, ID: id}, body.Text, driver.SendOptions{DeliveryID: auditID, Sender: &caller, PersonID: repeatPerson, PersonLapsed: proof.repeatLapsed(), ReplyNumber: sr.number, ReplyRequest: sr.forward, ReplyTo: replyTo, HumanProof: forwardProof, Submit: submit, ResumeIfStranded: body.ResumeIfStranded, ReplaceIfStranded: body.ReplaceIfStranded, ExpectComposerDigest: body.Expect, From: from, Person: person, Route: route, HumanRelay: humanRelay, HumanRelayPerson: humanRelay && humanRelayByPerson, RemoteControl: svc.remoteControl(r), LiveLaneOnly: true, NextTurn: nextTurn})
 		switch {
 		case deferrable && err == nil && receipt.Outcome == fleet.OutcomeRefused && receipt.ClearsByItself:
 			receipt = hold(receipt.Reason)
@@ -2960,7 +3051,20 @@ func handleClose(svc *Service) http.HandlerFunc {
 		// grabs the same name the instant Close returns, End must not take the
 		// new session's credential. The earlier time spares it.
 		closedAt := svc.history.now()
+		// muster #749: what waits for this session is taken back while the driver
+		// still knows what it had taken.
+		var waiting *closingWaiting
+		if via != resolvedPeer {
+			waiting = svc.closeWaiting(ctx, d, id)
+		}
 		ack, err := d.Close(ctx, req, fleet.SessionRef{Machine: machine, ID: id})
+		if waiting != nil {
+			if err != nil {
+				waiting.abort()
+			} else {
+				defer waiting.ended()
+			}
+		}
 		if err != nil {
 			writeDriverError(w, machine, deadline, err)
 			return
@@ -3004,6 +3108,19 @@ func (s *Service) afterLocalClose(d driver.Driver, runtime fleet.RuntimeId, id s
 // service itself (the closer, muster #694), through the same driver call and the
 // same bookkeeping as the API's close.
 func (s *Service) closeLocalSession(ctx context.Context, req fleet.Request, id string, runtimeHint fleet.RuntimeId) error {
+	return s.closeLocal(ctx, req, id, runtimeHint, (*closingWaiting).ended, (*closingWaiting).abort)
+}
+
+// closeForRelaunch closes a session a paced relaunch is about to start again
+// (muster #714): what waits for its next turn is kept for the run that replaces
+// it (muster #749), also when the close reports an error, since the row then
+// settles whether the session is still there.
+func (s *Service) closeForRelaunch(ctx context.Context, req fleet.Request, id string, runtimeHint fleet.RuntimeId) error {
+	return s.closeLocal(ctx, req, id, runtimeHint, (*closingWaiting).carried, (*closingWaiting).carried)
+}
+
+func (s *Service) closeLocal(ctx context.Context, req fleet.Request, id string, runtimeHint fleet.RuntimeId,
+	closed, refused func(*closingWaiting)) error {
 	d, runtime, via, rerr := s.resolveSessionDriver(ctx, req, s.self, id, runtimeHint, 0)
 	if rerr != nil {
 		return rerr
@@ -3016,10 +3133,13 @@ func (s *Service) closeLocalSession(ctx context.Context, req fleet.Request, id s
 	// Read the time before the driver acts, the same rule afterLocalClose's own
 	// doc records (muster #637).
 	closedAt := s.history.now()
+	waiting := s.closeWaiting(cctx, d, id)
 	if _, err := d.Close(cctx, req, fleet.SessionRef{Machine: s.self, ID: id}); err != nil {
+		refused(waiting)
 		return err
 	}
 	s.afterLocalClose(d, runtime, id, closedAt)
+	closed(waiting)
 	return nil
 }
 
@@ -3099,7 +3219,8 @@ func handleRename(svc *Service) http.HandlerFunc {
 		// id" says nothing about a held send.
 		renamed := func() {}
 		if via != resolvedPeer {
-			renamed = svc.holds.beginRename(id)
+			held, waiting := svc.holds.beginRename(id), svc.waiting.beginRename(id)
+			renamed = func() { held(); waiting() }
 		}
 		defer renamed()
 		ack, err := d.Rename(ctx, req, fleet.SessionRef{Machine: machine, ID: id}, name)
@@ -3138,6 +3259,7 @@ func handleRename(svc *Service) http.HandlerFunc {
 			}
 			// muster #638: a held send follows its session to the new id.
 			svc.holds.rekey(resolvedRuntime, id, name)
+			svc.waiting.rekey(resolvedRuntime, id, name)
 			renamed()
 			ack.Title = syncTitle(ctx, d, req, fleet.SessionRef{Machine: machine, ID: name})
 		}

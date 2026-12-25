@@ -86,6 +86,12 @@ var catalogue = []Spec{
 		ReliedOn: []string{"internal/drivers/tmux/classify.go#classifyPromptKind"},
 	},
 	{
+		ID:       "F-HOOKROLE",
+		Gate:     GateMust,
+		Asserts:  "What a Stop hook writes and exits 2 with reaches the model in the `user` role and no other: how a message that waits for a session's next turn is handed over (#749). The candidate is run once in print mode against a stand-in model endpoint on loopback, with a home directory of its own, so no account is used.",
+		ReliedOn: []string{"internal/nextturn/hook.go#isStopFeedback", "internal/drivers/tmux/nextturn.go#nextTurnCommand"},
+	},
+	{
 		ID:       "F-MODE",
 		Gate:     GateWarn,
 		Asserts:  "The driver reads the permission mode a live session shows: a session started in the default mode reads as default and one started in bypass-permissions mode reads as bypass, and the candidate still contains the wording of the accept-edits, plan and auto indicator rows. The other three modes cannot be entered without pressing keys in a session other checks share, so their wording is checked statically.",

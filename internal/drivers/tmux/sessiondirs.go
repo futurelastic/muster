@@ -17,7 +17,7 @@ import (
 )
 
 // muster #755: the private directories of a session (sandbox, agent definition,
-// status line relay).
+// status line relay, and the hooks that deliver a waiting message, muster #749).
 //
 // # They belong to a start command, not to a name
 //
@@ -83,6 +83,10 @@ type dirMentions struct {
 	confined []string
 	// relayed is the ids whose settings file the session was given.
 	relayed []string
+	// hooked is the same asked exactly, the settings file ending its argument:
+	// whose hooks a session runs (muster #749). The relay's file and the hooks'
+	// own share the id, so either names it.
+	hooked []string
 }
 
 // add reads the ids one start command names. Only the directory's own name is
@@ -112,19 +116,28 @@ func (m *dirMentions) add(command string) {
 		if strings.HasPrefix(rest, "/settings.json") {
 			m.relayed = appendOnce(m.relayed, id)
 		}
+		if namesFile(rest, "/settings.json") {
+			m.hooked = appendOnce(m.hooked, id)
+		}
 	}
 }
 
 // namesPolicyFile is whether rest, what follows a directory id, is a policy file
-// that ends its argument: the end of the command, a space or a closing quote.
+// that ends its argument.
 func namesPolicyFile(rest string) bool {
 	for _, name := range policyFileNames {
-		after, ok := strings.CutPrefix(rest, name)
-		if ok && (after == "" || strings.IndexByte(" \"'\n", after[0]) >= 0) {
+		if namesFile(rest, name) {
 			return true
 		}
 	}
 	return false
+}
+
+// namesFile is whether rest is name and ends an argument there: the end of the
+// command, a space or a closing quote.
+func namesFile(rest, name string) bool {
+	after, ok := strings.CutPrefix(rest, name)
+	return ok && (after == "" || strings.IndexByte(" \"'\n", after[0]) >= 0)
 }
 
 func isNameByte(c byte) bool {
@@ -166,16 +179,23 @@ func (d *Driver) dirRoots() []string {
 	if root, why := d.statusLineRoot(); why == "" {
 		roots = append(roots, root)
 	}
+	if root := d.nextTurnRoot(); root != "" {
+		roots = append(roots, root)
+	}
 	return roots
 }
 
-// anySessionDir is whether any session has a directory at all. Without one there
-// is nothing a start command could name, so none is read.
+// anySessionDir is whether any session may have a directory. Without one there
+// is nothing a start command could name, so none is read. A root that cannot be
+// listed may hold one: only "not there" is none.
 func (d *Driver) anySessionDir() bool {
 	for _, root := range d.dirRoots() {
 		entries, err := os.ReadDir(root)
-		if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
 			continue
+		}
+		if err != nil {
+			return true
 		}
 		for _, e := range entries {
 			if e.IsDir() && isDirID(e.Name()) {
@@ -397,6 +417,9 @@ func (d *Driver) sweepSessionDirs(ctx context.Context, rows []paneRow) {
 	}
 	old := map[string][]string{} // id -> its directories past the grace period
 	var probes, mine []string
+	// muster #749: asked before the lock: a create whose id is recorded after
+	// this holds it, and its directory is young.
+	awaited := d.awaitedStartDirs()
 	// Read under the lock a create claims its id under: a directory seen as old
 	// here is not one a create makes after this.
 	d.sandboxMu.Lock()
@@ -437,6 +460,10 @@ func (d *Driver) sweepSessionDirs(ctx context.Context, rows []paneRow) {
 		for _, id := range run.dirs.all {
 			delete(old, id)
 		}
+	}
+	// muster #749: a start still awaited is in no start command.
+	for id := range awaited {
+		delete(old, id)
 	}
 	// What is left may be removed, so it is held until it has been: a close
 	// leaves a held id, and a create is not given one.
@@ -480,7 +507,7 @@ func (d *Driver) sweepSessionDirs(ctx context.Context, rows []paneRow) {
 	}
 	for id, dirs := range old {
 		for _, dir := range dirs {
-			_ = os.RemoveAll(dir)
+			d.removeSessionDir(dir)
 		}
 		d.forgetDirID(id)
 	}
@@ -558,7 +585,7 @@ func (d *Driver) closingDirs(ctx context.Context, session string) []string {
 func (d *Driver) removeSessionDirs(ids []string) {
 	for _, id := range ids {
 		for _, root := range d.dirRoots() {
-			_ = os.RemoveAll(filepath.Join(root, id))
+			d.removeSessionDir(filepath.Join(root, id))
 		}
 		d.forgetDirID(id)
 	}

@@ -147,6 +147,10 @@ type idemAttempt struct {
 	// over this record, takes a false one as "this session has no sandbox" and
 	// removes what is kept under its name.
 	Confined bool `json:"confined,omitempty"`
+	// NextTurnDir is the id of the folder this attempt's hooks write to (muster
+	// #749), empty when it has none. While the key is pending and no hook has
+	// run there, the sweep leaves that id: the start may still arrive.
+	NextTurnDir string `json:"nextTurnDir,omitempty"`
 }
 
 // unknownSince is when the last outcome of a pending record became unknown.
@@ -346,6 +350,24 @@ func (s *idemStore) pendingEnvPaths() map[string]bool {
 		for _, a := range r.Attempts {
 			if a.EnvPath != "" {
 				named[a.EnvPath] = true
+			}
+		}
+	}
+	return named
+}
+
+// openNextTurnDirs are the hook folders of the starts no answer has come for.
+func (s *idemStore) openNextTurnDirs() map[string]bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	named := map[string]bool{}
+	for _, r := range s.keys {
+		if r.Phase != idemPending {
+			continue
+		}
+		for _, a := range r.Attempts {
+			if a.NextTurnDir != "" {
+				named[a.NextTurnDir] = true
 			}
 		}
 	}

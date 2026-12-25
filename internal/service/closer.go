@@ -701,6 +701,9 @@ func (s *Service) closerVeto(cand closerCandidate, st fleet.SessionState, a acti
 			return "lease removed"
 		}
 	}
+	// A waiting message (muster #749) is deliberately not asked about here: it
+	// starts nothing, so it is no work the session still has. The close ends it
+	// `ended`, which its sender can read.
 	if s.holds.openFor(cand.id) {
 		return "deferred input"
 	}

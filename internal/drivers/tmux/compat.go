@@ -187,6 +187,7 @@ func (h *compatHarness) logf(format string, a ...any) {
 func newCompatSuite(h *compatHarness) compat.Suite {
 	var s compat.Suite
 	h.addStatic(&s)
+	h.addHookRole(&s)
 	h.addWorld(&s)
 	h.addBoot(&s)
 	h.addConfiguration(&s)

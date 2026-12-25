@@ -447,6 +447,9 @@ func (l *sendLedger) run(e *sendEntry, text string, post postLink) {
 		release()
 		return
 	}
+	// muster #749: what waits for this session's next turn is written first, so
+	// the turn this prompt starts reads it.
+	l.d.postNextTurn(ctx, known, e.id)
 	// muster #738: the message's id is chosen and linked before the post.
 	link := l.d.linkMessage(e.id, post.delivery, text, post.labelled)
 	perr := l.d.sendPrompt(withProbe(ctx, e.probe), known.srv, e.id, text, known.specAgent, known.context, known.specEffort, link.Message)

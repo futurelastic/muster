@@ -80,6 +80,13 @@ func (e *UnavailableError) Retryable() bool { return e.Cause.Retryable() }
 type SendOptions struct {
 	Submit bool
 
+	// NextTurn (muster #749) asks that the message wait for the session's next
+	// turn and never start one. Only a RELAYING driver is ever handed it, to
+	// forward to the machine that owns the session: that machine's service
+	// keeps the message and delivers it through NextTurnDeliverer, so a local
+	// driver's Send never sees it.
+	NextTurn bool
+
 	// ResumeIfStranded completes a delivery this driver already made and
 	// could not confirm.
 	//
@@ -1056,6 +1063,15 @@ type ComposerReader interface {
 type HoldRelayer interface {
 	Holds(ctx context.Context, req fleet.Request, ref fleet.SessionRef) (fleet.HoldList, error)
 	CancelHold(ctx context.Context, req fleet.Request, ref fleet.SessionRef, holdID string) (fleet.Hold, error)
+}
+
+// NextTurnRelayer is a HoldRelayer that can say whether its peer carries a
+// send's `turn: "next"` (muster #749). A build that does is also one that keeps a
+// relayed session's list of held sends to that session alone, so the list is
+// relayed for a session only to such a peer. The error wraps the refusal when the
+// peer does not say so.
+type NextTurnRelayer interface {
+	RequireNextTurn(ctx context.Context, req fleet.Request) error
 }
 
 // StrandFinisher is an OPTIONAL capability (muster #589): a driver that keeps

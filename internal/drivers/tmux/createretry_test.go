@@ -49,6 +49,7 @@ type retryEnv struct {
 
 	fmu      sync.Mutex
 	cmds     map[string]string // start command by session name
+	panes    map[string]bool   // pane ids handed out: none is ever given twice
 	created  map[string]int64
 	starts   [][]string // every new-session asked
 	plans    []startPlan
@@ -62,7 +63,7 @@ type retryEnv struct {
 func newRetryEnv(t *testing.T, extra ...Option) *retryEnv {
 	t.Helper()
 	def, _ := defWithMemory(t, "remember this\n")
-	r := &retryEnv{def: def, cmds: map[string]string{}, created: map[string]int64{}}
+	r := &retryEnv{def: def, cmds: map[string]string{}, created: map[string]int64{}, panes: map[string]bool{}}
 	r.extra = append([]Option{
 		WithStatusLineRelay("/opt/muster/muster", true), liveDeadline(),
 		withNonce(func() string { return "n" + strconv.FormatInt(1000+r.nonces.Add(1), 10) }),
@@ -113,7 +114,14 @@ func (r *retryEnv) addStarted(args []string) bool {
 	r.mu.Lock()
 	at := r.now.Unix()
 	r.mu.Unlock()
-	r.f.addSession(fakeSession{name: name, paneID: "%" + name, cwd: r.cwd, pid: 900, created: at, title: "2_1_220"}, idleFixtureFor(name))
+	r.fmu.Lock()
+	pane := "%" + name
+	for r.panes[pane] {
+		pane += "'"
+	}
+	r.panes[pane] = true
+	r.fmu.Unlock()
+	r.f.addSession(fakeSession{name: name, paneID: pane, cwd: r.cwd, pid: 900, created: at, title: "2_1_220"}, idleFixtureFor(name))
 	r.fmu.Lock()
 	r.cmds[name], r.created[name] = strings.Join(args, " "), at
 	r.fmu.Unlock()

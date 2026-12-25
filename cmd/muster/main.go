@@ -393,6 +393,11 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == statusLineRelayArg {
 		os.Exit(runStatusLineRelay(os.Args[2:], os.Stdin, os.Stdout))
 	}
+	// The hook a session runs for waiting messages (muster #749) is the same
+	// case: it runs inside the agent's own turn and reads nothing but its spool.
+	if len(os.Args) > 1 && os.Args[1] == nextTurnHookArg {
+		os.Exit(runNextTurnHook(os.Args[2:], os.Stdin, os.Stderr))
+	}
 	// Name this executable as that launcher before any driver is built: the Linux
 	// mechanism is offered only when there is one to start a session through.
 	sandbox.SetLauncher(sandbox.SelfLauncher())
@@ -854,6 +859,7 @@ func main() {
 		// muster #577: the opt-in to relaying the engine's status line, for the plan
 		// usage on the runtime's credential row. Off unless the config file says so.
 		opts = append(opts, statusLineRelayOptions(cfgFile)...)
+		opts = append(opts, nextTurnOptions()...)
 		d := tmux.New(self, opts...)
 		// #180: this machine's own sessionEnv may not name a variable the
 		// delivery module reserves either — the module is the sole setter.

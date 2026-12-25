@@ -99,10 +99,22 @@ type holdRecord struct {
 	RemoteControl    bool                `json:"remoteControl,omitempty"`
 	// Audit is the input-audit record the deferred call wrote, kept so the
 	// release writes its own with the same facts about who sent it.
-	Audit     InputRecord `json:"audit"`
-	Reason    string      `json:"reason,omitempty"`
-	CreatedAt time.Time   `json:"createdAt"`
-	ExpiresAt time.Time   `json:"expiresAt"`
+	Audit  InputRecord `json:"audit"`
+	Reason string      `json:"reason,omitempty"`
+	// Turn is "next" for a message that waits for the session's next turn
+	// (muster #749, waiting.go), empty for a deferred send.
+	Turn string `json:"turn,omitempty"`
+	// Instance names the run of the session a waiting message was accepted for
+	// (driver.NextTurnTarget); a later session of the same name is not it.
+	Instance string `json:"instance,omitempty"`
+	// Staged is set, durably, before a driver is first given a waiting message:
+	// until then it was certainly never written.
+	Staged bool `json:"staged,omitempty"`
+	// Carrying marks a waiting message kept through a paced relaunch, for the
+	// run that replaces the one it was accepted for.
+	Carrying  bool      `json:"carrying,omitempty"`
+	CreatedAt time.Time `json:"createdAt"`
+	ExpiresAt time.Time `json:"expiresAt"`
 	// Attempting is set, durably, before the driver is asked to deliver this
 	// hold, and cleared only when the attempt is known to have written nothing.
 	Attempting bool `json:"attempting,omitempty"`
@@ -111,10 +123,15 @@ type holdRecord struct {
 type holdDoc struct {
 	Seq   int64        `json:"seq"`
 	Holds []holdRecord `json:"holds"`
+	// Ended is the waiting queue's recently ended messages (muster #749).
+	Ended []endedHold `json:"ended,omitempty"`
 }
 
 type holdStore struct {
-	mu      sync.Mutex
+	mu sync.Mutex
+	// name is this queue's document; ended is kept by the waiting queue only.
+	name    string
+	ended   []endedHold
 	recs    map[string]*holdRecord
 	seq     int64
 	st      *state.Store
@@ -153,6 +170,7 @@ const renameMemory = 10 * time.Minute
 
 func newHoldStore() *holdStore {
 	return &holdStore{
+		name:     holdStateName,
 		recs:     map[string]*holdRecord{},
 		renaming: map[string]int{},
 		expiry:   DefaultHoldExpiry,
@@ -170,11 +188,12 @@ func (hs *holdStore) load(st *state.Store) ([]holdRecord, error) {
 	defer hs.mu.Unlock()
 	hs.st = st
 	var doc holdDoc
-	found, err := st.Load(holdStateName, &doc)
+	found, err := st.Load(hs.name, &doc)
 	if err != nil || !found {
 		return nil, err
 	}
 	hs.seq = doc.Seq
+	hs.ended = doc.Ended
 	var unknown []holdRecord
 	for i := range doc.Holds {
 		r := doc.Holds[i]
@@ -196,12 +215,12 @@ func (hs *holdStore) saveLocked() {
 	if hs.st == nil {
 		return
 	}
-	doc := holdDoc{Seq: hs.seq, Holds: make([]holdRecord, 0, len(hs.recs))}
+	doc := holdDoc{Seq: hs.seq, Holds: make([]holdRecord, 0, len(hs.recs)), Ended: hs.ended}
 	for _, r := range hs.recs {
 		doc.Holds = append(doc.Holds, *r)
 	}
 	sort.Slice(doc.Holds, func(i, j int) bool { return doc.Holds[i].Seq < doc.Holds[j].Seq })
-	if err := hs.st.Save(holdStateName, doc); err != nil {
+	if err := hs.st.Save(hs.name, doc); err != nil {
 		log.Printf("holds: could not persist the queue: %v", err)
 	}
 }
@@ -263,12 +282,13 @@ func (h holdRecord) personLapsed() bool {
 // of the first would lose it while telling its sender it was accepted. It also
 // requires the same session where the hold is bound to one: target is the handle
 // of the session now under this name.
-func (hs *holdStore) duplicate(session, principal, sha, key, personID string, lapsed bool, replyTo, target string) (holdRecord, bool) {
+func (hs *holdStore) duplicate(session, principal, sha, key, personID string, lapsed bool, replyTo, target string, among ...func(holdRecord) bool) (holdRecord, bool) {
 	hs.mu.Lock()
 	defer hs.mu.Unlock()
 	var best *holdRecord
 	for _, r := range hs.recs {
-		if r.Session != session || r.Principal != principal {
+		if r.Session != session || r.Principal != principal ||
+			slices.ContainsFunc(among, func(f func(holdRecord) bool) bool { return !f(*r) }) {
 			continue
 		}
 		keyMatch := key != "" && r.Key == key
@@ -313,9 +333,14 @@ func (hs *holdStore) rekey(runtime fleet.RuntimeId, from, to string) {
 		return
 	}
 	now := time.Now()
+	moved := false
+	for i := range hs.ended {
+		if hs.ended[i].Hold.Ref.ID == from {
+			hs.ended[i].Hold.Ref.ID, moved = to, true
+		}
+	}
 	hs.renames = append(slices.DeleteFunc(hs.renames, func(m holdRename) bool { return now.Sub(m.at) > renameMemory }),
 		holdRename{runtime: runtime, from: from, to: to, at: now})
-	moved := false
 	for _, r := range hs.recs {
 		if r.Session == from && (r.Runtime == runtime || r.Runtime == "") {
 			r.Session, moved = to, true
@@ -334,6 +359,15 @@ func (hs *holdStore) move(id, session string) {
 		r.Session = session
 		hs.saveLocked()
 	}
+}
+
+// movedOrRenaming reports whether the hold now sits under another id than
+// attempted, or that id is being renamed away right now.
+func (hs *holdStore) movedOrRenaming(id, attempted string) bool {
+	hs.mu.Lock()
+	defer hs.mu.Unlock()
+	r, ok := hs.recs[id]
+	return ok && (r.Session != attempted || hs.renaming[attempted] > 0)
 }
 
 // removeGone removes a hold whose release found no session under its id, and
@@ -380,11 +414,19 @@ func (hs *holdStore) unbind(h holdRecord, reason string) holdRecord {
 func (hs *holdStore) add(r holdRecord, began time.Time) holdRecord {
 	hs.mu.Lock()
 	defer hs.mu.Unlock()
+	return hs.addLocked(hs.followRenamesLocked(r, began))
+}
+
+func (hs *holdStore) followRenamesLocked(r holdRecord, began time.Time) holdRecord {
 	for _, m := range hs.renames {
 		if m.at.After(began) && r.Session == m.from && (r.Runtime == m.runtime || r.Runtime == "") {
 			r.Session = m.to
 		}
 	}
+	return r
+}
+
+func (hs *holdStore) addLocked(r holdRecord) holdRecord {
 	hs.seq++
 	r.Seq = hs.seq
 	r.ID = newHoldID()
@@ -524,7 +566,7 @@ func (s *Service) StartHolds() {
 	s.holds.restored = false
 	stored := len(s.holds.recs)
 	s.holds.mu.Unlock()
-	if stored > 0 {
+	if stored > 0 || s.openWaiting() {
 		s.kickHolds()
 	}
 }
@@ -551,19 +593,19 @@ func (s *Service) stopHolds() {
 func (s *Service) holdLoop() {
 	hs := s.holds
 	timer := time.NewTimer(0)
-	defer func() {
-		timer.Stop()
-		hs.mu.Lock()
-		hs.running = false
-		if hs.done != nil {
-			close(hs.done)
-		}
-		hs.mu.Unlock()
-	}()
+	defer timer.Stop()
 	for {
 		s.releaseHolds()
+		s.passWaiting()
 		hs.mu.Lock()
-		if hs.closed || len(hs.recs) == 0 {
+		// The decision to stop and the record of it are one critical section, so
+		// a kick that follows an add is either seen here or starts the next loop.
+		// Lock order: this queue, then the waiting one (muster #749).
+		if hs.closed || (len(hs.recs) == 0 && !s.openWaiting()) {
+			hs.running = false
+			if hs.done != nil {
+				close(hs.done)
+			}
 			hs.mu.Unlock()
 			return
 		}
@@ -751,9 +793,10 @@ func (s *Service) attemptRelease(h holdRecord) bool {
 // also end `unknown` (the text may have reached the composer and is never sent
 // again), and an unknown accepted nothing, so `done` must stay.
 func (s *Service) finishHold(h holdRecord, state string, outcome fleet.Outcome, reason string) {
-	if _, ok := s.holds.remove(h.ID); !ok {
+	if _, ok := s.storeOf(h).remove(h.ID); !ok {
 		return
 	}
+	s.settled(h, state, outcome, reason)
 	rec := h.Audit
 	rec.ID, rec.At, rec.HoldID = "", s.holds.now(), h.ID
 	rec.Direction = "released"
@@ -780,18 +823,20 @@ func (r holdRecord) replyNumber() int {
 // endGoneHold ends a hold whose session the driver no longer knows, unless a
 // rename explains that. It reports whether the hold ended.
 func (s *Service) endGoneHold(h holdRecord) bool {
-	if !s.holds.removeGone(h.ID, h.Session) {
+	if !s.storeOf(h).removeGone(h.ID, h.Session) {
 		return false
 	}
+	s.settled(h, fleet.HoldEnded, "", "the session ended before the text could be delivered")
 	s.publishHold(h, fleet.EventDeliveryEnded, fleet.HoldEnded, "", "the session ended before the text could be delivered")
 	return true
 }
 
 // endHold ends a hold without delivering it.
 func (s *Service) endHold(h holdRecord, state string, outcome fleet.Outcome, reason string) {
-	if _, ok := s.holds.remove(h.ID); !ok {
+	if _, ok := s.storeOf(h).remove(h.ID); !ok {
 		return
 	}
+	s.settled(h, state, outcome, reason)
 	s.publishHold(h, fleet.EventDeliveryEnded, state, outcome, reason)
 }
 
@@ -806,6 +851,7 @@ func (s *Service) publishHold(h holdRecord, kind fleet.EventKind, state string, 
 			Outcome: outcome,
 			Reason:  reason,
 			SHA256:  h.SHA256,
+			Turn:    h.Turn,
 		},
 	})
 }
@@ -830,6 +876,7 @@ func holdWire(machine fleet.MachineId, r holdRecord, position int) fleet.Hold {
 		Bytes:     r.Bytes,
 		CreatedAt: r.CreatedAt,
 		ExpiresAt: r.ExpiresAt,
+		Turn:      r.Turn,
 	}
 }
 
@@ -842,9 +889,18 @@ func (s *Service) setHoldPoll(d time.Duration) {
 
 // SetHoldExpiry configures how long a deferred send is kept (muster #588).
 func (s *Service) SetHoldExpiry(d time.Duration) {
-	s.holds.mu.Lock()
-	s.holds.expiry = d
-	s.holds.mu.Unlock()
+	for _, hs := range []*holdStore{s.holds, s.waiting} {
+		hs.mu.Lock()
+		hs.expiry = d
+		hs.mu.Unlock()
+	}
+}
+
+// callerIsSession reports whether the call is a session's own, by its
+// credential.
+func callerIsSession(r *http.Request) bool {
+	p, ok := principalOf(r)
+	return ok && strings.HasPrefix(p.Name, sessionPrincipalPrefix)
 }
 
 // isHoldPath reports whether path is a held send's own route
@@ -897,6 +953,20 @@ func handleListHolds(svc *Service) http.HandlerFunc {
 			deadline := effectiveDeadline(d.Capabilities().DeadlineMs, parseDeadline(r))
 			ctx, cancel := context.WithTimeout(r.Context(), deadline)
 			defer cancel()
+			// muster #749: a session reads this list through a relay only from a
+			// peer that keeps it to that session's own sends.
+			if callerIsSession(r) {
+				nr, ok := d.(driver.NextTurnRelayer)
+				if !ok {
+					writeError(w, &fleet.Error{Kind: fleet.ErrorUnsupported, Machine: machine,
+						Message: "this peer cannot say it keeps a session's held sends to that session, so none are read"})
+					return
+				}
+				if err := nr.RequireNextTurn(ctx, req); err != nil {
+					writeDriverError(w, machine, deadline, err)
+					return
+				}
+			}
 			out, err := hr.Holds(ctx, req, fleet.SessionRef{Machine: machine, ID: id})
 			if err != nil {
 				writeDriverError(w, machine, deadline, err)
@@ -907,12 +977,38 @@ func handleListHolds(svc *Service) http.HandlerFunc {
 		}
 		principal := svc.auditPrincipal(r)
 		out := fleet.HoldList{Holds: []fleet.Hold{}}
+		// muster #749: a relay this machine does not trust has its holds kept
+		// under the relaying machine's name, all of them together. A session
+		// behind it cannot be told from any other there, so it is shown none.
+		if strings.HasPrefix(r.Header.Get(onBehalfOfHeader), sessionPrincipalPrefix) && !svc.relayTrusted(r) {
+			writeJSON(w, http.StatusOK, out)
+			return
+		}
+		// muster #749: a session is told only where a send stands among its own:
+		// the place among everybody's would say how much others have sent.
+		own := 0
 		for i, h := range svc.holds.queueOf(id) {
 			if h.Principal != principal {
 				continue
 			}
-			out.Holds = append(out.Holds, holdWire(svc.Self(), h, i+1))
+			own++
+			position := i + 1
+			if callerIsSession(r) || strings.HasPrefix(r.Header.Get(onBehalfOfHeader), sessionPrincipalPrefix) {
+				position = own
+			}
+			out.Holds = append(out.Holds, holdWire(svc.Self(), h, position))
 		}
+		// muster #749: the waiting messages, numbered among the caller's own, and
+		// the ones that ended lately, so a sender can read how.
+		own = 0
+		for _, h := range svc.waiting.queueOf(id) {
+			if h.Principal != principal {
+				continue
+			}
+			own++
+			out.Holds = append(out.Holds, holdWire(svc.Self(), h, own))
+		}
+		out.Holds = append(out.Holds, svc.waiting.endedOf(id, principal)...)
 		writeJSON(w, http.StatusOK, out)
 	}
 }
@@ -956,6 +1052,12 @@ func handleCancelHold(svc *Service) http.HandlerFunc {
 				owned = h
 			}
 		}
+		isWaiting := false
+		for _, h := range svc.waiting.queueOf(id) {
+			if h.ID == holdID {
+				owned, isWaiting = h, true
+			}
+		}
 		// A hold that is not the caller's reads as absent: its existence is the
 		// other sender's, not this one's.
 		if owned.ID == "" || owned.Principal != principal {
@@ -963,7 +1065,15 @@ func handleCancelHold(svc *Service) http.HandlerFunc {
 				Message: "no open hold with that id for this session and caller"})
 			return
 		}
-		rec, found, busy := svc.holds.cancel(holdID)
+		var (
+			rec         holdRecord
+			found, busy bool
+		)
+		if isWaiting {
+			rec, found, busy = svc.cancelWaiting(r.Context(), holdID)
+		} else {
+			rec, found, busy = svc.holds.cancel(holdID)
+		}
 		switch {
 		case !found:
 			writeError(w, &fleet.Error{Kind: fleet.ErrorNotFound, Machine: machine,

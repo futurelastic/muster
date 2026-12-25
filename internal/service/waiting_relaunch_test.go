@@ -1,0 +1,337 @@
+package service
+
+// muster #749: a paced relaunch (muster #714) closes a session and resumes it.
+// What waits for its next turn waits for the resumed one.
+
+import (
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"testing"
+	"time"
+
+	fleet "github.com/futurelastic/muster"
+	"github.com/futurelastic/muster/internal/nextturn"
+	"github.com/futurelastic/muster/internal/sessioncred"
+	"github.com/futurelastic/muster/internal/state"
+)
+
+// rlTurnDriver is a relaunchable runtime that also keeps waiting messages. Each
+// start of a name is a new run.
+type rlTurnDriver struct {
+	*rlDriver
+	*turnBox
+}
+
+func (d rlTurnDriver) Capabilities() fleet.DriverCapabilities {
+	c := d.rlDriver.Capabilities()
+	c.DeliversNextTurn = true
+	return c
+}
+
+type rlWaitingRig struct {
+	*rlRig
+	turns *turnBox
+	creds *sessioncred.Store
+}
+
+// newRlWaitingRig is a relaunch rig with one idle session, s01, whose sends are
+// kept until a turn reads them.
+func newRlWaitingRig(t *testing.T) *rlWaitingRig {
+	t.Helper()
+	clock := &rlClock{t: time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)}
+	d := newRlDriver(clock)
+	turns := newTurnBox(t, func(id string) bool {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		_, ok := d.sessions[id]
+		return ok
+	})
+	starts := 0
+	d.afterCreate = func(name string) {
+		starts++
+		run := strconv.Itoa(starts)
+		turns.set(func() { turns.runs[name] = run })
+	}
+	dir := t.TempDir()
+	st, err := state.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc, err := NewWithState("testbox", st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	creds, err := sessioncred.Open(st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc.SetSessionCredentials(creds)
+	svc.relaunch.manual = true
+	svc.relaunch.now = clock.now
+	svc.setHoldPoll(5 * time.Millisecond)
+	if err := svc.RegisterLocalDriver(rlKind, rlTurnDriver{d, turns}); err != nil {
+		t.Fatal(err)
+	}
+	svc.StartHolds()
+	srv := httptest.NewServer(NewMux(svc, tokenCfg()))
+	t.Cleanup(srv.Close)
+	t.Cleanup(func() { _ = svc.Close() })
+	r := &rlRig{t: t, dir: dir, svc: svc, d: d, clock: clock, srv: srv, cwd: t.TempDir()}
+	r.sessions(1)
+	return &rlWaitingRig{rlRig: r, turns: turns, creds: creds}
+}
+
+// sendWaiting sends s01 a message that waits, as token.
+func (r *rlWaitingRig) sendWaiting(token, text string) fleet.DeliveryReceipt {
+	r.t.Helper()
+	code, raw := r.call(http.MethodPost, "/v1/machines/testbox/sessions/s01/input", token,
+		`{"text":`+strconv.Quote(text)+`,"turn":"next"}`, nil)
+	var out fleet.DeliveryReceipt
+	if code != http.StatusOK || json.Unmarshal(raw, &out) != nil || out.Outcome != fleet.OutcomeDeferred {
+		r.t.Fatalf("send = %d %s", code, raw)
+	}
+	return out
+}
+
+func (r *rlWaitingRig) hold(id string) (state string, outcome fleet.Outcome) {
+	r.t.Helper()
+	code, raw := r.call(http.MethodGet, "/v1/machines/testbox/sessions/s01/holds", testToken, "", nil)
+	var l fleet.HoldList
+	if code != http.StatusOK || json.Unmarshal(raw, &l) != nil {
+		r.t.Fatalf("holds = %d %s", code, raw)
+	}
+	for _, h := range l.Holds {
+		if h.HoldID == id {
+			return h.State, h.Outcome
+		}
+	}
+	return "", ""
+}
+
+func (r *rlWaitingRig) waiting() int {
+	return r.turns.spoolOf("s01", r.turns.run("s01")).Waiting()
+}
+
+func TestNextTurn_APacedRelaunchKeepsWhatWaits(t *testing.T) {
+	r := newRlWaitingRig(t)
+	got := r.sendWaiting(testToken, "after the relaunch")
+	holdWait(t, "staged", func() bool { return r.waiting() == 1 })
+	before := r.turns.run("s01")
+
+	run := r.finish(r.start(`{}`).ID)
+	if row := rowOf(t, run, "s01"); row.State != fleet.RelaunchRowResumed {
+		t.Fatalf("row = %+v", row)
+	}
+	if r.turns.run("s01") == before {
+		t.Fatal("the session was not started again")
+	}
+	holdWait(t, "staged for the resumed session", func() bool { return r.waiting() == 1 })
+	if st, _ := r.hold(got.HoldID); st != fleet.HoldOpen {
+		t.Fatalf("state = %q", st)
+	}
+}
+
+func TestNextTurn_APacedRelaunchThatTookOneReportsItUnknown(t *testing.T) {
+	r := newRlWaitingRig(t)
+	got := r.sendWaiting(testToken, "being read")
+	holdWait(t, "staged", func() bool { return r.waiting() == 1 })
+	r.turns.spoolOf("s01", r.turns.run("s01")).Take(time.Now(), nextturn.Taken{}, nil)
+	r.finish(r.start(`{}`).ID)
+	holdWait(t, "unknown", func() bool {
+		st, o := r.hold(got.HoldID)
+		return st == fleet.HoldReleased && o == fleet.OutcomeUnknown
+	})
+}
+
+func TestNextTurn_ARelaunchThatFailsEndsWhatWaited(t *testing.T) {
+	r := newRlWaitingRig(t)
+	got := r.sendWaiting(testToken, "never read")
+	holdWait(t, "staged", func() bool { return r.waiting() == 1 })
+	r.d.createFails = func(fleet.SessionSpec) error { return errors.New("no room") }
+	run := r.finish(r.start(`{}`).ID)
+	if row := rowOf(t, run, "s01"); row.State != fleet.RelaunchRowFailed {
+		t.Fatalf("row = %+v", row)
+	}
+	holdWait(t, "ended", func() bool {
+		st, _ := r.hold(got.HoldID)
+		return st == fleet.HoldEnded
+	})
+}
+
+// A numbered message keeps a number that answers: the resumed session has
+// another credential, so it is given one there.
+func TestNextTurn_ANumberedOneIsNumberedAgainAfterARelaunch(t *testing.T) {
+	r := newRlWaitingRig(t)
+	mint := func(name string) string {
+		p, err := r.creds.Mint(rlKind)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := p.Bind(name); err != nil {
+			t.Fatal(err)
+		}
+		p.Keep()
+		return readTokenFile(t, p.Path())
+	}
+	r.create("s02", "")
+	mint("s01")
+	sender := mint("s02")
+	r.d.afterCreate = func(prev func(string)) func(string) {
+		return func(name string) {
+			prev(name)
+			mint(name)
+		}
+	}(r.d.afterCreate)
+
+	got := r.sendWaiting(sender, "answer me")
+	if got.Reply == nil || got.Reply.Number == 0 {
+		t.Fatalf("send = %+v", got)
+	}
+	holdWait(t, "staged", func() bool { return r.waiting() == 1 })
+	handle, _ := r.creds.HandleOf(rlKind, "s01")
+
+	r.finish(r.start(`{"sessions":["s01"]}`).ID)
+	holdWait(t, "staged for the resumed session", func() bool { return r.waiting() == 1 })
+	now, ok := r.creds.HandleOf(rlKind, "s01")
+	if !ok || now == handle {
+		t.Fatalf("handle = %q then %q", handle, now)
+	}
+	var h holdRecord
+	for _, rec := range r.svc.waiting.queueOf("s01") {
+		h = rec
+	}
+	if h.TargetHandle != now || h.replyNumber() == 0 {
+		t.Fatalf("the message is bound to %q number %d, want the new handle %q", h.TargetHandle, h.replyNumber(), now)
+	}
+	if _, ok := r.svc.requests.byNumber(now, h.replyNumber()); !ok {
+		t.Fatal("its number answers nothing")
+	}
+}
+
+// A relaunch that loses its name to another session ends what waited: the other
+// session is not the one it was sent to.
+func TestNextTurn_ARelaunchThatLosesItsNameGivesTheOtherSessionNothing(t *testing.T) {
+	r := newRlWaitingRig(t)
+	got := r.sendWaiting(testToken, "for the closed one")
+	holdWait(t, "staged", func() bool { return r.waiting() == 1 })
+	r.d.beforeCreate = func(name string) {
+		r.turns.set(func() { r.turns.runs["s01"] = "another" })
+		r.d.mu.Lock()
+		defer r.d.mu.Unlock()
+		started := r.d.clock.now().Add(time.Hour)
+		r.d.sessions["s01"] = &rlSession{state: idleState(), s: fleet.Session{
+			SessionRef: fleet.SessionRef{Machine: "testbox", ID: "s01", Name: "s01"},
+			Runtime:    rlKind, Cwd: "/elsewhere", StartedAt: &started, State: idleState(),
+		}}
+	}
+	run := r.finish(r.start(`{}`).ID)
+	if row := rowOf(t, run, "s01"); row.State != fleet.RelaunchRowFailed {
+		t.Fatalf("row = %+v", row)
+	}
+	holdWait(t, "ended", func() bool {
+		st, _ := r.hold(got.HoldID)
+		return st == fleet.HoldEnded
+	})
+	if n := r.turns.spoolOf("s01", "another").Waiting(); n != 0 {
+		t.Fatalf("%d given to the session that took the name", n)
+	}
+}
+
+func TestNextTurn_ARefusedRelaunchCloseKeepsWhatWaits(t *testing.T) {
+	r := newRlWaitingRig(t)
+	got := r.sendWaiting(testToken, "still here")
+	holdWait(t, "staged", func() bool { return r.waiting() == 1 })
+	r.d.closeFails = errors.New("the runtime would not close it")
+	run := r.finish(r.start(`{}`).ID)
+	if row := rowOf(t, run, "s01"); row.Closed {
+		t.Fatalf("row = %+v", row)
+	}
+	holdWait(t, "staged again", func() bool { return r.waiting() == 1 })
+	if st, _ := r.hold(got.HoldID); st != fleet.HoldOpen {
+		t.Fatalf("state = %q", st)
+	}
+}
+
+// Between the close and the new run there is no session: what is carried waits
+// for the relaunch to be done with it, and is nobody's staged copy.
+func TestNextTurn_WhatIsCarriedWaitsForTheRelaunch(t *testing.T) {
+	r := newRlWaitingRig(t)
+	got := r.sendWaiting(testToken, "carried")
+	holdWait(t, "staged", func() bool { return r.waiting() == 1 })
+	looked := false
+	r.d.beforeCreate = func(string) {
+		looked = true
+		time.Sleep(50 * time.Millisecond) // several passes
+		q := r.svc.waiting.queueOf("s01")
+		if len(q) != 1 || !q[0].Carrying || q[0].Staged || q[0].Instance != "" {
+			t.Errorf("between the runs the queue is %+v", q)
+		}
+	}
+	r.finish(r.start(`{}`).ID)
+	if !looked {
+		t.Fatal("the relaunch never created")
+	}
+	holdWait(t, "staged for the resumed session", func() bool { return r.waiting() == 1 })
+	if st, _ := r.hold(got.HoldID); st != fleet.HoldOpen {
+		t.Fatalf("state = %q", st)
+	}
+}
+
+// A restart between the close and the carry leaves the messages bound to the
+// closed run: the create of the row carries them.
+func TestNextTurn_AMessageSurvivesARestartInTheMiddleOfARelaunch(t *testing.T) {
+	r := newRlWaitingRig(t)
+	got := r.sendWaiting(testToken, "over a restart")
+	holdWait(t, "staged", func() bool { return r.waiting() == 1 })
+	var dir string
+	var left *rlDriver
+	r.d.afterClose = func(string) {
+		if dir == "" {
+			dir, left = pictureOf(t, r.rlRig)
+		}
+	}
+	id := r.start(`{}`).ID
+	r.finish(id)
+	if dir == "" {
+		t.Fatal("never closed")
+	}
+
+	turns := r.turns
+	old := turns.run("s01")
+	left.afterCreate = func(string) { turns.set(func() { turns.runs["s01"] = old + "-again" }) }
+	turns.set(func() {
+		turns.live = func(name string) bool {
+			left.mu.Lock()
+			defer left.mu.Unlock()
+			_, ok := left.sessions[name]
+			return ok
+		}
+	})
+	st, err := state.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc, err := NewWithState("testbox", st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc.relaunch.manual = true
+	svc.relaunch.now = r.clock.now
+	svc.setHoldPoll(5 * time.Millisecond)
+	if err := svc.RegisterLocalDriver(rlKind, rlTurnDriver{left, turns}); err != nil {
+		t.Fatal(err)
+	}
+	svc.StartHolds()
+	srv := httptest.NewServer(NewMux(svc, tokenCfg()))
+	t.Cleanup(srv.Close)
+	t.Cleanup(func() { _ = svc.Close() })
+	again := &rlWaitingRig{turns: turns, rlRig: &rlRig{t: t, dir: dir, svc: svc, d: left, clock: r.clock, srv: srv, cwd: r.cwd}}
+	again.finish(id)
+	holdWait(t, "staged for the resumed session", func() bool { return again.waiting() == 1 })
+	if st, _ := again.hold(got.HoldID); st != fleet.HoldOpen {
+		t.Fatalf("state = %q", st)
+	}
+}

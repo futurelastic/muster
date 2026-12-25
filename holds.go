@@ -38,6 +38,9 @@ type Hold struct {
 	ExpiresAt Timestamp `json:"expiresAt"`
 	// Outcome is the receipt outcome a released hold got. Empty otherwise.
 	Outcome Outcome `json:"outcome,omitempty"`
+	// Turn is "next" for a message waiting for the session's next turn (muster
+	// #749), empty for a deferred send.
+	Turn string `json:"turn,omitempty"`
 }
 
 // DeliveryHoldPayload is the payload of delivery.deferred, delivery.released and
@@ -52,6 +55,8 @@ type DeliveryHoldPayload struct {
 	Outcome Outcome `json:"outcome,omitempty"`
 	Reason  string  `json:"reason,omitempty"`
 	SHA256  string  `json:"sha256,omitempty"`
+	// Turn is "next" for a message waiting for the session's next turn.
+	Turn string `json:"turn,omitempty"`
 }
 
 // HoldList is GET …/sessions/{id}/holds' answer.

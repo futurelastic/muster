@@ -639,16 +639,34 @@ func pinOutcomeFrom(agent, model, effort string, ev turnEvidence, unread string,
 // messageID is the id the message is to have (muster #738), or empty to leave it
 // to the runtime: `messageID` on 1.x, `id` on 2.x.
 func (d *Driver) sendPrompt(ctx context.Context, srv *server, id, text, agent, system, effort, messageID string) error {
+	return d.postPrompt(ctx, srv, id, text, agent, system, effort, messageID, false)
+}
+
+// sendQuietPrompt records a user message without starting a turn (muster #749):
+// `noReply` on 1.x, `resume: false` on 2.x. A turn already running reads it.
+//
+// On 2.x the agent and the context are session state, and a message that starts
+// nothing changes neither: the prompt that starts the turn sets them.
+func (d *Driver) sendQuietPrompt(ctx context.Context, srv *server, id, text, agent, system, effort, messageID string) error {
+	return d.postPrompt(ctx, srv, id, text, agent, system, effort, messageID, true)
+}
+
+func (d *Driver) postPrompt(ctx context.Context, srv *server, id, text, agent, system, effort, messageID string, quiet bool) error {
 	path := "/session/" + url.PathEscape(id) + "/prompt_async"
 	if srv.wire == wire2 {
 		// muster #670: the probe counts the PROMPT only. On 2.x the agent and
 		// context are written as session state before it, and those pre-requests
 		// must not fire the probe (or they would release the session lock and read
 		// as "the prompt may have been sent" when it never was).
-		if err := d.applyPromptState(probeFree(ctx), srv, id, agent, system); err != nil {
-			return err
+		if !quiet {
+			if err := d.applyPromptState(probeFree(ctx), srv, id, agent, system); err != nil {
+				return err
+			}
 		}
 		prompt := map[string]any{"text": text}
+		if quiet {
+			prompt["resume"] = false
+		}
 		if messageID != "" {
 			prompt["id"] = messageID
 		}
@@ -668,6 +686,9 @@ func (d *Driver) sendPrompt(ctx context.Context, srv *server, id, text, agent, s
 	}
 	if messageID != "" {
 		body["messageID"] = messageID
+	}
+	if quiet {
+		body["noReply"] = true
 	}
 	return d.do(ctx, srv, "POST", path, body, nil)
 }

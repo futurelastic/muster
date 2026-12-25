@@ -349,6 +349,8 @@ func TestSessionCredential_EveryOtherRouteIsRefused(t *testing.T) {
 		"GET /v1/openapi.json": true,
 		"POST /v1/mcp":         true,
 		"POST /v1/machines/{machine}/sessions/{id}/input": true,
+		// muster #749: its own held and waiting sends, never their text.
+		"GET /v1/machines/{machine}/sessions/{id}/holds": true,
 	}
 	for pattern := range allowed {
 		if !slices.Contains(m.registered, pattern) {

@@ -7,6 +7,21 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **A message can wait for the receiver's next turn instead of starting one**
+  (muster #749): `POST …/input` and the `send_message` tool take
+  `turn: "next"`. The answer is `deferred`; the session reads the message inside
+  a turn something else starts, and an ordinary send is never held back by it.
+  `deliversNextTurn` on `/v1/runtimes` says which runtimes can, `GET …/holds`
+  now also lists waiting messages and, for 24 hours, how they ended, and a
+  session's own credential may read its own holds. On the terminal runtime the
+  message is read at the **end** of a turn, not at its start, and costs that turn
+  one more model request; an interrupted turn, or one that ends on an error,
+  reads nothing and the message waits. The sessions this service starts now carry
+  two of the engine's hooks (`SessionStart`, `Stop`), and `muster compat
+  --claude` has a new `must` check, `F-HOOKROLE`.
+  **What to do:** nothing; sessions started before the upgrade refuse
+  `turn: "next"` until they are started again.
+
 - **A close or an interrupt of a session that does not exist answers `404
   not_found`, not `400 invalid`** (muster #845, terminal runtime): the second
   close of a session read as a mistake in the caller's request, so a close that

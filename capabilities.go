@@ -407,6 +407,12 @@ type DriverCapabilities struct {
 	// ConfirmsDelivery reports whether the driver can distinguish
 	// "submitted" from "queued".
 	ConfirmsDelivery bool `json:"confirmsDelivery"`
+	// DeliversNextTurn (muster #749) reports whether the driver can hand a
+	// session a message inside a turn something else starts, without starting
+	// one. Absent means it cannot, and a send asking to wait is refused. One
+	// session may still be refused, with the reason (it was started before the
+	// driver could do this).
+	DeliversNextTurn bool `json:"deliversNextTurn,omitempty"`
 	// SupportsResume reports whether sessions survive a service restart.
 	SupportsResume bool `json:"supportsResume"`
 

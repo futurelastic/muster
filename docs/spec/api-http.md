@@ -183,6 +183,7 @@ GET /v1/health
         "supportsSandbox": true,
         "supportsLaunchSettings": true,
         "supportsStatusLinePlanLimits": true,
+        "supportsNextTurn": true,
         "launchSettingsOutsideBypass": ["crossSessionInbound"],
         "drivers": [ { "machine": "...", "runtime": "...",
                        "status": "available",
@@ -228,6 +229,8 @@ GET /v1/runtimes
                      "capabilities": { "observesState": true,
                                        "deliversRawKeys": true,
                                        "confirmsDelivery": true,
+                                       "deliversNextTurn": true,    ← a send may wait for the session's next
+                                                                       turn (§3.3, #749); absent = it cannot
                                        "supportsResume": false,
                                        "isolatesEnvironment": false,
                                        "isolatesConfiguration": true,
@@ -3804,7 +3807,8 @@ falls through to the peer's own answer for it.
 ```
 POST /v1/machines/{machine}/sessions/{id}/input?runtime=
 { "text": "...",                       (submit defaults to true: §3.3)
-  "expectsReply"?: false }             (a session's own send only: §3.4)
+  "expectsReply"?: false,              (a session's own send only: §3.4)
+  "turn"?: "start" | "next" }          (may it start a turn: below, §3.3)
 
 → 200 { "outcome": "submitted" | "queued" | "refused" | "unknown" | "stalled" | "ended" | "deferred",
         "holdId"?: "<hold id>",                  (deferred only)
@@ -3882,17 +3886,96 @@ is never ended because a rename is in progress. A hold that carries a reply
 number is bound to the session it was sent to, not to its name (§3.4). Across a peer relay the machine that owns the
 session holds the send and answers `deferred` to the relaying machine.
 
+**`turn: "next"` (muster #749) is a message that never starts a turn.** The
+default, `"start"`, delivers as described above: an idle session starts working
+on it. With `"next"` the service writes nothing on its own account. It keeps the
+message, answers `200` with `outcome: "deferred"`, a `holdId` and a `reason`
+saying it waits for the next turn, and the session's runtime delivers it inside
+a turn that something else starts. An idle session stays idle. A session that is
+working reads it in the turn it is running. A session that is closed, or that has
+no other turn before the message expires, never reads it.
+
+- **It holds nothing back.** Waiting messages are a queue of their own: an
+  ordinary send to the same session, from the same sender or any other, is
+  delivered when it would have been without them.
+- **Several arrive together, oldest first**, each labelled with its own sender's
+  line, as far as the runtime's room for one delivery reaches; the rest follow
+  in order.
+- **The queue is bounded**: at most 50 messages or 256 KiB waiting for one
+  session, of which one sender has at most 25 messages or 128 KiB, and 100
+  messages or 512 KiB from one sender across sessions. A send past a bound is
+  `refused`, the bound named, and nothing is kept.
+- **It is kept for one run of the session.** A later session under the same name
+  is not given it. A paced relaunch (§3.5) carries it to the run it starts,
+  with a new reply number where it has one; if the session does not come back it
+  ends `ended`.
+- **It does not keep a session open**: auto-close does not wait for it, and it
+  ends `ended`.
+- **The rules of a hold apply**: persisted across a restart, listed and
+  cancellable through `…/holds`, following a rename, ended with the session,
+  and `expired` after `deferredExpiryHours`. An expired message was never
+  written. One already being delivered when it is cancelled answers `409`; one
+  whose arrival cannot be confirmed ends `unknown` and is not sent again. It
+  ends `queued` or `delivered` otherwise. A repeat while it waits is answered
+  with its receipt.
+- **A session that cannot take it is refused, with the reason**, and nothing is
+  kept: the runtime has no such capability (`501 unsupported`,
+  `deliversNextTurn` absent on `/v1/runtimes`), the session was started without
+  what delivers it (`outcome: "refused"`), or the message is longer than the
+  runtime takes in one delivery (`refused`, the limit named). It is never turned
+  into an ordinary send.
+- **`400` for a combination that names something it does not have**:
+  `submit: false`, `resumeIfStranded`, `replaceIfStranded`, `expect`, or a
+  `route` other than `auto`.
+- **It is nobody's own turn.** A caller holding `human-relay`, or sending a
+  human proof, is labelled with its sender like any other: the message is read
+  beside whatever does start the turn, where unlabelled words would read as
+  that turn's author.
+- **Across a peer relay** the machine that owns the session keeps the message.
+  The relaying machine sends the choice only to a peer whose `/v1/health` says
+  `supportsNextTurn: true`, and answers `501 unsupported` otherwise: a peer that
+  predates the field would deliver it as an ordinary send, or refuse the body.
+
+On the terminal runtime (`claude-code`) the message is handed to the model by the
+engine's own `Stop` hook, as a `user` message the engine marks as relayed by a
+hook. So only a session this service started carries it; it is read at the **end**
+of a turn, which then goes on for one more model step (a turn interrupted, or
+ending on a refusal or an error, takes nothing); it is `delivered` once the model
+has answered after it; a turn takes one batch; the
+engine shows it on the session's screen as a `Stop` hook reporting a problem; it
+is never typed input; and one delivery holds at most 10,000 characters, 9,300 for
+one message with its sender's line. A batch opens by saying whose words follow,
+and each message in it opens with a line `[nt_… message i of n]` that no body can
+reproduce; the line directly under it is that message's first line (§3.4). On
+`opencode` it is recorded as a user
+message that starts no turn, and needs a state directory
+(docs/adr/749-a-waiting-message-joins-the-next-turn.md).
+
 ```
 GET    /v1/machines/{machine}/sessions/{id}/holds
-→ 200 { "holds": [ { "holdId", "ref", "state": "open", "reason"?, "position", "sha256",
-                     "bytes", "createdAt", "expiresAt" } ] }   (head first; never the text)
+→ 200 { "holds": [ { "holdId", "ref", "state", "reason"?, "position"?, "sha256",
+                     "bytes", "createdAt", "expiresAt", "turn"?, "outcome"? } ] }   (head first; never the text)
 
 DELETE /v1/machines/{machine}/sessions/{id}/holds/{holdId}
 → 200 { …the hold, "state": "cancelled" }        404 for a hold that is not the caller's
                                                   409 while it is being delivered
 ```
 
-Both need the `send` grant and show a principal only its own holds. Events on the
+A deferred send is listed while its `state` is `open`. A waiting message
+(`turn: "next"`) is listed while it is `open`, positioned among the caller's own
+waiting messages, and
+for 24 hours after it ended, with no `position` and its ending in `state`
+(`released` with an `outcome`, `expired`, `cancelled`, `refused`, `ended`) — so
+its sender can read that it expired.
+
+Both need the `send` grant and show a principal only its own holds. A session's
+own credential may use the `GET`, listing its own sends, and may not use the
+`DELETE` (muster #749). Across a relay the owning machine keeps a hold under the
+original caller only when it trusts the relaying machine; from one it does not,
+a session's `GET` lists nothing. A relaying machine reads a peer's list for a
+session only when that peer says `supportsNextTurn`, and answers `501
+unsupported` otherwise: an older peer would answer with every caller's sends. For
+a session, `position` counts its own sends only. Events on the
 session's stream (§4): `delivery.deferred` when a hold is made, `delivery.released`
 when its text reached the session (the payload's `outcome` is the receipt it got),
 `delivery.ended` when it ended without being delivered (`ended`, `expired`,
@@ -4813,7 +4896,7 @@ streamable HTTP transport, for a session to use from inside its own runtime.
   spoken; an unsupported `MCP-Protocol-Version` header is `400`. Methods:
   `initialize`, `ping`, `tools/list`, `tools/call`; a notification is `202`;
   batches are refused.
-- `list_sessions()`, `send_message(session, text, machine?, expectsReply?)`,
+- `list_sessions()`, `send_message(session, text, machine?, expectsReply?, turn?)`,
   `reply(number, text)`.
 
 A tool call is served as the request it stands for — `GET /v1/sessions`,
@@ -5175,7 +5258,7 @@ resumption needs no client code. The server honours that header when no
 | `session.renamed` | `{ "machine", "from", "to", "startedAt"?, "corroboration" }` — a session's **id** changed (session-abstraction.md §3's `rename`); a subscriber filtering by id must re-key on `to` or it silently stops matching a session that is still alive |
 | `session.labels` | `{ "ref", "startedAt"?, "labels" }` — a session's labels changed, or a create carried some; `labels` is the **whole** map after the change, never the patch (muster #153). A driver's own `session.created` can be observed before a create's labels are stored and carry `{}`; this event is the guarantee |
 | `session.record` | `{ "ref", "startedAt"?, "cursor" }` — a session's **record** grew (muster #444). A reference and the cursor `GET …/record` would answer as `next` at that moment; **never content**, and these are the only keys |
-| `delivery.deferred`, `delivery.released`, `delivery.ended` | `{ "ref", "holdId", "state", "outcome"?, "reason"?, "sha256"? }` — a deferred send was held, delivered, or ended without delivery (muster #588, §3.3). **Never the text** |
+| `delivery.deferred`, `delivery.released`, `delivery.ended` | `{ "ref", "holdId", "state", "outcome"?, "reason"?, "sha256"?, "turn"? }` — a deferred send or a waiting message was held, delivered, or ended without delivery (muster #588, #749, §3.3). **Never the text** |
 | `session.resumed` | `{ "ref", "startedAt"?, "credential", "cutOffAt", "runId", "role": "probe"\|"paced", "trigger": "auto"\|"manual", "outcome" }` — a usage-limit resume sent to a session, or may have (muster #623, §3.6): one per send. `cutOffAt` is the refusal it answers. **Never the text** |
 | `source.status` | a machine's reachability changed |
 | `machine.quota` | `{ "machine", "credential", "blocked": bool, "quota"?, "quotas": [...] }` — one **credential** on this machine started or stopped refusing work (muster #490); `quota` is that credential's block while it is blocked, and `quotas` is every credential blocked once this change is applied (empty, never absent, when none is) |
@@ -5642,7 +5725,10 @@ the only one, which is why the list has no `since=`.
   argv or staged file. A request presenting it authenticates as
   `session:<machine>/<id>` and may reach exactly `GET /v1/sessions`,
   `POST /v1/machines/{machine}/sessions/{id}/input`, `GET /v1/whoami`,
-  `GET /v1/openapi.json`, `POST /v1/mcp`, and `POST /v1/machines/{machine}/requests/{request}/input` for
+  `GET /v1/openapi.json`, `POST /v1/mcp`,
+  `GET /v1/machines/{machine}/sessions/{id}/holds` (its own sends only, never
+  their text: muster #749, §3.3), and
+  `POST /v1/machines/{machine}/requests/{request}/input` for
   a request it received (muster #638, §3.4); every other route answers
   `401 unauthorized`, `reason: "session-credential"`. The
   credential holds no token for a peer: a send across a relay travels under the
