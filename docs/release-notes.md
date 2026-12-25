@@ -14,6 +14,19 @@ every entry sits under the release that actually carries it.
   to do:** nothing beyond upgrading. A session that already lost them does not
   get them back.
 
+- **A renamed session keeps its private directories** (muster #755, terminal
+  runtime): after a `rename`, the session's sandbox, agent-definition and
+  status-line directories were removed about ten minutes later while it still
+  ran, it was listed without its `sandbox`, and a new session under its old name
+  took them over. A directory now belongs to the session started with it,
+  whatever it is called. **What to do:** upgrade the machines. Sessions already
+  running keep their directories where they are; one whose directories were
+  already removed does not get them back. A create left unanswered by the older
+  build and adopted after the upgrade can read as unconfined for up to 30
+  minutes after that call. **On a rollback,** an older build removes, after its
+  grace period, the directories of a session renamed since it started, and of one
+  started under a name that still had a directory.
+
 - **A session whose login shell is too slow no longer starts without its
   environment** (muster #836): the staged variables are withdrawn 20 s after the
   session is made, and a shell slower than that started the agent with none of

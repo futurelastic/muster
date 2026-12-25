@@ -290,7 +290,7 @@ func TestStatusLine_CloseRemovesTheSessionsDirectoryAndTheSweepOnlyWhatNobodyOwn
 	if _, err := os.Stat(dir); err != nil {
 		t.Fatalf("no directory where the session's name says: %v", err)
 	}
-	d.dropStatusLine(name)
+	closeStarted(t, d, f)
 	if _, err := os.Stat(dir); !os.IsNotExist(err) {
 		t.Errorf("the directory outlived its session: %v", err)
 	}
@@ -307,7 +307,10 @@ func TestStatusLine_CloseRemovesTheSessionsDirectoryAndTheSweepOnlyWhatNobodyOwn
 		return p
 	}
 	live, young, orphan := mk("live", time.Hour), mk("young", time.Minute), mk("orphan", time.Hour)
-	d.sweepStatusLines([]paneRow{{session: "live"}})
+	f.addSession(fakeSession{name: "live", paneID: "%live", cwd: "/work/x", pid: 900, created: 1785760000,
+		title: "2_1_220", startCmd: "agent --settings " + filepath.Join(live, "settings.json")}, idleFixtureFor("live"))
+	now = now.Add(sandboxSweepEvery + time.Second)
+	sweepListed(t, d)
 	for _, c := range []struct {
 		name string
 		dir  string

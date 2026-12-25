@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -14,8 +15,7 @@ import (
 	"github.com/futurelastic/muster/internal/driver"
 )
 
-// muster #717: every directory this driver keeps for a session is named after the
-// session, so a create's cleanup must only ever remove what that create owns.
+// muster #717: a create's cleanup must only ever remove what that create owns.
 // These run a create that makes all three: the sandbox, the agent definition and
 // the status line relay.
 
@@ -188,10 +188,12 @@ func TestCreateWhoseContextEndedKeepsItsDirectoriesUntilTheSessionIsGone(t *test
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	// The session starts; the caller goes away before the answer arrives.
+	var started string
 	e.setMux(func(_ context.Context, args []string) ([]byte, error, bool) {
 		if args[0] != "new-session" {
 			return nil, nil, false
 		}
+		started = strings.Join(args, " ")
 		cancel()
 		return nil, errors.New("signal: killed"), true
 	})
@@ -204,7 +206,8 @@ func TestCreateWhoseContextEndedKeepsItsDirectoriesUntilTheSessionIsGone(t *test
 	}
 
 	// Listed: it did start, and everything stays however old.
-	e.f.addSession(fakeSession{name: "gamma", paneID: "%gamma", cwd: e.cwd, pid: 900, created: 1785760000, title: "2_1_220"}, idleFixtureFor("gamma"))
+	e.f.addSession(fakeSession{name: "gamma", paneID: "%gamma", cwd: e.cwd, pid: 900, created: 1785760000,
+		title: "2_1_220", startCmd: started}, idleFixtureFor("gamma"))
 	e.ageDirs("gamma")
 	e.list()
 	e.assertUntouched("gamma", before, state)
@@ -249,12 +252,17 @@ func TestCreateDoesNotInheritWhatAnEarlierCreateLeftUnderItsName(t *testing.T) {
 	if err != nil || s.ID != "gamma" {
 		t.Fatalf("create = %q, %v; a finished create must not still hold its name", s.ID, err)
 	}
-	if st := e.d.sandboxStateFor("gamma"); st != nil {
-		t.Errorf("an unsandboxed session reports a sandbox: %+v", st)
+	e.f.addSession(fakeSession{name: "gamma", paneID: "%gamma", cwd: e.cwd, pid: 900, created: 1785760000,
+		title: "2_1_220", startCmd: strings.Join(launchArgv(t, e.f), " ")}, idleFixtureFor("gamma"))
+	if st := sandboxOf(t, e.d, "gamma"); st != nil {
+		t.Errorf("an unsandboxed session is listed with a sandbox: %+v", st)
 	}
+	// What the earlier create left is nobody's, and goes after the grace period.
+	e.ageDirs("gamma")
+	e.list()
 	for _, dir := range e.dirs("gamma") {
 		if _, err := os.Stat(dir); !os.IsNotExist(err) {
-			t.Errorf("%s was left for a session that did not make it: %v", dir, err)
+			t.Errorf("%s was kept for a session that is not started with it: %v", dir, err)
 		}
 	}
 }
