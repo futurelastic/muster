@@ -493,6 +493,7 @@ var receiptFieldNames = map[string]bool{
 	"delivery":   true,
 	"sessionIds": true,
 	"holdId":     true,
+	"limited":    true,
 	"reply":      true,
 }
 
