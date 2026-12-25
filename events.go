@@ -224,10 +224,12 @@ type ControlResyncPayload struct {
 //
 // Generation is the credential store's new modification time — an identity
 // marker, not a willingness or health claim. It names WHICH generation is
-// now locally in force, so a subscriber can compare it against a session's
-// own SessionState.CredentialGeneration or Session.StartedAt to answer "did
-// this session start under the credential now in force" — never "is this
-// session's binding to it still good". The measured failure this event
+// now locally in force for the machine's own sign-in. A session on an account
+// folder signs in from that folder and reports the folder's generation
+// (muster #833), so this value says nothing about it: "did this session start
+// under the sign-in now in force" is asked of the session's own
+// SessionState.CredentialGeneration against its Session.StartedAt — and never
+// means "is this session's binding to it still good". The measured failure this event
 // exists to avoid is the same shape as machine.quota's: a supervisor
 // learning an account-level fact one stalled session at a time instead of
 // once, at the transition.

@@ -2547,7 +2547,7 @@ func usageLimit(s screen) (resetHint string, blocked bool) {
 			continue
 		}
 		// Read as painted: statusLine keys on the verb's capital.
-		if busy, ok := statusLine(strings.TrimSpace(s.lines[i])); (ok && busy) || retryStatus(s, i) {
+		if busy, ok := statusLine(strings.TrimSpace(s.lines[i])); (ok && busy) || asteriskStatus(s, i) || retryStatus(s, i) {
 			running = true
 		}
 		// The runtime's response bullet means the agent produced output after
@@ -3021,7 +3021,7 @@ func spinner(s screen) (running bool, found bool) {
 		}
 		// Before statusLine, which reads one retry row as a finished turn and
 		// can read the note under it as one too (muster#835).
-		if reducedMotionStatus(s, i) || underRetryStatus(s, i) {
+		if reducedMotionStatus(s, i) || asteriskStatus(s, i) || underRetryStatus(s, i) {
 			return true, true
 		}
 		if running, ok := statusLine(strings.TrimSpace(s.lines[i])); ok {
@@ -3101,6 +3101,61 @@ func reducedMotionStatus(s screen, i int) bool {
 	}
 	return elapsedMeter.MatchString(meter)
 }
+
+// asteriskStatus reports whether row i is the running status line caught on the
+// spinner's ASCII frame, `* Contemplating… (13s · ↓ 5 tokens)` (muster#839,
+// measured on 2.1.358 on Linux: about one capture in eight of a running turn).
+//
+// statusLine cannot take this row by admitting one more glyph: ASCII
+// punctuation is how transcript and prose rows open (see hasSpinnerGlyph). Two
+// things tell this one apart. The spinner sits in the first column, where
+// nothing the agent wrote is drawn, and its verb is painted in the glyph's own
+// colour. Not every letter of it: a shimmer runs along the verb and repaints a
+// few letters at a time, so one letter in the glyph's colour is enough.
+//
+// With no colour on the glyph (colour switched off, or a redacted capture) the
+// time the runtime counts has to follow the ellipsis. A verb alone is not
+// enough, so the turn's first seconds are missed on this frame in that case.
+func asteriskStatus(s screen, i int) bool {
+	rest, ok := strings.CutPrefix(s.lines[i], asteriskFrame+" ")
+	if !ok {
+		return false
+	}
+	if first, _ := utf8.DecodeRuneInString(rest); !unicode.IsUpper(first) {
+		return false
+	}
+	phrase, meter, ok := strings.Cut(rest, runningSuffixMarker)
+	if !ok || (meter != "" && !strings.HasPrefix(meter, " (")) {
+		return false
+	}
+	words := 0
+	for _, r := range phrase + runningSuffixMarker {
+		if !unicode.IsSpace(r) {
+			words++
+		}
+	}
+	seen, shared := 0, false
+	var glyph string
+	paintRows(s.raw, i, func(row int, r rune, p paint) {
+		if row != i || unicode.IsSpace(r) {
+			return
+		}
+		switch {
+		case seen == 0:
+			glyph = p.fg
+		case seen <= words && p.fg == glyph:
+			shared = true
+		}
+		seen++
+	})
+	if glyph != "" {
+		return shared
+	}
+	return elapsedMeter.MatchString(meter)
+}
+
+// asteriskFrame is the one frame of the running spinner that is ASCII.
+const asteriskFrame = "*"
 
 // elapsedMeter is what follows a status line's ellipsis once the runtime counts
 // the turn's time: ` (5s)`, ` (1m 2s · ↓ 3.1k tokens)`.

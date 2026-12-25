@@ -558,7 +558,7 @@ SessionState {
   lastTurn?       : TurnEnd       // how the most recent turn ended, if the driver knows
   stalled?        : Stall         // status is `working` and nothing has been drawn for the whole stall bound (#391); only from a driver declaring observesStall (§4.3); absent = not judged stalled, never "healthy"
   turns?          : integer       // agent turns completed since the most recent prompt delivery (#111); 0 is a finding, absent means the driver could not count
-  credentialGeneration?: Timestamp // this machine's local credential generation at read time (#12)
+  credentialGeneration?: Timestamp // when the local sign-in THIS session runs on was last written, read at read time (#12): its account folder's own for a session on one (#833), else the machine's; absent = could not tell
   controlChannel?: ControlChannel  // what the RUNTIME says about its own remote-control channel (#48)
   permissionMode?: PermissionMode  // the permission mode the runtime shows the session to be in, when the driver can read it (#194); absent = nothing was read
   sandbox?       : SandboxState    // the profile the session runs under (#281): mechanism, denied classes, network, granted paths (defaults included), package cache; absent = not sandboxed
@@ -5759,6 +5759,17 @@ not enough, because an answer can be worded exactly like a status,
 drawn in the glyph's own colour, and a row the agent wrote is not. Where the
 bullet has no colour, only one word and its ellipsis, or a phrase with the
 elapsed time after it, is read.
+
+**One animation frame of the spinner is an ASCII `*`** (muster#839), about one
+capture in eight of a running turn on the Linux runtime measured. ASCII
+punctuation is not admitted as a status glyph, because prose rows open with it,
+so on that frame the upward scan passed the running line and a session with a
+finished turn above it read `idle`. The row is read on its own terms: it opens in
+the first column, where nothing the agent wrote is drawn, and its verb is painted
+in the glyph's own colour. A shimmer repaints a few letters at a time, so one
+letter in that colour is enough. With no colour on the glyph, the elapsed time
+has to follow the ellipsis; the few frames a turn draws before it counts any
+time are then missed.
 
 **While a request is retried, a countdown stands where the status line was**
 (muster#835): `✻ 529 Overloaded · retrying in 3s · attempt 4/10`, or `✻ Waiting

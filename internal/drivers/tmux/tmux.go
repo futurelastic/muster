@@ -2635,12 +2635,11 @@ func (d *Driver) List(ctx context.Context, req fleet.Request, filter driver.List
 	reused := map[string]bool{}
 
 	now := d.now()
-	// Read once, outside the loop, and stamp every session in this response
-	// with the same value: they are all being answered as of this one
-	// instant, and a machine-wide fact read once per session risks reading
-	// two different generations into one snapshot if the file changes
-	// mid-loop (#12).
-	gen := d.credentialGeneration()
+	// Read once, outside the loop: every session in this response is answered
+	// as of this one instant, and a sign-in file read once per session risks
+	// two different generations of one account in one snapshot if it changes
+	// mid-loop (#12, #833).
+	gens := d.sessionGenerations(rows)
 	// muster #301: the agent each live runtime was started with, read once
 	// for the whole listing from the process table and outside the lock (it
 	// is an OS query). Nil when the option is off; agentsOK false when the
@@ -2664,7 +2663,7 @@ func (d *Driver) List(ctx context.Context, req fleet.Request, filter driver.List
 		d.noteRunLocked(r.session, r.created, r.cwd) // muster #771
 		raw, digest := classifyCaptureRemembering(c, captured, !r.dead, young, d.memoryLocked(r.session), now)
 		st, carried := d.stampSinceLocked(r.session, r.created, raw, now, captured)
-		st.CredentialGeneration = gen
+		st.CredentialGeneration = gens[r.paneID]
 		st.Sandbox = confined[r.paneID]
 		// Published so a caller can quote it back on a raw key (keys.go). It
 		// is already computed for the classifier's own use; empty when the
@@ -3107,14 +3106,15 @@ func (d *Driver) State(ctx context.Context, req fleet.Request, ref fleet.Session
 		}
 		now := d.now()
 		c, captured := captures[r.paneID]
+		gen := d.sessionGenerations([]paneRow{r})[r.paneID] // before the lock: it stats files
 		d.mu.Lock()
 		d.noteRunLocked(r.session, r.created, r.cwd) // muster #771
 		raw, digest := classifyCaptureRemembering(c, captured, !r.dead,
 			now.Sub(r.created) < startingWindow, d.memoryLocked(r.session), now)
 		st, carried := d.stampSinceLocked(r.session, r.created, raw, now, captured)
-		st.CredentialGeneration = d.credentialGeneration() // #12, same as List's per-session stamp
-		st.ScreenDigest = digest                           // see List's stamp of the same field
-		if st.WaitingOn == fleet.WaitingUnsentInput {      // #240, same as List
+		st.CredentialGeneration = gen                 // #12, #833, same as List's per-session stamp
+		st.ScreenDigest = digest                      // see List's stamp of the same field
+		if st.WaitingOn == fleet.WaitingUnsentInput { // #240, same as List
 			st.StrandedDelivery = d.ownDeliveryLocked(r.session, r.cwd, c, captured)
 		}
 		digestSince := d.digestSinceLocked(r.session, digest, now)
@@ -6556,7 +6556,7 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	ref := fleet.SessionRef{Machine: d.machine, ID: name, Name: name}
 	// Written before the key is marked complete (muster #757), so a repeat that
 	// finds the key complete finds these.
-	d.noteStartFacts(name, string(spec.Cwd), attempt, attempt.PromptCarried, "", false)
+	d.noteStartFacts(name, string(spec.Cwd), attempt, attempt.PromptCarried, "", false, createRun{})
 	// muster #751: the call whose prompt this session is handed, which is what a
 	// later repeat may name as having delivered.
 	deliveredBy := ""
