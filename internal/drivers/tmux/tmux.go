@@ -496,6 +496,16 @@ type Driver struct {
 	reconcileMu   sync.Mutex
 	reconcileBase map[string]sessionRecord
 
+	// recordsMu serializes every read-modify-write of the sessions record store
+	// (reconcile.go): a listing's noteSessionSet and noteStatuses, and the
+	// Create/Rename/reassert writers. Without it two writers can each load the
+	// store, change their own copy, and save in turn, so the later save drops
+	// what the earlier one wrote — a listing in flight overwriting the record a
+	// Create just saved (muster #855). It guards no in-memory field; the store it
+	// protects is the file. Held for one load-change-save, never across a
+	// multiplexer call.
+	recordsMu sync.Mutex
+
 	// gateRemoteControlInput is #272's setting: when true, `input` delivers
 	// /rc and /remote-control only for a caller holding the remote-control or
 	// human-relay grant. This zero value is off — the behaviour before #272 —
@@ -2595,6 +2605,32 @@ func (d *Driver) list(ctx context.Context, req fleet.Request, filter driver.List
 	if filter.ID != "" {
 		want = onlySession(filter.ID)
 	}
+	// muster #508: read ONCE, before the records are loaded. While the startup
+	// reconcile is pending this listing persists nothing (see BeginReconcile). The
+	// flag only ever goes true to false, once, after the reconcile's final save, so
+	// a listing that saw it false loads records written after that save, and one
+	// that saw it true never writes.
+	holding := d.reconciling.Load()
+
+	// Loaded once and shared by noteSessionSet and identityDrift both
+	// (muster #96/#97), rather than reading the store twice per
+	// listing. Nil when unconfigured — every reader downstream already
+	// treats a nil/empty map as "nothing asserted", the same honest default
+	// every other durable record in this driver uses.
+	//
+	// muster #855: taken BEFORE the enumeration below, deliberately. This
+	// snapshot is the listing's "before" — the records that existed when its read
+	// began. A Create that writes a record while this listing is in flight is not
+	// in it, so noteSessionSet can tell that record apart from one this listing's
+	// read positively showed gone, and must not save over it. Loading after the
+	// enumeration (as this once did) made the snapshot already contain the
+	// Create's write, and noteSessionSet — which then kept only the rows it was
+	// handed — dropped it.
+	var priorRecords map[string]sessionRecord
+	if d.store != nil {
+		priorRecords = d.loadRecords()
+	}
+
 	rows, captures, err := d.enumerateScreensReusing(ctx, driver.PassList, want)
 	var unread error
 	if isDefaultUnread(err) {
@@ -2671,22 +2707,6 @@ func (d *Driver) list(ctx context.Context, req fleet.Request, filter driver.List
 		}
 	}
 
-	// muster #508: read ONCE, before the records are loaded. While the startup
-	// reconcile is pending this listing persists nothing (see BeginReconcile). The
-	// flag only ever goes true to false, once, after the reconcile's final save, so
-	// a listing that saw it false loads records written after that save, and one
-	// that saw it true never writes.
-	holding := d.reconciling.Load()
-
-	// Loaded once and shared by noteSessionSet and identityDrift both
-	// (muster #96/#97), rather than reading the store twice per
-	// listing. Nil when unconfigured — every reader downstream already
-	// treats a nil/empty map as "nothing asserted", the same honest default
-	// every other durable record in this driver uses.
-	var priorRecords map[string]sessionRecord
-	if d.store != nil {
-		priorRecords = d.loadRecords()
-	}
 	drift := identityDrift(rows, priorRecords)
 	driftBySession := make(map[string]nameDrift, len(drift))
 	for _, nd := range drift {

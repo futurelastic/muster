@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -676,3 +677,101 @@ func TestReconcileStartTimeReadNeedsABoundOfItsOwn(t *testing.T) {
 		t.Errorf("with no bound on the context the start-time read must judge identity: %s", got)
 	}
 }
+
+// muster #855, the body's own case. A listing is held open inside its
+// multiplexer read — after it took its "before" snapshot, before it saves — and
+// a Create's record is written in that window. The listing must not save its
+// older copy back over it: the new session must still carry its asserted name
+// and marker once the listing lands, and the next real read must report both.
+func TestListingInFlightDoesNotDropACreateRecord(t *testing.T) {
+	dir := remembered(t) // records alpha💬 and beta
+	f := twoSessions()
+	d := stateDriver(t, f, dir)
+
+	entered, release := f.holdListings()
+	t.Cleanup(release)
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := d.List(context.Background(), fleet.SystemRequest(), listAll())
+		done <- err
+	}()
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the listing never reached the gate")
+	}
+
+	// The Create's own write, made while the listing is between its load and
+	// its save. The session it names is not one this listing's read saw.
+	d.noteAssertedName("gamma💬", "/work/gamma", "gamma💬", "💬", true, createRun{})
+
+	release()
+	if err := <-done; err != nil {
+		t.Fatalf("the held listing failed: %v", err)
+	}
+
+	// The listing saved. The Create's record must have survived it.
+	rec, ok := d.loadRecords()["gamma💬"]
+	if !ok {
+		t.Fatalf("a listing in flight dropped the record a Create had just written: %+v", d.loadRecords())
+	}
+	if rec.Name != "gamma💬" || rec.publishedMarker() != "💬" {
+		t.Errorf("the surviving record lost its asserted identity: %+v", rec)
+	}
+
+	// And the session, once it is live, still reports that identity and marker.
+	f.addSession(fakeSession{name: "gamma💬", paneID: "%gamma", cwd: "/work/gamma",
+		pid: 900, created: 1785760000, title: "2_1_220"}, idleFixtureFor("gamma"))
+	col, err := d.List(context.Background(), fleet.SystemRequest(), listAll())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, ok := sessionByID(col, "gamma💬")
+	if !ok {
+		t.Fatalf("the created session is missing from the read: %v", idsOf(col))
+	}
+	if s.Marker != "💬" {
+		t.Errorf("the created session lost its marker: got %q, want 💬", s.Marker)
+	}
+	if s.IdentityAssertion == nil || s.IdentityAssertion.Asserted != "gamma💬" {
+		t.Errorf("the created session lost its asserted name: got %+v, want gamma💬", s.IdentityAssertion)
+	}
+}
+
+// muster #855, the wider half the triage named. A Create that finishes after
+// the listing has READ the sessions but before it saved is dropped by an
+// implementation that keeps only the rows it was given — even one that locks
+// load, change and save, if the snapshot is still taken after the read. This
+// drives the real List path and writes the Create's record in exactly that
+// window: the instant the multiplexer's session listing has returned, before
+// the listing proceeds to the records.
+func TestListKeepsACreateRecordWrittenAfterItsSessionRead(t *testing.T) {
+	dir := remembered(t)
+	f := twoSessions()
+	d := stateDriver(t, f, dir)
+
+	base := d.run
+	var once sync.Once
+	d.run = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		out, err := base(ctx, name, args...)
+		if err == nil && len(args) > 0 && args[0] == "list-panes" {
+			once.Do(func() {
+				d.noteAssertedName("gamma💬", "/work/gamma", "gamma💬", "💬", true, createRun{})
+			})
+		}
+		return out, err
+	}
+
+	if _, err := d.List(context.Background(), fleet.SystemRequest(), listAll()); err != nil {
+		t.Fatal(err)
+	}
+	rec, ok := d.loadRecords()["gamma💬"]
+	if !ok {
+		t.Fatalf("a Create that finished just after the session read was dropped: %+v", d.loadRecords())
+	}
+	if rec.Name != "gamma💬" || rec.publishedMarker() != "💬" {
+		t.Errorf("the surviving record lost its asserted identity: %+v", rec)
+	}
+}
+

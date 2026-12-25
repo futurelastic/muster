@@ -398,26 +398,45 @@ func (d *Driver) saveRecords(recs map[string]sessionRecord) {
 // noteSessionSet records the live set when it CHANGES, so reconciliation has
 // something to compare against without turning every read into a write.
 //
-// prior is the caller's own already-loaded snapshot (List loads it once, for
-// this and for identityDrift both — muster #96/#97 — rather than
-// reading the store twice per listing).
-// partial says the default server was not listed (muster #857): a record absent
-// from rows is kept unless its session is known to be on the service's own.
-func (d *Driver) noteSessionSet(rows []paneRow, prior map[string]sessionRecord, partial bool) {
+// before is the caller's own snapshot, taken BEFORE it enumerated the runtime
+// (List loads it once, for this and for identityDrift both — muster #96/#97,
+// #855). partial says the default server was not listed (muster #857): a record
+// absent from rows is kept unless its session is known to be on the service's
+// own.
+//
+// muster #855: the store is read again INSIDE the lock, and that current set is
+// what the save is built from, so a record another writer — a Create, a Rename,
+// a concurrent listing — wrote since `before` is carried into the save rather
+// than overwritten by it. A record that was not in `before` did not exist when
+// this listing read, so this listing may not judge it gone: only a record its
+// own read could have seen is dropped for being absent from it.
+func (d *Driver) noteSessionSet(rows []paneRow, before map[string]sessionRecord, partial bool) {
 	if d.store == nil {
 		return
 	}
+	d.recordsMu.Lock()
+	defer d.recordsMu.Unlock()
 	now := d.now()
-	next := make(map[string]sessionRecord, len(rows))
+	current := d.loadRecords()
+	next := make(map[string]sessionRecord, len(current)+len(rows))
+	for name, rec := range current {
+		next[name] = rec
+	}
 	changed := false
 	// Indexed once, for the case below where a row's own key carries no
 	// record: the record for its RUN may still exist, filed under a
 	// different key (muster #97 — a rename, or the runtime undoing
 	// one, moves what name a session answers to without starting a new
 	// run).
-	byPaneCreated := indexByPaneCreated(prior)
+	byPaneCreated := indexByPaneCreated(current)
+	listed := make(map[string]bool, len(rows))
+	// rowRecs is the live set as this read leaves it, for the moved-run test
+	// below: a record whose run is listed under another key has been renamed
+	// and must not survive under its old key.
+	rowRecs := make(map[string]sessionRecord, len(rows))
 	for _, r := range rows {
-		rec, had := prior[r.session]
+		listed[r.session] = true
+		rec, had := current[r.session]
 		switch {
 		case had && rec.Created.IsZero():
 			// A stub a Create wrote before this session was ever
@@ -460,20 +479,37 @@ func (d *Driver) noteSessionSet(rows []paneRow, prior map[string]sessionRecord, 
 		}
 		rec.LastSeen = now
 		next[r.session] = rec
+		rowRecs[r.session] = rec
 	}
-	if partial {
-		// Not a run already listed under another name: that record moved.
-		moved := indexByPaneCreated(next)
-		for name, rec := range prior {
-			_, listed := next[name]
-			_, renamed := moved[paneCreatedOf(rec.Pane, rec.Created)]
-			if !listed && !renamed && !rec.OwnServer {
-				next[name] = rec
-			}
+	moved := indexByPaneCreated(rowRecs)
+	for name, rec := range current {
+		if listed[name] {
+			continue
 		}
+		if _, renamed := moved[paneCreatedOf(rec.Pane, rec.Created)]; renamed {
+			// The run is live under another key now: this old key must not
+			// survive beside it.
+			delete(next, name)
+			changed = true
+			continue
+		}
+		if _, existed := before[name]; !existed {
+			// Written while this listing was in flight — a Create's record.
+			// This listing's read never saw it and may not judge it gone
+			// (muster #855).
+			continue
+		}
+		if partial && !rec.OwnServer {
+			// The listing did not cover the server this record is on, so its
+			// absence from the read is not evidence it is gone (muster #857).
+			continue
+		}
+		// It existed before this read, is not the same run listed under
+		// another name, and the read covered the server it is on: it left.
+		delete(next, name)
+		changed = true
 	}
-	// A row that is new or changed was marked above; this is what left.
-	if len(next) != len(prior) {
+	if len(next) != len(current) {
 		changed = true
 	}
 	if !changed {
@@ -744,6 +780,8 @@ func (d *Driver) noteAssertedName(key, cwd, name, marker string, applied bool, r
 	if d.store == nil {
 		return
 	}
+	d.recordsMu.Lock()
+	defer d.recordsMu.Unlock()
 	recs := d.loadRecords()
 	rec := recs[key] // zero value if this is the session's first record
 	if !run.owns(rec) {
@@ -783,6 +821,8 @@ func (d *Driver) noteRenamed(from, to, cwd, pane string, created time.Time) {
 	if d.store == nil {
 		return
 	}
+	d.recordsMu.Lock()
+	defer d.recordsMu.Unlock()
 	recs := d.loadRecords()
 	rec := recs[from]
 	delete(recs, from)
@@ -813,6 +853,8 @@ func (d *Driver) recordReassertAttempt(fromKey string, fallback sessionRecord, s
 	if d.store == nil {
 		return
 	}
+	d.recordsMu.Lock()
+	defer d.recordsMu.Unlock()
 	recs := d.loadRecords()
 	cur, ok := recs[fromKey]
 	if !ok {
@@ -839,6 +881,8 @@ func (d *Driver) recordContested(key string, fallback sessionRecord) {
 	if d.store == nil {
 		return
 	}
+	d.recordsMu.Lock()
+	defer d.recordsMu.Unlock()
 	recs := d.loadRecords()
 	cur, ok := recs[key]
 	if !ok {
@@ -862,6 +906,8 @@ func (d *Driver) noteStatuses(obs map[string]observation) {
 	if d.store == nil {
 		return
 	}
+	d.recordsMu.Lock()
+	defer d.recordsMu.Unlock()
 	prior := d.loadRecords()
 	next := make(map[string]sessionRecord, len(prior))
 	changed := false
