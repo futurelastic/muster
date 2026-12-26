@@ -161,7 +161,7 @@ func eachStopsLine(t *testing.T, run func(t *testing.T, r *stopsServer)) {
 			r := startV2(t, stub.v2Stub, v2Opts{bin: v2ResolveBin(t, line.bin), v1: stub.v1,
 				// As the driver starts it: without these a start can freeze (docs/adr/575).
 				env: map[string]string{"OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER": "1", "OPENCODE_DISABLE_FILEWATCHER": "1"}, config: map[string]any{
-				"permission": map[string]any{"bash": "allow", "task": "allow"}}})
+					"permission": map[string]any{"bash": "allow", "task": "allow"}}})
 			if _, ok := r.ready(90 * time.Second); !ok {
 				t.Fatalf("the server did not become ready:\n%s", readLog(r.log))
 			}

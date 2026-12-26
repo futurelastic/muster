@@ -543,7 +543,9 @@ func TestLiveStops_QueuedDuringTheFinalAnswer(t *testing.T) {
 }
 
 func TestLiveStops_Handover(t *testing.T) {
-	t.Run("two", func(t *testing.T) { liveHandover(t, "handover", "[from #2: carol]\nnews", "[from #3: dave]\nmore news") })
+	t.Run("two", func(t *testing.T) {
+		liveHandover(t, "handover", "[from #2: carol]\nnews", "[from #3: dave]\nmore news")
+	})
 	t.Run("one", func(t *testing.T) { liveHandover(t, "handover-one", "[from #2: carol]\nnews") })
 }
 
