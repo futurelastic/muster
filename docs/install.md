@@ -1126,6 +1126,12 @@ So on the 1.x line neither pre-approval nor its absence keeps a project's plugin
 out: an ordinary session runs it too, before any permission ask. The way to avoid
 it is to start the session in a project that has no such plugin.
 
+A 2.x session that names a plugin keeps the project's configuration on, but the
+policy in its own configuration file denies every other plugin, so it loads no
+project or user plugin; it loads our named copies instead, re-listed inline (see
+[Plugins an agent definition may name](#plugins-an-agent-definition-may-name-opencodeplugins)).
+A project's `"-*"` takes more than the plugins, and such a start is refused.
+
 Before it answers, the runtime resolves and installs the packages a project's
 plugins need. On the runtime measured (1.19.6, Linux, a fresh home and
 configuration directory per run) the install's **npm audit** request never
@@ -1301,7 +1307,8 @@ gets there, and what else of the project comes with it, differs by line:
 | Session | The project's `AGENTS.md` | The project's `opencode.json`, plugins and agents |
 |---|---|---|
 | 1.x, pre-approved or not | read by the runtime | loaded (`--pure` keeps out the **user's** plugins only) |
-| 2.x, not pre-approved | read by the runtime | loaded |
+| 2.x, not pre-approved, no plugin named | read by the runtime | loaded |
+| 2.x, not pre-approved, a plugin named | read by the runtime | the `opencode.json` and agents load, the project's and user's plugins do not |
 | 2.x, pre-approved | copied into the session by the service (muster #778) | not loaded |
 
 The service copies the files an ordinary 2.x session would read, as measured on
@@ -1470,36 +1477,60 @@ none.
 
 - **Keep the list the same on every machine.** A client sends the same definition wherever it runs, so
   the names of allowed tool servers and plugins are one standard list.
-- **The contract.** The file exports exactly one function, which the runtime's plugin interface calls
-  and which returns its hooks. The session is given a copy and a small loader written by this service;
-  the loader reports that the function returned, and a start that gets no report is refused and its
-  process stopped. A syntax error, a function that throws, two exported functions or none all end
-  there. A plugin must be self-contained: an import of a file beside it is not copied with it.
+- **The contract.** The shape depends on the runtime line, and a plugin written for one does not load
+  on the other. On the 1.x line the file exports exactly one function, which the runtime's plugin
+  interface calls and which returns its hooks; the session is given a copy and a small loader written
+  by this service, the loader reports that the function returned, and a start that gets no report is
+  refused and its process stopped. On the 2.x line the file's default export is an object with an
+  `id` and a `setup` function; the session is given a copy in a directory of its own, and the start
+  itself is what holds, until the runtime lists every named plugin `active` (below). A syntax error, a
+  `setup` that throws, the other line's shape or a missing import all refuse the start on 2.x; two
+  exported functions or none all end a 1.x start there. A plugin must be self-contained: an import of
+  a file beside it is not copied with it.
 - **Where the file may live.** Outside every directory a session works in or may write: its working
   directory, a writable knowledge home, a sandbox's write paths and a shared package cache. A file the
   session could replace, directly or through a symbolic link on the way, refuses the start.
-- **What refuses.** A `bypass` session (the runtime is started with `--pure`, which keeps the plugin
-  out; `auto`, below, is the pre-approved mode that keeps it), the 2.x runtime line, a sandbox with
-  a closed network, and a file that is missing or unreadable.
+- **What refuses.** A `bypass` session (on 1.x the runtime is started with `--pure`, which keeps the
+  plugin out; on 2.x a pre-approved session names no plugin at all and is refused one; `auto` is the
+  pre-approved mode that keeps it), a sandbox with a closed network on the 1.x line only (the 2.x
+  line fetches no package for the plugin), and a file that is missing or unreadable.
+- **The 2.x start gate.** A 2.x start waits, with the same readiness budget, until `GET /api/plugin`
+  lists every named plugin's directory `active`, and is refused when one is `failed` or its `setup`
+  has not ended by then. It is matched by source path, never by `id`: a project's plugin that takes
+  the id would otherwise pass. Nothing else stops a start whose guard did not load.
+- **What it is kept away from on 2.x.** The server's own configuration lists the plugin directories
+  under `plugins` and carries a `plugin.use` policy that denies `*` and allows each directory; the
+  same directories are appended to the session's `OPENCODE_CONFIG_CONTENT` (an inline object a caller
+  supplied is kept and extended, not replaced), because the inline configuration is applied after the
+  project's. A project's `"-*"` therefore leaves a session that cannot do its work, and such a start
+  is refused. An inline `OPENCODE_CONFIG_CONTENT` that is not a plain JSON object, comments included,
+  refuses the start; the message names the variable and never its value.
 - **`permissionMode: "auto"` is a session that asks nothing and has a guard** (#656). It gets the
   same permission block as `bypass` and needs the `send` grant as `bypass` does, is started without
   `--pure`, and must have an `agentSpec.plugins` naming at least one plugin listed here that returns
   a `tool.execute.before` hook. Without one it is refused; it is never started as `bypass`. A relaunch is held to the same rule. `/v1/runtimes`
-  lists `auto` for this runtime only while this machine has a plugin configured and the runtime line
-  can load one. **The service checks that the hook is there, not what it decides**: a plugin whose
+  lists `auto` for this runtime only while this machine has a plugin configured **and the runtime is on
+  the 1.x line**: the 2.x line does not offer `auto` yet (#798), and a 1.x record relaunched on a 2.x
+  machine is refused. **The service checks that the hook is there, not what it decides**: a plugin whose
   hook allows everything satisfies it, so what an `auto` session is checked by is what you list
   here. Without a sandbox,
   nothing but that plugin stands between an `auto` session and the machine, the operator's plugin
   files included: keep them unwritable by the service user, or require a sandbox with `createPolicy`.
-- **The package registry must be reachable on a session's first start**: the runtime fetches the
-  package plugins are built against into the session's own directory, about 64 MB of disk per session
-  that has a plugin. Setting `npm_config_audit=true` for sessions brings back a long wait in that
-  step.
-- **What it is not.** A guard here is not a boundary against the project the session works in, whose own
-  plugins load too (#692), nor against a session set on defeating it: the session can write its own
-  directory, where the copy, the loader and the stored definition are, and a session that edits the
-  stored definition can drop the plugin's name before its next relaunch; a session with a shell holds
-  its own server credential (#514) and can ask the runtime to reload. Where that matters, confine the
+- **The package registry must be reachable on a 1.x session's first start**: on the 1.x line the
+  runtime fetches the package plugins are built against into the session's own directory, about 64 MB
+  of disk per session that has a plugin, and setting `npm_config_audit=true` for sessions brings back
+  a long wait in that step. On the 2.x line the runtime supplies the plugin interface itself, so
+  naming a plugin installs nothing.
+- **What it is not.** A guard here is not a boundary against the project the session works in: on the
+  1.x line the project's own plugins load too (#692), and on the 2.x line they do not load in a
+  session that names one, but its `opencode.json` and agents still do. Nor is it a boundary against a
+  session set on defeating it: the session can write its own directory, where the copy (and on 1.x,
+  the loader) and the stored definition are, so it can rewrite its copy, and a folder first used later
+  loads the rewrite; a session that edits the stored definition can drop the plugin's name before its
+  next relaunch; a session with a shell holds its own server credential (#514) and can ask the runtime
+  to reload. The start's hold proves the working directory only: that the copy standing there at that
+  start was the one judged, not what the session loads or runs later. And a guard that also registers
+  a state transform which later throws is switched off by the runtime. Where that matters, confine the
   session with a sandbox and do not give it what it must not touch.
 - **Do not list a plugin that approves permission requests by itself.** That would give any caller who
   may `create` what `access: allow` needs the `send` grant for.
@@ -1930,8 +1961,9 @@ environment carries only the **path** of that file, as
 file, and a tool shell that prints `env` prints a path. A request presenting the
 token authenticates as `session:<machine>/<id>` and may reach only these:
 `GET /v1/sessions`, `POST …/sessions/{id}/input`, `GET /v1/whoami`,
-`POST /v1/mcp` (the list, send and reply tools, on loopback) and
-`POST …/requests/{request}/input` for a message it received.
+`POST /v1/mcp` (the list, send, reply and read-answer tools, on loopback),
+`POST …/requests/{request}/input` for a message it received and
+`GET …/requests/{request}/final-message` for one it sent.
 Everything else answers `401 unauthorized`, reason `session-credential`. A send
 to a session on a peer is relayed under this machine's own identity, with the
 session asserted on the wire, so no session token ever reaches the peer.

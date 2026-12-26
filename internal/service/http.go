@@ -164,6 +164,10 @@ func buildMux(svc *Service, cfg Config) *timedMux {
 	// A reply to a request a session's send recorded (muster #638): no session in
 	// the path, because the machine that owns the request resolves who sent it.
 	mux.HandleFunc(replyPattern, withAuth(svc, cfg, mutating(svc, cfg, handleReply(svc, cfg))))
+	// A stop without a reply, told by the machine it happened on, and the final
+	// message kept for a request (muster #718). The read checks its own grant.
+	mux.HandleFunc(stopPattern, withAuth(svc, cfg, mutating(svc, cfg, handleStop(svc))))
+	mux.HandleFunc(finalMessagePattern, withAuth(svc, cfg, handleFinalMessage(svc)))
 	mux.HandleFunc("GET /v1/machines/{machine}/sessions/{id}/holds", withAuth(svc, cfg, reading(handleListHolds(svc))))
 	mux.HandleFunc("DELETE /v1/machines/{machine}/sessions/{id}/holds/{holdId}", withAuth(svc, cfg, mutating(svc, cfg, handleCancelHold(svc))))
 	mux.HandleFunc("GET /v1/machines/{machine}/input-audit", withAuth(svc, cfg, reading(handleInputAudit(svc))))
@@ -2540,7 +2544,8 @@ func rejectOverLongSender(from *fleet.MessageFrom, machine fleet.MachineId) *fle
 }
 
 // serveSend is POST …/input after its body is read, and the whole of a reply
-// (reply non-nil): the same grants, holds, labels and audit for both.
+// (reply non-nil), a stop notice among them: the same grants, holds, labels and
+// audit for all.
 func (svc *Service) serveSend(w http.ResponseWriter, r *http.Request, cfg Config, body sendBody, reply *replyTarget) {
 	machine := fleet.MachineId(r.PathValue("machine"))
 	id := r.PathValue("id")
@@ -2929,6 +2934,9 @@ func (svc *Service) serveSend(w http.ResponseWriter, r *http.Request, cfg Config
 	refusedReason := func(cause string) string {
 		return turnLimitRefusedReason(svc.turnLimit.bound(), cause)
 	}
+	// muster #718: the watch exists before the message does, so a process that
+	// stops in between still tells the sender what becomes of it.
+	svc.prepareStop(ctx, d, resolvedRuntime, id, auditID, sr)
 	switch {
 	case limited:
 		switch {
@@ -3013,6 +3021,8 @@ func (svc *Service) serveSend(w http.ResponseWriter, r *http.Request, cfg Config
 	}
 	if err != nil {
 		svc.inputAudit.finish(auditID, inputOutcomeError)
+		// A call that ran out of time may have written the message (muster #718).
+		svc.settleStop(sr, isDeadlineExceeded(err) || isCancelled(err))
 		// A refusal from the driver is not this branch — Send returns
 		// it as a DeliveryReceipt value, not an error. Only a
 		// driver-level failure (unsupported, deadline exceeded, ...)
@@ -3033,6 +3043,7 @@ func (svc *Service) serveSend(w http.ResponseWriter, r *http.Request, cfg Config
 	if receipt.Outcome.Accepted() {
 		clearDone()
 	}
+	svc.settleStop(sr, receipt.Outcome.Accepted() || receipt.Outcome == fleet.OutcomeUnknown)
 	svc.settle(sr, &receipt)
 	svc.replyAccepted(r, machine, replyTo, receipt.Outcome, via)
 	if receipt.Outcome != fleet.OutcomeDeferred || receipt.HoldID == "" || via == resolvedPeer {
@@ -3060,6 +3071,9 @@ func (svc *Service) replyAccepted(r *http.Request, machine fleet.MachineId, requ
 	}
 	if p := principalOrZero(r); p.isSession() {
 		svc.requests.answeredInbound(p.session.Handle, machine, request)
+		// The reply is the answer: nothing more is said about this request
+		// (muster #718).
+		svc.stops.end(stopKey{machine, request}, stopReplied)
 	}
 	if via != resolvedPeer && outcome != fleet.OutcomeDeferred {
 		svc.requests.answeredOutbound(request)
@@ -3269,6 +3283,8 @@ func handleClose(svc *Service) http.HandlerFunc {
 		var waiting *closingWaiting
 		if via != resolvedPeer {
 			waiting = svc.closeWaiting(ctx, d, id)
+			// muster #718: likewise what its turns say to those who wait on it.
+			svc.readBeforeClose(ctx, d, resolvedRuntime, id)
 		}
 		ack, err := d.Close(ctx, req, fleet.SessionRef{Machine: machine, ID: id})
 		if waiting != nil {
@@ -3327,13 +3343,15 @@ func (s *Service) afterLocalClose(d driver.Driver, runtime fleet.RuntimeId, id s
 	s.settleSwitches(context.Background(), runtime, d, id, nil)
 	s.history.closedByRequest(runtime, id, at)
 	s.endSessionHolds(id)
+	// muster #718: whoever waits on this session is told now.
+	s.readStopsNow(runtime)
 }
 
 // closeLocalSession closes one of this machine's own sessions on behalf of the
 // service itself (the closer, muster #694), through the same driver call and the
 // same bookkeeping as the API's close.
 func (s *Service) closeLocalSession(ctx context.Context, req fleet.Request, id string, runtimeHint fleet.RuntimeId) error {
-	return s.closeLocal(ctx, req, id, runtimeHint, (*closingWaiting).ended, (*closingWaiting).abort)
+	return s.closeLocal(ctx, req, id, runtimeHint, false, (*closingWaiting).ended, (*closingWaiting).abort)
 }
 
 // closeForRelaunch closes a session a paced relaunch is about to start again
@@ -3341,11 +3359,11 @@ func (s *Service) closeLocalSession(ctx context.Context, req fleet.Request, id s
 // it (muster #749), also when the close reports an error, since the row then
 // settles whether the session is still there.
 func (s *Service) closeForRelaunch(ctx context.Context, req fleet.Request, id string, runtimeHint fleet.RuntimeId) error {
-	return s.closeLocal(ctx, req, id, runtimeHint, (*closingWaiting).carried, (*closingWaiting).carried)
+	return s.closeLocal(ctx, req, id, runtimeHint, true, (*closingWaiting).carried, (*closingWaiting).carried)
 }
 
 func (s *Service) closeLocal(ctx context.Context, req fleet.Request, id string, runtimeHint fleet.RuntimeId,
-	closed, refused func(*closingWaiting)) error {
+	relaunch bool, closed, refused func(*closingWaiting)) error {
 	d, runtime, via, rerr := s.resolveSessionDriver(ctx, req, s.self, id, runtimeHint, 0)
 	if rerr != nil {
 		return rerr
@@ -3359,6 +3377,10 @@ func (s *Service) closeLocal(ctx context.Context, req fleet.Request, id string, 
 	// doc records (muster #637).
 	closedAt := s.history.now()
 	waiting := s.closeWaiting(cctx, d, id)
+	s.readBeforeClose(cctx, d, runtime, id)
+	if relaunch {
+		s.carryStops(runtime, id)
+	}
 	if _, err := d.Close(cctx, req, fleet.SessionRef{Machine: s.self, ID: id}); err != nil {
 		refused(waiting)
 		return err

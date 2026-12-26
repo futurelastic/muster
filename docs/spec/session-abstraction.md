@@ -209,8 +209,14 @@ call, so a definition names one to be bound by it, and each of these refuses the
 a bypass session (`access` `allow` or `sandboxed`, an unattended posture, `permissionMode: "bypass"`;
 the pre-approved mode that keeps a plugin is `permissionMode: "auto"`, muster #656, sent without
 `access`); an `auto` session none of whose named plugins has a `tool.execute.before` hook; a
-runtime line that loads none; a sandbox that allows loopback only; a file that cannot be read; a file the session
-itself could replace; a plugin that did not report it loaded. **No refusal of a definition that names
+runtime line that loads none; a sandbox that allows loopback only (the 1.x line only: a 2.x plugin
+installs nothing); a file that cannot be read; a file the session itself could replace; a plugin that
+did not report it loaded on 1.x; and on 2.x, one the runtime does not list `active` by its directory
+within the readiness budget, one it lists `failed` (including a 1.x-shaped module), and an inline
+`OPENCODE_CONFIG_CONTENT` that is not a plain JSON object. On 2.x the session lists each plugin's
+directory under `plugins`, allows only those with a `plugin.use` policy, and names them again in the
+inline configuration applied after the project's, so a project cannot remove or replace one; the
+cost is that such a session loads no other plugin. **No refusal of a definition that names
 a plugin carries the reason `agent-spec-unsupported`** — these, a part a runtime does not translate,
 a runtime or a peer that translates no definition at all — and none advises leaving something out, so
 a client does not answer one by starting the session without its plugin. A relay of such a definition
@@ -1240,6 +1246,8 @@ ReplyReceipt {               // either request and number, or reason
   request? : string          // the id of the request the sending machine recorded
   number?  : integer         // what the receiving session answers it by
   reason?  : string          // why the message carries no number; it is delivered all the same
+  notice?  : boolean         // the receiving machine armed a watch: the sender is told, once per reason, if the session stops without replying (muster #718)
+  noticeReason? : string     // why no turn fact can be read; the watch is armed either way, so notice may be set too. Empty when turn facts are readable (muster #718)
 }
 
 DeliveryPath {
@@ -1533,7 +1541,7 @@ the same fact. And anything about the *target*, which stays an argument.
 SessionPrompt {
   question?: string
   questionLines?   : string[]  // question split into the rows the screen drew it on, line breaks kept; fails to absent; not in nonce
-  questionPartial? : boolean   // question's top was cut off — above the capture, or by an unnumbered menu's row bound; fails to absent
+  questionPartial? : boolean   // the start of the question is not known — earlier rows may be missing (above the capture, or a dialog with nothing marking where it began); fails to absent
   options  : string[]      // in order, 1-based when referenced
   selected?: number        // the highlighted option
   nonce    : string        // changes when the prompt changes
@@ -3499,6 +3507,44 @@ agent's own `initialize` answer can only lower that:
 
 A send while a turn is in flight or a permission is pending is held and released by the service
 (`deferred`, §2.4): the driver never writes a second prompt into an unanswered one.
+
+### 4.6 The Codex runtime (decided, not built)
+
+**No build has this driver yet.** The decision is ADR 901 (muster #901); this section says what the
+runtime is and what it may declare, so that nothing built toward it promises more.
+
+One driver, `codex`, drives Codex over its app-server on standard input and output. **Each session has
+its own server and its own signed-in home, a seat**, held from create to close. A person signs a seat
+in with a device code and Codex renews it; the service never reads the sign-in. A create with no free
+seat of the runtime's default account is refused `conflict` with reason `no-free-seat`; with none
+signed in, `sign-in-required`. A session never moves to another account.
+
+**No session starts without an enforced `sandbox`** (§2.1), because an unconfined one would reach the
+sign-in of every seat. A create that has none, after its `posture` and the machine's create policy are
+applied, is refused `unsupported` before a seat is taken, and so is every create on a host that cannot
+enforce one. A session's tools can read the sign-in of their own seat, which no profile here prevents:
+accepted by the owner on 2026-12-26, on the condition that the sandbox is enforced.
+
+**No prompt is written before the guard is proved on that thread**, at every create and every resume.
+A start that cannot prove it is refused `unsupported`, never retried without it.
+
+**What the runtime may declare:**
+
+- `observesState` true, `quota_blocked` included; `observesStall` false.
+- `confirmsDelivery` true: a send is `submitted` when its own id comes back on a user message. A send
+  while a turn runs steers that turn. One while an approval is pending is `deferred` (§2.4).
+- `deliversRawKeys`, `observesControlChannel`, `reportsRuntimeSurface`, `isolatesConfiguration`,
+  `deliversNextTurn`, `relaunches`, `supportsAgentSpec` false. `composerDigest`, `discard`, `keys` and
+  `rename` do not exist on it.
+- `isolatesEnvironment` true.
+- `createPermissionModes` `default`, `auto`, `bypass`, of which the last two start the same session.
+  `observesPermissionMode` true, `permissionModeChange` `{live: false}`.
+- `respond` `{kinds: ["tool-permission"], unclassified: false}`.
+- `supportsResume` and `revives` true with a state directory; without one the runtime is unavailable.
+- `validatesModel`, `supportsPin` and `switch` for model and effort.
+- `readsTurns`, `readsRecord`, `reportsConversation`, `reportsUsage`, `reportsContext` true.
+- `sandbox` with `network` `open` only; absent, with `sandboxUnavailable`, where the host cannot enforce
+  it, and then no session starts.
 
 ---
 

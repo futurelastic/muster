@@ -17,7 +17,10 @@ package nextturn
 //   - that row is written whether or not the model ever reads it: the request
 //     after it can fail (an error, a usage limit), or another hook can end the
 //     turn. The row stays in the conversation, so a later turn carries it;
-//   - `Stop` does not run for a turn that ends on a refusal or an error.
+//   - `Stop` does not run for a turn that ends on a refusal or an error;
+//   - its input lists the shells and sub-agents still running in the background,
+//     and each one that ends starts a turn, whose `Stop` lists the rest (muster
+//     #718).
 
 import (
 	"bufio"
@@ -52,6 +55,9 @@ const HandoverExit = 10
 
 const markerPrefix = "nt_"
 
+// stopFeedback opens the text the engine makes of what a `Stop` hook said.
+const stopFeedback = "Stop hook feedback:"
+
 // markerShaped reports whether s is a marker this package made.
 func markerShaped(s string) bool {
 	rest, ok := strings.CutPrefix(s, markerPrefix)
@@ -84,6 +90,28 @@ func Render(marker string, msgs []Message) string {
 	return b.String()
 }
 
+// HandedOver is the messages of the batch a transcript's feedback text hands
+// over, in order. ok is false for anything else, another hook's words among them.
+func HandedOver(text string) (msgs []string, ok bool) {
+	if !strings.HasPrefix(text, stopFeedback) {
+		return nil, false
+	}
+	_, rest, found := strings.Cut(text, "Each opens with a line holding [")
+	marker, _, cut := strings.Cut(rest, " ")
+	if !found || !cut || !markerShaped(marker) {
+		return nil, false
+	}
+	// The marker is in no message (Render), so only the delimiters hold it.
+	opens := "\n\n[" + marker + " message "
+	parts := strings.Split(text, opens)
+	for _, part := range parts[1:] {
+		_, msg, _ := strings.Cut(part, "]\n")
+		msg, _, _ = strings.Cut(msg, "\n\n["+marker+" end of messages]")
+		msgs = append(msgs, msg)
+	}
+	return msgs, len(msgs) > 0
+}
+
 // HookInput is what the engine hands a hook on stdin, as far as this reads it.
 type HookInput struct {
 	Event      string `json:"hook_event_name"`
@@ -92,6 +120,85 @@ type HookInput struct {
 	// StopHookActive says this turn is already going on because a `Stop` hook
 	// sent it on.
 	StopHookActive bool `json:"stop_hook_active"`
+	// BackgroundTasks is the work a `Stop` leaves running: shells and sub-agents
+	// started in the background. Nil when the engine does not say, which is not
+	// the same as none.
+	BackgroundTasks *[]struct {
+		Status string `json:"status"`
+	} `json:"background_tasks"`
+}
+
+// StopRecord is what one end of the session's turn said (muster #718).
+type StopRecord struct {
+	At time.Time `json:"at"`
+	// TasksKnown says the engine listed what still runs in the background, and
+	// Running how many of those had not ended.
+	TasksKnown bool `json:"tasksKnown"`
+	Running    int  `json:"running,omitempty"`
+	// Handover says this end was not one: waiting messages were handed over, and
+	// the turn went on with them.
+	Handover bool `json:"handover,omitempty"`
+}
+
+const (
+	stopsName = boxName + "/stops"
+	// maxStops is how many ends are kept, the newest last.
+	maxStops      = 16
+	maxStopsBytes = 16 << 10
+)
+
+// taskOver are the states of a background task that has ended. Any other,
+// one not known here among them, counts as running: a helper that is missed
+// would make the session look finished.
+var taskOver = map[string]bool{
+	"completed": true, "failed": true, "killed": true, "stopped": true, "cancelled": true, "canceled": true, "error": true,
+}
+
+// TasksRunning is how many background tasks have not ended, and whether the engine
+// listed them at all.
+func (in HookInput) TasksRunning() (n int, known bool) {
+	if in.BackgroundTasks == nil {
+		return 0, false
+	}
+	for _, task := range *in.BackgroundTasks {
+		if !taskOver[task.Status] {
+			n++
+		}
+	}
+	return n, true
+}
+
+// recordStop keeps what a `Stop` said. A write that fails loses one record, and
+// the session then reads as still running until its next turn ends.
+func (s Spool) recordStop(in HookInput, now time.Time, handover bool) {
+	r, err := s.open()
+	if err != nil {
+		return
+	}
+	defer r.Close()
+	var stops []StopRecord
+	_ = readJSON(r, stopsName, maxStopsBytes, &stops)
+	rec := StopRecord{At: now.UTC(), Handover: handover}
+	rec.Running, rec.TasksKnown = in.TasksRunning()
+	stops = append(stops, rec)
+	_ = writeJSON(r, stopsName, stops[max(0, len(stops)-maxStops):])
+}
+
+// Stops is what the last ends of the session's turns said, oldest first. The
+// error is a record that could not be read; a session none of whose turns has
+// ended has none. The box is the session's to write, so this can be made up, but
+// it says nothing beyond the session's own helpers.
+func (s Spool) Stops() ([]StopRecord, error) {
+	r, err := s.open()
+	if err != nil {
+		return nil, err
+	}
+	defer r.Close()
+	var stops []StopRecord
+	if err := readJSON(r, stopsName, maxStopsBytes, &stops); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, err
+	}
+	return stops, nil
 }
 
 // Ready reports whether the session's hooks have been seen to run.
@@ -126,11 +233,16 @@ func (s Spool) Hook(in HookInput, now time.Time) []byte {
 	}
 	s.markReady()
 	// A sub-agent's context is not the session's.
-	if in.Event != "Stop" || in.AgentID != "" || in.StopHookActive {
+	if in.Event != "Stop" || in.AgentID != "" {
 		return nil
 	}
-	s.reconcile()
-	return s.offer(in, now)
+	var out []byte
+	if !in.StopHookActive {
+		s.reconcile()
+		out = s.offer(in, now)
+	}
+	s.recordStop(in, now, out != nil)
+	return out
 }
 
 // reconcile settles what earlier turns were handed: what the model has read has
@@ -290,5 +402,5 @@ func isStopFeedback(line []byte, marker string) bool {
 	}
 	var text string
 	return json.Unmarshal(row.Message.Content, &text) == nil &&
-		strings.HasPrefix(text, "Stop hook feedback:") && strings.Contains(text, marker)
+		strings.HasPrefix(text, stopFeedback) && strings.Contains(text, marker)
 }

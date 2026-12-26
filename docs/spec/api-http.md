@@ -3928,11 +3928,13 @@ not address a session (`create` carries its runtime in the body; a listing is
 not addressed to one). A call that supplies no `runtime` reaches the peer
 exactly as it did before: no query key is added.
 
-On `GET …/sessions/{id}`, which this machine answers from the peer's listing,
-naming a `runtime` also picks the listed row: the one whose `runtime` is the
-one named. A row that states no runtime (a peer older than the field) stands
-only when it is the single row with that id, and when none qualifies the call
-falls through to the peer's own answer for it.
+On `GET …/sessions/{id}`, naming a `runtime` forwards it to the peer as
+`runtime=`, and the answer is the peer's own: the peer resolves the id among its
+own runtimes and returns the row that runtime holds (muster #461, #871). This
+machine does not list the peer and choose a row itself. With no `runtime`, an id
+the peer holds under more than one of its runtimes is the peer's `invalid` (400)
+asking for `?runtime=` — the same ambiguity the peer would answer locally — and a
+relayed `dead` answer names the peer's own `runtime` for the record.
 
 > Origin: session-abstraction.md Appendix A, F1; the default-runtime
 > tiebreak and its headers: muster issue #60.
@@ -4558,10 +4560,11 @@ unchanged; `questionLines` carries the same rows with their line breaks (muster
 opening rule is above the capture is still anchored by its footer: `question`
 keeps the rows from the top of the capture down to the options, bounded by the
 driver's question row limit from the options' side, with the runtime's hook
-settings hint row omitted. `questionPartial: true` reports that the top was cut
-off — above the capture, or by the driver's own row bound on a shape with no rule
-to anchor; absent means the driver did not report it as partial. Neither field is in
-`nonce`.
+settings hint row omitted. `questionPartial: true` reports that the start of the
+question is not known, so earlier rows may be missing — the top was above the
+capture, or nothing on the screen marked where the question starts and the
+driver kept only the last rows; absent means the driver did not report it as
+partial. Neither field is in `nonce`.
 
 Answer it with `{"choices": [...], "nonce": "..."}`: exactly the options that
 must end up ticked, every other checkbox clear. The driver flips only the boxes
@@ -5010,7 +5013,68 @@ words answering two requests are two messages. A held reply ends `ended` when th
 session it answers closes. An accepted reply marks the request answered; the
 request stays answerable.
 
-**`POST /v1/mcp`** serves three tools over the Model Context Protocol's
+**A stop without a reply (muster #718, ADR 718).** The machine that owns the
+receiving session watches every request it numbered, from the send until an
+accepted reply, a final reason or the end of the record. The receipt's `reply`
+says so with `notice: true`; `noticeReason`, at most 512 bytes, says that the
+session's turns cannot be read, and then only `session closed` can be told. Both are absent when nothing is watched, and from a peer that
+predates them. A message that was refused is not watched.
+
+The reasons are a closed set. `finished`: the turn that took the message ended
+with a model response, and no helper of the session runs. `failed`: that turn's
+newest outcome is an error, or the conversation was replaced before an answer.
+`session closed`: the receiving session's credential record ended, a paced relaunch
+excepted. These three are final. `usage limit` and `waiting for an answer` (the
+same prompt on two reads, after the message was taken) leave the request open. A
+reading that is missing or unknown is never `finished`.
+
+Each reason is written to disk before it is told, and told at most once for a
+request: the receiving machine repeats it until the sending machine has it, and
+the sending machine remembers what it was told. A machine that cannot be reached
+is tried again, at most a minute apart, for as long as the record lives. The
+sending machine writes the notice into the session that sent the request, under
+the name it has now, as `…/input` would deliver a message from `muster` with no
+number; it is held, ordered and audited like one, and not counted as a session's
+message (muster #750):
+
+```
+request #<number>: session <id> on <machine> stopped: <reason>
+```
+
+`<id>` is the one the send named; no text of the receiver's or its machine's is in
+it.
+
+```
+POST /v1/machines/{machine}/requests/{request}/stop
+{ "reason": "finished" | "failed" | "session closed" | "usage limit" | "waiting for an answer" }
+
+→ 200 { "accepted": true }                  delivered, held, told before, or no longer wanted
+→ 400 invalid                               another reason, or another field
+→ 404 not_found                             no such request for this caller, or its sender has closed: do not repeat
+→ any other error                           nothing was written: repeat
+
+GET /v1/machines/{machine}/requests/{request}/final-message
+
+→ 200 { "status": "answer", "text": "...", "truncated"?: true }
+→ 200 { "status": "not_finished" | "no_answer", "reason": "..." }
+→ 404 not_found  reason "no-such-request"   nothing recorded under that id for this caller
+```
+
+`{machine}` is the machine the request came from. Both need the `send` grant. The
+first is for the peer the request was sent to, and no session may call it. The
+second is for the session that sent the request; that session's machine asks the
+peer that has the text, which answers only the machine the request came from. On a
+machine with no principal table, any holder of the token who knows the id may call
+either.
+
+The text is the last the receiving session wrote in the turn that took the
+message, copied when that turn ended: at most 16 KiB, never a later message, and
+only when it can be this sender's alone. `no_answer` with a reason covers the
+rest: another sender's message was in the same turn, the message joined a turn
+already running, another turn began first, the turn failed, the session replied,
+or the text is no longer kept.
+
+**`POST /v1/mcp`** serves four tools over the Model Context Protocol's
 streamable HTTP transport, for a session to use from inside its own runtime.
 
 - **Loopback only.** The request's remote address, the address it was accepted
@@ -5033,10 +5097,11 @@ streamable HTTP transport, for a session to use from inside its own runtime.
   `initialize`, `ping`, `tools/list`, `tools/call`; a notification is `202`;
   batches are refused.
 - `list_sessions()`, `send_message(session, text, machine?, expectsReply?, turn?)`,
-  `reply(number, text)`.
+  `reply(number, text)`, `read_answer(number, machine?)`. A number that two
+  machines gave to the caller's requests is refused without `machine`, naming both.
 
 A tool call is served as the request it stands for — `GET /v1/sessions`,
-`POST …/sessions/{id}/input` or the reply route — with the caller's own
+`POST …/sessions/{id}/input`, the reply route or the final-message route — with the caller's own
 credential, so the grants, holds, labels and audit of that route apply. Only the
 credential and `Fleet-Deadline-Ms` are carried over: no header of the MCP request
 can assert a person or a relayed caller. A delivery receipt of any outcome is an
@@ -5889,7 +5954,9 @@ the only one, which is why the list has no `since=`.
   `GET /v1/machines/{machine}/sessions/{id}/holds` (its own sends only, never
   their text: muster #749, §3.3), and
   `POST /v1/machines/{machine}/requests/{request}/input` for
-  a request it received (muster #638, §3.4); every other route answers
+  a request it received (muster #638, §3.4), and
+  `GET /v1/machines/{machine}/requests/{request}/final-message` for one it sent
+  (muster #718, §3.4); every other route answers
   `401 unauthorized`, `reason: "session-credential"`. The
   credential holds no token for a peer: a send across a relay travels under the
   relaying machine's own identity, with the session asserted in

@@ -539,9 +539,12 @@ func (svc *Service) address(w http.ResponseWriter, r *http.Request, mode address
 	}
 
 	// A local driver that moved the memory, or a relaying peer that read the
-	// owner's header, reports the present name through this callback.
+	// owner's header, reports the present name through this callback. The value
+	// a peer relays is already percent-encoded UTF-8 by the machine that owns
+	// the session, and this driver relays it verbatim; so it is set unchanged —
+	// encoding it again would double-encode (muster #871).
 	ctx := driver.WithNameMoved(r.Context(), func(name string) {
-		w.Header().Set("Fleet-Name-Moved", url.PathEscape(name))
+		w.Header().Set("Fleet-Name-Moved", name)
 	})
 
 	target, ferr := svc.resolveSession(ctx, req, q)
@@ -559,9 +562,13 @@ func (svc *Service) address(w http.ResponseWriter, r *http.Request, mode address
 		// The service knows the name moved even when no driver reported it
 		// (a local resolution through history). The single-session GET is
 		// the one route that carries the names in its body, so it suppresses
-		// this header itself.
+		// this header itself. The owner writes the name percent-encoded, and
+		// sends none whose encoded form is over the limit the spec promises
+		// (muster #871).
 		if target.Ref.Name != "" {
-			w.Header().Set("Fleet-Name-Moved", url.PathEscape(target.Ref.Name))
+			if enc := url.PathEscape(target.Ref.Name); len(enc) <= driver.MaxNameMovedBytes {
+				w.Header().Set("Fleet-Name-Moved", enc)
+			}
 		}
 	}
 

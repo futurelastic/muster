@@ -345,6 +345,9 @@ func (d *Driver) stopNextTurn() {
 	for _, cancel := range d.waitFollow {
 		cancel()
 	}
+	for _, f := range d.stopFollows {
+		f.end()
+	}
 	d.waitMu.Unlock()
 	d.waitWG.Wait()
 }

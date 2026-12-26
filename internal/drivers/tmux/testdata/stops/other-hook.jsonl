@@ -1,0 +1,5 @@
+{"isSidechain":false,"message":{"content":"[from #1: alice]\ndo this","role":"user"},"origin":{"kind":"human"},"promptSource":"typed","timestamp":"2026-12-26T04:22:42.030Z","turnOrigin":"human","type":"user"}
+{"isSidechain":false,"message":{"content":[{"text":"the first answer","type":"text"}],"id":"msg_33ab64681b95","model":"claude-haiku-5-5","role":"assistant","stop_reason":"end_turn"},"timestamp":"2026-12-26T04:22:42.065Z","type":"assistant"}
+{"isMeta":true,"isSidechain":false,"message":{"content":"Stop hook feedback:\n[case \"$(cat)\" in *'\"stop_hook_active\":true'*) exit 0 ;; esac; echo \"run the linter\" \u003e\u00262; exit 2]: run the linter\n","role":"user"},"timestamp":"2026-12-26T04:22:42.084Z","type":"user"}
+{"isSidechain":false,"message":{"content":[{"text":"after the linter","type":"text"}],"id":"msg_be25909859bf","model":"claude-haiku-5-5","role":"assistant","stop_reason":"end_turn"},"timestamp":"2026-12-26T04:22:42.095Z","type":"assistant"}
+{"isMeta":false,"isSidechain":false,"subtype":"turn_duration","timestamp":"2026-12-26T04:22:42.107Z","type":"system"}

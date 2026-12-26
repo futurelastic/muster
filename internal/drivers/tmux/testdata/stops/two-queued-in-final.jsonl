@@ -1,0 +1,7 @@
+{"isSidechain":false,"message":{"content":"[from #1: alice]\ndo this","role":"user"},"origin":{"kind":"human"},"promptSource":"typed","timestamp":"2026-12-26T04:22:47.697Z","turnOrigin":"human","type":"user"}
+{"isSidechain":false,"message":{"content":[{"text":"the final answer","type":"text"}],"id":"msg_14a6bef7e3fe","model":"claude-haiku-5-5","role":"assistant","stop_reason":"end_turn"},"timestamp":"2026-12-26T04:22:48.955Z","type":"assistant"}
+{"isMeta":false,"isSidechain":false,"subtype":"turn_duration","timestamp":"2026-12-26T04:22:48.978Z","type":"system"}
+{"isSidechain":false,"message":{"content":"[from #2: carol]\nand that","role":"user"},"origin":{"kind":"human"},"promptSource":"queued","timestamp":"2026-12-26T04:22:49.000Z","turnOrigin":"human","type":"user"}
+{"isSidechain":false,"message":{"content":"[from #3: dave]\nand more","role":"user"},"origin":{"kind":"human"},"promptSource":"queued","timestamp":"2026-12-26T04:22:49.001Z","turnOrigin":"human","type":"user"}
+{"isSidechain":false,"message":{"content":[{"text":"the next answer","type":"text"}],"id":"msg_c3383b1344d8","model":"claude-haiku-5-5","role":"assistant","stop_reason":"end_turn"},"timestamp":"2026-12-26T04:22:49.018Z","type":"assistant"}
+{"isMeta":false,"isSidechain":false,"subtype":"turn_duration","timestamp":"2026-12-26T04:22:49.035Z","type":"system"}

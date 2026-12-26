@@ -34,29 +34,34 @@ import (
 // refuses the start rather than start without it:
 //
 //   - a name the operator has not configured;
-//   - a bypass session (the runtime is then started with --pure, which keeps
-//     the plugin out). The pre-approved mode that keeps it is `auto` (muster
-//     #656, permission.go), which in turn is refused without one;
-//   - the 2.x line, whose plugin interface is another one;
-//   - a sandbox that allows loopback only (the runtime cannot fetch the package
-//     its plugins are built against);
+//   - a bypass session (the runtime's configuration is then started with the
+//     project's configuration disabled on 2.x, or with --pure on 1.x, and
+//     neither keeps the plugin in). The pre-approved mode that keeps it is
+//     `auto` (muster #656, permission.go), which in turn is refused without
+//     one, and is not offered on the 2.x line yet (muster #798);
+//   - a sandbox that allows loopback only on 1.x (the runtime cannot fetch the
+//     package its plugins are built against);
+//   - on 2.x, a plugin the runtime does not list active, or lists failed: a 1.x
+//     plugin has to be rewritten as a 2.x one, and its setup must end;
 //   - a file that cannot be read, or one this session could replace: a guard the
 //     guarded session can rewrite is not one;
 //   - a plugin that did not report that it loaded.
 //
 // The session is given a COPY, taken at every start into its own directory, so no
 // read grant is added to a sandbox and a relaunch takes the operator's file as it
-// then stands. What the configuration lists is a small loader written by this
+// then stands. On 1.x the configuration lists a small loader written by this
 // driver, which imports the copy, calls its one exported function and writes a
-// receipt carrying this start's nonce. The runtime does not say whether a plugin
-// loaded; the receipt does. It also says whether the hooks that function returned
+// receipt carrying this start's nonce: the runtime does not say whether a plugin
+// loaded, the receipt does. It also says whether the hooks that function returned
 // include the one that runs before a tool call, which an `auto` session requires
-// of at least one of its plugins (muster #656).
+// of at least one of its plugins (muster #656). On 2.x the copy is a directory of
+// its own under `plugins`, and the runtime's own plugin list is the receipt: the
+// start holds until it lists every named directory active (muster #781).
 //
-// What this is not: a boundary against the project the session works in (a
-// project's own plugins load too, muster #692), nor against a session set on
-// defeating it — it can write its own directory, where the copy and the loader
-// are.
+// What this is not: a boundary against the project the session works in — on 1.x
+// the project's own plugins load too (muster #692); on 2.x a policy denies them
+// for a session that names one — nor against a session set on defeating it: it
+// can write its own directory, where the copy (and on 1.x, the loader) is.
 
 // operatorPluginMaxBytes bounds a plugin file. A plugin is one hand-written or
 // bundled module; this is far past either, and keeps a wrong path (a log, a disk
@@ -136,24 +141,27 @@ func ParseOperatorPlugins(raw json.RawMessage) (OperatorPlugins, error) {
 // given one only when its agent definition names it.
 func WithOperatorPlugins(p OperatorPlugins) Option { return func(d *Driver) { d.plugins = p } }
 
-// declaresPlugins is whether this driver translates `agentSpec.plugins`: on the
-// 1.x line only. It reads the last version verdict and never probes — it is
-// asked on every capabilities read — and says yes where there is no verdict,
-// because a start judges the runtime itself.
-func (d *Driver) declaresPlugins() bool {
-	if d.shared != nil {
-		return false
-	}
+// declaresPlugins is whether this driver translates `agentSpec.plugins`. It is
+// true on both runtime lines (muster #781 gives the 2.x line the same list), and
+// false only in shared mode, where one runtime serves every session and a
+// per-session plugin cannot be given. It reads no verdict, so a capabilities
+// read never probes.
+func (d *Driver) declaresPlugins() bool { return d.shared == nil }
+
+// runtimeIs2x reports whether the last version verdict put this machine on the
+// 2.x line, without probing. It says no where there is no verdict (or the
+// binary changed since), because a start then judges the runtime itself.
+func (d *Driver) runtimeIs2x() bool {
 	if d.baseURL != "" {
-		return true
+		return false
 	}
 	g := &d.runtimeGate
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if !g.judged || !fingerprintOf(d.bin).same(g.probed) {
-		return true
+		return false
 	}
-	return wireForVersion(g.version) == wire1
+	return wireForVersion(g.version) == wire2
 }
 
 // startPlugin is one plugin a definition names, as this start read it.
@@ -196,10 +204,11 @@ func (d *Driver) namedPlugins(def fleet.AgentSpec, spec fleet.SessionSpec, wire 
 	}
 	first := chosen[0].name
 	if spec.PermissionMode == fleet.PermissionModeBypass {
+		if wire == wire2 {
+			return nil, d.pluginRefusal(first, "a bypass session is not offered a plugin on this line: "+
+				"the pre-approved mode that keeps one is `auto`, which this line does not offer yet (#798)")
+		}
 		return nil, d.pluginRefusal(first, "a bypass session is started with --pure, which keeps the plugin out")
-	}
-	if wire == wire2 {
-		return nil, d.pluginRefusal(first, "this machine's runtime is on the 2.x line, which loads no plugin for a definition yet")
 	}
 	own := []string{string(spec.Cwd)}
 	if k := def.Knowledge; k != nil && k.Write {
@@ -222,11 +231,14 @@ func (d *Driver) namedPlugins(def fleet.AgentSpec, spec fleet.SessionSpec, wire 
 }
 
 // checkPluginsSandbox is the half of the judgement that needs the sandbox plan.
-func (d *Driver) checkPluginsSandbox(plugins []startPlugin, plan *sandboxPlan) error {
+// A loopback-only sandbox refuses a 1.x plugin because the runtime fetches the
+// package it is built against; a 2.x plugin fetches nothing (ADR 575, row 5), so
+// that refusal is 1.x only. A file this session could replace is refused on both.
+func (d *Driver) checkPluginsSandbox(plugins []startPlugin, plan *sandboxPlan, wire wireProtocol) error {
 	if len(plugins) == 0 || plan == nil {
 		return nil
 	}
-	if plan.network == fleet.SandboxNetworkClosed {
+	if wire == wire1 && plan.network == fleet.SandboxNetworkClosed {
 		return d.pluginRefusal(plugins[0].name, "this session's sandbox allows loopback only, and the runtime "+
 			"cannot fetch the package its plugins need")
 	}
@@ -347,8 +359,12 @@ func writableThrough(paths, roots []string) bool {
 type pluginCheck struct {
 	cwd   string
 	nonce string
-	names []string // names[i] writes receipts/NN, NN = i+1
-	dir   string   // the receipts directory
+	names []string // names[i] writes receipts/NN, NN = i+1, on 1.x
+	dir   string   // the receipts directory, on 1.x
+	// dirs is what the 2.x configuration lists, index-aligned with names: the
+	// directory of each plugin's copy, whose source path the runtime's plugin
+	// list is matched against (muster #781).
+	dirs []string
 	// needsGuard is an auto session's demand (muster #656): at least one of the
 	// plugins must have the hook that sees a tool call before it runs.
 	needsGuard bool
@@ -371,15 +387,42 @@ func pluginNumber(i int) string { return fmt.Sprintf("%02d", i+1) }
 // session's agentspec directory. It runs after writeAgentSpecFiles, which rebuilds
 // that directory, so no earlier start's receipt is there. It returns what the
 // configuration lists and what afterStart must see.
-func writePlugins(dir, cwd string, plugins []startPlugin) ([]string, *pluginCheck, error) {
+//
+// On 1.x the runtime is given a loader per plugin, which imports the copy and
+// writes a receipt. On 2.x a listed single file is ignored, so each plugin is a
+// directory holding the copy as its entry file, and nothing is written by this
+// driver: the runtime's own plugin list is the receipt (muster #781).
+func writePlugins(dir, cwd string, plugins []startPlugin, wire wireProtocol) ([]string, *pluginCheck, error) {
 	if len(plugins) == 0 {
 		return nil, nil, nil
+	}
+	base := filepath.Join(dir, agentSpecDirName)
+	if wire == wire2 {
+		check := &pluginCheck{cwd: cwd}
+		var dirs []string
+		for i, p := range plugins {
+			pluginDir := filepath.Join(base, pluginsDirName, pluginNumber(i))
+			// A policy names the directory as its resource. A wildcard there would
+			// allow more than this plugin, so it is refused rather than written.
+			if strings.ContainsAny(pluginDir, "*?") {
+				return nil, nil, fmt.Errorf("opencode: the plugin %q cannot be named in a policy: its directory holds a wildcard", p.name)
+			}
+			if err := privfs.MkdirAll(pluginDir); err != nil {
+				return nil, nil, fmt.Errorf("opencode: creating the session's plugin directory: %w", err)
+			}
+			if err := privfs.WriteFile(filepath.Join(pluginDir, "index"+p.ext), p.data); err != nil {
+				return nil, nil, fmt.Errorf("opencode: copying the plugin %q: %w", p.name, err)
+			}
+			dirs = append(dirs, pluginDir)
+			check.names = append(check.names, p.name)
+		}
+		check.dirs = dirs
+		return dirs, check, nil
 	}
 	raw := make([]byte, 16)
 	if _, err := rand.Read(raw); err != nil {
 		return nil, nil, fmt.Errorf("opencode: making a plugin receipt: %w", err)
 	}
-	base := filepath.Join(dir, agentSpecDirName)
 	check := &pluginCheck{cwd: cwd, nonce: hex.EncodeToString(raw), dir: filepath.Join(base, pluginsReceipts)}
 	code := filepath.Join(base, pluginsDirName)
 	for _, d := range []string{code, check.dir} {
@@ -404,6 +447,68 @@ func writePlugins(dir, cwd string, plugins []startPlugin) ([]string, *pluginChec
 	}
 	return urls, check, nil
 }
+
+// mergeInlinePluginDirs appends dirs to the `plugins` list of an inline
+// OPENCODE_CONFIG_CONTENT value (muster #781). The inline configuration is
+// applied after the project's, so listing ours there undoes a project's removal
+// of a plugin by id. Nothing else is touched: every other member is kept as it
+// was written, byte for byte, and the result is compacted to one line because a
+// session environment value cannot hold a newline. Unset gives exactly the list;
+// a plain object gains or extends `plugins`; anything else is refused, naming the
+// variable and never its value.
+func mergeInlinePluginDirs(existing string, dirs []string) (string, error) {
+	name := envKey(openCodeConfigContentEnv)
+	if len(dirs) == 0 {
+		return existing, nil
+	}
+	var members []member
+	at := -1
+	if trimmed := bytes.TrimSpace([]byte(existing)); len(trimmed) > 0 {
+		decoded, err := decodeObject(trimmed)
+		if err != nil {
+			return "", fmt.Errorf("%s must be one JSON object: %w", name, err)
+		}
+		members = decoded
+		at = memberIndex(members, "plugins")
+	}
+	var list []json.RawMessage
+	if at >= 0 {
+		value := bytes.TrimSpace(members[at].value)
+		if len(value) == 0 || value[0] != '[' {
+			return "", fmt.Errorf("%s: plugins must be a list of strings", name)
+		}
+		var existingList []string
+		if err := json.Unmarshal(value, &existingList); err != nil {
+			return "", fmt.Errorf("%s: plugins must be a list of strings", name)
+		}
+		for _, s := range existingList {
+			raw, _ := json.Marshal(s)
+			list = append(list, raw)
+		}
+	}
+	for _, d := range dirs {
+		raw, _ := json.Marshal(d)
+		list = append(list, raw)
+	}
+	value, err := json.Marshal(list)
+	if err != nil {
+		return "", fmt.Errorf("%s: plugins cannot be written: %w", name, err)
+	}
+	encoded, err := encodeOrderedObject(setMember(members, at, "plugins", value))
+	if err != nil {
+		return "", fmt.Errorf("%s cannot be written: %w", name, err)
+	}
+	var compact bytes.Buffer
+	if err := json.Compact(&compact, encoded); err != nil {
+		return "", fmt.Errorf("%s cannot be written: %w", name, err)
+	}
+	return compact.String(), nil
+}
+
+// openCodeConfigContentEnv is the session environment variable holding an inline
+// configuration. A session may be given one (`sessionEnv`), and the driver merges
+// into it rather than replacing it.
+const openCodeConfigContentEnv = "OPENCODE_CONFIG_CONTENT"
 
 func fileURL(path string) string {
 	p := filepath.ToSlash(path)
@@ -442,14 +547,15 @@ func pluginLoader(module, receipt, nonce string) string {
 
 // checkPlugins asks the started server for the session's agents, which makes the
 // runtime load the session's configuration and its plugins, and then requires
-// every named plugin's receipt.
+// every named plugin's receipt. On 2.x it asks the runtime to list the plugin
+// active instead (muster #781).
 func (d *Driver) checkPlugins(ctx context.Context, srv *server) error {
 	c := srv.plugins
 	if c == nil {
 		return nil
 	}
 	if srv.wire == wire2 {
-		return d.pluginRefusal(c.names[0], "this machine's runtime is on the 2.x line, which loads no plugin for a definition yet")
+		return d.checkPlugins2(ctx, srv, c)
 	}
 	var agents json.RawMessage
 	if err := d.do(ctx, srv, "GET", "/agent?directory="+url.QueryEscape(c.cwd), nil, &agents); err != nil {
@@ -490,6 +596,123 @@ func (d *Driver) checkPlugins(ctx context.Context, srv *server) error {
 	}
 }
 
+// wire2RuntimePlugin is one entry of the 2.x plugin list (`GET /api/plugin`):
+// the runtime's own report of a plugin it read from a configuration. Only what
+// this driver matches and judges is decoded; the runtime's error text is never
+// shown.
+type wire2RuntimePlugin struct {
+	ID     string `json:"id"`
+	Source struct {
+		Type string `json:"type"`
+		Path string `json:"path"`
+	} `json:"source"`
+	State struct {
+		Status string `json:"status"`
+		Error  string `json:"error"`
+	} `json:"state"`
+}
+
+func init() {
+	// GET /plugin: 2.x answers `?location[directory]=` with a wrapped list of
+	// `{id, source, state}` (ADR 575, *Plugins on 2.x*). It is a 1.x-shaped
+	// answer-to-be: the seam stamps the directory and unwraps `{data:...}`, and
+	// checkPlugins2 matches each listed source path itself (muster #781).
+	registerWire2Route("GET", "/plugin", wire2Route{
+		toRequest:    wire2LocationRequest,
+		fromResponse: wire2UnwrapRoute,
+	})
+}
+
+// wire2PluginState reports whether the list holds an entry for dir, and whether
+// any such entry is active or failed. The runtime's built-in plugins are never
+// ours. Matching is by SOURCE PATH, never id: a project's plugin can take an id,
+// and the runtime then lists the operator's file under another one (ADR 575).
+func wire2PluginState(list []wire2RuntimePlugin, dir string) (active, failed bool) {
+	want := filepath.Clean(dir)
+	for _, p := range list {
+		if p.Source.Type == "builtin" || p.Source.Path == "" {
+			continue
+		}
+		if filepath.Clean(p.Source.Path) != want {
+			continue
+		}
+		switch p.State.Status {
+		case "active":
+			active = true
+		case "failed":
+			failed = true
+		}
+	}
+	return active, failed
+}
+
+// checkPlugins2 holds a 2.x start until the runtime lists every named plugin
+// active, and refuses one that failed at once. A runtime that answers something
+// else — a 404 from a route it does not have, a 5xx, a body that is not the list
+// — is polled again: the plugin a slow setup may still be loading. A transport
+// failure, or the caller's context, ends the wait as-is (retryable). Nothing
+// else stops a start whose guard did not load.
+func (d *Driver) checkPlugins2(ctx context.Context, srv *server, c *pluginCheck) error {
+	budget := readyBudget(ctx)
+	cctx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+
+	path := "/plugin?directory=" + url.QueryEscape(string(wire2Workdir(wire2, fleet.AbsolutePath(c.cwd))))
+	ticker := time.NewTicker(readyPollInterval)
+	defer ticker.Stop()
+	var exited <-chan struct{}
+	if srv.proc != nil {
+		exited = srv.proc.done
+	}
+
+	missing := c.names[0]
+	for {
+		// The caller's context owns the answer when it has ended: a canceled
+		// create must not turn into a plugin refusal.
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		var list []wire2RuntimePlugin
+		err := d.do(cctx, srv, "GET", path, nil, &list)
+		switch {
+		case err == nil:
+			missing = ""
+			for i, dir := range c.dirs {
+				active, failed := wire2PluginState(list, dir)
+				if failed && !active {
+					return d.pluginRefusal(c.names[i], "on the 2.x line a plugin is a default export with an "+
+						"`id` and a `setup` function (a 1.x plugin has to be rewritten), and its id must be its own")
+				}
+				if !active && missing == "" {
+					missing = c.names[i]
+				}
+			}
+			if missing == "" {
+				return nil
+			}
+		case ctx.Err() != nil:
+			return ctx.Err()
+		case cctx.Err() != nil:
+			// Our own plugin budget cut this request: the setup has not ended.
+			return d.pluginRefusal(missing, "it is not listed active; its `setup` must end")
+		case isUnreachable(err):
+			return err
+		case isCtxErr(err):
+			return d.pluginRefusal(missing, "it is not listed active; its `setup` must end")
+		}
+		select {
+		case <-cctx.Done():
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return d.pluginRefusal(missing, "it is not listed active; its `setup` must end")
+		case <-exited:
+			return errExitedBeforeReady
+		case <-ticker.C:
+		}
+	}
+}
+
 // readReceipt reports whether path holds this start's receipt, and whether the
 // plugin that wrote it has guardHook.
 func readReceipt(path, nonce string) (loaded, guard bool) {
@@ -512,10 +735,11 @@ func readReceipt(path, nonce string) (loaded, guard bool) {
 }
 
 // addNamedPluginHint tells the reader of a readiness timeout that this start also
-// had the runtime fetching what the named plugins are built against.
-func addNamedPluginHint(err error, plugins []startPlugin) {
+// had the runtime fetching what the named plugins are built against. A 2.x plugin
+// fetches nothing (ADR 575, row 5), so the hint is 1.x only.
+func addNamedPluginHint(err error, plugins []startPlugin, wire wireProtocol) {
 	var st *driver.StepTimeout
-	if len(plugins) == 0 || !errors.As(err, &st) || st.Step != stepReady {
+	if wire != wire1 || len(plugins) == 0 || !errors.As(err, &st) || st.Step != stepReady {
 		return
 	}
 	hint := "the runtime also fetches support files for the named plugins, so the package registry " +

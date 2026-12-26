@@ -371,7 +371,7 @@ func TestDeliveryReceipt_EveryWireFieldRoundTrips(t *testing.T) {
 		SessionIds: []string{"alpha", "beta"},
 		HoldID:     "hold-1",
 		Limited:    true,
-		Reply:      &ReplyReceipt{Request: "request-1", Number: 3, Reason: "why not"},
+		Reply:      &ReplyReceipt{Request: "request-1", Number: 3, Reason: "why not", Notice: true, NoticeReason: "the runtime cannot read turn facts"},
 	}
 	requireWireFieldsFilled(t, "DeliveryReceipt", reflect.ValueOf(want))
 

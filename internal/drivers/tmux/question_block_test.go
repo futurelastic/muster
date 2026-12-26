@@ -2,6 +2,7 @@ package tmux
 
 import (
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -121,5 +122,90 @@ func TestTheReviewScreensWholeBlockStillEndsOnItsConfirmation(t *testing.T) {
 	want := "Review your answers ● Which approach? → The first one ● And the name? → Keep it Ready to submit your answers?"
 	if p.Question != want {
 		t.Errorf("question = %q\nwant       %q", p.Question, want)
+	}
+}
+
+func TestQuestionPartialOnUnanchoredBound(t *testing.T) {
+	t.Run("sets questionPartial when unanchored bound drops rows above the kept three", func(t *testing.T) {
+		// Transcript, then a five-row question, and no rule, header or divider:
+		// the bound keeps only the question's last three rows, and the prompt
+		// says so rather than presenting that tail as the whole ask.
+		screen := "  transcript row 1\n  transcript row 2\n  transcript row 3\n  transcript row 4\n" +
+			"  transcript row 5\n  transcript row 6\n  transcript row 7\n" +
+			"  question row 1\n  question row 2\n  question row 3\n  question row 4\n  question row 5\n" +
+			"  ❯ 1. Yes\n    2. No\n\n  Esc to cancel · Tab to amend"
+		p := parsePrompt(newScreen(screen))
+		if p == nil {
+			t.Fatal("expected prompt")
+		}
+		if !p.QuestionPartial {
+			t.Errorf("QuestionPartial = false, want true when unanchored bound dropped rows (question=%q)", p.Question)
+		}
+		want := "question row 3 question row 4 question row 5"
+		if p.Question != want {
+			t.Errorf("question = %q, want %q", p.Question, want)
+		}
+		wantLines := []string{"question row 3", "question row 4", "question row 5"}
+		if !reflect.DeepEqual(p.QuestionLines, wantLines) {
+			t.Errorf("questionLines = %q, want %q", p.QuestionLines, wantLines)
+		}
+	})
+
+	t.Run("does not set questionPartial when unanchored rows fit within the bound", func(t *testing.T) {
+		screen := "  Line one\n  Do you want to proceed?\n" +
+			"  ❯ 1. Yes\n    2. No\n\n  Esc to cancel · Tab to amend"
+		p := parsePrompt(newScreen(screen))
+		if p == nil {
+			t.Fatal("expected prompt")
+		}
+		if p.QuestionPartial {
+			t.Errorf("QuestionPartial = true, want false when all rows fit within unanchored bound")
+		}
+	})
+
+	t.Run("does not set questionPartial when header anchors the question", func(t *testing.T) {
+		dialog := wrappedMultiSelect(true, 6, 2)
+		p := parsePrompt(newScreen(dialog))
+		if p == nil {
+			t.Fatal("expected prompt")
+		}
+		if p.QuestionPartial {
+			t.Errorf("QuestionPartial = true, want false for header-anchored dialog")
+		}
+	})
+}
+
+// The v0.38.0 shape measured on a live session: a tool-permission dialog for a
+// file outside the working directories was reported with only its last three
+// rows and WITHOUT questionPartial, so a reader could not tell the ask had been
+// cut above them. Only the reported rows were kept, not the raw screen, so this
+// screen is synthetic — invented prose above and invented identifiers — padded
+// so the unanchored bound must drop the rows above the three.
+func TestAQuestionCutByTheUnanchoredBoundOnAV0380ToolDialog(t *testing.T) {
+	const screen = "  ● Reading a file.\n" +
+		"  Read(/tmp/outside/11111111-2222-3333-4444-555555555555/tool-results/abc123.txt)\n" +
+		"  This file is outside the allowed working directories.\n" +
+		"  re/11111111-2222-3333-4444-555555555555/tool-results/abc123.txt, which is\n" +
+		"  outside the allowed working directories.\n" +
+		"  Do you want to proceed?\n" +
+		"  ❯ 1. Yes\n    2. No\n\n  Esc to cancel"
+	p := parsePrompt(newScreen(screen))
+	if p == nil {
+		t.Fatal("expected a prompt")
+	}
+	if !p.QuestionPartial {
+		t.Errorf("QuestionPartial = false, want true: the bound dropped the rows above the three kept (question=%q)", p.Question)
+	}
+	want := "re/11111111-2222-3333-4444-555555555555/tool-results/abc123.txt, which is outside the allowed working directories. Do you want to proceed?"
+	if p.Question != want {
+		t.Errorf("question = %q\nwant       %q", p.Question, want)
+	}
+	wantLines := []string{
+		"re/11111111-2222-3333-4444-555555555555/tool-results/abc123.txt, which is",
+		"outside the allowed working directories.",
+		"Do you want to proceed?",
+	}
+	if !reflect.DeepEqual(p.QuestionLines, wantLines) {
+		t.Errorf("questionLines = %q\nwant          %q", p.QuestionLines, wantLines)
 	}
 }

@@ -16,7 +16,8 @@ import (
 )
 
 // The MCP endpoint — muster #638. A session lists sessions, messages one and
-// answers one through three tools, served over MCP's streamable HTTP transport
+// answers one, and reads what the receiver of its own message last wrote (muster
+// #718), through four tools, served over MCP's streamable HTTP transport
 // on this machine's loopback address, authenticated by the session's own
 // credential (muster #637).
 //
@@ -291,7 +292,8 @@ func writeRPCError(w http.ResponseWriter, status int, id json.RawMessage, code i
 
 const mcpInstructions = "Tools to message other agent sessions. Use list_sessions to find a session, " +
 	"send_message to send it text, and reply to answer a message whose first line reads " +
-	"`[from #<number>: …]`."
+	"`[from #<number>: …]`. When a session you wrote to stops without replying you are told in a message " +
+	"that begins `request #<number>:`; read_answer then gives its final message."
 
 const mcpOutcomes = "The result's `outcome` says what happened to the text: " +
 	"`submitted` or `delivered` — the session received it; " +
@@ -340,7 +342,11 @@ var mcpTools = []mcpTool{
 			"with a line naming you, such as `[from #3: your-id · your-machine]`. " + mcpOutcomes +
 			" The receiver can answer you with its reply tool by that number; the answer arrives in your own " +
 			"session as a message from it. `reply` in the result carries the number, or a `reason` why no " +
-			"reply can come back. `you` is your own machine and id.",
+			"reply can come back. If its `notice` is true you need not wait or poll: when that session stops " +
+			"without replying, a message such as `request #3: session its-id on its-machine stopped: finished` " +
+			"arrives in yours, once for each reason. `finished`, `failed` and `session closed` end the request; " +
+			"`usage limit` and `waiting for an answer` leave it open. `noticeReason` says why less than that is " +
+			"told. `you` is your own machine and id.",
 		InputSchema: mcpSchema([]string{"session", "text"}, map[string]any{
 			"session":      mcpProperty("string", "The receiving session's id, from list_sessions. Its current name, or a name it held earlier in this run, also works when it names exactly one live session."),
 			"machine":      mcpProperty("string", "The machine that session is on, from list_sessions. Omit for your own machine."),
@@ -363,6 +369,19 @@ var mcpTools = []mcpTool{
 		InputSchema: mcpSchema([]string{"number", "text"}, map[string]any{
 			"number": mcpProperty("integer", "The number after `#` in the message's first line."),
 			"text":   mcpProperty("string", "Your answer."),
+		}),
+	},
+	{
+		Name: "read_answer",
+		Description: "Read the final message of a session you wrote to that stopped without using its reply tool. " +
+			"Give the number send_message returned in `reply`. `status` is `answer` with the `text` (`truncated` " +
+			"if it was long); `not_finished` while the session still works on it; or `no_answer` with the " +
+			"`reason`. A message the session took in the middle of a turn it was already running gets a " +
+			"`finished` notice and no text, because that turn's words were written for something else: ask " +
+			"again if you still need the answer. Only your own requests can be read.",
+		InputSchema: mcpSchema([]string{"number"}, map[string]any{
+			"number":  mcpProperty("integer", "The number of your request, as send_message returned it."),
+			"machine": mcpProperty("string", "The machine you sent it to. Needed only when two machines gave you the same number."),
 		}),
 	},
 }
@@ -530,6 +549,39 @@ func (m *mcpServer) call(w http.ResponseWriter, r *http.Request, msg rpcRequest)
 		}
 		path := "/v1/machines/" + url.PathEscape(string(request.Origin)) + "/requests/" + url.PathEscape(request.Request) + "/input"
 		m.deliver(w, r, msg.ID, path, map[string]any{"text": args.Text}, you)
+
+	case "read_answer":
+		var args struct {
+			Number  int             `json:"number"`
+			Machine fleet.MachineId `json:"machine"`
+		}
+		if !arguments(&args) {
+			return
+		}
+		sent := m.svc.requests.sentAs(p.session.Handle, args.Number, args.Machine)
+		if len(sent) == 0 {
+			writeRPCResult(w, msg.ID, toolResult(toolError{Kind: fleet.ErrorNotFound, Reason: fleet.ReasonNoSuchRequest,
+				Message: "this session sent no request numbered " + strconv.Itoa(args.Number)}, true))
+			return
+		}
+		if len(sent) > 1 {
+			// Each machine numbers what its own sessions receive.
+			var where []string
+			for _, r := range sent {
+				where = append(where, r.Session+" on "+string(r.Machine))
+			}
+			invalid("number " + strconv.Itoa(args.Number) + " names more than one of your requests: to " +
+				strings.Join(where, ", ") + ". Give `machine` too")
+			return
+		}
+		status, body := m.replay(r, http.MethodGet, "/v1/machines/"+url.PathEscape(string(m.svc.Self()))+
+			"/requests/"+url.PathEscape(sent[0].ID)+"/final-message", nil)
+		var out fleet.FinalMessage
+		if status != http.StatusOK || json.Unmarshal(body, &out) != nil {
+			writeRPCResult(w, msg.ID, toolResult(failure(status, body), true))
+			return
+		}
+		writeRPCResult(w, msg.ID, toolResult(out, false))
 
 	default:
 		writeRPCError(w, http.StatusOK, msg.ID, rpcInvalidParams, "unknown tool "+strconv.Quote(params.Name))

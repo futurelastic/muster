@@ -1,0 +1,173 @@
+{
+ "messages": {
+  "cursor": {
+   "next": "eyJpZCI6Im1zZ18yYjBhMzYwMGEwMDFueGttblNLbTQ0VVg0UiIsIm9yZGVyIjoiZGVzYyIsImRpcmVjdGlvbiI6Im5leHQifQ",
+   "previous": "eyJpZCI6Im1zZ18yYjBhMzY0ZjQwMDFnN2Zlc1c1Z0hsTWVWTiIsIm9yZGVyIjoiZGVzYyIsImRpcmVjdGlvbiI6InByZXZpb3VzIn0"
+  },
+  "data": [
+   {
+    "id": "msg_2b0a364f4001g7fesW5gHlMeVN",
+    "outcome": "succeeded",
+    "time": {
+     "created": 1798259827956
+    },
+    "type": "idle"
+   },
+   {
+    "agent": "build",
+    "content": [
+     {
+      "text": "after the tool",
+      "type": "text"
+     }
+    ],
+    "cost": 0,
+    "finish": "stop",
+    "id": "msg_2b0a364e3001vdQFD0u9VNncVC",
+    "model": {
+     "id": "m",
+     "providerID": "stub"
+    },
+    "rawFinish": "stop",
+    "time": {
+     "completed": 1798259827953,
+     "created": 1798259827944,
+     "firstToken": 1798259827949,
+     "streamed": 1798259827952
+    },
+    "tokens": {
+     "cache": {
+      "read": 0,
+      "write": 0
+     },
+     "input": 0,
+     "output": 0,
+     "reasoning": 0
+    },
+    "type": "assistant"
+   },
+   {
+    "agent": "build",
+    "content": [
+     {
+      "text": "working",
+      "type": "text"
+     },
+     {
+      "executed": false,
+      "id": "call_1798259827356052586",
+      "name": "shell",
+      "state": {
+       "content": [
+        {
+         "text": "(no output, exit code 0)",
+         "type": "text"
+        }
+       ],
+       "input": {
+        "command": "while [ ! -e release ]; do sleep 0.1; done",
+        "description": "a helper"
+       },
+       "metadata": {
+        "exit": 0,
+        "status": "completed",
+        "truncated": false
+       },
+       "status": "completed"
+      },
+      "time": {
+       "completed": 1798259827925,
+       "created": 1798259827366,
+       "ran": 1798259827368
+      },
+      "type": "tool"
+     }
+    ],
+    "cost": 0,
+    "finish": "tool-calls",
+    "id": "msg_2b0a3627b00163fLS992BGOrys",
+    "model": {
+     "id": "m",
+     "providerID": "stub"
+    },
+    "rawFinish": "tool_calls",
+    "time": {
+     "completed": 1798259827927,
+     "created": 1798259827327,
+     "firstToken": 1798259827364,
+     "streamed": 1798259827370
+    },
+    "tokens": {
+     "cache": {
+      "read": 0,
+      "write": 0
+     },
+     "input": 0,
+     "output": 0,
+     "reasoning": 0
+    },
+    "type": "assistant"
+   },
+   {
+    "id": "msg_2b0a36269001SbdBuFJm2sNaeJ",
+    "text": "[from #2: carol]\nTOOL",
+    "time": {
+     "created": 1798259827317
+    },
+    "type": "user"
+   },
+   {
+    "id": "msg_2b0a36241001iw0tJNk8CGGQNJ",
+    "outcome": "succeeded",
+    "time": {
+     "created": 1798259827265
+    },
+    "type": "idle"
+   },
+   {
+    "agent": "build",
+    "content": [
+     {
+      "text": "answer to [from #1: alice]\nSAY one",
+      "type": "text"
+     }
+    ],
+    "cost": 0,
+    "finish": "stop",
+    "id": "msg_2b0a36228001oY9iy0fiBSQiyD",
+    "model": {
+     "id": "m",
+     "providerID": "stub"
+    },
+    "rawFinish": "stop",
+    "time": {
+     "completed": 1798259827261,
+     "created": 1798259827246,
+     "firstToken": 1798259827255,
+     "streamed": 1798259827260
+    },
+    "tokens": {
+     "cache": {
+      "read": 0,
+      "write": 0
+     },
+     "input": 0,
+     "output": 0,
+     "reasoning": 0
+    },
+    "type": "assistant"
+   },
+   {
+    "id": "msg_2b0a3600a001nxkmnSKm44UX4R",
+    "text": "[from #1: alice]\nSAY one",
+    "time": {
+     "created": 1798259827229
+    },
+    "type": "user"
+   }
+  ]
+ },
+ "status": {
+  "data": {}
+ }
+}

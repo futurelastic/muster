@@ -1,0 +1,60 @@
+{
+ "messages": {
+  "cursor": {
+   "next": "eyJpZCI6Im1zZ18yYjE3NWVjYTMwMDFYU0d2NkxFMVdpQ3BaWCIsIm9yZGVyIjoiZGVzYyIsImRpcmVjdGlvbiI6Im5leHQifQ",
+   "previous": "eyJpZCI6Im1zZ18yYjE3NWVlNDMwMDE1a3BENjRSbG5pNDdkcCIsIm9yZGVyIjoiZGVzYyIsImRpcmVjdGlvbiI6InByZXZpb3VzIn0"
+  },
+  "data": [
+   {
+    "error": {
+     "message": "The usage limit has been reached",
+     "response": {
+      "body": "{\"error\":{\"message\":\"The usage limit has been reached\",\"type\":\"usage_limit_reached\",\"code\":\"rate_limit_exceeded\"}}"
+     },
+     "status": 429,
+     "type": "provider.quota"
+    },
+    "id": "msg_2b175ee430015kpD64Rlni47dp",
+    "outcome": "failed",
+    "time": {
+     "created": 1798273625667
+    },
+    "type": "idle"
+   },
+   {
+    "agent": "build",
+    "content": [],
+    "error": {
+     "message": "The usage limit has been reached",
+     "response": {
+      "body": "{\"error\":{\"message\":\"The usage limit has been reached\",\"type\":\"usage_limit_reached\",\"code\":\"rate_limit_exceeded\"}}"
+     },
+     "status": 429,
+     "type": "provider.quota"
+    },
+    "finish": "error",
+    "id": "msg_2b175ee350016JAcLl9U4fO1Mw",
+    "model": {
+     "id": "m",
+     "providerID": "stub"
+    },
+    "time": {
+     "completed": 1798273625664,
+     "created": 1798273625657
+    },
+    "type": "assistant"
+   },
+   {
+    "id": "msg_2b175eca3001XSGv6LE1WiCpZX",
+    "text": "[from #1: alice]\nLIMIT",
+    "time": {
+     "created": 1798273625643
+    },
+    "type": "user"
+   }
+  ]
+ },
+ "status": {
+  "data": {}
+ }
+}

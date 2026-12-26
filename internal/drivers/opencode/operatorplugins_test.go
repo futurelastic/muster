@@ -4,13 +4,19 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	fleet "github.com/futurelastic/muster"
+	"github.com/futurelastic/muster/internal/driver"
+	"github.com/futurelastic/muster/internal/sessionenv"
 )
 
 // muster #631: the operator's plugin files, and the one way a session gets one.
@@ -57,6 +63,16 @@ func refusedCreate(t *testing.T, d *Driver, spec fleet.SessionSpec) error {
 		t.Fatal("the create was accepted")
 	}
 	return err
+}
+
+func pluginDirsOf2x(cfg map[string]any) []string {
+	list, _ := cfg["plugins"].([]any)
+	var out []string
+	for _, v := range list {
+		s, _ := v.(string)
+		out = append(out, s)
+	}
+	return out
 }
 
 func pluginListOf(cfg map[string]any) []string {
@@ -255,8 +271,13 @@ func TestOperatorPlugins_TheSandboxHalfOfTheJudgement(t *testing.T) {
 	d := bareDriver(OperatorToolServers{})
 	kept := filepath.Dir(pluginFile(t, "g.js", guardSource))
 	plugins := []startPlugin{{name: "guard", through: pathsThrough(filepath.Join(kept, "g.js"))}}
-	if err := d.checkPluginsSandbox(plugins, &sandboxPlan{network: fleet.SandboxNetworkOpen, write: []string{t.TempDir()}}); err != nil {
+	if err := d.checkPluginsSandbox(plugins, &sandboxPlan{network: fleet.SandboxNetworkOpen, write: []string{t.TempDir()}}, wire1); err != nil {
 		t.Errorf("a plugin outside every writable path was refused: %v", err)
+	}
+	// A 2.x plugin fetches nothing, so loopback-only is not a reason to refuse it
+	// (ADR 575, row 5).
+	if err := d.checkPluginsSandbox(plugins, &sandboxPlan{network: fleet.SandboxNetworkClosed}, wire2); err != nil {
+		t.Errorf("a 2.x plugin under a loopback-only sandbox was refused: %v", err)
 	}
 	for _, c := range []struct {
 		plan *sandboxPlan
@@ -266,30 +287,55 @@ func TestOperatorPlugins_TheSandboxHalfOfTheJudgement(t *testing.T) {
 		{&sandboxPlan{network: fleet.SandboxNetworkOpen, write: []string{kept}}, "replace the file"},
 		{&sandboxPlan{network: fleet.SandboxNetworkOpen, write: []string{filepath.Dir(kept)}}, "replace the file"},
 	} {
-		err := d.checkPluginsSandbox(plugins, c.plan)
+		err := d.checkPluginsSandbox(plugins, c.plan, wire1)
 		if kindOfErr(err) != fleet.ErrorUnsupported || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("plan %+v: err = %v, want %q", c.plan, err, c.want)
 		}
 	}
+	// A file the session could replace is refused on 2.x too.
+	if err := d.checkPluginsSandbox(plugins, &sandboxPlan{network: fleet.SandboxNetworkOpen, write: []string{kept}}, wire2); kindOfErr(err) != fleet.ErrorUnsupported || !strings.Contains(err.Error(), "replace the file") {
+		t.Errorf("a replaceable 2.x plugin: err = %v", err)
+	}
 }
 
-func TestOperatorPlugins_A2xRuntimeDeclaresNoPluginsAndRefuses(t *testing.T) {
+func TestOperatorPlugins_A2xRuntimeWritesItsOwnLayout(t *testing.T) {
 	skipOnWindows(t, "starts the stand-in runtime as a real child process")
 	widenSupportedRuntime(t)
-	source := pluginFile(t, "g.js", guardSource)
 	t.Setenv("FAKE_OPENCODE_VERSION", "2.6.6")
-	d, root := newIsolatedDriver(t, withGuard(t, source))
+	d, _ := newIsolatedDriver(t)
+	if !d.runtimeIs2x() {
+		t.Fatal("the seeded 2.6.6 verdict did not put the driver on the 2.x line")
+	}
 	parts := d.Capabilities().AgentSpecParts
-	if parts == nil || parts.Plugins || !parts.Commands || !parts.McpServers {
-		t.Errorf("agentSpecParts on 2.x = %+v, want commands and mcpServers, no plugins", parts)
+	if parts == nil || !parts.Plugins || !parts.Commands || !parts.McpServers {
+		t.Errorf("agentSpecParts on 2.x = %+v, want commands, mcpServers and plugins", parts)
 	}
-	err := refusedCreate(t, d, fleet.SessionSpec{AgentSpec: guarded()})
-	if kindOfErr(err) != fleet.ErrorUnsupported || !strings.Contains(err.Error(), "agentSpec.plugins") {
-		t.Fatalf("err = %v, want unsupported naming the part", err)
+
+	const source = "export default { id: \"guard\", setup: async () => {} }\n"
+	dir := t.TempDir()
+	for _, sub := range sessionSubdirs() {
+		if err := os.MkdirAll(filepath.Join(dir, sub), 0o700); err != nil {
+			t.Fatal(err)
+		}
 	}
-	assertNoWayAroundThePlugin(t, err)
-	if entries, _ := os.ReadDir(root); len(entries) != 0 {
-		t.Errorf("a refused create left %v", entries)
+	listing, check, err := writePlugins(dir, dir, []startPlugin{{name: "guard", ext: ".js", data: []byte(source)}}, wire2)
+	if err != nil {
+		t.Fatalf("writePlugins: %v", err)
+	}
+	if len(listing) != 1 || check == nil || !reflect.DeepEqual(check.dirs, listing) || !reflect.DeepEqual(check.names, []string{"guard"}) {
+		t.Fatalf("writePlugins = %v, %+v, want one directory and the name", listing, check)
+	}
+	if body := readText(t, filepath.Join(listing[0], "index.js")); body != source {
+		t.Errorf("the copy holds %q", body)
+	}
+	// A listed single file is ignored on 2.x, so there is no 1.x loader and no
+	// receipt: the runtime's own list is what is read instead.
+	code := filepath.Join(dir, agentSpecDirName, pluginsDirName)
+	if fileExists(filepath.Join(code, "01.js")) || fileExists(filepath.Join(code, "01-plugin.js")) {
+		t.Error("a 2.x start wrote a 1.x loader or a suffixed copy")
+	}
+	if fileExists(filepath.Join(dir, agentSpecDirName, pluginsReceipts)) {
+		t.Error("a 2.x start wrote a receipt directory")
 	}
 }
 
@@ -326,7 +372,7 @@ func TestOperatorPlugins_AMissingOrStaleReceiptRefusesAndStopsTheServer(t *testi
 		t.Run(mode, func(t *testing.T) {
 			d, root := newIsolatedDriver(t, withGuard(t, source))
 			cwd := t.TempDir()
-			if err := os.WriteFile(filepath.Join(cwd, ".fake-plugins"), []byte(mode), 0o600); err != nil {
+			if err := os.WriteFile(filepath.Join(string(cwd), ".fake-plugins"), []byte(mode), 0o600); err != nil {
 				t.Fatal(err)
 			}
 			err := refusedCreate(t, d, fleet.SessionSpec{Cwd: fleet.AbsolutePath(cwd), AgentSpec: guarded()})
@@ -373,16 +419,12 @@ func TestOperatorPlugins_ARelaunchJudgesTheStoredName(t *testing.T) {
 		}
 	}
 	refused("the plugin removed from the setting", "has not configured")
-	t.Run("on 2.x", func(t *testing.T) {
-		t.Setenv("FAKE_OPENCODE_VERSION", "2.6.6")
-		refused("the runtime now on 2.x", "2.x", withGuard(t, source))
-	})
-	if err := os.WriteFile(filepath.Join(cwd, ".fake-plugins"), []byte("silent"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(string(cwd), ".fake-plugins"), []byte("silent"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	// The first start's receipt is gone with its directory: this start has to earn one.
 	refused("the plugin no longer loading", "did not load", withGuard(t, source))
-	if err := os.Remove(filepath.Join(cwd, ".fake-plugins")); err != nil {
+	if err := os.Remove(filepath.Join(string(cwd), ".fake-plugins")); err != nil {
 		t.Fatal(err)
 	}
 
@@ -398,5 +440,409 @@ func TestOperatorPlugins_ARelaunchJudgesTheStoredName(t *testing.T) {
 	}
 	if body := readText(t, filepath.Join(dir, agentSpecDirName, pluginsDirName, "01-plugin.js")); body != changed {
 		t.Errorf("the relaunch kept an old copy: %q", body)
+	}
+}
+
+// TestMergeInlinePluginDirs pins the inline listing: it is how a project's
+// removal of the operator's plugin by id is undone, and the value must stay one
+// line because a session environment value cannot hold a newline (muster #781).
+func TestMergeInlinePluginDirs(t *testing.T) {
+	name := envKey(openCodeConfigContentEnv)
+	list := func(t *testing.T, raw string) []string {
+		t.Helper()
+		var cfg struct {
+			Plugins []string `json:"plugins"`
+		}
+		if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+			t.Fatalf("the merged value %q is not readable: %v", raw, err)
+		}
+		return cfg.Plugins
+	}
+
+	got, err := mergeInlinePluginDirs("", []string{"/a", "/b"})
+	if err != nil {
+		t.Fatalf("unset: %v", err)
+	}
+	if want := []string{"/a", "/b"}; !reflect.DeepEqual(list(t, got), want) {
+		t.Errorf("unset merged to %q, want %v", got, want)
+	}
+
+	// Every other member survives, in its order, and the existing list is kept
+	// ahead of ours (the inline configuration is applied last).
+	in := `{"model":"p/m","plugins":["/old"],"small":1}`
+	got, err = mergeInlinePluginDirs(in, []string{"/a"})
+	if err != nil {
+		t.Fatalf("an existing list: %v", err)
+	}
+	if !strings.Contains(got, `"model":"p/m"`) || !strings.Contains(got, `"small":1`) {
+		t.Errorf("a member was lost: %s", got)
+	}
+	if want := []string{"/old", "/a"}; !reflect.DeepEqual(list(t, got), want) {
+		t.Errorf("an existing list merged to %v, want %v", list(t, got), want)
+	}
+	if strings.Contains(got, "\n") {
+		t.Errorf("the merged value holds a newline: %q", got)
+	}
+	if err := sessionenv.CheckEnv(map[string]string{openCodeConfigContentEnv: got}); err != nil {
+		t.Errorf("the merged value does not pass the session environment's check: %v", err)
+	}
+
+	// A project's own removal entry is a member like any other: kept, ahead of
+	// ours, so the listing we append still names the directories we wrote.
+	got, err = mergeInlinePluginDirs(`{"plugins":["-guard"]}`, []string{"/a"})
+	if err != nil {
+		t.Fatalf("an existing -guard: %v", err)
+	}
+	if want := []string{"-guard", "/a"}; !reflect.DeepEqual(list(t, got), want) {
+		t.Errorf("an existing -guard merged to %v, want %v", list(t, got), want)
+	}
+
+	for _, c := range []struct{ name, in, want string }{
+		{"not an object", `[]`, "one JSON object"},
+		{"plugins not a list", `{"plugins":"/a"}`, "list of strings"},
+		{"plugins holding a non-string", `{"plugins":[1]}`, "list of strings"},
+		{"unreadable", `{"plugins":`, "one JSON object"},
+	} {
+		if _, err := mergeInlinePluginDirs(c.in, []string{"/a"}); err == nil || !strings.Contains(err.Error(), c.want) || !strings.Contains(err.Error(), name) {
+			t.Errorf("%s: err = %v, want %q naming %s", c.name, err, c.want, name)
+		}
+	}
+}
+
+func TestWire2PluginState_MatchesSourcePathNeverID(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "01")
+	mk := func(id, typ, path, status string) wire2RuntimePlugin {
+		var p wire2RuntimePlugin
+		p.ID, p.Source.Type, p.Source.Path, p.State.Status = id, typ, path, status
+		return p
+	}
+	list := []wire2RuntimePlugin{
+		mk("builtin-x", "builtin", "", "active"),
+		mk("", "file", "", "active"),
+		// A project's plugin can take the operator's id; it must not count.
+		mk("guard", "file", filepath.Join(t.TempDir(), "01"), "active"),
+	}
+	if active, failed := wire2PluginState(list, dir); active || failed {
+		t.Errorf("an entry with another path counted: active=%v failed=%v", active, failed)
+	}
+	list = append(list, mk("renamed", "file", filepath.Join(dir, "."), "active"))
+	if active, failed := wire2PluginState(list, dir); !active || failed {
+		t.Errorf("the entry by path was not found: active=%v failed=%v", active, failed)
+	}
+	list = append(list, mk("renamed", "file", dir, "failed"))
+	if active, failed := wire2PluginState(list, dir); !active || !failed {
+		t.Errorf("an active and a failed entry: active=%v failed=%v", active, failed)
+	}
+}
+
+// TestCheckPlugins2_HoldsUntilEveryNamedPluginIsActive is the hold itself: an
+// unlisted name is polled, a failed one refuses at once, and the match is by the
+// source path the runtime lists.
+func TestCheckPlugins2_HoldsUntilEveryNamedPluginIsActive(t *testing.T) {
+	dir, other := t.TempDir(), t.TempDir()
+	pluginDir := filepath.Join(dir, "01")
+	var asked int
+	s := &wire2StandIn{reply: func(w http.ResponseWriter, path string) {
+		if path != "/api/plugin" {
+			t.Errorf("the 2.x server was asked %q, want /api/plugin", path)
+		}
+		asked++
+		if asked == 1 {
+			// The runtime has seen the file but not finished setting it up.
+			w.Write([]byte(`{"data":[{"id":"someone","source":{"type":"file","path":` + jsonString(other) + `},"state":{"status":"active"}}]}`))
+			return
+		}
+		w.Write([]byte(`{"data":[{"id":"someone-else","source":{"type":"file","path":` + jsonString(other) + `},"state":{"status":"active"}},` +
+			`{"id":"guard","source":{"type":"file","path":` + jsonString(pluginDir) + `},"state":{"status":"active"}}]}`))
+	}}
+	d, srv := newWire2Driver(t, s)
+	c := &pluginCheck{cwd: dir, names: []string{"guard"}, dirs: []string{pluginDir}}
+	if err := d.checkPlugins2(context.Background(), srv, c); err != nil {
+		t.Fatalf("checkPlugins2: %v", err)
+	}
+	if asked < 2 {
+		t.Errorf("the wait returned after %d ask(s), want it to poll past the unlisted name", asked)
+	}
+	if want := "location[directory]=" + url.QueryEscape(string(wire2Workdir(wire2, fleet.AbsolutePath(dir)))); s.lastQuery != want {
+		t.Errorf("the directory reached the server as %q, want %q", s.lastQuery, want)
+	}
+}
+
+func TestCheckPlugins2_RefusesAFailedPluginAtOnce(t *testing.T) {
+	dir := t.TempDir()
+	s := &wire2StandIn{reply: func(w http.ResponseWriter, path string) {
+		w.Write([]byte(`{"data":[{"id":"guard","source":{"type":"file","path":` + jsonString(dir) + `},"state":{"status":"failed","error":"boom"}}]}`))
+	}}
+	d, srv := newWire2Driver(t, s)
+	c := &pluginCheck{cwd: dir, names: []string{"guard"}, dirs: []string{dir}}
+	err := d.checkPlugins2(context.Background(), srv, c)
+	if kindOfErr(err) != fleet.ErrorUnsupported || !strings.Contains(err.Error(), "1.x plugin has to be rewritten") || !strings.Contains(err.Error(), `"guard"`) {
+		t.Fatalf("err = %v, want unsupported saying the plugin failed and how to rewrite it", err)
+	}
+	assertNoWayAroundThePlugin(t, err)
+	if strings.Contains(err.Error(), dir) {
+		t.Errorf("the refusal names a path: %v", err)
+	}
+}
+
+// TestCheckPlugins2_RefusesAnEntryUnderOurIDAtAnotherPath is the impostor: a
+// project's plugin that takes the operator's id is listed active under it, while
+// the operator's directory is not listed at all. Matching by id would accept it
+// (ADR 575, row 2).
+func TestCheckPlugins2_RefusesAnEntryUnderOurIDAtAnotherPath(t *testing.T) {
+	old := readyTimeout
+	readyTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { readyTimeout = old })
+	dir, impostor := t.TempDir(), t.TempDir()
+	s := &wire2StandIn{reply: func(w http.ResponseWriter, path string) {
+		w.Write([]byte(`{"data":[{"id":"guard","source":{"type":"file","path":` + jsonString(impostor) + `},"state":{"status":"active"}}]}`))
+	}}
+	d, srv := newWire2Driver(t, s)
+	c := &pluginCheck{cwd: dir, names: []string{"guard"}, dirs: []string{filepath.Join(dir, "01")}}
+	err := d.checkPlugins2(context.Background(), srv, c)
+	if kindOfErr(err) != fleet.ErrorUnsupported || !strings.Contains(err.Error(), `"guard"`) {
+		t.Fatalf("err = %v, want unsupported saying the plugin is not the one listed", err)
+	}
+	assertNoWayAroundThePlugin(t, err)
+	if strings.Contains(err.Error(), impostor) || strings.Contains(err.Error(), dir) {
+		t.Errorf("the refusal names a path: %v", err)
+	}
+}
+
+func TestCheckPlugins2_RefusesWhenTheSetupNeverEnds(t *testing.T) {
+	old := readyTimeout
+	readyTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { readyTimeout = old })
+	dir := t.TempDir()
+	s := &wire2StandIn{reply: func(w http.ResponseWriter, path string) {
+		w.Write([]byte(`{"data":[]}`))
+	}}
+	d, srv := newWire2Driver(t, s)
+	c := &pluginCheck{cwd: dir, names: []string{"guard"}, dirs: []string{dir}}
+	err := d.checkPlugins2(context.Background(), srv, c)
+	if kindOfErr(err) != fleet.ErrorUnsupported || !strings.Contains(err.Error(), "not listed active") || !strings.Contains(err.Error(), `"guard"`) {
+		t.Fatalf("err = %v, want unsupported saying the plugin is not listed active", err)
+	}
+}
+
+func TestCheckPlugins2_StopsWhenTheCallerCancels(t *testing.T) {
+	dir := t.TempDir()
+	s := &wire2StandIn{reply: func(w http.ResponseWriter, path string) {
+		w.Write([]byte(`{"data":[]}`))
+	}}
+	d, srv := newWire2Driver(t, s)
+	c := &pluginCheck{cwd: dir, names: []string{"guard"}, dirs: []string{dir}}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := d.checkPlugins2(ctx, srv, c); !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want the caller's cancellation passed through", err)
+	}
+}
+
+// TestPluginLoaderSaysWhetherTheGuardHookIsThere is the text half of the 1.x
+// receipt: the loader decides guard/no-guard from the hook the plugin returned,
+// and an auto session's judgement rests on that word (muster #656, #781).
+func TestPluginLoaderSaysWhetherTheGuardHookIsThere(t *testing.T) {
+	loader := pluginLoader("file:///tmp/p.mjs", "/tmp/receipt", "nonce")
+	if !strings.Contains(loader, `typeof hooks["`+guardHook+`"] === "function"`) {
+		t.Errorf("the loader does not decide the guard from %q:\n%s", guardHook, loader)
+	}
+	if !strings.Contains(loader, `(guard ? " guard" : " no-guard")`) {
+		t.Errorf("the loader does not write the guard word:\n%s", loader)
+	}
+	if strings.Count(loader, "\nexport ") != 1 {
+		t.Errorf("the loader must export one function:\n%s", loader)
+	}
+}
+
+func TestWritePlugins2x_RefusesADirectoryThatHoldsAWildcard(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("a wildcard cannot be part of a Windows file name")
+	}
+	dir := filepath.Join(t.TempDir(), "a*b")
+	for _, sub := range sessionSubdirs() {
+		if err := os.MkdirAll(filepath.Join(dir, sub), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, _, err := writePlugins(dir, dir, []startPlugin{{name: "guard", ext: ".js", data: []byte("x")}}, wire2)
+	if err == nil || !strings.Contains(err.Error(), "wildcard") {
+		t.Fatalf("err = %v, want a refusal naming the wildcard", err)
+	}
+}
+
+// A 2.x plugin is a module, not a factory (ADR 575): the copy written for a
+// guarded 2.x session is a default export with an id and a setup function.
+const guardSource2x = "export default { id: \"guard\", setup: async () => ({}) }\n"
+
+// newWire2StartDriver is a real child-process driver on the 2.x line, with the
+// runtime gate widened so the stand-in's 2.6.6 answer is judged supported.
+func newWire2StartDriver(t *testing.T, extra ...Option) (*Driver, string) {
+	t.Helper()
+	t.Setenv("FAKE_OPENCODE_VERSION", "2.6.6")
+	widenSupportedRuntime(t)
+	d, root := newIsolatedDriver(t, extra...)
+	if !d.runtimeIs2x() {
+		t.Fatal("the driver did not judge the stand-in as a 2.x runtime")
+	}
+	return d, root
+}
+
+// The whole start on 2.x: the copy's directory goes into the session's own
+// configuration, the runtime's list is the receipt, and the session comes back
+// only once every named plugin is active there.
+func TestCheckPlugins2_AFullStartWaitsForTheRuntimesOwnList(t *testing.T) {
+	skipOnWindows(t, "starts the stand-in runtime as a real child process")
+	source := pluginFile(t, "guard.mjs", guardSource2x)
+	d, _ := newWire2StartDriver(t, withGuard(t, source))
+	sess := mustCreate(t, d, "k2", fleet.SessionSpec{AgentSpec: guarded()})
+	srv := mustSeen(t, d, sess.ID).srv
+	if srv.wire != wire2 {
+		t.Fatalf("the server is on wire %v; want wire2", srv.wire)
+	}
+	cfg := sessionConfigOf(t, d, sess.ID)
+	dirs := pluginDirsOf2x(cfg)
+	code := filepath.Join(srv.dir, agentSpecDirName, pluginsDirName)
+	if want := []string{filepath.Join(code, "01")}; !reflect.DeepEqual(dirs, want) {
+		t.Fatalf("plugins = %v; want the directory our copy is in, %v", dirs, want)
+	}
+	if body := readText(t, filepath.Join(code, "01", "index.mjs")); body != guardSource2x {
+		t.Errorf("the copy holds %q", body)
+	}
+}
+
+// Never listed is not active: the start is refused with the plugin refusal (not
+// a timeout), it names the plugin and no path, and it leaves no directory and no
+// server behind.
+func TestCheckPlugins2_AFullStartThatIsNeverListedLeavesNothing(t *testing.T) {
+	skipOnWindows(t, "starts the stand-in runtime as a real child process")
+	old := readyTimeout
+	readyTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { readyTimeout = old })
+	source := pluginFile(t, "guard.mjs", guardSource2x)
+	d, root := newWire2StartDriver(t, withGuard(t, source), WithDeadline(2000))
+	cwd := fleet.AbsolutePath(t.TempDir())
+	if err := os.WriteFile(filepath.Join(string(cwd), ".fake-plugins"), []byte("never"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err := refusedCreate(t, d, fleet.SessionSpec{Cwd: cwd, AgentSpec: guarded()})
+	var fe *fleet.Error
+	if !errors.As(err, &fe) || fe.Kind != fleet.ErrorUnsupported {
+		t.Fatalf("err = %v (%T); want an unsupported plugin refusal", err, err)
+	}
+	if !strings.Contains(err.Error(), `"guard"`) || strings.Contains(err.Error(), "guard.mjs") {
+		t.Errorf("the refusal = %q; want it to name the plugin and no path", err)
+	}
+	if entries, _ := os.ReadDir(root); len(entries) != 0 || len(d.live) != 0 {
+		t.Errorf("a refused create left %v and %d servers", entries, len(d.live))
+	}
+}
+
+// A relaunch judges the plugins again: the receipt is the runtime's list, so a
+// copy that no longer loads keeps the session unknown and says why.
+func TestCheckPlugins2_ARelaunchJudgesThePluginsAgain(t *testing.T) {
+	skipOnWindows(t, "starts the stand-in runtime as a real child process")
+	old := readyTimeout
+	readyTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { readyTimeout = old })
+	source := pluginFile(t, "guard.mjs", guardSource2x)
+	state := t.TempDir()
+	t.Setenv("FAKE_OPENCODE_VERSION", "2.6.6")
+	widenSupportedRuntime(t)
+	d1 := newStateDriver(t, state, withGuard(t, source), WithDeadline(2000))
+	cwd := fleet.AbsolutePath(t.TempDir())
+	sess := mustCreate(t, d1, "k3", fleet.SessionSpec{Cwd: cwd, AgentSpec: guarded()})
+	if err := d1.Shutdown(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(string(cwd), ".fake-plugins"), []byte("never"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	d2 := newStateDriver(t, state, withGuard(t, source), WithDeadline(2000))
+	t.Cleanup(func() { _ = d2.Shutdown() })
+	got, ok := listed(t, d2)[sess.ID]
+	if !ok || got.State.Status != fleet.StatusUnknown {
+		t.Fatalf("the session after the restart = %+v (listed: %v); want unknown", got.State, ok)
+	}
+	if !strings.Contains(got.State.Evidence, `"guard"`) {
+		t.Errorf("evidence = %q; want it to name the plugin that did not load", got.State.Evidence)
+	}
+}
+
+// Revive hands the caller's environment to the same start a create uses, so a
+// plugin that does not load refuses it the same way and leaves the session
+// unknown and still revivable.
+func TestCheckPlugins2_AReviveJudgesThePluginsAgain(t *testing.T) {
+	skipOnWindows(t, "starts the stand-in runtime as a real child process")
+	old := readyTimeout
+	readyTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { readyTimeout = old })
+	source := pluginFile(t, "guard.mjs", guardSource2x)
+	state := t.TempDir()
+	t.Setenv("FAKE_OPENCODE_VERSION", "2.6.6")
+	widenSupportedRuntime(t)
+	env := map[string]string{"MODEL_KEY": "v"}
+	d1 := newStateDriver(t, state, withGuard(t, source), WithDeadline(2000))
+	sess := mustCreate(t, d1, "k4", fleet.SessionSpec{Env: env, AgentSpec: guarded()})
+	cwd := sess.Cwd
+	if err := d1.Shutdown(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(string(cwd), ".fake-plugins"), []byte("never"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	d2 := newStateDriver(t, state, withGuard(t, source), WithDeadline(2000))
+	t.Cleanup(func() { _ = d2.Shutdown() })
+	_, err := reviveWith(d2, sess, env)
+	var fe *fleet.Error
+	if !errors.As(err, &fe) || fe.Kind != fleet.ErrorUnsupported {
+		t.Fatalf("revive = %v (%T); want an unsupported plugin refusal", err, err)
+	}
+	k, _ := d2.wasSeen(sess.ID)
+	if k.srv != nil || k.unknown == "" {
+		t.Errorf("the session after the refused revive = %+v; want unchanged: unknown and no server", k)
+	}
+}
+
+// The hold is a wait, not a one-shot check: a copy the runtime lists a couple of
+// polls after the session starts is accepted.
+func TestCheckPlugins2_AFullStartAcceptsAPluginListedActiveLate(t *testing.T) {
+	skipOnWindows(t, "starts the stand-in runtime as a real child process")
+	old := readyTimeout
+	readyTimeout = time.Second
+	t.Cleanup(func() { readyTimeout = old })
+	source := pluginFile(t, "guard.mjs", guardSource2x)
+	d, _ := newWire2StartDriver(t, withGuard(t, source), WithDeadline(2000))
+	cwd := fleet.AbsolutePath(t.TempDir())
+	if err := os.WriteFile(filepath.Join(string(cwd), ".fake-plugins"), []byte("slow"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sess := mustCreate(t, d, "k-slow", fleet.SessionSpec{Cwd: cwd, AgentSpec: guarded()})
+	if st := mustSeen(t, d, sess.ID); st.srv.wire != wire2 {
+		t.Fatalf("the server is on wire %v; want wire2", st.srv.wire)
+	}
+}
+
+// A plugin that is active but whose configuration never reports the marker is
+// not a plugin that blocked the start: the answer is the configuration step's
+// timeout, and nothing is left behind.
+func TestCheckPlugins2_AnActivePluginWithNoMarkerAnswersWithTheConfigTimeout(t *testing.T) {
+	skipOnWindows(t, "starts the stand-in runtime as a real child process")
+	old := readyTimeout
+	readyTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { readyTimeout = old })
+	source := pluginFile(t, "guard.mjs", guardSource2x)
+	d, root := newWire2StartDriver(t, withGuard(t, source), WithDeadline(1500))
+	cwd := fleet.AbsolutePath(t.TempDir())
+	if err := os.WriteFile(filepath.Join(string(cwd), ".fake-plugins"), []byte("no-marker"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err := refusedCreate(t, d, fleet.SessionSpec{Cwd: cwd, AgentSpec: guarded()})
+	var st *driver.StepTimeout
+	if !errors.As(err, &st) || st.Step != stepConfig {
+		t.Fatalf("err = %v (%T); want a %s timeout", err, err, stepConfig)
+	}
+	if entries, _ := os.ReadDir(root); len(entries) != 0 || len(d.live) != 0 {
+		t.Errorf("a refused create left %v and %d servers", entries, len(d.live))
 	}
 }

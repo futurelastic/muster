@@ -7,6 +7,35 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **A question cut above its last rows now says it may be missing a start**
+  (muster #662, terminal runtime): when a numbered menu had no header, divider
+  or opening rule to say where its question began, the driver kept only the last
+  three rows above the options and reported them as the whole question, so a
+  client showed a fragment as if it were the ask. Such a prompt now carries
+  `questionPartial: true`, so a client can show the partial marker and offer the
+  raw screen. The flag already meant "its top was above the capture" (#581) and
+  "an unnumbered menu's own row bound cut it" (#661); it now reads as "the start
+  of the question is not known". The kept rows and the `nonce` are unchanged.
+  **What to do:** nothing; a client that already falls back to the partial marker
+  shows it now.
+
+- **A session that asked is told when the other one stops without replying**
+  (muster #718, both runtimes, needs `sessionCredentials`): a message that
+  expects an answer is now watched. When the receiving session finishes, fails,
+  meets a usage limit, stops on a prompt or closes without using `reply`, one line
+  such as `request #3: session <id> on <machine> stopped: finished` arrives in the
+  session that asked, once for each reason, across peers and restarts. What the
+  receiver last wrote is read with the new tool `read_answer(number, machine?)`
+  or `GET /v1/machines/{machine}/requests/{request}/final-message`. The receipt's
+  `reply` gains `notice` and `noticeReason`. No setting turns it on; send
+  `"expectsReply": false` for a message that wants neither an answer nor a notice.
+  `muster compat --claude` has a new `must` check, `F-STOPTASKS`.
+  **What to do:** upgrade both machines of a pair, since a peer that predates this
+  tells nothing and is told nothing; stop polling sessions you wrote to; and read
+  the limits in the [client guide](client-guide.md), first of all that a
+  background command left running holds `finished` back. A client that checks the
+  exact list of tools at `POST /v1/mcp` finds a fourth.
+
 - **A message or a read addressed by a session's old name now reaches it**
   (muster #871): a session-addressed call resolves the `{id}` in its path by the
   id, then the session's **current name**, then a name the open session **used to
@@ -24,7 +53,12 @@ every entry sits under the release that actually carries it.
   answers. The history lasts for the life of the open session, across a service
   restart, and is gone once it closes. **What to do:** nothing; a caller that would
   rather fail on an old name can still compare the returned `name`, or the
-  `Fleet-Name-Moved` header, against the string it addressed.
+  `Fleet-Name-Moved` header, against the string it addressed. A call addressed to
+  a peer forwards a named `runtime` and returns the peer's own answer: an id the
+  peer holds under more than one of its runtimes is now refused `400 invalid`
+  asking for `?runtime=` (the calling machine no longer listed the peer and picked
+  a row, which answered 200), and a relayed `dead` read names the peer's own
+  `runtime` for the record.
 
 - **A transcript row written twice under one uuid reads once** (muster #851,
   terminal runtime): `/record` and `/turns` could serve the same message twice
@@ -38,6 +72,22 @@ every entry sits under the release that actually carries it.
   than that is served again. Rows without a `uuid`, and different rows that
   share only their text, stay separate. **What to do:** nothing; upgrade the
   machines.
+
+- **A plugin an agent definition names now works on the opencode 2.x line**
+  (muster #781, opencode runtime): a definition's `agentSpec.plugins` was refused
+  on 2.x, where the plugin interface differs. The service now writes each plugin
+  as a directory with a 2.x-shaped copy, waits until the runtime lists every named
+  plugin `active` by that directory, and refuses the start when one is `failed`,
+  never finishes loading, or the caller gives up. The session keeps the project's
+  configuration on, but a `plugin.use` policy denies every other plugin and the
+  named ones are listed again inline, so a project can neither remove nor replace
+  a guard. A session that names a plugin therefore loads no project or user
+  plugin; an ordinary 1.x session still loads them. `auto` remains 1.x only
+  (#798), and pre-approved 2.x sessions still name no plugin.
+  **What to do:** a plugin written for the 1.x line does not load on 2.x — rewrite
+  it as a default export with an `id` and a `setup` function — **before** moving a
+  machine to 2.x, because a relaunch of a session that names the old shape is
+  refused and the session is kept.
 
 - **The first move of a large 1.x history now gets time to finish, and a request
   made while it runs answers "being moved"** (muster #770, opencode runtime): a

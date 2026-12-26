@@ -92,6 +92,12 @@ var catalogue = []Spec{
 		ReliedOn: []string{"internal/nextturn/hook.go#isStopFeedback", "internal/drivers/tmux/nextturn.go#nextTurnCommand"},
 	},
 	{
+		ID:       "F-STOPTASKS",
+		Gate:     GateMust,
+		Asserts:  "A Stop hook is told, in `background_tasks`, of a background command and of a sub-agent that still run when a turn ends, and of none once both have ended: how a session that waits for an answer is told that the other one is finished, and not before (#718). A runtime that leaves a running helper out would have it told too early. The candidate is run once in print mode against a stand-in model endpoint on loopback, with a home directory of its own, so no account is used.",
+		ReliedOn: []string{"internal/nextturn/hook.go#HookInput", "internal/drivers/tmux/stops.go#stopReading"},
+	},
+	{
 		ID:       "F-PERM",
 		Gate:     GateMust,
 		Asserts:  "After Tab on the highlighted \"Yes\" of a tool-permission dialog, that row — and no other — draws the one-cell reverse-video cursor by which respond tells a text row from a chosen one (#846). The candidate is run against a stand-in model endpoint on loopback that answers a marked prompt with one Bash tool call, so the runtime asks permission for it; the session gets a home directory of its own, so no account is used and nothing is spent.",
@@ -312,7 +318,7 @@ var catalogue = []Spec{
 		ID:       "O-SESSIONCONFIG",
 		Runtime:  RuntimeOpencode,
 		Gate:     GateMust,
-		Asserts:  "The configuration this driver writes for a session still carries what it must: opencode.json under the session's own config directory has the schema, the permission block with the outside-directory rules, the agent definitions, the instructions and the tool servers; a bypass session's serve command carries no --mdns and, on 1.x, --pure, while on 2.x it takes neither --pure nor --print-logs and the environment disables the project's configuration; and on 1.x a session that names a plugin lists it.",
+		Asserts:  "The configuration this driver writes for a session still carries what it must: opencode.json under the session's own config directory has the schema, the permission block with the outside-directory rules, the agent definitions, the instructions and the tool servers; a bypass session's serve command carries no --mdns and, on 1.x, --pure, while on 2.x it takes neither --pure nor --print-logs and the environment disables the project's configuration; and a session that names a plugin lists it, on 2.x as a directory under plugins that a plugin.use policy allows and that the inline configuration names again.",
 		ReliedOn: []string{"internal/drivers/opencode/permission.go#writeSessionConfig", "internal/drivers/opencode/permission.go#bypassArgs", "internal/drivers/opencode/permission.go#bypassSessionEnv", "internal/drivers/opencode/operatorplugins.go#writePlugins"},
 	},
 }

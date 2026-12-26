@@ -92,21 +92,30 @@ func readPasses(byReason map[string]passFigures) int64 {
 
 // An id this machine never had, and one it watched end, each cost one pane pass
 // over the route — with a runtime hint, without one across two runtimes, and on
-// a machine with a single runtime.
+// a machine with a single runtime. An ended id must read `dead` whichever
+// runtime is the default, because the runtime that holds its record is a holder
+// (muster #871); only a NEVER-SEEN id with no default stays the ambiguous
+// refusal.
 func TestReadingAnAbsentSessionMakesOnePass(t *testing.T) {
 	const token = "t876"
 	cases := []struct {
-		name     string
-		ended    bool
-		runtimes int
-		query    string
+		name      string
+		ended     bool
+		runtimes  int
+		query     string
+		defaultRT string // the default runtime when two are registered; "" = none
 	}{
-		{"never had, two runtimes, no hint", false, 2, ""},
-		{"never had, two runtimes, runtime hint", false, 2, "?runtime=tmux"},
-		{"never had, one runtime", false, 1, ""},
-		{"ended, two runtimes, no hint", true, 2, ""},
-		{"ended, two runtimes, runtime hint", true, 2, "?runtime=tmux"},
-		{"ended, one runtime", true, 1, ""},
+		{"never had, two runtimes, no hint", false, 2, "", "tmux"},
+		{"never had, two runtimes, runtime hint", false, 2, "?runtime=tmux", "tmux"},
+		{"never had, one runtime", false, 1, "", ""},
+		{"ended, two runtimes, no hint", true, 2, "", "tmux"},
+		{"ended, two runtimes, runtime hint", true, 2, "?runtime=tmux", "tmux"},
+		{"ended, one runtime", true, 1, "", ""},
+		// The regression the fix closes: the terminal runtime holds beta's
+		// ended record, but it is not the default (or there is no default), so
+		// the bare id must still resolve to it and answer `dead`.
+		{"ended, two runtimes, no default", true, 2, "", ""},
+		{"ended, two runtimes, other is the default", true, 2, "", "other"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -121,8 +130,10 @@ func TestReadingAnAbsentSessionMakesOnePass(t *testing.T) {
 				if err := svc.RegisterLocalDriver("other", &stub.Driver{DeadlineMs: 200}); err != nil {
 					t.Fatal(err)
 				}
-				if err := svc.SetDefaultRuntime("tmux"); err != nil {
-					t.Fatal(err)
+				if tc.defaultRT != "" {
+					if err := svc.SetDefaultRuntime(fleet.RuntimeId(tc.defaultRT)); err != nil {
+						t.Fatal(err)
+					}
 				}
 			}
 			srv := httptest.NewServer(service.NewMux(svc, service.Config{Token: token}))

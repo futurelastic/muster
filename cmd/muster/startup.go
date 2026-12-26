@@ -15,11 +15,13 @@ import (
 // before the service lists this machine's sessions on its own: a reconciling
 // driver reads the baseline it will compare against and holds its records, and
 // the window that refuses changes opens. Only then are stored holds released,
-// because releasing one lists the runtime. It reports whether there is a
-// reconcile to run; without one, holds are released at once.
+// because releasing one lists the runtime, and the watches on open requests read
+// (muster #718), because they list it too. It reports whether there is a reconcile
+// to run; without one, holds are released at once.
 func takeBaseline(svc interface {
 	SetReconciling(bool)
 	StartHolds()
+	StartStops()
 }, localDriver driver.Driver) bool {
 	_, reconciles := localDriver.(interface {
 		Reconcile(context.Context) (tmux.Reconciliation, error)
@@ -31,6 +33,7 @@ func takeBaseline(svc interface {
 		svc.SetReconciling(true)
 	}
 	svc.StartHolds()
+	svc.StartStops()
 	return reconciles
 }
 

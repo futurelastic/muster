@@ -535,13 +535,27 @@ that removes the guard, one that takes its id, and one whose own policy allows e
   guard's directory (a project's policy ranks below it), **and** the guard listed in
   `OPENCODE_CONFIG_CONTENT`, which is applied after the project's configuration. The policy
   alone does not stop removal by id; the inline listing alone does not stop a plugin taking
-  the id. A project's `"-*"` still removes the built-in tools and instructions, which leaves
-  a session that can do nothing rather than one that is unguarded.
+  the id. A project's `"-*"` removes the built-in tools and instructions too, which leaves a
+  session that cannot do its work; through the driver such a start is refused at the
+  configuration step rather than run.
 - `OPENCODE_DISABLE_PROJECT_CONFIG=1`. Simpler, and it also keeps the project's
   `AGENTS.md` from the model, which the driver puts back itself (the next section).
 
-**Verdict: plugins can be offered on 2.x, and must stay refused until the driver does more
-than lift the refusal.** The loader the driver writes today (a single file, listed under
+**Chosen: the policy plus the inline listing, and the project's configuration stays on.**
+A 2.x session that names a plugin is an ordinary session, so disabling the project's
+configuration would also take away the project's permission rules, agents, commands and tool
+servers, and put back only its `AGENTS.md` (#778): that is a different session, not this one.
+Instead the server's own file carries the deny-then-allow policy and the `plugins` list, and
+the same directories are appended to `OPENCODE_CONFIG_CONTENT`, merged into a session's
+existing inline object rather than replacing it, so the inline configuration still outranks a
+project's removal by id. The cost is stated: such a session loads no project or user plugin,
+because the policy denies `*`; an ordinary 1.x session still loads them. The inline object is
+the session's documented per-agent environment entry; one that is not a plain JSON object
+(comments included) refuses the start, naming the variable and never its value.
+
+**Verdict (the state before muster #781): plugins can be offered on 2.x, and must stay
+refused until the driver does more than lift the refusal.** The loader the driver writes
+today (a single file, listed under
 `plugin`) would be ignored without an error, and the session would start unguarded. Offering
 them needs all of:
 
@@ -559,6 +573,14 @@ them needs all of:
 5. For a guard meant to stand alone, with no asks (muster #656): it must also deal with
    `execute` and `automation_create`, because a hook on `shell` sees neither a script's
    `fetch` nor a scheduled command.
+
+This driver now does 1 to 4 (muster #781); need 5, the stand-alone guard with no asks
+(`execute`, `automation_create`), is left to #798. `writePlugins` writes the directory per
+plugin with a 2.x-shaped copy; the start holds on `GET /api/plugin` until every named
+plugin's directory is listed `active`, and refuses on a `failed` one, on one whose `setup`
+did not end within the budget, and on a caller that gives up; the policy and the inline
+merge keep a project from removing or replacing the guard; and the docs state the limits
+that remain.
 
 Not measured: macOS; a plugin named as a package; a server with the file watcher on;
 whether a permission rule that denies `execute` or the automation tools removes them; and

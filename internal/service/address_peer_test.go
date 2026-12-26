@@ -66,16 +66,23 @@ func oldNameThroughPeer(t *testing.T, restart bool) {
 	t.Helper()
 	r := newPeerRig(t, []Grant{GrantRead, GrantRename, GrantSend}, remote.WithIdentity("one-token"))
 
-	// Rename the peer's session s9 -> b on its own machine, so the owner's
-	// history records s9 as an earlier name of the run now called b.
+	// The present name carries a character that percent-encoding changes
+	// (`plan 💬` -> `plan%20%F0%9F%92%AC`): a relay that encoded the owner's
+	// already-encoded value again would double-encode, so a bare ASCII name
+	// could not tell the two apart (muster #871, rework 2).
+	const present = "plan 💬"
+
+	// Rename the peer's session s9 -> present on its own machine, so the
+	// owner's history records s9 as an earlier name of the run now called
+	// present.
 	resp, raw := peerDo(t, http.MethodPost, r.twoSrv.URL+"/v1/machines/two/sessions/s9/rename", "one-token",
-		map[string]any{"name": "b"})
+		map[string]any{"name": present})
 	if resp.StatusCode != http.StatusAccepted {
 		t.Fatalf("rename on the peer = %d %s", resp.StatusCode, raw)
 	}
 
 	if restart {
-		r.restartTwo(t, "b")
+		r.restartTwo(t, present)
 	}
 
 	// Address the session from the other machine by the name it left.
@@ -85,22 +92,30 @@ func oldNameThroughPeer(t *testing.T, restart bool) {
 		t.Fatalf("read by the earlier name through a peer = %d %s", resp.StatusCode, raw)
 	}
 	got := decodeSession(t, raw)
-	if got.ID != "b" {
-		t.Fatalf("read by the earlier name answered id %q, want the present id %q", got.ID, "b")
+	if got.ID != present {
+		t.Fatalf("read by the earlier name answered id %q, want the present id %q", got.ID, present)
 	}
 	if !containsString(got.PreviousNames, "s9") {
 		t.Fatalf("the answer's previousNames = %v, want it to include %q", got.PreviousNames, "s9")
 	}
-	// The relaying machine forwarded the caller's own string, not a resolved
-	// id: it never resolved a name for a session it does not own.
-	forwarded := false
-	for _, rr := range r.log.since(before) {
-		if rr.method == http.MethodGet && strings.Contains(rr.path, "/sessions/s9") {
-			forwarded = true
+	// One pass (muster #876, the relayed row): the relaying machine makes
+	// exactly one *session* call to the peer — the single-session GET carrying
+	// the caller's own string — and never lists the peer to resolve the row
+	// here. A sibling health probe is not a session call and is not counted.
+	sent := r.log.since(before)
+	sessionCalls := 0
+	for _, rr := range sent {
+		if !strings.Contains(rr.path, "/sessions") {
+			continue
+		}
+		sessionCalls++
+		if rr.method != http.MethodGet || !strings.HasSuffix(rr.path, "/sessions/s9") {
+			t.Fatalf("the relay's session call was %s %s, want a single-session GET carrying the caller's string",
+				rr.method, rr.path)
 		}
 	}
-	if !forwarded {
-		t.Fatalf("the relay did not forward the caller's string: %v", r.log.since(before))
+	if sessionCalls != 1 {
+		t.Fatalf("the relay made %d session calls to the peer, want one: %v", sessionCalls, sent)
 	}
 
 	// A send by the earlier name carries the present name in the header, relayed
@@ -114,9 +129,11 @@ func oldNameThroughPeer(t *testing.T, restart bool) {
 	if moved == "" {
 		t.Fatalf("send by the earlier name through a peer carried no Fleet-Name-Moved header")
 	}
+	// One decode must recover the name: a relay that re-encoded the owner's
+	// value would leave `plan%20%F0%9F%92%AC` here, not the name.
 	name, err := url.PathUnescape(moved)
-	if err != nil || name != "b" {
-		t.Fatalf("Fleet-Name-Moved %q decodes to %q, want %q", moved, name, "b")
+	if err != nil || name != present {
+		t.Fatalf("Fleet-Name-Moved %q decodes to %q, want %q (double-encoded by the relay?)", moved, name, present)
 	}
 }
 

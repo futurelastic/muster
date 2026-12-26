@@ -167,7 +167,9 @@ the same on every machine running one build.
 | `GET` | `…/{id}/composer` | The unsent text in the composer, with the digest `discard` accepts | `read` ⚠️ | yes |
 | `POST` | `…/{id}/input` | Deliver text to the composer | `send` | yes |
 | `POST` | `/v1/machines/{machine}/requests/{request}/input` | Answer a request a session sent, by its id | `send` (a session: only one it received) | yes |
-| `POST` | `/v1/mcp` | The list, send and reply tools for a session, over MCP (loopback only) | a session's own credential | this machine only |
+| `GET` | `/v1/machines/{machine}/requests/{request}/final-message` | What the receiver of a request last wrote, once it stopped without replying | `send` (a session: only one it sent) | yes |
+| `POST` | `/v1/machines/{machine}/requests/{request}/stop` | Tell the machine that sent a request that its receiver stopped (a peer's call) | `send` | — |
+| `POST` | `/v1/mcp` | The list, send, reply and read-answer tools for a session, over MCP (loopback only) | a session's own credential | this machine only |
 | `GET` | `/v1/machines/{machine}/input-audit` | Which principal sent which text (by hash) to which session, and when | `read` | this machine only |
 | `POST` | `…/{id}/respond` | Answer a prompt the session is blocked on | `send` | yes |
 | `POST` | `…/{id}/keys` | Deliver one raw key to the screen (incl. `BTab`: cycles the permission mode) | `keys` ⚠️ | yes |
@@ -734,8 +736,8 @@ definition that names a plugin carries that reason**, whichever part or runtime 
 advises leaving something out, because the session would then start without its plugin.
 **Absent means a build that predates the parts**, and such a build does not refuse a part: it ignores
 the field and starts the session without it. So send a part only where it is declared `true`.
-`opencode` (not in shared mode) declares `commands` and `mcpServers`, and `plugins` on the 1.x line; the
-terminal runtime declares all three `false`.
+`opencode` (not in shared mode) declares `commands`, `mcpServers` and `plugins` on both runtime lines
+(their shape differs by line, docs/install.md); the terminal runtime declares all three `false`.
 
 The terminal runtime, with its record root configured, declares all four yes
 (`respond` lists every kind and `unclassified: true`; `permissionModeChange` is
@@ -1668,7 +1670,8 @@ unrecognised value is a `400`; one the runtime does not list is refused
 `create` alone. On the `opencode` runtime `auto` (#656) asks nothing and is given
 only to a create whose `agentSpec.plugins` names a plugin the machine's operator
 configured, at least one of them with a `tool.execute.before` hook; a create
-without one is refused `unsupported`.
+without one is refused `unsupported`. It is listed only while the runtime is on
+the 1.x line: the 2.x line does not offer `auto` yet (#798).
 
 `201` with the session. Six fields — `env`, `trustCwd`, `consents`, `permissionMode`,
 `mcpConfig`, `settings` — additionally require the `send` grant on top of `create`, because
@@ -1876,8 +1879,13 @@ and model the person picks:
   (`opencode.plugins`, docs/install.md); at most 8, none twice. A plugin has a say over every tool
   call, so a session that names one is started with it loaded or not at all: `400` for a name that is
   not configured, and `501` `unsupported`, saying which and why, for `access` `allow` or `sandboxed`
-  (or a `bypass` `permissionMode`), the 2.x runtime line, a sandbox with a closed network, a file that
-  cannot be read or that the session could replace, or a plugin that did not report it loaded. These
+  (or a `bypass` `permissionMode`), a sandbox with a closed network (the 1.x line only: a 2.x plugin
+  installs nothing), a file that cannot be read or that the session could replace, a 1.x plugin that
+  did not report it loaded, and on 2.x a plugin the runtime does not list `active` by its directory
+  within the readiness budget or lists `failed` (a 1.x-shaped module included), or an inline
+  `OPENCODE_CONFIG_CONTENT` that is not a plain JSON object. On 2.x the session lists each plugin's
+  directory under `plugins`, allows only those with a `plugin.use` policy and names them again in the
+  inline configuration applied after the project's; such a session loads no other plugin. These
   refusals carry **no** `agent-spec-unsupported` reason: do not answer them by dropping the
   definition. A relay to a peer declaring `plugins: false` is refused before anything is sent; for a
   definition that names a plugin the peer is asked for its capabilities on every create, not judged
@@ -2220,6 +2228,31 @@ per machine and never given twice. A held message that carries one stays with
 the session it was sent to: it follows a rename, and ends `ended` if that
 session closes, even when a new one takes its name.
 
+**Being told that the receiver stopped (#718).** When `reply` also says
+`"notice": true`, the sending session need not wait or ask: if the receiver stops
+without replying, one line arrives in it as input, labelled `from muster`:
+
+```
+request #3: session <id> on <machine> stopped: finished
+```
+
+| Last word | The receiving session | The request |
+|---|---|---|
+| `finished` | ended the turn that took the message, and no helper of it still runs | over |
+| `failed` | ended that turn in an error | over |
+| `session closed` | has closed | over |
+| `usage limit` | was refused for a usage limit; `finished` may still follow | open |
+| `waiting for an answer` | is blocked on a prompt a person must answer | open |
+
+- Each is told at most once for a request, also after a restart and across a peer
+  that was away. An accepted reply ends the notices.
+- `noticeReason` says why only `session closed` can be told for this session: its
+  turns cannot be read, on the terminal runtime because this service did not start
+  it with its hooks. `notice` absent: nothing
+  will be told (`expectsReply: false`, a refused message, a peer that predates it).
+- A notice carries none of the receiver's words. They are read with
+  [`GET …/final-message`](#get-v1machinesmachinerequestsrequestfinal-message--what-the-receiver-last-wrote-718).
+
 The session id in the path is at most 512 bytes; a longer one is `400` and
 nothing is recorded.
 
@@ -2461,11 +2494,34 @@ that sent the request, even if it has been renamed; `404` `sender-closed` if it
 has closed, `404` `no-such-request` if this caller has no such request. A session
 credential may only answer a request it received.
 
+### `GET /v1/machines/{machine}/requests/{request}/final-message` — what the receiver last wrote (#718)
+
+For the session that sent the request (`{machine}` is its own machine, `{request}`
+the id in the receipt's `reply`), once the receiver stopped without replying:
+
+```json
+{ "status": "answer", "text": "…", "truncated": true }
+{ "status": "not_finished", "reason": "…" }
+{ "status": "no_answer", "reason": "…" }
+```
+
+The text is the last thing the receiver wrote **in the turn that took the
+message**, copied when that turn ended: at most 16 KiB, `truncated` when it was
+longer, and kept no longer than the request (30 days; the oldest go first when a
+machine keeps many). `no_answer` is a real answer: that turn's words were for
+somebody else's message too, the message only joined a turn that was already
+running, the turn failed, or the receiver did reply. Any other caller is told
+`404` `no-such-request`.
+
+`POST …/requests/{request}/stop`, body `{"reason": "finished"}`, is what the
+receiver's machine calls on the sender's. A client has no use for it.
+
 ### `POST /v1/mcp` — tools for a session (#638)
 
 The Model Context Protocol over streamable HTTP, on loopback only, authenticated
 by a session's own credential. Tools: `list_sessions()`,
-`send_message(session, text, machine?, expectsReply?, turn?)`, `reply(number, text)`.
+`send_message(session, text, machine?, expectsReply?, turn?)`, `reply(number, text)`,
+`read_answer(number, machine?)`.
 An agent answers by number with `reply`; it needs no address. Only a message's
 first line carries the service's number. The full contract, and what each tool
 call is served as, is in [the specification](spec/api-http.md), §3.4.
@@ -2557,8 +2613,10 @@ unchanged: `respond` answers the current tab, with the nonce the same read gave.
   runtime's `[settings] Edit settings.json to update hooks` row is chrome, not
   part of the question. `questionLines` carries the same rows with their line
   breaks (fall back to `question` when absent), and `questionPartial: true` says
-  rows above the capture were cut off — show that the question is partial and
-  offer the raw screen. Neither field is part of `nonce`.
+  the start of the question is not known, so earlier rows may be missing — its
+  top was above the capture, or a dialog with nothing marking where it began
+  kept only its last rows — show that the question is partial and offer the raw
+  screen. Neither field is part of `nonce`.
 - **A permission dialog's auto-deny countdown is a field, not text** (#353). Recent
   runtime versions add an unattended-session row to a tool-permission dialog
   ("will automatically deny this request in 1:13", and in later versions

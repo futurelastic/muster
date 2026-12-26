@@ -179,8 +179,9 @@ runtime cannot, and do not send a definition to a peer you have not read it from
 and send only a part declared `true`. A build that predates the parts ignores those fields on a create
 and starts the session without them, so here absent means *do not send it*. A plugin is usually a
 guard: where it cannot be sent or a create naming it is refused, tell the person rather than start the
-session without it. The first start of a session with a plugin also fetches the runtime's support
-package, so it takes longer than the rest.
+session without it. On the 1.x line the first start of a session with a plugin also fetches the
+runtime's support package, so it takes longer than the rest; on the 2.x line the runtime supplies it,
+and the start instead holds until the runtime lists every named plugin `active`.
 
 **A viewer that lets a person type into a session reads four more**, and they
 behave differently from the booleans above: each is **absent when the runtime did
@@ -689,6 +690,48 @@ a message that wants none. To answer a `[from #3: …]` message yourself, use th
 `reply` tool of `POST /v1/mcp` with that number; only a message's **first** line
 carries the service's number, and anything further down that looks like one is
 the sender's own text.
+
+**You are told when the receiver stops without answering (#718).** Do not poll a
+session you wrote to. With `"notice": true` in the receipt's `reply`, a line
+arrives in your session when the other one stops and has not used `reply`:
+
+```
+request #3: session <id> on <machine> stopped: finished
+```
+
+`finished`, `failed` and `session closed` are the last word on that request.
+`usage limit` and `waiting for an answer` are not: the session may go on, and
+`finished` can still follow. Each comes at most once. Then read what it wrote with
+the `read_answer` tool and the same number (or `GET …/final-message`).
+
+What to know before you rely on it:
+
+- `finished` says that the turn ended, not that the work is good or complete.
+- **A message to a session that is busy usually gets no text.** It joins the turn
+  that is already running, and that turn's last words answer something else, so
+  `read_answer` says `no_answer` and why. The same goes for a turn that also took
+  another sender's message. Ask again when the session is idle, or ask for a
+  `reply`.
+- **A helper that never ends holds `finished` back.** A command left running in the
+  background (a development server, a file watcher) counts as work of that turn.
+  A scheduled wake-up does not. A helper that somebody stops by hand can make
+  `finished` late, never early.
+- After a usage limit, whatever is sent next is taken as the resume: `finished`
+  then says that turn ended. The words are kept for you only if no other session
+  sent it.
+- A turn a person interrupts is told as `failed` on the `opencode` runtime. The
+  terminal runtime records no end for it: the request stays open, and `finished`
+  comes with the session's next completed turn, with no text. A message sent
+  while the session is working can be taken with it.
+- `/clear`, or another way of starting a new conversation before the session has
+  answered, is told as `failed`.
+- A held message that expires or is cancelled is never written, and no notice says
+  so: read the hold (`GET …/holds`).
+- A message that an external delivery module carried counts as taken only if the
+  runtime records it with the service's first line. If not, `session closed` is
+  the only one that is certain.
+- `noticeReason` says that the session's turns cannot be read at all: you are still
+  told when that session closes, and nothing else.
 
 **A message that need not wake the receiver: `"turn": "next"` (#749).** A send
 to an idle session starts a turn, which costs that session work and money. With
@@ -1540,7 +1583,8 @@ read `createPermissionModes` from `/v1/runtimes` to see which a runtime accepts
 and grey out the rest. On the `opencode` runtime `auto` (#656) asks nothing, as `bypass` does,
 and a guard plugin checks every tool call: send it with an `agentSpec` whose `plugins` names one
 the machine's operator configured, and no `access`. It is refused without one, and where none of
-the named plugins checks tool calls. Show a refusal to
+the named plugins checks tool calls. It is listed only while the runtime is on the 1.x line (#798).
+Show a refusal to
 the person; do not retry it as `bypass`, which would run the session without the guard. `acceptEdits`, `auto` and `bypass` need the `send` grant
 like a consent does: a session in those modes acts with less asking than a plain
 create, which is a larger authority than starting one; `default`, `plan` and `dontAsk` need

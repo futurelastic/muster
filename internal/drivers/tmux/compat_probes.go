@@ -217,6 +217,8 @@ type compatDraft struct {
 type compatEvidence struct {
 	// hookRole is what the stand-in model endpoint was sent (#749).
 	hookRole compatHookRole
+	// stopTasks is what the candidate told a Stop hook of its helpers (#718).
+	stopTasks compatStopTasks
 	// a, b, c, u and i are the five boot sessions; i is the one that meets the
 	// external-imports dialog (#212).
 	a, b, c, u, i compatBoot

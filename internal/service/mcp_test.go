@@ -59,6 +59,10 @@ type chatDriver struct {
 	// turns makes the driver take messages that wait for a next turn
 	// (waiting_test.go); nil is a runtime that cannot.
 	turns *turnBox
+
+	// facts is what the turns of its sessions say (stops_flow_test.go); nil is a
+	// runtime that keeps none.
+	facts *stopFacts
 }
 
 func (d *chatDriver) setPartial(partial bool, unlisted string) {
@@ -167,9 +171,11 @@ func (d *chatDriver) drop(id string) {
 }
 
 type chatMachine struct {
-	name   fleet.MachineId
-	dir    string
-	d      *chatDriver
+	name fleet.MachineId
+	dir  string
+	d    *chatDriver
+	// d2 is a second runtime on the same machine, for a test that needs one.
+	d2     *chatDriver
 	cfg    Config
 	srv    *httptest.Server
 	mux    atomic.Pointer[timedMux]
@@ -219,6 +225,12 @@ func (m *chatMachine) start(t *testing.T) {
 	if err := svc.RegisterLocalDriver("fake", m.d); err != nil {
 		t.Fatal(err)
 	}
+	if m.d2 != nil {
+		if err := svc.RegisterLocalDriver("fake2", m.d2); err != nil {
+			t.Fatal(err)
+		}
+	}
+	svc.stops.least, svc.stops.most = 2*time.Millisecond, 20*time.Millisecond
 	opts := []remote.Option{remote.WithSelf(m.name)}
 	if m.signer != nil {
 		opts = append(opts, remote.WithSigner(m.signer))
@@ -231,6 +243,7 @@ func (m *chatMachine) start(t *testing.T) {
 	if !m.holdsLater {
 		svc.StartHolds()
 	}
+	svc.StartStops()
 	m.svc, m.store = svc, store
 	m.mux.Store(buildMux(svc, m.cfg))
 	t.Cleanup(func() { _ = svc.Close() })
@@ -283,8 +296,13 @@ func chatPair(t *testing.T, signed bool, edit ...func(one, two *Config)) (*chatM
 // token.
 func (m *chatMachine) join(t *testing.T, id string) string {
 	t.Helper()
-	m.d.put(id)
-	p, err := m.store.Mint("fake")
+	return m.joinOn(t, "fake", m.d, id)
+}
+
+func (m *chatMachine) joinOn(t *testing.T, runtime fleet.RuntimeId, d *chatDriver, id string) string {
+	t.Helper()
+	d.put(id)
+	p, err := m.store.Mint(runtime)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -358,6 +376,10 @@ type toolAnswer struct {
 	Complete bool                `json:"complete"`
 	Failed   []mcpFailedSource   `json:"failed"`
 	You      mcpSelf             `json:"you"`
+	// What read_answer says.
+	Status    fleet.FinalMessageStatus `json:"status"`
+	Text      string                   `json:"text"`
+	Truncated bool                     `json:"truncated"`
 }
 
 func (m *chatMachine) tool(t *testing.T, token, name string, args map[string]any) toolAnswer {
@@ -417,7 +439,7 @@ func TestMCP_ListsAndSendsLocallyAndToAPeer(t *testing.T) {
 	for _, tool := range out["result"].(map[string]any)["tools"].([]any) {
 		names = append(names, tool.(map[string]any)["name"].(string))
 	}
-	if strings.Join(names, ",") != "list_sessions,send_message,reply" {
+	if strings.Join(names, ",") != "list_sessions,send_message,reply,read_answer" {
 		t.Fatalf("tools = %v", names)
 	}
 

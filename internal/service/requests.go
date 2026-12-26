@@ -55,9 +55,19 @@ type outboundRequest struct {
 	Number int `json:"number,omitempty"`
 	// Confirmed is set once an attempt was submitted, queued or delivered. Until
 	// then a repeat of the same text is the same request.
-	Confirmed  bool       `json:"confirmed,omitempty"`
+	Confirmed bool `json:"confirmed,omitempty"`
+	// Notified holds the stop reasons this session was told for the request
+	// (muster #718). The receiving machine repeats a notice until it hears that it
+	// arrived, so this is what makes each reason reach the session once.
+	Notified   []string   `json:"notified,omitempty"`
 	CreatedAt  time.Time  `json:"createdAt"`
 	AnsweredAt *time.Time `json:"answeredAt,omitempty"`
+}
+
+// closed reports whether the request is over: answered, or its session stopped for
+// good (muster #718). A late reply still reaches the sender.
+func (r *outboundRequest) closed() bool {
+	return r.AnsweredAt != nil || slices.ContainsFunc(r.Notified, stopReasonFinal)
 }
 
 // inboundRequest is a request as the receiving session's machine keeps it.
@@ -176,8 +186,8 @@ func trimmed[T any](list []*T, added *T, handle string, handleOf func(*T) string
 }
 
 // open returns the request this send belongs to. A repeat reuses the request of
-// an earlier attempt that is neither confirmed nor answered: same sending
-// session, same target, same text. Otherwise a new one is recorded when create is
+// an earlier attempt that is neither confirmed nor closed: same sending session,
+// same target, same text. Otherwise a new one is recorded when create is
 // set. The record is on disk before this returns, because it must exist before
 // the message can reach anyone.
 func (rs *requestStore) open(handle string, machine fleet.MachineId, session, sha string, create bool) (outboundRequest, bool, error) {
@@ -186,7 +196,7 @@ func (rs *requestStore) open(handle string, machine fleet.MachineId, session, sh
 	rs.expireLocked()
 	for _, r := range rs.out {
 		if r.Handle == handle && r.Machine == machine && r.Session == session && r.SHA256 == sha &&
-			!r.Confirmed && r.AnsweredAt == nil {
+			!r.Confirmed && !r.closed() {
 			return *r, true, nil
 		}
 	}
@@ -202,7 +212,7 @@ func (rs *requestStore) open(handle string, machine fleet.MachineId, session, sh
 	rs.out = trimmed(append(rs.out, r), r, handle,
 		func(o *outboundRequest) string { return o.Handle },
 		func(*outboundRequest) bool { return true }, // all the sending session's own
-		func(o *outboundRequest) bool { return o.AnsweredAt != nil })
+		(*outboundRequest).closed)
 	if err := rs.saveLocked(); err != nil {
 		rs.out = before
 		return outboundRequest{}, false, err
@@ -228,6 +238,56 @@ func (rs *requestStore) outbound(id string) (outboundRequest, bool) {
 		return *r, true
 	}
 	return outboundRequest{}, false
+}
+
+// sentAs returns the requests a session sent whose receivers answer by number, on
+// machine when that is set. Each machine counts its own, so two can give the same
+// number.
+func (rs *requestStore) sentAs(handle string, number int, machine fleet.MachineId) []outboundRequest {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	rs.expireLocked()
+	var out []outboundRequest
+	for _, r := range rs.out {
+		if r.Handle == handle && r.Number == number && number > 0 && (machine == "" || r.Machine == machine) {
+			out = append(out, *r)
+		}
+	}
+	return out
+}
+
+// inboundState reports whether a request is still on record here, for whichever
+// session, and whether it was answered.
+func (rs *requestStore) inboundState(origin fleet.MachineId, request string) (answered, known bool) {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	rs.expireLocked()
+	for _, r := range rs.in {
+		if r.Origin == origin && r.Request == request {
+			known, answered = true, answered || r.AnsweredAt != nil
+		}
+	}
+	return answered, known
+}
+
+// ownNumbers returns the numbers of every message the sender of (origin, request)
+// has in the session that got it, number always among them. A peer's request does
+// not say which of its sessions sent it, so there it is number alone.
+func (rs *requestStore) ownNumbers(origin fleet.MachineId, request string, number int) []int {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	numbers := []int{number}
+	for _, base := range rs.in {
+		if base.Origin != origin || base.Request != request || base.Sender == "" {
+			continue
+		}
+		for _, r := range rs.in {
+			if r.Handle == base.Handle && r.Origin == origin && r.Sender == base.Sender && !slices.Contains(numbers, r.Number) {
+				numbers = append(numbers, r.Number)
+			}
+		}
+	}
+	return numbers
 }
 
 func (rs *requestStore) setNumber(id string, number int) {
@@ -256,6 +316,37 @@ func (rs *requestStore) answeredOutbound(id string) {
 	if r := rs.outboundLocked(id); r != nil && r.AnsweredAt == nil {
 		now := rs.now()
 		r.AnsweredAt = &now
+		rs.persistLocked()
+	}
+}
+
+// noteNotified records that a reason was handled for id, and reports whether it
+// was newly recorded. It is written before the notice is delivered, so a crash
+// between the write and the delivery does not deliver it twice.
+func (rs *requestStore) noteNotified(id, reason string) bool {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	r := rs.outboundLocked(id)
+	if r == nil || slices.Contains(r.Notified, reason) {
+		return false
+	}
+	r.Notified = append(slices.Clone(r.Notified), reason)
+	rs.persistLocked()
+	return true
+}
+
+// clearNotified undoes noteNotified when the delivery it guarded was refused,
+// so the retry delivers again.
+func (rs *requestStore) clearNotified(id, reason string) {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	r := rs.outboundLocked(id)
+	if r == nil {
+		return
+	}
+	kept := slices.DeleteFunc(slices.Clone(r.Notified), func(x string) bool { return x == reason })
+	if len(kept) != len(r.Notified) {
+		r.Notified = kept
 		rs.persistLocked()
 	}
 }

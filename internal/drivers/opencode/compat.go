@@ -543,7 +543,7 @@ func (h *compatHarness) writePluginSessionConfig(policy providerPolicy) error {
 			return err
 		}
 	}
-	urls, _, err := writePlugins(dir, dir, []startPlugin{{name: "probe", ext: ".js", data: []byte(compatPluginSource)}})
+	urls, _, err := writePlugins(dir, dir, []startPlugin{{name: "probe", ext: ".js", data: []byte(compatPluginSource)}}, wire1)
 	if err != nil {
 		return err
 	}
