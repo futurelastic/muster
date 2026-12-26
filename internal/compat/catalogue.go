@@ -95,7 +95,7 @@ var catalogue = []Spec{
 		ID:       "F-STOPTASKS",
 		Gate:     GateMust,
 		Asserts:  "A Stop hook is told, in `background_tasks`, of a background command and of a sub-agent that still run when a turn ends, and of none once both have ended: how a session that waits for an answer is told that the other one is finished, and not before (#718). A runtime that leaves a running helper out would have it told too early. The candidate is run once in print mode against a stand-in model endpoint on loopback, with a home directory of its own, so no account is used.",
-		ReliedOn: []string{"internal/nextturn/hook.go#TasksRunning", "internal/drivers/tmux/stops.go#StopPoll"},
+		ReliedOn: []string{"internal/nextturn/hook.go#HookInput", "internal/drivers/tmux/stops.go#stopReading"},
 	},
 	{
 		ID:       "F-PERM",
