@@ -10,7 +10,5 @@ func init() {
 			message: "record entries are [assistant], want [user assistant]"},
 		knownFailure{runtime: "terminal", name: "echo_late", issue: 811,
 			message: "record entries are [assistant user], want [user assistant]"},
-		knownFailure{runtime: "terminal", name: "echo_twice", issue: 811,
-			message: "record entries are [user user assistant], want [user assistant]"},
 	)
 }

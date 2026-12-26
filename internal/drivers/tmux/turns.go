@@ -96,7 +96,7 @@ func (d *Driver) Turns(ctx context.Context, req fleet.Request, ref fleet.Session
 	if err != nil {
 		return fleet.TurnsPage{}, err
 	}
-	page, err := readTurns(src.path, q.Since, limit)
+	page, err := readTurnsIdx(src.path, q.Since, limit, ref.ID, d.recIndex)
 	if err != nil {
 		return page, err
 	}
@@ -159,7 +159,14 @@ func (d *Driver) sessionRecordSource(ctx context.Context, req fleet.Request, ref
 // reading — the part that holds the boundary — is testable without a
 // multiplexer.
 func readTurns(path, since string, limit int) (fleet.TurnsPage, error) {
-	turns, next, err := readOffsetEntries(path, since, turnsCursorVersion, limit, assistantTurn)
+	return readTurnsIdx(path, since, limit, "", nil)
+}
+
+// readTurnsIdx is readTurns with the conversation's record index (muster #851):
+// session names it and ix, when non-nil, answers which uuids occurred before the
+// read's window without scanning the file back.
+func readTurnsIdx(path, since string, limit int, session string, ix *recIndexStore) (fleet.TurnsPage, error) {
+	turns, next, err := readOffsetEntries(path, since, turnsCursorVersion, limit, assistantTurn, assistantIDsBefore, session, ix)
 	if err != nil {
 		return fleet.TurnsPage{}, err
 	}
@@ -169,15 +176,29 @@ func readTurns(path, since string, limit int) (fleet.TurnsPage, error) {
 	return fleet.TurnsPage{Turns: turns, Next: next}, nil
 }
 
+// assistantIDsBefore reports which of ids are the uuid of an assistant turn
+// recorded before `before` (muster #851): a repeated row whose first copy was
+// already served is not served again.
+func assistantIDsBefore(f *os.File, before int64, ids []string) (map[string]bool, error) {
+	return lineIDsBefore(f, before, ids, func(line []byte) string {
+		_, _, _, _, id, ok := assistantEntry(line)
+		if !ok {
+			return ""
+		}
+		return id
+	})
+}
+
 // assistantTurn is assistantEntry reduced to the wire type of turns: no role,
 // no kind, no model — Turn's boundary (docs/adr/258-assistant-turns-read.md) is
-// the whole of its shape.
-func assistantTurn(line []byte) (fleet.Turn, bool) {
-	at, text, _, truncated, ok := assistantEntry(line)
+// the whole of its shape. The second result is the line's uuid, which one turn
+// is keyed by (muster #851).
+func assistantTurn(line []byte) (fleet.Turn, string, bool) {
+	at, text, _, truncated, id, ok := assistantEntry(line)
 	if !ok {
-		return fleet.Turn{}, false
+		return fleet.Turn{}, "", false
 	}
-	return fleet.Turn{At: at, Text: text, Truncated: truncated}, true
+	return fleet.Turn{At: at, Text: text, Truncated: truncated}, id, true
 }
 
 // readOffsetEntries answers one query against one append-only record file for any
@@ -189,7 +210,7 @@ func assistantTurn(line []byte) (fleet.Turn, bool) {
 //
 // cursorVersion names the cursor shape: a cursor issued for another route has
 // another version and is refused as not a cursor this route issued.
-func readOffsetEntries[T any](path, since, cursorVersion string, limit int, keep func([]byte) (T, bool)) (entries []T, next string, err error) {
+func readOffsetEntries[T any](path, since, cursorVersion string, limit int, keep func([]byte) (T, string, bool), before func(*os.File, int64, []string) (map[string]bool, error), session string, ix *recIndexStore) (entries []T, next string, err error) {
 	conv := strings.TrimSuffix(filepath.Base(path), ".jsonl")
 
 	f, err := os.Open(path)
@@ -202,6 +223,23 @@ func readOffsetEntries[T any](path, since, cursorVersion string, limit int, keep
 		return nil, "", fmt.Errorf("%w: %v", fleet.ErrNoTurnRecord, err)
 	}
 	size := info.Size()
+	refresh := func() {}
+	if ix != nil && session != "" {
+		lookup := before
+		refreshed := false
+		refresh = func() {
+			if !refreshed {
+				refreshed = true
+				ix.refresh(session, path, f, size)
+			}
+		}
+		before = func(f *os.File, off int64, ids []string) (map[string]bool, error) {
+			if prior, ok := ix.idsBefore(session, path, off, ids); ok {
+				return prior, nil
+			}
+			return lookup(f, off, ids)
+		}
+	}
 
 	if since != "" {
 		off, err := readOffsetCursor(since, cursorVersion, conv)
@@ -217,7 +255,14 @@ func readOffsetEntries[T any](path, since, cursorVersion string, limit int, keep
 		if size-off > turnsScanMax {
 			to = off + turnsScanMax
 		}
-		found, consumed, err := scanEntries(f, off, to, limit, keep)
+		found, keys, consumed, err := scanEntries(f, off, to, limit, keep)
+		if err != nil {
+			return nil, "", err
+		}
+		if len(found) > 0 {
+			refresh()
+		}
+		found, err = dropSeenBefore(f, off, found, keys, before)
 		if err != nil {
 			return nil, "", err
 		}
@@ -236,7 +281,14 @@ func readOffsetEntries[T any](path, since, cursorVersion string, limit int, keep
 		if err != nil {
 			return nil, "", err
 		}
-		found, consumed, err := scanEntries(f, start, size, 0, keep)
+		found, keys, consumed, err := scanEntries(f, start, size, 0, keep)
+		if err != nil {
+			return nil, "", err
+		}
+		if len(found) > 0 {
+			refresh()
+		}
+		found, err = dropSeenBefore(f, start, found, keys, before)
 		if err != nil {
 			return nil, "", err
 		}
@@ -253,35 +305,82 @@ func readOffsetEntries[T any](path, since, cursorVersion string, limit int, keep
 	}
 }
 
+// dropSeenBefore drops the entries whose key already occurred before the window
+// began (muster #851): one key is one message, placed at its first copy, so a
+// later copy beyond the window is either already sent (a cursor read) or left to
+// the page that holds the first copy (a tail read, which widens when short).
+func dropSeenBefore[T any](f *os.File, from int64, found []T, keys []string, before func(*os.File, int64, []string) (map[string]bool, error)) ([]T, error) {
+	if from <= 0 || len(found) == 0 {
+		return found, nil
+	}
+	var ids []string
+	seen := map[string]bool{}
+	for _, key := range keys {
+		if key != "" && !seen[key] {
+			seen[key] = true
+			ids = append(ids, key)
+		}
+	}
+	if len(ids) == 0 {
+		return found, nil
+	}
+	prior, err := before(f, from, ids)
+	if err != nil {
+		return nil, err
+	}
+	if len(prior) == 0 {
+		return found, nil
+	}
+	out := make([]T, 0, len(found))
+	for i, entry := range found {
+		if keys[i] != "" && prior[keys[i]] {
+			continue
+		}
+		out = append(out, entry)
+	}
+	return out, nil
+}
+
 // scanEntries reads whole lines from [from, to) and returns the entries keep
-// admits. consumed is the offset just past the last line it finished with: a
-// final line with no newline yet is the runtime mid-append and is left for the
-// next read, never half-parsed. When max > 0 it stops after that many entries
-// and consumed is the end of the last one, so the next page resumes exactly
-// after it.
-func scanEntries[T any](f *os.File, from, to int64, max int, keep func([]byte) (T, bool)) (found []T, consumed int64, err error) {
+// admits and the key each is deduplicated by (empty for none). One key met twice
+// is one entry, in the place of its first copy, with the content of the last
+// (muster #851). consumed is the offset just past the last line it finished
+// with: a final line with no newline yet is the runtime mid-append and is left
+// for the next read, never half-parsed. When max > 0 it stops after that many
+// entries and consumed is the end of the last one, so the next page resumes
+// exactly after it.
+func scanEntries[T any](f *os.File, from, to int64, max int, keep func([]byte) (T, string, bool)) (found []T, keys []string, consumed int64, err error) {
 	consumed = from
 	if to <= from {
-		return nil, consumed, nil
+		return nil, nil, consumed, nil
 	}
 	r := bufio.NewReaderSize(io.NewSectionReader(f, from, to-from), 64<<10)
 	pos := from
+	seen := map[string]int{}
 	for {
 		line, n, complete, rerr := readBoundedLine(r, recordLineLimit)
 		if !complete {
 			// EOF with no terminating newline (or a read error): not consumed.
 			if rerr != nil && !errors.Is(rerr, io.EOF) {
-				return found, consumed, rerr
+				return found, keys, consumed, rerr
 			}
-			return found, consumed, nil
+			return found, keys, consumed, nil
 		}
 		pos += int64(n)
 		consumed = pos
 		if line != nil {
-			if entry, ok := keep(line); ok {
+			if entry, key, ok := keep(line); ok {
+				if key != "" {
+					if j, dup := seen[key]; dup {
+						found[j] = entry
+						continue
+					}
+					seen[key] = len(found)
+				}
 				found = append(found, entry)
+				keys = append(keys, key)
 				if max > 0 && len(found) >= max {
-					return found, consumed, nil
+					return found, keys, consumed, nil
 				}
 			}
 		}
@@ -356,7 +455,7 @@ func alignToLine(f *os.File, start int64) (int64, error) {
 // assistantTurnText is the turns allow-list's text: assistantEntry without the
 // model. Kept as the name the turns tests and the boundary comments use.
 func assistantTurnText(line []byte) (at time.Time, text string, truncated, ok bool) {
-	at, text, _, truncated, ok = assistantEntry(line)
+	at, text, _, truncated, _, ok = assistantEntry(line)
 	return at, text, truncated, ok
 }
 
@@ -365,13 +464,14 @@ func assistantTurnText(line []byte) (at time.Time, text string, truncated, ok bo
 // blocks. It serves turns (docs/adr/258-assistant-turns-read.md) and the
 // assistant half of record (docs/adr/441-…) from one predicate, so the two
 // cannot disagree about what the agent said.
-func assistantEntry(line []byte) (at time.Time, text, model string, truncated, ok bool) {
+func assistantEntry(line []byte) (at time.Time, text, model string, truncated bool, id string, ok bool) {
 	var e struct {
-		Type              string `json:"type"`
-		Timestamp         string `json:"timestamp"`
-		IsSidechain       bool   `json:"isSidechain"`
-		IsMeta            bool   `json:"isMeta"`
-		IsAPIErrorMessage bool   `json:"isApiErrorMessage"`
+		Type              string          `json:"type"`
+		Timestamp         string          `json:"timestamp"`
+		IsSidechain       bool            `json:"isSidechain"`
+		IsMeta            bool            `json:"isMeta"`
+		IsAPIErrorMessage bool            `json:"isApiErrorMessage"`
+		UUID              json.RawMessage `json:"uuid"`
 		Message           struct {
 			Role    string          `json:"role"`
 			Model   string          `json:"model"`
@@ -379,21 +479,21 @@ func assistantEntry(line []byte) (at time.Time, text, model string, truncated, o
 		} `json:"message"`
 	}
 	if err := json.Unmarshal(line, &e); err != nil {
-		return time.Time{}, "", "", false, false
+		return time.Time{}, "", "", false, "", false
 	}
 	if e.Type != "assistant" || e.Message.Role != "assistant" {
-		return time.Time{}, "", "", false, false
+		return time.Time{}, "", "", false, "", false
 	}
 	// A sub-agent's entries share the file's shape and are not this session's
 	// agent speaking; the runtime's synthetic notices (an API error, a
 	// placeholder) carry the model name "<synthetic>" and are the runtime
 	// speaking. Neither is in the ruling.
 	if e.IsSidechain || e.IsMeta || e.IsAPIErrorMessage || e.Message.Model == "" || e.Message.Model == "<synthetic>" {
-		return time.Time{}, "", "", false, false
+		return time.Time{}, "", "", false, "", false
 	}
 	ts, err := time.Parse(time.RFC3339Nano, e.Timestamp)
 	if err != nil {
-		return time.Time{}, "", "", false, false
+		return time.Time{}, "", "", false, "", false
 	}
 	var blocks []struct {
 		Type string `json:"type"`
@@ -402,7 +502,7 @@ func assistantEntry(line []byte) (at time.Time, text, model string, truncated, o
 	if err := json.Unmarshal(e.Message.Content, &blocks); err != nil {
 		// A plain-string content, or any shape not a list of blocks, is not
 		// something this reader has verified as agent text.
-		return time.Time{}, "", "", false, false
+		return time.Time{}, "", "", false, "", false
 	}
 	var parts []string
 	for _, b := range blocks {
@@ -411,10 +511,10 @@ func assistantEntry(line []byte) (at time.Time, text, model string, truncated, o
 		}
 	}
 	if len(parts) == 0 {
-		return time.Time{}, "", "", false, false
+		return time.Time{}, "", "", false, "", false
 	}
 	text, truncated = capText(strings.Join(parts, "\n\n"), fleet.MaxTurnTextBytes)
-	return ts.UTC(), text, e.Message.Model, truncated, true
+	return ts.UTC(), text, e.Message.Model, truncated, rawString(e.UUID), true
 }
 
 // capText cuts s to at most max bytes on a rune boundary and says whether it cut.

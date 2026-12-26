@@ -51,6 +51,248 @@ func recordTexts(p fleet.RecordPage) []string {
 	return out
 }
 
+// withID puts a line's uuid on an encoded transcript line (muster #851).
+func withID(t *testing.T, line, id string) string {
+	t.Helper()
+	var m map[string]any
+	if err := json.Unmarshal([]byte(line), &m); err != nil {
+		t.Fatal(err)
+	}
+	m["uuid"] = id
+	return jsonLine(t, m)
+}
+
+// appendLines adds lines to the end of an existing record file.
+func appendLines(t *testing.T, path string, lines ...string) {
+	t.Helper()
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(strings.Join(lines, "\n") + "\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// One uuid is one message (muster #851): a row written twice under the same
+// uuid reads as one entry, in the place of the first copy with the content of
+// the last; rows without a uuid and equal texts under two ids stay as they are.
+func TestReadRecord_OneUUIDIsOneMessage(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		lines []string
+		want  []string
+	}{
+		{"a row written twice",
+			[]string{
+				withID(t, user(t, 1, "hello", nil), "u1"),
+				withID(t, user(t, 1, "hello", nil), "u1"),
+				assistant(t, 2, textBlock("reply")),
+			},
+			[]string{"user:hello", "assistant:reply"}},
+		{"last copy's content at the first copy's place",
+			[]string{
+				withID(t, user(t, 1, "first", nil), "u1"),
+				assistant(t, 2, textBlock("middle")),
+				withID(t, user(t, 3, "last", nil), "u1"),
+			},
+			[]string{"user:last", "assistant:middle"}},
+		{"a repeated assistant row",
+			[]string{
+				withID(t, assistant(t, 1, textBlock("reply")), "a1"),
+				withID(t, assistant(t, 1, textBlock("reply")), "a1"),
+			},
+			[]string{"assistant:reply"}},
+		{"equal texts under two ids",
+			[]string{
+				withID(t, user(t, 1, "same", nil), "u1"),
+				withID(t, user(t, 2, "same", nil), "u2"),
+			},
+			[]string{"user:same", "user:same"}},
+		{"rows without a uuid",
+			[]string{user(t, 1, "plain", nil), user(t, 2, "plain", nil)},
+			[]string{"user:plain", "user:plain"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			page, err := readRecord(writeTurnsRecord(t, tc.lines...), "", 50)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := recordTexts(page)
+			want := tc.want
+			if strings.Join(got, "|") != strings.Join(want, "|") {
+				t.Fatalf("messages = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+// padBeyondLookback is a transcript row no reader admits and longer than
+// recordIDLookback, so a copy placed after it lies outside the plain look-back
+// (muster #851).
+func padBeyondLookback(t *testing.T) string {
+	t.Helper()
+	return jsonLine(t, map[string]any{
+		"type": "attachment", "timestamp": tsAt(1),
+		"attachment": map[string]any{"type": "hook", "text": strings.Repeat("p", recordIDLookback+1024)},
+	})
+}
+
+// A since read that starts between the two copies of a row does not serve the
+// message again (muster #851), including through the index when the first copy
+// lies beyond the plain look-back.
+func TestReadRecord_RepeatedRowAfterTheCursorIsNotServedAgain(t *testing.T) {
+	copyLine := withID(t, user(t, 1, "hello there", nil), "u1")
+	for _, tc := range []struct {
+		name string
+		ix   bool
+		pad  bool
+	}{
+		{"plain", false, false},
+		{"indexed, first copy beyond the plain look-back", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := mustUTC("2026-10-04T10:59:00.000Z")
+			var ix *recIndexStore
+			if tc.ix {
+				ix = newIndexStore(t)
+			}
+			lines := []string{copyLine}
+			if tc.pad {
+				lines = append(lines, padBeyondLookback(t))
+			}
+			p := writeTurnsRecord(t, lines...)
+			read := func(since string) fleet.RecordPage {
+				t.Helper()
+				page, err := readRecordAtIdx(p, since, 10, now, "conv-1", ix)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return page
+			}
+			first := read("")
+			if got := recordTexts(first); strings.Join(got, "|") != "user:hello there" {
+				t.Fatalf("first page = %q", got)
+			}
+			appendLines(t, p, copyLine)
+			repeat := read(first.Next)
+			if got := recordTexts(repeat); len(got) != 0 {
+				t.Fatalf("a poll after a repeat sent %q, want nothing", got)
+			}
+			appendLines(t, p, copyLine, assistant(t, 2, textBlock("reply one")))
+			next := read(repeat.Next)
+			if got := recordTexts(next); strings.Join(got, "|") != "assistant:reply one" {
+				t.Fatalf("after the repeats = %q, want [assistant:reply one]", got)
+			}
+		})
+	}
+}
+
+// A tool result folded into a repeated call row beyond the cursor is not lost
+// with the call: only the repeated call is dropped, and the result completes the
+// first copy (muster #851).
+func TestReadRecord_RepeatedCallWithNewResultCompletesIt(t *testing.T) {
+	callLine := withID(t, toolUse(t, 1, "t1", "Bash", map[string]any{"command": "make"}), "c1")
+	resultLine := withID(t, toolResult(t, 2, "t1", "built", false), "r1")
+	p := writeTurnsRecord(t, callLine)
+	first, err := readRecord(p, "", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(first.Messages) != 1 || first.Messages[0].Tool == nil || first.Messages[0].Tool.Status != fleet.RecordToolRunning {
+		t.Fatalf("first page = %s, want one running call", recs(first))
+	}
+	appendLines(t, p, callLine, resultLine)
+	next, err := readRecord(p, first.Next, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(next.Messages) != 1 {
+		t.Fatalf("after repeated call and result: %s, want one completed call", recs(next))
+	}
+	m := next.Messages[0]
+	if m.Kind != fleet.RecordKindTool || m.Tool == nil || m.Tool.ID != "t1" ||
+		m.Tool.Status != fleet.RecordToolCompleted || m.Tool.Result != "built" {
+		t.Fatalf("after repeated call and result: %+v, want t1 completed with the result", m)
+	}
+}
+
+// A repeated row that holds text where the first copy held a tool call keeps the
+// call (muster #851): the text does not replace it, so a later result still
+// completes the call.
+func TestReadRecord_TextRepeatDoesNotReplaceAToolCall(t *testing.T) {
+	p := writeTurnsRecord(t,
+		withID(t, toolUse(t, 1, "t1", "Bash", map[string]any{"command": "make"}), "u1"),
+		withID(t, user(t, 1, "text under the same uuid", nil), "u1"),
+		toolResult(t, 2, "t1", "built", false),
+	)
+	page, err := readRecord(p, "", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Messages) != 1 || page.Messages[0].Tool == nil || page.Messages[0].Tool.ID != "t1" ||
+		page.Messages[0].Tool.Status != fleet.RecordToolCompleted || page.Messages[0].Tool.Result != "built" {
+		t.Fatalf("messages = %+v, want the one completed call", page.Messages)
+	}
+}
+
+// Reading a record with a repeated row backward in pages shows the message once
+// at every page size (muster #851), including through the index when the first
+// copy lies beyond the plain look-back.
+func TestReadRecordBefore_RepeatedRowShownOnceAtEveryLimit(t *testing.T) {
+	copyLine := withID(t, user(t, 1, "hello", nil), "u1")
+	for _, tc := range []struct {
+		name string
+		ix   bool
+		pad  bool
+	}{
+		{"plain", false, false},
+		{"indexed, first copy beyond the plain look-back", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lines := []string{copyLine, copyLine, assistant(t, 2, textBlock("reply"))}
+			if tc.pad {
+				lines = []string{copyLine, padBeyondLookback(t), copyLine, assistant(t, 2, textBlock("reply"))}
+			}
+			p := writeTurnsRecord(t, lines...)
+			var ix *recIndexStore
+			if tc.ix {
+				ix = newIndexStore(t)
+			}
+			now := mustUTC(tsAt(60))
+			for limit := 1; limit <= 3; limit++ {
+				var pages []fleet.RecordPage
+				pg, err := readRecordAtIdx(p, "", limit, now, "conv-1", ix)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for n := 0; ; n++ {
+					if n > 10 {
+						t.Fatalf("limit %d: backward paging does not end", limit)
+					}
+					pages = append(pages, pg)
+					if pg.HasOlder == nil || !*pg.HasOlder {
+						break
+					}
+					if pg, err = readRecordBeforeIdx(p, pg.Prev, limit, "conv-1", ix); err != nil {
+						t.Fatalf("limit %d: %v", limit, err)
+					}
+				}
+				var got []string
+				for i := len(pages) - 1; i >= 0; i-- {
+					got = append(got, recordTexts(pages[i])...)
+				}
+				if want := []string{"user:hello", "assistant:reply"}; strings.Join(got, "|") != strings.Join(want, "|") {
+					t.Fatalf("limit %d: read backward = %q, want %q", limit, got, want)
+				}
+			}
+		})
+	}
+}
+
 // The first oracle: a record holding every category the ruling still keeps out,
 // in the runtime's own shapes, returns the text of the conversation in both
 // directions and not one marker of anything else. (What #442 admits, a tool call

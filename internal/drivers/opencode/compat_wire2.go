@@ -51,6 +51,12 @@ type wire2Compat struct {
 	// launchEnv is the environment the server is given, less the stub's address.
 	token     string
 	launchEnv []string
+	// pluginJSON is the opencode.json written for a 2.x session that names a
+	// plugin, pluginDirs what it lists and pluginInline the value merged into
+	// OPENCODE_CONFIG_CONTENT. All are O-SESSIONCONFIG's (muster #781).
+	pluginJSON   []byte
+	pluginDirs   []string
+	pluginInline string
 	// asked is true once a permission ask was listed; timedOut when the turn
 	// did not finish within the budget; stopped when the check interrupted it
 	// because its ask could not be read or answered.
@@ -130,6 +136,45 @@ func (h *compatHarness) writeWire2Config(instructions string) {
 	}
 	h.serveArgs = buildServeCmdFor(wire2, "opencode", h.dir, 1234, wire2Username, "secret", nil, nil).Args
 	h.two.launchEnv = wire2CompatEnv(h.dir, h.getenv, "")
+	if err := h.writeWire2PluginConfig(policy); err != nil {
+		h.configErr = err
+	}
+}
+
+// compatPluginSource2x is the plugin of the 2.x check's plugin session: the least
+// a 2.x plugin may be. Nothing loads it; the check reads what is written.
+const compatPluginSource2x = "export default { id: \"probe\", setup: async () => {} }\n"
+
+// writeWire2PluginConfig writes, through the driver's own writers, what a 2.x
+// session that names a plugin gets (muster #781): one directory per plugin under
+// `plugins`, a `plugin.use` policy that denies every plugin then allows that
+// directory, and the same directory merged into OPENCODE_CONFIG_CONTENT. It goes
+// in a directory of its own, so the configuration the running server reads is not
+// changed.
+func (h *compatHarness) writeWire2PluginConfig(policy providerPolicy) error {
+	dir := filepath.Join(h.dir, "with-plugin")
+	for _, sub := range sessionSubdirs() {
+		if err := os.MkdirAll(filepath.Join(dir, sub), 0o700); err != nil {
+			return err
+		}
+	}
+	dirs, _, err := writePlugins(dir, dir, []startPlugin{{name: "probe", ext: ".js", data: []byte(compatPluginSource2x)}}, wire2)
+	if err != nil {
+		return err
+	}
+	if err := writeSessionConfig(dir, false, nil, policy, nil, nil, withPluginDirs(dirs)); err != nil {
+		return err
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, permissionConfigRel))
+	if err != nil {
+		return err
+	}
+	inline, err := mergeInlinePluginDirs("", dirs)
+	if err != nil {
+		return err
+	}
+	h.two.pluginJSON, h.two.pluginDirs, h.two.pluginInline = raw, dirs, inline
+	return nil
 }
 
 // addWire2Server starts the check's model and then the candidate, as the driver
@@ -921,9 +966,9 @@ func (h *compatHarness) judgeWire2Events() compat.Verdict {
 
 // judgeWire2Launch is the 2.x half of O-SESSIONCONFIG: what differs from 1.x in
 // what is written and how the server is started. There is no --pure; a project's
-// configuration is kept out by environment instead. A session that names a
-// plugin is refused on this line (muster #781), so there is nothing to check for
-// one.
+// configuration is kept out by environment instead. A session that names a plugin
+// is offered on this line too (muster #781), so what is written for one is
+// checked as judgePluginConfig does on 1.x.
 func (h *compatHarness) judgeWire2Launch() compat.Verdict {
 	if h.two.token == "" || !strings.Contains(string(h.configJSON), wire2MarkerPattern(h.two.token)) {
 		return compat.Failed("the written session configuration carries no readiness marker rule")
@@ -939,7 +984,50 @@ func (h *compatHarness) judgeWire2Launch() compat.Verdict {
 	if !containsArg(h.two.launchEnv, envKey(disableProjectConfigEnv)+"=1") {
 		return compat.Failed("a pre-approved session's environment does not disable the project's configuration")
 	}
-	return compat.Passed("the session configuration, the serve command and the environment carry what the driver writes; a session that names a plugin is not offered on this line and was not checked")
+	if v := h.judgeWire2PluginConfig(); !v.Pass {
+		return v
+	}
+	return compat.Passed("the session configuration, the serve command and the environment carry what the driver writes, and a session that names a plugin lists and allows it")
+}
+
+// judgeWire2PluginConfig holds what was written for a 2.x session that names a
+// plugin: one directory per plugin under `plugins`, its copy as that directory's
+// entry file, a `plugin.use` policy that denies every plugin then allows the
+// directory, and the same directory merged into the inline configuration so a
+// project cannot remove it by id. The 1.x `plugin` key is not written.
+func (h *compatHarness) judgeWire2PluginConfig() compat.Verdict {
+	var cfg struct {
+		Plugins  []string           `json:"plugins"`
+		Policies []wire2PolicyEntry `json:"policies"`
+		Plugin   json.RawMessage    `json:"plugin"`
+	}
+	if err := json.Unmarshal(h.two.pluginJSON, &cfg); err != nil {
+		return compat.Failed("the configuration of a 2.x session that names a plugin is not readable: " + err.Error())
+	}
+	if len(cfg.Plugins) != 1 || len(h.two.pluginDirs) != 1 || cfg.Plugins[0] != h.two.pluginDirs[0] {
+		return compat.Failed(fmt.Sprintf("the configuration of a 2.x session that names a plugin has no `plugins` list naming its copy's directory (it lists %d)", len(cfg.Plugins)))
+	}
+	if _, err := os.Stat(filepath.Join(h.two.pluginDirs[0], "index.js")); err != nil {
+		return compat.Failed("the `plugins` entry of a 2.x session that names a plugin does not name a directory holding a written copy")
+	}
+	if len(cfg.Policies) != 2 ||
+		cfg.Policies[0] != (wire2PolicyEntry{Action: "plugin.use", Effect: "deny", Resource: "*"}) ||
+		cfg.Policies[1] != (wire2PolicyEntry{Action: "plugin.use", Effect: "allow", Resource: h.two.pluginDirs[0]}) {
+		return compat.Failed("the `policies` of a 2.x session that names a plugin do not deny every plugin then allow its directory")
+	}
+	var inline struct {
+		Plugins []string `json:"plugins"`
+	}
+	if err := json.Unmarshal([]byte(h.two.pluginInline), &inline); err != nil {
+		return compat.Failed("the inline configuration of a 2.x session that names a plugin is not readable: " + err.Error())
+	}
+	if len(inline.Plugins) != 1 || inline.Plugins[0] != h.two.pluginDirs[0] {
+		return compat.Failed("the inline configuration of a 2.x session that names a plugin does not list its copy's directory")
+	}
+	if len(cfg.Plugin) > 0 {
+		return compat.Failed("the configuration of a 2.x session that names a plugin carries a 1.x `plugin` key")
+	}
+	return compat.Passed("the plugin is listed and allowed in the configuration, and kept in the inline configuration")
 }
 
 func indexOfArg(args []string, want string) int {

@@ -219,11 +219,10 @@ against the 1.x shape the driver decodes.
 | `O-AGENT` | `GET /agent` | `GET /api/agent`; every agent carries the configuration's marker rule |
 | `O-CONFIG` | `GET /config/providers`, `GET /config` | `GET /api/config`, `/api/provider`, `/api/model`, each naming the check's model |
 | `O-EVENT` | the first frame of `GET /event`, if any | the events of the turn on `GET /api/event` |
-| `O-SESSIONCONFIG` | the written configuration, argv, and a session that names a plugin | the written configuration, argv and environment |
+| `O-SESSIONCONFIG` | the written configuration, argv, and a session that names a plugin | the written configuration, argv, environment, and a session that names a plugin |
 
-**Not checked on 2.x:** a plugin named by a definition (the service offers none on
-this line yet), a failed or interrupted message, attached files, reasoning, model
-variants, question forms, sub-agents, message paging, and the routes that set a
+**Not checked on 2.x:** a failed or interrupted message, attached files, reasoning,
+model variants, question forms, sub-agents, message paging, and the routes that set a
 session's agent, context and instructions. The candidate may refresh its public
 model list when it starts. A pre-release version string may not match the one its
 `/api/info` reports, and such a build reads "could not run", as it would for a
@@ -427,7 +426,7 @@ build.
 | `O-AGENT` | must | The candidate's agent list still answers with the entry shape this driver reads — a name, a model pin of provider and model id when the agent carries one, and on 2.x the configuration's own rules on every agent — so an agent pin can be judged before a session is created. | `internal/drivers/opencode/agents.go#wireAgent`, `internal/drivers/opencode/wire2_create.go#wire2AgentListRoute`, `internal/drivers/opencode/wire2_create.go#wire2CarriesMarker` |
 | `O-CONFIG` | must | The candidate's provider catalog and merged configuration still answer with the shapes this driver reads — on 1.x a providers list with a per-provider default and a configuration object that may name a model, on 2.x the configuration's documents, the provider list and the model list — so a create can be checked against what the runtime would accept. | `internal/drivers/opencode/catalog.go#wireProviders`, `internal/drivers/opencode/catalog.go#wireConfig`, `internal/drivers/opencode/wire2_config.go#wire2ConfigRoute`, `internal/drivers/opencode/wire2_config.go#wire2ProviderSet`, `internal/drivers/opencode/wire2_config.go#wire2ModelList` |
 | `O-EVENT` | warn | The candidate's event stream still frames each event as this driver reads it — a type and a properties object on 1.x; a type and a data object on 2.x, where the events of one turn must arrive. Warn-only: on 1.x an event arrives only when something happens, and none may arrive within a check's window. | `internal/drivers/opencode/subscribe.go#busEvent`, `internal/drivers/opencode/wire2_event.go#wire2BusEvents` |
-| `O-SESSIONCONFIG` | must | The configuration this driver writes for a session still carries what it must: opencode.json under the session's own config directory has the schema, the permission block with the outside-directory rules, the agent definitions, the instructions and the tool servers; a bypass session's serve command carries no --mdns and, on 1.x, --pure, while on 2.x it takes neither --pure nor --print-logs and the environment disables the project's configuration; and on 1.x a session that names a plugin lists it. | `internal/drivers/opencode/permission.go#writeSessionConfig`, `internal/drivers/opencode/permission.go#bypassArgs`, `internal/drivers/opencode/permission.go#bypassSessionEnv`, `internal/drivers/opencode/operatorplugins.go#writePlugins` |
+| `O-SESSIONCONFIG` | must | The configuration this driver writes for a session still carries what it must: opencode.json under the session's own config directory has the schema, the permission block with the outside-directory rules, the agent definitions, the instructions and the tool servers; a bypass session's serve command carries no --mdns and, on 1.x, --pure, while on 2.x it takes neither --pure nor --print-logs and the environment disables the project's configuration; and a session that names a plugin lists it, on 2.x as a directory under plugins that a plugin.use policy allows and that the inline configuration names again. | `internal/drivers/opencode/permission.go#writeSessionConfig`, `internal/drivers/opencode/permission.go#bypassArgs`, `internal/drivers/opencode/permission.go#bypassSessionEnv`, `internal/drivers/opencode/operatorplugins.go#writePlugins` |
 <!-- compat:catalogue:end -->
 
 ## The external-imports question

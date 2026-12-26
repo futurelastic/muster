@@ -298,8 +298,16 @@ type configExtras struct {
 	// by name (muster #466). They go under `mcp`, a key nothing else here writes.
 	toolServers map[string]any
 	// plugins are the loaders of the plugins this session's definition names
-	// (muster #631), as file URLs.
+	// (muster #631), as file URLs, on 1.x.
 	plugins []string
+	// pluginDirs are the directories of the plugins this session's definition
+	// names on 2.x (muster #781): each is listed under `plugins` and allowed by
+	// a `plugin.use` policy, which is what keeps a project from removing it.
+	pluginDirs []string
+	// pluginDirsNoPolicy writes those directories without the policy beside them.
+	// A red-arm seam of muster #781: only a test sets it, to show that the
+	// policy is what stops a project's configuration removing the guard.
+	pluginDirsNoPolicy bool
 }
 
 // withToolServers writes the operator's rendered tool servers under `mcp` (muster
@@ -311,6 +319,22 @@ func withToolServers(servers map[string]any) configOption {
 
 func withPlugins(urls []string) configOption {
 	return func(e *configExtras) { e.plugins = urls }
+}
+
+// withPluginDirs writes what a 2.x session needs both to load its definition's
+// plugins and to keep a project from removing them (muster #781): the
+// directories under `plugins`, and a `plugin.use` policy that denies every
+// plugin then allows each of those directories. The earliest-loaded policy wins
+// on 2.x, so this file outranks the project's (ADR 575).
+func withPluginDirs(dirs []string) configOption {
+	return func(e *configExtras) { e.pluginDirs = dirs }
+}
+
+// withPluginDirsNoPolicy writes the same `plugins` list but no `plugin.use`
+// policy beside it. A red-arm seam of muster #781: only a gated integration
+// test uses it, to show which arm of the suite the policy holds up.
+func withPluginDirsNoPolicy(dirs []string) configOption {
+	return func(e *configExtras) { e.pluginDirs, e.pluginDirsNoPolicy = dirs, true }
 }
 
 func withReadRoots(roots ...string) configOption {
@@ -372,6 +396,17 @@ func writeSessionConfig(dir string, bypass bool, plan *sandboxPlan, providers pr
 	}
 	if len(extras.plugins) > 0 {
 		cfg["plugin"] = extras.plugins
+	}
+	if len(extras.pluginDirs) > 0 {
+		cfg["plugins"] = extras.pluginDirs
+		if !extras.pluginDirsNoPolicy {
+			policies := make([]wire2PolicyEntry, 0, len(extras.pluginDirs)+1)
+			policies = append(policies, wire2PolicyEntry{Action: "plugin.use", Effect: "deny", Resource: "*"})
+			for _, d := range extras.pluginDirs {
+				policies = append(policies, wire2PolicyEntry{Action: "plugin.use", Effect: "allow", Resource: d})
+			}
+			cfg["policies"] = policies
+		}
 	}
 	if bypass {
 		perm := make(map[string]any, len(bypassPermissions)+1)
@@ -460,8 +495,10 @@ func (d *Driver) autoUnavailable() string {
 	if d.plugins.Len() == 0 {
 		return "this machine's operator has configured no plugin (opencode.plugins), so there is no guard to attach"
 	}
-	if !d.declaresPlugins() {
-		return "this machine's runtime is on the 2.x line, which loads no plugin for a definition yet, so there is no guard to attach"
+	// muster #781: the 2.x line now translates a definition's plugins, but auto is
+	// not offered there yet (muster #798).
+	if d.runtimeIs2x() {
+		return "this machine's runtime is on the 2.x line, where an auto session is not offered yet (#798)"
 	}
 	return ""
 }

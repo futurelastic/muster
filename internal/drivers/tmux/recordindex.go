@@ -59,8 +59,8 @@ const (
 
 	// recIndexVersion lets a later on-disk shape be told from this one. v2 added
 	// HeadLen, so a head fingerprint records how many bytes it covers (muster
-	// #690).
-	recIndexVersion = 2
+	// #690). v3 added IDs, each row uuid's first line offset (muster #851).
+	recIndexVersion = 3
 
 	// recIndexHeadBytes is how much of the head of the file is fingerprinted.
 	// Enough to tell a replaced file from an appended one without reading it
@@ -119,6 +119,10 @@ type recIndex struct {
 	PriorOK bool            `json:"priorOK,omitempty"`
 	Entries []recIndexEntry `json:"entries,omitempty"`
 	Open    []recOpenCall   `json:"open,omitempty"`
+	// IDs maps each row uuid to the offset of the first line that carried it
+	// (muster #851): one uuid is one message, so a later read knows which ids
+	// already occurred before its window without reading the file back.
+	IDs map[string]int64 `json:"ids,omitempty"`
 
 	// loaded is true once the first refresh has looked on disk, so the disk copy
 	// is read once and not on every read.
@@ -196,6 +200,40 @@ func (s *recIndexStore) beforeStart(session, path string, f *os.File, size, end 
 	return beforeStartOf(ix.Entries, end, cut, limit)
 }
 
+// refresh brings one index up to at least `size` and reports whether it could.
+func (s *recIndexStore) refresh(session, path string, f *os.File, size int64) bool {
+	if s == nil || session == "" {
+		return false
+	}
+	ix := s.get(session)
+	ix.mu.Lock()
+	defer ix.mu.Unlock()
+	return s.refreshLocked(ix, path, f, size) == nil
+}
+
+// idsBefore reports which of ids first occur on a line before `before` in a
+// conversation's index, and whether the index can answer for that place: it must
+// be loaded, current for this path, and cover at least `before` (muster #851).
+// A false answer costs the caller the bounded plain lookback.
+func (s *recIndexStore) idsBefore(session, path string, before int64, ids []string) (map[string]bool, bool) {
+	if s == nil || session == "" {
+		return nil, false
+	}
+	ix := s.get(session)
+	ix.mu.Lock()
+	defer ix.mu.Unlock()
+	if !ix.loaded || ix.Version != recIndexVersion || ix.Path != path || ix.Size < before {
+		return nil, false
+	}
+	found := map[string]bool{}
+	for _, id := range ids {
+		if off, ok := ix.IDs[id]; ok && off < before {
+			found[id] = true
+		}
+	}
+	return found, true
+}
+
 // refreshLocked brings one index up to at least `size`. It holds the disk copy
 // once, then extends from the last covered offset; a shorter or differently
 // headed file is rebuilt from the start. A rebuild is the only time the index is
@@ -271,6 +309,7 @@ func (ix *recIndex) reset(path string) {
 	ix.PriorOK = false
 	ix.Entries = nil
 	ix.Open = nil
+	ix.IDs = nil
 	ix.persisted = 0
 }
 
@@ -285,6 +324,7 @@ func (ix *recIndex) adopt(d *recIndex) {
 	ix.PriorOK = d.PriorOK
 	ix.Entries = d.Entries
 	ix.Open = d.Open
+	ix.IDs = d.IDs
 	ix.persisted = d.Size
 }
 
@@ -340,6 +380,7 @@ func extendRecIndex(f *os.File, ix *recIndex, to int64) error {
 	}
 	var added []recIndexEntry
 	var paired []int
+	newIDs := map[string]int64{}
 	pos := ix.Size
 	priorAt, priorOK := ix.PriorAt, ix.PriorOK
 	for {
@@ -356,6 +397,13 @@ func extendRecIndex(f *os.File, ix *recIndex, to int64) error {
 			continue // over the line limit: drained and skipped, never half-parsed
 		}
 		entries, ts, queued := classifyRecordLineQ(line, sc)
+		if len(entries) > 0 && entries[0].id != "" {
+			if _, seen := ix.IDs[entries[0].id]; !seen {
+				if _, staged := newIDs[entries[0].id]; !staged {
+					newIDs[entries[0].id] = lineStart
+				}
+			}
+		}
 		if queued {
 			// Its own time is when it was sent; the entry sits at the time of the
 			// nearest earlier line that has one (see classifyQueued, timeBefore).
@@ -385,6 +433,14 @@ func extendRecIndex(f *os.File, ix *recIndex, to int64) error {
 		}
 	}
 	ix.Entries = append(ix.Entries, added...)
+	if len(newIDs) > 0 {
+		if ix.IDs == nil {
+			ix.IDs = map[string]int64{}
+		}
+		for id, off := range newIDs {
+			ix.IDs[id] = off
+		}
+	}
 	for _, ci := range paired {
 		if ci >= 0 && ci < len(ix.Entries) {
 			ix.Entries[ci].Pair = true

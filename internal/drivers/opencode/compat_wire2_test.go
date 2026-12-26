@@ -17,7 +17,6 @@ import (
 	"sync"
 	"testing"
 
-	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/compat"
 )
 
@@ -412,15 +411,43 @@ func TestOpencodeCompatSessionConfigFailsWhenAPluginSessionLacksIt(t *testing.T)
 	}
 }
 
-// TestOpencodeCompatWire2HasNoPluginCheckWhileNoneIsOffered is a tripwire: once
-// a definition's plugins are offered on 2.x (muster #781), judgeWire2Launch must
-// check what is written for such a session, as judgePluginConfig does on 1.x.
-func TestOpencodeCompatWire2HasNoPluginCheckWhileNoneIsOffered(t *testing.T) {
-	d, _ := newWire2Driver(t, &wire2StandIn{reply: func(http.ResponseWriter, string) {}})
-	d.plugins = OperatorPlugins{}
-	_, err := d.namedPlugins(fleet.AgentSpec{Plugins: []string{"probe"}}, fleet.SessionSpec{}, wire2)
-	if err == nil {
-		t.Fatal("plugins are accepted on 2.x: add the plugin assertion to judgeWire2Launch and docs/compat.md")
+// TestOpencodeCompatWire2ChecksThePluginSessionItWrites is the 2.x half of the
+// plugin check (muster #781): what is written for a session that names a plugin
+// is listed, allowed, and kept in the inline configuration, and a missing piece
+// fails the check rather than passing unread.
+func TestOpencodeCompatWire2ChecksThePluginSessionItWrites(t *testing.T) {
+	h := staticHarness(t, wire2)
+	if v := h.judgeWire2Launch(); !v.Pass {
+		t.Fatalf("what the driver writes did not pass: %s", v.Detail)
+	}
+
+	// The `plugins` list is what makes the runtime load the directory.
+	var cfg map[string]any
+	if err := json.Unmarshal(h.two.pluginJSON, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	delete(cfg, "plugins")
+	h.two.pluginJSON, _ = json.Marshal(cfg)
+	if v := h.judgeWire2PluginConfig(); v.Pass || v.Err || !strings.Contains(v.Detail, "plugins") {
+		t.Errorf("a plugin session's configuration without the list was accepted: %+v", v)
+	}
+
+	// The deny-then-allow policy is what keeps every other plugin out.
+	h = staticHarness(t, wire2)
+	if err := json.Unmarshal(h.two.pluginJSON, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	delete(cfg, "policies")
+	h.two.pluginJSON, _ = json.Marshal(cfg)
+	if v := h.judgeWire2PluginConfig(); v.Pass || v.Err || !strings.Contains(v.Detail, "policies") {
+		t.Errorf("a plugin session's configuration without the policy was accepted: %+v", v)
+	}
+
+	// The inline listing is what undoes a project's removal by id.
+	h = staticHarness(t, wire2)
+	h.two.pluginInline = `{}`
+	if v := h.judgeWire2PluginConfig(); v.Pass || v.Err || !strings.Contains(v.Detail, "inline") {
+		t.Errorf("a plugin session's empty inline configuration was accepted: %+v", v)
 	}
 }
 

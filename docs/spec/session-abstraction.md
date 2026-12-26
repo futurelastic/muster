@@ -209,8 +209,14 @@ call, so a definition names one to be bound by it, and each of these refuses the
 a bypass session (`access` `allow` or `sandboxed`, an unattended posture, `permissionMode: "bypass"`;
 the pre-approved mode that keeps a plugin is `permissionMode: "auto"`, muster #656, sent without
 `access`); an `auto` session none of whose named plugins has a `tool.execute.before` hook; a
-runtime line that loads none; a sandbox that allows loopback only; a file that cannot be read; a file the session
-itself could replace; a plugin that did not report it loaded. **No refusal of a definition that names
+runtime line that loads none; a sandbox that allows loopback only (the 1.x line only: a 2.x plugin
+installs nothing); a file that cannot be read; a file the session itself could replace; a plugin that
+did not report it loaded on 1.x; and on 2.x, one the runtime does not list `active` by its directory
+within the readiness budget, one it lists `failed` (including a 1.x-shaped module), and an inline
+`OPENCODE_CONFIG_CONTENT` that is not a plain JSON object. On 2.x the session lists each plugin's
+directory under `plugins`, allows only those with a `plugin.use` policy, and names them again in the
+inline configuration applied after the project's, so a project cannot remove or replace one; the
+cost is that such a session loads no other plugin. **No refusal of a definition that names
 a plugin carries the reason `agent-spec-unsupported`** — these, a part a runtime does not translate,
 a runtime or a peer that translates no definition at all — and none advises leaving something out, so
 a client does not answer one by starting the session without its plugin. A relay of such a definition

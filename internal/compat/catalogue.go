@@ -312,7 +312,7 @@ var catalogue = []Spec{
 		ID:       "O-SESSIONCONFIG",
 		Runtime:  RuntimeOpencode,
 		Gate:     GateMust,
-		Asserts:  "The configuration this driver writes for a session still carries what it must: opencode.json under the session's own config directory has the schema, the permission block with the outside-directory rules, the agent definitions, the instructions and the tool servers; a bypass session's serve command carries no --mdns and, on 1.x, --pure, while on 2.x it takes neither --pure nor --print-logs and the environment disables the project's configuration; and on 1.x a session that names a plugin lists it.",
+		Asserts:  "The configuration this driver writes for a session still carries what it must: opencode.json under the session's own config directory has the schema, the permission block with the outside-directory rules, the agent definitions, the instructions and the tool servers; a bypass session's serve command carries no --mdns and, on 1.x, --pure, while on 2.x it takes neither --pure nor --print-logs and the environment disables the project's configuration; and a session that names a plugin lists it, on 2.x as a directory under plugins that a plugin.use policy allows and that the inline configuration names again.",
 		ReliedOn: []string{"internal/drivers/opencode/permission.go#writeSessionConfig", "internal/drivers/opencode/permission.go#bypassArgs", "internal/drivers/opencode/permission.go#bypassSessionEnv", "internal/drivers/opencode/operatorplugins.go#writePlugins"},
 	},
 }

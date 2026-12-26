@@ -228,9 +228,12 @@ func resultsAhead(f *os.File, size int64, sc recScope, from int64, want map[stri
 // backKeep scans one source from `start` backward to `end` and keeps the items
 // before the cursor, and the open calls within them. It is the body a widening
 // read repeats and the one read an index start runs once.
-func backKeep(rd *recRead, rank string, start, end int64, cut recKey) (recScan, []int, error) {
+func backKeep(rd *recRead, rank string, start, end int64, cut recKey, lookup idLookback) (recScan, []int, error) {
 	raw, err := scanRecordSource(rd.f, rd.sc, start, 0, end, 0)
 	if err != nil {
+		return recScan{}, nil, err
+	}
+	if raw, err = dropPriorIDs(rd.f, raw, lookup); err != nil {
 		return recScan{}, nil, err
 	}
 	kept, open := filterBefore(raw, rank, cut)
@@ -264,7 +267,7 @@ func dropAhead(rd *recRead, kept recScan, open []int, end int64) (recScan, error
 // backScan reads one source backward from `end` (a line boundary): a window that
 // widens until it holds `limit` visible items before the cursor, reaches the
 // start of the file or the ceiling.
-func backScan(rd *recRead, rank string, end int64, cut recKey, limit int) (recScan, error) {
+func backScan(rd *recRead, rank string, end int64, cut recKey, limit int, lookup idLookback) (recScan, error) {
 	window := turnsTailStart
 	for {
 		start := end - window
@@ -275,7 +278,7 @@ func backScan(rd *recRead, rank string, end int64, cut recKey, limit int) (recSc
 		if err != nil {
 			return recScan{}, err
 		}
-		kept, open, err := backKeep(rd, rank, start, end, cut)
+		kept, open, err := backKeep(rd, rank, start, end, cut, lookup)
 		if err != nil {
 			return recScan{}, err
 		}
@@ -295,9 +298,10 @@ func backScan(rd *recRead, rank string, end int64, cut recKey, limit int) (recSc
 // answer, or the scan it chose holds fewer than `limit` (the index is a hint,
 // never an authority), it widens the plain way as backScan does.
 func scanBack(rd *recRead, rank string, end int64, cut recKey, limit int, session string, ix *recIndexStore) (recScan, error) {
+	lookup := indexedLookback(ix, session, rd.src.path, envelopeID)
 	if ix != nil && rank == "" && rd.src.id == "" && session != "" {
 		if start, ok := ix.beforeStart(session, rd.src.path, rd.f, rd.size, end, cut, limit); ok {
-			kept, open, err := backKeep(rd, rank, start, end, cut)
+			kept, open, err := backKeep(rd, rank, start, end, cut, lookup)
 			if err != nil {
 				return recScan{}, err
 			}
@@ -306,7 +310,7 @@ func scanBack(rd *recRead, rank string, end int64, cut recKey, limit int, sessio
 			}
 		}
 	}
-	return backScan(rd, rank, end, cut, limit)
+	return backScan(rd, rank, end, cut, limit, lookup)
 }
 
 // anyOlder reports whether a file holds a visible item before `from`.
@@ -467,7 +471,7 @@ func readRecordBeforeIdx(path, before string, limit int, session string, ix *rec
 		}
 		rd := &recRead{src: s, f: sf, size: sfi.Size()}
 		rd.sc = s.scope(conv)
-		scan, err := backScan(rd, s.id, rd.size, cut.key, limit)
+		scan, err := backScan(rd, s.id, rd.size, cut.key, limit, nil)
 		if err != nil {
 			return fleet.RecordPage{}, err
 		}

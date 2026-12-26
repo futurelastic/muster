@@ -343,6 +343,119 @@ func fakeSessionPlugins() {
 	}
 }
 
+// The 2.x half of the plugin stand-in (muster #781). A 2.x session lists a
+// plugin as a DIRECTORY under `plugins` and the runtime's own GET /api/plugin is
+// the only receipt, so the stand-in reads the session's configuration, turns
+// each listed directory into an entry the way 2.6.6 does, and lets a test pick a
+// mode with the same .fake-plugins marker the 1.x half uses:
+//
+//	absent      the copy is active when it is a 2.x module (has `id` and `setup`)
+//	never       nothing is listed, and /api/agent withholds the marker
+//	failed      every copy reads failed (the 1.x-shaped module)
+//	impostor    one entry carries our id at a directory we did not list
+//	no-marker   every copy is active, but /api/agent withholds the marker
+func fakeWire2PluginDirs() []string {
+	raw, err := os.ReadFile(filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "opencode", "opencode.json"))
+	if err != nil {
+		return nil
+	}
+	var cfg struct {
+		Plugins []string `json:"plugins"`
+	}
+	if json.Unmarshal(raw, &cfg) != nil {
+		return nil
+	}
+	return cfg.Plugins
+}
+
+// fakeWire2Marker is the readiness token the launch wrote into the session's
+// configuration; the stand-in's /api/agent carries it in every agent's rules,
+// as 2.6.6 does once it has loaded that configuration.
+func fakeWire2Marker() string {
+	raw, err := os.ReadFile(filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "opencode", "opencode.json"))
+	if err != nil {
+		return ""
+	}
+	m := regexp.MustCompile(`muster-readiness-([0-9a-fA-F]+)`).FindSubmatch(raw)
+	if m == nil {
+		return ""
+	}
+	return string(m[1])
+}
+
+// fakeWire2PluginList is GET /api/plugin: one entry per listed directory, with
+// `source.path` the directory exactly as it was listed. The driver matches on
+// that path, never on id.
+func fakeWire2PluginList() []map[string]any {
+	mode, _ := os.ReadFile(".fake-plugins")
+	list := []map[string]any{}
+	switch string(mode) {
+	case "never":
+		return list
+	case "impostor":
+		cwd, _ := os.Getwd()
+		return append(list, map[string]any{
+			"id": "guard", "source": map[string]any{"type": "local", "path": filepath.Join(cwd, "not-ours")},
+			"state": map[string]any{"status": "active"},
+		})
+	case "failed":
+		for _, dir := range fakeWire2PluginDirs() {
+			list = append(list, map[string]any{
+				"id": "probe", "source": map[string]any{"type": "local", "path": dir},
+				"state": map[string]any{"status": "failed", "error": "a 1.x plugin is not a 2.x one"},
+			})
+		}
+		return list
+	}
+	for _, dir := range fakeWire2PluginDirs() {
+		status, errText := "failed", "a 1.x plugin is not a 2.x one"
+		entries, _ := filepath.Glob(filepath.Join(dir, "index.*"))
+		if len(entries) == 1 {
+			if body, err := os.ReadFile(entries[0]); err == nil && strings.Contains(string(body), "setup") && strings.Contains(string(body), "id") {
+				status, errText = "active", ""
+			}
+		}
+		state := map[string]any{"status": status}
+		if errText != "" {
+			state["error"] = errText
+		}
+		list = append(list, map[string]any{
+			"id": "probe", "source": map[string]any{"type": "local", "path": dir}, "state": state,
+		})
+	}
+	return list
+}
+
+// fakeWire2AgentList is GET /api/agent. Every listed agent carries the start's
+// readiness marker, unless .fake-plugins asks for "never" or "no-marker" (the
+// project listing `"-*"` shape: the plugin is active, the configuration is not).
+func fakeWire2AgentList() []map[string]any {
+	mode, _ := os.ReadFile(".fake-plugins")
+	perms := []map[string]any{}
+	if token := fakeWire2Marker(); token != "" && string(mode) != "never" && string(mode) != "no-marker" {
+		perms = append(perms, map[string]any{"action": "muster", "effect": "deny", "resource": "muster-readiness-" + token + "/*"})
+	}
+	return []map[string]any{
+		{"id": "build", "name": "Build", "permissions": perms},
+		{"id": "plan", "name": "Plan", "permissions": perms},
+		{"id": "r", "name": "R", "permissions": perms},
+	}
+}
+
+// fakeWire2Session is one 2.x session object, wrapped as the runtime answers it.
+func fakeWire2Session(sess *wireSession) map[string]any {
+	if sess == nil {
+		return nil
+	}
+	return map[string]any{
+		"id":       sess.ID,
+		"title":    sess.Title,
+		"agent":    sess.Agent,
+		"location": map[string]any{"directory": sess.Directory},
+		"time":     map[string]any{"created": sess.Time.Created, "updated": sess.Time.Updated},
+	}
+}
+
 // fakeLogLag is how long after its failed answer the stand-in logs the storage failure.
 const fakeLogLag = 100 * time.Millisecond
 
@@ -377,6 +490,10 @@ func runFakeOpencode(args []string) {
 	user := os.Getenv("OPENCODE_SERVER_USERNAME")
 	pass := os.Getenv("OPENCODE_SERVER_PASSWORD")
 	cwd, _ := os.Getwd()
+	// muster #781: the driver sets OPENCODE_DISABLE_FILEWATCHER on the 2.x line
+	// and the older EXPERIMENTAL_ name on the 1.x line (env.go), so the child can
+	// tell which wire it is standing in for without a marker of its own.
+	wire2 := os.Getenv("OPENCODE_DISABLE_FILEWATCHER") != ""
 
 	// muster #770 rework: a test that must prove a real started process is gone
 	// plants `.fake-pidfile`; the stand-in then writes its own pid beside the
@@ -419,6 +536,10 @@ func runFakeOpencode(args []string) {
 		_ = json.NewEncoder(w).Encode(v)
 	}
 	mux := http.NewServeMux()
+	// slowPluginPolls counts the 2.x plugin-list reads this process has answered,
+	// so a `.fake-plugins` holding "slow" can list nothing at first and the copy
+	// as active after a couple of polls (muster #781).
+	var slowPluginPolls atomic.Int64
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		u, p, ok := r.BasicAuth()
 		if !ok || u != user || p != pass {
@@ -540,11 +661,77 @@ func runFakeOpencode(args []string) {
 				return
 			}
 			writeJSON(w, statusMap{})
+		case wire2 && path == "/api/plugin" && r.Method == http.MethodGet:
+			// muster #781: the loaded-plugin list a 2.x start waits on, with
+			// `source.path` the directory exactly as it was listed. "slow" is
+			// unlisted for the first two polls, then active.
+			list := fakeWire2PluginList()
+			if mode, _ := os.ReadFile(".fake-plugins"); string(mode) == "slow" && slowPluginPolls.Load() < 2 {
+				slowPluginPolls.Add(1)
+				list = []map[string]any{}
+			}
+			writeJSON(w, map[string]any{"data": list})
+		case wire2 && path == "/api/agent" && r.Method == http.MethodGet:
+			// The list a 2.x start waits on for its configuration's marker, and
+			// the proof reads every agent's rules from.
+			writeJSON(w, map[string]any{"data": fakeWire2AgentList()})
+		case wire2 && path == "/api/config" && r.Method == http.MethodGet:
+			// The configuration documents the 2.x merge reads; the stand-in
+			// defines none, so the runtime's own default agent is `build`.
+			writeJSON(w, map[string]any{"data": []any{}})
+		case wire2 && path == "/api/credential" && r.Method == http.MethodGet:
+			// The 2.x credential list the start hook reads; the stand-in holds
+			// none, so a session not on a sign-in has nothing to remove.
+			writeJSON(w, map[string]any{"data": []any{}})
+		case wire2 && path == "/api/mcp" && r.Method == http.MethodGet:
+			writeJSON(w, map[string]any{"data": []any{}})
+		case wire2 && path == "/api/session/active" && r.Method == http.MethodGet:
+			writeJSON(w, map[string]any{"data": map[string]any{}})
+		case wire2 && path == "/api/session" && r.Method == http.MethodGet:
+			list := []any{}
+			if session != nil {
+				list = append(list, fakeWire2Session(session))
+			}
+			writeJSON(w, map[string]any{"data": list})
+		case wire2 && path == "/api/session" && r.Method == http.MethodPost:
+			if fileExists(".fake-fail-create") {
+				http.Error(w, "refused", http.StatusInternalServerError)
+				return
+			}
+			var body struct {
+				Title    string `json:"title"`
+				Agent    string `json:"agent"`
+				Location struct {
+					Directory string `json:"directory"`
+				} `json:"location"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			session = &wireSession{ID: sessionID, Directory: body.Location.Directory, Title: body.Title,
+				Agent: body.Agent, Time: wireTime{Created: created, Updated: created}}
+			if raw, err := json.Marshal(session); err == nil {
+				_ = os.WriteFile(storeFile, raw, 0o600)
+			}
+			writeJSON(w, map[string]any{"data": fakeWire2Session(session)})
+		case wire2 && path == "/api/session/"+sessionID && r.Method == http.MethodGet && session != nil:
+			writeJSON(w, map[string]any{"data": fakeWire2Session(session)})
+		case wire2 && path == "/api/session/"+sessionID && r.Method == http.MethodPatch && session != nil:
+			// A relaunch clears any stored rule list; the stand-in keeps none.
+			writeJSON(w, map[string]any{"data": fakeWire2Session(session)})
+		case wire2 && path == "/api/session/"+sessionID && r.Method == http.MethodDelete && session != nil:
+			session = nil
+			_ = os.Remove(storeFile)
+			writeJSON(w, map[string]any{"data": true})
 		case path == "/api/info":
 			// muster #770: the 2.x readiness route. The stand-in reports the
 			// version it was told to report, so a 2.x start checks it the way it
-			// checks a real binary's.
+			// checks a real binary's. A session's environment does not carry the
+			// test's FAKE_OPENCODE_VERSION (buildEnvFor scopes it), so on the 2.x
+			// line the answer is the line's version, which is what the version
+			// probe was told.
 			version := os.Getenv("FAKE_OPENCODE_VERSION")
+			if wire2 {
+				version = "2.6.6"
+			}
 			if version == "" {
 				version = "1.19.6"
 			}
