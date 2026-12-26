@@ -275,7 +275,8 @@ const ReasonNoFreeSeat = "no-free-seat"
 
 // ReasonSignInRequired marks the conflict (409, not retryable) a create gets on such
 // a runtime when no working sign-in of its default account is there: a person has
-// to sign one in first (muster #911).
+// to sign one in first (muster #911). A send gets it too when the session's own
+// sign-in is lost, and nothing was written (muster #903).
 const ReasonSignInRequired = "sign-in-required"
 
 // ReasonAccountUnknown marks the invalid (400) a create gets when it names an

@@ -3,8 +3,12 @@
 Status: **accepted, partly built** (muster #901, the design record of epic #899). The seats,
 their register and the sign-in of §1 are built, on Linux (#911), and so are creating and closing a
 session (#902): taking a seat and giving it back, the start gate of §2 on a create, and the
-sandbox and environment of §8. A session takes no message yet. Every other statement about what
-the driver does is a decision to be built.
+sandbox and environment of §8. So are turns (#903): the state of §4 but for `waiting_input` and
+`quota_blocked`, §5, the messaging tool and the models of §3, and a restart of the service while the
+server lives (§7). A server that has ended is not started again yet: that, the move to another seat
+and the switch of a model are #929. Nobody is asked for an approval yet (#904): the driver declines
+each request at once, so `default` allows no command. Every other statement about what the driver
+does is a decision to be built.
 Statements under *What was measured* are things the agent did.
 
 ## Context
@@ -417,7 +421,9 @@ Codex's own sandbox off it hardly ever asks, so it would be `bypass` under anoth
 No mode, `bypass` included, starts a session without the service's sandbox (§8).
 
 **Models.** The driver checks a model and an effort against `model/list` before it uses them,
-because Codex takes an unknown one without a word. A switch is kept with the session and sent
+because Codex takes an unknown one without a word. It asks the session's own server, at every create,
+hidden models included. A list that cannot be read refuses only a create that names one of them. Both
+are named again with every new turn, from the session's record. A switch is kept with the session and sent
 with the next turn; its receipt is `queued`, and `submitted` once `thread/settings/updated`
 names the value.
 
@@ -425,6 +431,12 @@ names the value.
 more (ADR 639). Under `auto` and `bypass` each is given
 `default_tools_approval_mode = "approve"`; without it Codex refuses the call. Under
 `default` only the messaging tool is. All are passed again on every resume.
+
+The messaging tool's server gets the session's own credential as a header in the settings of
+`thread/start`. Its name ends in a digest of that credential, so that no project setting written
+beforehand can bear it. The keeper's journal has a mask in the credential's place, and the credential's
+own file is granted for reading, the one thing of the state directory besides its seat and its guard. A
+session that cannot have the tool starts without it, and `messagingTool` says why.
 
 ## 4. State
 
@@ -454,7 +466,7 @@ when that id comes back on a user message in the journal, and not before.**
 
 | When a send arrives | What is done | Receipt |
 |---|---|---|
-| idle | `turn/start` | `submitted` when the id comes back within the confirm bound, else `queued` |
+| idle | `turn/start` | `submitted` when the id comes back within the confirm bound, else `queued`; `refused` when the turn ends without it, because the guard blocked it or somebody stopped it |
 | a turn runs | `turn/steer` with that turn's id | the same |
 | the turn ended in between, so the steer is refused | `turn/start` | the same |
 | an approval is pending | nothing is written | `deferred`: the service holds it (ADR 588) |
@@ -468,6 +480,20 @@ when that id comes back on a user message in the journal, and not before.**
 was not delivered. The driver then sends it once more, with the same id, as a new turn. The
 journal proves it did not land, so this cannot deliver it twice. If the journal has a gap
 over that time, it cannot be told, and the receipt is `unknown`: nothing is sent again.
+
+What is written again, as built in #903:
+
+- Only a steer whose call was answered with success, whose turn then ended, and whose id was seen nowhere.
+  A `turn/start` is not: its turn ended with the message in it, so the guard refused it or somebody
+  stopped it, and a second write would undo that.
+- Once. The two writes are counted in the journal and not in memory, so a restart between them does not
+  add a third.
+- With the text the journal has. A mask can have changed that text, so the id holds a digest of the text
+  that was sent, and where the two differ nothing is sent again.
+- A server that exits takes its proof with it: what was open then is `unknown`.
+
+Codex numbers nothing in its answers but the request. A server that is spoken to over a second connection
+may still answer the first one, so each connection counts its requests from a random number.
 
 A send during a pending approval is held rather than steered. Codex would take it, but shows
 it to the model only after the answer, and an interrupt in between would lose it.
@@ -521,7 +547,19 @@ not: that the keeper be the reaper of what its agent starts (§ 2a, ADR 890 § 5
   while the seat stays. After a move to another seat the same journal goes on.
 - The keeper's lock covers its directory. That **two servers never run on one seat** is the
   register's job (§1), under the service's lock on its state directory.
-- The journal is the record, so the driver never calls `trim`.
+- The journal is the record, so the driver never calls `trim`. The keeper itself drops the oldest part
+  when the journal reaches its bound. **After such a gap** what the thread does is not known, so the state
+  is `unknown` until the server has said it (`thread/read`, and `thread/turns/list` for a running turn),
+  and no message from before it is sent again.
+- **One view of the journal** answers for the state, a delivery and an interrupt. It takes each frame once,
+  by its number, and says the same whether it is read as it grows or whole after a restart. When a turn
+  has ended and nothing is open, it is saved in the session's record, so that a restart reads on from there.
+- A request of the server that nobody answered, because the service was down, is answered when the journal
+  has been read. Without that its turn would wait for ever.
+- **The record says what the session was started with**, for the build that starts it again (#929): the
+  folders the create named, the names of the caller's variables and never their values, the marker, the
+  context file with a digest of its text, the model, the effort, and where the conversation's file is. The
+  context's text is kept beside it. A session made before #903 has none of this and cannot be started again.
 - **Recorded form:** `thread/start` and `thread/resume` hold the tool servers' environment and
   headers, so the driver gives the keeper a copy with names only. **Masks:** those values,
   the session's own credential, and the account's address and ids, which `account/read`
@@ -682,6 +720,10 @@ file edits, which the server makes itself, and it does nothing on macOS.
   the session's keeper has also died, killing the server does not end the tool.
 - **Work that another service does for a session** over a loopback TCP port is not the session's process
   and not in its sandbox, so nothing here ends it.
+- **An interrupt ends the commands of the session's own thread.** What it does to a sub-agent that works, and to
+  that one's commands, is not known (#907).
+- **A lost message is written again on the word of the journal**: its steer was answered, its turn ended, and its
+  id did not come. If the server ever wrote that id after the turn's end, the message would arrive twice.
 - **What the real server does with `shell_environment_policy` was not run** (#907). If it ignores it, tools
   have a home they cannot write, and the guard holds. **If it applied it to the hook's shell as well, the
   shell would have the seat's home again and a tool could turn the guard off**; the fix is then to drop
@@ -694,7 +736,8 @@ file edits, which the server makes itself, and it does nothing on macOS.
 | #890 the keeper | nothing: used as planned |
 | #911 seats and sign-in | §1: the server package and its check, the seats, the register, taking and giving back a seat, the accounts routes, the three counts, the two `doctor` rows. Built first and split from #902; no session can be created |
 | #902 create and close | taking a seat at create and giving it back at close; the check that the account of a started server is the registered one; the gate; the two refusal reasons on a create; hosted tools off; the rebuild before every start; **no session without an enforced sandbox**: a create with none is refused `unsupported` before a seat is taken. So the server starts under the service's sandbox from this issue on, and on a host where it does not yet start that way every create is refused |
-| #903 turns | the two-step interrupt; delivery by client id; the second send of a lost steer; the move to another seat after a lost sign-in; the sweep on both systems |
+| #903 turns | the two-step interrupt; delivery by client id; the second send of a lost steer; a running turn over a restart of the service; the messaging tool; the check of a model and an effort |
+| #929 starting again | the resume of a session whose server has ended, through the whole gate; parking; the move to another seat after a lost sign-in; the switch of a model or an effort. The sweep on macOS is #906's |
 | #904 approval requests | the three requests of §6. A question to the user is **not** shown |
 | #905 record, usage, limits | refusals taken from `hook/completed`; figures per account; seat counts on the account list |
 | #906 sandbox | the rest of the sandbox: the macOS rules, and the probe on both systems. `closed` is refused, so its "Done when" can ask only for an open network |
@@ -705,6 +748,18 @@ next turn, resuming after a limit, images in the record, a plan mode, questions 
 
 ## Not verified
 
+- What #903 built, with the real server (#907). It was built against the release's source and the messages
+  measured above, and run with a stand-in server, the real keeper and the real sandbox on Linux. Open are:
+  - that the messaging tool's header in the settings of `thread/start` is used, that the notice of its
+    start names the thread, and that its approval setting holds under `untrusted`;
+  - that Codex writes that header to no file but the conversation's own, if to that;
+  - that the item of a user message always comes before its turn's `turn/completed`;
+  - the exact words of a refused steer and interrupt. Other words are taken as "not known", so nothing
+    is sent twice, but a steer into a turn that has just ended is then `unknown` instead of a new turn;
+  - `model/list`, and a model and effort on `turn/start`, with a signed-in account;
+  - an interrupt while a sub-agent works;
+  - `unauthorized` followed by an `account/read` that names nobody, with a sign-in that is really lost;
+  - that `decline` on the approval of a tool-server call lets the turn go on.
 - That the pinned release passes the gate as built in #902. It was built against the messages
   measured above and the release's source, and run with a stand-in server and guard only. With
   them, and the real sandbox on Linux, a session could not read another seat, the register or the

@@ -2,6 +2,8 @@ package codex
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,6 +11,7 @@ import (
 	"sync"
 
 	fleet "github.com/futurelastic/muster"
+	"github.com/futurelastic/muster/internal/keeper"
 )
 
 // The app-server's protocol: JSON-RPC, a message a line and without its version
@@ -30,8 +33,11 @@ type message struct {
 // rpcError is a refusal by the server. Its message is the server's own text, which
 // can hold an address of the provider or a path: it is matched and never passed on.
 type rpcError struct {
-	Code    int    `json:"code"`
-	Message string `json:"message"`
+	Code    int             `json:"code"`
+	Message string          `json:"message"`
+	Data    json.RawMessage `json:"data,omitempty"`
+	// unsent: it is the keeper's, which passed nothing on to the server.
+	unsent bool
 }
 
 func (e *rpcError) Error() string { return fmt.Sprintf("the server refused the call (%d)", e.Code) }
@@ -44,7 +50,7 @@ var (
 // conn is one conversation with a server.
 type conn struct {
 	// put writes one line. id is the request's, 0 for any other message.
-	put func(id int64, line []byte) error
+	put func(id int64, l line) error
 	// notice receives what the server says unasked. It must not block.
 	notice func(message)
 	// done is closed when nothing more can come from the server.
@@ -55,8 +61,21 @@ type conn struct {
 	waiting map[int64]chan message
 }
 
-func newConn(put func(int64, []byte) error, notice func(message)) *conn {
-	return &conn{put: put, notice: notice, done: make(chan struct{}), waiting: map[int64]chan message{}}
+// line is one message as it is written. recorded, when not nil, is what a journal is
+// given in its place, and mask names the secrets in it.
+type line struct {
+	raw, recorded []byte
+	mask          []keeper.Mask
+}
+
+// newConn counts its requests from a random number. A server that is spoken to over a
+// second connection may still answer what the first one asked, and that must not be
+// taken for the answer to something else.
+func newConn(put func(int64, line) error, notice func(message)) *conn {
+	var b [8]byte
+	_, _ = rand.Read(b[:]) // never fails (crypto/rand)
+	return &conn{put: put, notice: notice, done: make(chan struct{}), waiting: map[int64]chan message{},
+		last: int64(binary.BigEndian.Uint64(b[:]) >> 12)} // below 2^52: every reader of JSON keeps it exact
 }
 
 func (c *conn) write(id int64, m message) error {
@@ -64,20 +83,18 @@ func (c *conn) write(id int64, m message) error {
 	if err != nil {
 		return err
 	}
-	return c.put(id, raw)
+	return c.put(id, line{raw: raw})
 }
 
-// line takes one line the server wrote. One that is not a message is left out.
-func (c *conn) line(raw []byte) {
+// take takes one line the server wrote. One that is not a message is left out.
+func (c *conn) take(raw []byte) {
 	var m message
 	if json.Unmarshal(raw, &m) != nil {
 		return
 	}
 	switch {
 	case m.Method != "" && m.ID != nil:
-		// The server asks for something. Nothing it can ask is served here, and an
-		// unanswered request would hold it up.
-		_ = c.write(0, message{ID: m.ID, Error: &rpcError{Code: -32601, Message: "not served"}})
+		c.refuse(m.ID, m.Method)
 	case m.Method != "":
 		c.notice(m)
 	default:
@@ -86,6 +103,22 @@ func (c *conn) line(raw []byte) {
 			c.answer(id, m)
 		}
 	}
+}
+
+// refuse answers a request of the server, because one without an answer holds the turn.
+// Nobody is asked yet (muster #904): an approval is declined, which the agent is told
+// and which lets its turn go on, and anything else is not served.
+func (c *conn) refuse(id json.RawMessage, method string) {
+	answer := message{ID: id}
+	switch method {
+	case "item/commandExecution/requestApproval", "item/fileChange/requestApproval":
+		answer.Result = json.RawMessage(`{"decision":"decline"}`)
+	case "mcpServer/elicitation/request": // also how the call of a tool server is asked about
+		answer.Result = json.RawMessage(`{"action":"decline","content":null,"_meta":null}`)
+	default:
+		answer.Error = &rpcError{Code: -32601, Message: "not served"}
+	}
+	_ = c.write(0, answer)
 }
 
 // answer hands m to whoever waits for the request id.
@@ -101,10 +134,12 @@ func (c *conn) answer(id int64, m message) {
 
 // call sends one request and waits for its answer, ctx, or the server's end.
 func (c *conn) call(ctx context.Context, method string, params, into any) error {
-	raw, err := json.Marshal(params)
-	if err != nil {
-		return err
-	}
+	return c.callAs(ctx, method, params, nil, nil, into)
+}
+
+// callAs is call for a request that holds secrets: recorded is what a journal gets as
+// its parameters, nil for the parameters themselves.
+func (c *conn) callAs(ctx context.Context, method string, params, recorded any, mask []keeper.Mask, into any) error {
 	answer := make(chan message, 1)
 	c.mu.Lock()
 	c.last++
@@ -116,7 +151,22 @@ func (c *conn) call(ctx context.Context, method string, params, into any) error 
 		delete(c.waiting, id)
 		c.mu.Unlock()
 	}()
-	if err := c.write(id, message{ID: json.RawMessage(fmt.Sprint(id)), Method: method, Params: raw}); err != nil {
+	encode := func(params any) ([]byte, error) {
+		raw, err := json.Marshal(params)
+		if err != nil {
+			return nil, err
+		}
+		return json.Marshal(message{ID: json.RawMessage(fmt.Sprint(id)), Method: method, Params: raw})
+	}
+	l := line{mask: mask}
+	var err error
+	if l.raw, err = encode(params); err == nil && recorded != nil {
+		l.recorded, err = encode(recorded)
+	}
+	if err != nil {
+		return err
+	}
+	if err := c.put(id, l); err != nil {
 		return errServerGone
 	}
 	select {
