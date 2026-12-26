@@ -1,7 +1,9 @@
 # 901 — Codex runs on a driver of its own, with one sign-in per session
 
-Status: **accepted, not built** (muster #901, the design record of epic #899). No driver
-code exists. Every statement about what the driver does is a decision to be built.
+Status: **accepted, partly built** (muster #901, the design record of epic #899). The seats,
+their register and the sign-in of §1 are built, on Linux (#911), up to a session's own use of
+a seat. No session can be created. Every other statement about what the driver does is a
+decision to be built.
 Statements under *What was measured* are things the agent did.
 
 ## Context
@@ -561,15 +563,15 @@ file edits, which the server makes itself, and it does nothing on macOS.
 | Issue | What this record adds to it |
 |---|---|
 | #890 the keeper | nothing: used as planned |
-| #902 create and close | seats, the register and the accounts routes; the gate; the two refusal reasons; hosted tools off; the rebuild before every start; **no session without an enforced sandbox**: a create with none is refused `unsupported` before a seat is taken. So the server starts under the service's sandbox from this issue on, and on a host where it does not yet start that way every create is refused |
+| #911 seats and sign-in | §1: the server package and its check, the seats, the register, taking and giving back a seat, the accounts routes, the three counts, the two `doctor` rows. Built first and split from #902; no session can be created |
+| #902 create and close | taking a seat at create and giving it back at close; the check that the account of a started server is the registered one; the gate; the two refusal reasons on a create; hosted tools off; the rebuild before every start; **no session without an enforced sandbox**: a create with none is refused `unsupported` before a seat is taken. So the server starts under the service's sandbox from this issue on, and on a host where it does not yet start that way every create is refused |
 | #903 turns | the two-step interrupt; delivery by client id; the second send of a lost steer; the move to another seat after a lost sign-in; the sweep on both systems |
 | #904 approval requests | the three requests of §6. A question to the user is **not** shown |
 | #905 record, usage, limits | refusals taken from `hook/completed`; figures per account; seat counts on the account list |
 | #906 sandbox | the rest of the sandbox: the macOS rules, and the probe on both systems. `closed` is refused, so its "Done when" can ask only for an open network |
 | #907 proof | §10 |
 
-Seats and the sign-in make #902 larger than its text says; splitting it is the coordinator's
-choice. Later, not filed: `resume` of a closed conversation, `agentSpec`, messages for the
+Later, not filed: `resume` of a closed conversation, `agentSpec`, messages for the
 next turn, resuming after a limit, images in the record, a plan mode, questions as prompts.
 
 ## Not verified

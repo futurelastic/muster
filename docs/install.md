@@ -826,7 +826,7 @@ to it.
   doctor — and `config.reload` says that principal and peer edits are frozen
   until the file is fixed or the service restarts.
 - Only the two tables move. `trustRoots`, `defaultRuntime`, `sessionEnv`, `providerCredentials`, `createPolicy`,
-  `opencode` (which file holds [the machine's opencode agents](#agents-every-opencode-session-on-this-machine-receives), and which files are
+  `codex` ([the Codex runtime](#codex-signing-accounts-in)), `opencode` (which file holds [the machine's opencode agents](#agents-every-opencode-session-on-this-machine-receives), and which files are
   [its instruction files](#instruction-files-every-opencode-session-on-this-machine-receives), and which
   [tool servers](#tool-servers-the-operator-gives-opencode-sessions) it defines),
   `models` ([the model lists a client may offer](#models-a-client-may-offer-for-a-create)),
@@ -1028,6 +1028,46 @@ account per folder, with its state and the sessions on it, and
 
 **Where the sign-in is kept.** On Linux the agent CLI writes it to `.credentials.json` (mode 0600)
 inside the configuration folder.
+
+### Codex: signing accounts in
+
+This build signs accounts in to the Codex runtime, on Linux, and **starts no session on it yet**
+(ADR 901). It needs `FLEET_STATE_DIR`.
+
+1. From release `rust-v0.180.0` of `openai/codex` take `codex-app-server-package-<your system>.tar.gz`
+   and `codex-package_SHA256SUMS`, check the first against the second
+   (`sha256sum -c --ignore-missing codex-package_SHA256SUMS`), and unpack it into a folder of its own.
+   Exactly this version, and the whole package: the stand-alone server lacks a program every tool call
+   needs.
+2. Name the folder in the file `FLEET_CONFIG` names, and restart. The object turns the runtime on:
+
+   ```json
+   { "codex": { "package": "/opt/codex-app-server-0.180.0" } }
+   ```
+
+   It is one more local runtime: where the machine had one, name that one in `defaultRuntime`, or a
+   create that names no runtime is refused.
+3. In the ChatGPT account's security settings allow device-code sign-in; it is off by default.
+4. `POST /v1/runtimes/codex/accounts/login` (`credentials` grant) answers a `url` and a `code`: open the
+   address on any device and type the code. Poll `…/accounts/login/<id>` until `approved`.
+
+**One open session will need one sign-in**, so sign the same account in once for each session you want
+open at a time. Each is a folder in `<FLEET_STATE_DIR>/codex/seats/`, owner-only; the service never reads
+the sign-in in it. Never copy one: two holders of a sign-in end each other. `muster doctor` rows
+`runtime.codex` and `runtime.codex.seats` report the package and the seats.
+
+**Removing one, by hand** (until muster #796): `codex/register.json` in the state directory says which
+folder is whose. Stop the service, sign the folder out, remove it and start the service, which then
+forgets it.
+
+```sh
+seat=<FLEET_STATE_DIR>/codex/seats/<id>
+(printf '%s\n' '{"id":1,"method":"initialize","params":{"clientInfo":{"name":"muster","version":"0"}}}' \
+  '{"method":"initialized"}' '{"id":2,"method":"account/logout"}'; sleep 5) |
+  env -i PATH=/usr/bin:/bin HOME="$seat/home" CODEX_HOME="$seat/codex" TMPDIR="$seat/tmp" \
+  <package>/bin/codex-app-server --listen stdio://      # {"id":2,"result":{}} is the sign-out
+rm -r "${seat:?}"
+```
 
 ### Which opencode runtime version to install
 

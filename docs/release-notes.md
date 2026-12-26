@@ -27,6 +27,16 @@ every entry sits under the release that actually carries it.
   approved. The driver now sets both names over the session's environment.
   **What to do:** nothing.
 
+- **Accounts can be signed in to a new runtime, `codex`** (muster #911, ADR 901),
+  on Linux, and nothing else yet: no session can be created on it, and its row on
+  `GET /v1/runtimes` reads `unavailable` with that reason. The accounts routes
+  sign one in with a device code. Each open session will need a sign-in of its
+  own, so signing in the same address again adds one instead of renewing it, and
+  the account list gains `seats`, `seatsFree` and `seatsSignInRequired` on this
+  runtime. `muster doctor` has two rows for it. Off unless the config file has a
+  `codex` object. **What to do:** nothing; to use it, follow
+  [install.md](install.md#codex-signing-accounts-in), and set `defaultRuntime`.
+
 - **Nothing a session's own server started outlives the session** (muster #763,
   opencode): an engine's process group is stopped first, as before, and now every
   descendant of the engine is ended too — each **by its own pid, never by a

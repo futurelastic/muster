@@ -164,8 +164,11 @@
 //	                       where it names bypass; a credential only as
 //	                       {env:NAME} from sessionEnv), and opencode.plugins
 //	                       (muster issue #631: plugin files by name, loaded only
-//	                       by a session whose agent definition names one). When
-//	                       present the
+//	                       by a session whose agent definition names one), and
+//	                       codex.package (muster issue #911: turns the codex
+//	                       runtime on and names the folder its server package
+//	                       was unpacked in; Linux only, needs FLEET_STATE_DIR).
+//	                       When present the
 //	                       principal table is authoritative and FLEET_TOKEN /
 //	                       FLEET_ALLOW_* are ignored. Absent means
 //	                       single-token mode.
@@ -932,6 +935,7 @@ func main() {
 	// does, instead of staying out until the next restart.
 	var opencodeDriver atomic.Pointer[opencode.Driver]
 	stopOpencode := func() {}
+	stopCodex := func() {}
 
 	// --- listeners ------------------------------------------------------
 	//
@@ -1174,6 +1178,9 @@ func main() {
 				return d, nil
 			},
 		})
+	}
+	if dir, on := cfgFile.codexPackage(); on {
+		stopCodex = startCodex(svc, self, dir, os.Getenv("FLEET_STATE_DIR"))
 	}
 
 	// The bare-id tiebreak once a second local driver is registered
@@ -1501,6 +1508,7 @@ func main() {
 			log.Printf("muster: stopping opencode server: %v", err)
 		}
 	}
+	stopCodex() // ends a sign-in in progress, with its server and its seat
 	stopGrant() // after the driver: a renewal in flight finishes into a driver that has stopped listening
 
 	// Last, once nothing is left to publish: make the persisted event cursor the

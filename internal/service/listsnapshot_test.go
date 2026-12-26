@@ -397,9 +397,9 @@ func TestListSnapshot_ARefusedMutationDoesNotChurnTheSnapshot(t *testing.T) {
 func TestListSnapshot_PendingRuntimeChangeInvalidates(t *testing.T) {
 	rig := newListRig(t, 5)
 	pending := OptionalRuntime{Runtime: "later", DeadlineMs: 1000}
-	rig.svc.recordUnavailable(pending, fleet.CauseProbeTimeout, 0, true)
+	rig.svc.recordUnavailable(pending, fleet.CauseProbeTimeout, "", 0, true)
 	re, moved := readTwiceAround(t, rig, func() {
-		rig.svc.recordUnavailable(pending, fleet.CauseProbeTimeout, 1, true)
+		rig.svc.recordUnavailable(pending, fleet.CauseProbeTimeout, "", 1, true)
 	})
 	if !re || !moved {
 		t.Fatalf("a change to a pending runtime's row did not invalidate: reenumerated=%v moved=%v", re, moved)
