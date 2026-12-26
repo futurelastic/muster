@@ -50,7 +50,20 @@ func (m *standInModel) saw(marker string) bool {
 	return false
 }
 
+// numberOf is the number the message with marker was given where it arrived.
+func (m *standInModel) numberOf(marker string) string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, text := range m.shown {
+		if at := fromNumber.FindStringSubmatch(text); at != nil && strings.Contains(text, marker) {
+			return at[1]
+		}
+	}
+	return ""
+}
+
 var (
+	fromNumber          = regexp.MustCompile(`\[from #([0-9]+): `)
 	sendOrder           = regexp.MustCompile(`SEND (\S+) (\S+)`)
 	messagingSendTool   = regexp.MustCompile(`^muster-sessions-[0-9a-f]{8}_send_message$`)
 	messagingServerName = regexp.MustCompile(`muster-sessions-[0-9a-f]{8}`)
@@ -395,7 +408,43 @@ func TestServeMessagingToolWithARealRuntime(t *testing.T) {
 			}
 			time.Sleep(200 * time.Millisecond)
 		}
-		t.Logf("%s: arrived", label)
+		// The target says "ok" and does not reply: its sender is told so, and can read
+		// the "ok" (muster #718).
+		number := model.numberOf(marker)
+		notice := "request #" + number + ": session " + to + " on testbox stopped: finished"
+		for deadline = time.Now().Add(time.Minute); !model.saw(notice); time.Sleep(200 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Errorf("%s: the sender was not told %q", label, notice)
+				return
+			}
+		}
+		answer := ""
+		tokens, _ := filepath.Glob(filepath.Join(root, "state", "session-tokens", "*"))
+		for _, file := range tokens {
+			token, err := os.ReadFile(file)
+			if err != nil {
+				continue
+			}
+			req, _ := http.NewRequest(http.MethodPost, "http://"+addr+"/v1/mcp", strings.NewReader(
+				`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read_answer","arguments":{"number":`+number+`}}}`))
+			req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(string(token)))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Accept", "application/json, text/event-stream")
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			// Only the sender's own credential reads it.
+			if strings.Contains(string(raw), `\"status\":\"answer\"`) {
+				answer += string(raw)
+			}
+		}
+		if strings.Count(answer, `\"text\":\"ok\"`) != 1 {
+			t.Errorf("%s: read_answer #%s = %s", label, number, answer)
+		}
+		t.Logf("%s: arrived, and %q", label, notice)
 	}
 
 	target := create("target", nil)
