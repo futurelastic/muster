@@ -170,7 +170,10 @@
 //	                       was unpacked in; Linux only, needs FLEET_STATE_DIR),
 //	                       and codex.guard (muster issue #902: the program that
 //	                       judges every tool call of its sessions, with the
-//	                       files it needs; without one no session starts).
+//	                       files it needs; without one no session starts), and
+//	                       acp (muster issue #892: the runtimes that speak the
+//	                       Agent Client Protocol, each with its profile, binary
+//	                       and guard; Linux and macOS, needs FLEET_STATE_DIR).
 //	                       When present the
 //	                       principal table is authoritative and FLEET_TOKEN /
 //	                       FLEET_ALLOW_* are ignored. Absent means
@@ -365,6 +368,7 @@ import (
 
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/driver"
+	"github.com/futurelastic/muster/internal/drivers/acp"
 	"github.com/futurelastic/muster/internal/drivers/codex"
 	"github.com/futurelastic/muster/internal/drivers/opencode"
 	"github.com/futurelastic/muster/internal/drivers/stub"
@@ -940,6 +944,7 @@ func main() {
 	var opencodeDriver atomic.Pointer[opencode.Driver]
 	stopOpencode := func() {}
 	stopCodex := func() {}
+	var stopACP []func()
 
 	// --- listeners ------------------------------------------------------
 	//
@@ -1186,6 +1191,11 @@ func main() {
 	if dir, on := cfgFile.codexPackage(); on {
 		stopCodex = startCodex(svc, codex.Config{Machine: self, Package: dir, StateDir: os.Getenv("FLEET_STATE_DIR"),
 			Guard: cfgFile.codexGuard(), SessionEnv: sessionEnvEntries, Slice: sessionSlice})
+	}
+	for _, id := range cfgFile.acpRuntimes() {
+		c := cfgFile.ACP[string(id)]
+		stopACP = append(stopACP, startACP(svc, acp.Config{Machine: self, Runtime: id, Profile: c.Profile, Binary: c.Binary,
+			Path: c.Path, Guard: c.guard(), StateDir: os.Getenv("FLEET_STATE_DIR"), SessionEnv: sessionEnvEntries, Slice: sessionSlice}))
 	}
 
 	// The bare-id tiebreak once a second local driver is registered
@@ -1514,6 +1524,9 @@ func main() {
 		}
 	}
 	stopCodex() // ends a sign-in or a create in progress; its sessions go on
+	for _, stop := range stopACP {
+		stop() // ends a create in progress; the sessions go on
+	}
 	stopGrant() // after the driver: a renewal in flight finishes into a driver that has stopped listening
 
 	// Last, once nothing is left to publish: make the persisted event cursor the

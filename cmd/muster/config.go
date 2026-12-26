@@ -251,6 +251,12 @@ type fileConfig struct {
 	// listed as unavailable with the reason, and the service starts.
 	Codex *codexConfig `json:"codex,omitempty"`
 
+	// ACP turns on the runtimes that speak the Agent Client Protocol (muster #892,
+	// ADR 805), one for each entry, keyed by the runtime id the operator chose.
+	// Read at start; changing it needs a restart. As for Codex, a binary or a guard
+	// that cannot be used leaves that runtime refusing, and the service starts.
+	ACP map[string]acpConfig `json:"acp,omitempty"`
+
 	// Models declares, per runtime id, the model ids a client may offer for a
 	// create on that runtime (muster #400). It exists for a runtime that has no
 	// catalogue to ask, and today that is the Claude Code runtime alone: the
@@ -912,9 +918,10 @@ func (c *fileConfig) createPolicy() createpolicy.Policy {
 // commonly shared by machines that do not all enable the optional runtime. A
 // typo is still caught; an id this machine merely has switched off is not a
 // startup failure. main.go and `muster doctor` both call it, so the two cannot
-// disagree about what a valid id is.
-func knownRuntimeIDs() []fleet.RuntimeId {
-	return []fleet.RuntimeId{tmux.DefaultRuntime, opencode.DefaultRuntime, codex.DefaultRuntime, "stub"}
+// disagree about what a valid id is. configured is the ids this machine's own file
+// makes up: the Agent Client Protocol runtimes (muster #892).
+func knownRuntimeIDs(configured ...fleet.RuntimeId) []fleet.RuntimeId {
+	return append([]fleet.RuntimeId{tmux.DefaultRuntime, opencode.DefaultRuntime, codex.DefaultRuntime, "stub"}, configured...)
 }
 
 // How this machine authenticates to a peer (peers[].auth).

@@ -3493,10 +3493,16 @@ produce is not a guarantee — it is a hope. Hence:
 - Exceeding it produces `unreachable` with the elapsed time as evidence.
 - A caller may supply a shorter deadline; never a longer one.
 
-### 4.5 The Agent Client Protocol runtime (decided, not built)
+### 4.5 The Agent Client Protocol runtime (create and close built, turns not)
 
-**No build has this driver yet.** The decision is ADR 805 (muster #805); this section says what the
-runtime is and what it may declare, so that nothing built toward it promises more.
+**A session can be created and closed, and takes no message yet** (muster #892, the `opencode`
+profile). `send`, `respond`, `interrupt` and a create that names a `prompt`, an `effort`, a
+`contextRef` or a `sandbox` are refused `unsupported`. After a restart of the service a session whose
+agent still runs goes on; one whose agent has ended reads `dead` and can only be closed. The driver
+declares what this build does, from the profile's measured facts (`source: observed`, with no
+start-up probe): a model is checked against the list the new session gives, before the create is
+answered. The decision is ADR 805 (muster #805); this section says what the runtime is and what it may
+declare, so that nothing built toward it promises more.
 
 One driver, `acp`, drives an agent that speaks the Agent Client Protocol over its standard input and
 output. Further agents come in through it rather than through a driver each, except where an agent's

@@ -1107,6 +1107,60 @@ program runs on that session.
 sign-in in it. Not another seat, the register, the journal or the guard. Closing it deletes the
 conversation.
 
+### Agent Client Protocol runtimes
+
+Agents that speak the Agent Client Protocol run through one driver (ADR 805). This build creates and
+closes sessions on it and sends them nothing yet (muster #893). It has no sandbox (#896), shows no
+permission request (#894) and keeps no record to read (#895). It needs `FLEET_STATE_DIR` and runs on
+Linux and macOS; it has been measured on Linux only.
+
+Each entry of the `acp` object in the file `FLEET_CONFIG` names is one runtime, under an id you
+choose (a lower-case letter, then letters, digits or hyphens; not one of the service's own). Restart
+after changing it.
+
+```json
+{ "acp": { "my-agent": {
+    "profile": "opencode",
+    "binary": "/opt/opencode/bin/opencode",
+    "guard": { "plugin": "/opt/guard/guard.js", "files": ["/opt/guard/rules.json"] },
+    "path": ["/opt/node/bin"] } } }
+```
+
+| Key | Meaning |
+|---|---|
+| `profile` | which measured agent this is. This build has `opencode`, the opencode runtime's own ACP mode, on versions 1.19.6 up to, not including, 1.20.0 |
+| `binary` | the agent's program, an absolute path. A create names the runtime and never a command |
+| `guard` | the plugin that judges every tool call, and what it needs beside it. Without it no session starts |
+| `path` | folders put in front of the system's in a session's `PATH` |
+
+It is one more local runtime: where the machine had one, name that one in `defaultRuntime`, or a
+create that names no runtime is refused.
+
+**What the guard has to be.** A `.js`, `.mjs` or `.ts` plugin of the agent that exports exactly one
+function, whose hooks include `tool.execute.before`; a throw there refuses the call. A session installs
+no packages, so it may use only what the agent ships and the files named in `files`. They must be yours
+or the system's, not writable by everybody, outside every folder a session works in, and each name
+different. Every start copies them into a folder of the session and proves that the plugin loaded,
+because the agent says nothing when one does not: without that proof the create is refused
+`unsupported` and nothing is left of it. Whether the rules are good is yours to know.
+
+**What a session is given.** An environment built for it, never the service's: the system `PATH` and
+`path`, `HOME` and the XDG folders inside the session's own folder, a password for the listener the
+agent opens on loopback, and what `sessionEnv` gives that runtime. A model provider's credential
+comes from `sessionEnv`, and the session's own shell can read it. A provider of your own is named with
+a `sessionEnv` entry `OPENCODE_CONFIG_CONTENT`; what the driver sets is merged over it. A project's own
+configuration and plugins in the working folder load too.
+
+**There is no sandbox yet.** A session's tools run as the service's user. The read-only modes of the
+guard's copy and of your guard's files do not stop a shell that owns them, so the guard's rules are
+what protects them; a service run as root is not held by modes at all. A `createPolicy` rule that
+*requires* a sandbox refuses every create on these runtimes.
+
+`muster doctor` has two rows for each runtime: `runtime.acp.<id>` (it asks the binary for its version)
+and `runtime.acp.<id>.guard`. A runtime whose binary or guard cannot be used is listed `unavailable`
+with the reason; its open sessions can still be listed and closed. **Close a runtime's sessions before
+you remove its entry**: their processes keep running, and nothing lists them.
+
 ### Which opencode runtime version to install
 
 The supported runtimes are **opencode 1.19.6** and **opencode 2.6.6**, one per

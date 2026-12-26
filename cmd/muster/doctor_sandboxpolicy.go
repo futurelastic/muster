@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	fleet "github.com/futurelastic/muster"
@@ -14,7 +15,8 @@ import (
 
 // enabledRuntimes is the runtimes this machine's environment starts, as the doctor
 // can tell without starting them: the primary one FLEET_RUNTIME names and the
-// optional opencode one. "stub" is a test runtime and "none" starts nothing.
+// optional opencode one. "stub" is a test runtime and "none" starts nothing. The
+// caller adds the runtimes the config file makes up.
 func enabledRuntimes(runtime string, opencodeOn bool) []fleet.RuntimeId {
 	var out []fleet.RuntimeId
 	switch runtime {
@@ -47,8 +49,10 @@ func enabledRuntimes(runtime string, opencodeOn bool) []fleet.RuntimeId {
 //     and is not a refusal either. `required` is the spelling that refuses.
 //
 // host is called only when a sandbox rule exists, so a machine with none measures
-// nothing; the Linux host check starts a child.
-func checkSandboxPolicy(policy createpolicy.Policy, enabled []fleet.RuntimeId, multiplexerOff bool, host func() *sandbox.HostReport) doctorRow {
+// nothing; the Linux host check starts a child. unconfined names enabled runtimes
+// that offer no sandbox whatever the host can do.
+func checkSandboxPolicy(policy createpolicy.Policy, enabled []fleet.RuntimeId, multiplexerOff bool, host func() *sandbox.HostReport,
+	unconfined ...fleet.RuntimeId) doctorRow {
 	row := doctorRow{ID: "sandbox.policy", Refs: []int{438}}
 	var rules []createpolicy.Rule
 	for _, r := range policy {
@@ -68,6 +72,8 @@ func checkSandboxPolicy(policy createpolicy.Policy, enabled []fleet.RuntimeId, m
 		switch {
 		case rt == "stub":
 			return false, "the stub runtime offers no sandbox"
+		case slices.Contains(unconfined, rt):
+			return false, "this build puts no sandbox around a session of this runtime (muster #896)"
 		case rt == tmux.DefaultRuntime && multiplexerOff:
 			return false, "FLEET_TMUX_SANDBOX=off stops it offering one"
 		case rep.Support == nil && rep.Mechanism == "":

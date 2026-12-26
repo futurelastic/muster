@@ -120,7 +120,7 @@ func (d *Driver) checkGrants(spec fleet.SessionSpec, sup *fleet.SandboxSupport) 
 				"a session may reach none but its own", p)
 		}
 	}
-	if sandbox.CoversAny(g.write, d.guard.through()) {
+	if sandbox.CoversAny(g.write, d.guard.Through()) {
 		return g, d.refuse(fleet.ErrorInvalid, "the session could write its own guard: keep the guard's files outside the working folder and outside `sandbox.writePaths`")
 	}
 	if sandbox.CoversAny(g.write, sandbox.PathsThrough(d.pkg)) || sandbox.CoversAny([]string{sandbox.ResolvePath(d.pkg)}, g.write) {

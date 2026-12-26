@@ -1,0 +1,298 @@
+// Package acp drives an agent that speaks the Agent Client Protocol (ADR 805):
+// JSON-RPC, a message a line, on the agent's standard input and output. One
+// Driver is one runtime row the operator configured: a profile, a binary and a
+// guard. The driver knows the protocol; what it knows of an agent is in the
+// agent's profile.
+//
+// This build creates and closes sessions (muster #892). A session starts only
+// once its guard has proved that it loaded. It takes no message yet (turns are
+// muster #893), has no dialogs (muster #894), no record routes (muster #895) and
+// no sandbox (muster #896).
+package acp
+
+import (
+	"context"
+	"path/filepath"
+	"runtime"
+	"sync"
+	"time"
+
+	fleet "github.com/futurelastic/muster"
+	"github.com/futurelastic/muster/internal/driver"
+	"github.com/futurelastic/muster/internal/guardfiles"
+	"github.com/futurelastic/muster/internal/sandbox"
+	"github.com/futurelastic/muster/internal/sessionenv"
+	"github.com/futurelastic/muster/internal/sessionslice"
+	"github.com/futurelastic/muster/internal/state"
+)
+
+// DefaultDeadlineMs is the bound this driver declares on a call. A create starts
+// a process, shakes hands and proves a guard inside it.
+const DefaultDeadlineMs = 60000
+
+// noTurnsYet is why a session of this build takes no message.
+const noTurnsYet = "this build creates and closes sessions on this runtime and sends them nothing yet (muster #893)"
+
+// folderName is the driver's own folder in the state directory; each runtime row
+// has a folder of its id under it.
+const (
+	folderName   = "acp"
+	sessionsName = "sessions"
+)
+
+// logMax bounds an error in a log line.
+const logMax = 200
+
+// limits are the bounds of a session's start and end. Tests shorten them.
+type limits struct {
+	// version bounds asking the binary for its version.
+	version time.Duration
+	// start bounds a started agent up to the new session, the guard's proof
+	// included. It is inside the deadline this driver declares.
+	start time.Duration
+	// receipt is how long the guard's receipt is waited for once the session has
+	// answered. It is there by then (measured).
+	receipt time.Duration
+	// closeAsk bounds asking the agent to close its session.
+	closeAsk time.Duration
+	// relink is the wait between two tries to reach a session's keeper.
+	relink time.Duration
+}
+
+func defaultLimits() limits {
+	return limits{version: 20 * time.Second, start: 50 * time.Second, receipt: 3 * time.Second,
+		closeAsk: 3 * time.Second, relink: 2 * time.Second}
+}
+
+// Config is what New needs.
+type Config struct {
+	Machine fleet.MachineId
+	// Runtime is the id the operator gave this row.
+	Runtime fleet.RuntimeId
+	// Profile names the measured agent this row runs.
+	Profile string
+	// Binary is the agent's program, an absolute path.
+	Binary string
+	// Path is the folders added in front of the system's in a session's PATH.
+	Path []string
+	// Guard is the operator's guard: Program is the plugin. Without one no
+	// session starts.
+	Guard guardfiles.Set
+	// StateDir is the service's state directory.
+	StateDir string
+	// SessionEnv is what this machine gives its sessions (muster #94).
+	SessionEnv []sessionenv.Entry
+	// Slice places a session outside the service's own control group; nil does not.
+	Slice *sessionslice.Launcher
+	// Logf receives the driver's notices; nil drops them.
+	Logf func(format string, args ...any)
+
+	goos   string
+	limits *limits
+}
+
+// Driver is one runtime row of the Agent Client Protocol on one machine.
+type Driver struct {
+	machine fleet.MachineId
+	runtime fleet.RuntimeId
+	profile profile
+	binary  string
+	path    []string
+	guard   guardfiles.Set
+	logf    func(string, ...any)
+	now     func() time.Time
+	limits  limits
+	// stateDir is the service's state directory, resolved; records are the
+	// sessions' and their folders are beside them.
+	stateDir   string
+	records    *state.Store
+	sessionEnv []sessionenv.Entry
+	// envProblem is why this machine's sessionEnv cannot be given to a session of
+	// this runtime, "" when it can.
+	envProblem string
+	slice      *sessionslice.Launcher
+	versions   versionGate
+	creates    driver.CreateLog
+	watchers   driver.Fanout
+
+	// ctx ends when the service stops; wg counts what still runs for it: a create,
+	// a close, and the watch of each session.
+	ctx  context.Context
+	stop context.CancelFunc
+	wg   sync.WaitGroup
+
+	mu     sync.Mutex
+	closed bool
+	// sessions are those whose create has finished, by id.
+	sessions map[string]*session
+}
+
+// New builds the driver, or says why the runtime is unavailable
+// (*driver.UnavailableError). It takes over the sessions an earlier run of the
+// service left and finishes what that run did not, so the caller must already own
+// the state directory.
+//
+// A binary or a guard that cannot be used does not fail it: they are reported by
+// RuntimeRefusal, so the sessions that are already there can still be listed and
+// closed.
+func New(cfg Config) (*Driver, error) {
+	goos := cfg.goos
+	if goos == "" {
+		goos = runtime.GOOS
+	}
+	if goos != "linux" && goos != "darwin" {
+		return nil, unavailable(fleet.CauseStartFailed, "the Agent Client Protocol runtime runs on Linux and macOS only")
+	}
+	if cfg.StateDir == "" {
+		return nil, unavailable(fleet.CauseStartFailed, "the "+string(cfg.Runtime)+
+			" runtime keeps its sessions in the state directory, and this service has none (FLEET_STATE_DIR)")
+	}
+	p, ok := profiles[cfg.Profile]
+	if !ok {
+		return nil, unavailable(fleet.CauseStartFailed, "the "+string(cfg.Runtime)+" runtime names a profile this build does not have")
+	}
+	d := &Driver{machine: cfg.Machine, runtime: cfg.Runtime, profile: p, binary: cfg.Binary, path: cfg.Path,
+		guard: cfg.Guard, logf: cfg.Logf, now: time.Now, limits: defaultLimits(),
+		sessionEnv: cfg.SessionEnv, slice: cfg.Slice, sessions: map[string]*session{}}
+	if cfg.limits != nil {
+		d.limits = *cfg.limits
+	}
+	if d.logf == nil {
+		d.logf = func(string, ...any) {}
+	}
+	if err := sessionenv.CheckSessionSource(cfg.SessionEnv, cfg.Runtime); err != nil {
+		d.envProblem = err.Error()
+	}
+	stateDir, err := filepath.Abs(cfg.StateDir)
+	if err == nil {
+		d.stateDir = sandbox.ResolvePath(stateDir)
+		d.records, err = state.Open(filepath.Join(d.stateDir, folderName, string(d.runtime), sessionsName))
+	}
+	d.ctx, d.stop = context.WithCancel(context.Background())
+	if err == nil {
+		err = d.takeOver()
+	}
+	if err != nil {
+		d.stop()
+		return nil, &driver.UnavailableError{Cause: fleet.CauseStartFailed, Err: err,
+			Reason: "the " + string(d.runtime) + " runtime's record of its sessions cannot be used; `muster doctor` and the service log say why"}
+	}
+	return d, nil
+}
+
+func unavailable(cause fleet.UnavailableCause, reason string) error {
+	return &driver.UnavailableError{Cause: cause, Reason: reason}
+}
+
+// Shutdown ends a create that has not finished. The sessions go on: their keepers
+// hold them until the next start.
+func (d *Driver) Shutdown() error {
+	d.mu.Lock()
+	d.closed = true
+	d.mu.Unlock()
+	d.stop()
+	d.wg.Wait()
+	return nil
+}
+
+// RuntimeRefusal implements driver.RuntimeRefusalReporter. The binary and the
+// guard are judged again each time, so one replaced under the service is seen.
+func (d *Driver) RuntimeRefusal(ctx context.Context) (fleet.UnavailableCause, string, bool) {
+	refused := func(cause fleet.UnavailableCause, why string) (fleet.UnavailableCause, string, bool) {
+		return cause, "the " + string(d.runtime) + " runtime is registered and starts no session: " + why, true
+	}
+	if d.envProblem != "" {
+		return refused(fleet.CauseStartFailed, d.envProblem)
+	}
+	if why := CheckGuard(d.runtime, d.guard); why != "" {
+		return refused(fleet.CauseStartFailed, why)
+	}
+	if f := d.versions.check(ctx, d.profile, d.binary, d.path, d.stateDir, d.limits.version, d.now()); f != nil {
+		return refused(f.Cause, f.Problem)
+	}
+	return "", "", false
+}
+
+// Capabilities declares what this build does. ADR 805 § 1 lists what the finished
+// driver declares. They are the profile's measured facts, so they are observed:
+// the model list is the one a new session gives, and a model is checked against
+// it before the create is answered.
+func (d *Driver) Capabilities() fleet.DriverCapabilities {
+	return fleet.DriverCapabilities{
+		ObservesState:          true,
+		ObservesPermissionMode: true,
+		CreatePermissionModes: []string{string(fleet.PermissionModeDefault), string(fleet.PermissionModeAuto),
+			string(fleet.PermissionModeBypass)},
+		IsolatesEnvironment:  true,
+		SandboxUnavailable:   "the service's sandbox is not yet around a session of this runtime (muster #896)",
+		SupportsPin:          fleet.PinSupport{Model: true},
+		ValidatesModel:       true,
+		Relaunches:           fleet.Declared(false),
+		Revives:              fleet.Declared(false),
+		ReadsTurns:           fleet.Declared(false),
+		ReadsRecord:          fleet.Declared(false),
+		ReportsConversation:  fleet.Declared(false),
+		SupportsAgentSpec:    fleet.Declared(false),
+		AgentSpecParts:       &fleet.AgentSpecParts{},
+		Respond:              &fleet.RespondSupport{},
+		PermissionModeChange: &fleet.PermissionModeChangeSupport{},
+		DeadlineMs:           DefaultDeadlineMs,
+		Source:               fleet.CapabilitiesObserved,
+	}
+}
+
+// noSession answers a call about a session this driver does not hold. It is "not
+// found" and not "unsupported", so an id another runtime holds still resolves.
+func (d *Driver) noSession(ref fleet.SessionRef) error {
+	return &fleet.Error{Kind: fleet.ErrorNotFound, Machine: d.machine, Session: &ref,
+		Message: "the " + string(d.runtime) + " runtime has no session with this id"}
+}
+
+// notYet answers a call this build cannot serve on a session it holds.
+func (d *Driver) notYet(ref fleet.SessionRef) error {
+	if d.find(ref.ID) == nil {
+		return d.noSession(ref)
+	}
+	return &fleet.Error{Kind: fleet.ErrorUnsupported, Machine: d.machine, Session: &ref, Message: noTurnsYet}
+}
+
+func (d *Driver) Send(_ context.Context, _ fleet.Request, ref fleet.SessionRef, _ string, _ driver.SendOptions) (fleet.DeliveryReceipt, error) {
+	return fleet.DeliveryReceipt{}, d.notYet(ref)
+}
+
+func (d *Driver) Respond(_ context.Context, _ fleet.Request, ref fleet.SessionRef, _ fleet.Response) (fleet.DeliveryReceipt, error) {
+	return fleet.DeliveryReceipt{}, d.notYet(ref)
+}
+
+func (d *Driver) Interrupt(_ context.Context, _ fleet.Request, ref fleet.SessionRef) (fleet.Ack, error) {
+	return fleet.Ack{}, d.notYet(ref)
+}
+
+// Discard: there is no composer.
+func (d *Driver) Discard(_ context.Context, _ fleet.Request, ref fleet.SessionRef, _ string, _ driver.DiscardOptions) (fleet.Ack, error) {
+	if d.find(ref.ID) == nil {
+		return fleet.Ack{}, d.noSession(ref)
+	}
+	return fleet.Ack{}, driver.ErrUnsupported
+}
+
+// Rename: the runtime has no handle to move; the service holds the name (ADR 870).
+func (d *Driver) Rename(_ context.Context, _ fleet.Request, ref fleet.SessionRef, _ string) (fleet.RenameAck, error) {
+	if d.find(ref.ID) == nil {
+		return fleet.RenameAck{}, d.noSession(ref)
+	}
+	return fleet.RenameAck{}, driver.ErrUnsupported
+}
+
+// Subscribe implements driver.Driver: a session's creation, its change of state
+// and its close.
+func (d *Driver) Subscribe(_ context.Context, _ fleet.Request, f driver.SubscribeFilter) (driver.EventStream, error) {
+	return d.watchers.Subscribe(f), nil
+}
+
+var (
+	_ driver.Driver                 = (*Driver)(nil)
+	_ driver.RecordHolder           = (*Driver)(nil)
+	_ driver.RuntimeRefusalReporter = (*Driver)(nil)
+	_ driver.ReservedEnvReporter    = (*Driver)(nil)
+)

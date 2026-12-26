@@ -119,7 +119,7 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	if key == "" {
 		return fleet.Session{}, d.refuse(fleet.ErrorInvalid, "idempotency key is required (§10)")
 	}
-	prior, release, err := d.creates.begin(ctx, key, d.now())
+	prior, release, err := d.creates.Begin(ctx, key, d.now())
 	if err != nil {
 		return fleet.Session{}, err
 	}
@@ -146,7 +146,7 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 		}
 		return fleet.Session{}, err
 	}
-	d.creates.done(key, created{id: s.rec.ID, digest: req.BodyDigest, at: d.now()})
+	d.creates.Done(key, driver.Created{ID: s.rec.ID, Digest: req.BodyDigest, At: d.now()})
 	return d.describe(s), nil
 }
 
@@ -320,7 +320,7 @@ func (d *Driver) start(ctx context.Context, s *session, seat seatRecord, a admis
 	}
 	var program string
 	if err == nil {
-		program, err = d.guard.copyTo(filepath.Join(dir, guardName))
+		program, err = d.guard.CopyTo(filepath.Join(dir, guardName), 0o500)
 	}
 	if err == nil {
 		err = os.Mkdir(filepath.Join(dir, keeperName), 0o700)
@@ -577,28 +577,9 @@ func (d *Driver) tearDown(key string, rec record, lost bool) (note string, err e
 	return note, nil
 }
 
-// endServer stops the keeper in dir and its server. A keeper that is found gone proves
-// nothing of the server: only the next start of a keeper in that directory settles it
-// (ADR 890 § 5), so one is started there, on a program that ends at once.
+// endServer stops the keeper in dir and its server, one whose keeper died included.
 func endServer(dir, stateDir string) error {
-	if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err := keeper.Stop(dir); err != nil {
-		return err
-	}
-	st, _, err := keeper.Inspect(dir)
-	if err == nil && st == keeper.Ended {
-		return nil
-	}
-	if _, err := os.Stat(filepath.Join(dir, "run.json")); errors.Is(err, os.ErrNotExist) {
-		return nil // no keeper got as far as starting a server
-	}
-	if _, err := keeper.Start(keeper.StartOptions{Dir: dir, Socket: keeper.SocketPath(stateDir, dir),
-		Argv: []string{"/bin/sh", "-c", ":"}, Exe: sandbox.Launcher()}); err != nil {
-		return err
-	}
-	return keeper.Stop(dir)
+	return keeper.End(dir, keeper.SocketPath(stateDir, dir), sandbox.Launcher())
 }
 
 // ---- after a restart ------------------------------------------------------------

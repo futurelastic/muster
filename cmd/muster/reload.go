@@ -359,6 +359,8 @@ func restartOnly(running, next *fileConfig) []string {
 	check("opencode", running.Opencode, next.Opencode)
 	// The codex runtime (#911) is built once, at start.
 	check("codex", running.Codex, next.Codex)
+	// So are the Agent Client Protocol runtimes (#892).
+	check("acp", running.ACP, next.ACP)
 	check("models", running.Models, next.Models)
 	check("efforts", running.Efforts, next.Efforts)
 	check("maxInputBytes", running.MaxInputBytes, next.MaxInputBytes)
