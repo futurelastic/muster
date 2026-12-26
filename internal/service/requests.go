@@ -55,7 +55,11 @@ type outboundRequest struct {
 	Number int `json:"number,omitempty"`
 	// Confirmed is set once an attempt was submitted, queued or delivered. Until
 	// then a repeat of the same text is the same request.
-	Confirmed  bool       `json:"confirmed,omitempty"`
+	Confirmed bool `json:"confirmed,omitempty"`
+	// Notified holds the stop-notice reasons a peer has already relayed for
+	// this request (muster #718). A peer retries a notice until it is
+	// acknowledged, so this is what makes the origin deliver each reason once.
+	Notified   []string   `json:"notified,omitempty"`
 	CreatedAt  time.Time  `json:"createdAt"`
 	AnsweredAt *time.Time `json:"answeredAt,omitempty"`
 }
@@ -230,6 +234,27 @@ func (rs *requestStore) outbound(id string) (outboundRequest, bool) {
 	return outboundRequest{}, false
 }
 
+// ownNumbers returns every number this machine gave the session behind
+// (handle, origin, request): the request itself and the siblings from the same
+// sender. A StopPoll for the session covers all of them at once, so the loop
+// needs the whole set, not the one number it armed on. Only records whose
+// sender is a local session (a non-empty Sender) are eligible.
+func (rs *requestStore) ownNumbers(handle string, origin fleet.MachineId, request string) []int {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	base := rs.inboundLocked(handle, origin, request)
+	if base == nil || base.Sender == "" {
+		return nil
+	}
+	var numbers []int
+	for _, r := range rs.in {
+		if r.Handle == handle && r.Origin == origin && r.Sender == base.Sender {
+			numbers = append(numbers, r.Number)
+		}
+	}
+	return numbers
+}
+
 func (rs *requestStore) setNumber(id string, number int) {
 	rs.mu.Lock()
 	defer rs.mu.Unlock()
@@ -256,6 +281,55 @@ func (rs *requestStore) answeredOutbound(id string) {
 	if r := rs.outboundLocked(id); r != nil && r.AnsweredAt == nil {
 		now := rs.now()
 		r.AnsweredAt = &now
+		rs.persistLocked()
+	}
+}
+
+// notifiedReason reports whether a stop notice for this reason was already
+// handled for id. A peer retries a notice until it is acknowledged, so this is
+// the origin's dedupe.
+func (rs *requestStore) notifiedReason(id, reason string) bool {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	r := rs.outboundLocked(id)
+	if r == nil {
+		return false
+	}
+	return slices.Contains(r.Notified, reason)
+}
+
+// noteNotified records that a reason was handled for id, and reports whether it
+// was newly recorded. It is written before the notice is delivered, so a crash
+// between the write and the delivery does not deliver it twice.
+func (rs *requestStore) noteNotified(id, reason string) bool {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	r := rs.outboundLocked(id)
+	if r == nil || slices.Contains(r.Notified, reason) {
+		return false
+	}
+	r.Notified = append(r.Notified, reason)
+	rs.persistLocked()
+	return true
+}
+
+// clearNotified undoes noteNotified when the delivery it guarded was refused,
+// so the retry delivers again.
+func (rs *requestStore) clearNotified(id, reason string) {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	r := rs.outboundLocked(id)
+	if r == nil {
+		return
+	}
+	kept := r.Notified[:0]
+	for _, x := range r.Notified {
+		if x != reason {
+			kept = append(kept, x)
+		}
+	}
+	if len(kept) != len(r.Notified) {
+		r.Notified = kept
 		rs.persistLocked()
 	}
 }

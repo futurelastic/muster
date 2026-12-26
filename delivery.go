@@ -253,6 +253,21 @@ type ReplyReceipt struct {
 	// Reason says why the message carries no number, so no reply by number can
 	// come back. The message itself is delivered all the same.
 	Reason string `json:"reason,omitempty"`
+
+	// Notice is set by the RECEIVING machine (muster #718) when it armed a
+	// watch for this request: the sender will be told, once per reason, if that
+	// session stops without replying. It is absent when no watch was armed — a
+	// refusal, or an older peer — and read as "no notice".
+	Notice bool `json:"notice,omitempty"`
+
+	// NoticeReason qualifies Notice: it is why no turn fact can be read, in
+	// words a client can show (muster #718). The watch is armed either way — a
+	// session whose turn cannot be read can still be told when it closes — so
+	// Notice may be set while this is set too. Empty when the driver can read
+	// the session's turn facts. Bounded by the receiving machine before it is
+	// written, and copied field by field across a peer hop, so an old peer that
+	// leaves both absent reads as "no notice".
+	NoticeReason string `json:"noticeReason,omitempty"`
 }
 
 // Clearing returns r marked as a refusal whose cause clears by itself.

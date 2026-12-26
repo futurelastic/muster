@@ -1,6 +1,9 @@
 package service
 
 import (
+	"encoding/json"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -40,26 +43,49 @@ func TestStopNoticeText(t *testing.T) {
 	}
 }
 
-func TestStopReasonState(t *testing.T) {
+func TestStopReasons(t *testing.T) {
 	cases := []struct {
-		state  driver.StopState
-		reason string
-		closed bool
-		ok     bool
+		name string
+		in   driver.StopResult
+		want []stopNotice
 	}{
-		{driver.StopFinished, stopReasonFinished, true, true},
-		{driver.StopFailed, stopReasonFailed, true, true},
-		{driver.StopUsageLimit, stopReasonUsageLimit, false, true},
-		{driver.StopWaiting, stopReasonWaiting, false, true},
-		{driver.StopRunning, "", false, false},
-		{driver.StopUnknown, "", false, false},
+		{name: "finished", in: driver.StopResult{State: driver.StopFinished}, want: []stopNotice{{stopReasonFinished, true}}},
+		{name: "failed", in: driver.StopResult{State: driver.StopFailed}, want: []stopNotice{{stopReasonFailed, true}}},
+		{name: "usage limit alone", in: driver.StopResult{State: driver.StopUsageLimit}, want: []stopNotice{{stopReasonUsageLimit, false}}},
+		{name: "waiting", in: driver.StopResult{State: driver.StopWaiting}, want: []stopNotice{{stopReasonWaiting, false}}},
+		{name: "running", in: driver.StopResult{State: driver.StopRunning}},
+		{name: "unknown", in: driver.StopResult{State: driver.StopUnknown}},
+		{
+			// T4: one pass sees the limit and the finished, resumed turn; both
+			// notices go out, usage limit first.
+			name: "limit then finished",
+			in:   driver.StopResult{State: driver.StopFinished, Limited: true},
+			want: []stopNotice{{stopReasonUsageLimit, false}, {stopReasonFinished, true}},
+		},
+		{
+			name: "limit then failed",
+			in:   driver.StopResult{State: driver.StopFailed, Limited: true},
+			want: []stopNotice{{stopReasonUsageLimit, false}, {stopReasonFailed, true}},
+		},
+		{
+			// The flag without a newest outcome still names the limit, once.
+			name: "flag with a running turn",
+			in:   driver.StopResult{State: driver.StopRunning, Limited: true},
+			want: []stopNotice{{stopReasonUsageLimit, false}},
+		},
 	}
 	for _, tc := range cases {
-		reason, closed, ok := stopReasonState(tc.state)
-		if reason != tc.reason || closed != tc.closed || ok != tc.ok {
-			t.Errorf("stopReasonState(%q) = (%q, %v, %v), want (%q, %v, %v)",
-				tc.state, reason, closed, ok, tc.reason, tc.closed, tc.ok)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			got := stopReasons(tc.in)
+			if len(got) != len(tc.want) {
+				t.Fatalf("stopReasons = %+v, want %+v", got, tc.want)
+			}
+			for i := range got {
+				if got[i] != tc.want[i] {
+					t.Fatalf("stopReasons = %+v, want %+v", got, tc.want)
+				}
+			}
+		})
 	}
 }
 
@@ -67,7 +93,7 @@ func TestStopReasonFinal(t *testing.T) {
 	final := map[string]bool{
 		stopReasonFinished:   true,
 		stopReasonFailed:     true,
-		stopReasonClosed:     false,
+		stopReasonClosed:     true,
 		stopReasonWaiting:    false,
 		stopReasonUsageLimit: false,
 	}
@@ -157,6 +183,93 @@ func TestStopStore_WaitingIsNotFinal(t *testing.T) {
 	w, _ := ss.get("bob", "alice-machine", "req-1")
 	if w.final() {
 		t.Fatal("waiting must not close the request")
+	}
+}
+
+// Pending relays are offered oldest watch first, even though the watches live in
+// a map: a restart must not relay in map order.
+func TestStopStore_PendingRelaysOldestFirst(t *testing.T) {
+	ss := newStopStore()
+	base := time.Unix(100, 0).UTC()
+	clock := base
+	ss.now = func() time.Time { return clock }
+	for i, req := range []string{"req-old", "req-mid", "req-new"} {
+		clock = base.Add(time.Duration(i) * time.Minute)
+		ss.arm(watching("bob", "m", req, i+1))
+		ss.note("bob", "m", req, stopReasonUsageLimit, "", nil)
+	}
+	got := ss.pendingRelays()
+	if len(got) != 3 {
+		t.Fatalf("pendingRelays = %d, want 3", len(got))
+	}
+	want := []string{"req-old", "req-mid", "req-new"}
+	for i := range want {
+		if got[i].Request != want[i] {
+			t.Fatalf("pendingRelays order = %v, want %v", got, want)
+		}
+	}
+}
+
+// The stops document has a total size bound: when it is passed, the oldest
+// answers are dropped first, and the newest survive.
+func TestStopStore_AnswersDroppedOldestFirst(t *testing.T) {
+	st, err := state.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ss := newStopStore()
+	base := time.Unix(1000, 0).UTC()
+	clock := base
+	ss.now = func() time.Time { return clock }
+	if err := ss.load(st); err != nil {
+		t.Fatal(err)
+	}
+	big := strings.Repeat("x", 16<<10)
+	const n = 90
+	for i := 0; i < n; i++ {
+		clock = base.Add(time.Duration(i) * time.Second)
+		req := "req-" + strconv.Itoa(i)
+		ss.arm(watching("bob", "m", req, i+1))
+		ss.note("bob", "m", req, stopReasonFinished, "", &storedStopAnswer{Text: big, At: clock})
+	}
+
+	back := newStopStore()
+	if err := back.load(st); err != nil {
+		t.Fatal(err)
+	}
+	watches := back.armedNow() // oldest first
+	if len(watches) != n {
+		t.Fatalf("got %d watches after reload, want %d", len(watches), n)
+	}
+	if watches[len(watches)-1].Answer == nil {
+		t.Fatal("the newest answer was dropped")
+	}
+	if watches[0].Answer != nil {
+		t.Fatal("the oldest answer survived past the bound")
+	}
+	raw, err := json.MarshalIndent(back.docLocked(), "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(raw) > stopDocCap {
+		t.Fatalf("document = %d bytes, over the %d cap", len(raw), stopDocCap)
+	}
+}
+
+// A kept answer is dropped from the durable document but not from the live
+// watch of this process.
+func TestStopStore_TrimLeavesLiveWatch(t *testing.T) {
+	ss := newStopStore()
+	ss.now = func() time.Time { return time.Unix(5, 0).UTC() }
+	ss.arm(watching("bob", "m", "req-1", 1))
+	ss.note("bob", "m", "req-1", stopReasonFinished, "", &storedStopAnswer{Text: "kept"})
+	doc := ss.docLocked()
+	if len(doc.Watches) != 1 || doc.Watches[0].Answer == nil {
+		t.Fatal("the answer is missing from the document under the cap")
+	}
+	w, _ := ss.get("bob", "m", "req-1")
+	if w.Answer == nil {
+		t.Fatal("the live watch lost its answer")
 	}
 }
 

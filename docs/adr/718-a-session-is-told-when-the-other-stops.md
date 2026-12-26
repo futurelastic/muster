@@ -43,6 +43,54 @@ never "nothing running" — unknown is not "none". A driver that cannot tell say
 so per call (the `cannot` reason: not started by this service with hooks, hooks
 off, no transcript).
 
+### The turn window (plan revision 2)
+
+The facts a driver reads are about one **turn window**: the span of the
+receiving session's conversation that can belong to this request. It opens at
+the row (on the server runtime, the message) that holds this request's label,
+once a model response or an API-error row follows it. Everything below is judged
+inside it, so a later, unrelated turn that fails is never reported as this one.
+
+**Which outcome wins.** The newest outcome inside the window decides the state:
+
+| Newest outcome in the window | State | Request |
+|---|---|---|
+| none yet | `running` | open |
+| a usage-limit refusal | `usage_limit` | open |
+| any other error | `failed` | closed |
+| a model response | `finished`, once the turn ended and no helper runs; until then `running` | closed |
+
+An error counts only while no later model response follows it. Any usage-limit
+refusal in the window also sets `limited`, which stays set — so one pass that
+sees both the limit and a finished, resumed turn reports **both** notices, usage
+limit first.
+
+**Where the window ends.** At the first new turn anything other than the session
+itself starts, with two exceptions: while the newest outcome is a usage-limit
+refusal the next prompt is the resume, whoever writes it, and the window goes on;
+and a window with no outcome yet does not end (an Escape before any output, then
+new input, goes on). Where the window closes, the outcome is bounded with it.
+
+**When an answer is kept.** The answer is the last model text inside the window,
+kept only when it can be attributed to this sender alone:
+
+| After the message was taken | Window | Answer |
+|---|---|---|
+| model text, tool calls and results; the session's own helper reports; another `Stop` hook's feedback | goes on | kept |
+| usage limit, then the service's resume text or a person's prompt | goes on | kept: the resumed turn's text |
+| usage limit, then another session's labelled message | goes on | none |
+| a message of the same sender absorbed mid-turn | goes on | kept |
+| anyone else's message absorbed mid-turn | goes on | none |
+| a hand-over batch without this request; a new turn; an interrupted turn then new input | ends | none |
+
+How the message **arrived** also matters: one that opens a turn is `kept`; one
+in a hand-over batch opens the window at its row and its answer is kept only if
+every message in the batch is this sender's; one absorbed into a turn already
+running is `none` — that turn was working on something else. `none` means the
+answer cannot be attributed to this request, and `read_answer` says so; the
+`finished` notice is sent all the same. The text is copied into the driver's
+`scan` as it is seen, so a later turn cannot change or remove it.
+
 A relaying driver does not implement it: the turn facts belong to the machine
 that owns the session. A peer's watch is relayed as a notice, not read.
 
@@ -142,12 +190,17 @@ Design of record. Landing in stages per the plan's order of work:
 
 - **Landed:** the optional `StopPoller` interface with its types
   (`internal/driver/stops.go`); the durable watch store, the notice words and
-  the state→reason mapping (`internal/service/stops.go`), wired into the service
-  so the document is loaded from and saved to the state directory.
+  the ordered state→reason mapping (`internal/service/stops.go`), wired into the
+  service so the document is loaded from and saved to the state directory; the
+  loop's in-memory state (per-watch backoff, the total-document size bound, the
+  oldest-first relay order); the `ReplyReceipt` `notice`/`noticeReason` fields
+  and their copy across a peer hop (`delivery.go`, `internal/service/reply.go`);
+  and the origin's at-most-once relay record plus the request numbers one sender
+  holds (`internal/service/requests.go`).
 - **Not yet landed (needs a real engine or a later step):** the server-runtime
   measurements (step 0); the `StopPoll`/`StopCheck` implementations for the two
   shipped runtimes and their recorded fixtures; the poll loop that reads turn
-  facts and relays notices; the `ReplyReceipt` fields; the peer `/stop` route
+  facts and relays notices; the peer `/stop` route
   and relay; the `final-message` route and the `read_answer` tool; the
   `F-STOPTASKS` compat check; and the `docs/api.md`, `docs/client-guide.md` and
   `docs/spec/api-http.md` updates.

@@ -57,9 +57,13 @@ func (svc *Service) settle(sr sendRequest, receipt *fleet.DeliveryReceipt) {
 			receipt.Reply = &fleet.ReplyReceipt{Reason: "the other machine gave no reply number: it runs a version that does not record requests"}
 		case got.Number > 0:
 			svc.requests.setNumber(sr.outbound, got.Number)
-			receipt.Reply = &fleet.ReplyReceipt{Request: sr.outbound, Number: got.Number}
+			// #718: the receiving machine armed a watch (or said why not); the
+			// sender keeps its own request id and takes only the number, the
+			// reason and those two facts from the peer's answer.
+			receipt.Reply = &fleet.ReplyReceipt{Request: sr.outbound, Number: got.Number,
+				Notice: got.Notice, NoticeReason: got.NoticeReason}
 		default:
-			receipt.Reply = &fleet.ReplyReceipt{Reason: got.Reason}
+			receipt.Reply = &fleet.ReplyReceipt{Reason: got.Reason, Notice: got.Notice, NoticeReason: got.NoticeReason}
 		}
 	case sr.reply != nil:
 		receipt.Reply = sr.reply
