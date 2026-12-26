@@ -799,6 +799,15 @@ type observation struct {
 	cwd     string
 	at      time.Time
 
+	// pane is the pane this run is remembered by (muster #871). A run is
+	// (pane, created), and a name is only what the runtime happens to call it
+	// right now: an outside rename leaves the pane and the start time alone.
+	// With this the driver can carry a run's memory from a name it has left to
+	// the name it now carries (moveMovedNames), instead of remembering the old
+	// name and answering `dead` for it. Empty for a run only ever seen by a
+	// probe, which read no screen and so knows no pane.
+	pane string
+
 	// status and statusSince implement §8's "`since` is the time the status
 	// was first observed to hold, not the time it began".
 	//
@@ -1685,6 +1694,17 @@ func (d *Driver) enumerateWith(ctx context.Context, def driver.PassReason, want 
 		d.metrics.ObservePanes(telemetry.KindLoop, loopPassReason,
 			string(driver.PassReasonOf(ctx, def)), took, err != nil, captured)
 	}()
+	// muster #871: every pane pass remembers what each name held before the
+	// listing, and after it carries the memory of a run the listing now shows
+	// under another name. An outside rename is the case: the pane and start
+	// time are unchanged, only the name moved, and without this the old name
+	// would keep the run in d.observed and answer `dead` for it.
+	noted := d.noteNamesForMove()
+	defer func() {
+		if len(rows) > 0 {
+			d.moveMovedNames(noted, rows)
+		}
+	}()
 	if d.server == "" {
 		return d.enumerateServer(ctx, want, reuseIdle, &captured)
 	}
@@ -1731,6 +1751,79 @@ func (d *Driver) enumerateWith(ctx context.Context, def driver.PassReason, want 
 		merged[k] = v
 	}
 	return rows, merged, nil
+}
+
+// notedRun is what moveMovedNames needs to recognise a remembered run after a
+// listing: the pane and start time that identify it, and the `at` that tells
+// whether the memory has moved on since the note was taken.
+type notedRun struct {
+	pane    string
+	created time.Time
+	at      time.Time
+}
+
+// noteNamesForMove takes the note enumerateWith moves memory against, under
+// d.mu, before its listing. Only runs a screen read has seen are noted: a
+// sighting alone has no pane (observation.pane's own comment), so it cannot be
+// matched to a listed row.
+func (d *Driver) noteNamesForMove() map[string]notedRun {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if len(d.observed) == 0 {
+		return nil
+	}
+	noted := make(map[string]notedRun, len(d.observed))
+	for name, o := range d.observed {
+		if o.pane == "" {
+			continue
+		}
+		noted[name] = notedRun{pane: o.pane, created: o.created, at: o.at}
+	}
+	return noted
+}
+
+// moveMovedNames carries a remembered run's memory to the name a listing now
+// shows it under (muster #871). For each noted name the listing does NOT show,
+// whose run (same pane and start time) IS shown under another name, the memory
+// moves to that name and the old key is dropped — so a former name answers "no
+// such session" rather than `dead`.
+//
+// It moves rather than deletes, exactly as reassertNames does for a name it puts
+// back: deleting would reset the run's `since`. It acts only when the memory is
+// unchanged since the note (same run and same `at`), so a listing that began
+// before the driver's own rename cannot undo the rename's own move.
+func (d *Driver) moveMovedNames(noted map[string]notedRun, rows []paneRow) {
+	if len(noted) == 0 {
+		return
+	}
+	listed := make(map[paneCreated]string, len(rows))
+	shown := make(map[string]bool, len(rows))
+	for _, r := range rows {
+		shown[r.session] = true
+		listed[paneCreatedOf(r.paneID, r.created)] = r.session
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for old, nr := range noted {
+		if shown[old] {
+			continue // the runtime still calls this run by the noted name
+		}
+		to, ok := listed[paneCreatedOf(nr.pane, nr.created)]
+		if !ok || to == old {
+			continue // the run is not in this listing
+		}
+		cur, ok := d.observed[old]
+		if !ok || !cur.created.Equal(nr.created) || !cur.at.Equal(nr.at) {
+			continue // the memory changed since the note; not this read's to move
+		}
+		if prior, ok := d.observed[to]; ok && prior.created.Equal(cur.created) {
+			// The new name already holds this run; only the stale key is left.
+			delete(d.observed, old)
+			continue
+		}
+		d.observed[to] = cur
+		delete(d.observed, old)
+	}
 }
 
 // enumerateServer is enumerateWith for one server: the one the context is
@@ -2604,10 +2697,6 @@ func (d *Driver) list(ctx context.Context, req fleet.Request, filter driver.List
 	ctx, cancel := d.bounded(ctx)
 	defer cancel()
 
-	// muster #508: where the time of one listing goes, noted under list.* for a
-	// caller that asked for its phases (the startup reconcile does). A context with
-	// no recorder makes every note below a no-op.
-	phase := time.Now()
 	// muster #729: a caller that names one session pays for that session's screen
 	// only. Every row is still listed; the ones not asked about are left exactly as
 	// this driver last saw them (no observation, no miss, no reap).
@@ -2615,12 +2704,37 @@ func (d *Driver) list(ctx context.Context, req fleet.Request, filter driver.List
 	if filter.ID != "" {
 		want = onlySession(filter.ID)
 	}
+	col, gap, _, err := d.finishListing(ctx, filter, want, d.beginListing(ctx, driver.PassList, want))
+	return col, gap, err
+}
+
+// listingSeed is the first half of a listing: what the records said before this
+// read, and the enumeration it made. list runs both halves; ReadSession (#876)
+// runs this half alone to decide whether the second is needed at all.
+type listingSeed struct {
+	started  time.Time
+	holding  bool
+	before   map[string]sessionRecord
+	rows     []paneRow
+	captures map[string]paneCapture
+	// unread is the default server's own "could not be listed" (#857), pulled
+	// out of err so a caller may still use the rows it did get.
+	unread error
+	// err is a failure of the listing itself: no server answered at all.
+	err error
+}
+
+// beginListing loads the records as they stood before this read and enumerates
+// the runtime. It reaps, sweeps and saves nothing: those are the second half's,
+// and a read that can answer from what is here skips them (#876).
+func (d *Driver) beginListing(ctx context.Context, def driver.PassReason, want paneSelect) listingSeed {
+	s := listingSeed{started: time.Now()}
 	// muster #508: read ONCE, before the records are loaded. While the startup
 	// reconcile is pending this listing persists nothing (see BeginReconcile). The
 	// flag only ever goes true to false, once, after the reconcile's final save, so
 	// a listing that saw it false loads records written after that save, and one
 	// that saw it true never writes.
-	holding := d.reconciling.Load()
+	s.holding = d.reconciling.Load()
 
 	// muster #855: the records that existed when this read BEGAN, taken
 	// BEFORE the enumeration below. This is the listing's "before", and
@@ -2635,18 +2749,23 @@ func (d *Driver) list(ctx context.Context, req fleet.Request, filter driver.List
 	// read would still be the OLD name here, which identityDrift would read
 	// as drift and reassertNames would put back. priorRecords is loaded
 	// again after the enumeration for exactly that reason (muster #96/#97).
-	var before map[string]sessionRecord
 	if d.store != nil {
-		before = d.loadRecords()
+		s.before = d.loadRecords()
 	}
 
-	rows, captures, err := d.enumerateScreensReusing(ctx, driver.PassList, want)
-	var unread error
-	if isDefaultUnread(err) {
-		unread, err = err, nil // the service's own sessions are answered below
+	s.rows, s.captures, s.err = d.enumerateScreensReusing(ctx, def, want)
+	if isDefaultUnread(s.err) {
+		s.unread, s.err = s.err, nil // the service's own sessions are answered below
 	}
+	return s
+}
+
+// finishListing is the second half of a listing: reap, records, classify,
+// repair, and the answer, plus the names reassertNames put back (#871/#876).
+func (d *Driver) finishListing(ctx context.Context, filter driver.ListFilter, want paneSelect, seed listingSeed) (fleet.Collection[fleet.Session], listGap, []string, error) {
+	rows, captures, unread, before, holding := seed.rows, seed.captures, seed.unread, seed.before, seed.holding
 	gap := listGap{defaultUnread: unread != nil}
-	if err != nil {
+	if seed.err != nil {
 		// §5.7: a failed read is never an empty result. Report the source
 		// as unreachable and let the envelope carry the failure.
 		//
@@ -2661,7 +2780,7 @@ func (d *Driver) list(ctx context.Context, req fleet.Request, filter driver.List
 		src := fleet.SourceStatus{
 			Machine:    d.machine,
 			Status:     fleet.SourceUnreachable,
-			Error:      err.Error(),
+			Error:      seed.err.Error(),
 			ObservedAt: d.now(),
 			// The multiplexer not answering says nothing about whether the
 			// ACCOUNT is refusing work — that memory is this driver's own
@@ -2672,7 +2791,7 @@ func (d *Driver) list(ctx context.Context, req fleet.Request, filter driver.List
 			Quotas: d.quotaBlocks(),
 		}
 		col, err := fleet.NewCollection([]fleet.Session{}, []fleet.SourceStatus{src})
-		return col, gap, err
+		return col, gap, nil, err
 	}
 
 	// muster #235: reap what this SAME enumeration already found dead,
@@ -2685,6 +2804,7 @@ func (d *Driver) list(ctx context.Context, req fleet.Request, filter driver.List
 	// appear in what this call returns; DrainExits (called by the service
 	// right after this List) is how its captured exit reaches the history
 	// record instead.
+	phase := seed.started
 	driver.NotePhase(ctx, "list.enumerate", phase)
 	phase = time.Now()
 	rows = d.reapDeadRows(ctx, rows, captures, want)
@@ -2814,7 +2934,7 @@ func (d *Driver) list(ctx context.Context, req fleet.Request, filter driver.List
 		digestSince := d.digestSinceLocked(r.session, digest, now)
 		d.noteComposerAbsentLocked(r.session, st, c, captured, digest)
 		d.recordObservationLocked(r.session, observation{
-			created: r.created, cwd: r.cwd, at: now,
+			created: r.created, cwd: r.cwd, at: now, pane: r.paneID,
 			status: st.Status, statusSince: *st.Since, digest: digest,
 			digestSince:   digestSince,
 			sinceRestored: carried,
@@ -2926,8 +3046,9 @@ func (d *Driver) list(ctx context.Context, req fleet.Request, filter driver.List
 	// record store too.
 	// Nor while a server is unread: the wanted name cannot be shown free there
 	// (muster #857).
+	var reasserted []string
 	if !holding && unread == nil {
-		d.reassertNames(ctx, rows, drift)
+		reasserted = d.reassertNames(ctx, rows, drift)
 	}
 	driver.NotePhase(ctx, "list.statuses", phase)
 	phase = time.Now()
@@ -3143,7 +3264,7 @@ func (d *Driver) list(ctx context.Context, req fleet.Request, filter driver.List
 		src.Error, src.Status = msg, fleet.SourceDegraded
 	}
 	col, err := fleet.NewCollection(sessions, []fleet.SourceStatus{src})
-	return col, gap, err
+	return col, gap, reasserted, err
 }
 
 // maxNameReasserts bounds how many times reassertNames will put an asserted
@@ -3175,10 +3296,11 @@ const (
 // second actor on the machine. Called from List, after its own
 // d.mu.Unlock(): each repair is a real multiplexer call, and none of them
 // may run under the lock that guards every session's observed state.
-func (d *Driver) reassertNames(ctx context.Context, rows []paneRow, drift []nameDrift) {
+func (d *Driver) reassertNames(ctx context.Context, rows []paneRow, drift []nameDrift) []string {
 	if len(drift) == 0 {
-		return
+		return nil
 	}
+	var reasserted []string
 	liveNames := make(map[string]bool, len(rows))
 	for _, r := range rows {
 		liveNames[r.session] = true
@@ -3216,7 +3338,9 @@ func (d *Driver) reassertNames(ctx context.Context, rows []paneRow, drift []name
 		d.mu.Unlock()
 		d.recordReassertAttempt(nd.live.session, nd.rec, true)
 		d.counters.incr(counterIdentityReasserted)
+		reasserted = append(reasserted, nd.want)
 	}
+	return reasserted
 }
 
 func matchesFilter(s fleet.Session, f driver.ListFilter) bool {
@@ -3268,7 +3392,7 @@ func (d *Driver) State(ctx context.Context, req fleet.Request, ref fleet.Session
 		digestSince := d.digestSinceLocked(r.session, digest, now)
 		d.noteComposerAbsentLocked(r.session, st, c, captured, digest)
 		d.recordObservationLocked(r.session, observation{
-			created: r.created, cwd: r.cwd, at: now,
+			created: r.created, cwd: r.cwd, at: now, pane: r.paneID,
 			status: st.Status, statusSince: *st.Since, digest: digest,
 			digestSince:    digestSince,
 			sinceRestored:  carried,
@@ -3325,11 +3449,21 @@ func (d *Driver) State(ctx context.Context, req fleet.Request, ref fleet.Session
 	//
 	// The driver's own memory settles it, and that memory already exists for
 	// §8's `since` and §12's reconciliation.
+	return d.absentAnswer(ctx, rows, ref.ID)
+}
+
+// absentAnswer is what a session-keyed read answers for an id no row carries:
+// `dead` when this process remembers having seen the run (it existed and is
+// gone), else `noSuchSession` — which is a plain not-found for a mistyped id,
+// and keeps the conversation-id refusal for one that matches a live session's
+// conversation (muster #268). State's ending and ReadSession (#876) share it,
+// so the two can never disagree about what absence means.
+func (d *Driver) absentAnswer(ctx context.Context, rows []paneRow, id string) (fleet.SessionState, error) {
 	d.mu.Lock()
-	prior, seen := d.observed[ref.ID]
+	prior, seen := d.observed[id]
 	d.mu.Unlock()
 	if !seen {
-		return fleet.SessionState{}, d.noSuchSession(ctx, rows, ref.ID)
+		return fleet.SessionState{}, d.noSuchSession(ctx, rows, id)
 	}
 	evidence := "session was present in the multiplexer and is no longer"
 	if prior.cwd != "" {

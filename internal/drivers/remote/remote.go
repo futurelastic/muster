@@ -1498,6 +1498,37 @@ func announceDeadline(ctx context.Context, h http.Header) {
 	}
 }
 
+// nameMovedHeader is the response header a peer sets when it answered a call
+// that addressed a session by an earlier name (muster #871). Its value is the
+// session's present name, percent-encoded UTF-8 (url.PathEscape), written by
+// the machine that OWNS the session; this driver only relays it.
+const nameMovedHeader = "Fleet-Name-Moved"
+
+// noteNameMoved relays a peer's Fleet-Name-Moved value to whatever callback ctx
+// carries (muster #871), or does nothing when there is none. It re-checks the
+// bounds the callback itself enforces — length against driver.MaxNameMovedBytes
+// and every byte within printable ASCII — so this driver never hands up a value
+// the contract forbids: the value is the owned name ALREADY percent-encoded, so
+// a raw byte outside printable ASCII means a peer that did not encode it. The
+// value travels verbatim; it is never decoded or re-encoded here.
+func noteNameMoved(ctx context.Context, value string) {
+	if value == "" || len(value) > driver.MaxNameMovedBytes || !printableASCII(value) {
+		return
+	}
+	driver.NoteNameMoved(ctx, value)
+}
+
+// printableASCII reports whether every byte of v is in the printable ASCII
+// range (0x20–0x7e).
+func printableASCII(v string) bool {
+	for i := 0; i < len(v); i++ {
+		if v[i] < 0x20 || v[i] > 0x7e {
+			return false
+		}
+	}
+	return true
+}
+
 // bounded applies this driver's declared deadline, or the caller's if
 // shorter (§4.4: "a req may supply a shorter deadline; never a longer
 // one").
@@ -1601,6 +1632,13 @@ func (d *Driver) doWithHeaders(ctx context.Context, req fleet.Request, method, p
 	}
 	defer resp.Body.Close()
 	d.noteReached(req)
+
+	// The owner's Fleet-Name-Moved, when it sent one (muster #871): the name a
+	// session now holds, when the call addressed it by an earlier one. It is
+	// noted BEFORE the status is examined, so a refusal — a 409 stale-name, a
+	// 404 — carries it too, not only a success. The value is relayed exactly as
+	// received, never decoded or re-encoded: this driver does not own the name.
+	noteNameMoved(ctx, resp.Header.Get(nameMovedHeader))
 
 	// A response is a domain answer, whatever the status: the peer is up
 	// and speaking the protocol (muster #67). Excluded here are the two
@@ -1884,6 +1922,37 @@ func (d *Driver) State(ctx context.Context, req fleet.Request, ref fleet.Session
 		return fleet.SessionState{}, err
 	}
 	return out.State, nil
+}
+
+// ReadSession answers one address on the peer, carrying the peer's whole
+// Session rather than coarsening it to SessionState (muster #876).
+//
+// It is the same single GET as State — /v1/machines/{machine}/sessions/{id},
+// the peer's own single-session route, with the caller's ?runtime= forwarded so
+// the peer resolves the id among ITS OWN runtimes (§13.1) — but it hands up the
+// entire row, so a caller answering a single-session read never has to follow
+// with a listing, and a 404 keeps whatever reason the peer's envelope named: a
+// relayed old name must be answered with the id it resolves to and its
+// startedAt, which a State read cannot carry. An older peer serves the same
+// route.
+//
+// also is ignored: the peer's route answers one id, so the live rows for any
+// other id cannot be read here, and SessionRead.Also stays nil rather than
+// claim a pass this driver never made. A not_found arrives from d.do already
+// decoded to *fleet.Error, and is returned as it is, so the service sees the
+// reason the peer named.
+func (d *Driver) ReadSession(ctx context.Context, req fleet.Request, ref fleet.SessionRef, also []string) (driver.SessionRead, error) {
+	ctx, cancel := d.bounded(ctx)
+	defer cancel()
+
+	var out fleet.Session
+	path := fmt.Sprintf("/v1/machines/%s/sessions/%s",
+		url.PathEscape(string(d.machine)), url.PathEscape(ref.ID))
+	path = withRuntimeHint(req, path)
+	if err := d.do(ctx, req, http.MethodGet, path, nil, &out); err != nil {
+		return driver.SessionRead{}, err
+	}
+	return driver.SessionRead{Session: &out}, nil
 }
 
 // createBody is the POST /v1/machines/{machine}/sessions payload

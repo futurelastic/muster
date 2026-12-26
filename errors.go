@@ -116,6 +116,12 @@ type Error struct {
 	// caller addressed. A client reads it instead of parsing Message.
 	SessionIds []string `json:"sessionIds,omitempty"`
 
+	// Candidates is set together with Reason == ReasonAmbiguousName (muster
+	// #871): the live sessions an address named, so a caller picks one
+	// instead of parsing Message. Ordered by the run's startedAt, newest
+	// first, then by id.
+	Candidates []SessionRef `json:"candidates,omitempty"`
+
 	// RetryAfter is how long a retryable refusal asks the caller to leave before
 	// asking again. It travels as the Retry-After header, never in the body, so
 	// the service that writes the answer sets it and a relaying driver reads it
@@ -260,6 +266,23 @@ const ReasonRelaunching = "relaunching"
 // (api-http.md §2, muster #537). Nothing was written. The request was well
 // formed and the session exists: send again — the Retry-After header says when.
 const ReasonSessionNotReady = "session-not-ready"
+
+// ReasonStaleName marks the conflict (409) a CHANGING verb answers when the
+// caller addressed a session by a name it no longer holds (muster #871). The
+// session exists under its present id, and that id is in Error.Session and in
+// the message; the old string reached it only as a way to read and send, and a
+// verb addressed to an earlier name must not act on the session now. Nothing
+// was changed: the caller's fix is to address the present id. An old name is
+// not refused blindly — the resolver confirms a live session holds it, so a
+// string that is neither id, name nor former name still answers not_found.
+const ReasonStaleName = "stale-name"
+
+// ReasonAmbiguousName marks the conflict (409) an address that fits several
+// live sessions answers (muster #871). Unlike a bare id, a name is not unique:
+// only the caller can say which one it meant. Error.Candidates carries the
+// live sessions, newest run first, then by id, so a caller chooses without
+// parsing Message. Nothing was changed.
+const ReasonAmbiguousName = "ambiguous-name"
 
 // ReasonUnsafeServerContext marks the unsupported (501, non-retryable) a
 // create returns when it would have to start the terminal-multiplexer server
