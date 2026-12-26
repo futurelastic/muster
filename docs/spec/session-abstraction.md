@@ -539,6 +539,7 @@ SessionRef {
   machine       : MachineId
   id            : string        // opaque, made by the service, scoped to (machine, runtime); fixed for the session's life
   name?         : string        // the session's current, human-facing handle; separate from the id
+  previousNames?: [string]      // names this open session held earlier, newest first; absent when there are none
 }
 ```
 
@@ -546,10 +547,9 @@ A session also carries **`previousNames`** — the names this open session held
 earlier, newest first, absent when there are none — so a caller that addressed it
 by a name it used to hold can see the string it used in the answer (api-http.md
 §3). The list is kept durably for the life of the session, across a restart of the
-service (**accepted, not built: #871**). It is stated here and not in the block
-above because the
-block is held to the shape the code has today (`spec_fields_test.go`) and the
-field is built by muster #871–#873; the contract is this paragraph and
+service (muster #871). It is in the block above because the block is held to the
+shape the code has today (`spec_fields_test.go`); it is built by muster #871 and
+the wider contract is
 `docs/adr/870-a-session-has-a-fixed-id-made-by-the-service-and-a-separate-name.md`.
 
 **Accepted, not built (#873).** **The id is made by the service and does not
@@ -2909,7 +2909,7 @@ Four consequences are normative:
   whose id is already fixed (the subprocess runtime) and with **#873** for the
   terminal runtime while the setting is on; **every other session keeps
   `from`/`to`**. **#871 does not change the event.**
-- **Accepted, not built (#871).** **An old name is an address, not an identity.**
+- **An old name is an address, not an identity.**
   The service resolves a
   session-addressed call by id first, then the current name, then an old name,
   and runs every check on the session it found — an old name opens nothing its
@@ -3507,6 +3507,44 @@ agent's own `initialize` answer can only lower that:
 
 A send while a turn is in flight or a permission is pending is held and released by the service
 (`deferred`, §2.4): the driver never writes a second prompt into an unanswered one.
+
+### 4.6 The Codex runtime (decided, not built)
+
+**No build has this driver yet.** The decision is ADR 901 (muster #901); this section says what the
+runtime is and what it may declare, so that nothing built toward it promises more.
+
+One driver, `codex`, drives Codex over its app-server on standard input and output. **Each session has
+its own server and its own signed-in home, a seat**, held from create to close. A person signs a seat
+in with a device code and Codex renews it; the service never reads the sign-in. A create with no free
+seat of the runtime's default account is refused `conflict` with reason `no-free-seat`; with none
+signed in, `sign-in-required`. A session never moves to another account.
+
+**No session starts without an enforced `sandbox`** (§2.1), because an unconfined one would reach the
+sign-in of every seat. A create that has none, after its `posture` and the machine's create policy are
+applied, is refused `unsupported` before a seat is taken, and so is every create on a host that cannot
+enforce one. A session's tools can read the sign-in of their own seat, which no profile here prevents:
+accepted by the owner on 2026-12-26, on the condition that the sandbox is enforced.
+
+**No prompt is written before the guard is proved on that thread**, at every create and every resume.
+A start that cannot prove it is refused `unsupported`, never retried without it.
+
+**What the runtime may declare:**
+
+- `observesState` true, `quota_blocked` included; `observesStall` false.
+- `confirmsDelivery` true: a send is `submitted` when its own id comes back on a user message. A send
+  while a turn runs steers that turn. One while an approval is pending is `deferred` (§2.4).
+- `deliversRawKeys`, `observesControlChannel`, `reportsRuntimeSurface`, `isolatesConfiguration`,
+  `deliversNextTurn`, `relaunches`, `supportsAgentSpec` false. `composerDigest`, `discard`, `keys` and
+  `rename` do not exist on it.
+- `isolatesEnvironment` true.
+- `createPermissionModes` `default`, `auto`, `bypass`, of which the last two start the same session.
+  `observesPermissionMode` true, `permissionModeChange` `{live: false}`.
+- `respond` `{kinds: ["tool-permission"], unclassified: false}`.
+- `supportsResume` and `revives` true with a state directory; without one the runtime is unavailable.
+- `validatesModel`, `supportsPin` and `switch` for model and effort.
+- `readsTurns`, `readsRecord`, `reportsConversation`, `reportsUsage`, `reportsContext` true.
+- `sandbox` with `network` `open` only; absent, with `sandboxUnavailable`, where the host cannot enforce
+  it, and then no session starts.
 
 ---
 

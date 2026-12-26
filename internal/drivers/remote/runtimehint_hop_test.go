@@ -23,15 +23,21 @@ import (
 // reaches is the caller's to say, and the peer's to resolve (§13.1).
 
 // holder is a runtime on the peer that holds session "s1" and records what
-// reached it.
+// reached it. knows says how this runtime knows s1: "" or "live" reads it live,
+// "ended" remembers it as ended (State answers dead, it is not listed, and a
+// ReadSession answers no row), "never" has never had it.
 type holder struct {
 	stub.Driver
 	rt fleet.RuntimeId
+
+	knows string
 
 	mu    sync.Mutex
 	texts []string
 	turns int
 }
+
+func (h *holder) listed() bool { return h.knows == "" || h.knows == "live" }
 
 func (h *holder) session() fleet.Session {
 	ts := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
@@ -43,15 +49,38 @@ func (h *holder) session() fleet.Session {
 }
 
 func (h *holder) List(context.Context, fleet.Request, driver.ListFilter) (fleet.Collection[fleet.Session], error) {
-	return fleet.NewCollection([]fleet.Session{h.session()},
+	items := []fleet.Session{}
+	if h.listed() {
+		items = append(items, h.session())
+	}
+	return fleet.NewCollection(items,
 		[]fleet.SourceStatus{{Machine: "owner", Status: fleet.SourceOK, ObservedAt: time.Now()}})
 }
 
 func (h *holder) State(_ context.Context, _ fleet.Request, ref fleet.SessionRef) (fleet.SessionState, error) {
-	if ref.ID != "s1" {
+	if ref.ID != "s1" || h.knows == "never" {
 		return fleet.SessionState{}, fleet.ErrNoSuchSession
 	}
+	if h.knows == "ended" {
+		return fleet.ObservedState(fleet.StatusDead, "holder fixture ended", nil), nil
+	}
 	return h.session().State, nil
+}
+
+// ReadSession is the one-pass answer the peer's resolver asks for first
+// (muster #876): a live row, a `dead` state for an id it watched end, or a firm
+// absence. A `dead` state with no Session and no error is what makes an ended
+// runtime a holder (muster #871).
+func (h *holder) ReadSession(_ context.Context, _ fleet.Request, ref fleet.SessionRef, _ []string) (driver.SessionRead, error) {
+	switch {
+	case ref.ID != "s1" || h.knows == "never":
+		return driver.SessionRead{}, fleet.ErrNoSuchSession
+	case h.knows == "ended":
+		return driver.SessionRead{State: fleet.ObservedState(fleet.StatusDead, "holder fixture ended", nil)}, nil
+	default:
+		s := h.session()
+		return driver.SessionRead{Session: &s}, nil
+	}
 }
 
 func (h *holder) Send(_ context.Context, _ fleet.Request, _ fleet.SessionRef, text string, _ driver.SendOptions) (fleet.DeliveryReceipt, error) {
@@ -82,14 +111,12 @@ func (h *holder) turnReads() int {
 
 const hopToken = "hop-token"
 
-// runtimeHop builds the entry service and the peer with its two runtimes.
-func runtimeHop(t *testing.T) (entry *httptest.Server, alpha, beta *holder) {
+// hopRig wires the entry service to a peer that registers the given runtimes
+// and returns the entry server.
+func hopRig(t *testing.T, holders ...*holder) *httptest.Server {
 	t.Helper()
-	alpha = &holder{Driver: stub.Driver{DeadlineMs: 500}, rt: "alpha"}
-	beta = &holder{Driver: stub.Driver{DeadlineMs: 500}, rt: "beta"}
-
 	svcB := service.New("owner")
-	for _, h := range []*holder{alpha, beta} {
+	for _, h := range holders {
 		if err := svcB.RegisterLocalDriver(h.rt, h); err != nil {
 			t.Fatal(err)
 		}
@@ -101,9 +128,27 @@ func runtimeHop(t *testing.T) (entry *httptest.Server, alpha, beta *holder) {
 	if err := svcA.RegisterPeerDriver("owner", New("owner", owner.URL, WithDeadline(2*time.Second))); err != nil {
 		t.Fatal(err)
 	}
-	entry = httptest.NewServer(service.NewMux(svcA, service.Config{Token: hopToken, AllowLocalMutations: true, AllowPeerRelay: true}))
+	entry := httptest.NewServer(service.NewMux(svcA, service.Config{Token: hopToken, AllowLocalMutations: true, AllowPeerRelay: true}))
 	t.Cleanup(entry.Close)
-	return entry, alpha, beta
+	return entry
+}
+
+// runtimeHop builds the entry service and the peer with its two runtimes, both
+// holding session "s1" live.
+func runtimeHop(t *testing.T) (entry *httptest.Server, alpha, beta *holder) {
+	t.Helper()
+	alpha = &holder{Driver: stub.Driver{DeadlineMs: 500}, rt: "alpha"}
+	beta = &holder{Driver: stub.Driver{DeadlineMs: 500}, rt: "beta"}
+	return hopRig(t, alpha, beta), alpha, beta
+}
+
+// endedHop builds the entry service and a peer whose runtime "beta" only
+// remembers session "s1" as ended, while "alpha" never had it.
+func endedHop(t *testing.T) (entry *httptest.Server, alpha, beta *holder) {
+	t.Helper()
+	alpha = &holder{Driver: stub.Driver{DeadlineMs: 500}, rt: "alpha", knows: "never"}
+	beta = &holder{Driver: stub.Driver{DeadlineMs: 500}, rt: "beta", knows: "ended"}
+	return hopRig(t, alpha, beta), alpha, beta
 }
 
 func hopCall(t *testing.T, srv *httptest.Server, method, path, body string) (int, []byte) {
@@ -126,9 +171,10 @@ func hopCall(t *testing.T, srv *httptest.Server, method, path, body string) (int
 	return resp.StatusCode, raw
 }
 
-// Reading the session: the row it answers with is the one under the runtime the
-// caller named. The listing the entry service answers from spans both runtimes,
-// so naming one has to pick the row, not just reach the peer.
+// Reading the session: with a runtime named, the row it answers with is the one
+// under that runtime. This machine forwards the name to the peer as ?runtime=
+// and returns the peer's own answer — the peer resolves and picks the row
+// (muster #871). It does not list the peer and choose a row here.
 //
 // The peer lists its runtimes in no fixed order, so one round could return the
 // right row by luck; several make an implementation that ignores the name fail
@@ -150,6 +196,56 @@ func TestHopGetSessionIsTheRowUnderTheNamedRuntime(t *testing.T) {
 				t.Fatalf("round %d: ?runtime=%s answered with the row of runtime %q (cwd %q)", round, rt, got.Runtime, got.Cwd)
 			}
 		}
+	}
+}
+
+// A bare id the peer holds under both of its runtimes is the peer's own
+// ambiguity, forwarded unchanged: this machine no longer lists the peer and
+// picks a row itself (muster #871). Naming one still answers that runtime's row.
+func TestHopBareGetOfAnIdBothRuntimesHoldIsThePeersAmbiguity(t *testing.T) {
+	entry, _, _ := runtimeHop(t)
+
+	status, body := hopCall(t, entry, http.MethodGet, "/v1/machines/owner/sessions/s1", "")
+	if status != http.StatusBadRequest || !strings.Contains(string(body), "?runtime=") {
+		t.Fatalf("bare id both runtimes hold: status %d: %s, want the peer's own invalid asking for ?runtime=", status, body)
+	}
+
+	for _, rt := range []string{"alpha", "beta"} {
+		status, body := hopCall(t, entry, http.MethodGet, "/v1/machines/owner/sessions/s1?runtime="+rt, "")
+		if status != http.StatusOK {
+			t.Fatalf("?runtime=%s: status %d: %s", rt, status, body)
+		}
+		var got fleet.Session
+		if err := json.Unmarshal(body, &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Runtime != fleet.RuntimeId(rt) {
+			t.Fatalf("?runtime=%s answered runtime %q, want %s", rt, got.Runtime, rt)
+		}
+	}
+}
+
+// A bare id one runtime only remembers as ended — and the other never had —
+// reads `dead` and names the runtime that holds the record: the same one-pass
+// ending rule a local read has, across a hop (muster #871, #876). The owning
+// machine's resolver must treat an ended runtime as the holder; without that it
+// answers the ambiguity for two registered runtimes.
+func TestHopBareGetOfAnEndedIdIsDead(t *testing.T) {
+	entry, _, beta := endedHop(t)
+
+	status, body := hopCall(t, entry, http.MethodGet, "/v1/machines/owner/sessions/s1", "")
+	if status != http.StatusOK {
+		t.Fatalf("a bare ended id through a peer = %d %s, want 200 with a dead state", status, body)
+	}
+	var got fleet.Session
+	if err := json.Unmarshal(body, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.State.Status != fleet.StatusDead {
+		t.Fatalf("a bare ended id through a peer = %+v, want dead", got.State)
+	}
+	if got.Runtime != beta.rt {
+		t.Fatalf("a relayed dead answer named runtime %q, want the peer's %q", got.Runtime, beta.rt)
 	}
 }
 

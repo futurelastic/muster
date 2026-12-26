@@ -330,8 +330,8 @@ var mcpTools = []mcpTool{
 	{
 		Name: "list_sessions",
 		Description: "List the agent sessions you can see, on this machine and on connected machines: each one's " +
-			"`machine`, `id`, `name`, `agent` and `state`. Address a session by its `machine` and `id`, not its " +
-			"name. `you` is your own machine and id — give these to someone who should write to you. If " +
+			"`machine`, `id`, `name`, `agent` and `state`. Address a session by its `machine` and `id`; its `name` " +
+			"(or one it held earlier in this run) also reaches it when it names exactly one live session. `you` is your own machine and id — give these to someone who should write to you. If " +
 			"`complete` is false, the machines in `failed` could not be read: their sessions are missing from " +
 			"the list, which does not mean they have none.",
 		InputSchema: mcpSchema(nil, map[string]any{}),
@@ -348,7 +348,7 @@ var mcpTools = []mcpTool{
 			"`usage limit` and `waiting for an answer` leave it open. `noticeReason` says why less than that is " +
 			"told. `you` is your own machine and id.",
 		InputSchema: mcpSchema([]string{"session", "text"}, map[string]any{
-			"session":      mcpProperty("string", "The receiving session's id, from list_sessions."),
+			"session":      mcpProperty("string", "The receiving session's id, from list_sessions. Its current name, or a name it held earlier in this run, also works when it names exactly one live session."),
 			"machine":      mcpProperty("string", "The machine that session is on, from list_sessions. Omit for your own machine."),
 			"text":         mcpProperty("string", "The message."),
 			"expectsReply": mcpProperty("boolean", "Set false for a message that needs no answer. Default true."),

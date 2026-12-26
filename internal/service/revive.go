@@ -90,13 +90,13 @@ func handleRevive(svc *Service) http.HandlerFunc {
 		}
 
 		req := requestFrom(r)
-		runtimeHint := fleet.RuntimeId(r.URL.Query().Get("runtime"))
-		d, resolvedRuntime, via, resErr := svc.resolveSessionDriver(r.Context(), req, machine, id, runtimeHint, parseDeadline(r))
-		if resErr != nil {
-			writeError(w, resErr)
+		a, ok := svc.address(w, r, actsOnOldName)
+		if !ok {
 			return
 		}
-		setResolutionHeaders(w, resolvedRuntime, via)
+		defer a.Release()
+		d, resolvedRuntime, via := a.Target.Driver, a.Target.Runtime, a.Target.Via
+		id = a.Target.Ref.ID
 
 		reviver, ok := d.(driver.Reviver)
 		if !ok {

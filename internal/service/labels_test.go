@@ -180,7 +180,7 @@ func (d *labelDriver) DrainExits() []driver.CapturedExit {
 	return out
 }
 
-func labelServer(t *testing.T, svc *Service, d *labelDriver, cfg Config) *httptest.Server {
+func labelServer(t *testing.T, svc *Service, d driver.Driver, cfg Config) *httptest.Server {
 	t.Helper()
 	if err := svc.RegisterLocalDriver("fake", d); err != nil {
 		t.Fatal(err)

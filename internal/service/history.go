@@ -87,15 +87,16 @@ const DefaultClosedRetention = 14 * 24 * time.Hour
 const seenFlushInterval = 5 * time.Minute
 
 type seenRecord struct {
-	Runtime      fleet.RuntimeId        `json:"runtime,omitempty"`
-	ID           string                 `json:"id"`
-	Name         string                 `json:"name,omitempty"`
-	Cwd          fleet.AbsolutePath     `json:"cwd,omitempty"`
-	Agent        fleet.AgentId          `json:"agent,omitempty"`
-	Labels       map[string]string      `json:"labels,omitempty"`
-	StartedAt    *fleet.Timestamp       `json:"startedAt,omitempty"`
-	Conversation *fleet.ConversationRef `json:"conversation,omitempty"`
-	LastSeen     time.Time              `json:"lastSeen"`
+	Runtime       fleet.RuntimeId        `json:"runtime,omitempty"`
+	ID            string                 `json:"id"`
+	Name          string                 `json:"name,omitempty"`
+	PreviousNames []string               `json:"previousNames,omitempty"`
+	Cwd           fleet.AbsolutePath     `json:"cwd,omitempty"`
+	Agent         fleet.AgentId          `json:"agent,omitempty"`
+	Labels        map[string]string      `json:"labels,omitempty"`
+	StartedAt     *fleet.Timestamp       `json:"startedAt,omitempty"`
+	Conversation  *fleet.ConversationRef `json:"conversation,omitempty"`
+	LastSeen      time.Time              `json:"lastSeen"`
 
 	// ObsMode is the permission mode this session last reported
 	// (state.permissionMode), kept only when the driver actually read one.
@@ -495,6 +496,7 @@ func (h *historyStore) sightLocked(rt fleet.RuntimeId, s fleet.Session, at time.
 		return true
 	}
 	changed := false
+	replaced := false
 	// §5.4: a sighting of another run under the same id. Nothing this record
 	// holds about the OLD run — how it was launched (#713), what it was switched
 	// to or seen to run (#611) — is this run's, and a relaunch that read it would
@@ -503,7 +505,7 @@ func (h *historyStore) sightLocked(rt fleet.RuntimeId, s fleet.Session, at time.
 	// directly (muster #714).
 	if !sameRun(r, s.StartedAt, time.Time{}) {
 		r.startRun(at)
-		changed = true
+		changed, replaced = true, true
 	}
 	if mode != "" && mode != r.ObsMode {
 		r.ObsMode, changed = mode, true
@@ -512,7 +514,15 @@ func (h *historyStore) sightLocked(rt fleet.RuntimeId, s fleet.Session, at time.
 		r.ObservedModel, changed = s.ModelObserved, true
 	}
 	if s.Name != "" && s.Name != r.Name {
-		r.Name, changed = s.Name, true
+		// muster #871: a name that changes under a fixed id is the same run
+		// renamed, so the old name joins the history. A new run has already
+		// cleared the list in startRun above; its name is just set.
+		if replaced {
+			r.Name = s.Name
+		} else {
+			r.moveName(s.ID, s.Name)
+		}
+		changed = true
 	}
 	if s.Cwd != "" && s.Cwd != r.Cwd {
 		r.Cwd, changed = s.Cwd, true
@@ -544,14 +554,55 @@ func (h *historyStore) sightLocked(rt fleet.RuntimeId, s fleet.Session, at time.
 
 // startRun clears everything a record holds about one run, so another can use
 // it. Name, directory, agent, labels and conversation are replaced by the next
-// sighting instead.
+// sighting instead. The name history belongs to the run, so it goes too.
 func (r *seenRecord) startRun(at time.Time) {
 	r.Launch, r.ObsMode = nil, ""
 	r.SetModel, r.SetEffort, r.ObservedModel = "", "", ""
 	r.PendingModel, r.PendingEffort = nil, nil
 	r.SetModelAt, r.SetEffortAt = time.Time{}, time.Time{}
 	r.OpenedBy, r.Parent = nil, nil
+	r.PreviousNames = nil
 	r.StartedAt, r.CreatedAt, r.FirstSeen = nil, time.Time{}, at
+}
+
+// maxPreviousNames caps how many earlier names one run keeps (muster #871). A
+// script that renames in a loop would otherwise grow a document rewritten on
+// every change; past this many, the oldest are dropped.
+const maxPreviousNames = 100
+
+// moveName records that a run previously held r.Name (or r.ID when it never had
+// a name) and now holds id and name. The earlier name goes to the front,
+// duplicates and the new current name are dropped — a→b→a leaves [b] — and the
+// list is capped at maxPreviousNames (muster #871).
+func (r *seenRecord) moveName(id, name string) {
+	old := r.Name
+	if old == "" {
+		old = r.ID
+	}
+	r.ID, r.Name = id, name
+	r.pushPrevious(old)
+}
+
+// pushPrevious adds name to the front of a run's earlier names, skipping an
+// empty name, the name the run currently holds, and any entry already there.
+func (r *seenRecord) pushPrevious(name string) {
+	if name == "" {
+		return
+	}
+	next := make([]string, 0, len(r.PreviousNames)+1)
+	if name != r.Name {
+		next = append(next, name)
+	}
+	for _, p := range r.PreviousNames {
+		if p == name || p == r.Name {
+			continue
+		}
+		if len(next) >= maxPreviousNames {
+			break
+		}
+		next = append(next, p)
+	}
+	r.PreviousNames = next
 }
 
 // observedMode is the permission mode a listing read for s, or "" when the
@@ -872,18 +923,101 @@ func (h *historyStore) created(rt fleet.RuntimeId, s fleet.Session, c createdFac
 // renamed moves a seen record to its new id (a rename accepted through this
 // service). at is the time read before the driver renamed: a record of a session
 // that took the old name after that is not the one renamed. A rename that later
-// reverts is settled by observe's carry rule.
-func (h *historyStore) renamed(rt fleet.RuntimeId, from, to string, at time.Time) {
+// reverts is settled by observe's carry rule. It reports whether a record was
+// carried; false means this service holds none under from, which the caller
+// settles with renamedUnseen (muster #871).
+func (h *historyStore) renamed(rt fleet.RuntimeId, from, to string, at time.Time) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	r, ok := h.seen[labelKey{rt, from}]
 	if !ok || from == to || !sameRun(r, nil, at) {
-		return
+		return false
 	}
 	delete(h.seen, labelKey{rt, from})
-	r.ID, r.Name = to, to
+	r.moveName(to, to)
 	h.seen[labelKey{rt, to}] = r
 	h.saveLocked(h.now())
+	return true
+}
+
+// renamedUnseen records a rename through this service of a run the service has
+// no record under from for — it was never listed, or already ended. The name it
+// left is added to the record under to, making a thin one when there is none, so
+// a later read by the old name still resolves (muster #871). A record of another
+// run already under to is never written over: a different startedAt there means
+// somebody else holds the id now.
+func (h *historyStore) renamedUnseen(rt fleet.RuntimeId, from, to string, startedAt *fleet.Timestamp) {
+	if from == "" || to == "" || from == to {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	now := h.now()
+	k := labelKey{rt, to}
+	tr, has := h.seen[k]
+	if !has {
+		tr = &seenRecord{Runtime: rt, ID: to, Name: to, StartedAt: startedAt, FirstSeen: now, LastSeen: now}
+		h.seen[k] = tr
+	} else if tr.StartedAt != nil && startedAt != nil && !tr.StartedAt.Equal(*startedAt) {
+		return
+	}
+	tr.pushPrevious(from)
+	h.saveLocked(now)
+}
+
+// nameMatch is one way a session answers to a name that is not its id: its
+// current name, or one it held earlier in this run. Current tells the two apart
+// so a caller can prefer the session that holds the name now (muster #871).
+type nameMatch struct {
+	Runtime   fleet.RuntimeId
+	Ref       fleet.SessionRef
+	StartedAt *fleet.Timestamp
+	Current   bool
+}
+
+// named returns the live sessions this machine has seen whose current name, or
+// one of whose earlier names, is address (muster #871). It reads the store's
+// memory only — no driver is asked — so a lookup by an old name costs the same
+// as one by id. A record whose id IS address is skipped, since the id is the
+// caller's first and strongest key; so is a record of another runtime when rt is
+// set. Names are compared exactly, never as prefixes.
+func (h *historyStore) named(address string, rt fleet.RuntimeId) []nameMatch {
+	if address == "" {
+		return nil
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var out []nameMatch
+	for k, r := range h.seen {
+		if k.id == address || (rt != "" && k.runtime != rt) {
+			continue
+		}
+		current := r.Name == address
+		if !current {
+			found := false
+			for _, p := range r.PreviousNames {
+				if p == address {
+					found = true
+					break
+				}
+			}
+			if !found {
+				continue
+			}
+		}
+		out = append(out, nameMatch{
+			Runtime:   k.runtime,
+			StartedAt: r.StartedAt,
+			Current:   current,
+			Ref: fleet.SessionRef{
+				Machine:       h.self,
+				ID:            r.ID,
+				Name:          r.Name,
+				PreviousNames: append([]string(nil), r.PreviousNames...),
+			},
+		})
+	}
+	return out
 }
 
 // relabel refreshes what a live session's seen record carries after a label
@@ -951,8 +1085,9 @@ func (h *historyStore) closedByRequest(rt fleet.RuntimeId, id string, at time.Ti
 // side of this contract.
 //
 // It returns the runs a row showed to be alive after their end was recorded, for
-// the caller to put their labels back.
-func (h *historyStore) observe(rt fleet.RuntimeId, items []fleet.Session, complete bool, listedAt time.Time, exits []driver.CapturedExit) []revivedRun {
+// the caller to put their labels back, and the runs a listing showed under a new
+// id, for the caller to move its own per-session state along with.
+func (h *historyStore) observe(rt fleet.RuntimeId, items []fleet.Session, complete bool, listedAt time.Time, exits []driver.CapturedExit) ([]revivedRun, []movedRun) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	now := h.now()
@@ -966,6 +1101,7 @@ func (h *historyStore) observe(rt fleet.RuntimeId, items []fleet.Session, comple
 	changed := h.exitsLocked(rt, exits, now)
 
 	var revived []revivedRun
+	var moved []movedRun
 	present := make(map[string]bool, len(items))
 	fresh := make([]fleet.Session, 0)
 	for _, s := range items {
@@ -1015,17 +1151,21 @@ func (h *historyStore) observe(rt fleet.RuntimeId, items []fleet.Session, comple
 		fresh = append(fresh, s)
 	}
 
+	claimed := make(map[string]bool)
 	if complete {
 		for k, r := range h.seen {
 			if k.runtime != rt || present[k.id] || !r.LastSeen.Before(listedAt) {
 				continue
 			}
-			if i := carryIndex(r, fresh); i >= 0 {
-				// Same run under a new id — a rename, not an end.
+			if i := h.carryIndex(rt, r, items, claimed); i >= 0 {
+				// Same run under a new id — a rename, not an end. The name it
+				// held joins the new one, so a later read by either resolves.
+				s := items[i]
 				delete(h.seen, k)
-				r.ID, r.Name = fresh[i].ID, fresh[i].Name
-				h.seen[labelKey{rt, r.ID}] = r
-				fresh = append(fresh[:i], fresh[i+1:]...)
+				r.moveName(s.ID, s.Name)
+				h.seen[labelKey{rt, s.ID}] = r
+				claimed[s.ID] = true
+				moved = append(moved, movedRun{runtime: rt, from: k.id, to: s.ID})
 				changed = true
 				continue
 			}
@@ -1037,6 +1177,9 @@ func (h *historyStore) observe(rt fleet.RuntimeId, items []fleet.Session, comple
 	}
 
 	for _, s := range fresh {
+		if claimed[s.ID] {
+			continue
+		}
 		h.sightLocked(rt, s, now)
 		changed = true
 	}
@@ -1044,26 +1187,45 @@ func (h *historyStore) observe(rt fleet.RuntimeId, items []fleet.Session, comple
 	if changed || now.Sub(h.savedAt) >= seenFlushInterval {
 		h.saveLocked(now)
 	}
-	return revived
+	return revived, moved
 }
 
-// carryIndex finds the one newly-listed session that is r's run under a new
-// id. Ambiguity carries nothing: two candidates with r's startedAt could each
-// be it, and guessing would attribute one session's history to another.
-func carryIndex(r *seenRecord, fresh []fleet.Session) int {
+// carryIndex finds the one listed session that is r's run under a new id.
+// Ambiguity carries nothing: two candidates with r's startedAt could each be it,
+// and guessing would attribute one session's history to another.
+//
+// A candidate is a row whose own record this store does not hold — a name it has
+// not seen — or a thin record written after r was last seen (a filtered or
+// partial listing that sighted the new name first, muster #871). A row with a
+// full record of its own is another run and is never a candidate.
+func (h *historyStore) carryIndex(rt fleet.RuntimeId, r *seenRecord, items []fleet.Session, claimed map[string]bool) int {
 	if r.StartedAt == nil {
 		return -1
 	}
 	found := -1
-	for i, s := range fresh {
-		if s.StartedAt != nil && s.StartedAt.Equal(*r.StartedAt) {
-			if found >= 0 {
-				return -1
-			}
-			found = i
+	for i, s := range items {
+		if claimed[s.ID] || s.StartedAt == nil || !s.StartedAt.Equal(*r.StartedAt) {
+			continue
 		}
+		if !h.carryCandidate(rt, s, r) {
+			continue
+		}
+		if found >= 0 {
+			return -1
+		}
+		found = i
 	}
 	return found
+}
+
+// carryCandidate reports whether a listed row may be r carried to a new id: the
+// store holds no record of it, or only a thin one written after r was last seen.
+func (h *historyStore) carryCandidate(rt fleet.RuntimeId, s fleet.Session, r *seenRecord) bool {
+	rb, ok := h.seen[labelKey{rt, s.ID}]
+	if !ok {
+		return true
+	}
+	return rb.CreatedAt.IsZero() && rb.FirstSeen.After(r.LastSeen)
 }
 
 // closeKeysLocked returns the index of tombstoned runs, building it from closed

@@ -49,7 +49,7 @@ served, and the federated ones have been exercised peer to peer.
 | `invalid` | 400 | Malformed request; or a request the runtime itself refused (a 4xx of its own, with its words in `message`). Never a failure that is not a refusal: see `unreachable` |
 | `unauthorized` | 401 / 403 | Caller not permitted for this verb on this machine; or a principal pinned to this machine that named another (`reason: "local-only"`, §5) — no grant would help |
 | `not_found` | 404 | The machine answered, and there is no such session |
-| `conflict` | 409 | Idempotency key reused with a different body; a replayed key whose session has since ended (`reason: "replay-of-ended-session"`, §3.3); a create on the terminal runtime that could not read the session names and found a session of the name it resolved already running; or a destructive request whose `startedAt` disagrees with the live session (§5.4); or one of the five verbs that may not act through a name the session used to hold — `close`, `discard`, `keys`, `rename`, `interrupt` — addressed through an old name (`reason: "stale-name"`, §3); or an old name that fits several live sessions (`reason: "ambiguous-name"`, `candidates` in the body, §3) — the request is well formed, the caller's belief is stale. The `stale-name` and `ambiguous-name` reasons are **accepted, not built (#871)** |
+| `conflict` | 409 | Idempotency key reused with a different body; a replayed key whose session has since ended (`reason: "replay-of-ended-session"`, §3.3); a create on the terminal runtime that could not read the session names and found a session of the name it resolved already running; or a destructive request whose `startedAt` disagrees with the live session (§5.4); or one of the five verbs that may not act through a name the session used to hold — `close`, `discard`, `keys`, `rename`, `interrupt` — addressed through an old name (`reason: "stale-name"`, §3); or an old name that fits several live sessions (`reason: "ambiguous-name"`, `candidates` in the body, §3) — the request is well formed, the caller's belief is stale. |
 | `unsupported` | 501 | Driver lacks the capability (§4.3 of the model) — for a portable agent definition, `reason: "agent-spec-unsupported"`, and no reason when the definition names a plugin (§2.1 of the model); or a runtime this machine's operator enabled has no working driver and no retry under way (`reason: "runtime-unavailable"`, §3.1); or, on macOS, a create that would start the terminal runtime's session server from a context other than `Background` (`reason: "unsafe_server_context"`, `retryable: false`, §3.1); or a create whose `posture` the resolved runtime cannot enforce (`reason: "posture-unenforceable"`, `retryable: false`, §3.2); or a create on a machine whose operator REQUIRES a sandbox the resolved runtime cannot enforce (`reason: "sandbox-required"`, `retryable: false`, §3.2); or the record route on a machine whose operator refused it (`reason: "record-off"`, §3.2) — no grant would help; or a create whose runtime could not be started because its executable (or the sandbox launcher, or the directory it starts in) is missing or may not be run on this machine (`retryable: false`, §3.3) — nothing in the request was wrong, and it stays so until the machine is put right |
 | `unreachable` | 504 | **The machine did not answer.** Nothing is known. Also a call that would change one of this machine's own sessions, made while it is still reconciling what it found at start (`reason: "reconciling"`, `retryable: true`, with `Retry-After`; reads are answered); a runtime that is enabled and still being retried (`reason: "runtime-unavailable"`, `retryable: true`, §3.1); and a call that ran out of time — the request's deadline, a step's own budget (the message names it, §3.3), a wait for an operator's tool server (§3.3), or a caller that hung up — with `retryable: true`, **never `invalid`**: running out of time refuses nothing the caller asked for. Also a create whose start call on the terminal runtime got no answer, so its session may or may not exist (`reason: "create-outcome-unknown"`, `retryable: true`, §3.3). Likewise a runtime that **failed** on this machine without refusing anything: one that exited before it answered on every start attempt, that answered a request with a 5xx, or that could not be started at all for want of a process, memory, descriptor, port or sandbox prefix — `retryable: true`, never `invalid` (the machine could not do it now; a client that treats a 400 as final stops asking). The message names the status, the attempts or the step that failed, and never the runtime's own text, its path, a directory or an address |
 
@@ -3484,7 +3484,7 @@ can be taken again by a later session. Send `?startedAt=` for the same reason
 `DELETE` wants it: acting on the wrong session here succeeds *silently* and leaves
 it wearing somebody else's name.
 
-> **Accepted, not built (#870 / #871 / #872 / #873).** The contract separates the
+> **Accepted, not built (#870 / #872 / #873).** The contract separates the
 > `id` from the `name`: the id is minted by the service at create and fixed for
 > the session's life, so **renaming changes the `name`, not the `id`** — a caller
 > that holds the id keeps holding it across any number of renames, and a caller
@@ -3494,13 +3494,15 @@ it wearing somebody else's name.
 > runtime whose sessions already carry a fixed id of their own — the subprocess
 > runtime — keeps that id, so its `session.renamed` takes the fixed form whatever
 > the setting is, because the id does not move. The
-> rules in the next four paragraphs — an old name as an address, `previousNames`,
+> rules in the next four paragraphs (the first four of which muster #871 builds
+> today) — an old name as an address, `previousNames`,
 > the `Fleet-Name-Moved` header, the five verbs refused through an old name and
 > their durability across a restart — and the two event forms below are the
-> contract those issues build. Until they land the resolved name *is* the id and a
+> contract those issues build. Until the minted-id rules land the resolved name
+> *is* the id for a session whose id is not already fixed, and a
 > rename moves it, as the paragraph above says.
 
-**Accepted, not built (#871).** **`{id}` in the path is a session address, not
+**`{id}` in the path is a session address, not
 only the service id.** The
 service resolves it by the id first, then the session's **current name**, then a
 name the open session used to hold, and runs every check on the session it finds
@@ -3513,16 +3515,22 @@ refused `409`, `reason: "ambiguous-name"`, with the live sessions it names in a
 `candidates` field (newest first); a caller that may see none of them gets the
 same `not_found` a string matching nothing does.
 
-**Accepted, not built (#871).** **A read addressed by an old name says so.** The
+**A read addressed by an old name says so.** The
 session comes back with its
 current `name` and with `previousNames` — the names it held earlier, newest
 first, the key absent when there are none (session-abstraction.md §2.2) — so a
 caller that sees the string it used in `previousNames` knows it used an old
 name. A call answered with a receipt rather than a session instead carries the
 response header `Fleet-Name-Moved: <the current name>`, present exactly when the
-address resolved through an old name and absent otherwise.
+address resolved through an old name and absent otherwise. The header value is the
+current name **percent-encoded UTF-8** (`url.PathEscape`), always — most ASCII
+names are unchanged, a space is `%20`, a `+` stays a literal plus. A caller
+percent-decodes it (not form decoding), or uses it as it stands as the `{id}` path
+segment. An owner sends no header whose encoded value exceeds 8192 bytes, and a
+relay passes the value through as received, dropping one above that limit or
+carrying a byte outside printable ASCII.
 
-**Accepted, not built (#871).** **An old name lives for the open session only,
+**An old name lives for the open session only,
 and five verbs refuse it.** The
 service keeps a session's name history **durably, for the life of the session**,
 across a restart, and discards it when the session closes; after
@@ -3540,7 +3548,7 @@ progress; the other verbs — a `respond`, setting or deleting `label`s, a switc
 each carrying its own guard on what it acts on (a request nonce, the session a
 label is bound to, a toggle that can be turned back off).
 
-**Accepted, not built (#871).** **Only a current name is taken when a create
+**Only a current name is taken when a create
 numbers one.** A name that only an
 open session *used to* hold is not taken, so a newer session may take it, and
 the name then resolves to the newer session — a current name wins over an old
@@ -3920,11 +3928,13 @@ not address a session (`create` carries its runtime in the body; a listing is
 not addressed to one). A call that supplies no `runtime` reaches the peer
 exactly as it did before: no query key is added.
 
-On `GET …/sessions/{id}`, which this machine answers from the peer's listing,
-naming a `runtime` also picks the listed row: the one whose `runtime` is the
-one named. A row that states no runtime (a peer older than the field) stands
-only when it is the single row with that id, and when none qualifies the call
-falls through to the peer's own answer for it.
+On `GET …/sessions/{id}`, naming a `runtime` forwards it to the peer as
+`runtime=`, and the answer is the peer's own: the peer resolves the id among its
+own runtimes and returns the row that runtime holds (muster #461, #871). This
+machine does not list the peer and choose a row itself. With no `runtime`, an id
+the peer holds under more than one of its runtimes is the peer's `invalid` (400)
+asking for `?runtime=` — the same ambiguity the peer would answer locally — and a
+relayed `dead` answer names the peer's own `runtime` for the record.
 
 > Origin: session-abstraction.md Appendix A, F1; the default-runtime
 > tiebreak and its headers: muster issue #60.

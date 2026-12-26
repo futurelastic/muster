@@ -66,7 +66,7 @@ func TestPassReason_TheSweepHasItsOwn(t *testing.T) {
 func TestPassReason_HolderProbeIsAProbe(t *testing.T) {
 	d := &reasonDriver{Driver: stub.Driver{DeadlineMs: 200}}
 	local := map[fleet.RuntimeId]driver.Driver{"one": d}
-	New("test-machine").probeHolders(context.Background(), fleet.Request{}, local, "anything", 0)
+	New("test-machine").probeHolders(context.Background(), fleet.Request{}, local, "anything", nil, 0)
 	if got := d.reasons(); !slices.Equal(got, []driver.PassReason{driver.PassProbe}) {
 		t.Errorf("reasons = %v, want [probe]", got)
 	}

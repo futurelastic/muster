@@ -67,8 +67,8 @@ func TestProbeHolders_ThroughASessionProber(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			c.d.DeadlineMs = 200
-			holders, inconclusive := New("test-machine").probeHolders(context.Background(), fleet.Request{},
-				map[fleet.RuntimeId]driver.Driver{"one": c.d}, "abc", 0)
+			holders, inconclusive, _ := New("test-machine").probeHolders(context.Background(), fleet.Request{},
+				map[fleet.RuntimeId]driver.Driver{"one": c.d}, "abc", nil, 0)
 			if got := len(holders) == 1; got != c.holder {
 				t.Errorf("holder = %v, want %v", got, c.holder)
 			}
@@ -85,8 +85,8 @@ func TestProbeHolders_ThroughASessionProber(t *testing.T) {
 // A driver that holds the id only in its own record is asked nothing.
 func TestProbeHolders_ARecordHolderIsNotProbed(t *testing.T) {
 	d := &proberWithRecord{}
-	holders, _ := New("test-machine").probeHolders(context.Background(), fleet.Request{},
-		map[fleet.RuntimeId]driver.Driver{"one": d}, "abc", 0)
+	holders, _, _ := New("test-machine").probeHolders(context.Background(), fleet.Request{},
+		map[fleet.RuntimeId]driver.Driver{"one": d}, "abc", nil, 0)
 	if len(holders) != 1 || d.probes != 0 || d.states != 0 {
 		t.Errorf("holders = %v, probes = %d, state reads = %d; want one holder asked nothing", holders, d.probes, d.states)
 	}
@@ -96,8 +96,8 @@ func TestProbeHolders_ARecordHolderIsNotProbed(t *testing.T) {
 // runtime does not cost two.
 func TestProbeHolders_ProbeAndStateShareOneDeadline(t *testing.T) {
 	d := &proberDriver{Driver: stub.Driver{DeadlineMs: 50}, hang: true}
-	_, inconclusive := New("test-machine").probeHolders(context.Background(), fleet.Request{},
-		map[fleet.RuntimeId]driver.Driver{"one": d}, "abc", 0)
+	_, inconclusive, _ := New("test-machine").probeHolders(context.Background(), fleet.Request{},
+		map[fleet.RuntimeId]driver.Driver{"one": d}, "abc", nil, 0)
 	if len(inconclusive) != 1 {
 		t.Errorf("inconclusive = %v, want the silent driver", inconclusive)
 	}

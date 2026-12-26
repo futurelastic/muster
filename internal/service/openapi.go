@@ -383,7 +383,7 @@ func apiRoutes() []apiRoute {
 
 var pathParams = map[string]string{
 	"machine":  "A machine id, from GET /v1/machines.",
-	"id":       "The id the route before it names: a session, a sign-in attempt or a relaunch run.",
+	"id":       "The id the route before it names: a session, a sign-in attempt or a relaunch run. For a session it is an address — the id, the current name, or a name the open session used to hold (muster #871).",
 	"runtime":  "A runtime id, from GET /v1/runtimes.",
 	"provider": "A provider id of that runtime.",
 	"ref":      "The reference an image entry of the record carries.",
@@ -408,6 +408,13 @@ const openAPIDescription = "Every route of this build of the service.\n\n" +
 	"serve answers 405 with reason `" + fleet.ReasonMethodNotAllowed + "` and an `Allow` header.\n\n" +
 	"**Lists.** A plural read answers `{\"items\": […], \"sources\": […], \"complete\": …}`, never a bare list. " +
 	"`complete: false` means a machine did not answer, so an empty `items` is not \"none\".\n\n" +
+	"**Session addresses (muster #871).** A `{id}` in a session route is an address: the session's id, its " +
+	"current name, or a name the open session used to hold, resolved in that order. A read returns the session " +
+	"with `previousNames` (newest first, absent when none); a call answered with a receipt rather than a session " +
+	"carries the response header `Fleet-Name-Moved` — the current name, percent-encoded UTF-8 — present exactly " +
+	"when the address resolved through an old name. An old name that fits several live sessions is refused `409` " +
+	"with reason `ambiguous-name`; `close`, `interrupt`, `discard`, `keys` and `rename` through an old name are " +
+	"refused `409` with reason `stale-name`.\n\n" +
 	"**Times** are RFC 3339. **Response headers:** `Fleet-Clock` is this machine's time, `Fleet-Runtime` the " +
 	"runtime that served the call, `Fleet-Runtime-Resolution: default` that it was chosen as the default, " +
 	"`ETag` marks a session list, and `Retry-After` says when to ask again.\n\n" +

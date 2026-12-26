@@ -31,6 +31,10 @@ var sessionOps = []struct {
 		_, err := d.State(context.Background(), req, fleet.SessionRef{ID: "s1"})
 		return err
 	}},
+	{"ReadSession", func(d *Driver, req fleet.Request) error {
+		_, err := d.ReadSession(context.Background(), req, fleet.SessionRef{ID: "s1"}, nil)
+		return err
+	}},
 	{"Send", func(d *Driver, req fleet.Request) error {
 		_, err := d.Send(context.Background(), req, fleet.SessionRef{ID: "s1"}, "hi", driver.SendOptions{})
 		return err

@@ -485,6 +485,15 @@ type SessionRef struct {
 	Machine MachineId `json:"machine"`
 	ID      string    `json:"id"`
 	Name    string    `json:"name,omitempty"`
+
+	// PreviousNames are the names this session held earlier in its current open
+	// run, newest first (muster #871). It is what lets a caller address the
+	// session by a name it has left and still be understood: the service
+	// resolves id, then Name, then one of these. Absent for a session never
+	// renamed, and across a restart the names a build older than #871 recorded
+	// before it learned to keep them are gone. The list is capped, so a session
+	// renamed more than the cap allows keeps only its most recent names.
+	PreviousNames []string `json:"previousNames,omitempty"`
 }
 
 // SessionRenamed reports that a session's id changed (§3's rename).

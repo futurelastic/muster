@@ -768,3 +768,30 @@ func TestTurnLimit_AHeldSendThatIsGivenUpGivesItsPlaceBack(t *testing.T) {
 		}
 	})
 }
+
+// A rename must not split the hourly count: a session addressed by its present
+// id and by two earlier names is one session, so its sends together reach the
+// bound and the next one is kept (muster #871).
+func TestOldName_SessionBoundCountsOneSession(t *testing.T) {
+	one, _ := boundRig(t)
+	alice := one.join(t, "alice")
+	one.join(t, "bob")
+	one.rename(t, "bob", "robert")
+	one.rename(t, "robert", "william")
+
+	// The present id and the two earlier names, in turn, take the hour's
+	// places: they are one session's.
+	names := []string{"william", "robert", "bob"}
+	for i := 0; i < testMessageBound; i++ {
+		name := names[i%len(names)]
+		if got := one.send(t, alice, one, name, fmt.Sprintf("spread %d", i)); got.isError || got.Outcome == fleet.OutcomeRefused || got.Outcome == fleet.OutcomeDeferred {
+			t.Fatalf("message %d by %q = %+v", i, name, got)
+		}
+	}
+	// The next one, by any of the three names, is over the one session's bound.
+	for _, name := range names {
+		if got := one.send(t, alice, one, name, "over"); got.Outcome != fleet.OutcomeDeferred || !got.Limited {
+			t.Fatalf("a message by %q after the bound = %+v", name, got)
+		}
+	}
+}
