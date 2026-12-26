@@ -411,7 +411,7 @@ func TestClose_AProcessSharingADescendantsGroupIsNotSignalled(t *testing.T) {
 		t.Fatal("the descendant's start time cannot be read")
 	}
 	listed := []listedProc{{pid: desc.Process.Pid, start: de.start, dir: "muster-opencode-1"}}
-	stopped, left := stopListed(0, "muster-opencode-1", listed)
+	stopped, left := stopListed("muster-opencode-1", listed)
 
 	waitGone(t, "the descendant the list named", desc.Process.Pid)
 	if !alive(groupMate.Process.Pid) {

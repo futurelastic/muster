@@ -3241,10 +3241,15 @@ never by a group**, and only after that one process is read again and its pid **
 owning user** still match, so a reused pid, a zombie, another user's process, and the service's own
 process and ancestors are never signalled. A process that merely shares a process group with a listed
 one is never on the list: group membership is not evidence. The walk is recursive, adding the children
-of the still-verified processes before each signal step, so one forked during the grace period is
-reached. What this cannot reach is a tool server whose own server is **already dead** — no parent link
-remains and nothing else safely names it — and it runs only with the sweep on, on the platforms whose
-table the sweep can read, doing nothing elsewhere.
+of a listed process that is still running before each signal step, so one it forks during the grace period
+is reached. Only a listed process is ever a root of the walk, and never the engine's own pid: that pid's
+group has already been stopped, so it may by now name another process of the same user, whose children must
+not be listed. What this cannot reach is a tool server whose own server is **already dead** — no parent link
+remains and nothing else safely names it — and, beside that, one the server itself starts **after the list
+is read**: it is a child of no listed process, so with an unreadable environment nothing names it. That
+window is the short interval between the read and the group stop, measured at about three seconds in review.
+The rule runs only with the sweep on, on the platforms whose table the sweep can read, doing nothing
+elsewhere.
 
 A scoped directory that no record names is a second thing nothing used to remove (#399). What was
 measured on a machine that had them is not a tree whose record went missing: every one was the

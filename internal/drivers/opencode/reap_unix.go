@@ -50,7 +50,7 @@ func reapStale(r *sessionRecord, sweep bool) (stopped bool, stoppedStrays, leftS
 	}
 	stopGroups([]int{r.Pid})
 	if len(listed) > 0 {
-		stoppedStrays, leftStrays = stopListed(r.Pid, dir, listed)
+		stoppedStrays, leftStrays = stopListed(dir, listed)
 	}
 	return true, stoppedStrays, leftStrays
 }
@@ -683,14 +683,19 @@ func listDescendants(engine int, dir string) ([]listedProc, error) {
 // Each is signalled by its own pid — never by a group — and only after the table
 // is read again: a process whose pid and start time no longer match the recorded
 // pair (gone, reused, another user's, a zombie) is not signalled. Before each
-// step the children of every still-verified process are added with their own
-// start time, so a process forked during the engine's grace period is reached.
+// step the children of every still-verified listed process are added with their
+// own start time, so one forked during the engine's grace period is reached.
 //
-// The engine's own group is stopped before this runs; what this adds is a process
-// that left that group. The waits follow stopStrays: a bound after each signal,
-// and whatever is still there at the end is reported, never waited for. A read
-// that fails signals nothing and reports what was recorded as left.
-func stopListed(engine int, dir string, listed []listedProc) (stopped, left []strayProc) {
+// Only a recorded pid is ever a root. The engine's own pid is deliberately NOT
+// one: its group has already been stopped when this runs, so its pid may by now
+// name another process of the same user, whose children would then be listed and
+// signalled (muster #763 rework 1). What that leaves unreached — a process the
+// engine itself starts after the list is read — the spec names as a limit.
+//
+// The waits follow stopStrays: a bound after each signal, and whatever is still
+// there at the end is reported, never waited for. A read that fails signals
+// nothing and reports what was recorded as left.
+func stopListed(dir string, listed []listedProc) (stopped, left []strayProc) {
 	if len(listed) == 0 {
 		return nil, nil
 	}
@@ -715,10 +720,7 @@ func stopListed(engine int, dir string, listed []listedProc) (stopped, left []st
 			// A read that fails is not evidence that anything stopped.
 			break
 		}
-		roots := make([]int, 0, len(known)+1)
-		if engine > 1 {
-			roots = append(roots, engine)
-		}
+		roots := make([]int, 0, len(known))
 		for pid, p := range known {
 			if e, ok := table[pid]; ok && e.uid == uid && !e.zombie && e.start == p.start {
 				roots = append(roots, pid)

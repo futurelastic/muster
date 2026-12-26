@@ -396,15 +396,13 @@ func (s *server) stop(keepPersisted bool) {
 		// the group and hide its environment, but while the engine lives its
 		// parent link is what names it. The group stop does not reach it; the
 		// list does.
-		var engine int
 		var listed []listedProc
 		if s.straySweep {
-			engine = s.proc.pid()
 			listed = s.listOwnDescendants()
 		}
 		s.proc.stop()
 		if s.straySweep {
-			descStopped, descLeft := stopListed(engine, filepath.Base(s.dir), listed)
+			descStopped, descLeft := stopListed(filepath.Base(s.dir), listed)
 			// The group stop does not reach a process that left the group (muster #405);
 			// the scoped directory still names one, so this runs before it is removed.
 			envStopped, envLeft := stopStraysIn(s.dir)

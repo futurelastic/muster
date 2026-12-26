@@ -177,12 +177,60 @@ func TestStopListed_AnotherStartTimeIsNotSignalled(t *testing.T) {
 	}
 	listed := []listedProc{{pid: pid, start: real.start + "-other", dir: "muster-opencode-1"}}
 
-	stopped, left := stopListed(0, "muster-opencode-1", listed)
+	stopped, left := stopListed("muster-opencode-1", listed)
 	if len(stopped) != 0 || len(left) != 0 {
 		t.Errorf("stopped = %+v, left = %+v; want nothing: the start time is not the listed one", stopped, left)
 	}
 	if !alive(pid) {
 		t.Error("a process whose start time differs from the listed one was signalled")
+	}
+}
+
+// muster #763 rework 1: only a RECORDED process is ever a root of the walk. The
+// engine's own pid is never handed to stopListed — its group has already been
+// stopped, so the pid may by now name a stranger — and a live process standing in
+// for such a reused engine keeps its child. Before this, the engine was a root
+// with no identity check, so this child would have been listed and signalled.
+func TestStopListed_ALiveProcessIsNotWalkedFromAsAnEngine(t *testing.T) {
+	needsProcessScan(t)
+
+	// A live process with a child of its own, at the pid a reused engine would
+	// hold. It is deliberately not in the list.
+	pidfile := filepath.Join(t.TempDir(), "grand.pid")
+	reused := descendantStray(pidfile)
+	if err := reused.Start(); err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = reused.Wait() }()
+	t.Cleanup(func() {
+		_ = killProc(reused.Process.Pid)
+		killGroupOf(reused.Process.Pid)
+	})
+	child := waitPidfile(t, pidfile)
+	t.Cleanup(func() { _ = killProc(child) })
+
+	// A process the list DOES record, so stopListed has work to do and really runs.
+	victim := spawnStray(t, strayAt{tmpdir: os.TempDir()})
+	de, ok := entryOf(victim)
+	if !ok {
+		t.Skip("the process table cannot be read for this pid")
+	}
+	listed := []listedProc{{pid: victim, start: de.start, dir: "muster-opencode-1"}}
+
+	stopped, left := stopListed("muster-opencode-1", listed)
+	waitGone(t, "the process the list named", victim)
+
+	if !alive(reused.Process.Pid) {
+		t.Error("a live process at the engine's old pid was signalled")
+	}
+	if !alive(child) {
+		t.Error("the child of a live process at the engine's old pid was signalled")
+	}
+	if len(stopped) != 1 || stopped[0].pid != victim {
+		t.Errorf("stopped = %+v; want only the listed process (%d)", stopped, victim)
+	}
+	if len(left) != 0 {
+		t.Errorf("left = %+v; want nothing", left)
 	}
 }
 

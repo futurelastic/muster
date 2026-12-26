@@ -180,7 +180,7 @@ jobs:
           log="$RUNNER_TEMP/tool-server-763.log"
           FLEET_OPENCODE_INTEGRATION=1 FLEET_OPENCODE_V2_BIN="$bin" \
             go test ./internal/drivers/opencode \
-            -run '^(TestClose_StopsADescendantWhoseEnvironmentIsNotShown|TestClose_AnAdoptedEnginesHiddenDescendantIsStopped|TestOpen_StopsTheHiddenDescendantOfAnEngineACrashedServiceLeft|TestStopListed_AnotherStartTimeIsNotSignalled|TestClose_AProcessSharingADescendantsGroupIsNotSignalled|TestDescendants_WalksParentsNotGroups|TestV2Wire_AToolServerThatIgnoresItsInputDoesNotOutliveItsSession)$' \
+            -run '^(TestClose_StopsADescendantWhoseEnvironmentIsNotShown|TestClose_AnAdoptedEnginesHiddenDescendantIsStopped|TestOpen_StopsTheHiddenDescendantOfAnEngineACrashedServiceLeft|TestStopListed_AnotherStartTimeIsNotSignalled|TestStopListed_ALiveProcessIsNotWalkedFromAsAnEngine|TestClose_AProcessSharingADescendantsGroupIsNotSignalled|TestDescendants_WalksParentsNotGroups|TestV2Wire_AToolServerThatIgnoresItsInputDoesNotOutliveItsSession)$' \
             -count=1 -v | tee "$log"
           if grep -F -- '--- SKIP' "$log"; then
             echo "a #763 test was skipped; every one must run against the real runtime" >&2
@@ -191,6 +191,7 @@ jobs:
             TestClose_AnAdoptedEnginesHiddenDescendantIsStopped \
             TestOpen_StopsTheHiddenDescendantOfAnEngineACrashedServiceLeft \
             TestStopListed_AnotherStartTimeIsNotSignalled \
+            TestStopListed_ALiveProcessIsNotWalkedFromAsAnEngine \
             TestClose_AProcessSharingADescendantsGroupIsNotSignalled \
             TestDescendants_WalksParentsNotGroups; do
             grep -F -- "--- PASS: $name" "$log"

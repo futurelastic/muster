@@ -37,6 +37,6 @@ func entryOf(pid int) (procEntry, bool) { return procEntry{}, false }
 func listDescendants(engine int, dir string) ([]listedProc, error) { return nil, nil }
 
 // stopListed stops nothing: nothing is ever listed here.
-func stopListed(engine int, dir string, listed []listedProc) (stopped, left []strayProc) {
+func stopListed(dir string, listed []listedProc) (stopped, left []strayProc) {
 	return nil, nil
 }

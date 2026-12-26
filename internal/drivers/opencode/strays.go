@@ -201,10 +201,11 @@ func stopStraysIn(dir string) (stopped, left []strayProc) {
 }
 
 // mergeStrays combines two lists of the same kind, one entry per pid. An entry
-// in extra replaces an entry for the same pid in base: the later source (the
-// descendant walk, muster #763) names the directory it recorded the process
-// under. The answer is sorted by pid and nil when there is nothing to report, so
-// two stops that found nothing read the same.
+// in extra replaces an entry for the same pid in base, so the caller's second
+// source wins; a server's stop passes the descendant walk as base and the
+// environment sweep as extra (process.go, muster #763). The answer is sorted by
+// pid and nil when there is nothing to report, so two stops that found nothing
+// read the same.
 func mergeStrays(base, extra []strayProc) []strayProc {
 	if len(base) == 0 && len(extra) == 0 {
 		return nil

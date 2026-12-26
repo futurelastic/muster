@@ -40,9 +40,15 @@ session it belonged to.
   match; a reused pid, a zombie, another user's process and the service's own
   process and ancestors are never signalled. A process that merely shares a group
   with a listed one is never listed.
+- Only a listed process is ever a root of the walk, never the engine's own pid:
+  its group has already been stopped, so the pid may by then name another process
+  of the same user, whose children must not be listed.
 - The server is verified before the read and again after it; a list built from a
   server that has already gone is discarded.
-- What it cannot reach: a tool server whose engine is **already dead**. No parent
-  link remains and nothing else safely names it; covering that means persisting
+- What it cannot reach: a tool server whose engine is **already dead** — no parent
+  link remains and nothing else safely names it, and covering that means persisting
   pid, start time and boot identity while the engine lives, which is out of scope
-  here and belongs in a follow-up.
+  here and belongs in a follow-up — and one the engine itself starts **after the
+  list is read**: it is a child of no listed process, so if it also hides its
+  environment nothing names it. That window is the short interval between the table
+  read and the group stop, about three seconds.

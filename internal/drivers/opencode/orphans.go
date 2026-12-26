@@ -190,7 +190,7 @@ func (d *Driver) sweepOrphans() {
 	}
 	sort.Slice(engines, func(i, j int) bool { return engines[i].pid < engines[j].pid })
 	for _, p := range engines {
-		stopped, rem := stopListed(p.pid, p.dir, listed[p.pid])
+		stopped, rem := stopListed(p.dir, listed[p.pid])
 		d.sayStrays("left running by an earlier service", stopped, rem)
 	}
 }

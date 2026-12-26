@@ -254,12 +254,21 @@ func sweepToolServerDriver(t *testing.T, bin, name string, noEnv, refused bool) 
 // the session with, and then loops. The numbered sleep's number is derived from
 // the shell's own pid, so the shell's command line never holds the number the
 // test searches the sleep by — only the parent link joins the two.
+//
+// The probe is started with the shell's own input on fd 3, not with a bare `&`:
+// a non-interactive shell gives a background command /dev/null as its input, so
+// the probe would see EOF before the engine's handshake ever arrives and the
+// session would never come up (`Create` refused after the deadline, muster #763
+// rework 1). `exec 3<&0` dups the shell's stdin — the session's pipe — and the
+// redirect hands that to the probe; the shell does not read stdin itself.
 func hangToolServerScript(marker string, answers bool) string {
 	var b strings.Builder
 	b.WriteString("trap '' TERM\n")
 	b.WriteString("# " + marker + "\n")
 	if answers {
-		b.WriteString("\"$0\" \"__mcp\" \"$1\" &\n")
+		b.WriteString("exec 3<&0\n")
+		b.WriteString("\"$0\" \"__mcp\" \"$1\" <&3 &\n")
+		b.WriteString("exec 3<&-\n")
 	}
 	b.WriteString("/bin/sleep $((200000 + $$)) &\n")
 	b.WriteString("while :; do /bin/sleep 1; done\n")
