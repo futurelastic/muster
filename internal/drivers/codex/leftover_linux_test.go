@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -17,11 +18,26 @@ import (
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/keeper"
 	"github.com/futurelastic/muster/internal/privfs"
+	"github.com/futurelastic/muster/internal/sandbox"
 )
 
 // What a session can leave behind, and what it can change on its way (muster #917).
 
 func init() {
+	// A process that ends its main thread and works on in another: it writes to its
+	// standard output for as long as it runs.
+	if len(os.Args) > 1 && os.Args[1] == "__headless" {
+		runtime.LockOSThread() // main then runs on the main thread, and can end it
+	}
+	asTool["__headless"] = func([]string) {
+		go func() {
+			for ; ; time.Sleep(10 * time.Millisecond) {
+				_, _ = os.Stdout.WriteString(".")
+			}
+		}()
+		// Not RawSyscall: Go has to know that this thread does not come back.
+		_, _, _ = syscall.Syscall(syscall.SYS_EXIT, 0, 0, 0)
+	}
 	// A process whose /proc entries this user cannot read.
 	asTool["__hidden"] = func([]string) {
 		const prSetDumpable = 4
@@ -112,6 +128,156 @@ func TestClose_StopsWhatLeftTheSeat(t *testing.T) {
 	r.nothingLeft(d, "the close")
 }
 
+// headless has a tool of the session run what starts processes that end their main
+// thread, each writing to a file of its own (out.0, out.1 …), and returns them.
+func headless(t *testing.T, cwd string, starts ...string) []proc {
+	t.Helper()
+	var command strings.Builder
+	for i, start := range starts {
+		fmt.Fprintf(&command, "( %s >%s/out.%d 2>/dev/null </dev/null & echo $! )\n", start, cwd, i)
+	}
+	var out []proc
+	for _, field := range strings.Fields(tool(t, cwd, command.String())) {
+		pid, _ := strconv.Atoi(field)
+		var st procStat
+		eventually(t, "the main thread has ended", func() bool { st, _ = readStat(pid); return st.state == "Z" })
+		out = append(out, st.proc)
+		t.Cleanup(func() {
+			if st.runs() {
+				_ = syscall.Kill(pid, syscall.SIGKILL)
+			}
+		})
+	}
+	if len(out) != len(starts) {
+		t.Fatalf("the tool started %v", out)
+	}
+	for i := range out {
+		if !works(cwd, i) {
+			t.Fatalf("process %d does not work on without its main thread, so the case is not made", i)
+		}
+	}
+	return out
+}
+
+// works reports whether process n of headless still writes.
+func works(cwd string, n int) bool {
+	size := func() int64 {
+		fi, err := os.Stat(filepath.Join(cwd, fmt.Sprint("out.", n)))
+		if err != nil {
+			return 0
+		}
+		return fi.Size()
+	}
+	before := size()
+	for range 50 {
+		if time.Sleep(10 * time.Millisecond); size() > before {
+			return true
+		}
+	}
+	return false
+}
+
+// A process whose main thread has ended reads as ended while others of it run. A close
+// stops it, and gives the seat on.
+func TestClose_StopsWhatEndedItsMainThread(t *testing.T) {
+	r, cfg := sessionRig(t)
+	d := open(t, cfg)
+	addAccount(t, r, d, "one@example.test")
+	cwd := t.TempDir()
+	s := mustCreate(t, d, in(cwd))
+	seat := d.find(s.ID).rec.Seat
+	left := headless(t, cwd, "cd /; exec env -i setsid "+r.pkg+"/"+serverProgram+" __headless")
+	mustClose(t, d, s)
+	if works(cwd, 0) || left[0].runs() {
+		t.Error("the process still runs after the close")
+	}
+	if got := seatOf(d, seat); got.State != seatFree {
+		t.Errorf("the seat is %+v", got)
+	}
+	r.nothingLeft(d, "the close")
+	mustClose(t, d, mustCreate(t, d, in(t.TempDir())))
+}
+
+// Where its keeper died, such a process is found by itself, through a thread that still
+// runs, whatever it is that names the seat.
+func TestClose_FindsWhatEndedItsMainThread(t *testing.T) {
+	r, cfg := sessionRig(t)
+	d := open(t, cfg)
+	addAccount(t, r, d, "one@example.test")
+	cwd := t.TempDir()
+	s := mustCreate(t, d, in(cwd))
+	program := " setsid " + r.pkg + "/" + serverProgram + " __headless"
+	by := []string{"its command line", "its environment", "its working folder", "an open file"}
+	left := headless(t, cwd,
+		`cd /; exec env -i`+program+` "$CODEX_HOME"`,
+		`cd /; exec env -i CODEX_HOME="$CODEX_HOME"`+program,
+		`cd "$CODEX_HOME"; exec env -i`+program,
+		`cd /; exec 3<"$CODEX_HOME/config.toml"; exec env -i`+program)
+	r.killKeeper(d, s)
+	closeKept(t, d, s)
+	for i, p := range left {
+		if works(cwd, i) || p.runs() {
+			t.Errorf("the process that %s names the seat of still runs", by[i])
+		}
+	}
+}
+
+// A keeper that comes to run when its service has gone, and the next one has given the
+// seat on, starts no server on it: it finds no folder, and makes none.
+func TestRestart_AKeeperThatStartsLate(t *testing.T) {
+	r, cfg := sessionRig(t)
+	d := open(t, cfg)
+	addAccount(t, r, d, "one@example.test")
+	// A create as it is when its service ends right after it has started the keeper.
+	key := newSeatID()
+	dir, ran := filepath.Join(d.sessionDir(key), keeperName), filepath.Join(t.TempDir(), "ran")
+	must(t, d.records.Save(key, record{Version: recordVersion, Cwd: "/"}))
+	seat, err := d.seats.take(key)
+	must(t, err)
+	must(t, os.MkdirAll(dir, 0o700))
+	must(t, d.seats.mark(seat.ID, key, treeStarted))
+	must(t, d.Shutdown())
+	late := exec.Command(sandbox.Launcher(), keeper.KeeperArg)
+	spec, err := late.StdinPipe() // it waits for what it is to do
+	must(t, err)
+	var said strings.Builder
+	late.Stdout = &said
+	must(t, late.Start())
+	t.Cleanup(func() { _ = late.Process.Kill() })
+
+	d = open(t, cfg)
+	eventually(t, "the seat is free", func() bool { return seatOf(d, seat.ID).State == seatFree })
+	eventually(t, "the record is gone", func() bool {
+		_, err := os.Lstat(d.sessionDir(key) + ".json")
+		return errors.Is(err, fs.ErrNotExist)
+	})
+	next := mustCreate(t, d, in(t.TempDir()))
+	if got := d.find(next.ID).rec.Seat; got != seat.ID {
+		t.Fatalf("the next session is on seat %s, so the case is not made", got)
+	}
+	must(t, json.NewEncoder(spec).Encode(map[string]any{"dir": dir, "socket": keeper.SocketPath(d.stateDir, dir), "reap": true,
+		"agent": map[string]any{"argv": []string{"/bin/sh", "-c", "echo ran > " + ran}, "dir": "/"}}))
+	must(t, spec.Close())
+	ended := make(chan error, 1)
+	go func() { ended <- late.Wait() }()
+	select {
+	case err := <-ended:
+		if err == nil || !strings.Contains(said.String(), "start-failed") {
+			t.Errorf("the late keeper ended with %v and said %q", err, said.String())
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the late keeper goes on")
+	}
+	if _, err := os.Lstat(ran); err == nil {
+		t.Error("the late keeper started its server")
+	}
+	if _, err := os.Lstat(d.sessionDir(key)); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("the late keeper left a folder: %v", err)
+	}
+	mustClose(t, d, next)
+	r.nothingLeft(d, "the close")
+}
+
 func (r *rig) onDisk() *registerDoc {
 	r.t.Helper()
 	raw, err := os.ReadFile(filepath.Join(r.state, folderName, registerName+".json"))
@@ -136,6 +302,10 @@ func TestClose_TheAnswerIsOnDiskBeforeTheFolderGoes(t *testing.T) {
 			var before seatRecord
 			d.removeAll = func(dir string) error {
 				before = *r.onDisk().seat(seat)
+				// Its keeper's folder has no name any more, so no late one can start in it.
+				if _, err := os.Lstat(filepath.Join(dir, keeperName)); !errors.Is(err, fs.ErrNotExist) {
+					t.Errorf("when the removal starts the keeper's folder is there: %v", err)
+				}
 				return privfs.RemoveAll(dir)
 			}
 			if want == treeKept {

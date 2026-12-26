@@ -437,6 +437,11 @@ func TestCreate_RefusedAndNothingIsLeft(t *testing.T) {
 			must(t, os.Symlink(filepath.Join(r.state, folderName, registerName+".json"), link))
 			s.ContextRef = fleet.AbsolutePath(link)
 		}, kind: fleet.ErrorInvalid, say: "contextRef"},
+		"its context is a pipe": {spec: func(_ *rig, s *fleet.SessionSpec) {
+			pipe := filepath.Join(string(s.Cwd), "notes")
+			must(t, syscall.Mkfifo(pipe, 0o600))
+			s.ContextRef = fleet.AbsolutePath(pipe)
+		}, kind: fleet.ErrorInvalid, say: "not a regular file"},
 		"a folder whose name cannot be written down": {spec: func(_ *rig, s *fleet.SessionSpec) {
 			bad := filepath.Join(string(s.Cwd), "a\xff")
 			must(t, os.Mkdir(bad, 0o755))
@@ -517,6 +522,106 @@ func TestCreate_RefusedAndNothingIsLeft(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A create's context is none of the service's own files, by whatever name it is reached.
+func TestCreate_AContextThatIsAServiceFile(t *testing.T) {
+	r, cfg := sessionRig(t)
+	config, binary := write(t, "{}"), write(t, "the binary")
+	linked := filepath.Join(t.TempDir(), "config.json")
+	must(t, os.Symlink(config, linked))
+	cfg.ServiceFiles = []string{linked, binary}
+	d := open(t, cfg)
+	addAccount(t, r, d, "one@example.test")
+	names := map[string]string{"the configuration as it was given": linked, "where that leads": config, "the binary": binary}
+	for what, file := range map[string]string{"the configuration": config, "the binary": binary} {
+		for how, link := range map[string]func(string, string) error{"a link to ": os.Symlink, "a second name of ": os.Link} {
+			name := filepath.Join(t.TempDir(), "notes")
+			must(t, link(file, name))
+			names[how+what] = name
+		}
+		folder := filepath.Join(t.TempDir(), "folder")
+		must(t, os.Symlink(filepath.Dir(file), folder))
+		names["through a linked folder, "+what] = filepath.Join(folder, filepath.Base(file))
+	}
+	for name, path := range names {
+		t.Run(name, func(t *testing.T) {
+			spec := in(t.TempDir())
+			spec.ContextRef = fleet.AbsolutePath(path)
+			s, err := create(d, spec)
+			if err == nil {
+				mustClose(t, d, s)
+			}
+			if kind, _, _ := kindOf(err); kind != fleet.ErrorInvalid || !strings.Contains(fmt.Sprint(err), "contextRef") ||
+				!strings.Contains(fmt.Sprint(err), "own configuration or binary") {
+				t.Errorf("the create answered %v", err)
+			}
+			r.nothingLeft(d, "the refusal")
+		})
+	}
+	// The control: a file beside them is read.
+	spec := in(t.TempDir())
+	beside := filepath.Join(filepath.Dir(config), "notes")
+	must(t, os.WriteFile(beside, []byte("Answer in one line."), 0o600))
+	spec.ContextRef = fleet.AbsolutePath(beside)
+	mustClose(t, d, mustCreate(t, d, spec))
+}
+
+// A name that turns into a pipe at any moment does not hold a create: what is judged is
+// what was opened, and nothing waits for a writer.
+func TestCreate_AContextThatTurnsIntoAPipe(t *testing.T) {
+	dir := t.TempDir()
+	d := &Driver{machine: "testbox", stateDir: t.TempDir()}
+	path, file, pipe := filepath.Join(dir, "notes"), filepath.Join(dir, "file"), filepath.Join(dir, "pipe")
+	must(t, os.WriteFile(file, []byte("the notes"), 0o600))
+	must(t, syscall.Mkfifo(pipe, 0o600))
+	must(t, os.Link(file, path))
+	stop, stopped := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(stopped)
+		next := filepath.Join(dir, "next")
+		for {
+			for _, now := range []string{pipe, file} {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				if err := errors.Join(os.Link(now, next), os.Rename(next, path)); err != nil {
+					t.Error(err)
+					return
+				}
+			}
+		}
+	}()
+	read, refused := 0, 0
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for begun := time.Now(); time.Since(begun) < 2*time.Second || read == 0 || refused == 0; {
+			text, err := d.readContext(fleet.AbsolutePath(path))
+			switch kind, _, _ := kindOf(err); {
+			case err == nil && text == "the notes":
+				read++
+			case kind == fleet.ErrorInvalid:
+				refused++
+			default:
+				t.Errorf("the context reads %q, %v", text, err)
+				return
+			}
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(20 * time.Second):
+		t.Error("the open of the context does not return")
+		if w, err := os.OpenFile(pipe, os.O_RDWR, 0); err == nil { // lets it go
+			defer w.Close()
+		}
+	}
+	close(stop)
+	<-stopped
+	t.Logf("%d read, %d refused", read, refused)
 }
 
 // ADR 901 § 10, cell 9, and the owner's condition: a session reaches its own seat and

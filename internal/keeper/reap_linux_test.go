@@ -2,9 +2,11 @@ package keeper
 
 import (
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -13,15 +15,23 @@ import (
 
 // The keeper as the reaper of its agent's tree (muster #917), with real processes.
 
+func init() {
+	if os.Getenv("HEADLESS") == "1" {
+		runtime.LockOSThread() // main then runs on the main thread, and can end it
+		// Not RawSyscall: Go has to know that this thread does not come back.
+		endMainThread = func() { _, _, _ = syscall.Syscall(syscall.SYS_EXIT, 0, 0, 0) }
+	}
+}
+
 func seeNothing() { listTree = func() ([]member, error) { return nil, nil } }
 
 // scattered starts a reaping keeper whose agent has a process, and a child of it, that
 // left its group and its session. Both ignore SIGTERM. go ends the agent.
-func scattered(t *testing.T, dir, exe string) (h *Handle, pids []int, end func()) {
+func scattered(t *testing.T, dir, exe string, env ...string) (h *Handle, pids []int, end func()) {
 	t.Helper()
 	notes := tempDir(t)
 	file, gate := filepath.Join(notes, "pid"), filepath.Join(notes, "gate")
-	opt := keeperOptions(t, dir, "scatters", Config{}, "PIDFILE="+file, "GATE="+gate)
+	opt := keeperOptions(t, dir, "scatters", Config{}, append(env, "PIDFILE="+file, "GATE="+gate)...)
 	opt.Reap, opt.Exe = true, exe
 	h = start(t, opt)
 	if !waitFor(func() bool { return exists(file) }) {
@@ -103,6 +113,59 @@ func TestReapLeavesNothing(t *testing.T) {
 				t.Errorf("run.json says %+v", run)
 			}
 		})
+	}
+}
+
+// headless waits until the process reads as ended while a thread of it still runs, and
+// returns a function that says whether one does.
+func headless(t *testing.T, pid int) (runs func() bool) {
+	t.Helper()
+	runs = func() bool {
+		tasks, _ := os.ReadDir(fmt.Sprintf("/proc/%d/task", pid))
+		return len(tasks) > 1
+	}
+	if !waitFor(func() bool { st, err := readStat(pid); return err == nil && st.state == "Z" }) || !runs() {
+		t.Fatalf("process %d did not end its main thread alone, so the case is not made", pid)
+	}
+	return runs
+}
+
+// A process whose main thread has ended is stopped like any other: its state says that
+// it ended, and its other threads run on.
+func TestReapStopsWhatEndedItsMainThread(t *testing.T) {
+	dir := tempDir(t)
+	_, pids, _ := scattered(t, dir, "", "HEADLESS=1")
+	var runs []func() bool
+	for _, pid := range pids {
+		runs = append(runs, headless(t, pid))
+	}
+	if err := Stop(dir); err != nil {
+		t.Fatal(err)
+	}
+	run := ended(t, dir)
+	for i, pid := range pids {
+		if runs[i]() {
+			t.Errorf("process %d still runs", pid)
+		}
+	}
+	if run.Tree != treeClear || !cleared(t, dir) {
+		t.Errorf("run.json says %+v", run)
+	}
+}
+
+// So is the agent itself, also when it ignores SIGTERM.
+func TestReapStopsAnAgentThatEndedItsMainThread(t *testing.T) {
+	dir, file := tempDir(t), filepath.Join(tempDir(t), "pid")
+	opt := keeperOptions(t, dir, "stubborn", Config{GraceMs: 500}, "HEADLESS=1", "PIDFILE="+file)
+	opt.Reap = true
+	h := start(t, opt)
+	runs := headless(t, h.Run.Agent.Pid)
+	t.Cleanup(func() { _ = syscall.Kill(h.Run.Agent.Pid, syscall.SIGKILL) })
+	if err := Stop(dir); err != nil {
+		t.Error(err)
+	}
+	if runs() || !cleared(t, dir) {
+		t.Errorf("the agent runs: %v", runs())
 	}
 }
 
@@ -282,5 +345,98 @@ func TestReapEndKeepsAnAnswerThatWasGiven(t *testing.T) {
 	}
 	if !cleared(t, dir) {
 		t.Error("the directory no longer reads as clear")
+	}
+}
+
+// A keeper that starts when its directory was judged and removed starts nothing and
+// makes nothing, at whatever point of that it comes.
+func TestReapStartsNothingInAFolderThatWent(t *testing.T) {
+	needSockets(t)
+	late := func(t *testing.T, dir, exe string, want error) {
+		t.Helper()
+		touched := filepath.Join(tempDir(t), "touched")
+		opt := keeperOptions(t, dir, "touch", Config{}, "TOUCH="+touched)
+		opt.Reap, opt.Exe = true, exe
+		_, err := Start(opt)
+		if err == nil {
+			_ = Stop(dir)
+		}
+		if !errors.Is(err, want) {
+			t.Errorf("Start = %v, want %v", err, want)
+		}
+		if exists(touched) {
+			t.Error("the agent ran")
+		}
+	}
+	gone := func(t *testing.T, dir string) {
+		t.Helper()
+		if exists(dir) {
+			t.Error("there is a folder again")
+		}
+	}
+	t.Run("it is held, then gone", func(t *testing.T) {
+		dir := filepath.Join(tempDir(t), "keeper")
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		held, err := Hold(dir, testSocket(t), "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer held.Release()
+		if !cleared(t, dir) {
+			t.Error("a directory where nothing ran is not clear")
+		}
+		late(t, dir, "", ErrHeld)
+		if err := held.Retire(); err != nil {
+			t.Fatal(err)
+		}
+		late(t, dir, "", ErrStart)
+		gone(t, dir)
+		if !exists(dir + retiredSuffix) {
+			t.Error("what was in it is not beside it")
+		}
+	})
+	t.Run("it goes while the lock is taken", func(t *testing.T) {
+		exe := filepath.Join(tempDir(t), "keeper"+losesFolder)
+		if err := os.Symlink(testExe(t), exe); err != nil {
+			t.Fatal(err)
+		}
+		dir := filepath.Join(tempDir(t), "keeper")
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		late(t, dir, exe, ErrStart)
+		gone(t, dir)
+	})
+	t.Run("the keeper that settles a dead one", func(t *testing.T) {
+		dir := filepath.Join(tempDir(t), "keeper")
+		opt := keeperOptions(t, dir, "touch", Config{})
+		opt.settles = true
+		if _, err := Start(opt); !errors.Is(err, ErrStart) {
+			t.Errorf("Start = %v", err)
+		}
+		gone(t, dir)
+	})
+}
+
+// A keeper that came first is ended, with its agent, before the directory is held.
+func TestHoldEndsAKeeperThatCameFirst(t *testing.T) {
+	dir := tempDir(t)
+	h, pids, _ := scattered(t, dir, "")
+	held, err := Hold(dir, h.Socket, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Release()
+	if running(t, pids[0]) || running(t, pids[1]) || !cleared(t, dir) {
+		t.Error("something of it still runs")
+	}
+	if free, err := lockFree(dir); err != nil || free {
+		t.Errorf("the lock is free: %v, %v", free, err)
+	}
+	none, err := Hold(filepath.Join(dir, "none"), h.Socket, "")
+	if err != nil || none.Retire() != nil || none.Release() != nil {
+		t.Errorf("a directory that does not exist: %v", err)
 	}
 }

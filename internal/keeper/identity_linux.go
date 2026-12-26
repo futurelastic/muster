@@ -30,6 +30,7 @@ type procStat struct {
 	state   string // field 3
 	ppid    int    // field 4
 	pgrp    int    // field 5
+	threads int    // field 20
 	started string // field 22, in clock ticks since the boot
 }
 
@@ -49,13 +50,17 @@ func readStat(pid int) (procStat, error) {
 	}
 	ppid, errParent := strconv.Atoi(fields[1])
 	pgrp, errGroup := strconv.Atoi(fields[2])
-	if err := errors.Join(errParent, errGroup); err != nil {
+	threads, errThreads := strconv.Atoi(fields[17])
+	if err := errors.Join(errParent, errGroup, errThreads); err != nil {
 		return procStat{}, fmt.Errorf("keeper: /proc/%d/stat does not parse: %w", pid, err)
 	}
-	return procStat{state: fields[0], ppid: ppid, pgrp: pgrp, started: fields[19]}, nil
+	return procStat{state: fields[0], ppid: ppid, pgrp: pgrp, threads: threads, started: fields[19]}, nil
 }
 
-func (s procStat) ended() bool { return s.state == "Z" || s.state == "X" }
+// ended reports whether nothing of the process runs. The state is the main thread's
+// alone: it reads the same when that one has ended and others run on, and then more
+// than one is counted.
+func (s procStat) ended() bool { return (s.state == "Z" || s.state == "X") && s.threads <= 1 }
 
 // processStart is the process's start time as the kernel counts it. It is
 // opaque: two processes with the same id and the same start in one boot are the

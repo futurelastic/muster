@@ -68,6 +68,25 @@ func (g *Guard) Path() string {
 	return g.dir
 }
 
+// InPlace reports whether the lock's path still names the file that is locked. A
+// holder that shares the folder with somebody who may remove it asks this once it has
+// the lock: the file can have gone between its opening and its locking, and a lock on
+// a file without a name keeps nobody out.
+func (g *Guard) InPlace() (bool, error) {
+	locked, err := g.f.Stat()
+	if err != nil {
+		return false, err
+	}
+	named, err := os.Stat(g.f.Name())
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return os.SameFile(locked, named), nil
+}
+
 // Release gives the lock up. Safe on a nil or released Guard, and safe to call
 // more than once.
 func (g *Guard) Release() error {

@@ -16,13 +16,14 @@ every entry sits under the release that actually carries it.
 
 - **A `codex` sign-in is used again only when nothing of its last session can still
   run** (muster #917, ADR 901 § 2a), on Linux. A close now ends everything the session
-  started, also a process that hid from the search used before. Where that cannot be
-  shown, because the session's keeper was killed, the sign-in is kept back until the
-  machine starts again; `muster doctor` says so. A file that a session writes in its
+  started, also a process that hid from the search used before, or that ended its main
+  thread and works on in another (muster #925). Where that cannot be shown, because the
+  session's keeper was killed, the sign-in is kept back until the machine starts again; `muster doctor` says so. A file that a session writes in its
   home can no longer turn the guard off. A session that takes away the service's right
   to its own folders is repaired and can be closed. A create that would reach this
-  service's configuration file or binary, or a `contextRef` in the state directory, is
-  refused `invalid`; so is `XDG_CONFIG_HOME` in a session's environment. **What to do:**
+  service's configuration file or binary, or a `contextRef` that is one of these or lies in
+  the state directory, is refused `invalid`; so is `XDG_CONFIG_HOME` in a session's
+  environment. **What to do:**
   **close every `codex` session before this update.** One that is open over it ends up
   with its sign-in kept back until a reboot, and a sign-in that the older build had
   already kept back stays so until then as well.

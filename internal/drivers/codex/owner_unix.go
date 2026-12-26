@@ -8,6 +8,10 @@ import (
 	"syscall"
 )
 
+// openNoWait keeps an open from waiting on what a name turns out to be, a pipe with
+// nobody at its other end, and from taking a terminal as the service's own.
+const openNoWait = syscall.O_NONBLOCK | syscall.O_NOCTTY
+
 // ownedByUs reports whether the file is this user's.
 func ownedByUs(fi fs.FileInfo) bool {
 	st, ok := fi.Sys().(*syscall.Stat_t)

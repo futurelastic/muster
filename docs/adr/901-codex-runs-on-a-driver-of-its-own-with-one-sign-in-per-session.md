@@ -292,10 +292,15 @@ No process outlives its boot, so in another boot every seat is clear. One place 
 refuses one that is not clear, whoever asks. An answer that cannot be read is no answer: the close fails,
 everything stays, and it can be tried again.
 
+From the moment the keeper's folder is asked until it has lost its name, the driver holds the keeper's
+lock (ADR 890 § 5). So a keeper that an earlier run of the service started, and that comes to run only
+now, starts no server on a seat that was given on, and makes no folder (muster #925).
+
 A server whose keeper died is settled first, by starting a keeper in its directory (ADR 890 § 5), and its
 seat is then `kept`. What can still be found of that session is stopped, by its own id and only while its
 start time matches: a process that is confined and whose command line, environment, working folder or open
-file names the seat. A person's own shell that looks into a seat is not confined, and is left alone. What
+file names the seat. A process whose main thread has ended shows none of these itself, and is looked at
+through its other threads. A person's own shell that looks into a seat is not confined, and is left alone. What
 this finds, or does not find, changes nothing for the seat.
 
 Rejected: a control group per session (it needs a user service manager that delegates one, and a keeper
@@ -304,8 +309,9 @@ process namespace (some distributions refuse it to a user). Rejected: freeing th
 process is left (other programs are confined the same way, and `/proc` can hide some). Shown by
 `TestClose_StopsWhatLeftTheSeat`, `TestClose_StopsWhatTheSessionStarted`, `TestClose_WhenTheKeeperDied`,
 `TestClose_TheAnswerIsOnDiskBeforeTheFolderGoes`, `TestRestart_ASeatNotShownClearStaysKept`,
-`TestSession_ASeatNotShownClearCannotBeGivenBack`, `TestRestart_FinishesWhatWasCutShort` and
-`TestRestart_AfterTheServiceWasKilledInACreate`.
+`TestSession_ASeatNotShownClearCannotBeGivenBack`, `TestRestart_FinishesWhatWasCutShort`,
+`TestRestart_AfterTheServiceWasKilledInACreate`, `TestClose_StopsWhatEndedItsMainThread`,
+`TestClose_FindsWhatEndedItsMainThread` and `TestRestart_AKeeperThatStartsLate`.
 
 **What a session's tools can close.** The Linux sandbox does not limit `chmod`, so a tool can take away
 the service's own right to its folders. The driver therefore puts the modes back before it uses them: when
@@ -562,8 +568,9 @@ the developer instructions.
   folder, the seat, and what the create names. Not granted: other seats, the register, the
   guard's files for writing, the journal, the keeper's socket. A create that names a folder
   through which the service's own configuration file or binary is reached, for reading or for
-  writing, is refused `invalid`, and so is a `contextRef` in the state directory, by whatever
-  link.
+  writing, is refused `invalid`. So is a `contextRef` that is, or leads to, that file or that
+  binary, or a file in the state directory. It is opened without waiting and judged by what was
+  opened, so a name that turns into a pipe or another file meanwhile changes nothing (muster #925).
 - **macOS** needs two more things, both measured on #804: the preference service together with
   a deny on all preferences but Codex's own, and `CODEX_CA_CERTIFICATE` naming a readable
   certificate file.
@@ -658,6 +665,10 @@ file edits, which the server makes itself, and it does nothing on macOS.
   kill it; the system can, when memory runs out. `docs/install.md` has the way out without a reboot.
   A session can cost its own seat in the same way, by closing its keeper's folder in the moment the
   keeper is stopped.
+- **A context is refused in the state directory by its place there.** A second name (a hard link) that a
+  session's tool gave its own sign-in, in its working folder, is not known as one: a create whose caller
+  names that file as `contextRef` reads it. And because it is judged once it is open, a `contextRef` that
+  names a device or a pipe opens it before it is refused.
 - **`chmod` is not limited.** A tool can change the mode of any file the service's user owns, granted or
   not. The driver repairs what stands between the service and its sessions, and not other files, nor
   folders above the state directory. Between a change and its repair another user of the machine may
