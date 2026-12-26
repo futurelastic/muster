@@ -1,0 +1,131 @@
+package main
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+
+	"github.com/futurelastic/muster/internal/drivers/codex"
+)
+
+// codexPackageDir is a folder CheckPackage accepts.
+func codexPackageDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range map[string]string{"codex-package.json": `{"version":"` + codex.PinnedVersion + `"}`,
+		"bin/codex-app-server": "x", "bin/codex-code-mode-host": "x", "bin/codex-exec-server": "x"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
+}
+
+func codexCfg(dir string) *fileConfig { return &fileConfig{Codex: &codexConfig{Package: dir}} }
+
+// muster #911: the "codex" object turns the runtime on, a relative path stops the
+// start and every other check of the file, and an edit asks for a restart.
+func TestCodexSetting(t *testing.T) {
+	env := testGetenv(map[string]string{"FLEET_RUNTIME": "none"})
+	cfg, err := parseConfig("c.json", []byte(`{"principals":[{"name":"a","token":"tok-a","grants":["read"]}],
+		"codex":{"package":"`+filepath.ToSlash(t.TempDir())+`"},"defaultRuntime":"codex"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := validateConfigExtras(cfg, env); err != nil {
+		t.Errorf("a whole setting was refused: %v", err)
+	}
+	for _, dir := range []string{"", "codex"} {
+		if err := validateConfigExtras(codexCfg(dir), env); err == nil || !strings.Contains(err.Error(), "codex.package") {
+			t.Errorf("package %q: %v", dir, err)
+		}
+	}
+	if err := validateConfigExtras(&fileConfig{DefaultRuntime: "codex"}, env); err == nil {
+		t.Error("codex is the default runtime of a machine that does not run it")
+	}
+	if got := restartOnly(&fileConfig{}, cfg); !reflect.DeepEqual(got, []string{"defaultRuntime", "codex"}) {
+		t.Errorf("an edit asks for a restart because of %v", got)
+	}
+	if dir, on := (*fileConfig)(nil).codexPackage(); on || dir != "" {
+		t.Error("no config file turns the runtime on")
+	}
+}
+
+func TestCheckCodexRuntime(t *testing.T) {
+	good := codexPackageDir(t)
+	old := codexPackageDir(t)
+	if err := os.WriteFile(filepath.Join(old, "codex-package.json"), []byte(`{"version":"0.179.0"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for name, tc := range map[string]struct {
+		cfg  *fileConfig
+		goos string
+		want rowStatus
+		say  string
+	}{
+		"off":         {nil, "linux", statusSkip, "not enabled"},
+		"macOS":       {codexCfg(good), "darwin", statusSkip, "Linux only"},
+		"whole":       {codexCfg(good), "linux", statusPass, codex.PinnedVersion},
+		"other":       {codexCfg(old), "linux", statusFail, "0.179.0"},
+		"not a thing": {codexCfg(t.TempDir()), "linux", statusFail, "not-installed"},
+	} {
+		row := checkCodexRuntime(tc.cfg, tc.goos)
+		if row.Status != tc.want || !strings.Contains(row.Summary, tc.say) {
+			t.Errorf("%s: %+v", name, row)
+		}
+		if strings.Contains(row.Summary+row.Detail, os.TempDir()) {
+			t.Errorf("%s names a path: %+v", name, row)
+		}
+	}
+}
+
+func TestCheckCodexSeats(t *testing.T) {
+	const a, b = "00000000000000000000000000000001", "00000000000000000000000000000002"
+	cfg := codexCfg(t.TempDir())
+	if row := checkCodexSeats(nil, t.TempDir()); row.Status != statusSkip {
+		t.Errorf("off: %+v", row)
+	}
+	if row := checkCodexSeats(cfg, ""); row.Status != statusFail {
+		t.Errorf("no state directory: %+v", row)
+	}
+	state := t.TempDir()
+	if row := checkCodexSeats(cfg, state); row.Status != statusPass {
+		t.Errorf("never started: %+v", row)
+	}
+	if entries, _ := os.ReadDir(state); len(entries) != 0 {
+		t.Error("the doctor made something")
+	}
+	if err := os.MkdirAll(filepath.Join(state, "codex", "seats", a), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if row := checkCodexSeats(cfg, state); row.Status != statusFail || !strings.Contains(row.Summary, "no register") {
+		t.Errorf("register lost: %+v", row)
+	}
+	raw, _ := json.Marshal(map[string]any{"version": 1, "salt": "x",
+		"accounts": []any{map[string]any{"id": "acc", "address": "one@example.test"}},
+		"seats": []any{map[string]any{"id": a, "account": "acc", "state": "not-settled", "holder": "s"},
+			map[string]any{"id": b, "account": "acc", "state": "sign-in-required"}}})
+	register := filepath.Join(state, "codex", "register.json")
+	if err := os.WriteFile(register, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	row := checkCodexSeats(cfg, state)
+	if row.Status != statusWarn || !strings.Contains(row.Detail, a) || !strings.Contains(row.Detail, "signing in again") {
+		t.Errorf("two seats to look at: %+v", row)
+	}
+	if strings.Contains(row.Summary+row.Detail, "example.test") {
+		t.Errorf("the row names an address: %+v", row)
+	}
+	if err := os.WriteFile(register, []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if row := checkCodexSeats(cfg, state); row.Status != statusFail {
+		t.Errorf("register damaged: %+v", row)
+	}
+}

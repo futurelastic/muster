@@ -11,6 +11,7 @@ import (
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/createpolicy"
 	"github.com/futurelastic/muster/internal/credrule"
+	"github.com/futurelastic/muster/internal/drivers/codex"
 	"github.com/futurelastic/muster/internal/drivers/opencode"
 	"github.com/futurelastic/muster/internal/drivers/tmux"
 	"github.com/futurelastic/muster/internal/peerkey"
@@ -243,6 +244,12 @@ type fileConfig struct {
 	// that is missing or unusable when a session is created refuses that create with
 	// the reason. docs/install.md has the settings' shape.
 	Opencode *opencodeConfig `json:"opencode,omitempty"`
+
+	// Codex turns the codex runtime on, by being there (muster #911), and says where
+	// its server package is. Read at start; changing it needs a restart. The package
+	// is judged by the driver, not here: one that cannot be used leaves the runtime
+	// listed as unavailable with the reason, and the service starts.
+	Codex *codexConfig `json:"codex,omitempty"`
 
 	// Models declares, per runtime id, the model ids a client may offer for a
 	// create on that runtime (muster #400). It exists for a runtime that has no
@@ -729,6 +736,22 @@ type opencodeConfig struct {
 	Plugins json.RawMessage `json:"plugins,omitempty"`
 }
 
+// codexConfig is the "codex" object of the config file.
+type codexConfig struct {
+	// Package is the absolute path of the folder the pinned release's server package
+	// was unpacked in.
+	Package string `json:"package"`
+}
+
+// codexPackage is the codex runtime's package folder; on is false when the runtime
+// is not enabled. Safe on a nil receiver.
+func (c *fileConfig) codexPackage() (dir string, on bool) {
+	if c == nil || c.Codex == nil {
+		return "", false
+	}
+	return c.Codex.Package, true
+}
+
 // operatorAgentsFile is the path of the operator's opencode agent file, or "" when
 // none is configured. Safe on a nil receiver (no config file at all).
 func (c *fileConfig) operatorAgentsFile() string {
@@ -874,7 +897,7 @@ func (c *fileConfig) createPolicy() createpolicy.Policy {
 // startup failure. main.go and `muster doctor` both call it, so the two cannot
 // disagree about what a valid id is.
 func knownRuntimeIDs() []fleet.RuntimeId {
-	return []fleet.RuntimeId{tmux.DefaultRuntime, opencode.DefaultRuntime, "stub"}
+	return []fleet.RuntimeId{tmux.DefaultRuntime, opencode.DefaultRuntime, codex.DefaultRuntime, "stub"}
 }
 
 // How this machine authenticates to a peer (peers[].auth).

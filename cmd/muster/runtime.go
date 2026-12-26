@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	fleet "github.com/futurelastic/muster"
+	"github.com/futurelastic/muster/internal/drivers/codex"
 	"github.com/futurelastic/muster/internal/drivers/opencode"
 	"github.com/futurelastic/muster/internal/drivers/tmux"
 )
@@ -87,17 +88,18 @@ func primaryRuntime(getenv func(string) string) (name string, ok bool) {
 	return name, checkRuntimeName(hostOS(), name) == nil
 }
 
-// enabledLocalRuntimes is the runtimes a start with this environment will run, or
-// at least try to: the primary one FLEET_RUNTIME names (none registers nothing)
-// and opencode when FLEET_RUNTIME_OPENCODE is 1. It is the part of "does this
-// machine run that runtime" the environment can answer; whether an enabled
+// enabledLocalRuntimes is the runtimes a start with this environment and config
+// file will run, or at least try to: the primary one FLEET_RUNTIME names (none
+// registers nothing), opencode when FLEET_RUNTIME_OPENCODE is 1, and codex when the
+// file has a "codex" object. It is the part of "does this machine run that runtime"
+// those two can answer; whether an enabled
 // runtime's driver is up at that moment (opencode installed, its probe answered
 // in time) only the running process can, and stays at the start (muster #374).
 //
 // ok is false when FLEET_RUNTIME is not a runtime this build can run at all. The
 // start stops on that before it reaches any default runtime, and the runtime row
 // of `muster doctor` is where it is said, so it is not said a second time here.
-func enabledLocalRuntimes(getenv func(string) string) (ids []fleet.RuntimeId, ok bool) {
+func enabledLocalRuntimes(getenv func(string) string, cfg *fileConfig) (ids []fleet.RuntimeId, ok bool) {
 	name, ok := primaryRuntime(getenv)
 	if !ok {
 		return nil, false
@@ -110,6 +112,9 @@ func enabledLocalRuntimes(getenv func(string) string) (ids []fleet.RuntimeId, ok
 	}
 	if getenv("FLEET_RUNTIME_OPENCODE") == "1" {
 		ids = append(ids, opencode.DefaultRuntime)
+	}
+	if _, on := cfg.codexPackage(); on {
+		ids = append(ids, codex.DefaultRuntime)
 	}
 	return ids, true
 }

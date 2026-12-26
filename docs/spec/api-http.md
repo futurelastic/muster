@@ -132,6 +132,12 @@ unless a case documents one. Among them:
   `unsupported` is a runtime that cannot enforce the required profile, the `invalid` a
   create whose own `sandbox` (or confining `posture`) grants more than the profile does.
   `retryable: false`; `message` names the grant and what would be accepted. See §3.2.
+- `no-free-seat` and `sign-in-required` on a `conflict` (muster #911) — a `create`
+  on a runtime where each open session needs a sign-in of its own (a seat): the
+  first (`retryable: true`) when every seat of the default account is in use,
+  with how many there are, the second (`retryable: false`) when no working
+  sign-in is there. No create answers either yet: the one runtime that has seats
+  starts no session in this build.
 - `not-revivable` on a `conflict` (muster #427) — a `revive` of a session that is
   not one a revive can bring back: it is running, or it is `unknown` for a cause
   the environment has nothing to do with, or the runtime no longer holds it.
@@ -1320,6 +1326,9 @@ RuntimeAccount {
   default   : bool                // the default account for new sessions
   sessions? : number              // live sessions this service started on it; absent when unknown
   planLimits? : PlanLimits        // this account's plan figures and reset times (muster #793)
+  seats?      : number            // muster #911: sign-ins held for it, where each open session needs its own
+  seatsFree?  : number            // of those, how many a session could take now
+  seatsSignInRequired? : number   // of those, how many a person has to sign in again
 }
 
 AccountDefault {
@@ -1425,6 +1434,19 @@ answer for it nor are changed by it. It differs in this:
   context (`reason: "unsafe_server_context"`), where it could be stored in the system's
   keychain. The operator's override of that guard does not apply to an add. A context or a
   status that cannot be read is a retryable `unreachable`.
+- **The Codex runtime differs** (muster #911), because each of its sessions needs a sign-in of
+  its own, a seat:
+  - The attempt carries `code` and `needsCode` is absent: the person types that code on the page
+    at `url`, and the `PUT` answers `409 conflict`. The account must allow device-code sign-in,
+    which is off by default.
+  - **An account is listed without a model turn**: `approved` means Codex named the account. So
+    an account at its usage limit can be added.
+  - **Signing in an address the machine already holds adds a seat to that account**; it renews
+    nothing. The seat counts above are present on its rows only.
+  - The first account signed in is the default. There is no machine's own sign-in to refuse.
+  - The routes work on Linux while the runtime's row reads `unavailable`, since no session can
+    start on it in this build. On another system, or with a server package that cannot be used,
+    they answer `501 unsupported`, `reason: "runtime-unavailable"`, saying why.
 - **Local only**, as above.
 - **The audit lines.** Each request writes
   `… account=- action=account-login-start|account-login-status|account-login-code outcome=…`,

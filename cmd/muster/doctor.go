@@ -472,6 +472,9 @@ func runChecks(ctx context.Context, env doctorEnv) []doctorRow {
 		c.add(checkOpencodeSessions(getenv("FLEET_RUNTIME_OPENCODE") == "1", getenv("FLEET_STATE_DIR"), now(), unknownSessions))
 	}
 
+	c.add(checkCodexRuntime(cfg, hostOS()))
+	c.add(checkCodexSeats(cfg, getenv("FLEET_STATE_DIR")))
+
 	// --- the slice session runtimes start in (#706) --------------------------------
 	// On Linux it starts a scope to see whether one can be, so a row named in
 	// --skip is not computed at all.
@@ -1015,6 +1018,12 @@ func validateConfigExtras(cfg *fileConfig, getenv func(string) string) error {
 	if _, err := opencode.ParseOperatorPlugins(cfg.operatorPlugins()); err != nil {
 		return err
 	}
+	// The codex runtime (muster #911): only the setting's shape is judged here. The
+	// package it names is judged by the driver, which leaves the runtime unavailable
+	// and never stops the service.
+	if dir, on := cfg.codexPackage(); on && !filepath.IsAbs(dir) {
+		return fmt.Errorf("codex.package %q must be the absolute path of the folder the codex server package was unpacked in", dir)
+	}
 	// Declared model lists (muster #400): the shape is judged here so the start,
 	// the doctor and a reload agree.
 	if err := validateModelsConfig(cfg.Models); err != nil {
@@ -1026,7 +1035,7 @@ func validateConfigExtras(cfg *fileConfig, getenv func(string) string) error {
 	// The default runtime must be one this machine runs. Whether its driver is up
 	// is the start's to say (above).
 	if cfg.DefaultRuntime != "" {
-		if ids, ok := enabledLocalRuntimes(getenv); ok && !containsRuntime(ids, fleet.RuntimeId(cfg.DefaultRuntime)) {
+		if ids, ok := enabledLocalRuntimes(getenv, cfg); ok && !containsRuntime(ids, fleet.RuntimeId(cfg.DefaultRuntime)) {
 			have := make([]string, len(ids))
 			for i, id := range ids {
 				have[i] = string(id)
