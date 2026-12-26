@@ -17,8 +17,10 @@ const certificates = "/etc/ssl/cert.pem"
 
 // SystemProblem says what of this system keeps a session from starting, apart from its
 // sandbox: "" when nothing does.
-func SystemProblem() string {
-	if err := sandbox.CheckLabel(); err != nil {
+func SystemProblem() string { return systemProblem(sandbox.CheckLabel, certificates) }
+
+func systemProblem(checkLabel func() error, certificates string) string {
+	if err := checkLabel(); err != nil {
 		return err.Error()
 	}
 	f, err := os.Open(certificates)

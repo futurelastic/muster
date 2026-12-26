@@ -239,8 +239,9 @@ attaches.
   and never writes `clear`. It is not started where `Cleared` is already true.
 - **A keeper that starts late** (muster #925). A free lock does not say that none is on its
   way: the service that started one can end before it takes the lock, and the next service
-  then finds a directory where nothing ran. So a keeper that reaps, and the one `End`
-  starts, **does not make its own directory**: if it is gone, the keeper refuses
+  then finds a directory where nothing ran. So a keeper that reaps, the one `End`
+  starts, and one whose directory is the caller's to make (`StartOptions.CallersDir`, on every
+  system, muster #906) **does not make its own directory**: if it is gone, the keeper refuses
   `start-failed` and starts no agent. `keeper.Hold(dir)` is `End` that comes back with the
   lock taken; the driver judges the directory, and `Retire` then takes its name away in one
   step (a rename to `<dir>.ended`, which the driver removes). A late keeper finds the lock

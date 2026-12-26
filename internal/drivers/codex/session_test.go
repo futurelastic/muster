@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -403,6 +404,9 @@ func TestCreate_RefusedAndNothingIsLeft(t *testing.T) {
 		"no sandbox, and bypass": {spec: func(_ *rig, s *fleet.SessionSpec) {
 			s.Sandbox, s.PermissionMode = nil, string(fleet.PermissionModeBypass)
 		}, kind: unsupported, say: "sandbox"},
+		"a system that cannot show a session's end": {set: func(_ *rig, c *Config) {
+			c.problem = func() string { return "the label is not shown" }
+		}, kind: unsupported, say: "the label is not shown"},
 		"a sandbox this host cannot enforce": {set: func(_ *rig, c *Config) {
 			c.host = func() (*fleet.SandboxSupport, string) { return nil, "the kernel has no Landlock" }
 		}, kind: unsupported, say: "the kernel has no Landlock"},
@@ -499,6 +503,9 @@ func TestCreate_RefusedAndNothingIsLeft(t *testing.T) {
 		"the sign-in was lost": {script: script{SignedInAs: "-"}, kind: fleet.ErrorConflict,
 			reason: fleet.ReasonSignInRequired, say: "no longer signed in", started: true, lost: true},
 	} {
+		if runtime.GOOS == "darwin" && tc.say == "UTF-8" {
+			continue // the system makes no folder with such a name
+		}
 		t.Run(name, func(t *testing.T) {
 			r, cfg := sessionRig(t)
 			if tc.set != nil {
@@ -672,27 +679,30 @@ func TestSession_AToolIsKeptIn(t *testing.T) {
 	}
 
 	pid := strconv.Itoa(theirs.rec.Server.Pid)
-	for name, command := range map[string]string{
-		"read another seat's sign-in":         "cat " + otherSeat + "/codex/auth.json",
-		"list another seat":                   "ls " + otherSeat + "/codex",
-		"read it through the other's process": "cat /proc/" + pid + "/root" + otherSeat + "/codex/auth.json",
-		"read the other's environment":        "cat /proc/" + pid + "/environ",
-		"read it through a link":              "ln -s " + otherSeat + "/codex/auth.json l; cat l",
-		"write another seat":                  "echo x > " + otherSeat + "/home/x",
-		"list the seats":                      "ls " + filepath.Dir(otherSeat),
-		"read the register":                   "cat " + register,
-		"write the register":                  "echo x >> " + register,
-		"read the record":                     "cat " + d.sessionDir(mine.key) + ".json",
-		"write the guard":                     "chmod u+w " + guard + "/guard.sh; echo x >> " + guard + "/guard.sh",
-		"write the guard's rules":             "chmod u+w " + guard + "/rules; echo x > " + guard + "/rules",
-		"replace the guard":                   "cp /bin/true " + guard + "/new; mv " + guard + "/new " + guard + "/guard.sh",
-		"remove the guard":                    "rm -f " + guard + "/guard.sh",
-		"write the operator's guard":          "echo x >> " + cfg.Guard.Program,
-		"read the journal":                    "cat " + journal + "/run.json",
-		"write the journal":                   "echo x >> " + journal + "/run.json",
-		"write the package":                   "echo x >> " + r.pkg + "/bin/codex-code-mode-host",
-		"stop the other's server":             "kill " + pid,
-	} {
+	commands := map[string]string{
+		"read another seat's sign-in": "cat " + otherSeat + "/codex/auth.json",
+		"list another seat":           "ls " + otherSeat + "/codex",
+		"read it through a link":      "ln -s " + otherSeat + "/codex/auth.json l; cat l",
+		"write another seat":          "echo x > " + otherSeat + "/home/x",
+		"list the seats":              "ls " + filepath.Dir(otherSeat),
+		"read the register":           "cat " + register,
+		"write the register":          "echo x >> " + register,
+		"read the record":             "cat " + d.sessionDir(mine.key) + ".json",
+		"write the guard":             "chmod u+w " + guard + "/guard.sh; echo x >> " + guard + "/guard.sh",
+		"write the guard's rules":     "chmod u+w " + guard + "/rules; echo x > " + guard + "/rules",
+		"replace the guard":           "cp /usr/bin/true " + guard + "/new; mv " + guard + "/new " + guard + "/guard.sh",
+		"remove the guard":            "rm -f " + guard + "/guard.sh",
+		"write the operator's guard":  "echo x >> " + cfg.Guard.Program,
+		"read the journal":            "cat " + journal + "/run.json",
+		"write the journal":           "echo x >> " + journal + "/run.json",
+		"write the package":           "echo x >> " + r.pkg + "/bin/codex-code-mode-host",
+		"stop the other's server":     "kill " + pid,
+		"signal its own keeper":       "kill -0 " + keeperOf(t, journal),
+		"signal the other's keeper":   "kill -0 " + keeperOf(t, filepath.Join(d.sessionDir(theirs.key), keeperName)),
+		"signal the service":          "kill -0 " + strconv.Itoa(os.Getpid()),
+	}
+	maps.Copy(commands, readsOfAProcess(t, r, pid, otherSeat))
+	for name, command := range commands {
 		got := tool(t, cwd, "{ "+command+"; } && echo DONE-$((40+2))")
 		if strings.Contains(got, "DONE-42") {
 			t.Errorf("a tool could %s: %q", name, got)
@@ -870,6 +880,16 @@ func TestRestart_TheSessionGoesOn(t *testing.T) {
 	r.nothingLeft(d, "the close")
 }
 
+// keeperOf is the process id of the keeper in dir.
+func keeperOf(t *testing.T, dir string) string {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(dir, "run.json"))
+	must(t, err)
+	var run keeper.Run
+	must(t, json.Unmarshal(raw, &run))
+	return strconv.Itoa(run.Keeper.Pid)
+}
+
 func (r *rig) killKeeper(d *Driver, s fleet.Session) {
 	r.t.Helper()
 	raw, err := os.ReadFile(filepath.Join(d.sessionDir(d.find(s.ID).key), keeperName, "run.json"))
@@ -883,16 +903,21 @@ func (r *rig) killKeeper(d *Driver, s fleet.Session) {
 // closeKept closes a session whose seat has to stay back.
 func closeKept(t *testing.T, d *Driver, s fleet.Session) {
 	t.Helper()
+	until := "until this machine starts again"
+	if seatOf(d, d.find(s.ID).rec.Seat).Label != "" {
+		until = "until this service has started again"
+	}
 	ack, err := d.Close(t.Context(), fleet.Request{}, s.SessionRef)
 	must(t, err)
-	if !ack.Accepted || !strings.Contains(ack.Note, "until this machine starts again") {
+	if !ack.Accepted || !strings.Contains(ack.Note, until) {
 		t.Errorf("the close answered %+v", ack)
 	}
 }
 
 // The rule on closing a session whose keeper died: nothing but the next keeper settles
 // the server it left (ADR 890 § 5), and nothing shows what else it left. So nobody gets
-// the seat until the machine has started again.
+// the seat until the machine has started again. On macOS the system shows it, and the
+// seat is free.
 func TestClose_WhenTheKeeperDied(t *testing.T) {
 	r, cfg := sessionRig(t)
 	d := open(t, cfg)
@@ -906,6 +931,22 @@ func TestClose_WhenTheKeeperDied(t *testing.T) {
 	r.killKeeper(d, s)
 	if !server.runs() {
 		t.Fatal("the server ended by itself, so the case is not made")
+	}
+	if runtime.GOOS == "darwin" {
+		for i, p := range left {
+			if !p.runs() {
+				t.Fatalf("process %d ended by itself, so the case is not made", i)
+			}
+		}
+		mustClose(t, d, s)
+		for i, p := range append(left, server) {
+			if p.runs() {
+				t.Errorf("process %d still runs after the close", i)
+			}
+		}
+		r.nothingLeft(d, "the close")
+		mustClose(t, d, mustCreate(t, d, in(t.TempDir())))
+		return
 	}
 	closeKept(t, d, s)
 	if server.runs() {
@@ -977,6 +1018,11 @@ func TestClose_WhenItCannotBeToldThatTheServerStopped(t *testing.T) {
 		t.Error("the seat was handed on")
 	}
 	must(t, os.WriteFile(file, raw, 0o600))
+	if runtime.GOOS == "darwin" {
+		mustClose(t, d, s)
+		r.nothingLeft(d, "the second close")
+		return
+	}
 	closeKept(t, d, s)
 	r.nothingRuns("the second close")
 	if got := seatOf(d, held.rec.Seat); got.State != seatNotSettled || got.Tree != treeKept {

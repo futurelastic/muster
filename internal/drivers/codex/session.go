@@ -387,9 +387,9 @@ func (d *Driver) start(ctx context.Context, s *session, seat seatRecord, a admis
 	if err := d.seats.markStarted(seat.ID, s.key, label); err != nil {
 		return d.storeFailed(err)
 	}
-	h, err := keeper.Start(keeper.StartOptions{Dir: keeperDir, Socket: keeper.SocketPath(d.stateDir, keeperDir),
-		Argv: argv, Env: envList(env), WorkDir: a.grants.cwd, Mask: masks(a.env, *account), Slice: d.slice,
-		Exe: sandbox.Launcher(), Reap: !d.labels, CallersDir: true})
+	opt := d.keeperOptions(keeperDir)
+	opt.Argv, opt.Env, opt.WorkDir, opt.Mask = argv, envList(env), a.grants.cwd, masks(a.env, *account)
+	h, err := keeper.Start(opt)
 	if err != nil {
 		d.logf("codex: a session's server could not be started: %s", logtext.Text(err.Error(), logMax))
 		return gateRefusal("the codex server could not be started in the sandbox")
@@ -419,6 +419,14 @@ func (d *Driver) start(ctx context.Context, s *session, seat seatRecord, a admis
 	}
 	s.setState(idle(d.now()))
 	return nil
+}
+
+// keeperOptions is how a session's keeper is started, but for what it runs. The folder
+// is the driver's: a keeper that starts late, on a seat that was given on, finds none and
+// starts nothing.
+func (d *Driver) keeperOptions(dir string) keeper.StartOptions {
+	return keeper.StartOptions{Dir: dir, Socket: keeper.SocketPath(d.stateDir, dir), Slice: d.slice,
+		Exe: sandbox.Launcher(), Reap: !d.labels, CallersDir: true}
 }
 
 func idle(at time.Time) fleet.SessionState {

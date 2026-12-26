@@ -30,6 +30,14 @@ func isHidden(pid int) bool {
 	return errors.Is(err, fs.ErrPermission)
 }
 
+// readsOfAProcess are the ways to read another process, or a seat through it.
+func readsOfAProcess(_ *testing.T, _ *rig, pid, seat string) map[string]string {
+	return map[string]string{
+		"read it through the other's process": "cat /proc/" + pid + "/root" + seat + "/codex/auth.json",
+		"read the other's environment":        "cat /proc/" + pid + "/environ",
+	}
+}
+
 func procOf(pid int) (proc, bool) {
 	st, ok := readStat(pid)
 	return st.proc, ok

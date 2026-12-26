@@ -41,6 +41,16 @@ func procArgs(pid int) ([]byte, error) {
 	return raw[:size], nil
 }
 
+// readsOfAProcess are the ways to read another process. Outside, this one does.
+func readsOfAProcess(t *testing.T, r *rig, pid, _ string) map[string]string {
+	t.Helper()
+	program := r.pkg + "/" + serverProgram
+	if out, err := exec.Command(program, "__procargs", pid).Output(); err != nil || !strings.Contains(string(out), "CODEX_HOME=") {
+		t.Fatalf("the environment cannot be read from outside either, so nothing is proved: %v", err)
+	}
+	return map[string]string{"read the other's environment": program + " __procargs " + pid}
+}
+
 type proc struct {
 	pid   int
 	start string

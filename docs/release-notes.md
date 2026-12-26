@@ -7,6 +7,15 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **The `codex` runtime runs on macOS** (muster #906, ADR 901 § 2a and § 8): signing accounts in, and
+  creating and closing sessions. A close ends everything the session started, and the sign-in is used
+  again only when macOS shows that nothing of it runs; where it does not, the next start of the service
+  asks again. A session cannot read or change another application's preferences, signal another
+  session, or read its environment. A machine that already names `codex.package` gets the runtime with
+  this update, where its row was `unavailable`. `muster doctor` reports the four `runtime.codex` rows on
+  macOS as well. The other runtimes' sandbox is unchanged. **What to do:** nothing; to use it, follow
+  [install.md](install.md#codex-signing-accounts-in).
+
 - **A program in the Linux sandbox sets resource limits, nice value and I/O priority
   for itself only** (muster #924): `ulimit`, `nice`, `ionice` and reading another
   process's limits work as before; setting them by process id, the program's own id

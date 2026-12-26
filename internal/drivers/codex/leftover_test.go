@@ -6,9 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -108,7 +110,12 @@ func TestRestart_AKeeperThatStartsLate(t *testing.T) {
 	seat, err := d.seats.take(key)
 	must(t, err)
 	must(t, os.MkdirAll(dir, 0o700))
-	must(t, d.seats.mark(seat.ID, key, treeStarted))
+	label := ""
+	if d.labels {
+		label = sandbox.NewLabel()
+	}
+	must(t, d.seats.markStarted(seat.ID, key, label))
+	opt := d.keeperOptions(dir)
 	must(t, d.Shutdown())
 	late := exec.Command(sandbox.Launcher(), keeper.KeeperArg)
 	spec, err := late.StdinPipe() // it waits for what it is to do
@@ -128,7 +135,7 @@ func TestRestart_AKeeperThatStartsLate(t *testing.T) {
 	if got := d.find(next.ID).rec.Seat; got != seat.ID {
 		t.Fatalf("the next session is on seat %s, so the case is not made", got)
 	}
-	must(t, json.NewEncoder(spec).Encode(map[string]any{"dir": dir, "socket": keeper.SocketPath(d.stateDir, dir), "reap": true,
+	must(t, json.NewEncoder(spec).Encode(map[string]any{"dir": dir, "socket": opt.Socket, "reap": opt.Reap, "callersDir": opt.CallersDir,
 		"agent": map[string]any{"argv": []string{"/bin/sh", "-c", "echo ran > " + ran}, "dir": "/"}}))
 	must(t, spec.Close())
 	ended := make(chan error, 1)
@@ -165,11 +172,14 @@ func TestClose_TheAnswerIsOnDiskBeforeTheFolderGoes(t *testing.T) {
 	for _, want := range []seatTree{treeClear, treeKept} {
 		t.Run(string(want), func(t *testing.T) {
 			r, cfg := sessionRig(t)
+			if want == treeKept && runtime.GOOS == "darwin" { // a killed keeper costs no seat there
+				cfg.endLabelled = func(string) (bool, error) { return false, nil }
+			}
 			d := open(t, cfg)
 			addAccount(t, r, d, "one@example.test")
 			s := mustCreate(t, d, in(t.TempDir()))
 			seat := d.find(s.ID).rec.Seat
-			if got := r.onDisk().seat(seat); got.Tree != treeStarted || got.Boot == "" {
+			if got := r.onDisk().seat(seat); got.Tree != treeStarted || got.Boot == "" || (got.Label != "") != d.labels {
 				t.Errorf("while the session is open the register says %+v", got)
 			}
 			var before seatRecord
@@ -207,13 +217,15 @@ func TestRestart_ASeatNotShownClearStaysKept(t *testing.T) {
 		must(t, os.WriteFile(filepath.Join(d.sessionDir(key), keeperName, "run.json"),
 			[]byte(`{"v":1,"boot":"`+boot+`","run":"r","socket":"","keeper":{"pid":0,"started":""},"agent":null,"exit":null,"tree":"clear"}`), 0o600))
 	}
-	for name, tc := range map[string]struct {
+	type row struct {
 		tree  seatTree
 		boot  string // "" is this one
 		state seatState
 		make  func(*Driver, string)
 		free  bool
-	}{
+		label string
+	}
+	rows := map[string]row{
 		"shown clear, the folder gone, not given back":  {tree: treeClear, free: true},
 		"kept, the folder gone":                         {tree: treeKept},
 		"kept, the folder there and run.json gone":      {tree: treeKept, make: folder},
@@ -226,7 +238,20 @@ func TestRestart_ASeatNotShownClearStaysKept(t *testing.T) {
 		"an older build's, not settled, folder gone":    {state: seatNotSettled},
 		"an older build's, held, folder gone":           {},
 		"an older build's, its folder's removal is cut": {state: seatNotSettled, make: folder},
-	} {
+	}
+	if runtime.GOOS == "darwin" {
+		// The keeper shows nothing, so without a label only the register's own word and a
+		// new boot free a seat. With one, the system is asked: nothing carries these.
+		for name, tc := range maps.Clone(rows) {
+			tc.free = tc.tree == treeClear || tc.boot != ""
+			rows[name] = tc
+			if tc.tree != "" {
+				tc.free, tc.label = true, sandbox.NewLabel()
+				rows[name+", with a label"] = tc
+			}
+		}
+	}
+	for name, tc := range rows {
 		t.Run(name, func(t *testing.T) {
 			r, cfg := sessionRig(t)
 			d := open(t, cfg)
@@ -239,7 +264,7 @@ func TestRestart_ASeatNotShownClearStaysKept(t *testing.T) {
 			}
 			must(t, d.seats.update(func(doc *registerDoc) error {
 				s := doc.seat(seat.ID)
-				if s.Tree = tc.tree; tc.boot != "" {
+				if s.Tree, s.Label = tc.tree, tc.label; tc.boot != "" {
 					s.Boot = tc.boot
 				}
 				if tc.state != "" {
@@ -262,7 +287,7 @@ func TestRestart_ASeatNotShownClearStaysKept(t *testing.T) {
 		r.killKeeper(d, s)
 		must(t, d.records.Save(d.find(s.ID).key, record{Version: recordVersion, Ending: true, Server: d.find(s.ID).rec.Server}))
 		must(t, d.seats.update(func(doc *registerDoc) error {
-			doc.seat(seat).Tree, doc.seat(seat).Boot = "", ""
+			doc.seat(seat).Tree, doc.seat(seat).Boot, doc.seat(seat).Label = "", "", ""
 			return nil
 		}))
 		twoStarts(t, r, d, cfg, seat, false)
@@ -321,6 +346,9 @@ func TestSession_AStartUpFileDoesNotTurnTheGuardOff(t *testing.T) {
 		"zsh -c pipe": true, "zsh -c socket": true, "zsh -lc pipe": true, "zsh -lc socket": true,
 		"bash -c socket": true, "bash -lc pipe": true, "bash -lc socket": true,
 		"sh -lc pipe": true, "sh -lc socket": true,
+	}
+	if runtime.GOOS == "darwin" {
+		delete(off, "bash -c socket") // its bash does not take a socket for a remote shell
 	}
 	for _, shell := range []string{"zsh", "bash", "sh"} {
 		path, err := exec.LookPath(shell)

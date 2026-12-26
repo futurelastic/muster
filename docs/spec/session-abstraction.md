@@ -3568,12 +3568,13 @@ A send while a turn is in flight or a permission is pending is held and released
 
 ### 4.6 The Codex runtime (create and close built, turns not)
 
-**A session can be created and closed, and takes no message yet** (muster #902, on Linux). `send`,
+**A session can be created and closed, and takes no message yet** (muster #902, on Linux and macOS). `send`,
 `respond`, `interrupt` and a create that names a `prompt`, a `model` or an `effort` are refused
 `unsupported` (muster #903). After a restart of the service a session whose server still runs goes on;
 one whose server has ended reads `dead` and can only be closed. The driver declares what this build
 does and nothing of the list below that is still to come. Where the package, the guard or the sandbox
-is missing the runtime's row reads `unavailable` with that reason, and so it does on macOS (#906).
+is missing the runtime's row reads `unavailable` with that reason, and so it does on a macOS that cannot
+show the end of a session (#906).
 The decision is ADR 901 (muster #901); this section says what the runtime is and what it may
 declare, so that nothing built toward it promises more.
 
