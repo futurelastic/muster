@@ -3534,12 +3534,16 @@ agent's own `initialize` answer can only lower that:
 A send while a turn is in flight or a permission is pending is held and released by the service
 (`deferred`, §2.4): the driver never writes a second prompt into an unanswered one.
 
-### 4.6 The Codex runtime (sign-in built, sessions not)
+### 4.6 The Codex runtime (create and close built, turns not)
 
-**No build starts a session on it yet.** This one has the seats and the routes that sign one in
-(muster #911), on Linux; every create is refused `unsupported`, `runtime-unavailable`, and the driver
-declares no capability. The decision is ADR 901 (muster #901); this section says what the runtime is
-and what it may declare, so that nothing built toward it promises more.
+**A session can be created and closed, and takes no message yet** (muster #902, on Linux). `send`,
+`respond`, `interrupt` and a create that names a `prompt`, a `model` or an `effort` are refused
+`unsupported` (muster #903). After a restart of the service a session whose server still runs goes on;
+one whose server has ended reads `dead` and can only be closed. The driver declares what this build
+does and nothing of the list below that is still to come. Where the package, the guard or the sandbox
+is missing the runtime's row reads `unavailable` with that reason, and so it does on macOS (#906).
+The decision is ADR 901 (muster #901); this section says what the runtime is and what it may
+declare, so that nothing built toward it promises more.
 
 One driver, `codex`, drives Codex over its app-server on standard input and output. **Each session has
 its own server and its own signed-in home, a seat**, held from create to close. A person signs a seat
@@ -3551,7 +3555,9 @@ signed in, `sign-in-required`. A session never moves to another account.
 sign-in of every seat. A create that has none, after its `posture` and the machine's create policy are
 applied, is refused `unsupported` before a seat is taken, and so is every create on a host that cannot
 enforce one. A session's tools can read the sign-in of their own seat, which no profile here prevents:
-accepted by the owner on 2026-12-26, on the condition that the sandbox is enforced.
+accepted by the owner on 2026-12-26, on the condition that the sandbox is enforced. `closed` is refused
+`unsupported`, and a grant that reaches the service's state directory, or would let the session write
+its guard or the server package, is refused `invalid`.
 
 **No prompt is written before the guard is proved on that thread**, at every create and every resume.
 A start that cannot prove it is refused `unsupported`, never retried without it.
@@ -3564,7 +3570,8 @@ A start that cannot prove it is refused `unsupported`, never retried without it.
 - `deliversRawKeys`, `observesControlChannel`, `reportsRuntimeSurface`, `isolatesConfiguration`,
   `deliversNextTurn`, `relaunches`, `supportsAgentSpec` false. `composerDigest`, `discard`, `keys` and
   `rename` do not exist on it.
-- `isolatesEnvironment` true.
+- `isolatesEnvironment` true. `HOME`, `CODEX_*`, `TMPDIR`, `OPENAI_*` and the variables a shell or the
+  loader reads before a program runs are reserved: a create that sets one is refused `invalid`.
 - `createPermissionModes` `default`, `auto`, `bypass`, of which the last two start the same session.
   `observesPermissionMode` true, `permissionModeChange` `{live: false}`.
 - `respond` `{kinds: ["tool-permission"], unclassified: false}`.

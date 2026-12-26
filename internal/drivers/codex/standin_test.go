@@ -13,6 +13,9 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/futurelastic/muster/internal/keeper"
+	"github.com/futurelastic/muster/internal/sandbox"
 )
 
 // The stand-in server: this test binary, started under the server's name inside a
@@ -37,6 +40,19 @@ type script struct {
 	FileMode os.FileMode
 	// Stubborn stays when its input closes.
 	Stubborn bool
+
+	// What a stand-in does in a session (standin_session_test.go).
+
+	// SkipHooks runs no hook, as Codex does with one it does not trust.
+	SkipHooks bool
+	// TrustProjects loads a project's own configuration whatever the settings say.
+	TrustProjects bool
+	// ExitAt ends the server when this method arrives; MuteAt never answers it.
+	ExitAt, MuteAt string
+	// SandboxSays is the sandbox type it reports for the thread.
+	SandboxSays string
+	// SignedInAs replaces the account of a server that starts with a sign-in; "-" is none.
+	SignedInAs string
 }
 
 // What the person does on the provider's page, written to a file named act.
@@ -52,6 +68,7 @@ const (
 	testPage = "https://auth.example.test/codex/device"
 	// signInSecret is in every sign-in file the stand-in writes.
 	signInSecret = "sekret-refresh-token"
+	testUser     = "user-Zq83Lm2TtAb"
 )
 
 func TestMain(m *testing.M) {
@@ -59,6 +76,19 @@ func TestMain(m *testing.M) {
 		standIn()
 		leave()
 	}
+	// The service's binary is also its keeper and its sandbox launcher. syscall.Exit,
+	// because a race binary waits a second in os.Exit.
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case keeper.KeeperArg:
+			syscall.Exit(keeper.KeeperMain(os.Stdin, os.Stdout))
+		case keeper.KeeperExecArg:
+			syscall.Exit(keeper.ExecMain())
+		case sandbox.LauncherArg:
+			syscall.Exit(sandbox.LauncherMain(os.Args[2:]))
+		}
+	}
+	sandbox.SetLauncher(sandbox.SelfLauncher())
 	os.Exit(m.Run())
 }
 
@@ -77,10 +107,21 @@ func standIn() {
 	home := os.Getenv("CODEX_HOME")
 
 	settings, _ := os.ReadFile(filepath.Join(home, settingsName))
-	start, _ := json.Marshal(started{Pid: os.Getpid(), Args: os.Args[1:], Env: os.Environ(), Settings: string(settings)})
-	if f, err := os.OpenFile(filepath.Join(pkg, "starts"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600); err == nil {
-		fmt.Fprintln(f, string(start))
-		f.Close()
+	var there []string
+	_ = filepath.WalkDir(filepath.Dir(home), func(p string, e os.DirEntry, _ error) error {
+		if !e.IsDir() {
+			there = append(there, strings.TrimPrefix(p, filepath.Dir(home)+"/"))
+		}
+		return nil
+	})
+	start, _ := json.Marshal(started{Pid: os.Getpid(), Args: os.Args[1:], Env: os.Environ(), Settings: string(settings), Seat: there})
+	// A confined one cannot write in its package, only in its working folder.
+	for _, dir := range []string{pkg, "."} {
+		if f, err := os.OpenFile(filepath.Join(dir, "starts"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600); err == nil {
+			fmt.Fprintln(f, string(start))
+			f.Close()
+			break
+		}
 	}
 	// What a run leaves behind (measured).
 	for _, d := range []string{"skills/.system", "tmp/arg0"} {
@@ -98,6 +139,18 @@ func standIn() {
 	}
 	auth := filepath.Join(home, signInName)
 	account := "null"
+	chatgpt := func(address string) string {
+		return fmt.Sprintf(`{"type":"chatgpt","email":%q,"planType":"pro","workspaceName":null}`, address)
+	}
+	// The sign-in file also says whose it is, for the servers started on it later.
+	if raw, err := os.ReadFile(auth); err == nil {
+		if _, address, _ := strings.Cut(string(raw), "\n"); sc.SignedInAs == "" && address != "" {
+			account = chatgpt(address)
+		} else if sc.SignedInAs != "-" {
+			account = chatgpt(sc.SignedInAs)
+		}
+	}
+	threads := &standInThreads{sc: sc, out: func(format string, args ...any) { fmt.Printf(format+"\n", args...) }}
 	completed := func(login string, ok bool, why string) {
 		errText := "null"
 		if why != "" {
@@ -126,7 +179,7 @@ func standIn() {
 				mu.Lock()
 				account = sc.Account
 				if account == "" {
-					account = fmt.Sprintf(`{"type":"chatgpt","email":%q,"planType":"pro","workspaceName":null}`, strings.TrimPrefix(act, actApprove))
+					account = chatgpt(strings.TrimPrefix(act, actApprove))
 				}
 				mu.Unlock()
 				if !sc.NoFile {
@@ -134,7 +187,7 @@ func standIn() {
 					if mode == 0 {
 						mode = 0o600
 					}
-					_ = os.WriteFile(auth, []byte(signInSecret), 0o600)
+					_ = os.WriteFile(auth, []byte(signInSecret+"\n"+strings.TrimPrefix(act, actApprove)), 0o600)
 					_ = os.Chmod(auth, mode)
 				}
 				// Another attempt's notice first: it must not be taken for ours.
@@ -150,9 +203,20 @@ func standIn() {
 		var m struct {
 			ID     json.RawMessage `json:"id"`
 			Method string          `json:"method"`
+			Params json.RawMessage `json:"params"`
 		}
 		_ = json.Unmarshal(in.Bytes(), &m)
+		if m.Method != "" && m.Method == sc.ExitAt {
+			leave()
+		}
+		if m.Method != "" && m.Method == sc.MuteAt {
+			continue
+		}
 		switch m.Method {
+		case "thread/start", "turn/start":
+			mu.Lock()
+			threads.take(m.Method, m.ID, m.Params)
+			mu.Unlock()
 		case "initialize":
 			out(`{"id":%s,"result":{"userAgent":"muster/%s (Ubuntu 26.4.0; x86_64) unknown (muster; dev)","codexHome":%q,"platformFamily":"unix","platformOs":"linux"}}`, m.ID, sc.Version, home)
 			out(`{"method":"remoteControl/status/changed","params":{"status":"disabled"},"emittedAtMs":1}`)
@@ -175,7 +239,7 @@ func standIn() {
 			mu.Lock()
 			a := account
 			mu.Unlock()
-			out(`{"id":%s,"result":{"account":%s,"userId":null,"requiresOpenaiAuth":true,"workspaceRouting":null}}`, m.ID, a)
+			out(`{"id":%s,"result":{"account":%s,"userId":%s,"requiresOpenaiAuth":true,"workspaceRouting":null}}`, m.ID, a, userID(a))
 		case "account/logout":
 			_ = os.Remove(auth)
 			note(pkg, "logouts")
@@ -200,6 +264,16 @@ type started struct {
 	Args     []string
 	Env      []string
 	Settings string
+	// Seat is what was in the seat when it started.
+	Seat []string
+}
+
+// userID is the provider's id of the person, which it names with the account.
+func userID(account string) string {
+	if account == "null" {
+		return "null"
+	}
+	return `"` + testUser + `"`
 }
 
 // rig is a package with a stand-in in it and a state directory.
@@ -207,6 +281,8 @@ type rig struct {
 	t     *testing.T
 	pkg   string
 	state string
+	// guardUsed is the guard of the test's driver, where a test needs its place.
+	guardUsed Guard
 
 	mu   sync.Mutex
 	logs []string
@@ -218,7 +294,13 @@ func newRig(t *testing.T) *rig {
 	self, err := os.Executable()
 	must(t, err)
 	must(t, os.Mkdir(filepath.Join(r.pkg, "bin"), 0o755))
-	must(t, os.Symlink(self, filepath.Join(r.pkg, serverProgram)))
+	// Not a symbolic link: a confined session is let at the package, and at nothing it
+	// points to.
+	if server := filepath.Join(r.pkg, serverProgram); os.Link(self, server) != nil {
+		raw, err := os.ReadFile(self)
+		must(t, err)
+		must(t, os.WriteFile(server, raw, 0o755))
+	}
 	for _, h := range helperPrograms {
 		must(t, os.WriteFile(filepath.Join(r.pkg, h), []byte("#!/bin/sh\n"), 0o755))
 	}
@@ -246,9 +328,11 @@ func (r *rig) act(what string) {
 	must(r.t, os.Rename(tmp, filepath.Join(r.pkg, "act")))
 }
 
-func (r *rig) starts() []started {
+func (r *rig) starts() []started { return r.startsIn(r.pkg) }
+
+func (r *rig) startsIn(dir string) []started {
 	r.t.Helper()
-	raw, err := os.ReadFile(filepath.Join(r.pkg, "starts"))
+	raw, err := os.ReadFile(filepath.Join(dir, "starts"))
 	if os.IsNotExist(err) {
 		return nil
 	}
@@ -264,7 +348,8 @@ func (r *rig) starts() []started {
 
 func quick() limits {
 	return limits{lifetime: time.Minute, grace: time.Second, start: 20 * time.Second, name: 5 * time.Second,
-		retry: 5 * time.Millisecond, logout: 5 * time.Second, stop: 5 * time.Second}
+		retry: 5 * time.Millisecond, logout: 5 * time.Second, stop: 5 * time.Second,
+		gate: 20 * time.Second, relink: 20 * time.Millisecond}
 }
 
 func (r *rig) config(l limits) Config {

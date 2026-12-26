@@ -92,7 +92,7 @@ func (d *Driver) startAttempt(a *attempt) (*server, fleet.CredentialLogin, error
 	dir := d.seats.seatDir(a.seat)
 	err := makeSeat(dir)
 	if err == nil {
-		err = writeSettings(dir)
+		err = writeSettings(dir, "")
 	}
 	if err != nil {
 		d.logf("codex: a new signed-in home could not be made: %s", logtext.Text(bareCause(err), logMax))
@@ -204,7 +204,7 @@ func (d *Driver) outcome(a *attempt, srv *server, expires time.Time) (fleet.Cred
 	}
 	var account string
 	if err == nil {
-		account, err = d.seats.add(a.seat, who.Email, who.Plan, d.now().UTC())
+		account, err = d.seats.add(a.seat, who, d.now().UTC())
 	}
 	if err != nil {
 		d.logf("codex: a completed sign-in was dropped: %s", logtext.Text(bareCause(err), logMax))
@@ -237,36 +237,23 @@ func (d *Driver) await(a *attempt, srv *server) (done *loginCompleted, stopped s
 	}
 }
 
-// who is the account a server is signed in to.
-type who struct{ Email, Plan string }
-
 // nameAccount asks the server who signed in, or answers why the attempt fails. A
 // question that fails is asked again: it means "not known", never "nobody".
 func (d *Driver) nameAccount(srv *server) (who, string) {
 	ctx, cancel := context.WithTimeout(d.ctx, d.limits.name)
 	defer cancel()
 	for {
-		var answer struct {
-			Account *struct {
-				Type     string  `json:"type"`
-				Email    *string `json:"email"`
-				PlanType string  `json:"planType"`
-			} `json:"account"`
-		}
-		err := srv.call(ctx, "account/read", map[string]bool{"refreshToken": false}, &answer)
+		a, named, other, err := srv.readAccount(ctx)
 		switch {
-		case err == nil && answer.Account == nil:
-			return who{}, "Codex named no account after the sign-in, so none was added"
-		case err == nil && answer.Account.Type != "chatgpt":
+		case err != nil:
+		case other:
 			return who{}, "Codex reported a sign-in that is not a ChatGPT plan, so no account was added"
-		case err == nil && (answer.Account.Email == nil || strings.TrimSpace(*answer.Account.Email) == ""):
+		case !named:
+			return who{}, "Codex named no account after the sign-in, so none was added"
+		case a.Email == "":
 			return who{}, "Codex named no address for the account, so it cannot be told from the others and was not added"
-		case err == nil:
-			plan := clip(answer.Account.PlanType, 40)
-			if plan == "unknown" {
-				plan = ""
-			}
-			return who{Email: strings.TrimSpace(*answer.Account.Email), Plan: plan}, ""
+		default:
+			return a, ""
 		}
 		select {
 		case <-ctx.Done():

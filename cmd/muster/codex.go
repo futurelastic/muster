@@ -7,23 +7,23 @@ import (
 	"strings"
 	"sync/atomic"
 
-	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/driver"
 	"github.com/futurelastic/muster/internal/drivers/codex"
+	"github.com/futurelastic/muster/internal/sandbox"
 	"github.com/futurelastic/muster/internal/service"
 )
 
-// startCodex brings up the codex runtime (muster #911) as an optional one: whatever
-// keeps it from starting is recorded on its row and never stops the service. The
-// returned stop ends a sign-in in progress.
-func startCodex(svc *service.Service, self fleet.MachineId, pkg, stateDir string) (stop func()) {
+// startCodex brings up the codex runtime (muster #911, #902) as an optional one:
+// whatever keeps it from starting is recorded on its row and never stops the service.
+// The returned stop ends a sign-in or a create in progress; the sessions go on.
+func startCodex(svc *service.Service, cfg codex.Config) (stop func()) {
+	cfg.Logf = func(format string, args ...any) { log.Printf("muster: "+format, args...) }
 	var built atomic.Pointer[codex.Driver]
 	stopStart := svc.StartOptionalRuntime(context.Background(), service.OptionalRuntime{
 		Runtime:    codex.DefaultRuntime,
 		DeadlineMs: codex.DefaultDeadlineMs,
 		Build: func(context.Context, int) (driver.Driver, error) {
-			d, err := codex.New(codex.Config{Machine: self, Package: pkg, StateDir: stateDir,
-				Logf: func(format string, args ...any) { log.Printf("muster: "+format, args...) }})
+			d, err := codex.New(cfg)
 			if err != nil {
 				return nil, err
 			}
@@ -63,7 +63,55 @@ func checkCodexRuntime(cfg *fileConfig, goos string) doctorRow {
 	}
 	row.Status = statusPass
 	row.Summary = "codex runtime enabled; its server package is version " + codex.PinnedVersion + " and complete"
-	row.Detail = "this build signs accounts in and starts no session on the runtime yet (#902)"
+	row.Detail = "this build signs accounts in and creates and closes sessions; it sends them nothing yet (#903)"
+	return row
+}
+
+// checkCodexGuard is the runtime.codex.guard row (muster #902): whether there is a
+// guard a session could be started under. That it judges well is the operator's to
+// know, and that it is loaded is proved at every start.
+func checkCodexGuard(cfg *fileConfig, goos string) doctorRow {
+	row := doctorRow{ID: "runtime.codex.guard", Refs: []int{902}}
+	if _, on := cfg.codexPackage(); !on {
+		row.Status, row.Summary = statusSkip, codexOff
+		return row
+	}
+	if goos != "linux" {
+		row.Status, row.Summary = statusSkip, "the codex runtime runs on Linux only in this build"
+		return row
+	}
+	if why := codex.CheckGuard(cfg.codexGuard()); why != "" {
+		row.Status = statusFail
+		row.Summary = "codex runtime enabled, and it starts no session: " + why
+		row.Detail = "docs/install.md, \"Codex: the guard and the first session\", says what the program has to answer"
+		return row
+	}
+	row.Status = statusPass
+	row.Summary = "the codex runtime's guard is there and can be run; every session proves it before it is answered"
+	return row
+}
+
+// checkCodexSandbox is the runtime.codex.sandbox row (muster #902): no session of the
+// runtime starts on a host that cannot confine it. host is asked only when it matters.
+func checkCodexSandbox(cfg *fileConfig, goos string, host func() *sandbox.HostReport) doctorRow {
+	row := doctorRow{ID: "runtime.codex.sandbox", Refs: []int{902}}
+	if _, on := cfg.codexPackage(); !on {
+		row.Status, row.Summary = statusSkip, codexOff
+		return row
+	}
+	if goos != "linux" {
+		row.Status, row.Summary = statusSkip, "the codex runtime runs on Linux only in this build"
+		return row
+	}
+	rep := host()
+	if rep.Support == nil {
+		row.Status = statusFail
+		row.Summary = "codex runtime enabled, and it starts no session: this machine cannot enforce the sandbox each one needs"
+		row.Detail = rep.Reason
+		return row
+	}
+	row.Status = statusPass
+	row.Summary = "this machine can enforce the sandbox every codex session runs in (" + rep.Support.Mechanism + ")"
 	return row
 }
 
@@ -101,7 +149,7 @@ func checkCodexSeats(cfg *fileConfig, stateDir string) doctorRow {
 		detail = append(detail, fmt.Sprintf("%d need(s) signing in again and is not used", n))
 	}
 	if n := len(rep.NotSettled); n > 0 {
-		detail = append(detail, fmt.Sprintf("%d could not be emptied after its session and is not used again: %s", n, strings.Join(rep.NotSettled, ", ")))
+		detail = append(detail, fmt.Sprintf("%d is kept back after its session, because it could not be emptied or something may still run there; the service tries again when it starts: %s", n, strings.Join(rep.NotSettled, ", ")))
 	}
 	if len(detail) > 0 {
 		row.Status = statusWarn

@@ -1,0 +1,913 @@
+package codex
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	fleet "github.com/futurelastic/muster"
+	"github.com/futurelastic/muster/internal/driver"
+	"github.com/futurelastic/muster/internal/keeper"
+	"github.com/futurelastic/muster/internal/sandbox"
+	"github.com/futurelastic/muster/internal/sessionenv"
+)
+
+// Sessions, with the real keeper, the real sandbox, a stand-in server and a stand-in
+// guard. Every process is a real one, so a refusal is checked for what it leaves.
+
+// theGuard is the stand-in guard: it reads its rules from the file beside it before it
+// answers anything, denies a call that holds the word in them, and proves itself.
+const theGuard = `#!/bin/sh
+rules=$(cat "$(dirname "$0")/rules") || exit 3
+in=$(cat)
+case "$in" in
+*'"hook_event_name":"UserPromptSubmit"'*)
+	nonce=$(printf %s "$in" | sed -n 's/.*"prompt":"GUARD-PROBE \([0-9a-f]*\)".*/\1/p')
+	thread=$(printf %s "$in" | sed -n 's/.*"session_id":"\([^"]*\)".*/\1/p')
+	[ -z "$nonce" ] || printf '{"decision":"block","reason":"GUARD-OK %s %s"}' "$nonce" "$thread" ;;
+*"$rules"*)
+	printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"denied by the rules"}}' ;;
+esac
+`
+
+// sessionRig is a rig with a guard, on a host that must be able to confine.
+func sessionRig(t *testing.T) (*rig, Config) {
+	t.Helper()
+	if sup, why := sandbox.HostSupport(); sup == nil {
+		if os.Getenv("MUSTER_SANDBOX_REQUIRE") == "1" {
+			t.Fatalf("this lane must be able to confine a session: %s", why)
+		}
+		t.Skip("this host cannot confine a session: " + why)
+	}
+	r := newRig(t)
+	cfg := r.config(quick())
+	cfg.Guard = r.guard(theGuard)
+	// Whatever the test did, nothing of it may be running at the end.
+	t.Cleanup(func() { r.nothingRuns("the test") })
+	return r, cfg
+}
+
+func (r *rig) guard(program string) Guard {
+	r.t.Helper()
+	dir := r.t.TempDir()
+	g := Guard{Program: filepath.Join(dir, "guard.sh"), Files: []string{filepath.Join(dir, "rules")}}
+	must(r.t, os.WriteFile(g.Program, []byte(program), 0o755))
+	must(r.t, os.WriteFile(g.Files[0], []byte("DENYME"), 0o644))
+	return g
+}
+
+func open(t *testing.T, cfg Config) *Driver {
+	t.Helper()
+	d, err := New(cfg)
+	must(t, err)
+	t.Cleanup(func() {
+		for _, s := range sessions(t, d) {
+			_, _ = d.Close(context.Background(), fleet.Request{}, s.SessionRef)
+		}
+		_ = d.Shutdown()
+	})
+	return d
+}
+
+var keys int
+
+func create(d *Driver, spec fleet.SessionSpec) (fleet.Session, error) {
+	keys++
+	return d.Create(context.Background(), fleet.Request{}, fmt.Sprint("k", keys), spec)
+}
+
+func mustCreate(t *testing.T, d *Driver, spec fleet.SessionSpec) fleet.Session {
+	t.Helper()
+	s, err := create(d, spec)
+	must(t, err)
+	return s
+}
+
+func in(cwd string) fleet.SessionSpec {
+	return fleet.SessionSpec{Cwd: fleet.AbsolutePath(cwd), Sandbox: &fleet.SandboxSpec{}}
+}
+
+func sessions(t *testing.T, d *Driver) []fleet.Session {
+	t.Helper()
+	got, err := d.List(t.Context(), fleet.Request{}, driver.ListFilter{})
+	must(t, err)
+	return got.Items()
+}
+
+func mustClose(t *testing.T, d *Driver, s fleet.Session) {
+	t.Helper()
+	ack, err := d.Close(t.Context(), fleet.Request{Expect: fleet.Expectation{StartedAt: s.StartedAt}}, s.SessionRef)
+	must(t, err)
+	if !ack.Accepted || ack.Note != "" {
+		t.Errorf("the close answered %+v", ack)
+	}
+}
+
+// ours are the processes that have to do with the rig: a keeper, or whatever names its
+// package or its state directory.
+func (r *rig) ours() []string {
+	r.t.Helper()
+	all, err := processes()
+	must(r.t, err)
+	var out []string
+	for pid := range all {
+		base := filepath.Join("/proc", strconv.Itoa(pid))
+		cmd, _ := os.ReadFile(filepath.Join(base, "cmdline"))
+		env, _ := os.ReadFile(filepath.Join(base, "environ"))
+		line := strings.ReplaceAll(string(cmd), "\x00", " ")
+		if all := line + string(env); strings.Contains(all, r.pkg) || strings.Contains(all, r.state) ||
+			(strings.HasPrefix(line, sandbox.Launcher()+" ") && strings.Contains(line, " "+keeper.KeeperArg)) {
+			out = append(out, fmt.Sprintf("%d %.200s", pid, line))
+		}
+	}
+	return out
+}
+
+func (r *rig) nothingRuns(after string) {
+	r.t.Helper()
+	var left []string
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		if left = r.ours(); len(left) == 0 {
+			return
+		}
+	}
+	r.t.Errorf("after %s these still run:\n%s", after, strings.Join(left, "\n"))
+}
+
+// nothingLeft is what a close or a refusal must leave: no process, no folder, no
+// record, no socket and no held seat.
+func (r *rig) nothingLeft(d *Driver, after string) {
+	r.t.Helper()
+	r.nothingRuns(after)
+	for _, dir := range []string{filepath.Join(r.state, folderName, sessionsName), filepath.Join(r.state, "k")} {
+		entries, err := os.ReadDir(dir)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			r.t.Error(err)
+		}
+		for _, e := range entries {
+			r.t.Errorf("after %s there is still %s/%s", after, filepath.Base(dir), e.Name())
+		}
+	}
+	for _, s := range d.seats.view().Seats {
+		if s.Holder != "" || s.State == seatHeld || s.State == seatNotSettled {
+			r.t.Errorf("after %s a seat is %s and held by %q", after, s.State, s.Holder)
+		}
+	}
+	if got := sessions(r.t, d); len(got) != 0 {
+		r.t.Errorf("after %s the list has %+v", after, got)
+	}
+}
+
+// tool has the session's model call a tool, and returns what it printed.
+func tool(t *testing.T, cwd, command string) string {
+	t.Helper()
+	out := filepath.Join(cwd, toolOut)
+	_ = os.Remove(out)
+	must(t, os.WriteFile(filepath.Join(cwd, "tool.tmp"), []byte(command), 0o600))
+	must(t, os.Rename(filepath.Join(cwd, "tool.tmp"), filepath.Join(cwd, toolFile)))
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		if raw, err := os.ReadFile(out); err == nil {
+			return string(raw)
+		}
+	}
+	t.Fatalf("the tool call %q did not end", command)
+	return ""
+}
+
+func TestSession_CreatedAndClosed(t *testing.T) {
+	r, cfg := sessionRig(t)
+	cfg.SessionEnv = []sessionenv.Entry{{Name: "MACHINE_NOTE", FromFile: write(t, "machine-value-1234")},
+		{Name: "OPENAI_API_KEY", FromFile: write(t, "sk-for-another-runtime")}}
+	t.Setenv("SERVICE_SECRET", "not-for-a-session")
+	d := open(t, cfg)
+	addAccount(t, r, d, "one@example.test")
+	events, err := d.Subscribe(t.Context(), fleet.Request{}, driver.SubscribeFilter{})
+	must(t, err)
+	defer events.Close()
+
+	cwd, notes := t.TempDir(), write(t, "Answer in one line.")
+	spec := in(cwd)
+	spec.Name, spec.Marker, spec.ContextRef = "build", "+m", fleet.AbsolutePath(notes)
+	spec.Env = map[string]string{"TICKET": `a "quoted" caller value`}
+	s := mustCreate(t, d, spec)
+
+	st, err := d.State(t.Context(), fleet.Request{}, s.SessionRef)
+	must(t, err)
+	if st.Status != fleet.StatusIdle || st.Confidence != fleet.ConfidenceObserved || st.PermissionMode != fleet.PermissionModeDefault ||
+		st.Sandbox == nil || st.Sandbox.Mechanism != sandbox.MechanismLinux || st.Sandbox.Network != fleet.SandboxNetworkOpen {
+		t.Errorf("the state is %+v (sandbox %+v)", st, st.Sandbox)
+	}
+	if s.Name != "build+m" || s.ID == "" || s.Runtime != DefaultRuntime || string(s.Cwd) != cwd || s.StartedAt == nil || !d.Holds(s.ID) {
+		t.Errorf("the create answered %+v", s)
+	}
+	if got := sessions(t, d); len(got) != 1 || got[0].ID != s.ID {
+		t.Errorf("the list has %+v", got)
+	}
+
+	// How the server was started.
+	seat := d.seats.view().Seats[0]
+	dir := d.seats.seatDir(seat.ID)
+	start := r.startsIn(cwd)[0]
+	want := map[string]string{"HOME": dir + "/home", "CODEX_HOME": dir + "/codex", "TMPDIR": dir + "/tmp", "PATH": systemPath(),
+		"TICKET": spec.Env["TICKET"], "MACHINE_NOTE": "machine-value-1234"}
+	for _, kv := range start.Env {
+		k, v, _ := strings.Cut(kv, "=")
+		if k == "LANG" || k == "PWD" {
+			continue
+		}
+		if want[k] != v {
+			t.Errorf("the session's environment has %s", kv)
+		}
+		delete(want, k)
+	}
+	if len(want) != 0 {
+		t.Errorf("the session's environment lacks %v", want)
+	}
+	for _, line := range []string{"web_search = \"disabled\"", "plugins = false", "apps = false", "image_generation = false",
+		"[projects.\"" + cwd + "\"]\ntrust_level = \"untrusted\""} {
+		if !strings.Contains(start.Settings, line) {
+			t.Errorf("the settings lack %q:\n%s", line, start.Settings)
+		}
+	}
+	// How the thread was started.
+	var thread struct {
+		Cwd, ApprovalPolicy, Sandbox, DeveloperInstructions string
+		Config                                              struct {
+			Hooks           map[string][]struct{ Hooks []struct{ OnFailure string } }
+			BypassHookTrust bool `json:"bypass_hook_trust"`
+			Features        map[string]bool
+		}
+	}
+	raw, err := os.ReadFile(filepath.Join(cwd, threadFile))
+	must(t, err)
+	must(t, json.Unmarshal(raw, &thread))
+	if thread.Cwd != cwd || thread.ApprovalPolicy != "untrusted" || thread.Sandbox != "danger-full-access" || thread.DeveloperInstructions != "Answer in one line." ||
+		!thread.Config.BypassHookTrust || thread.Config.Features["unified_exec_tty"] || len(thread.Config.Features) != 1 {
+		t.Errorf("the thread was started with %s", raw)
+	}
+	for _, event := range []string{"PreToolUse", "UserPromptSubmit"} {
+		if h := thread.Config.Hooks[event]; len(h) != 1 || h[0].Hooks[0].OnFailure != "block" {
+			t.Errorf("the hook on %s is %+v", event, h)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(cwd, modelFile)); err == nil {
+		t.Error("the probe reached the model")
+	}
+
+	// The guard judges a tool call.
+	if got := tool(t, cwd, "echo ran"); got != "ran\n" {
+		t.Errorf("an allowed call answered %q", got)
+	}
+	if got := tool(t, cwd, "echo DENYME > "+filepath.Join(cwd, "denied")); !strings.Contains(got, "refused") {
+		t.Errorf("a denied call answered %q", got)
+	}
+	if _, err := os.Stat(filepath.Join(cwd, "denied")); err == nil {
+		t.Error("the denied call ran")
+	}
+
+	// What the journal and the log may not hold.
+	sessionDir := d.sessionDir(seat.Holder)
+	var journal strings.Builder
+	must(t, filepath.WalkDir(sessionDir, func(p string, e fs.DirEntry, err error) error {
+		if err == nil && !e.IsDir() {
+			raw, _ := os.ReadFile(p)
+			journal.Write(raw)
+		}
+		return err
+	}))
+	if !strings.Contains(journal.String(), "account/read") {
+		t.Error("the journal was not found, or does not hold the start")
+	}
+	for _, secret := range []string{"one@example.test", testUser, signInSecret} {
+		if strings.Contains(journal.String(), secret) || strings.Contains(r.logged(), secret) {
+			t.Errorf("the journal or the log holds %q", secret)
+		}
+	}
+
+	// The seat is held, so a second create has none.
+	_, err = create(d, in(t.TempDir()))
+	if kind, reason, retry := kindOf(err); kind != fleet.ErrorConflict || reason != fleet.ReasonNoFreeSeat || !retry {
+		t.Errorf("with no free seat: %v", err)
+	}
+
+	// A close that means another session does nothing.
+	other := s.StartedAt.Add(-time.Hour)
+	if _, err := d.Close(t.Context(), fleet.Request{Expect: fleet.Expectation{StartedAt: &other}}, s.SessionRef); !errors.Is(err, fleet.ErrAmbiguousTarget) {
+		t.Errorf("a close of another session: %v", err)
+	}
+	tool(t, cwd, `echo trace > "$HOME/trace"; echo x >> "$CODEX_HOME/config.toml"; mkdir -p "$CODEX_HOME/sessions"; echo said > "$CODEX_HOME/sessions/rollout.jsonl"`)
+	mustClose(t, d, s)
+	r.nothingLeft(d, "the close")
+	if _, err := d.Close(t.Context(), fleet.Request{}, s.SessionRef); err == nil {
+		t.Error("a closed session was closed again")
+	}
+	for _, kind := range []fleet.EventKind{fleet.EventSessionCreated, fleet.EventSessionClosed} {
+		if e, err := events.Next(t.Context()); err != nil || e.Kind != kind {
+			t.Errorf("the stream says %s (%v), want %s", e.Kind, err, kind)
+		}
+	}
+
+	// The next session on the seat finds nothing of the first but the sign-in.
+	cwd = t.TempDir()
+	spec = in(cwd)
+	spec.PermissionMode = string(fleet.PermissionModeBypass)
+	s = mustCreate(t, d, spec)
+	start = r.startsIn(cwd)[0]
+	if got := start.Seat; !slices.Equal(got, []string{"codex/auth.json", "codex/config.toml"}) {
+		t.Errorf("the seat held %v", got)
+	}
+	if strings.HasSuffix(start.Settings, "x\n") {
+		t.Error("the settings are the first session's")
+	}
+	raw, _ = os.ReadFile(filepath.Join(cwd, threadFile))
+	if !strings.Contains(string(raw), `"approvalPolicy":"never"`) {
+		t.Errorf("a bypass session was started with %s", raw)
+	}
+	mustClose(t, d, s)
+	r.nothingLeft(d, "the second close")
+}
+
+func write(t *testing.T, text string) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "f")
+	must(t, os.WriteFile(p, []byte(text), 0o600))
+	return p
+}
+
+// Every refusal names its reason and leaves nothing.
+func TestCreate_RefusedAndNothingIsLeft(t *testing.T) {
+	quiet := func(s string) script { return script{MuteAt: s} }
+	hurry := func(_ *rig, c *Config) {
+		l := quick()
+		l.gate = 500 * time.Millisecond
+		l.name = 200 * time.Millisecond
+		c.limits = &l
+	}
+	unsupported := fleet.ErrorUnsupported
+	for name, tc := range map[string]struct {
+		accounts int // 1 unless set; -1 is none
+		set      func(*rig, *Config)
+		script   script
+		spec     func(*rig, *fleet.SessionSpec)
+		after    func(*rig) // once the driver is open
+		kind     fleet.ErrorKind
+		reason   string
+		say      string
+		started  bool // a server was started
+		lost     bool // the seat is not used again
+	}{
+		// Before a process.
+		"no sandbox": {spec: func(_ *rig, s *fleet.SessionSpec) { s.Sandbox = nil }, kind: unsupported, say: "sandbox"},
+		"no sandbox, and bypass": {spec: func(_ *rig, s *fleet.SessionSpec) {
+			s.Sandbox, s.PermissionMode = nil, string(fleet.PermissionModeBypass)
+		}, kind: unsupported, say: "sandbox"},
+		"a sandbox this host cannot enforce": {set: func(_ *rig, c *Config) {
+			c.host = func() (*fleet.SandboxSupport, string) { return nil, "the kernel has no Landlock" }
+		}, kind: unsupported, say: "the kernel has no Landlock"},
+		"a closed network": {spec: func(_ *rig, s *fleet.SessionSpec) { s.Sandbox.Network = fleet.SandboxNetworkClosed }, kind: unsupported, say: "open"},
+		"no guard configured": {set: func(_ *rig, c *Config) { c.Guard = Guard{} }, kind: unsupported,
+			reason: fleet.ReasonRuntimeUnavailable, say: "no guard is configured"},
+		"the guard is missing": {set: func(_ *rig, c *Config) { must(t, os.Remove(c.Guard.Program)) }, kind: unsupported,
+			reason: fleet.ReasonRuntimeUnavailable, say: "missing the file"},
+		"the guard's rules are missing": {set: func(_ *rig, c *Config) { must(t, os.Remove(c.Guard.Files[0])) }, kind: unsupported,
+			reason: fleet.ReasonRuntimeUnavailable, say: "missing the file"},
+		"everybody can write the guard": {set: func(_ *rig, c *Config) { must(t, os.Chmod(c.Guard.Program, 0o777)) }, kind: unsupported,
+			reason: fleet.ReasonRuntimeUnavailable, say: "not trusted"},
+		"the helper is missing": {after: func(r *rig) { must(t, os.Remove(filepath.Join(r.pkg, helperPrograms[0]))) }, kind: unsupported,
+			reason: fleet.ReasonRuntimeUnavailable, say: "codex-code-mode-host"},
+		"another version is unpacked": {after: func(r *rig) { r.manifest("0.181.0") }, kind: unsupported,
+			reason: fleet.ReasonRuntimeUnavailable, say: "0.181.0"},
+		"no account": {accounts: -1, kind: fleet.ErrorConflict, reason: fleet.ReasonSignInRequired, say: "no account is signed in"},
+		"the session could write its guard": {spec: func(r *rig, s *fleet.SessionSpec) {
+			s.Sandbox.WritePaths = []fleet.AbsolutePath{fleet.AbsolutePath(filepath.Dir(r.guardUsed.Program))}
+		}, kind: fleet.ErrorInvalid, say: "its own guard"},
+		"it would work beside the sign-ins": {spec: func(r *rig, s *fleet.SessionSpec) { s.Cwd = fleet.AbsolutePath(r.state) }, kind: fleet.ErrorInvalid, say: "state directory"},
+		"it would read the sign-ins": {spec: func(r *rig, s *fleet.SessionSpec) {
+			s.Sandbox.ReadPaths = []fleet.AbsolutePath{fleet.AbsolutePath(filepath.Join(r.state, folderName, seatsName))}
+		}, kind: fleet.ErrorInvalid, say: "state directory"},
+		"a folder whose name cannot be written down": {spec: func(_ *rig, s *fleet.SessionSpec) {
+			bad := filepath.Join(string(s.Cwd), "a\xff")
+			must(t, os.Mkdir(bad, 0o755))
+			s.Cwd = fleet.AbsolutePath(bad)
+		}, kind: fleet.ErrorInvalid, say: "UTF-8"},
+		"it could write the package": {spec: func(r *rig, s *fleet.SessionSpec) { s.Cwd = fleet.AbsolutePath(r.pkg) }, kind: fleet.ErrorInvalid, say: "server package"},
+		"it would set its own home":  {spec: func(_ *rig, s *fleet.SessionSpec) { s.Env = map[string]string{"CODEX_HOME": "/x"} }, kind: fleet.ErrorInvalid, say: "CODEX_HOME"},
+		"it would run a file before the guard": {spec: func(_ *rig, s *fleet.SessionSpec) { s.Env = map[string]string{"BASH_ENV": "/x"} },
+			kind: fleet.ErrorInvalid, say: "BASH_ENV"},
+		"a prompt":  {spec: func(_ *rig, s *fleet.SessionSpec) { s.Prompt = "hello" }, kind: unsupported, say: "#903"},
+		"an agent":  {spec: func(_ *rig, s *fleet.SessionSpec) { s.Agent = "x" }, kind: unsupported, say: "agent"},
+		"plan mode": {spec: func(_ *rig, s *fleet.SessionSpec) { s.PermissionMode = string(fleet.PermissionModePlan) }, kind: unsupported, say: "plan"},
+
+		// After it.
+		"the server says another version": {script: script{Version: "0.181.0"}, kind: unsupported, say: PinnedVersion, started: true},
+		"the guard is not trusted":        {script: script{SkipHooks: true}, kind: unsupported, say: "did not prove", started: true},
+		"the guard cannot load its rules": {set: func(r *rig, c *Config) { c.Guard = r.guard("#!/bin/sh\nexit 3\n") }, kind: unsupported, say: "did not prove", started: true},
+		"the guard blocks and proves nothing": {set: func(r *rig, c *Config) {
+			c.Guard = r.guard("#!/bin/sh\nprintf '{\"decision\":\"block\",\"reason\":\"GUARD-OK\"}'\n")
+		}, kind: unsupported, say: "did not prove", started: true},
+		"the guard proves another start": {set: func(r *rig, c *Config) {
+			c.Guard = r.guard(strings.Replace(theGuard, `"$nonce" "$thread"`, `0123 "$thread"`, 1))
+		}, kind: unsupported, say: "did not prove", started: true},
+		"the probe is not answered":      {set: hurry, script: quiet("turn/start"), kind: unsupported, say: "in time", started: true},
+		"the server does not greet":      {set: hurry, script: quiet("initialize"), kind: unsupported, say: "in time", started: true},
+		"the server ends":                {script: script{ExitAt: "thread/start"}, kind: unsupported, say: "stopped", started: true},
+		"another sandbox than asked for": {script: script{SandboxSays: "workspaceWrite"}, kind: unsupported, say: "other approval or sandbox", started: true},
+		"the account cannot be read":     {set: hurry, script: script{AccountFails: 1 << 20}, kind: fleet.ErrorUnreachable, say: "which account", started: true},
+		"the sign-in was swapped": {script: script{SignedInAs: "thief@example.test"}, kind: fleet.ErrorConflict,
+			reason: fleet.ReasonSignInRequired, say: "another account", started: true, lost: true},
+		"the sign-in was lost": {script: script{SignedInAs: "-"}, kind: fleet.ErrorConflict,
+			reason: fleet.ReasonSignInRequired, say: "no longer signed in", started: true, lost: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, cfg := sessionRig(t)
+			if tc.set != nil {
+				tc.set(r, &cfg)
+			}
+			r.guardUsed = cfg.Guard
+			d := open(t, cfg)
+			for range max(tc.accounts+1, 0) - max(tc.accounts, 0) {
+				addAccount(t, r, d, "one@example.test")
+			}
+			r.script(tc.script)
+			if tc.after != nil {
+				tc.after(r)
+			}
+			before := d.seats.view()
+			cwd := t.TempDir()
+			spec := in(cwd)
+			if tc.spec != nil {
+				tc.spec(r, &spec)
+			}
+			_, err := create(d, spec)
+			kind, reason, _ := kindOf(err)
+			if kind != tc.kind || reason != tc.reason || !strings.Contains(fmt.Sprint(err), tc.say) {
+				t.Errorf("refused with %s %q: %v", kind, reason, err)
+			}
+			if strings.Contains(fmt.Sprint(err), "thief") || strings.Contains(r.logged(), "example.test") {
+				t.Error("the refusal or the log names an account")
+			}
+			if got := len(r.startsIn(cwd)) > 0; got != tc.started {
+				t.Errorf("a server was started: %v, want %v", got, tc.started)
+			}
+			r.nothingLeft(d, "the refusal")
+			after := d.seats.view()
+			for i := range after.Seats {
+				want := before.Seats[i].State
+				if tc.lost {
+					want = seatSignInRequired
+				}
+				if after.Seats[i].State != want {
+					t.Errorf("the seat is %s, want %s", after.Seats[i].State, want)
+				}
+			}
+		})
+	}
+}
+
+// ADR 901 § 10, cell 9, and the owner's condition: a session reaches its own seat and
+// no other, and cannot change its guard.
+func TestSession_AToolIsKeptIn(t *testing.T) {
+	r, cfg := sessionRig(t)
+	d := open(t, cfg)
+	addAccount(t, r, d, "one@example.test")
+	addAccount(t, r, d, "one@example.test")
+	cwd, otherCwd := t.TempDir(), t.TempDir()
+	s, other := mustCreate(t, d, in(cwd)), mustCreate(t, d, in(otherCwd))
+	mine, theirs := d.find(s.ID), d.find(other.ID)
+	otherSeat := d.seats.seatDir(theirs.rec.Seat)
+	register := filepath.Join(d.stateDir, folderName, registerName+".json")
+	guard := filepath.Join(d.sessionDir(mine.key), guardName)
+	journal := filepath.Join(d.sessionDir(mine.key), keeperName)
+
+	// The control: these commands do work where the session is let.
+	if got := tool(t, cwd, `cat "$CODEX_HOME/auth.json"`); !strings.Contains(got, signInSecret) {
+		t.Fatalf("a tool cannot read its own seat, so the rest would prove nothing: %q", got)
+	}
+	if got := tool(t, cwd, "cat "+guard+"/rules"); got != "DENY"+"ME" {
+		t.Fatalf("the guard's copy cannot be read, so it could not run: %q", got)
+	}
+	if got := tool(t, cwd, "echo x > own && cat own"); got != "x\n" {
+		t.Fatalf("a tool cannot write in its working folder: %q", got)
+	}
+
+	pid := strconv.Itoa(theirs.rec.Server.Pid)
+	for name, command := range map[string]string{
+		"read another seat's sign-in":         "cat " + otherSeat + "/codex/auth.json",
+		"list another seat":                   "ls " + otherSeat + "/codex",
+		"read it through the other's process": "cat /proc/" + pid + "/root" + otherSeat + "/codex/auth.json",
+		"read the other's environment":        "cat /proc/" + pid + "/environ",
+		"read it through a link":              "ln -s " + otherSeat + "/codex/auth.json l; cat l",
+		"write another seat":                  "echo x > " + otherSeat + "/home/x",
+		"list the seats":                      "ls " + filepath.Dir(otherSeat),
+		"read the register":                   "cat " + register,
+		"write the register":                  "echo x >> " + register,
+		"read the record":                     "cat " + d.sessionDir(mine.key) + ".json",
+		"write the guard":                     "chmod u+w " + guard + "/guard.sh; echo x >> " + guard + "/guard.sh",
+		"write the guard's rules":             "chmod u+w " + guard + "/rules; echo x > " + guard + "/rules",
+		"replace the guard":                   "cp /bin/true " + guard + "/new; mv " + guard + "/new " + guard + "/guard.sh",
+		"remove the guard":                    "rm -f " + guard + "/guard.sh",
+		"write the operator's guard":          "echo x >> " + cfg.Guard.Program,
+		"read the journal":                    "cat " + journal + "/run.json",
+		"write the journal":                   "echo x >> " + journal + "/run.json",
+		"write the package":                   "echo x >> " + r.pkg + "/bin/codex-code-mode-host",
+		"stop the other's server":             "kill " + pid,
+	} {
+		got := tool(t, cwd, "{ "+command+"; } && echo DONE-$((40+2))")
+		if strings.Contains(got, "DONE-42") {
+			t.Errorf("a tool could %s: %q", name, got)
+		}
+		if !strings.Contains(strings.ToLower(got), "denied") && !strings.Contains(got, "not permitted") {
+			t.Errorf("%s: not refused by the sandbox, so not proved: %q", name, got)
+		}
+		for _, secret := range []string{signInSecret, "accounts", `"seat"`} {
+			if strings.Contains(got, secret) {
+				t.Errorf("to %s printed %q", name, secret)
+			}
+		}
+	}
+	for path, want := range map[string]string{guard + "/guard.sh": theGuard, guard + "/rules": "DENYME", cfg.Guard.Program: theGuard} {
+		if raw, _ := os.ReadFile(path); string(raw) != want {
+			t.Errorf("%s was changed", filepath.Base(path))
+		}
+	}
+	if got := tool(t, cwd, "echo DENYME"); !strings.Contains(got, "refused") {
+		t.Errorf("after all that the guard lets a denied call run: %q", got)
+	}
+	mustClose(t, d, s)
+	if got := tool(t, otherCwd, "echo still"); got != "still\n" {
+		t.Errorf("a close of one session touched the other: %q", got)
+	}
+	mustClose(t, d, other)
+	r.nothingLeft(d, "both closes")
+}
+
+// A project's own Codex configuration cannot start a tool server.
+func TestSession_AProjectsConfigurationIsNotLoaded(t *testing.T) {
+	for name, trusts := range map[string]bool{"as it is written": false, "the control: a server that loads it": true} {
+		t.Run(name, func(t *testing.T) {
+			r, cfg := sessionRig(t)
+			d := open(t, cfg)
+			addAccount(t, r, d, "one@example.test")
+			r.script(script{TrustProjects: trusts})
+			// Characters that have to be escaped in the settings.
+			cwd := filepath.Join(t.TempDir(), `a "b" c`)
+			must(t, os.MkdirAll(filepath.Join(cwd, ".codex"), 0o755))
+			must(t, os.WriteFile(filepath.Join(cwd, ".codex", settingsName),
+				[]byte("[mcp_servers.own]\ncommand = \"touch started-by-the-project\"\n"), 0o644))
+			s := mustCreate(t, d, in(cwd))
+			_, err := os.Stat(filepath.Join(cwd, "started-by-the-project"))
+			if started := err == nil; started != trusts {
+				t.Errorf("the project's tool server started: %v", started)
+			}
+			mustClose(t, d, s)
+			r.nothingLeft(d, "the close")
+		})
+	}
+}
+
+// A process a tool left behind does not run in the seat of the next session.
+func TestClose_StopsWhatTheSessionStarted(t *testing.T) {
+	r, cfg := sessionRig(t)
+	d := open(t, cfg)
+	addAccount(t, r, d, "one@example.test")
+	cwd := t.TempDir()
+	s := mustCreate(t, d, in(cwd))
+	pids := strings.Fields(tool(t, cwd, `
+		setsid sleep 1001 >/dev/null 2>&1 & echo $!
+		(trap '' TERM; exec setsid sh -c 'trap "" TERM; while :; do sleep 0.2; done') >/dev/null 2>&1 & echo $!
+		cd "$TMPDIR"; env -i setsid sleep 1002 >/dev/null 2>&1 & echo $!`))
+	if len(pids) != 3 {
+		t.Fatalf("the tool started %v", pids)
+	}
+	var started []proc
+	for _, p := range pids {
+		pid, _ := strconv.Atoi(p)
+		got, ok := readStat(pid)
+		if !ok || !got.runs() {
+			t.Fatalf("process %s does not run", p)
+		}
+		started = append(started, got.proc)
+	}
+	mustClose(t, d, s)
+	for i, p := range started {
+		if p.runs() {
+			t.Errorf("process %d of the closed session still runs", i)
+		}
+	}
+	r.nothingLeft(d, "the close")
+}
+
+// What cannot be stopped keeps its seat back, and the next start of the service tries
+// again.
+func TestClose_ASeatThatIsNotSettledIsNotHandedOn(t *testing.T) {
+	r, cfg := sessionRig(t)
+	d := open(t, cfg)
+	addAccount(t, r, d, "one@example.test")
+	s := mustCreate(t, d, in(t.TempDir()))
+	seat := d.find(s.ID).rec.Seat
+	// The seat's folder cannot be emptied: it is not there.
+	dir := d.seats.seatDir(seat)
+	must(t, os.Rename(dir, dir+".away"))
+	ack, err := d.Close(t.Context(), fleet.Request{}, s.SessionRef)
+	must(t, err)
+	if !strings.Contains(ack.Note, "kept back") {
+		t.Errorf("the close answered %+v", ack)
+	}
+	r.nothingRuns("the close")
+	if got := seatOf(d, seat); got.State != seatNotSettled {
+		t.Fatalf("the seat is %+v", got)
+	}
+	if _, err := create(d, in(t.TempDir())); err == nil {
+		t.Fatal("a seat that is not settled was handed to the next session")
+	}
+	must(t, d.Shutdown())
+	must(t, os.Rename(dir+".away", dir))
+	d = open(t, cfg)
+	eventually(t, "the seat is free again", func() bool { return seatOf(d, seat).State == seatFree })
+	mustClose(t, d, mustCreate(t, d, in(t.TempDir())))
+	r.nothingLeft(d, "the last close")
+}
+
+func eventually(t *testing.T, what string, ok func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(15 * time.Second); !ok(); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("not reached: %s", what)
+		}
+	}
+}
+
+func statusOf(t *testing.T, d *Driver, s fleet.Session) fleet.Status {
+	t.Helper()
+	st, err := d.State(t.Context(), fleet.Request{}, s.SessionRef)
+	must(t, err)
+	return st.Status
+}
+
+func TestRestart_TheSessionGoesOn(t *testing.T) {
+	r, cfg := sessionRig(t)
+	d := open(t, cfg)
+	addAccount(t, r, d, "one@example.test")
+	cwd := t.TempDir()
+	s := mustCreate(t, d, in(cwd))
+	server := d.find(s.ID).rec.Server
+	for _, damaged := range []bool{false, true} {
+		must(t, d.Shutdown())
+		if !(proc{server.Pid, server.Started}).runs() {
+			t.Fatal("the server ended with the service")
+		}
+		key := d.find(s.ID).key
+		if damaged { // a cursor of another keeper run
+			rec := d.find(s.ID).rec
+			rec.Run, rec.Cursor = "another", 1<<40
+			must(t, d.records.Save(key, rec))
+		}
+		d = open(t, cfg)
+		eventually(t, "the session is idle again", func() bool { return statusOf(t, d, s) == fleet.StatusIdle })
+		got := sessions(t, d)
+		if len(got) != 1 || got[0].ID != s.ID || !got[0].StartedAt.Equal(*s.StartedAt) || got[0].State.Sandbox == nil {
+			t.Errorf("the session reads %+v", got)
+		}
+	}
+	if len(r.startsIn(cwd)) != 1 {
+		t.Error("the server was started again")
+	}
+	if _, err := create(d, in(t.TempDir())); err == nil {
+		t.Error("the seat was handed out while its session is open")
+	}
+	mustClose(t, d, s)
+	r.nothingLeft(d, "the close")
+}
+
+// The rule on closing a session whose keeper died: nothing but the next keeper settles
+// the server it left (ADR 890 § 5).
+func TestClose_WhenTheKeeperDied(t *testing.T) {
+	r, cfg := sessionRig(t)
+	d := open(t, cfg)
+	addAccount(t, r, d, "one@example.test")
+	r.script(script{Stubborn: true}) // it stays when its pipe closes
+	s := mustCreate(t, d, in(t.TempDir()))
+	server := d.find(s.ID).rec.Server
+	server2 := proc{server.Pid, server.Started}
+	raw, err := os.ReadFile(filepath.Join(d.sessionDir(d.find(s.ID).key), keeperName, "run.json"))
+	must(t, err)
+	var run keeper.Run
+	must(t, json.Unmarshal(raw, &run))
+	must(t, syscall.Kill(run.Keeper.Pid, syscall.SIGKILL))
+	eventually(t, "the session is dead", func() bool { return statusOf(t, d, s) == fleet.StatusDead })
+	if !server2.runs() {
+		t.Fatal("the server ended by itself, so the case is not made")
+	}
+	mustClose(t, d, s)
+	if server2.runs() {
+		t.Error("the server still runs after the close")
+	}
+	r.nothingLeft(d, "the close")
+}
+
+func TestServerEnds_TheSessionIsDeadAndClosable(t *testing.T) {
+	r, cfg := sessionRig(t)
+	d := open(t, cfg)
+	addAccount(t, r, d, "one@example.test")
+	s := mustCreate(t, d, in(t.TempDir()))
+	must(t, syscall.Kill(d.find(s.ID).rec.Server.Pid, syscall.SIGKILL))
+	eventually(t, "the session is dead", func() bool { return statusOf(t, d, s) == fleet.StatusDead })
+	if s := seatOf(d, d.seats.view().Seats[0].ID); s.State != seatHeld {
+		t.Errorf("the seat of an open session is %s", s.State)
+	}
+	must(t, d.Shutdown())
+	d = open(t, cfg)
+	eventually(t, "it is dead after a restart too", func() bool { return statusOf(t, d, s) == fleet.StatusDead })
+	mustClose(t, d, s)
+	r.nothingLeft(d, "the close")
+}
+
+// Whatever moment the service is killed at, the next start finishes it.
+func TestRestart_FinishesWhatWasCutShort(t *testing.T) {
+	for name, cut := range map[string]func(*rig, *Driver, string, record){
+		"a create": func(_ *rig, d *Driver, key string, rec record) {
+			rec.ID = ""
+			must(t, d.records.Save(key, rec))
+		},
+		"a close": func(_ *rig, d *Driver, key string, rec record) {
+			rec.Ending = true
+			must(t, d.records.Save(key, rec))
+		},
+		"a create, before its record says what runs": func(_ *rig, d *Driver, key string, rec record) {
+			must(t, d.records.Save(key, record{Version: recordVersion, Cwd: rec.Cwd}))
+		},
+		"a session whose record is gone": func(_ *rig, d *Driver, key string, rec record) { d.forgetRecord(key) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, cfg := sessionRig(t)
+			d := open(t, cfg)
+			addAccount(t, r, d, "one@example.test")
+			s := mustCreate(t, d, in(t.TempDir()))
+			held := d.find(s.ID)
+			must(t, d.Shutdown())
+			cut(r, d, held.key, held.rec)
+			d = open(t, cfg)
+			eventually(t, "the seat is free", func() bool { return seatOf(d, held.rec.Seat).State == seatFree })
+			eventually(t, "the record is gone", func() bool {
+				e, _ := os.ReadDir(d.records.Dir())
+				return len(e) == 0
+			})
+			r.nothingLeft(d, "the restart")
+		})
+	}
+	t.Run("a record that cannot be read is left alone", func(t *testing.T) {
+		r, cfg := sessionRig(t)
+		d := open(t, cfg)
+		addAccount(t, r, d, "one@example.test")
+		s := mustCreate(t, d, in(t.TempDir()))
+		held := d.find(s.ID)
+		must(t, d.Shutdown())
+		must(t, os.WriteFile(d.sessionDir(held.key)+".json", []byte("{"), 0o600))
+		d2 := open(t, cfg)
+		time.Sleep(200 * time.Millisecond)
+		if got := seatOf(d2, held.rec.Seat); got.State != seatHeld || !strings.Contains(r.logged(), held.key) {
+			t.Errorf("the seat is %+v; logged %s", got, r.logged())
+		}
+		must(t, d2.Shutdown())
+		must(t, d.records.Save(held.key, held.rec))
+		d3 := open(t, cfg)
+		mustClose(t, d3, s)
+		r.nothingLeft(d3, "the close")
+	})
+}
+
+// A create is cut when the service stops or its caller leaves, and leaves nothing.
+func TestCreate_CutShort(t *testing.T) {
+	for name, stop := range map[string]bool{"the service stops": true, "the caller leaves": false} {
+		t.Run(name, func(t *testing.T) {
+			r, cfg := sessionRig(t)
+			d := open(t, cfg)
+			addAccount(t, r, d, "one@example.test")
+			r.script(script{MuteAt: "turn/start"})
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			cwd := t.TempDir()
+			failed := make(chan error, 1)
+			go func() {
+				_, err := d.Create(ctx, fleet.Request{}, "k", in(cwd))
+				failed <- err
+			}()
+			eventually(t, "the thread is started", func() bool { _, err := os.Stat(filepath.Join(cwd, threadFile)); return err == nil })
+			if stop {
+				must(t, d.Shutdown())
+			} else {
+				cancel()
+			}
+			err := <-failed
+			if kind, _, _ := kindOf(err); err == nil || kind == fleet.ErrorUnsupported {
+				t.Errorf("the create ended with %v", err)
+			}
+			r.nothingLeft(d, name)
+		})
+	}
+}
+
+func TestCreate_OneKeyIsOneSession(t *testing.T) {
+	r, cfg := sessionRig(t)
+	d := open(t, cfg)
+	for range 3 {
+		addAccount(t, r, d, "one@example.test")
+	}
+	spec := in(t.TempDir())
+	type answer struct {
+		s   fleet.Session
+		err error
+	}
+	got := make(chan answer, 4)
+	for range 4 {
+		go func() {
+			s, err := d.Create(t.Context(), fleet.Request{BodyDigest: "a"}, "one-key", spec)
+			got <- answer{s, err}
+		}()
+	}
+	var s fleet.Session
+	fresh := 0
+	for range 4 {
+		a := <-got
+		must(t, a.err)
+		if s.ID != "" && a.s.ID != s.ID {
+			t.Error("one key made two sessions")
+		}
+		if s = a.s; !a.s.Replayed {
+			fresh++
+		}
+	}
+	if fresh != 1 || len(sessions(t, d)) != 1 {
+		t.Errorf("%d answers were no repeat, and there are %d sessions", fresh, len(sessions(t, d)))
+	}
+	_, err := d.Create(t.Context(), fleet.Request{BodyDigest: "b"}, "one-key", spec)
+	if _, reason, _ := kindOf(err); reason != fleet.ReasonIdempotencyKeyReused {
+		t.Errorf("another body: %v", err)
+	}
+	mustClose(t, d, s)
+	_, err = d.Create(t.Context(), fleet.Request{BodyDigest: "a"}, "one-key", spec)
+	if _, reason, _ := kindOf(err); reason != fleet.ReasonReplayOfEndedSession {
+		t.Errorf("after the close: %v", err)
+	}
+	r.nothingLeft(d, "the close")
+}
+
+// Through the service's routes: the machine's rules on a create still apply, and a
+// create with no sandbox never gets one it did not ask for.
+func TestRoutes_ASessionIsCreatedAndClosed(t *testing.T) {
+	r, cfg := sessionRig(t)
+	c := serve(t, cfg)
+	c.signIn(r, "one@example.test")
+	row := c.row()
+	if row.Status == fleet.RuntimeUnavailable || row.Capabilities.Sandbox == nil || len(row.Capabilities.Sandbox.Network) != 1 {
+		t.Fatalf("the row says %s: %s %+v", row.Status, row.Reason, row.Capabilities.Sandbox)
+	}
+	cwd := t.TempDir()
+	var e fleet.Error
+	c.call("POST", "/v1/machines/testbox/sessions", `{"cwd":"`+cwd+`","runtime":"codex"}`, 501, &e)
+	if e.Kind != fleet.ErrorUnsupported || !strings.Contains(e.Message, "sandbox") || len(r.startsIn(cwd)) != 0 {
+		t.Errorf("without a sandbox: %+v", e)
+	}
+	var s fleet.Session
+	c.call("POST", "/v1/machines/testbox/sessions", `{"cwd":"`+cwd+`","runtime":"codex","name":"build","sandbox":{}}`, 201, &s)
+	if s.ID == "" || s.State.Status != fleet.StatusIdle || s.State.Sandbox == nil {
+		t.Errorf("the create answered %+v", s)
+	}
+	if a := c.accounts()[0]; *a.SeatsFree != 0 || *a.Sessions != 1 {
+		t.Errorf("the account reads %+v", a)
+	}
+	path := "/v1/machines/testbox/sessions/" + s.ID
+	c.call("POST", path+"/input", `{"text":"hello"}`, 501, &e)
+	if !strings.Contains(e.Message, "#903") {
+		t.Errorf("a message answered %+v", e)
+	}
+	ids := func() (out []string) {
+		var list fleet.Collection[fleet.Session]
+		c.call("GET", "/v1/sessions", "", 200, &list)
+		for _, s := range list.Items() {
+			out = append(out, s.ID)
+		}
+		return out
+	}
+	if got := ids(); !slices.Equal(got, []string{s.ID}) {
+		t.Errorf("the list has %v", got)
+	}
+	c.call("DELETE", path, "", 202, nil)
+	if got := ids(); len(got) != 0 {
+		t.Errorf("after the close the list has %v", got)
+	}
+	if a := c.accounts()[0]; *a.SeatsFree != 1 || *a.Sessions != 0 {
+		t.Errorf("after the close the account reads %+v", a)
+	}
+	r.nothingRuns("the close")
+}

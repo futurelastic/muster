@@ -1,9 +1,10 @@
 # 901 — Codex runs on a driver of its own, with one sign-in per session
 
 Status: **accepted, partly built** (muster #901, the design record of epic #899). The seats,
-their register and the sign-in of §1 are built, on Linux (#911), up to a session's own use of
-a seat. No session can be created. Every other statement about what the driver does is a
-decision to be built.
+their register and the sign-in of §1 are built, on Linux (#911), and so are creating and closing a
+session (#902): taking a seat and giving it back, the start gate of §2 on a create, and the
+sandbox and environment of §8. A session takes no message yet. Every other statement about what
+the driver does is a decision to be built.
 Statements under *What was measured* are things the agent did.
 
 ## Context
@@ -161,6 +162,11 @@ seat is emptied except for its sign-in, and only then is it free. If a leftover 
 confirmed gone, the seat stays `not-settled` and `doctor` names it: a process of one session
 must never run in the seat of the next.
 
+As built on Linux (#902), a leftover is a process that descends from the server, read before the
+server is stopped, or a confined one whose command line, environment, working folder or open files
+name the seat. One that left the server's tree, gave up its environment and touches nothing in the
+seat is not found. A seat kept back is tried again when the service starts.
+
 **A closed session's conversation is deleted with it.** The rollout file and the journal go;
 the closed-session record keeps its figures, as today. So nothing of one session is in the
 seat when another gets it. Rejected for now: keeping the rollout file so a closed
@@ -224,6 +230,15 @@ a session's tools can write. #900 used a file; the proof is the same.
 **What the probe proves:** the hooks of this start are live on this thread. **What it does
 not:** that the guard's rules are loaded. So the two entries are never written apart, and
 the guard's program answers the probe only after it has loaded its rules.
+
+**The guard's part, as built (#902).** The configuration names one program and the files it needs
+(`codex.guard`). Each start copies them into a folder of the session that it can read and not
+write, so a guard can be replaced under running sessions and the next start takes the new one. The
+answer to the probe is a block whose reason is `GUARD-OK <nonce> <thread id>` and nothing else.
+Codex runs the program with a small environment of its own, not the session's: a script language
+reads start-up files from the home, which the session's tools can write. For the same reason a
+create may not set the variables a shell or the loader reads first (`BASH_ENV`, `LD_*` and the like).
+Whether Codex's own choice of shell reads a start-up file from the home was not measured.
 
 A caller's text that opens with the probe's word would be swallowed the same way. The driver
 refuses such a send `invalid`, so no message is lost to the probe.
@@ -576,8 +591,10 @@ next turn, resuming after a limit, images in the record, a plan mode, questions 
 
 ## Not verified
 
-- That a session under the sandbox cannot read **another** seat. It follows from the grants of
-  §8 and was not run; the owner's condition rests on it, so cell 9 of §10 checks it.
+- That the pinned release passes the gate as built in #902. It was built against the messages
+  measured above and the release's source, and run with a stand-in server and guard only. With
+  them, and the real sandbox on Linux, a session could not read another seat, the register or the
+  journal, and could not write its guard; cell 9 of §10 checks it with the real server.
 - More than two sign-ins of one account, and what the provider thinks of many.
 - Paid plans: every run with an account was on a free one.
 - Natural expiry over days. Renewal was forced or answered by a stand-in.

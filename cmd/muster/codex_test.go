@@ -5,10 +5,13 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
+	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/drivers/codex"
+	"github.com/futurelastic/muster/internal/sandbox"
 )
 
 // codexPackageDir is a folder CheckPackage accepts.
@@ -46,6 +49,21 @@ func TestCodexSetting(t *testing.T) {
 			t.Errorf("package %q: %v", dir, err)
 		}
 	}
+	for _, g := range []codexGuardConfig{{}, {Program: "guard"}, {Program: "/guard", Files: []string{"rules"}}} {
+		bad := codexCfg("/package")
+		bad.Codex.Guard = &g
+		if err := validateConfigExtras(bad, env); err == nil || !strings.Contains(err.Error(), "codex.guard") {
+			t.Errorf("guard %+v: %v", g, err)
+		}
+	}
+	whole, err := parseConfig("c.json", []byte(`{"principals":[{"name":"a","token":"tok-a","grants":["read"]}],
+		"codex":{"package":"/package","guard":{"program":"/guard/run","files":["/guard/rules"]}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g := whole.codexGuard(); g.Program != "/guard/run" || !reflect.DeepEqual(g.Files, []string{"/guard/rules"}) {
+		t.Errorf("the guard reads %+v", g)
+	}
 	if err := validateConfigExtras(&fileConfig{DefaultRuntime: "codex"}, env); err == nil {
 		t.Error("codex is the default runtime of a machine that does not run it")
 	}
@@ -82,6 +100,60 @@ func TestCheckCodexRuntime(t *testing.T) {
 		if strings.Contains(row.Summary+row.Detail, os.TempDir()) {
 			t.Errorf("%s names a path: %+v", name, row)
 		}
+	}
+}
+
+// muster #902.
+func TestCheckCodexGuardAndSandbox(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the runtime is not offered on Windows")
+	}
+	guard := filepath.Join(t.TempDir(), "guard")
+	if err := os.WriteFile(guard, []byte("x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	with := func(program string) *fileConfig {
+		cfg := codexCfg("/package")
+		cfg.Codex.Guard = &codexGuardConfig{Program: program}
+		return cfg
+	}
+	for name, tc := range map[string]struct {
+		cfg  *fileConfig
+		goos string
+		want rowStatus
+		say  string
+	}{
+		"off":     {nil, "linux", statusSkip, "not enabled"},
+		"macOS":   {with(guard), "darwin", statusSkip, "Linux only"},
+		"none":    {codexCfg("/package"), "linux", statusFail, "no guard is configured"},
+		"missing": {with(guard + "-not-there"), "linux", statusFail, "missing"},
+		"there":   {with(guard), "linux", statusPass, "guard"},
+	} {
+		if row := checkCodexGuard(tc.cfg, tc.goos); row.Status != tc.want || !strings.Contains(row.Summary, tc.say) || strings.Contains(row.Summary, os.TempDir()) {
+			t.Errorf("guard, %s: %+v", name, row)
+		}
+	}
+
+	asked := 0
+	host := func(rep sandbox.HostReport) func() *sandbox.HostReport {
+		return func() *sandbox.HostReport { asked++; return &rep }
+	}
+	can := host(sandbox.HostReport{Support: &fleet.SandboxSupport{Mechanism: "m"}})
+	cannot := host(sandbox.HostReport{Reason: "no Landlock"})
+	if row := checkCodexSandbox(nil, "linux", can); row.Status != statusSkip {
+		t.Errorf("sandbox, off: %+v", row)
+	}
+	if row := checkCodexSandbox(with(guard), "darwin", can); row.Status != statusSkip {
+		t.Errorf("sandbox, macOS: %+v", row)
+	}
+	if asked != 0 {
+		t.Error("the host was measured for a runtime that is off")
+	}
+	if row := checkCodexSandbox(with(guard), "linux", can); row.Status != statusPass {
+		t.Errorf("sandbox, there: %+v", row)
+	}
+	if row := checkCodexSandbox(with(guard), "linux", cannot); row.Status != statusFail || row.Detail != "no Landlock" {
+		t.Errorf("sandbox, not there: %+v", row)
 	}
 }
 

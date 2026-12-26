@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/futurelastic/muster/internal/privfs"
 )
@@ -25,15 +26,18 @@ const (
 )
 
 // seatSettings is what every server is started with, whatever it is for: the
-// sign-in in a file and never in the system's keychain, no update of itself, and
-// none of the two features that reach out on their own (measured on 0.180.0: a
-// plugin sync into the home, and a connection to the provider's tool server).
+// sign-in in a file and never in the system's keychain, no update of itself, and no
+// tool that runs on the provider's side, where no guard here can refuse it. Without
+// `apps = false` the server connects to the provider's tool server, and without
+// `plugins = false` it syncs plugins into the home (both measured on 0.180.0).
 const seatSettings = `cli_auth_credentials_store = "file"
 check_for_update_on_startup = false
+web_search = "disabled"
 
 [features]
 plugins = false
 apps = false
+image_generation = false
 `
 
 // newSeatID is random and says nothing of the account.
@@ -67,9 +71,35 @@ func seatFolders(dir string) error {
 	return nil
 }
 
-// writeSettings writes the seat's settings file.
-func writeSettings(dir string) error {
-	return privfs.WriteFile(filepath.Join(dir, codexName, settingsName), []byte(seatSettings))
+// writeSettings writes the seat's settings file. project is a session's working
+// folder, "" for a sign-in. It is written down as untrusted, because Codex would
+// otherwise trust it by itself, and the project's own Codex configuration could then
+// start a tool server or open terminals (measured).
+func writeSettings(dir, project string) error {
+	text := seatSettings
+	if project != "" {
+		text += "\n[projects." + tomlString(project) + "]\ntrust_level = \"untrusted\"\n"
+	}
+	return privfs.WriteFile(filepath.Join(dir, codexName, settingsName), []byte(text))
+}
+
+// tomlString writes s, which is UTF-8, as a TOML basic string.
+func tomlString(s string) string {
+	var b strings.Builder
+	b.WriteByte('"')
+	for _, r := range s {
+		switch {
+		case r == '"' || r == '\\':
+			b.WriteByte('\\')
+			b.WriteRune(r)
+		case r < 0x20 || r == 0x7f:
+			fmt.Fprintf(&b, `\u%04X`, r)
+		default:
+			b.WriteRune(r)
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
 }
 
 // emptySeat removes everything in the seat except its sign-in file, and makes its

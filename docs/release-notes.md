@@ -28,14 +28,22 @@ every entry sits under the release that actually carries it.
   **What to do:** nothing.
 
 - **Accounts can be signed in to a new runtime, `codex`** (muster #911, ADR 901),
-  on Linux, and nothing else yet: no session can be created on it, and its row on
-  `GET /v1/runtimes` reads `unavailable` with that reason. The accounts routes
-  sign one in with a device code. Each open session will need a sign-in of its
-  own, so signing in the same address again adds one instead of renewing it, and
-  the account list gains `seats`, `seatsFree` and `seatsSignInRequired` on this
+  on Linux. The accounts routes sign one in with a device code. Each open session
+  needs a sign-in of its own, so signing in the same address again adds one
+  instead of renewing it, and the account list gains `seats`, `seatsFree` and `seatsSignInRequired` on this
   runtime. `muster doctor` has two rows for it. Off unless the config file has a
   `codex` object. **What to do:** nothing; to use it, follow
   [install.md](install.md#codex-signing-accounts-in), and set `defaultRuntime`.
+
+- **A `codex` session can be created and closed** (muster #902, ADR 901), on Linux; it
+  takes no message yet (#903). It needs a guard, `codex.guard` in the config file: a
+  program that judges every tool call and proves itself at every start. It runs only
+  in this service's sandbox: a create that has none, or on a machine that cannot
+  enforce one, is refused `unsupported` before a sign-in is taken. A refused create
+  leaves nothing behind, a session goes on over a restart of the service, and a close
+  deletes its conversation. `muster doctor` gains `runtime.codex.guard` and
+  `runtime.codex.sandbox`. **What to do:** nothing; to use it, follow
+  [install.md](install.md#codex-the-guard-and-the-first-session).
 
 - **Nothing a session's own server started outlives the session** (muster #763,
   opencode): an engine's process group is stopped first, as before, and now every

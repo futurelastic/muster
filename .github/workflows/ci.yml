@@ -368,6 +368,8 @@ jobs:
         run: go test ./internal/sandbox -count=1 -v
       - name: the opencode driver starts its server under the mechanism, and is measured under it
         run: go test ./internal/drivers/opencode -run 'LinuxSandbox|LinuxPrivate|SandboxMeasured|StartServer' -count=1 -v
+      - name: the codex driver starts, confines and closes a session under the mechanism
+        run: go test ./internal/drivers/codex -run 'TestSession|TestCreate|TestClose|TestRestart|TestServerEnds|TestRoutes' -count=1 -v
       - name: the multiplexer driver, on a real multiplexer
         run: |
           # zsh: the create wrapper is run under it too (muster #836).

@@ -167,7 +167,10 @@
 //	                       by a session whose agent definition names one), and
 //	                       codex.package (muster issue #911: turns the codex
 //	                       runtime on and names the folder its server package
-//	                       was unpacked in; Linux only, needs FLEET_STATE_DIR).
+//	                       was unpacked in; Linux only, needs FLEET_STATE_DIR),
+//	                       and codex.guard (muster issue #902: the program that
+//	                       judges every tool call of its sessions, with the
+//	                       files it needs; without one no session starts).
 //	                       When present the
 //	                       principal table is authoritative and FLEET_TOKEN /
 //	                       FLEET_ALLOW_* are ignored. Absent means
@@ -362,6 +365,7 @@ import (
 
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/driver"
+	"github.com/futurelastic/muster/internal/drivers/codex"
 	"github.com/futurelastic/muster/internal/drivers/opencode"
 	"github.com/futurelastic/muster/internal/drivers/stub"
 	"github.com/futurelastic/muster/internal/drivers/tmux"
@@ -1180,7 +1184,8 @@ func main() {
 		})
 	}
 	if dir, on := cfgFile.codexPackage(); on {
-		stopCodex = startCodex(svc, self, dir, os.Getenv("FLEET_STATE_DIR"))
+		stopCodex = startCodex(svc, codex.Config{Machine: self, Package: dir, StateDir: os.Getenv("FLEET_STATE_DIR"),
+			Guard: cfgFile.codexGuard(), SessionEnv: sessionEnvEntries, Slice: sessionSlice})
 	}
 
 	// The bare-id tiebreak once a second local driver is registered
@@ -1508,7 +1513,7 @@ func main() {
 			log.Printf("muster: stopping opencode server: %v", err)
 		}
 	}
-	stopCodex() // ends a sign-in in progress, with its server and its seat
+	stopCodex() // ends a sign-in or a create in progress; its sessions go on
 	stopGrant() // after the driver: a renewal in flight finishes into a driver that has stopped listening
 
 	// Last, once nothing is left to publish: make the persisted event cursor the

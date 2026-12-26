@@ -1,10 +1,10 @@
 // Package codex drives Codex over its app-server (ADR 901): one server and one
 // signed-in home, a seat, per session.
 //
-// This build has the first part only (muster #911): the seats, the register that
-// says who holds each, and the routes that sign one in. It starts no session.
-// Create refuses, and the runtime is listed unavailable with that reason, until
-// the start gate and the sandbox land (muster #902).
+// This build signs seats in (muster #911) and creates and closes sessions on them
+// (muster #902), on Linux. A session starts only in this service's sandbox and only
+// once its guard has proved itself (gate.go). It takes no message yet: turns are
+// muster #903.
 //
 // # What the service knows of a sign-in
 //
@@ -23,6 +23,10 @@ import (
 
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/driver"
+	"github.com/futurelastic/muster/internal/sandbox"
+	"github.com/futurelastic/muster/internal/sessionenv"
+	"github.com/futurelastic/muster/internal/sessionslice"
+	"github.com/futurelastic/muster/internal/state"
 )
 
 // DefaultRuntime is the runtime id this driver registers under.
@@ -34,10 +38,10 @@ const DefaultDeadlineMs = 30000
 // provider is Codex's own id for the provider an account signs in to.
 const provider = "openai"
 
-// noSessionsYet is why this build starts no session on the runtime.
-const noSessionsYet = "this build signs accounts in for the codex runtime and cannot start a session on it yet (muster #902)"
+// noTurnsYet is why a session of this build takes no message.
+const noTurnsYet = "this build creates and closes sessions on the codex runtime and sends them nothing yet (muster #903)"
 
-// limits are the bounds of a sign-in. Tests shorten them.
+// limits are the bounds of a sign-in and of a session's start. Tests shorten them.
 type limits struct {
 	// lifetime is how long a code is accepted: the server gives up after the same
 	// time (15 minutes, release 0.180.0).
@@ -52,23 +56,41 @@ type limits struct {
 	retry time.Duration
 	// logout and stop bound the two steps of ending a server.
 	logout, stop time.Duration
+	// gate bounds a session's start once its server runs, the proof of the guard
+	// included. It is inside the deadline this driver declares.
+	gate time.Duration
+	// relink is the wait between two tries to reach a session's keeper.
+	relink time.Duration
+	// rehost is how long "this host cannot confine a session" is believed.
+	rehost time.Duration
 }
 
 func defaultLimits() limits {
 	return limits{lifetime: 15 * time.Minute, grace: 20 * time.Second, start: 45 * time.Second,
-		name: time.Minute, retry: 2 * time.Second, logout: 5 * time.Second, stop: 5 * time.Second}
+		name: time.Minute, retry: 2 * time.Second, logout: 5 * time.Second, stop: 5 * time.Second,
+		gate: 25 * time.Second, relink: 2 * time.Second, rehost: 30 * time.Second}
 }
 
 // Driver is the codex runtime on one machine.
 type Driver struct {
 	machine fleet.MachineId
 	pkg     string
+	guard   Guard
 	logf    func(string, ...any)
 	now     func() time.Time
 	limits  limits
 	seats   *register
+	// stateDir is the service's state directory, resolved; records are the sessions'.
+	stateDir   string
+	records    *state.Store
+	sessionEnv []sessionenv.Entry
+	slice      *sessionslice.Launcher
+	host       func() (*fleet.SandboxSupport, string)
+	creates    createLog
+	watchers   watchers
 
-	// ctx ends when the service stops; wg counts the attempts still running.
+	// ctx ends when the service stops; wg counts what still runs for it: a sign-in, a
+	// create, a close, and the watch of each session.
 	ctx  context.Context
 	stop context.CancelFunc
 	wg   sync.WaitGroup
@@ -76,6 +98,12 @@ type Driver struct {
 	mu      sync.Mutex
 	closed  bool
 	attempt *attempt
+	// sessions are those whose start gate has passed, by id.
+	sessions map[string]*session
+	// sandbox is what the host could enforce when it was last looked at, nil with why.
+	sandbox    *fleet.SandboxSupport
+	sandboxWhy string
+	sandboxAt  time.Time
 }
 
 // Config is what New needs.
@@ -85,17 +113,24 @@ type Config struct {
 	Package string
 	// StateDir is the service's state directory. The seats are under it.
 	StateDir string
+	// Guard is the operator's guard. Without one no session starts.
+	Guard Guard
+	// SessionEnv is what this machine gives its sessions (muster #94).
+	SessionEnv []sessionenv.Entry
+	// Slice places a session outside the service's own control group; nil does not.
+	Slice *sessionslice.Launcher
 	// Logf receives the driver's notices; nil drops them.
 	Logf func(format string, args ...any)
 
 	goos   string
 	limits *limits
+	host   func() (*fleet.SandboxSupport, string)
 }
 
 // New builds the driver, or says why the runtime is unavailable
-// (*driver.UnavailableError). It starts no process. Seat folders the register
-// does not know are removed here, so the caller must already own the state
-// directory.
+// (*driver.UnavailableError). It takes over the sessions an earlier run of the service
+// left, finishes what that run did not, and removes seat folders the register does not
+// know, so the caller must already own the state directory.
 func New(cfg Config) (*Driver, error) {
 	goos := cfg.goos
 	if goos == "" {
@@ -110,7 +145,11 @@ func New(cfg Config) (*Driver, error) {
 	if f := CheckPackage(cfg.Package); f != nil {
 		return nil, unavailable(f.Cause, "the codex runtime is enabled, but "+f.Problem)
 	}
-	d := &Driver{machine: cfg.Machine, pkg: cfg.Package, logf: cfg.Logf, now: time.Now, limits: defaultLimits()}
+	d := &Driver{machine: cfg.Machine, pkg: cfg.Package, guard: cfg.Guard, logf: cfg.Logf, now: time.Now, limits: defaultLimits(),
+		sessionEnv: cfg.SessionEnv, slice: cfg.Slice, host: cfg.host, sessions: map[string]*session{}}
+	if d.host == nil {
+		d.host = sandbox.HostSupport
+	}
 	if cfg.limits != nil {
 		d.limits = *cfg.limits
 	}
@@ -119,13 +158,23 @@ func New(cfg Config) (*Driver, error) {
 	}
 	stateDir, err := filepath.Abs(cfg.StateDir)
 	if err == nil {
-		d.seats, err = openRegister(stateDir, d.logf)
+		// Resolved, because a process is matched to its seat by the path the kernel gives.
+		d.stateDir = sandbox.ResolvePath(stateDir)
+		d.seats, err = openRegister(d.stateDir, d.logf)
+	}
+	if err == nil {
+		d.records, err = openRecords(d.stateDir)
+	}
+	d.ctx, d.stop = context.WithCancel(context.Background())
+	if err == nil {
+		d.lookAtHost()
+		err = d.takeOver()
 	}
 	if err != nil {
+		d.stop()
 		return nil, &driver.UnavailableError{Cause: fleet.CauseStartFailed, Err: err,
 			Reason: "the codex runtime's record of its signed-in homes cannot be used; `muster doctor` and the service log say why"}
 	}
-	d.ctx, d.stop = context.WithCancel(context.Background())
 	return d, nil
 }
 
@@ -133,8 +182,8 @@ func unavailable(cause fleet.UnavailableCause, reason string) error {
 	return &driver.UnavailableError{Cause: cause, Reason: reason}
 }
 
-// Shutdown ends a sign-in in progress, with its server and its seat, and takes no
-// new one.
+// Shutdown ends a sign-in in progress, with its server and its seat, and a create that
+// has not finished. The sessions go on: their keepers hold them until the next start.
 func (d *Driver) Shutdown() error {
 	d.mu.Lock()
 	d.closed = true
@@ -150,14 +199,38 @@ func (d *Driver) RuntimeRefusal(context.Context) (fleet.UnavailableCause, string
 	if f := CheckPackage(d.pkg); f != nil {
 		return f.Cause, "the codex runtime is registered, but " + f.Problem, true
 	}
-	return fleet.CauseStartFailed, noSessionsYet, true
+	if why := CheckGuard(d.guard); why != "" {
+		return fleet.CauseStartFailed, "the codex runtime is registered and starts no session: " + why, true
+	}
+	d.mu.Lock()
+	sup, why, at := d.sandbox, d.sandboxWhy, d.sandboxAt
+	d.mu.Unlock()
+	if sup == nil && d.now().Sub(at) > d.limits.rehost {
+		// The service asks here before it hands on a create, so a refusal is not kept.
+		sup, why = d.lookAtHost()
+	}
+	if sup == nil {
+		return fleet.CauseStartFailed, "the codex runtime is registered and starts no session, because this machine cannot enforce the sandbox each needs: " + why, true
+	}
+	return "", "", false
 }
 
-// Capabilities declares nothing beyond the deadline: no session exists to have
-// any. ADR 901 § 3 lists what the finished driver declares.
+// Capabilities declares what this build does. ADR 901 § 3 lists what the finished
+// driver declares.
 func (d *Driver) Capabilities() fleet.DriverCapabilities {
+	d.mu.Lock()
+	sup, why := d.sandbox, d.sandboxWhy
+	d.mu.Unlock()
 	return fleet.DriverCapabilities{
+		ObservesState:          true,
+		ObservesPermissionMode: true,
+		CreatePermissionModes: []string{string(fleet.PermissionModeDefault), string(fleet.PermissionModeAuto),
+			string(fleet.PermissionModeBypass)},
+		IsolatesEnvironment:  true,
+		Sandbox:              sup,
+		SandboxUnavailable:   why,
 		Relaunches:           fleet.Declared(false),
+		Revives:              fleet.Declared(false),
 		ReadsTurns:           fleet.Declared(false),
 		ReadsRecord:          fleet.Declared(false),
 		ReportsConversation:  fleet.Declared(false),
@@ -170,80 +243,51 @@ func (d *Driver) Capabilities() fleet.DriverCapabilities {
 	}
 }
 
-// Create refuses, starts no process and takes no seat.
-func (d *Driver) Create(context.Context, fleet.Request, string, fleet.SessionSpec) (fleet.Session, error) {
-	return fleet.Session{}, &fleet.Error{Kind: fleet.ErrorUnsupported, Machine: d.machine,
-		Reason: fleet.ReasonRuntimeUnavailable, Message: noSessionsYet}
-}
-
-// noSession answers every call about a session: this runtime has none. It is
-// "not found" and not "unsupported", so an id another runtime holds still resolves.
+// noSession answers a call about a session this driver does not hold. It is "not
+// found" and not "unsupported", so an id another runtime holds still resolves.
 func (d *Driver) noSession(ref fleet.SessionRef) error {
 	return &fleet.Error{Kind: fleet.ErrorNotFound, Machine: d.machine, Session: &ref,
 		Message: "the codex runtime has no session with this id"}
 }
 
-func (d *Driver) Send(_ context.Context, _ fleet.Request, ref fleet.SessionRef, _ string, _ driver.SendOptions) (fleet.DeliveryReceipt, error) {
-	return fleet.DeliveryReceipt{}, d.noSession(ref)
+// notYet answers a call this build cannot serve on a session it holds.
+func (d *Driver) notYet(ref fleet.SessionRef) error {
+	if d.find(ref.ID) == nil {
+		return d.noSession(ref)
+	}
+	return &fleet.Error{Kind: fleet.ErrorUnsupported, Machine: d.machine, Session: &ref, Message: noTurnsYet}
 }
 
-func (d *Driver) State(_ context.Context, _ fleet.Request, ref fleet.SessionRef) (fleet.SessionState, error) {
-	return fleet.SessionState{}, d.noSession(ref)
+func (d *Driver) Send(_ context.Context, _ fleet.Request, ref fleet.SessionRef, _ string, _ driver.SendOptions) (fleet.DeliveryReceipt, error) {
+	return fleet.DeliveryReceipt{}, d.notYet(ref)
 }
 
 func (d *Driver) Respond(_ context.Context, _ fleet.Request, ref fleet.SessionRef, _ fleet.Response) (fleet.DeliveryReceipt, error) {
-	return fleet.DeliveryReceipt{}, d.noSession(ref)
+	return fleet.DeliveryReceipt{}, d.notYet(ref)
 }
 
 func (d *Driver) Interrupt(_ context.Context, _ fleet.Request, ref fleet.SessionRef) (fleet.Ack, error) {
-	return fleet.Ack{}, d.noSession(ref)
+	return fleet.Ack{}, d.notYet(ref)
 }
 
-func (d *Driver) Close(_ context.Context, _ fleet.Request, ref fleet.SessionRef) (fleet.Ack, error) {
-	return fleet.Ack{}, d.noSession(ref)
-}
-
+// Discard: there is no composer.
 func (d *Driver) Discard(_ context.Context, _ fleet.Request, ref fleet.SessionRef, _ string, _ driver.DiscardOptions) (fleet.Ack, error) {
-	return fleet.Ack{}, d.noSession(ref)
-}
-
-func (d *Driver) Rename(_ context.Context, _ fleet.Request, ref fleet.SessionRef, _ string) (fleet.RenameAck, error) {
-	return fleet.RenameAck{}, d.noSession(ref)
-}
-
-// List answers that there are no sessions, which is known and complete.
-func (d *Driver) List(context.Context, fleet.Request, driver.ListFilter) (fleet.Collection[fleet.Session], error) {
-	none := 0
-	return fleet.NewCollection([]fleet.Session{}, []fleet.SourceStatus{{Machine: d.machine,
-		Status: fleet.SourceOK, Count: &none, ObservedAt: d.now().UTC()}})
-}
-
-// Subscribe opens a stream that stays open and carries nothing. An error here
-// would tell every watcher that this machine's events have a gap.
-func (d *Driver) Subscribe(context.Context, fleet.Request, driver.SubscribeFilter) (driver.EventStream, error) {
-	return &silence{closed: make(chan struct{})}, nil
-}
-
-type silence struct {
-	once   sync.Once
-	closed chan struct{}
-}
-
-func (s *silence) Next(ctx context.Context) (fleet.Event, error) {
-	select {
-	case <-ctx.Done():
-		return fleet.Event{}, ctx.Err()
-	case <-s.closed:
-		return fleet.Event{}, context.Canceled
+	if d.find(ref.ID) == nil {
+		return fleet.Ack{}, d.noSession(ref)
 	}
+	return fleet.Ack{}, driver.ErrUnsupported
 }
 
-func (s *silence) Close() error {
-	s.once.Do(func() { close(s.closed) })
-	return nil
+// Rename: the runtime has no handle to move; the service holds the name (ADR 870).
+func (d *Driver) Rename(_ context.Context, _ fleet.Request, ref fleet.SessionRef, _ string) (fleet.RenameAck, error) {
+	if d.find(ref.ID) == nil {
+		return fleet.RenameAck{}, d.noSession(ref)
+	}
+	return fleet.RenameAck{}, driver.ErrUnsupported
 }
 
 var (
 	_ driver.Driver                 = (*Driver)(nil)
+	_ driver.RecordHolder           = (*Driver)(nil)
 	_ driver.RuntimeRefusalReporter = (*Driver)(nil)
 )
