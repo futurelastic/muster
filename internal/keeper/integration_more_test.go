@@ -112,7 +112,7 @@ func startKeeperEnv(t *testing.T, dir string, env []string, cfg Config) *Handle 
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	t.Cleanup(func() { _ = Stop(dir) })
+	t.Cleanup(func() { stopTestKeeper(t, dir) })
 	return h
 }
 

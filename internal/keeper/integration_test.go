@@ -125,15 +125,58 @@ func shortDir(t *testing.T) string {
 }
 
 // testSocket makes a socket path short enough for the platform's unix-socket
-// limit, directly under the temporary directory (a per-keeper k/<hash>.s would
-// be too long to nest under a long TMPDIR).
+// limit and unique to one keeper. It is a folder of its own, made fresh under
+// the temporary directory, so no two keepers in a run — and no keeper left by an
+// earlier run that reused this process's id — ever share a path. A path built
+// from the process id alone (`ks<pid>.s`) is shared by every keeper in the test
+// binary: a keeper shutting down unlinks the path a later test's keeper is
+// serving on, which reads as "socket file does not exist" or a timeout (#890).
+// A per-keeper k/<hash>.s nested under a long TMPDIR would be too long.
 func testSocket(t *testing.T) string {
 	t.Helper()
-	p := filepath.Join(os.TempDir(), fmt.Sprintf("ks%d.s", os.Getpid()))
+	dir, err := os.MkdirTemp("", "ks")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	p := filepath.Join(dir, "s.sock")
 	if max := socketPathMax(); max > 0 && len(p) > max {
 		t.Skipf("temporary directory is too long for a unix socket (%d > %d)", len(p), max)
 	}
 	return p
+}
+
+// stopTestKeeper ends the keeper and waits until it no longer answers, so a
+// keeper never outlives its test. Without the wait, a keeper from one test (or a
+// later run that reused this process's id) can still serve the path a later
+// keeper binds, which is the other half of #890.
+func stopTestKeeper(t *testing.T, dir string) {
+	t.Helper()
+	_ = Stop(dir)
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		c, err := Attach(dir, 0)
+		if err != nil {
+			return
+		}
+		_ = c.Close()
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// TestTestSocketIsUnique pins #890's fix and needs no listener, so it runs in a
+// sandbox. Two keepers in one test process shared `ks<pid>.s` and a keeper
+// shutting down unlinked the path a later one was serving; every keeper's path
+// must be its own.
+func TestTestSocketIsUnique(t *testing.T) {
+	seen := map[string]bool{}
+	for i := 0; i < 3; i++ {
+		p := testSocket(t)
+		if seen[p] {
+			t.Fatalf("testSocket returned %q twice", p)
+		}
+		seen[p] = true
+	}
 }
 
 func startTestKeeper(t *testing.T, dir string) *Handle {
@@ -148,7 +191,7 @@ func startTestKeeper(t *testing.T, dir string) *Handle {
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	t.Cleanup(func() { _ = Stop(dir) })
+	t.Cleanup(func() { stopTestKeeper(t, dir) })
 	return h
 }
 
