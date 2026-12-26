@@ -3506,6 +3506,37 @@ agent's own `initialize` answer can only lower that:
 A send while a turn is in flight or a permission is pending is held and released by the service
 (`deferred`, §2.4): the driver never writes a second prompt into an unanswered one.
 
+### 4.6 The Codex runtime (decided, not built)
+
+**No build has this driver yet.** The decision is ADR 901 (muster #901); this section says what the
+runtime is and what it may declare, so that nothing built toward it promises more.
+
+One driver, `codex`, drives Codex over its app-server on standard input and output. **Each session has
+its own server and its own signed-in home, a seat**, held from create to close. A person signs a seat
+in with a device code and Codex renews it; the service never reads the sign-in. A create with no free
+seat of the runtime's default account is refused `conflict` with reason `no-free-seat`; with none
+signed in, `sign-in-required`. A session never moves to another account.
+
+**No prompt is written before the guard is proved on that thread**, at every create and every resume.
+A start that cannot prove it is refused `unsupported`, never retried without it.
+
+**What the runtime may declare:**
+
+- `observesState` true, `quota_blocked` included; `observesStall` false.
+- `confirmsDelivery` true: a send is `submitted` when its own id comes back on a user message. A send
+  while a turn runs steers that turn. One while an approval is pending is `deferred` (§2.4).
+- `deliversRawKeys`, `observesControlChannel`, `reportsRuntimeSurface`, `isolatesConfiguration`,
+  `deliversNextTurn`, `relaunches`, `supportsAgentSpec` false. `composerDigest`, `discard`, `keys` and
+  `rename` do not exist on it.
+- `isolatesEnvironment` true.
+- `createPermissionModes` `default`, `auto`, `bypass`, of which the last two start the same session.
+  `observesPermissionMode` true, `permissionModeChange` `{live: false}`.
+- `respond` `{kinds: ["tool-permission"], unclassified: false}`.
+- `supportsResume` and `revives` true with a state directory; without one the runtime is unavailable.
+- `validatesModel`, `supportsPin` and `switch` for model and effort.
+- `readsTurns`, `readsRecord`, `reportsConversation`, `reportsUsage`, `reportsContext` true.
+- `sandbox` with `network` `open` only.
+
 ---
 
 ## 5. Design rules

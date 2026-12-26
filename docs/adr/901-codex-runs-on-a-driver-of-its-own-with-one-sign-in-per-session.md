@@ -1,0 +1,576 @@
+# 901 — Codex runs on a driver of its own, with one sign-in per session
+
+Status: **accepted, not built** (muster #901, the design record of epic #899). No driver
+code exists. Every statement about what the driver does is a decision to be built.
+Statements under *What was measured* are things the agent did.
+
+## Context
+
+The owner ruled that Codex runs on a driver of its own, over its app-server (JSON-RPC, one
+message a line, on standard input and output), on a ChatGPT plan sign-in. Codex itself
+signs in and renews; this service never holds or renews its tokens. One person's account
+serves that person's own sessions, accounts are never rotated to get round a limit, and a
+session without a working guard is refused.
+
+Its app-server gives what the Agent Client Protocol does not: a running turn can be
+steered, a message comes back with the sender's id, usage is summed, and plan limits
+arrive as notices. That is why it is not one more profile of ADR 805. This record keeps
+the answers of ADR 805 where they fit, and says so.
+
+## What was measured
+
+Release **0.180.0**, the server package, over standard input and output, with Codex's own
+sandbox off. Three runs: #804 (Linux and macOS, two accounts), #900 (one account signed in
+twice), and this issue (**Linux only**, a scripted model on loopback, no account; the
+sign-in rows used made-up tokens and a local stand-in for the renewal server).
+
+| Subject | Measured | Where |
+|---|---|---|
+| Sign-in | a device code, entered by a person; stored in one file, `auth.json`, in `CODEX_HOME` | #804 |
+| One account, two sign-ins | both work at once, renew on their own, and survive the other's sign-out | #900 |
+| Two servers, two accounts | nothing shared; killing one leaves the other working | #804 |
+| Codex's own sandbox inside the service's | does not run on either system | #804 |
+| Guard hook passed in the thread's `config` with `bypass_hook_trust` | blocks shell, file edits, tool servers and a sub-agent's shell. Not passed again on `thread/resume`: **gone, with no warning** | #804 |
+| A command a tool left running | dies with the server on Linux, survives it on macOS | #804 |
+| Probe prompt a hook swallows | the model is not called; the receipt names this nonce and this thread | #900 |
+| The same receipt over the protocol | `hook/completed` for the probe carries the hook's own text, so the nonce and thread come back **with no file**. With the hook's file missing the turn is blocked too, with another text | #901 |
+| The probe in the history | an empty turn that reads `completed`; nothing but the receipt tells it from a turn that passed | #901 |
+| A send with a client id | the id comes back on the user message item, before the model answers | #901 |
+| `turn/steer` | joins the running turn, also while a command runs. A wrong turn id, or no turn, is an error and nothing is written | #901 |
+| **A steer, then an interrupt** | the steer was answered with success, its message never came back, and the model never saw it. **The answer to a steer is not a delivery** | #901 |
+| `turn/start` while a turn runs | steers it; no second turn starts | #901 |
+| Approval policy `untrusted` | asks before every command, `ls` included, and before every patch | #901 |
+| Approval policy `on-request`, Codex's sandbox off | never asks for an ordinary command (read in the source, not run) | #901 |
+| Guard and approval | the hook runs first. A call it refuses is never asked about | #901 |
+| Answers to an approval | `accept` runs it; `decline` refuses it and the turn goes on; `cancel` refuses it and ends the turn. A file-change request names no file | #901 |
+| Interrupt with an approval pending | the turn ends, the command does not run, the next send works | #901 |
+| **Interrupt with a command running** | the turn ends and **the command goes on**, also through the next turn. `thread/backgroundTerminals/list` names it with its item id, and `…/terminate` ends that one and leaves an earlier turn's alone | #901 |
+| Server killed with an approval pending | the turn reads `interrupted`; it is not asked again | #901 |
+| A call the guard refused | there is **no item** for it in the turn, only `hook/completed` | #901 |
+| Conversation in another home | copying its one rollout file is enough: a server on another home resumed it with its history, instructions and approval policy | #901 |
+| Home emptied except that file | the thread resumes | #901 |
+| Second server on a thread that is loaded | refused: `already has an active writer` | #901 |
+| Usage limit | the turn fails with `usageLimitExceeded`; the limits notice before it carries the reset time | #901 |
+| Lost sign-in | the turn fails with `unauthorized`; `account/read` then answers no account. The file stays | #901 |
+| Usage | `total` is the thread's sum and goes on across a server restart; `last` is the newest request; the window is given | #901 |
+| Unknown model | taken without an error, and sent to the provider | #901 |
+| Model and effort on `turn/start` | hold for later turns; `thread/settings/updated` says so | #901 |
+| Hosted tools | by default the server **opens a connection to the provider's own tool server**; `features.apps=false` stops it | #901 |
+| The sign-in file, from a session's shell under the service's sandbox | **readable and replaceable** | #901 |
+| Cost | 0.15 s from process start to a resumed, probed thread; about 150 MB resident after a few turns | #901 |
+
+## The shape
+
+**One runtime, `codex`. One app-server process and one home per session, on a sign-in of
+its own.** A signed-in home is a **seat**.
+
+```
+session ── keeper ── codex app-server ── tools, tool servers
+   │                      │
+   │ session's directory  │ seat (home, one sign-in)
+   │ journal, guard       │ held by one session at a time
+```
+
+- A session has its own process, environment, sandbox and crash, as every other runtime
+  here gives it.
+- A seat costs a person one device code. So seats are **kept and used again**, not made per
+  start.
+- **The number of free seats limits how many sessions are open at once.** A create with
+  none free is refused.
+
+Rejected: **one server per account, shared by its sessions.** It needs one device code, and
+three threads on one server did answer at once. It costs one environment, one sandbox and
+one home for all of them: a tool in one session could read and change the others, and one
+crash ends them all. #900 showed it is not needed. Rejected: **copying a sign-in into each
+session's home.** A renewal token is used once, so two holders end each other; it was not
+tried, on purpose. Rejected: **the service holding the sign-in and giving each session an
+access token** (`chatgptAuthTokens`, as ADR 451 does for another runtime). It would keep
+the renewable part away from a session's tools, which this design does not (see *Limits*).
+It is ruled out by the owner's ruling that Codex itself signs in and renews, and the owner
+alone can reopen that.
+
+## 1. Seats and the sign-in
+
+### Where a seat is
+
+`<state directory>/codex/seats/<seat id>/`, owner-only, holding `HOME`, `CODEX_HOME` and
+`TMPDIR`. The seat id is random. The driver's **register** says, per seat: the account it
+belongs to (an opaque digest), who holds it, and its state (`free`, `held`,
+`sign-in-required`, `not-settled`). The register is outside every seat. The person's own
+Codex home and the system keychain are never used (`cli_auth_credentials_store = "file"`).
+
+**The service never opens the sign-in file.** It checks that it is a regular file of this
+user with mode 600, and asks Codex for the rest (`account/read`).
+
+### Adding one
+
+The routes of ADR 794, `POST …/runtimes/codex/accounts/login` and its status, under the
+`credentials` grant. The answer already has a place for an address and a code to type.
+
+1. The driver makes a new seat and starts a server on it with no session, no thread and no
+   keeper, so no journal holds the code.
+2. `account/login/start` with a device code. The person opens the address and types it.
+3. The seat is entered in the register only when `account/read` names an account. No model
+   turn is spent, so an account at its limit can still be signed in.
+4. An attempt that fails, expires or is abandoned removes the seat. A seat folder the
+   register does not know is removed when the service starts.
+
+Signing in an address that has seats **adds a seat to that account**. Another address is
+another account. `…/accounts` lists accounts, not seats, and gains three optional counts:
+seats, seats free, seats that need a sign-in. The account must allow device-code sign-in,
+which is off by default; the refusal says so.
+
+Removing a seat (`account/logout`, then the folder) belongs to account removal (#796). Until
+it exists, `docs/install.md` gives the manual steps.
+
+### Taking one
+
+- A create takes a free seat of the runtime's **default account**. It never takes one from
+  another account, whatever the reason: that would be rotation.
+- **None free:** `conflict`, retryable, reason `no-free-seat`, with how many seats there are.
+  Nothing is started. No queue: a create that waits for a person to close a session has no
+  bound.
+- **None signed in:** `conflict`, not retryable, reason `sign-in-required`.
+- The seat is held **from create to close**. A session whose server is parked, or is waiting
+  to be revived, keeps its seat. Rejected: giving the seat back while parked. It would let
+  more sessions exist than can run, and the send that wakes one could find no seat, so an
+  open session would stop taking input for a reason its caller cannot see or clear.
+
+### Before every start on it
+
+A session's own tools can write in its home, so nothing there is trusted except the
+sign-in. Before **every** start, a resume included, the driver removes everything from the
+seat except the sign-in file and this session's own rollout file, and writes the settings
+again. This also holds between two sessions, where the rollout file goes too.
+
+After the server starts, the account that `account/read` names must be the one in the
+register. If it is another, a tool has swapped the sign-in: the seat is taken out of use,
+the start is refused and `doctor` says so.
+
+### Giving it back, and the history
+
+At close: the keeper is stopped, the session's leftover processes are found and stopped, the
+seat is emptied except for its sign-in, and only then is it free. If a leftover cannot be
+confirmed gone, the seat stays `not-settled` and `doctor` names it: a process of one session
+must never run in the seat of the next.
+
+**A closed session's conversation is deleted with it.** The rollout file and the journal go;
+the closed-session record keeps its figures, as today. So nothing of one session is in the
+seat when another gets it. Rejected for now: keeping the rollout file so a closed
+conversation can be opened again. One file is enough to do it (measured), so it can be added
+later as `resume` on create, with its own rule for who may read it and for how long.
+
+### A lost sign-in
+
+Codex renews by itself. When it cannot (revoked, expired, signed out elsewhere), a turn
+fails with `unauthorized`, and `account/read` names no account. Both together mean the
+sign-in is lost. `account/read` that **fails** means "not known", never "signed out": it
+needs the network.
+
+What a caller sees:
+
+- the session reads `idle`, with `lastTurn.outcome: "failed"` and a reason that says the
+  sign-in was refused; the machine's `quotas` lists the credential with
+  `cause: "credential-refused"`;
+- a further send is refused with reason `sign-in-required`, and nothing is written;
+- the account reads `sign-in-required` when none of its seats works.
+
+**A seat is not repaired.** A person adds a seat as above. The driver then moves the session
+to a free seat **of the same account**: it stops the server, moves the rollout file, starts
+there with the start gate, and removes the old seat. If a seat of that account is already
+free, it does this at once, without a person. This is not rotation: the account is the same,
+and it happens only for a lost sign-in, never for a limit. Rejected: signing in again inside
+the running session's home, where its tools could read the code and swap the result.
+
+## 2. The start gate
+
+On every create and every resume, before any real prompt:
+
+1. **Before a process:** the package is the pinned version, with its helper beside it; a guard
+   is configured; the working folder and the write grants do not contain the seat, the guard
+   or the session's directory; a seat is free.
+2. **Settings.** The seat is rebuilt (§1). Written in its settings file: the working folder as
+   `trust_level = "untrusted"`, so the project's own Codex configuration cannot start a tool
+   server or change terminals; `features.plugins`, `features.apps` and
+   `features.image_generation` off; `web_search = "disabled"`;
+   `check_for_update_on_startup = false`.
+3. **The server** is started by the keeper. `initialize` must report the pinned version, and
+   `account/read` the seat's account (§1).
+4. **The thread**, with one `config` built in one place: the guard on `PreToolUse`, the probe
+   on `UserPromptSubmit`, both the same program and both `onFailure = "block"`;
+   `bypass_hook_trust`; `features.unified_exec_tty = false`; the tool servers. Codex's
+   sandbox is `danger-full-access`; no other mode is ever sent.
+5. **The probe:** one turn, `GUARD-PROBE <nonce>`. The program answers with the nonce and the
+   thread id and blocks the prompt. The driver accepts only a `hook/completed` for that turn
+   that carries **this start's nonce and this thread's id**. A blocked or completed turn
+   alone is not proof.
+
+Anything else, or no receipt within the bound, stops the server, gives the seat back and
+refuses the create `unsupported`, never with advice to try without the guard. A resume that
+fails the gate leaves the session `unknown` with the reason, and no prompt is written.
+
+The receipt comes over the protocol and not as a file, because a file would have to lie where
+a session's tools can write. #900 used a file; the proof is the same.
+
+**What the probe proves:** the hooks of this start are live on this thread. **What it does
+not:** that the guard's rules are loaded. So the two entries are never written apart, and
+the guard's program answers the probe only after it has loaded its rules.
+
+A caller's text that opens with the probe's word would be swallowed the same way. The driver
+refuses such a send `invalid`, so no message is lost to the probe.
+
+**Why hosted tools are off.** A web search or a tool the provider runs happens on its side, so
+no hook here can refuse it. The rule of ADR 805 §6 stands: every tool call, from every
+source, can be refused before it runs. These local tools were seen to reach the hook: shell,
+patch, image view, tool-server calls and resources, the clock, starting a sub-agent. The
+script tool has no file, process or network access of its own. Text typed into an open
+terminal does not reach the hook, which is why terminals are off.
+
+**Never offered to a caller or called by the driver:** `thread/shellCommand`,
+`command/exec` and the `fs/*` methods. They act without the hook. The driver sends a fixed
+list of methods, and no route passes one through.
+
+Rejected: **a session-start hook as the receipt** (it runs only when the first turn starts).
+Rejected: **`hooks/list`** (it does not show a hook passed per thread). Rejected: **trusting
+the hook by its hash in the settings file**, which a session's tool can rewrite.
+
+## 3. Mapping
+
+### The eleven driver methods
+
+| Method | Answer | Limit |
+|---|---|---|
+| `Capabilities` | served | from the pinned version and the start-up probe |
+| `Create` | served | takes a seat (§1), passes the gate (§2) |
+| `Send` | served | starts a turn, or steers the running one (§5); `submit:false` unsupported |
+| `State` | served | from the driver's own view of the journal (§4), no round trip |
+| `Respond` | served with a stated limit | commands, file changes and tool calls (§6) |
+| `Interrupt` | served | `turn/interrupt`, then the turn's commands are ended (§5); no turn, nothing to do |
+| `Close` | served | the thread needs no goodbye; the keeper is stopped, then §1 *Giving it back*. It closes when the server does not answer (ADR 473) |
+| `Discard` | unsupported | no composer |
+| `Rename` | unsupported | no substrate handle; the service holds the name (ADR 870) |
+| `List` | served | the driver's records; no server is asked |
+| `Subscribe` | served | from the journal as it grows |
+
+**The session's id is the thread's id.** `thread/start` returns it, it never changes, and it
+is not the name. It stayed the same in another home, so it also survives a move to another
+seat. This is the exception of ADR 870 for a runtime with a fixed id of its own.
+
+A create serves `cwd`, `name`, `marker`, `labels`, `prompt`, `model`, `effort`, `env`,
+`isolateEnvironment`, `sandbox` (§8), `permissionMode` and `contextRef` (sent as developer
+instructions, which are not a person's words, and sent again on every resume). It refuses
+`unsupported`, before a seat is taken: `agent`, `agentSpec`, `resume`, `conversationId`,
+`mcpConfig`, `settings`, `isolateConfiguration`, `remoteControl: true`,
+`statusLinePlanLimits: true`.
+
+### Optional interfaces
+
+| Interface | Answer |
+|---|---|
+| `RecordHolder`, `DeliveryLinker`, `PromptOutcomeReporter`, `EnvironmentReporter` (names only), `ReservedEnvReporter`, `RuntimeRefusalReporter`, `FinalUsageReporter` | served |
+| `ModelsReporter` | served, from `model/list` |
+| `TurnReader`, `RecordReader` | served, from the journal (§7) |
+| `Reviver`, `RecreationReporter` | served, as the opencode driver |
+| `Switcher` | served; the value goes with the next turn (below) |
+| `CredentialReporter` | served: one row per account, with its plan windows (§9) |
+| `AccountManager`, `AccountAdder` | served (§1); no code is handed back, so `SubmitAccountLoginCode` answers `conflict` |
+| `GrantReporter` | reports nothing: the service holds no sign-in |
+| `CredentialManager`, `CredentialLoginCoder`, `CredentialLoginReader` | unsupported. An API key is outside the owner's ruling, and there is no machine-wide sign-in to manage; seats have the accounts routes |
+| `SwitchSettler` | unsupported: no command is typed, so nothing is left to settle |
+| `NextTurnDeliverer`, `QuotaResumer`, `RecordMediaReader` | unsupported in the first build; the protocol allows all three later |
+| `KeySender`, `ComposerReader`, `RemoteControlSetter`, `TitleSyncer`, `StrandFinisher` | unsupported: no screen, composer or control channel, and nobody else reads the thread's title |
+| `SessionProber`, `ExitReporter`, `CounterReporter`, `AgentProgramReporter`, `MarkerEnvironment`, `ReservedEnvPrefixReporter` | not implemented, for the reasons of ADR 805 |
+| `ClosedLister`, `LabelRelayer`, `HoldRelayer`, `NextTurnRelayer`, `BuildReporter`, `PeerDownReporter`, `MaxInputBytesReporter`, `PeerStandingReporter`, `AddressReporter`, `PeerRuntimesReporter`, `CapabilityRefresher` | a peer driver's; not applicable |
+
+### What is declared
+
+| Capability | Value |
+|---|---|
+| `observesState` | true |
+| `confirmsDelivery` | true (§5) |
+| `deliversRawKeys`, `observesControlChannel`, `observesStall`, `reportsRuntimeSurface`, `reportsAgent`, `reportsModelFacts`, `deliversNextTurn` | false |
+| `createPermissionModes` | `default`, `auto`, `bypass` |
+| `observesPermissionMode`, `permissionModeChange` | true (the driver set it); `{live: false}` |
+| `respond` | `{kinds: ["tool-permission"], unclassified: false}` |
+| `supportsResume`, `revives` | true with a state directory. Without one the runtime is unavailable: seats have nowhere to be |
+| `relaunches` | false: a close deletes the conversation |
+| `supportsPin`, `validatesModel`, `switch` | `model` and `effort`, from `model/list`; `agent` false |
+| `supportsAgentSpec` | false |
+| `readsTurns`, `readsRecord`, `recordFormat`, `reportsConversation` | true, true, the current format, true |
+| `reportsUsage`, `reportsContext` | true, true (§9) |
+| `reportsMemory` | true on Linux |
+| `isolatesEnvironment`, `isolatesConfiguration` | true; false: the project's `AGENTS.md` still loads |
+| `sandbox`, `sandboxUnavailable` | §8; the reason, where the host cannot enforce it |
+| `remoteControl`, `agentSpecParts`, `deliveryModules` | not declared |
+| `deadlineMs`, `source` | the driver's own bound on a call; the pinned version, as read from the server |
+
+**Permission modes.** `default` sends the policy `untrusted`: Codex asks before each command
+and each patch. `auto` and `bypass` send `never` and are the same session: nothing asks a
+person and the guard still judges every call, as in ADR 805. `on-request` is not used: with
+Codex's own sandbox off it hardly ever asks, so it would be `bypass` under another name.
+
+**Models.** The driver checks a model and an effort against `model/list` before it uses them,
+because Codex takes an unknown one without a word. A switch is kept with the session and sent
+with the next turn; its receipt is `queued`, and `submitted` once `thread/settings/updated`
+names the value.
+
+**Tool servers** are the operator's, as in ADR 805, and the service's messaging tool is one
+more (ADR 639). Under `auto` and `bypass` each is given
+`default_tools_approval_mode = "approve"`; without it Codex refuses the call. Under
+`default` only the messaging tool is. All are passed again on every resume.
+
+## 4. State
+
+| Status | Observed as |
+|---|---|
+| `starting` | from taking the seat until the gate has passed |
+| `working` | a turn has started and not completed, and nothing is waiting for an answer |
+| `waiting_input` | an approval request is unanswered |
+| `quota_blocked` | the last turn failed with a usage-limit error and no later turn was served |
+| `idle` | the thread is loaded and no turn runs; also a parked session |
+| `dead` | the server is gone and cannot be resumed |
+| `unknown` | after a restart before the journal is read, waiting to be revived, a failed gate on resume, or a server that does not answer within the deadline |
+
+All are `confidence: observed`: they come from `turn/started`, `turn/completed` and the
+server's requests. The thread's own status is a cross-check. Its `systemError` is not a
+status here: it is what a thread reads after a failed turn, and the next send works.
+
+A `failed` turn is `idle` with `lastTurn.outcome: "failed"` and the reason; an `interrupted`
+one is the interrupted turn. The probe's turn is never shown as a turn, in `lastTurn`, in
+events or in the record. A turn the driver did not start still reads `working`, because state
+follows the turn and not the send.
+
+## 5. Delivery and steering
+
+Every send carries an id made by the driver (`clientUserMessageId`). **A message is delivered
+when that id comes back on a user message in the journal, and not before.**
+
+| When a send arrives | What is done | Receipt |
+|---|---|---|
+| idle | `turn/start` | `submitted` when the id comes back within the confirm bound, else `queued` |
+| a turn runs | `turn/steer` with that turn's id | the same |
+| the turn ended in between, so the steer is refused | `turn/start` | the same |
+| an approval is pending | nothing is written | `deferred`: the service holds it (ADR 588) |
+| the turn cannot be steered (a compaction) | nothing was taken | `deferred` |
+| starting | nothing | the retryable `session-not-ready` |
+| the sign-in is lost, or the session is `dead` | nothing | refused, with the reason |
+| the write's outcome cannot be told | | `unknown` |
+| `route` naming a module, `submit:false`, `resumeIfStranded`, `replaceIfStranded` | nothing | refused or unsupported |
+
+**A steer can be accepted and lost.** If its turn ends and the id never came back, the message
+was not delivered. The driver then sends it once more, with the same id, as a new turn. The
+journal proves it did not land, so this cannot deliver it twice. If the journal has a gap
+over that time, it cannot be told, and the receipt is `unknown`: nothing is sent again.
+
+A send during a pending approval is held rather than steered. Codex would take it, but shows
+it to the model only after the answer, and an interrupt in between would lose it.
+
+**Interrupt is two steps**, because Codex ends the turn and leaves its command running:
+`turn/interrupt`, then `thread/backgroundTerminals/list`, and `…/terminate` for each entry
+whose item belongs to that turn. A command an earlier turn left running on purpose, such as a
+development server, is not touched. The receipt says when a command could not be confirmed
+ended. These methods are marked experimental in the release, so `muster compat` checks them.
+Rejected: `…/clean`, which ends the earlier ones too.
+
+A message sent before the interrupt and not yet read is delivered after it, as above.
+
+Rejected: **always `turn/start`**, which steers too when a turn runs. The driver could then not
+tell a new turn from a joined one, and a model switch would change a running turn. Rejected:
+**holding every send until the turn ends**, as ADR 805 must: steering is what this protocol
+adds. Rejected: **reading the answer to a steer as the receipt** (measured wrong).
+
+## 6. Approval requests
+
+| Request | Shown as | Answers |
+|---|---|---|
+| a command | the command, its folder and Codex's reason | allow (`accept`), refuse (`decline`) |
+| a file change | the files and the change, joined by item id, as the request names none | the same |
+| a tool-server call (it comes as an elicitation marked as a tool approval) | the server, the tool and its arguments | the same |
+
+`kind` is `tool-permission`. `nonce` is a digest of the process run, the request id and the
+options. `cancel` sends `cancel`, which also ends the turn. Several requests are shown one at
+a time, oldest first, also those of a sub-agent. `serverRequest/resolved` clears one that was
+answered or fell away. A stale nonce, `text`, `choices`, or neither `choice` nor `cancel` is
+refused, as in ADR 805.
+
+**Not offered:** the answer that also changes Codex's own rules for similar commands. It
+writes to the home, which is rebuilt at the next start, so the "always" would be forgotten
+without a word.
+
+**A question to the user is not shown as a prompt.** The service has no prompt kind for free
+questions, so the request is answered at once with an error and the agent asks in its text
+instead. Any other request from the server (a wider permission, another elicitation, a token)
+is answered with a refusal or an error at once and never left open.
+
+The guard runs before the approval, so an `accept` can never undo a refusal of the guard.
+
+## 7. The keeper, the record, and a restart
+
+The keeper of #890 serves this driver **with no change and no message of its own**:
+
+- **One keeper per session**, because there is one server per session. Its directory is in the
+  session's directory, not in the seat: the journal belongs to the session and goes with it,
+  while the seat stays. After a move to another seat the same journal goes on.
+- The keeper's lock covers its directory. That **two servers never run on one seat** is the
+  register's job (§1), under the service's lock on its state directory.
+- The journal is the record, so the driver never calls `trim`.
+- **Recorded form:** `thread/start` and `thread/resume` hold the tool servers' environment and
+  headers, so the driver gives the keeper a copy with names only. **Masks:** those values,
+  the session's own credential, and the account's address and ids, which `account/read`
+  returns and no log may hold.
+- Closing the server's input ends it with status 0. A tool's command runs in a process group
+  of its own, so stopping the server's group does not reach it. The driver sweeps for
+  leftovers after every stop, on both systems (as #763).
+
+**What the record is made of:**
+
+| In the journal | In the record |
+|---|---|
+| user message | the sender's turn, linked to its delivery by the id |
+| agent message, reasoning summary, plan | the agent's text, a thought, a plan |
+| command, file change, tool-server call, sub-agent call | a tool call with its last state |
+| `hook/completed` that blocked a tool call | a refused call with the guard's reason. The only trace of it |
+| compaction | a summary marker |
+| the probe's turn | nothing |
+
+`turns` is the agent's own text only (ADR 258).
+
+**After a restart of the service**, per session: a live keeper is attached and the journal
+read; the session is **adopted**, a running turn goes on, and a pending approval can still
+be answered. No live keeper: the leftovers are stopped, the seat is rebuilt, and the thread
+is resumed through the whole gate. The turn that was cut is `lastTurn` interrupted, is not
+sent again, and its approval is gone. A session with a caller's environment is `unknown`
+until it is revived. If the thread cannot be resumed, it is `dead`, with the evidence.
+
+What is passed again on every resume, because Codex forgets it or a tool could have changed
+it: the hooks, the settings, the tool servers, the approval policy, the model, the effort and
+the developer instructions.
+
+## 8. Sandbox and environment
+
+- **The service's sandbox, with Codex's own off.** Grants: the package (read), the working
+  folder, the seat, and what the create names. Not granted: other seats, the register, the
+  guard's files for writing, the journal, the keeper's socket.
+- **macOS** needs two more things, both measured on #804: the preference service together with
+  a deny on all preferences but Codex's own, and `CODEX_CA_CERTIFICATE` naming a readable
+  certificate file.
+- **`network` is declared `open` only.** The model is always outside the machine, so a session
+  with a closed network could never answer. A create that asks for `closed` is refused
+  `unsupported`.
+- **The environment is built, never inherited**, as in ADR 805 §7, with `HOME`, `CODEX_HOME`
+  and `TMPDIR` in the seat. Those names, `CODEX_*` and the provider's key names are reserved.
+- **The package** is the operator's own download, named in the configuration. One version is
+  pinned, in the driver. A new one is taken only after `muster compat` has passed on it
+  (#907).
+- **Parking** follows ADR 421. Starting again costs little (measured), but the seat stays
+  held, so parking frees memory and not seats.
+
+## 9. Usage and plan limits
+
+- `usage` sums come from `total` and the context size from `last`, both on
+  `thread/tokenUsage/updated`; the window as Codex gives it. Sub-agents are threads of their
+  own: the session's sums are the sum over its threads. Cost is not given and not guessed.
+- **Plan limits belong to the account, not to the seat.** `account/rateLimits/updated` comes
+  with turns, and `account/rateLimits/read` fills in after a start. The newest figure from any
+  session of the account is the account's. A notice with empty windows means "not said" and
+  never clears a figure. With no session running, the last figure stays with its time.
+- A usage-limit error makes the session `quota_blocked`, with the reset time of the window
+  that is used up. The account reads `limited`, and its other sessions carry the block as an
+  annotation (#622). **No session is moved to another account.**
+
+## 10. Proof
+
+`muster compat` for a candidate version (#907) fails when: a hook passed per thread is
+skipped; a crashed hook lets a call run; the probe's receipt does not come back; typed
+terminal input passes the hook; a client id does not come back; an interrupted turn's command
+cannot be ended; a home with only the rollout file does not resume; a hosted tool is offered
+with the settings of §2.
+
+**Live-suite cells that must pass:** the ones ADR 805 §9 lists, with these differences:
+
+| Cells | Here |
+|---|---|
+| `X7` | runs: usage is reported |
+| `S6`, `S7` and the closed column of the others | skip: `closed` is not declared |
+| `F1`–`F9`, `X4`–`X6` | need two seats at once |
+| `D1`, `D1t` | run with the keeper |
+
+**Cells to add**, beside the guard cells of #897, which are used as they are:
+
+1. A steer into a running turn is confirmed by its id, and the turn is one turn.
+2. A steer followed at once by an interrupt is delivered exactly once.
+3. A create with no free seat is refused `no-free-seat`; after a close the same create works.
+4. A second session on a used seat finds nothing of the first: no conversation, no settings.
+5. A session's tool rewrites the settings in its home; after a restart a denied command is
+   still denied.
+6. A resume that fails the gate writes no prompt.
+7. An interrupt with a command running: the command is gone, and one left by an earlier turn
+   still runs.
+
+## Limits
+
+**For the owner to accept: a session's tools can read the renewable sign-in.** The sign-in
+lies in the seat, the server must read and rewrite it, and the sandbox applies to the server
+and everything it starts alike. **It cannot let the server read that file and not its
+tools:** on macOS a second profile cannot be applied inside the first, and Codex's own
+sandbox, which could narrow the tools, does not run inside the service's. With an open
+network, a session that is set on it, or that a page or a repository has tricked, can send
+the sign-in out. Whoever has it can use the account until the owner signs that seat out. It
+can also be replaced, which the account check of §1 finds at the next start, not before.
+
+What lowers it, and none of it is a boundary: the guard can refuse calls that name the file;
+each seat has its own sign-in, so one can be ended without the others; a session reaches
+only its own seat, **if** it runs under the sandbox. Without the sandbox it reaches every
+seat, so `doctor` warns when this runtime is configured and the create policy does not
+require a sandbox (ADR 438).
+
+On Linux a narrower layer inside the first works: a command started through the sandbox
+launcher a second time could not read the file (measured). The hook may rewrite a command, so
+the guard could start each one that way. That is not a decision of this record: it leaves
+file edits, which the server makes itself, and it does nothing on macOS.
+
+**Others:**
+
+- As in ADR 805 and ADR 656: whether a guard's rules are good is the operator's judgement, and
+  a guard is not a boundary against a session set on defeating it.
+- The rollout file is in the home, so a session's tools can change the history the session
+  itself resumes with. The journal, which the service shows, they cannot.
+- Every open session holds a seat, also when it does nothing.
+
+## Build issues
+
+| Issue | What this record adds to it |
+|---|---|
+| #890 the keeper | nothing: used as planned |
+| #902 create and close | seats, the register and the accounts routes; the gate; the two refusal reasons; hosted tools off; the rebuild before every start |
+| #903 turns | the two-step interrupt; delivery by client id; the second send of a lost steer; the move to another seat after a lost sign-in; the sweep on both systems |
+| #904 approval requests | the three requests of §6. A question to the user is **not** shown |
+| #905 record, usage, limits | refusals taken from `hook/completed`; figures per account; seat counts on the account list |
+| #906 sandbox | `closed` is refused, so its "Done when" can ask only for an open network |
+| #907 proof | §10 |
+
+Seats and the sign-in make #902 larger than its text says; splitting it is the coordinator's
+choice. Later, not filed: `resume` of a closed conversation, `agentSpec`, messages for the
+next turn, resuming after a limit, images in the record, a plan mode, questions as prompts.
+
+## Not verified
+
+- More than two sign-ins of one account, and what the provider thinks of many.
+- Paid plans: every run with an account was on a free one.
+- Natural expiry over days. Renewal was forced or answered by a stand-in.
+- Two seats of one account on macOS. Two accounts there were measured.
+- Moving a conversation to another seat with a real account. In the source, the check that a
+  thread's creator matches the account is off by default and does not apply to this kind of
+  client.
+- Everything marked #901 above, on macOS and with a real model.
+- That `web_search = "disabled"` and the image setting remove those tools for a signed-in
+  account: the scripted provider was offered neither. The switch for the hosted tool server
+  was seen to work.
+- Whether the tools that only wait, list the models or talk to a running sub-agent reach the
+  hook. They were offered and not tried.
+- An approval request for a tool-server call, and one from a sub-agent: read in the source.
+- What the agent does after its question to the user is answered with an error.
+- That a sub-agent's usage is not already in its parent's sum.
+- What a machine-wide Codex configuration, which the system folders may hold, adds to a
+  session.
+- `account/rateLimits/read` and the limits notice when several windows are used up at once.
