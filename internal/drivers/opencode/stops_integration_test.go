@@ -26,7 +26,8 @@ import (
 // stopsStub is the model. The last user message says what it answers: SAY <text>,
 // HOLD (an answer that waits for release), TOOL (a shell call that waits for a
 // file), BACKGROUND (the same, in the background where the runtime has that),
-// CHILD and GRANDCHILD (a sub-task, whose own prompt says HOLD), LIMIT, REFUSE.
+// CHILD and GRANDCHILD (a sub-task, whose own prompt says HOLD), LIMIT (refused as
+// a used-up plan), BUSY (refused as too many requests), REFUSE.
 type stopsStub struct {
 	*v2Stub
 	mu      sync.Mutex
@@ -126,6 +127,10 @@ func (s *stopsStub) serve(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusTooManyRequests)
 		_, _ = io.WriteString(w, `{"error":{"message":"The usage limit has been reached","type":"usage_limit_reached","code":"rate_limit_exceeded"}}`)
+	case strings.Contains(last, "BUSY") && limited:
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = io.WriteString(w, `{"error":{"message":"Too many requests","type":"rate_limit_error","code":"rate_limit"}}`)
 	case strings.Contains(last, "REFUSE"):
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusBadRequest)
@@ -164,6 +169,14 @@ func eachStopsLine(t *testing.T, run func(t *testing.T, r *stopsServer)) {
 					"permission": map[string]any{"bash": "allow", "task": "allow"}}})
 			if _, ok := r.ready(90 * time.Second); !ok {
 				t.Fatalf("the server did not become ready:\n%s", readLog(r.log))
+			}
+			if stub.v1 {
+				// In a home it has never used, 1.x stops answering for about a minute,
+				// four seconds after it starts, whatever it is asked and however much
+				// memory there is. A second start in the same home does not.
+				r.client.Timeout = 2 * time.Minute
+				time.Sleep(5 * time.Second)
+				r.must("GET", "/session/status", nil)
 			}
 			s := &stopsServer{v2Runtime: r, line: line.name, stub: stub}
 			body := map[string]any{"title": "stops"}
@@ -352,34 +365,67 @@ func TestIntegrationStops_BackgroundShell(t *testing.T) {
 	})
 }
 
-func TestIntegrationStops_Limit(t *testing.T) {
+// What becomes of a background shell when the turn that started it is over and the
+// session is interrupted, and when the server itself is started again.
+func TestIntegrationStops_BackgroundShellCutOff(t *testing.T) {
+	eachStopsLine(t, func(t *testing.T, s *stopsServer) {
+		if s.stub.v1 {
+			t.Skip("this line has no background shell")
+		}
+		s.prompt("[from #1: alice]\nBACKGROUND", false)
+		s.holds("after the tool")
+		s.quiet()
+		s.must("POST", "/api/session/"+s.sid+"/interrupt", nil)
+		time.Sleep(2 * time.Second)
+		s.keep("background-shell-interrupted")
+		s.stop()
+		s.v2Runtime = startV2(t, s.stub.v2Stub, v2Opts{bin: s.opts.bin, home: s.dir, env: s.opts.env, config: s.opts.config})
+		if _, ok := s.ready(90 * time.Second); !ok {
+			t.Fatalf("the server did not become ready again:\n%s", readLog(s.log))
+		}
+		s.messages(s.sid)
+		time.Sleep(3 * time.Second)
+		s.keep("background-shell-restarted")
+		s.prompt("[from #2: carol]\nSAY two", false)
+		s.until("answered", func() bool { return strings.Contains(s.messages(s.sid), "answer to") })
+		s.quiet()
+		s.keep("background-shell-restarted-then-new")
+	})
+}
+
+func TestIntegrationStops_Limit(t *testing.T) { stopsRefused(t, "LIMIT", "limit") }
+
+// The same status without the words of a used-up plan.
+func TestIntegrationStops_TooManyRequests(t *testing.T) { stopsRefused(t, "BUSY", "busy") }
+
+func stopsRefused(t *testing.T, prompt, name string) {
 	eachStopsLine(t, func(t *testing.T, s *stopsServer) {
 		ev := s.subscribe()
-		s.prompt("[from #1: alice]\nLIMIT", false)
+		s.prompt("[from #1: alice]\n"+prompt, false)
 		ev.waitFor(0, 60*time.Second, func(e v2Event) bool {
 			raw := string(e.data)
-			return strings.Contains(raw, `"attempt":3`)
+			return strings.Contains(raw, `"attempt":3`) || strings.Contains(raw, "provider.quota")
 		})
 		for _, e := range ev.snapshot() {
 			if strings.Contains(string(e.data), "retry") {
 				t.Logf("%s %s %s", s.line, e.typ, truncate(e.data, 600))
 			}
 		}
-		s.keep("limit")
+		s.keep(name)
 		abort := "/session/" + s.sid + "/abort"
 		if !s.stub.v1 {
 			abort = "/api/session/" + s.sid + "/interrupt"
 		}
 		s.must("POST", abort, nil)
 		s.quiet()
-		s.keep("limit-aborted")
+		s.keep(name + "-aborted")
 		s.stub.mu.Lock()
 		s.stub.limited = false
 		s.stub.mu.Unlock()
 		s.prompt("continue", false)
 		s.until("answered", func() bool { return strings.Contains(s.messages(s.sid), "answer to") })
 		s.quiet()
-		s.keep("limit-resumed")
+		s.keep(name + "-resumed")
 	})
 }
 

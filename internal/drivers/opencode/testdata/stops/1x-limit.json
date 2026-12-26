@@ -1,0 +1,69 @@
+{
+ "messages": [
+  {
+   "info": {
+    "agent": "build",
+    "id": "msg_2b182ccfa001j8284Th4St7VWt",
+    "model": {
+     "modelID": "m",
+     "providerID": "stub"
+    },
+    "role": "user",
+    "sessionID": "ses_d4e7d332effeA13i8hWXAUvTGe",
+    "summary": {
+     "diffs": []
+    },
+    "time": {
+     "created": 1798274469114
+    }
+   },
+   "parts": [
+    {
+     "id": "prt_2b182cd00001OmBmYDLwg3UhcV",
+     "messageID": "msg_2b182ccfa001j8284Th4St7VWt",
+     "sessionID": "ses_d4e7d332effeA13i8hWXAUvTGe",
+     "text": "[from #1: alice]\nLIMIT",
+     "type": "text"
+    }
+   ]
+  },
+  {
+   "info": {
+    "agent": "build",
+    "cost": 0,
+    "id": "msg_2b182cee60013lC1SAznPlu0W7",
+    "mode": "build",
+    "modelID": "m",
+    "parentID": "msg_2b182ccfa001j8284Th4St7VWt",
+    "path": {
+     "cwd": "/scratch/work",
+     "root": "/"
+    },
+    "providerID": "stub",
+    "role": "assistant",
+    "sessionID": "ses_d4e7d332effeA13i8hWXAUvTGe",
+    "time": {
+     "created": 1798274469606
+    },
+    "tokens": {
+     "cache": {
+      "read": 0,
+      "write": 0
+     },
+     "input": 0,
+     "output": 0,
+     "reasoning": 0
+    }
+   },
+   "parts": []
+  }
+ ],
+ "status": {
+  "ses_d4e7d332effeA13i8hWXAUvTGe": {
+   "attempt": 3,
+   "message": "The usage limit has been reached",
+   "next": 1798274485898,
+   "type": "retry"
+  }
+ }
+}
