@@ -18,6 +18,7 @@ import (
 	"regexp"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -377,6 +378,16 @@ func runFakeOpencode(args []string) {
 	pass := os.Getenv("OPENCODE_SERVER_PASSWORD")
 	cwd, _ := os.Getwd()
 
+	// muster #770 rework: a test that must prove a real started process is gone
+	// plants `.fake-pidfile`; the stand-in then writes its own pid beside the
+	// marker, so the test can wait for that pid to disappear rather than scan
+	// the process table (which only works on Linux). The marker is in the
+	// session's working directory, so a test that snapshots the session
+	// directory never sees it.
+	if fileExists(".fake-pidfile") {
+		_ = os.WriteFile(".fake-serving-pid", []byte(strconv.Itoa(os.Getpid())), 0o600)
+	}
+
 	var id [6]byte
 	_, _ = rand.Read(id[:])
 	sessionID := "ses_" + hex.EncodeToString(id[:])
@@ -540,8 +551,16 @@ func runFakeOpencode(args []string) {
 			writeJSON(w, map[string]any{"version": version})
 		case path == "/api/experimental/migration/v1":
 			// muster #770: the 2.x move-progress route. The stand-in has no 1.x
-			// history to move, so it is always done; the readiness wait reads it
-			// and only an explicit "running" holds a start.
+			// history to move, so it is normally done; the readiness wait reads it
+			// and only an explicit "running" holds a start. A `.fake-migrating`
+			// marker in the session's working directory makes it say the move is
+			// still running, so a test can hold a 2.x start in the readiness wait
+			// (muster #770 rework: the Close/Shutdown tests need a start that is
+			// real but never completes, so it can be cancelled mid-wait).
+			if fileExists(".fake-migrating") {
+				writeJSON(w, map[string]any{"status": "running"})
+				return
+			}
 			writeJSON(w, map[string]any{"status": "completed"})
 		case path == "/config/providers" && r.Method == http.MethodGet && fileExists(".fake-providers.json"):
 			// muster #496: the catalog the stand-in lists is whatever is in the marker file

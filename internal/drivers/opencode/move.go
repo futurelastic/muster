@@ -54,8 +54,9 @@ const defaultMoveRateBytesPerSec = 4 << 20
 // this never finishes; the install guide says so.
 const moveCap = 10 * time.Minute
 
-// historyBytes is the size of the runtime's 2.x store under a session's directory
-// dir: `opencode.db` and its write-ahead log. Zero when there is nothing to read,
+// historyBytes is the size of the history about to be moved under a session's
+// directory dir: the 1.x runtime's `opencode.db` and its write-ahead log, which
+// the 2.x runtime copies into its own store. Zero when there is nothing to read,
 // which is the case for a fresh session and one whose directory has gone.
 func historyBytes(dir string) int64 {
 	if dir == "" {
@@ -348,5 +349,22 @@ func (d *Driver) noteMoving(srv *server, size int64) {
 		next = *prev
 	}
 	next.moving = size
+	srv.park.Store(&next)
+}
+
+// clearMoving takes the "being moved" evidence off a parked server, keeping the
+// rest of its note. The driver ends a move on purpose when a close or a shutdown
+// cancels it, and that must not leave a parked session listed as moving with no
+// move running.
+func (d *Driver) clearMoving(srv *server) {
+	if srv == nil {
+		return
+	}
+	prev := srv.park.Load()
+	if prev == nil || prev.moving == 0 {
+		return
+	}
+	next := *prev
+	next.moving = 0
 	srv.park.Store(&next)
 }

@@ -448,6 +448,11 @@ func (d *Driver) finishWake(id string, old *server, srv *server, err error) {
 			srv.pauseForShutdown()
 		}
 		if moveCancelled(err) {
+			// The driver ended the move on purpose (a close, a shutdown): take the
+			// "being moved" evidence off the parked server, so a close that cancels the
+			// move and then fails does not leave the session listed as moving with no
+			// move running.
+			d.clearMoving(old)
 			return
 		}
 		d.noteReviveFailure(old, err.Error())

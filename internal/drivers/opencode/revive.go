@@ -305,12 +305,13 @@ func (d *Driver) finishRevive(id string, rec *sessionRecord, recorded fleet.Abso
 		if srv != nil {
 			srv.pauseForShutdown()
 		}
-		if moveCancelled(err) {
-			return
-		}
-		// The move failed: restore the reason the listing had before this revive said
-		// "being moved". recreate is left as it was, so the session stays revivable —
-		// exactly what a failed inline revive leaves behind.
+		// The move failed, or the driver ended it on purpose (a close, a shutdown):
+		// restore the reason the listing had before this revive said "being moved".
+		// The cancelled path is included because a close cancels the move and can
+		// still fail afterwards (removing the directory), which would otherwise leave
+		// the session listed as moving with no move running and the original reason
+		// lost. recreate is left as it was, so the session stays revivable — exactly
+		// what a failed inline revive leaves behind.
 		d.refreshSeen(id, func(k *knownSession) {
 			if k.srv == nil {
 				k.unknown = origUnknown
