@@ -49,8 +49,9 @@ func TestCodexSetting(t *testing.T) {
 			t.Errorf("package %q: %v", dir, err)
 		}
 	}
-	for _, g := range []codexGuardConfig{{}, {Program: "guard"}, {Program: "/guard", Files: []string{"rules"}}} {
-		bad := codexCfg("/package")
+	there := t.TempDir() // absolute on every system, as "/x" is not
+	for _, g := range []codexGuardConfig{{}, {Program: "guard"}, {Program: there, Files: []string{"rules"}}} {
+		bad := codexCfg(there)
 		bad.Codex.Guard = &g
 		if err := validateConfigExtras(bad, env); err == nil || !strings.Contains(err.Error(), "codex.guard") {
 			t.Errorf("guard %+v: %v", g, err)
