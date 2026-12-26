@@ -154,6 +154,20 @@ var taskOver = map[string]bool{
 	"completed": true, "failed": true, "killed": true, "stopped": true, "cancelled": true, "canceled": true, "error": true,
 }
 
+// TasksRunning is how many background tasks have not ended, and whether the engine
+// listed them at all.
+func (in HookInput) TasksRunning() (n int, known bool) {
+	if in.BackgroundTasks == nil {
+		return 0, false
+	}
+	for _, task := range *in.BackgroundTasks {
+		if !taskOver[task.Status] {
+			n++
+		}
+	}
+	return n, true
+}
+
 // recordStop keeps what a `Stop` said. A write that fails loses one record, and
 // the session then reads as still running until its next turn ends.
 func (s Spool) recordStop(in HookInput, now time.Time, handover bool) {
@@ -164,14 +178,8 @@ func (s Spool) recordStop(in HookInput, now time.Time, handover bool) {
 	defer r.Close()
 	var stops []StopRecord
 	_ = readJSON(r, stopsName, maxStopsBytes, &stops)
-	rec := StopRecord{At: now.UTC(), TasksKnown: in.BackgroundTasks != nil, Handover: handover}
-	if in.BackgroundTasks != nil {
-		for _, task := range *in.BackgroundTasks {
-			if !taskOver[task.Status] {
-				rec.Running++
-			}
-		}
-	}
+	rec := StopRecord{At: now.UTC(), Handover: handover}
+	rec.Running, rec.TasksKnown = in.TasksRunning()
 	stops = append(stops, rec)
 	_ = writeJSON(r, stopsName, stops[max(0, len(stops)-maxStops):])
 }
