@@ -2,10 +2,11 @@
 // signed-in home, a seat, per session.
 //
 // This build signs seats in (muster #911) and creates and closes sessions on them
-// (muster #902), on Linux and macOS (muster #906). A session starts only in this service's sandbox and only
-// once its guard has proved itself (gate.go). It takes messages, is stopped, and goes on
-// over a restart of the service (muster #903). One whose server has ended is not started
-// again yet (muster #929), and nobody is asked for an approval yet (muster #904).
+// (muster #902), on Linux and macOS (muster #906). A session starts only in this
+// service's sandbox and only once its guard has proved itself (gate.go). It takes
+// messages, is stopped, and goes on over a restart of the service (muster #903). One
+// whose server has ended is not started again yet (muster #929), and nobody is asked for
+// an approval yet (muster #904).
 //
 // # What the service knows of a sign-in
 //
