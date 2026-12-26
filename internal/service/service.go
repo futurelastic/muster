@@ -1099,12 +1099,23 @@ func (s *Service) listNarrowed(ctx context.Context, req fleet.Request, only flee
 		s.settleSwitches(ctx, rt, d, "", its)
 		// muster #611: a row can show that a session recorded as ended is
 		// alive, and then its labels go back.
-		for _, back := range s.history.observe(rt, its, complete, listedAt, exits) {
+		revived, moved := s.history.observe(rt, its, complete, listedAt, exits)
+		for _, back := range revived {
 			labels := s.restoreLabels(&back)
 			for i := range its {
 				if its[i].ID == back.id {
 					its[i].Labels = labels
 				}
+			}
+		}
+		// muster #871: a listing that shows a run under a new id — a rename
+		// this service did not see the request for — carries everything keyed
+		// by the old id along with it, the way an API rename does (#638).
+		for _, m := range moved {
+			s.holds.rekey(m.runtime, m.from, m.to)
+			s.waiting.rekey(m.runtime, m.from, m.to)
+			if s.turnLimit != nil {
+				s.turnLimit.rekey(m.runtime, m.from, m.to)
 			}
 		}
 		for i := range its {
@@ -1790,111 +1801,19 @@ const (
 //     same genuine-miss handling: the configured default when ambiguous, or
 //     ErrAmbiguousSession absent one.
 func (s *Service) resolveSessionDriver(ctx context.Context, req fleet.Request, machine fleet.MachineId, id string, runtimeHint fleet.RuntimeId, callerDeadline time.Duration) (driver.Driver, fleet.RuntimeId, runtimeResolution, *fleet.Error) {
-	if machine != s.self && machine != "" {
-		s.mu.RLock()
-		d, ok := s.peers[machine]
-		s.mu.RUnlock()
-		if !ok {
-			return nil, "", "", &fleet.Error{Kind: fleet.ErrorNotFound, Message: "unknown machine", Machine: machine}
-		}
-		return d, "", resolvedPeer, nil
+	target, ferr := s.resolveSession(ctx, req, addressQuery{
+		Machine:  machine,
+		Address:  id,
+		Runtime:  runtimeHint,
+		Deadline: callerDeadline,
+		// Names off: this is the exact-id entry point create and the
+		// internal callers (holds, waiting, closer, relaunch) keep. A hold
+		// must never be re-pointed by an earlier name (muster #871).
+	})
+	if ferr != nil {
+		return nil, "", "", ferr
 	}
-
-	s.mu.RLock()
-	if runtimeHint != "" {
-		d, ok := s.local[runtimeHint]
-		u, down := s.unavailable[runtimeHint]
-		s.mu.RUnlock()
-		if !ok {
-			if down {
-				// Enabled, and not usable right now: say so, rather than the
-				// "unknown runtime" an id nobody configured gets (muster #297).
-				return nil, "", "", unavailableError(machine, runtimeHint, u)
-			}
-			return nil, "", "", &fleet.Error{Kind: fleet.ErrorNotFound, Message: "unknown runtime", Machine: machine}
-		}
-		return d, runtimeHint, resolvedExplicit, nil
-	}
-
-	// Snapshot under the lock, then release it before any driver call — a
-	// probe below may reach a real substrate, and holding this mutex across
-	// that would block every other registration and lookup for as long as
-	// the slowest candidate driver takes to answer.
-	local := make(map[fleet.RuntimeId]driver.Driver, len(s.local))
-	for rt, d := range s.local {
-		local[rt] = d
-	}
-	defaultRuntime := s.defaultRuntime
-	// Enabled runtimes still being retried count as candidates (muster #297):
-	// they cannot be asked and cannot be routed to yet, but routing as if they
-	// did not exist would send every create to the one that happens to be up,
-	// and move bare ids elsewhere the moment the late runtime answers.
-	pending := s.retryingRuntimesLocked()
-	s.mu.RUnlock()
-
-	switch {
-	case len(local) == 0 && len(pending) == 0:
-		return nil, "", "", &fleet.Error{Kind: fleet.ErrorNotFound, Message: "no local drivers registered", Machine: machine}
-	case len(local) == 1 && len(pending) == 0:
-		for rt, d := range local {
-			return d, rt, resolvedSole, nil
-		}
-	case len(local) == 0:
-		for rt, u := range pending {
-			return nil, "", "", unavailableError(machine, rt, u)
-		}
-	}
-
-	// More than one local driver, and the caller named none. A nonempty id
-	// means an existing session is being addressed, so it is resolved
-	// existence-first before the default is ever consulted.
-	if id != "" {
-		holders, inconclusive := s.probeHolders(ctx, req, local, id, callerDeadline)
-		for rt := range pending {
-			// Cannot be asked: not evidence of absence (§7.1a guardrail 3).
-			inconclusive[rt] = nil
-		}
-		switch {
-		case len(holders) == 1:
-			for rt, d := range holders {
-				return d, rt, resolvedExistence, nil
-			}
-		case len(holders) > 1:
-			return nil, "", "", &fleet.Error{
-				Kind: fleet.ErrorInvalid,
-				Message: "session id is present under more than one local runtime (" +
-					strings.Join(runtimeNames(holders), ", ") +
-					"); pass ?runtime= to disambiguate (§5.4)",
-				Machine: machine,
-			}
-		case len(inconclusive) > 0:
-			return nil, "", "", &fleet.Error{
-				Kind: fleet.ErrorInvalid,
-				Message: "more than one local runtime is registered and existence could not be " +
-					"confirmed against all of them (" + strings.Join(runtimeNames(inconclusive), ", ") +
-					"); pass ?runtime= to disambiguate (api-http.md §3.3)",
-				Machine: machine,
-			}
-			// else: confirmed absent from every local driver — a genuine
-			// miss, falls through to the same handling create's own
-			// ambiguous case gets, below.
-		}
-	}
-
-	if defaultRuntime != "" {
-		if d, ok := local[defaultRuntime]; ok {
-			return d, defaultRuntime, resolvedDefault, nil
-		}
-		if u, ok := pending[defaultRuntime]; ok {
-			return nil, "", "", unavailableError(machine, defaultRuntime, u)
-		}
-		// SetDefaultRuntime refuses a value that does not name a
-		// registered driver, so this is defensive rather than reachable in
-		// practice.
-		return nil, "", "", &fleet.Error{Kind: fleet.ErrorNotFound, Message: "configured default runtime is not registered", Machine: machine}
-	}
-
-	return nil, "", "", &fleet.Error{Kind: fleet.ErrorInvalid, Message: ErrAmbiguousSession.Error(), Machine: machine}
+	return target.Driver, target.Runtime, target.Via, nil
 }
 
 // probeHolders asks every candidate local driver, individually, whether it
@@ -1947,15 +1866,16 @@ func (s *Service) resolveSessionDriver(ctx context.Context, req fleet.Request, m
 // this before the call. Adding such a field is future work, out of #63's
 // scope, and would let this branch be removed at that call site instead of
 // only at this comment.
-func (s *Service) probeHolders(ctx context.Context, req fleet.Request, local map[fleet.RuntimeId]driver.Driver, id string, callerDeadline time.Duration) (holders, inconclusive map[fleet.RuntimeId]driver.Driver) {
+func (s *Service) probeHolders(ctx context.Context, req fleet.Request, local map[fleet.RuntimeId]driver.Driver, id string, also []string, callerDeadline time.Duration) (holders, inconclusive map[fleet.RuntimeId]driver.Driver, reads map[fleet.RuntimeId]sessionAnswer) {
 	holders = make(map[fleet.RuntimeId]driver.Driver)
 	inconclusive = make(map[fleet.RuntimeId]driver.Driver)
+	reads = make(map[fleet.RuntimeId]sessionAnswer)
 	ref := fleet.SessionRef{Machine: s.self, ID: id}
 	// #730: a probe's state read is counted as a probe, unless a loop of the
 	// service's own is the one resolving.
 	ctx = driver.WithPassReason(ctx, driver.PassProbe)
 	// muster #673: first pass, no runtime asked. A driver whose own record holds
-	// id is the holder; the State probe below runs for the other drivers only.
+	// id is the holder; the read probe below runs for the other drivers only.
 	for rt, d := range local {
 		if h, ok := d.(driver.RecordHolder); ok && h.Holds(id) {
 			holders[rt] = d
@@ -1968,13 +1888,52 @@ func (s *Service) probeHolders(ctx context.Context, req fleet.Request, local map
 		deadline := effectiveDeadline(d.Capabilities().DeadlineMs, callerDeadline)
 		callCtx, cancel := context.WithTimeout(ctx, deadline)
 		// muster #728: a driver that can say "held" cheaply is asked that first.
-		// Without that yes, State answers as before, on the same deadline, so a
-		// silent runtime costs one deadline and not two.
-		var err error
-		if p, ok := d.(driver.SessionProber); !ok || !p.ProbeSession(callCtx, req, ref) {
-			_, err = d.State(callCtx, req, ref)
+		// Without that yes, the read below answers as before, on the same
+		// deadline, so a silent runtime costs one deadline and not two.
+		if p, ok := d.(driver.SessionProber); ok && p.ProbeSession(callCtx, req, ref) {
+			cancel()
+			holders[rt] = d
+			continue
 		}
+		// muster #876: a driver that can answer about one address in one pass
+		// (and confirm the names asked for in also) is read that way; the
+		// reads it leaves behind are what resolveSession confirms a name with.
+		if r, ok := d.(driver.SessionReader); ok {
+			read, err := r.ReadSession(callCtx, req, ref, also)
+			cancel()
+			reads[rt] = sessionAnswer{Read: read, Err: err}
+			switch {
+			case err == nil && read.Session != nil:
+				holders[rt] = d
+			case err == nil:
+				// Session nil, err nil: the id has ended (`dead`) on this
+				// runtime, so the runtime is still the one that holds its
+				// record (muster #871). A `State` that answers `dead` makes a
+				// holder the same way; leaving it out here made an ended id on
+				// a non-default runtime resolve as ambiguous or as the wrong
+				// runtime. resolveByName filters the dead ones back out with
+				// deadAnswer.
+				holders[rt] = d
+			case errors.Is(err, fleet.ErrNoSuchSession):
+				// Affirmatively absent from this driver — belongs to neither
+				// set; §5.7's "absence and failure are different answers"
+				// applied to a routing decision instead of a read.
+			case errors.Is(err, driver.ErrUnsupported):
+				// Structurally incapable of ever holding a session (see the
+				// doc comment above) — the firm "not mine" ErrNoSuchSession
+				// would have meant, had this driver a notion of sessions to
+				// have never had one of. Belongs to neither set, same as the
+				// case above and for the same reason.
+			default:
+				// muster #473: a driver that answers with a transient failure
+				// is "could not be asked", not evidence of absence.
+				inconclusive[rt] = d
+			}
+			continue
+		}
+		st, err := d.State(callCtx, req, ref)
 		cancel()
+		reads[rt] = sessionAnswer{Read: driver.SessionRead{State: st}, Err: err, FromState: true}
 		switch {
 		case err == nil:
 			holders[rt] = d
@@ -1994,7 +1953,7 @@ func (s *Service) probeHolders(ctx context.Context, req fleet.Request, local map
 			inconclusive[rt] = d
 		}
 	}
-	return holders, inconclusive
+	return holders, inconclusive, reads
 }
 
 // runtimeNames returns the sorted runtime ids of m, for an error message a

@@ -31,7 +31,7 @@ func TestProbeHolders_ErrUnsupportedIsNeitherHolderNorInconclusive(t *testing.T)
 	incapable := &stub.Driver{DeadlineMs: 200}
 	local := map[fleet.RuntimeId]driver.Driver{"incapable": incapable}
 
-	holders, inconclusive := svc.probeHolders(context.Background(), fleet.Request{}, local, "anything", 0)
+	holders, inconclusive, _ := svc.probeHolders(context.Background(), fleet.Request{}, local, "anything", nil, 0)
 	if len(holders) != 0 {
 		t.Errorf("holders = %v, want empty", holders)
 	}
@@ -51,7 +51,7 @@ func TestProbeHolders_TransientFailureIsStillInconclusive(t *testing.T) {
 		failErr: map[string]error{"flaky": fmt.Errorf("driver: connection refused")}}
 	local := map[fleet.RuntimeId]driver.Driver{"down": down}
 
-	holders, inconclusive := svc.probeHolders(context.Background(), fleet.Request{}, local, "flaky", 0)
+	holders, inconclusive, _ := svc.probeHolders(context.Background(), fleet.Request{}, local, "flaky", nil, 0)
 	if len(holders) != 0 {
 		t.Errorf("holders = %v, want empty", holders)
 	}

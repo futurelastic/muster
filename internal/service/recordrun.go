@@ -59,6 +59,15 @@ type revivedRun struct {
 	labels    map[string]string
 }
 
+// movedRun is a run a listing showed under a new id — a rename this service did
+// not see the request for (it happened on the machine itself). The caller moves
+// whatever it keys by session id along with it: labels, holds, turn limits.
+type movedRun struct {
+	runtime fleet.RuntimeId
+	from    string
+	to      string
+}
+
 // sameRun reports whether an event is about the run r holds. start is the
 // session's start time when the event carries it; at is the event's own time,
 // read before the driver was asked, zero for an event with none (a listing row).
@@ -507,6 +516,12 @@ func (h *historyStore) describe(rt fleet.RuntimeId, s *fleet.Session) {
 	}
 	if r.Parent != nil {
 		s.Parent = r.Parent
+	}
+	// muster #871: the names this run held earlier, newest first, so a caller
+	// can still address it by one of them. A copy, so a later write to the
+	// record cannot reach a row already handed out.
+	if len(r.PreviousNames) > 0 {
+		s.PreviousNames = append([]string(nil), r.PreviousNames...)
 	}
 	switch {
 	case s.ModelObserved == "":

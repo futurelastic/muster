@@ -11,6 +11,20 @@ import (
 	"github.com/futurelastic/muster/internal/driver"
 )
 
+// sameRef compares a SessionRef field by field. SessionRef carries a slice
+// (PreviousNames, muster #871), so it is no longer comparable with ==.
+func sameRef(a, b fleet.SessionRef) bool {
+	if a.Machine != b.Machine || a.ID != b.ID || a.Name != b.Name || len(a.PreviousNames) != len(b.PreviousNames) {
+		return false
+	}
+	for i := range a.PreviousNames {
+		if a.PreviousNames[i] != b.PreviousNames[i] {
+			return false
+		}
+	}
+	return true
+}
+
 // recordingModule is a delivery module that touches nothing and remembers
 // what it was asked to deliver.
 type recordingModule struct {
@@ -47,7 +61,7 @@ func TestSendIsRoutedThroughTheDeliveryModule(t *testing.T) {
 	if got.Reason != "from the test module" {
 		t.Fatalf("receipt = %+v, want the module's own receipt verbatim", got)
 	}
-	if len(m.got) != 1 || m.got[0].Text != "hello" || m.got[0].Ref != ref || !m.got[0].Opts.Submit {
+	if len(m.got) != 1 || m.got[0].Text != "hello" || !sameRef(m.got[0].Ref, ref) || !m.got[0].Opts.Submit {
 		t.Fatalf("module got %+v, want one sanitised delivery for %v", m.got, ref)
 	}
 	for _, c := range f.callsSnapshot() {

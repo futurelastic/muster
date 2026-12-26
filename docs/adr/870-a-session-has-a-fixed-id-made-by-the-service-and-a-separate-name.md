@@ -1,9 +1,12 @@
 # 870 — a session has a fixed id made by the service, and a separate name
 
-Status: **accepted, not built** (muster #870, the contract of the epic whose
-build issues are #871–#873). No code exists. Every statement about what the
-service does is a decision to be built; the build issues are named where the
-contract stops and their work begins.
+Status: **accepted, partly built** (muster #870, the contract of the epic whose
+build issues are #871–#873). Muster **#871 has landed**: resolving an address
+through an earlier name, `previousNames` on a session, the `Fleet-Name-Moved`
+header, and the five verbs refused through an old name. The minted id, the
+fixed-id event form and `rename` on every runtime (#872, #873) are still to build;
+every other statement below about what the service does is a decision to be built,
+with the build issues named where the contract stops and their work begins.
 
 ## Context
 
@@ -141,7 +144,9 @@ nothing.
   receipt rather than a session — carries the response header
   `Fleet-Name-Moved: <the current name>`, present **exactly when** the address
   resolved through an old name. Its presence is the signal; the value is the
-  name to use from now on.
+  name to use from now on. The value is the current name **percent-encoded UTF-8**
+  (`url.PathEscape`), so a caller percent-decodes it (or uses it as it stands as
+  the `{id}` path segment).
 
 ### The refusal reason for the verbs that may not act through an old name
 

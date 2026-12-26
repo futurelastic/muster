@@ -110,12 +110,13 @@ func handleTurns(svc *Service) http.HandlerFunc {
 			return
 		}
 
-		d, resolvedRuntime, via, resErr := svc.resolveSessionDriver(r.Context(), req, machine, id, fleet.RuntimeId(query.Get("runtime")), parseDeadline(r))
-		if resErr != nil {
-			writeError(w, resErr)
+		a, ok := svc.address(w, r, actsOnOldName)
+		if !ok {
 			return
 		}
-		setResolutionHeaders(w, resolvedRuntime, via)
+		defer a.Release()
+		d := a.Target.Driver
+		id = a.Target.Ref.ID
 		reader, ok := d.(driver.TurnReader)
 		if !ok {
 			writeError(w, &fleet.Error{
@@ -127,7 +128,7 @@ func handleTurns(svc *Service) http.HandlerFunc {
 		}
 
 		deadline := effectiveDeadline(d.Capabilities().DeadlineMs, parseDeadline(r))
-		ctx, cancel := context.WithTimeout(r.Context(), deadline)
+		ctx, cancel := context.WithTimeout(a.Ctx, deadline)
 		defer cancel()
 
 		page, err := reader.Turns(ctx, req, fleet.SessionRef{Machine: machine, ID: id}, q)
@@ -194,12 +195,13 @@ func handleComposer(svc *Service) http.HandlerFunc {
 			return
 		}
 
-		d, resolvedRuntime, via, resErr := svc.resolveSessionDriver(r.Context(), req, machine, id, fleet.RuntimeId(r.URL.Query().Get("runtime")), parseDeadline(r))
-		if resErr != nil {
-			writeError(w, resErr)
+		a, ok := svc.address(w, r, actsOnOldName)
+		if !ok {
 			return
 		}
-		setResolutionHeaders(w, resolvedRuntime, via)
+		defer a.Release()
+		d := a.Target.Driver
+		id = a.Target.Ref.ID
 		reader, ok := d.(driver.ComposerReader)
 		if !ok {
 			writeError(w, &fleet.Error{
@@ -211,7 +213,7 @@ func handleComposer(svc *Service) http.HandlerFunc {
 		}
 
 		deadline := effectiveDeadline(d.Capabilities().DeadlineMs, parseDeadline(r))
-		ctx, cancel := context.WithTimeout(r.Context(), deadline)
+		ctx, cancel := context.WithTimeout(a.Ctx, deadline)
 		defer cancel()
 
 		out, err := reader.Composer(ctx, req, fleet.SessionRef{Machine: machine, ID: id})

@@ -539,6 +539,7 @@ SessionRef {
   machine       : MachineId
   id            : string        // opaque, made by the service, scoped to (machine, runtime); fixed for the session's life
   name?         : string        // the session's current, human-facing handle; separate from the id
+  previousNames?: [string]      // names this open session held earlier, newest first; absent when there are none
 }
 ```
 
@@ -546,10 +547,9 @@ A session also carries **`previousNames`** — the names this open session held
 earlier, newest first, absent when there are none — so a caller that addressed it
 by a name it used to hold can see the string it used in the answer (api-http.md
 §3). The list is kept durably for the life of the session, across a restart of the
-service (**accepted, not built: #871**). It is stated here and not in the block
-above because the
-block is held to the shape the code has today (`spec_fields_test.go`) and the
-field is built by muster #871–#873; the contract is this paragraph and
+service (muster #871). It is in the block above because the block is held to the
+shape the code has today (`spec_fields_test.go`); it is built by muster #871 and
+the wider contract is
 `docs/adr/870-a-session-has-a-fixed-id-made-by-the-service-and-a-separate-name.md`.
 
 **Accepted, not built (#873).** **The id is made by the service and does not
@@ -2909,7 +2909,7 @@ Four consequences are normative:
   whose id is already fixed (the subprocess runtime) and with **#873** for the
   terminal runtime while the setting is on; **every other session keeps
   `from`/`to`**. **#871 does not change the event.**
-- **Accepted, not built (#871).** **An old name is an address, not an identity.**
+- **An old name is an address, not an identity.**
   The service resolves a
   session-addressed call by id first, then the current name, then an old name,
   and runs every check on the session it found — an old name opens nothing its

@@ -14,6 +14,7 @@ import (
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/drivers/remote"
 	"github.com/futurelastic/muster/internal/sessioncred"
+	"github.com/futurelastic/muster/internal/state"
 )
 
 // muster #637 (per-session credentials), the peer half: a session on this
@@ -64,6 +65,19 @@ func (l *requestLog) first() recordedRequest {
 	return l.seen[0]
 }
 
+// since returns the requests recorded after the first n, so a test can look at
+// only what one call sent.
+func (l *requestLog) since(n int) []recordedRequest {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if n > len(l.seen) {
+		return nil
+	}
+	out := make([]recordedRequest, len(l.seen)-n)
+	copy(out, l.seen[n:])
+	return out
+}
+
 func (l *requestLog) carries(secret string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -76,12 +90,41 @@ func (l *requestLog) carries(secret string) bool {
 	return false
 }
 
+// swapMux is a stable handler whose target can be replaced, so a machine can
+// restart behind a URL that does not change (muster #871's peer restart).
+type swapMux struct {
+	mu sync.Mutex
+	h  http.Handler
+}
+
+func (s *swapMux) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	h := s.h
+	s.mu.Unlock()
+	h.ServeHTTP(w, r)
+}
+
+func (s *swapMux) set(h http.Handler) {
+	s.mu.Lock()
+	s.h = h
+	s.mu.Unlock()
+}
+
 // peerRig is two machines: "one" holds the session and relays, "two" owns the
 // session the message is meant for and records everything it is sent.
 type peerRig struct {
 	oneSrv, twoSrv *httptest.Server
 	store          *sessioncred.Store
 	log            *requestLog
+
+	// "two" is restartable: its state directory survives, its driver is
+	// re-seeded under the present id, and its server URL stays put behind a
+	// swapMux so "one"'s peer driver keeps dialing it.
+	twoDir     string
+	twoStarted time.Time
+	twoGrants  []Grant
+	twoSvc     *Service
+	twoMux     *swapMux
 }
 
 // newPeerRig builds the two machines. twoGrants is what "two" allows "one";
@@ -90,26 +133,23 @@ type peerRig struct {
 func newPeerRig(t *testing.T, twoGrants []Grant, peerOpts ...remote.Option) *peerRig {
 	t.Helper()
 
-	// The peer's own session, seeded directly: it is not what is under test.
-	twoDrv := &fromCapturingDriver{labelDriver: newLabelDriver()}
-	started := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	twoDrv.sessions["s9"] = fleet.Session{
-		SessionRef: fleet.SessionRef{Machine: "two", ID: "s9"},
-		StartedAt:  &started,
-		State:      fleet.ObservedState(fleet.StatusIdle, "peer fixture", nil),
-	}
 	log := &requestLog{}
-	twoSvc := New("two")
-	if err := twoSvc.RegisterLocalDriver("fake", twoDrv); err != nil {
-		t.Fatal(err)
+	r := &peerRig{
+		log:        log,
+		twoDir:     t.TempDir(),
+		twoStarted: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
+		twoGrants:  twoGrants,
+		twoMux:     &swapMux{},
 	}
-	twoMux := buildMux(twoSvc, Config{Principals: []Principal{
-		{Name: "one", Token: "one-token", Grants: twoGrants},
-	}})
-	twoSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		log.record(r)
-		twoMux.ServeHTTP(w, r)
+
+	// The peer's own session, seeded directly: it is not what is under test.
+	r.startTwo(t, "s9")
+
+	twoSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		log.record(req)
+		r.twoMux.ServeHTTP(w, req)
 	}))
+	r.twoSrv = twoSrv
 	t.Cleanup(twoSrv.Close)
 
 	// This machine: it holds the session and relays under its own identity.
@@ -127,7 +167,48 @@ func newPeerRig(t *testing.T, twoGrants []Grant, peerOpts ...remote.Option) *pee
 	oneSrv := httptest.NewServer(oneMux)
 	t.Cleanup(oneSrv.Close)
 
-	return &peerRig{oneSrv: oneSrv, twoSrv: twoSrv, store: store, log: log}
+	r.oneSrv, r.store = oneSrv, store
+	return r
+}
+
+// startTwo (re)builds the owning machine "two" over its state directory, seeding
+// the session under presentID. It is how a restart is made: the history survives
+// in the directory, the driver is re-seeded as a runtime would be re-observed.
+func (r *peerRig) startTwo(t *testing.T, presentID string) {
+	t.Helper()
+	st, err := state.Open(r.twoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	drv := &fromCapturingDriver{labelDriver: newLabelDriver()}
+	started := r.twoStarted
+	drv.sessions[presentID] = fleet.Session{
+		SessionRef: fleet.SessionRef{Machine: "two", ID: presentID},
+		StartedAt:  &started,
+		State:      fleet.ObservedState(fleet.StatusIdle, "peer fixture", nil),
+	}
+	svc, err := NewWithState("two", st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.RegisterLocalDriver("fake", drv); err != nil {
+		t.Fatal(err)
+	}
+	mux := buildMux(svc, Config{Principals: []Principal{
+		{Name: "one", Token: "one-token", Grants: r.twoGrants},
+	}})
+	r.twoSvc = svc
+	r.twoMux.set(mux)
+}
+
+// restartTwo stops "two" and brings it back on the same directory, re-seeding
+// its session under the name it now holds.
+func (r *peerRig) restartTwo(t *testing.T, presentID string) {
+	t.Helper()
+	if err := r.twoSvc.Close(); err != nil {
+		t.Fatal(err)
+	}
+	r.startTwo(t, presentID)
 }
 
 // createAndMint creates a session on "one" and mints the credential a driver

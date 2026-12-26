@@ -43,20 +43,20 @@ func TestProbeHolders_ADriverThatHoldsTheIdButCannotReadItIsTheHolder(t *testing
 	}
 	local := map[fleet.RuntimeId]driver.Driver{"broken": broken}
 
-	holders, inconclusive := svc.probeHolders(context.Background(), fleet.Request{}, local, "ses_a", 0)
+	holders, inconclusive, _ := svc.probeHolders(context.Background(), fleet.Request{}, local, "ses_a", nil, 0)
 	if len(holders) != 1 || len(inconclusive) != 0 {
 		t.Errorf("holders = %v, inconclusive = %v; a driver whose own record holds the id is the holder", holders, inconclusive)
 	}
 
 	// The record is the evidence: a driver that does not hold the id, or cannot say,
 	// is still "could not be asked" (the guardrail #60 shipped).
-	holders, inconclusive = svc.probeHolders(context.Background(), fleet.Request{}, local, "ses_unknown_to_it", 0)
+	holders, inconclusive, _ = svc.probeHolders(context.Background(), fleet.Request{}, local, "ses_unknown_to_it", nil, 0)
 	if len(holders) != 0 {
 		t.Errorf("holders = %v for an id the record does not hold", holders)
 	}
 	_ = inconclusive
 	broken.idDriver.failErr["ses_b"] = fmt.Errorf("driver: connection refused")
-	holders, inconclusive = svc.probeHolders(context.Background(), fleet.Request{}, local, "ses_b", 0)
+	holders, inconclusive, _ = svc.probeHolders(context.Background(), fleet.Request{}, local, "ses_b", nil, 0)
 	if len(holders) != 0 || len(inconclusive) != 1 {
 		t.Errorf("holders = %v, inconclusive = %v; an id that is not in the record stays inconclusive", holders, inconclusive)
 	}

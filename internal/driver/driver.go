@@ -438,6 +438,48 @@ type SessionProber interface {
 	ProbeSession(ctx context.Context, req fleet.Request, ref fleet.SessionRef) bool
 }
 
+// SessionRead is one driver's answer about one address — the id in ref, present
+// or not — plus the live rows among the OTHER ids the caller also asked about
+// (muster #876). It is what lets the service answer a single-session read, and
+// resolve a name, without a listing and a second read.
+//
+// Exactly one of Session and State is set when err is nil:
+//
+//   - Session non-nil: the addressed id is live, and this is its whole row — the
+//     same shape List returns for it, state included, so a caller never has to
+//     follow up.
+//   - Session nil and State non-zero: the runtime once held the id and no longer
+//     does. This is State's own `dead` ending, not a second opinion; a value
+//     that is not `dead` (an id that was never seen, for instance) belongs to the
+//     err path below, never here.
+//
+// err, when non-nil, is the read's own failure: an unreachable runtime, or
+// fleet.ErrNoSuchSession (and its refinements) when the id was never seen. A
+// runtime that could not be read must NOT be reported as absent.
+//
+// Also is the part a single id cannot say. It carries the live rows for the ids
+// passed in also — the names a resolver is testing — so one pass confirms them
+// all. It is filled even when err is ErrNoSuchSession, because the addressed id
+// being unknown says nothing about the others.
+type SessionRead struct {
+	Session *fleet.Session
+	State   fleet.SessionState
+	Also    []fleet.Session
+}
+
+// SessionReader is an OPTIONAL capability: a driver that can answer about one
+// address, present or not, in a pass shaped like a read (muster #876). A driver
+// without it is served by List then State, which costs more passes for the same
+// answer; a service type-asserts for it the same way it does for every other
+// optional capability.
+//
+// also lets the caller ask several ids in the one pass, which is what resolving
+// a name needs: the id the caller typed, plus the ids the service's own name
+// history says hold it. Those rows come back in SessionRead.Also.
+type SessionReader interface {
+	ReadSession(ctx context.Context, req fleet.Request, ref fleet.SessionRef, also []string) (SessionRead, error)
+}
+
 // ClosedLister is an OPTIONAL capability: a driver fronting a PEER that can
 // read that peer's own closed-session records (muster #179). Local
 // drivers never implement it — the records are kept by the service, not by a
