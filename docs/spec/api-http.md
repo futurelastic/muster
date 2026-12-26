@@ -1444,8 +1444,8 @@ answer for it nor are changed by it. It differs in this:
   - **Signing in an address the machine already holds adds a seat to that account**; it renews
     nothing. The seat counts above are present on its rows only.
   - The first account signed in is the default. There is no machine's own sign-in to refuse.
-  - The routes work on Linux while the runtime's row reads `unavailable`, since no session can
-    start on it in this build. On another system, or with a server package that cannot be used,
+  - The routes also work while the runtime's row reads `unavailable` for want of a guard or of a
+    sandbox this machine can enforce. On another system, or with a server package that cannot be used,
     they answer `501 unsupported`, `reason: "runtime-unavailable"`, saying why.
 - **Local only**, as above.
 - **The audit lines.** Each request writes

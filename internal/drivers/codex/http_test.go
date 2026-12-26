@@ -43,7 +43,7 @@ func serve(t *testing.T, cfg Config) *client {
 			return d, nil
 		}})
 	srv := httptest.NewServer(service.NewMux(svc, service.Config{Principals: []service.Principal{
-		{Name: "ops", Token: "tok-ops", Grants: []service.Grant{service.GrantRead, service.GrantCreate, service.GrantCredentials}},
+		{Name: "ops", Token: "tok-ops", Grants: []service.Grant{service.GrantRead, service.GrantCreate, service.GrantSend, service.GrantClose, service.GrantCredentials}},
 	}}))
 	t.Cleanup(func() {
 		srv.Close()
@@ -169,6 +169,7 @@ func (c *client) row() fleet.RuntimeInfo {
 	return fleet.RuntimeInfo{}
 }
 
+// Without a guard the runtime signs accounts in and starts no session.
 func TestRoutes_ACreateIsRefusedAndStartsNothing(t *testing.T) {
 	r := newRig(t)
 	c := serve(t, r.config(quick()))
@@ -188,7 +189,7 @@ func TestRoutes_ACreateIsRefusedAndStartsNothing(t *testing.T) {
 	if a := c.accounts()[0]; *a.SeatsFree != 1 || *a.Sessions != 0 {
 		t.Errorf("a seat was taken: %+v", a)
 	}
-	if row := c.row(); row.Status != fleet.RuntimeUnavailable || !strings.Contains(row.Reason, "#902") {
+	if row := c.row(); row.Status != fleet.RuntimeUnavailable || !strings.Contains(row.Reason, "no guard is configured") {
 		t.Errorf("the row says %s: %s", row.Status, row.Reason)
 	}
 	var list fleet.Collection[fleet.Session]
@@ -208,6 +209,11 @@ func TestRoutes_WhereItCannotRunTheyRefuseWithTheReason(t *testing.T) {
 		c := serve(t, cfg)
 		if row := c.row(); row.Status != fleet.RuntimeUnavailable || !strings.Contains(row.Reason, reason) {
 			t.Errorf("the row says %s: %s", row.Status, row.Reason)
+		}
+		var e fleet.Error
+		c.call("POST", "/v1/machines/testbox/sessions", `{"cwd":"`+t.TempDir()+`","runtime":"codex","sandbox":{}}`, 501, &e)
+		if e.Kind != fleet.ErrorUnsupported || e.Reason != fleet.ReasonRuntimeUnavailable || !strings.Contains(e.Message, reason) {
+			t.Errorf("a create answered %+v", e)
 		}
 		for _, call := range [][2]string{{"POST", "/login"}, {"GET", ""}, {"GET", "/login/x"}} {
 			var e fleet.Error

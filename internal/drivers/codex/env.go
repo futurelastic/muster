@@ -1,0 +1,134 @@
+package codex
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+
+	fleet "github.com/futurelastic/muster"
+	"github.com/futurelastic/muster/internal/driver"
+	"github.com/futurelastic/muster/internal/keeper"
+	"github.com/futurelastic/muster/internal/sessionenv"
+)
+
+// The environment of a server (ADR 901 § 8) is built, never inherited, so no
+// credential of the service and no setting of a person's own Codex reaches it.
+
+func systemPath() string {
+	path := "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+	if runtime.GOOS == "darwin" {
+		path = "/opt/homebrew/bin:" + path
+	}
+	return path
+}
+
+// seatEnv is what every server on the seat at dir gets.
+func seatEnv(dir string) map[string]string {
+	env := map[string]string{
+		"PATH":       systemPath(),
+		"HOME":       filepath.Join(dir, homeName),
+		"CODEX_HOME": filepath.Join(dir, codexName),
+		"TMPDIR":     filepath.Join(dir, tmpName),
+	}
+	if lang := os.Getenv("LANG"); lang != "" {
+		env["LANG"] = lang
+	}
+	return env
+}
+
+func envList(env map[string]string) []string {
+	out := make([]string, 0, len(env))
+	for k, v := range env {
+		out = append(out, k+"="+v)
+	}
+	slices.Sort(out)
+	return out
+}
+
+// reservedNames are the variables a session may not be given. HOME, CODEX_HOME and
+// TMPDIR are the seat's. The rest a shell or the loader reads before it runs anything,
+// the guard's hook included.
+var reservedNames = []string{"HOME", "CODEX_HOME", "TMPDIR", "SHELL", "ENV", "BASH_ENV", "ZDOTDIR"}
+
+// reservedPrefixes: Codex's own settings, the provider's keys and addresses (this
+// runtime runs on a ChatGPT plan), and the loader's.
+var reservedPrefixes = []string{"CODEX_", "OPENAI_", "LD_", "DYLD_"}
+
+func reserved(name string) bool {
+	return slices.Contains(reservedNames, name) ||
+		slices.ContainsFunc(reservedPrefixes, func(p string) bool { return strings.HasPrefix(name, p) })
+}
+
+// ReservedEnv implements driver.ReservedEnvReporter.
+func (d *Driver) ReservedEnv() []string { return slices.Clone(reservedNames) }
+
+var _ driver.ReservedEnvReporter = (*Driver)(nil)
+
+// callerEnv is what the create and this machine add to a session's environment, or
+// why the create is refused. A machine entry for a reserved name is left out: it was
+// declared for other runtimes.
+func (d *Driver) callerEnv(spec fleet.SessionSpec) (map[string]string, error) {
+	if err := sessionenv.CheckEnv(spec.Env); err != nil {
+		return nil, d.refuse(fleet.ErrorInvalid, "%s", err.Error())
+	}
+	for name := range spec.Env {
+		if reserved(name) {
+			return nil, d.refuse(fleet.ErrorInvalid, "env: %s is reserved on the codex runtime, which sets it itself or keeps it from its sessions", name)
+		}
+	}
+	env, notices, err := sessionenv.ProvisionReport(d.sessionEnv, spec, d.machine, DefaultRuntime, "", reserved)
+	if err != nil {
+		if _, ok := err.(*fleet.Error); ok {
+			return nil, err
+		}
+		return nil, d.refuse(fleet.ErrorInvalid, "%s", strings.TrimPrefix(err.Error(), "create: "))
+	}
+	for _, n := range notices {
+		d.logf("codex: %s", n.String())
+	}
+	return env, nil
+}
+
+// What a journal shows in place of the account's address and the person's id. Neither
+// can be the name of a variable, so no caller's value is ever shown as one.
+const (
+	accountMask = "account-address"
+	userMask    = "account-user"
+)
+
+// masks are the values a session's journal may not hold: what was put into its
+// environment, and who its account is (ADR 901 § 7). A value that is spelled another
+// way inside JSON is given both ways.
+func masks(env map[string]string, a accountRecord) []keeper.Mask {
+	var out []keeper.Mask
+	add := func(name, value string) {
+		if value == "" {
+			return
+		}
+		out = append(out, keeper.Mask{Name: name, Value: value})
+		if raw, err := json.Marshal(value); err == nil && string(raw[1:len(raw)-1]) != value {
+			out = append(out, keeper.Mask{Name: name, Value: string(raw[1 : len(raw)-1])})
+		}
+	}
+	add(accountMask, a.Address)
+	add(userMask, a.UserID)
+	names := make([]string, 0, len(env))
+	for name := range env {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	for _, name := range names {
+		add(name, env[name])
+	}
+	return out
+}
+
+// isAccount reports whether the address a session's server gave is a's. It is read
+// from the journal, where the registered address itself is masked.
+func isAccount(doc *registerDoc, id, address string) bool {
+	return address == fmt.Sprintf("[secret:%s]", accountMask) || (address != "" && doc.digest(address) == id)
+}

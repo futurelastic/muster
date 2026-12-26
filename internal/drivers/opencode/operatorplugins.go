@@ -271,75 +271,9 @@ func readPluginFile(path string) ([]byte, error) {
 	return data, nil
 }
 
-// pathsThrough lists path as written, every symbolic link it goes through (a
-// directory on the way as much as the file), and where it ends up. Whoever can
-// write at any of them can change what the path reads.
-func pathsThrough(path string) []string {
-	out := []string{filepath.Clean(path)}
-	split := func(p string) (string, []string) {
-		root := filepath.VolumeName(p) + string(filepath.Separator)
-		rest := strings.TrimPrefix(filepath.Clean(p), root)
-		if rest == "" {
-			return root, nil
-		}
-		return root, strings.Split(rest, string(filepath.Separator))
-	}
-	at, rest := split(path)
-	for hops := 0; len(rest) > 0 && hops < 40; {
-		next := filepath.Join(at, rest[0])
-		rest = rest[1:]
-		info, err := os.Lstat(next)
-		if err != nil {
-			break
-		}
-		if info.Mode()&os.ModeSymlink == 0 {
-			at = next
-			continue
-		}
-		hops++
-		out = append(out, next)
-		target, err := os.Readlink(next)
-		if err != nil {
-			break
-		}
-		if !filepath.IsAbs(target) {
-			target = filepath.Join(at, target)
-		}
-		target = filepath.Join(append([]string{target}, rest...)...)
-		out = append(out, target)
-		at, rest = split(target)
-	}
-	return append(out, sandbox.ResolvePath(path))
-}
-
-// writableThrough reports whether any of the paths is one of the roots or lies in
-// one. Roots are compared as written and resolved, and by the directory itself
-// too, so a file system that ignores case does not hide a match.
-func writableThrough(paths, roots []string) bool {
-	for _, root := range roots {
-		if root == "" {
-			continue
-		}
-		info, statErr := os.Stat(root)
-		for _, p := range paths {
-			if sandbox.CoversOrIs(filepath.Clean(root), p) || sandbox.CoversOrIs(sandbox.ResolvePath(root), p) {
-				return true
-			}
-			if statErr != nil {
-				continue
-			}
-			for at := p; ; at = filepath.Dir(at) {
-				if here, err := os.Stat(at); err == nil && os.SameFile(info, here) {
-					return true
-				}
-				if at == filepath.Dir(at) {
-					break
-				}
-			}
-		}
-	}
-	return false
-}
+// pathsThrough and writableThrough are the shared package's (muster #902).
+func pathsThrough(path string) []string          { return sandbox.PathsThrough(path) }
+func writableThrough(paths, roots []string) bool { return sandbox.CoversAny(roots, paths) }
 
 // pluginCheck is what a started server is asked about before the session is
 // answered: each named plugin's receipt, carrying this start's nonce.
