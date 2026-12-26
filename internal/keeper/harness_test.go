@@ -19,6 +19,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/futurelastic/muster/internal/filelock"
 )
 
 // Services, keepers and agents in these tests are real processes: the test
@@ -45,7 +47,17 @@ const offers99 = "-offers-99"
 // processes below it is empty, as where /proc does not show them.
 const seesNothing = "-sees-nothing"
 
+// losesFolder at the end of the executable's name makes a keeper whose directory is
+// removed between the opening of its lock file and the locking.
+const losesFolder = "-loses-folder"
+
 func TestMain(m *testing.M) {
+	if strings.HasSuffix(os.Args[0], losesFolder) {
+		acquire = func(path string) (*filelock.Guard, error) {
+			g, err := filelock.Acquire(path)
+			return g, errors.Join(err, os.RemoveAll(filepath.Dir(path)))
+		}
+	}
 	if strings.HasSuffix(os.Args[0], offers99) {
 		protocols = []int{99}
 	}
@@ -84,6 +96,9 @@ func TestMain(m *testing.M) {
 //	scatters  starts a process that is out of every group of the agent's, with a
 //	          child that is too, and exits 3 once the file GATE exists
 //	detached  is that process
+//
+// With HEADLESS set, stubborn and detached end their main thread and go on in others.
+//
 //	touch     makes the file TOUCH and exits
 func agentMain() int {
 	mode := os.Getenv("AGENT")
@@ -93,7 +108,7 @@ func agentMain() int {
 		if p := os.Getenv("PIDFILE"); p != "" {
 			_ = os.WriteFile(p, []byte(strconv.Itoa(os.Getpid())), 0o600)
 		}
-		time.Sleep(time.Hour)
+		stay()
 		return 0
 	case "leaves":
 		exe, _ := os.Executable()
@@ -110,10 +125,10 @@ func agentMain() int {
 		c.Dir = "/"
 		c.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 		first := os.Getenv("PIDFILE")
-		c.Env = []string{"AGENT=detached", "PIDFILE=" + first + ".child"}
+		c.Env = []string{"AGENT=detached", "PIDFILE=" + first + ".child", "HEADLESS=" + os.Getenv("HEADLESS")}
 		if mode == "detached" {
 			signal.Ignore(syscall.SIGTERM)
-			c.Env = []string{"AGENT=stubborn", "PIDFILE=" + first}
+			c.Env = []string{"AGENT=stubborn", "PIDFILE=" + first, "HEADLESS=" + os.Getenv("HEADLESS")}
 			first = first[:len(first)-len(".child")]
 		}
 		if err := c.Start(); err != nil {
@@ -122,7 +137,7 @@ func agentMain() int {
 		if mode == "detached" {
 			waitFor(func() bool { b, _ := os.ReadFile(first + ".child"); return len(b) > 0 })
 			_ = os.WriteFile(first, []byte(strconv.Itoa(os.Getpid())), 0o600)
-			time.Sleep(time.Hour)
+			stay()
 		}
 		waitFor(func() bool { return exists(os.Getenv("GATE")) })
 		return 3
@@ -180,6 +195,17 @@ func agentMain() int {
 		}
 		say(line)
 	}
+}
+
+// endMainThread ends the main thread and nothing else, where a test sets it.
+var endMainThread = func() {}
+
+// stay keeps an agent running until it is killed.
+func stay() {
+	if os.Getenv("HEADLESS") == "1" {
+		endMainThread()
+	}
+	time.Sleep(time.Hour)
 }
 
 func exists(p string) bool { _, err := os.Stat(p); return err == nil }

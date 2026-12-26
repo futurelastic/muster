@@ -122,7 +122,7 @@ type Config struct {
 	// SessionEnv is what this machine gives its sessions (muster #94).
 	SessionEnv []sessionenv.Entry
 	// ServiceFiles are the service's own: its configuration file and its binary. No
-	// create may grant a folder they are reached through.
+	// create may grant a folder they are reached through, or have one read as its context.
 	ServiceFiles []string
 	// Slice places a session outside the service's own control group; nil does not.
 	Slice *sessionslice.Launcher

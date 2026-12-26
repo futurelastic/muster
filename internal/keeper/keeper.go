@@ -90,6 +90,8 @@ type StartSpec struct {
 	Mask   []Mask   `json:"mask"`
 	Config Config   `json:"config"`
 	Reap   bool     `json:"reap,omitempty"`
+	// Settles is a keeper End starts for the agent of an earlier one.
+	Settles bool `json:"settles,omitempty"`
 }
 
 // answer is the one line the keeper writes on standard output: ready, or a
@@ -212,6 +214,9 @@ type pending struct {
 	mask []Mask
 }
 
+// acquire is filelock.Acquire; a test has the folder go while it runs.
+var acquire = filelock.Acquire
+
 // newKeeper takes the lock, settles an earlier agent, opens the journal, listens,
 // and starts the agent.
 func newKeeper(spec StartSpec) (_ *keeper, ref *refusal) {
@@ -227,15 +232,24 @@ func newKeeper(spec StartSpec) (_ *keeper, ref *refusal) {
 	if err := os.Chdir("/"); err != nil {
 		return nil, refuse(codeStart, err)
 	}
-	if err := os.MkdirAll(spec.Dir, 0o700); err != nil {
-		return nil, refuse(codeStart, err)
+	// A keeper can come to run long after it was started, when the service that started
+	// it has gone and the next one has judged the folder and removed it. So where that is
+	// done, the folder is the caller's to make, and one that is gone starts nothing.
+	if !spec.Reap && !spec.Settles {
+		if err := os.MkdirAll(spec.Dir, 0o700); err != nil {
+			return nil, refuse(codeStart, err)
+		}
 	}
-	lock, err := filelock.Acquire(filepath.Join(spec.Dir, LockName))
+	lock, err := acquire(filepath.Join(spec.Dir, LockName))
 	if errors.Is(err, filelock.ErrHeld) {
 		return nil, refuse(codeHeld, err)
 	}
 	if err != nil {
 		return nil, refuse(codeStart, err)
+	}
+	if there, err := lock.InPlace(); err != nil || !there {
+		_ = lock.Release()
+		return nil, refuse(codeStart, errors.Join(errors.New("the keeper's directory was removed"), err))
 	}
 	k := &keeper{
 		dir: spec.Dir, socket: spec.Socket, cfg: cfg, lock: lock,

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -21,7 +22,8 @@ import (
 // environment, or is where it works or has a file open; and so is what it started.
 // Confined means that it can gain no privilege and runs under a system call filter:
 // every process of a session is, for good, and a person's own shell that looks into a
-// seat is not.
+// seat is not. A process whose main thread has ended reads as ended, and shows none of
+// those, while its other threads run: it is asked through them.
 //
 // What is not found: a process that gave up its environment and touches nothing in the
 // seat, and one whose /proc entries cannot be read.
@@ -38,7 +40,9 @@ type proc struct {
 
 type procStat struct {
 	proc
-	ppid  int
+	ppid int
+	// state is the main thread's alone. Others can run on after it has ended, so it says
+	// nothing of the process.
 	state string
 }
 
@@ -56,13 +60,14 @@ func readStat(pid int) (procStat, bool) {
 	return procStat{proc: proc{pid, fields[19]}, ppid: ppid, state: fields[0]}, true
 }
 
-// runs reports whether p is still that process and has not ended.
+// runs reports whether p is still that process. One that has ended counts until its
+// parent has collected it: no signal does it harm.
 func (p proc) runs() bool {
 	now, ok := readStat(p.pid)
-	return ok && now.start == p.start && now.state != "Z" && now.state != "X"
+	return ok && now.start == p.start
 }
 
-// processes is this user's running processes.
+// processes is this user's processes, whatever their state (runs).
 func processes() (map[int]procStat, error) {
 	entries, err := os.ReadDir("/proc")
 	if err != nil {
@@ -81,7 +86,7 @@ func processes() (map[int]procStat, error) {
 		if st, ok := fi.Sys().(*syscall.Stat_t); !ok || int(st.Uid) != os.Getuid() {
 			continue
 		}
-		if s, ok := readStat(pid); ok && s.state != "Z" && s.state != "X" {
+		if s, ok := readStat(pid); ok {
 			out[pid] = s
 		}
 	}
@@ -157,6 +162,19 @@ func stopLeftovers(dir string) (left int, err error) {
 // usesSeat reports whether the process is a confined one that the seat's path names.
 func usesSeat(pid int, dir string) bool {
 	base := filepath.Join("/proc", strconv.Itoa(pid))
+	if entryNames(base, dir) {
+		return true
+	}
+	// Asked after its entry was read: the main thread can have ended meanwhile.
+	if now, ok := readStat(pid); !ok || now.state != "Z" {
+		return false
+	}
+	threads, _ := os.ReadDir(filepath.Join(base, "task"))
+	return slices.ContainsFunc(threads, func(t os.DirEntry) bool { return entryNames(filepath.Join(base, "task", t.Name()), dir) })
+}
+
+// entryNames is usesSeat for one entry of /proc, a process's or a thread's.
+func entryNames(base, dir string) bool {
 	status, err := os.ReadFile(filepath.Join(base, "status"))
 	if err != nil || !bytes.Contains(status, []byte("\nNoNewPrivs:\t1\n")) || !bytes.Contains(status, []byte("\nSeccomp:\t2\n")) {
 		return false

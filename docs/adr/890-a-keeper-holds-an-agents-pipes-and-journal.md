@@ -206,7 +206,10 @@ attaches.
 | it cannot be told: `run.json` does not parse, or a start time is missing or cannot be read | refuse `agent-not-gone` |
 
 - A process that has ended and was not collected yet counts as gone everywhere
-  here: it runs nothing. The group is asked with SIGTERM, given 5 s, then killed.
+  here: it runs nothing. **On Linux its state alone does not say that** (muster #925): a
+  process whose main thread has ended reads `Z` while its other threads run, so it is gone
+  only when no second thread is counted. The group is asked with SIGTERM, given 5 s, then
+  killed.
 - **Boot id:** Linux `/proc/sys/kernel/random/boot_id`; macOS
   `kern.bootsessionuuid` (`syscall.Sysctl`), not the boot time, which moves when
   the clock is corrected. **Start time:** Linux `/proc/<pid>/stat` field 22;
@@ -220,7 +223,8 @@ attaches.
   agent starts (`PR_SET_CHILD_SUBREAPER`) and collects every child. When the agent has
   ended, by itself or by a stop, the keeper ends the rest before it records the exit:
   SIGTERM for up to 2 s, then SIGKILL for up to 3 s, each process by its own id and only
-  while its start time matches. **The proof is the kernel's answer that no child is
+  while its start time matches, whatever its state: to signal one that has ended is
+  harmless. **The proof is the kernel's answer that no child is
   left**; the process list only says whom to signal.
 - `tree` in `run.json` is that proof. `clear`: nothing that was started in this directory
   in this boot still runs. It is there before an agent exists, is taken out when one is
@@ -233,6 +237,17 @@ attaches.
   start something).
 - `End` starts a short keeper to settle an agent whose keeper died. That one is no reaper
   and never writes `clear`. It is not started where `Cleared` is already true.
+- **A keeper that starts late** (muster #925). A free lock does not say that none is on its
+  way: the service that started one can end before it takes the lock, and the next service
+  then finds a directory where nothing ran. So a keeper that reaps, and the one `End`
+  starts, **does not make its own directory**: if it is gone, the keeper refuses
+  `start-failed` and starts no agent. `keeper.Hold(dir)` is `End` that comes back with the
+  lock taken; the driver judges the directory, and `Retire` then takes its name away in one
+  step (a rename to `<dir>.ended`, which the driver removes). A late keeper finds the lock
+  held or no directory. One that opened the lock file before that and locked it after sees
+  that the file has lost its name, and refuses too. Rejected: removing the directory under
+  the lock, file by file: once the lock file has gone and the directory has not, a late
+  keeper makes a new one and locks that.
 - `keeper.Stop(dir)` uses `stop` when it can attach. With no common version, no
   socket, or no effect it signals the keeper, only if boot, pid **and** start time
   match `run.json`. It returns nil once the lock is free, and an error if that does

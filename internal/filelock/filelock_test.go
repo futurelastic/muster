@@ -2,6 +2,7 @@ package filelock
 
 import (
 	"errors"
+	"os"
 	"path/filepath"
 	"testing"
 )
@@ -33,8 +34,42 @@ func TestAcquire(t *testing.T) {
 	if _, err := Acquire(filepath.Join(t.TempDir(), "missing", "x.lock")); err == nil || errors.Is(err, ErrHeld) {
 		t.Fatalf("a folder that is not there = %v, want an error that is not ErrHeld", err)
 	}
+	if there, err := second.InPlace(); err == nil || there {
+		t.Errorf("a released lock is in place: %v, %v", there, err)
+	}
 	var none *Guard
 	if none.Release() != nil || none.Path() != "" {
 		t.Error("a nil Guard is not safe")
+	}
+}
+
+// TestInPlace: a lock on a file whose name is gone, or is another file's by now, says so.
+func TestInPlace(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "d")
+	path := filepath.Join(dir, "x.lock")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	g, err := Acquire(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g.Release()
+	if there, err := g.InPlace(); err != nil || !there {
+		t.Errorf("a lock just taken: %v, %v", there, err)
+	}
+	if err := os.Rename(path, path+".old"); err != nil {
+		t.Skip("this system does not move a file that is open: ", err)
+	}
+	if there, err := g.InPlace(); err != nil || there {
+		t.Errorf("with its name gone: %v, %v", there, err)
+	}
+	other, err := Acquire(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Release()
+	if there, err := g.InPlace(); err != nil || there {
+		t.Errorf("with its name another file's: %v, %v", there, err)
 	}
 }

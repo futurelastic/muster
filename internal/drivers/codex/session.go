@@ -227,17 +227,19 @@ func (d *Driver) readContext(ref fleet.AbsolutePath) (string, error) {
 	if !filepath.IsAbs(string(ref)) {
 		return "", d.refuse(fleet.ErrorInvalid, "contextRef must be absolute, got %q", string(ref))
 	}
-	fi, err := os.Stat(string(ref)) // before the open, which waits on a pipe
-	if err == nil && !fi.Mode().IsRegular() {
-		return "", d.refuse(fleet.ErrorInvalid, "contextRef %q is not a regular file", string(ref))
-	}
+	// Opened without waiting, and judged by what was opened: the name can lead to a pipe
+	// or to another file a moment later.
+	f, err := os.OpenFile(string(ref), os.O_RDONLY|openNoWait, 0)
 	var raw []byte
 	if err == nil {
-		var f *os.File
-		if f, err = os.Open(string(ref)); err == nil {
-			defer f.Close()
-			if d.inState(f, string(ref)) {
-				return "", d.refuse(fleet.ErrorInvalid, "contextRef %q is in this service's state directory, or was moved while it was read", string(ref))
+		defer f.Close()
+		var fi os.FileInfo
+		if fi, err = f.Stat(); err == nil {
+			if !fi.Mode().IsRegular() {
+				return "", d.refuse(fleet.ErrorInvalid, "contextRef %q is not a regular file", string(ref))
+			}
+			if why := d.notForContext(fi, string(ref)); why != "" {
+				return "", d.refuse(fleet.ErrorInvalid, "contextRef %q %s", string(ref), why)
 			}
 			raw, err = io.ReadAll(io.LimitReader(f, contextMaxBytes+1))
 		}
@@ -253,17 +255,32 @@ func (d *Driver) readContext(ref fleet.AbsolutePath) (string, error) {
 	return string(raw), nil
 }
 
-// inState reports whether the open file, reached by name, cannot be shown to lie
-// outside the state directory. It is about the file that was opened: a name that leads
-// to another one by now, through a link that was changed, is no answer about this one.
-func (d *Driver) inState(f *os.File, name string) bool {
+// notForContext says why the open file, reached by name, may not be read for a session:
+// it cannot be shown to lie outside the state directory and to be none of the service's
+// own files. It is about the file that was opened: a name that leads to another one by
+// now, through a link that was changed, is no answer about this one.
+func (d *Driver) notForContext(opened os.FileInfo, name string) string {
+	const inState = "is in this service's state directory, or was moved while it was read"
 	real, err := filepath.EvalSymlinks(name)
 	if err != nil {
-		return true
+		return inState
 	}
-	opened, errOpened := f.Stat()
-	there, errThere := os.Stat(real)
-	return errOpened != nil || errThere != nil || !os.SameFile(opened, there) || sandbox.CoversAny([]string{d.stateDir}, []string{real})
+	there, err := os.Stat(real)
+	if err != nil || !os.SameFile(opened, there) || sandbox.CoversAny([]string{d.stateDir}, []string{real}) {
+		return inState
+	}
+	for _, file := range d.service {
+		// By the file, which a link of either kind leads to, and by the place, where
+		// another file can have been put since the open.
+		own, err := os.Stat(file)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return "cannot be told from this service's own configuration or binary"
+		}
+		if (err == nil && os.SameFile(opened, own)) || slices.Contains(sandbox.PathsThrough(file), real) {
+			return "is this service's own configuration or binary"
+		}
+	}
+	return ""
 }
 
 func (d *Driver) create(ctx context.Context, spec fleet.SessionSpec) (*session, error) {
@@ -580,11 +597,17 @@ func (d *Driver) tearDownBy(end *ender, lost bool) (note string, err error) {
 		}
 		return "", err
 	}
-	if err := end.try(func() error {
-		return keeper.End(keeperDir, keeper.SocketPath(d.stateDir, keeperDir), sandbox.Launcher())
+	// Held from here until the folder is gone: a keeper that an earlier run of the service
+	// started can still be on its way, and must not start a server on a seat that was
+	// given on.
+	var held *keeper.Held
+	if err := end.try(func() (err error) {
+		held, err = keeper.Hold(keeperDir, keeper.SocketPath(d.stateDir, keeperDir), sandbox.Launcher())
+		return err
 	}); err != nil {
 		return fail(err)
 	}
+	defer held.Release()
 	// Nothing of the session closes these again, unless its keeper died before it.
 	repairModes(d.stateDir, key)
 	if seat != "" {
@@ -605,6 +628,9 @@ func (d *Driver) tearDownBy(end *ender, lost bool) (note string, err error) {
 			note = "the session is closed; its signed-in home is kept back until this machine starts again, because something the session started may still run there"
 			d.stopWhatIsFound(seat)
 		}
+	}
+	if err := end.try(held.Retire); err != nil {
+		return fail(err)
 	}
 	if err := d.removeAll(dir); err != nil {
 		return fail(err)

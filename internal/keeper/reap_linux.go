@@ -106,14 +106,15 @@ func (r *reaper) clear() bool {
 
 // signalMember signals the process only if it is still the one that was listed. The
 // handle is taken before the start time is compared, so an id that is given away in
-// between is not signalled.
+// between is not signalled. Its state is not looked at: a process whose main thread has
+// ended reads as ended while others run, and one that did end takes a signal for nothing.
 func signalMember(m member, sig syscall.Signal) bool {
 	p, err := os.FindProcess(m.pid)
 	if err != nil {
 		return false
 	}
 	defer p.Release()
-	if same, err := sameProcess(m.pid, m.started); err != nil || !same {
+	if st, err := readStat(m.pid); err != nil || st.started != m.started {
 		return false
 	}
 	return p.Signal(sig) == nil
@@ -122,7 +123,7 @@ func signalMember(m member, sig syscall.Signal) bool {
 // listTree is descendants; a test replaces it by one that sees nothing.
 var listTree = descendants
 
-// descendants lists the running processes below this one.
+// descendants lists the processes below this one, whatever their state (signalMember).
 func descendants() ([]member, error) {
 	ents, err := os.ReadDir("/proc")
 	if err != nil {
@@ -139,9 +140,6 @@ func descendants() ([]member, error) {
 	self := os.Getpid()
 	var found []member
 	for pid, st := range all {
-		if st.ended() {
-			continue
-		}
 		seen := map[int]bool{pid: true}
 		for at := st.ppid; at > 1 && !seen[at]; at = all[at].ppid {
 			if at == self {
