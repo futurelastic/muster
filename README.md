@@ -15,6 +15,10 @@ instruction, answer the permission dialog one is stuck on. Peer instances
 federate, so a session on the machine in the other room is one call away and
 looks exactly like a local one.
 
+The goal is any agent engine behind that one API. **Claude Code** and
+**opencode** run today; **Codex** and **DeepSeek Harness** are work in
+progress (WIP) — see [Engines](#engines).
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/img/muster-architecture-dark.svg">
   <img src="docs/img/muster-architecture-light.svg" alt="How the parts of muster fit together, and how one message travels through them and comes back as an event" width="100%">
@@ -34,8 +38,8 @@ One `muster` process runs per machine. Reading the figure from the top:
 | **Callers** | A client with a bearer token or a signing key, a session acting as itself through the messaging tool, or a peer `muster` with a signed request | — |
 | **Front door** | The `/v1` HTTP API. Every route is authenticated; a principal holds grants per verb; the text of every input is recorded before the driver is called | `internal/service` |
 | **Service core** | Session create policy, labels and closed-session records · input, with a queue that holds text a session cannot take yet · the event hub · paced relaunch and automatic close · the registry of drivers by runtime and by machine | `internal/service` |
-| **Drivers** | One interface, eleven methods. A terminal driver, a subprocess driver, and a remote driver that turns a peer into one more runtime | `internal/driver`, `internal/drivers/*` |
-| **What a driver runs** | Its own `tmux` server with one pane per session · one agent server process per session · a peer's public API | outside the process |
+| **Drivers** | One interface, eleven methods. A terminal driver (Claude Code), a subprocess driver (opencode), and a remote driver that turns a peer into one more runtime | `internal/driver`, `internal/drivers/*` |
+| **What a driver runs** | Its own `tmux` server with one Claude Code pane per session · one opencode server process per session · a peer's public API | outside the process |
 | **Kept on the machine** | A state directory with one atomic file per concern, the configuration, and one provider sign-in that only the service renews | `internal/state`, `internal/grant` |
 
 **The path of one message.** A client posts text to a session. The service
@@ -67,9 +71,9 @@ comparable projects, and what that split buys: [`docs/positioning.md`](docs/posi
 Three properties fall out of that one decision:
 
 - **Runtime independence.** A driver is an interface, not a hardcoded
-  subprocess. Three exist today: a terminal multiplexer driving an interactive
-  agent CLI, a third-party agent spawned as a subprocess and spoken to over
-  HTTP, and a peer service on another machine.
+  subprocess. Three exist today: a terminal multiplexer driving Claude Code,
+  opencode spawned as a subprocess and spoken to over HTTP, and a peer service
+  on another machine.
 - **Machine-to-machine is free.** A remote peer is *just another driver*. There
   was no separate federation feature to build.
 - **Churn is contained.** When a runtime changes underneath you, the damage
@@ -149,7 +153,7 @@ survey behind "rare" is [`docs/positioning.md`](docs/positioning.md).
 | Area | What you get |
 |---|---|
 | Sessions | Create (idempotent), list across machines, read state, rename, label, close; a record of every closed session, kept 14 days by default |
-| Input | Send with a receipt, a hold queue per session, discard and interrupt, raw keys for a screen nothing classifies |
+| Input | Send with a receipt, a hold queue per session, a message that waits for the session's next turn, discard and interrupt, raw keys for a screen nothing classifies |
 | Dialogs | The question, its options and a nonce in the session's state; answer by index |
 | Events | Server-sent events with a cursor, an epoch, retention and an announced resync; a long-poll watch for the list |
 | Records | A session's turns and its full record, read through the API |
@@ -157,7 +161,20 @@ survey behind "rare" is [`docs/positioning.md`](docs/positioning.md).
 | Credentials | Link an API key or a provider sign-in for the subprocess runtime, through the API; a machine-declared session environment |
 | Safety | A sandbox around the agent (macOS and Linux), a create policy the operator sets, folder-trust answers limited to configured roots |
 | Federation | Peers by address or by an owner-signed machine list; requests between machines signed with a per-machine key |
-| Operations | `GET /v1/metrics` (JSON or Prometheus text), `muster doctor`, `muster compat`, a per-user service unit |
+| Operations | `GET /v1/openapi.json` (every route of the running build), `GET /v1/metrics` (JSON or Prometheus text), `muster doctor`, `muster compat`, a per-user service unit |
+
+## Engines
+
+| Engine | Driver | State |
+|---|---|---|
+| Claude Code | Terminal (`tmux`) | supported |
+| opencode 1.19.6 and 2.6.6 | Subprocess | supported; `auto` permission mode on 1.x only |
+| Codex | A driver of its own | **WIP**: tested, driver not built yet ([#804](https://github.com/futurelastic/muster/issues/804)) |
+| DeepSeek Harness | A general Agent Client Protocol driver ([ADR 805](docs/adr/805-one-runtime-for-agents-that-speak-the-agent-client-protocol.md)) | **WIP**: designed and tested, driver not built yet ([#817](https://github.com/futurelastic/muster/issues/817)) |
+
+You install each engine yourself, and its vendor's terms apply to the account or
+API key you give it. Product names belong to their owners. This project is not
+affiliated with, or endorsed by, any of them.
 
 ## Platforms
 
@@ -247,6 +264,7 @@ across the hop) is [`docs/driving-a-machine.md`](docs/driving-a-machine.md).
 | `muster service install \| status \| restore \| uninstall` | A per-user service unit: launchd on macOS, `systemd --user` on Linux |
 | `muster doctor` | A read-only check of an installation; exits 1 on any failing row |
 | `muster principal add \| list \| grant \| revoke` | Enrol a client and change its grants; a running service picks the change up |
+| `muster human-proof trust \| untrust \| list` | The key lists whose signed proofs that a person asked are believed |
 | `muster key init \| show \| rotate` | This machine's key for signed requests to peers |
 | `muster machine-list …` | The owner-signed list of machines, peers and grants |
 | `muster grant login \| import \| status \| logout` | One provider sign-in per machine, for the subprocess runtime |
@@ -275,7 +293,7 @@ Which of these you are building decides where to start in
 | `cmd/muster/` | The `muster` binary — the commands above |
 | `internal/service/` | The HTTP API, authentication, the hold queue, the event hub, relaunch, federation routing |
 | `internal/driver/` | The driver interface and what a driver may declare about itself |
-| `internal/drivers/` | `tmux` (terminal), `opencode` (subprocess), `remote` (a peer), `stub` (tests) |
+| `internal/drivers/` | `tmux` (terminal, Claude Code), `opencode` (subprocess), `remote` (a peer), `stub` (tests) |
 | `internal/…` | What the drivers and the service share: state store, sandbox, session environment and credentials, provider sign-in, peer keys, the machine list, delivery modules, compat checks |
 | `e2e/live/` | An end-to-end suite run by hand against a real fleet |
 | `clients/` | A reference shell client — [`clients/README.md`](clients/README.md) |
@@ -325,8 +343,8 @@ recognise the next instance.
 Done, in order, each one having changed the specification rather than merely
 implemented it:
 
-- ✅ **A first working driver** — a terminal multiplexer running an interactive
-  agent CLI. It amended four sections of the spec and found one defect the spec
+- ✅ **A first working driver** — a terminal multiplexer running Claude Code.
+  It amended four sections of the spec and found one defect the spec
   cannot fix on its own.
 - ✅ **Event subscription** — served as SSE with cursors, epoch, retention and
   announced resync. No polling anywhere.
@@ -334,8 +352,8 @@ implemented it:
   needed a special case.
 - ✅ **Answering, not just observing** — enumerated options, a nonce, and
   verification that the prompt actually cleared.
-- ✅ **A second *local* driver** — a third-party agent spawned as a subprocess,
-  the first able to declare `observesState: true`.
+- ✅ **A second *local* driver** — opencode spawned as a subprocess, the
+  first able to declare `observesState: true`.
 - ✅ **State that survives a restart** — idempotency keys, event epoch and
   cursor, and driver session records persisted atomically.
 - ✅ **A supervisor as a client** — a supervisor now talks to this service
@@ -363,13 +381,15 @@ implemented it:
 
 Next:
 
-- ⬜ **Every session can message as itself** — the messaging tool and the
-  per-session credential exist; giving them to every session on every runtime
-  and sandbox mode, with a limit on how often sessions can wake each other, is
-  in progress (#636).
-- ⬜ **The subprocess runtime at parity with the terminal one** — postures,
-  effort, compat checks, and the runtime's 2.x line as the supported one
-  (#654, #666).
+- ⬜ **Every session can message as itself** — opencode sessions start with the
+  messaging tool, and how often sessions can wake each other is limited. Still
+  open: the same for every Claude Code session, and telling a session that asked
+  when the other one stops without replying (#636).
+- ⬜ **opencode at parity with Claude Code** — the 2.x line is supported beside
+  1.x. Still open there: the `auto` permission mode, and proof on macOS that no
+  tool server outlives its session (#654, #666).
+- ⬜ **More engines** — one general driver for agents that speak the Agent Client
+  Protocol, with DeepSeek Harness first (#817), and a driver for Codex.
 - ⬜ **Credential lifecycle.** Principal tokens do not expire, and removing a
   principal is still a file edit. Peer signing keys can be rotated.
 - ⬜ **Spawn cost.** Subprocess spawn cost is known to degrade with host load —
