@@ -7,6 +7,14 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **A session's environment can no longer turn a project's configuration back on
+  in a pre-approved 2.x session** (muster #886, opencode 2.x): the runtime reads
+  `OPENCODE_CONFIG_PROJECT_DISABLE` ahead of the name the driver set, so a
+  `bypass` create (or a `sessionEnv` entry) that carried it, empty or `0`, loaded
+  the project's plugins, agents and tool servers with every tool already
+  approved. The driver now sets both names over the session's environment.
+  **What to do:** nothing.
+
 - **Nothing a session's own server started outlives the session** (muster #763,
   opencode): an engine's process group is stopped first, as before, and now every
   descendant of the engine is ended too — each **by its own pid, never by a

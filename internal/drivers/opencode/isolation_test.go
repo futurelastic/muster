@@ -686,3 +686,41 @@ func TestBuildEnv_AuditIsOffUnlessTheCallerSaysOtherwise(t *testing.T) {
 		t.Errorf("%s with the caller's true = %q, want true", name, got)
 	}
 }
+
+// muster #886: a pre-approved 2.x session's server gets both names that switch the
+// project's configuration off, with the driver's value, whatever the create or
+// the machine's sessionEnv put there. 2.6.6 reads one before the other, so one
+// name left to the caller would turn the project back on.
+func TestIsolation_APreApproved2xSessionGetsBothProjectConfigSwitches(t *testing.T) {
+	skipOnWindows(t, "starts the stand-in runtime as a real child process")
+	widenSupportedRuntime(t)
+	t.Setenv("FAKE_OPENCODE_VERSION", "2.6.6")
+	names := []string{"OPENCODE_DISABLE_PROJECT_CONFIG", "OPENCODE_CONFIG_PROJECT_DISABLE"}
+	for _, c := range []struct {
+		name    string
+		create  map[string]string
+		machine map[string]string
+	}{
+		{name: "neither set"},
+		{name: "the create sets both empty", create: map[string]string{names[0]: "", names[1]: ""}},
+		{name: "the create sets both to 0", create: map[string]string{names[0]: "0", names[1]: "0"}},
+		{name: "the machine sets both to 0", machine: map[string]string{names[0]: "0", names[1]: "0"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			var entries []sessionenv.Entry
+			for name, value := range c.machine {
+				entries = append(entries, sessionenv.Entry{Name: name, FromFile: writeInstructionFile(t, name, value)})
+			}
+			d, _ := newIsolatedDriver(t, WithSessionEnv(entries))
+			sess := mustCreate(t, d, "k-switches", fleet.SessionSpec{
+				PermissionMode: fleet.PermissionModeBypass, Env: c.create,
+			})
+			vars := inside(t, d, sess.ID).vars()
+			for _, name := range names {
+				if got := vars[envKey(name)]; got != "1" {
+					t.Errorf("%s = %q in the server's environment, want 1", name, got)
+				}
+			}
+		})
+	}
+}

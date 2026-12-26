@@ -189,6 +189,13 @@ func bypassArgs() []string { return []string{pureFlag} }
 // than an argument because 2.x decides this at startup from its environment.
 const disableProjectConfigEnv = "OPENCODE_DISABLE_PROJECT_CONFIG"
 
+// disableProjectConfigFirstEnv is the name 2.6.6 reads before
+// disableProjectConfigEnv (muster #886, measured): it falls back to the other one
+// only when this one is not set at all, so an empty value or `0` here turns the
+// project's configuration back on. The driver therefore sets both, over whatever
+// the session's environment holds.
+const disableProjectConfigFirstEnv = "OPENCODE_CONFIG_PROJECT_DISABLE"
+
 // bypassSessionArgs are the extra command-line arguments a pre-approved
 // (bypass) session's server is started with on this wire (muster #283): --pure on
 // the 1.x line, nothing on the 2.x line, which has no such flag and gets its
@@ -220,7 +227,10 @@ func projectConfigDisabled(bypass bool, wire wireProtocol) bool {
 // exclusion, does not keep the project's own plugins out (muster #692).
 func bypassSessionEnv(wire wireProtocol) map[string]string {
 	if wire == wire2 {
-		return map[string]string{envKey(disableProjectConfigEnv): "1"}
+		return map[string]string{
+			envKey(disableProjectConfigEnv):      "1",
+			envKey(disableProjectConfigFirstEnv): "1",
+		}
 	}
 	return nil
 }

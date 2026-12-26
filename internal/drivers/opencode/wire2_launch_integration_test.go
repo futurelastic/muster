@@ -892,18 +892,39 @@ func TestV2Wire_NoPluginPackageInAPreApprovedSession(t *testing.T) {
 	// OPENCODE_DISABLE_PROJECT_CONFIG for the 2.x line (there is no --pure flag),
 	// so the plugin must not load. A pre-approved session with no sandbox needs only
 	// the `send` grant at the service layer, not a rule here (muster #655).
-	d, _ := v2LaunchDriver(t, bin)
-	spec := fleet.SessionSpec{
-		Cwd:            fleet.AbsolutePath(project),
-		Name:           "pre-approved session",
-		PermissionMode: fleet.PermissionModeBypass,
-		AgentSpec:      &fleet.AgentSpec{Name: "trusted", Access: fleet.AgentAccessAllow},
-	}
-	if _, err := d.startSessionServer(ctx, spec); err != nil {
-		t.Fatalf("startSessionServer for a pre-approved session: %v", err)
-	}
-	if _, err := os.Stat(sentinel); err == nil {
-		t.Fatal("a project plugin package loaded in a pre-approved session")
+	//
+	// muster #886: 2.6.6 reads OPENCODE_CONFIG_PROJECT_DISABLE before that name,
+	// and falls back only when it is not set at all, so an empty value or `0`
+	// from the session's environment would turn the project back on. The driver
+	// sets both names, over whatever the create carries.
+	for _, c := range []struct {
+		name string
+		env  map[string]string
+	}{
+		{name: "no environment of its own"},
+		{name: "the other name set empty", env: map[string]string{"OPENCODE_CONFIG_PROJECT_DISABLE": ""}},
+		{name: "the other name set to 0", env: map[string]string{"OPENCODE_CONFIG_PROJECT_DISABLE": "0"}},
+		{name: "the driver's name set to 0", env: map[string]string{"OPENCODE_DISABLE_PROJECT_CONFIG": "0"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if err := os.Remove(sentinel); err != nil && !errors.Is(err, os.ErrNotExist) {
+				t.Fatal(err)
+			}
+			d, _ := v2LaunchDriver(t, bin)
+			spec := fleet.SessionSpec{
+				Cwd:            fleet.AbsolutePath(project),
+				Name:           "pre-approved session",
+				PermissionMode: fleet.PermissionModeBypass,
+				AgentSpec:      &fleet.AgentSpec{Name: "trusted", Access: fleet.AgentAccessAllow},
+				Env:            c.env,
+			}
+			if _, err := d.startSessionServer(ctx, spec); err != nil {
+				t.Fatalf("startSessionServer for a pre-approved session: %v", err)
+			}
+			if _, err := os.Stat(sentinel); err == nil {
+				t.Fatal("a project plugin package loaded in a pre-approved session")
+			}
+		})
 	}
 }
 

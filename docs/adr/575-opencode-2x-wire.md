@@ -588,7 +588,13 @@ whether a sandbox can hold the copy read-only.
 
 ## A pre-approved session and the project's instructions (muster #778)
 
-The driver starts a pre-approved 2.x session with `OPENCODE_DISABLE_PROJECT_CONFIG=1`.
+The driver starts a pre-approved 2.x session with `OPENCODE_DISABLE_PROJECT_CONFIG=1`
+and `OPENCODE_CONFIG_PROJECT_DISABLE=1`. Both, because 2.6.6 reads the second name first
+and falls back to the first only when the second is not set at all. Measured on 2.6.6,
+Linux x64, through the driver (muster #886): with only the first name set by the driver, a
+create whose environment held `OPENCODE_CONFIG_PROJECT_DISABLE` empty or `0` loaded the
+project's plugin into the pre-approved session; with both set, it does not
+(`TestV2Wire_NoPluginPackageInAPreApprovedSession`).
 Measured on 2.6.6, Linux x64, with `OPENCODE_DISABLE_CLAUDE_CODE=1` (which the driver
 sets on every session), markers looked for in the request the stub provider received:
 

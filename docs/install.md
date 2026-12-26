@@ -1117,8 +1117,11 @@ approved — but it does not keep a project's own plugins out: a file dropped un
 1.19.6; the gated integration test
 `TestIntegration_PureDoesNotKeepAProjectsOwnPluginsOut` pins it). The 2.x line has
 no `--pure` and instead starts a pre-approved session with the project's own
-configuration disabled (`OPENCODE_DISABLE_PROJECT_CONFIG=1`), which does keep a
-project's plugins out (docs/adr/575). The same switch keeps the project's
+configuration disabled (`OPENCODE_DISABLE_PROJECT_CONFIG=1` and
+`OPENCODE_CONFIG_PROJECT_DISABLE=1`), which does keep a project's plugins out
+(docs/adr/575). The driver sets both over whatever the create or `sessionEnv`
+holds: the runtime reads the second name first, so left to the caller an empty
+value or `0` there turned the project back on (muster #886). The same switch keeps the project's
 `AGENTS.md` from the model, so the service hands the session
 [copies of those](#what-a-pre-approved-session-reads-of-its-project).
 
