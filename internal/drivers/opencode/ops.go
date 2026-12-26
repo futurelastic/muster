@@ -1183,11 +1183,9 @@ func (d *Driver) Discard(ctx context.Context, req fleet.Request, ref fleet.Sessi
 	return fleet.Ack{}, driver.ErrUnsupported
 }
 
-// Rename is not implemented. opencode has a session title, not an
-// addressable name this driver's ids are keyed on; renaming would change
-// display text without changing the id callers actually address by,
-// which is not what §3's rename means. ErrUnsupported (§5.6) rather than
-// a rename that silently does something else.
+// Rename has nothing to move: a session's id is the runtime's own and fixed, and
+// the service holds its name and does not call this (FixedIDs, muster #872).
+// The title is set by SyncTitle (title.go).
 func (d *Driver) Rename(ctx context.Context, req fleet.Request, ref fleet.SessionRef, to string) (fleet.RenameAck, error) {
 	return fleet.RenameAck{}, driver.ErrUnsupported
 }

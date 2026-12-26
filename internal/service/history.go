@@ -87,12 +87,16 @@ const DefaultClosedRetention = 14 * 24 * time.Hour
 const seenFlushInterval = 5 * time.Minute
 
 type seenRecord struct {
-	Runtime       fleet.RuntimeId    `json:"runtime,omitempty"`
-	ID            string             `json:"id"`
-	Name          string             `json:"name,omitempty"`
-	PreviousNames []string           `json:"previousNames,omitempty"`
-	Cwd           fleet.AbsolutePath `json:"cwd,omitempty"`
-	Agent         fleet.AgentId      `json:"agent,omitempty"`
+	Runtime       fleet.RuntimeId `json:"runtime,omitempty"`
+	ID            string          `json:"id"`
+	Name          string          `json:"name,omitempty"`
+	PreviousNames []string        `json:"previousNames,omitempty"`
+	// NameHeld marks a Name this service keeps itself (muster #872): a rename
+	// set it on a session whose id is fixed. No sighting replaces it, since the
+	// runtime may list its own older title or none.
+	NameHeld bool               `json:"nameHeld,omitempty"`
+	Cwd      fleet.AbsolutePath `json:"cwd,omitempty"`
+	Agent    fleet.AgentId      `json:"agent,omitempty"`
 	// Account is the account a listing or the create named for this run (muster
 	// #795).
 	Account      string                 `json:"account,omitempty"`
@@ -522,7 +526,7 @@ func (h *historyStore) sightLocked(rt fleet.RuntimeId, s fleet.Session, at time.
 	if s.ModelObserved != "" && s.ModelObserved != r.ObservedModel {
 		r.ObservedModel, changed = s.ModelObserved, true
 	}
-	if s.Name != "" && s.Name != r.Name {
+	if !r.NameHeld && s.Name != "" && s.Name != r.Name {
 		// muster #871: a name that changes under a fixed id is the same run
 		// renamed, so the old name joins the history. A new run has already
 		// cleared the list in startRun above; its name is just set.
@@ -574,6 +578,9 @@ func (r *seenRecord) startRun(at time.Time) {
 	r.SetModelAt, r.SetEffortAt = time.Time{}, time.Time{}
 	r.OpenedBy, r.Parent = nil, nil
 	r.PreviousNames = nil
+	if r.NameHeld {
+		r.Name, r.NameHeld = "", false
+	}
 	r.StartedAt, r.CreatedAt, r.FirstSeen = nil, time.Time{}, at
 }
 
@@ -1217,7 +1224,9 @@ func (h *historyStore) observe(rt fleet.RuntimeId, items []fleet.Session, comple
 // partial listing that sighted the new name first, muster #871). A row with a
 // full record of its own is another run and is never a candidate.
 func (h *historyStore) carryIndex(rt fleet.RuntimeId, r *seenRecord, items []fleet.Session, claimed map[string]bool) int {
-	if r.StartedAt == nil {
+	// A held name means the runtime's ids are fixed: this run cannot reappear
+	// under another one.
+	if r.StartedAt == nil || r.NameHeld {
 		return -1
 	}
 	found := -1

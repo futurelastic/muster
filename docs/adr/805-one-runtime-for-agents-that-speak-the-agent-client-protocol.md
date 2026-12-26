@@ -474,7 +474,7 @@ with the `opencode` profile and the same model and guard. The native run is the 
 | Cells | Note |
 |---|---|
 | `P1`–`P7` | preflight |
-| `L1`, `L2`, `L3`, `L4`, `L5b`, `L6`, `L7`, `L8`, `L10` | `L5a` and `L9` skip on both (no rename, no resume). `L6` runs on `acp` only: the native driver offers no switch, so it has no control |
+| `L1`, `L2`, `L3`, `L4`, `L5b`, `L6`, `L7`, `L8`, `L10` | `L9` skips on both (no resume); `L5a` skipped too until rename was served (muster #872). `L6` runs on `acp` only: the native driver offers no switch, so it has no control |
 | `F1`–`F9` | through a peer, both directions |
 | `X2`–`X6` | unattended posture and session-to-session sends. `X1` skips (no agent spec yet), `X7` skips (no usage yet) |
 | `S1`–`S8`, `S10`–`S14` | `S9` skips (no package cache yet) |

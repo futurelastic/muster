@@ -523,6 +523,10 @@ func (h *historyStore) describe(rt fleet.RuntimeId, s *fleet.Session) {
 	if len(r.PreviousNames) > 0 {
 		s.PreviousNames = append([]string(nil), r.PreviousNames...)
 	}
+	// muster #872: a held name wins over the one the runtime reports.
+	if r.NameHeld {
+		s.Name = r.Name
+	}
 	switch {
 	case s.ModelObserved == "":
 		s.ModelObserved = r.ObservedModel

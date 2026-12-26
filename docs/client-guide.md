@@ -1005,14 +1005,23 @@ and the ordinary pass deserves the chance to work first. **Do not reach for
 the conversation, the bridge, and any in-flight work along with it, and
 `force` exists specifically so that trade is no longer necessary.
 
-**`rename` changes the session's name — and, as built today, its id.** `POST
-…/sessions/{id}/rename` with `{"name":"…"}`, and carry `?startedAt=` exactly as
-you would for a delete — renaming the wrong session does not fail loudly, it
-succeeds and leaves that session named after somebody else's work. The resolved
-name *is* the id today, so **the id you held is gone after a rename**: a
-subscriber filtering by id must re-key on `session.renamed`'s `to`, and the old
-id can be taken again by a later session. If you track the name, take the new one
-from `from`/`to` rather than concluding the old name died.
+**`rename` changes the session's name; whether the id moves depends on the
+runtime.** `POST …/sessions/{id}/rename` with `{"name":"…"}`, and carry
+`?startedAt=` exactly as you would for a delete — renaming the wrong session does
+not fail loudly, it succeeds and leaves that session named after somebody else's
+work. Offer it where the runtime's capabilities say `renames: true`.
+
+- **The `202` carries an `id`** (`opencode`, `codex`, `acp`): the id is fixed. Keep
+  using it; only the name changed. `session.renamed` carries `id`, `name` and
+  `previousName`.
+- **No `id`** (the terminal runtime today): the resolved name *is* the id, so **the
+  id you held is gone after a rename**: a subscriber filtering by id must re-key on
+  `session.renamed`'s `to`, and the old id can be taken again by a later session. If
+  you track the name, take the new one from `from`/`to` rather than concluding the
+  old name died.
+
+Read the event by the keys it has: a `to` means the id moved; `id` with `name` means
+only the name did. Never read `to` as present.
 
 > **Accepted, partly built.** A contract that separates the id from the name — the
 > service mints the id, fixed for the session's life, so a rename changes only
@@ -1027,8 +1036,8 @@ from `from`/`to` rather than concluding the old name died.
 > is percent-encoded UTF-8 (`url.PathEscape`) — a space is `%20`, a `+` is a literal
 > plus — so percent-decode it (not form decoding), or use it as it stands as the
 > `{id}` path segment; it is present exactly when the address resolved through an
-> old name. Still to come: `session.renamed` carrying the unchanging `id` and both
-> names (`name`, `previousName`) instead of `from`/`to` (#872, #873). The rest of
+> old name. **#872 has landed** (the fixed-id half above). Still to come: a
+> service-minted fixed id on the terminal runtime (#873). The rest of
 > this guide describes the build today.
 
 Read the `202` body's `title` field (muster#222) if you ever reconcile a

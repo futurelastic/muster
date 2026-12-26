@@ -920,7 +920,9 @@ type Driver interface {
 	// expectDigest.
 	Discard(ctx context.Context, req fleet.Request, ref fleet.SessionRef, expectDigest string, opts DiscardOptions) (fleet.Ack, error)
 
-	// Rename changes a session's id.
+	// Rename changes a session's id, on a substrate whose id is its name. It is
+	// never called on a FixedIDHolder, whose id the service leaves alone while
+	// changing the name it holds (muster #872).
 	//
 	// Corroborated exactly as Close is, and for the same reason: it acts on one
 	// specific session, and an id alone does not identify one (§5.4).
@@ -1202,6 +1204,16 @@ type KeySender interface {
 	Keys(ctx context.Context, req fleet.Request, ref fleet.SessionRef, key fleet.KeyName, expectDigest string) (fleet.DeliveryReceipt, error)
 }
 
+// FixedIDHolder is an OPTIONAL capability (muster #872): a driver whose runtime
+// addresses its sessions by ids of its own, which a rename does not move. For
+// such a driver the service holds the session's name itself and never calls
+// Rename; the driver only brings the runtime's title along, where it has one
+// (TitleSyncer). It is a declaration and not "Rename returned unsupported",
+// which also means that a runtime cannot rename at all.
+type FixedIDHolder interface {
+	FixedIDs() bool
+}
+
 // TitleSyncer is an OPTIONAL capability (muster #222): a driver whose
 // runtime keeps its own idea of a session's title, apart from the id
 // Rename changes, and that can bring that title to a new name.
@@ -1211,9 +1223,10 @@ type KeySender interface {
 // fleet.TitleNotApplicable (internal/service's rename_title.go) rather than
 // forcing every driver to write a stub that says so.
 //
-// Called by the service AFTER Rename has already changed the multiplexer-
-// level id — ref names the session's CURRENT (new) id; there is no old id
-// left to address by the time this runs. Never fails the caller's rename:
+// Called by the service AFTER the rename has taken effect. Where Rename moved
+// the id, ref.ID is the CURRENT (new) id, which is also the title wanted. For a
+// FixedIDHolder the id did not move: ref.ID is that id and ref.Name the title
+// wanted (muster #872). Never fails the caller's rename:
 // every outcome, including an outright refusal to attempt delivery, is a
 // fleet.TitleSync value with its own status and evidence, never an error
 // that would make a successful id-rename look like it failed.

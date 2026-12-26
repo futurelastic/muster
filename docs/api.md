@@ -175,7 +175,7 @@ the same on every machine running one build.
 | `POST` | `…/{id}/keys` | Deliver one raw key to the screen (incl. `BTab`: cycles the permission mode) | `keys` ⚠️ | yes |
 | `POST` | `…/{id}/interrupt` | The equivalent of Ctrl-C | `interrupt` | yes |
 | `POST` | `…/{id}/discard` | Clear unsent composer text without sending it | `discard` | yes |
-| `POST` | `…/{id}/rename` | Change the session's name, and the runtime's own title if it keeps one (today the id moves with it — see the section) | `rename` | yes |
+| `POST` | `…/{id}/rename` | Change the session's name, and the runtime's own title if it keeps one (on the terminal runtime the id moves with it — see the section) | `rename` | yes |
 | `POST` | `…/{id}/labels` | Set or delete caller-supplied labels | `label` | yes |
 | `POST` | `…/{id}/remote-control` | Turn a running session's remote control on or off | `remote-control` ⚠️ | yes |
 | `POST` | `…/{id}/model` | Switch a running session's model, to a value the runtime advertises | `model` | yes |
@@ -2888,11 +2888,25 @@ and have a person read or clear the composer at the pane (muster#149,
 { "name": "new-name" }
 ```
 
-Changes the session's **name**. **As built today the resolved name *is* the id, so
-a rename moves the id too** — a subscriber filtering by id must re-key, and the
-old id can be taken again by a later session, so a client that keeps addressing
-the id it held loses the session. Carry `?startedAt=` exactly as you would for a
-delete. Announced as `session.renamed` carrying `from`/`to`, the id that changed.
+Changes the session's **name**. Every runtime that runs sessions serves it
+(`renames: true` in the runtime's capabilities). What happens to the id depends on
+the runtime:
+
+- **A runtime with ids of its own** (`opencode`, `codex`, `acp`): **the id stays**
+  and only the name changes. The `202` carries it as `id`; the session keeps its
+  labels, held messages and credential. `session.renamed` carries `id`, `name` and
+  `previousName`, and no `from`/`to`.
+- **The terminal runtime**: the resolved name *is* the id today, so **a rename moves
+  the id too** — the `202` carries no `id`, a subscriber filtering by id must re-key
+  on `session.renamed`'s `to`, and the old id can be taken again by a later session,
+  so a client that keeps addressing the id it held loses the session.
+
+Carry `?startedAt=` exactly as you would for a delete.
+
+A name already in use on the machine is refused `409`. Where the id stays, a name
+that is not UTF-8, holds a control character or is longer than 512 bytes is refused
+`400`; names are never cleaned or numbered. A name a session only used to have is
+free to take.
 
 > **Accepted, partly built.** A contract that makes the id service-minted, opaque,
 > fixed for the session's life, and separate from the name — so a rename changes
@@ -2903,15 +2917,15 @@ delete. Announced as `session.renamed` carrying `from`/`to`, the id that changed
 > address — and the five verbs `close`, `discard`, `keys`, `rename` and
 > `interrupt` are refused `409 stale-name` through one (the other verbs act); a
 > read carries `previousNames` and a receipt carries the `Fleet-Name-Moved` header.
-> Still to come: the service-minted id and the fixed-id form of `session.renamed`
-> carrying the unchanging `id` and both names (`name`, `previousName`) instead of
-> `from`/`to` (#872, #873). The rest of this page keeps describing the build today.
+> **#872 has landed**: the service holds the name of a session whose id is fixed.
+> Still to come: a service-minted fixed id on the terminal runtime (#873).
 
 `202`, with the name half and the title half reported separately:
 
 ```json
 {
   "accepted": true,
+  "id": "ses_…",
   "title": { "status": "synced", "evidence": "…", "receipt": { "outcome": "queued" } }
 }
 ```
@@ -2942,7 +2956,9 @@ read absence as `"not_applicable"`; a consumer must tell the two apart
 `receipt` is the title-sync delivery's own `outcome`/`reason`, in the exact
 vocabulary an ordinary `/input` call already returns — present whenever a
 delivery was actually attempted, absent when nothing was ever sent (an
-unusable name, or no session found to address).
+unusable name, or no session found to address). `opencode` takes its title over its
+own API, so it has no `receipt`; a session that is not running reports `failed`
+rather than being started. `codex` and `acp` keep no title: `not_applicable`.
 
 ### `POST …/{id}/labels`
 

@@ -3551,18 +3551,24 @@ POST /v1/machines/{machine}/sessions/{id}/rename?startedAt=&runtime=
 { "name": "new-name" }
 → 202 RenameAck (session-abstraction.md §2.5a)
 → 400 if the name is empty, or a substrate would silently mangle it as given
+→ 404 if there is no such session
 → 409 if startedAt disagrees, or the new name is already in use here
+→ 501 if the runtime serves no rename (`renames: false`)
 ```
 
-**As built today renaming changes the `name` and, with it, the `id`** — the
-resolved name *is* the id (session-abstraction.md §2.2), so a substrate where the
+**What a rename changes depends on the session's id** (session-abstraction.md §2.2).
+**A fixed id stays** (muster #872): the subprocess and protocol runtimes address a
+session by an id of their own, so only the `name` changes, the `202` carries that
+`id`, and every later call may go on using it. **On the terminal runtime, as built
+today, renaming changes the `name` and, with it, the `id`** — the
+resolved name *is* the id, so a substrate where the
 name is what an operator sees and every command targets moves the address too: a
 caller that held the id must re-key from `session.renamed`'s `to`, and the old id
 can be taken again by a later session. Send `?startedAt=` for the same reason
 `DELETE` wants it: acting on the wrong session here succeeds *silently* and leaves
 it wearing somebody else's name.
 
-> **Accepted, not built (#870 / #872 / #873).** The contract separates the
+> **Accepted, partly built (#870 / #872 / #873).** The contract separates the
 > `id` from the `name`: the id is minted by the service at create and fixed for
 > the session's life, so **renaming changes the `name`, not the `id`** — a caller
 > that holds the id keeps holding it across any number of renames, and a caller
@@ -3576,8 +3582,8 @@ it wearing somebody else's name.
 > today) — an old name as an address, `previousNames`,
 > the `Fleet-Name-Moved` header, the five verbs refused through an old name and
 > their durability across a restart — and the two event forms below are the
-> contract those issues build. Until the minted-id rules land the resolved name
-> *is* the id for a session whose id is not already fixed, and a
+> contract those issues build. #872 has landed. Until the minted-id rules land the
+> resolved name *is* the id for a session whose id is not already fixed, and a
 > rename moves it, as the paragraph above says.
 
 **`{id}` in the path is a session address, not
@@ -3647,6 +3653,14 @@ verbatim, and `RenameAck` carries no field a caller could read the actual
 applied name back from if a driver quietly changed it. The 400's message names
 the clean form the caller could retry with.
 
+**On a fixed id the service holds the name** (muster #872), and refuses rather than
+cleans it: `400` when it is not UTF-8, holds a control character or is longer than
+512 bytes; `409` when it is the current name or the id of another live session on the
+machine (a name a session only used to have, or that of an ended session, is free).
+Nothing is numbered. The same `409` answers a terminal rename onto a name held this
+way. The held name is the one every read, event and closed record carries, across a
+restart of the service, until that run of the session ends.
+
 **Accepted, not built (#873).** **A session created with the fixed-id setting on**
 (off by default) gets the new form: subscribers receive `session.renamed` carrying
 the **unchanging `id`** and both names — `name` (the new one) and `previousName`
@@ -3660,9 +3674,9 @@ apart by which keys are present — a `to` means the id moved (old-shape session
 an unchanged `id` means the name moved (fixed-id session). The setting, off by
 default, is what decides which form a session was made under — except on the
 subprocess runtime, whose sessions already carry a fixed id of their own and so
-are always fixed-shape, whatever the setting. The fixed form arrives with
-**#872** for ids that are already fixed (the subprocess runtime) and with **#873**
-for the terminal runtime while the setting is on; **every other session keeps
+are always fixed-shape, whatever the setting. The fixed form is served since
+**#872** for ids that are already fixed (the subprocess and protocol runtimes) and
+arrives with **#873** for the terminal runtime while the setting is on; **every other session keeps
 `from`/`to`**, and **#871 does not change the event**. Until then a session whose
 id is not already fixed keeps the old shape: its id is the resolved name and a
 rename moves it, so `session.renamed` carries `from`/`to` as it always did, and
@@ -3690,6 +3704,11 @@ exactly one `/input`-shaped `/rename <name>` call, and is refused under §2.4's
 existing protection like any other — `title.receipt` carries that refusal's
 own `outcome`/`reason` verbatim, so a caller reading "the same rules as
 `/input`" never has to take it on faith.
+
+Where the runtime takes a title over its own API (the subprocess runtime), no
+delivery is made and `title` carries no `receipt`: `synced` means the runtime read
+the new title back, `pending` that it did not answer in time, `failed` that it refused,
+kept another title, or the session is not running — a rename never starts one.
 
 A `runtime` whose driver does not implement the optional title-syncing
 capability at all (session-abstraction.md §4) reports `title.status:
@@ -5559,7 +5578,7 @@ resumption needs no client code. The server honours that header when no
 | `session.created` | full session |
 | `session.state` | ref + `SessionState` — fired on any **material** change, not only a change of `status`. It is also fired when a session's `agent` is first observed or changes (muster #573) even though nothing in `state` moved: the runtime shows its `--agent` only once it is running, some moments after the session appears. That frame (and a state frame sent at the same moment) adds `agent` and `pins`, the same values as the session's own fields; they are **absent, never empty, on every other frame** — absent means "not stated here", not "none" |
 | `session.closed` | ref + final state, plus `reason` (`done` or `idle-lease`) and `principal` (`muster`) when this service's own closer ended the session (muster #694; absent on any other close), plus `finalUsage` (muster #485) when the driver read a figure: the same object as a closed record's `usage`, so a consumer summing spend off the feed does not wait for a listing. It is a separate key from `state.usage` on purpose — that block is a live sample, this is the last word — and is absent, never zero, when nothing was read |
-| `session.renamed` | two forms, by how the session was made (session-abstraction.md §3's `rename`, muster #870). A **fixed-id** session (created with the setting on): `{ "machine", "id", "name", "previousName"?, "startedAt"?, "corroboration" }` — its **name** changed; `id` is unchanged and `previousName` is the name it held before (absent if none); a subscriber filtering by id needs no re-key, one filtering by name updates from `previousName` to `name`. An **old-shape** session (created with the setting off): `{ "machine", "from", "to", "startedAt"?, "corroboration" }` — its **id** changed, as today; a subscriber filtering by id must re-key on `to`. A subscriber tells them apart by the keys present. The fixed-id form does **not** carry `from`/`to` — a subscriber built before this contract would read a name in `to` as a new id and mistake the frame for a birth. A session on the subprocess runtime — whose id is its runtime's own and already fixed — is always fixed-shape, whatever the setting. The fixed-id form is **accepted, not built** — served by **#872** for a runtime whose id is already fixed, by **#873** for the terminal runtime while the setting is on; **#871 does not change the event**, and until then a session whose id is not already fixed keeps `from`/`to` |
+| `session.renamed` | two forms, by how the session was made (session-abstraction.md §3's `rename`, muster #870). A **fixed-id** session (created with the setting on): `{ "machine", "id", "name", "previousName"?, "startedAt"?, "corroboration" }` — its **name** changed; `id` is unchanged and `previousName` is the name it held before (absent if none); a subscriber filtering by id needs no re-key, one filtering by name updates from `previousName` to `name`. An **old-shape** session (created with the setting off): `{ "machine", "from", "to", "startedAt"?, "corroboration" }` — its **id** changed, as today; a subscriber filtering by id must re-key on `to`. A subscriber tells them apart by the keys present. The fixed-id form does **not** carry `from`/`to` — a subscriber built before this contract would read a name in `to` as a new id and mistake the frame for a birth. A session on the subprocess runtime — whose id is its runtime's own and already fixed — is always fixed-shape, whatever the setting. The fixed-id form is served since **#872** for a runtime whose id is already fixed; **accepted, not built** for the terminal runtime while the setting is on (**#873**), and until then a session whose id is not already fixed keeps `from`/`to`. A machine that relays a rename of a fixed-id session announces nothing of its own: the owner's frame is the one |
 | `session.labels` | `{ "ref", "startedAt"?, "labels" }` — a session's labels changed, or a create carried some; `labels` is the **whole** map after the change, never the patch (muster #153). A driver's own `session.created` can be observed before a create's labels are stored and carry `{}`; this event is the guarantee |
 | `session.record` | `{ "ref", "startedAt"?, "cursor" }` — a session's **record** grew (muster #444). A reference and the cursor `GET …/record` would answer as `next` at that moment; **never content**, and these are the only keys |
 | `delivery.deferred`, `delivery.released`, `delivery.ended` | `{ "ref", "holdId", "state", "outcome"?, "reason"?, "sha256"?, "turn"? }` — a deferred send or a waiting message was held, delivered, or ended without delivery (muster #588, #749, §3.3). **Never the text** |

@@ -7,10 +7,10 @@ import (
 	"github.com/futurelastic/muster/internal/driver"
 )
 
-// syncTitle is handleRename's second half (muster #222). Once the
-// multiplexer-level id change has already succeeded and been announced
-// (svc.publishRename), this brings the runtime's OWN title to the same
-// string, on any LOCAL driver that keeps one apart from the id.
+// syncTitle is rename's second half (muster #222). Once the rename itself has
+// taken effect and been announced (the id moved, or the held name changed), this
+// brings the runtime's OWN title to the same string, on any LOCAL driver that
+// keeps one.
 //
 // A driver that does not implement driver.TitleSyncer reports
 // fleet.TitleNotApplicable — this is the ONLY place that value is ever

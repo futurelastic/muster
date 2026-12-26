@@ -308,7 +308,7 @@ func apiRoutes() []apiRoute {
 			params: with(onChange, inQuery("expect", "The composer digest last read."),
 				inQuery("force", "`true` clears text this service did not place.").as(enumSchema("true", "false"))),
 			answers: accepted[fleet.Ack]()},
-		{pattern: "POST " + sessionPath + "/rename", summary: "Rename, which changes the id",
+		{pattern: "POST " + sessionPath + "/rename", summary: "Rename: a fixed id stays and only the name changes; otherwise the id moves with the name",
 			params: onChange, body: jsonBody[renameBody]("name"), answers: accepted[fleet.RenameAck]()},
 		{pattern: "POST " + sessionPath + "/keys", summary: "Press one named key",
 			params: with(onChange, inQuery("expect", "The composer digest last read.")),

@@ -545,6 +545,30 @@ func fakeWire2AgentList(scoped bool) []map[string]any {
 	return list
 }
 
+// fakeRetitle applies a title change to the stand-in's session and reports
+// whether the request carried one. A `.fake-title` file in the session's working
+// directory changes what happens: "ignore" accepts the change and keeps the old
+// title, "hang" answers too late for the caller.
+func fakeRetitle(w http.ResponseWriter, r *http.Request, session *wireSession, storeFile string) bool {
+	var body struct {
+		Title *string `json:"title"`
+	}
+	if json.NewDecoder(r.Body).Decode(&body) != nil || body.Title == nil {
+		return false
+	}
+	switch mode, _ := os.ReadFile(".fake-title"); string(mode) {
+	case "ignore":
+		return true
+	case "hang":
+		time.Sleep(3 * time.Second)
+	}
+	session.Title = *body.Title
+	if raw, err := json.Marshal(session); err == nil {
+		_ = os.WriteFile(storeFile, raw, 0o600)
+	}
+	return true
+}
+
 // fakeWire2Session is one 2.x session object, wrapped as the runtime answers it.
 func fakeWire2Session(sess *wireSession) map[string]any {
 	if sess == nil {
@@ -818,7 +842,12 @@ func runFakeOpencode(args []string) {
 		case wire2 && path == "/api/session/"+sessionID && r.Method == http.MethodGet && session != nil:
 			writeJSON(w, map[string]any{"data": fakeWire2Session(session)})
 		case wire2 && path == "/api/session/"+sessionID && r.Method == http.MethodPatch && session != nil:
-			// A relaunch clears any stored rule list; the stand-in keeps none.
+			// A relaunch clears any stored rule list; the stand-in keeps none. A
+			// title change answers 204, as 2.6.6 does (muster #872).
+			if fakeRetitle(w, r, session, storeFile) {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
 			writeJSON(w, map[string]any{"data": fakeWire2Session(session)})
 		case wire2 && path == "/api/session/"+sessionID && r.Method == http.MethodDelete && session != nil:
 			session = nil
@@ -871,6 +900,10 @@ func runFakeOpencode(args []string) {
 		case path == "/question" && r.Method == http.MethodGet:
 			writeJSON(w, []wireQuestionAsk{})
 		case path == "/session/"+sessionID && r.Method == http.MethodGet && session != nil:
+			writeJSON(w, session)
+		case path == "/session/"+sessionID && r.Method == http.MethodPatch && session != nil:
+			// 1.19.6 answers a title change with the session.
+			fakeRetitle(w, r, session, storeFile)
 			writeJSON(w, session)
 		case path == "/session/"+sessionID && r.Method == http.MethodDelete && session != nil:
 			session = nil

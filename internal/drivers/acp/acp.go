@@ -228,6 +228,7 @@ func (d *Driver) Capabilities() fleet.DriverCapabilities {
 		SupportsPin:          fleet.PinSupport{Model: true},
 		ValidatesModel:       true,
 		Relaunches:           fleet.Declared(false),
+		Renames:              fleet.Declared(true), // the service holds the name (#872)
 		Revives:              fleet.Declared(false),
 		ReadsTurns:           fleet.Declared(false),
 		ReadsRecord:          fleet.Declared(false),
@@ -276,7 +277,11 @@ func (d *Driver) Discard(_ context.Context, _ fleet.Request, ref fleet.SessionRe
 	return fleet.Ack{}, driver.ErrUnsupported
 }
 
-// Rename: the runtime has no handle to move; the service holds the name (ADR 870).
+// FixedIDs: a session keeps the id its runtime gave it (driver.FixedIDHolder).
+func (d *Driver) FixedIDs() bool { return true }
+
+// Rename: the runtime has no handle to move. The service holds the name and does
+// not call this (FixedIDs, muster #872).
 func (d *Driver) Rename(_ context.Context, _ fleet.Request, ref fleet.SessionRef, _ string) (fleet.RenameAck, error) {
 	if d.find(ref.ID) == nil {
 		return fleet.RenameAck{}, d.noSession(ref)
@@ -292,6 +297,7 @@ func (d *Driver) Subscribe(_ context.Context, _ fleet.Request, f driver.Subscrib
 
 var (
 	_ driver.Driver                 = (*Driver)(nil)
+	_ driver.FixedIDHolder          = (*Driver)(nil)
 	_ driver.RecordHolder           = (*Driver)(nil)
 	_ driver.RuntimeRefusalReporter = (*Driver)(nil)
 	_ driver.ReservedEnvReporter    = (*Driver)(nil)

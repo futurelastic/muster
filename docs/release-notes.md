@@ -7,6 +7,13 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **Rename works on `opencode`, `codex` and `acp` sessions** (muster #872). Only the name
+  changes: the id stays, the `202` carries it as `id`, and `session.renamed` carries `id`,
+  `name` and `previousName` in place of `from`/`to`. Capabilities gain `renames`. A terminal
+  rename onto a name held this way is refused `409`. **What to do:** a subscriber that reads
+  `from`/`to` must take both forms. Where one machine relays to another, **update the
+  relaying machine first**: an older one announces a `from`/`to` that never happened.
+
 - **A `codex` sign-in is used again only when nothing of its last session can still
   run** (muster #917, ADR 901 § 2a), on Linux. A close now ends everything the session
   started, also a process that hid from the search used before. Where that cannot be

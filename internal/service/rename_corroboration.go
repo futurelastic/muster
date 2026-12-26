@@ -61,6 +61,8 @@ const renameCorroborationWindow = 60 * time.Minute
 type renameKey struct {
 	machine fleet.MachineId
 	to      string
+	// fixed marks a rename that left the id alone (muster #872): to is that id.
+	fixed bool
 }
 
 // pendingRename is what this hub still needs to learn before it can say
@@ -69,6 +71,8 @@ type renameKey struct {
 type pendingRename struct {
 	from      string
 	startedAt *fleet.Timestamp
+	// name and previousName are a fixed-id rename's; from is empty for one.
+	name, previousName string
 
 	// sawFromRecreated is set the moment a session.created event reports the
 	// OLD id back, with a StartedAt matching this rename's own — #97's
@@ -120,9 +124,11 @@ func (h *hub) watchRename(machine fleet.MachineId, from, to string, startedAt *f
 		// blank id cannot be matched against anything later.
 		return
 	}
-	key := renameKey{machine: machine, to: to}
-	p := &pendingRename{from: from, startedAt: startedAt}
+	h.watch(renameKey{machine: machine, to: to}, &pendingRename{from: from, startedAt: startedAt})
+}
 
+// watch registers p under key and starts its window.
+func (h *hub) watch(key renameKey, p *pendingRename) {
 	h.rename.mu.Lock()
 	// A second rename landing on the same `to` before the first resolved is
 	// only reachable if `to` was freed and reused — the earlier watch no
@@ -190,20 +196,22 @@ func (h *hub) observeRenameCorroboration(ev fleet.Event) []fleet.Event {
 		if !ok {
 			return nil
 		}
-		key := renameKey{machine: ev.Machine, to: payload.Ref.ID}
+		var followUps []fleet.Event
 		h.rename.mu.Lock()
-		p, found := h.rename.pending[key]
-		if !found || p.resolved {
-			h.rename.mu.Unlock()
-			return nil
+		for _, fixed := range []bool{false, true} {
+			key := renameKey{machine: ev.Machine, to: payload.Ref.ID, fixed: fixed}
+			p, found := h.rename.pending[key]
+			if !found || p.resolved {
+				continue
+			}
+			verdict := fleet.RenameUnconfirmed
+			if p.sawFromRecreated {
+				verdict = fleet.RenameContested
+			}
+			followUps = append(followUps, finalizeRenameLocked(key, p, verdict))
 		}
-		verdict := fleet.RenameUnconfirmed
-		if p.sawFromRecreated {
-			verdict = fleet.RenameContested
-		}
-		followUp := finalizeRenameLocked(key, p, verdict)
 		h.rename.mu.Unlock()
-		return []fleet.Event{followUp}
+		return followUps
 
 	case fleet.EventSourceStatus:
 		status, ok := ev.Payload.(fleet.SourceStatus)
@@ -251,17 +259,55 @@ func finalizeRenameLocked(key renameKey, p *pendingRename, verdict fleet.RenameC
 	if p.timer != nil {
 		p.timer.Stop() // a no-op if this IS the timer callback firing; safe either way
 	}
-	return fleet.Event{
-		Machine: key.machine,
-		Kind:    fleet.EventSessionRenamed,
-		Payload: fleet.SessionRenamed{
-			Machine:       key.machine,
-			From:          p.from,
-			To:            key.to,
-			StartedAt:     p.startedAt,
-			Corroboration: verdict,
-		},
+	payload := fleet.SessionRenamed{
+		Machine:       key.machine,
+		From:          p.from,
+		To:            key.to,
+		StartedAt:     p.startedAt,
+		Corroboration: verdict,
 	}
+	if key.fixed {
+		payload = fixedRenamed(key.machine, key.to, p.name, p.previousName, p.startedAt, verdict)
+	}
+	return fleet.Event{Machine: key.machine, Kind: fleet.EventSessionRenamed, Payload: payload}
+}
+
+// fixedRenamed is session.renamed's form for an id that did not move: no from
+// and no to (ADR 870).
+func fixedRenamed(machine fleet.MachineId, id, name, previousName string, startedAt *fleet.Timestamp, c fleet.RenameCorroboration) fleet.SessionRenamed {
+	return fleet.SessionRenamed{
+		Machine:       machine,
+		ID:            id,
+		Name:          name,
+		PreviousName:  previousName,
+		StartedAt:     startedAt,
+		Corroboration: c,
+	}
+}
+
+// publishFixedRename announces a rename that left the id alone (muster #872),
+// and watches it as publishRename's is watched. There is no old id that could
+// come back, so the follow-up is corroborated or unconfirmed, never contested.
+// A second rename inside the window settles the first as unconfirmed: each
+// accepted rename gets its one follow-up.
+func (s *Service) publishFixedRename(machine fleet.MachineId, id, name, previousName string, startedAt *fleet.Timestamp) {
+	h := s.events
+	key := renameKey{machine: machine, to: id, fixed: true}
+	var earlier []fleet.Event
+	h.rename.mu.Lock()
+	if old, ok := h.rename.pending[key]; ok && !old.resolved {
+		earlier = append(earlier, finalizeRenameLocked(key, old, fleet.RenameUnconfirmed))
+	}
+	h.rename.mu.Unlock()
+	for _, ev := range earlier {
+		h.publish(ev)
+	}
+	h.publish(fleet.Event{
+		Machine: machine,
+		Kind:    fleet.EventSessionRenamed,
+		Payload: fixedRenamed(machine, id, name, previousName, startedAt, fleet.RenameAccepted),
+	})
+	h.watch(key, &pendingRename{startedAt: startedAt, name: name, previousName: previousName})
 }
 
 // publishRename is http.go's one entry point for announcing a rename,

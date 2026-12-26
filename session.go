@@ -506,11 +506,17 @@ type SessionRef struct {
 	PreviousNames []string `json:"previousNames,omitempty"`
 }
 
-// SessionRenamed reports that a session's id changed (§3's rename).
+// SessionRenamed reports a rename (§3). It has two forms, told apart by the
+// keys present (muster #870, ADR 870).
 //
-// Both ids are present and neither is optional. A subscriber holding the old
-// one has to recognise the event as being about ITS session, which needs From;
-// and it has to re-key, which needs To.
+// Where the id moved with the name, From and To carry both ids: a subscriber
+// holding the old one has to recognise the event as being about ITS session,
+// which needs From; and it has to re-key, which needs To.
+//
+// Where the id is fixed (muster #872), ID carries it, unchanged by the event,
+// with Name and, when the session had one, PreviousName. From and To are absent:
+// a subscriber written for the other form would read a name in To as a new id
+// and take the frame for a birth.
 //
 // StartedAt is the identity that did NOT change, and it is why a mutable id is
 // safe to reason about at all: §5.4 already tells callers an id is not
@@ -518,7 +524,7 @@ type SessionRef struct {
 // sharper edge — the id can now change under a caller who was already
 // forbidden from trusting it.
 //
-// Corroboration is why a given (From, To) pair can appear MORE than once on
+// Corroboration is why a given rename can appear MORE than once on
 // the stream (muster #103). A rename that is accepted and then reverts —
 // #97's own measured scenario, a `202`, a correct read for roughly half an
 // hour, then silently undone — used to emit exactly one of these, at accept
@@ -528,8 +534,11 @@ type SessionRef struct {
 // the guarantee that one of its three non-accepted values always follows.
 type SessionRenamed struct {
 	Machine       MachineId           `json:"machine"`
-	From          string              `json:"from"`
-	To            string              `json:"to"`
+	From          string              `json:"from,omitempty"`
+	To            string              `json:"to,omitempty"`
+	ID            string              `json:"id,omitempty"`
+	Name          string              `json:"name,omitempty"`
+	PreviousName  string              `json:"previousName,omitempty"`
 	StartedAt     *Timestamp          `json:"startedAt,omitempty"`
 	Corroboration RenameCorroboration `json:"corroboration"`
 }

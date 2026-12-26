@@ -58,7 +58,7 @@ import (
 //	                                                         (recordevent.go, muster #444)
 //
 // Everything else the bus publishes — file and LSP events, session.updated (a
-// title change; rename is unsupported here), question prompts (Respond does not
+// title change; the service holds a renamed session's name, muster #872), question prompts (Respond does not
 // answer them), heartbeats — is DROPPED, and none of it is invented into an
 // existing kind. Events about a session this
 // driver did not create (a child session the runtime started for itself) are
