@@ -378,6 +378,13 @@ type RuntimeAccount struct {
 	// Sessions is how many live sessions this service started on the account.
 	// Absent when the runtime does not say, which is not zero.
 	Sessions *int `json:"sessions,omitempty"`
+	// Seats, SeatsFree and SeatsSignInRequired are for a runtime where each open
+	// session needs a sign-in of its own, a seat (muster #911): how many the
+	// account has, how many of them a session could take now, and how many a person
+	// has to sign in again. Absent on every other runtime, which is not zero.
+	Seats               *int `json:"seats,omitempty"`
+	SeatsFree           *int `json:"seatsFree,omitempty"`
+	SeatsSignInRequired *int `json:"seatsSignInRequired,omitempty"`
 	// PlanLimits is how much of the account's subscription plan is used, and when
 	// each window starts again (muster #793): the same value a credentials row
 	// carries. A row with no figure says available false and a reason, so a

@@ -267,6 +267,17 @@ const ReasonRelaunching = "relaunching"
 // formed and the session exists: send again — the Retry-After header says when.
 const ReasonSessionNotReady = "session-not-ready"
 
+// ReasonNoFreeSeat marks the conflict (409, retryable) a create gets on a runtime
+// where each open session needs a signed-in home of its own, and every one of the
+// default account's is taken (session-abstraction.md §4.6, muster #911). Closing a
+// session on it frees one. Another account's is never used instead.
+const ReasonNoFreeSeat = "no-free-seat"
+
+// ReasonSignInRequired marks the conflict (409, not retryable) a create gets on such
+// a runtime when no working sign-in of its default account is there: a person has
+// to sign one in first (muster #911).
+const ReasonSignInRequired = "sign-in-required"
+
 // ReasonStaleName marks the conflict (409) a CHANGING verb answers when the
 // caller addressed a session by a name it no longer holds (muster #871). The
 // session exists under its present id, and that id is in Error.Session and in

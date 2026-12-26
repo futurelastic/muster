@@ -3533,10 +3533,12 @@ agent's own `initialize` answer can only lower that:
 A send while a turn is in flight or a permission is pending is held and released by the service
 (`deferred`, §2.4): the driver never writes a second prompt into an unanswered one.
 
-### 4.6 The Codex runtime (decided, not built)
+### 4.6 The Codex runtime (sign-in built, sessions not)
 
-**No build has this driver yet.** The decision is ADR 901 (muster #901); this section says what the
-runtime is and what it may declare, so that nothing built toward it promises more.
+**No build starts a session on it yet.** This one has the seats and the routes that sign one in
+(muster #911), on Linux; every create is refused `unsupported`, `runtime-unavailable`, and the driver
+declares no capability. The decision is ADR 901 (muster #901); this section says what the runtime is
+and what it may declare, so that nothing built toward it promises more.
 
 One driver, `codex`, drives Codex over its app-server on standard input and output. **Each session has
 its own server and its own signed-in home, a seat**, held from create to close. A person signs a seat

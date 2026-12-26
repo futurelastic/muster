@@ -357,6 +357,8 @@ func restartOnly(running, next *fileConfig) []string {
 	// would read as applied while every create kept the old decision.
 	check("createPolicy", running.CreatePolicy, next.CreatePolicy)
 	check("opencode", running.Opencode, next.Opencode)
+	// The codex runtime (#911) is built once, at start.
+	check("codex", running.Codex, next.Codex)
 	check("models", running.Models, next.Models)
 	check("efforts", running.Efforts, next.Efforts)
 	check("maxInputBytes", running.MaxInputBytes, next.MaxInputBytes)

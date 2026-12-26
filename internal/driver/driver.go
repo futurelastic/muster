@@ -58,13 +58,20 @@ var ErrSessionNotReady = errors.New("driver: the session's delivery lane is not 
 // It exists so the caller can tell "try again" from "somebody must change
 // something" without parsing a message: Cause carries the answer and
 // Retryable states what to do about it.
+//
+// Reason, when set, is the sentence a person reads on the runtime's row instead of
+// the general one for the cause. It carries no path and no address.
 type UnavailableError struct {
-	Cause fleet.UnavailableCause
-	Err   error
+	Cause  fleet.UnavailableCause
+	Err    error
+	Reason string
 }
 
 func (e *UnavailableError) Error() string {
 	if e.Err == nil {
+		if e.Reason != "" {
+			return e.Reason
+		}
 		return "driver: runtime unavailable (" + string(e.Cause) + ")"
 	}
 	return e.Err.Error()
@@ -1291,7 +1298,9 @@ type AgentProgramReporter interface {
 // bytes, size or mode), not to time.
 //
 // Refused is true only when the runtime's version was positively read and is
-// outside the range supported. A read that could not be made (the file is gone,
+// outside the range supported, or when the driver knows for another reason that no
+// session can start (cause says which: a part of the runtime is gone, or this build
+// starts none yet). A read that could not be made (the file is gone,
 // the probe timed out or failed) reads as "not refused": the same rule as
 // AgentProgramReporter, because a check's bad day must not take a runtime
 // offline, and a create on such a runtime still reaches the driver's own typed
@@ -1494,19 +1503,23 @@ type AccountManager interface {
 // driver without it has no way to add one through this service.
 //
 // An account is listed only once its sign-in has been proved, and a sign-in that
-// is abandoned or fails leaves nothing behind. Signing in an address the machine
-// already holds renews that account and moves no session. Errors are
-// *fleet.Error; none may carry an address, a code or a path.
+// is abandoned or fails leaves nothing behind. What proves it is the driver's: an
+// answer from the model, or the runtime naming the account. Signing in an address
+// the machine already holds adds no second account and moves no session: it renews
+// the account, or, where each session needs a sign-in of its own, adds one more
+// sign-in to it. Errors are *fleet.Error; none may carry an address, a code or a
+// path.
 type AccountAdder interface {
 	// StartAccountLogin starts an add, or returns the one already waiting. added
 	// is called once, from the driver, with the account's opaque credential
-	// digest, when an account has been listed or renewed; only the added of the
-	// call that started the attempt is kept.
+	// digest, when an account has been listed, renewed or given one more sign-in;
+	// only the added of the call that started the attempt is kept.
 	StartAccountLogin(added func(digest string)) (fleet.CredentialLogin, error)
 	// AccountLoginStatus reports the attempt id names.
 	AccountLoginStatus(id string) (fleet.CredentialLogin, error)
-	// SubmitAccountLoginCode hands the sign-in page's code to that attempt.
-	// code is the driver's to zero.
+	// SubmitAccountLoginCode hands the sign-in page's code to that attempt, and
+	// answers conflict where the runtime's sign-in hands none back. code is the
+	// driver's to zero.
 	SubmitAccountLoginCode(id string, code []byte) (fleet.CredentialLogin, error)
 }
 

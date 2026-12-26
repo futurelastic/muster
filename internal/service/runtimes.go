@@ -138,7 +138,7 @@ func (s *Service) attemptOptional(ctx context.Context, o OptionalRuntime, attemp
 				_ = sd.Shutdown()
 			}
 			o.Logf("muster: registering %s runtime: %v", o.Runtime, rerr)
-			s.recordUnavailable(o, fleet.CauseStartFailed, attempt, false)
+			s.recordUnavailable(o, fleet.CauseStartFailed, "", attempt, false)
 			return true
 		}
 		if attempt == 0 {
@@ -153,10 +153,10 @@ func (s *Service) attemptOptional(ctx context.Context, o OptionalRuntime, attemp
 		// runtime, so it must not overwrite what the row last said.
 		return true
 	}
-	cause := fleet.CauseStartFailed
+	cause, reason := fleet.CauseStartFailed, ""
 	var ue *driver.UnavailableError
 	if errors.As(err, &ue) {
-		cause = ue.Cause
+		cause, reason = ue.Cause, ue.Reason
 	}
 	retry := cause.Retryable()
 	if attempt == 0 {
@@ -166,24 +166,26 @@ func (s *Service) attemptOptional(ctx context.Context, o OptionalRuntime, attemp
 			o.Logf("muster: %s runtime not started, continuing without it (%s): %v", o.Runtime, cause, err)
 		}
 	}
-	s.recordUnavailable(o, cause, attempt, retry)
+	s.recordUnavailable(o, cause, reason, attempt, retry)
 	return !retry
 }
 
 // recordUnavailable sets the row an enabled runtime without a driver lists as.
 // The reason is a sentence about the runtime, never the underlying error: that
 // error carries the resolved path of a binary, which belongs in the service's
-// own log and not on a wire any caller can read.
-func (s *Service) recordUnavailable(o OptionalRuntime, cause fleet.UnavailableCause, attempt int, retrying bool) {
-	var reason string
-	switch cause {
-	case fleet.CauseNotInstalled:
+// own log and not on a wire any caller can read. stated is the driver's own such
+// sentence (UnavailableError.Reason), "" for the general one of the cause.
+func (s *Service) recordUnavailable(o OptionalRuntime, cause fleet.UnavailableCause, stated string, attempt int, retrying bool) {
+	reason := stated
+	switch {
+	case stated != "":
+	case cause == fleet.CauseNotInstalled:
 		reason = fmt.Sprintf("the %s runtime is enabled, but its binary was not found on this machine", o.Runtime)
-	case fleet.CauseNotExecutable:
+	case cause == fleet.CauseNotExecutable:
 		reason = fmt.Sprintf("the %s runtime is enabled, but its binary cannot be run", o.Runtime)
-	case fleet.CauseProbeTimeout:
+	case cause == fleet.CauseProbeTimeout:
 		reason = fmt.Sprintf("the %s runtime is enabled, but its version check did not answer in time; retrying in the background (attempt %d failed)", o.Runtime, attempt+1)
-	case fleet.CauseProbeFailed:
+	case cause == fleet.CauseProbeFailed:
 		reason = fmt.Sprintf("the %s runtime is enabled, but its version check failed", o.Runtime)
 	default:
 		reason = fmt.Sprintf("the %s runtime is enabled, but it could not be started; see the service log", o.Runtime)
