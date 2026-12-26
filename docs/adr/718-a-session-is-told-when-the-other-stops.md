@@ -1,8 +1,7 @@
 # ADR: a session that asked is told when the other stops without replying
 
 **Issue:** #718
-**Status:** decided (design of record; implementation is landing in stages — see
-"Status of this landing")
+**Status:** accepted, implemented
 
 ## Context
 
@@ -38,8 +37,9 @@ the `Stop` hook's `background_tasks`: a turn that ends with a helper still
 running lists it, and each helper that ends starts a further turn whose `Stop`
 lists the rest, then nothing. `UserPromptSubmit` is deliberately **not** the
 signal: it fires at queue time under a running turn and would send a false
-`finished`. A missing `background_tasks` field (an older engine) is `unknown`,
-never "nothing running" — unknown is not "none". A driver that cannot tell says
+`finished`. A missing `background_tasks` field (an older engine) never
+reads as "nothing running" — unknown is not "none" — so `finished` is not told
+there; `muster compat --claude` fails such an engine (`F-STOPTASKS`). A driver that cannot tell says
 so per call (the `cannot` reason: not started by this service with hooks, hooks
 off, no transcript).
 
@@ -91,6 +91,10 @@ answer cannot be attributed to this request, and `read_answer` says so; the
 `finished` notice is sent all the same. The text is copied into the driver's
 `scan` as it is seen, so a later turn cannot change or remove it.
 
+The rules above are one type, `driver.StopWindow`, that both runtimes' readers
+feed: what differs between them is only how a message, an answer and a helper look
+in their records.
+
 A relaying driver does not implement it: the turn facts belong to the machine
 that owns the session. A peer's watch is relayed as a notice, not read.
 
@@ -139,9 +143,10 @@ scheduled wake-ups are not running helpers and do not count.
 ## Decision 4 — one poll loop, with a per-watch backoff
 
 A loop of the service's own, started after `StartHolds` so a restart never reads
-an unreconciled listing as "closed". Each watch has its own due time: short while
-its receiver reads working or waiting, doubling on every unchanged pass up to a
-ceiling (no turn facts, `unknown`, interrupted, limited and not resumed, parked).
+an unreconciled listing as "closed". Each watch has its own due time: 2 s while
+its receiver is working or has just met a prompt, doubling on every other pass up
+to 60 s (no turn facts, `unknown`, interrupted, limited and not resumed, parked,
+or at rest with a helper that runs on).
 A pass lists only the runtimes that have a due watch, once each. Pending relays
 back off the same way. With no armed watch and no pending relay the goroutine
 returns; the next send starts it. This is the answer to the loop-cost note in
@@ -162,8 +167,7 @@ The sender's machine keeps `outbound.Notified[reason]`, set before the send and
 cleared only when the receipt is `refused`, so a repeated relay answers `200` and
 a crash loses at most that one notice. Delivery goes through `serveSend` with a
 `notice` target beside `reply` (a synthetic internal request, as the MCP tool
-layer already replays), so it gets the same hold, FIFO order, turn limit, audit,
-events, relaunch guard and rename following. The notice is labelled `from` agent
+layer already replays), so it gets the same hold, FIFO order, audit, events, relaunch guard and rename following. The notice is labelled `from` agent
 `muster` and carries no reply number.
 
 `ReplyReceipt` gains `notice` (bool) and `noticeReason`, set by the receiver's
@@ -184,28 +188,47 @@ reply. An answer is kept only when it can be attributed to the asking sender
 alone: an answer to another session's message, or to a turn the request was only
 absorbed into, is withheld and the `read_answer` reason says so.
 
-## Status of this landing
+## What the engines were measured to do
 
-Design of record. Landing in stages per the plan's order of work:
+Recorded from real engines against a stand-in model, and kept as test data beside
+each driver's tests (`testdata/stops`).
 
-- **Landed:** the optional `StopPoller` interface with its types
-  (`internal/driver/stops.go`); the durable watch store, the notice words and
-  the ordered state→reason mapping (`internal/service/stops.go`), wired into the
-  service so the document is loaded from and saved to the state directory; the
-  loop's in-memory state (per-watch backoff, the total-document size bound, the
-  oldest-first relay order); the `ReplyReceipt` `notice`/`noticeReason` fields
-  and their copy across a peer hop (`delivery.go`, `internal/service/reply.go`);
-  and the origin's at-most-once relay record plus the request numbers one sender
-  holds (`internal/service/requests.go`).
-- **Not yet landed (needs a real engine or a later step):** the server-runtime
-  measurements (step 0); the `StopPoll`/`StopCheck` implementations for the two
-  shipped runtimes and their recorded fixtures; the poll loop that reads turn
-  facts and relays notices; the peer `/stop` route
-  and relay; the `final-message` route and the `read_answer` tool; the
-  `F-STOPTASKS` compat check; and the `docs/api.md`, `docs/client-guide.md` and
-  `docs/spec/api-http.md` updates.
+**The terminal runtime.** The `Stop` hook lists running shells and sub-agents, and
+the end of each starts a turn. An interrupted turn runs no hook, so its request
+stays open and a later turn's end closes it, with no answer. A failed request
+writes an error row and runs no `Stop`.
 
-The terminal runtime's early-`finished` risk is the reason step 0 exists: the
-plan's measured signal is `Stop.background_tasks`, and a runtime that cannot
-report it is `unknown`, not finished. That measurement needs a real engine and
-is not reproduced here.
+**The server runtime, 1.x.** A running sub-task or shell keeps the session busy, so
+the status alone says that something runs. A usage limit is retried for as long as
+it lasts and shows only in the status, as `retry` with an attempt number; from the
+third attempt it is read as a limit. A turn aborted there leaves an empty message
+that says nothing of it, which is why the limit is remembered in the watch.
+
+**The server runtime, 2.x.** The session is idle while its background shells and
+sub-tasks run. Each is named in the tool call that started it, and its end is a
+message of its own that starts a turn. A used-up plan (`provider.quota`) fails at
+once and is a usage limit. A plain "too many requests" is retried and said only on
+the event stream, so the driver follows the events of a session it is asked about;
+a limit that came and went while no follow was open is not told. A server that
+stops takes its helpers with it and never writes their end: a helper started
+before the server's present run is not running.
+
+## Known limits
+
+- A message that joins a turn already running gets no answer text. The turn's last
+  words, handed to one sender, could be words written for another.
+- A background command that is left running holds `finished` back. Scheduled
+  wake-ups do not count.
+- A helper stopped by hand may start no turn: `finished` is then late, never early.
+- An interrupted turn reads `failed` on the server runtime and stays open on the
+  terminal one.
+- A person's prompt right after a usage limit is taken as the resume, even if it
+  asks for something else.
+- A held message that ends undelivered is not told as a stop; its hold says so.
+- A message carried by an external delivery module counts as taken only when the
+  runtime's record shows it with the service's first line. This repository has no
+  such module to measure.
+- A peer's sender is not known to the receiving machine, so two messages of one
+  remote session count as two senders'.
+- On the terminal runtime the record of what a `Stop` said is the session's own to
+  write. It can falsify only what is said of its own helpers.
