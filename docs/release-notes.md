@@ -7,6 +7,18 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **A question cut above its last rows now says it may be missing a start**
+  (muster #662, terminal runtime): when a numbered menu had no header, divider
+  or opening rule to say where its question began, the driver kept only the last
+  three rows above the options and reported them as the whole question, so a
+  client showed a fragment as if it were the ask. Such a prompt now carries
+  `questionPartial: true`, so a client can show the partial marker and offer the
+  raw screen. The flag already meant "its top was above the capture" (#581) and
+  "an unnumbered menu's own row bound cut it" (#661); it now reads as "the start
+  of the question is not known". The kept rows and the `nonce` are unchanged.
+  **What to do:** nothing; a client that already falls back to the partial marker
+  shows it now.
+
 - **A transcript row written twice under one uuid reads once** (muster #851,
   terminal runtime): `/record` and `/turns` could serve the same message twice
   when the runtime wrote one row twice under the same `uuid`. One `uuid` is now

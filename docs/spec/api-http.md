@@ -4550,10 +4550,11 @@ unchanged; `questionLines` carries the same rows with their line breaks (muster
 opening rule is above the capture is still anchored by its footer: `question`
 keeps the rows from the top of the capture down to the options, bounded by the
 driver's question row limit from the options' side, with the runtime's hook
-settings hint row omitted. `questionPartial: true` reports that the top was cut
-off — above the capture, or by the driver's own row bound on a shape with no rule
-to anchor; absent means the driver did not report it as partial. Neither field is in
-`nonce`.
+settings hint row omitted. `questionPartial: true` reports that the start of the
+question is not known, so earlier rows may be missing — the top was above the
+capture, or nothing on the screen marked where the question starts and the
+driver kept only the last rows; absent means the driver did not report it as
+partial. Neither field is in `nonce`.
 
 Answer it with `{"choices": [...], "nonce": "..."}`: exactly the options that
 must end up ticked, every other checkbox clear. The driver flips only the boxes
