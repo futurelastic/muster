@@ -1,0 +1,1 @@
+{"v":1,"boot":"boot-1","run":"run-1","socket":"/state/k/0123456789abcdef.s","keeper":{"pid":100,"started":"2026-01-02T03:04:05Z"},"agent":{"pid":101,"started":"2026-01-02T03:04:06Z","pgrp":101},"exit":null}

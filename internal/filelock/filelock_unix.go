@@ -1,6 +1,6 @@
 //go:build unix
 
-package state
+package filelock
 
 import (
 	"errors"
@@ -9,9 +9,9 @@ import (
 )
 
 // lockFile takes the whole file for this open file description with flock(2),
-// without waiting. A description is not inherited by a process this one starts: Go
-// opens files close-on-exec, so a server or a pane this service launches does not
-// keep the directory owned after the service has gone.
+// without waiting. A description is not inherited by a process this one starts:
+// Go opens files close-on-exec, so a server or a pane this service launches does
+// not keep the lock after the service has gone.
 func lockFile(f *os.File) error {
 	for {
 		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
@@ -21,7 +21,7 @@ func lockFile(f *os.File) error {
 		case errors.Is(err, syscall.EINTR):
 			continue
 		case errors.Is(err, syscall.EWOULDBLOCK):
-			return errHeld
+			return ErrHeld
 		default:
 			return err
 		}
