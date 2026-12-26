@@ -1657,10 +1657,16 @@ carries `Cache-Control: no-store`.
   "runtime": "", "cwd": "/abs/path", "agent": "", "agentSpec": null, "model": "", "effort": "",
   "name": "", "prompt": "", "contextRef": "/abs/path", "marker": "",
   "remoteControl": true, "trustCwd": false, "env": {}, "isolateEnvironment": false, "isolateConfiguration": false, "sandbox": null,
-  "resume": "", "conversationId": "", "permissionMode": "", "consents": [],
+  "resume": "", "conversationId": "", "permissionMode": "", "consents": [], "account": "",
   "mcpConfig": [], "settings": {}, "labels": {}
 }
 ```
+
+`account` is the id of one of the runtime's accounts (muster #795). Omitted, the session starts
+on the default account once one has been chosen. The session keeps it through a resume and a
+relaunch, and it is on the session and its closed record. Refusals: `account-unknown` (400),
+`default-account-gone` and `account-bound` (409), and `501` on a runtime that cannot bind one. The
+rules are in [spec/api-http.md](spec/api-http.md) §3.3.
 
 `permissionMode` takes `default`, `acceptEdits`, `plan`, `auto`, `bypass` or
 `dontAsk` (#329, #528); which of them a runtime accepts is its `createPermissionModes` in
@@ -1794,6 +1800,9 @@ outlives the session: it is kept for the closed-session retention period.
   not launch has no such record, so a caller without `send` resuming it is `401`
   naming the grant and `permissionMode: "default"` as the way to proceed — never a
   silently ordinary session.
+- **The account is carried** (muster #795): a resume runs on the account the conversation's
+  session ran on, reported as `carried.account`, and needs no grant. Naming another one is
+  `409 account-bound`.
 - **Consents are not carried.** A bypass launch now carries
   `skipDangerousModePermissionPrompt: true` in its own launch settings (#601),
   so the terminal runtime's acceptance screen is suppressed without a

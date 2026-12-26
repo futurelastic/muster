@@ -225,7 +225,7 @@ fleetctl_new() {
   # meets that question parks in front of it until a human answers: nobody is
   # sitting at that terminal, and the work never starts. It needs the `send`
   # grant as well as `create`, because answering is a keypress.
-  local trust=0 resume="" mode=""
+  local trust=0 resume="" mode="" account=""
   local -a rest env_pairs
   local a
   # --env may repeat; values never reach a command line ON THE SERVICE side, but
@@ -237,6 +237,7 @@ fleetctl_new() {
       --trust-cwd)      trust=1 ;;
       --resume)         resume="$2"; shift ;;
       --permission-mode) mode="$2"; shift ;;
+      --account)        account="$2"; shift ;;
       --env)            env_pairs+=("$2"); shift ;;
       *)                rest+=("$1") ;;
     esac
@@ -246,6 +247,7 @@ fleetctl_new() {
   [[ -n $machine && -n $name && -n $cwd ]] || {
     print -u2 "usage: fleetctl new <machine> <name> <cwd> [--trust-cwd] [--resume <id>]"
     print -u2 "                    [--permission-mode bypass] [--env NAME=value ...]"
+    print -u2 "                    [--account <id>]"
     return 2 }
   # An idempotency key is required, not optional: a create that times out and
   # is retried without one produces two agents in one working directory, and
@@ -257,15 +259,16 @@ b={"name":sys.argv[1],"cwd":sys.argv[2]}
 if sys.argv[3]=="1": b["trustCwd"]=True
 if sys.argv[4]: b["resume"]=sys.argv[4]
 if sys.argv[5]: b["permissionMode"]=sys.argv[5]
+if sys.argv[6]: b["account"]=sys.argv[6]
 env={}
-for pair in sys.argv[6:]:
+for pair in sys.argv[7:]:
     name,sep,value=pair.partition("=")
     if not sep:
         print("fleetctl: --env wants NAME=value, got %r" % pair, file=sys.stderr)
         raise SystemExit(2)
     env[name]=value
 if env: b["env"]=env
-print(json.dumps(b))' "$name" "$cwd" "$trust" "$resume" "$mode" "${env_pairs[@]}")" || return 2
+print(json.dumps(b))' "$name" "$cwd" "$trust" "$resume" "$mode" "$account" "${env_pairs[@]}")" || return 2
   raw="$(_flc_curl POST "/v1/machines/$machine/sessions" "$body" "Idempotency-Key: $key")" || {
     print -u2 "fleetctl: session layer unreachable"; return 2 }
   code="${raw##*$'\n'}"; raw="${raw%$'\n'*}"
@@ -513,6 +516,7 @@ fleetctl() {
       print -r -- "fleetctl up             health + machines"
       print -r -- "fleetctl new <machine> <name> <cwd> [--trust-cwd] [--resume <id>]"
       print -r -- "                    [--permission-mode bypass] [--env NAME=value ...]"
+      print -r -- "                    [--account <id>]"
       print -r -- "fleetctl kill <prefix>"
       print -r -- "fleetctl answer <kind> <choice> [--machine <name>] [--dry-run]   answer every prompt of one kind" ;;
     *)          fleetctl_attach "$1" ;;

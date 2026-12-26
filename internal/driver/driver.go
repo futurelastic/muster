@@ -1498,6 +1498,15 @@ type AccountManager interface {
 	SetDefaultAccount(ctx context.Context, id string) (digest string, err error)
 }
 
+// AccountChecker is another OPTIONAL capability: a driver that puts a session on
+// an account can say whether a create of spec would be accepted on that score,
+// without starting anything (muster #795). The paced relaunch asks before it
+// closes the session it is about to start again. The error is the *fleet.Error
+// Create would answer.
+type AccountChecker interface {
+	CheckAccount(spec fleet.SessionSpec) error
+}
+
 // AccountAdder is another OPTIONAL capability, beside AccountManager: a driver
 // that can add an account by running its runtime's own sign-in (muster #794). A
 // driver without it has no way to add one through this service.

@@ -801,7 +801,11 @@ type healthAnswer struct {
 	// SupportsNextTurn says this service honours a send's `turn: "next"` (muster
 	// #749). A peer asks before it relays one, so an older build is never handed
 	// a message it would deliver as an ordinary send.
-	SupportsNextTurn            bool                                 `json:"supportsNextTurn"`
+	SupportsNextTurn bool `json:"supportsNextTurn"`
+	// SupportsAccount says the create endpoint understands `account` (muster
+	// #795). A peer asks before it relays one, so a create is never handed to a
+	// build that would drop the field and start it on another account.
+	SupportsAccount             bool                                 `json:"supportsAccount"`
 	LaunchSettingsOutsideBypass []string                             `json:"launchSettingsOutsideBypass"`
 	Drivers                     []driverSummary                      `json:"drivers"`
 	QuotaResume                 fleet.QuotaResumeHealth              `json:"quotaResume"`
@@ -881,6 +885,7 @@ func handleHealth(svc *Service) http.HandlerFunc {
 			// relay is a different fact, and is the driver's own refusal.
 			SupportsStatusLinePlanLimits: true,
 			SupportsNextTurn:             true,
+			SupportsAccount:              true,
 			// The keys a session NOT in bypass mode may carry in `settings`
 			// (muster #254). Absent on a peer that carries only #247, whose
 			// `settings` is bypass-only, so a relaying peer reads absence as
@@ -1420,6 +1425,12 @@ type createSessionBody struct {
 	Prompt     string             `json:"prompt"`
 	ContextRef fleet.AbsolutePath `json:"contextRef"`
 
+	// Account is the account the session is to run on (muster #795): an id from
+	// the runtime's account list. It chooses among the accounts this machine
+	// already holds, so it needs no grant beyond create. See
+	// fleet.SessionSpec.Account.
+	Account string `json:"account"`
+
 	// Marker and RemoteControl close the gap that made an API-created
 	// session a different KIND of session from a launcher-created one. See
 	// fleet.SessionSpec for both. RemoteControl is a pointer because
@@ -1476,6 +1487,9 @@ type createSessionBody struct {
 	// answer past the lowering to where the machine's default cache is decided,
 	// because a posture that says none need not leave a sandbox to hold it.
 	noPackageCache bool
+	// keepUnboundAccount is set by the resume carry and the relaunch (muster
+	// #795). See fleet.SessionSpec.KeepUnboundAccount.
+	keepUnboundAccount bool
 
 	// ConversationId asks the runtime to start a NEW conversation under a
 	// caller-chosen UUID (muster #224) — mutually exclusive with Resume,
@@ -1647,6 +1661,13 @@ func handleCreateSession(svc *Service) http.HandlerFunc {
 		}
 		if err := fleet.ValidateLabels(body.Labels); err != nil {
 			writeError(w, &fleet.Error{Kind: fleet.ErrorInvalid, Message: err.Error() + " (#153)", Machine: machine})
+			return
+		}
+		// muster #795: no account id is longer than this, and one that is goes
+		// no further, to a driver or to a peer.
+		if len(body.Account) > maxAccountIDBytes {
+			writeError(w, &fleet.Error{Kind: fleet.ErrorInvalid, Reason: fleet.ReasonAccountUnknown,
+				Message: "account is not an id from the account list (#795)", Machine: machine})
 			return
 		}
 		// muster #247/#254: shape and the mode/key pairing, refused here with a
@@ -2067,6 +2088,9 @@ type createOrigin struct {
 	// session's (muster #612).
 	openedBy *fleet.Opener
 	parent   *fleet.ParentSession
+	// route names what asked for the create in an audit line, when the request
+	// matched none: a relaunch run.
+	route string
 }
 
 // completeCreate fills in what a driver's Create answer leaves out, and — for a
@@ -2106,6 +2130,12 @@ func (s *Service) completeCreate(ctx context.Context, r *http.Request, d driver.
 		if sess.Carried == nil {
 			sess.Carried = launch.carried
 		}
+		// muster #795: what the driver bound the session to is what a resume and
+		// a relaunch read. Only the driver knows it: a default is chosen there.
+		if launch.facts != nil {
+			launch.facts.Account = sess.Account
+		}
+		s.auditAccountBind(r, *sess, made)
 		// Labels before the history record (muster #613): created folds this
 		// session into its seen record, and a close that arrives before any listing
 		// must already have the labels to keep.

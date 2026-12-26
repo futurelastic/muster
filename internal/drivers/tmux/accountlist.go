@@ -20,8 +20,8 @@ import (
 // list is read from files and from what this driver already holds: it runs no
 // runtime program and asks no provider.
 //
-// The default account is recorded here and listed. A create does not read it
-// yet: starting a session on an account, and keeping it there, is muster #795.
+// The default account is recorded here and listed, and a create that names no
+// account starts on it (muster #795, accountbind.go).
 
 const (
 	// accountOption is the tmux user option Create sets, on a session started on
@@ -65,20 +65,31 @@ func (d *Driver) heldAccounts() ([]heldAccount, error) {
 	return out, nil
 }
 
-// defaultAccount is the recorded default, or the machine's own sign-in when none
-// is recorded or the recorded one is no longer held.
-func (d *Driver) defaultAccount(held []heldAccount) (string, error) {
+// chosenDefault is the recorded default account, "" when none was chosen.
+func (d *Driver) chosenDefault() (string, error) {
 	var st accountsState
 	if _, err := d.store.Load(accountsDocument, &st); err != nil {
-		return "", &fleet.Error{Kind: fleet.ErrorUnreachable, Machine: d.machine,
+		return "", &fleet.Error{Kind: fleet.ErrorUnreachable, Retryable: true, Machine: d.machine,
 			Message: "the record of the default account could not be read"}
 	}
+	return st.Default, nil
+}
+
+// defaultAccount is the account the list marks as the default: the chosen one,
+// or the machine's own sign-in when none was chosen. It is "" when the chosen
+// one is no longer held: no account stands in for it, and a create that names
+// none is refused (muster #795).
+func (d *Driver) defaultAccount(held []heldAccount) (string, error) {
+	chosen, err := d.chosenDefault()
+	if err != nil || chosen == "" {
+		return primaryAccountID, err
+	}
 	for _, a := range held {
-		if a.id == st.Default {
+		if a.id == chosen {
 			return a.id, nil
 		}
 	}
-	return primaryAccountID, nil
+	return "", nil
 }
 
 // Accounts implements driver.AccountManager.

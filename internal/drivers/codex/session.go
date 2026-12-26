@@ -171,6 +171,7 @@ func (d *Driver) admit(spec fleet.SessionSpec) (admission, error) {
 		field string
 		set   bool
 	}{
+		{"account", spec.Account != ""},
 		{"agent", spec.Agent != ""}, {"agentSpec", spec.AgentSpec != nil}, {"resume", spec.Resume != ""},
 		{"conversationId", spec.ConversationId != ""}, {"mcpConfig", len(spec.McpConfig) > 0}, {"settings", len(spec.Settings) > 0},
 		{"isolateConfiguration", spec.IsolateConfiguration},

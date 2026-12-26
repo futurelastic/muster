@@ -78,6 +78,7 @@ SessionSpec {
   agentSpec? : AgentSpec          // a portable agent definition this session runs as, translated by the driver for this session only; mutually exclusive with `agent` (§2.1, muster #509)
   model?     : string
   effort?    : string
+  account?   : string             // the account the session runs on, an id from the runtime's account list; absent means the machine's default; a driver that cannot put a session on a named account refuses `unsupported` (muster #795)
   name?      : string             // human-facing label
   marker?    : string             // session-type stamp appended to the name
   labels?    : map<string,string> // caller facts about the session, opaque; bounded (see below)
@@ -307,9 +308,12 @@ directory in (the directory the agent is installed in, say), it is narrowed to l
 directory out: only the directories beside the way down to it are granted, and what the session needs
 inside it is granted by name.
 
-A session keeps the account it started on for as long as it runs. A later create that resumes its
-conversation without the variable starts on the default account; keeping the account across a resume
-is muster #795.
+**A session is bound to one account** (muster #795). A create names it with `account`, or starts on
+the machine's default account; the session, its resume, its relaunch and its closed record keep it,
+and nothing moves a running session. A bound session is handed no token and no configuration folder
+by the machine's own configuration or environment, so the account it reports is the one it runs on.
+Where the account cannot be used the create is refused; no other one stands in for it. An account
+folder named with `CLAUDE_CONFIG_DIR` is reported and kept the same way (api-http.md §3.3).
 
 **`sandbox` is a requirement, and it is refused rather than degraded** (muster #281). Environment
 isolation decides what a session is *handed*; it does not decide what the session can *reach*. A

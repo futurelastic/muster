@@ -72,6 +72,19 @@ func TestCreate_RefusesConversationIdRatherThanDroppingIt(t *testing.T) {
 	}
 }
 
+// muster #795: this driver cannot put a session on a named account, so a create
+// naming one is refused rather than started on whichever account it has.
+func TestCreate_RefusesAnAccountRatherThanDroppingIt(t *testing.T) {
+	f := newFakeServer(t)
+	d := newTestDriver(t, f)
+	_, err := d.Create(context.Background(), fleet.RequestFrom(fleet.Caller{}), "key",
+		fleet.SessionSpec{Cwd: "/work/x", Account: "work"})
+	var fe *fleet.Error
+	if !errors.As(err, &fe) || fe.Kind != fleet.ErrorUnsupported || !strings.Contains(fe.Message, "account") {
+		t.Fatalf("err = %v, want unsupported naming the field", err)
+	}
+}
+
 func TestCreate_ModelMustBeProviderSlashModel(t *testing.T) {
 	f := newFakeServer(t)
 	d := newTestDriver(t, f)

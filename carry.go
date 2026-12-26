@@ -59,11 +59,15 @@ type CarriedLaunch struct {
 	// configuration it named because the conversation's previous session did
 	// (muster #392).
 	IsolateConfiguration bool `json:"isolateConfiguration,omitempty"`
+
+	// Account is the account this create runs on because the conversation's
+	// previous session did (muster #795). Empty when none was carried.
+	Account string `json:"account,omitempty"`
 }
 
 // Empty reports whether nothing was carried.
 func (c CarriedLaunch) Empty() bool {
-	return c.PermissionMode == "" && len(c.Settings) == 0 && !c.IsolateConfiguration
+	return c.PermissionMode == "" && len(c.Settings) == 0 && !c.IsolateConfiguration && c.Account == ""
 }
 
 // LaunchSettingsAllowedOutsideBypass returns the part of a settings object a

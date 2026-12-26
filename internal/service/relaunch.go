@@ -108,11 +108,14 @@ type relaunchRow struct {
 	Closed     bool             `json:"closed,omitempty"`
 	PromptKind fleet.PromptKind `json:"promptKind,omitempty"`
 
-	Name         string             `json:"name,omitempty"`
-	Cwd          fleet.AbsolutePath `json:"cwd,omitempty"`
-	Agent        fleet.AgentId      `json:"agent,omitempty"`
-	StartedAt    *fleet.Timestamp   `json:"startedAt,omitempty"`
-	Conversation string             `json:"conversation,omitempty"`
+	Name  string             `json:"name,omitempty"`
+	Cwd   fleet.AbsolutePath `json:"cwd,omitempty"`
+	Agent fleet.AgentId      `json:"agent,omitempty"`
+	// Account is the account the session runs on, for the one that replaces it
+	// (muster #795). Empty when it is bound to none.
+	Account      string           `json:"account,omitempty"`
+	StartedAt    *fleet.Timestamp `json:"startedAt,omitempty"`
+	Conversation string           `json:"conversation,omitempty"`
 	// Model and Effort are the session's last confirmed switch, which wins over
 	// what the create asked.
 	Model  string            `json:"model,omitempty"`
@@ -791,6 +794,7 @@ func (s *Service) recordRow(rt fleet.RuntimeId, row *relaunchRow, sess fleet.Ses
 		row.Name = sess.ID
 	}
 	row.StartedAt = sess.StartedAt
+	row.Account = sess.Account
 	row.Marker = sess.Marker
 	row.Sandboxed = row.Sandboxed || sess.State.Sandbox != nil
 	row.Labels = fleet.CopyLabels(s.labels.get(rt, sess.ID, sess.StartedAt))
@@ -806,6 +810,11 @@ func (s *Service) recordRow(rt fleet.RuntimeId, row *relaunchRow, sess fleet.Ses
 		row.OpenedBy, row.Parent = rec.OpenedBy, rec.Parent
 		if rec.Launch != nil && rec.Launch.Recipe != nil {
 			row.Recipe = rec.Launch.Recipe
+		}
+		// muster #795: a listing that could not name the account does not
+		// unbind it.
+		if row.Account == "" && rec.Launch != nil {
+			row.Account = rec.Launch.Account
 		}
 	}
 }
@@ -965,6 +974,13 @@ func (s *Service) preflight(ctx context.Context, run *relaunchRun, d driver.Driv
 	}
 	if _, _, ferr := s.prepareRelaunch(cctx, run, d, i, body); ferr != nil {
 		return fleet.RelaunchCreateRefused, ferr.Message
+	}
+	// muster #795: an account that can no longer be used is found before the
+	// close, not after the session is gone.
+	if ac, ok := d.(driver.AccountChecker); ok {
+		if err := ac.CheckAccount(driverSpec(s.self, row, body)); err != nil {
+			return fleet.RelaunchCreateRefused, err.Error()
+		}
 	}
 	return s.confinementLost(d, row, body)
 }
@@ -1157,9 +1173,12 @@ func (s *Service) relaunchBody(run *relaunchRun, i int) *createSessionBody {
 	body := &createSessionBody{
 		Runtime: run.Runtime,
 		Cwd:     row.Cwd,
-		Agent:   rec.Agent,
-		Model:   firstNonEmpty(row.Model, rec.Model),
-		Effort:  firstNonEmpty(row.Effort, rec.Effort),
+		// muster #795: the same account, and none where it had none.
+		Account:            row.Account,
+		keepUnboundAccount: row.Account == "",
+		Agent:              rec.Agent,
+		Model:              firstNonEmpty(row.Model, rec.Model),
+		Effort:             firstNonEmpty(row.Effort, rec.Effort),
 		// The name is asked for exactly as it is listed.
 		Name:                 row.Name,
 		RemoteControl:        rec.RemoteControl,
@@ -1297,7 +1316,7 @@ func (s *Service) createRow(ctx context.Context, run *relaunchRun, d driver.Driv
 	if ferr != nil {
 		err = ferr
 	} else {
-		made = createOrigin{at: s.history.now(), openedBy: row.OpenedBy, parent: row.Parent}
+		made = createOrigin{at: s.history.now(), openedBy: row.OpenedBy, parent: row.Parent, route: "relaunch/" + run.ID}
 		sess, err = d.Create(cctx, s.relaunchCaller(run), row.CreateKey, spec)
 		s.lists.invalidate()
 		s.auditRelaunch(run, GrantCreate, row.ID, err)
@@ -1351,7 +1370,11 @@ func (s *Service) adoptRow(ctx context.Context, run *relaunchRun, d driver.Drive
 			run.ID, sess.ID, logtext.Text(ferr.Message, auditErrorMax))
 	}
 	// The run started this session after it closed the old one (muster #611).
-	made := createOrigin{at: run.Rows[i].ClosedAt, openedBy: run.Rows[i].OpenedBy, parent: run.Rows[i].Parent}
+	made := createOrigin{at: run.Rows[i].ClosedAt, openedBy: run.Rows[i].OpenedBy, parent: run.Rows[i].Parent, route: "relaunch/" + run.ID}
+	// muster #795: a listing that could not name the account does not unbind it.
+	if sess.Account == "" {
+		sess.Account = run.Rows[i].Account
+	}
 	s.completeCreate(cctx, r, d, &sess, driverSpec(s.self, run.Rows[i], body), run.Runtime, true, launch, made)
 	rr.update(func() {
 		row := run.Rows[i]
@@ -1382,6 +1405,7 @@ func localSpec(machine fleet.MachineId, body *createSessionBody) fleet.SessionSp
 		Agent: body.Agent, AgentSpec: body.AgentSpec, Model: body.Model, Effort: body.Effort,
 		Name: body.Name, Prompt: body.Prompt, ContextRef: body.ContextRef,
 		Marker: body.Marker, RemoteControl: body.RemoteControl,
+		Account: body.Account, KeepUnboundAccount: body.keepUnboundAccount,
 		TrustCwd: body.TrustCwd, Env: body.Env, Resume: body.Resume,
 		ConversationId: body.ConversationId, IsolateEnvironment: body.IsolateEnvironment,
 		IsolateConfiguration: body.IsolateConfiguration,

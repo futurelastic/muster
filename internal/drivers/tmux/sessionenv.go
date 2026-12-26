@@ -3,6 +3,7 @@ package tmux
 import (
 	"fmt"
 	"log"
+	"slices"
 
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/delivery"
@@ -103,7 +104,10 @@ func (d *Driver) EnvironmentNeedsMarker(spec fleet.SessionSpec) bool {
 // sessionID is the id this session will have — the resolved multiplexer session
 // name, known before the process starts, which is what lets an entry export it
 // (#326).
-func (d *Driver) provisionSessionEnv(spec fleet.SessionSpec, sessionID string) (map[string]string, error) {
+//
+// bound is true for a session bound to an account (muster #795): no entry that
+// names a token or a configuration folder reaches it, a required one included.
+func (d *Driver) provisionSessionEnv(spec fleet.SessionSpec, sessionID string, bound bool) (map[string]string, error) {
 	if len(d.sessionEnv) == 0 {
 		return spec.Env, nil
 	}
@@ -111,6 +115,10 @@ func (d *Driver) provisionSessionEnv(spec fleet.SessionSpec, sessionID string) (
 	env, notices, err := sessionenv.ProvisionReport(d.sessionEnv, spec, d.machine, d.runtime, sessionID, func(name string) bool {
 		if delivery.HasReservedPrefix(name, reservedPrefixes) {
 			d.counters.incr("module.session_env_dropped")
+			return true
+		}
+		if bound && slices.Contains(credentialVars, name) {
+			d.counters.incr("account.session_env_withheld")
 			return true
 		}
 		return false

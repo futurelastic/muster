@@ -1144,6 +1144,7 @@ Idempotency-Key: 4f1c9e2a-…          ← REQUIRED
   "isolateEnvironment": true,        ← optional REQUIREMENT: only a built environment, nothing from the service; `unsupported` where the runtime cannot (api.md)
   "isolateConfiguration": true,      ← optional REQUIREMENT: load only the settings, tool servers and context this create names, nothing from the service user's account; an `agent` must then be project-level; `unsupported` where the runtime cannot (api.md)
   "sandbox": {"network": "open"},    ← optional REQUIREMENT: an OS sandbox (files, unix sockets, system services denied outside the grants); `unsupported` where the runtime cannot (api.md)
+  "account": "<account id>",         ← optional: which of the machine's accounts it runs on; omitted means the default (see below)
   "resume": "<conversation id>",     ← optional, continue a prior conversation
   "conversationId": "<caller uuid>", ← optional, START a new one under this id; mutually exclusive with resume
   "permissionMode": "plan",          ← optional: default|acceptEdits|plan|auto|bypass|dontAsk (see createPermissionModes); acceptEdits/auto/bypass need the send grant
@@ -1164,6 +1165,14 @@ assume it equals the `name` you asked for. On the multiplexer driver they
 happen to coincide today; that is a property of one driver, not of the API, and
 a client that hardcodes the equality breaks on the first driver that sanitises
 or de-duplicates names.
+
+**`account` chooses whose sign-in the session runs on** (muster #795). Take an `id` from
+`GET /v1/runtimes/{runtime}/accounts`, or leave it out to start on the machine's default account.
+The session keeps that account through a resume and a relaunch, and `account` on the session says
+which one it is. A create is never moved to another account: an unknown id is `account-unknown`, a
+default that is no longer held is `default-account-gone`, and an account at its usage limit starts
+the session on it and says so in `state.quota`. Before you name one on a peer, note that a peer on
+an older build is refused `unsupported`.
 
 Fields the body does **not** have: `machine` (it is in the path) and `id` (it
 is the server's answer, not your input — sending one is ignored, not honoured).

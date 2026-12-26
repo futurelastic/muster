@@ -368,6 +368,7 @@ func (d *Driver) replayOf(ref fleet.SessionRef, rec idemRecord, spec fleet.Sessi
 	return fleet.Session{
 		SessionRef: ref, Cwd: fleet.AbsolutePath(cwd),
 		Pins: pins, RuntimeSurface: surface,
+		Account: rec.Account, AccountDigest: rec.AccountDigest,
 		PromptDelivery:    replayPrompt(rec, cr, found, spec),
 		Conversation:      conversationCapturedRef(conversationID),
 		IdentityAssertion: d.identityAssertionForCreate(ref.ID),
@@ -415,7 +416,8 @@ func (d *Driver) adoptStarted(ctx context.Context, req fleet.Request, key string
 			createRun{adopted: true, started: hit.created})
 	}
 	// An adopted session's prompt is never typed, so no call delivered it.
-	if err := d.idem.complete(key, ref, ""); err != nil {
+	accountID, accountDigest := d.runningAccount(a.Account, a.Credential)
+	if err := d.idem.complete(key, ref, "", accountID, accountDigest); err != nil {
 		return fleet.Session{}, fmt.Errorf("create: recording result: %w", err)
 	}
 	// muster #751: the call that started it was answered before anyone knew
@@ -435,6 +437,7 @@ func (d *Driver) adoptStarted(ctx context.Context, req fleet.Request, key string
 	// the same way this one does.
 	done := rec
 	done.Cwd = cwd
+	done.Account, done.AccountDigest = accountID, accountDigest
 	s := d.replayOf(ref, done, spec, a.ConversationId)
 	if !hit.created.IsZero() {
 		created := hit.created

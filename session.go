@@ -108,6 +108,16 @@ type SessionSpec struct {
 	Name   string `json:"name,omitempty"`
 	Prompt string `json:"prompt,omitempty"`
 
+	// Account is the account this session is to run on (muster #795): an id from
+	// the runtime's account list. Empty means the machine's default account. A
+	// driver that cannot put a session on a named account refuses a create that
+	// names one, and no driver starts a session on another account in its place.
+	Account string `json:"account,omitempty"`
+	// KeepUnboundAccount asks for a create that names no account NOT to take the
+	// machine's default: it restarts a session that ran on none. Set by the
+	// service on a resume or a relaunch, never by a caller.
+	KeepUnboundAccount bool `json:"-"`
+
 	// Marker is a session-type stamp appended to the resolved name.
 	//
 	// It exists because the name is, on some substrates, the only channel
@@ -583,6 +593,17 @@ type Session struct {
 	// one it created (muster #301); DriverCapabilities.ReportsAgent makes an
 	// absent Agent answerable.
 	Agent AgentId `json:"agent,omitempty"`
+
+	// Account is the id of the account the session runs on (muster #795), as the
+	// account list names it. It is fixed for the session's life: a resume or a
+	// relaunch starts on the same one, and its closed record keeps it. Empty when
+	// the session is bound to none this service can name — it was handed a token
+	// of its own, was started outside this service, or runs on the machine's own
+	// sign-in without having been put there.
+	Account string `json:"account,omitempty"`
+	// AccountDigest is the account's opaque credential digest, set on the answer
+	// of a create that bound it, for the audit line. Never on the wire.
+	AccountDigest string `json:"-"`
 
 	// Model and Effort are the last values SET THROUGH THIS SERVICE (muster
 	// #611): the create's, or a confirmed switch's. They are kept for the

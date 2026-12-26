@@ -69,6 +69,24 @@ func (s *Service) carryResumeLaunch(r *http.Request, machine fleet.MachineId, rt
 	}
 
 	var carried fleet.CarriedLaunch
+	// muster #795: a resume starts on the account the conversation ran on, and on
+	// no other. One that ran on none stays on none: a default chosen since does
+	// not move it. Choosing among this machine's accounts needs no grant.
+	if found {
+		switch {
+		case rec.Account == "":
+			body.keepUnboundAccount = body.Account == ""
+		case body.Account == "":
+			body.Account = rec.Account
+			carried.Account = rec.Account
+		case body.Account != rec.Account:
+			return resumeLaunch{}, &fleet.Error{
+				Kind: fleet.ErrorConflict, Reason: fleet.ReasonAccountBound, Machine: machine,
+				Message: "resuming this conversation names another account than the one its session ran on, and a " +
+					"session keeps its account (#795): leave account out to resume on it",
+			}
+		}
+	}
 	sendAuth := callerSend
 	if found {
 		sendAuth = callerSend || rec.SendAuth

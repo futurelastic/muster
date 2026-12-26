@@ -505,7 +505,7 @@ func (d *Driver) proveStatus(ctx context.Context, status signInStatus, env map[s
 // signInEnv is the environment every sign-in, status and proof run gets: the
 // same provisioned environment a session receives, read fresh on each call.
 func (d *Driver) signInEnv() (map[string]string, error) {
-	return d.provisionSessionEnv(fleet.SessionSpec{}, "")
+	return d.provisionSessionEnv(fleet.SessionSpec{}, "", false)
 }
 
 // accountFromStatus turns the status's account fields into the fleet type, or
