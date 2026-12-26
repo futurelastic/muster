@@ -15,7 +15,8 @@ import (
 //	{"v":1,"boot","run","socket",
 //	 "keeper":{"pid","started"},
 //	 "agent":{"pid","started","pgrp"}|null,
-//	 "exit":{"code"|"signal"}|null}
+//	 "exit":{"code"|"signal"}|null,
+//	 "tree":"clear"|"lost"}
 
 // RunVersion is the run.json version this build writes.
 const RunVersion = 1
@@ -37,7 +38,46 @@ type Run struct {
 	Keeper KeeperInfo `json:"keeper"`
 	Agent  *AgentInfo `json:"agent"`
 	Exit   *Exit      `json:"exit"`
+	// Tree is written only by a keeper that is the reaper of its agent's tree. Absent
+	// says that nothing was shown.
+	Tree string `json:"tree,omitempty"`
 }
+
+// What Tree says.
+const (
+	// treeClear: nothing that was started in this directory in this boot runs.
+	treeClear = "clear"
+	// treeLost: an earlier run here, in this boot, was not shown to have ended with
+	// all it started, so this one can never say treeClear.
+	treeLost = "lost"
+)
+
+// Cleared reports whether it was shown that nothing which ran under a keeper in dir
+// still runs: no keeper ever got as far as run.json, or that was in another boot, or
+// the last keeper saw its whole tree end. false is "not shown" and not "something
+// runs". An error means it could not be told, and is no answer.
+//
+// It does not look for a keeper: the caller has ended it (End).
+func Cleared(dir string) (bool, error) {
+	if _, err := os.Lstat(runPath(dir)); errors.Is(err, os.ErrNotExist) {
+		return true, nil
+	}
+	run, err := readRun(dir)
+	if err != nil {
+		return false, err
+	}
+	if run.Tree == treeClear {
+		return true, nil
+	}
+	boot, err := bootID()
+	if err != nil {
+		return false, err
+	}
+	return run.Boot != "" && run.Boot != boot, nil
+}
+
+// BootID is this boot's identity. No process outlives its boot.
+func BootID() (string, error) { return bootID() }
 
 // runPath is where run.json lives in a keeper directory.
 func runPath(dir string) string { return filepath.Join(dir, "run.json") }

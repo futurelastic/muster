@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net"
 	"os"
 	"path/filepath"
@@ -225,8 +226,9 @@ func sameKeeper(run Run) (bool, error) {
 const (
 	stopGrace = 5 * time.Second
 	// stopWait is how long Stop waits for the lock after asking: the grace, what
-	// follows SIGKILL, and the last records.
-	stopWait = stopGrace + killWait + recordWait + partWait + 2*time.Second
+	// follows SIGKILL, what the agent left (treeGrace and killWait again, where the
+	// keeper reaps), and the last records.
+	stopWait = stopGrace + killWait + treeGrace + killWait + recordWait + partWait + 2*time.Second
 )
 
 // Stop ends the keeper in dir and its agent, and returns once the directory's
@@ -254,8 +256,10 @@ func Stop(dir string) error {
 		if free, err := waitLockFree(dir, 200*time.Millisecond); err != nil || free {
 			return err
 		}
-		if time.Now().After(deadline) {
-			return fmt.Errorf("%w: %v", ErrStillRunning, errors.Join(asked, signalled))
+		// A run.json that may not be read does not become readable by waiting: the
+		// caller is told at once, and can repair it.
+		if errors.Is(signalled, fs.ErrPermission) || time.Now().After(deadline) {
+			return fmt.Errorf("%w: %w", ErrStillRunning, errors.Join(asked, signalled))
 		}
 	}
 	if free, err := waitLockFree(dir, stopWait); err != nil || free {

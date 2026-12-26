@@ -4,6 +4,10 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 
@@ -37,6 +41,39 @@ func startCodex(svc *service.Service, cfg codex.Config) (stop func()) {
 			_ = d.Shutdown()
 		}
 	}
+}
+
+// codexDriverConfig is what the config file and the environment say of the runtime,
+// with the service's own files, which no session may reach; on is false when the file
+// does not turn it on.
+func codexDriverConfig(cfg *fileConfig, getenv func(string) string) (out codex.Config, on bool) {
+	dir, on := cfg.codexPackage()
+	if !on {
+		return codex.Config{}, false
+	}
+	files := serviceBinary()
+	if path := getenv("FLEET_CONFIG"); path != "" {
+		if abs, err := filepath.Abs(path); err == nil {
+			path = abs
+		}
+		files = append(files, path)
+	}
+	return codex.Config{Package: dir, StateDir: getenv("FLEET_STATE_DIR"), Guard: cfg.codexGuard(), ServiceFiles: files}, true
+}
+
+// serviceBinary is the running executable, by its own path and by the one it was
+// started with, which can be a link that says which build runs next.
+func serviceBinary() []string {
+	var out []string
+	if exe := sandbox.SelfLauncher(); exe != "" {
+		out = append(out, exe)
+	}
+	if as, err := exec.LookPath(os.Args[0]); err == nil {
+		if as, err = filepath.Abs(as); err == nil && !slices.Contains(out, as) {
+			out = append(out, as)
+		}
+	}
+	return out
 }
 
 const codexOff = "the config file has no \"codex\" object — the codex runtime is not enabled"
@@ -149,7 +186,10 @@ func checkCodexSeats(cfg *fileConfig, stateDir string) doctorRow {
 		detail = append(detail, fmt.Sprintf("%d need(s) signing in again and is not used", n))
 	}
 	if n := len(rep.NotSettled); n > 0 {
-		detail = append(detail, fmt.Sprintf("%d is kept back after its session, because it could not be emptied or something may still run there; the service tries again when it starts: %s", n, strings.Join(rep.NotSettled, ", ")))
+		detail = append(detail, fmt.Sprintf("%d is kept back after its session, because it could not be emptied or its session could not be ended; the service tries again when it starts: %s", n, strings.Join(rep.NotSettled, ", ")))
+	}
+	if n := len(rep.KeptBack); n > 0 {
+		detail = append(detail, fmt.Sprintf("%d is kept back until this machine starts again, because something its session started may still run there (docs/install.md says how to give one up sooner): %s", n, strings.Join(rep.KeptBack, ", ")))
 	}
 	if len(detail) > 0 {
 		row.Status = statusWarn

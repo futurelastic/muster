@@ -108,7 +108,8 @@ belongs to (an opaque digest), who holds it, and its state (`free`, `held`,
 Codex home and the system keychain are never used (`cli_auth_credentials_store = "file"`).
 
 **The service never opens the sign-in file.** It checks that it is a regular file of this
-user with mode 600, and asks Codex for the rest (`account/read`).
+user with mode 600 and no second name (a hard link from a working folder would outlive the
+session), and asks Codex for the rest (`account/read`).
 
 ### Adding one
 
@@ -157,12 +158,12 @@ the start is refused and `doctor` says so.
 
 ### Giving it back, and the history
 
-At close: the keeper is stopped, the session's leftover processes are found and stopped, the
-seat is emptied except for its sign-in, and only then is it free. If a leftover cannot be
-confirmed gone, the seat stays `not-settled` and `doctor` names it: a process of one session
-must never run in the seat of the next.
+At close: the keeper is stopped, and ends everything the session started; the seat is
+emptied except for its sign-in, and only then is it free. If it is not shown that all of it
+ended, the seat stays `not-settled` until the machine starts again, and `doctor` names it: a
+process of one session must never run in the seat of the next.
 
-How the leftovers are found, and what a crash or a failed create leaves, is in § 2a.
+How that is shown, and what a crash or a failed create leaves, is in § 2a.
 
 ### A lost sign-in
 
@@ -256,27 +257,63 @@ start.
 - The proof is a block whose reason is `GUARD-OK <nonce> <thread id>`, and nothing else.
 - Codex runs the program with a small environment of its own, not the session's, because a script
   language reads start-up files from the home and the session's tools can write there. For the same
-  reason a create may not set what a shell or the loader reads first (`BASH_ENV`, `LD_*` and the like).
-  Whether Codex's own choice of shell reads a file in the home was not measured.
+  reason a create may not set what a shell or the loader reads first (`BASH_ENV`, `LD_*`,
+  `XDG_CONFIG_HOME` and the like).
+- **The server's own `HOME` is that same folder** (muster #917). The server starts the program through a
+  shell, and the shell reads its start-up files before the program runs. With the seat's home as `HOME`,
+  an `exit 0` that a tool wrote there let a denied call run: with zsh always, with bash and sh as a login
+  shell, and with bash also when its input is a socket. With the guard's folder none of the twelve cases
+  does, whichever shell Codex picks. **The tools get the seat's home** through the thread's settings,
+  `shell_environment_policy.set.HOME`.
 
 Rejected: running the originals in place, which would break every running session when the operator
-replaces one. Shown by `TestCreate_RefusedAndNothingIsLeft` (the `guard` cases),
-`TestSession_AToolIsKeptIn`, and in `cmd/muster` `TestCodexSetting` and `TestCheckCodexGuardAndSandbox`.
+replaces one. Rejected: `ZDOTDIR` for the shell's start-up files (zsh only), and refusing a machine by its
+account's shell (the server chooses the shell, and three common ones fail). Shown by
+`TestCreate_RefusedAndNothingIsLeft` (the `guard` cases), `TestSession_AToolIsKeptIn`,
+`TestSession_AStartUpFileDoesNotTurnTheGuardOff`, and in `cmd/muster` `TestCodexSetting` and
+`TestCheckCodexGuardAndSandbox`.
 
-**How leftover processes are found.** By two facts, and each process is then stopped by its own id, only
-while its start time still matches:
+**How it is shown that nothing of a session still runs** (muster #917). The session's keeper is the
+reaper of everything its server starts (ADR 890 § 5). A confined process cannot leave that tree, however
+it detaches, so when the kernel tells the keeper that it has no child left, all of it has ended. A search
+through `/proc` cannot say that: it missed a detached process with an empty environment, and one whose
+`/proc` entries cannot be read. The answer is kept in the register, per seat, because a session's folder
+goes before its seat does:
 
-1. it descends from the server, read before the server is stopped;
-2. it is confined (it can gain no privilege and runs under a system call filter, which every process of
-   a session does for good) and its command line, environment, working folder or an open file names the
-   seat. A person's own shell that looks into a seat is not confined, and is left alone.
+| `tree` | Written | At the end of the session |
+|---|---|---|
+| `none` | when the seat is taken | nothing was started: the seat is given back |
+| `started`, with this boot's id | before the keeper is started | the keeper's folder is asked, and the answer is written as one of the next two |
+| `clear` | before the session's folder is removed | the seat is given back |
+| `kept`, with this boot's id | before the session's folder is removed | the seat stays back; in this boot nothing is asked again |
+| none of them: a seat an older build left | | as `started`; a folder that no longer says is `kept` |
 
-A server whose keeper died is settled first, by starting a keeper in its directory (ADR 890 § 5). After
-a crash of the service the same is done at the next start, for every create or close that did not finish
-and for every seat that is still kept back; if the server has died too, only the second fact is left.
-Not found: a process that left the server's tree, gave up its environment and touches nothing in the
-seat. Shown by `TestClose_StopsWhatTheSessionStarted`, `TestClose_WhenTheKeeperDied`,
-`TestRestart_FinishesWhatWasCutShort` and `TestRestart_AfterTheServiceWasKilledInACreate`.
+No process outlives its boot, so in another boot every seat is clear. One place gives a seat back, and it
+refuses one that is not clear, whoever asks. An answer that cannot be read is no answer: the close fails,
+everything stays, and it can be tried again.
+
+A server whose keeper died is settled first, by starting a keeper in its directory (ADR 890 § 5), and its
+seat is then `kept`. What can still be found of that session is stopped, by its own id and only while its
+start time matches: a process that is confined and whose command line, environment, working folder or open
+file names the seat. A person's own shell that looks into a seat is not confined, and is left alone. What
+this finds, or does not find, changes nothing for the seat.
+
+Rejected: a control group per session (it needs a user service manager that delegates one, and a keeper
+that cannot be placed is started without it; it could be added for a keeper that died). Rejected: a
+process namespace (some distributions refuse it to a user). Rejected: freeing the seat when no confined
+process is left (other programs are confined the same way, and `/proc` can hide some). Shown by
+`TestClose_StopsWhatLeftTheSeat`, `TestClose_StopsWhatTheSessionStarted`, `TestClose_WhenTheKeeperDied`,
+`TestClose_TheAnswerIsOnDiskBeforeTheFolderGoes`, `TestRestart_ASeatNotShownClearStaysKept`,
+`TestSession_ASeatNotShownClearCannotBeGivenBack`, `TestRestart_FinishesWhatWasCutShort` and
+`TestRestart_AfterTheServiceWasKilledInACreate`.
+
+**What a session's tools can close.** The Linux sandbox does not limit `chmod`, so a tool can take away
+the service's own right to its folders. The driver therefore puts the modes back before it uses them: when
+the service starts, before a create and a sign-in, and before and during a close. A tool that does it again
+and again beats every repair while it runs, and what ends it is the close. So where a step of a close is
+still not permitted after the repair, the server is killed by its process id at once, the keeper ends the
+rest, and the step is repeated for up to 10 s. Shown by `TestClose_AfterAToolClosedTheFolders`,
+`TestClose_WhileAToolKeepsClosingAFolder` and `TestRestart_RepairsWhatASessionClosed`.
 
 **The order of a create, and of undoing one.** A create writes the session's record, takes the seat,
 makes the session's folder, starts the keeper with the server, and passes the gate; only then does the
@@ -285,9 +322,9 @@ crash left, and it goes the other way:
 
 1. the server and its keeper are stopped. If that cannot be confirmed, everything stays, the seat reads
    `not-settled`, and it is tried again;
-2. the leftovers are stopped;
+2. whether all of the session has ended is written in the register, as above;
 3. the session's folder is removed;
-4. the seat is emptied and given back, or kept back as `not-settled` when a leftover may still run;
+4. the seat is emptied and given back, or kept back as `not-settled`;
 5. the record is removed, last.
 
 The record is there first and goes last, so at any moment of a crash the next start finds it; one with no
@@ -470,7 +507,8 @@ The guard runs before the approval, so an `accept` can never undo a refusal of t
 
 ## 7. The keeper, the record, and a restart
 
-The keeper of #890 serves this driver **with no change and no message of its own**:
+The keeper of #890 serves this driver **with no message of its own**. It asks for one thing the others do
+not: that the keeper be the reaper of what its agent starts (§ 2a, ADR 890 § 5).
 
 - **One keeper per session**, because there is one server per session. Its directory is in the
   session's directory, not in the seat: the journal belongs to the session and goes with it,
@@ -483,8 +521,9 @@ The keeper of #890 serves this driver **with no change and no message of its own
   the session's own credential, and the account's address and ids, which `account/read`
   returns and no log may hold.
 - Closing the server's input ends it with status 0. A tool's command runs in a process group
-  of its own, so stopping the server's group does not reach it. The driver sweeps for
-  leftovers after every stop, on both systems (as #763).
+  of its own, so stopping the server's group does not reach it. On Linux the keeper ends it as
+  the reaper of the tree. macOS has no such reaper: #906 has to find a proof of its own there,
+  or every close would keep its seat until a reboot.
 
 **What the record is made of:**
 
@@ -501,7 +540,7 @@ The keeper of #890 serves this driver **with no change and no message of its own
 
 **After a restart of the service**, per session: a live keeper is attached and the journal
 read; the session is **adopted**, a running turn goes on, and a pending approval can still
-be answered. No live keeper: the leftovers are stopped, the seat is rebuilt, and the thread
+be answered. No live keeper: what it left is stopped as in § 2a, the seat is rebuilt, and the thread
 is resumed through the whole gate. The turn that was cut is `lastTurn` interrupted, is not
 sent again, and its approval is gone. A session with a caller's environment is `unknown`
 until it is revived. If the thread cannot be resumed, it is `dead`, with the evidence.
@@ -521,15 +560,19 @@ the developer instructions.
   of it from a failed write). Rejected: only a warning in `doctor`.
 - **The service's sandbox, with Codex's own off.** Grants: the package (read), the working
   folder, the seat, and what the create names. Not granted: other seats, the register, the
-  guard's files for writing, the journal, the keeper's socket.
+  guard's files for writing, the journal, the keeper's socket. A create that names a folder
+  through which the service's own configuration file or binary is reached, for reading or for
+  writing, is refused `invalid`, and so is a `contextRef` in the state directory, by whatever
+  link.
 - **macOS** needs two more things, both measured on #804: the preference service together with
   a deny on all preferences but Codex's own, and `CODEX_CA_CERTIFICATE` naming a readable
   certificate file.
 - **`network` is declared `open` only.** The model is always outside the machine, so a session
   with a closed network could never answer. A create that asks for `closed` is refused
   `unsupported`.
-- **The environment is built, never inherited**, as in ADR 805 §7, with `HOME`, `CODEX_HOME`
-  and `TMPDIR` in the seat. Those names, `CODEX_*` and the provider's key names are reserved.
+- **The environment is built, never inherited**, as in ADR 805 §7, with `CODEX_HOME`
+  and `TMPDIR` in the seat, and so is the tools' `HOME`; the server's own is the guard's folder
+  (§2a). Those names, `CODEX_*` and the provider's key names are reserved.
 - **The package** is the operator's own download, named in the configuration. One version is
   pinned, in the driver. A new one is taken only after `muster compat` has passed on it
   (#907).
@@ -611,6 +654,27 @@ file edits, which the server makes itself, and it does nothing on macOS.
 - The rollout file is in the home, so a session's tools can change the history the session
   itself resumes with. The journal, which the service shows, they cannot.
 - Every open session holds a seat, also when it does nothing.
+- **A keeper that is killed costs the seat until the machine starts again** (§ 2a). A session cannot
+  kill it; the system can, when memory runs out. `docs/install.md` has the way out without a reboot.
+  A session can cost its own seat in the same way, by closing its keeper's folder in the moment the
+  keeper is stopped.
+- **`chmod` is not limited.** A tool can change the mode of any file the service's user owns, granted or
+  not. The driver repairs what stands between the service and its sessions, and not other files, nor
+  folders above the state directory. Between a change and its repair another user of the machine may
+  look in.
+- **A `chmod 000` on the state directory itself stops the whole service at its next start**, before any
+  driver runs, because the service takes its lock there first. `chmod 700` on it ends that. While the
+  service runs, the driver repairs it.
+- **While a tool goes on closing folders**, another session's create or close can be refused (it can be
+  tried again), and a restart of the service can leave this runtime unavailable, because the records that
+  name the server cannot be read. Closing that session first, ending the process or a reboot ends it. If
+  the session's keeper has also died, killing the server does not end the tool.
+- **Work that another service does for a session** over a loopback TCP port is not the session's process
+  and not in its sandbox, so nothing here ends it.
+- **What the real server does with `shell_environment_policy` was not run** (#907). If it ignores it, tools
+  have a home they cannot write, and the guard holds. **If it applied it to the hook's shell as well, the
+  shell would have the seat's home again and a tool could turn the guard off**; the fix is then to drop
+  that setting.
 
 ## Build issues
 
@@ -634,6 +698,8 @@ next turn, resuming after a limit, images in the record, a plan mode, questions 
   measured above and the release's source, and run with a stand-in server and guard only. With
   them, and the real sandbox on Linux, a session could not read another seat, the register or the
   journal, and could not write its guard; cell 9 of §10 checks it with the real server.
+- Which shell the real server runs the hook with, whether as a login shell, and with a pipe or a
+  socket for its input: read in the source as the account's shell, `-c` and a pipe (#907).
 - More than two sign-ins of one account, and what the provider thinks of many.
 - Paid plans: every run with an account was on a free one.
 - Natural expiry over days. Renewal was forced or answered by a stand-in.

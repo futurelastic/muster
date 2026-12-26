@@ -46,7 +46,11 @@ func CheckGuard(g Guard) string {
 //
 // The program gets a small environment of its own, and not the session's: a script
 // language reads start-up files from the home, which the session's tools can write.
-func threadConfig(program string) map[string]any {
+//
+// home is the seat's, which the tools may write. The server's own HOME is not
+// (sessionEnviron), so the tools are given it here. A server that did not follow this
+// would leave its tools without a home to write in, and the guard as it is.
+func threadConfig(program, home string) map[string]any {
 	hook := map[string]any{"type": "command", "command": guardCommand(program), "timeout": guardTimeout, "onFailure": "block"}
 	return map[string]any{
 		"hooks": map[string]any{
@@ -55,7 +59,8 @@ func threadConfig(program string) map[string]any {
 		},
 		"bypass_hook_trust": true,
 		// Text typed into an open terminal does not reach the hook (measured).
-		"features": map[string]any{"unified_exec_tty": false},
+		"features":                 map[string]any{"unified_exec_tty": false},
+		"shell_environment_policy": map[string]any{"set": map[string]any{"HOME": home}},
 	}
 }
 

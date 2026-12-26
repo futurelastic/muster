@@ -17,7 +17,6 @@ import (
 	"github.com/futurelastic/muster/internal/driver"
 	"github.com/futurelastic/muster/internal/keeper"
 	"github.com/futurelastic/muster/internal/logtext"
-	"github.com/futurelastic/muster/internal/privfs"
 	"github.com/futurelastic/muster/internal/sandbox"
 	"github.com/futurelastic/muster/internal/state"
 )
@@ -237,6 +236,9 @@ func (d *Driver) readContext(ref fleet.AbsolutePath) (string, error) {
 		var f *os.File
 		if f, err = os.Open(string(ref)); err == nil {
 			defer f.Close()
+			if d.inState(f, string(ref)) {
+				return "", d.refuse(fleet.ErrorInvalid, "contextRef %q is in this service's state directory, or was moved while it was read", string(ref))
+			}
 			raw, err = io.ReadAll(io.LimitReader(f, contextMaxBytes+1))
 		}
 	}
@@ -251,7 +253,21 @@ func (d *Driver) readContext(ref fleet.AbsolutePath) (string, error) {
 	return string(raw), nil
 }
 
+// inState reports whether the open file, reached by name, cannot be shown to lie
+// outside the state directory. It is about the file that was opened: a name that leads
+// to another one by now, through a link that was changed, is no answer about this one.
+func (d *Driver) inState(f *os.File, name string) bool {
+	real, err := filepath.EvalSymlinks(name)
+	if err != nil {
+		return true
+	}
+	opened, errOpened := f.Stat()
+	there, errThere := os.Stat(real)
+	return errOpened != nil || errThere != nil || !os.SameFile(opened, there) || sandbox.CoversAny([]string{d.stateDir}, []string{real})
+}
+
 func (d *Driver) create(ctx context.Context, spec fleet.SessionSpec) (*session, error) {
+	repairModes(d.stateDir)
 	a, err := d.admit(spec)
 	if err != nil {
 		return nil, err
@@ -334,7 +350,7 @@ func (d *Driver) start(ctx context.Context, s *session, seat seatRecord, a admis
 	if err != nil {
 		return d.refuse(fleet.ErrorUnsupported, "the sandbox could not be prepared: %s", err.Error())
 	}
-	env := seatEnv(seatDir)
+	env := sessionEnviron(seatDir, filepath.Dir(program))
 	for k, v := range a.env {
 		env[k] = v
 	}
@@ -345,9 +361,14 @@ func (d *Driver) start(ctx context.Context, s *session, seat seatRecord, a admis
 	}
 
 	keeperDir := filepath.Join(dir, keeperName)
+	// Written before anything can run, and after the folder that will say what became
+	// of it is there.
+	if err := d.seats.mark(seat.ID, s.key, treeStarted); err != nil {
+		return d.storeFailed(err)
+	}
 	h, err := keeper.Start(keeper.StartOptions{Dir: keeperDir, Socket: keeper.SocketPath(d.stateDir, keeperDir),
 		Argv: argv, Env: envList(env), WorkDir: a.grants.cwd, Mask: masks(a.env, *account), Slice: d.slice,
-		Exe: sandbox.Launcher()})
+		Exe: sandbox.Launcher(), Reap: true})
 	if err != nil {
 		d.logf("codex: a session's server could not be started: %s", logtext.Text(err.Error(), logMax))
 		return gateRefusal("the codex server could not be started in the sandbox")
@@ -361,7 +382,7 @@ func (d *Driver) start(ctx context.Context, s *session, seat seatRecord, a admis
 		return gateRefusal("the codex server's keeper did not answer")
 	}
 	thread, err := d.pass(ctx, s.link, box, gateRequest{account: seat.Account, cwd: a.grants.cwd, policy: policies[a.mode],
-		developer: a.developer, program: program})
+		developer: a.developer, program: program, home: filepath.Join(seatDir, homeName)})
 	if err != nil {
 		return err
 	}
@@ -505,9 +526,14 @@ func (d *Driver) Close(_ context.Context, req fleet.Request, ref fleet.SessionRe
 	defer d.wg.Done()
 
 	s.rec.Ending = true
-	if err := d.records.Save(s.key, s.rec); err != nil {
+	end := &ender{d: d, key: s.key, server: s.rec.Server}
+	if err := end.try(func() error { return d.records.Save(s.key, s.rec) }); err != nil {
 		s.rec.Ending = false
-		return fleet.Ack{}, d.fail(fleet.ErrorUnreachable, true, "close: the session's record could not be written; nothing was stopped")
+		said := "nothing was stopped"
+		if end.killed() {
+			said = "its server was stopped, because something closes this service's folders; close it again"
+		}
+		return fleet.Ack{}, d.fail(fleet.ErrorUnreachable, true, "close: the session's record could not be written; "+said)
 	}
 	s.mu.Lock()
 	s.gone = true
@@ -517,7 +543,7 @@ func (d *Driver) Close(_ context.Context, req fleet.Request, ref fleet.SessionRe
 	if l != nil {
 		l.close()
 	}
-	note, err := d.tearDown(s.key, s.rec, false)
+	note, err := d.tearDownBy(end, false)
 	if err != nil {
 		s.setState(fleet.UnknownState(fleet.ConfidenceObserved, "a close did not finish, and the session's server may still run; close it again"))
 		d.announceState(s)
@@ -531,14 +557,20 @@ func (d *Driver) Close(_ context.Context, req fleet.Request, ref fleet.SessionRe
 	return fleet.Ack{Accepted: true, Note: note}, nil
 }
 
-// tearDown ends everything a session has: its server and keeper, what they left
-// running, its folder, its hold on the seat and its record, in that order. It is the
-// same for a close, a refused create and what an earlier run of the service left.
+// tearDown ends everything a session has: its server and keeper with all they started,
+// its folder, its hold on the seat and its record, in that order. It is the same for a
+// close, a refused create and what an earlier run of the service left.
 //
 // An error means the server is not confirmed stopped; then everything is kept, and
 // the seat is nobody else's. The note says that only the seat is still held back.
 func (d *Driver) tearDown(key string, rec record, lost bool) (note string, err error) {
+	return d.tearDownBy(&ender{d: d, key: key, server: rec.Server}, lost)
+}
+
+func (d *Driver) tearDownBy(end *ender, lost bool) (note string, err error) {
+	key := end.key
 	dir := d.sessionDir(key)
+	keeperDir := filepath.Join(dir, keeperName)
 	doc := d.seats.view()
 	seat := doc.heldBy(key)
 	fail := func(err error) (string, error) {
@@ -548,25 +580,33 @@ func (d *Driver) tearDown(key string, rec record, lost bool) (note string, err e
 		}
 		return "", err
 	}
-	// Before the stop, while the server still names what it started.
-	listed, listErr := startedBy(rec.Server)
-	if err := endServer(filepath.Join(dir, keeperName), d.stateDir); err != nil {
+	if err := end.try(func() error {
+		return keeper.End(keeperDir, keeper.SocketPath(d.stateDir, keeperDir), sandbox.Launcher())
+	}); err != nil {
 		return fail(err)
 	}
-	left := 0
+	// Nothing of the session closes these again, unless its keeper died before it.
+	repairModes(d.stateDir, key)
 	if seat != "" {
-		left, err = stopLeftovers(d.seats.seatDir(seat), listed)
-		if err = errors.Join(listErr, err); err != nil || left > 0 {
-			why := fmt.Sprintf("%d process(es) it started still run", left)
-			if err != nil {
-				why = logtext.Text(bareCause(err), logMax)
-			}
-			d.logf("codex: signed-in home %s is not used again until the service starts next: %s", seat, why)
-			_ = d.seats.unsettle(seat, key)
-			note = "the session is closed; its signed-in home is kept back, because something it started may still run there"
+		clear, err := d.treeEnded(*doc.seat(seat), keeperDir)
+		if err != nil {
+			return fail(err)
+		}
+		// On disk before the folder goes, which is what said it: a pass that finds no
+		// folder must not have to guess.
+		tree := treeClear
+		if !clear {
+			tree = treeKept
+		}
+		if err := d.seats.mark(seat, key, tree); err != nil {
+			return fail(err)
+		}
+		if !clear {
+			note = "the session is closed; its signed-in home is kept back until this machine starts again, because something the session started may still run there"
+			d.stopWhatIsFound(seat)
 		}
 	}
-	if err := privfs.RemoveAll(dir); err != nil {
+	if err := d.removeAll(dir); err != nil {
 		return fail(err)
 	}
 	if seat != "" && note == "" {
@@ -578,9 +618,37 @@ func (d *Driver) tearDown(key string, rec record, lost bool) (note string, err e
 	return note, nil
 }
 
-// endServer stops the keeper in dir and its server, one whose keeper died included.
-func endServer(dir, stateDir string) error {
-	return keeper.End(dir, keeper.SocketPath(stateDir, dir), sandbox.Launcher())
+// treeEnded reports whether nothing that was started on the seat still runs. Its keeper
+// has ended. false is "not shown", and in this boot that answer is final.
+func (d *Driver) treeEnded(seat seatRecord, keeperDir string) (bool, error) {
+	if clear, err := seat.clear(); err != nil || clear || seat.Tree == treeKept {
+		return clear, err
+	}
+	// The folder is made before a seat is marked, so one that is not there was removed.
+	// An older build marks no seat, and removed run.json before it was done with a
+	// seat: there, a folder without that file says nothing either.
+	needs := keeperDir
+	if seat.Tree != treeStarted {
+		needs = filepath.Join(keeperDir, "run.json")
+	}
+	if _, err := os.Lstat(needs); errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	} else if err != nil {
+		return false, err
+	}
+	return keeper.Cleared(keeperDir)
+}
+
+// stopWhatIsFound stops what can be found of a session whose seat is kept back. What it
+// does not find may still run, so it changes nothing for the seat.
+func (d *Driver) stopWhatIsFound(seat string) {
+	why := "it was not shown that all its session started has ended"
+	if left, err := stopLeftovers(d.seats.seatDir(seat)); err != nil {
+		why += "; looking for it: " + logtext.Text(bareCause(err), logMax)
+	} else if left > 0 {
+		why += fmt.Sprintf("; %d process(es) could not be stopped", left)
+	}
+	d.logf("codex: signed-in home %s is not used again until this machine starts again: %s", seat, why)
 }
 
 // ---- after a restart ------------------------------------------------------------

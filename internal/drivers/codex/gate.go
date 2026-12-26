@@ -61,6 +61,7 @@ type gateRequest struct {
 	policy    string
 	developer string
 	program   string // the guard's program in the session's copy
+	home      string // the seat's, for the tools
 }
 
 // gateError is why a start was refused. lost says that the seat's sign-in is not the
@@ -112,7 +113,7 @@ func (d *Driver) pass(ctx context.Context, l *link, box *inbox, g gateRequest) (
 		return "", step(err, "it was asked for its account")
 	}
 
-	params := map[string]any{"cwd": g.cwd, "approvalPolicy": g.policy, "sandbox": "danger-full-access", "config": threadConfig(g.program)}
+	params := map[string]any{"cwd": g.cwd, "approvalPolicy": g.policy, "sandbox": "danger-full-access", "config": threadConfig(g.program, g.home)}
 	if g.developer != "" {
 		params["developerInstructions"] = g.developer
 	}

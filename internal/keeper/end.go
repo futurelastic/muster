@@ -24,8 +24,10 @@ func End(dir, socket, exe string) error {
 	if err == nil && st == Ended {
 		return nil
 	}
-	if _, err := os.Stat(runPath(dir)); errors.Is(err, os.ErrNotExist) {
-		return nil // no keeper got as far as starting an agent
+	// No keeper got as far as starting an agent, it was in another boot, or the keeper
+	// showed that all of it ended. One started now would write over that answer.
+	if clear, err := Cleared(dir); err == nil && clear {
+		return nil
 	}
 	if _, err := Start(StartOptions{Dir: dir, Socket: socket, Argv: []string{"/bin/sh", "-c", ":"}, Exe: exe}); err != nil {
 		return err

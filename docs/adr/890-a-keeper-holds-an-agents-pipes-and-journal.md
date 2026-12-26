@@ -42,7 +42,8 @@ earlier or later build made. Every later build must honour all of the following.
    path is refused by name (`socket-path-too-long`), never moved elsewhere. A
    folder that others can enter is refused (`start-failed`).
 4. **`run.json`**, replaced atomically:
-   `{"v":1,"boot","run","socket","keeper":{"pid","started"},"agent":{"pid","started","pgrp"}|null,"exit":{"code"|"signal"}|null}`.
+   `{"v":1,"boot","run","socket","keeper":{"pid","started"},"agent":{"pid","started","pgrp"}|null,"exit":{"code"|"signal"}|null}`,
+   and, only from a keeper that is a reaper (§ 5), `"tree":"clear"|"lost"`.
    **Only ever added to:** no later version renames, removes or changes a field,
    so any build can read any `run.json` well enough to stop the keeper and check
    the agent. Both `started` values are the process start time of § 5: they are
@@ -79,7 +80,8 @@ The service that started a keeper collects it when it ends; after a restart of t
 service the system does.
 
 Order inside the keeper: take the lock → confirm an earlier agent is gone (§ 5)
-→ check the journal's version, then repair its tail → write `run.json` → listen
+→ check the journal's version, then repair its tail → where the driver asked for it,
+become the reaper of what the agent will start (§ 5) → write `run.json` → listen
 → start the agent **held** → record its pid and start time in `run.json` and the
 journal → release it → answer ready. Listening before the agent starts is what
 makes `ready` a promise a service can act on.
@@ -212,11 +214,29 @@ attaches.
   Both are frozen as part of `run.json`.
 - An agent normally exits by itself when its pipe closes; this covers one that
   does not. Processes that left the group stay the drivers' job (their stray
-  sweeps, as in #763).
+  sweeps, as in #763), unless the driver asked for the reaper.
+- **The reaper** (`StartOptions.Reap`, Linux only, muster #917; elsewhere `Start`
+  answers unsupported). The keeper makes itself the parent of last resort of all its
+  agent starts (`PR_SET_CHILD_SUBREAPER`) and collects every child. When the agent has
+  ended, by itself or by a stop, the keeper ends the rest before it records the exit:
+  SIGTERM for up to 2 s, then SIGKILL for up to 3 s, each process by its own id and only
+  while its start time matches. **The proof is the kernel's answer that no child is
+  left**; the process list only says whom to signal.
+- `tree` in `run.json` is that proof. `clear`: nothing that was started in this directory
+  in this boot still runs. It is there before an agent exists, is taken out when one is
+  started, and comes back with the exit. `lost`: an earlier run here, in this boot, was
+  not shown to have ended with all it started, so no later one can say `clear`. Absent:
+  not shown. `keeper.Cleared(dir)` reads it: true for `clear`, for another boot and for a
+  directory where no keeper wrote a `run.json`; a file that cannot be read is an error and
+  not a "no". A driver that confines its agent can rely on it, because a confined process
+  cannot leave the tree; one that does not cannot (an agent may ask another service to
+  start something).
+- `End` starts a short keeper to settle an agent whose keeper died. That one is no reaper
+  and never writes `clear`. It is not started where `Cleared` is already true.
 - `keeper.Stop(dir)` uses `stop` when it can attach. With no common version, no
   socket, or no effect it signals the keeper, only if boot, pid **and** start time
   match `run.json`. It returns nil once the lock is free, and an error if that does
-  not happen.
+  not happen; at once when `run.json` may not be read, so that the caller can repair it.
 - `Stop` ends a running keeper and its agent. It does **not** settle an agent whose
   keeper died; the next `Start` on the directory does. So a driver that finds a
   session's keeper gone must not delete the directory on the strength of `Stop`
@@ -384,6 +404,9 @@ Linux and macOS; on Windows it compiles and `Start` answers unsupported.
 
 ## Limits
 
+- **The reaper proves nothing for a keeper that died**: what its agent started then
+  belongs to the system, and nothing finds it for certain. It is `lost` until the next
+  boot.
 - **Masks** miss a value re-encoded (base64, escaped), and values under 8 bytes
   are covered by the recorded form only.
 - **Section 5, last row:** if the agent's group emptied, its number went to a

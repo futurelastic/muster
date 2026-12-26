@@ -17,6 +17,7 @@ import (
 	"time"
 
 	fleet "github.com/futurelastic/muster"
+	"github.com/futurelastic/muster/internal/keeper"
 	"github.com/futurelastic/muster/internal/logtext"
 	"github.com/futurelastic/muster/internal/privfs"
 	"github.com/futurelastic/muster/internal/state"
@@ -57,7 +58,40 @@ type seatRecord struct {
 	Account string    `json:"account"`
 	State   seatState `json:"state"`
 	Holder  string    `json:"holder,omitempty"`
+	// Tree is what is known of the processes the holder started, and Boot the boot it
+	// is about. A later pass believes this and not the session's folder, which goes
+	// before the seat does.
+	Tree    seatTree  `json:"tree,omitempty"`
+	Boot    string    `json:"boot,omitempty"`
 	AddedAt time.Time `json:"addedAt"`
+}
+
+type seatTree string
+
+const (
+	// treeNone: the seat was taken and nothing was started on it.
+	treeNone seatTree = "none"
+	// treeStarted: a keeper may have been started. Its folder says what became of it.
+	treeStarted seatTree = "started"
+	// treeClear: nothing that was started still runs.
+	treeClear seatTree = "clear"
+	// treeKept: that could not be shown, and the folder that could have is gone or
+	// going. In this boot the question is not asked again.
+	treeKept seatTree = "kept"
+	// A held or not-settled seat with none of them is one an older build left.
+)
+
+// clear reports whether nothing the seat's holder started can still run, by the
+// register alone. No process outlives its boot.
+func (s seatRecord) clear() (bool, error) {
+	if s.Tree == treeNone || s.Tree == treeClear {
+		return true, nil
+	}
+	if s.Boot == "" {
+		return false, nil
+	}
+	boot, err := keeper.BootID()
+	return err == nil && boot != s.Boot, err
 }
 
 type accountRecord struct {
@@ -354,7 +388,7 @@ func (r *register) take(holder string) (seatRecord, error) {
 					unread++
 				case signInThere:
 					if got == nil {
-						s.State, s.Holder = seatHeld, holder
+						s.State, s.Holder, s.Tree, s.Boot = seatHeld, holder, treeNone, ""
 						got = s
 					}
 				}
@@ -401,9 +435,10 @@ func signInRequired(accounts int, defaultAccount string) error {
 	return e
 }
 
-// giveBack empties holder's seat and frees it. The caller has already stopped every
-// process that used it. A seat that cannot be emptied stays not-settled and its
-// holder's, and giveBack may be called again; it is never handed on as it is.
+// giveBack empties holder's seat and frees it. One that is not shown clear of its
+// holder's processes is refused and stays as it is, whoever asks. A seat that cannot
+// be emptied stays not-settled and its holder's, and giveBack may be called again; it
+// is never handed on as it is.
 func (r *register) giveBack(id, holder string) error { return r.giveBackAs(id, holder, false) }
 
 // giveBackAs is giveBack; lost says that the seat's sign-in is not the registered
@@ -418,6 +453,9 @@ func (r *register) giveBackAs(id, holder string, lost bool) error {
 		s := doc.seat(id)
 		if s == nil || holder == "" || s.Holder != holder {
 			return &fleet.Error{Kind: fleet.ErrorConflict, Message: "this session does not hold that signed-in home"}
+		}
+		if clear, err := s.clear(); err != nil || !clear {
+			return &fleet.Error{Kind: fleet.ErrorConflict, Message: "something this session started may still run in that signed-in home"}
 		}
 		s.State = seatNotSettled
 		return nil
@@ -446,7 +484,7 @@ func (r *register) giveBackAs(id, holder string, lost bool) error {
 	}
 	return r.updateLocked(func(doc *registerDoc) error {
 		s := doc.seat(id)
-		s.Holder, s.State = "", seatFree
+		s.Holder, s.State, s.Tree, s.Boot = "", seatFree, "", ""
 		if found == signInGone || lost {
 			s.State = seatSignInRequired
 		}
@@ -459,6 +497,32 @@ func (r *register) giveBackAs(id, holder string, lost bool) error {
 func (r *register) unsettle(id, holder string) error {
 	return r.update(func(doc *registerDoc) error {
 		if s := doc.seat(id); s != nil && s.Holder == holder && holder != "" {
+			s.State = seatNotSettled
+		}
+		return nil
+	})
+}
+
+// mark records what is known of the processes of holder's seat. treeKept ends the
+// holder's use of it, and treeStarted does not replace it in the same boot.
+func (r *register) mark(id, holder string, tree seatTree) error {
+	boot, err := keeper.BootID()
+	if err != nil {
+		return err
+	}
+	return r.update(func(doc *registerDoc) error {
+		s := doc.seat(id)
+		if s == nil || holder == "" || s.Holder != holder {
+			return &fleet.Error{Kind: fleet.ErrorConflict, Message: "this session does not hold that signed-in home"}
+		}
+		if tree == treeStarted && s.Tree == treeKept && s.Boot == boot {
+			return nil
+		}
+		s.Tree, s.Boot = tree, boot
+		if tree == treeClear {
+			s.Boot = ""
+		}
+		if tree == treeKept {
 			s.State = seatNotSettled
 		}
 		return nil

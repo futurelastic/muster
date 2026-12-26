@@ -18,7 +18,10 @@ const supported = false
 // socketPathMax is the longest unix-socket path this platform accepts.
 const socketPathMax = 0
 
-const killWait = time.Second
+const (
+	killWait  = time.Second
+	treeGrace = time.Second
+)
 
 var errNoProcess = errors.New("keeper: no such process")
 

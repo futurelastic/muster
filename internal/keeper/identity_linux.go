@@ -28,6 +28,7 @@ func bootID() (string, error) {
 // procStat is what the keeper reads of /proc/<pid>/stat.
 type procStat struct {
 	state   string // field 3
+	ppid    int    // field 4
 	pgrp    int    // field 5
 	started string // field 22, in clock ticks since the boot
 }
@@ -46,11 +47,12 @@ func readStat(pid int) (procStat, error) {
 	if len(fields) < 20 {
 		return procStat{}, fmt.Errorf("keeper: /proc/%d/stat does not parse", pid)
 	}
-	pgrp, err := strconv.Atoi(fields[2])
-	if err != nil {
+	ppid, errParent := strconv.Atoi(fields[1])
+	pgrp, errGroup := strconv.Atoi(fields[2])
+	if err := errors.Join(errParent, errGroup); err != nil {
 		return procStat{}, fmt.Errorf("keeper: /proc/%d/stat does not parse: %w", pid, err)
 	}
-	return procStat{state: fields[0], pgrp: pgrp, started: fields[19]}, nil
+	return procStat{state: fields[0], ppid: ppid, pgrp: pgrp, started: fields[19]}, nil
 }
 
 func (s procStat) ended() bool { return s.state == "Z" || s.state == "X" }
