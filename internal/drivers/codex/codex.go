@@ -2,9 +2,9 @@
 // signed-in home, a seat, per session.
 //
 // This build signs seats in (muster #911) and creates and closes sessions on them
-// (muster #902), on Linux. A session starts only in this service's sandbox and only
-// once its guard has proved itself (gate.go). It takes no message yet: turns are
-// muster #903.
+// (muster #902), on Linux and macOS (muster #906). A session starts only in this
+// service's sandbox and only once its guard has proved itself (gate.go). It takes no
+// message yet: turns are muster #903.
 //
 // # What the service knows of a sign-in
 //
@@ -88,8 +88,14 @@ type Driver struct {
 	service    []string
 	slice      *sessionslice.Launcher
 	host       func() (*fleet.SandboxSupport, string)
-	creates    driver.CreateLog
-	watchers   driver.Fanout
+	// labels: a session's processes carry a label, and its end is shown by it. That is
+	// macOS; elsewhere the keeper shows it (ADR 901 § 2a). endLabelled and problem are
+	// sandbox.EndLabelled and SystemProblem; a test has its own.
+	labels      bool
+	endLabelled func(label string) (bool, error)
+	problem     func() string
+	creates     driver.CreateLog
+	watchers    driver.Fanout
 	// removeAll removes a session's folder. A test looks at what is on disk before it.
 	removeAll func(string) error
 
@@ -129,10 +135,18 @@ type Config struct {
 	// Logf receives the driver's notices; nil drops them.
 	Logf func(format string, args ...any)
 
-	goos   string
-	limits *limits
-	host   func() (*fleet.SandboxSupport, string)
+	goos        string
+	limits      *limits
+	host        func() (*fleet.SandboxSupport, string)
+	endLabelled func(label string) (bool, error)
+	problem     func() string
 }
+
+// RunsOn reports whether the runtime is offered on this system.
+func RunsOn(goos string) bool { return goos == "linux" || goos == "darwin" }
+
+// OtherSystem is why it is not on any other.
+const OtherSystem = "the codex runtime runs on Linux and macOS only"
 
 // New builds the driver, or says why the runtime is unavailable
 // (*driver.UnavailableError). It takes over the sessions an earlier run of the service
@@ -143,8 +157,8 @@ func New(cfg Config) (*Driver, error) {
 	if goos == "" {
 		goos = runtime.GOOS
 	}
-	if goos != "linux" {
-		return nil, unavailable(fleet.CauseStartFailed, "the codex runtime runs on Linux only in this build (macOS: muster #906)")
+	if !RunsOn(goos) {
+		return nil, unavailable(fleet.CauseStartFailed, OtherSystem)
 	}
 	if cfg.StateDir == "" {
 		return nil, unavailable(fleet.CauseStartFailed, "the codex runtime keeps its signed-in homes in the state directory, and this service has none (FLEET_STATE_DIR)")
@@ -154,9 +168,15 @@ func New(cfg Config) (*Driver, error) {
 	}
 	d := &Driver{machine: cfg.Machine, pkg: cfg.Package, guard: cfg.Guard, logf: cfg.Logf, now: time.Now, limits: defaultLimits(),
 		sessionEnv: cfg.SessionEnv, service: cfg.ServiceFiles, slice: cfg.Slice, host: cfg.host, sessions: map[string]*session{},
-		removeAll: privfs.RemoveAll}
+		removeAll: privfs.RemoveAll, labels: goos == "darwin", endLabelled: cfg.endLabelled, problem: cfg.problem}
 	if d.host == nil {
 		d.host = sandbox.HostSupport
+	}
+	if d.endLabelled == nil {
+		d.endLabelled = sandbox.EndLabelled
+	}
+	if d.problem == nil {
+		d.problem = SystemProblem
 	}
 	if cfg.limits != nil {
 		d.limits = *cfg.limits

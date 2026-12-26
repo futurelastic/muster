@@ -201,11 +201,11 @@ func TestRoutes_ACreateIsRefusedAndStartsNothing(t *testing.T) {
 
 func TestRoutes_WhereItCannotRunTheyRefuseWithTheReason(t *testing.T) {
 	r := newRig(t)
-	mac := r.config(quick())
-	mac.goos = "darwin"
+	other := r.config(quick())
+	other.goos = "windows"
 	noState := r.config(quick())
 	noState.StateDir = ""
-	for reason, cfg := range map[string]Config{"Linux only": mac, "FLEET_STATE_DIR": noState} {
+	for reason, cfg := range map[string]Config{"Linux and macOS only": other, "FLEET_STATE_DIR": noState} {
 		c := serve(t, cfg)
 		if row := c.row(); row.Status != fleet.RuntimeUnavailable || !strings.Contains(row.Reason, reason) {
 			t.Errorf("the row says %s: %s", row.Status, row.Reason)

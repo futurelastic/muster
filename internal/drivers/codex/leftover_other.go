@@ -1,4 +1,4 @@
-//go:build !linux
+//go:build !linux && !darwin
 
 package codex
 
@@ -8,8 +8,12 @@ import (
 	"github.com/futurelastic/muster/internal/keeper"
 )
 
-// The runtime is offered on Linux only (macOS: muster #906), so nothing gets here.
+// The runtime is not offered here (RunsOn), so nothing gets here.
 
-func killServer(keeper.AgentInfo) {}
+const certificates = ""
+
+func SystemProblem() string { return OtherSystem }
+
+func killServer(keeper.AgentInfo, string) {}
 
 func stopLeftovers(string) (int, error) { return 0, errors.ErrUnsupported }

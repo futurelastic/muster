@@ -132,7 +132,8 @@ func TestCheckCodexRuntime(t *testing.T) {
 		say  string
 	}{
 		"off":         {nil, "linux", statusSkip, "not enabled"},
-		"macOS":       {codexCfg(good), "darwin", statusSkip, "Linux only"},
+		"Windows":     {codexCfg(good), "windows", statusSkip, "Linux and macOS only"},
+		"macOS":       {codexCfg(good), "darwin", statusPass, codex.PinnedVersion},
 		"whole":       {codexCfg(good), "linux", statusPass, codex.PinnedVersion},
 		"other":       {codexCfg(old), "linux", statusFail, "0.179.0"},
 		"not a thing": {codexCfg(t.TempDir()), "linux", statusFail, "not-installed"},
@@ -168,7 +169,8 @@ func TestCheckCodexGuardAndSandbox(t *testing.T) {
 		say  string
 	}{
 		"off":     {nil, "linux", statusSkip, "not enabled"},
-		"macOS":   {with(guard), "darwin", statusSkip, "Linux only"},
+		"Windows": {with(guard), "windows", statusSkip, "Linux and macOS only"},
+		"macOS":   {with(guard), "darwin", statusPass, "guard"},
 		"none":    {codexCfg("/package"), "linux", statusFail, "no guard is configured"},
 		"missing": {with(guard + "-not-there"), "linux", statusFail, "missing"},
 		"there":   {with(guard), "linux", statusPass, "guard"},
@@ -179,30 +181,37 @@ func TestCheckCodexGuardAndSandbox(t *testing.T) {
 	}
 
 	asked := 0
+	fine := func() string { asked++; return "" }
 	host := func(rep sandbox.HostReport) func() *sandbox.HostReport {
 		return func() *sandbox.HostReport { asked++; return &rep }
 	}
 	can := host(sandbox.HostReport{Support: &fleet.SandboxSupport{Mechanism: "m"}})
 	cannot := host(sandbox.HostReport{Reason: "no Landlock"})
-	if row := checkCodexSandbox(nil, "linux", can); row.Status != statusSkip {
+	if row := checkCodexSandbox(nil, "linux", can, fine); row.Status != statusSkip {
 		t.Errorf("sandbox, off: %+v", row)
 	}
-	if row := checkCodexSandbox(with(guard), "darwin", can); row.Status != statusSkip {
-		t.Errorf("sandbox, macOS: %+v", row)
+	if row := checkCodexSandbox(with(guard), "windows", can, fine); row.Status != statusSkip {
+		t.Errorf("sandbox, Windows: %+v", row)
 	}
 	if asked != 0 {
 		t.Error("the host was measured for a runtime that is off")
 	}
-	if row := checkCodexSandbox(with(guard), "linux", can); row.Status != statusPass {
-		t.Errorf("sandbox, there: %+v", row)
+	for _, goos := range []string{"linux", "darwin"} {
+		if row := checkCodexSandbox(with(guard), goos, can, fine); row.Status != statusPass {
+			t.Errorf("sandbox, there, %s: %+v", goos, row)
+		}
+		row := checkCodexSandbox(with(guard), goos, can, func() string { return "no label" })
+		if row.Status != statusFail || row.Detail != "no label" {
+			t.Errorf("sandbox, there on a system that cannot show an end, %s: %+v", goos, row)
+		}
 	}
-	if row := checkCodexSandbox(with(guard), "linux", cannot); row.Status != statusFail || row.Detail != "no Landlock" {
+	if row := checkCodexSandbox(with(guard), "linux", cannot, fine); row.Status != statusFail || row.Detail != "no Landlock" {
 		t.Errorf("sandbox, not there: %+v", row)
 	}
 }
 
 func TestCheckCodexSeats(t *testing.T) {
-	const a, b = "00000000000000000000000000000001", "00000000000000000000000000000002"
+	const a, b, c = "00000000000000000000000000000001", "00000000000000000000000000000002", "00000000000000000000000000000003"
 	cfg := codexCfg(t.TempDir())
 	if row := checkCodexSeats(nil, t.TempDir()); row.Status != statusSkip {
 		t.Errorf("off: %+v", row)
@@ -246,13 +255,15 @@ func TestCheckCodexSeats(t *testing.T) {
 		kept, _ := json.Marshal(map[string]any{"version": 1, "salt": "x",
 			"accounts": []any{map[string]any{"id": "acc", "address": "one@example.test"}},
 			"seats": []any{map[string]any{"id": a, "account": "acc", "state": "not-settled", "holder": "s", "tree": "kept", "boot": boot},
-				map[string]any{"id": b, "account": "acc", "state": "not-settled", "holder": "r", "tree": "kept", "boot": "another"}}})
+				map[string]any{"id": b, "account": "acc", "state": "not-settled", "holder": "r", "tree": "kept", "boot": "another"},
+				// On macOS the system can be asked again (muster #906).
+				map[string]any{"id": c, "account": "acc", "state": "not-settled", "holder": "q", "tree": "kept", "boot": boot, "label": "l"}}})
 		if err := os.WriteFile(register, kept, 0o600); err != nil {
 			t.Fatal(err)
 		}
 		row := checkCodexSeats(cfg, state)
 		_, after, _ := strings.Cut(row.Detail, "until this machine starts again")
-		if row.Status != statusWarn || !strings.Contains(after, a) || strings.Contains(after, b) || !strings.Contains(row.Detail, "tries again when it starts: "+b) {
+		if row.Status != statusWarn || !strings.Contains(after, a) || strings.Contains(after, b) || strings.Contains(after, c) || !strings.Contains(row.Detail, "tries again when it starts: "+b+", "+c) {
 			t.Errorf("a seat kept in this boot and one of another: %+v", row)
 		}
 	}

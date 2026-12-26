@@ -362,7 +362,11 @@ func (d *Driver) start(ctx context.Context, s *session, seat seatRecord, a admis
 	if err != nil {
 		return d.storeFailed(err)
 	}
-	plan := a.grants.plan(a.mechanism, seatDir, filepath.Dir(program))
+	label := ""
+	if d.labels {
+		label = sandbox.NewLabel()
+	}
+	plan := a.grants.plan(a.mechanism, seatDir, filepath.Dir(program), label)
 	argv, err := plan.WrapInline([]string{filepath.Join(d.pkg, filepath.FromSlash(serverProgram)), "--listen", "stdio://"})
 	if err != nil {
 		return d.refuse(fleet.ErrorUnsupported, "the sandbox could not be prepared: %s", err.Error())
@@ -380,12 +384,12 @@ func (d *Driver) start(ctx context.Context, s *session, seat seatRecord, a admis
 	keeperDir := filepath.Join(dir, keeperName)
 	// Written before anything can run, and after the folder that will say what became
 	// of it is there.
-	if err := d.seats.mark(seat.ID, s.key, treeStarted); err != nil {
+	if err := d.seats.markStarted(seat.ID, s.key, label); err != nil {
 		return d.storeFailed(err)
 	}
 	h, err := keeper.Start(keeper.StartOptions{Dir: keeperDir, Socket: keeper.SocketPath(d.stateDir, keeperDir),
 		Argv: argv, Env: envList(env), WorkDir: a.grants.cwd, Mask: masks(a.env, *account), Slice: d.slice,
-		Exe: sandbox.Launcher(), Reap: true})
+		Exe: sandbox.Launcher(), Reap: !d.labels, CallersDir: true})
 	if err != nil {
 		d.logf("codex: a session's server could not be started: %s", logtext.Text(err.Error(), logMax))
 		return gateRefusal("the codex server could not be started in the sandbox")
@@ -543,7 +547,7 @@ func (d *Driver) Close(_ context.Context, req fleet.Request, ref fleet.SessionRe
 	defer d.wg.Done()
 
 	s.rec.Ending = true
-	end := &ender{d: d, key: s.key, server: s.rec.Server}
+	end := d.enderOf(s.key, s.rec)
 	if err := end.try(func() error { return d.records.Save(s.key, s.rec) }); err != nil {
 		s.rec.Ending = false
 		said := "nothing was stopped"
@@ -581,7 +585,16 @@ func (d *Driver) Close(_ context.Context, req fleet.Request, ref fleet.SessionRe
 // An error means the server is not confirmed stopped; then everything is kept, and
 // the seat is nobody else's. The note says that only the seat is still held back.
 func (d *Driver) tearDown(key string, rec record, lost bool) (note string, err error) {
-	return d.tearDownBy(&ender{d: d, key: key, server: rec.Server}, lost)
+	return d.tearDownBy(d.enderOf(key, rec), lost)
+}
+
+func (d *Driver) enderOf(key string, rec record) *ender {
+	end := &ender{d: d, key: key, server: rec.Server}
+	doc := d.seats.view()
+	if seat := doc.seat(doc.heldBy(key)); seat != nil {
+		end.label = seat.Label
+	}
+	return end
 }
 
 func (d *Driver) tearDownBy(end *ender, lost bool) (note string, err error) {
@@ -625,8 +638,8 @@ func (d *Driver) tearDownBy(end *ender, lost bool) (note string, err error) {
 			return fail(err)
 		}
 		if !clear {
-			note = "the session is closed; its signed-in home is kept back until this machine starts again, because something the session started may still run there"
-			d.stopWhatIsFound(seat)
+			note = "the session is closed; its signed-in home is kept back until " + keptUntil(end.label) + ", because something the session started may still run there"
+			d.stopWhatIsFound(seat, end.label)
 		}
 	}
 	if err := end.try(held.Retire); err != nil {
@@ -644,11 +657,32 @@ func (d *Driver) tearDownBy(end *ender, lost bool) (note string, err error) {
 	return note, nil
 }
 
+// keptUntil is when a seat that is kept back, with this label, is looked at again.
+func keptUntil(label string) string {
+	if label != "" {
+		return "this service has started again and finds nothing of it"
+	}
+	return "this machine starts again"
+}
+
 // treeEnded reports whether nothing that was started on the seat still runs. Its keeper
 // has ended. false is "not shown", and in this boot that answer is final.
+//
+// Where the session has a label, what carries it is stopped, and the system is asked
+// whatever the seat's mark says: a seat that was kept back is asked again at each start.
 func (d *Driver) treeEnded(seat seatRecord, keeperDir string) (bool, error) {
-	if clear, err := seat.clear(); err != nil || clear || seat.Tree == treeKept {
+	clear, err := seat.clear()
+	if err != nil || clear {
 		return clear, err
+	}
+	if d.labels {
+		if seat.Label == "" {
+			return false, nil
+		}
+		return d.endLabelled(seat.Label)
+	}
+	if seat.Tree == treeKept {
+		return false, nil
 	}
 	// The folder is made before a seat is marked, so one that is not there was removed.
 	// An older build marks no seat, and removed run.json before it was done with a
@@ -667,14 +701,14 @@ func (d *Driver) treeEnded(seat seatRecord, keeperDir string) (bool, error) {
 
 // stopWhatIsFound stops what can be found of a session whose seat is kept back. What it
 // does not find may still run, so it changes nothing for the seat.
-func (d *Driver) stopWhatIsFound(seat string) {
+func (d *Driver) stopWhatIsFound(seat, label string) {
 	why := "it was not shown that all its session started has ended"
 	if left, err := stopLeftovers(d.seats.seatDir(seat)); err != nil {
 		why += "; looking for it: " + logtext.Text(bareCause(err), logMax)
 	} else if left > 0 {
 		why += fmt.Sprintf("; %d process(es) could not be stopped", left)
 	}
-	d.logf("codex: signed-in home %s is not used again until this machine starts again: %s", seat, why)
+	d.logf("codex: signed-in home %s is not used again until %s: %s", seat, keptUntil(label), why)
 }
 
 // ---- after a restart ------------------------------------------------------------

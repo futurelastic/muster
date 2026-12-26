@@ -43,8 +43,9 @@ func End(dir, socket, exe string) error {
 // lock is held here.
 //
 // A free lock does not say that no keeper is on its way: one that was started has not
-// taken it yet. It makes no folder when it reaps, so with the lock held from the moment
-// the directory is judged until its name is gone, it finds the lock taken or no folder.
+// taken it yet. Where the folder is the caller's to make (StartOptions.Reap and
+// CallersDir) it makes none, so with the lock held from the moment the directory is
+// judged until its name is gone, it finds the lock taken or no folder.
 type Held struct {
 	dir  string
 	lock *filelock.Guard // nil: there was no directory

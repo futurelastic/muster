@@ -87,9 +87,9 @@ func checkCodexRuntime(cfg *fileConfig, goos string) doctorRow {
 		row.Status, row.Summary = statusSkip, codexOff
 		return row
 	}
-	if goos != "linux" {
+	if !codex.RunsOn(goos) {
 		row.Status = statusSkip
-		row.Summary = "the codex runtime runs on Linux only in this build — it is listed unavailable here"
+		row.Summary = codex.OtherSystem + " — it is listed unavailable here"
 		return row
 	}
 	if f := codex.CheckPackage(pkg); f != nil {
@@ -113,8 +113,8 @@ func checkCodexGuard(cfg *fileConfig, goos string) doctorRow {
 		row.Status, row.Summary = statusSkip, codexOff
 		return row
 	}
-	if goos != "linux" {
-		row.Status, row.Summary = statusSkip, "the codex runtime runs on Linux only in this build"
+	if !codex.RunsOn(goos) {
+		row.Status, row.Summary = statusSkip, codex.OtherSystem
 		return row
 	}
 	if why := codex.CheckGuard(cfg.codexGuard()); why != "" {
@@ -129,15 +129,17 @@ func checkCodexGuard(cfg *fileConfig, goos string) doctorRow {
 }
 
 // checkCodexSandbox is the runtime.codex.sandbox row (muster #902): no session of the
-// runtime starts on a host that cannot confine it. host is asked only when it matters.
-func checkCodexSandbox(cfg *fileConfig, goos string, host func() *sandbox.HostReport) doctorRow {
-	row := doctorRow{ID: "runtime.codex.sandbox", Refs: []int{902}}
+// runtime starts on a host that cannot confine it, nor on a macOS where the end of a
+// session cannot be shown or its certificates cannot be read (muster #906). host and
+// problem (codex.SystemProblem) are asked only when it matters.
+func checkCodexSandbox(cfg *fileConfig, goos string, host func() *sandbox.HostReport, problem func() string) doctorRow {
+	row := doctorRow{ID: "runtime.codex.sandbox", Refs: []int{902, 906}}
 	if _, on := cfg.codexPackage(); !on {
 		row.Status, row.Summary = statusSkip, codexOff
 		return row
 	}
-	if goos != "linux" {
-		row.Status, row.Summary = statusSkip, "the codex runtime runs on Linux only in this build"
+	if !codex.RunsOn(goos) {
+		row.Status, row.Summary = statusSkip, codex.OtherSystem
 		return row
 	}
 	rep := host()
@@ -147,8 +149,17 @@ func checkCodexSandbox(cfg *fileConfig, goos string, host func() *sandbox.HostRe
 		row.Detail = rep.Reason
 		return row
 	}
+	if why := problem(); why != "" {
+		row.Status = statusFail
+		row.Summary = "codex runtime enabled, and it starts no session on this system"
+		row.Detail = why
+		return row
+	}
 	row.Status = statusPass
 	row.Summary = "this machine can enforce the sandbox every codex session runs in (" + rep.Support.Mechanism + ")"
+	if goos == "darwin" {
+		row.Detail = "the end of a session can be shown here, and the system's certificate file can be read"
+	}
 	return row
 }
 

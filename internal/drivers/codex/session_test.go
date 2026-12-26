@@ -1,4 +1,4 @@
-//go:build linux
+//go:build linux || darwin
 
 package codex
 
@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -58,6 +59,26 @@ func sessionRig(t *testing.T) (*rig, Config) {
 	// Whatever the test did, nothing of it may be running at the end.
 	t.Cleanup(func() { r.nothingRuns("the test") })
 	return r, cfg
+}
+
+// mechanism is this system's sandbox.
+func mechanism() string {
+	if runtime.GOOS == "darwin" {
+		return sandbox.Mechanism
+	}
+	return sandbox.MechanismLinux
+}
+
+// setsid is a command, for a tool of the session, that starts a program in a session of
+// its own. It names the program by its path.
+func (r *rig) setsid() string { return r.pkg + "/" + serverProgram + " __setsid" }
+
+func init() {
+	asTool["__setsid"] = func(args []string) {
+		_, _ = syscall.Setsid()
+		fmt.Fprintln(os.Stderr, syscall.Exec(args[0], args, os.Environ()))
+		syscall.Exit(1)
+	}
 }
 
 func (r *rig) guard(program string) Guard {
@@ -120,15 +141,10 @@ func mustClose(t *testing.T, d *Driver, s fleet.Session) {
 // package or its state directory.
 func (r *rig) ours() []string {
 	r.t.Helper()
-	all, err := processes()
-	must(r.t, err)
 	var out []string
-	for pid := range all {
-		base := filepath.Join("/proc", strconv.Itoa(pid))
-		cmd, _ := os.ReadFile(filepath.Join(base, "cmdline"))
-		env, _ := os.ReadFile(filepath.Join(base, "environ"))
-		line := strings.ReplaceAll(string(cmd), "\x00", " ")
-		if all := line + string(env); strings.Contains(all, r.pkg) || strings.Contains(all, r.state) ||
+	for pid, p := range commandLines(r.t) {
+		line := p[0]
+		if all := line + p[1]; strings.Contains(all, r.pkg) || strings.Contains(all, r.state) ||
 			(strings.HasPrefix(line, sandbox.Launcher()+" ") && strings.Contains(line, " "+keeper.KeeperArg)) {
 			out = append(out, fmt.Sprintf("%d %.200s", pid, line))
 		}
@@ -208,7 +224,7 @@ func TestSession_CreatedAndClosed(t *testing.T) {
 	st, err := d.State(t.Context(), fleet.Request{}, s.SessionRef)
 	must(t, err)
 	if st.Status != fleet.StatusIdle || st.Confidence != fleet.ConfidenceObserved || st.PermissionMode != fleet.PermissionModeDefault ||
-		st.Sandbox == nil || st.Sandbox.Mechanism != sandbox.MechanismLinux || st.Sandbox.Network != fleet.SandboxNetworkOpen {
+		st.Sandbox == nil || st.Sandbox.Mechanism != mechanism() || st.Sandbox.Network != fleet.SandboxNetworkOpen {
 		t.Errorf("the state is %+v (sandbox %+v)", st, st.Sandbox)
 	}
 	if s.Name != "build+m" || s.ID == "" || s.Runtime != DefaultRuntime || string(s.Cwd) != cwd || s.StartedAt == nil || !d.Holds(s.ID) {
@@ -224,6 +240,9 @@ func TestSession_CreatedAndClosed(t *testing.T) {
 	start := r.startsIn(cwd)[0]
 	want := map[string]string{"HOME": filepath.Join(d.sessionDir(seat.Holder), guardName), "CODEX_HOME": dir + "/codex", "TMPDIR": dir + "/tmp", "PATH": systemPath(),
 		"TICKET": spec.Env["TICKET"], "MACHINE_NOTE": "machine-value-1234"}
+	if certificates != "" {
+		want["CODEX_CA_CERTIFICATE"] = certificates
+	}
 	for _, kv := range start.Env {
 		k, v, _ := strings.Cut(kv, "=")
 		if k == "LANG" || k == "PWD" {
@@ -730,23 +749,24 @@ func TestSession_AProjectsConfigurationIsNotLoaded(t *testing.T) {
 // leaveBehind has a tool of the session leave three processes, each out of the server's
 // process group: one, one that ignores SIGTERM, and one that gave up its environment and
 // works in the seat.
-func leaveBehind(t *testing.T, cwd string) []proc {
-	t.Helper()
+func (r *rig) leaveBehind(cwd string) []proc {
+	r.t.Helper()
+	t := r.t
 	pids := strings.Fields(tool(t, cwd, `
-		setsid sleep 1001 >/dev/null 2>&1 & echo $!
-		(trap '' TERM; exec setsid sh -c 'trap "" TERM; while :; do sleep 0.2; done') >/dev/null 2>&1 & echo $!
-		cd "$TMPDIR"; env -i setsid sleep 1002 >/dev/null 2>&1 & echo $!`))
+		`+r.setsid()+` /bin/sleep 1001 >/dev/null 2>&1 & echo $!
+		(trap '' TERM; exec `+r.setsid()+` /bin/sh -c 'trap "" TERM; while :; do sleep 0.2; done') >/dev/null 2>&1 & echo $!
+		cd "$TMPDIR"; env -i `+r.setsid()+` /bin/sleep 1002 >/dev/null 2>&1 & echo $!`))
 	if len(pids) != 3 {
 		t.Fatalf("the tool started %v", pids)
 	}
 	var started []proc
 	for _, p := range pids {
 		pid, _ := strconv.Atoi(p)
-		got, ok := readStat(pid)
+		got, ok := procOf(pid)
 		if !ok || !got.runs() {
 			t.Fatalf("process %s does not run", p)
 		}
-		started = append(started, got.proc)
+		started = append(started, got)
 	}
 	return started
 }
@@ -758,7 +778,7 @@ func TestClose_StopsWhatTheSessionStarted(t *testing.T) {
 	addAccount(t, r, d, "one@example.test")
 	cwd := t.TempDir()
 	s := mustCreate(t, d, in(cwd))
-	started := leaveBehind(t, cwd)
+	started := r.leaveBehind(cwd)
 	mustClose(t, d, s)
 	for i, p := range started {
 		if p.runs() {
@@ -1008,7 +1028,7 @@ func TestRestart_FinishesWhatWasCutShort(t *testing.T) {
 			addAccount(t, r, d, "one@example.test")
 			cwd := t.TempDir()
 			s := mustCreate(t, d, in(cwd))
-			left := leaveBehind(t, cwd)
+			left := r.leaveBehind(cwd)
 			held := d.find(s.ID)
 			must(t, d.Shutdown())
 			cut(r, d, held.key, held.rec)
