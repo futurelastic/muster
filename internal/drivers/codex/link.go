@@ -15,7 +15,9 @@ import (
 // The kinds of a keeper's frames this driver acts on. They are part of the keeper's
 // frozen protocol (ADR 890 § 3).
 const (
+	frameIn     = "in"
 	frameOut    = "out"
+	frameDrop   = "drop"
 	frameExit   = "exit"
 	frameLive   = "live"
 	frameResult = "result"
@@ -34,49 +36,44 @@ type link struct {
 	sending sync.Mutex
 
 	mu   sync.Mutex
-	seq  uint64
 	exit *keeper.Exit
 }
 
-// openLink attaches to the keeper in dir from the given sequence, and reads until the
-// connection ends. What the journal already held is not acted on, but for the exit.
-func openLink(dir string, from uint64, notice func(message)) (*link, error) {
-	cl, err := keeper.Attach(dir, from)
-	if err != nil {
-		return nil, err
+// attach connects to the keeper in dir and asks for what is newer than seq. That holds
+// only for the keeper run it was counted in: with another run its numbers name other
+// records, and everything is asked for (ADR 890 § 7).
+func attach(dir, run string, seq uint64) (*keeper.Client, error) {
+	if run != "" && seq > 0 {
+		cl, err := keeper.Attach(dir, seq+1)
+		if errors.Is(err, keeper.ErrNoProtocol) || (err == nil && cl.Hello.Run == run) {
+			return cl, err
+		}
+		if err == nil {
+			_ = cl.Close()
+		}
 	}
+	return keeper.Attach(dir, 0)
+}
+
+// newLink speaks to a session's server through cl until the connection ends. Every
+// frame goes to fold, in its order and before anything else is done with it, so whoever
+// gets an answer finds in the view all that came before it. What the journal already
+// held is only that: an answer in it is nobody's, and a request in it is looked at by
+// whoever follows the view (session.go).
+func newLink(cl *keeper.Client, fold func(*link, keeper.Frame, []byte), notice func(message)) *link {
 	var tag [8]byte
 	_, _ = rand.Read(tag[:]) // never fails (crypto/rand)
 	l := &link{cl: cl, tag: hex.EncodeToString(tag[:])}
 	l.conn = newConn(l.send, notice)
-	go l.read()
-	return l, nil
+	go l.read(fold)
+	return l
 }
 
-// reopenLink attaches again to a session's keeper. The saved cursor holds only for
-// the keeper run it was taken in: with another run its numbers may name other
-// records, and everything is asked for (ADR 890 § 7).
-func reopenLink(dir, run string, cursor uint64, notice func(message)) (*link, error) {
-	if run != "" && cursor > 0 {
-		l, err := openLink(dir, cursor+1, notice)
-		if errors.Is(err, keeper.ErrNoProtocol) {
-			return nil, err
-		}
-		if err == nil && l.cl.Hello.Run == run {
-			return l, nil
-		}
-		if err == nil {
-			l.close()
-		}
-	}
-	return openLink(dir, 0, notice)
-}
-
-func (l *link) send(id int64, line []byte) error {
+func (l *link) send(id int64, m line) error {
 	l.sending.Lock()
 	defer l.sending.Unlock()
 	// A request's id is in its line's, so that a line the keeper refuses ends the call.
-	return l.cl.Send(l.tag+"-"+randomPart(id)+"-"+strconv.FormatInt(id, 10), line, nil, nil)
+	return l.cl.Send(l.tag+"-"+randomPart(id)+"-"+strconv.FormatInt(id, 10), m.raw, m.recorded, m.mask)
 }
 
 // randomPart tells apart the lines that are no request and so share the id 0.
@@ -89,7 +86,7 @@ func randomPart(id int64) string {
 	return hex.EncodeToString(b[:])
 }
 
-func (l *link) read() {
+func (l *link) read(fold func(*link, keeper.Frame, []byte)) {
 	defer close(l.done)
 	live := false
 	for {
@@ -97,26 +94,23 @@ func (l *link) read() {
 		if err != nil {
 			return
 		}
-		if f.S > 0 {
+		if f.K == frameExit {
 			l.mu.Lock()
-			l.seq = f.S
+			l.exit = &keeper.Exit{Code: f.Code, Signal: f.Signal}
 			l.mu.Unlock()
 		}
+		fold(l, f, body)
 		switch f.K {
 		case frameLive:
 			live = true
 		case frameOut:
 			if live {
-				l.line(body)
+				l.take(body)
 			}
-		case frameExit:
-			l.mu.Lock()
-			l.exit = &keeper.Exit{Code: f.Code, Signal: f.Signal}
-			l.mu.Unlock()
 		case frameResult:
 			if i := strings.LastIndexByte(f.ID, '-'); f.Error != "" && i >= 0 {
 				if id, err := strconv.ParseInt(f.ID[i+1:], 10, 64); err == nil {
-					l.answer(id, message{Error: &rpcError{Message: "the line was not passed on"}})
+					l.answer(id, message{Error: &rpcError{Message: "the line was not passed on", unsent: true}})
 				}
 			}
 		}
@@ -130,11 +124,14 @@ func (l *link) ended() *keeper.Exit {
 	return l.exit
 }
 
-// at is the newest journal record read.
-func (l *link) at() uint64 {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.seq
+// over reports whether the connection has ended.
+func (l *link) over() bool {
+	select {
+	case <-l.done:
+		return true
+	default:
+		return false
+	}
 }
 
 func (l *link) close() {

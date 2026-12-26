@@ -12,6 +12,7 @@ import (
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/driver"
 	"github.com/futurelastic/muster/internal/keeper"
+	"github.com/futurelastic/muster/internal/sessioncred"
 	"github.com/futurelastic/muster/internal/sessionenv"
 )
 
@@ -88,6 +89,9 @@ var _ driver.ReservedEnvReporter = (*Driver)(nil)
 func (d *Driver) callerEnv(spec fleet.SessionSpec) (map[string]string, error) {
 	if err := sessionenv.CheckEnv(spec.Env); err != nil {
 		return nil, d.refuse(fleet.ErrorInvalid, "%s", err.Error())
+	}
+	if err := sessioncred.CheckCallerEnv(spec.Env); err != nil {
+		return nil, d.refuse(fleet.ErrorInvalid, "env: %s", err.Error())
 	}
 	for name := range spec.Env {
 		if reserved(name) {

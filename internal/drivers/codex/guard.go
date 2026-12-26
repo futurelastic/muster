@@ -50,9 +50,11 @@ func CheckGuard(g Guard) string {
 // home is the seat's, which the tools may write. The server's own HOME is not
 // (sessionEnviron), so the tools are given it here. A server that did not follow this
 // would leave its tools without a home to write in, and the guard as it is.
-func threadConfig(program, home string) map[string]any {
+//
+// servers are the thread's tool servers, nil for none.
+func threadConfig(program, home string, servers map[string]any) map[string]any {
 	hook := map[string]any{"type": "command", "command": guardCommand(program), "timeout": guardTimeout, "onFailure": "block"}
-	return map[string]any{
+	config := map[string]any{
 		"hooks": map[string]any{
 			"PreToolUse":       []any{map[string]any{"matcher": ".*", "hooks": []any{hook}}},
 			"UserPromptSubmit": []any{map[string]any{"hooks": []any{hook}}},
@@ -62,6 +64,10 @@ func threadConfig(program, home string) map[string]any {
 		"features":                 map[string]any{"unified_exec_tty": false},
 		"shell_environment_policy": map[string]any{"set": map[string]any{"HOME": home}},
 	}
+	if servers != nil {
+		config["mcp_servers"] = servers
+	}
+	return config
 }
 
 func guardCommand(program string) string {

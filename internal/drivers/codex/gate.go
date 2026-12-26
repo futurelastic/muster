@@ -62,7 +62,13 @@ type gateRequest struct {
 	developer string
 	program   string // the guard's program in the session's copy
 	home      string // the seat's, for the tools
+	model     string // "" for the server's own choice, as effort
+	effort    string
+	messaging messagingStart
 }
+
+// startedThread is the thread the gate made. file is its conversation's, as the server names it.
+type startedThread struct{ id, file string }
 
 // gateError is why a start was refused. lost says that the seat's sign-in is not the
 // registered one any more, so the seat is not used again.
@@ -82,7 +88,7 @@ func gateRefusal(text string) *gateError {
 
 // pass takes a started server through the gate and returns the thread it made. An
 // error that is not a *gateError is ctx's own.
-func (d *Driver) pass(ctx context.Context, l *link, box *inbox, g gateRequest) (thread string, err error) {
+func (d *Driver) pass(ctx context.Context, l *link, box *inbox, g gateRequest) (thread startedThread, err error) {
 	defer box.close()
 	outer := ctx
 	ctx, cancel := context.WithTimeout(ctx, d.limits.gate)
@@ -103,49 +109,62 @@ func (d *Driver) pass(ctx context.Context, l *link, box *inbox, g gateRequest) (
 	}
 
 	if err := l.handshake(ctx, map[string]any{"experimentalApi": true}); err != nil {
-		return "", step(err, "it was started")
+		return thread, step(err, "it was started")
 	}
 	if err := d.checkAccount(ctx, l, g.account); err != nil {
 		var refused *gateError
 		if errors.As(err, &refused) {
-			return "", refused
+			return thread, refused
 		}
-		return "", step(err, "it was asked for its account")
+		return thread, step(err, "it was asked for its account")
 	}
 
-	params := map[string]any{"cwd": g.cwd, "approvalPolicy": g.policy, "sandbox": "danger-full-access", "config": threadConfig(g.program, g.home)}
-	if g.developer != "" {
-		params["developerInstructions"] = g.developer
+	if err := d.checkModel(ctx, l, g.model, g.effort); err != nil {
+		var refused *gateError
+		if errors.As(err, &refused) {
+			return thread, refused
+		}
+		return thread, step(err, "it was asked for its models")
+	}
+
+	params := func(shown bool) map[string]any {
+		p := map[string]any{"cwd": g.cwd, "approvalPolicy": g.policy, "sandbox": "danger-full-access",
+			"config": threadConfig(g.program, g.home, g.messaging.servers(shown))}
+		if g.developer != "" {
+			p["developerInstructions"] = g.developer
+		}
+		return p
 	}
 	var made struct {
 		Thread struct {
-			ID string `json:"id"`
+			ID   string `json:"id"`
+			Path string `json:"path"`
 		} `json:"thread"`
 		ApprovalPolicy json.RawMessage `json:"approvalPolicy"`
 		Sandbox        struct {
 			Type string `json:"type"`
 		} `json:"sandbox"`
 	}
-	if err := l.call(ctx, "thread/start", params, &made); err != nil {
-		return "", step(err, "a thread was started")
+	if err := l.callAs(ctx, "thread/start", params(false), params(true), g.messaging.masks(), &made); err != nil {
+		return thread, step(err, "a thread was started")
 	}
 	var policy string
 	_ = json.Unmarshal(made.ApprovalPolicy, &policy)
 	switch {
 	case !isThreadID(made.Thread.ID):
-		return "", gateRefusal("the codex server named no usable thread")
+		return thread, gateRefusal("the codex server named no usable thread")
 	case policy != g.policy || made.Sandbox.Type != "dangerFullAccess":
 		// A machine-wide Codex configuration can change both.
-		return "", gateRefusal("the codex server started the thread with other approval or sandbox settings than it was given")
+		return thread, gateRefusal("the codex server started the thread with other approval or sandbox settings than it was given")
 	}
 	if err := d.probe(ctx, l, box, made.Thread.ID); err != nil {
 		var refused *gateError
 		if errors.As(err, &refused) {
-			return "", refused
+			return thread, refused
 		}
-		return "", step(err, "the guard was asked to prove itself")
+		return thread, step(err, "the guard was asked to prove itself")
 	}
-	return made.Thread.ID, nil
+	return startedThread{id: made.Thread.ID, file: made.Thread.Path}, nil
 }
 
 // checkAccount refuses a server whose sign-in is not the seat's: a tool of an earlier

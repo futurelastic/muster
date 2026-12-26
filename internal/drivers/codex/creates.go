@@ -17,5 +17,6 @@ func (d *Driver) replay(key string, prior driver.Created, req fleet.Request) (fl
 	}
 	out := d.describe(s)
 	out.Replayed = true
+	out.DeliveredBy = s.deliveredBy()
 	return out, nil
 }

@@ -1038,8 +1038,16 @@ inside the configuration folder.
 
 ### Codex: signing accounts in
 
-This build signs accounts in to the Codex runtime and creates and closes sessions on it, on Linux
-(ADR 901). A session takes no message yet (muster #903). It needs `FLEET_STATE_DIR`.
+This build signs accounts in to the Codex runtime and runs sessions on it, on Linux (ADR 901). It
+needs `FLEET_STATE_DIR`.
+
+**Create sessions with `permissionMode` `auto` or `bypass` for now.** Nobody is asked for an approval
+yet (muster #904), so in `default`, which is also what a create without one gets, every command and
+every file change is refused. In all three modes the guard judges every tool call and the sandbox holds.
+
+A session whose server has ended is not started again yet (muster #929): it reads `dead`, and closing
+it frees its sign-in. Close the open `codex` sessions before an update from a build that sent them no
+messages: such a session has no messaging tool, and no later build can start it again.
 
 1. From release `rust-v0.180.0` of `openai/codex` take `codex-app-server-package-<your system>.tar.gz`
    and `codex-package_SHA256SUMS`, check the first against the second

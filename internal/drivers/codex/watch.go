@@ -13,10 +13,18 @@ func (d *Driver) Subscribe(_ context.Context, _ fleet.Request, f driver.Subscrib
 	return d.watchers.Subscribe(f), nil
 }
 
-func (d *Driver) announce(s *session, kind fleet.EventKind, payload any) {
-	d.watchers.Publish(s.rec.ID, s.rec.Cwd, fleet.Event{Machine: d.machine, Kind: kind, Payload: payload})
+func (d *Driver) announce(rec record, kind fleet.EventKind, payload any) {
+	d.watchers.Publish(rec.ID, rec.Cwd, fleet.Event{Machine: d.machine, Kind: kind, Payload: payload})
 }
 
 func (d *Driver) announceState(s *session) {
-	d.announce(s, fleet.EventSessionState, fleet.SessionStatePayload{Ref: d.ref(s), State: d.describe(s).State})
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	d.announceNow(s)
+}
+
+// announceNow is announceState for a caller that has the session's lock, so that two
+// events cannot change places. Publishing never blocks.
+func (d *Driver) announceNow(s *session) {
+	d.announce(s.rec, fleet.EventSessionState, fleet.SessionStatePayload{Ref: d.refTo(s.rec), State: d.current(s)})
 }

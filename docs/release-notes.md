@@ -84,8 +84,7 @@ every entry sits under the release that actually carries it.
   `codex` object. **What to do:** nothing; to use it, follow
   [install.md](install.md#codex-signing-accounts-in), and set `defaultRuntime`.
 
-- **A `codex` session can be created and closed** (muster #902, ADR 901), on Linux; it
-  takes no message yet (#903). It needs a guard, `codex.guard` in the config file: a
+- **A `codex` session can be created and closed** (muster #902, ADR 901), on Linux. It needs a guard, `codex.guard` in the config file: a
   program that judges every tool call and proves itself at every start. It runs only
   in this service's sandbox: a create that has none, or on a machine that cannot
   enforce one, is refused `unsupported` before a sign-in is taken. A refused create
@@ -93,6 +92,20 @@ every entry sits under the release that actually carries it.
   deletes its conversation. `muster doctor` gains `runtime.codex.guard` and
   `runtime.codex.sandbox`. **What to do:** nothing; to use it, follow
   [install.md](install.md#codex-the-guard-and-the-first-session).
+
+- **A `codex` session takes messages** (muster #903, ADR 901), on Linux. A send starts a
+  turn, or joins the running one, and is `submitted` only when the session has read it. A
+  message whose turn ended before it was read is written once more, and never a third
+  time. An interrupt also ends the commands of its own turn, and no other's. A turn that
+  runs while the service restarts goes on and is reported. A create may name a `prompt`, a
+  `model` and an `effort`, which are checked against what Codex has. Sessions get the
+  messaging tool, which needs no approval. **Nobody is asked for an approval yet (#904),
+  so in permission mode `default`, which is also what a create without one gets, every
+  command and every file change is refused.** Create with `auto` or `bypass` until then: the guard and the
+  sandbox still hold. A session whose server has ended is not started again yet (#929) and
+  can only be closed. **What to do:** close the open `codex` sessions before the update.
+  One left open takes messages, but it has no messaging tool, and a later build cannot
+  start it again.
 
 - **Nothing a session's own server started outlives the session** (muster #763,
   opencode): an engine's process group is stopped first, as before, and now every

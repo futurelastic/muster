@@ -54,10 +54,10 @@ func startServer(ctx context.Context, pkg, dir string, stop time.Duration) (*ser
 	}
 	s := &server{cmd: cmd, stdin: stdin, signedIn: make(chan loginCompleted, 4)}
 	var writing sync.Mutex
-	s.conn = newConn(func(_ int64, line []byte) error {
+	s.conn = newConn(func(_ int64, l line) error {
 		writing.Lock()
 		defer writing.Unlock()
-		_, err := stdin.Write(append(line, '\n'))
+		_, err := stdin.Write(append(l.raw, '\n'))
 		return err
 	}, s.heard)
 	if s.group, err = procgroup.Attach(cmd); err != nil {
@@ -78,7 +78,7 @@ func (s *server) read(stdout io.Reader) {
 	in := bufio.NewScanner(stdout)
 	in.Buffer(make([]byte, 0, 64<<10), maxLine)
 	for in.Scan() {
-		s.line(in.Bytes())
+		s.take(in.Bytes())
 	}
 	if in.Err() != nil {
 		// A line over the bound: nothing after it can be read.
