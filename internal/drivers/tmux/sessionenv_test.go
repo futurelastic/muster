@@ -75,7 +75,7 @@ func TestRequiredEntrySilentCallerGetsTheConfiguredValue(t *testing.T) {
 	d := New("testbox", WithSessionEnv([]SessionEnvEntry{
 		{Name: "FLEET_IDENTITY", FromFile: credFile, Required: true},
 	}))
-	got, err := d.provisionSessionEnv(fleet.SessionSpec{Cwd: "/work/x"}, "")
+	got, err := d.provisionSessionEnv(fleet.SessionSpec{Cwd: "/work/x"}, "", false)
 	if err != nil {
 		t.Fatalf("provisionSessionEnv: %v", err)
 	}
@@ -103,7 +103,7 @@ func TestRequiredEntryEvenTheCorrectCallerValueIsRefused(t *testing.T) {
 	}))
 	_, err := d.provisionSessionEnv(fleet.SessionSpec{
 		Cwd: "/work/x", Env: map[string]string{"FLEET_IDENTITY": "the-identity"},
-	}, "")
+	}, "", false)
 	if err == nil {
 		t.Fatal("a caller supplying the CORRECT value for a required entry was accepted; " +
 			"this is the equality oracle the create endpoint must not offer — see the issue thread")
@@ -139,7 +139,7 @@ func TestRequiredEntryConflictingCallerValueIsRefused(t *testing.T) {
 	}))
 	_, err := d.provisionSessionEnv(fleet.SessionSpec{
 		Cwd: "/work/x", Env: map[string]string{"FLEET_IDENTITY": "something-else"},
-	}, "")
+	}, "", false)
 	if err == nil {
 		t.Fatal("a caller-supplied value for a required entry was accepted")
 	}
@@ -165,7 +165,7 @@ func TestRequiredEntryRefusesACallerValueBeforeReadingTheFile(t *testing.T) {
 	}))
 	_, err := d.provisionSessionEnv(fleet.SessionSpec{
 		Cwd: "/work/x", Env: map[string]string{"FLEET_IDENTITY": "anything"},
-	}, "")
+	}, "", false)
 	if err == nil {
 		t.Fatal("a caller-supplied value for a required entry was accepted")
 	}
@@ -184,7 +184,7 @@ func TestRequiredEntryWithMissingFileRefusesAsUnsupportedNotInvalid(t *testing.T
 	d := New("testbox", WithSessionEnv([]SessionEnvEntry{
 		{Name: "FLEET_IDENTITY", FromFile: "/no/such/credential/file", Required: true},
 	}))
-	_, err := d.provisionSessionEnv(fleet.SessionSpec{Cwd: "/work/x"}, "")
+	_, err := d.provisionSessionEnv(fleet.SessionSpec{Cwd: "/work/x"}, "", false)
 	if err == nil {
 		t.Fatal("a required entry with no backing file was accepted")
 	}
@@ -209,7 +209,7 @@ func TestRequiredEntryWithEmptyFileIsRefused(t *testing.T) {
 	d := New("testbox", WithSessionEnv([]SessionEnvEntry{
 		{Name: "FLEET_IDENTITY", FromFile: credFile, Required: true},
 	}))
-	_, err := d.provisionSessionEnv(fleet.SessionSpec{Cwd: "/work/x"}, "")
+	_, err := d.provisionSessionEnv(fleet.SessionSpec{Cwd: "/work/x"}, "", false)
 	if err == nil {
 		t.Fatal("an empty required credential file was accepted as though it held a value")
 	}
@@ -222,7 +222,7 @@ func TestNonRequiredEntryWithMissingFileIsSilentlyOmitted(t *testing.T) {
 	d := New("testbox", WithSessionEnv([]SessionEnvEntry{
 		{Name: "FLEET_NICE_TO_HAVE", FromFile: "/no/such/file", Required: false},
 	}))
-	got, err := d.provisionSessionEnv(fleet.SessionSpec{Cwd: "/work/x"}, "")
+	got, err := d.provisionSessionEnv(fleet.SessionSpec{Cwd: "/work/x"}, "", false)
 	if err != nil {
 		t.Fatalf("a non-required entry's missing file caused a refusal: %v", err)
 	}
@@ -243,7 +243,7 @@ func TestNonRequiredEntryCallerValueWins(t *testing.T) {
 	}))
 	got, err := d.provisionSessionEnv(fleet.SessionSpec{
 		Cwd: "/work/x", Env: map[string]string{"FLEET_NICE_TO_HAVE": "caller-value"},
-	}, "")
+	}, "", false)
 	if err != nil {
 		t.Fatalf("provisionSessionEnv: %v", err)
 	}
@@ -259,7 +259,7 @@ func TestNonRequiredEntryCallerValueWins(t *testing.T) {
 func TestUnconfiguredSessionEnvLeavesCallerEnvUntouched(t *testing.T) {
 	d := New("testbox")
 	in := map[string]string{"A": "b"}
-	got, err := d.provisionSessionEnv(fleet.SessionSpec{Cwd: "/work/x", Env: in}, "")
+	got, err := d.provisionSessionEnv(fleet.SessionSpec{Cwd: "/work/x", Env: in}, "", false)
 	if err != nil {
 		t.Fatalf("provisionSessionEnv: %v", err)
 	}
@@ -285,7 +285,7 @@ func TestAppliesToExcludesASessionOutsideItsScope(t *testing.T) {
 	// entry must not apply, and — the point of the escape hatch — a
 	// required entry outside its own scope must not refuse the create
 	// either.
-	got, err := d.provisionSessionEnv(fleet.SessionSpec{Cwd: "/work/x", Agent: "alex"}, "")
+	got, err := d.provisionSessionEnv(fleet.SessionSpec{Cwd: "/work/x", Agent: "alex"}, "", false)
 	if err != nil {
 		t.Fatalf("an out-of-scope session was refused for a requirement that does not apply to it: %v", err)
 	}
@@ -305,7 +305,7 @@ func TestAppliesToIncludesASessionMatchingItsScope(t *testing.T) {
 			AppliesTo: SessionEnvScope{Agents: []string{"sid"}},
 		},
 	}))
-	got, err := d.provisionSessionEnv(fleet.SessionSpec{Cwd: "/work/x", Agent: "sid"}, "")
+	got, err := d.provisionSessionEnv(fleet.SessionSpec{Cwd: "/work/x", Agent: "sid"}, "", false)
 	if err != nil {
 		t.Fatalf("provisionSessionEnv: %v", err)
 	}
@@ -327,7 +327,7 @@ func TestAppliesToMatchesOnMarkerToo(t *testing.T) {
 			AppliesTo: SessionEnvScope{Markers: []string{"filing"}},
 		},
 	}))
-	got, err := d.provisionSessionEnv(fleet.SessionSpec{Cwd: "/work/x", Marker: "filing"}, "")
+	got, err := d.provisionSessionEnv(fleet.SessionSpec{Cwd: "/work/x", Marker: "filing"}, "", false)
 	if err != nil {
 		t.Fatalf("provisionSessionEnv: %v", err)
 	}
@@ -346,7 +346,7 @@ func TestAnEmptyScopeMatchesEverySession(t *testing.T) {
 	d := New("testbox", WithSessionEnv([]SessionEnvEntry{
 		{Name: "FLEET_IDENTITY", FromFile: credFile, Required: true},
 	}))
-	got, err := d.provisionSessionEnv(fleet.SessionSpec{Cwd: "/work/x", Agent: "anything-at-all"}, "")
+	got, err := d.provisionSessionEnv(fleet.SessionSpec{Cwd: "/work/x", Agent: "anything-at-all"}, "", false)
 	if err != nil {
 		t.Fatalf("provisionSessionEnv: %v", err)
 	}
@@ -371,7 +371,7 @@ func TestAppliesToRuntimesDeliversToTheScopedRuntimesSessions(t *testing.T) {
 			AppliesTo: SessionEnvScope{Runtimes: []string{string(DefaultRuntime)}},
 		},
 	}))
-	got, err := d.provisionSessionEnv(fleet.SessionSpec{Cwd: "/work/x"}, "")
+	got, err := d.provisionSessionEnv(fleet.SessionSpec{Cwd: "/work/x"}, "", false)
 	if err != nil {
 		t.Fatalf("provisionSessionEnv: %v", err)
 	}
@@ -394,7 +394,7 @@ func TestAppliesToRuntimesWithholdsFromAnotherRuntimesSessions(t *testing.T) {
 			AppliesTo: SessionEnvScope{Runtimes: []string{"opencode"}},
 		},
 	}))
-	got, err := d.provisionSessionEnv(fleet.SessionSpec{Cwd: "/work/x"}, "")
+	got, err := d.provisionSessionEnv(fleet.SessionSpec{Cwd: "/work/x"}, "", false)
 	if err != nil {
 		t.Fatalf("a requirement scoped to another runtime refused this one's create: %v", err)
 	}
@@ -402,7 +402,7 @@ func TestAppliesToRuntimesWithholdsFromAnotherRuntimesSessions(t *testing.T) {
 		t.Error("an entry scoped to another runtime reached this runtime's session")
 	}
 	// A caller hint naming the other runtime does not pull the credential in.
-	got, err = d.provisionSessionEnv(fleet.SessionSpec{Cwd: "/work/x", Runtime: "opencode"}, "")
+	got, err = d.provisionSessionEnv(fleet.SessionSpec{Cwd: "/work/x", Runtime: "opencode"}, "", false)
 	if err != nil {
 		t.Fatalf("provisionSessionEnv: %v", err)
 	}
@@ -431,7 +431,7 @@ func TestSameNameOnDisjointRuntimesDeliversThisRuntimesValue(t *testing.T) {
 	}
 	for _, order := range [][]SessionEnvEntry{entries, {entries[1], entries[0]}} {
 		d := New("testbox", WithSessionEnv(order))
-		got, err := d.provisionSessionEnv(fleet.SessionSpec{Cwd: "/work/x", Runtime: "opencode"}, "")
+		got, err := d.provisionSessionEnv(fleet.SessionSpec{Cwd: "/work/x", Runtime: "opencode"}, "", false)
 		if err != nil {
 			t.Fatalf("provisionSessionEnv: %v", err)
 		}
@@ -455,7 +455,7 @@ func TestConfiguredValueViolatingTheStagingBoundIsRefused(t *testing.T) {
 	d := New("testbox", WithSessionEnv([]SessionEnvEntry{
 		{Name: "FLEET_IDENTITY", FromFile: credFile, Required: true},
 	}))
-	_, err := d.provisionSessionEnv(fleet.SessionSpec{Cwd: "/work/x"}, "")
+	_, err := d.provisionSessionEnv(fleet.SessionSpec{Cwd: "/work/x"}, "", false)
 	if err == nil {
 		t.Fatal("a configured value containing a newline was accepted; the staging " +
 			"format would have turned it into a second, fabricated variable")
@@ -473,7 +473,7 @@ func TestATrailingNewlineInTheCredentialFileIsTrimmed(t *testing.T) {
 	d := New("testbox", WithSessionEnv([]SessionEnvEntry{
 		{Name: "FLEET_IDENTITY", FromFile: credFile, Required: true},
 	}))
-	got, err := d.provisionSessionEnv(fleet.SessionSpec{Cwd: "/work/x"}, "")
+	got, err := d.provisionSessionEnv(fleet.SessionSpec{Cwd: "/work/x"}, "", false)
 	if err != nil {
 		t.Fatalf("provisionSessionEnv: %v", err)
 	}
@@ -525,7 +525,7 @@ func TestASessionEnvProvisionedValueReachesTheProcessThroughTheRealWrapper(t *te
 		{Name: "FLEET_TEST_IDENTITY", FromFile: credFile, Required: true},
 	}))
 
-	merged, err := d.provisionSessionEnv(fleet.SessionSpec{Cwd: "/work/x"}, "")
+	merged, err := d.provisionSessionEnv(fleet.SessionSpec{Cwd: "/work/x"}, "", false)
 	if err != nil {
 		t.Fatalf("provisionSessionEnv: %v", err)
 	}
@@ -568,7 +568,7 @@ func TestASessionEnvSessionIdentityReachesTheProcessThroughTheRealWrapper(t *tes
 		{Name: "FLEET_TEST_REF", FromSession: "ref", Required: true},
 		{Name: "FLEET_TEST_ID", FromSession: "id"},
 	}))
-	merged, err := d.provisionSessionEnv(fleet.SessionSpec{Cwd: "/work/x"}, id)
+	merged, err := d.provisionSessionEnv(fleet.SessionSpec{Cwd: "/work/x"}, id, false)
 	if err != nil {
 		t.Fatalf("provisionSessionEnv: %v", err)
 	}
@@ -595,7 +595,7 @@ func TestSessionIdentityEntryRefusesACallerValueWhenRequired(t *testing.T) {
 	}))
 	_, err := d.provisionSessionEnv(fleet.SessionSpec{
 		Cwd: "/work/x", Env: map[string]string{"FLEET_TEST_REF": "forged"},
-	}, "s1")
+	}, "s1", false)
 	if err == nil {
 		t.Fatal("a caller-supplied value for a required session-identity entry was accepted")
 	}
@@ -620,7 +620,7 @@ func TestOptionalEntryWithAnUnusableFileIsLoggedOnEveryCreate(t *testing.T) {
 		{Name: "GOOD_VAR", FromFile: good},
 	}))
 	for i := 0; i < 2; i++ {
-		got, err := d.provisionSessionEnv(fleet.SessionSpec{Cwd: "/work/x"}, "")
+		got, err := d.provisionSessionEnv(fleet.SessionSpec{Cwd: "/work/x"}, "", false)
 		if err != nil {
 			t.Fatalf("an optional entry must not refuse the create: %v", err)
 		}

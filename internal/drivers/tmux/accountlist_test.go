@@ -173,8 +173,15 @@ func TestSetDefaultAccountChangesTheListAndTouchesNoSession(t *testing.T) {
 	if err := os.RemoveAll(other); err != nil {
 		t.Fatal(err)
 	}
-	if got := listAccounts(t, e); !got[primaryAccountID].Default {
-		t.Errorf("with the default folder gone = %+v", got)
+	// muster #795: nothing stands in for a default that has gone.
+	list, err := e.d.Accounts(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range list {
+		if a.Default {
+			t.Errorf("with the default folder gone, %q is marked as the default", a.ID)
+		}
 	}
 
 	for _, id := range []string{"nobody", "", "../work", "other"} {

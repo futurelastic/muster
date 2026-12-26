@@ -42,6 +42,9 @@ type ClosedSession struct {
 	// whose build predates the field simply omits it.
 	Agent AgentId `json:"agent,omitempty"`
 
+	// Account is Session.Account as the session had it (muster #795).
+	Account string `json:"account,omitempty"`
+
 	// OpenedBy and Parent are the session's (muster #612).
 	OpenedBy *Opener        `json:"openedBy,omitempty"`
 	Parent   *ParentSession `json:"parent,omitempty"`

@@ -98,6 +98,10 @@ type idemRecord struct {
 	// whose prompt the session was handed (muster #751). Empty when no call's
 	// was: none carried one, or the session was adopted, which types none.
 	DeliveredBy string `json:"deliveredBy,omitempty"`
+	// Account and AccountDigest are, on a completed record, the account the
+	// session was started on (muster #795), so a repeat says the same one.
+	Account       string `json:"account,omitempty"`
+	AccountDigest string `json:"accountDigest,omitempty"`
 }
 
 // idemRecordVersion is the Version this build writes.
@@ -317,7 +321,7 @@ func (s *idemStore) unknown(key, mark string) {
 }
 
 // complete records what the create produced.
-func (s *idemStore) complete(key string, ref fleet.SessionRef, deliveredBy string) error {
+func (s *idemStore) complete(key string, ref fleet.SessionRef, deliveredBy, account, accountDigest string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	rec := s.keys[key]
@@ -326,7 +330,7 @@ func (s *idemStore) complete(key string, ref fleet.SessionRef, deliveredBy strin
 		Name: ref.Name, At: s.now(),
 		Cwd: rec.Cwd, Version: rec.Version, PromptCarried: rec.PromptCarried,
 		FirstAt: rec.FirstAt, Labels: rec.Labels, BodyDigest: rec.BodyDigest,
-		DeliveredBy: deliveredBy,
+		DeliveredBy: deliveredBy, Account: account, AccountDigest: accountDigest,
 	}
 	return s.saveLocked()
 }

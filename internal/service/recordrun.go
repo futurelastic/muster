@@ -294,7 +294,7 @@ func (h *historyStore) afterEndLocked(k labelKey, start *fleet.Timestamp, at, be
 	h.closed = append(h.closed[:i], h.closed[i+1:]...)
 	h.closedChangedLocked()
 	r := &seenRecord{
-		Runtime: c.Runtime, ID: c.ID, Name: c.Name, Cwd: c.Cwd, Agent: c.Agent,
+		Runtime: c.Runtime, ID: c.ID, Name: c.Name, Cwd: c.Cwd, Agent: c.Agent, Account: c.Account,
 		Labels: fleet.CopyLabels(c.Labels), StartedAt: c.StartedAt, Conversation: c.Conversation,
 		LastSeen: c.LastSeenAt,
 		SetModel: c.Model, SetEffort: c.Effort, ObservedModel: c.ModelObserved,

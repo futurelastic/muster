@@ -90,6 +90,8 @@ type rlDriver struct {
 	// envMarker is a marker this machine's environment is scoped to.
 	envMarker   string
 	createFails func(fleet.SessionSpec) error
+	// checkAccount, when set, is what CheckAccount answers (muster #795).
+	checkAccount func(fleet.SessionSpec) error
 	// closeFails, when set, is what a close answers, with nothing closed.
 	closeFails error
 	// onStart sets the state a new session is read in.
@@ -152,6 +154,15 @@ func idleState() fleet.SessionState {
 	return st
 }
 
+func (d *rlDriver) CheckAccount(spec fleet.SessionSpec) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.checkAccount == nil {
+		return nil
+	}
+	return d.checkAccount(spec)
+}
+
 func (d *rlDriver) Create(ctx context.Context, _ fleet.Request, key string, spec fleet.SessionSpec) (fleet.Session, error) {
 	d.saw(ctx)
 	if d.beforeCreate != nil {
@@ -190,6 +201,7 @@ func (d *rlDriver) Create(ctx context.Context, _ fleet.Request, key string, spec
 	started := d.clock.now().Truncate(time.Second)
 	sess := fleet.Session{
 		SessionRef:   fleet.SessionRef{Machine: spec.Machine, ID: name, Name: name},
+		Account:      spec.Account,
 		Runtime:      rlKind,
 		Cwd:          spec.Cwd,
 		Agent:        spec.Agent,

@@ -120,6 +120,33 @@ func logAccountAdded(who, route, target, digest string) {
 		" route=" + route + " target=" + target + " account=" + digest + " action=add-account outcome=performed")
 }
 
+// maxAccountIDBytes bounds a create's `account`: no account id is longer than an
+// account folder's name may be (muster #795).
+const maxAccountIDBytes = 64
+
+// auditAccountBind writes the one line of a session bound to an account: who
+// asked for it, which session and which account by its digest (muster #795). It
+// writes nothing for a session bound to none, for a repeat of a create that
+// already wrote its line, or for one another machine served, whose answer
+// carries no digest.
+func (s *Service) auditAccountBind(r *http.Request, sess fleet.Session, made createOrigin) {
+	if sess.Account == "" || sess.AccountDigest == "" || (sess.Replayed && sess.Adopted == nil) {
+		return
+	}
+	p, _ := principalOf(r)
+	who := actorOf(p, r)
+	if who == "" {
+		who = "local"
+	}
+	route := made.route
+	if route == "" {
+		route = routeOf(r)
+	}
+	log.Print("audit: actor=" + strconv.Quote(auditActor(who)) + " verb=" + string(GrantCreate) +
+		" route=" + route + " target=" + auditTarget(s.self, sess.ID) + " account=" + sess.AccountDigest +
+		" action=bind-account outcome=performed")
+}
+
 // handleAccountLoginStatus answers GET …/accounts/login/{id}.
 func handleAccountLoginStatus(svc *Service) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {

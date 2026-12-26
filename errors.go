@@ -278,6 +278,21 @@ const ReasonNoFreeSeat = "no-free-seat"
 // to sign one in first (muster #911).
 const ReasonSignInRequired = "sign-in-required"
 
+// ReasonAccountUnknown marks the invalid (400) a create gets when it names an
+// account this machine does not hold (muster #795). Nothing was started.
+const ReasonAccountUnknown = "account-unknown"
+
+// ReasonDefaultAccountGone marks the conflict (409, not retryable) a create that
+// names no account gets when the account chosen as this machine's default is no
+// longer held (muster #795). Nothing was started, and no other account is used in
+// its place: name one, or choose a new default.
+const ReasonDefaultAccountGone = "default-account-gone"
+
+// ReasonAccountBound marks the conflict (409, not retryable) a resume gets when
+// it names another account than the one the conversation's session ran on (muster
+// #795). Nothing was started: a session keeps its account.
+const ReasonAccountBound = "account-bound"
+
 // ReasonStaleName marks the conflict (409) a CHANGING verb answers when the
 // caller addressed a session by a name it no longer holds (muster #871). The
 // session exists under its present id, and that id is in Error.Session and in

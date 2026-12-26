@@ -30,6 +30,11 @@ type carryDriverImpl struct {
 	// modes is what Capabilities advertises for create (#329); nil means every
 	// member of the create set, which is what the terminal driver says.
 	modes []string
+	// def is the default account a create naming none starts on (#795); "" means
+	// none was chosen.
+	def string
+	// replayed makes every create answer as a repeat.
+	replayed bool
 }
 
 func (d *carryDriverImpl) Capabilities() fleet.DriverCapabilities {
@@ -60,6 +65,14 @@ func (d *carryDriverImpl) Create(_ context.Context, _ fleet.Request, _ string, s
 		SessionRef: fleet.SessionRef{Machine: spec.Machine, ID: fmt.Sprintf("created-%d", d.n)},
 		State:      st,
 	}
+	sess.Account = spec.Account
+	if sess.Account == "" && !spec.KeepUnboundAccount {
+		sess.Account = d.def
+	}
+	if sess.Account != "" {
+		sess.AccountDigest = "c-" + sess.Account
+	}
+	sess.Replayed = d.replayed
 	if conv != "" {
 		sess.Conversation = &fleet.ConversationRef{Known: true, ID: conv, Source: fleet.ConversationCaptured, Evidence: "test fixture"}
 	}

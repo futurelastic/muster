@@ -129,6 +129,8 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 		spec.Agent = fleet.AgentId(spec.AgentSpec.Name)
 	}
 	refused := map[string]bool{
+		// muster #795: this driver has no way to put a session on a named account.
+		"account":   spec.Account != "",
 		"mcpConfig": len(spec.McpConfig) > 0,
 		// muster #247: launch-time CLI settings have no meaning for a runtime
 		// with no CLI to hand them to.
