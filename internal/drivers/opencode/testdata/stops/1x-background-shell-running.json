@@ -1,0 +1,106 @@
+{
+ "messages": [
+  {
+   "info": {
+    "agent": "build",
+    "id": "msg_2b0a9130d001ku0CKjIUu5gE5R",
+    "model": {
+     "modelID": "m",
+     "providerID": "stub"
+    },
+    "role": "user",
+    "sessionID": "ses_d4f56ed0cffeS0jyVI5B0kWKCT",
+    "summary": {
+     "diffs": []
+    },
+    "time": {
+     "created": 1798260200205
+    }
+   },
+   "parts": [
+    {
+     "id": "prt_2b0a91311001hJldiSDGPYj9HF",
+     "messageID": "msg_2b0a9130d001ku0CKjIUu5gE5R",
+     "sessionID": "ses_d4f56ed0cffeS0jyVI5B0kWKCT",
+     "text": "[from #1: alice]\nBACKGROUND",
+     "type": "text"
+    }
+   ]
+  },
+  {
+   "info": {
+    "agent": "build",
+    "cost": 0,
+    "id": "msg_2b0a91549001GB9mbjLtL8dZ1C",
+    "mode": "build",
+    "modelID": "m",
+    "parentID": "msg_2b0a9130d001ku0CKjIUu5gE5R",
+    "path": {
+     "cwd": "/scratch/work",
+     "root": "/"
+    },
+    "providerID": "stub",
+    "role": "assistant",
+    "sessionID": "ses_d4f56ed0cffeS0jyVI5B0kWKCT",
+    "time": {
+     "created": 1798260200777
+    },
+    "tokens": {
+     "cache": {
+      "read": 0,
+      "write": 0
+     },
+     "input": 0,
+     "output": 0,
+     "reasoning": 0
+    }
+   },
+   "parts": [
+    {
+     "id": "prt_2b0a9175a001lS5Qc6iHrw4fOJ",
+     "messageID": "msg_2b0a91549001GB9mbjLtL8dZ1C",
+     "sessionID": "ses_d4f56ed0cffeS0jyVI5B0kWKCT",
+     "type": "step-start"
+    },
+    {
+     "id": "prt_2b0a9175c001djBaG35EJKmJhh",
+     "messageID": "msg_2b0a91549001GB9mbjLtL8dZ1C",
+     "sessionID": "ses_d4f56ed0cffeS0jyVI5B0kWKCT",
+     "text": "working",
+     "time": {
+      "end": 1798260201335,
+      "start": 1798260201308
+     },
+     "type": "text"
+    },
+    {
+     "callID": "call_1798260201300670954",
+     "id": "prt_2b0a9175f001kMEvI6CcJawzo4",
+     "messageID": "msg_2b0a91549001GB9mbjLtL8dZ1C",
+     "sessionID": "ses_d4f56ed0cffeS0jyVI5B0kWKCT",
+     "state": {
+      "input": {
+       "background": true,
+       "command": "while [ ! -e release ]; do sleep 0.1; done",
+       "description": "a helper"
+      },
+      "metadata": {
+       "output": ""
+      },
+      "status": "running",
+      "time": {
+       "start": 1798260201317
+      }
+     },
+     "tool": "bash",
+     "type": "tool"
+    }
+   ]
+  }
+ ],
+ "status": {
+  "ses_d4f56ed0cffeS0jyVI5B0kWKCT": {
+   "type": "busy"
+  }
+ }
+}

@@ -1,0 +1,4 @@
+{"isSidechain":false,"message":{"content":"[from #1: alice]\ndo this","role":"user"},"origin":{"kind":"human"},"promptSource":"typed","timestamp":"2026-12-26T04:22:25.901Z","turnOrigin":"human","type":"user"}
+{"isSidechain":false,"message":{"content":[{"text":"the final answer","type":"text"}],"id":"msg_26b9a6a0eec4","model":"claude-haiku-5-5","role":"assistant","stop_reason":"end_turn"},"timestamp":"2026-12-26T04:22:27.045Z","type":"assistant"}
+{"isMeta":false,"isSidechain":false,"subtype":"turn_duration","timestamp":"2026-12-26T04:22:27.060Z","type":"system"}
+{"isSidechain":false,"message":{"content":"[from #2: carol]\nand that","role":"user"},"origin":{"kind":"human"},"promptSource":"queued","timestamp":"2026-12-26T04:22:27.072Z","turnOrigin":"human","type":"user"}
