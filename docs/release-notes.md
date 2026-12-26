@@ -7,6 +7,10 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **The Linux sandbox opens granted paths without following links** (muster #918):
+  links are resolved when the policy is built, and a path that is a link when the
+  launcher opens it refuses the start, naming the path. **What to do:** nothing.
+
 - **`permissionMode: "auto"` is offered on the opencode 2.x line too** (muster #798,
   opencode runtime): a session that asks nothing, with a guard plugin the operator
   configured checking its tool calls. A 2.x guard is not asked about a script of

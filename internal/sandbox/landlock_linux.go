@@ -41,6 +41,11 @@ const (
 	// oPath opens a path without opening what it names (O_PATH): the descriptor a
 	// rule is attached to. The value is the same on amd64 and arm64.
 	oPath = 0o10000000
+
+	// sysOpenat2 has the same number on every architecture; its argument is struct
+	// open_how, three 64-bit words: the flags, the mode and the resolve flags.
+	sysOpenat2        = 437
+	resolveNoSymlinks = 0x04 // RESOLVE_NO_SYMLINKS: no part of the path may be a link
 )
 
 // Filesystem access rights, by the ABI that introduced them.
@@ -151,10 +156,30 @@ func ownTerminals() []string {
 	return out
 }
 
-// addGrant attaches a rule to a path that exists, with the rights pick chooses
-// once it knows whether the path is a directory.
+// openNoLinks opens an absolute path as a rule is attached to it, without
+// following a symbolic link in any part of it. A kernel that refuses the call is
+// an error like any other: there is no second way to open the path.
+func openNoLinks(path string) (int, error) {
+	name, err := syscall.BytePtrFromString(path)
+	if err != nil {
+		return -1, err
+	}
+	how := [3]uint64{oPath | syscall.O_CLOEXEC, 0, resolveNoSymlinks}
+	// The directory descriptor is not read for an absolute path.
+	fd, _, e := syscall.Syscall6(sysOpenat2, ^uintptr(0), uintptr(unsafe.Pointer(name)), uintptr(unsafe.Pointer(&how)), unsafe.Sizeof(how), 0, 0)
+	switch e {
+	case 0:
+		return int(fd), nil
+	case syscall.ELOOP:
+		return -1, fmt.Errorf("a part of the path is a symbolic link, and a granted path is opened without following links: %w", e)
+	}
+	return -1, fmt.Errorf("opening it without following links: %w", e)
+}
+
+// addGrant attaches a rule to a path that exists and has no link in it, with the
+// rights pick chooses once it knows whether the path is a directory.
 func addGrant(ruleset int, path string, pick func(isDir bool) uint64) error {
-	fd, err := syscall.Open(path, oPath|syscall.O_CLOEXEC, 0)
+	fd, err := openNoLinks(path)
 	if err != nil {
 		return fmt.Errorf("%s: %w", path, err)
 	}
@@ -182,7 +207,8 @@ func addGrant(ruleset int, path string, pick func(isDir bool) uint64) error {
 //
 // A path that does not exist refuses: the driver settled the plan before it
 // wrote the policy, and a grant that silently did not take is a weaker profile
-// than the one reported. A device that does not exist on this host is skipped,
+// than the one reported. A path with a symbolic link in it refuses too: the policy
+// names resolved paths. A device that does not exist on this host is skipped,
 // because a host without a given device is not a host with a hole.
 func applyLandlock(pol LinuxPolicy, abi int, terminals []string) error {
 	rt := rights{fs: handledFS(abi)}
