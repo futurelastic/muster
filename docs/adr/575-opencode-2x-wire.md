@@ -553,8 +553,9 @@ because the policy denies `*`; an ordinary 1.x session still loads them. The inl
 the session's documented per-agent environment entry; one that is not a plain JSON object
 (comments included) refuses the start, naming the variable and never its value.
 
-**Verdict: plugins can be offered on 2.x, and must stay refused until the driver does more
-than lift the refusal.** The loader the driver writes today (a single file, listed under
+**Verdict (the state before muster #781): plugins can be offered on 2.x, and must stay
+refused until the driver does more than lift the refusal.** The loader the driver writes
+today (a single file, listed under
 `plugin`) would be ignored without an error, and the session would start unguarded. Offering
 them needs all of:
 
@@ -573,11 +574,13 @@ them needs all of:
    `execute` and `automation_create`, because a hook on `shell` sees neither a script's
    `fetch` nor a scheduled command.
 
-This driver now does 1–5 (muster #781). `writePlugins` writes the directory per plugin with a
-2.x-shaped copy; the start holds on `GET /api/plugin` until every named plugin's directory is
-listed `active`, and refuses on a `failed` one, on one whose `setup` did not end within the
-budget, and on a caller that gives up; the policy and the inline merge keep a project from
-removing or replacing the guard; and the docs state the 1.x-limit that remains.
+This driver now does 1 to 4 (muster #781); need 5, the stand-alone guard with no asks
+(`execute`, `automation_create`), is left to #798. `writePlugins` writes the directory per
+plugin with a 2.x-shaped copy; the start holds on `GET /api/plugin` until every named
+plugin's directory is listed `active`, and refuses on a `failed` one, on one whose `setup`
+did not end within the budget, and on a caller that gives up; the policy and the inline
+merge keep a project from removing or replacing the guard; and the docs state the limits
+that remain.
 
 Not measured: macOS; a plugin named as a package; a server with the file watcher on;
 whether a permission rule that denies `execute` or the automation tools removes them; and

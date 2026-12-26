@@ -481,6 +481,15 @@ type Driver struct {
 	// many that start and close sessions for another reason do not each pay for it,
 	// and the ones about the sweep turn it back on.
 	noStraySweep bool
+	// noPluginPolicy and noInlineListing are the red-arm seams of muster #781.
+	// A guarded 2.x session is kept (ADR 575) by two things: a `plugin.use` policy
+	// in the session's own configuration, and the same directories re-listed in
+	// OPENCODE_CONFIG_CONTENT so a project's removal by id cannot take the guard
+	// away. Only a test sets them, to show which arm of the gated suite each half
+	// holds up: noPluginPolicy writes the directories under `plugins` but no
+	// policy, and noInlineListing appends nothing to the inline object.
+	noPluginPolicy  bool
+	noInlineListing bool
 
 	// baseURL and password are the shared-mode seam's inputs (WithBaseURL,
 	// WithCredential); New folds them into shared.
@@ -838,6 +847,17 @@ func withStraySweep() Option    { return func(d *Driver) { d.noStraySweep = fals
 // their own for a read they do not look at.
 func withoutCatalogRefresh() Option { return func(d *Driver) { d.noCatalogRefresh = true } }
 func withCatalogRefresh() Option    { return func(d *Driver) { d.noCatalogRefresh = false } }
+
+// withoutPluginPolicy and withoutInlineListing are the red-arm seams of muster
+// #781. Unexported: only a gated integration test hands a 2.x session a guard
+// one half at a time, to show the guarded arms fail when that half is gone.
+// withoutPluginPolicy writes the session's plugin directories but drops the
+// `plugin.use` policy that outranks a project's (ADR 575). withoutInlineListing
+// writes the session's configuration but appends nothing to the inline
+// OPENCODE_CONFIG_CONTENT object, so a project that removes the guard by id is
+// not overruled.
+func withoutPluginPolicy() Option  { return func(d *Driver) { d.noPluginPolicy = true } }
+func withoutInlineListing() Option { return func(d *Driver) { d.noInlineListing = true } }
 
 // withCatalogTiming sets how long a catalog read settles and how often it asks again
 // meanwhile (muster #384, #496). An option, not a field set after New, because the

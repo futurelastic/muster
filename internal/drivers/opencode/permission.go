@@ -304,6 +304,10 @@ type configExtras struct {
 	// names on 2.x (muster #781): each is listed under `plugins` and allowed by
 	// a `plugin.use` policy, which is what keeps a project from removing it.
 	pluginDirs []string
+	// pluginDirsNoPolicy writes those directories without the policy beside them.
+	// A red-arm seam of muster #781: only a test sets it, to show that the
+	// policy is what stops a project's configuration removing the guard.
+	pluginDirsNoPolicy bool
 }
 
 // withToolServers writes the operator's rendered tool servers under `mcp` (muster
@@ -324,6 +328,13 @@ func withPlugins(urls []string) configOption {
 // on 2.x, so this file outranks the project's (ADR 575).
 func withPluginDirs(dirs []string) configOption {
 	return func(e *configExtras) { e.pluginDirs = dirs }
+}
+
+// withPluginDirsNoPolicy writes the same `plugins` list but no `plugin.use`
+// policy beside it. A red-arm seam of muster #781: only a gated integration
+// test uses it, to show which arm of the suite the policy holds up.
+func withPluginDirsNoPolicy(dirs []string) configOption {
+	return func(e *configExtras) { e.pluginDirs, e.pluginDirsNoPolicy = dirs, true }
 }
 
 func withReadRoots(roots ...string) configOption {
@@ -388,12 +399,14 @@ func writeSessionConfig(dir string, bypass bool, plan *sandboxPlan, providers pr
 	}
 	if len(extras.pluginDirs) > 0 {
 		cfg["plugins"] = extras.pluginDirs
-		policies := make([]wire2PolicyEntry, 0, len(extras.pluginDirs)+1)
-		policies = append(policies, wire2PolicyEntry{Action: "plugin.use", Effect: "deny", Resource: "*"})
-		for _, d := range extras.pluginDirs {
-			policies = append(policies, wire2PolicyEntry{Action: "plugin.use", Effect: "allow", Resource: d})
+		if !extras.pluginDirsNoPolicy {
+			policies := make([]wire2PolicyEntry, 0, len(extras.pluginDirs)+1)
+			policies = append(policies, wire2PolicyEntry{Action: "plugin.use", Effect: "deny", Resource: "*"})
+			for _, d := range extras.pluginDirs {
+				policies = append(policies, wire2PolicyEntry{Action: "plugin.use", Effect: "allow", Resource: d})
+			}
+			cfg["policies"] = policies
 		}
-		cfg["policies"] = policies
 	}
 	if bypass {
 		perm := make(map[string]any, len(bypassPermissions)+1)

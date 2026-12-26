@@ -375,18 +375,27 @@ func (d *Driver) startServerIn(ctx context.Context, spec fleet.SessionSpec, exis
 		}
 		if len(pluginListing) > 0 {
 			if wire == wire2 {
-				configOpts = append(configOpts, withPluginDirs(pluginListing))
+				// muster #781 red-arm seam: a gated test drops the policy or the
+				// inline re-listing one at a time, to show which half keeps the
+				// guard (both are set by nothing but a test).
+				if d.noPluginPolicy {
+					configOpts = append(configOpts, withPluginDirsNoPolicy(pluginListing))
+				} else {
+					configOpts = append(configOpts, withPluginDirs(pluginListing))
+				}
 				// muster #781: the inline configuration is applied after the
 				// project's, so listing ours there undoes a project's removal of a
 				// plugin by id. A session may already carry one; the dirs are
 				// appended and every other member is kept.
-				merged, mergeErr := mergeInlinePluginDirs(extra[envKey(openCodeConfigContentEnv)], pluginListing)
-				if mergeErr != nil {
-					driver.NotePhase(ctx, phaseConfig, configuring)
-					cleanup()
-					return nil, d.invalidStart(mergeErr)
+				if !d.noInlineListing {
+					merged, mergeErr := mergeInlinePluginDirs(extra[envKey(openCodeConfigContentEnv)], pluginListing)
+					if mergeErr != nil {
+						driver.NotePhase(ctx, phaseConfig, configuring)
+						cleanup()
+						return nil, d.invalidStart(mergeErr)
+					}
+					extra[envKey(openCodeConfigContentEnv)] = merged
 				}
-				extra[envKey(openCodeConfigContentEnv)] = merged
 			} else {
 				configOpts = append(configOpts, withPlugins(pluginListing))
 			}

@@ -1525,10 +1525,13 @@ none.
   1.x line the project's own plugins load too (#692), and on the 2.x line they do not load in a
   session that names one, but its `opencode.json` and agents still do. Nor is it a boundary against a
   session set on defeating it: the session can write its own directory, where the copy (and on 1.x,
-  the loader) and the stored definition are, and a session that edits the stored definition can drop
-  the plugin's name before its next relaunch; a session with a shell holds its own server credential
-  (#514) and can ask the runtime to reload. Where that matters, confine the session with a sandbox
-  and do not give it what it must not touch.
+  the loader) and the stored definition are, so it can rewrite its copy, and a folder first used later
+  loads the rewrite; a session that edits the stored definition can drop the plugin's name before its
+  next relaunch; a session with a shell holds its own server credential (#514) and can ask the runtime
+  to reload. The start's hold proves the working directory only: that the copy standing there at that
+  start was the one judged, not what the session loads or runs later. And a guard that also registers
+  a state transform which later throws is switched off by the runtime. Where that matters, confine the
+  session with a sandbox and do not give it what it must not touch.
 - **Do not list a plugin that approves permission requests by itself.** That would give any caller who
   may `create` what `access: allow` needs the `send` grant for.
 - **Naming a plugin needs no `send` grant.** You choose which plugins exist, so list only ones every

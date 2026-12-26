@@ -16,11 +16,13 @@ server) stands.
    where `bash` is denied, reads an `@path` even where reading is denied, expands
    `{env:…}` and `{file:…}`, and is replaced by a project command of the same name. This
    service also has no call to the command route.
-3. **A plugin is copied into the session's directory at each start and loaded through a
-   loader the driver writes.** The loader writes a receipt with that start's nonce, and a
-   start with no receipt is refused: the runtime itself does not say that a plugin failed
-   to load. Rejected: granting the sandbox the operator's file (under the Linux sandbox
-   the runtime also opens the file's parent directory and is refused, so no plugin would
+3. **A plugin is copied into the session's directory at each start.** On the 1.x line it is
+   loaded through a loader the driver writes: the loader writes a receipt with that start's
+   nonce, and a start with no receipt is refused, because the runtime itself does not say that
+   a plugin failed to load. On the 2.x line there is no loader and no receipt: the copy is one
+   directory per plugin, and the start is held until the runtime lists every named plugin
+   `active` (docs/adr/575). Rejected: granting the sandbox the operator's file (under the Linux
+   sandbox the runtime also opens the file's parent directory and is refused, so no plugin would
    load); listing the operator's file in the configuration (a failed load is silent).
 4. **Refuse rather than degrade.** A part a runtime does not declare
    (`agentSpecParts`) is refused by the service, the peer relay and the driver. **No
