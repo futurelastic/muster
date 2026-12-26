@@ -216,10 +216,13 @@ func (d *Driver) readDefault(ctx context.Context, name string, args ...string) (
 
 	answer := make(chan defaultAnswer, 1)
 	go func() {
-		defer func() {
+		// The entry and the place are given back before the answer is sent, so a
+		// caller that has its answer holds neither (muster #915).
+		release := sync.OnceFunc(func() {
 			g.remove(st)
 			<-g.slots
-		}()
+		})
+		defer release()
 		// Without the caller's cancel: the caller leaving must not kill a
 		// client the server may yet answer. The gate's own cancel still does,
 		// so a stopping service leaves nothing behind. The read is marked for
@@ -231,6 +234,7 @@ func (d *Driver) readDefault(ctx context.Context, name string, args ...string) (
 		stop := context.AfterFunc(g.gateCtx, cancel)
 		defer stop()
 		out, err := d.rawRun(runCtx, name, args...)
+		release()
 		answer <- defaultAnswer{out: out, err: err}
 	}()
 
