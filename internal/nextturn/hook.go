@@ -55,6 +55,9 @@ const HandoverExit = 10
 
 const markerPrefix = "nt_"
 
+// stopFeedback opens the text the engine makes of what a `Stop` hook said.
+const stopFeedback = "Stop hook feedback:"
+
 // markerShaped reports whether s is a marker this package made.
 func markerShaped(s string) bool {
 	rest, ok := strings.CutPrefix(s, markerPrefix)
@@ -85,6 +88,28 @@ func Render(marker string, msgs []Message) string {
 	}
 	fmt.Fprintf(&b, "\n\n[%s end of messages]", marker)
 	return b.String()
+}
+
+// HandedOver is the messages of the batch a transcript's feedback text hands
+// over, in order. ok is false for anything else, another hook's words among them.
+func HandedOver(text string) (msgs []string, ok bool) {
+	if !strings.HasPrefix(text, stopFeedback) {
+		return nil, false
+	}
+	_, rest, found := strings.Cut(text, "Each opens with a line holding [")
+	marker, _, cut := strings.Cut(rest, " ")
+	if !found || !cut || !markerShaped(marker) {
+		return nil, false
+	}
+	// The marker is in no message (Render), so only the delimiters hold it.
+	opens := "\n\n[" + marker + " message "
+	parts := strings.Split(text, opens)
+	for _, part := range parts[1:] {
+		_, msg, _ := strings.Cut(part, "]\n")
+		msg, _, _ = strings.Cut(msg, "\n\n["+marker+" end of messages]")
+		msgs = append(msgs, msg)
+	}
+	return msgs, len(msgs) > 0
 }
 
 // HookInput is what the engine hands a hook on stdin, as far as this reads it.
@@ -369,5 +394,5 @@ func isStopFeedback(line []byte, marker string) bool {
 	}
 	var text string
 	return json.Unmarshal(row.Message.Content, &text) == nil &&
-		strings.HasPrefix(text, "Stop hook feedback:") && strings.Contains(text, marker)
+		strings.HasPrefix(text, stopFeedback) && strings.Contains(text, marker)
 }

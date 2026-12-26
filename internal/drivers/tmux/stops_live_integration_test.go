@@ -445,14 +445,65 @@ func bash(command string, background bool) modelTool {
 	return modelTool{name: "Bash", input: in}
 }
 
+// liveWatch reads one message's turn through the driver, as the service does.
+type liveWatch struct {
+	r     *stopsRig
+	check driver.StopCheck
+	w     driver.StopWatch
+}
+
+// watch is to be called before the message with number is sent.
+func (r *stopsRig) watch(number int, own ...int) *liveWatch {
+	r.t.Helper()
+	check, cannot, err := r.d.StopCheck(context.Background(), r.ref)
+	if err != nil || cannot != "" {
+		r.t.Fatalf("check = %q, %v", cannot, err)
+	}
+	return &liveWatch{r: r, check: check, w: driver.StopWatch{Number: number, Own: append(own, number), Scan: check.Scan}}
+}
+
+func (w *liveWatch) poll() string {
+	w.r.t.Helper()
+	got, err := w.r.d.StopPoll(context.Background(), w.r.ref, w.check.Instance, []driver.StopWatch{w.w})
+	if err != nil || len(got) != 1 {
+		w.r.t.Fatalf("poll = %+v, %v", got, err)
+	}
+	w.w.Scan = got[0].Scan
+	return said(got[0])
+}
+
+// says polls until the driver says want, and fails on a `finished` that is not it.
+func (w *liveWatch) says(want string) {
+	w.r.t.Helper()
+	last := ""
+	w.r.until("the driver says "+want, func() bool {
+		if got := w.poll(); got != last {
+			w.r.t.Logf("#%d: %s", w.w.Number, got)
+			last = got
+		}
+		if strings.HasPrefix(last, "finished") && last != want {
+			w.r.t.Fatalf("#%d is %s, want %s", w.w.Number, last, want)
+		}
+		return last == want
+	})
+}
+
 func TestLiveStops_Plain(t *testing.T) {
 	r := newStopsRig(t, nil)
+	one, two := r.watch(1), r.watch(2)
 	r.model.script(modelStep{text: "first answer"}, modelStep{text: "second answer"})
 	r.send("[from #1: alice]\ndo this")
 	r.ended(1)
+	one.says("finished: first answer")
 	r.send("[from #2: carol]\nand that")
 	r.ended(2)
 	r.keep("two-senders")
+	two.says("finished: second answer")
+
+	r.model.script(modelStep{text: "third answer"})
+	three := r.watch(3)
+	r.send("[from #3: carol]\n" + strings.Repeat("a long message, line by line\n", 100))
+	three.says("finished: third answer")
 }
 
 func TestLiveStops_LaterTurnFails(t *testing.T) {
@@ -473,12 +524,19 @@ func TestLiveStops_LimitThenResume(t *testing.T) {
 func liveLimit(t *testing.T, name, then string) {
 	r := newStopsRig(t, nil)
 	r.model.script(modelStep{status: 429}, modelStep{text: "resumed answer"})
+	one := r.watch(1)
 	r.send("[from #1: alice]\ndo this")
+	one.says("usage_limit, limited")
 	r.until("the limit", func() bool { return strings.Contains(r.transcript(), `"isApiErrorMessage":true`) })
 	r.keep("limit")
 	r.send(then)
 	r.ended(1)
 	r.keep(name)
+	if name == "limit-resumed" {
+		one.says("finished, limited: resumed answer")
+	} else {
+		one.says("finished, limited (" + noAnswerShared + ")")
+	}
 }
 
 func TestLiveStops_Helpers(t *testing.T) {
@@ -489,17 +547,21 @@ func TestLiveStops_Helpers(t *testing.T) {
 		modelStep{text: "helpers are running"},
 		modelStep{text: "one helper is done"},
 		modelStep{text: "both are done"})
+	one := r.watch(1)
 	r.send("[from #1: alice]\ndo this")
 	r.ended(1)
 	r.keep("helpers-running")
+	one.says("running")
 	close(r.model.child)
 	r.ended(2)
 	r.keep("helpers-one-left")
+	one.says("running")
 	if err := os.WriteFile(filepath.Join(r.w.dirs["p"], "release"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	r.ended(3)
 	r.keep("helpers-done")
+	one.says("finished: both are done")
 }
 
 func TestLiveStops_AbsorbedMidTurn(t *testing.T) {
@@ -612,6 +674,7 @@ func TestLiveStops_Cleared(t *testing.T) {
 	r := newStopsRig(t, nil)
 	reached := make(chan struct{})
 	r.model.script(modelStep{gate: make(chan struct{}), reached: reached}, modelStep{text: "to the person"})
+	one := r.watch(1)
 	r.send("[from #1: alice]\ndo this")
 	<-reached
 	r.key("Escape")
@@ -622,6 +685,7 @@ func TestLiveStops_Cleared(t *testing.T) {
 	r.send("something else")
 	r.ended(1)
 	r.keep("cleared")
+	one.says("failed (" + noAnswerReplaced + ")")
 }
 
 // Two messages wait behind one final answer: how the turn after it takes both.

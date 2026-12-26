@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -576,5 +577,63 @@ func TestConfirm_ATranscriptThatCannotBeReadIsNeverProof(t *testing.T) {
 				t.Fatalf("results = %v", got)
 			}
 		})
+	}
+}
+
+// What a `Stop` leaves running is on record (muster #718): the end states of a
+// helper are known, any other counts as running, and an engine that lists none is
+// not one with none running.
+func TestStops_WhatEachEndSaid(t *testing.T) {
+	r := newRig(t)
+	stop := func(raw string) {
+		t.Helper()
+		var in HookInput
+		if err := json.Unmarshal([]byte(raw), &in); err != nil {
+			t.Fatal(err)
+		}
+		r.s.Hook(in, now)
+	}
+	if got, err := r.s.Stops(); err != nil || len(got) != 0 {
+		t.Fatalf("before any turn: %v %v", got, err)
+	}
+	stop(`{"hook_event_name":"SessionStart"}`)
+	stop(`{"hook_event_name":"Stop","agent_id":"a1","background_tasks":[]}`)
+	stop(`{"hook_event_name":"Stop"}`)
+	stop(`{"hook_event_name":"Stop","background_tasks":[{"status":"running"},{"status":"completed"},{"status":"new word"}]}`)
+	stop(`{"hook_event_name":"Stop","stop_hook_active":true,"background_tasks":[]}`)
+	r.stage(1, "a", "[from #7: x]\nhello")
+	stop(`{"hook_event_name":"Stop","background_tasks":[]}`)
+	got, err := r.s.Stops()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []StopRecord{{}, {TasksKnown: true, Running: 2}, {TasksKnown: true}, {TasksKnown: true, Handover: true}}
+	for i := range got {
+		if got[i].At.IsZero() {
+			t.Fatal("a record without a time")
+		}
+		got[i].At = time.Time{}
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("stops = %+v, want %+v", got, want)
+	}
+	for range 2 * maxStops {
+		stop(`{"hook_event_name":"Stop","background_tasks":[]}`)
+	}
+	if got, err := r.s.Stops(); err != nil || len(got) != maxStops {
+		t.Fatalf("%d kept, %v", len(got), err)
+	}
+}
+
+func TestHandedOver_OnlyThisServicesBatch(t *testing.T) {
+	batch := Render("nt_0123456789abcdef", []Message{{Text: "[from #1: x]\none\n\ntwo"}, {Text: "[from #2: y]\nthree"}})
+	got, ok := HandedOver("Stop hook feedback:\n[hook]: " + batch + "\n")
+	if want := []string{"[from #1: x]\none\n\ntwo", "[from #2: y]\nthree"}; !ok || !slices.Equal(got, want) {
+		t.Fatalf("got %q %v", got, ok)
+	}
+	for _, text := range []string{batch, "Stop hook feedback:\n[lint]: run the linter", "Stop hook feedback:\nEach opens with a line holding [nt_x message", ""} {
+		if got, ok := HandedOver(text); ok {
+			t.Fatalf("%q is a batch of %q", text, got)
+		}
 	}
 }
