@@ -179,8 +179,9 @@ runtime cannot, and do not send a definition to a peer you have not read it from
 and send only a part declared `true`. A build that predates the parts ignores those fields on a create
 and starts the session without them, so here absent means *do not send it*. A plugin is usually a
 guard: where it cannot be sent or a create naming it is refused, tell the person rather than start the
-session without it. The first start of a session with a plugin also fetches the runtime's support
-package, so it takes longer than the rest.
+session without it. On the 1.x line the first start of a session with a plugin also fetches the
+runtime's support package, so it takes longer than the rest; on the 2.x line the runtime supplies it,
+and the start instead holds until the runtime lists every named plugin `active`.
 
 **A viewer that lets a person type into a session reads four more**, and they
 behave differently from the booleans above: each is **absent when the runtime did
@@ -1533,7 +1534,8 @@ read `createPermissionModes` from `/v1/runtimes` to see which a runtime accepts
 and grey out the rest. On the `opencode` runtime `auto` (#656) asks nothing, as `bypass` does,
 and a guard plugin checks every tool call: send it with an `agentSpec` whose `plugins` names one
 the machine's operator configured, and no `access`. It is refused without one, and where none of
-the named plugins checks tool calls. Show a refusal to
+the named plugins checks tool calls. It is listed only while the runtime is on the 1.x line (#798).
+Show a refusal to
 the person; do not retry it as `bypass`, which would run the session without the guard. `acceptEdits`, `auto` and `bypass` need the `send` grant
 like a consent does: a session in those modes acts with less asking than a plain
 create, which is a larger authority than starting one; `default`, `plan` and `dontAsk` need

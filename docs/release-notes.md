@@ -20,6 +20,22 @@ every entry sits under the release that actually carries it.
   share only their text, stay separate. **What to do:** nothing; upgrade the
   machines.
 
+- **A plugin an agent definition names now works on the opencode 2.x line**
+  (muster #781, opencode runtime): a definition's `agentSpec.plugins` was refused
+  on 2.x, where the plugin interface differs. The service now writes each plugin
+  as a directory with a 2.x-shaped copy, waits until the runtime lists every named
+  plugin `active` by that directory, and refuses the start when one is `failed`,
+  never finishes loading, or the caller gives up. The session keeps the project's
+  configuration on, but a `plugin.use` policy denies every other plugin and the
+  named ones are listed again inline, so a project can neither remove nor replace
+  a guard. A session that names a plugin therefore loads no project or user
+  plugin; an ordinary 1.x session still loads them. `auto` remains 1.x only
+  (#798), and pre-approved 2.x sessions still name no plugin.
+  **What to do:** a plugin written for the 1.x line does not load on 2.x — rewrite
+  it as a default export with an `id` and a `setup` function — **before** moving a
+  machine to 2.x, because a relaunch of a session that names the old shape is
+  refused and the session is kept.
+
 - **The first move of a large 1.x history now gets time to finish, and a request
   made while it runs answers "being moved"** (muster #770, opencode runtime): a
   history written by the 1.x runtime is moved to the 2.x store the first time a

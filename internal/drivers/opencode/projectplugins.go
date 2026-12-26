@@ -251,6 +251,12 @@ func addReadinessPluginHint(err error, workdir string) {
 // `--pure` keeps the user's plugins out but not the project's own (muster #692)
 // — and does not on the 2.x line, which starts it with the project's
 // configuration disabled (`OPENCODE_DISABLE_PROJECT_CONFIG`, docs/adr/575).
-func startLoadsProjectPlugins(bypass bool, wire wireProtocol) bool {
+// A 2.x session that names a plugin loads no other: its `plugin.use` policy
+// denies every plugin then allows only the definition's directories (muster
+// #781), so the project's plugins are kept out too.
+func startLoadsProjectPlugins(bypass bool, wire wireProtocol, named bool) bool {
+	if wire == wire2 && named {
+		return false
+	}
 	return !projectConfigDisabled(bypass, wire)
 }

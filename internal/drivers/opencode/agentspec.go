@@ -133,9 +133,9 @@ type renderedAgentSpec struct {
 }
 
 // agentSpecParts is which optional parts of a definition this driver translates
-// (muster #631). Commands and tool server names are carried by the session's own
-// configuration on both wire lines; plugins load on the 1.x line only
-// (operatorplugins.go). Shared mode translates no definition at all.
+// (muster #631, #781). Commands and tool server names are carried by the session's
+// own configuration on both wire lines; plugins load on both, each in the shape
+// its line reads (operatorplugins.go). Shared mode translates no definition at all.
 func (d *Driver) agentSpecParts() *fleet.AgentSpecParts {
 	if d.shared != nil {
 		return &fleet.AgentSpecParts{}
