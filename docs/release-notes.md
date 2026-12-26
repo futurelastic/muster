@@ -7,6 +7,12 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **A program in the Linux sandbox sets resource limits, nice value and I/O priority
+  for itself only** (muster #924): `ulimit`, `nice`, `ionice` and reading another
+  process's limits work as before; setting them by process id, the program's own id
+  included, answers `EPERM`. **What to do:** nothing; a script that runs
+  `renice -p $$` in a session starts the command with `nice` instead.
+
 - **Rename works on `opencode`, `codex` and `acp` sessions** (muster #872). Only the name
   changes: the id stays, the `202` carries it as `id`, and `session.renamed` carries `id`,
   `name` and `previousName` in place of `from`/`to`. Capabilities gain `renames`. A terminal

@@ -42,6 +42,8 @@ func runBPF(t *testing.T, prog []byte, d seccompData) uint32 {
 				acc = d.arch
 			case k >= 16 && k < 64 && (k-16)%8 == 0:
 				acc = uint32(d.args[(k-16)/8]) // the low word, as on a little-endian kernel
+			case k >= 16 && k < 64 && (k-16)%8 == seccompOffHigh:
+				acc = uint32(d.args[(k-16)/8] >> 32)
 			default:
 				t.Fatalf("the program loads offset %d, which the filter does not claim to read", k)
 			}
@@ -124,7 +126,7 @@ func TestFilterAllowsAnOrdinaryCall(t *testing.T) {
 	for name, tbl := range bothTables {
 		p := program(t, tbl, fleet.SandboxNetworkClosed)
 		named := func(nr uint32) bool {
-			for _, list := range [][]uint32{tbl.EPerm, tbl.ENoSys, {tbl.Socket, tbl.Socketpair}} {
+			for _, list := range [][]uint32{tbl.EPerm, tbl.ENoSys, {tbl.Socket, tbl.Socketpair}, tbl.selfOnly()} {
 				for _, n := range list {
 					if n == nr {
 						return true
@@ -212,6 +214,76 @@ func TestFilterSocketMatrix(t *testing.T) {
 	}
 }
 
+// selfOnly are the calls a program may make for itself only.
+func (t SyscallTable) selfOnly() []uint32 {
+	return []uint32{t.Prlimit64, t.Setpriority, t.IoprioSet, t.SchedSetattr}
+}
+
+func TestFilterLimitsAndPrioritiesAreForTheCallerOnly(t *testing.T) {
+	const (
+		pid  = 4242
+		ptr  = 0x7ffd_1234_5678
+		high = 1 << 32 // an argument whose low half is zero
+	)
+	allow, eperm := uint32(seccompRetAllow), errnoVerdict(errnoEPERM)
+	for name, tbl := range bothTables {
+		// The three calls left open, for every id: a thread library passes the id
+		// of its own thread.
+		affinity, scheduler, param := uint32(203), uint32(144), uint32(142)
+		if name == "arm64" {
+			affinity, scheduler, param = 122, 119, 118
+		}
+		cases := []struct {
+			name string
+			nr   uint32
+			args [6]uint64
+			want uint32
+		}{
+			{"prlimit64 sets the caller's", tbl.Prlimit64, [6]uint64{0, 7, ptr, 0}, allow},
+			{"prlimit64 sets and reads the caller's", tbl.Prlimit64, [6]uint64{0, 7, ptr, ptr}, allow},
+			{"prlimit64 reads the caller's", tbl.Prlimit64, [6]uint64{0, 7, 0, ptr}, allow},
+			{"prlimit64 reads another's", tbl.Prlimit64, [6]uint64{pid, 7, 0, ptr}, allow},
+			{"prlimit64 sets another's", tbl.Prlimit64, [6]uint64{pid, 7, ptr, 0}, eperm},
+			{"prlimit64 sets and reads another's", tbl.Prlimit64, [6]uint64{pid, 7, ptr, ptr}, eperm},
+			{"prlimit64, only the high half of the pointer is set", tbl.Prlimit64, [6]uint64{pid, 7, high, 0}, eperm},
+			{"prlimit64, only the low half of the pointer is set", tbl.Prlimit64, [6]uint64{pid, 7, 8, 0}, eperm},
+			{"prlimit64, only the high half of the id is set", tbl.Prlimit64, [6]uint64{high, 7, ptr, 0}, eperm},
+
+			{"setpriority, the caller", tbl.Setpriority, [6]uint64{0, 0, 5}, allow},
+			{"setpriority, another process", tbl.Setpriority, [6]uint64{0, pid, 5}, eperm},
+			{"setpriority, the caller's group", tbl.Setpriority, [6]uint64{1, 0, 5}, eperm},
+			{"setpriority, another group", tbl.Setpriority, [6]uint64{1, pid, 5}, eperm},
+			{"setpriority, the caller's user", tbl.Setpriority, [6]uint64{2, 0, 5}, eperm},
+			{"setpriority, a named user", tbl.Setpriority, [6]uint64{2, 1000, 5}, eperm},
+			{"setpriority, only the high half of the id is set", tbl.Setpriority, [6]uint64{0, high, 5}, eperm},
+			{"setpriority, only the high half of the selector is set", tbl.Setpriority, [6]uint64{high, 0, 5}, eperm},
+
+			{"ioprio_set, the caller", tbl.IoprioSet, [6]uint64{1, 0, 0x4007}, allow},
+			{"ioprio_set, another process", tbl.IoprioSet, [6]uint64{1, pid, 0x4007}, eperm},
+			{"ioprio_set, selector 0", tbl.IoprioSet, [6]uint64{0, 0, 0x4007}, eperm},
+			{"ioprio_set, the caller's group", tbl.IoprioSet, [6]uint64{2, 0, 0x4007}, eperm},
+			{"ioprio_set, the caller's user", tbl.IoprioSet, [6]uint64{3, 0, 0x4007}, eperm},
+			{"ioprio_set, the high half of the selector is set", tbl.IoprioSet, [6]uint64{high | 1, 0, 0x4007}, eperm},
+
+			{"sched_setattr, the caller", tbl.SchedSetattr, [6]uint64{0, ptr, 0}, allow},
+			{"sched_setattr, another process", tbl.SchedSetattr, [6]uint64{pid, ptr, 0}, eperm},
+			{"sched_setattr, only the high half of the id is set", tbl.SchedSetattr, [6]uint64{high, ptr, 0}, eperm},
+
+			{"sched_setaffinity with a thread's id", affinity, [6]uint64{pid, 8, ptr}, allow},
+			{"sched_setscheduler with a thread's id", scheduler, [6]uint64{pid, 0, ptr}, allow},
+			{"sched_setparam with a thread's id", param, [6]uint64{pid, ptr, 0}, allow},
+		}
+		for _, network := range []fleet.SandboxNetwork{fleet.SandboxNetworkOpen, fleet.SandboxNetworkClosed} {
+			p := program(t, tbl, network)
+			for _, c := range cases {
+				if got := runBPF(t, p, seccompData{nr: c.nr, arch: tbl.Arch, args: c.args}); got != c.want {
+					t.Errorf("%s, network %s: %s got verdict %#x, want %#x", name, network, c.name, got, c.want)
+				}
+			}
+		}
+	}
+}
+
 func TestFilterRefusesAnUnknownPosture(t *testing.T) {
 	if _, err := SeccompProgram(TableAMD64, "loopback"); err == nil {
 		t.Fatal("a posture that is neither open nor closed was assembled")
@@ -227,7 +299,7 @@ func TestTablesNameEachCallOnce(t *testing.T) {
 		if tbl.Socket == tbl.Socketpair {
 			t.Errorf("%s: socket and socketpair are the same number", name)
 		}
-		for _, list := range [][]uint32{tbl.EPerm, tbl.ENoSys} {
+		for _, list := range [][]uint32{tbl.EPerm, tbl.ENoSys, tbl.selfOnly()} {
 			for _, n := range list {
 				if prev, dup := seen[n]; dup {
 					t.Errorf("%s: call %d is named twice (%s)", name, n, prev)

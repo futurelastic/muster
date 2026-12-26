@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -265,6 +266,93 @@ func TestSharedMemoryQueuesKeyringsAndIoUringAreRefused(t *testing.T) {
 	need(t, probe(t, p, "mq_open"), "EPERM")
 	need(t, probe(t, p, "keyctl"), "EPERM")
 	need(t, probe(t, p, "uring"), "ENOSYS")
+}
+
+func TestLimitsAndPrioritiesAreSetForTheCallerOnly(t *testing.T) {
+	requireABI(t, 3)
+	cmd := exec.Command("sleep", "60")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }()
+	other := strconv.Itoa(cmd.Process.Pid)
+	limit := func() uint64 {
+		t.Helper()
+		var l syscall.Rlimit
+		if err := prlimit(cmd.Process.Pid, nil, &l); err != nil {
+			t.Fatal(err)
+		}
+		return l.Cur
+	}
+	nice := func() int {
+		t.Helper()
+		n, err := syscall.Getpriority(syscall.PRIO_PROCESS, cmd.Process.Pid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return 20 - n // the system call answers 20 minus the nice value
+	}
+	limitBefore, niceBefore := limit(), nice()
+
+	for _, network := range []fleet.SandboxNetwork{fleet.SandboxNetworkOpen, fleet.SandboxNetworkClosed} {
+		p := plan(t, network)
+		for _, c := range []struct {
+			want string
+			argv []string
+		}{
+			{"EPERM", []string{"setlimit", other, "64"}},
+			{"EPERM", []string{"setpriority", "0", other, "11"}},
+			{"EPERM", []string{"ioprio_set", "1", other, "2"}},
+			{"EPERM", []string{"sched_setattr", other, "12"}},
+			// Id 0 with the group and the user selector. The values are ones the
+			// kernel turns down itself, with another error, so that a filter that
+			// lets the call through changes nothing on the host.
+			{"EPERM", []string{"setpriority", "1", "0", "-20"}},
+			{"EPERM", []string{"setpriority", "2", "0", "-20"}},
+			{"EPERM", []string{"ioprio_set", "2", "0", "7"}},
+			{"EPERM", []string{"ioprio_set", "3", "0", "7"}},
+			// What an ordinary program does goes on working.
+			{"ok", []string{"getlimit", other}},
+			{"ok", []string{"getlimit", "0"}},
+			{"ok", []string{"setlimit", "0", "64"}},
+			{"ok", []string{"setpriority", "0", "0", "11"}},
+			{"ok", []string{"ioprio_set", "1", "0", "2"}},
+			{"ok", []string{"sched_setattr", "0", "12"}},
+			{"ok", []string{"own-thread"}},
+		} {
+			if got := probe(t, p, c.argv[0], c.argv[1:]...); got != c.want {
+				t.Errorf("network %s, %v: got %q, want %q", network, c.argv, got, c.want)
+			}
+		}
+		r := run(t, p, nil, "/bin/sh", "-c", "ulimit -S -n 64 && ulimit -n")
+		need(t, r.out, "64")
+	}
+	if l, n := limit(), nice(); l != limitBefore || n != niceBefore {
+		t.Errorf("the other process: limit %d and nice value %d, before %d and %d", l, n, limitBefore, niceBefore)
+	}
+
+	// The control: without the sandbox the same calls reach the same process, so
+	// the refusals above are the filter's and the probe uses the right numbers.
+	control := func(argv ...string) {
+		t.Helper()
+		out, err := exec.Command(self(t), append([]string{"__probe"}, argv...)...).Output()
+		if got := strings.TrimSpace(string(out)); err != nil || got != "ok" {
+			t.Fatalf("control %v = %q, %v", argv, got, err)
+		}
+	}
+	control("setlimit", other, "64")
+	if limit() != 64 {
+		t.Errorf("control: the limit is %d, want 64", limit())
+	}
+	control("setpriority", "0", other, "11")
+	if nice() != 11 {
+		t.Errorf("control: the nice value is %d, want 11", nice())
+	}
+	control("ioprio_set", "1", other, "2")
+	control("sched_setattr", other, "12")
+	if nice() != 12 {
+		t.Errorf("control: the nice value is %d, want 12", nice())
+	}
 }
 
 func TestPtraceOfAnOutsideProcessIsRefused(t *testing.T) {

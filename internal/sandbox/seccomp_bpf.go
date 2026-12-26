@@ -19,7 +19,7 @@ import (
 //
 // Landlock confines files, and on a new enough kernel abstract unix sockets and
 // signals. It cannot confine the rest of what a same-user process can reach, so
-// the filter closes four things, and each is a way out of the other classes:
+// the filter closes these:
 //
 //   - unix sockets. socket(AF_UNIX, ...) is refused for every type, which covers
 //     pathname sockets (the multiplexer's, the SSH agent's) and abstract ones
@@ -39,6 +39,31 @@ import (
 //     them.
 //   - io_uring, which can open a socket or a file without the system call this
 //     filter looks at.
+//   - limits and priorities of other processes. A program sets them for itself
+//     only: see "Limits and priorities" below.
+//
+// # Limits and priorities
+//
+// These calls take the id of a process or thread, and 0 stands for the caller.
+// The filter sees numbers only. It cannot tell the caller's own id, or the id of
+// one of its threads, from any other, so where it decides it allows 0 and answers
+// EPERM to every other id, the caller's own included:
+//
+//   - prlimit64: id 0, and for any other id a call that only reads (no new limit is
+//     given). setrlimit has no id and is not looked at.
+//   - setpriority and ioprio_set: id 0 with the per-process selector. With the
+//     group and the user selector 0 stands for a whole group or user, so those
+//     are refused for every id.
+//   - sched_setattr: id 0.
+//
+// Left open, for every id: sched_setaffinity, sched_setscheduler and
+// sched_setparam. The C library's thread functions (pthread_setaffinity_np,
+// pthread_setschedparam, pthread_setschedprio, and pthread_create with such
+// attributes) make these with the id of a thread of their own process, never 0.
+// Refusing other ids would stop ordinary threaded programs.
+//
+// Every argument the filter compares here is compared whole, both 32-bit halves:
+// a pointer whose low half is zero is not a null pointer.
 //
 // A call from another architecture's ABI (the 32-bit entry point of a 64-bit
 // kernel, the x32 range) answers ENOSYS, because its numbers are not the ones in
@@ -62,6 +87,10 @@ const (
 	seccompOffArg1 = 24
 	seccompOffArg2 = 32
 
+	// seccompOffHigh is added to an argument's offset for its upper 32 bits: both
+	// architectures are little-endian.
+	seccompOffHigh = 4
+
 	auditArchX8664   = 0xc000003e
 	auditArchAarch64 = 0xc00000b7
 )
@@ -80,6 +109,13 @@ const (
 	netlinkRouteProto = 0
 )
 
+// The per-process selectors: PRIO_PROCESS of setpriority, IOPRIO_WHO_PROCESS of
+// ioprio_set.
+const (
+	prioProcess      = 0
+	ioprioWhoProcess = 1
+)
+
 // SyscallTable is the part of the filter that depends on the architecture: the
 // audit identity, and the number of every system call the filter names.
 type SyscallTable struct {
@@ -87,8 +123,12 @@ type SyscallTable struct {
 	Arch uint32
 	// RejectX32 answers ENOSYS to a number in the x32 range (amd64 only).
 	RejectX32 bool
-	// Socket and Socketpair are the two calls whose arguments the filter reads.
+	// Socket and Socketpair are the calls whose family, type and protocol the
+	// filter reads.
 	Socket, Socketpair uint32
+	// Prlimit64, Setpriority, IoprioSet and SchedSetattr are the calls a program
+	// may make for itself only.
+	Prlimit64, Setpriority, IoprioSet, SchedSetattr uint32
 	// EPerm are refused with EPERM: SysV IPC, POSIX message queues, keyrings.
 	EPerm []uint32
 	// ENoSys are answered with ENOSYS, so a library falls back: io_uring.
@@ -100,10 +140,14 @@ var ioUringCalls = []uint32{425, 426, 427}
 
 // TableAMD64 is the table for linux/amd64.
 var TableAMD64 = SyscallTable{
-	Arch:       auditArchX8664,
-	RejectX32:  true,
-	Socket:     41,
-	Socketpair: 53,
+	Arch:         auditArchX8664,
+	RejectX32:    true,
+	Socket:       41,
+	Socketpair:   53,
+	Prlimit64:    302,
+	Setpriority:  141,
+	IoprioSet:    251,
+	SchedSetattr: 314,
 	EPerm: []uint32{
 		29, 30, 31, 67, // shmget, shmat, shmctl, shmdt
 		64, 65, 66, 220, // semget, semop, semctl, semtimedop
@@ -116,9 +160,13 @@ var TableAMD64 = SyscallTable{
 
 // TableARM64 is the table for linux/arm64.
 var TableARM64 = SyscallTable{
-	Arch:       auditArchAarch64,
-	Socket:     198,
-	Socketpair: 199,
+	Arch:         auditArchAarch64,
+	Socket:       198,
+	Socketpair:   199,
+	Prlimit64:    261,
+	Setpriority:  140,
+	IoprioSet:    30,
+	SchedSetattr: 274,
 	EPerm: []uint32{
 		194, 196, 195, 197, // shmget, shmat, shmctl, shmdt
 		190, 193, 191, 192, // semget, semop, semctl, semtimedop
@@ -176,6 +224,16 @@ func (a *bpfAsm) jeq(k uint32, t, f string) {
 
 func (a *bpfAsm) jge(k uint32, t, f string) {
 	a.ins = append(a.ins, bpfInsn{op: bpfJgeK, k: k, jt: t, jf: f})
+}
+
+// arg jumps to t when the whole 64-bit argument at off equals k, and to f
+// otherwise. Both labels must be named: the two halves are two comparisons, so
+// there is no one next instruction to fall through to.
+func (a *bpfAsm) arg(off, k uint32, t, f string) {
+	a.ld(off)
+	a.jeq(k, "", f)
+	a.ld(off + seccompOffHigh)
+	a.jeq(0, t, f)
 }
 
 func (a *bpfAsm) label(name string) {
@@ -246,6 +304,10 @@ func SeccompProgram(t SyscallTable, network fleet.SandboxNetwork) ([]byte, error
 	}
 	a.jeq(t.Socket, "socket", "")
 	a.jeq(t.Socketpair, "socketpair", "")
+	a.jeq(t.Prlimit64, "prlimit64", "")
+	a.jeq(t.Setpriority, "setpriority", "")
+	a.jeq(t.IoprioSet, "ioprio_set", "")
+	a.jeq(t.SchedSetattr, "sched_setattr", "")
 	a.ret(seccompRetAllow)
 
 	// socket(domain, type, protocol): an allow-list of families.
@@ -285,6 +347,24 @@ func SeccompProgram(t SyscallTable, network fleet.SandboxNetwork) ([]byte, error
 	a.and(sockTypeMask)
 	a.jeq(sockStream, "r_allow", "")
 	a.jeq(sockSeqpacket, "r_allow", "r_eacces")
+
+	// prlimit64(pid, resource, new, old): the caller's own, or only a read.
+	a.label("prlimit64")
+	a.arg(seccompOffArg0, 0, "r_allow", "prlimit64_new")
+	a.label("prlimit64_new")
+	a.arg(seccompOffArg2, 0, "r_allow", "r_eperm")
+
+	// setpriority(which, who, value) and ioprio_set(which, who, value).
+	a.label("setpriority")
+	a.arg(seccompOffArg0, prioProcess, "who_self", "r_eperm")
+	a.label("ioprio_set")
+	a.arg(seccompOffArg0, ioprioWhoProcess, "who_self", "r_eperm")
+	a.label("who_self")
+	a.arg(seccompOffArg1, 0, "r_allow", "r_eperm")
+
+	// sched_setattr(pid, attr, flags).
+	a.label("sched_setattr")
+	a.arg(seccompOffArg0, 0, "r_allow", "r_eperm")
 
 	a.label("r_allow")
 	a.ret(seccompRetAllow)

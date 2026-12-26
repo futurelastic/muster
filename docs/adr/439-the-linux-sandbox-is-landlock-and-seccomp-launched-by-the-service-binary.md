@@ -103,6 +103,11 @@ The facts that decide the shape, measured on the target and in a VM:
   cannot use io_uring. An agent installed under a version manager's directory in
   the home, or as a confined package, cannot be read by its own session and is
   refused with the reason.
+- A session sets resource limits, nice value, I/O priority and scheduling
+  attributes for itself only (muster #924), and names itself by id 0: the filter
+  cannot tell a program's own id from another. CPU affinity, scheduling policy and
+  its parameters stay open for every id, because the C library's thread functions
+  pass a thread's id there. The list is in `internal/sandbox/seccomp_bpf.go`.
 - Other processes' `cmdline` and `status` stay readable, and `/etc` is readable,
   as on macOS: keep a token or key out of both.
 - A launcher refusal inside the opencode driver cost up to three start attempts,
