@@ -304,7 +304,9 @@ retried; a `send` is refused `journal` when its turn comes; an outcome that cann
 be recorded yet stays `writing` until it can. A write that got half way is taken
 back and uses up no sequence number. The keeper finds out by itself when the disk
 takes writes again. `stop` still works: it goes on trying to record the exit for 3 s
-and then ends without it.
+and then ends without it. A keeper whose agent has ended and whose directory was
+deleted ends without it at once: that write can never succeed. While the agent still
+runs, deleting the directory ends nothing, so a driver stops the keeper first.
 
 After an exit the keeper stays up to 30 s for a service that has not yet been
 sent the `exit`, and ends as soon as one has. Limits come in the start spec, so changing a default is not a

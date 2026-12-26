@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"errors"
+	"io/fs"
 	"net"
 	"os"
 	"slices"
@@ -514,6 +515,9 @@ func (k *keeper) retry(record func() error) bool {
 		if err == nil {
 			return true
 		}
+		if k.deserted() {
+			return false
+		}
 		select {
 		case <-k.giveUp:
 			return false
@@ -534,6 +538,19 @@ func (k *keeper) setBlockedLocked(v bool) {
 		k.watching = true
 		go k.watchDisk()
 	}
+}
+
+// deserted says the agent has ended and the keeper's directory was deleted. A
+// full disk has room again some day; this never comes back, and with the lock and
+// run.json gone nobody can find this keeper to stop it.
+func (k *keeper) deserted() bool {
+	select {
+	case <-k.agentGone:
+	default:
+		return false
+	}
+	_, err := os.Stat(k.dir)
+	return errors.Is(err, fs.ErrNotExist)
 }
 
 // watchDisk notices that the journal can be written again when nothing waits to

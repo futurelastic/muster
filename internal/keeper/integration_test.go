@@ -552,6 +552,7 @@ func TestIntegrationSettleRefuses(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := Start(keeperOptions(t, dir, "echo", Config{})); !errors.Is(err, ErrAgentNotGone) {
+		_ = Stop(dir) // one that did start must not outlive the test
 		t.Fatalf("Start = %v, want ErrAgentNotGone", err)
 	}
 	if !running(t, child) {
@@ -1138,6 +1139,31 @@ func TestIntegrationSlice(t *testing.T) {
 			}
 		}
 	})
+}
+
+// TestIntegrationDirectoryDeleted: the session's directory is deleted under a
+// running keeper. Once the agent has ended there is nowhere the exit can ever be
+// recorded and no way to reach the keeper, so it ends instead of trying for ever.
+func TestIntegrationDirectoryDeleted(t *testing.T) {
+	needSockets(t)
+	dir := tempDir(t)
+	h, err := Start(keeperOptions(t, dir, "echo", Config{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { // Stop finds a keeper by its directory
+		_ = syscall.Kill(h.Run.Keeper.Pid, syscall.SIGKILL)
+		endGroup(h.Run.Agent.Pgrp, 0)
+	})
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Kill(h.Run.Agent.Pid, syscall.SIGKILL); err != nil {
+		t.Fatal(err)
+	}
+	if !waitFor(func() bool { return !running(t, h.Run.Keeper.Pid) }) {
+		t.Fatal("the keeper is still running, with no agent and no directory")
+	}
 }
 
 func TestIntegrationRefusals(t *testing.T) {
