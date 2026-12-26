@@ -1,0 +1,535 @@
+package acp
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	fleet "github.com/futurelastic/muster"
+	"github.com/futurelastic/muster/internal/driver"
+	"github.com/futurelastic/muster/internal/keeper"
+	"github.com/futurelastic/muster/internal/logtext"
+	"github.com/futurelastic/muster/internal/pluginloader"
+	"github.com/futurelastic/muster/internal/privfs"
+	"github.com/futurelastic/muster/internal/sandbox"
+	"github.com/futurelastic/muster/internal/sessionenv"
+)
+
+// protocolVersion is the one version of the protocol this driver speaks.
+const protocolVersion = 1
+
+// startError is why a started agent was refused. Its text is the service's own
+// and names no path.
+type startError struct {
+	kind fleet.ErrorKind
+	text string
+}
+
+func (e *startError) Error() string { return e.text }
+
+// refusal is the answer of ADR 805 § 6 to every failure of a start: the create
+// is refused `unsupported`, and is never tried again without the guard.
+func refusal(format string, args ...any) *startError {
+	return &startError{kind: fleet.ErrorUnsupported, text: fmt.Sprintf(format, args...)}
+}
+
+func (d *Driver) fail(kind fleet.ErrorKind, retryable bool, msg string) error {
+	return &fleet.Error{Kind: kind, Retryable: retryable, Machine: d.machine, Message: msg}
+}
+
+func (d *Driver) refuse(kind fleet.ErrorKind, format string, args ...any) error {
+	return d.fail(kind, false, "create: "+fmt.Sprintf(format, args...))
+}
+
+// Create implements driver.Driver. A refusal, at any step, leaves no process and
+// no folder.
+func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec fleet.SessionSpec) (fleet.Session, error) {
+	if key == "" {
+		return fleet.Session{}, d.refuse(fleet.ErrorInvalid, "idempotency key is required (§10)")
+	}
+	prior, release, err := d.creates.Begin(ctx, key, d.now())
+	if err != nil {
+		return fleet.Session{}, err
+	}
+	defer release()
+	if prior != nil {
+		return d.replay(key, *prior, req)
+	}
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		return fleet.Session{}, d.fail(fleet.ErrorUnreachable, true, "the service is stopping")
+	}
+	d.wg.Add(1)
+	d.mu.Unlock()
+	defer d.wg.Done()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	defer context.AfterFunc(d.ctx, cancel)()
+
+	s, err := d.create(ctx, spec)
+	if err != nil {
+		if d.ctx.Err() != nil {
+			err = d.fail(fleet.ErrorUnreachable, true, "the service is stopping")
+		}
+		return fleet.Session{}, err
+	}
+	d.creates.Done(key, driver.Created{ID: s.rec.ID, Digest: req.BodyDigest, At: d.now()})
+	return d.describe(s), nil
+}
+
+// replay answers a repeat of a completed create with the session it made.
+func (d *Driver) replay(key string, prior driver.Created, req fleet.Request) (fleet.Session, error) {
+	if fleet.BodyChanged(prior.Digest, req.BodyDigest) {
+		return fleet.Session{}, fleet.KeyReusedError(key, d.machine)
+	}
+	s := d.find(prior.ID)
+	if s == nil {
+		return fleet.Session{}, &fleet.Error{Kind: fleet.ErrorConflict, Machine: d.machine, Reason: fleet.ReasonReplayOfEndedSession,
+			Message: "create: the session this idempotency key made has been closed; use a new key for a new session"}
+	}
+	out := d.describe(s)
+	out.Replayed = true
+	return out, nil
+}
+
+// admission is what the checks before a process settled.
+type admission struct {
+	cwd   string
+	env   map[string]string
+	mode  string
+	model string
+}
+
+// admit refuses what can be refused before anything of the session exists.
+func (d *Driver) admit(ctx context.Context, spec fleet.SessionSpec) (admission, error) {
+	var a admission
+	for _, f := range []struct {
+		field string
+		set   bool
+	}{
+		{"agent", spec.Agent != ""}, {"agentSpec", spec.AgentSpec != nil}, {"resume", spec.Resume != ""},
+		{"conversationId", spec.ConversationId != ""}, {"mcpConfig", len(spec.McpConfig) > 0}, {"settings", len(spec.Settings) > 0},
+		{"isolateConfiguration", spec.IsolateConfiguration}, {"contextRef", spec.ContextRef != ""}, {"effort", spec.Effort != ""},
+		{"remoteControl", spec.RemoteControl != nil && *spec.RemoteControl},
+		{"statusLinePlanLimits", spec.StatusLinePlanLimits != nil && *spec.StatusLinePlanLimits},
+	} {
+		if f.set {
+			return a, d.refuse(fleet.ErrorUnsupported, "the %s runtime cannot honour %q", d.runtime, f.field)
+		}
+	}
+	if spec.Sandbox != nil {
+		return a, d.refuse(fleet.ErrorUnsupported, "sandbox: %s", d.Capabilities().SandboxUnavailable)
+	}
+	if spec.Prompt != "" {
+		return a, d.refuse(fleet.ErrorUnsupported, `"prompt": %s`, noTurnsYet)
+	}
+	a.mode = spec.PermissionMode
+	if a.mode == "" {
+		a.mode = string(fleet.PermissionModeDefault)
+	}
+	if !slices.Contains(d.Capabilities().CreatePermissionModes, a.mode) {
+		return a, d.refuse(fleet.ErrorUnsupported, "permissionMode %q is not one the %s runtime has", a.mode, d.runtime)
+	}
+	if _, why, refused := d.RuntimeRefusal(ctx); refused {
+		return a, &fleet.Error{Kind: fleet.ErrorUnsupported, Machine: d.machine, Reason: fleet.ReasonRuntimeUnavailable, Message: "create: " + why}
+	}
+	a.model = spec.Model
+	var err error
+	if a.env, err = d.callerEnv(spec); err != nil {
+		return a, err
+	}
+	a.cwd, err = d.checkCwd(spec.Cwd)
+	return a, err
+}
+
+// checkCwd resolves the working folder. One that holds the session's guard or
+// home, or the guard the next start copies, is refused (ADR 805 § 6).
+func (d *Driver) checkCwd(cwd fleet.AbsolutePath) (string, error) {
+	if !filepath.IsAbs(string(cwd)) {
+		return "", d.refuse(fleet.ErrorInvalid, "cwd: %q is not an absolute path", string(cwd))
+	}
+	r := sandbox.ResolvePath(string(cwd))
+	if fi, err := os.Stat(r); err != nil || !fi.IsDir() {
+		return "", d.refuse(fleet.ErrorInvalid, "cwd %q is not a directory", string(cwd))
+	}
+	if sandbox.CoversAny([]string{r}, []string{d.stateDir}) || sandbox.CoversAny([]string{d.stateDir}, []string{r}) {
+		return "", d.refuse(fleet.ErrorInvalid, "cwd %q contains, or lies in, this service's state directory, which holds each session's guard and home", string(cwd))
+	}
+	if sandbox.CoversAny([]string{r}, d.guard.Through()) {
+		return "", d.refuse(fleet.ErrorInvalid, "the session could write its own guard: keep the guard's files outside the working folder")
+	}
+	return r, nil
+}
+
+// callerEnv is what the create and this machine add to a session's environment,
+// or why the create is refused. A machine entry for a reserved name is left out:
+// it was declared for other runtimes.
+func (d *Driver) callerEnv(spec fleet.SessionSpec) (map[string]string, error) {
+	if err := sessionenv.CheckEnv(spec.Env); err != nil {
+		return nil, d.refuse(fleet.ErrorInvalid, "%s", err.Error())
+	}
+	for name := range spec.Env {
+		if reserved(name) {
+			return nil, d.refuse(fleet.ErrorInvalid, "env: %s is reserved on the %s runtime, which sets it itself or keeps it from its sessions", name, d.runtime)
+		}
+	}
+	env, notices, err := sessionenv.ProvisionReport(d.sessionEnv, spec, d.machine, d.runtime, "", reservedForMachine)
+	if err != nil {
+		if _, ok := err.(*fleet.Error); ok {
+			return nil, err
+		}
+		return nil, d.refuse(fleet.ErrorInvalid, "%s", strings.TrimPrefix(err.Error(), "create: "))
+	}
+	for _, n := range notices {
+		d.logf("%s: %s", d.runtime, n.String())
+	}
+	return env, nil
+}
+
+func randomHex(n int) string {
+	b := make([]byte, n)
+	_, _ = rand.Read(b) // never fails (crypto/rand)
+	return hex.EncodeToString(b)
+}
+
+func (d *Driver) create(ctx context.Context, spec fleet.SessionSpec) (*session, error) {
+	a, err := d.admit(ctx, spec)
+	if err != nil {
+		return nil, err
+	}
+	name := spec.Name
+	if !strings.HasSuffix(name, spec.Marker) {
+		name += spec.Marker
+	}
+	s := &session{key: randomHex(16), rec: record{Version: recordVersion, Cwd: string(spec.Cwd), Name: name,
+		StartedAt: d.now().UTC().Truncate(time.Millisecond), Mode: fleet.PermissionModeState(a.mode)}}
+	// The record is written first: whatever is made after it, the next start of
+	// the service can find and remove.
+	if err := d.records.Save(s.key, s.rec); err != nil {
+		return nil, d.storeFailed(err)
+	}
+	if err := d.start(ctx, s, a); err != nil {
+		var refused *startError
+		if errors.As(err, &refused) {
+			err = &fleet.Error{Kind: refused.kind, Machine: d.machine, Message: "create: " + refused.text}
+		} else if ctx.Err() != nil {
+			err = &driver.StepTimeout{Step: "starting the agent and proving its guard", Err: ctx.Err()}
+		}
+		if s.link != nil {
+			s.link.close()
+		}
+		if terr := d.tearDown(s.key); terr != nil {
+			d.logf("%s: what a refused create started could not be confirmed stopped; the next start of the service tries again: %s",
+				d.runtime, logtext.Text(bareCause(terr), logMax))
+		}
+		return nil, err
+	}
+	d.mu.Lock()
+	d.sessions[s.rec.ID] = s
+	d.wg.Add(1)
+	d.mu.Unlock()
+	go d.watch(s)
+	d.announce(s, fleet.EventSessionCreated, d.describe(s))
+	return s, nil
+}
+
+func (d *Driver) storeFailed(err error) error {
+	d.logf("%s: a session's record or folder could not be written: %s", d.runtime, logtext.Text(bareCause(err), logMax))
+	return d.fail(fleet.ErrorUnreachable, true, "create: the session's record could not be written")
+}
+
+// fileURL is path as the agent's configuration names a plugin.
+func fileURL(path string) string {
+	return (&url.URL{Scheme: "file", Path: filepath.ToSlash(path)}).String()
+}
+
+// prepared is what of a session's folders its start needs.
+type prepared struct {
+	receipt, nonce string
+}
+
+// prepare writes the session's folders: the home, the guard written fresh with
+// this start's nonce, and the configuration that names it.
+func (d *Driver) prepare(dir string, preApproved bool) (prepared, error) {
+	var p prepared
+	home := filepath.Join(dir, homeName)
+	configDir := filepath.Join(home, "config", "opencode")
+	folders := []string{dir, home, configDir, filepath.Join(dir, guardName), filepath.Join(dir, receiptName), filepath.Join(dir, keeperName)}
+	for _, name := range homeFolders {
+		folders = append(folders, filepath.Join(home, name))
+	}
+	for _, f := range folders {
+		if err := privfs.MkdirAll(f); err != nil {
+			return p, err
+		}
+	}
+	plugin, err := d.guard.CopyTo(filepath.Join(dir, guardName, pluginName), 0o400)
+	if err != nil {
+		return p, err
+	}
+	p.nonce, p.receipt = randomHex(16), filepath.Join(dir, receiptName, receiptName)
+	loader := filepath.Join(dir, guardName, loaderName)
+	if err := privfs.WriteFile(loader, []byte(pluginloader.Source(fileURL(plugin), p.receipt, p.nonce))); err != nil {
+		return p, err
+	}
+	cfg, err := sessionConfig(fileURL(loader), preApproved)
+	if err != nil {
+		return p, err
+	}
+	if err := privfs.WriteFile(filepath.Join(configDir, "opencode.json"), cfg); err != nil {
+		return p, err
+	}
+	// Read-only, so the agent installs no packages into it: a first start then
+	// takes a second where it took over two minutes with no network (measured).
+	return p, os.Chmod(configDir, 0o500)
+}
+
+// masks are the values a session's journal may not hold: everything that was put
+// into its environment from outside, and its listener's password. A value that is
+// spelled another way inside JSON is given both ways.
+func masks(env map[string]string) []keeper.Mask {
+	names := make([]string, 0, len(env))
+	for name := range env {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	var out []keeper.Mask
+	for _, name := range names {
+		value := env[name]
+		if value == "" {
+			continue
+		}
+		out = append(out, keeper.Mask{Name: name, Value: value})
+		if raw, err := json.Marshal(value); err == nil && string(raw[1:len(raw)-1]) != value {
+			out = append(out, keeper.Mask{Name: name, Value: string(raw[1 : len(raw)-1])})
+		}
+	}
+	return out
+}
+
+// said reports whether got, read from the journal, is want: the journal shows a
+// value that was also put into the environment under its variable's name.
+func said(got, want string, hidden []keeper.Mask) bool {
+	if got == want {
+		return true
+	}
+	for _, m := range hidden {
+		if len(m.Value) >= 8 {
+			want = strings.ReplaceAll(want, m.Value, "[secret:"+m.Name+"]")
+		}
+	}
+	return got == want
+}
+
+func envList(env map[string]string) []string {
+	out := make([]string, 0, len(env))
+	for k, v := range env {
+		out = append(out, k+"="+v)
+	}
+	slices.Sort(out)
+	return out
+}
+
+// start writes the session's folders, starts the agent under a keeper and takes
+// it to a session whose guard is proved. The caller tears down after an error.
+func (d *Driver) start(ctx context.Context, s *session, a admission) error {
+	dir := d.sessionDir(s.key)
+	p, err := d.prepare(dir, a.mode != string(fleet.PermissionModeDefault))
+	if err != nil {
+		return d.storeFailed(err)
+	}
+	env := d.profile.baseEnv(filepath.Join(dir, homeName), d.path)
+	secrets := map[string]string{passwordEnv: randomHex(24)}
+	for k, v := range a.env {
+		env[k], secrets[k] = v, v
+	}
+	env[passwordEnv] = secrets[passwordEnv]
+	if env[inlineEnv], err = inlineConfig(env[inlineEnv]); err != nil {
+		return refusal("%s", err.Error())
+	}
+	hidden := masks(secrets)
+
+	keeperDir := filepath.Join(dir, keeperName)
+	h, err := keeper.Start(keeper.StartOptions{Dir: keeperDir, Socket: keeper.SocketPath(d.stateDir, keeperDir),
+		Argv: append([]string{d.binary}, d.profile.args...), Env: envList(env), WorkDir: a.cwd,
+		Mask: hidden, Slice: d.slice, Exe: sandbox.Launcher()})
+	if err != nil {
+		d.logf("%s: a session's agent could not be started: %s", d.runtime, logtext.Text(err.Error(), logMax))
+		return refusal("the agent could not be started")
+	}
+	s.rec.Server, s.rec.Run = h.Run.Agent, h.Run.Run
+	if err := d.records.Save(s.key, s.rec); err != nil {
+		return d.storeFailed(err)
+	}
+	return d.handshake(ctx, s, a, p, keeperDir, hidden)
+}
+
+// configOption is one setting a new session offers, as the protocol describes it:
+// options may come in groups.
+type configOption struct {
+	ID       string         `json:"id"`
+	Category string         `json:"category"`
+	Options  []configChoice `json:"options"`
+}
+
+type configChoice struct {
+	Value   string         `json:"value"`
+	Options []configChoice `json:"options"`
+}
+
+func offers(choices []configChoice, value string, hidden []keeper.Mask) bool {
+	return slices.ContainsFunc(choices, func(c configChoice) bool {
+		return (c.Value != "" && said(c.Value, value, hidden)) || offers(c.Options, value, hidden)
+	})
+}
+
+// handshake is the protocol's part of a start (ADR 805 § 6): the version, the new
+// session, the proof that the guard loaded, and the model. No prompt is written.
+func (d *Driver) handshake(ctx context.Context, s *session, a admission, p prepared, keeperDir string, hidden []keeper.Mask) error {
+	outer := ctx
+	ctx, cancel := context.WithTimeout(ctx, d.limits.start)
+	defer cancel()
+	var l *link
+	// step turns a failed step into a refusal: what the agent said is not repeated.
+	step := func(err error, what string) error {
+		switch {
+		case outer.Err() != nil:
+			return outer.Err()
+		case errors.Is(err, errAgentGone):
+			var exit *keeper.Exit
+			if l != nil {
+				exit = l.ended()
+			}
+			return refusal("the agent stopped while %s (%s)", what, exitText(exit))
+		case errors.Is(err, context.DeadlineExceeded):
+			return refusal("the agent did not answer in time while %s", what)
+		}
+		return refusal("the agent refused while %s", what)
+	}
+
+	l, err := openLink(ctx, keeperDir, 0)
+	if err != nil {
+		return step(err, "it was started")
+	}
+	s.link = l
+
+	var hello struct {
+		ProtocolVersion   int `json:"protocolVersion"`
+		AgentCapabilities struct {
+			SessionCapabilities map[string]json.RawMessage `json:"sessionCapabilities"`
+		} `json:"agentCapabilities"`
+		AgentInfo struct {
+			Name    string `json:"name"`
+			Version string `json:"version"`
+		} `json:"agentInfo"`
+	}
+	if err := l.call(ctx, "initialize", map[string]any{
+		"protocolVersion": protocolVersion,
+		// Neither files nor a terminal: the agent uses its own, which the guard sees.
+		"clientCapabilities": map[string]any{"fs": map[string]bool{"readTextFile": false, "writeTextFile": false}, "terminal": false},
+		"clientInfo":         map[string]string{"name": "muster", "title": "Muster", "version": fleet.SelfBuild().Short()},
+	}, &hello); err != nil {
+		return step(err, "it was started")
+	}
+	switch {
+	case hello.ProtocolVersion != protocolVersion:
+		return refusal("the agent does not speak version %d of the protocol", protocolVersion)
+	case !said(hello.AgentInfo.Name, d.profile.agentName, hidden):
+		return refusal("the binary is not the agent this profile is for")
+	case !d.profile.supports(hello.AgentInfo.Version):
+		return refusal("%s", d.profile.unsupported(hello.AgentInfo.Version).Problem)
+	}
+	_, s.rec.Closes = hello.AgentCapabilities.SessionCapabilities["close"]
+
+	var made struct {
+		SessionID     string         `json:"sessionId"`
+		ConfigOptions []configOption `json:"configOptions"`
+	}
+	if err := l.call(ctx, "session/new", map[string]any{"cwd": a.cwd, "mcpServers": []any{}}, &made); err != nil {
+		return step(err, "a session was opened")
+	}
+	if !isSessionID(made.SessionID) {
+		return refusal("the agent named no usable session")
+	}
+
+	if err := d.proveGuard(ctx, p); err != nil {
+		var refused *startError
+		if errors.As(err, &refused) {
+			return refused
+		}
+		return step(err, "its guard was looked for")
+	}
+
+	if a.model != "" {
+		i := slices.IndexFunc(made.ConfigOptions, func(o configOption) bool { return o.Category == "model" || o.ID == "model" })
+		if i < 0 {
+			return refusal("the agent offers no choice of model")
+		}
+		if !offers(made.ConfigOptions[i].Options, a.model, hidden) {
+			return &startError{kind: fleet.ErrorInvalid, text: fmt.Sprintf("model %q is not one the agent lists", plain(a.model, 120))}
+		}
+		if err := l.call(ctx, "session/set_config_option",
+			map[string]any{"sessionId": made.SessionID, "configId": made.ConfigOptions[i].ID, "value": a.model}, nil); err != nil {
+			return step(err, "the model was chosen")
+		}
+	}
+
+	s.rec.ID, s.rec.Cursor = made.SessionID, l.at()
+	if d.find(made.SessionID) != nil {
+		return refusal("the agent gave the session the id of another one")
+	}
+	if err := d.records.Save(s.key, s.rec); err != nil {
+		return d.storeFailed(err)
+	}
+	s.setState(idle(d.now()))
+	return nil
+}
+
+// proveGuard waits for this start's receipt, written by the guard's loader. The
+// agent says nothing of a plugin that did not load (measured), so without it the
+// session would run unguarded.
+func (d *Driver) proveGuard(ctx context.Context, p prepared) error {
+	deadline := time.Now().Add(d.limits.receipt)
+	for {
+		got := readReceipt(p.receipt, p.nonce)
+		switch {
+		case got == receiptGuards:
+			return nil
+		case got == receiptWatches:
+			return refusal("the guard loaded and has no %s hook, so it would check no tool call", pluginloader.Hook)
+		case time.Now().Before(deadline):
+		case got == receiptStale:
+			return refusal("the guard's receipt is not the one of this start")
+		default:
+			return refusal("the guard did not load: the plugin must load on this agent and export exactly one function, which returns its hooks")
+		}
+		select {
+		case <-time.After(50 * time.Millisecond):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+// isSessionID bounds what becomes the session's id, which is part of an address.
+func isSessionID(s string) bool {
+	if s == "" || len(s) > 100 {
+		return false
+	}
+	for _, c := range s {
+		if c != '-' && c != '_' && (c < '0' || c > '9') && (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') {
+			return false
+		}
+	}
+	return true
+}

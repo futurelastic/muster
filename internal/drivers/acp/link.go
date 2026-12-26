@@ -1,0 +1,297 @@
+package acp
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/futurelastic/muster/internal/keeper"
+)
+
+// A session's agent has its pipes held by a keeper (ADR 890), so the protocol is
+// spoken over the keeper's socket: JSON-RPC 2.0, a message a line.
+
+// The kinds of a keeper's frames this driver acts on. They are part of the
+// keeper's frozen protocol (ADR 890 § 3).
+const (
+	frameOut    = "out"
+	frameExit   = "exit"
+	frameLive   = "live"
+	frameResult = "result"
+)
+
+// requestPermission is the one request of the agent's that is left open: the
+// service never answers it on its own, and an unanswered one blocks the call,
+// which is the safe side (ADR 805 § 4; showing it is muster #894).
+const requestPermission = "session/request_permission"
+
+type message struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id,omitempty"`
+	Method  string          `json:"method,omitempty"`
+	Params  json.RawMessage `json:"params,omitempty"`
+	Result  json.RawMessage `json:"result,omitempty"`
+	Error   *rpcError       `json:"error,omitempty"`
+}
+
+// rpcError is a refusal by the agent. Its message is the agent's own text, which
+// can hold a path: it is never passed on.
+type rpcError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
+func (e *rpcError) Error() string { return fmt.Sprintf("the agent refused the call (%d)", e.Code) }
+
+var errAgentGone = errors.New("the agent stopped")
+
+// link is one connection to a session's keeper. done is closed when it ends; the
+// keeper and the agent may go on, and ended says whether the agent did not.
+type link struct {
+	cl *keeper.Client
+	// tag makes the ids of this link's lines unlike any other link's: an id is
+	// never used twice in one keeper directory.
+	tag  string
+	done chan struct{}
+	// live is closed once everything the journal already held has been read. What
+	// it held is not acted on, but for the exit.
+	live chan struct{}
+
+	sending sync.Mutex
+
+	mu      sync.Mutex
+	last    int64
+	lines   int64
+	seq     uint64
+	exit    *keeper.Exit
+	waiting map[int64]chan message
+}
+
+// openLink attaches to the keeper in dir from the given sequence, and returns
+// once it has caught up: nothing sent over the link is answered before that.
+func openLink(ctx context.Context, dir string, from uint64) (*link, error) {
+	cl, err := keeper.Attach(dir, from)
+	if err != nil {
+		return nil, err
+	}
+	var tag [8]byte
+	_, _ = rand.Read(tag[:]) // never fails (crypto/rand)
+	l := &link{cl: cl, tag: hex.EncodeToString(tag[:]), done: make(chan struct{}), live: make(chan struct{}),
+		// Request ids go on from the time, so that an agent that has been spoken to
+		// before is not given an id twice.
+		last: time.Now().UnixMilli(), waiting: map[int64]chan message{}}
+	go l.read()
+	select {
+	case <-l.live:
+		return l, nil
+	case <-l.done:
+		_ = cl.Close()
+		return nil, errAgentGone
+	case <-ctx.Done():
+		l.close()
+		return nil, ctx.Err()
+	}
+}
+
+// reopenLink attaches again to a session's keeper. The saved cursor holds only
+// for the keeper run it was taken in: with another run its numbers may name other
+// records, and everything is asked for (ADR 890 § 7).
+func reopenLink(ctx context.Context, dir, run string, cursor uint64) (*link, error) {
+	if run != "" && cursor > 0 {
+		l, err := openLink(ctx, dir, cursor+1)
+		if errors.Is(err, keeper.ErrNoProtocol) {
+			return nil, err
+		}
+		if err == nil && l.cl.Hello.Run == run {
+			return l, nil
+		}
+		if err == nil {
+			l.close()
+		}
+	}
+	return openLink(ctx, dir, 0)
+}
+
+func (l *link) write(m message) error {
+	m.JSONRPC = "2.0"
+	raw, err := json.Marshal(m)
+	if err != nil {
+		return err
+	}
+	l.sending.Lock()
+	defer l.sending.Unlock()
+	l.mu.Lock()
+	l.lines++
+	id := l.tag + "-" + strconv.FormatInt(l.lines, 10)
+	l.mu.Unlock()
+	// A request's id ends its line's, so that a line the keeper refuses ends the call.
+	if m.Method != "" && m.ID != nil {
+		id += "-" + string(m.ID)
+	}
+	return l.cl.Send(id, raw, nil, nil)
+}
+
+// call sends one request and waits for its answer, ctx, or the link's end.
+func (l *link) call(ctx context.Context, method string, params, into any) error {
+	raw, err := json.Marshal(params)
+	if err != nil {
+		return err
+	}
+	answer := make(chan message, 1)
+	l.mu.Lock()
+	l.last++
+	id := l.last
+	l.waiting[id] = answer
+	l.mu.Unlock()
+	defer func() {
+		l.mu.Lock()
+		delete(l.waiting, id)
+		l.mu.Unlock()
+	}()
+	if err := l.write(message{ID: json.RawMessage(strconv.FormatInt(id, 10)), Method: method, Params: raw}); err != nil {
+		return errAgentGone
+	}
+	got := func(m message) error {
+		switch {
+		case m.Error != nil:
+			return m.Error
+		case into == nil:
+			return nil
+		}
+		return json.Unmarshal(m.Result, into)
+	}
+	select {
+	case m := <-answer:
+		return got(m)
+	case <-l.done:
+		// The answer and the end can come together, and the answer counts.
+		select {
+		case m := <-answer:
+			return got(m)
+		default:
+			return errAgentGone
+		}
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (l *link) answer(id int64, m message) {
+	l.mu.Lock()
+	waiting := l.waiting[id]
+	delete(l.waiting, id)
+	l.mu.Unlock()
+	if waiting != nil {
+		waiting <- m
+	}
+}
+
+// line takes one line the agent wrote. One that is not a message is left out.
+func (l *link) line(raw []byte) {
+	var m message
+	if json.Unmarshal(raw, &m) != nil {
+		return
+	}
+	switch {
+	case m.Method != "" && m.ID != nil:
+		// The agent asks for something. This driver offers it neither files nor a
+		// terminal, and an unanswered request would hold it up.
+		if m.Method != requestPermission {
+			_ = l.write(message{ID: m.ID, Error: &rpcError{Code: -32601, Message: "not served"}})
+		}
+	case m.Method != "":
+		// A notice. There is no turn whose updates could matter.
+	default:
+		var id int64
+		if json.Unmarshal(m.ID, &id) == nil {
+			l.answer(id, m)
+		}
+	}
+}
+
+func (l *link) read() {
+	defer close(l.done)
+	live := false
+	for {
+		f, body, err := l.cl.Next()
+		if err != nil {
+			return
+		}
+		if f.S > 0 {
+			l.mu.Lock()
+			l.seq = f.S
+			l.mu.Unlock()
+		}
+		switch f.K {
+		case frameLive:
+			if !live {
+				live = true
+				close(l.live)
+			}
+		case frameOut:
+			if live {
+				l.line(body)
+			}
+		case frameExit:
+			l.mu.Lock()
+			l.exit = &keeper.Exit{Code: f.Code, Signal: f.Signal}
+			l.mu.Unlock()
+		case frameResult:
+			// The keeper refused a line of ours: a request's call ends.
+			if parts := strings.SplitN(f.ID, "-", 3); f.Error != "" && len(parts) == 3 {
+				if id, err := strconv.ParseInt(parts[2], 10, 64); err == nil {
+					l.answer(id, message{Error: &rpcError{Message: "the line was not passed on"}})
+				}
+			}
+		}
+	}
+}
+
+// ended is how the agent ended, nil while it runs.
+func (l *link) ended() *keeper.Exit {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.exit
+}
+
+// at is the newest journal record read.
+func (l *link) at() uint64 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.seq
+}
+
+func (l *link) close() {
+	_ = l.cl.Close()
+	<-l.done
+}
+
+func exitText(e *keeper.Exit) string {
+	switch {
+	case e == nil:
+		return "not known how"
+	case e.Signal != "":
+		return "signal " + plain(e.Signal, 40)
+	case e.Code != nil:
+		return fmt.Sprintf("status %d", *e.Code)
+	}
+	return "not known how"
+}
+
+// plain shortens a value from outside to max bytes of plain characters.
+func plain(s string, max int) string {
+	out := make([]byte, 0, max)
+	for i := 0; i < len(s) && len(out) < max; i++ {
+		if c := s[i]; c >= ' ' && c < 0x7f {
+			out = append(out, c)
+		}
+	}
+	return string(out)
+}

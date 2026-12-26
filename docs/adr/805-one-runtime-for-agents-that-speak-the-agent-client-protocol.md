@@ -1,8 +1,15 @@
 # 805 — one runtime for agents that speak the Agent Client Protocol
 
-Status: **accepted, not built** (muster #805, first child of #817). No driver code
-exists. Every statement about what the runtime does is a decision to be built.
-Statements under *What was measured* are things an agent did.
+Status: **accepted, partly built** (muster #805, first child of #817). The driver creates and
+closes sessions with the `opencode` profile (muster #892); turns, permission requests, the
+record and the sandbox are not built. Every other statement about what the runtime does is a
+decision to be built. Statements under *What was measured* are things an agent did.
+
+Measured while building the first part (opencode 1.19.6, Linux x64): with the configuration
+folder read-only the runtime installs no packages into the home, and a first `session/new`
+takes about a second without a network, where it took over two minutes installing them; the
+guard still loads and writes its receipt. A guard plugin therefore cannot rely on a package
+being installed for it.
 
 ## Context
 

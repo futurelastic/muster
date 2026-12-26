@@ -1,0 +1,194 @@
+package acp
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+
+	"github.com/futurelastic/muster/internal/pluginloader"
+)
+
+// A profile is what is known of one measured agent (ADR 805, *The shape*): how it
+// is started, what keeps it inside its session folder, how the guard attaches and
+// proves itself, and the versions that was measured on. An operator picks a
+// profile and cannot assert one.
+
+// ProfileOpencode is the subprocess runtime's own ACP mode, the 1.x line.
+const ProfileOpencode = "opencode"
+
+// Profiles is the names this build has, in order.
+func Profiles() []string { return []string{ProfileOpencode} }
+
+type profile struct {
+	// agentName is what the agent calls itself in `initialize`.
+	agentName string
+	// args start the agent in its protocol mode. No flag that drops plugins is
+	// ever among them.
+	args []string
+	// min is the lowest version the profile was measured on and below the first
+	// one it was not.
+	min, below version
+}
+
+// The opencode profile. Measured on 1.19.6 (ADR 805 and this build): the range is
+// that release's line. The listener its ACP mode opens is bound to loopback and
+// given a password.
+var profiles = map[string]profile{
+	ProfileOpencode: {
+		agentName: "OpenCode",
+		args:      []string{"acp", "--hostname", "127.0.0.1", "--port", "0"},
+		min:       version{1, 19, 6},
+		below:     version{1, 20, 0},
+	},
+}
+
+// The folders of a session, inside its own.
+const (
+	homeName    = "home"  // the agent's HOME, TMPDIR and XDG folders; its to write
+	guardName   = "guard" // the guard's copy and the loader; not the session's to write
+	receiptName = "receipt"
+	keeperName  = "keeper"
+	// pluginName is the guard's copy inside guardName, loaderName the module the
+	// agent is given in its place.
+	pluginName = "plugin"
+	loaderName = "loader.js"
+)
+
+var homeFolders = []string{"home", "tmp", "config", "data", "state", "cache"}
+
+const (
+	passwordEnv = "OPENCODE_SERVER_PASSWORD"
+	// inlineEnv holds configuration the agent applies after a project's own.
+	inlineEnv = "OPENCODE_CONFIG_CONTENT"
+)
+
+func systemPath() []string {
+	path := []string{"/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"}
+	if runtime.GOOS == "darwin" {
+		path = append([]string{"/opt/homebrew/bin"}, path...)
+	}
+	return path
+}
+
+// baseEnv is what every process of the profile gets, with its home at home. It is
+// built, never inherited, so no credential of the service and no setting of a
+// person's own reaches a session.
+func (p profile) baseEnv(home string, extraPath []string) map[string]string {
+	at := func(name string) string { return filepath.Join(home, name) }
+	env := map[string]string{
+		"PATH":            strings.Join(append(slices.Clone(extraPath), systemPath()...), string(os.PathListSeparator)),
+		"HOME":            at("home"),
+		"TMPDIR":          at("tmp"),
+		"TMPPREFIX":       filepath.Join(at("tmp"), "zsh"), // zsh's here-documents (muster #484)
+		"XDG_CONFIG_HOME": at("config"),
+		"XDG_DATA_HOME":   at("data"),
+		"XDG_STATE_HOME":  at("state"),
+		"XDG_CACHE_HOME":  at("cache"),
+
+		"OPENCODE_DISABLE_AUTOUPDATE":               "1",
+		"OPENCODE_DISABLE_CLAUDE_CODE":              "1",
+		"OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER": "1",
+		// A tool that runs a script the model wrote would act without a tool call
+		// the guard sees (ADR 805 § 6). Said outright, so nothing else says it.
+		"OPENCODE_EXPERIMENTAL":           "0",
+		"OPENCODE_EXPERIMENTAL_CODE_MODE": "0",
+		"npm_config_audit":                "false",
+	}
+	if lang := os.Getenv("LANG"); lang != "" {
+		env["LANG"] = lang
+	}
+	return env
+}
+
+// reservedNames and reservedPrefixes are the variables a create may not set: the
+// session's folders, the profile's own settings and its listener's password, and
+// what a shell or the loader reads before it runs anything.
+var (
+	reservedNames    = []string{"HOME", "TMPDIR", "TMPPREFIX", "SHELL", "ENV", "BASH_ENV", "ZDOTDIR", "NODE_OPTIONS"}
+	reservedPrefixes = []string{"XDG_", "OPENCODE_", "LD_", "DYLD_", "BUN_", "npm_config_", "NPM_CONFIG_"}
+)
+
+func reserved(name string) bool {
+	return slices.Contains(reservedNames, name) ||
+		slices.ContainsFunc(reservedPrefixes, func(p string) bool { return strings.HasPrefix(name, p) })
+}
+
+// reservedForMachine is reserved for a machine's sessionEnv entry. The inline
+// configuration is left to the operator, who configures the guard too: it is how
+// a model provider of their own is named, and the profile's settings are merged
+// over it.
+func reservedForMachine(name string) bool { return name != inlineEnv && reserved(name) }
+
+// ReservedEnv implements driver.ReservedEnvReporter.
+func (d *Driver) ReservedEnv() []string { return slices.Clone(reservedNames) }
+
+// inlineConfig is the inline configuration of a session: what the machine gave,
+// with the tool that runs several calls as one turned off over it.
+func inlineConfig(given string) (string, error) {
+	cfg := map[string]any{}
+	if trimmed := bytes.TrimSpace([]byte(given)); len(trimmed) > 0 {
+		dec := json.NewDecoder(bytes.NewReader(trimmed))
+		dec.UseNumber()
+		if err := dec.Decode(&cfg); err != nil || cfg == nil || dec.More() {
+			return "", errors.New("this machine's sessionEnv " + inlineEnv + " must be one JSON object")
+		}
+	}
+	experimental, ok := cfg["experimental"].(map[string]any)
+	if !ok {
+		if cfg["experimental"] != nil {
+			return "", errors.New("this machine's sessionEnv " + inlineEnv + `: "experimental" must be an object`)
+		}
+		experimental = map[string]any{}
+	}
+	experimental["batch_tool"] = false
+	cfg["experimental"] = experimental
+	raw, err := json.Marshal(cfg)
+	return string(raw), err
+}
+
+// sessionConfig is the configuration file of a session. loader is the file URL of
+// the guard's loader. A pre-approved session asks a person nothing; the guard
+// judges every call in all three modes.
+func sessionConfig(loader string, preApproved bool) ([]byte, error) {
+	cfg := map[string]any{
+		"$schema":    "https://opencode.ai/config.json",
+		"autoupdate": false,
+		"share":      "disabled",
+		"plugin":     []string{loader},
+	}
+	if preApproved {
+		cfg["permission"] = map[string]any{"edit": "allow", "bash": "allow", "webfetch": "allow",
+			"external_directory": map[string]string{"*": "allow"}}
+	}
+	raw, err := json.MarshalIndent(cfg, "", "  ")
+	return append(raw, '\n'), err
+}
+
+// receiptState is what the guard's receipt says of this start.
+type receiptState int
+
+const (
+	receiptGuards  receiptState = iota // this start's, and the plugin has the hook
+	receiptWatches                     // this start's, and it has none
+	receiptStale                       // there, and not this start's
+	receiptMissing
+)
+
+func readReceipt(path, nonce string) receiptState {
+	loaded, guard := pluginloader.Read(path, nonce)
+	switch {
+	case loaded && guard:
+		return receiptGuards
+	case loaded:
+		return receiptWatches
+	}
+	if _, err := os.Stat(path); err == nil {
+		return receiptStale
+	}
+	return receiptMissing
+}

@@ -445,7 +445,7 @@ func runChecks(ctx context.Context, env doctorEnv) []doctorRow {
 	if cfg != nil {
 		credRules, credEnv = cfg.credentialRules(), cfg.sessionEnv()
 	}
-	c.add(checkOpencodeCredentials(getenv("FLEET_RUNTIME_OPENCODE") == "1", getenv("FLEET_STATE_DIR"), getenv("FLEET_OPENCODE_PROVIDERS"), credRules, credEnv))
+	c.add(checkOpencodeCredentials(getenv("FLEET_RUNTIME_OPENCODE") == "1", getenv("FLEET_STATE_DIR"), getenv("FLEET_OPENCODE_PROVIDERS"), credRules, credEnv, cfg.acpRuntimes()...))
 	orphans := env.OpencodeOrphans
 	if orphans == nil {
 		orphans = opencode.OrphanServers
@@ -475,6 +475,7 @@ func runChecks(ctx context.Context, env doctorEnv) []doctorRow {
 	c.add(checkCodexRuntime(cfg, hostOS()))
 	c.add(checkCodexGuard(cfg, hostOS()))
 	c.add(checkCodexSeats(cfg, getenv("FLEET_STATE_DIR")))
+	checkACP(ctx, c, cfg, getenv("FLEET_STATE_DIR"), hostOS())
 
 	// --- the slice session runtimes start in (#706) --------------------------------
 	// On Linux it starts a scope to see whether one can be, so a row named in
@@ -519,8 +520,11 @@ func runChecks(ctx context.Context, env doctorEnv) []doctorRow {
 	case cfgFailed:
 		c.add(doctorRow{ID: "sandbox.policy", Status: statusSkip, Summary: "undecidable until config.load passes", Refs: []int{438}})
 	default:
-		c.add(checkSandboxPolicy(cfg.createPolicy(), enabledRuntimes(runtime, getenv("FLEET_RUNTIME_OPENCODE") == "1"),
-			strings.ToLower(getenv("FLEET_TMUX_SANDBOX")) == "off", measureHost))
+		// The Agent Client Protocol runtimes are enabled by the file, and offer no
+		// sandbox yet: a required rule that reaches one refuses every create there.
+		enabled := append(enabledRuntimes(runtime, getenv("FLEET_RUNTIME_OPENCODE") == "1"), cfg.acpRuntimes()...)
+		c.add(checkSandboxPolicy(cfg.createPolicy(), enabled,
+			strings.ToLower(getenv("FLEET_TMUX_SANDBOX")) == "off", measureHost, cfg.acpRuntimes()...))
 	}
 	// The operator's default package cache (#499): usable seed, and a runtime that can
 	// start from it. A machine with no packageCache rule measures nothing.
@@ -968,7 +972,7 @@ func validateConfigExtras(cfg *fileConfig, getenv func(string) string) error {
 	}
 	if len(cfg.SessionEnv) > 0 {
 		entries := cfg.sessionEnv()
-		if err := sessionenv.Validate(entries, knownRuntimeIDs()); err != nil {
+		if err := sessionenv.Validate(entries, knownRuntimeIDs(cfg.acpRuntimes()...)); err != nil {
 			msg := err.Error()
 			for _, e := range entries {
 				msg = redact(msg, e.FromFile, "<fromFile>")
@@ -979,13 +983,13 @@ func validateConfigExtras(cfg *fileConfig, getenv func(string) string) error {
 	// The operator's credential rule (muster #458): an entry that cannot be one, or can
 	// never apply, stops the start naming it, and shows in the doctor and a reload's
 	// refusal.
-	if err := credrule.Validate(cfg.credentialRules(), knownRuntimeIDs()); err != nil {
+	if err := credrule.Validate(cfg.credentialRules(), knownRuntimeIDs(cfg.acpRuntimes()...)); err != nil {
 		return err
 	}
 	// The operator's create policy (muster #509): a rule that cannot be one, or can
 	// never apply, stops the start naming it, and shows in the doctor and a reload's
 	// refusal.
-	if err := createpolicy.Validate(cfg.createPolicy(), knownRuntimeIDs()); err != nil {
+	if err := createpolicy.Validate(cfg.createPolicy(), knownRuntimeIDs(cfg.acpRuntimes()...)); err != nil {
 		return err
 	}
 	// The operator's opencode agent file (muster #396): only the path is judged
@@ -1037,6 +1041,10 @@ func validateConfigExtras(cfg *fileConfig, getenv func(string) string) error {
 				return fmt.Errorf("codex.guard: %q must be an absolute path (`program` names the guard, `files` what it needs beside it)", p)
 			}
 		}
+	}
+	// The Agent Client Protocol runtimes (muster #892): shape only, as for codex.
+	if err := validateACPConfig(cfg); err != nil {
+		return err
 	}
 	// Declared model lists (muster #400): the shape is judged here so the start,
 	// the doctor and a reload agree.
@@ -1901,14 +1909,14 @@ const grantLimitFresh = 3 * time.Minute
 // and also not what the operator hoped to find out at the first create. Both
 // credentials reaching sessions with no rule to choose is the situation the rule
 // exists for, said once here. Read from disk like its neighbour: no service needed.
-func checkOpencodeCredentials(enabled bool, stateDir, providers string, rules credrule.Rules, env []sessionenv.Entry) doctorRow {
+func checkOpencodeCredentials(enabled bool, stateDir, providers string, rules credrule.Rules, env []sessionenv.Entry, configured ...fleet.RuntimeId) doctorRow {
 	row := doctorRow{ID: "runtime.opencode.credentials", Refs: []int{458}}
 	if !enabled {
 		row.Status = statusSkip
 		row.Summary = "FLEET_RUNTIME_OPENCODE is not 1 — the opencode runtime is not enabled"
 		return row
 	}
-	if err := credrule.Validate(rules, knownRuntimeIDs()); err != nil {
+	if err := credrule.Validate(rules, knownRuntimeIDs(configured...)); err != nil {
 		row.Status = statusFail
 		row.Summary = "providerCredentials cannot be used"
 		row.Detail = err.Error()

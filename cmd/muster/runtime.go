@@ -90,11 +90,12 @@ func primaryRuntime(getenv func(string) string) (name string, ok bool) {
 
 // enabledLocalRuntimes is the runtimes a start with this environment and config
 // file will run, or at least try to: the primary one FLEET_RUNTIME names (none
-// registers nothing), opencode when FLEET_RUNTIME_OPENCODE is 1, and codex when the
-// file has a "codex" object. It is the part of "does this machine run that runtime"
-// those two can answer; whether an enabled
-// runtime's driver is up at that moment (opencode installed, its probe answered
-// in time) only the running process can, and stays at the start (muster #374).
+// registers nothing), opencode when FLEET_RUNTIME_OPENCODE is 1, codex when the
+// file has a "codex" object, and each runtime of its "acp" object. It is the part
+// of "does this machine run that runtime" the environment and the file can answer;
+// whether an enabled runtime's driver is up at that moment (opencode installed,
+// its probe answered in time) only the running process can, and stays at the start
+// (muster #374).
 //
 // ok is false when FLEET_RUNTIME is not a runtime this build can run at all. The
 // start stops on that before it reaches any default runtime, and the runtime row
@@ -116,6 +117,7 @@ func enabledLocalRuntimes(getenv func(string) string, cfg *fileConfig) (ids []fl
 	if _, on := cfg.codexPackage(); on {
 		ids = append(ids, codex.DefaultRuntime)
 	}
+	ids = append(ids, cfg.acpRuntimes()...)
 	return ids, true
 }
 
