@@ -29,9 +29,7 @@ import (
 	"io/fs"
 	"log"
 	"os"
-	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -54,28 +52,12 @@ const (
 	stopRowsKept = 32
 )
 
-// Why a message's turn has no answer to give.
+// Why no turn fact can be told of a session at all.
 const (
-	noAnswerShared    = "the session's answer was also for a message of somebody else"
-	noAnswerJoined    = "the message joined a turn that was already working on something else"
-	noAnswerHelper    = "another turn began before the session was done with this one"
-	noAnswerNoText    = "the session wrote no answer"
-	noAnswerFailed    = "the turn failed"
-	noAnswerReplaced  = "the conversation was replaced before the session answered"
-	noAnswerLimited   = "the turn is stopped at a usage limit"
 	noStopHook        = "this session was started without the hook that says when a turn ends (before this service had it, or not by this service): only its close is told"
 	noStopHookRan     = "hooks are switched off in this session's settings, so nothing says when a turn ends: only its close is told"
 	noStopTranscript  = "this session keeps no transcript this service can read: only its close is told"
 	noStopHookSetting = "this service has no binary for a session's hooks to run, or no state directory: only a session's close is told"
-)
-
-// stopOutcome is how the newest request to the model in a window went.
-type stopOutcome string
-
-const (
-	outcomeAnswer stopOutcome = "answer"
-	outcomeFailed stopOutcome = "failed"
-	outcomeLimit  stopOutcome = "limit"
 )
 
 // stopScan is a watch's place in a transcript and what it has seen there. It is
@@ -91,49 +73,16 @@ type stopScan struct {
 	Next string   `json:"next,omitempty"`
 	Rows []string `json:"rows,omitempty"`
 
-	// Group is what the session was given since the model last answered.
-	Group stopGroup `json:"group,omitzero"`
-	// Model is the time of that answer.
-	Model time.Time `json:"model,omitzero"`
-
-	// Seen is that the message is in the conversation, and Outcome, empty until the
-	// model or a refusal answered it, the newest one in its window, at At.
-	Seen    bool        `json:"seen,omitempty"`
-	Outcome stopOutcome `json:"outcome,omitempty"`
-	At      time.Time   `json:"at,omitzero"`
-	Limited bool        `json:"limited,omitempty"`
-	// Asks is that this answer called a tool, so the turn goes on, and Over that
-	// the row that closes a turn followed it.
-	Asks bool `json:"asks,omitempty"`
+	driver.StopWindow
+	// Model is the time of the model's last answer, in the window or not, and
+	// Command that of a slash command it has not answered: it may yet turn out to
+	// be the engine's own.
+	Model   time.Time `json:"model,omitzero"`
+	Command time.Time `json:"command,omitzero"`
+	// Over is that the row that closes a turn followed the window's last answer.
 	Over bool `json:"over,omitempty"`
-	// Closed is when the window ended, before the turn did or after.
-	Closed time.Time `json:"closed,omitzero"`
 	// Lost is that the conversation was replaced with the message unanswered.
 	Lost bool `json:"lost,omitempty"`
-
-	// Text is the last model text in the window, of the message TextOf, and
-	// None why it may not be given to the sender.
-	Text   string `json:"text,omitempty"`
-	Cut    bool   `json:"cut,omitempty"`
-	TextOf string `json:"textOf,omitempty"`
-	None   string `json:"none,omitempty"`
-}
-
-// stopGroup is what the session was given between two answers of the model.
-type stopGroup struct {
-	// Mine is that the watched message is in it, and MineOpens that it opened a
-	// turn instead of joining one.
-	Mine      bool `json:"mine,omitempty"`
-	MineOpens bool `json:"mineOpens,omitempty"`
-	// Session and Person are that another session's or a person's message is.
-	Session bool `json:"session,omitempty"`
-	Person  bool `json:"person,omitempty"`
-	// Joined is that a message joined the running turn, the sender's own too.
-	Joined bool `json:"joined,omitempty"`
-	// Opens is when the first message in it opened a turn, and Command when a
-	// slash command did that may yet turn out to be the engine's own.
-	Opens   time.Time `json:"opens,omitzero"`
-	Command time.Time `json:"command,omitzero"`
 }
 
 // stopRow is a transcript line as this reads it.
@@ -179,44 +128,19 @@ func (r *stopRow) text() (text string, tool bool) {
 	return strings.Join(parts, "\n\n"), tool
 }
 
-// fromLinePattern is the line driver.FromLine opens a session's message with.
-var fromLinePattern = regexp.MustCompile(`^\[from(?: #([0-9]{1,18}))?: [^\]\n]*\](?:\n|$)`)
-
 // stopReading reads one watch's transcript.
 type stopReading struct {
 	*stopScan
-	number int
-	own    []int
-	stops  []nextturn.StopRecord
+	watch driver.StopWatch
+	stops []nextturn.StopRecord
 }
 
-// given notes a message the session was given at at. opens is that it opens a
-// turn.
+// given notes a message the session was given.
 func (r *stopReading) given(text string, at time.Time, opens bool) {
 	if at := pastedContentOpenTag.FindStringIndex(text); at != nil && strings.TrimSpace(text[:at[0]]) == "" {
 		text = strings.TrimSpace(text[at[1]:]) // a long message is kept in a wrapper
 	}
-	m := fromLinePattern.FindStringSubmatch(text)
-	number := 0
-	if m != nil {
-		number, _ = strconv.Atoi(m[1])
-	}
-	g := &r.Group
-	switch {
-	case number == r.number:
-		g.Mine, r.Seen = true, true
-		g.MineOpens = g.MineOpens || opens
-	case number != 0 && slices.Contains(r.own, number):
-	case m != nil:
-		g.Session = true
-	default:
-		g.Person = true
-	}
-	if !opens {
-		g.Joined = true
-	} else if g.Opens.IsZero() {
-		g.Opens = at
-	}
+	r.Given(r.watch, text, at, false, opens)
 }
 
 // row takes one line of the transcript.
@@ -238,12 +162,12 @@ func (r *stopReading) row(line []byte) {
 	case "assistant":
 		switch {
 		case row.IsAPIErrorMessage && row.Error == "rate_limit":
-			r.answered(row.Timestamp, outcomeLimit, false)
+			r.answered(row.Timestamp, driver.OutcomeLimit, false)
 		case row.IsAPIErrorMessage:
-			r.answered(row.Timestamp, outcomeFailed, false)
+			r.answered(row.Timestamp, driver.OutcomeFailed, false)
 		case row.Message.Model != "" && row.Message.Model != "<synthetic>":
-			r.answered(row.Timestamp, outcomeAnswer, tool)
-			r.say(row.Message.ID, text)
+			r.answered(row.Timestamp, driver.OutcomeAnswer, tool)
+			r.Say(row.Message.ID, text)
 		}
 	case "user":
 		r.user(&row, text, tool)
@@ -271,9 +195,9 @@ func (r *stopReading) user(row *stopRow, text string, tool bool) {
 		// The session's own doing.
 	case strings.HasPrefix(text, "<local-command-"):
 		// What a command of the engine's own printed: it asks the model nothing.
-		r.Group.Command = time.Time{}
+		r.Command = time.Time{}
 	case strings.HasPrefix(text, "<command-"):
-		r.Group.Command = row.Timestamp
+		r.Command = row.Timestamp
 	case strings.HasPrefix(text, "[Request interrupted by user"),
 		strings.HasPrefix(text, "<system-reminder>"), strings.HasPrefix(text, "<user-prompt-submit-hook>"):
 	default:
@@ -281,70 +205,21 @@ func (r *stopReading) user(row *stopRow, text string, tool bool) {
 	}
 }
 
-// answered takes an answer of the model, or a refusal, at at: what the session was
-// given before it now has its place, in the window, at its start or after it.
-// asks is that the answer calls a tool.
-func (r *stopReading) answered(at time.Time, outcome stopOutcome, asks bool) {
-	g, last := r.Group, r.Model
-	r.Group, r.Model = stopGroup{}, at
-	if g.Opens.IsZero() && !g.Command.IsZero() {
-		g.Opens, g.Person = g.Command, true
+// answered takes an answer of the model, or a refusal, at at.
+func (r *stopReading) answered(at time.Time, outcome driver.StopOutcome, asks bool) {
+	if !r.Command.IsZero() {
+		r.Given(r.watch, "", r.Command, false, true)
+		r.Command = time.Time{}
 	}
-	if g.Opens.IsZero() && g.Joined && !last.IsZero() && r.ended(last, at, false) {
-		// The turn had ended, so it joined none.
-		g.Opens, g.MineOpens = at, g.Mine
-	}
-	opens := !g.Opens.IsZero()
-	switch {
-	case r.Outcome == "" && !g.Mine:
-		return
-	case !r.Closed.IsZero():
-		return
-	case r.Outcome == "" && (g.Session || g.Person):
-		r.None = noAnswerShared
-	case r.Outcome == "" && !g.MineOpens:
-		r.None = noAnswerJoined
-	case r.Outcome == "":
-	case opens && r.Outcome != outcomeLimit:
-		r.close(g.Opens)
-		return
-	case g.Session, g.Person && !opens:
-		r.None = noAnswerShared
-	}
-	r.Outcome, r.At, r.Asks, r.Over = outcome, at, asks, false
-	r.Limited = r.Limited || outcome == outcomeLimit
+	ended := !r.Model.IsZero() && r.ended(r.Model, at)
+	r.Model, r.Over = at, false
+	r.Answered(at, outcome, asks, ended, r.done)
 }
 
-// say keeps text as the window's last. The engine writes one message in several
-// rows, one for each of its blocks.
-func (r *stopReading) say(message, text string) {
-	if text == "" || r.Outcome == "" || !r.Closed.IsZero() {
-		return
-	}
-	if message != "" && message == r.TextOf {
-		if r.Cut {
-			return
-		}
-		text = r.Text + "\n\n" + text
-	}
-	a := driver.NewStopAnswer(text)
-	r.Text, r.Cut, r.TextOf = a.Text, a.Truncated, message
-}
-
-// close ends the window at at. Its answer stands when the turn had ended by then
-// with no helper running.
-func (r *stopReading) close(at time.Time) {
-	r.Closed = at
-	if r.None == "" && r.Outcome == outcomeAnswer && (r.Asks || !r.done(at)) {
-		r.None = noAnswerHelper
-	}
-}
-
-// ended reports whether a turn ended from from on and before to, all of it or,
-// with handover, up to messages it was then handed.
-func (r *stopReading) ended(from, to time.Time, handover bool) bool {
+// ended reports whether a turn ended from from on and before to.
+func (r *stopReading) ended(from, to time.Time) bool {
 	return slices.ContainsFunc(r.stops, func(s nextturn.StopRecord) bool {
-		return !s.At.Before(from) && s.At.Before(to) && (handover || !s.Handover)
+		return !s.At.Before(from) && s.At.Before(to) && !s.Handover
 	})
 }
 
@@ -361,27 +236,21 @@ func (r *stopReading) done(to time.Time) bool {
 // whether the session is at rest: another `Stop` hook may still send the turn on,
 // and the row that closes one is not always there to say it did not.
 func (r *stopReading) result(idle func() bool) driver.StopResult {
-	res := driver.StopResult{Number: r.number, Limited: r.Limited}
+	res := driver.StopResult{Number: r.watch.Number, Limited: r.Limited}
 	switch {
 	case r.Lost:
-		res.State, res.NoAnswer = driver.StopFailed, noAnswerReplaced
+		res.State, res.NoAnswer = driver.StopFailed, driver.NoAnswerReplaced
 	case r.Outcome == "":
 		res.State = driver.StopWaiting
-	case r.Outcome == outcomeLimit:
+	case r.Outcome == driver.OutcomeLimit:
 		res.State = driver.StopUsageLimit
-	case r.Outcome == outcomeFailed:
-		res.State, res.NoAnswer = driver.StopFailed, noAnswerFailed
+	case r.Outcome == driver.OutcomeFailed:
+		res.State, res.NoAnswer = driver.StopFailed, driver.NoAnswerFailed
 	case !r.done(endOfTime), r.Closed.IsZero() && (r.Asks || !r.Over && !idle()):
 		res.State = driver.StopRunning
 	default:
-		res.State, res.NoAnswer = driver.StopFinished, r.None
-		if r.None == "" {
-			if r.Text == "" {
-				res.NoAnswer = noAnswerNoText
-			} else {
-				res.Answer = &driver.StopAnswer{Text: r.Text, Truncated: r.Cut}
-			}
-		}
+		res.State = driver.StopFinished
+		res.Answer, res.NoAnswer = r.Finished()
 	}
 	return res
 }
@@ -415,7 +284,7 @@ func (r *stopReading) read(records func() ([]nextturn.StopRecord, error)) error 
 	}
 	if info.Size() < r.Offset {
 		// Written anew: what was read is no longer what it says.
-		*r.stopScan = stopScan{Run: r.Run, Restarted: r.Restarted, Path: r.Path, Limited: r.Limited}
+		*r.stopScan = *r.anew(r.Path)
 	}
 	f, err := os.Open(r.Path)
 	if err != nil {
@@ -442,6 +311,11 @@ func (r *stopReading) read(records func() ([]nextturn.StopRecord, error)) error 
 	}
 }
 
+// anew is a reading of path from its start.
+func (s *stopScan) anew(path string) *stopScan {
+	return &stopScan{Run: s.Run, Restarted: s.Restarted, Path: path, StopWindow: driver.StopWindow{Limited: s.Limited}}
+}
+
 // follow reads the transcript the session is on now. A session that moved to
 // another conversation, cleared or resumed, is followed there when two passes
 // agree on it: the message may be in that one, or may have been left behind.
@@ -465,8 +339,7 @@ func (r *stopReading) follow(path string, now time.Time, records func() ([]nextt
 		r.Next = path
 		return nil
 	}
-	there := stopReading{number: r.number, own: r.own,
-		stopScan: &stopScan{Run: r.Run, Restarted: r.Restarted, Path: path, Limited: r.Limited}}
+	there := stopReading{watch: r.watch, stopScan: r.anew(path)}
 	if err := there.read(records); err != nil {
 		return err
 	}
@@ -475,10 +348,10 @@ func (r *stopReading) follow(path string, now time.Time, records func() ([]nextt
 		*r = there
 	case r.Outcome == "":
 		r.Lost = true
-	case r.Outcome == outcomeAnswer:
-		r.close(now)
+	case r.Outcome == driver.OutcomeAnswer:
+		r.Close(now, r.done)
 		if !r.Over && r.None == "" {
-			r.None = noAnswerReplaced // it was cut off, or cannot be told to have ended
+			r.None = driver.NoAnswerReplaced // it was cut off, or cannot be told to have ended
 		}
 	}
 	return nil
@@ -563,7 +436,7 @@ func (d *Driver) StopPoll(ctx context.Context, ref fleet.SessionRef, instance st
 	}
 	out := make([]driver.StopResult, 0, len(watches))
 	for _, w := range watches {
-		r := stopReading{stopScan: &stopScan{}, number: w.Number, own: w.Own}
+		r := stopReading{stopScan: &stopScan{}, watch: w}
 		if w.Scan != "" && json.Unmarshal([]byte(w.Scan), r.stopScan) != nil {
 			*r.stopScan = stopScan{} // read from the start again
 		}

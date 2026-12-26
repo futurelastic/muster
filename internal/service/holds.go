@@ -876,12 +876,13 @@ func (s *Service) endHold(h holdRecord, state string, outcome fleet.Outcome, rea
 		return
 	}
 	s.releaseTurnLimit(h)
+	// At once: until then the message is neither waiting nor ended to a reader.
+	s.settled(h, state, outcome, reason)
 	// A session that ended is told as that (muster #718), a message it never got
 	// is not.
 	if state != fleet.HoldEnded {
 		s.stopUndelivered(h)
 	}
-	s.settled(h, state, outcome, reason)
 	s.publishHold(h, fleet.EventDeliveryEnded, state, outcome, reason)
 }
 

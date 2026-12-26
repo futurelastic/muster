@@ -10,6 +10,7 @@ package opencode
 //	MUSTER_RECORD_STOPS=<dir>    writes what was read, as test data
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -21,6 +22,9 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	fleet "github.com/futurelastic/muster"
+	"github.com/futurelastic/muster/internal/driver"
 )
 
 // stopsStub is the model. The last user message says what it answers: SAY <text>,
@@ -172,11 +176,15 @@ func eachStopsLine(t *testing.T, run func(t *testing.T, r *stopsServer)) {
 			}
 			if stub.v1 {
 				// In a home it has never used, 1.x stops answering for about a minute,
-				// four seconds after it starts, whatever it is asked and however much
+				// some seconds after it starts, whatever it is asked and however much
 				// memory there is. A second start in the same home does not.
 				r.client.Timeout = 2 * time.Minute
-				time.Sleep(5 * time.Second)
-				r.must("GET", "/session/status", nil)
+				for start := time.Now(); time.Since(start) < 20*time.Second; time.Sleep(500 * time.Millisecond) {
+					asked := time.Now()
+					if r.must("GET", "/session/status", nil); time.Since(asked) > 10*time.Second {
+						break
+					}
+				}
 			}
 			s := &stopsServer{v2Runtime: r, line: line.name, stub: stub}
 			body := map[string]any{"title": "stops"}
@@ -270,6 +278,79 @@ func (s *stopsServer) keep(name string) {
 	}
 }
 
+// stopsWatch reads one message's turn through the real driver, as the service does:
+// pass after pass, from before the message is sent.
+type stopsWatch struct {
+	s    *stopsServer
+	stop chan struct{}
+	done chan struct{}
+	mu   sync.Mutex
+	said []string // each answer that differs from the one before
+}
+
+func (s *stopsServer) watch(number int, own ...int) *stopsWatch {
+	s.t.Helper()
+	opts := []Option{WithBaseURL(s.base), WithCredential(v2User, v2Password), withStatusTTL(0, 0)}
+	if !s.stub.v1 {
+		opts = append(opts, withSharedWire2())
+	}
+	d, err := New(context.Background(), "test-machine", opts...)
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	d.mu.Lock()
+	d.seen[s.sid] = knownSession{srv: d.shared}
+	d.mu.Unlock()
+	w := &stopsWatch{s: s, stop: make(chan struct{}), done: make(chan struct{})}
+	go func() {
+		defer close(w.done)
+		ask := driver.StopWatch{Number: number, Own: append(own, number)}
+		for {
+			got, err := d.StopPoll(context.Background(), fleet.SessionRef{ID: s.sid}, "", []driver.StopWatch{ask})
+			said := fmt.Sprint(err)
+			if err == nil {
+				ask.Scan, said = got[0].Scan, stopSaid(got[0])
+			}
+			w.mu.Lock()
+			if n := len(w.said); n == 0 || w.said[n-1] != said {
+				w.said = append(w.said, said)
+			}
+			w.mu.Unlock()
+			select {
+			case <-w.stop:
+				return
+			case <-time.After(100 * time.Millisecond):
+			}
+		}
+	}()
+	s.t.Cleanup(func() {
+		close(w.stop)
+		<-w.done
+		d.stopNextTurn()
+		d.stopFeeds()
+	})
+	return w
+}
+
+// says waits for the driver to say what starts with want, which nothing that says
+// the turn is over may come before.
+func (w *stopsWatch) says(want string) {
+	w.s.t.Helper()
+	var all []string
+	w.s.until("the driver says "+want, func() bool {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		all = append([]string(nil), w.said...)
+		return strings.HasPrefix(all[len(all)-1], want)
+	})
+	w.s.t.Logf("%s: %q", w.s.line, all)
+	for _, said := range all[:len(all)-1] {
+		if strings.HasPrefix(said, "finished") || strings.HasPrefix(said, "failed") {
+			w.s.t.Fatalf("it said the turn was over too early: %q", all)
+		}
+	}
+}
+
 func TestIntegrationStops_TwoSenders(t *testing.T) {
 	eachStopsLine(t, func(t *testing.T, s *stopsServer) {
 		s.prompt("[from #1: alice]\nSAY one", false)
@@ -312,6 +393,7 @@ func TestIntegrationStops_PromptedMidTurn(t *testing.T) {
 
 func TestIntegrationStops_PromptedInTheFinalAnswer(t *testing.T) {
 	eachStopsLine(t, func(t *testing.T, s *stopsServer) {
+		one, two := s.watch(1), s.watch(2)
 		s.prompt("[from #1: alice]\nHOLD", false)
 		time.Sleep(3 * time.Second)
 		s.prompt("[from #2: carol]\nSAY two", false)
@@ -320,6 +402,8 @@ func TestIntegrationStops_PromptedInTheFinalAnswer(t *testing.T) {
 		s.until("answered", func() bool { return strings.Contains(s.messages(s.sid), "answer to") })
 		s.quiet()
 		s.keep("prompted-in-final")
+		one.says("finished: held answer")
+		two.says("finished: answer to [from #2: carol]")
 	})
 }
 
@@ -340,6 +424,7 @@ func TestIntegrationStops_Children(t *testing.T) {
 	for _, prompt := range []string{"CHILD", "GRANDCHILD"} {
 		t.Run(prompt, func(t *testing.T) {
 			eachStopsLine(t, func(t *testing.T, s *stopsServer) {
+				one := s.watch(1)
 				s.prompt("[from #1: alice]\n"+prompt, false)
 				s.holds("a child")
 				time.Sleep(4 * time.Second)
@@ -348,6 +433,11 @@ func TestIntegrationStops_Children(t *testing.T) {
 				time.Sleep(4 * time.Second)
 				s.quiet()
 				s.keep(strings.ToLower(prompt) + "-done")
+				if s.stub.v1 {
+					one.says("finished: after the tool")
+				} else {
+					one.says("finished: answer to <background-result")
+				}
 			})
 		})
 	}
@@ -355,13 +445,20 @@ func TestIntegrationStops_Children(t *testing.T) {
 
 func TestIntegrationStops_BackgroundShell(t *testing.T) {
 	eachStopsLine(t, func(t *testing.T, s *stopsServer) {
+		one := s.watch(1)
 		s.prompt("[from #1: alice]\nBACKGROUND", false)
 		s.holds("a helper")
 		time.Sleep(3 * time.Second)
 		s.keep("background-shell-running")
+		one.says("running")
 		s.free()
 		time.Sleep(3 * time.Second)
 		s.keep("background-shell-done")
+		if s.stub.v1 {
+			one.says("finished: after the tool")
+		} else {
+			one.says("finished: answer to <background-result")
+		}
 	})
 }
 
@@ -401,6 +498,7 @@ func TestIntegrationStops_TooManyRequests(t *testing.T) { stopsRefused(t, "BUSY"
 func stopsRefused(t *testing.T, prompt, name string) {
 	eachStopsLine(t, func(t *testing.T, s *stopsServer) {
 		ev := s.subscribe()
+		one := s.watch(1)
 		s.prompt("[from #1: alice]\n"+prompt, false)
 		ev.waitFor(0, 60*time.Second, func(e v2Event) bool {
 			raw := string(e.data)
@@ -412,6 +510,7 @@ func stopsRefused(t *testing.T, prompt, name string) {
 			}
 		}
 		s.keep(name)
+		one.says("usage_limit, limited")
 		abort := "/session/" + s.sid + "/abort"
 		if !s.stub.v1 {
 			abort = "/api/session/" + s.sid + "/interrupt"
@@ -426,11 +525,13 @@ func stopsRefused(t *testing.T, prompt, name string) {
 		s.until("answered", func() bool { return strings.Contains(s.messages(s.sid), "answer to") })
 		s.quiet()
 		s.keep(name + "-resumed")
+		one.says("finished, limited: answer to continue")
 	})
 }
 
 func TestIntegrationStops_FailedAndInterrupted(t *testing.T) {
 	eachStopsLine(t, func(t *testing.T, s *stopsServer) {
+		one, two := s.watch(1), s.watch(2)
 		s.prompt("[from #1: alice]\nREFUSE", false)
 		s.until("the refusal", func() bool { return strings.Contains(s.messages(s.sid), "stand-in refusal") })
 		s.quiet()
@@ -444,5 +545,7 @@ func TestIntegrationStops_FailedAndInterrupted(t *testing.T) {
 		s.must("POST", abort, nil)
 		s.quiet()
 		s.keep("interrupted")
+		one.says("failed")
+		two.says("failed")
 	})
 }

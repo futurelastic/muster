@@ -535,7 +535,7 @@ func liveLimit(t *testing.T, name, then string) {
 	if name == "limit-resumed" {
 		one.says("finished, limited: resumed answer")
 	} else {
-		one.says("finished, limited (" + noAnswerShared + ")")
+		one.says("finished, limited (" + driver.NoAnswerShared + ")")
 	}
 }
 
@@ -685,7 +685,7 @@ func TestLiveStops_Cleared(t *testing.T) {
 	r.send("something else")
 	r.ended(1)
 	r.keep("cleared")
-	one.says("failed (" + noAnswerReplaced + ")")
+	one.says("failed (" + driver.NoAnswerReplaced + ")")
 }
 
 // Two messages wait behind one final answer: how the turn after it takes both.

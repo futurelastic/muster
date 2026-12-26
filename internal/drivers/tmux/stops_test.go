@@ -72,7 +72,7 @@ func (l *stopLab) write(path string, lines ...[]byte) {
 // poll is one pass, with the scan written and read again as the service does.
 func (l *stopLab) poll(path string, number int, own ...int) driver.StopResult {
 	l.t.Helper()
-	r := stopReading{stopScan: &stopScan{}, number: number, own: append(own, number)}
+	r := stopReading{stopScan: &stopScan{}, watch: driver.StopWatch{Number: number, Own: append(own, number)}}
 	if l.scan != "" {
 		if err := json.Unmarshal([]byte(l.scan), r.stopScan); err != nil {
 			l.t.Fatal(err)
@@ -108,23 +108,23 @@ func TestStops_WhatTheEngineRecorded(t *testing.T) {
 	}{
 		{"T1 refused for the limit", "limit", 1, nil, "usage_limit, limited"},
 		{"T1, T4 resumed by a person", "limit-resumed", 1, nil, "finished, limited: resumed answer"},
-		{"T1 resumed by another session's message", "limit-other", 1, nil, "finished, limited (" + noAnswerShared + ")"},
+		{"T1 resumed by another session's message", "limit-other", 1, nil, "finished, limited (" + driver.NoAnswerShared + ")"},
 		{"the message that resumed another's turn", "limit-other", 2, nil, "finished: resumed answer"},
-		{"T2, T3 a later turn that fails", "later-turn-fails", 2, nil, "failed (" + noAnswerFailed + ")"},
+		{"T2, T3 a later turn that fails", "later-turn-fails", 2, nil, "failed (" + driver.NoAnswerFailed + ")"},
 		{"T3 a good turn before it", "later-turn-fails", 1, nil, "finished: first answer"},
 
 		{"W1 a batch from two others after the turn", "handover", 1, nil, "finished: the first answer"},
 		{"W1 a batch from one other", "handover-one", 1, nil, "finished: the first answer"},
 		{"W4 alone in a batch", "handover-one", 2, nil, "finished: to the batch"},
-		{"W4 in a mixed batch", "handover", 2, nil, none(noAnswerShared)},
+		{"W4 in a mixed batch", "handover", 2, nil, none(driver.NoAnswerShared)},
 		{"W4 in a batch of one sender's", "handover", 2, []int{3}, "finished: to the batch"},
 		{"W2 another hook's feedback", "other-hook", 1, nil, "finished: after the linter"},
-		{"W3 another sender's message absorbed", "absorbed-other", 1, nil, none(noAnswerShared)},
-		{"W3 a person's words absorbed", "absorbed-person", 1, nil, none(noAnswerShared)},
+		{"W3 another sender's message absorbed", "absorbed-other", 1, nil, none(driver.NoAnswerShared)},
+		{"W3 a person's words absorbed", "absorbed-person", 1, nil, none(driver.NoAnswerShared)},
 		{"W3 the same sender's absorbed", "absorbed-own", 1, []int{2}, "finished: the final answer"},
-		{"W4 absorbed itself", "request-absorbed", 1, nil, none(noAnswerJoined)},
+		{"W4 absorbed itself", "request-absorbed", 1, nil, none(driver.NoAnswerJoined)},
 		{"W5 a new turn while a helper runs", "new-turn-helper-running", 1, nil, "running"},
-		{"W5 the helper is done later", "new-turn-helper-done", 1, nil, none(noAnswerHelper)},
+		{"W5 the helper is done later", "new-turn-helper-done", 1, nil, none(driver.NoAnswerCutShort)},
 		{"W5 a new turn with no helper", "two-senders", 1, nil, "finished: first answer"},
 		{"the turn after it", "two-senders", 2, nil, "finished: second answer"},
 		{"W6 a helper's report after the answer", "helpers-done", 1, nil, "finished: both are done"},
@@ -135,12 +135,12 @@ func TestStops_WhatTheEngineRecorded(t *testing.T) {
 		{"queued while the answer is written, first end", "queued-in-final-running", 2, nil, "waiting"},
 		{"the one being answered meanwhile", "queued-in-final-running", 1, nil, "finished: the final answer"},
 		{"queued while the answer is written, second end", "queued-in-final", 2, nil, "finished: the next answer"},
-		{"two queued", "two-queued-in-final", 2, nil, none(noAnswerShared)},
+		{"two queued", "two-queued-in-final", 2, nil, none(driver.NoAnswerShared)},
 		{"two queued by one sender", "two-queued-in-final", 3, []int{2}, "finished: the next answer"},
 		{"interrupted before any output", "interrupted-early", 1, nil, "waiting"},
-		{"and then something else", "interrupted-early-then-new", 1, nil, none(noAnswerShared)},
+		{"and then something else", "interrupted-early-then-new", 1, nil, none(driver.NoAnswerShared)},
 		{"interrupted", "interrupted", 1, nil, "running"},
-		{"interrupted, then something else", "interrupted-then-new", 1, nil, none(noAnswerHelper)},
+		{"interrupted, then something else", "interrupted-then-new", 1, nil, none(driver.NoAnswerCutShort)},
 		{"another number", "two-senders", 9, nil, "waiting"},
 	}
 	for _, row := range rows {
@@ -236,7 +236,7 @@ func TestStops_TheConversationIsReplaced(t *testing.T) {
 		t.Fatalf("one look is not believed: %s", said(got))
 	}
 	for range 2 {
-		if got := said(l.poll(other, 1)); got != "failed ("+noAnswerReplaced+")" {
+		if got := said(l.poll(other, 1)); got != "failed ("+driver.NoAnswerReplaced+")" {
 			t.Fatalf("after: %s", got)
 		}
 	}
@@ -287,7 +287,7 @@ func TestStops_TheConversationIsReplaced(t *testing.T) {
 		l.stops = stops // a turn of the other conversation ended
 		want := "finished: first answer"
 		if !whole {
-			want = "finished (" + noAnswerHelper + ")"
+			want = "finished (" + driver.NoAnswerCutShort + ")"
 		}
 		if got := said(l.poll(other, 1)); got != want {
 			t.Fatalf("whole=%v: %s", whole, got)
@@ -357,7 +357,7 @@ func TestStops_OddRows(t *testing.T) {
 		"a command of the engine's own": {[][]byte{ask, first, userLine(t, sec(4), "00000004", "<command-name>/model</command-name>"),
 			userLine(t, sec(4), "00000005", "<local-command-stdout>set</local-command-stdout>"),
 			answerLine(t, sec(5), "00000006", "m2", "a helper reported")}, ended(3, 6), "finished: a helper reported"},
-		"no text": {[][]byte{ask, answerLine(t, sec(2), "00000002", "m1", "")}, ended(3), "finished (" + noAnswerNoText + ")"},
+		"no text": {[][]byte{ask, answerLine(t, sec(2), "00000002", "m1", "")}, ended(3), "finished (" + driver.NoAnswerNoText + ")"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			l := newStopLab(t)

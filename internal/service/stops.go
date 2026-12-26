@@ -775,9 +775,11 @@ func (s *Service) readSessionStops(ctx context.Context, runtime fleet.RuntimeId,
 			}
 		}
 		ss.note(w.key(), reasons, &read)
-		fast := read.State == driver.StopRunning && (row == nil || row.State.Status != fleet.StatusQuotaBlocked)
+		// A running turn whose session is at rest, with a helper that may run for
+		// days or cut short by a person, is looked at less and less often.
+		fast := read.State == driver.StopRunning && row == nil
 		if row != nil {
-			fast = fast || row.State.Status == fleet.StatusWorking || row.State.Status == fleet.StatusStarting ||
+			fast = row.State.Status == fleet.StatusWorking || row.State.Status == fleet.StatusStarting ||
 				(prompt != "" && prompt != w.prompt)
 		}
 		ss.mu.Lock()

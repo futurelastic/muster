@@ -287,6 +287,9 @@ type Driver struct {
 	waitFollow map[string]context.CancelFunc
 	waitClosed bool
 	waitWG     sync.WaitGroup
+	// stopFollows holds the sessions whose events are followed for a watched
+	// message (muster #718, stops.go), under waitMu and counted by waitWG too.
+	stopFollows map[string]*stopFollow
 
 	machine  fleet.MachineId
 	runtime  fleet.RuntimeId
