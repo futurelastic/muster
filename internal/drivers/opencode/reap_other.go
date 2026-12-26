@@ -7,7 +7,9 @@ package opencode
 // group, neither of which exists here; and off unix the driver refuses to start
 // anyway (procgroup.Supported is false there), so no server this
 // package launched is ever left running to be found. (#303)
-func reapStale(r *sessionRecord) bool { return false }
+func reapStale(r *sessionRecord, sweep bool) (stopped bool, stoppedStrays, leftStrays []strayProc) {
+	return false, nil, nil
+}
 
 // scanServers has no process table to read here (muster #398).
 func scanServers(root string) ([]serverProc, int, error) { return nil, 0, ErrScanUnsupported }
@@ -26,4 +28,15 @@ func stopStrays(root, only string) (stopped, left []strayProc, err error) {
 // stopStraysSkipping stops nothing, for the same reason.
 func stopStraysSkipping(root, only string, skip map[string]bool) (stopped, left []strayProc, err error) {
 	return nil, nil, ErrScanUnsupported
+}
+
+// entryOf reads no process: there is no process table here (muster #763).
+func entryOf(pid int) (procEntry, bool) { return procEntry{}, false }
+
+// listDescendants lists nothing: there is no process table here.
+func listDescendants(engine int, dir string) ([]listedProc, error) { return nil, nil }
+
+// stopListed stops nothing: nothing is ever listed here.
+func stopListed(dir string, listed []listedProc) (stopped, left []strayProc) {
+	return nil, nil
 }

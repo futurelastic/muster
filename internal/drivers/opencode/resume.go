@@ -168,8 +168,9 @@ func (d *Driver) resumeOne(ctx context.Context, it loaded) bool {
 	// server, but its old one is still running and still holds the session's
 	// database; nothing else ever stops it, because closing the record later
 	// finds no process attached.
-	if reapStale(rec) {
+	if stopped, sStopped, sLeft := reapStale(rec, !d.noStraySweep); stopped {
 		d.say("opencode: stopped a server left running by an earlier service (session %s, pid %d, port %d)", rec.ID, rec.Pid, rec.Port)
+		d.sayStrays("left running by an earlier service", sStopped, sLeft)
 	}
 	if why := rec.recreateReason(); why != "" {
 		base.unknown = why
@@ -629,8 +630,11 @@ func (d *Driver) closeUnlaunched(req fleet.Request, ref fleet.SessionRef, prior 
 	// same identity checks the start-up reap uses (the recorded binary serving the
 	// recorded port). Whatever state the session is in, closing it leaves no
 	// server for it.
-	if rec := d.store.load(ref.ID); rec != nil && reapStale(rec) {
-		d.say("opencode: stopped a server left running by an earlier service (session %s, pid %d, port %d)", rec.ID, rec.Pid, rec.Port)
+	if rec := d.store.load(ref.ID); rec != nil {
+		if stopped, sStopped, sLeft := reapStale(rec, !d.noStraySweep); stopped {
+			d.say("opencode: stopped a server left running by an earlier service (session %s, pid %d, port %d)", rec.ID, rec.Pid, rec.Port)
+			d.sayStrays("still running when their session was closed", sStopped, sLeft)
+		}
 	}
 	if prior.dir != "" {
 		// muster #405: and what the session started outside the server's process

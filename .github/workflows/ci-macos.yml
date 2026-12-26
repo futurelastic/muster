@@ -175,3 +175,62 @@ jobs:
             FLEET_OPENCODE_INTEGRATION=1 FLEET_OPENCODE_BIN="$dir/opencode" \
               go test ./cmd/muster -run '^TestServeMessagingToolWithARealRuntime$' -count=1 -v
           done
+      # muster #763: a real 2.6.6 tool server that ignores its closed input must
+      # not outlive its session, whether the session was refused at create or
+      # stopped later. The stray sweep cannot read a hidden environment, so what
+      # ends it is the parent link to its engine, listed before the engine is
+      # stopped — the fix under test. Reuses the v2.6.6 binary the step above
+      # downloaded and digest-checked (same job, no extra runner). A skip is not a
+      # pass: the gated test and each of its four subtests must have run, and each
+      # must have logged one tool-server-environment reading. no_environment is the
+      # mandatory half (it fails unless it reads hidden); if the platform shows no
+      # environment for a real shell either, the protected-binary case was not
+      # measured here and that is said, not reported as a macOS pass.
+      - name: a tool server that ignores its input (2.6.6)
+        run: |
+          set -eo pipefail
+          bin="$RUNNER_TEMP/opencode-v2.6.6/opencode"
+          "$bin" --version
+          log="$RUNNER_TEMP/tool-server-763.log"
+          FLEET_OPENCODE_INTEGRATION=1 FLEET_OPENCODE_V2_BIN="$bin" \
+            go test ./internal/drivers/opencode \
+            -run '^(TestClose_StopsADescendantWhoseEnvironmentIsNotShown|TestClose_AnAdoptedEnginesHiddenDescendantIsStopped|TestOpen_StopsTheHiddenDescendantOfAnEngineACrashedServiceLeft|TestStopListed_AnotherStartTimeIsNotSignalled|TestStopListed_ALiveProcessIsNotWalkedFromAsAnEngine|TestClose_AProcessSharingADescendantsGroupIsNotSignalled|TestDescendants_WalksParentsNotGroups|TestV2Wire_AToolServerThatIgnoresItsInputDoesNotOutliveItsSession)$' \
+            -count=1 -v | tee "$log"
+          if grep -F -- '--- SKIP' "$log"; then
+            echo "a #763 test was skipped; every one must run against the real runtime" >&2
+            exit 1
+          fi
+          for name in \
+            TestClose_StopsADescendantWhoseEnvironmentIsNotShown \
+            TestClose_AnAdoptedEnginesHiddenDescendantIsStopped \
+            TestOpen_StopsTheHiddenDescendantOfAnEngineACrashedServiceLeft \
+            TestStopListed_AnotherStartTimeIsNotSignalled \
+            TestStopListed_ALiveProcessIsNotWalkedFromAsAnEngine \
+            TestClose_AProcessSharingADescendantsGroupIsNotSignalled \
+            TestDescendants_WalksParentsNotGroups; do
+            grep -F -- "--- PASS: $name" "$log"
+          done
+          gated='TestV2Wire_AToolServerThatIgnoresItsInputDoesNotOutliveItsSession'
+          for sub in \
+            "$gated/refused_create/system_shell" \
+            "$gated/refused_create/no_environment" \
+            "$gated/normal_stop/system_shell" \
+            "$gated/normal_stop/no_environment"; do
+            grep -F -- "--- PASS: $sub" "$log"
+          done
+          reads=$(grep -cF -- 'tool-server-environment=' "$log" || true)
+          if [ "$reads" -lt 4 ]; then
+            echo "the gated test logged $reads environment readings; four subtests each need one" >&2
+            exit 1
+          fi
+          if ! grep -qF -- 'tool-server-environment=hidden' "$log"; then
+            echo "the gated test logged no hidden environment reading; the env -i case must read hidden" >&2
+            exit 1
+          fi
+          if ! grep -qF -- 'system_shell: tool-server-environment=hidden' "$log"; then
+            echo "::warning title=hidden environment not measured::hidden environment: not measured on this runner (a real shell's environment is visible here)"
+            {
+              echo "### a tool server that ignores its input (2.6.6)"
+              echo "hidden environment: not measured on this runner"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi

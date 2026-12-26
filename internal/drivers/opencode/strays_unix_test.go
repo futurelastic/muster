@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -112,6 +113,60 @@ func detachVia(t *testing.T, d *Driver, id string) int {
 	}
 	t.Cleanup(func() { _ = killProc(out.Pid) })
 	return out.Pid
+}
+
+// waitPidfile reads the pid a process wrote, once it is there.
+func waitPidfile(t *testing.T, path string) int {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if raw, err := os.ReadFile(path); err == nil {
+			if pid, err := strconv.Atoi(strings.TrimSpace(string(raw))); err == nil && pid > 0 {
+				return pid
+			}
+		}
+		if !time.Now().Before(deadline) {
+			t.Fatalf("the pid was never written to %s", path)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// hiddenDescendantAt asks a session's engine to start a process that hides its
+// environment and a grandchild of its own (muster #763): a stand-in for a tool
+// server the engine started that ignores its closed input. The returned child is
+// the engine's own child and carries no environment, and neither child nor
+// grandchild names a session path, so neither the group stop nor the environment
+// sweep reaches them — only the parent link does. It returns both pids.
+func hiddenDescendantAt(t *testing.T, d *Driver, id string) (child, grand int) {
+	t.Helper()
+	known, ok := d.wasSeen(id)
+	if !ok || known.srv == nil {
+		t.Fatalf("session %s is not known to the driver", id)
+	}
+	pidfile := filepath.Join(t.TempDir(), "grandchild.pid")
+	body, _ := json.Marshal(map[string]string{"pidfile": pidfile})
+	req, _ := http.NewRequest(http.MethodPost, known.srv.baseURL+"/__test/descendants", strings.NewReader(string(body)))
+	req.SetBasicAuth(known.srv.username, known.srv.password)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("starting a hidden descendant: %v", err)
+	}
+	defer resp.Body.Close()
+	var out struct{ Pid int }
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil || out.Pid == 0 {
+		t.Fatalf("hidden descendant: pid %d, err %v", out.Pid, err)
+	}
+	child = out.Pid
+	grand = waitPidfile(t, pidfile)
+	t.Cleanup(func() {
+		_ = killProc(grand)
+		_ = killProc(child)
+	})
+	if !alive(child) || !alive(grand) {
+		t.Fatalf("the hidden descendant (pid %d, grandchild %d) never started", child, grand)
+	}
+	return child, grand
 }
 
 // strangers are processes that must survive whichever session is closed.
@@ -262,6 +317,111 @@ func TestClose_StopsAProcessThatLeftTheSessionsGroup(t *testing.T) {
 	other.mustBeAlive(t)
 	if _, err := os.Stat(known.srv.dir); !os.IsNotExist(err) {
 		t.Errorf("the session directory survived Close: %v", err)
+	}
+}
+
+// muster #763: a tool server the engine started that ignores its closed input can
+// leave the engine's process group and hide its environment, so neither the group
+// stop nor the environment sweep names it. Its parent link does: it is listed
+// before the engine is stopped, and the stop ends it by pid.
+func TestClose_StopsADescendantWhoseEnvironmentIsNotShown(t *testing.T) {
+	needsProcessScan(t)
+	d, _ := newIsolatedDriver(t, withStraySweep())
+	sess := mustCreate(t, d, "k1", fleet.SessionSpec{})
+	child, grand := hiddenDescendantAt(t, d, sess.ID)
+
+	if _, err := d.Close(context.Background(), testReq, sess.SessionRef); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	waitGone(t, "the tool server that hid its environment", child)
+	waitGone(t, "the grandchild of the tool server", grand)
+}
+
+// The same holds for an engine the service adopted rather than started: once its
+// identity is confirmed its parent link is read, and closing the session ends its
+// hidden descendant too (muster #763).
+func TestClose_AnAdoptedEnginesHiddenDescendantIsStopped(t *testing.T) {
+	needsProcessScan(t)
+	state := t.TempDir()
+	d1, _ := adoptDriver(t, state, withStraySweep())
+	sess := mustCreate(t, d1, "k1", fleet.SessionSpec{Name: "keeper"})
+	engine := inside(t, d1, sess.ID).Pid
+	leakGuard(t, engine)
+	if err := d1.Shutdown(); err != nil {
+		t.Fatal(err)
+	}
+	if !alive(engine) {
+		t.Fatal("the engine was stopped by a clean stop of the service")
+	}
+
+	d2, _ := adoptDriver(t, state, withStraySweep())
+	t.Cleanup(func() { _ = d2.Shutdown() })
+	if after := inside(t, d2, sess.ID); after.Pid != engine {
+		t.Fatalf("pid %d after the restart, %d before: the engine was not adopted", after.Pid, engine)
+	}
+	child, grand := hiddenDescendantAt(t, d2, sess.ID)
+
+	if _, err := d2.Close(context.Background(), testReq, sess.SessionRef); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	waitGone(t, "the adopted engine after the session was closed", engine)
+	waitGone(t, "the adopted engine's hidden descendant", child)
+	waitGone(t, "the grandchild of the adopted engine's tool server", grand)
+	settleRemovals(t, state)
+}
+
+// muster #763: the stop signals a listed process by its own pid and never by its
+// group, so a process that merely shares the descendant's group is left alone.
+func TestClose_AProcessSharingADescendantsGroupIsNotSignalled(t *testing.T) {
+	needsProcessScan(t)
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := []string{"PATH=/usr/bin:/bin", "HOME=/nonexistent"}
+
+	// The descendant: the leader of its own group.
+	desc := exec.Command(exe, "__stray")
+	desc.Env = env
+	desc.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := desc.Start(); err != nil {
+		t.Fatal(err)
+	}
+	// Waited on, so a stopped descendant is gone and not a zombie that still
+	// answers signal 0.
+	go func() { _ = desc.Wait() }()
+	t.Cleanup(func() {
+		_ = killProc(desc.Process.Pid)
+		killGroupOf(desc.Process.Pid)
+	})
+
+	// A process in the descendant's group, but started by this service, whose
+	// parent chain never reaches the descendant.
+	groupMate := exec.Command(exe, "__stray")
+	groupMate.Env = env
+	groupMate.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pgid: desc.Process.Pid}
+	if err := groupMate.Start(); err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = groupMate.Wait() }()
+	t.Cleanup(func() { _ = killProc(groupMate.Process.Pid) })
+
+	de, ok := entryOf(desc.Process.Pid)
+	if !ok {
+		t.Fatal("the descendant's start time cannot be read")
+	}
+	listed := []listedProc{{pid: desc.Process.Pid, start: de.start, dir: "muster-opencode-1"}}
+	stopped, left := stopListed("muster-opencode-1", listed)
+
+	waitGone(t, "the descendant the list named", desc.Process.Pid)
+	if !alive(groupMate.Process.Pid) {
+		t.Error("a process sharing the descendant's group was signalled")
+	}
+	if len(stopped) != 1 || stopped[0].pid != desc.Process.Pid {
+		t.Errorf("stopped = %+v; want only the descendant (%d)", stopped, desc.Process.Pid)
+	}
+	if len(left) != 0 {
+		t.Errorf("left = %+v; want nothing", left)
 	}
 }
 

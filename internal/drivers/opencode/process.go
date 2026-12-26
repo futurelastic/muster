@@ -11,7 +11,9 @@ import (
 	"io/fs"
 	"net"
 	"net/http"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -389,11 +391,24 @@ func (s *server) stop(keepPersisted bool) {
 	}
 	s.stopping.Store(true)
 	s.once.Do(func() {
-		s.proc.stop()
-		// The group stop does not reach a process that left the group (muster #405);
-		// the scoped directory still names one, so this runs before it is removed.
+		// The engine's descendants are listed BEFORE its group is stopped
+		// (muster #763): a tool server that ignores its closed input can leave
+		// the group and hide its environment, but while the engine lives its
+		// parent link is what names it. The group stop does not reach it; the
+		// list does.
+		var listed []listedProc
 		if s.straySweep {
-			s.strayStopped, s.strayLeft = stopStraysIn(s.dir)
+			listed = s.listOwnDescendants()
+		}
+		s.proc.stop()
+		if s.straySweep {
+			descStopped, descLeft := stopListed(filepath.Base(s.dir), listed)
+			// The group stop does not reach a process that left the group (muster #405);
+			// the scoped directory still names one, so this runs before it is removed.
+			envStopped, envLeft := stopStraysIn(s.dir)
+			s.strayStopped = mergeStrays(descStopped, envStopped)
+			// A pid the descendant walk stopped is never also reported as left.
+			s.strayLeft = withoutPidsSet(mergeStrays(descLeft, envLeft), pidsSet(s.strayStopped))
 		}
 		if s.dir != "" && !(keepPersisted && s.persisted.Load()) {
 			if s.deferRemoval {
@@ -406,6 +421,56 @@ func (s *server) stop(keepPersisted bool) {
 			s.onTeardown(s)
 		}
 	})
+}
+
+// engineIsOurs reports whether this server's engine is one the driver can trust
+// to name its descendants: our own child that has not exited and whose parent in
+// the process table is still this process, or an adopted runtime still answering
+// on the port and directory its record named (muster #763). It gates the
+// descendant read: a pid whose process is no longer the recorded engine is not a
+// root to walk from.
+func (s *server) engineIsOurs() bool {
+	p := s.proc
+	if p == nil {
+		return false
+	}
+	if p.adopted != nil {
+		again, ok := inspectServer(p.adopted.pid, p.adopted.root)
+		return ok && again.dir == p.adopted.dir && again.port == p.adopted.port
+	}
+	if p.exited() {
+		return false
+	}
+	pid := p.pid()
+	if pid <= 1 {
+		return false
+	}
+	e, ok := entryOf(pid)
+	return ok && !e.zombie && e.uid == os.Getuid() && e.ppid == os.Getpid()
+}
+
+// listOwnDescendants lists the processes that are descendants of this server's
+// engine, for stop to end after the group stop (muster #763). It returns nil when
+// there is no engine to walk from — a shared server, a process already gone, a
+// pid whose parent is no longer this driver — so nothing is listed that the
+// driver cannot vouch for as the engine's. The engine is checked again after the
+// list is read, so a list taken while the engine was ending is discarded.
+func (s *server) listOwnDescendants() []listedProc {
+	if s.dir == "" || s.proc == nil {
+		return nil
+	}
+	engine := s.proc.pid()
+	if engine <= 1 || !s.engineIsOurs() {
+		return nil
+	}
+	listed, err := listDescendants(engine, filepath.Base(s.dir))
+	if err != nil {
+		return nil
+	}
+	if !s.engineIsOurs() {
+		return nil
+	}
+	return listed
 }
 
 // freePort asks the OS for an unused TCP port on 127.0.0.1 and returns it

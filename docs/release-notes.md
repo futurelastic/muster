@@ -7,6 +7,17 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **Nothing a session's own server started outlives the session** (muster #763,
+  opencode): an engine's process group is stopped first, as before, and now every
+  descendant of the engine is ended too — each **by its own pid, never by a
+  group**, and only while its pid, start time and owning user still match — even
+  when the stray sweep cannot read the process's environment or find a session
+  path on its command line. This closes the case of a tool server that ignores its
+  closed input, which is common on the 2.6.6 line. A tool server whose engine has
+  **already died** is still only the sweep's to find, and nothing changes on
+  Windows, where the engine's Job Object already holds every descendant.
+  **What to do:** nothing; stopping a session now ends what it started.
+
 - **A question cut above its last rows now says it may be missing a start**
   (muster #662, terminal runtime): when a numbered menu had no header, divider
   or opening rule to say where its question began, the driver kept only the last

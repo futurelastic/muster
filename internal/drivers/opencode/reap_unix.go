@@ -21,24 +21,38 @@ import (
 // does not put two processes on one session database. A recorded pid is only
 // acted on when the process answering to it is demonstrably the same server —
 // the recorded binary serving the recorded port — because a pid alone may now
-// belong to anything. Returns whether it stopped one.
-func reapStale(r *sessionRecord) bool {
+// belong to anything.
+//
+// With sweep on, the engine's descendants are listed before its group is stopped
+// (muster #763): a tool server that ignores its closed input can leave the group
+// and hide its environment, but its parent link still names it while the engine
+// lives. What stopListed then reaches is returned as stopped/left for the caller
+// to log. stopped reports whether the recorded server was acted on.
+func reapStale(r *sessionRecord, sweep bool) (stopped bool, stoppedStrays, leftStrays []strayProc) {
 	if r.Pid <= 1 || r.Port == 0 {
-		return false
+		return false, nil, nil
 	}
 	out, err := exec.Command("ps", "-p", strconv.Itoa(r.Pid), "-o", "command=").Output()
 	if err != nil {
-		return false
+		return false, nil, nil
 	}
 	cmdline := string(out)
 	if !strings.Contains(cmdline, " serve ") || !strings.Contains(cmdline, "--port "+strconv.Itoa(r.Port)) {
-		return false
+		return false, nil, nil
 	}
 	if r.Bin != "" && !strings.Contains(cmdline, r.Bin) {
-		return false
+		return false, nil, nil
+	}
+	dir := filepath.Base(r.Dir)
+	var listed []listedProc
+	if sweep && r.Dir != "" {
+		listed, _ = listDescendants(r.Pid, dir)
 	}
 	stopGroups([]int{r.Pid})
-	return true
+	if len(listed) > 0 {
+		stoppedStrays, leftStrays = stopListed(dir, listed)
+	}
+	return true, stoppedStrays, leftStrays
 }
 
 // stopGroups stops the process group led by each pid: all of them are asked to
@@ -602,4 +616,300 @@ func inspectStrayProc(m *strayMatcher, pid int, only string) (strayProc, bool) {
 		return strayProc{}, false
 	}
 	return m.strayFromLine(line+" "+nulToSpace(env), pid, only)
+}
+
+// ---- descendants of an engine (muster #763) --------------------------------
+//
+// A tool server that ignores its closed input can leave the engine's process
+// group and hide its environment: its command line names no session path and
+// `ps -E` prints no environment for a protected binary. What still names it is
+// its parent — it is a child of the engine this driver started or adopted, and
+// that link is read from the process table before the engine is stopped.
+//
+// The list is only acted on by pid AND start time, so a pid reused between the
+// read and the signal is not signalled; nothing here is decided from the
+// environment. The stop path in process.go says where the list is taken and how
+// it joins the sweep.
+
+// processTable reads the machine's process table, without any environment: only
+// the pid, parent, owner, state and start time of each process, which is all the
+// descendant walk and its identity check need.
+func processTable() (map[int]procEntry, error) {
+	switch runtime.GOOS {
+	case "darwin":
+		return processTablePS()
+	case "linux":
+		return processTableProc()
+	}
+	return nil, ErrScanUnsupported
+}
+
+// entryOf reads one process again, the identity check used right before a signal
+// and to confirm the engine.
+func entryOf(pid int) (procEntry, bool) {
+	switch runtime.GOOS {
+	case "darwin":
+		return entryOfPS(pid)
+	case "linux":
+		return readProcEntry(pid)
+	}
+	return procEntry{}, false
+}
+
+// listDescendants lists the descendants of engine, each as pid, start time and
+// the engine's scoped directory, for the stop to end after the group stop. This
+// process and its ancestors are never in the answer. ErrScanUnsupported where the
+// platform has no table read.
+func listDescendants(engine int, dir string) ([]listedProc, error) {
+	if engine <= 1 {
+		return nil, nil
+	}
+	table, err := processTable()
+	if err != nil {
+		return nil, err
+	}
+	entries := descendantsOf(table, os.Getuid(), selfAndAncestors(), engine)
+	if len(entries) == 0 {
+		return nil, nil
+	}
+	out := make([]listedProc, 0, len(entries))
+	for _, e := range entries {
+		out = append(out, listedProc{pid: e.pid, start: e.start, dir: dir})
+	}
+	return out, nil
+}
+
+// stopListed stops the processes recorded for an engine before it was stopped.
+// Each is signalled by its own pid — never by a group — and only after the table
+// is read again: a process whose pid and start time no longer match the recorded
+// pair (gone, reused, another user's, a zombie) is not signalled. Before each
+// step the children of every still-verified listed process are added with their
+// own start time, so one forked during the engine's grace period is reached.
+//
+// Only a recorded pid is ever a root. The engine's own pid is deliberately NOT
+// one: its group has already been stopped when this runs, so its pid may by now
+// name another process of the same user, whose children would then be listed and
+// signalled (muster #763 rework 1). What that leaves unreached — a process the
+// engine itself starts after the list is read — the spec names as a limit.
+//
+// The waits follow stopStrays: a bound after each signal, and whatever is still
+// there at the end is reported, never waited for. A read that fails signals
+// nothing and reports what was recorded as left.
+func stopListed(dir string, listed []listedProc) (stopped, left []strayProc) {
+	if len(listed) == 0 {
+		return nil, nil
+	}
+	uid := os.Getuid()
+	protected := selfAndAncestors()
+	known := make(map[int]listedProc, len(listed))
+	for _, p := range listed {
+		if p.pid > 1 && !protected[p.pid] {
+			known[p.pid] = p
+		}
+	}
+	if len(known) == 0 {
+		return nil, nil
+	}
+	seen := map[int]strayProc{}
+	for _, step := range []syscall.Signal{syscall.SIGTERM, syscall.SIGKILL} {
+		if len(known) == 0 {
+			break
+		}
+		table, err := processTable()
+		if err != nil {
+			// A read that fails is not evidence that anything stopped.
+			break
+		}
+		roots := make([]int, 0, len(known))
+		for pid, p := range known {
+			if e, ok := table[pid]; ok && e.uid == uid && !e.zombie && e.start == p.start {
+				roots = append(roots, pid)
+			}
+		}
+		for _, e := range descendantsOf(table, uid, protected, roots...) {
+			if _, ok := known[e.pid]; !ok {
+				known[e.pid] = listedProc{pid: e.pid, start: e.start, dir: dir}
+			}
+		}
+		for pid, p := range known {
+			e, ok := table[pid]
+			if !ok || e.uid != uid || e.zombie || e.start != p.start {
+				continue
+			}
+			seen[pid] = strayProc{pid: pid, dir: p.dir, by: strayByDescendant}
+			_ = syscall.Kill(pid, step)
+		}
+		waitListedGone(known, uid)
+	}
+	for pid, p := range seen {
+		if _, still := known[pid]; !still {
+			stopped = append(stopped, p)
+		}
+	}
+	for _, p := range known {
+		left = append(left, strayProc{pid: p.pid, dir: p.dir, by: strayByDescendant})
+	}
+	sortStrays(stopped)
+	sortStrays(left)
+	return stopped, left
+}
+
+// waitListedGone reads the process table until every recorded process is gone or
+// strayGrace has passed, dropping from known the ones that are gone or whose pid
+// now names a different process (another uid, a zombie, another start time). A
+// read that fails leaves known as it was: it is not evidence that anything
+// stopped.
+func waitListedGone(known map[int]listedProc, uid int) {
+	deadline := time.Now().Add(strayGrace)
+	for {
+		time.Sleep(strayPoll)
+		table, err := processTable()
+		if err != nil {
+			return
+		}
+		for pid, p := range known {
+			if e, ok := table[pid]; !ok || e.uid != uid || e.zombie || e.start != p.start {
+				delete(known, pid)
+			}
+		}
+		if len(known) == 0 || !time.Now().Before(deadline) {
+			return
+		}
+	}
+}
+
+// ---- Linux table read ------------------------------------------------------
+
+func processTableProc() (map[int]procEntry, error) {
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return nil, err
+	}
+	table := make(map[int]procEntry, len(entries))
+	for _, e := range entries {
+		pid, err := strconv.Atoi(e.Name())
+		if err != nil || pid <= 0 {
+			continue
+		}
+		if p, ok := readProcEntry(pid); ok {
+			table[pid] = p
+		}
+	}
+	return table, nil
+}
+
+// readProcEntry reads one /proc entry: the state, parent, owner and start time
+// from `stat`, and the owner from the directory's ownership. "pid (comm) state
+// ppid ... starttime ...": comm may hold spaces and parentheses, so the fields
+// are counted from the LAST closing parenthesis — state is fields[0], parent
+// fields[1], starttime fields[19].
+func readProcEntry(pid int) (procEntry, bool) {
+	dir := filepath.Join("/proc", strconv.Itoa(pid))
+	stat, err := os.ReadFile(filepath.Join(dir, "stat"))
+	if err != nil {
+		return procEntry{}, false
+	}
+	i := bytes.LastIndexByte(stat, ')')
+	if i < 0 {
+		return procEntry{}, false
+	}
+	fields := strings.Fields(string(stat[i+1:]))
+	if len(fields) < 20 {
+		return procEntry{}, false
+	}
+	ppid, err := strconv.Atoi(fields[1])
+	if err != nil {
+		return procEntry{}, false
+	}
+	info, err := os.Stat(dir)
+	if err != nil {
+		return procEntry{}, false
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return procEntry{}, false
+	}
+	return procEntry{
+		pid:    pid,
+		ppid:   ppid,
+		uid:    int(st.Uid),
+		start:  fields[19],
+		zombie: fields[0] == "Z",
+	}, true
+}
+
+// ---- macOS table read ------------------------------------------------------
+
+// psEnv is the environment every `ps` table read runs with: the C locale and a
+// fixed zone, so the lstart text it prints is the same spelling on every run and
+// machine, which is what makes it comparable as a start-time identity.
+func psEnv() []string {
+	env := make([]string, 0, len(os.Environ())+2)
+	for _, kv := range os.Environ() {
+		if strings.HasPrefix(kv, "LC_ALL=") || strings.HasPrefix(kv, "TZ=") {
+			continue
+		}
+		env = append(env, kv)
+	}
+	return append(env, "LC_ALL=C", "TZ=UTC")
+}
+
+func processTablePS() (map[int]procEntry, error) {
+	cmd := exec.Command("ps", "-axww", "-o", "pid=,ppid=,uid=,stat=,lstart=")
+	cmd.Env = psEnv()
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, err
+	}
+	table := map[int]procEntry{}
+	for _, line := range strings.Split(string(out), "\n") {
+		if p, ok := entryFromPSLine(line); ok {
+			table[p.pid] = p
+		}
+	}
+	return table, nil
+}
+
+func entryOfPS(pid int) (procEntry, bool) {
+	cmd := exec.Command("ps", "-p", strconv.Itoa(pid), "-o", "pid=,ppid=,uid=,stat=,lstart=")
+	cmd.Env = psEnv()
+	out, err := cmd.Output()
+	if err != nil {
+		return procEntry{}, false
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		if p, ok := entryFromPSLine(line); ok {
+			return p, true
+		}
+	}
+	return procEntry{}, false
+}
+
+// entryFromPSLine splits one line of `ps -o pid=,ppid=,uid=,stat=,lstart=`. stat
+// begins with Z for a zombie; lstart is the last five words, joined so the
+// comparison is on the whole text.
+func entryFromPSLine(line string) (procEntry, bool) {
+	fields := strings.Fields(line)
+	if len(fields) < 5 {
+		return procEntry{}, false
+	}
+	pid, err := strconv.Atoi(fields[0])
+	if err != nil || pid <= 0 {
+		return procEntry{}, false
+	}
+	ppid, err := strconv.Atoi(fields[1])
+	if err != nil {
+		return procEntry{}, false
+	}
+	uid, err := strconv.Atoi(fields[2])
+	if err != nil {
+		return procEntry{}, false
+	}
+	return procEntry{
+		pid:    pid,
+		ppid:   ppid,
+		uid:    uid,
+		start:  strings.Join(fields[4:], " "),
+		zombie: strings.HasPrefix(fields[3], "Z"),
+	}, true
 }
