@@ -84,25 +84,46 @@ func (r *compatHookRole) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	}
 	_ = json.Unmarshal(body, &ask)
 	r.see(body)
-	message := map[string]any{"id": "msg_1", "type": "message", "role": "assistant", "model": ask.Model,
+	compatSay(w, ask.Model, ask.Stream, map[string]any{"type": "text", "text": "ok"})
+}
+
+// compatSay answers a request for a message with these blocks, text and tool
+// calls, as the model does.
+func compatSay(w http.ResponseWriter, model string, stream bool, blocks ...map[string]any) {
+	reason := "end_turn"
+	for _, block := range blocks {
+		if block["type"] == "tool_use" {
+			reason = "tool_use"
+		}
+	}
+	message := map[string]any{"id": "msg_" + randomNonce()[:12], "type": "message", "role": "assistant", "model": model,
 		"content": []any{}, "stop_reason": nil, "stop_sequence": nil,
 		"usage": map[string]any{"input_tokens": 1, "output_tokens": 1}}
-	if !ask.Stream {
-		message["content"], message["stop_reason"] = []any{map[string]any{"type": "text", "text": "ok"}}, "end_turn"
+	if !stream {
+		message["content"], message["stop_reason"] = blocks, reason
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(message)
 		return
 	}
 	w.Header().Set("Content-Type", "text/event-stream")
-	for _, ev := range []map[string]any{
-		{"type": "message_start", "message": message},
-		{"type": "content_block_start", "index": 0, "content_block": map[string]any{"type": "text", "text": ""}},
-		{"type": "content_block_delta", "index": 0, "delta": map[string]any{"type": "text_delta", "text": "ok"}},
-		{"type": "content_block_stop", "index": 0},
-		{"type": "message_delta", "delta": map[string]any{"stop_reason": "end_turn", "stop_sequence": nil},
+	events := []map[string]any{{"type": "message_start", "message": message}}
+	for i, block := range blocks {
+		open, delta := map[string]any{"type": "text", "text": ""}, map[string]any{"type": "text_delta", "text": block["text"]}
+		if block["type"] == "tool_use" {
+			input, _ := json.Marshal(block["input"])
+			open = map[string]any{"type": "tool_use", "id": block["id"], "name": block["name"], "input": map[string]any{}}
+			delta = map[string]any{"type": "input_json_delta", "partial_json": string(input)}
+		}
+		events = append(events,
+			map[string]any{"type": "content_block_start", "index": i, "content_block": open},
+			map[string]any{"type": "content_block_delta", "index": i, "delta": delta},
+			map[string]any{"type": "content_block_stop", "index": i})
+	}
+	events = append(events,
+		map[string]any{"type": "message_delta", "delta": map[string]any{"stop_reason": reason, "stop_sequence": nil},
 			"usage": map[string]any{"output_tokens": 1}},
-		{"type": "message_stop"},
-	} {
+		map[string]any{"type": "message_stop"})
+	for _, ev := range events {
 		raw, _ := json.Marshal(ev)
 		fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev["type"], raw)
 	}
@@ -121,23 +142,35 @@ func (h *compatHarness) probeHookRole(ctx context.Context) error {
 		return fmt.Errorf("scratch directory: %w", err)
 	}
 	defer os.RemoveAll(home)
+	// Exit 2 once, and let the turn the text keeps going end.
+	command := `case "$(cat)" in *'"stop_hook_active":true'*) exit 0 ;; esac; echo ` + compatHookRoleMark + ` >&2; exit 2`
+	out, err := h.runPrint(ctx, seen, home, command, "say ok")
+	seen.mu.Lock()
+	seen.output = trimLine(out)
+	seen.mu.Unlock()
+	return err
+}
+
+// runPrint runs the candidate once in its print mode, in home and with nothing of
+// the operator's, against model and with command as its `Stop` hook. It returns
+// what the candidate printed. How the candidate ended is evidence, not an error.
+func (h *compatHarness) runPrint(ctx context.Context, model http.Handler, home, command, prompt string, args ...string) (string, error) {
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		return fmt.Errorf("stand-in model endpoint: %w", err)
+		return "", fmt.Errorf("stand-in model endpoint: %w", err)
 	}
-	srv := &http.Server{Handler: seen, ReadHeaderTimeout: 10 * time.Second}
+	srv := &http.Server{Handler: model, ReadHeaderTimeout: 10 * time.Second}
 	go func() { _ = srv.Serve(l) }()
 	defer srv.Close()
 
-	// Exit 2 once, and let the turn the text keeps going end.
-	command := `case "$(cat)" in *'"stop_hook_active":true'*) exit 0 ;; esac; echo ` + compatHookRoleMark + ` >&2; exit 2`
 	settings, err := json.Marshal(map[string]any{"hooks": map[string]any{"Stop": []any{map[string]any{
 		"matcher": "", "hooks": []any{map[string]any{"type": "command", "command": command, "timeout": 10}},
 	}}}})
 	if err != nil {
-		return err
+		return "", err
 	}
-	cmd := exec.CommandContext(ctx, h.cand.Resolved, "-p", "say ok", "--settings", string(settings), "--strict-mcp-config")
+	args = append([]string{"-p", prompt, "--settings", string(settings), "--strict-mcp-config"}, args...)
+	cmd := exec.CommandContext(ctx, h.cand.Resolved, args...)
 	cmd.Env = append(compatBaseEnv(func(name string) string {
 		switch name {
 		case "HOME":
@@ -149,7 +182,7 @@ func (h *compatHarness) probeHookRole(ctx context.Context) error {
 	}),
 		"CLAUDE_CONFIG_DIR="+home,
 		"ANTHROPIC_BASE_URL=http://"+l.Addr().String(),
-		"ANTHROPIC_API_KEY=sk-ant-stand-in",
+		"ANTHROPIC_API_KEY="+compatPermKey,
 		"NO_PROXY=127.0.0.1",
 		"DISABLE_TELEMETRY=1",
 		"DISABLE_ERROR_REPORTING=1",
@@ -160,14 +193,11 @@ func (h *compatHarness) probeHookRole(ctx context.Context) error {
 	cmd.Stdout, cmd.Stderr = &out, &out
 	cmd.WaitDelay = 2 * time.Second
 	err = cmd.Run()
-	seen.mu.Lock()
-	seen.output = trimLine(out.String())
-	seen.mu.Unlock()
 	var exit *exec.ExitError
 	if err != nil && !errors.As(err, &exit) {
-		return fmt.Errorf("running the candidate: %w", err)
+		return out.String(), fmt.Errorf("running the candidate: %w", err)
 	}
-	return nil
+	return out.String(), nil
 }
 
 func (h *compatHarness) evalHookRole() compat.Verdict {

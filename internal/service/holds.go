@@ -823,6 +823,10 @@ func (s *Service) finishHold(h holdRecord, state string, outcome fleet.Outcome, 
 	id := s.inputAudit.begin(rec)
 	s.inputAudit.finish(id, string(outcome))
 	s.publishHold(h, fleet.EventDeliveryReleased, state, outcome, reason)
+	// muster #718: the turn that takes it starts about now.
+	if _, watched := s.watchOf(h); watched {
+		s.readStopsNow(h.Runtime)
+	}
 	// muster #750: a person's held message clears the sessions' count when it
 	// reaches them. It was never counted itself (serveSend). An `unknown`
 	// release clears too, because the text may have reached the session; only a
@@ -872,7 +876,13 @@ func (s *Service) endHold(h holdRecord, state string, outcome fleet.Outcome, rea
 		return
 	}
 	s.releaseTurnLimit(h)
+	// At once: until then the message is neither waiting nor ended to a reader.
 	s.settled(h, state, outcome, reason)
+	// A session that ended is told as that (muster #718), a message it never got
+	// is not.
+	if state != fleet.HoldEnded {
+		s.stopUndelivered(h)
+	}
 	s.publishHold(h, fleet.EventDeliveryEnded, state, outcome, reason)
 }
 
@@ -1131,6 +1141,7 @@ func handleCancelHold(svc *Service) http.HandlerFunc {
 		}
 		// A cancel delivered nothing, so a counted hold gives its place back.
 		svc.releaseTurnLimit(rec)
+		svc.stopUndelivered(rec)
 		svc.publishHold(rec, fleet.EventDeliveryEnded, fleet.HoldCancelled, "", "cancelled by the sender")
 		h := holdWire(svc.Self(), rec, 0)
 		h.State = fleet.HoldCancelled

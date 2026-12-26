@@ -1,0 +1,189 @@
+{
+ "messages": {
+  "cursor": {
+   "next": "eyJpZCI6Im1zZ18yYjBhOTAzMWEwMDFVME9scGtyT2psYlpPZSIsIm9yZGVyIjoiZGVzYyIsImRpcmVjdGlvbiI6Im5leHQifQ",
+   "previous": "eyJpZCI6Im1zZ18yYjBhOTE0MWQwMDE2T2tBaDlXeElwWUtWUiIsIm9yZGVyIjoiZGVzYyIsImRpcmVjdGlvbiI6InByZXZpb3VzIn0"
+  },
+  "data": [
+   {
+    "id": "msg_2b0a9141d0016OkAh9WxIpYKVR",
+    "outcome": "succeeded",
+    "time": {
+     "created": 1798260200477
+    },
+    "type": "idle"
+   },
+   {
+    "agent": "build",
+    "content": [
+     {
+      "text": "answer to \u003cbackground-result kind=\"shell\" id=\"sh_2b0a908a2001CapBhVVNnFp5Ec\" state=\"completed\" command=\"while [ ! -e release ]; do sleep 0.1; done\"\u003e\n(no output, exit code 0)\n\u003c/background-result\u003e",
+      "type": "text"
+     }
+    ],
+    "cost": 0,
+    "finish": "stop",
+    "id": "msg_2b0a91406001fDdOFIJg3Smfmc",
+    "model": {
+     "id": "m",
+     "providerID": "stub"
+    },
+    "rawFinish": "stop",
+    "time": {
+     "completed": 1798260200472,
+     "created": 1798260200461,
+     "firstToken": 1798260200467,
+     "streamed": 1798260200471
+    },
+    "tokens": {
+     "cache": {
+      "read": 0,
+      "write": 0
+     },
+     "input": 0,
+     "output": 0,
+     "reasoning": 0
+    },
+    "type": "assistant"
+   },
+   {
+    "description": "while [ ! -e release ]; do sleep 0.1; done",
+    "id": "msg_2b0a908ea002i15AUfLkl7MsX7",
+    "metadata": {
+     "exit": 0,
+     "jobID": "sh_2b0a908a2001CapBhVVNnFp5Ec",
+     "outputLength": 24,
+     "shellID": "sh_2b0a908a2001CapBhVVNnFp5Ec",
+     "source": "shell",
+     "state": "completed",
+     "truncated": false
+    },
+    "text": "\u003cbackground-result kind=\"shell\" id=\"sh_2b0a908a2001CapBhVVNnFp5Ec\" state=\"completed\" command=\"while [ ! -e release ]; do sleep 0.1; done\"\u003e\n(no output, exit code 0)\n\u003c/background-result\u003e",
+    "time": {
+     "created": 1798260200447
+    },
+    "type": "synthetic"
+   },
+   {
+    "id": "msg_2b0a90913001wpv96cGswfP3pg",
+    "outcome": "succeeded",
+    "time": {
+     "created": 1798260197651
+    },
+    "type": "idle"
+   },
+   {
+    "agent": "build",
+    "content": [
+     {
+      "text": "after the tool",
+      "type": "text"
+     }
+    ],
+    "cost": 0,
+    "finish": "stop",
+    "id": "msg_2b0a908fc001r3UENZs3FJidfg",
+    "model": {
+     "id": "m",
+     "providerID": "stub"
+    },
+    "rawFinish": "stop",
+    "time": {
+     "completed": 1798260197647,
+     "created": 1798260197635,
+     "firstToken": 1798260197641,
+     "streamed": 1798260197646
+    },
+    "tokens": {
+     "cache": {
+      "read": 0,
+      "write": 0
+     },
+     "input": 0,
+     "output": 0,
+     "reasoning": 0
+    },
+    "type": "assistant"
+   },
+   {
+    "agent": "build",
+    "content": [
+     {
+      "text": "working",
+      "type": "text"
+     },
+     {
+      "executed": false,
+      "id": "call_1798260197358028455",
+      "name": "shell",
+      "state": {
+       "content": [
+        {
+         "text": "Command moved to the background (shell ID: sh_2b0a908a2001CapBhVVNnFp5Ec).\nPID: 2977102\nOutput is streaming to: /scratch/xdg/data/opencode/shell/d6cafdc9fa377f25660f860de5893de495dc69b5/sh_2b0a908a2001CapBhVVNnFp5Ec.out",
+         "type": "text"
+        },
+        {
+         "text": "You will be notified automatically when the command finishes. The notification will include the command's output. Unless the user explicitly asks otherwise, DO NOT poll for completion, even if you need the final result to continue. Repeatedly sleeping and reading or searching the output file is polling, not useful work. You may read the current output if it lets you do useful work now, but do not repeatedly check it while waiting for the command to finish. Keep working on anything that does not depend on the result. If you have nothing else to do, end your response; you will be resumed automatically when the command finishes.",
+         "type": "text"
+        }
+       ],
+       "input": {
+        "background": true,
+        "command": "while [ ! -e release ]; do sleep 0.1; done",
+        "description": "a helper"
+       },
+       "metadata": {
+        "pid": 2977102,
+        "shellID": "sh_2b0a908a2001CapBhVVNnFp5Ec",
+        "status": "running",
+        "truncated": false
+       },
+       "status": "completed"
+      },
+      "time": {
+       "completed": 1798260197612,
+       "created": 1798260197367,
+       "ran": 1798260197371
+      },
+      "type": "tool"
+     }
+    ],
+    "cost": 0,
+    "finish": "tool-calls",
+    "id": "msg_2b0a907e4001nuj39C19HTvjEt",
+    "model": {
+     "id": "m",
+     "providerID": "stub"
+    },
+    "rawFinish": "tool_calls",
+    "time": {
+     "completed": 1798260197614,
+     "created": 1798260197354,
+     "firstToken": 1798260197363,
+     "streamed": 1798260197377
+    },
+    "tokens": {
+     "cache": {
+      "read": 0,
+      "write": 0
+     },
+     "input": 0,
+     "output": 0,
+     "reasoning": 0
+    },
+    "type": "assistant"
+   },
+   {
+    "id": "msg_2b0a9031a001U0OlpkrOjlbZOe",
+    "text": "[from #1: alice]\nBACKGROUND",
+    "time": {
+     "created": 1798260197324
+    },
+    "type": "user"
+   }
+  ]
+ },
+ "status": {
+  "data": {}
+ }
+}

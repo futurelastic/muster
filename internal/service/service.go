@@ -155,6 +155,10 @@ type Service struct {
 	// requests keeps what a session's sends asked to have answered, and the
 	// numbers the receiving sessions answer by (muster #638) — see requests.go.
 	requests *requestStore
+	// stops keeps the watches on inbound requests whose sender is owed a notice
+	// when the receiving session stops without replying (muster #718) — see
+	// stops.go.
+	stops *stopStore
 	// strands finishes this service's own stranded deliveries (muster #589) — see strands.go.
 	strands *strandStore
 	// quotaResume sends the sessions a usage limit cut off back to work (muster
@@ -373,6 +377,11 @@ func NewWithState(self fleet.MachineId, st *state.Store) (*Service, error) {
 	if err := svc.requests.load(st); err != nil {
 		return nil, err
 	}
+	// muster #718: the requests whose senders are told of a stop. Their loop
+	// waits for StartStops.
+	if err := svc.stops.load(st); err != nil {
+		return nil, err
+	}
 	interrupted, err := svc.holds.load(st)
 	if err != nil {
 		return nil, err
@@ -480,6 +489,7 @@ func newService(self fleet.MachineId) *Service {
 		return "", false
 	}
 	svc.requests = newRequestStore()
+	svc.stops = newStopStore()
 	svc.quotaResume = newQuotaResumer()
 	return svc
 }
@@ -501,6 +511,7 @@ func (s *Service) Close() error {
 	s.StopQuotaResume()
 	s.StopRelaunches()
 	s.stopCloser()
+	s.stopStops()
 	s.stopHolds()
 	s.stopStrands()
 	var err error

@@ -1,0 +1,197 @@
+{
+ "messages": [
+  {
+   "info": {
+    "agent": "build",
+    "id": "msg_2b1848adb0013gHBckmX7j2Hm1",
+    "model": {
+     "modelID": "m",
+     "providerID": "stub"
+    },
+    "role": "user",
+    "sessionID": "ses_d4e7b7541ffekMwQDdLCgoxIxv",
+    "summary": {
+     "diffs": []
+    },
+    "time": {
+     "created": 1798274583259
+    }
+   },
+   "parts": [
+    {
+     "id": "prt_2b1848ae1001tNKRcc6gXm2r1f",
+     "messageID": "msg_2b1848adb0013gHBckmX7j2Hm1",
+     "sessionID": "ses_d4e7b7541ffekMwQDdLCgoxIxv",
+     "text": "[from #1: alice]\nCHILD",
+     "type": "text"
+    }
+   ]
+  },
+  {
+   "info": {
+    "agent": "build",
+    "cost": 0,
+    "finish": "tool-calls",
+    "id": "msg_2b1848cbe001IXWJp9KBMD2DXB",
+    "mode": "build",
+    "modelID": "m",
+    "parentID": "msg_2b1848adb0013gHBckmX7j2Hm1",
+    "path": {
+     "cwd": "/scratch/work",
+     "root": "/"
+    },
+    "providerID": "stub",
+    "role": "assistant",
+    "sessionID": "ses_d4e7b7541ffekMwQDdLCgoxIxv",
+    "time": {
+     "completed": 1798274588274,
+     "created": 1798274583742
+    },
+    "tokens": {
+     "cache": {
+      "read": 0,
+      "write": 0
+     },
+     "input": 0,
+     "output": 0,
+     "reasoning": 0
+    }
+   },
+   "parts": [
+    {
+     "id": "prt_2b1848e8b0011JCuAI0axF8sgo",
+     "messageID": "msg_2b1848cbe001IXWJp9KBMD2DXB",
+     "sessionID": "ses_d4e7b7541ffekMwQDdLCgoxIxv",
+     "type": "step-start"
+    },
+    {
+     "id": "prt_2b1848e8d001kxMMKajaXttH0j",
+     "messageID": "msg_2b1848cbe001IXWJp9KBMD2DXB",
+     "sessionID": "ses_d4e7b7541ffekMwQDdLCgoxIxv",
+     "text": "working",
+     "time": {
+      "end": 1798274584228,
+      "start": 1798274584205
+     },
+     "type": "text"
+    },
+    {
+     "callID": "call_1798274584198787337",
+     "id": "prt_2b1848e8f001ue3DvaLBrLp1GG",
+     "messageID": "msg_2b1848cbe001IXWJp9KBMD2DXB",
+     "sessionID": "ses_d4e7b7541ffekMwQDdLCgoxIxv",
+     "state": {
+      "input": {
+       "description": "a child",
+       "prompt": "HOLD",
+       "subagent_type": "general"
+      },
+      "metadata": {
+       "model": {
+        "modelID": "m",
+        "providerID": "stub"
+       },
+       "parentSessionId": "ses_d4e7b7541ffekMwQDdLCgoxIxv",
+       "sessionId": "ses_d4e7b7169ffeaaEDupzuNo276P",
+       "truncated": false
+      },
+      "output": "\u003ctask id=\"ses_d4e7b7169ffeaaEDupzuNo276P\" state=\"completed\"\u003e\n\u003ctask_result\u003e\nheld answer\n\u003c/task_result\u003e\n\u003c/task\u003e",
+      "status": "completed",
+      "time": {
+       "end": 1798274588267,
+       "start": 1798274584216
+      },
+      "title": "a child"
+     },
+     "tool": "task",
+     "type": "tool"
+    },
+    {
+     "cost": 0,
+     "id": "prt_2b1849e6e001olNqGFbBfFOCcX",
+     "messageID": "msg_2b1848cbe001IXWJp9KBMD2DXB",
+     "reason": "tool-calls",
+     "sessionID": "ses_d4e7b7541ffekMwQDdLCgoxIxv",
+     "tokens": {
+      "cache": {
+       "read": 0,
+       "write": 0
+      },
+      "input": 0,
+      "output": 0,
+      "reasoning": 0
+     },
+     "type": "step-finish"
+    }
+   ]
+  },
+  {
+   "info": {
+    "agent": "build",
+    "cost": 0,
+    "finish": "stop",
+    "id": "msg_2b1849e75001aZd8bLxkMnLRAS",
+    "mode": "build",
+    "modelID": "m",
+    "parentID": "msg_2b1848adb0013gHBckmX7j2Hm1",
+    "path": {
+     "cwd": "/scratch/work",
+     "root": "/"
+    },
+    "providerID": "stub",
+    "role": "assistant",
+    "sessionID": "ses_d4e7b7541ffekMwQDdLCgoxIxv",
+    "time": {
+     "completed": 1798274588312,
+     "created": 1798274588277
+    },
+    "tokens": {
+     "cache": {
+      "read": 0,
+      "write": 0
+     },
+     "input": 0,
+     "output": 0,
+     "reasoning": 0
+    }
+   },
+   "parts": [
+    {
+     "id": "prt_2b1849e91001VwMslTmTTtNN3P",
+     "messageID": "msg_2b1849e75001aZd8bLxkMnLRAS",
+     "sessionID": "ses_d4e7b7541ffekMwQDdLCgoxIxv",
+     "type": "step-start"
+    },
+    {
+     "id": "prt_2b1849e93001u4cxa56NwAIbAs",
+     "messageID": "msg_2b1849e75001aZd8bLxkMnLRAS",
+     "sessionID": "ses_d4e7b7541ffekMwQDdLCgoxIxv",
+     "text": "after the tool",
+     "time": {
+      "end": 1798274588308,
+      "start": 1798274588307
+     },
+     "type": "text"
+    },
+    {
+     "cost": 0,
+     "id": "prt_2b1849e96001BL4t3X8gpT91Aa",
+     "messageID": "msg_2b1849e75001aZd8bLxkMnLRAS",
+     "reason": "stop",
+     "sessionID": "ses_d4e7b7541ffekMwQDdLCgoxIxv",
+     "tokens": {
+      "cache": {
+       "read": 0,
+       "write": 0
+      },
+      "input": 0,
+      "output": 0,
+      "reasoning": 0
+     },
+     "type": "step-finish"
+    }
+   ]
+  }
+ ],
+ "status": {}
+}

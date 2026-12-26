@@ -1,0 +1,103 @@
+{
+ "messages": {
+  "cursor": {
+   "next": "eyJpZCI6Im1zZ18yYjBhM2E0NzIwMDFzU1RoNUNtMGhWdGpoWSIsIm9yZGVyIjoiZGVzYyIsImRpcmVjdGlvbiI6Im5leHQifQ",
+   "previous": "eyJpZCI6Im1zZ18yYjBhM2I2NWMwMDFHdWhmVGdreHhRMWRrayIsIm9yZGVyIjoiZGVzYyIsImRpcmVjdGlvbiI6InByZXZpb3VzIn0"
+  },
+  "data": [
+   {
+    "id": "msg_2b0a3b65c001GuhfTgkxxQ1dkk",
+    "outcome": "succeeded",
+    "time": {
+     "created": 1798259848796
+    },
+    "type": "idle"
+   },
+   {
+    "agent": "build",
+    "content": [
+     {
+      "text": "answer to [from #2: carol]\nSAY two",
+      "type": "text"
+     }
+    ],
+    "cost": 0,
+    "finish": "stop",
+    "id": "msg_2b0a3b640001kRhjpQorsrn5Eg",
+    "model": {
+     "id": "m",
+     "providerID": "stub"
+    },
+    "rawFinish": "stop",
+    "time": {
+     "completed": 1798259848788,
+     "created": 1798259848776,
+     "firstToken": 1798259848783,
+     "streamed": 1798259848787
+    },
+    "tokens": {
+     "cache": {
+      "read": 0,
+      "write": 0
+     },
+     "input": 0,
+     "output": 0,
+     "reasoning": 0
+    },
+    "type": "assistant"
+   },
+   {
+    "id": "msg_2b0a3b227001macR5Cy6G6GyFk",
+    "text": "[from #2: carol]\nSAY two",
+    "time": {
+     "created": 1798259848760
+    },
+    "type": "user"
+   },
+   {
+    "agent": "build",
+    "content": [
+     {
+      "text": "held answer",
+      "type": "text"
+     }
+    ],
+    "cost": 0,
+    "finish": "stop",
+    "id": "msg_2b0a3a690001OVJjoXl2wzIM1G",
+    "model": {
+     "id": "m",
+     "providerID": "stub"
+    },
+    "rawFinish": "stop",
+    "time": {
+     "completed": 1798259848742,
+     "created": 1798259844760,
+     "firstToken": 1798259848732,
+     "streamed": 1798259848739
+    },
+    "tokens": {
+     "cache": {
+      "read": 0,
+      "write": 0
+     },
+     "input": 0,
+     "output": 0,
+     "reasoning": 0
+    },
+    "type": "assistant"
+   },
+   {
+    "id": "msg_2b0a3a472001sSTh5Cm0hVtjhY",
+    "text": "[from #1: alice]\nHOLD",
+    "time": {
+     "created": 1798259844735
+    },
+    "type": "user"
+   }
+  ]
+ },
+ "status": {
+  "data": {}
+ }
+}

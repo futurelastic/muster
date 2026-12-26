@@ -310,19 +310,7 @@ func (d *Driver) NextTurnCheck(ctx context.Context, ref fleet.SessionRef) (drive
 	}
 	ctx, cancel := d.bounded(ctx)
 	defer cancel()
-	rows, err := d.enumerateRowsOf(ctx, driver.PassVerb, ref.ID)
-	if err != nil {
-		return none, "", err
-	}
-	row := rowOfSession(rows, ref.ID)
-	if row == nil {
-		return none, "", fmt.Errorf("%w: %q", fleet.ErrNoSuchSession, ref.ID)
-	}
-	instance, known := d.sessionNextTurn(ctx, rows, *row)
-	if !known {
-		return none, "", fmt.Errorf("next turn: the command %q was started with could not be read", ref.ID)
-	}
-	s, ok, err := d.nextTurnSpool(instance)
+	_, s, instance, ok, err := d.hookedRun(ctx, driver.PassVerb, ref)
 	if err != nil {
 		return none, "", err
 	}

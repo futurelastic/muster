@@ -19,6 +19,23 @@ every entry sits under the release that actually carries it.
   **What to do:** nothing; a client that already falls back to the partial marker
   shows it now.
 
+- **A session that asked is told when the other one stops without replying**
+  (muster #718, both runtimes, needs `sessionCredentials`): a message that
+  expects an answer is now watched. When the receiving session finishes, fails,
+  meets a usage limit, stops on a prompt or closes without using `reply`, one line
+  such as `request #3: session <id> on <machine> stopped: finished` arrives in the
+  session that asked, once for each reason, across peers and restarts. What the
+  receiver last wrote is read with the new tool `read_answer(number, machine?)`
+  or `GET /v1/machines/{machine}/requests/{request}/final-message`. The receipt's
+  `reply` gains `notice` and `noticeReason`. No setting turns it on; send
+  `"expectsReply": false` for a message that wants neither an answer nor a notice.
+  `muster compat --claude` has a new `must` check, `F-STOPTASKS`.
+  **What to do:** upgrade both machines of a pair, since a peer that predates this
+  tells nothing and is told nothing; stop polling sessions you wrote to; and read
+  the limits in the [client guide](client-guide.md), first of all that a
+  background command left running holds `finished` back. A client that checks the
+  exact list of tools at `POST /v1/mcp` finds a fourth.
+
 - **A transcript row written twice under one uuid reads once** (muster #851,
   terminal runtime): `/record` and `/turns` could serve the same message twice
   when the runtime wrote one row twice under the same `uuid`. One `uuid` is now

@@ -1,0 +1,50 @@
+{
+ "messages": {
+  "cursor": {
+   "next": "eyJpZCI6Im1zZ18yYjE3ZWM1ZjYwMDFicnhjZGxDd1FxbmpLOSIsIm9yZGVyIjoiZGVzYyIsImRpcmVjdGlvbiI6Im5leHQifQ",
+   "previous": "eyJpZCI6Im1zZ18yYjE3ZWM3OWIwMDFMU1h5cnpjQXR3ZU84MiIsIm9yZGVyIjoiZGVzYyIsImRpcmVjdGlvbiI6InByZXZpb3VzIn0"
+  },
+  "data": [
+   {
+    "agent": "build",
+    "content": [],
+    "id": "msg_2b17ec79b001LSXyrzcAtweO82",
+    "model": {
+     "id": "m",
+     "providerID": "stub"
+    },
+    "retry": {
+     "at": 1798274211732,
+     "attempt": 3,
+     "error": {
+      "message": "Too many requests",
+      "response": {
+       "body": "{\"error\":{\"message\":\"Too many requests\",\"type\":\"rate_limit_error\",\"code\":\"rate_limit\"}}"
+      },
+      "status": 429,
+      "type": "provider.rate-limit"
+     }
+    },
+    "time": {
+     "created": 1798274207465
+    },
+    "type": "assistant"
+   },
+   {
+    "id": "msg_2b17ec5f6001brxcdlCwQqnjK9",
+    "text": "[from #1: alice]\nBUSY",
+    "time": {
+     "created": 1798274205584
+    },
+    "type": "user"
+   }
+  ]
+ },
+ "status": {
+  "data": {
+   "ses_d4e813a72ffeh1OEJmSFyr0Uvd": {
+    "type": "running"
+   }
+  }
+ }
+}

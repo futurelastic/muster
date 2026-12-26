@@ -1,0 +1,185 @@
+{
+ "messages": {
+  "cursor": {
+   "next": "eyJpZCI6Im1zZ18yYjBhNGJlN2UwMDFWYjRWbHNVREtYajRVVCIsIm9yZGVyIjoiZGVzYyIsImRpcmVjdGlvbiI6Im5leHQifQ",
+   "previous": "eyJpZCI6Im1zZ18yYjBhNGMyZTAwMDEwUDN4ZkhYR0N2aXNadCIsIm9yZGVyIjoiZGVzYyIsImRpcmVjdGlvbiI6InByZXZpb3VzIn0"
+  },
+  "data": [
+   {
+    "id": "msg_2b0a4c2e00010P3xfHXGCvisZt",
+    "outcome": "succeeded",
+    "time": {
+     "created": 1798259917536
+    },
+    "type": "idle"
+   },
+   {
+    "agent": "build",
+    "content": [
+     {
+      "text": "answer to \u003cbackground-result kind=\"subagent\" sessionID=\"ses_d4f5b3fc6ffeeGNgBL04OwbrfG\" state=\"running\" description=\"a child\"\u003e\nafter the tool\n\nBackground work still running:\n- subagent (General, sessionID: ses_d4f5b3d77ffeJRIXiJH6j4ysvr): a child\n\u003c/background-result\u003e",
+      "type": "text"
+     }
+    ],
+    "cost": 0,
+    "finish": "stop",
+    "id": "msg_2b0a4c2d2001IqRFXEDjt222kX",
+    "model": {
+     "id": "m",
+     "providerID": "stub"
+    },
+    "rawFinish": "stop",
+    "time": {
+     "completed": 1798259917533,
+     "created": 1798259917526,
+     "firstToken": 1798259917530,
+     "streamed": 1798259917533
+    },
+    "tokens": {
+     "cache": {
+      "read": 0,
+      "write": 0
+     },
+     "input": 0,
+     "output": 0,
+     "reasoning": 0
+    },
+    "type": "assistant"
+   },
+   {
+    "description": "a child",
+    "id": "msg_2b0a4c04c001kTG592757BCLSP",
+    "metadata": {
+     "agent": "General",
+     "childID": "ses_d4f5b3fc6ffeeGNgBL04OwbrfG",
+     "source": "subagent",
+     "state": "completed"
+    },
+    "text": "\u003cbackground-result kind=\"subagent\" sessionID=\"ses_d4f5b3fc6ffeeGNgBL04OwbrfG\" state=\"running\" description=\"a child\"\u003e\nafter the tool\n\nBackground work still running:\n- subagent (General, sessionID: ses_d4f5b3d77ffeJRIXiJH6j4ysvr): a child\n\u003c/background-result\u003e",
+    "time": {
+     "created": 1798259917518
+    },
+    "type": "synthetic"
+   },
+   {
+    "id": "msg_2b0a4c082001Mj0h7prJXJumbu",
+    "outcome": "succeeded",
+    "time": {
+     "created": 1798259916930
+    },
+    "type": "idle"
+   },
+   {
+    "agent": "build",
+    "content": [
+     {
+      "text": "after the tool",
+      "type": "text"
+     }
+    ],
+    "cost": 0,
+    "finish": "stop",
+    "id": "msg_2b0a4c05d001HP2Z0jx0JkbsGM",
+    "model": {
+     "id": "m",
+     "providerID": "stub"
+    },
+    "rawFinish": "stop",
+    "time": {
+     "completed": 1798259916927,
+     "created": 1798259916898,
+     "firstToken": 1798259916923,
+     "streamed": 1798259916926
+    },
+    "tokens": {
+     "cache": {
+      "read": 0,
+      "write": 0
+     },
+     "input": 0,
+     "output": 0,
+     "reasoning": 0
+    },
+    "type": "assistant"
+   },
+   {
+    "agent": "build",
+    "content": [
+     {
+      "text": "working",
+      "type": "text"
+     },
+     {
+      "executed": false,
+      "id": "call_1798259916840301833",
+      "name": "subagent",
+      "state": {
+       "content": [
+        {
+         "text": "The subagent is working in the background (sessionID: ses_d4f5b3fc6ffeeGNgBL04OwbrfG). You will receive a \u003cbackground-result kind=\"subagent\"\u003e message when it goes idle, and again after each later round of work.\nDO NOT sleep, poll, proactively check on its progress, or duplicate this subagent's work.\nWork on non-overlapping tasks, or briefly tell the user what you launched and end your response.\nTo send it follow-ups or change its instructions while it runs, call subagent again with this sessionID.",
+         "type": "text"
+        }
+       ],
+       "input": {
+        "agent": "general",
+        "description": "a child",
+        "prompt": "CHILD of a child"
+       },
+       "metadata": {
+        "sessionID": "ses_d4f5b3fc6ffeeGNgBL04OwbrfG",
+        "status": "running",
+        "truncated": false
+       },
+       "status": "completed"
+      },
+      "time": {
+       "completed": 1798259916877,
+       "created": 1798259916848,
+       "ran": 1798259916852
+      },
+      "type": "tool"
+     }
+    ],
+    "cost": 0,
+    "finish": "tool-calls",
+    "id": "msg_2b0a4c01f001fjjUqUEiGDBLCo",
+    "model": {
+     "id": "m",
+     "providerID": "stub"
+    },
+    "rawFinish": "tool_calls",
+    "time": {
+     "completed": 1798259916879,
+     "created": 1798259916837,
+     "firstToken": 1798259916845,
+     "streamed": 1798259916854
+    },
+    "tokens": {
+     "cache": {
+      "read": 0,
+      "write": 0
+     },
+     "input": 0,
+     "output": 0,
+     "reasoning": 0
+    },
+    "type": "assistant"
+   },
+   {
+    "id": "msg_2b0a4be7e001Vb4VlsUDKXj4UT",
+    "text": "[from #1: alice]\nGRANDCHILD",
+    "time": {
+     "created": 1798259916818
+    },
+    "type": "user"
+   }
+  ]
+ },
+ "status": {
+  "data": {
+   "ses_d4f5b3d77ffeJRIXiJH6j4ysvr": {
+    "type": "running"
+   }
+  }
+ }
+}

@@ -1246,6 +1246,8 @@ ReplyReceipt {               // either request and number, or reason
   request? : string          // the id of the request the sending machine recorded
   number?  : integer         // what the receiving session answers it by
   reason?  : string          // why the message carries no number; it is delivered all the same
+  notice?  : boolean         // the receiving machine armed a watch: the sender is told, once per reason, if the session stops without replying (muster #718)
+  noticeReason? : string     // why no turn fact can be read; the watch is armed either way, so notice may be set too. Empty when turn facts are readable (muster #718)
 }
 
 DeliveryPath {

@@ -92,6 +92,12 @@ var catalogue = []Spec{
 		ReliedOn: []string{"internal/nextturn/hook.go#isStopFeedback", "internal/drivers/tmux/nextturn.go#nextTurnCommand"},
 	},
 	{
+		ID:       "F-STOPTASKS",
+		Gate:     GateMust,
+		Asserts:  "A Stop hook is told, in `background_tasks`, of a background command and of a sub-agent that still run when a turn ends, and of none once both have ended: how a session that waits for an answer is told that the other one is finished, and not before (#718). A runtime that leaves a running helper out would have it told too early. The candidate is run once in print mode against a stand-in model endpoint on loopback, with a home directory of its own, so no account is used.",
+		ReliedOn: []string{"internal/nextturn/hook.go#HookInput", "internal/drivers/tmux/stops.go#stopReading"},
+	},
+	{
 		ID:       "F-PERM",
 		Gate:     GateMust,
 		Asserts:  "After Tab on the highlighted \"Yes\" of a tool-permission dialog, that row — and no other — draws the one-cell reverse-video cursor by which respond tells a text row from a chosen one (#846). The candidate is run against a stand-in model endpoint on loopback that answers a marked prompt with one Bash tool call, so the runtime asks permission for it; the session gets a home directory of its own, so no account is used and nothing is spent.",

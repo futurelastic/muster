@@ -77,8 +77,9 @@ const sessionPrincipalPrefix = "session:"
 
 // sessionGate is the narrowing field Decision 1 adds: it admits a session to
 // exactly the routes whose authority is "list and send": listing, sending input,
-// the MCP endpoint that replays those two (muster #638), whoami, and answering a
-// request this very session received. It follows
+// the MCP endpoint that replays those two (muster #638), whoami, answering a
+// request this very session received, and reading the final message for one it sent
+// (muster #718). It follows
 // Principal.Scope's precedent (ADR 395) — a field that only narrows, checked at
 // one gate in front of every route — so a route added later is refused by
 // default rather than silently granted.
@@ -111,13 +112,20 @@ func (svc *Service) sessionGate(p Principal, r *http.Request) *fleet.Error {
 			fleet.MachineId(r.PathValue("machine")), r.PathValue("request")) {
 			return nil
 		}
+	case finalMessagePattern:
+		// muster #718: and reads the final message only for a request it sent
+		// itself.
+		if _, owns := svc.ownsRequest(p, r.PathValue("request")); owns &&
+			fleet.MachineId(r.PathValue("machine")) == svc.Self() {
+			return nil
+		}
 	}
 	need := grantForVerb(r)
 	target := fleet.MachineId(r.PathValue("machine"))
 	denied := &fleet.Error{
 		Kind: fleet.ErrorUnauthorized,
-		Message: "a session credential holds only listing, sending input and answering a " +
-			"request it received; this route is none of those. It is refused with reason " +
+		Message: "a session credential holds only listing, sending input, answering a request it " +
+			"received and reading the final message for one it sent; this is none of those. It is refused with reason " +
 			fleet.ReasonSessionCredential + " — the caller is a session, whose " +
 			"authority is narrow by construction, not a principal missing a grant.",
 		Machine: target,

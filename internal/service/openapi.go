@@ -283,6 +283,14 @@ func apiRoutes() []apiRoute {
 		{pattern: replyPattern, summary: "Reply to a request a session sent",
 			params: []apiParam{pIdemKey, pDeadline, pActingPerson, pActingIssuer},
 			body:   strictBody[replyBody]("text"), answers: okJSON[fleet.DeliveryReceipt]()},
+		{pattern: stopPattern, summary: "Tell a request's sender that its receiver stopped",
+			description: "For the machine the request was sent to, which says that the session there stopped without " +
+				"replying. `machine` is the one that sent the request. Repeating a reason delivers nothing twice.",
+			params: []apiParam{pDeadline}, body: strictBody[stopBody]("reason"), answers: okJSON[fleet.Ack]()},
+		{pattern: finalMessagePattern, summary: "The receiver's final message for a request",
+			description: "Takes the `send` grant. Answered to the session that sent the request and, on the machine " +
+				"that received it, to the machine that sent it. `machine` is the one that sent the request.",
+			params: []apiParam{pDeadline}, answers: okJSON[fleet.FinalMessage]()},
 		{pattern: "GET " + sessionPath + "/holds", summary: "Sends held for a session",
 			params: onSession, answers: okJSON[fleet.HoldList]()},
 		{pattern: "DELETE " + sessionPath + "/holds/{holdId}", summary: "Cancel a held send",

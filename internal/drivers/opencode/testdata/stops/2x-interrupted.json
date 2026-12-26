@@ -1,0 +1,141 @@
+{
+ "messages": {
+  "cursor": {
+   "next": "eyJpZCI6Im1zZ18yYjE3ZWU0ZDIwMDFmb0tLcHVHY2NsbnpaMiIsIm9yZGVyIjoiZGVzYyIsImRpcmVjdGlvbiI6Im5leHQifQ",
+   "previous": "eyJpZCI6Im1zZ18yYjE3ZWU3NWUwMDI1M2xaZUFqWTBHMlNCViIsIm9yZGVyIjoiZGVzYyIsImRpcmVjdGlvbiI6InByZXZpb3VzIn0"
+  },
+  "data": [
+   {
+    "id": "msg_2b17ee75e00253lZeAjY0G2SBV",
+    "outcome": "interrupted",
+    "time": {
+     "created": 1798274213726
+    },
+    "type": "idle"
+   },
+   {
+    "agent": "build",
+    "content": [
+     {
+      "text": "working",
+      "type": "text"
+     },
+     {
+      "executed": false,
+      "id": "call_1798274213597778723",
+      "name": "shell",
+      "state": {
+       "error": {
+        "message": "[no output; output file: /scratch/xdg/data/opencode/shell/be77ccd618b8356e9b076bd9e5e32ef062daf407/sh_2b17ee708001pIRIJYnpjvFjeM.out]\n\nCommand interrupted by the user (shell ID: sh_2b17ee708001pIRIJYnpjvFjeM).",
+        "type": "tool.execution"
+       },
+       "input": {
+        "command": "while [ ! -e release ]; do sleep 0.1; done",
+        "description": "a helper"
+       },
+       "metadata": {
+        "interrupted": true,
+        "notice": "[no output; output file: /scratch/xdg/data/opencode/shell/be77ccd618b8356e9b076bd9e5e32ef062daf407/sh_2b17ee708001pIRIJYnpjvFjeM.out]\n\nCommand interrupted by the user (shell ID: sh_2b17ee708001pIRIJYnpjvFjeM).",
+        "shellID": "sh_2b17ee708001pIRIJYnpjvFjeM",
+        "truncated": false
+       },
+       "status": "error"
+      },
+      "time": {
+       "completed": 1798274213723,
+       "created": 1798274213604,
+       "ran": 1798274213606
+      },
+      "type": "tool"
+     }
+    ],
+    "cost": 0,
+    "error": {
+     "message": "Step interrupted",
+     "type": "aborted"
+    },
+    "finish": "error",
+    "id": "msg_2b17ee6d7001tPW0dpdrkgUkqE",
+    "model": {
+     "id": "m",
+     "providerID": "stub"
+    },
+    "rawFinish": "tool_calls",
+    "time": {
+     "completed": 1798274213725,
+     "created": 1798274213596,
+     "firstToken": 1798274213601,
+     "streamed": 1798274213608
+    },
+    "tokens": {
+     "cache": {
+      "read": 0,
+      "write": 0
+     },
+     "input": 0,
+     "output": 0,
+     "reasoning": 0
+    },
+    "type": "assistant"
+   },
+   {
+    "id": "msg_2b17ee6ca0014j4heROLBgWeDI",
+    "text": "[from #2: alice]\nTOOL",
+    "time": {
+     "created": 1798274213587
+    },
+    "type": "user"
+   },
+   {
+    "error": {
+     "message": "stand-in refusal",
+     "response": {
+      "body": "{\"error\":{\"message\":\"stand-in refusal\",\"type\":\"invalid_request_error\",\"code\":\"bad\"}}"
+     },
+     "status": 400,
+     "type": "provider.invalid-request"
+    },
+    "id": "msg_2b17ee6a40011HHGm20imxlfJj",
+    "outcome": "failed",
+    "time": {
+     "created": 1798274213540
+    },
+    "type": "idle"
+   },
+   {
+    "agent": "build",
+    "content": [],
+    "error": {
+     "message": "stand-in refusal",
+     "response": {
+      "body": "{\"error\":{\"message\":\"stand-in refusal\",\"type\":\"invalid_request_error\",\"code\":\"bad\"}}"
+     },
+     "status": 400,
+     "type": "provider.invalid-request"
+    },
+    "finish": "error",
+    "id": "msg_2b17ee694001346Bo8pCFifrY5",
+    "model": {
+     "id": "m",
+     "providerID": "stub"
+    },
+    "time": {
+     "completed": 1798274213537,
+     "created": 1798274213529
+    },
+    "type": "assistant"
+   },
+   {
+    "id": "msg_2b17ee4d2001foKKpuGcclnzZ2",
+    "text": "[from #1: alice]\nREFUSE",
+    "time": {
+     "created": 1798274213513
+    },
+    "type": "user"
+   }
+  ]
+ },
+ "status": {
+  "data": {}
+ }
+}
