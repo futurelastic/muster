@@ -26,7 +26,8 @@ func systemPath() string {
 	return path
 }
 
-// seatEnv is what every server on the seat at dir gets.
+// seatEnv is what every server on the seat at dir gets. A session's server gets
+// another HOME (sessionEnviron); one that signs in runs no hook and no tool.
 func seatEnv(dir string) map[string]string {
 	env := map[string]string{
 		"PATH":       systemPath(),
@@ -37,6 +38,19 @@ func seatEnv(dir string) map[string]string {
 	if lang := os.Getenv("LANG"); lang != "" {
 		env["LANG"] = lang
 	}
+	return env
+}
+
+// sessionEnviron is seatEnv for a session whose guard's copy is in guardDir. The
+// server's HOME is that folder, which the session can read and not write: the shell the
+// server starts the guard's hook with looks for its start-up files there, whichever
+// shell it is, before the hook's own command runs. A file of that name in the seat
+// could turn the guard off (measured for zsh, bash and sh).
+//
+// The tools get the seat's home back through the thread's settings (threadConfig).
+func sessionEnviron(dir, guardDir string) map[string]string {
+	env := seatEnv(dir)
+	env["HOME"] = guardDir
 	return env
 }
 
@@ -52,7 +66,7 @@ func envList(env map[string]string) []string {
 // reservedNames are the variables a session may not be given. HOME, CODEX_HOME and
 // TMPDIR are the seat's. The rest a shell or the loader reads before it runs anything,
 // the guard's hook included.
-var reservedNames = []string{"HOME", "CODEX_HOME", "TMPDIR", "SHELL", "ENV", "BASH_ENV", "ZDOTDIR"}
+var reservedNames = []string{"HOME", "CODEX_HOME", "TMPDIR", "SHELL", "ENV", "BASH_ENV", "ZDOTDIR", "XDG_CONFIG_HOME"}
 
 // reservedPrefixes: Codex's own settings, the provider's keys and addresses (this
 // runtime runs on a ChatGPT plan), and the loader's.

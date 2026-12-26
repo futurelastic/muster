@@ -369,7 +369,6 @@ import (
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/driver"
 	"github.com/futurelastic/muster/internal/drivers/acp"
-	"github.com/futurelastic/muster/internal/drivers/codex"
 	"github.com/futurelastic/muster/internal/drivers/opencode"
 	"github.com/futurelastic/muster/internal/drivers/stub"
 	"github.com/futurelastic/muster/internal/drivers/tmux"
@@ -1188,9 +1187,9 @@ func main() {
 			},
 		})
 	}
-	if dir, on := cfgFile.codexPackage(); on {
-		stopCodex = startCodex(svc, codex.Config{Machine: self, Package: dir, StateDir: os.Getenv("FLEET_STATE_DIR"),
-			Guard: cfgFile.codexGuard(), SessionEnv: sessionEnvEntries, Slice: sessionSlice})
+	if cfg, on := codexDriverConfig(cfgFile, os.Getenv); on {
+		cfg.Machine, cfg.SessionEnv, cfg.Slice = self, sessionEnvEntries, sessionSlice
+		stopCodex = startCodex(svc, cfg)
 	}
 	for _, id := range cfgFile.acpRuntimes() {
 		c := cfgFile.ACP[string(id)]

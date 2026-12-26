@@ -1,0 +1,286 @@
+package keeper
+
+import (
+	"errors"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+)
+
+// The keeper as the reaper of its agent's tree (muster #917), with real processes.
+
+func seeNothing() { listTree = func() ([]member, error) { return nil, nil } }
+
+// scattered starts a reaping keeper whose agent has a process, and a child of it, that
+// left its group and its session. Both ignore SIGTERM. go ends the agent.
+func scattered(t *testing.T, dir, exe string) (h *Handle, pids []int, end func()) {
+	t.Helper()
+	notes := tempDir(t)
+	file, gate := filepath.Join(notes, "pid"), filepath.Join(notes, "gate")
+	opt := keeperOptions(t, dir, "scatters", Config{}, "PIDFILE="+file, "GATE="+gate)
+	opt.Reap, opt.Exe = true, exe
+	h = start(t, opt)
+	if !waitFor(func() bool { return exists(file) }) {
+		t.Fatal("the agent started nothing")
+	}
+	pids = []int{readPid(t, file), readPid(t, file+".child")}
+	for _, pid := range pids {
+		t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
+		st, err := readStat(pid)
+		if err != nil || st.pgrp == h.Run.Agent.Pgrp {
+			t.Fatalf("process %d is not out of the agent's group: %+v, %v", pid, st, err)
+		}
+	}
+	return h, pids, func() {
+		if err := os.WriteFile(gate, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func ended(t *testing.T, dir string) Run {
+	t.Helper()
+	if free, err := waitLockFree(dir, 15*time.Second); err != nil || !free {
+		t.Fatalf("the keeper did not end: %v", err)
+	}
+	run, err := readRun(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return run
+}
+
+func cleared(t *testing.T, dir string) bool {
+	t.Helper()
+	ok, err := Cleared(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ok
+}
+
+// An agent leaves nothing, whether it ends by itself or is stopped.
+func TestReapLeavesNothing(t *testing.T) {
+	for _, stopped := range []bool{false, true} {
+		name := "it ends by itself"
+		if stopped {
+			name = "it is stopped"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := tempDir(t)
+			h, pids, end := scattered(t, dir, "")
+			if h.Run.Tree != "" || cleared(t, dir) {
+				t.Errorf("while the agent runs the tree reads %q", h.Run.Tree)
+			}
+			if stopped {
+				if err := Stop(dir); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				cl := attach(t, dir, 0)
+				end()
+				exit := last(until(t, cl, "the exit", kind(kExit)))
+				if exit.Code == nil || *exit.Code != 3 {
+					t.Errorf("the exit reads %v", exit)
+				}
+				for _, pid := range pids { // the record comes after the tree has ended
+					if running(t, pid) {
+						t.Errorf("process %d ran when the exit was recorded", pid)
+					}
+				}
+			}
+			run := ended(t, dir)
+			for _, pid := range pids {
+				if running(t, pid) {
+					t.Errorf("process %d still runs", pid)
+				}
+			}
+			if run.Tree != treeClear || run.Exit == nil || !cleared(t, dir) {
+				t.Errorf("run.json says %+v", run)
+			}
+		})
+	}
+}
+
+// Where the keeper cannot see what it has below it, it stops nothing, and the kernel
+// still says that something is left.
+func TestReapThatSeesNothingClaimsNothing(t *testing.T) {
+	exe := filepath.Join(tempDir(t), "keeper"+seesNothing)
+	if err := os.Symlink(testExe(t), exe); err != nil {
+		t.Fatal(err)
+	}
+	dir := tempDir(t)
+	_, pids, end := scattered(t, dir, exe)
+	cl := attach(t, dir, 0)
+	end()
+	until(t, cl, "the exit", kind(kExit))
+	run := ended(t, dir)
+	if !running(t, pids[0]) {
+		t.Fatal("the process ended, so the case is not made")
+	}
+	if run.Exit == nil || run.Tree != "" || cleared(t, dir) {
+		t.Errorf("run.json says %+v", run)
+	}
+}
+
+// After a keeper that died, no later one in that directory and boot says "clear".
+func TestReapAfterADeadKeeperStaysLost(t *testing.T) {
+	dir := tempDir(t)
+	h, pids, _ := scattered(t, dir, "")
+	killKeeper(t, h)
+	if !running(t, pids[0]) {
+		t.Fatal("the process ended with the keeper, so the case is not made")
+	}
+	if cleared(t, dir) {
+		t.Error("a killed keeper reads as clear")
+	}
+	for range 2 {
+		opt := keeperOptions(t, dir, "echo", Config{})
+		opt.Reap = true
+		if h = start(t, opt); h.Run.Tree != treeLost {
+			t.Errorf("the next run starts with %q", h.Run.Tree)
+		}
+		if err := Stop(dir); err != nil {
+			t.Fatal(err)
+		}
+		if run := ended(t, dir); run.Tree != treeLost || run.Exit == nil || cleared(t, dir) {
+			t.Errorf("the next run ended with %+v", run)
+		}
+	}
+	// In another boot nothing of it can run.
+	run, err := readRun(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run.Boot = "another"
+	if err := writeRun(dir, run); err != nil {
+		t.Fatal(err)
+	}
+	if !cleared(t, dir) {
+		t.Error("a run of another boot is not clear")
+	}
+	opt := keeperOptions(t, dir, "echo", Config{})
+	opt.Reap = true
+	start(t, opt)
+	if err := Stop(dir); err != nil {
+		t.Fatal(err)
+	}
+	if !cleared(t, dir) {
+		t.Error("a run after another boot's is not clear")
+	}
+}
+
+// The keeper End starts to settle a dead one is no reaper, and shows nothing.
+func TestReapIsNotShownByEnd(t *testing.T) {
+	dir := tempDir(t)
+	h, pids, _ := scattered(t, dir, "")
+	killKeeper(t, h)
+	if err := End(dir, h.Socket, ""); err != nil {
+		t.Fatal(err)
+	}
+	if !running(t, pids[0]) {
+		t.Fatal("the process ended, so the case is not made")
+	}
+	if cleared(t, dir) {
+		t.Error("the directory reads as clear")
+	}
+}
+
+// A keeper that was not asked to reap says nothing of the tree, not even while it has
+// no agent yet: its run.json has the names it always had and no other.
+func TestReapIsOnlyOnRequest(t *testing.T) {
+	dir := tempDir(t)
+	startMode(t, dir, "echo", Config{})
+	if err := Stop(dir); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(runPath(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := ended(t, dir)
+	if err := writeRun(dir, Run{Boot: run.Boot, Run: run.Run, Socket: run.Socket, Keeper: run.Keeper, Agent: run.Agent, Exit: run.Exit}); err != nil {
+		t.Fatal(err)
+	}
+	if again, _ := os.ReadFile(runPath(dir)); string(again) != string(raw) || strings.Contains(string(raw), "tree") {
+		t.Errorf("run.json is %s", raw)
+	}
+	if cleared(t, dir) {
+		t.Error("it reads as clear")
+	}
+	run.Agent, run.Exit = nil, nil
+	if err := writeRun(dir, run); err != nil {
+		t.Fatal(err)
+	}
+	if cleared(t, dir) {
+		t.Error("one that says of no agent reads as clear")
+	}
+}
+
+func TestClearedDoesNotGuess(t *testing.T) {
+	dir := t.TempDir()
+	if !cleared(t, dir) || !cleared(t, filepath.Join(dir, "none")) {
+		t.Error("where no keeper ran is not clear")
+	}
+	for _, raw := range []string{"{", ""} {
+		if err := os.WriteFile(runPath(dir), []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if ok, err := Cleared(dir); ok || err == nil {
+			t.Errorf("a damaged run.json reads %v, %v", ok, err)
+		}
+	}
+	if err := os.WriteFile(runPath(dir), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if cleared(t, dir) {
+		t.Error("a run.json that names no boot reads as clear")
+	}
+}
+
+// A run.json nobody may read: Stop says so at once and as what it is, so the caller
+// can repair it, and does not wait as for a keeper that is slow to end.
+func TestStopSaysWhatItMayNotRead(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root reads every file")
+	}
+	dir := tempDir(t)
+	startMode(t, dir, "echo", Config{})
+	if err := os.Chmod(runPath(dir), 0); err != nil {
+		t.Fatal(err)
+	}
+	begun := time.Now()
+	err := Stop(dir)
+	if !errors.Is(err, ErrStillRunning) || !errors.Is(err, fs.ErrPermission) || time.Since(begun) > 3*time.Second {
+		t.Errorf("Stop = %v after %s", err, time.Since(begun))
+	}
+	if err := os.Chmod(runPath(dir), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := Stop(dir); err != nil {
+		t.Errorf("after the repair: %v", err)
+	}
+}
+
+// A keeper that stopped before it had an agent left nothing, and ending its directory
+// does not lose that answer.
+func TestReapEndKeepsAnAnswerThatWasGiven(t *testing.T) {
+	dir := tempDir(t)
+	boot, err := BootID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeRun(dir, Run{Boot: boot, Run: "r", Tree: treeClear}); err != nil {
+		t.Fatal(err)
+	}
+	if err := End(dir, filepath.Join(dir, "s"), ""); err != nil {
+		t.Fatal(err)
+	}
+	if !cleared(t, dir) {
+		t.Error("the directory no longer reads as clear")
+	}
+}

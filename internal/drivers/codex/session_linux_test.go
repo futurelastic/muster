@@ -190,6 +190,7 @@ func TestSession_CreatedAndClosed(t *testing.T) {
 	cfg.SessionEnv = []sessionenv.Entry{{Name: "MACHINE_NOTE", FromFile: write(t, "machine-value-1234")},
 		{Name: "OPENAI_API_KEY", FromFile: write(t, "sk-for-another-runtime")}}
 	t.Setenv("SERVICE_SECRET", "not-for-a-session")
+	cfg.ServiceFiles = []string{write(t, "{}"), sandbox.Launcher()}
 	d := open(t, cfg)
 	addAccount(t, r, d, "one@example.test")
 	events, err := d.Subscribe(t.Context(), fleet.Request{}, driver.SubscribeFilter{})
@@ -219,7 +220,7 @@ func TestSession_CreatedAndClosed(t *testing.T) {
 	seat := d.seats.view().Seats[0]
 	dir := d.seats.seatDir(seat.ID)
 	start := r.startsIn(cwd)[0]
-	want := map[string]string{"HOME": dir + "/home", "CODEX_HOME": dir + "/codex", "TMPDIR": dir + "/tmp", "PATH": systemPath(),
+	want := map[string]string{"HOME": filepath.Join(d.sessionDir(seat.Holder), guardName), "CODEX_HOME": dir + "/codex", "TMPDIR": dir + "/tmp", "PATH": systemPath(),
 		"TICKET": spec.Env["TICKET"], "MACHINE_NOTE": "machine-value-1234"}
 	for _, kv := range start.Env {
 		k, v, _ := strings.Cut(kv, "=")
@@ -263,6 +264,11 @@ func TestSession_CreatedAndClosed(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(cwd, modelFile)); err == nil {
 		t.Error("the probe reached the model")
+	}
+
+	// The tools have the seat's home and can write in it; the server's cannot be written.
+	if got := tool(t, cwd, `echo "$HOME"; echo x > "$HOME/x" && cat "$HOME/x"`); got != dir+"/home\nx\n" {
+		t.Errorf("a tool's home: %q", got)
 	}
 
 	// The guard judges a tool call.
@@ -354,6 +360,10 @@ func TestCreate_RefusedAndNothingIsLeft(t *testing.T) {
 		l.name = 200 * time.Millisecond
 		c.limits = &l
 	}
+	serviceFiles := func(r *rig, c *Config) {
+		r.service = []string{write(t, "{}"), write(t, "the binary")}
+		c.ServiceFiles = r.service
+	}
 	unsupported := fleet.ErrorUnsupported
 	for name, tc := range map[string]struct {
 		accounts int // 1 unless set; -1 is none
@@ -396,6 +406,36 @@ func TestCreate_RefusedAndNothingIsLeft(t *testing.T) {
 		"it would read the sign-ins": {spec: func(r *rig, s *fleet.SessionSpec) {
 			s.Sandbox.ReadPaths = []fleet.AbsolutePath{fleet.AbsolutePath(filepath.Join(r.state, folderName, seatsName))}
 		}, kind: fleet.ErrorInvalid, say: "state directory"},
+		"it would work beside the service's configuration": {set: serviceFiles, spec: func(r *rig, s *fleet.SessionSpec) {
+			s.Cwd = fleet.AbsolutePath(filepath.Dir(r.service[0]))
+		}, kind: fleet.ErrorInvalid, say: "own configuration or binary"},
+		"it could write the service's binary": {set: serviceFiles, spec: func(r *rig, s *fleet.SessionSpec) {
+			s.Sandbox.WritePaths = []fleet.AbsolutePath{fleet.AbsolutePath(filepath.Dir(r.service[1]))}
+		}, kind: fleet.ErrorInvalid, say: "own configuration or binary"},
+		"it would read the service's configuration": {set: serviceFiles, spec: func(r *rig, s *fleet.SessionSpec) {
+			s.Sandbox.ReadPaths = []fleet.AbsolutePath{fleet.AbsolutePath(filepath.Dir(r.service[0]))}
+		}, kind: fleet.ErrorInvalid, say: "own configuration or binary"},
+		"it would read it through a link": {set: serviceFiles, spec: func(r *rig, s *fleet.SessionSpec) {
+			link := filepath.Join(t.TempDir(), "link")
+			must(t, os.Symlink(filepath.Dir(r.service[0]), link))
+			s.Sandbox.ReadPaths = []fleet.AbsolutePath{fleet.AbsolutePath(link)}
+		}, kind: fleet.ErrorInvalid, say: "own configuration or binary"},
+		"it could change the link to the configuration": {set: func(r *rig, c *Config) {
+			serviceFiles(r, c)
+			link := filepath.Join(t.TempDir(), "config.json")
+			must(t, os.Symlink(r.service[0], link))
+			r.service[0] = link // c has the same list
+		}, spec: func(r *rig, s *fleet.SessionSpec) {
+			s.Sandbox.WritePaths = []fleet.AbsolutePath{fleet.AbsolutePath(filepath.Dir(r.service[0]))}
+		}, kind: fleet.ErrorInvalid, say: "own configuration or binary"},
+		"its context is a file of the state directory": {spec: func(r *rig, s *fleet.SessionSpec) {
+			s.ContextRef = fleet.AbsolutePath(filepath.Join(r.state, folderName, registerName+".json"))
+		}, kind: fleet.ErrorInvalid, say: "contextRef"},
+		"its context is a link to one": {spec: func(r *rig, s *fleet.SessionSpec) {
+			link := filepath.Join(string(s.Cwd), "notes")
+			must(t, os.Symlink(filepath.Join(r.state, folderName, registerName+".json"), link))
+			s.ContextRef = fleet.AbsolutePath(link)
+		}, kind: fleet.ErrorInvalid, say: "contextRef"},
 		"a folder whose name cannot be written down": {spec: func(_ *rig, s *fleet.SessionSpec) {
 			bad := filepath.Join(string(s.Cwd), "a\xff")
 			must(t, os.Mkdir(bad, 0o755))
@@ -405,6 +445,9 @@ func TestCreate_RefusedAndNothingIsLeft(t *testing.T) {
 		"it would set its own home":  {spec: func(_ *rig, s *fleet.SessionSpec) { s.Env = map[string]string{"CODEX_HOME": "/x"} }, kind: fleet.ErrorInvalid, say: "CODEX_HOME"},
 		"it would run a file before the guard": {spec: func(_ *rig, s *fleet.SessionSpec) { s.Env = map[string]string{"BASH_ENV": "/x"} },
 			kind: fleet.ErrorInvalid, say: "BASH_ENV"},
+		"it would move another shell's start-up folder": {spec: func(_ *rig, s *fleet.SessionSpec) {
+			s.Env = map[string]string{"XDG_CONFIG_HOME": "/x"}
+		}, kind: fleet.ErrorInvalid, say: "XDG_CONFIG_HOME"},
 		"a prompt":  {spec: func(_ *rig, s *fleet.SessionSpec) { s.Prompt = "hello" }, kind: unsupported, say: "#903"},
 		"an agent":  {spec: func(_ *rig, s *fleet.SessionSpec) { s.Agent = "x" }, kind: unsupported, say: "agent"},
 		"plan mode": {spec: func(_ *rig, s *fleet.SessionSpec) { s.PermissionMode = string(fleet.PermissionModePlan) }, kind: unsupported, say: "plan"},
@@ -699,30 +742,77 @@ func TestRestart_TheSessionGoesOn(t *testing.T) {
 	r.nothingLeft(d, "the close")
 }
 
+func (r *rig) killKeeper(d *Driver, s fleet.Session) {
+	r.t.Helper()
+	raw, err := os.ReadFile(filepath.Join(d.sessionDir(d.find(s.ID).key), keeperName, "run.json"))
+	must(r.t, err)
+	var run keeper.Run
+	must(r.t, json.Unmarshal(raw, &run))
+	must(r.t, syscall.Kill(run.Keeper.Pid, syscall.SIGKILL))
+	eventually(r.t, "the session is dead", func() bool { return statusOf(r.t, d, s) == fleet.StatusDead })
+}
+
+// closeKept closes a session whose seat has to stay back.
+func closeKept(t *testing.T, d *Driver, s fleet.Session) {
+	t.Helper()
+	ack, err := d.Close(t.Context(), fleet.Request{}, s.SessionRef)
+	must(t, err)
+	if !ack.Accepted || !strings.Contains(ack.Note, "until this machine starts again") {
+		t.Errorf("the close answered %+v", ack)
+	}
+}
+
 // The rule on closing a session whose keeper died: nothing but the next keeper settles
-// the server it left (ADR 890 § 5).
+// the server it left (ADR 890 § 5), and nothing shows what else it left. So nobody gets
+// the seat until the machine has started again.
 func TestClose_WhenTheKeeperDied(t *testing.T) {
 	r, cfg := sessionRig(t)
 	d := open(t, cfg)
 	addAccount(t, r, d, "one@example.test")
 	r.script(script{Stubborn: true}) // it stays when its pipe closes
-	s := mustCreate(t, d, in(t.TempDir()))
-	server := d.find(s.ID).rec.Server
-	server2 := proc{server.Pid, server.Started}
-	raw, err := os.ReadFile(filepath.Join(d.sessionDir(d.find(s.ID).key), keeperName, "run.json"))
-	must(t, err)
-	var run keeper.Run
-	must(t, json.Unmarshal(raw, &run))
-	must(t, syscall.Kill(run.Keeper.Pid, syscall.SIGKILL))
-	eventually(t, "the session is dead", func() bool { return statusOf(t, d, s) == fleet.StatusDead })
-	if !server2.runs() {
+	cwd := t.TempDir()
+	s := mustCreate(t, d, in(cwd))
+	held := d.find(s.ID)
+	left := r.scatter(d, s, cwd)
+	server := proc{held.rec.Server.Pid, held.rec.Server.Started}
+	r.killKeeper(d, s)
+	if !server.runs() {
 		t.Fatal("the server ended by itself, so the case is not made")
 	}
-	mustClose(t, d, s)
-	if server2.runs() {
+	closeKept(t, d, s)
+	if server.runs() {
 		t.Error("the server still runs after the close")
 	}
-	r.nothingLeft(d, "the close")
+	if !left[0].runs() {
+		t.Fatal("what was left ended by itself, so the case is not made")
+	}
+	kept := func(when string) {
+		t.Helper()
+		if got := seatOf(d, held.rec.Seat); got.State != seatNotSettled || got.Tree != treeKept || got.Holder != held.key {
+			t.Errorf("%s the seat is %+v", when, got)
+		}
+		if _, err := create(d, in(t.TempDir())); err == nil {
+			t.Errorf("%s the seat was handed on", when)
+		} else if _, reason, _ := kindOf(err); reason != fleet.ReasonNoFreeSeat {
+			t.Errorf("%s a create answered %v", when, err)
+		}
+	}
+	kept("after the close")
+	for n := 2; n <= 3; n++ {
+		must(t, d.Shutdown())
+		d = open(t, cfg)
+		eventually(t, "the start looked at the seat", func() bool { return strings.Count(r.logged(), "is not used again until this machine") == n })
+		kept("after a restart")
+	}
+	if rep, err := InspectSeats(r.state); err != nil || !slices.Equal(rep.KeptBack, []string{held.rec.Seat}) || len(rep.NotSettled) != 0 {
+		t.Errorf("the doctor says %+v, %v", rep, err)
+	}
+	// Another boot: nothing of this one can run.
+	must(t, d.Shutdown())
+	must(t, d.seats.update(func(doc *registerDoc) error { doc.seat(held.rec.Seat).Boot = "another"; return nil }))
+	d = open(t, cfg)
+	eventually(t, "the seat is free", func() bool { return seatOf(d, held.rec.Seat).State == seatFree })
+	mustClose(t, d, mustCreate(t, d, in(t.TempDir())))
 }
 
 // A server that cannot be confirmed stopped keeps everything: the folder is what names it.
@@ -759,8 +849,11 @@ func TestClose_WhenItCannotBeToldThatTheServerStopped(t *testing.T) {
 		t.Error("the seat was handed on")
 	}
 	must(t, os.WriteFile(file, raw, 0o600))
-	mustClose(t, d, s)
-	r.nothingLeft(d, "the second close")
+	closeKept(t, d, s)
+	r.nothingRuns("the second close")
+	if got := seatOf(d, held.rec.Seat); got.State != seatNotSettled || got.Tree != treeKept {
+		t.Errorf("after the second close the seat is %+v", got)
+	}
 }
 
 func TestServerEnds_TheSessionIsDeadAndClosable(t *testing.T) {

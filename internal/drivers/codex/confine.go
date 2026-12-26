@@ -3,6 +3,7 @@ package codex
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"unicode/utf8"
 
 	fleet "github.com/futurelastic/muster"
@@ -65,7 +66,8 @@ type grants struct {
 
 // checkGrants resolves the working folder and the paths a create names, and refuses
 // one that would open what the sandbox is there to close: a home, a seat, the
-// register, a journal, the guard, the server's package.
+// register, a journal, the guard, the server's package, and the service's own
+// configuration and binary.
 func (d *Driver) checkGrants(spec fleet.SessionSpec, sup *fleet.SandboxSupport) (grants, error) {
 	var g grants
 	home, _ := os.UserHomeDir()
@@ -104,13 +106,21 @@ func (d *Driver) checkGrants(spec fleet.SessionSpec, sup *fleet.SandboxSupport) 
 		}
 		g.write = append(g.write, r)
 	}
+	named := slices.Clone(g.write)
 	g.read = append(sandbox.SystemReadRootsFor(sup.Mechanism), sandbox.ResolvePath(d.pkg))
 	for _, p := range spec.Sandbox.ReadPaths {
 		r, err := resolve("sandbox.readPaths", p)
 		if err != nil {
 			return g, err
 		}
-		g.read = append(g.read, r)
+		g.read, named = append(g.read, r), append(named, r)
+	}
+	// What the create names, and not the system folders every session reads: the
+	// binary may be installed in one.
+	for _, file := range d.service {
+		if sandbox.CoversAny(named, sandbox.PathsThrough(file)) {
+			return g, d.refuse(fleet.ErrorInvalid, "the session could reach this service's own configuration or binary: name a folder that does not contain them")
+		}
 	}
 	g.read = sandbox.PruneMissing(g.read)
 

@@ -31,6 +31,10 @@ type StartOptions struct {
 	// Slice places the keeper, and so its agent, outside the service's own
 	// control group. nil, or one that cannot place it, starts it plainly.
 	Slice *sessionslice.Launcher
+	// Reap makes the keeper the reaper of everything its agent starts (ADR 890 § 5):
+	// it ends all of it with the agent, and Cleared then says whether it could. Linux
+	// only; elsewhere Start answers ErrUnsupported.
+	Reap bool
 	// Exe is the service binary. Empty means the running executable.
 	Exe string
 }
@@ -77,7 +81,7 @@ var errNoAnswer = errors.New("keeper: it did not answer")
 
 // Start launches a keeper for one agent directory and returns once it is ready.
 func Start(opt StartOptions) (*Handle, error) {
-	if !supported {
+	if !supported || (opt.Reap && !canReap) {
 		return nil, ErrUnsupported
 	}
 	exe := opt.Exe
@@ -96,7 +100,7 @@ func Start(opt StartOptions) (*Handle, error) {
 	spec, err := json.Marshal(StartSpec{
 		Dir: dir, Socket: socket,
 		Agent: execSpec{Argv: opt.Argv, Env: opt.Env, Dir: opt.WorkDir},
-		Mask:  opt.Mask, Config: opt.Config,
+		Mask:  opt.Mask, Config: opt.Config, Reap: opt.Reap,
 	})
 	if err != nil {
 		return nil, err

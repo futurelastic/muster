@@ -23,6 +23,7 @@ import (
 
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/driver"
+	"github.com/futurelastic/muster/internal/privfs"
 	"github.com/futurelastic/muster/internal/sandbox"
 	"github.com/futurelastic/muster/internal/sessionenv"
 	"github.com/futurelastic/muster/internal/sessionslice"
@@ -84,10 +85,13 @@ type Driver struct {
 	stateDir   string
 	records    *state.Store
 	sessionEnv []sessionenv.Entry
+	service    []string
 	slice      *sessionslice.Launcher
 	host       func() (*fleet.SandboxSupport, string)
 	creates    driver.CreateLog
 	watchers   driver.Fanout
+	// removeAll removes a session's folder. A test looks at what is on disk before it.
+	removeAll func(string) error
 
 	// ctx ends when the service stops; wg counts what still runs for it: a sign-in, a
 	// create, a close, and the watch of each session.
@@ -117,6 +121,9 @@ type Config struct {
 	Guard Guard
 	// SessionEnv is what this machine gives its sessions (muster #94).
 	SessionEnv []sessionenv.Entry
+	// ServiceFiles are the service's own: its configuration file and its binary. No
+	// create may grant a folder they are reached through.
+	ServiceFiles []string
 	// Slice places a session outside the service's own control group; nil does not.
 	Slice *sessionslice.Launcher
 	// Logf receives the driver's notices; nil drops them.
@@ -146,7 +153,8 @@ func New(cfg Config) (*Driver, error) {
 		return nil, unavailable(f.Cause, "the codex runtime is enabled, but "+f.Problem)
 	}
 	d := &Driver{machine: cfg.Machine, pkg: cfg.Package, guard: cfg.Guard, logf: cfg.Logf, now: time.Now, limits: defaultLimits(),
-		sessionEnv: cfg.SessionEnv, slice: cfg.Slice, host: cfg.host, sessions: map[string]*session{}}
+		sessionEnv: cfg.SessionEnv, service: cfg.ServiceFiles, slice: cfg.Slice, host: cfg.host, sessions: map[string]*session{},
+		removeAll: privfs.RemoveAll}
 	if d.host == nil {
 		d.host = sandbox.HostSupport
 	}
@@ -160,6 +168,7 @@ func New(cfg Config) (*Driver, error) {
 	if err == nil {
 		// Resolved, because a process is matched to its seat by the path the kernel gives.
 		d.stateDir = sandbox.ResolvePath(stateDir)
+		repairAllModes(d.stateDir)
 		d.seats, err = openRegister(d.stateDir, d.logf)
 	}
 	if err == nil {

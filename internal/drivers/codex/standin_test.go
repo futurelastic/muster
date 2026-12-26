@@ -53,6 +53,15 @@ type script struct {
 	ExitAt, MuteAt string
 	// SandboxSays is the sandbox type it reports for the thread.
 	SandboxSays string
+	// HookShell runs the hooks, "" for the account's own shell, which is what the
+	// server's source does. HookLogin makes it a login shell, and HookSocket gives it a
+	// socket for its input in place of a pipe: neither was seen on the real server
+	// (muster #907).
+	HookShell             string
+	HookLogin, HookSocket bool
+	// PolicyReachesHooks gives the hooks the environment the thread's settings are for
+	// the tools, the home above all. The guard must not be started like that.
+	PolicyReachesHooks bool
 	// SignedInAs replaces the account of a server that starts with a sign-in; "-" is none.
 	SignedInAs string
 }
@@ -73,7 +82,14 @@ const (
 	testUser     = "user-Zq83Lm2TtAb"
 )
 
+// asTool are other programs the test binary is, for a tool of a session to run, by its
+// first argument. They work on systems whose tests fill it in.
+var asTool = map[string]func(args []string){}
+
 func TestMain(m *testing.M) {
+	if len(os.Args) > 1 && asTool[os.Args[1]] != nil {
+		asTool[os.Args[1]](os.Args[2:])
+	}
 	if filepath.Base(os.Args[0]) == filepath.Base(serverProgram) {
 		standIn()
 		leave()
@@ -305,6 +321,8 @@ type rig struct {
 	state string
 	// guardUsed is the guard of the test's driver, where a test needs its place.
 	guardUsed Guard
+	// service are the service's own files, where a test names them.
+	service []string
 
 	mu   sync.Mutex
 	logs []string

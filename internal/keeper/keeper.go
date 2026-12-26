@@ -89,6 +89,7 @@ type StartSpec struct {
 	Agent  execSpec `json:"agent"`
 	Mask   []Mask   `json:"mask"`
 	Config Config   `json:"config"`
+	Reap   bool     `json:"reap,omitempty"`
 }
 
 // answer is the one line the keeper writes on standard output: ready, or a
@@ -171,6 +172,7 @@ type keeper struct {
 	lock   *filelock.Guard
 	ln     net.Listener
 	agent  *agentProc
+	reap   *reaper // nil unless the start asked for it
 
 	mu       sync.Mutex
 	turn     *sync.Cond // a line waits, or no more will be written
@@ -194,6 +196,7 @@ type keeper struct {
 	stopping  chan struct{} // stop was asked
 	stopped   chan struct{} // and has done what it can
 	agentGone chan struct{} // the agent was collected
+	treeDone  chan struct{} // and what it left was dealt with, where the keeper reaps
 	told      chan struct{} // a service has been sent the exit
 	tellOnce  sync.Once
 	giveUp    chan struct{} // stop trying to record; the keeper ends
@@ -238,7 +241,7 @@ func newKeeper(spec StartSpec) (_ *keeper, ref *refusal) {
 		dir: spec.Dir, socket: spec.Socket, cfg: cfg, lock: lock,
 		opened:   map[*conn]struct{}{},
 		stopping: make(chan struct{}), stopped: make(chan struct{}),
-		agentGone: make(chan struct{}), told: make(chan struct{}),
+		agentGone: make(chan struct{}), treeDone: make(chan struct{}), told: make(chan struct{}),
 		giveUp: make(chan struct{}), done: make(chan struct{}),
 	}
 	k.turn = sync.NewCond(&k.mu)
@@ -284,6 +287,18 @@ func newKeeper(spec StartSpec) (_ *keeper, ref *refusal) {
 		Boot: boot, Run: newRunID(), Socket: spec.Socket,
 		Keeper: KeeperInfo{Pid: os.Getpid(), Started: self},
 	}
+	if spec.Reap {
+		shown, err := Cleared(spec.Dir) // read before this run's file replaces it
+		if err != nil {
+			return nil, refuse(codeStart, err)
+		}
+		if k.run.Tree = treeLost; shown {
+			k.run.Tree = treeClear // no agent of this run exists yet
+		}
+		if err := becomeReaper(); err != nil {
+			return nil, refuse(codeStart, fmt.Errorf("becoming the reaper of the agent's processes: %w", err))
+		}
+	}
 	if err := writeRun(spec.Dir, k.run); err != nil {
 		return nil, refuse(codeStart, err)
 	}
@@ -297,6 +312,9 @@ func newKeeper(spec StartSpec) (_ *keeper, ref *refusal) {
 		return nil, refuse(codeStart, err)
 	}
 	k.run.Agent = &k.agent.info
+	if k.run.Tree == treeClear {
+		k.run.Tree = "" // from here it has to be shown again
+	}
 	if err := writeRun(spec.Dir, k.run); err != nil {
 		return nil, refuse(codeStart, err)
 	}
@@ -305,6 +323,9 @@ func newKeeper(spec StartSpec) (_ *keeper, ref *refusal) {
 	}
 	if err := k.agent.release(); err != nil {
 		return nil, refuse(codeStart, err)
+	}
+	if spec.Reap {
+		k.reap = reapAgent(k.agent)
 	}
 	return k, nil
 }

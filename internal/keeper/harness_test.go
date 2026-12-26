@@ -41,9 +41,16 @@ const (
 // protocol no client here speaks.
 const offers99 = "-offers-99"
 
+// seesNothing at the end of the executable's name makes a keeper whose list of the
+// processes below it is empty, as where /proc does not show them.
+const seesNothing = "-sees-nothing"
+
 func TestMain(m *testing.M) {
 	if strings.HasSuffix(os.Args[0], offers99) {
 		protocols = []int{99}
+	}
+	if strings.HasSuffix(os.Args[0], seesNothing) {
+		seeNothing()
 	}
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
@@ -74,6 +81,9 @@ func TestMain(m *testing.M) {
 //	exits     the same, and exits 3
 //	stubborn  ignores the end of its input and SIGTERM
 //	leaves    starts a stubborn process in its own group, then exits
+//	scatters  starts a process that is out of every group of the agent's, with a
+//	          child that is too, and exits 3 once the file GATE exists
+//	detached  is that process
 //	touch     makes the file TOUCH and exits
 func agentMain() int {
 	mode := os.Getenv("AGENT")
@@ -94,6 +104,28 @@ func agentMain() int {
 		}
 		waitFor(func() bool { b, _ := os.ReadFile(os.Getenv("PIDFILE")); return len(b) > 0 })
 		return 0
+	case "scatters", "detached":
+		exe, _ := os.Executable()
+		c := exec.Command(exe, argAgent)
+		c.Dir = "/"
+		c.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+		first := os.Getenv("PIDFILE")
+		c.Env = []string{"AGENT=detached", "PIDFILE=" + first + ".child"}
+		if mode == "detached" {
+			signal.Ignore(syscall.SIGTERM)
+			c.Env = []string{"AGENT=stubborn", "PIDFILE=" + first}
+			first = first[:len(first)-len(".child")]
+		}
+		if err := c.Start(); err != nil {
+			return 1
+		}
+		if mode == "detached" {
+			waitFor(func() bool { b, _ := os.ReadFile(first + ".child"); return len(b) > 0 })
+			_ = os.WriteFile(first, []byte(strconv.Itoa(os.Getpid())), 0o600)
+			time.Sleep(time.Hour)
+		}
+		waitFor(func() bool { return exists(os.Getenv("GATE")) })
+		return 3
 	case "touch":
 		_ = os.WriteFile(os.Getenv("TOUCH"), nil, 0o600)
 		return 0

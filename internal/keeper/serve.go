@@ -643,10 +643,16 @@ func (k *keeper) endLocked() {
 	k.turn.Broadcast()
 }
 
-// waitAgent collects the agent, records its exit as the last record of the run,
-// waits for a service to be told, and ends the keeper.
+// waitAgent collects the agent, ends what it left where the keeper is the reaper,
+// records the exit as the last record of the run, waits for a service to be told,
+// and ends the keeper.
 func (k *keeper) waitAgent(lines, tail, written <-chan struct{}) {
-	exit := exitOf(k.agent.cmd.Wait())
+	var exit Exit
+	if k.reap != nil {
+		exit = <-k.reap.exited
+	} else {
+		exit = exitOf(k.agent.cmd.Wait())
+	}
 	k.mu.Lock()
 	k.endLocked()
 	k.mu.Unlock()
@@ -654,6 +660,9 @@ func (k *keeper) waitAgent(lines, tail, written <-chan struct{}) {
 	_ = k.agent.stdin.Close() // a line half written to an agent that is gone fails
 	k.agent.stdout.agentGone()
 	k.agent.stderr.agentGone()
+	// Before the exit is recorded, so the two are one write and one answer.
+	cleared := k.reap != nil && k.reap.clear()
+	close(k.treeDone)
 	<-written
 	<-lines
 	<-tail
@@ -663,6 +672,9 @@ func (k *keeper) waitAgent(lines, tail, written <-chan struct{}) {
 		defer k.mu.Unlock()
 		run := k.run
 		run.Exit = &exit
+		if cleared && run.Tree != treeLost {
+			run.Tree = treeClear
+		}
 		if err := writeRun(k.dir, run); err != nil {
 			return err
 		}
@@ -710,6 +722,16 @@ func (k *keeper) stop(graceMs int) {
 		select {
 		case <-k.agentGone:
 		case <-time.After(half):
+		}
+		if k.reap != nil {
+			// What the agent left behind is waitAgent's to end, group or not.
+			select {
+			case <-k.agentGone:
+			default:
+				endGroup(k.agent.info.Pgrp, half)
+			}
+			<-k.treeDone
+			return
 		}
 		select {
 		case <-k.agentGone:

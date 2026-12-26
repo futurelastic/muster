@@ -33,7 +33,69 @@ type standInThreads struct {
 			} `json:"hooks"`
 		} `json:"hooks"`
 		BypassHookTrust bool `json:"bypass_hook_trust"`
+		ShellPolicy     struct {
+			Set map[string]string `json:"set"`
+		} `json:"shell_environment_policy"`
 	}
+}
+
+// toolEnv is the server's environment with what the thread's settings put in it.
+func (s *standInThreads) toolEnv() []string {
+	env := os.Environ()
+	for k, v := range s.config.ShellPolicy.Set {
+		env = append(env, k+"="+v) // the last one counts
+	}
+	return env
+}
+
+// hookCommand is a hook's command as the server starts it.
+func (s *standInThreads) hookCommand(command string) *exec.Cmd {
+	shell, flag := s.sc.HookShell, "-c"
+	if shell == "" {
+		shell = accountShell()
+	}
+	if s.sc.HookLogin {
+		flag = "-lc"
+	}
+	cmd := exec.Command(shell, flag, command)
+	cmd.Dir = s.cwd
+	if s.sc.PolicyReachesHooks {
+		cmd.Env = s.toolEnv()
+	}
+	return cmd
+}
+
+// accountShell is the shell the system has for this account.
+func accountShell() string {
+	raw, _ := os.ReadFile("/etc/passwd")
+	for _, line := range strings.Split(string(raw), "\n") {
+		if f := strings.Split(line, ":"); len(f) == 7 && f[2] == fmt.Sprint(os.Getuid()) && f[6] != "" {
+			return f[6]
+		}
+	}
+	return "/bin/sh"
+}
+
+// give runs cmd with in as its input, over a pipe or a socket.
+func give(cmd *exec.Cmd, in []byte, socket bool) ([]byte, error) {
+	if !socket {
+		cmd.Stdin = strings.NewReader(string(in))
+		return cmd.Output()
+	}
+	fds, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM, 0)
+	if err != nil {
+		return nil, err
+	}
+	syscall.CloseOnExec(fds[0])
+	syscall.CloseOnExec(fds[1])
+	mine, its := os.NewFile(uintptr(fds[0]), "mine"), os.NewFile(uintptr(fds[1]), "its")
+	defer its.Close()
+	cmd.Stdin = its
+	go func() {
+		_, _ = mine.Write(in)
+		_ = mine.Close()
+	}()
+	return cmd.Output()
 }
 
 const (
@@ -113,9 +175,7 @@ func (s *standInThreads) hook(event, turn string, more map[string]any) (blocked 
 	raw, _ := json.Marshal(in)
 	for _, group := range s.config.Hooks[event] {
 		for _, h := range group.Hooks {
-			cmd := exec.Command("/bin/bash", "-c", h.Command)
-			cmd.Dir, cmd.Stdin = s.cwd, strings.NewReader(string(raw))
-			said, err := cmd.Output()
+			said, err := give(s.hookCommand(h.Command), raw, s.sc.HookSocket)
 			var a struct {
 				Decision, Reason   string
 				HookSpecificOutput struct{ PermissionDecision, PermissionDecisionReason string }
@@ -159,7 +219,7 @@ func (s *standInThreads) tools() {
 		said := []byte("the guard refused it")
 		if !s.hook("PreToolUse", "t", map[string]any{"tool_name": "Bash", "tool_input": map[string]any{"command": string(raw)}}) {
 			cmd := exec.Command("/bin/bash", "-c", string(raw))
-			cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+			cmd.Env, cmd.SysProcAttr = s.toolEnv(), &syscall.SysProcAttr{Setpgid: true}
 			said, _ = cmd.CombinedOutput()
 		}
 		_ = os.WriteFile(toolOut+".tmp", said, 0o600)

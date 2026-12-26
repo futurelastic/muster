@@ -134,6 +134,20 @@ func TestGoldenFiles(t *testing.T) {
 			t.Fatalf("read back %+v, %v", back, err)
 		}
 	}
+	// What only a keeper that reaps writes (muster #917). The files above, which have
+	// no "tree", are what every other keeper writes.
+	run.Exit = &Exit{Code: ptr(0)}
+	for name, tree := range map[string]string{"run-clear": treeClear, "run-lost": treeLost} {
+		run.Tree = tree
+		if err := writeRun(dir, run); err != nil {
+			t.Fatal(err)
+		}
+		b, err := os.ReadFile(runPath(dir))
+		if err != nil {
+			t.Fatal(err)
+		}
+		golden(t, name, b)
+	}
 	if err := writeRun(dir, Run{Boot: "boot-1", Run: "0011223344556677", Socket: "/s", Keeper: KeeperInfo{Pid: 42, Started: "1"}}); err != nil {
 		t.Fatal(err)
 	}

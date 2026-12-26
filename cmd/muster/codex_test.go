@@ -6,11 +6,13 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/drivers/codex"
+	"github.com/futurelastic/muster/internal/keeper"
 	"github.com/futurelastic/muster/internal/sandbox"
 )
 
@@ -73,6 +75,41 @@ func TestCodexSetting(t *testing.T) {
 	}
 	if dir, on := (*fileConfig)(nil).codexPackage(); on || dir != "" {
 		t.Error("no config file turns the runtime on")
+	}
+}
+
+// muster #917: the driver is told which files are the service's own.
+func TestCodexDriverConfig(t *testing.T) {
+	cfg := codexCfg("/package")
+	cfg.Codex.Guard = &codexGuardConfig{Program: "/guard/run"}
+	got, on := codexDriverConfig(cfg, testGetenv(map[string]string{"FLEET_CONFIG": "muster.json", "FLEET_STATE_DIR": "/state"}))
+	if !on || got.Package != "/package" || got.StateDir != "/state" || got.Guard.Program != "/guard/run" {
+		t.Errorf("the driver is given %+v, %v", got, on)
+	}
+	abs, err := filepath.Abs("muster.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if exe := sandbox.SelfLauncher(); exe == "" || !slices.Contains(got.ServiceFiles, exe) || !slices.Contains(got.ServiceFiles, abs) {
+		t.Errorf("the service's own files are %q, want %q and %q in it", got.ServiceFiles, exe, abs)
+	}
+	if _, on := codexDriverConfig(nil, testGetenv(nil)); on {
+		t.Error("no config file turns the runtime on")
+	}
+}
+
+// A link the service was started by says which build runs next, so it counts too.
+func TestServiceBinaryNamesTheLinkItWasStartedBy(t *testing.T) {
+	exe := sandbox.SelfLauncher()
+	link := filepath.Join(t.TempDir(), "muster")
+	if err := os.Symlink(exe, link); err != nil {
+		t.Skipf("no links here: %v", err)
+	}
+	was := os.Args[0]
+	t.Cleanup(func() { os.Args[0] = was })
+	os.Args[0] = link
+	if got := serviceBinary(); !slices.Contains(got, exe) || !slices.Contains(got, link) {
+		t.Errorf("the binary is %q", got)
 	}
 }
 
@@ -194,6 +231,24 @@ func TestCheckCodexSeats(t *testing.T) {
 	}
 	if strings.Contains(row.Summary+row.Detail, "example.test") {
 		t.Errorf("the row names an address: %+v", row)
+	}
+	if !strings.Contains(row.Detail, "tries again when it starts: "+a) || strings.Contains(row.Detail, "until this machine starts again") {
+		t.Errorf("a seat the service tries again: %+v", row)
+	}
+	// One whose session may have left something running waits for a reboot (muster #917).
+	if boot, err := keeper.BootID(); err == nil {
+		kept, _ := json.Marshal(map[string]any{"version": 1, "salt": "x",
+			"accounts": []any{map[string]any{"id": "acc", "address": "one@example.test"}},
+			"seats": []any{map[string]any{"id": a, "account": "acc", "state": "not-settled", "holder": "s", "tree": "kept", "boot": boot},
+				map[string]any{"id": b, "account": "acc", "state": "not-settled", "holder": "r", "tree": "kept", "boot": "another"}}})
+		if err := os.WriteFile(register, kept, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		row := checkCodexSeats(cfg, state)
+		_, after, _ := strings.Cut(row.Detail, "until this machine starts again")
+		if row.Status != statusWarn || !strings.Contains(after, a) || strings.Contains(after, b) || !strings.Contains(row.Detail, "tries again when it starts: "+b) {
+			t.Errorf("a seat kept in this boot and one of another: %+v", row)
+		}
 	}
 	if err := os.WriteFile(register, []byte("{"), 0o600); err != nil {
 		t.Fatal(err)

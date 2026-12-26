@@ -89,6 +89,7 @@ func (d *Driver) StartAccountLogin(added func(digest string)) (fleet.CredentialL
 // leaves neither.
 func (d *Driver) startAttempt(a *attempt) (*server, fleet.CredentialLogin, error) {
 	var none fleet.CredentialLogin
+	repairModes(d.stateDir)
 	dir := d.seats.seatDir(a.seat)
 	err := makeSeat(dir)
 	if err == nil {

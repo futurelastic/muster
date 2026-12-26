@@ -1054,12 +1054,17 @@ This build signs accounts in to the Codex runtime and creates and closes session
 **One open session needs one sign-in**, so sign the same account in once for each session you want
 open at a time. Each is a folder in `<FLEET_STATE_DIR>/codex/seats/`, owner-only; the service never reads
 the sign-in in it. Never copy one: two holders of a sign-in end each other. `muster doctor` rows
-`runtime.codex` and `runtime.codex.seats` report the package and the seats. A seat the second one names
-as kept back is tried again when the service starts.
+`runtime.codex` and `runtime.codex.seats` report the package and the seats. The second one names two kinds
+of seat that are kept back after their session:
+
+- one the service **tries again when it starts**: restart the service;
+- one kept back **until this machine starts again**: the session's keeper was killed, so it cannot be shown
+  that nothing of that session still runs there. Restart the machine, or remove the seat by hand as below
+  and sign the account in once more.
 
 **Removing one, by hand** (until muster #796): `codex/register.json` in the state directory says which
-folder is whose. Stop the service, sign the folder out, remove it and start the service, which then
-forgets it.
+folder is whose. Close its session, stop the service, sign the folder out, remove it and start the service,
+which then forgets it.
 
 ```sh
 seat=<FLEET_STATE_DIR>/codex/seats/<id>
@@ -1104,8 +1109,13 @@ nothing is left of it. Whether the rules are good is yours to know: the proof sa
 program runs on that session.
 
 **What a session can reach:** its working folder, what `sandbox` names, and its own seat, with the
-sign-in in it. Not another seat, the register, the journal or the guard. Closing it deletes the
-conversation.
+sign-in in it. Not another seat, the register, the journal or the guard. A create that names a folder with
+this service's configuration file or binary in it is refused, so keep both out of the folders sessions work
+in. Closing it deletes the conversation and ends everything it started.
+
+The sandbox does not keep a session from changing the **mode** of a file you own. The service puts its own
+folders right again by itself, with one exception: if it does not start because it may not open
+`FLEET_STATE_DIR`, run `chmod 700` on that folder.
 
 ### Agent Client Protocol runtimes
 

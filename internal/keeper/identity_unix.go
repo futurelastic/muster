@@ -88,6 +88,9 @@ func endGroup(pgrp int, grace time.Duration) bool {
 // killWait is how long a group is given to go after SIGKILL.
 const killWait = 3 * time.Second
 
+// treeGrace is how long what an agent left is given to stop, where the keeper reaps.
+const treeGrace = 2 * time.Second
+
 // leftBehind looks at the group of an agent whose own process is gone. It answers
 // nil when nothing is left, or when all that is left can be the agent's: every
 // member is this user's and started no earlier than the agent.
