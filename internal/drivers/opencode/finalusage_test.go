@@ -49,7 +49,7 @@ func TestFinalUsage_ACloseKeepsTheSummedFigureEvenWhenNothingReadItBefore(t *tes
 		t.Fatalf("drain = %+v, want exactly the closed session", got)
 	}
 	u := got[0].Usage
-	if u.Input != 311 || u.Output != 42 || u.CacheRead != 3013 || u.CacheWrite != 60 {
+	if *u.Input != 311 || *u.Output != 42 || *u.CacheRead != 3013 || *u.CacheWrite != 60 {
 		t.Errorf("final = %+v, want the sum over every step: 311/42/3013/60", u)
 	}
 	if u.Reasoning == nil || *u.Reasoning != 12 {
@@ -80,7 +80,7 @@ func TestFinalUsage_ACloseReadsOnceMoreSoALateRequestIsCounted(t *testing.T) {
 	ref := createOne(t, d, "/work/x", "k1")
 	f.setLastMessage(ref.ID, userMsg("u1", 1))
 	f.setLastMessage(ref.ID, asstMsg("a1", 2, 3, step(tok(10, 1, nil, 0, 0), nil)))
-	if u := readUsage(t, d, ref.ID).Usage; u == nil || u.Input != 10 {
+	if u := readUsage(t, d, ref.ID).Usage; u == nil || *u.Input != 10 {
 		t.Fatalf("the read before = %+v", u)
 	}
 
@@ -90,7 +90,7 @@ func TestFinalUsage_ACloseReadsOnceMoreSoALateRequestIsCounted(t *testing.T) {
 		t.Fatalf("Close: %v", err)
 	}
 	got := drained(t, d)
-	if len(got) != 1 || got[0].Usage.Input != 100 || got[0].Usage.Output != 10 {
+	if len(got) != 1 || *got[0].Usage.Input != 100 || *got[0].Usage.Output != 10 {
 		t.Fatalf("drain = %+v, want the late request counted: 100/10", got)
 	}
 }
@@ -113,7 +113,7 @@ func TestFinalUsage_AFailedReadFallsBackToWhatWasRemembered(t *testing.T) {
 		t.Fatalf("Close = %+v, %v; a failed usage read must not fail the close", ack, err)
 	}
 	got := drained(t, d)
-	if len(got) != 1 || got[0].Usage.Input != 10 {
+	if len(got) != 1 || *got[0].Usage.Input != 10 {
 		t.Fatalf("drain = %+v, want the remembered figure", got)
 	}
 }
@@ -148,11 +148,11 @@ func TestFinalUsage_ASessionDeletedOnTheRuntimeKeepsWhatWasRemembered(t *testing
 	f.emit("session.deleted", map[string]any{"info": map[string]any{"id": ref.ID}})
 	ev := next(t, s)
 	p := statePayload(t, ev)
-	if ev.Kind != fleet.EventSessionClosed || p.FinalUsage == nil || p.FinalUsage.Input != 10 {
+	if ev.Kind != fleet.EventSessionClosed || p.FinalUsage == nil || *p.FinalUsage.Input != 10 {
 		t.Fatalf("event = %s %+v, want session.closed carrying the figure", ev.Kind, p)
 	}
 	got := drained(t, d)
-	if len(got) != 1 || got[0].ID != ref.ID || got[0].Usage.Input != 10 {
+	if len(got) != 1 || got[0].ID != ref.ID || *got[0].Usage.Input != 10 {
 		t.Fatalf("drain = %+v", got)
 	}
 }
@@ -176,13 +176,13 @@ func TestFinalUsage_TheCloseEventCarriesTheFigure(t *testing.T) {
 	if ev.Kind != fleet.EventSessionClosed || p.FinalUsage == nil {
 		t.Fatalf("event = %s %+v, want session.closed carrying finalUsage", ev.Kind, p)
 	}
-	if u := p.FinalUsage; u.Input != 30 || u.Output != 3 || u.Provider != "p" || u.Model != "m" {
+	if u := p.FinalUsage; *u.Input != 30 || *u.Output != 3 || u.Provider != "p" || u.Model != "m" {
 		t.Errorf("event figure = %+v", u)
 	}
 	if p.State.Usage != nil {
 		t.Errorf("state.usage = %+v on a closed event; the final figure has its own key", p.State.Usage)
 	}
-	if got := drained(t, d); len(got) != 1 || got[0].Usage.Input != 30 {
+	if got := drained(t, d); len(got) != 1 || *got[0].Usage.Input != 30 {
 		t.Errorf("drain after the event = %+v; the event must not consume the figure", got)
 	}
 }
@@ -227,7 +227,7 @@ func TestFinalUsage_TheReadIsNotMadeWhenNoTimeIsLeft(t *testing.T) {
 func TestFinalUsage_TheQueueIsBoundedAndDropsTheOldest(t *testing.T) {
 	d := newTestDriver(t, newFakeServer(t))
 	for i := 0; i < maxFinals+10; i++ {
-		d.keepFinalUsage("s"+strconv.Itoa(i), fleet.ClosedUsage{Input: int64(i)})
+		d.keepFinalUsage("s"+strconv.Itoa(i), fleet.ClosedUsage{Input: new(int64(i))})
 	}
 	got := d.DrainFinalUsage()
 	if len(got) != maxFinals {

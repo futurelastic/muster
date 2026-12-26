@@ -304,7 +304,9 @@ type DriverCapabilities struct {
 	//
 	// It exists so an absent Usage is answerable: on a driver declaring this it
 	// means "not yet known", on one that does not it means "this will never
-	// arrive" — and neither is ever zero. Like every flag here it inherits
+	// arrive" — and neither is ever zero. A driver that does not declare it may
+	// still send a Usage block carrying Context and no sums (muster #891). Like
+	// every flag here it inherits
 	// `source: assumed` from an unreached peer, so a temporarily unreachable
 	// machine can never report a bare false and become permanently incapable in
 	// a caller's cache (§4.3, D3).

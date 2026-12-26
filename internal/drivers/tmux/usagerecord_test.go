@@ -47,7 +47,7 @@ func TestUsage_SumsEveryStepNotTheLast(t *testing.T) {
 	if u == nil {
 		t.Fatal("no usage")
 	}
-	if u.Input != 31 || u.Output != 305 || u.CacheRead != 3007 || u.CacheWrite != 50 {
+	if *u.Input != 31 || *u.Output != 305 || *u.CacheRead != 3007 || *u.CacheWrite != 50 {
 		t.Fatalf("cumulative = %+v, want the sum over distinct messages (31/305/3007/50)", u)
 	}
 	if u.Reasoning != nil || u.Cost != nil {
@@ -59,7 +59,7 @@ func TestUsage_SumsEveryStepNotTheLast(t *testing.T) {
 	if !u.AsOf.Equal(mustTime(tsAt(4))) {
 		t.Errorf("asOf = %v, want the newest counted entry %s", u.AsOf, tsAt(4))
 	}
-	if u.LastTurn == nil || u.LastTurn.Input != 31 || u.LastTurn.Output != 305 || !u.LastTurn.At.Equal(mustTime(tsAt(5))) {
+	if u.LastTurn == nil || *u.LastTurn.Input != 31 || *u.LastTurn.Output != 305 || !u.LastTurn.At.Equal(mustTime(tsAt(5))) {
 		t.Fatalf("lastTurn = %+v", u.LastTurn)
 	}
 }
@@ -75,10 +75,10 @@ func TestUsage_TurnFiguresAreTheSpanBetweenMarkers(t *testing.T) {
 	)
 	var r usageReader
 	u := r.read(p)
-	if u.Input != 21 || u.Output != 113 {
+	if *u.Input != 21 || *u.Output != 113 {
 		t.Fatalf("cumulative includes the running turn: %+v", u)
 	}
-	if u.LastTurn == nil || u.LastTurn.Input != 2 || u.LastTurn.Output != 4 || u.LastTurn.CacheWrite != 8 {
+	if u.LastTurn == nil || *u.LastTurn.Input != 2 || *u.LastTurn.Output != 4 || *u.LastTurn.CacheWrite != 8 {
 		t.Fatalf("lastTurn is the most recent COMPLETED turn: %+v", u.LastTurn)
 	}
 }
@@ -88,20 +88,20 @@ func TestUsage_TurnFiguresAreTheSpanBetweenMarkers(t *testing.T) {
 func TestUsage_IncrementalReadAddsOnlyTheTail(t *testing.T) {
 	p := writeTurnsRecord(t, usageEntry_(t, 1, "m1", 10, 5, 0, 0))
 	var r usageReader
-	if u := r.read(p); u == nil || u.Output != 5 {
+	if u := r.read(p); u == nil || *u.Output != 5 {
 		t.Fatalf("first read: %+v", u)
 	}
 	appendLine(t, p, usageEntry_(t, 2, "m1", 10, 40, 0, 0)) // the same message, now with its final output count
 	appendLine(t, p, usageEntry_(t, 3, "m2", 1, 1, 0, 0))
 	u := r.read(p)
-	if u.Input != 11 || u.Output != 41 {
+	if *u.Input != 11 || *u.Output != 41 {
 		t.Fatalf("after append = %+v, want input 11 output 41", u)
 	}
 	// A half-written trailing line is the runtime mid-append: not counted yet.
 	f, _ := os.OpenFile(p, os.O_APPEND|os.O_WRONLY, 0o600)
 	_, _ = f.WriteString(`{"type":"assistant","message":{"id":"m3","usage":{"input_t`)
 	f.Close()
-	if u := r.read(p); u.Input != 11 {
+	if u := r.read(p); *u.Input != 11 {
 		t.Fatalf("a partial line was counted: %+v", u)
 	}
 }
@@ -137,7 +137,7 @@ func TestUsage_TruncatedRecordStartsOver(t *testing.T) {
 	if err := os.WriteFile(p, []byte(usageEntry_(t, 3, "m9", 7, 7, 0, 0)+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if u := r.read(p); u == nil || u.Input != 7 {
+	if u := r.read(p); u == nil || *u.Input != 7 {
 		t.Fatalf("after replacement = %+v, want a fresh sum of 7", u)
 	}
 }
@@ -158,7 +158,7 @@ func TestUsage_LargeFirstReadIsBackgroundAndAbsentUntilDone(t *testing.T) {
 	deadline := 200
 	for ; deadline > 0; deadline-- {
 		if u := r.read(p); u != nil {
-			if u.Input != 3 || u.Output != 4 {
+			if *u.Input != 3 || *u.Output != 4 {
 				t.Fatalf("background sum = %+v", u)
 			}
 			return
@@ -183,7 +183,7 @@ func TestDriverState_CarriesUsageFromTheSessionsRecord(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st.Usage == nil || st.Usage.Input != 11 || st.Usage.Output != 22 || st.Usage.LastTurn == nil || st.Usage.LastTurn.CacheWrite != 44 {
+	if st.Usage == nil || *st.Usage.Input != 11 || *st.Usage.Output != 22 || st.Usage.LastTurn == nil || *st.Usage.LastTurn.CacheWrite != 44 {
 		t.Fatalf("State().Usage = %+v", st.Usage)
 	}
 	if !d.Capabilities().ReportsContext {
@@ -201,7 +201,7 @@ func TestDriverState_CarriesUsageFromTheSessionsRecord(t *testing.T) {
 	for _, s := range col.Items() {
 		if s.ID == ref.ID {
 			seen = true
-			if s.State.Usage == nil || s.State.Usage.Input != 11 {
+			if s.State.Usage == nil || *s.State.Usage.Input != 11 {
 				t.Errorf("List() usage for %s = %+v", s.ID, s.State.Usage)
 			}
 		} else if s.State.Usage != nil {
@@ -244,7 +244,7 @@ func TestUsage_ContextIsTheNewestRequestNotASum(t *testing.T) {
 	if c.Window != nil {
 		t.Errorf("window = %v: the record states no window, so it must be null", *c.Window)
 	}
-	if sum := u.Input + u.CacheRead + u.CacheWrite; c.Tokens == sum {
+	if sum := *u.Input + *u.CacheRead + *u.CacheWrite; c.Tokens == sum {
 		t.Errorf("context equals the cumulative sum %d: it must be the newest request's figure", sum)
 	}
 }
@@ -283,7 +283,7 @@ func TestUsage_ContextAbsentIsNotZero(t *testing.T) {
 	// Output-only usage is spend, but it is no context size.
 	p := writeTurnsRecord(t, usageEntry_(t, 1, "m1", 0, 9, 0, 0))
 	u := r.read(p)
-	if u == nil || u.Output != 9 {
+	if u == nil || *u.Output != 9 {
 		t.Fatalf("usage = %+v, want the output counted", u)
 	}
 	if u.Context != nil {
@@ -312,7 +312,7 @@ func TestUsage_ContextIgnoresSidechainRequests(t *testing.T) {
 	if u == nil || u.Context == nil || u.Context.Tokens != 110 || u.Context.Model != "model-x" {
 		t.Fatalf("context = %+v, want the main thread's request", u.Context)
 	}
-	if u.Input != 10+999999 {
+	if *u.Input != 10+999999 {
 		t.Errorf("the sidechain's spend must still be counted: input = %d", u.Input)
 	}
 }
@@ -349,7 +349,7 @@ func TestUsage_UnchangedRecordIsNotOpened(t *testing.T) {
 		t.Fatalf("5 reads of an unchanged record opened it %d more times, want 0", opens-1)
 	}
 	appendLine(t, p, usageEntry_(t, 2, "m2", 1, 1, 0, 0))
-	if u := r.read(p); u == nil || u.Output != 6 || opens != 2 {
+	if u := r.read(p); u == nil || *u.Output != 6 || opens != 2 {
 		t.Fatalf("after an append: usage=%+v opens=%d, want output 6 from one more open", u, opens)
 	}
 }

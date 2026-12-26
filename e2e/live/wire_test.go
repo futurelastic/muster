@@ -383,7 +383,7 @@ func TestWireSession(t *testing.T) {
 			Status:     fleet.StatusWaitingInput,
 			Confidence: fleet.ConfidenceObserved,
 			Prompt:     &fleet.SessionPrompt{Question: "Proceed?", Options: []string{"yes", "no"}},
-			Usage:      &fleet.Usage{Input: 10, Output: 20, Source: fleet.ConfidenceObserved},
+			Usage:      &fleet.Usage{Input: new(int64(10)), Output: new(int64(20)), Source: fleet.ConfidenceObserved},
 		},
 	}
 
@@ -402,7 +402,7 @@ func TestWireSession(t *testing.T) {
 	if kit.PromptText(got.State.Prompt) != "Proceed?" {
 		t.Errorf("prompt question = %q", kit.PromptText(got.State.Prompt))
 	}
-	if got.State.Usage.Input != 10 || got.State.Usage.Output != 20 {
+	if u := got.State.Usage; u.Input == nil || *u.Input != 10 || u.Output == nil || *u.Output != 20 {
 		t.Errorf("usage = %+v", got.State.Usage)
 	}
 	if got.Labels["e2e-run"] != "r1" {

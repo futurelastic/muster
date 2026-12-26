@@ -1741,6 +1741,7 @@ directory when it closes:
 "credential":"subscription","provider":"…","model":"…","source":"observed","asOf":"…"}`.
 The figures are the **sum over every request**, never the last one's; `reasoning` and
 `cost` are present only when the runtime reports them, and nothing is priced here.
+Each of the four sums is absent when the runtime did not report it, never zero (#891).
 `provider` and `model` are those of the newest request that reported usage — a session
 that changed model part-way has earlier spend on others, and the figures are not split
 by model. `asOf` is the moment of the runtime's own newest entry counted, not the time
@@ -4431,7 +4432,9 @@ separate event. `reasoning` (a runtime's separately reported tokens, additional 
 `output`) and `cost` (what the runtime itself reported) are present only when the
 runtime reports them; nothing is priced by this service. **Absent means not yet
 known, never zero**: `reportsUsage` in `/v1/runtimes` says whether it can ever
-arrive (an unreached peer reports it `assumed`). `credential` (muster #458) is which of
+arrive (an unreached peer reports it `assumed`). That holds for each of `input`,
+`output`, `cacheRead` and `cacheWrite` too (#891): a runtime that knows only the
+context size sends `context` with no sums, and an absent sum is not nothing spent. `credential` (muster #458) is which of
 the provider's two accounts the figures were spent on, `"subscription"` (a sign-in whose
 plan every session on it shares) or `"api-key"` (billed per token): the one the service
 gave the session at its start, by the operator's rule or the documented default, so a

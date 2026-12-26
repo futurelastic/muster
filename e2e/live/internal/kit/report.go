@@ -463,8 +463,8 @@ func writeUsage(b *strings.Builder, san func(string) string, sessions []SessionR
 			if s.Usage.Cost != nil {
 				cost = fmt.Sprintf("%.4f", *s.Usage.Cost)
 			}
-			fmt.Fprintf(b, "- %s %s/%s: input=%d output=%d cost=%s\n",
-				san(s.ID), san(s.Machine), s.Runtime, s.Usage.Input, s.Usage.Output, cost)
+			fmt.Fprintf(b, "- %s %s/%s: input=%s output=%s cost=%s\n",
+				san(s.ID), san(s.Machine), s.Runtime, FormatSum(s.Usage.Input), FormatSum(s.Usage.Output), cost)
 		}
 	}
 	if known == 0 {

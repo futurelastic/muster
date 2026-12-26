@@ -23,11 +23,11 @@ func TestSanitizerRenamesMachinesAndSecrets(t *testing.T) {
 }
 
 func TestSubUsageUnknownIsNil(t *testing.T) {
-	if SubUsage(Usage{}, Usage{Input: 5}) != nil {
+	if SubUsage(Usage{}, Usage{Input: new(int64(5))}) != nil {
 		t.Fatal("an unknown reading should give a nil delta, not zero")
 	}
-	d := SubUsage(Usage{Input: 3, Output: 2}, Usage{Input: 10, Output: 4})
-	if d == nil || d.Input != 7 || d.Output != 2 {
+	d := SubUsage(Usage{Input: new(int64(3)), Output: new(int64(2))}, Usage{Input: new(int64(10)), Output: new(int64(4))})
+	if d == nil || *d.Input != 7 || *d.Output != 2 || d.CacheRead != nil {
 		t.Fatalf("delta = %+v", d)
 	}
 }

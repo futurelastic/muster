@@ -650,10 +650,10 @@ ResidentMemory {
 }
 
 Usage {
-  input      : integer      // tokens read that were not served from a cache
-  output     : integer      // tokens written, as the runtime counts them
-  cacheRead  : integer      // tokens served from the runtime's prompt cache
-  cacheWrite : integer      // tokens written into the runtime's prompt cache
+  input?     : integer      // tokens read that were not served from a cache
+  output?    : integer      // tokens written, as the runtime counts them
+  cacheRead? : integer      // tokens served from the runtime's prompt cache
+  cacheWrite?: integer      // tokens written into the runtime's prompt cache; absent, for any of the four sums = not reported, never zero (#891)
   reasoning? : integer      // reasoning tokens the runtime reports APART from `output`, additional to it; absent = it does not split them out
   cost?      : number       // what the runtime itself reports the requests cost; absent = it reports none — never priced here
   credential?: "subscription" | "api-key"  // which of the openai provider's two accounts the session was put on (#458), named while its newest request ran on that provider; absent = the service chose none or the request was elsewhere. The set is open on read
@@ -672,10 +672,10 @@ ContextSize {
 
 TurnUsage {
   at         : Timestamp    // when the runtime recorded the turn as finished
-  input      : integer
-  output     : integer
-  cacheRead  : integer
-  cacheWrite : integer
+  input?     : integer
+  output?    : integer
+  cacheRead? : integer
+  cacheWrite?: integer
   reasoning? : integer
   cost?      : number
 }
@@ -883,7 +883,10 @@ Stall {
 > declaring `reportsUsage` (§4.3) that has read nothing yet leaves the block off —
 > a record not found, no entry yet carrying usage, a large record still being
 > read in the background. Zero is a finding: the runtime reported, and nothing was
-> spent. `reasoning` and `cost` are absent when the runtime does not report that
+> spent. **A sum may be absent (#891):** a runtime that knows only the size of
+> the context sends `context` with none of `input`, `output`, `cacheRead` and
+> `cacheWrite`, and a consumer never reads an absent sum as nothing spent. The
+> same holds in `lastTurn` and in a closed session's figures. `reasoning` and `cost` are absent when the runtime does not report that
 > figure and present — zero included — when it does. **`cost` is never computed
 > from a price table**: a driver that would have to guess leaves it off, and a
 > runtime that reports tokens only (the tmux driver's record carries no cost)
@@ -2985,7 +2988,7 @@ DriverCapabilities {
   createPermissionModes?: string[] // the `permissionMode` values a create accepts on this driver (§2.1), a subset of default|acceptEdits|plan|auto|bypass|dontAsk; absent = the driver did not say (an older peer, or one not reached), which is unknown, never "none"
   observesPermissionMode: boolean // can report `permissionMode` (§2.3); absent state is answerable only against this. A driver may report it from a posture it configured itself (the local opencode driver reports `bypass`, muster #283, or `auto`, muster #656) and leave it absent for a session it set nothing on; and a driver may honour `permissionMode: "bypass"` for a caller holding `send`, with or without a `sandbox` (§2.1, muster #655), refusing `unsupported` only where it cannot enforce a named sandbox or a mode that cannot confine one session
   observesStall   : boolean   // judges a `working` session stalled (`stalled`, §2.3, muster #391) and answers a send to one `stalled` (§2.4); absent stalled is answerable only against this: true = "not judged stalled" (not "healthy"), false = this driver never looks
-  reportsUsage    : boolean   // can read `usage` (§2.3, muster #285) from its runtime; absent usage is answerable only against this: true = "not yet known", false = never
+  reportsUsage    : boolean   // can read `usage` (§2.3, muster #285) from its runtime; absent usage is answerable only against this: true = "not yet known", false = the sums never arrive (a `usage` block may still carry `context`, #891)
   reportsContext  : boolean   // can read `usage.context` (§2.3, muster #313), the size of the context the newest request carried, from its runtime; separate from `reportsUsage` because a runtime can report summed spend without per-request figures; absent context is answerable only against this: true = "not yet known", false = never
   reportsMemory   : boolean   // can read `memory` (§2.3, muster #535), the resident memory of the session's runtime processes, where the platform lets it be measured (Linux); absent memory is answerable only against this: true = no process of the session's own to measure (parked, dead, shared mode) or not measured yet, false = never (a non-Linux host, or a driver that does not measure)
   reportsAgent    : boolean   // can read `agent` (§2.1/§2.12, muster #301) for any live session it lists, not only one it created; absent agent is answerable only against this: true = the runtime was started without one, false = never reported (and an `agent` list filter matches nothing)
@@ -3527,8 +3530,8 @@ agent's own `initialize` answer can only lower that:
   passed over the protocol, since an agent need not replay.
 - `reportsContext` true where the agent reports context size; `reportsUsage` false unless the
   profile names a source that counts every request, because the figures are sums (§2.3). With
-  `reportsUsage` false, `usage` carries `context` and omits the sums, which the build has to
-  make optional on the wire.
+  `reportsUsage` false, `usage` carries `context` and omits the sums, which are optional on
+  the wire (#891).
 - `sandbox` as for any runtime: only where the agent was measured to start under the policy.
 
 A send while a turn is in flight or a permission is pending is held and released by the service

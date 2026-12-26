@@ -841,7 +841,8 @@ was known — plus:
 - `usage` (#485) — what the session had spent when it ended, as its runtime
   reported it: `input`, `output`, `cacheRead`, `cacheWrite`, `reasoning` and `cost`
   when the runtime reports them, `credential`, the `provider` and `model` of the
-  newest request, `source` and `asOf`. The same sum over every request that
+  newest request, `source` and `asOf`. An absent sum is not reported, never zero
+  (#891). The same sum over every request that
   `usage` on a live session carries, read once more at the end and kept, because
   the runtime's own record goes with the session's directory. Its start and end
   are the record's `startedAt` and `closedAt`. Absent means no figure was read,
@@ -3304,7 +3305,11 @@ guess. It is what lets a client press `BTab` until it sees the mode it wants
 
 **`usage`** (#285, #313) — what the session has spent, as its runtime reports it.
 The figures at its top level are the **sum over every request**, and `lastTurn` is
-the same figures for the most recent completed turn. **`usage.context`** is the
+the same figures for the most recent completed turn. `input`, `output`,
+`cacheRead` and `cacheWrite` are each **absent when the runtime does not report
+it, never zero** (#891), here, in `lastTurn`, in a closed session's `usage` and in
+`finalUsage`: a runtime that knows only the context size sends `context` with no
+sums, so do not read an absent sum as nothing spent. **`usage.context`** is the
 one figure that is not a sum: the size of the context the *newest single request*
 carried — its input, cache-read and cache-write tokens. A turn of twenty requests
 sums to roughly twenty times that, so a client drawing "how full is this session"

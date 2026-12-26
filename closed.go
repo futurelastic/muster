@@ -135,10 +135,10 @@ func (c ClosedSession) MarshalJSON() ([]byte, error) {
 // newest request ran, so a consumer attributing the whole figure to one model
 // knows it is attributing to the last one.
 type ClosedUsage struct {
-	Input      int64    `json:"input"`
-	Output     int64    `json:"output"`
-	CacheRead  int64    `json:"cacheRead"`
-	CacheWrite int64    `json:"cacheWrite"`
+	Input      *int64   `json:"input,omitempty"`
+	Output     *int64   `json:"output,omitempty"`
+	CacheRead  *int64   `json:"cacheRead,omitempty"`
+	CacheWrite *int64   `json:"cacheWrite,omitempty"`
 	Reasoning  *int64   `json:"reasoning,omitempty"`
 	Cost       *float64 `json:"cost,omitempty"`
 

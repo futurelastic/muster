@@ -871,8 +871,8 @@ func (st *crossState) x7(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if u.Input == 0 && u.Output == 0 {
-		return fmt.Errorf("runtime reports usage but the reading is zero (input=%d output=%d)", u.Input, u.Output)
+	if !counted(u) {
+		return fmt.Errorf("runtime reports usage but the reading is zero (input=%s output=%s)", kit.FormatSum(u.Input), kit.FormatSum(u.Output))
 	}
 	return nil
 }
@@ -1119,6 +1119,12 @@ func (st *crossState) awaitAgent(ctx context.Context, machine kit.MachineID, id 
 	}
 }
 
+// counted reports whether a reading shows input or output tokens spent. A sum
+// that was not reported shows none.
+func counted(u kit.Usage) bool {
+	return (u.Input != nil && *u.Input > 0) || (u.Output != nil && *u.Output > 0)
+}
+
 // awaitUsage polls the session until its usage reads non-zero, or the reply
 // budget passes. A zero reading at the deadline is returned as-is, so X7 fails
 // with the reading rather than a timeout.
@@ -1129,7 +1135,7 @@ func (st *crossState) awaitUsage(ctx context.Context, machine kit.MachineID, id 
 		sess, err := st.api.Get(ctx, machine, id)
 		if err == nil {
 			last = sess.State.Usage
-			if last.Input > 0 || last.Output > 0 {
+			if counted(last) {
 				return last, nil
 			}
 		} else if _, ok := kit.Skipped(err); ok {
