@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1400" height="1760" viewBox="0 0 1400 1760" role="img" aria-labelledby="t d" font-family="-apple-system, BlinkMacSystemFont, SF Pro Display, Hiragino Kaku Gothic ProN, Noto Sans JP, Segoe UI, Helvetica Neue, Arial, sans-serif">
 <title id="t">muster architecture: who calls it, its parts, its three drivers, and the path of one message</title>
-<desc id="d">Clients, a session acting as itself and a peer muster call one muster service per machine. Its front door is the HTTP API /v1 with authentication, grants and audit. The core holds input, the event hub, sessions, relaunch and closer, and a driver registry. Three drivers share one interface: the terminal driver runs its own tmux server with one pane per session and an agent CLI; the subprocess driver runs one agent server per session; the remote driver talks to a peer muster, the same service on another machine. State, configuration and provider sign-in stay on the machine. One message: a client posts input, it is authenticated and audited, input takes it or holds it, the driver delivers it, the agent runs a turn, the driver observes the change, the event hub stamps a cursor, and the client hears it on the event stream.</desc>
+<desc id="d">Clients, a session acting as itself and a peer muster call one muster service per machine. Its front door is the HTTP API /v1 with authentication, grants and audit. The core holds input, the event hub, sessions, relaunch and closer, and a driver registry. Three drivers share one interface: the terminal driver runs its own tmux server with one pane per session, running Claude Code; the subprocess driver runs one opencode server per session; drivers for Codex and DeepSeek Harness are work in progress (WIP), and any agent engine can plug in as a driver; the remote driver talks to a peer muster, the same service on another machine. State, configuration and provider sign-in stay on the machine. One message: a client posts input, it is authenticated and audited, input takes it or holds it, the driver delivers it, the agent runs a turn, the driver observes the change, the event hub stamps a cursor, and the client hears it on the event stream.</desc>
 <defs><marker id="a" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto"><path d="M0 0 L10 5 L0 10 z" fill="#766A55"/></marker><marker id="out" markerUnits="userSpaceOnUse" markerWidth="17" markerHeight="17" refX="15" refY="8.5" orient="auto"><path d="M0 0 L17 8.5 L0 17 z" fill="#6E5218"/></marker><marker id="back" markerUnits="userSpaceOnUse" markerWidth="17" markerHeight="17" refX="15" refY="8.5" orient="auto"><path d="M0 0 L17 8.5 L0 17 z" fill="#1E3050"/></marker></defs>
 <rect x="1" y="1" width="1398" height="1758" rx="24" fill="#FFFFFF" stroke="#ECE9E2" stroke-width="2"/>
 <text x="50" y="40" font-size="17" fill="#5C5140" font-weight="700" letter-spacing="1.6">CALLERS</text>
@@ -63,7 +63,7 @@
 <text x="1195" y="491" font-size="18.5" fill="#5C5140" text-anchor="middle" data-box="1040 396 310 122">automatic close</text>
 <rect x="50" y="556" width="1300" height="66" rx="12" fill="#F3F1EC" stroke="#6E5218" stroke-width="2"/>
 <text x="720" y="597" font-size="23" fill="#0E0B05" font-weight="700" text-anchor="end" data-box="50 556 1300 66">Driver registry</text>
-<text x="736" y="597" font-size="19" fill="#5C5140" data-box="50 556 1300 66">one interface · by runtime and by machine</text>
+<text x="736" y="597" font-size="19" fill="#5C5140" data-box="50 556 1300 66">one interface · any agent engine plugs in here as a driver</text>
 <rect x="50" y="662" width="406" height="96" rx="12" fill="#FFFFFF" stroke="#766A55" stroke-width="2"/>
 <text x="253" y="705" font-size="23" fill="#0E0B05" font-weight="700" text-anchor="middle" data-box="50 662 406 96">Terminal driver</text>
 <text x="253" y="732" font-size="18.5" fill="#5C5140" text-anchor="middle" data-box="50 662 406 96">reads the screen, types into it</text>
@@ -79,14 +79,20 @@
 <rect x="86" y="1026" width="334" height="30" rx="6" fill="#F3F1EC" stroke="#D5D2CB" stroke-width="1.5"/>
 <rect x="76" y="1017" width="354" height="30" rx="6" fill="#F3F1EC" stroke="#D5D2CB" stroke-width="1.5"/>
 <rect x="66" y="980" width="374" height="58" rx="8" fill="#F3F1EC" stroke="#6E5218" stroke-width="2"/>
-<text x="275" y="1016" font-size="21" fill="#0E0B05" font-weight="700" text-anchor="middle" data-box="66 980 374 58">agent CLI</text>
+<text x="275" y="1016" font-size="21" fill="#0E0B05" font-weight="700" text-anchor="middle" data-box="66 980 374 58">Claude Code</text>
 <rect x="50" y="1084" width="406" height="36" rx="8" fill="#FFFFFF" stroke="#D5D2CB" stroke-width="1.5" stroke-dasharray="6 5"/>
 <text x="253" y="1108" font-size="18.5" fill="#5C5140" text-anchor="middle" data-box="50 1084 406 36">Delivery module · optional program</text>
 <rect x="513" y="942" width="340" height="108" rx="12" fill="#FFFFFF" stroke="#D5D2CB" stroke-width="1.5"/>
 <rect x="505" y="933" width="340" height="108" rx="12" fill="#FFFFFF" stroke="#D5D2CB" stroke-width="1.5"/>
 <rect x="497" y="924" width="340" height="108" rx="12" fill="#FFFFFF" stroke="#D5D2CB" stroke-width="1.5"/>
-<text x="667" y="973" font-size="23" fill="#0E0B05" font-weight="700" text-anchor="middle" data-box="497 924 340 108">Agent server</text>
+<text x="667" y="973" font-size="23" fill="#0E0B05" font-weight="700" text-anchor="middle" data-box="497 924 340 108">opencode server</text>
 <text x="667" y="1000" font-size="18.5" fill="#5C5140" text-anchor="middle" data-box="497 924 340 108">one subprocess per session</text>
+<rect x="497" y="1070" width="124" height="72" rx="10" fill="#FFFFFF" stroke="#6E5218" stroke-width="1.8" stroke-dasharray="6 5"/>
+<text x="559" y="1101" font-size="18.5" fill="#0E0B05" font-weight="700" text-anchor="middle" data-box="497 1070 124 72">Codex</text>
+<text x="559" y="1126" font-size="17" fill="#5C5140" text-anchor="middle" data-box="497 1070 124 72">WIP</text>
+<rect x="633" y="1070" width="204" height="72" rx="10" fill="#FFFFFF" stroke="#6E5218" stroke-width="1.8" stroke-dasharray="6 5"/>
+<text x="735" y="1101" font-size="18.5" fill="#0E0B05" font-weight="700" text-anchor="middle" data-box="633 1070 204 72">DeepSeek Harness</text>
+<text x="735" y="1126" font-size="17" fill="#5C5140" text-anchor="middle" data-box="633 1070 204 72">WIP</text>
 <rect x="952" y="912" width="398" height="414" rx="16" fill="#F3F1EC" stroke="#6E5218" stroke-width="2"/>
 <text x="972" y="946" font-size="23" fill="#0E0B05" font-weight="700" data-box="952 912 398 414">Peer muster</text>
 <text x="972" y="972" font-size="18.5" fill="#5C5140" data-box="952 912 398 414">the same service, on its own machine</text>
