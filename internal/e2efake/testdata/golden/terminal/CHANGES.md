@@ -6,7 +6,7 @@ new reason, or `TestGoldenReasons` fails.
 echo_once.json abc5b0234128f0bef6ad79bd19c707c0527a757a28f97c9c96765fa813361455 muster #738: the user entry names its sender; the test token has no kind, so it reads unknown with the machine the call entered at
 echo_none.json db7d687253f9001a35c57c6aaf3ca3f5a05dc41c58e964e40e04cdbe0e45494a first recording: the engine never wrote the sent message, so the record has no user entry (expected failure)
 echo_late.json d0f9ef6a92a7f220da68813afa60caaf6f9a7c8e57cb784a51ffe43b339cd039 muster #738: the user entry reads unknown with no machine: the line was written after the send had finished, so no send is tied to it (expected failure)
-echo_twice.json c52c49d1f7ef3ca98cb7285f5f7a7ae9613bc31ce26f1c0d16babad1fc6a2184 muster #738: both copies read unknown with no machine: two lines fit one send, so it is tied to neither (expected failure)
+echo_twice.json 8858e883ffcaaf4a98fffdf502e17c8a7b3e3be85c2f9476e295de242b889d14 muster #851: one uuid is one message, so the repeated row reads once; the send's proof still sees two lines, so the entry reads unknown with no machine
 send_idle.json abc5b0234128f0bef6ad79bd19c707c0527a757a28f97c9c96765fa813361455 muster #738: the user entry names its sender; the test token has no kind, so it reads unknown with the machine the call entered at
 second_send.json 911ac8f1571d4fdde3b4a76ff8b41ac21078826fce75ee079a13ce0e99ae3ba1 muster #738: both user entries name their sender; the test token has no kind, so they read unknown with the machine the call entered at
 send_after_error.json 101d26a95ba90da5e50d6e1c1a38d261d9569ecb352ffc9d071cceebe14934b4 muster #738: both user entries name their sender; the test token has no kind, so they read unknown with the machine the call entered at

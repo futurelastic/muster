@@ -334,6 +334,10 @@ type recItem struct {
 	lineEnd   int64
 	idx       int
 
+	// id is the line's own uuid, or "" when the line carries none (muster #851).
+	// Together with idx it names one entry of one row across repeated rows.
+	id string
+
 	// call: a tool call, folded into by a later result of the same scan
 	call bool
 
@@ -393,6 +397,9 @@ func scanRecordSource(f *os.File, sc recScope, from int64, skip int, to int64, m
 	visible := 0
 	open := map[string]int{}
 	first := true
+	// seen names the entries of rows with a uuid already met in this scan: an
+	// index in out.items, or -1 for an entry the cursor already sent (muster #851).
+	seen := map[string]int{}
 	// prior is the time of the nearest earlier line that has one, for a message
 	// absorbed mid-turn (see timeBefore). It is looked for before the scan's first
 	// line only when such a message is met before any line of the scan gave one.
@@ -435,10 +442,36 @@ func scanRecordSource(f *os.File, sc recScope, from int64, skip int, to int64, m
 				if ent.sentAt {
 					ent.msg.At = ts
 				}
+				key := ""
+				if ent.id != "" {
+					key = recItemIDKey(ent.id, i)
+				}
 				if first && i < skip {
+					if key != "" {
+						seen[key] = -1 // its first copy is before this scan: a repeat is not shown
+					}
 					continue
 				}
-				it := recItem{sortAt: ts, lineStart: lineStart, lineEnd: pos, idx: i}
+				if key != "" {
+					if j, dup := seen[key]; dup {
+						if j < 0 {
+							continue // already sent before this scan
+						}
+						// One uuid is one message (muster #851): in the place of the first
+						// copy, with the content of the last copy. Only a message takes
+						// another message's content: a call or a result keeps its own.
+						old := out.items[j]
+						if ent.kind == recMessage && !old.call && !old.hidden && !old.orphan {
+							old.msg = ent.msg
+							if old.msg.Kind != "" {
+								old.msg.Parent = sc.parent
+							}
+							out.items[j] = old
+						}
+						continue
+					}
+				}
+				it := recItem{sortAt: ts, lineStart: lineStart, lineEnd: pos, idx: i, id: ent.id}
 				switch ent.kind {
 				case recMessage:
 					it.msg = ent.msg
@@ -462,6 +495,9 @@ func scanRecordSource(f *os.File, sc recScope, from int64, skip int, to int64, m
 				if it.msg.Kind != "" {
 					it.msg.Parent = sc.parent
 				}
+				if key != "" {
+					seen[key] = len(out.items)
+				}
 				out.items = append(out.items, it)
 			}
 		}
@@ -470,6 +506,144 @@ func scanRecordSource(f *os.File, sc recScope, from int64, skip int, to int64, m
 			return out, nil
 		}
 	}
+}
+
+// recItemIDKey names one entry of one transcript row by the row's uuid and the
+// entry's place in it (muster #851).
+func recItemIDKey(id string, idx int) string {
+	return id + "\x00" + strconv.Itoa(idx)
+}
+
+// recordIDLookback bounds how far before a scan's start the plain reader looks
+// for an earlier copy of a row's uuid (muster #851). The conversation's index
+// answers the question for its file without reading it back; a sub-task file,
+// or a read with no index, uses this fixed 64 KiB window. That holds many
+// ordinary transcript rows — enough for a row the runtime wrote twice close
+// together — and keeps the lookback a constant cost instead of widening up to
+// turnsTailMax (32 MiB) for every new uuid. A first copy further apart than this
+// is served again when no index covers the file.
+const recordIDLookback = 64 << 10
+
+// idLookback reports which of ids appear on a line before `before` (muster
+// #851). nil means the bounded plain lookback.
+type idLookback func(f *os.File, before int64, ids []string) (map[string]bool, error)
+
+// indexedLookback prefers the conversation index's remembered ids and falls back
+// to lineIDsBefore's fixed window when the index does not cover this file or
+// place (muster #851).
+func indexedLookback(ix *recIndexStore, session, path string, lineID func([]byte) string) idLookback {
+	return func(f *os.File, before int64, ids []string) (map[string]bool, error) {
+		if ix != nil && session != "" {
+			if prior, ok := ix.idsBefore(session, path, before, ids); ok {
+				return prior, nil
+			}
+		}
+		return lineIDsBefore(f, before, ids, lineID)
+	}
+}
+
+// lineIDsBefore reports which of ids appear as a line's own id on a line before
+// `before` that lineID reads as one of the wanted lines (muster #851). It reads
+// at most recordIDLookback bytes backward from `before`, whole lines only, and
+// decodes only lines that mention one of the ids.
+func lineIDsBefore(f *os.File, before int64, ids []string, lineID func([]byte) string) (map[string]bool, error) {
+	found := map[string]bool{}
+	if before <= 0 || len(ids) == 0 {
+		return found, nil
+	}
+	want := make(map[string]bool, len(ids))
+	raw := make([][]byte, len(ids))
+	for i, id := range ids {
+		want[id] = true
+		raw[i] = []byte(id)
+	}
+	ws := before - recordIDLookback
+	if ws < 0 {
+		ws = 0
+	}
+	ws, err := alignToLine(f, ws)
+	if err != nil {
+		return nil, err
+	}
+	if ws >= before {
+		return found, nil
+	}
+	r := bufio.NewReaderSize(io.NewSectionReader(f, ws, before-ws), 64<<10)
+	for {
+		line, _, complete, rerr := readBoundedLine(r, recordEntryLineLimit)
+		if !complete {
+			if rerr != nil && !errors.Is(rerr, io.EOF) {
+				return nil, rerr
+			}
+			return found, nil
+		}
+		if line == nil || !containsAnyID(line, raw) {
+			continue
+		}
+		if id := lineID(line); want[id] {
+			found[id] = true
+			if len(found) == len(want) {
+				return found, nil
+			}
+		}
+	}
+}
+
+// envelopeID reads a line's uuid without classifying the line.
+func envelopeID(line []byte) string {
+	var l struct {
+		UUID json.RawMessage `json:"uuid"`
+	}
+	if json.Unmarshal(line, &l) != nil {
+		return ""
+	}
+	return rawString(l.UUID)
+}
+
+// dropPriorIDs removes from a scan the items of a row whose own uuid already
+// occurs before the scan window (muster #851). One uuid is one message, placed at
+// its first copy, so a later copy inside a window that begins after the first
+// belongs to the page that holds the first copy — or, on a forward cursor read,
+// was sent already and is not served again. A result folded into a dropped call
+// is not dropped with it: its own uuid did not occur before, so it stands as an
+// orphan and resolveOrphans completes it from the call's first copy.
+func dropPriorIDs(f *os.File, s recScan, lookup idLookback) (recScan, error) {
+	if s.from <= 0 || len(s.items) == 0 {
+		return s, nil
+	}
+	var ids []string
+	seen := map[string]bool{}
+	for _, it := range s.items {
+		if it.id != "" && !seen[it.id] {
+			seen[it.id] = true
+			ids = append(ids, it.id)
+		}
+	}
+	if len(ids) == 0 {
+		return s, nil
+	}
+	if lookup == nil {
+		lookup = func(f *os.File, before int64, ids []string) (map[string]bool, error) {
+			return lineIDsBefore(f, before, ids, envelopeID)
+		}
+	}
+	prior, err := lookup(f, s.from, ids)
+	if err != nil {
+		return recScan{}, err
+	}
+	if len(prior) == 0 {
+		return s, nil
+	}
+	drop := map[int]bool{}
+	for i, it := range s.items {
+		if it.id != "" && prior[it.id] {
+			drop[i] = true
+		}
+	}
+	if len(drop) == 0 {
+		return s, nil
+	}
+	return dropItems(s, drop), nil
 }
 
 // timeBefore is the time of the nearest line before `before` (a line start) that
@@ -535,7 +709,7 @@ func lastLineTime(f *os.File, sc recScope, from, to int64) time.Time {
 
 // tailScan reads the most recent part of one file: a window back from the end,
 // widened until it holds enough or reaches the start or the ceiling.
-func tailScan(f *os.File, size int64, sc recScope, limit int) (recScan, error) {
+func tailScan(f *os.File, size int64, sc recScope, limit int, lookup idLookback) (recScan, error) {
 	window := turnsTailStart
 	for {
 		start := size - window
@@ -548,6 +722,9 @@ func tailScan(f *os.File, size int64, sc recScope, limit int) (recScan, error) {
 		}
 		out, err := scanRecordSource(f, sc, start, 0, size, 0)
 		if err != nil {
+			return recScan{}, err
+		}
+		if out, err = dropPriorIDs(f, out, lookup); err != nil {
 			return recScan{}, err
 		}
 		if out.visible() >= limit || start == 0 || window >= turnsTailMax {
@@ -567,10 +744,14 @@ func tailScan(f *os.File, size int64, sc recScope, limit int) (recScan, error) {
 // authority), it widens the plain way. Over-inclusion is harmless: selectTail
 // keeps only the last `limit`.
 func scanTail(rd *recRead, limit int, session string, ix *recIndexStore) (recScan, error) {
+	lookup := indexedLookback(ix, session, rd.src.path, envelopeID)
 	if ix != nil && rd.src.id == "" && session != "" {
 		if start, ok := ix.tailStart(session, rd.src.path, rd.f, rd.size, limit); ok {
 			out, err := scanRecordSource(rd.f, rd.sc, start, 0, rd.size, 0)
 			if err != nil {
+				return recScan{}, err
+			}
+			if out, err = dropPriorIDs(rd.f, out, lookup); err != nil {
 				return recScan{}, err
 			}
 			if out.visible() >= limit || start == 0 {
@@ -578,7 +759,7 @@ func scanTail(rd *recRead, limit int, session string, ix *recIndexStore) (recSca
 			}
 		}
 	}
-	return tailScan(rd.f, rd.size, rd.sc, limit)
+	return tailScan(rd.f, rd.size, rd.sc, limit, lookup)
 }
 
 // resolveOrphans finds the call of each orphan result in the file before it and
@@ -790,6 +971,15 @@ func readRecordAtIdx(path, since string, limit int, now time.Time, session strin
 		}
 	}
 
+	if since != "" && ix != nil && session != "" {
+		// A cursor read keeps the index's remembered ids current: the refresh
+		// reads the head fingerprint and only the bytes appended, and lets
+		// dropPriorIDs answer from ids instead of reading the file back (muster
+		// #851).
+		ix.refresh(session, path, f, end)
+	}
+	mainLookup := indexedLookback(ix, session, path, envelopeID)
+
 	reads := []*recRead{{src: recSource{path: path}, f: f, size: end}}
 	reads[0].sc = reads[0].src.scope(conv)
 	ls.read()
@@ -861,12 +1051,12 @@ func readRecordAtIdx(path, since string, limit int, now time.Time, session strin
 				// (muster #651).
 				scan, err = scanTail(rd, limit, session, ix)
 			} else {
-				scan, err = tailScan(rd.f, rd.size, rd.sc, limit)
+				scan, err = tailScan(rd.f, rd.size, rd.sc, limit, nil)
 			}
 		case ri == 0:
-			scan, err = forwardScan(rd, cur.main, limit)
+			scan, err = forwardScan(rd, cur.main, limit, mainLookup)
 		default:
-			scan, err = forwardScan(rd, startPos[rd.src.id], limit)
+			scan, err = forwardScan(rd, startPos[rd.src.id], limit, nil)
 		}
 		if err != nil {
 			return fleet.RecordPage{}, err
@@ -1021,12 +1211,16 @@ func foldPage(reads []*recRead, scans []recScan, order []itemRef) ([]fleet.Recor
 
 // forwardScan reads one source from a cursor position: up to scanMax bytes, and
 // until it holds a page's worth.
-func forwardScan(rd *recRead, pos recPos, limit int) (recScan, error) {
+func forwardScan(rd *recRead, pos recPos, limit int, lookup idLookback) (recScan, error) {
 	to := rd.size
 	if rd.size-pos.off > turnsScanMax {
 		to = pos.off + turnsScanMax
 	}
-	return scanRecordSource(rd.f, rd.sc, pos.off, pos.k, to, limit)
+	scan, err := scanRecordSource(rd.f, rd.sc, pos.off, pos.k, to, limit)
+	if err != nil {
+		return recScan{}, err
+	}
+	return dropPriorIDs(rd.f, scan, lookup)
 }
 
 // subTaskStart says whether a sub-task file is read in this read, and from where.

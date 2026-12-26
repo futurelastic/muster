@@ -1,10 +1,13 @@
 package tmux
 
 import (
+	"bufio"
 	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -535,5 +538,162 @@ func TestRecordIndex_OlderSizeLookupIsFast(t *testing.T) {
 	plain := recs(fleet.RecordPage{Messages: tailPageAt(t, p, f, sc, "", nil, older, limit)})
 	if idx != plain {
 		t.Fatalf("the older-size page through the index differs from the plain reader's at that size")
+	}
+}
+
+// procRchar is the bytes this process has read through read syscalls (Linux),
+// used by the cost tests below to count what a poll reads.
+func procRchar(t *testing.T) int64 {
+	t.Helper()
+	if runtime.GOOS != "linux" {
+		t.Skip("needs /proc/self/io")
+	}
+	raw, err := os.ReadFile("/proc/self/io")
+	if err != nil {
+		t.Skipf("/proc/self/io unavailable: %v", err)
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		if v, ok := strings.CutPrefix(line, "rchar:"); ok {
+			n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+			if err != nil {
+				t.Fatalf("parse rchar: %v", err)
+			}
+			return n
+		}
+	}
+	t.Fatal("/proc/self/io has no rchar")
+	return 0
+}
+
+// uuidLine is one synthetic transcript row under its own uuid, for the cost
+// tests below (muster #851).
+func uuidLine(i int, assistant bool) string {
+	ts := time.Date(2026, 10, 4, 10, 0, 0, 0, time.UTC).Add(time.Duration(i) * time.Second).Format("2006-01-02T15:04:05.000Z")
+	if assistant {
+		return fmt.Sprintf(`{"type":"assistant","uuid":"u-%08d","timestamp":%q,"isSidechain":false,"message":{"role":"assistant","model":"model-x","content":[{"type":"text","text":"reply %d %s"}]}}`,
+			i, ts, i, strings.Repeat("x", 100))
+	}
+	return fmt.Sprintf(`{"type":"user","uuid":"u-%08d","timestamp":%q,"message":{"role":"user","content":"message %d %s"}}`,
+		i, ts, i, strings.Repeat("x", 100))
+}
+
+// writeUUIDRecord writes n rows under unique uuids and returns the path.
+func writeUUIDRecord(t *testing.T, n int, assistant bool) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "conv-1.jsonl")
+	f, err := os.Create(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := bufio.NewWriterSize(f, 1<<20)
+	for i := 0; i < n; i++ {
+		if _, err := w.WriteString(uuidLine(i, assistant) + "\n"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// appendUUIDLine appends one more synthetic row to a file written by
+// writeUUIDRecord.
+func appendUUIDLine(t *testing.T, p string, i int, assistant bool) {
+	t.Helper()
+	appendLines(t, p, uuidLine(i, assistant))
+}
+
+// A `since` poll that returns one new row at the end of a large record reads
+// only what is new and the fixed head fingerprint, not the file behind the
+// cursor (muster #851).
+func TestRecordIndex_SincePollReadsOnlyTheNewRow(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds a large fixture")
+	}
+	p := writeUUIDRecord(t, 40000, false)
+	now := time.Date(2026, 10, 6, 0, 0, 0, 0, time.UTC)
+	ix := newIndexStore(t)
+	first, err := readRecordAtIdx(p, "", 10, now, "conv-1", ix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(first.Messages) != 10 {
+		t.Fatalf("newest page holds %d messages, want 10", len(first.Messages))
+	}
+	appendUUIDLine(t, p, 50000, false)
+
+	before := procRchar(t)
+	poll, err := readRecordAtIdx(p, first.Next, 10, now.Add(time.Second), "conv-1", ix)
+	readBytes := procRchar(t) - before
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := recs(poll); !strings.Contains(got, "message 50000") || len(poll.Messages) != 1 {
+		t.Fatalf("since poll = %s, want one new row", got)
+	}
+	const budget = 256 << 10
+	if readBytes > budget {
+		t.Fatalf("a since poll returning one new row read %d bytes of a large record, want at most %d", readBytes, budget)
+	}
+}
+
+// An idle turns poll reads nothing from the record: the index is refreshed only
+// when the scan found entries (muster #851).
+func TestRecordIndex_IdleTurnsPollDoesNotReadTheRecord(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds a large fixture")
+	}
+	p := writeUUIDRecord(t, 400, true) // larger than the 64 KiB head fingerprint
+	ix := newIndexStore(t)
+	first, err := readTurnsIdx(p, "", 10, "conv-1", ix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := procRchar(t)
+	idle, err := readTurnsIdx(p, first.Next, 10, "conv-1", ix)
+	readBytes := procRchar(t) - before
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(idle.Turns) != 0 {
+		t.Fatalf("idle turns poll = %q, want nothing", textsOf(idle))
+	}
+	if readBytes > 16<<10 {
+		t.Fatalf("an idle turns poll read %d bytes, want no read of the record's head", readBytes)
+	}
+}
+
+// The same cost bound holds for a turns `since` poll (muster #851).
+func TestRecordIndex_TurnsSincePollReadsOnlyTheNewRow(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds a large fixture")
+	}
+	p := writeUUIDRecord(t, 30000, true)
+	ix := newIndexStore(t)
+	first, err := readTurnsIdx(p, "", 10, "conv-1", ix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(first.Turns) != 10 {
+		t.Fatalf("newest turns page holds %d turns, want 10", len(first.Turns))
+	}
+	appendUUIDLine(t, p, 40000, true)
+
+	before := procRchar(t)
+	poll, err := readTurnsIdx(p, first.Next, 10, "conv-1", ix)
+	readBytes := procRchar(t) - before
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := textsOf(poll); len(got) != 1 || !strings.Contains(got[0], "reply 40000") {
+		t.Fatalf("turns since poll = %q, want one new turn", got)
+	}
+	const budget = 256 << 10
+	if readBytes > budget {
+		t.Fatalf("a turns since poll returning one new turn read %d bytes of a large record, want at most %d", readBytes, budget)
 	}
 }

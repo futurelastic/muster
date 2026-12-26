@@ -13,15 +13,6 @@
       {
         "at": "present",
         "kind": "text",
-        "role": "user",
-        "text": "hello there",
-        "sender": {
-          "kind": "unknown"
-        }
-      },
-      {
-        "at": "present",
-        "kind": "text",
         "role": "assistant",
         "text": "reply one",
         "model": "fake-model"

@@ -96,6 +96,10 @@ type recEntry struct {
 	// no field of that line holds it, so the scan replaces the entry's time with
 	// the one the line's place in the file gives it (scanRecordSource, timeBefore).
 	sentAt bool
+
+	// id is the line's own uuid, or "" when the line carries none (muster #851):
+	// one uuid is one message, however many rows repeat it.
+	id string
 }
 
 // recScope says which file a line is read from, and so which lines belong to it.
@@ -381,6 +385,11 @@ func classifyRecordLineQ(line []byte, sc recScope) (entries []recEntry, at time.
 		entries = classifyUser(&e, ts, sc)
 	case "attachment":
 		entries = classifyQueued(&e, ts)
+	}
+	if id := rawString(e.UUID); id != "" {
+		for i := range entries {
+			entries[i].id = id
+		}
 	}
 	if sc.links != nil && sc.agent == "" {
 		sc.links.judge(&e, ts, entries)

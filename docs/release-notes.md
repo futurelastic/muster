@@ -7,6 +7,19 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **A transcript row written twice under one uuid reads once** (muster #851,
+  terminal runtime): `/record` and `/turns` could serve the same message twice
+  when the runtime wrote one row twice under the same `uuid`. One `uuid` is now
+  one message, in the place of its first copy, with the content of the last
+  copy; a `since` read that starts between the copies does not serve it again.
+  The conversation's record index remembers each `uuid`'s first line, so an
+  ordinary poll does not read back before its cursor; the index is rebuilt once,
+  on the first read of each conversation after the upgrade. A sub-task file, or
+  a read with no index, checks only the last 64 KiB, and a copy further apart
+  than that is served again. Rows without a `uuid`, and different rows that
+  share only their text, stay separate. **What to do:** nothing; upgrade the
+  machines.
+
 - **A plugin an agent definition names now works on the opencode 2.x line**
   (muster #781, opencode runtime): a definition's `agentSpec.plugins` was refused
   on 2.x, where the plugin interface differs. The service now writes each plugin
