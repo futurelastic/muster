@@ -1819,14 +1819,17 @@ func parseMenuShape(s screen) (p *fleet.SessionPrompt, shape menuShape) {
 	// and a dialog with no header or divider but a known opening rule, which is
 	// anchored at that rule (muster#661, below).
 	keep := unanchoredQuestionRows
+	unanchored := true
 	if headerRow >= 0 {
 		keep = maxQuestionRows
+		unanchored = false
 	} else if dividerSeen && ruleSeen {
 		// A tool-permission dialog: its opening rule is known, so the rows under
 		// it — the tool's title, the command, its description, then the ask — are
 		// all the question, and a bound of three cut the command off (muster#323).
 		question = question[min(bodyStart, len(question)):]
 		keep = maxQuestionRows
+		unanchored = false
 	} else if amend && (ruleSeen || topOffScreen) {
 		// A footer that identifies a tool-permission dialog anchors the question
 		// even when its opening rule is above the capture (muster#581): the rows
@@ -1836,6 +1839,7 @@ func parseMenuShape(s screen) (p *fleet.SessionPrompt, shape menuShape) {
 			question = question[min(bodyStart, len(question)):]
 		}
 		keep = maxQuestionRows
+		unanchored = false
 	} else if ruleSeen && structural && !hasPane && (!footer || footerAdjacent) {
 		// A dialog with an opening rule but no header, dashed divider or
 		// tool-permission footer still knows where its question starts
@@ -1848,15 +1852,18 @@ func parseMenuShape(s screen) (p *fleet.SessionPrompt, shape menuShape) {
 		// transcript and stay out (#322, #358).
 		question = question[min(bodyStart, len(question)):]
 		keep = maxQuestionRows
+		unanchored = false
 	}
+	unanchoredCut := false
 	if n := len(question); n > keep {
 		question = question[n-keep:]
+		unanchoredCut = unanchored
 	}
 	p.Question = strings.Join(question, " ")
 	if len(question) > 0 {
 		p.QuestionLines = append([]string(nil), question...)
 	}
-	p.QuestionPartial = topOffScreen && !ruleSeen
+	p.QuestionPartial = (topOffScreen && !ruleSeen) || unanchoredCut
 	if autoDeny >= 0 {
 		at := promptNow().Add(time.Duration(autoDeny) * time.Second).Truncate(time.Second)
 		p.AutoDenyAt = &at

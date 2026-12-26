@@ -2613,8 +2613,10 @@ unchanged: `respond` answers the current tab, with the nonce the same read gave.
   runtime's `[settings] Edit settings.json to update hooks` row is chrome, not
   part of the question. `questionLines` carries the same rows with their line
   breaks (fall back to `question` when absent), and `questionPartial: true` says
-  rows above the capture were cut off — show that the question is partial and
-  offer the raw screen. Neither field is part of `nonce`.
+  the start of the question is not known, so earlier rows may be missing — its
+  top was above the capture, or a dialog with nothing marking where it began
+  kept only its last rows — show that the question is partial and offer the raw
+  screen. Neither field is part of `nonce`.
 - **A permission dialog's auto-deny countdown is a field, not text** (#353). Recent
   runtime versions add an unattended-session row to a tool-permission dialog
   ("will automatically deny this request in 1:13", and in later versions
