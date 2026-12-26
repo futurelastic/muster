@@ -72,12 +72,13 @@ func handleRecordMedia(svc *Service, refuse bool) http.HandlerFunc {
 			return
 		}
 
-		d, resolvedRuntime, via, resErr := svc.resolveSessionDriver(r.Context(), req, machine, id, fleet.RuntimeId(query.Get("runtime")), parseDeadline(r))
-		if resErr != nil {
-			writeError(w, resErr)
+		a, ok := svc.address(w, r, actsOnOldName)
+		if !ok {
 			return
 		}
-		setResolutionHeaders(w, resolvedRuntime, via)
+		defer a.Release()
+		d := a.Target.Driver
+		id = a.Target.Ref.ID
 		reader, ok := d.(driver.RecordMediaReader)
 		if !ok {
 			writeError(w, &fleet.Error{
@@ -89,7 +90,7 @@ func handleRecordMedia(svc *Service, refuse bool) http.HandlerFunc {
 		}
 
 		deadline := effectiveDeadline(d.Capabilities().DeadlineMs, parseDeadline(r))
-		ctx, cancel := context.WithTimeout(r.Context(), deadline)
+		ctx, cancel := context.WithTimeout(a.Ctx, deadline)
 		defer cancel()
 
 		media, err := reader.RecordMedia(ctx, req, fleet.SessionRef{Machine: machine, ID: id}, ref)

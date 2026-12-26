@@ -2205,15 +2205,15 @@ func (s *Service) drainCreateExits(d driver.Driver, rt fleet.RuntimeId) {
 func handleSessionEnvironment(svc *Service) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		machine := fleet.MachineId(r.PathValue("machine"))
-		id := r.PathValue("id")
 		req := requestFrom(r)
 
-		d, resolvedRuntime, via, resErr := svc.resolveSessionDriver(r.Context(), req, machine, id, fleet.RuntimeId(r.URL.Query().Get("runtime")), parseDeadline(r))
-		if resErr != nil {
-			writeError(w, resErr)
+		a, ok := svc.address(w, r, actsOnOldName)
+		if !ok {
 			return
 		}
-		setResolutionHeaders(w, resolvedRuntime, via)
+		defer a.Release()
+		d := a.Target.Driver
+		id := a.Target.Ref.ID
 		reporter, ok := d.(driver.EnvironmentReporter)
 		if !ok {
 			writeError(w, &fleet.Error{
@@ -2225,7 +2225,7 @@ func handleSessionEnvironment(svc *Service) http.HandlerFunc {
 		}
 
 		deadline := effectiveDeadline(d.Capabilities().DeadlineMs, parseDeadline(r))
-		ctx, cancel := context.WithTimeout(r.Context(), deadline)
+		ctx, cancel := context.WithTimeout(a.Ctx, deadline)
 		defer cancel()
 
 		env, err := reporter.Environment(ctx, req, fleet.SessionRef{Machine: machine, ID: id})
@@ -2240,22 +2240,83 @@ func handleSessionEnvironment(svc *Service) http.HandlerFunc {
 func handleGetSession(svc *Service) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		machine := fleet.MachineId(r.PathValue("machine"))
-		id := r.PathValue("id")
-		runtimeHint := fleet.RuntimeId(r.URL.Query().Get("runtime"))
-		req := requestFrom(r)
-
-		d, resolvedRuntime, via, resErr := svc.resolveSessionDriver(r.Context(), req, machine, id, runtimeHint, parseDeadline(r))
-		if resErr != nil {
-			writeError(w, resErr)
+		a, ok := svc.address(w, r, actsOnOldName)
+		if !ok {
 			return
 		}
-		setResolutionHeaders(w, resolvedRuntime, via)
+		defer a.Release()
+		target := a.Target
+		// The single-session GET returns the names in its body, so it is the one
+		// route that does not need the moved-name header (muster #871 §6).
+		w.Header().Del("Fleet-Name-Moved")
+
+		d := target.Driver
+		resolvedRuntime := target.Runtime
+		via := target.Via
+		id := target.Ref.ID
+		req := requestFrom(r)
 
 		deadline := effectiveDeadline(d.Capabilities().DeadlineMs, parseDeadline(r))
-		ctx, cancel := context.WithTimeout(r.Context(), deadline)
+		ctx, cancel := context.WithTimeout(a.Ctx, deadline)
 		defer cancel()
 
 		ref := fleet.SessionRef{Machine: machine, ID: id}
+		if target.Ref.Name != "" {
+			ref.Name = target.Ref.Name
+			ref.PreviousNames = target.Ref.PreviousNames
+		}
+
+		// Answered from a read the resolver already made (a name match, or an
+		// id probed across runtimes), so a GET does not ask the same question
+		// twice (muster #876). A FromState read that says the session is live
+		// carries no Session fields, so it falls through to the listing below.
+		if target.read != nil && target.read.Err == nil {
+			if s := target.read.Read.Session; s != nil {
+				svc.decorateSession(ctx, resolvedRuntime, d, s, via)
+				writeJSON(w, http.StatusOK, *s)
+				return
+			}
+			if deadAnswer(*target.read) {
+				fallback := fleet.Session{SessionRef: ref, Runtime: resolvedRuntime, State: target.read.Read.State}
+				if via != resolvedPeer {
+					svc.stampMessageLimit(resolvedRuntime, id, &fallback.State)
+				}
+				writeJSON(w, http.StatusOK, fallback)
+				return
+			}
+		}
+		// The resolver's read already said this id is absent (never had, or
+		// structurally not this driver's), so answer that rather than reading
+		// the same id again (muster #876).
+		if target.read != nil && target.read.Err != nil {
+			writeDriverError(w, machine, deadline, target.read.Err)
+			return
+		}
+
+		// A driver that can read one session answers in a single pass
+		// (muster #876). State() alone returns no Session fields (cwd, agent,
+		// model, startedAt), which api-http.md §3.3 requires. A peer's
+		// ReadSession is one GET of this route on the owning machine, so the
+		// owner resolves the address — an earlier name included — and returns
+		// its own decorated answer (muster #871).
+		if rd, ok := d.(driver.SessionReader); ok {
+			read, err := rd.ReadSession(ctx, req, ref, nil)
+			if err != nil {
+				writeDriverError(w, machine, deadline, err)
+				return
+			}
+			if s := read.Session; s != nil {
+				svc.decorateSession(ctx, resolvedRuntime, d, s, via)
+				writeJSON(w, http.StatusOK, *s)
+				return
+			}
+			fallback := fleet.Session{SessionRef: ref, Runtime: resolvedRuntime, State: read.State}
+			if via != resolvedPeer {
+				svc.stampMessageLimit(resolvedRuntime, id, &fallback.State)
+			}
+			writeJSON(w, http.StatusOK, fallback)
+			return
+		}
 
 		// Answered from a listing rather than from State(), because State()
 		// returns only a SessionState and this endpoint must return a
@@ -2282,14 +2343,11 @@ func handleGetSession(svc *Service) http.HandlerFunc {
 		if col, err := d.List(ctx, req, driver.ListFilter{ID: id}); err == nil {
 			peerHint := fleet.RuntimeId("")
 			if via == resolvedPeer {
-				peerHint = runtimeHint
+				peerHint = fleet.RuntimeId(r.URL.Query().Get("runtime"))
 			}
 			if s, ok := listedSession(col.Items(), id, peerHint); ok {
 				if via != resolvedPeer {
-					s.Labels = svc.labels.get(resolvedRuntime, s.ID, s.StartedAt)
-					svc.settleSwitches(ctx, resolvedRuntime, d, id, []fleet.Session{s}) // muster #775
-					svc.history.describe(resolvedRuntime, &s)
-					svc.stampMessageLimit(resolvedRuntime, s.ID, &s.State)
+					svc.decorateSession(ctx, resolvedRuntime, d, &s, via)
 				}
 				writeJSON(w, http.StatusOK, s)
 				return
@@ -2309,6 +2367,21 @@ func handleGetSession(svc *Service) http.HandlerFunc {
 		}
 		writeJSON(w, http.StatusOK, fallback)
 	}
+}
+
+// decorateSession fills in the parts of a session that this service owns, not
+// the driver: its labels, any switch it has since settled, its name history, and
+// the message limit. It is a no-op for a peer, whose session is already the
+// peer's own decorated answer.
+func (svc *Service) decorateSession(ctx context.Context, rt fleet.RuntimeId, d driver.Driver, s *fleet.Session, via runtimeResolution) {
+	if via == resolvedPeer {
+		return
+	}
+	s.Runtime = rt
+	s.Labels = svc.labels.get(rt, s.ID, s.StartedAt)
+	svc.settleSwitches(ctx, rt, d, s.ID, []fleet.Session{*s}) // muster #775
+	svc.history.describe(rt, s)
+	svc.stampMessageLimit(rt, s.ID, &s.State)
 }
 
 // listedSession picks the row for id out of a listing. peerHint is the runtime
@@ -2636,27 +2709,44 @@ func (svc *Service) serveSend(w http.ResponseWriter, r *http.Request, cfg Config
 	repeatPerson := proof.repeatPerson()
 
 	req := requestFrom(r)
+	callCtx := r.Context()
 	var (
 		d               driver.Driver
 		resolvedRuntime fleet.RuntimeId
 		via             runtimeResolution
 		resErr          *fleet.Error
 	)
-	if reply != nil && machine != svc.Self() {
-		// A reply to another machine's request names no session: the peer's
-		// driver carries it to that machine's reply route.
-		d, resolvedRuntime, via, resErr = svc.resolveSessionDriver(r.Context(), req, machine, "", "", parseDeadline(r))
+	if reply != nil {
+		// A reply names the id its request carried, never a name: the caller's
+		// own answer must land on the session the request was recorded against.
+		if machine != svc.Self() {
+			// A reply to another machine's request names no session: the peer's
+			// driver carries it to that machine's reply route.
+			d, resolvedRuntime, via, resErr = svc.resolveSessionDriver(r.Context(), req, machine, "", "", parseDeadline(r))
+		} else {
+			d, resolvedRuntime, via, resErr = svc.resolveSessionDriver(r.Context(), req, machine, id, runtimeHint, parseDeadline(r))
+		}
+		if resErr != nil {
+			writeError(w, resErr)
+			return
+		}
+		setResolutionHeaders(w, resolvedRuntime, via)
 	} else {
-		d, resolvedRuntime, via, resErr = svc.resolveSessionDriver(r.Context(), req, machine, id, runtimeHint, parseDeadline(r))
+		// A direct send resolves its address, which may be a current name or
+		// one the session held earlier (muster #871). Everything after this
+		// uses the resolved id, never the string in the path.
+		a, ok := svc.address(w, r, actsOnOldName)
+		if !ok {
+			return
+		}
+		defer a.Release()
+		d, resolvedRuntime, via = a.Target.Driver, a.Target.Runtime, a.Target.Via
+		id = a.Target.Ref.ID
+		callCtx = a.Ctx
 	}
-	if resErr != nil {
-		writeError(w, resErr)
-		return
-	}
-	setResolutionHeaders(w, resolvedRuntime, via)
 
 	deadline := effectiveDeadline(d.Capabilities().DeadlineMs, parseDeadline(r))
-	ctx, cancel := context.WithTimeout(r.Context(), deadline)
+	ctx, cancel := context.WithTimeout(callCtx, deadline)
 	defer cancel()
 
 	// #588: a send that waits for a session state that clears by itself is held
@@ -3078,14 +3168,14 @@ func (svc *Service) stampSender(r *http.Request, from *fleet.MessageFrom) *fleet
 func handleRespond(svc *Service) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		machine := fleet.MachineId(r.PathValue("machine"))
-		id := r.PathValue("id")
 		req := requestFrom(r)
-		d, resolvedRuntime, via, ferr := svc.resolveSessionDriver(r.Context(), req, machine, id, fleet.RuntimeId(r.URL.Query().Get("runtime")), parseDeadline(r))
-		if ferr != nil {
-			writeError(w, ferr)
+		a, ok := svc.address(w, r, actsOnOldName)
+		if !ok {
 			return
 		}
-		setResolutionHeaders(w, resolvedRuntime, via)
+		defer a.Release()
+		d := a.Target.Driver
+		id := a.Target.Ref.ID
 		var body fleet.Response
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			writeError(w, &fleet.Error{Kind: fleet.ErrorInvalid, Message: "malformed body: " + err.Error()})
@@ -3110,7 +3200,7 @@ func handleRespond(svc *Service) http.HandlerFunc {
 			}
 		}
 		deadline := effectiveDeadline(d.Capabilities().DeadlineMs, parseDeadline(r))
-		ctx, cancel := context.WithTimeout(r.Context(), deadline)
+		ctx, cancel := context.WithTimeout(a.Ctx, deadline)
 		defer cancel()
 
 		receipt, err := d.Respond(ctx, req, fleet.SessionRef{Machine: machine, ID: id}, body)
@@ -3130,19 +3220,18 @@ func handleRespond(svc *Service) http.HandlerFunc {
 func handleInterrupt(svc *Service) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		machine := fleet.MachineId(r.PathValue("machine"))
-		id := r.PathValue("id")
-		runtimeHint := fleet.RuntimeId(r.URL.Query().Get("runtime"))
 		req := requestFrom(r)
 
-		d, resolvedRuntime, via, resErr := svc.resolveSessionDriver(r.Context(), req, machine, id, runtimeHint, parseDeadline(r))
-		if resErr != nil {
-			writeError(w, resErr)
+		a, ok := svc.address(w, r, refusesOldName)
+		if !ok {
 			return
 		}
-		setResolutionHeaders(w, resolvedRuntime, via)
+		defer a.Release()
+		d := a.Target.Driver
+		id := a.Target.Ref.ID
 
 		deadline := effectiveDeadline(d.Capabilities().DeadlineMs, parseDeadline(r))
-		ctx, cancel := context.WithTimeout(r.Context(), deadline)
+		ctx, cancel := context.WithTimeout(a.Ctx, deadline)
 		defer cancel()
 
 		ack, err := d.Interrupt(ctx, req, fleet.SessionRef{Machine: machine, ID: id})
@@ -3157,19 +3246,18 @@ func handleInterrupt(svc *Service) http.HandlerFunc {
 func handleClose(svc *Service) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		machine := fleet.MachineId(r.PathValue("machine"))
-		id := r.PathValue("id")
-		runtimeHint := fleet.RuntimeId(r.URL.Query().Get("runtime"))
 		req := requestFrom(r)
 
-		d, resolvedRuntime, via, resErr := svc.resolveSessionDriver(r.Context(), req, machine, id, runtimeHint, parseDeadline(r))
-		if resErr != nil {
-			writeError(w, resErr)
+		a, ok := svc.address(w, r, refusesOldName)
+		if !ok {
 			return
 		}
-		setResolutionHeaders(w, resolvedRuntime, via)
+		defer a.Release()
+		d, resolvedRuntime, via := a.Target.Driver, a.Target.Runtime, a.Target.Via
+		id := a.Target.Ref.ID
 
 		deadline := effectiveDeadline(d.Capabilities().DeadlineMs, parseDeadline(r))
-		ctx, cancel := context.WithTimeout(r.Context(), deadline)
+		ctx, cancel := context.WithTimeout(a.Ctx, deadline)
 		defer cancel()
 
 		// Read the time BEFORE the driver's Close (muster #637): if a create
@@ -3283,16 +3371,16 @@ func (s *Service) closeLocal(ctx context.Context, req fleet.Request, id string, 
 func handleDiscard(svc *Service) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		machine := fleet.MachineId(r.PathValue("machine"))
-		id := r.PathValue("id")
 		req := requestFrom(r)
-		d, resolvedRuntime, via, resErr := svc.resolveSessionDriver(r.Context(), req, machine, id, fleet.RuntimeId(r.URL.Query().Get("runtime")), parseDeadline(r))
-		if resErr != nil {
-			writeError(w, resErr)
+		a, ok := svc.address(w, r, refusesOldName)
+		if !ok {
 			return
 		}
-		setResolutionHeaders(w, resolvedRuntime, via)
+		defer a.Release()
+		d := a.Target.Driver
+		id := a.Target.Ref.ID
 		deadline := effectiveDeadline(d.Capabilities().DeadlineMs, parseDeadline(r))
-		ctx, cancel := context.WithTimeout(r.Context(), deadline)
+		ctx, cancel := context.WithTimeout(a.Ctx, deadline)
 		defer cancel()
 
 		// muster#136: force is the escape hatch past a proven-futile
@@ -3315,8 +3403,6 @@ func handleDiscard(svc *Service) http.HandlerFunc {
 func handleRename(svc *Service) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		machine := fleet.MachineId(r.PathValue("machine"))
-		id := r.PathValue("id")
-		runtimeHint := fleet.RuntimeId(r.URL.Query().Get("runtime"))
 
 		var body renameBody
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
@@ -3336,15 +3422,16 @@ func handleRename(svc *Service) http.HandlerFunc {
 		}
 
 		req := requestFrom(r)
-		d, resolvedRuntime, via, resErr := svc.resolveSessionDriver(r.Context(), req, machine, id, runtimeHint, parseDeadline(r))
-		if resErr != nil {
-			writeError(w, resErr)
+		a, ok := svc.address(w, r, refusesOldName)
+		if !ok {
 			return
 		}
-		setResolutionHeaders(w, resolvedRuntime, via)
+		defer a.Release()
+		d, resolvedRuntime, via := a.Target.Driver, a.Target.Runtime, a.Target.Via
+		id := a.Target.Ref.ID
 
 		deadline := effectiveDeadline(d.Capabilities().DeadlineMs, parseDeadline(r))
-		ctx, cancel := context.WithTimeout(r.Context(), deadline)
+		ctx, cancel := context.WithTimeout(a.Ctx, deadline)
 		defer cancel()
 
 		// Read the time BEFORE the driver's Rename (muster #637, revision 2):
@@ -3364,6 +3451,17 @@ func handleRename(svc *Service) http.HandlerFunc {
 		if err != nil {
 			writeDriverError(w, machine, deadline, err)
 			return
+		}
+
+		// The name the session left is recorded BEFORE the announcement below
+		// (muster #871): a subscriber that reacts to the rename at once must
+		// find the old name already resolving. This is a local write — via ==
+		// resolvedPeer means the peer's own service already ran it against its
+		// store, by a runtime id this machine never resolved.
+		if via != resolvedPeer {
+			if !svc.history.renamed(resolvedRuntime, id, name, renameAt) {
+				svc.history.renamedUnseen(resolvedRuntime, id, name, req.Expect.StartedAt)
+			}
 		}
 
 		// Announce it. A subscriber filtering by id would otherwise see the old
@@ -3390,7 +3488,6 @@ func handleRename(svc *Service) http.HandlerFunc {
 		// label store's retain either way.
 		if via != resolvedPeer {
 			svc.labels.rekey(resolvedRuntime, id, name)
-			svc.history.renamed(resolvedRuntime, id, name, renameAt)
 			if svc.sessionCreds != nil {
 				svc.sessionCreds.Rename(resolvedRuntime, id, name, renameAt)
 			}
@@ -3419,8 +3516,6 @@ func handleRename(svc *Service) http.HandlerFunc {
 func handleLabels(svc *Service) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		machine := fleet.MachineId(r.PathValue("machine"))
-		id := r.PathValue("id")
-		runtimeHint := fleet.RuntimeId(r.URL.Query().Get("runtime"))
 
 		var body labelsBody
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
@@ -3440,15 +3535,16 @@ func handleLabels(svc *Service) http.HandlerFunc {
 		}
 
 		req := requestFrom(r)
-		d, resolvedRuntime, via, resErr := svc.resolveSessionDriver(r.Context(), req, machine, id, runtimeHint, parseDeadline(r))
-		if resErr != nil {
-			writeError(w, resErr)
+		a, ok := svc.address(w, r, actsOnOldName)
+		if !ok {
 			return
 		}
-		setResolutionHeaders(w, resolvedRuntime, via)
+		defer a.Release()
+		d, resolvedRuntime, via := a.Target.Driver, a.Target.Runtime, a.Target.Via
+		id := a.Target.Ref.ID
 
 		deadline := effectiveDeadline(d.Capabilities().DeadlineMs, parseDeadline(r))
-		ctx, cancel := context.WithTimeout(r.Context(), deadline)
+		ctx, cancel := context.WithTimeout(a.Ctx, deadline)
 		defer cancel()
 		ref := fleet.SessionRef{Machine: machine, ID: id}
 
@@ -3552,7 +3648,6 @@ func handleLabels(svc *Service) http.HandlerFunc {
 func handleRemoteControl(svc *Service) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		machine := fleet.MachineId(r.PathValue("machine"))
-		id := r.PathValue("id")
 
 		var body remoteControlBody
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
@@ -3566,12 +3661,13 @@ func handleRemoteControl(svc *Service) http.HandlerFunc {
 		}
 
 		req := requestFrom(r)
-		d, resolvedRuntime, via, resErr := svc.resolveSessionDriver(r.Context(), req, machine, id, fleet.RuntimeId(r.URL.Query().Get("runtime")), parseDeadline(r))
-		if resErr != nil {
-			writeError(w, resErr)
+		a, ok := svc.address(w, r, actsOnOldName)
+		if !ok {
 			return
 		}
-		setResolutionHeaders(w, resolvedRuntime, via)
+		defer a.Release()
+		d, via := a.Target.Driver, a.Target.Via
+		id := a.Target.Ref.ID
 
 		setter, ok := d.(driver.RemoteControlSetter)
 		if !ok {
@@ -3588,7 +3684,7 @@ func handleRemoteControl(svc *Service) http.HandlerFunc {
 		}
 
 		deadline := effectiveDeadline(d.Capabilities().DeadlineMs, parseDeadline(r))
-		ctx, cancel := context.WithTimeout(r.Context(), deadline)
+		ctx, cancel := context.WithTimeout(a.Ctx, deadline)
 		defer cancel()
 
 		ack, err := setter.SetRemoteControl(ctx, req, fleet.SessionRef{Machine: machine, ID: id}, *body.Enabled)
@@ -3632,7 +3728,6 @@ const (
 func handleSwitch(svc *Service, kind switchKind) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		machine := fleet.MachineId(r.PathValue("machine"))
-		id := r.PathValue("id")
 
 		var raw map[string]json.RawMessage
 		if err := json.NewDecoder(r.Body).Decode(&raw); err != nil {
@@ -3652,12 +3747,13 @@ func handleSwitch(svc *Service, kind switchKind) http.HandlerFunc {
 		}
 
 		req := requestFrom(r)
-		d, resolvedRuntime, via, resErr := svc.resolveSessionDriver(r.Context(), req, machine, id, fleet.RuntimeId(r.URL.Query().Get("runtime")), parseDeadline(r))
-		if resErr != nil {
-			writeError(w, resErr)
+		a, ok := svc.address(w, r, actsOnOldName)
+		if !ok {
 			return
 		}
-		setResolutionHeaders(w, resolvedRuntime, via)
+		defer a.Release()
+		d, resolvedRuntime, via := a.Target.Driver, a.Target.Runtime, a.Target.Via
+		id := a.Target.Ref.ID
 
 		unsupported := func(msg string) {
 			writeError(w, &fleet.Error{Kind: fleet.ErrorUnsupported, Reason: fleet.ReasonSwitchUnsupported, Machine: machine, Message: msg})
@@ -3749,7 +3845,6 @@ func handleSwitch(svc *Service, kind switchKind) http.HandlerFunc {
 func handleKeys(svc *Service) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		machine := fleet.MachineId(r.PathValue("machine"))
-		id := r.PathValue("id")
 
 		var body keysBody
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
@@ -3774,12 +3869,13 @@ func handleKeys(svc *Service) http.HandlerFunc {
 		}
 
 		req := requestFrom(r)
-		d, resolvedRuntime, via, resErr := svc.resolveSessionDriver(r.Context(), req, machine, id, fleet.RuntimeId(r.URL.Query().Get("runtime")), parseDeadline(r))
-		if resErr != nil {
-			writeError(w, resErr)
+		a, ok := svc.address(w, r, refusesOldName)
+		if !ok {
 			return
 		}
-		setResolutionHeaders(w, resolvedRuntime, via)
+		defer a.Release()
+		d := a.Target.Driver
+		id := a.Target.Ref.ID
 		sender, ok := d.(driver.KeySender)
 		if !ok {
 			// §5.6: a driver that cannot press a key says so, and nothing here

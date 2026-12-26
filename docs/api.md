@@ -2822,16 +2822,18 @@ old id can be taken again by a later session, so a client that keeps addressing
 the id it held loses the session. Carry `?startedAt=` exactly as you would for a
 delete. Announced as `session.renamed` carrying `from`/`to`, the id that changed.
 
-> **Accepted, not built.** A contract that makes the id service-minted, opaque,
+> **Accepted, partly built.** A contract that makes the id service-minted, opaque,
 > fixed for the session's life, and separate from the name — so a rename changes
 > only the name and a subscriber that filters by id never re-keys — is recorded
 > in [ADR 870](adr/870-a-session-has-a-fixed-id-made-by-the-service-and-a-separate-name.md)
-> and built by #871–#873. Under it a session's `session.renamed` carries the
-> unchanging `id` and both names (`name`, `previousName`) instead of `from`/`to`,
-> and a call addressed through a name the session used to hold is refused for
-> `close`, `discard`, `keys`, `rename` and `interrupt` (the other verbs act). This
-> page keeps describing the build today; the sentence above changes when that
-> lands.
+> and built in stages by #871–#873. **#871 has landed**: a call addressed through
+> a name the session used to hold is resolved to the session — an old name is an
+> address — and the five verbs `close`, `discard`, `keys`, `rename` and
+> `interrupt` are refused `409 stale-name` through one (the other verbs act); a
+> read carries `previousNames` and a receipt carries the `Fleet-Name-Moved` header.
+> Still to come: the service-minted id and the fixed-id form of `session.renamed`
+> carrying the unchanging `id` and both names (`name`, `previousName`) instead of
+> `from`/`to` (#872, #873). The rest of this page keeps describing the build today.
 
 `202`, with the name half and the title half reported separately:
 

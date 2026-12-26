@@ -7,11 +7,17 @@ package tmux
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"testing"
 	"time"
 
 	fleet "github.com/futurelastic/muster"
+	"github.com/futurelastic/muster/internal/service"
+	"github.com/futurelastic/muster/internal/telemetry"
 )
 
 // renameOutside changes a live session's name directly against the fake, the
@@ -35,6 +41,19 @@ func observedName(d *Driver, name string) bool {
 	defer d.mu.Unlock()
 	_, ok := d.observed[name]
 	return ok
+}
+
+// fakeHolds reports whether the fake multiplexer still has a live session under
+// this name — used to prove a refused verb touched nothing.
+func fakeHolds(f *fakeMux, name string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, s := range f.sessions {
+		if s.name == name {
+			return true
+		}
+	}
+	return false
 }
 
 func TestAnOutsideRenameMovesTheDriversMemory(t *testing.T) {
@@ -167,5 +186,73 @@ func TestAMoveLeavesASightingWithNoPaneAlone(t *testing.T) {
 	}
 	if observedName(d, "new") {
 		t.Error("a sighting with no pane was written over a run it does not identify")
+	}
+}
+
+// A rename seen from OUTSIDE this service counts on the terminal runtime: the
+// next listing folds it into the name history, so the name the session left
+// reads the present id, a changing verb by that old name is refused, and once
+// the run is gone the old name is no longer found (muster #871).
+func TestOldName_OutsideRenameOnTheTerminalRuntime(t *testing.T) {
+	const token = "t871-outside"
+	f := twoSessions()
+	d := countedDriver(f, telemetry.New())
+	svc := service.New("testbox")
+	if err := svc.RegisterLocalDriver("tmux", d); err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(service.NewMux(svc, service.Config{Token: token, AllowLocalMutations: true}))
+	t.Cleanup(srv.Close)
+
+	// Fold the machine's sessions into the name history, then rename beta to
+	// delta the way a second actor on the machine would touch the multiplexer.
+	listSessions(t, srv, token)
+	renameOutside(f, "beta", "delta")
+	listSessions(t, srv, token)
+
+	// The name beta left answers the present id, carrying the name it left.
+	code, raw := getSession(t, srv, token, "beta")
+	if code != http.StatusOK {
+		t.Fatalf("GET beta = %d %s, want 200", code, raw)
+	}
+	var s fleet.Session
+	if err := json.Unmarshal(raw, &s); err != nil {
+		t.Fatalf("decoding %s: %v", raw, err)
+	}
+	if s.ID != "delta" {
+		t.Errorf("GET beta answered for %q, want delta", s.ID)
+	}
+	if len(s.PreviousNames) != 1 || s.PreviousNames[0] != "beta" {
+		t.Errorf("GET beta previousNames = %v, want [beta]", s.PreviousNames)
+	}
+	if s.StartedAt == nil {
+		t.Fatal("GET beta carried no startedAt")
+	}
+
+	// A changing verb by the old name is refused, and touches nothing.
+	code, raw = deleteSession(t, srv, token, "beta")
+	if code != http.StatusConflict {
+		t.Fatalf("DELETE beta = %d %s, want 409 stale-name", code, raw)
+	}
+	if !fakeHolds(f, "delta") {
+		t.Error("DELETE beta ended the session it was only warned about")
+	}
+
+	// Close by the present id, corroborated by the start time the read carried.
+	started := url.QueryEscape(s.StartedAt.Format(time.RFC3339Nano))
+	code, raw = deleteSession(t, srv, token, "delta?startedAt="+started)
+	if code != http.StatusAccepted {
+		t.Fatalf("DELETE delta = %d %s, want 202", code, raw)
+	}
+
+	// The runtime removes the session; the next listing folds that in. The fake
+	// multiplexer's kill-session is a no-op, so the end is simulated the way
+	// the other rigs do it.
+	f.dropSession("delta")
+	listSessions(t, srv, token)
+
+	code, raw = getSession(t, srv, token, "beta")
+	if code != http.StatusNotFound {
+		t.Fatalf("GET beta after the close = %d %s, want 404 not_found", code, raw)
 	}
 }

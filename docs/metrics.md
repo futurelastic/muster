@@ -80,6 +80,12 @@ The outermost caller names the pass: a state read made by the hold loop is `hold
 not `state`. A reason does not cross to a peer: a relayed read is counted on the
 peer under the peer's own reason for it.
 
+A single session read — `GET /v1/machines/{m}/sessions/{id}`, whether the address
+is the id, the current name, or an earlier name — is filed under `state`, not
+`list` (muster #876): a read addressed by a name costs the same one pass as a read
+by id, and a comparison against an older window must expect the `list` row to fall
+by what these reads used to add to it.
+
 A pass about one session reads no other pane, so it also leaves another session
 that has died where it is: its last screen has not been read (#729). That session
 is noticed at the next listing of the whole fleet, and the exit time recorded for

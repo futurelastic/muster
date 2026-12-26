@@ -971,15 +971,22 @@ subscriber filtering by id must re-key on `session.renamed`'s `to`, and the old
 id can be taken again by a later session. If you track the name, take the new one
 from `from`/`to` rather than concluding the old name died.
 
-> **Accepted, not built.** A contract that separates the id from the name — the
+> **Accepted, partly built.** A contract that separates the id from the name — the
 > service mints the id, fixed for the session's life, so a rename changes only
 > the name — is recorded in
 > [ADR 870](adr/870-a-session-has-a-fixed-id-made-by-the-service-and-a-separate-name.md)
-> and built by #871–#873. Under it `session.renamed` carries the unchanging `id`
-> and both names (`name`, `previousName`) instead of `from`/`to`, and renaming
-> through a name the session used to hold is refused (`close`, `discard`, `keys`,
-> `rename` and `interrupt` are the five; the rest act, each carrying its own
-> check). This guide describes the build today.
+> and built in stages by #871–#873. **#871 has landed**: a call addressed by a
+> name the session used to hold still reaches it, so `close`, `discard`, `keys`,
+> `rename` and `interrupt` through such an old name are refused `409 stale-name`
+> (the rest act, each carrying its own check), a read returns the session with its
+> `previousNames`, and a call answered with a receipt rather than a session carries
+> the response header **`Fleet-Name-Moved: <the current name>`**. That header value
+> is percent-encoded UTF-8 (`url.PathEscape`) — a space is `%20`, a `+` is a literal
+> plus — so percent-decode it (not form decoding), or use it as it stands as the
+> `{id}` path segment; it is present exactly when the address resolved through an
+> old name. Still to come: `session.renamed` carrying the unchanging `id` and both
+> names (`name`, `previousName`) instead of `from`/`to` (#872, #873). The rest of
+> this guide describes the build today.
 
 Read the `202` body's `title` field (muster#222) if you ever reconcile a
 session's name against anything the runtime itself reports — its own title is

@@ -7,6 +7,25 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **A message or a read addressed by a session's old name now reaches it**
+  (muster #871): a session-addressed call resolves the `{id}` in its path by the
+  id, then the session's **current name**, then a name the open session **used to
+  hold**, so a caller that missed a rename no longer gets `not_found`. A read
+  returns the session with `previousNames` (newest first, the key absent when there
+  are none); a call answered with a receipt rather than a session carries the
+  response header `Fleet-Name-Moved: <the current name>` (percent-encoded UTF-8),
+  present exactly when the address resolved through an old name. An old name that
+  fits more than one live session is refused `409 ambiguous-name`, with the live
+  sessions it names in `candidates`. The five verbs that must not act through an
+  old name — `close`, `interrupt`, `discard`, `keys` and `rename` — are refused
+  `409 stale-name`, naming the session's present id, and change nothing; the other
+  verbs act through an old name, each with its own guard. A **current** name wins
+  over an old one: if a newer session has taken the name, the newer session
+  answers. The history lasts for the life of the open session, across a service
+  restart, and is gone once it closes. **What to do:** nothing; a caller that would
+  rather fail on an old name can still compare the returned `name`, or the
+  `Fleet-Name-Moved` header, against the string it addressed.
+
 - **A transcript row written twice under one uuid reads once** (muster #851,
   terminal runtime): `/record` and `/turns` could serve the same message twice
   when the runtime wrote one row twice under the same `uuid`. One `uuid` is now

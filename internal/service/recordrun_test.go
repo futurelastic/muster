@@ -69,7 +69,13 @@ func (r *runRig) said(row fleet.Session) fleet.Session {
 }
 
 func (r *runRig) list(complete bool, began time.Time, rows ...fleet.Session) []revivedRun {
-	return r.observe(runKind, rows, complete, began, nil)
+	back, _ := r.observe(runKind, rows, complete, began, nil)
+	return back
+}
+
+func (r *runRig) listMoved(complete bool, began time.Time, rows ...fleet.Session) []movedRun {
+	_, moved := r.observe(runKind, rows, complete, began, nil)
+	return moved
 }
 
 func exitOf(row fleet.Session, at time.Time) []driver.CapturedExit {
@@ -575,5 +581,196 @@ func TestHistory_LoadsRecordsWithoutTheNewFields(t *testing.T) {
 	}
 	if len(r.closed) != 2 || r.closed[1].Model != "m1" {
 		t.Errorf("closed = %+v, want the loaded run ended with its own model", r.closed)
+	}
+}
+
+// muster #871: the one mutator keeps the names a run held, newest first, drops
+// the current one and duplicates, and caps the list.
+func TestSeenRecordMoveName(t *testing.T) {
+	r := seenRecord{ID: "a", Name: "a"}
+	r.moveName("b", "b")
+	r.moveName("a", "a")
+	if len(r.PreviousNames) != 1 || r.PreviousNames[0] != "b" {
+		t.Fatalf("a→b→a = %v, want [b]", r.PreviousNames)
+	}
+	r2 := seenRecord{ID: "s0", Name: "s0"}
+	for i := 1; i <= maxPreviousNames+5; i++ {
+		r2.moveName(fmt.Sprintf("s%d", i), fmt.Sprintf("s%d", i))
+	}
+	if len(r2.PreviousNames) != maxPreviousNames {
+		t.Fatalf("a long rename history kept %d names, want the cap %d", len(r2.PreviousNames), maxPreviousNames)
+	}
+	if r2.PreviousNames[0] != fmt.Sprintf("s%d", maxPreviousNames+4) {
+		t.Fatalf("newest name = %q, want the last one", r2.PreviousNames[0])
+	}
+}
+
+// A run renamed on the machine itself, not through this service: the next
+// complete listing shows it under the new id, and the old record carries to it
+// with the name it left.
+func TestHistory_OutsideRenameCarriesTheOldName(t *testing.T) {
+	r := newRunRig()
+	row := r.make("a", "m1")
+	r.list(true, r.tick(), row)
+
+	moved := r.listMoved(true, r.tick(), runRow("b", *row.StartedAt))
+	if len(moved) != 1 || moved[0].from != "a" || moved[0].to != "b" {
+		t.Fatalf("moved = %+v, want a→b", moved)
+	}
+	if _, ok := r.seen[labelKey{runKind, "a"}]; ok {
+		t.Fatal("the old id kept its record")
+	}
+	rec, ok := r.seenRecipe(runKind, "b")
+	if !ok || len(rec.PreviousNames) != 1 || rec.PreviousNames[0] != "a" {
+		t.Fatalf("b's record = %+v %v, want previousNames [a]", rec, ok)
+	}
+	if rec.Launch == nil || rec.Launch.Recipe.Model != "m1" {
+		t.Fatalf("the carried record lost the older run's facts: %+v", rec)
+	}
+}
+
+// The bug the carry fix closes: a filtered listing sights the new name first,
+// giving it a record of its own; the next complete listing must still carry the
+// old record's names onto it rather than ending the old record.
+func TestHistory_FilteredListingSightsTheNewNameFirst(t *testing.T) {
+	r := newRunRig()
+	row := r.make("a", "m1")
+	r.list(true, r.tick(), row)
+
+	renamed := runRow("b", *row.StartedAt)
+	r.list(false, r.tick(), renamed) // filtered: sights b, concludes nothing
+	if _, ok := r.seen[labelKey{runKind, "b"}]; !ok {
+		t.Fatal("the filtered listing did not sight b")
+	}
+
+	moved := r.listMoved(true, r.tick(), renamed)
+	if len(moved) != 1 || moved[0].from != "a" || moved[0].to != "b" {
+		t.Fatalf("moved = %+v, want a→b", moved)
+	}
+	rec, ok := r.seenRecipe(runKind, "b")
+	if !ok || len(rec.PreviousNames) != 1 || rec.PreviousNames[0] != "a" {
+		t.Fatalf("b's record = %+v %v, want previousNames [a]", rec, ok)
+	}
+}
+
+// A name that comes back leaves the intermediate one, not itself: a→b→a is [b].
+func TestHistory_ANameReturnsLeavesTheIntermediate(t *testing.T) {
+	r := newRunRig()
+	row := r.make("a", "m1")
+	start := *row.StartedAt
+	r.list(true, r.tick(), row)
+	r.list(true, r.tick(), runRow("b", start))
+	r.list(true, r.tick(), runRow("a", start))
+
+	rec, ok := r.seenRecipe(runKind, "a")
+	if !ok || len(rec.PreviousNames) != 1 || rec.PreviousNames[0] != "b" {
+		t.Fatalf("a's record = %+v %v, want previousNames [b]", rec, ok)
+	}
+}
+
+// A recycled id — a session that started at a different time — starts an empty
+// history: the old run's names are the old run's.
+func TestHistory_ARecycledIdStartsAnEmptyHistory(t *testing.T) {
+	r := newRunRig()
+	row := r.make("b", "m1")
+	r.list(true, r.tick(), row)
+	// b renamed to a: the record under a now carries a name it held.
+	r.list(true, r.tick(), runRow("a", *row.StartedAt))
+	if rec, _ := r.seenRecipe(runKind, "a"); len(rec.PreviousNames) != 1 {
+		t.Fatalf("setup: a's record = %+v", rec)
+	}
+	// a is taken again by a session that started later.
+	r.list(true, r.tick(), runRow("a", r.tick()))
+	rec, ok := r.seenRecipe(runKind, "a")
+	if !ok || len(rec.PreviousNames) != 0 {
+		t.Fatalf("the recycled id inherited %v", rec.PreviousNames)
+	}
+}
+
+// Two rows with the missing record's startedAt could each be it; guessing would
+// give one session another's history, so nothing is carried and the old record
+// ends.
+func TestHistory_AnAmbiguousStartCarriesNothing(t *testing.T) {
+	r := newRunRig()
+	row := r.make("a", "m1")
+	r.list(true, r.tick(), row)
+	start := *row.StartedAt
+	r.list(true, r.tick(), runRow("b", start), runRow("c", start))
+
+	if _, ok := r.seen[labelKey{runKind, "a"}]; ok {
+		t.Fatal("an ambiguous carry kept the old record")
+	}
+	if len(r.closed) != 1 {
+		t.Fatalf("closed = %+v, want the old run ended", r.closed)
+	}
+	for _, id := range []string{"b", "c"} {
+		if rec, _ := r.seenRecipe(runKind, id); len(rec.PreviousNames) != 0 {
+			t.Errorf("%s inherited %v from an ambiguous carry", id, rec.PreviousNames)
+		}
+	}
+}
+
+// A rename through this service of a run it never listed: renamed carries
+// nothing, and the name it left is kept under the new id so it still resolves.
+func TestHistory_RenameOfANeverListedSession(t *testing.T) {
+	r := newRunRig()
+	start := r.tick()
+	if r.renamed(runKind, "ghost", "ghost2", r.tick()) {
+		t.Fatal("renamed carried a record that does not exist")
+	}
+	r.renamedUnseen(runKind, "ghost", "ghost2", &start)
+
+	rec, ok := r.seenRecipe(runKind, "ghost2")
+	if !ok || len(rec.PreviousNames) != 1 || rec.PreviousNames[0] != "ghost" {
+		t.Fatalf("thin record = %+v %v, want previousNames [ghost]", rec, ok)
+	}
+	got := r.named("ghost", runKind)
+	if len(got) != 1 || got[0].Ref.ID != "ghost2" || got[0].Current {
+		t.Fatalf("named(ghost) = %+v, want ghost2 as an earlier name", got)
+	}
+}
+
+// renamedUnseen must not write over a record another run already holds under the
+// new id, but a same-run rename still lands.
+func TestHistory_RenamedUnseenDoesNotClobberAnotherRun(t *testing.T) {
+	r := newRunRig()
+	row := r.make("b", "m1")
+	r.list(true, r.tick(), row)
+
+	other := r.tick()
+	r.renamedUnseen(runKind, "a", "b", &other)
+	rec, ok := r.seenRecipe(runKind, "b")
+	if !ok || len(rec.PreviousNames) != 0 {
+		t.Fatalf("b's record was clobbered: %+v %v", rec, ok)
+	}
+	if rec.Launch == nil || rec.Launch.Recipe.Model != "m1" {
+		t.Fatalf("b's record lost its facts: %+v", rec)
+	}
+
+	r.renamedUnseen(runKind, "a", "b", row.StartedAt)
+	if rec, _ := r.seenRecipe(runKind, "b"); len(rec.PreviousNames) != 1 || rec.PreviousNames[0] != "a" {
+		t.Fatalf("a same-run rename was not recorded: %+v", rec)
+	}
+}
+
+// The move a carry makes is reported so the caller can move what it keys by id;
+// an ordinary end reports none.
+func TestHistory_CarryReportsTheMove(t *testing.T) {
+	r := newRunRig()
+	row := r.make("a", "m1")
+	r.list(true, r.tick(), row)
+	moved := r.listMoved(true, r.tick(), runRow("b", *row.StartedAt))
+	if len(moved) != 1 {
+		t.Fatalf("moved = %+v, want one", moved)
+	}
+	if m := moved[0]; m.runtime != runKind || m.from != "a" || m.to != "b" {
+		t.Fatalf("moved[0] = %+v, want rt a→b", m)
+	}
+
+	r2 := newRunRig()
+	r2.make("a", "m1")
+	r2.list(true, r2.tick())
+	if moved := r2.listMoved(true, r2.tick()); len(moved) != 0 {
+		t.Fatalf("an end reported moves: %+v", moved)
 	}
 }

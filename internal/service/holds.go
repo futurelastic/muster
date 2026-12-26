@@ -972,6 +972,29 @@ func holdsGrant(w http.ResponseWriter, r *http.Request, machine fleet.MachineId)
 	return false
 }
 
+// holdRelayDriver resolves the driver a peer hold route relays through
+// (muster #871). A relay resolves nothing itself, so the address is mapped to a
+// session's present id only when this machine's history knows the address as a
+// name; otherwise the string is relayed as it stands and the owning machine
+// resolves it. It reports false after writing the error, and returns the
+// addressed (when it used one) so the caller can release it when done.
+func (svc *Service) holdRelayDriver(w http.ResponseWriter, r *http.Request, machine fleet.MachineId, id *string) (driver.Driver, *addressed, bool) {
+	if len(svc.history.named(*id, "")) > 0 {
+		a, ok := svc.address(w, r, actsOnOldName)
+		if !ok {
+			return nil, nil, false
+		}
+		*id = a.Target.Ref.ID
+		return a.Target.Driver, a, true
+	}
+	d, _, _, resErr := svc.resolveSessionDriver(r.Context(), requestFrom(r), machine, *id, "", parseDeadline(r))
+	if resErr != nil {
+		writeError(w, resErr)
+		return nil, nil, false
+	}
+	return d, nil, true
+}
+
 // handleListHolds answers GET /v1/machines/{machine}/sessions/{id}/holds
 // (muster #588): the open holds the caller made on this session, head first. A
 // session of a peer is answered by the peer, which owns its queue.
@@ -984,10 +1007,16 @@ func handleListHolds(svc *Service) http.HandlerFunc {
 		}
 		if machine != svc.Self() && machine != "" {
 			req := requestFrom(r)
-			d, _, _, resErr := svc.resolveSessionDriver(r.Context(), req, machine, id, "", parseDeadline(r))
-			if resErr != nil {
-				writeError(w, resErr)
+			// muster #871: a relay resolves nothing on its own, so an address
+			// that is an earlier name is mapped to the session's present id
+			// here only when this machine's history knows the name; otherwise
+			// the string is relayed as it stands and the owner resolves it.
+			d, a, ok := svc.holdRelayDriver(w, r, machine, &id)
+			if !ok {
 				return
+			}
+			if a != nil {
+				defer a.Release()
 			}
 			hr, ok := d.(driver.HoldRelayer)
 			if !ok {
@@ -1022,6 +1051,17 @@ func handleListHolds(svc *Service) http.HandlerFunc {
 		}
 		principal := svc.auditPrincipal(r)
 		out := fleet.HoldList{Holds: []fleet.Hold{}}
+		// muster #871: an address that is an earlier name is resolved to the
+		// session's present id, so its holds are found under the name the caller
+		// used. A plain id takes the exact path, as before.
+		if len(svc.history.named(id, "")) > 0 {
+			a, ok := svc.address(w, r, actsOnOldName)
+			if !ok {
+				return
+			}
+			defer a.Release()
+			id = a.Target.Ref.ID
+		}
 		// muster #749: a relay this machine does not trust has its holds kept
 		// under the relaying machine's name, all of them together. A session
 		// behind it cannot be told from any other there, so it is shown none.
@@ -1068,10 +1108,12 @@ func handleCancelHold(svc *Service) http.HandlerFunc {
 		holdID := r.PathValue("holdId")
 		if machine != svc.Self() && machine != "" {
 			req := requestFrom(r)
-			d, _, _, resErr := svc.resolveSessionDriver(r.Context(), req, machine, id, "", parseDeadline(r))
-			if resErr != nil {
-				writeError(w, resErr)
+			d, a, ok := svc.holdRelayDriver(w, r, machine, &id)
+			if !ok {
 				return
+			}
+			if a != nil {
+				defer a.Release()
 			}
 			hr, ok := d.(driver.HoldRelayer)
 			if !ok {
@@ -1091,6 +1133,17 @@ func handleCancelHold(svc *Service) http.HandlerFunc {
 			return
 		}
 		principal := svc.auditPrincipal(r)
+		// muster #871: an address that is an earlier name is resolved to the
+		// session's present id, so its holds are found under the name the caller
+		// used. A plain id takes the exact path, as before.
+		if len(svc.history.named(id, "")) > 0 {
+			a, ok := svc.address(w, r, actsOnOldName)
+			if !ok {
+				return
+			}
+			defer a.Release()
+			id = a.Target.Ref.ID
+		}
 		var owned holdRecord
 		for _, h := range svc.holds.queueOf(id) {
 			if h.ID == holdID {
