@@ -3517,6 +3517,12 @@ in with a device code and Codex renews it; the service never reads the sign-in. 
 seat of the runtime's default account is refused `conflict` with reason `no-free-seat`; with none
 signed in, `sign-in-required`. A session never moves to another account.
 
+**No session starts without an enforced `sandbox`** (§2.1), because an unconfined one would reach the
+sign-in of every seat. A create that has none, after its `posture` and the machine's create policy are
+applied, is refused `unsupported` before a seat is taken, and so is every create on a host that cannot
+enforce one. A session's tools can read the sign-in of their own seat, which no profile here prevents:
+accepted by the owner on 2026-12-26, on the condition that the sandbox is enforced.
+
 **No prompt is written before the guard is proved on that thread**, at every create and every resume.
 A start that cannot prove it is refused `unsupported`, never retried without it.
 
@@ -3535,7 +3541,8 @@ A start that cannot prove it is refused `unsupported`, never retried without it.
 - `supportsResume` and `revives` true with a state directory; without one the runtime is unavailable.
 - `validatesModel`, `supportsPin` and `switch` for model and effort.
 - `readsTurns`, `readsRecord`, `reportsConversation`, `reportsUsage`, `reportsContext` true.
-- `sandbox` with `network` `open` only.
+- `sandbox` with `network` `open` only; absent, with `sandboxUnavailable`, where the host cannot enforce
+  it, and then no session starts.
 
 ---
 

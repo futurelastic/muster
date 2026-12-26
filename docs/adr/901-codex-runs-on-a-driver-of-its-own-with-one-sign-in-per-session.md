@@ -6,13 +6,16 @@ Statements under *What was measured* are things the agent did.
 
 ## Context
 
-The owner ruled that Codex runs on a driver of its own, over its app-server (JSON-RPC, one
-message a line, on standard input and output), on a ChatGPT plan sign-in. Codex itself
-signs in and renews; this service never holds or renews its tokens. One person's account
-serves that person's own sessions, accounts are never rotated to get round a limit, and a
+**The owner ruled** two things: Codex runs on a driver of its own, and it runs on a ChatGPT
+plan sign-in. He also accepted one risk of this design, on a condition (see *Limits*).
+
+**The rest is the design's own choice**, set by the epic: the driver speaks to Codex's
+app-server (JSON-RPC, one message a line, on standard input and output); Codex itself signs
+in and renews, and this service never holds or renews its tokens; one person's account
+serves that person's own sessions; accounts are never rotated to get round a limit; a
 session without a working guard is refused.
 
-Its app-server gives what the Agent Client Protocol does not: a running turn can be
+The app-server gives what the Agent Client Protocol does not: a running turn can be
 steered, a message comes back with the sender's id, usage is summed, and plan limits
 arrive as notices. That is why it is not one more profile of ADR 805. This record keeps
 the answers of ADR 805 where they fit, and says so.
@@ -85,9 +88,11 @@ crash ends them all. #900 showed it is not needed. Rejected: **copying a sign-in
 session's home.** A renewal token is used once, so two holders end each other; it was not
 tried, on purpose. Rejected: **the service holding the sign-in and giving each session an
 access token** (`chatgptAuthTokens`, as ADR 451 does for another runtime). It would keep
-the renewable part away from a session's tools, which this design does not (see *Limits*).
-It is ruled out by the owner's ruling that Codex itself signs in and renews, and the owner
-alone can reopen that.
+the renewable part away from a session's tools, which this design does not (see *Limits*),
+and it is the known way to do so. It is rejected for the first build because Codex marks the
+mode experimental, it is meant for an application that already owns the sign-in, and nobody
+has measured it here. This is a design choice and not a ruling of the owner: if the first
+limit stops being acceptable, this is the option to measure.
 
 ## 1. Seats and the sign-in
 
@@ -186,9 +191,11 @@ the running session's home, where its tools could read the code and swap the res
 
 On every create and every resume, before any real prompt:
 
-1. **Before a process:** the package is the pinned version, with its helper beside it; a guard
-   is configured; the working folder and the write grants do not contain the seat, the guard
-   or the session's directory; a seat is free.
+1. **Before a process:** the session has a sandbox and this host can enforce it (§8); the
+   package is the pinned version, with its helper beside it; a guard is configured; the
+   working folder and the write grants do not contain the guard or the session's directory,
+   and neither they nor the read grants contain any seat or lie in one; and, checked last, a
+   seat is free.
 2. **Settings.** The seat is rebuilt (§1). Written in its settings file: the working folder as
    `trust_level = "untrusted"`, so the project's own Codex configuration cannot start a tool
    server or change terminals; `features.plugins`, `features.apps` and
@@ -261,7 +268,7 @@ A create serves `cwd`, `name`, `marker`, `labels`, `prompt`, `model`, `effort`, 
 instructions, which are not a person's words, and sent again on every resume). It refuses
 `unsupported`, before a seat is taken: `agent`, `agentSpec`, `resume`, `conversationId`,
 `mcpConfig`, `settings`, `isolateConfiguration`, `remoteControl: true`,
-`statusLinePlanLimits: true`.
+`statusLinePlanLimits: true`, and a create that ends up with no sandbox (§8).
 
 ### Optional interfaces
 
@@ -275,7 +282,7 @@ instructions, which are not a person's words, and sent again on every resume). I
 | `CredentialReporter` | served: one row per account, with its plan windows (§9) |
 | `AccountManager`, `AccountAdder` | served (§1); no code is handed back, so `SubmitAccountLoginCode` answers `conflict` |
 | `GrantReporter` | reports nothing: the service holds no sign-in |
-| `CredentialManager`, `CredentialLoginCoder`, `CredentialLoginReader` | unsupported. An API key is outside the owner's ruling, and there is no machine-wide sign-in to manage; seats have the accounts routes |
+| `CredentialManager`, `CredentialLoginCoder`, `CredentialLoginReader` | unsupported. The owner ruled for a ChatGPT plan, so there is no API key to hold, and there is no machine-wide sign-in to manage; seats have the accounts routes |
 | `SwitchSettler` | unsupported: no command is typed, so nothing is left to settle |
 | `NextTurnDeliverer`, `QuotaResumer`, `RecordMediaReader` | unsupported in the first build; the protocol allows all three later |
 | `KeySender`, `ComposerReader`, `RemoteControlSetter`, `TitleSyncer`, `StrandFinisher` | unsupported: no screen, composer or control channel, and nobody else reads the thread's title |
@@ -300,7 +307,7 @@ instructions, which are not a person's words, and sent again on every resume). I
 | `reportsUsage`, `reportsContext` | true, true (§9) |
 | `reportsMemory` | true on Linux |
 | `isolatesEnvironment`, `isolatesConfiguration` | true; false: the project's `AGENTS.md` still loads |
-| `sandbox`, `sandboxUnavailable` | §8; the reason, where the host cannot enforce it |
+| `sandbox`, `sandboxUnavailable` | §8; the reason, where the host cannot enforce it. Every create is then refused |
 | `remoteControl`, `agentSpecParts`, `deliveryModules` | not declared |
 | `deadlineMs`, `source` | the driver's own bound on a call; the pinned version, as read from the server |
 
@@ -308,6 +315,7 @@ instructions, which are not a person's words, and sent again on every resume). I
 and each patch. `auto` and `bypass` send `never` and are the same session: nothing asks a
 person and the guard still judges every call, as in ADR 805. `on-request` is not used: with
 Codex's own sandbox off it hardly ever asks, so it would be `bypass` under another name.
+No mode, `bypass` included, starts a session without the service's sandbox (§8).
 
 **Models.** The driver checks a model and an effort against `model/list` before it uses them,
 because Codex takes an unknown one without a word. A switch is kept with the session and sent
@@ -448,6 +456,13 @@ the developer instructions.
 
 ## 8. Sandbox and environment
 
+- **No session of this runtime starts without an enforced sandbox**, on a create or a resume.
+  A create that has none, after its `posture` and the machine's create policy (ADR 438) are
+  applied, is refused `unsupported` before a seat is taken, and the message says that this
+  runtime needs one. So is every create on a host that cannot enforce it. The other runtimes
+  here allow an unconfined session; this one does not, because its session would reach the
+  sign-in of every seat. Rejected: adding a sandbox nobody asked for (the caller would learn
+  of it from a failed write). Rejected: only a warning in `doctor`.
 - **The service's sandbox, with Codex's own off.** Grants: the package (read), the working
   folder, the seat, and what the create names. Not granted: other seats, the register, the
   guard's files for writing, the journal, the keeper's socket.
@@ -492,6 +507,8 @@ with the settings of §2.
 |---|---|
 | `X7` | runs: usage is reported |
 | `S6`, `S7` and the closed column of the others | skip: `closed` is not declared |
+| the `none` column of the `S` cells, and `X6` with no sandbox | the create is refused, and that is the pass. The control for a denied effect is another runtime's `none` column on the same machine |
+| every other cell that creates without a sandbox | names one for this runtime |
 | `F1`–`F9`, `X4`–`X6` | need two seats at once |
 | `D1`, `D1t` | run with the keeper |
 
@@ -506,23 +523,25 @@ with the settings of §2.
 6. A resume that fails the gate writes no prompt.
 7. An interrupt with a command running: the command is gone, and one left by an earlier turn
    still runs.
+8. A create with no sandbox is refused `unsupported`, takes no seat and leaves no process.
+9. A session's tool cannot read the sign-in of another seat.
 
 ## Limits
 
-**For the owner to accept: a session's tools can read the renewable sign-in.** The sign-in
-lies in the seat, the server must read and rewrite it, and the sandbox applies to the server
-and everything it starts alike. **It cannot let the server read that file and not its
+**A session's tools can read the renewable sign-in of their own seat. Accepted by the owner
+on 2026-12-26, on the condition that the sandbox is enforced** for every session of this
+runtime (§8), so that a session reaches its own seat and no other. The sign-in lies in the
+seat, the server must read and rewrite it, and the sandbox applies to the server and
+everything it starts alike. **It cannot let the server read that file and not its
 tools:** on macOS a second profile cannot be applied inside the first, and Codex's own
 sandbox, which could narrow the tools, does not run inside the service's. With an open
 network, a session that is set on it, or that a page or a repository has tricked, can send
 the sign-in out. Whoever has it can use the account until the owner signs that seat out. It
 can also be replaced, which the account check of §1 finds at the next start, not before.
 
-What lowers it, and none of it is a boundary: the guard can refuse calls that name the file;
-each seat has its own sign-in, so one can be ended without the others; a session reaches
-only its own seat, **if** it runs under the sandbox. Without the sandbox it reaches every
-seat, so `doctor` warns when this runtime is configured and the create policy does not
-require a sandbox (ADR 438).
+What bounds it: the sandbox keeps a session out of every other seat, which is why there is no
+session without one, and each seat has its own sign-in, so one can be ended without the
+others. The guard can also refuse calls that name the file, but that is no boundary.
 
 On Linux a narrower layer inside the first works: a command started through the sandbox
 launcher a second time could not read the file (measured). The hook may rewrite a command, so
@@ -542,11 +561,11 @@ file edits, which the server makes itself, and it does nothing on macOS.
 | Issue | What this record adds to it |
 |---|---|
 | #890 the keeper | nothing: used as planned |
-| #902 create and close | seats, the register and the accounts routes; the gate; the two refusal reasons; hosted tools off; the rebuild before every start |
+| #902 create and close | seats, the register and the accounts routes; the gate; the two refusal reasons; hosted tools off; the rebuild before every start; **no session without an enforced sandbox**: a create with none is refused `unsupported` before a seat is taken. So the server starts under the service's sandbox from this issue on, and on a host where it does not yet start that way every create is refused |
 | #903 turns | the two-step interrupt; delivery by client id; the second send of a lost steer; the move to another seat after a lost sign-in; the sweep on both systems |
 | #904 approval requests | the three requests of §6. A question to the user is **not** shown |
 | #905 record, usage, limits | refusals taken from `hook/completed`; figures per account; seat counts on the account list |
-| #906 sandbox | `closed` is refused, so its "Done when" can ask only for an open network |
+| #906 sandbox | the rest of the sandbox: the macOS rules, and the probe on both systems. `closed` is refused, so its "Done when" can ask only for an open network |
 | #907 proof | §10 |
 
 Seats and the sign-in make #902 larger than its text says; splitting it is the coordinator's
@@ -555,6 +574,8 @@ next turn, resuming after a limit, images in the record, a plan mode, questions 
 
 ## Not verified
 
+- That a session under the sandbox cannot read **another** seat. It follows from the grants of
+  §8 and was not run; the owner's condition rests on it, so cell 9 of §10 checks it.
 - More than two sign-ins of one account, and what the provider thinks of many.
 - Paid plans: every run with an account was on a free one.
 - Natural expiry over days. Renewal was forced or answered by a stand-in.
