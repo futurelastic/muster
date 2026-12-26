@@ -258,7 +258,8 @@ func (s *v2Stub) handle(w http.ResponseWriter, r *http.Request) {
 		spec := strings.TrimSpace(last[strings.Index(last, "TOOL:")+len("TOOL:"):])
 		name, arg, _ := strings.Cut(spec, " ")
 		var args any = map[string]any{"command": arg, "description": "probe"}
-		if name == "question" || name == "subagent" || name == "task" || name == "write" || name == "read" || name == "execute" {
+		if name == "question" || name == "subagent" || name == "task" || name == "write" || name == "read" || name == "execute" ||
+			(name != "shell" && name != "bash" && strings.HasPrefix(arg, "{")) {
 			// These call a tool whose arguments are JSON (a question's options, a
 			// subagent's agent/description/prompt, the file-writing tool's
 			// path/content, the file-reading tool's path/offset/limit), so the

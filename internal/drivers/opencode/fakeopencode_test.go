@@ -362,6 +362,10 @@ func fakeSessionPlugins() {
 //	failed      every copy reads failed (the 1.x-shaped module)
 //	impostor    one entry carries our id at a directory we did not list
 //	no-marker   every copy is active, but /api/agent withholds the marker
+//
+// An `auto` session's directory holds the driver's entry beside the copy (muster
+// #798); the stand-in judges the copy, and writes the receipt the entry names,
+// claiming the hook where the copy's text registers "execute.before".
 func fakeWire2PluginDirs() []string {
 	raw, err := os.ReadFile(filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "opencode", "opencode.json"))
 	if err != nil {
@@ -418,9 +422,16 @@ func fakeWire2PluginList() []map[string]any {
 	for _, dir := range fakeWire2PluginDirs() {
 		status, errText := "failed", "a 1.x plugin is not a 2.x one"
 		entries, _ := filepath.Glob(filepath.Join(dir, "index.*"))
+		copies, _ := filepath.Glob(filepath.Join(dir, "plugin.*"))
+		if len(copies) == 1 {
+			entries = copies
+		}
 		if len(entries) == 1 {
 			if body, err := os.ReadFile(entries[0]); err == nil && strings.Contains(string(body), "setup") && strings.Contains(string(body), "id") {
 				status, errText = "active", ""
+				if len(copies) == 1 && string(mode) != "silent" {
+					fakeWire2Receipt(filepath.Join(dir, "index.js"), string(body))
+				}
 			}
 		}
 		state := map[string]any{"status": status}
@@ -434,20 +445,104 @@ func fakeWire2PluginList() []map[string]any {
 	return list
 }
 
+// fakeWire2Receipt does the one thing the driver can see of the entry it wrote
+// for an `auto` session: write the receipt the entry names.
+func fakeWire2Receipt(entry, plugin string) {
+	source, err := os.ReadFile(entry)
+	if err != nil {
+		return
+	}
+	m := regexp.MustCompile(`writeFileSync\(("(?:[^"\\]|\\.)*"), ("(?:[^"\\]|\\.)*") \+`).FindSubmatch(source)
+	var receipt, nonce string
+	if m == nil || json.Unmarshal(m[1], &receipt) != nil || json.Unmarshal(m[2], &nonce) != nil {
+		return
+	}
+	said := receiptNoGuard
+	if strings.Contains(plugin, `"execute.before"`) {
+		said = receiptGuard
+	}
+	_ = os.WriteFile(receipt, []byte(nonce+said), 0o600)
+}
+
+// fakeWire2Documents is the session's two configuration documents, the server's
+// own file and then the inline one, as far as muster #798 reads them.
+func fakeWire2Documents() (out []map[string]json.RawMessage) {
+	own, _ := os.ReadFile(filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "opencode", "opencode.json"))
+	for _, raw := range [][]byte{own, []byte(os.Getenv("OPENCODE_CONFIG_CONTENT"))} {
+		var cfg map[string]json.RawMessage
+		if json.Unmarshal(raw, &cfg) == nil {
+			out = append(out, cfg)
+		}
+	}
+	return out
+}
+
+// fakeWire2Config is GET /api/config: a document per configuration that says
+// whether automations run, and nothing else, so the default agent stays `build`.
+// .fake-auto "automations-on" turns them on again in a later document, as a
+// configuration the driver did not write would.
+func fakeWire2Config() []any {
+	list := []any{}
+	for _, cfg := range fakeWire2Documents() {
+		if v, ok := cfg["automations"]; ok {
+			list = append(list, map[string]any{"type": "document", "info": map[string]any{"automations": v}})
+		}
+	}
+	if mode, _ := os.ReadFile(".fake-auto"); string(mode) == "automations-on" {
+		list = append(list, map[string]any{"type": "document", "info": map[string]any{"automations": true}})
+	}
+	return list
+}
+
+// fakeAutoLists counts the agent lists asked for with a directory, which is how
+// .fake-auto "loading" answers the first ones as a runtime still loading does.
+var fakeAutoLists atomic.Int32
+
 // fakeWire2AgentList is GET /api/agent. Every listed agent carries the start's
 // readiness marker, unless .fake-plugins asks for "never" or "no-marker" (the
 // project listing `"-*"` shape: the plugin is active, the configuration is not).
-func fakeWire2AgentList() []map[string]any {
+// Its rules are the configurations' `permissions` and then the agent's own: an
+// operator agent whose `permission` allows "*" allows everything again, as 2.6.6
+// folds it. scoped is a read that names a directory.
+func fakeWire2AgentList(scoped bool) []map[string]any {
 	mode, _ := os.ReadFile(".fake-plugins")
-	perms := []map[string]any{}
+	perms := []any{}
+	for _, cfg := range fakeWire2Documents() {
+		var rules []any
+		if json.Unmarshal(cfg["permissions"], &rules) == nil {
+			perms = append(perms, rules...)
+		}
+	}
 	if token := fakeWire2Marker(); token != "" && string(mode) != "never" && string(mode) != "no-marker" {
-		perms = append(perms, map[string]any{"action": "muster", "effect": "deny", "resource": "muster-readiness-" + token + "/*"})
+		perms = append(perms, map[string]any{"action": "external_directory", "effect": "deny", "resource": "muster-readiness-" + token + "/*"})
 	}
-	return []map[string]any{
-		{"id": "build", "name": "Build", "permissions": perms},
-		{"id": "plan", "name": "Plan", "permissions": perms},
-		{"id": "r", "name": "R", "permissions": perms},
+	agent := func(id, name string, more ...any) map[string]any {
+		return map[string]any{"id": id, "name": name, "permissions": append(append([]any{}, perms...), more...)}
 	}
+	list := []map[string]any{agent("build", "Build"), agent("plan", "Plan"), agent("r", "R")}
+	allowAll := map[string]any{"action": "*", "resource": "*", "effect": "allow"}
+	if docs := fakeWire2Documents(); len(docs) > 0 {
+		var own map[string]struct {
+			Permission map[string]any `json:"permission"`
+		}
+		if json.Unmarshal(docs[0]["agent"], &own) == nil {
+			for name, a := range own {
+				if a.Permission["*"] == "allow" {
+					list = append(list, agent(name, name, allowAll))
+				}
+			}
+		}
+	}
+	switch auto, _ := os.ReadFile(".fake-auto"); {
+	case !scoped:
+	case string(auto) == "empty":
+		return []map[string]any{}
+	case string(auto) == "loading" && fakeAutoLists.Add(1) <= 2:
+		// One agent has this start's configuration and one does not yet: what it
+		// holds must not be judged.
+		list = append(list, map[string]any{"id": "early", "name": "early", "permissions": []any{allowAll}})
+	}
+	return list
 }
 
 // fakeWire2Session is one 2.x session object, wrapped as the runtime answers it.
@@ -682,11 +777,11 @@ func runFakeOpencode(args []string) {
 		case wire2 && path == "/api/agent" && r.Method == http.MethodGet:
 			// The list a 2.x start waits on for its configuration's marker, and
 			// the proof reads every agent's rules from.
-			writeJSON(w, map[string]any{"data": fakeWire2AgentList()})
+			writeJSON(w, map[string]any{"data": fakeWire2AgentList(r.URL.Query().Get("location[directory]") != "")})
 		case wire2 && path == "/api/config" && r.Method == http.MethodGet:
-			// The configuration documents the 2.x merge reads; the stand-in
-			// defines none, so the runtime's own default agent is `build`.
-			writeJSON(w, map[string]any{"data": []any{}})
+			// The configuration documents the 2.x merge reads; the stand-in names no
+			// default agent, so the runtime's own is `build`.
+			writeJSON(w, map[string]any{"data": fakeWire2Config()})
 		case wire2 && path == "/api/credential" && r.Method == http.MethodGet:
 			// The 2.x credential list the start hook reads; the stand-in holds
 			// none, so a session not on a sign-in has nothing to remove.

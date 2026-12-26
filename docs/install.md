@@ -1157,8 +1157,11 @@ approved — but it does not keep a project's own plugins out: a file dropped un
 1.19.6; the gated integration test
 `TestIntegration_PureDoesNotKeepAProjectsOwnPluginsOut` pins it). The 2.x line has
 no `--pure` and instead starts a pre-approved session with the project's own
-configuration disabled (`OPENCODE_DISABLE_PROJECT_CONFIG=1`), which does keep a
-project's plugins out (docs/adr/575). The same switch keeps the project's
+configuration disabled (`OPENCODE_DISABLE_PROJECT_CONFIG=1` and
+`OPENCODE_CONFIG_PROJECT_DISABLE=1`), which does keep a project's plugins out
+(docs/adr/575). The driver sets both over whatever the create or `sessionEnv`
+holds: the runtime reads the second name first, so left to the caller an empty
+value or `0` there turned the project back on (muster #886). The same switch keeps the project's
 `AGENTS.md` from the model, so the service hands the session
 [copies of those](#what-a-pre-approved-session-reads-of-its-project).
 
@@ -1531,8 +1534,7 @@ none.
   directory, a writable knowledge home, a sandbox's write paths and a shared package cache. A file the
   session could replace, directly or through a symbolic link on the way, refuses the start.
 - **What refuses.** A `bypass` session (on 1.x the runtime is started with `--pure`, which keeps the
-  plugin out; on 2.x a pre-approved session names no plugin at all and is refused one; `auto` is the
-  pre-approved mode that keeps it), a sandbox with a closed network on the 1.x line only (the 2.x
+  plugin out; on 2.x it is refused one too; `auto` is the pre-approved mode that keeps it), a sandbox with a closed network on the 1.x line only (the 2.x
   line fetches no package for the plugin), and a file that is missing or unreadable.
 - **The 2.x start gate.** A 2.x start waits, with the same readiness budget, until `GET /api/plugin`
   lists every named plugin's directory `active`, and is refused when one is `failed` or its `setup`
@@ -1548,14 +1550,24 @@ none.
 - **`permissionMode: "auto"` is a session that asks nothing and has a guard** (#656). It gets the
   same permission block as `bypass` and needs the `send` grant as `bypass` does, is started without
   `--pure`, and must have an `agentSpec.plugins` naming at least one plugin listed here that returns
-  a `tool.execute.before` hook. Without one it is refused; it is never started as `bypass`. A relaunch is held to the same rule. `/v1/runtimes`
-  lists `auto` for this runtime only while this machine has a plugin configured **and the runtime is on
-  the 1.x line**: the 2.x line does not offer `auto` yet (#798), and a 1.x record relaunched on a 2.x
-  machine is refused. **The service checks that the hook is there, not what it decides**: a plugin whose
+  a hook before a tool call (`tool.execute.before` on 1.x; `ctx.tool.hook("execute.before", …)`,
+  registered while `setup` runs, on 2.x). Without one it is refused; it is never started as `bypass`.
+  A relaunch is held to the same rule. `/v1/runtimes` lists `auto` for this runtime only while this
+  machine has a plugin configured. A 1.x record whose plugin is a 1.x one is refused when relaunched
+  on a 2.x machine. **The service checks that the hook is there, not what it decides**: a plugin whose
   hook allows everything satisfies it, so what an `auto` session is checked by is what you list
   here. Without a sandbox,
   nothing but that plugin stands between an `auto` session and the machine, the operator's plugin
   files included: keep them unwritable by the service user, or require a sandbox with `createPolicy`.
+- **On 2.x an `auto` session runs less, so that the guard sees what it runs** (#798). The script
+  tool (`execute`), the automation tools, stored automations and the worktree-creating tool are off,
+  a tool server's tools are offered to the model directly, and the project's own `opencode.json`,
+  agents and plugins are not read (its `AGENTS.md` is copied in). Before the session is offered,
+  **every agent the runtime lists** has to deny those tools. **So one agent of yours that allows one
+  of them again refuses every `auto` start on the machine**, including sessions that never use that
+  agent, since a subagent can run as any listed agent. `"permission": {"*": "allow"}` on an agent
+  does that. The refusal names the first such agent and tool; remove the allow from that agent. A
+  `read` of a `*.env` file still asks (#882).
 - **The package registry must be reachable on a 1.x session's first start**: on the 1.x line the
   runtime fetches the package plugins are built against into the session's own directory, about 64 MB
   of disk per session that has a plugin, and setting `npm_config_audit=true` for sessions brings back

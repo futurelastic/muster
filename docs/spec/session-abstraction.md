@@ -208,7 +208,8 @@ relaunch**: a server or plugin removed since then stops the relaunch, which keep
 call, so a definition names one to be bound by it, and each of these refuses the start `unsupported`:
 a bypass session (`access` `allow` or `sandboxed`, an unattended posture, `permissionMode: "bypass"`;
 the pre-approved mode that keeps a plugin is `permissionMode: "auto"`, muster #656, sent without
-`access`); an `auto` session none of whose named plugins has a `tool.execute.before` hook; a
+`access`); an `auto` session none of whose named plugins has a hook that runs before a tool call
+(`tool.execute.before` on 1.x, `execute.before` on 2.x); a
 runtime line that loads none; a sandbox that allows loopback only (the 1.x line only: a 2.x plugin
 installs nothing); a file that cannot be read; a file the session itself could replace; a plugin that
 did not report it loaded on 1.x; and on 2.x, one the runtime does not list `active` by its directory

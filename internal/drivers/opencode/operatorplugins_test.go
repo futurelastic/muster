@@ -303,7 +303,7 @@ func TestOperatorPlugins_A2xRuntimeWritesItsOwnLayout(t *testing.T) {
 	widenSupportedRuntime(t)
 	t.Setenv("FAKE_OPENCODE_VERSION", "2.6.6")
 	d, _ := newIsolatedDriver(t)
-	if !d.runtimeIs2x() {
+	if d.runtimeWireFor(context.Background()) != wire2 {
 		t.Fatal("the seeded 2.6.6 verdict did not put the driver on the 2.x line")
 	}
 	parts := d.Capabilities().AgentSpecParts
@@ -682,7 +682,7 @@ func newWire2StartDriver(t *testing.T, extra ...Option) (*Driver, string) {
 	t.Setenv("FAKE_OPENCODE_VERSION", "2.6.6")
 	widenSupportedRuntime(t)
 	d, root := newIsolatedDriver(t, extra...)
-	if !d.runtimeIs2x() {
+	if d.runtimeWireFor(context.Background()) != wire2 {
 		t.Fatal("the driver did not judge the stand-in as a 2.x runtime")
 	}
 	return d, root

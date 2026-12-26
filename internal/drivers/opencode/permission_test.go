@@ -428,8 +428,10 @@ func TestBypass_PluginPosturePerWire(t *testing.T) {
 		t.Errorf("1.x bypass env = %v, want none: --pure is the argument", got)
 	}
 	env := bypassSessionEnv(wire2)
-	if env[envKey(disableProjectConfigEnv)] != "1" {
-		t.Errorf("2.x bypass env = %v, want %s=1", env, disableProjectConfigEnv)
+	for _, name := range []string{disableProjectConfigEnv, disableProjectConfigFirstEnv} {
+		if env[envKey(name)] != "1" {
+			t.Errorf("2.x bypass env = %v, want %s=1", env, name)
+		}
 	}
 }
 

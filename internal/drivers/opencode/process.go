@@ -275,6 +275,9 @@ type server struct {
 	// #631), nil when its definition names none. Written once, before the server is
 	// tracked, and read-only after.
 	plugins *pluginCheck
+	// proveGuardIn is the working directory an `auto` session's 2.x start is
+	// proven for (muster #798, proveWire2AutoGuard). Empty for every other start.
+	proveGuardIn string
 	// logs is the tail of the process's own log (muster #284); nil in shared
 	// mode, where the server is not this driver's to read. Every method on it
 	// tolerates nil.

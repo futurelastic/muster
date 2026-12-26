@@ -493,6 +493,9 @@ type Driver struct {
 	// policy, and noInlineListing appends nothing to the inline object.
 	noPluginPolicy  bool
 	noInlineListing bool
+	// noAutoProof is the red-arm seam of muster #798: an `auto` session on 2.x
+	// is started without proveWire2AutoGuard. Only a gated test sets it.
+	noAutoProof bool
 
 	// baseURL and password are the shared-mode seam's inputs (WithBaseURL,
 	// WithCredential); New folds them into shared.
@@ -861,6 +864,11 @@ func withCatalogRefresh() Option    { return func(d *Driver) { d.noCatalogRefres
 // not overruled.
 func withoutPluginPolicy() Option  { return func(d *Driver) { d.noPluginPolicy = true } }
 func withoutInlineListing() Option { return func(d *Driver) { d.noInlineListing = true } }
+
+// withoutAutoProof is the red-arm seam of muster #798: unexported, so only a
+// gated test starts an `auto` session on 2.x that nothing has been asked about,
+// to show what the proof is holding out.
+func withoutAutoProof() Option { return func(d *Driver) { d.noAutoProof = true } }
 
 // withCatalogTiming sets how long a catalog read settles and how often it asks again
 // meanwhile (muster #384, #496). An option, not a field set after New, because the

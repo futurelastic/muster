@@ -2683,12 +2683,21 @@ and the session loads the operator's plugins its definition names (`agentSpec.pl
 session-abstraction.md §2.1), which see every tool call and may deny one with a reason. It is listed
 in `createPermissionModes` only while the machine has a plugin configured and the runtime line can
 load one, needs `send` as `bypass` does (a revive too), and is refused `unsupported`, with the
-reason in words and no `reason` field, where no plugin is named or loads, on the 2.x line, and in
-shared mode, and where no named plugin returns a `tool.execute.before` hook, the one that sees a
-call before it runs. It is never started as `bypass`, a relaunch and a revive are judged the same
-way, and `state.permissionMode` reads `auto`. The driver checks that the hook is there, not what it
-decides: which plugins may be named is the operator's choice. What follows for a `bypass` session in the paragraph
-below follows for an `auto` one.
+reason in words and no `reason` field, where no plugin is named or loads, in shared mode, and where
+no named plugin has a hook that sees a call before it runs (`tool.execute.before` on the 1.x line,
+`execute.before` on 2.x). It is never started as `bypass`, a relaunch and a revive are judged the
+same way, and `state.permissionMode` reads `auto`. The driver checks that the hook is there, not
+what it decides: which plugins may be named is the operator's choice. What follows for a `bypass`
+session in the paragraph below follows for an `auto` one.
+
+**On the 2.x line, what that hook is not asked about is off in an `auto` session** (muster #798):
+the script tool (`execute`), the automation tools and stored automations, and the tool that creates
+a worktree. A tool server's tools are offered to the model directly. The project's own configuration
+is not read, as in a 2.x `bypass` session; its `AGENTS.md` is. The create is answered only once
+the runtime shows that every agent it lists denies those tools and that automations are off, and is
+refused `unsupported`, naming the first agent and tool, where one does not: an operator agent that
+allows everything refuses every `auto` start on that machine. The runtime's own default still asks
+before it reads a `*.env` file (muster #882).
 
 **A path outside the working directory is decided by the boundary, not asked** (muster #298). A
 `bypass` session inside an enforced sandbox is configured so that a tool naming a path the sandbox

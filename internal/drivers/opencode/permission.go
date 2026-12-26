@@ -52,11 +52,14 @@ import (
 // deny it with a reason. So an auto session is started WITHOUT --pure, which
 // would keep that plugin out, and it is otherwise the command line of an ordinary
 // session. It is refused, never started as bypass, where no guard can be attached:
-// no definition naming a plugin, none configured on this machine, the 2.x line,
-// or shared mode. It is also refused where every named plugin loaded and none has
-// a hook that runs before a tool call (operatorplugins.go): such a session would
-// be checked by nothing. A relaunch and a revive are judged the same way again.
-// Whether a hook's rules are any good is the operator's choice of what to list.
+// no definition naming a plugin, none configured on this machine, or shared mode.
+// It is also refused where every named plugin loaded and none has a hook that
+// runs before a tool call (operatorplugins.go): such a session would be checked
+// by nothing. On the 2.x line, where the hook is not asked about everything that
+// runs, it is further started without those things and refused where the runtime
+// does not show that (autoguard2x.go, muster #798). A relaunch and a revive are
+// judged the same way again. Whether a hook's rules are any good is the
+// operator's choice of what to list.
 //
 // # A path outside the working directory (muster #298)
 //
@@ -189,6 +192,13 @@ func bypassArgs() []string { return []string{pureFlag} }
 // than an argument because 2.x decides this at startup from its environment.
 const disableProjectConfigEnv = "OPENCODE_DISABLE_PROJECT_CONFIG"
 
+// disableProjectConfigFirstEnv is the name 2.6.6 reads before
+// disableProjectConfigEnv (muster #886, measured): it falls back to the other one
+// only when this one is not set at all, so an empty value or `0` here turns the
+// project's configuration back on. The driver therefore sets both, over whatever
+// the session's environment holds.
+const disableProjectConfigFirstEnv = "OPENCODE_CONFIG_PROJECT_DISABLE"
+
 // bypassSessionArgs are the extra command-line arguments a pre-approved
 // (bypass) session's server is started with on this wire (muster #283): --pure on
 // the 1.x line, nothing on the 2.x line, which has no such flag and gets its
@@ -203,11 +213,11 @@ func bypassSessionArgs(wire wireProtocol) []string {
 }
 
 // projectConfigDisabled reports whether a start reads none of the project's own
-// configuration: a pre-approved (bypass) session on the 2.x line. What the runtime
-// then no longer reads and the session still needs, the service hands it
-// (projectinstructions.go).
-func projectConfigDisabled(bypass bool, wire wireProtocol) bool {
-	return bypass && wire == wire2
+// configuration: a pre-approved session, bypass or auto (muster #798), on the 2.x
+// line. What the runtime then no longer reads and the session still needs, the
+// service hands it (projectinstructions.go).
+func projectConfigDisabled(preApproved bool, wire wireProtocol) bool {
+	return preApproved && wire == wire2
 }
 
 // bypassSessionEnv is the environment a pre-approved session's server is started
@@ -220,7 +230,10 @@ func projectConfigDisabled(bypass bool, wire wireProtocol) bool {
 // exclusion, does not keep the project's own plugins out (muster #692).
 func bypassSessionEnv(wire wireProtocol) map[string]string {
 	if wire == wire2 {
-		return map[string]string{envKey(disableProjectConfigEnv): "1"}
+		return map[string]string{
+			envKey(disableProjectConfigEnv):      "1",
+			envKey(disableProjectConfigFirstEnv): "1",
+		}
 	}
 	return nil
 }
@@ -308,6 +321,9 @@ type configExtras struct {
 	// A red-arm seam of muster #781: only a test sets it, to show that the
 	// policy is what stops a project's configuration removing the guard.
 	pluginDirsNoPolicy bool
+	// autoGuard writes what a 2.x `auto` session does not run (muster #798):
+	// the denies of wire2AutoDenyActions under `permissions`, and automations off.
+	autoGuard bool
 }
 
 // withToolServers writes the operator's rendered tool servers under `mcp` (muster
@@ -335,6 +351,12 @@ func withPluginDirs(dirs []string) configOption {
 // test uses it, to show which arm of the suite the policy holds up.
 func withPluginDirsNoPolicy(dirs []string) configOption {
 	return func(e *configExtras) { e.pluginDirs, e.pluginDirsNoPolicy = dirs, true }
+}
+
+// withAutoGuardDenies turns off, in a 2.x `auto` session's configuration, what
+// its guard's hook is not asked about (muster #798, autoguard2x.go).
+func withAutoGuardDenies() configOption {
+	return func(e *configExtras) { e.autoGuard = true }
 }
 
 func withReadRoots(roots ...string) configOption {
@@ -407,6 +429,10 @@ func writeSessionConfig(dir string, bypass bool, plan *sandboxPlan, providers pr
 			}
 			cfg["policies"] = policies
 		}
+	}
+	if extras.autoGuard {
+		cfg["permissions"] = wire2AutoDenyRules()
+		cfg["automations"] = false
 	}
 	if bypass {
 		perm := make(map[string]any, len(bypassPermissions)+1)
@@ -494,11 +520,6 @@ func preApproved(mode string) bool {
 func (d *Driver) autoUnavailable() string {
 	if d.plugins.Len() == 0 {
 		return "this machine's operator has configured no plugin (opencode.plugins), so there is no guard to attach"
-	}
-	// muster #781: the 2.x line now translates a definition's plugins, but auto is
-	// not offered there yet (muster #798).
-	if d.runtimeIs2x() {
-		return "this machine's runtime is on the 2.x line, where an auto session is not offered yet (#798)"
 	}
 	return ""
 }

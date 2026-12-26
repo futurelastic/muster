@@ -38,7 +38,7 @@ import (
 //     project's configuration disabled on 2.x, or with --pure on 1.x, and
 //     neither keeps the plugin in). The pre-approved mode that keeps it is
 //     `auto` (muster #656, permission.go), which in turn is refused without
-//     one, and is not offered on the 2.x line yet (muster #798);
+//     one;
 //   - a sandbox that allows loopback only on 1.x (the runtime cannot fetch the
 //     package its plugins are built against);
 //   - on 2.x, a plugin the runtime does not list active, or lists failed: a 1.x
@@ -56,7 +56,10 @@ import (
 // include the one that runs before a tool call, which an `auto` session requires
 // of at least one of its plugins (muster #656). On 2.x the copy is a directory of
 // its own under `plugins`, and the runtime's own plugin list is the receipt: the
-// start holds until it lists every named directory active (muster #781).
+// start holds until it lists every named directory active (muster #781). That
+// list does not say what a plugin registered, so for an `auto` session the
+// directory's entry file is one written by this driver, which imports the copy
+// and writes the same receipt a 1.x loader does (autoguard2x.go, muster #798).
 //
 // What this is not: a boundary against the project the session works in — on 1.x
 // the project's own plugins load too (muster #692); on 2.x a policy denies them
@@ -148,22 +151,6 @@ func WithOperatorPlugins(p OperatorPlugins) Option { return func(d *Driver) { d.
 // read never probes.
 func (d *Driver) declaresPlugins() bool { return d.shared == nil }
 
-// runtimeIs2x reports whether the last version verdict put this machine on the
-// 2.x line, without probing. It says no where there is no verdict (or the
-// binary changed since), because a start then judges the runtime itself.
-func (d *Driver) runtimeIs2x() bool {
-	if d.baseURL != "" {
-		return false
-	}
-	g := &d.runtimeGate
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	if !g.judged || !fingerprintOf(d.bin).same(g.probed) {
-		return false
-	}
-	return wireForVersion(g.version) == wire2
-}
-
 // startPlugin is one plugin a definition names, as this start read it.
 type startPlugin struct {
 	name string
@@ -206,7 +193,7 @@ func (d *Driver) namedPlugins(def fleet.AgentSpec, spec fleet.SessionSpec, wire 
 	if spec.PermissionMode == fleet.PermissionModeBypass {
 		if wire == wire2 {
 			return nil, d.pluginRefusal(first, "a bypass session is not offered a plugin on this line: "+
-				"the pre-approved mode that keeps one is `auto`, which this line does not offer yet (#798)")
+				"the pre-approved mode that keeps one is `auto`")
 		}
 		return nil, d.pluginRefusal(first, "a bypass session is started with --pure, which keeps the plugin out")
 	}
@@ -359,8 +346,10 @@ func writableThrough(paths, roots []string) bool {
 type pluginCheck struct {
 	cwd   string
 	nonce string
-	names []string // names[i] writes receipts/NN, NN = i+1, on 1.x
-	dir   string   // the receipts directory, on 1.x
+	names []string // names[i] writes receipts/NN, NN = i+1
+	// dir is the receipts directory: on 1.x, and on 2.x for an `auto` session
+	// (muster #798). Empty on 2.x otherwise, where nothing is written.
+	dir string
 	// dirs is what the 2.x configuration lists, index-aligned with names: the
 	// directory of each plugin's copy, whose source path the runtime's plugin
 	// list is matched against (muster #781).
@@ -391,14 +380,30 @@ func pluginNumber(i int) string { return fmt.Sprintf("%02d", i+1) }
 // On 1.x the runtime is given a loader per plugin, which imports the copy and
 // writes a receipt. On 2.x a listed single file is ignored, so each plugin is a
 // directory holding the copy as its entry file, and nothing is written by this
-// driver: the runtime's own plugin list is the receipt (muster #781).
-func writePlugins(dir, cwd string, plugins []startPlugin, wire wireProtocol) ([]string, *pluginCheck, error) {
+// driver: the runtime's own plugin list is the receipt (muster #781). With
+// withGuardProof the entry file is the driver's own (wire2GuardEntry) and the
+// copy sits beside it, so the start also learns what each registered.
+func writePlugins(dir, cwd string, plugins []startPlugin, wire wireProtocol, opts ...pluginOption) ([]string, *pluginCheck, error) {
 	if len(plugins) == 0 {
 		return nil, nil, nil
+	}
+	var extras pluginExtras
+	for _, o := range opts {
+		o(&extras)
 	}
 	base := filepath.Join(dir, agentSpecDirName)
 	if wire == wire2 {
 		check := &pluginCheck{cwd: cwd}
+		if extras.guardProof {
+			nonce, err := pluginNonce()
+			if err != nil {
+				return nil, nil, err
+			}
+			check.nonce, check.dir = nonce, filepath.Join(base, pluginsReceipts)
+			if err := privfs.MkdirAll(check.dir); err != nil {
+				return nil, nil, fmt.Errorf("opencode: creating the session's plugin directory: %w", err)
+			}
+		}
 		var dirs []string
 		for i, p := range plugins {
 			pluginDir := filepath.Join(base, pluginsDirName, pluginNumber(i))
@@ -410,7 +415,15 @@ func writePlugins(dir, cwd string, plugins []startPlugin, wire wireProtocol) ([]
 			if err := privfs.MkdirAll(pluginDir); err != nil {
 				return nil, nil, fmt.Errorf("opencode: creating the session's plugin directory: %w", err)
 			}
-			if err := privfs.WriteFile(filepath.Join(pluginDir, "index"+p.ext), p.data); err != nil {
+			copyName := "index" + p.ext
+			if extras.guardProof {
+				copyName = "plugin" + p.ext
+				entry := wire2GuardEntry(copyName, filepath.Join(check.dir, pluginNumber(i)), check.nonce)
+				if err := privfs.WriteFile(filepath.Join(pluginDir, "index.js"), []byte(entry)); err != nil {
+					return nil, nil, fmt.Errorf("opencode: writing the entry of the plugin %q: %w", p.name, err)
+				}
+			}
+			if err := privfs.WriteFile(filepath.Join(pluginDir, copyName), p.data); err != nil {
 				return nil, nil, fmt.Errorf("opencode: copying the plugin %q: %w", p.name, err)
 			}
 			dirs = append(dirs, pluginDir)
@@ -419,11 +432,11 @@ func writePlugins(dir, cwd string, plugins []startPlugin, wire wireProtocol) ([]
 		check.dirs = dirs
 		return dirs, check, nil
 	}
-	raw := make([]byte, 16)
-	if _, err := rand.Read(raw); err != nil {
-		return nil, nil, fmt.Errorf("opencode: making a plugin receipt: %w", err)
+	nonce, err := pluginNonce()
+	if err != nil {
+		return nil, nil, err
 	}
-	check := &pluginCheck{cwd: cwd, nonce: hex.EncodeToString(raw), dir: filepath.Join(base, pluginsReceipts)}
+	check := &pluginCheck{cwd: cwd, nonce: nonce, dir: filepath.Join(base, pluginsReceipts)}
 	code := filepath.Join(base, pluginsDirName)
 	for _, d := range []string{code, check.dir} {
 		if err := privfs.MkdirAll(d); err != nil {
@@ -446,6 +459,25 @@ func writePlugins(dir, cwd string, plugins []startPlugin, wire wireProtocol) ([]
 		check.names = append(check.names, p.name)
 	}
 	return urls, check, nil
+}
+
+// pluginOption adjusts what writePlugins writes. Variadic, so the callers that
+// never needed one are unchanged.
+type pluginOption func(*pluginExtras)
+
+type pluginExtras struct{ guardProof bool }
+
+// withGuardProof makes each 2.x plugin directory report whether its plugin
+// registered a hook before a tool call (muster #798).
+func withGuardProof() pluginOption { return func(e *pluginExtras) { e.guardProof = true } }
+
+// pluginNonce is the start-unique value a receipt carries.
+func pluginNonce() (string, error) {
+	raw := make([]byte, 16)
+	if _, err := rand.Read(raw); err != nil {
+		return "", fmt.Errorf("opencode: making a plugin receipt: %w", err)
+	}
+	return hex.EncodeToString(raw), nil
 }
 
 // mergeInlinePluginDirs appends dirs to the `plugins` list of an inline
@@ -647,7 +679,9 @@ func wire2PluginState(list []wire2RuntimePlugin, dir string) (active, failed boo
 }
 
 // checkPlugins2 holds a 2.x start until the runtime lists every named plugin
-// active, and refuses one that failed at once. A runtime that answers something
+// active — and, for an `auto` session, until each has written its receipt, at
+// least one of them claiming a hook before a tool call (muster #798) — and
+// refuses one that failed at once. A runtime that answers something
 // else — a 404 from a route it does not have, a 5xx, a body that is not the list
 // — is polled again: the plugin a slow setup may still be loading. A transport
 // failure, or the caller's context, ends the wait as-is (retryable). Nothing
@@ -666,6 +700,8 @@ func (d *Driver) checkPlugins2(ctx context.Context, srv *server, c *pluginCheck)
 	}
 
 	missing := c.names[0]
+	// late is why the wait ran out, for the plugin it ran out on.
+	late := "it is not listed active; its `setup` must end"
 	for {
 		// The caller's context owns the answer when it has ended: a canceled
 		// create must not turn into a plugin refusal.
@@ -688,24 +724,42 @@ func (d *Driver) checkPlugins2(ctx context.Context, srv *server, c *pluginCheck)
 				}
 			}
 			if missing == "" {
-				return nil
+				if c.dir == "" {
+					return nil
+				}
+				guarded := false
+				for i, name := range c.names {
+					loaded, guard := readReceipt(filepath.Join(c.dir, pluginNumber(i)), c.nonce)
+					if !loaded {
+						missing, late = name, "it did not report that it loaded"
+						break
+					}
+					guarded = guarded || guard
+				}
+				if missing == "" {
+					if c.needsGuard && !guarded {
+						return d.permissionModeRefusal(permissionModeAuto, "none of the plugins its definition names "+
+							"registers an "+wire2ToolHook+" hook while its `setup` runs, so nothing would check a tool call (#656)")
+					}
+					return nil
+				}
 			}
 		case ctx.Err() != nil:
 			return ctx.Err()
 		case cctx.Err() != nil:
 			// Our own plugin budget cut this request: the setup has not ended.
-			return d.pluginRefusal(missing, "it is not listed active; its `setup` must end")
+			return d.pluginRefusal(missing, late)
 		case isUnreachable(err):
 			return err
 		case isCtxErr(err):
-			return d.pluginRefusal(missing, "it is not listed active; its `setup` must end")
+			return d.pluginRefusal(missing, late)
 		}
 		select {
 		case <-cctx.Done():
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			return d.pluginRefusal(missing, "it is not listed active; its `setup` must end")
+			return d.pluginRefusal(missing, late)
 		case <-exited:
 			return errExitedBeforeReady
 		case <-ticker.C:

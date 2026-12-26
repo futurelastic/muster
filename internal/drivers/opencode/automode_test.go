@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"slices"
 	"strings"
 	"testing"
 
@@ -60,23 +59,6 @@ func TestAutoMode_ListedOnlyWhereAGuardCanBeAttached(t *testing.T) {
 	shared.plugins = mustParsePlugins(t, map[string]string{"guard": source})
 	if got := shared.Capabilities().CreatePermissionModes; !reflect.DeepEqual(got, without) {
 		t.Errorf("shared mode: %v, want %v", got, without)
-	}
-}
-
-func TestAutoMode_A2xRuntimeListsNoAutoAndRefusesIt(t *testing.T) {
-	skipOnWindows(t, "starts the stand-in runtime as a real child process")
-	widenSupportedRuntime(t)
-	t.Setenv("FAKE_OPENCODE_VERSION", "2.6.6")
-	d, root := newIsolatedDriver(t, withGuard(t, pluginFile(t, "g.js", guardSource)))
-	if slices.Contains(d.Capabilities().CreatePermissionModes, permissionModeAuto) {
-		t.Error("auto is listed on the 2.x line")
-	}
-	assertAutoRefused(t, refusedCreate(t, d, fleet.SessionSpec{PermissionMode: permissionModeAuto}), "2.x")
-	// A definition naming a plugin does not change it: the mode is not offered
-	// on this line at all (#798).
-	assertAutoRefused(t, refusedCreate(t, d, autoSpec()), "2.x")
-	if entries, _ := os.ReadDir(root); len(entries) != 0 || len(d.live) != 0 {
-		t.Errorf("a refused create left %v and %d servers", entries, len(d.live))
 	}
 }
 
@@ -330,9 +312,10 @@ func TestAutoMode_AParkedSessionReadsAutoAfterARestart(t *testing.T) {
 	}
 }
 
-// A record made on 1.x in auto is not relaunched as auto on the 2.x line, where
-// auto is not offered yet (muster #798): it stays unknown and says why.
-func TestAutoMode_A1xAutoRecordIsRefusedWhenRelaunchedOn2x(t *testing.T) {
+// A record made on 1.x in auto whose plugin is a 1.x one is not relaunched on the
+// 2.x line, which cannot load it: it stays unknown and says why, and is not run
+// with its tools approved and nothing checking them.
+func TestAutoMode_A1xPluginIsNotRunAutoOn2x(t *testing.T) {
 	skipOnWindows(t, "starts the stand-in runtime as a real child process")
 	state := t.TempDir()
 	source := pluginFile(t, "g.js", hookedSource)
