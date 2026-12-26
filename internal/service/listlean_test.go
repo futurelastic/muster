@@ -39,7 +39,7 @@ func leanTestFleet(n int, machine fleet.MachineId) []fleet.Session {
 func leanUsage() *fleet.Usage {
 	at := fleet.Timestamp(time.Date(2026, 1, 2, 3, 5, 0, 0, time.UTC))
 	reasoning, cost := int64(40), 0.76
-	figures := fleet.UsageFigures{Input: 311, Output: 912, CacheRead: 45210, CacheWrite: 1204, Reasoning: &reasoning, Cost: &cost}
+	figures := fleet.UsageFigures{Input: new(int64(311)), Output: new(int64(912)), CacheRead: new(int64(45210)), CacheWrite: new(int64(1204)), Reasoning: &reasoning, Cost: &cost}
 	u := fleet.NewUsage(figures, fleet.ConfidenceObserved, at, fleet.NewTurnUsage(figures, at))
 	u.Context = &fleet.ContextSize{Tokens: 46725, Model: "model-a", At: at}
 	return u

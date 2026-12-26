@@ -64,7 +64,7 @@ func TestUsage_SumsEveryStepOfEveryMessage(t *testing.T) {
 	if u == nil {
 		t.Fatal("no usage on an idle session whose record reports it")
 	}
-	if u.Input != 311 || u.Output != 42 || u.CacheRead != 3013 || u.CacheWrite != 60 {
+	if *u.Input != 311 || *u.Output != 42 || *u.CacheRead != 3013 || *u.CacheWrite != 60 {
 		t.Fatalf("cumulative = %+v, want 311/42/3013/60 (the sum, not the last step)", u)
 	}
 	if u.Reasoning == nil || *u.Reasoning != 12 {
@@ -81,7 +81,7 @@ func TestUsage_SumsEveryStepOfEveryMessage(t *testing.T) {
 	}
 	// One user message, so the whole run after it is the last turn.
 	lt := u.LastTurn
-	if lt == nil || lt.Input != 311 || lt.Output != 42 || lt.At.UnixMilli() != 1020 {
+	if lt == nil || *lt.Input != 311 || *lt.Output != 42 || lt.At.UnixMilli() != 1020 {
 		t.Fatalf("lastTurn = %+v", lt)
 	}
 }
@@ -97,10 +97,10 @@ func TestUsage_LastTurnIsTheNewestFinishedRun(t *testing.T) {
 	f.setLastMessage(ref.ID, asstMsg("a3", 7, 8, step(tok(20, 20, nil, 0, 0), nil)))
 
 	u := readUsage(t, d, ref.ID).Usage
-	if u == nil || u.Input != 31 {
+	if u == nil || *u.Input != 31 {
 		t.Fatalf("cumulative = %+v", u)
 	}
-	if u.LastTurn == nil || u.LastTurn.Input != 30 || u.LastTurn.Output != 30 {
+	if u.LastTurn == nil || *u.LastTurn.Input != 30 || *u.LastTurn.Output != 30 {
 		t.Fatalf("lastTurn = %+v, want the second turn's two messages only", u.LastTurn)
 	}
 
@@ -109,10 +109,10 @@ func TestUsage_LastTurnIsTheNewestFinishedRun(t *testing.T) {
 	f.setLastMessage(ref.ID, asstMsg("a4", 10, 0, step(tok(100, 100, nil, 0, 0), nil)))
 	f.setBusy(ref.ID)
 	u = readUsage(t, d, ref.ID).Usage
-	if u == nil || u.Input != 131 {
+	if u == nil || *u.Input != 131 {
 		t.Fatalf("cumulative with a turn running = %+v", u)
 	}
-	if u.LastTurn == nil || u.LastTurn.Input != 30 {
+	if u.LastTurn == nil || *u.LastTurn.Input != 30 {
 		t.Fatalf("lastTurn while working = %+v, want the previous finished turn", u.LastTurn)
 	}
 }
@@ -132,7 +132,7 @@ func TestUsage_MessageFiguresOnlyWhereThereAreNoSteps(t *testing.T) {
 	f.setLastMessage(ref.ID, stepped)
 
 	u := readUsage(t, d, ref.ID).Usage
-	if u == nil || u.Input != 6 || u.Output != 7 || u.CacheRead != 7 || u.CacheWrite != 8 {
+	if u == nil || *u.Input != 6 || *u.Output != 7 || *u.CacheRead != 7 || *u.CacheWrite != 8 {
 		t.Fatalf("cumulative = %+v, want 6/7/7/8", u)
 	}
 	if u.Cost == nil || *u.Cost != 0.5 {
@@ -172,7 +172,7 @@ func TestUsage_IncrementalTailSplicesOntoWhatIsRemembered(t *testing.T) {
 		f.setLastMessage(ref.ID, asstMsg(idOf(i), int64(10+i), int64(11+i), step(tok(1, 2, nil, 0, 0), nil)))
 	}
 	u := readUsage(t, d, ref.ID).Usage
-	if u == nil || u.Input != n {
+	if u == nil || *u.Input != n {
 		t.Fatalf("first read = %+v, want input %d", u, n)
 	}
 	// Only the tail is fetched from now on; a few more land.
@@ -180,7 +180,7 @@ func TestUsage_IncrementalTailSplicesOntoWhatIsRemembered(t *testing.T) {
 		f.setLastMessage(ref.ID, asstMsg(idOf(n+i), int64(100+i), int64(101+i), step(tok(1, 2, nil, 0, 0), nil)))
 	}
 	u = readUsage(t, d, ref.ID).Usage
-	if u == nil || u.Input != n+3 || u.Output != 2*(n+3) {
+	if u == nil || *u.Input != n+3 || *u.Output != 2*(n+3) {
 		t.Fatalf("after three more = %+v, want input %d", u, n+3)
 	}
 	// And more than a window's worth since the last read: the window widens
@@ -190,7 +190,7 @@ func TestUsage_IncrementalTailSplicesOntoWhatIsRemembered(t *testing.T) {
 	}
 	u = readUsage(t, d, ref.ID).Usage
 	want := int64(n + 3 + usageTailWindow + 10)
-	if u == nil || u.Input != want {
+	if u == nil || *u.Input != want {
 		t.Fatalf("after a gap wider than the window = %+v, want input %d", u, want)
 	}
 }
@@ -215,7 +215,7 @@ func TestSubscribe_TheTurnEndEventCarriesTheTurnsUsage(t *testing.T) {
 	f.emit("session.status", status(ref.ID, "idle"))
 	p := statePayload(t, next(t, s))
 	u := p.State.Usage
-	if u == nil || u.Input != 30 || u.LastTurn == nil || u.LastTurn.Input != 30 || u.LastTurn.Cost == nil {
+	if u == nil || *u.Input != 30 || u.LastTurn == nil || *u.LastTurn.Input != 30 || u.LastTurn.Cost == nil {
 		t.Fatalf("turn-end event usage = %+v", u)
 	}
 }
@@ -238,7 +238,21 @@ func TestList_ReportsWhatAReadHasAlreadyLearnedWithoutAnotherRequest(t *testing.
 		t.Errorf("before any read the listing has nothing to report, got %+v", s.State.Usage)
 	}
 	readUsage(t, d, ref.ID)
-	if s := list(); s.State.Usage == nil || s.State.Usage.Input != 10 {
+	if s := list(); s.State.Usage == nil || *s.State.Usage.Input != 10 {
 		t.Errorf("listing after a read = %+v", s.State.Usage)
+	}
+}
+
+// muster #891: this runtime counts tokens, so a breakdown that carried only a
+// cost still reports the four sums, as zeros, as it did before they became
+// optional. A step with neither is not counted at all.
+func TestFiguresOfAlwaysReportsTheSums(t *testing.T) {
+	cost := 0.5
+	f, ok := figuresOf(nil, &cost)
+	if !ok || f.Input == nil || f.Output == nil || f.CacheRead == nil || f.CacheWrite == nil || *f.Input != 0 {
+		t.Errorf("figures of a cost alone = %+v, %v", f, ok)
+	}
+	if f, ok := figuresOf(nil, nil); ok || f.Input != nil {
+		t.Errorf("figures of nothing = %+v, %v", f, ok)
 	}
 }

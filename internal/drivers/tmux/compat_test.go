@@ -89,16 +89,16 @@ func TestStaticMarkersAreTiedToTheClassifier(t *testing.T) {
 		},
 		// usageEntry (#285, #313): each marker is a record key the usage reader
 		// decodes, fed through the reader as a one-line record.
-		"input_tokens":                recordKeyReads(`"input_tokens":7`, func(u *fleet.Usage) bool { return u.Input == 7 }),
-		"output_tokens":               recordKeyReads(`"output_tokens":7`, func(u *fleet.Usage) bool { return u.Output == 7 }),
-		"cache_read_input_tokens":     recordKeyReads(`"cache_read_input_tokens":7`, func(u *fleet.Usage) bool { return u.CacheRead == 7 }),
-		"cache_creation_input_tokens": recordKeyReads(`"cache_creation_input_tokens":7`, func(u *fleet.Usage) bool { return u.CacheWrite == 7 }),
+		"input_tokens":                recordKeyReads(`"input_tokens":7`, func(u *fleet.Usage) bool { return *u.Input == 7 }),
+		"output_tokens":               recordKeyReads(`"output_tokens":7`, func(u *fleet.Usage) bool { return *u.Output == 7 }),
+		"cache_read_input_tokens":     recordKeyReads(`"cache_read_input_tokens":7`, func(u *fleet.Usage) bool { return *u.CacheRead == 7 }),
+		"cache_creation_input_tokens": recordKeyReads(`"cache_creation_input_tokens":7`, func(u *fleet.Usage) bool { return *u.CacheWrite == 7 }),
 		"issidechain": func() bool {
 			// A sidechain request is spend but never the context size.
 			var m usageMemo
 			m.feed([]byte(`{"type":"assistant","isSidechain":true,"timestamp":"2026-10-10T00:00:00Z","message":{"id":"a","model":"m","usage":{"input_tokens":9}}}`))
 			s := m.snapshot()
-			return s != nil && s.Input == 9 && s.Context == nil
+			return s != nil && *s.Input == 9 && s.Context == nil
 		},
 		// acceptanceScreen: the two option labels the classifier recognises.
 		"yes, i accept": func() bool {

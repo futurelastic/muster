@@ -13,27 +13,33 @@ const (
 	CredentialAPIKey CredentialKind = "api-key"
 )
 
-// UsageFigures is the arithmetic form of what a runtime reports it spent: the
-// four token counts every runtime this service drives has, and the two figures
-// only some report. It is what drivers add up; the wire forms (Usage and
-// TurnUsage) carry the same six numbers flat.
+// UsageFigures is the arithmetic form of what a runtime reports it spent: four
+// token counts, and two figures only some runtimes report. It is what drivers
+// add up; the wire forms (Usage and TurnUsage) carry the same six numbers flat.
+//
+// Every figure is optional. Nil is "not reported", never zero (muster #891): a
+// runtime that knows only the size of the context has no sums to give, and a
+// zero there would be a false count. The zero value of this type therefore
+// reports nothing; Sums builds the figures of a runtime that counts tokens.
 //
 // Everything here is the RUNTIME's own account of itself (§5.8) — never a
 // number this service computed from a price table. Cost in particular is
 // whatever the runtime itself said it cost, in the unit it said it in (a
 // runtime that reports a price reports US dollars; this type does not
 // convert), and is absent for a runtime that reports none.
+//
+// The pointed-to numbers are never written through: Add and Sub return new ones.
 type UsageFigures struct {
 	// Input is tokens the model read that were not served from a cache.
-	Input int64
+	Input *int64
 	// Output is tokens the model wrote, as the runtime counts them. Where a
 	// runtime counts its reasoning tokens inside this figure (Reasoning is then
 	// absent) they are in here; where it counts them apart, they are not.
-	Output int64
+	Output *int64
 	// CacheRead is tokens served from the runtime's prompt cache.
-	CacheRead int64
+	CacheRead *int64
 	// CacheWrite is tokens written into the runtime's prompt cache.
-	CacheWrite int64
+	CacheWrite *int64
 	// Reasoning is reasoning tokens the runtime reports SEPARATELY from Output,
 	// ADDITIONAL to it. Nil when the runtime does not split them out — which is
 	// not "zero reasoning": it may be counted inside Output.
@@ -43,84 +49,82 @@ type UsageFigures struct {
 	Cost *float64
 }
 
-// Add returns the sum of u and o. Reasoning and Cost are present in the result
-// when either side has one: a figure one side lacked contributes nothing rather
-// than erasing the other's.
+// Sums returns figures that report all four token counts, a zero among them
+// included: the runtime counted, and counted nothing.
+func Sums(input, output, cacheRead, cacheWrite int64) UsageFigures {
+	return UsageFigures{Input: &input, Output: &output, CacheRead: &cacheRead, CacheWrite: &cacheWrite}
+}
+
+// Add returns the sum of u and o. A figure is present in the result when either
+// side has one: a figure one side lacked contributes nothing rather than
+// erasing the other's.
 func (u UsageFigures) Add(o UsageFigures) UsageFigures {
-	u.Input += o.Input
-	u.Output += o.Output
-	u.CacheRead += o.CacheRead
-	u.CacheWrite += o.CacheWrite
-	if u.Reasoning != nil || o.Reasoning != nil {
-		var a, b int64
-		if u.Reasoning != nil {
-			a = *u.Reasoning
-		}
-		if o.Reasoning != nil {
-			b = *o.Reasoning
-		}
-		s := a + b
-		u.Reasoning = &s
-	} else {
-		u.Reasoning = nil
+	return UsageFigures{
+		Input:      addFigure(u.Input, o.Input),
+		Output:     addFigure(u.Output, o.Output),
+		CacheRead:  addFigure(u.CacheRead, o.CacheRead),
+		CacheWrite: addFigure(u.CacheWrite, o.CacheWrite),
+		Reasoning:  addFigure(u.Reasoning, o.Reasoning),
+		Cost:       addFigure(u.Cost, o.Cost),
 	}
-	if u.Cost != nil || o.Cost != nil {
-		var a, b float64
-		if u.Cost != nil {
-			a = *u.Cost
-		}
-		if o.Cost != nil {
-			b = *o.Cost
-		}
-		s := a + b
-		u.Cost = &s
-	} else {
-		u.Cost = nil
-	}
-	return u
 }
 
 // Sub returns the figures in u that are not in o, for a driver that holds a
-// running total and the total as of an earlier moment. Counts are clamped at
-// zero: a runtime that rewrote a record downward is not a negative spend.
+// running total and the total as of an earlier moment. A figure u lacks stays
+// absent. Results are clamped at zero: a runtime that rewrote a record downward
+// is not a negative spend.
 func (u UsageFigures) Sub(o UsageFigures) UsageFigures {
-	clamp := func(a, b int64) int64 {
-		if a < b {
-			return 0
-		}
-		return a - b
+	return UsageFigures{
+		Input:      subFigure(u.Input, o.Input),
+		Output:     subFigure(u.Output, o.Output),
+		CacheRead:  subFigure(u.CacheRead, o.CacheRead),
+		CacheWrite: subFigure(u.CacheWrite, o.CacheWrite),
+		Reasoning:  subFigure(u.Reasoning, o.Reasoning),
+		Cost:       subFigure(u.Cost, o.Cost),
 	}
-	u.Input = clamp(u.Input, o.Input)
-	u.Output = clamp(u.Output, o.Output)
-	u.CacheRead = clamp(u.CacheRead, o.CacheRead)
-	u.CacheWrite = clamp(u.CacheWrite, o.CacheWrite)
-	if u.Reasoning != nil {
-		var b int64
-		if o.Reasoning != nil {
-			b = *o.Reasoning
-		}
-		v := clamp(*u.Reasoning, b)
-		u.Reasoning = &v
-	}
-	if u.Cost != nil {
-		var b float64
-		if o.Cost != nil {
-			b = *o.Cost
-		}
-		v := *u.Cost - b
-		if v < 0 {
-			v = 0
-		}
-		u.Cost = &v
-	}
-	return u
 }
 
-// IsZero reports whether every count is zero and no optional figure is
+// IsZero reports whether no count is above zero and no optional figure is
 // present. A turn with no usage at all is not worth a block.
 func (u UsageFigures) IsZero() bool {
-	return u.Input == 0 && u.Output == 0 && u.CacheRead == 0 && u.CacheWrite == 0 &&
+	zero := func(n *int64) bool { return n == nil || *n == 0 }
+	return zero(u.Input) && zero(u.Output) && zero(u.CacheRead) && zero(u.CacheWrite) &&
 		u.Reasoning == nil && u.Cost == nil
+}
+
+func addFigure[T int64 | float64](a, b *T) *T {
+	if a == nil && b == nil {
+		return nil
+	}
+	var s T
+	if a != nil {
+		s = *a
+	}
+	if b != nil {
+		s += *b
+	}
+	return &s
+}
+
+func subFigure[T int64 | float64](a, b *T) *T {
+	if a == nil {
+		return nil
+	}
+	v := *a
+	if b != nil {
+		v -= *b
+	}
+	v = max(v, 0)
+	return &v
+}
+
+// sameFigure reports whether two optional figures say the same: both absent, or
+// both present and equal. An absent figure and a reported zero differ.
+func sameFigure[T int64 | float64](a, b *T) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
 }
 
 // Usage is what a session has spent, as its runtime reports it (muster #285).
@@ -137,9 +141,11 @@ func (u UsageFigures) IsZero() bool {
 //
 // A driver declaring DriverCapabilities.ReportsUsage that has not read a figure
 // yet — no record found, nothing recorded — leaves the block off. Zero is a
-// finding: the runtime reported, and nothing was spent. Reasoning and Cost
-// follow the same rule field by field: absent means the runtime does not report
-// that figure, not that it was nil-valued.
+// finding: the runtime reported, and nothing was spent. The six figures follow
+// the same rule field by field: absent means the runtime does not report that
+// figure, and a client must not read it as nothing spent. A runtime that knows
+// only the size of the context gives a block with Context and no sums at all
+// (muster #891).
 //
 // # Only what the runtime reports
 //
@@ -147,10 +153,10 @@ func (u UsageFigures) IsZero() bool {
 // guess a cost leaves Cost off. Tokens and cost are the runtime's account of
 // itself (§5.8), not content the session produced.
 type Usage struct {
-	Input      int64    `json:"input"`
-	Output     int64    `json:"output"`
-	CacheRead  int64    `json:"cacheRead"`
-	CacheWrite int64    `json:"cacheWrite"`
+	Input      *int64   `json:"input,omitempty"`
+	Output     *int64   `json:"output,omitempty"`
+	CacheRead  *int64   `json:"cacheRead,omitempty"`
+	CacheWrite *int64   `json:"cacheWrite,omitempty"`
 	Reasoning  *int64   `json:"reasoning,omitempty"`
 	Cost       *float64 `json:"cost,omitempty"`
 
@@ -235,10 +241,10 @@ type ContextSize struct {
 type TurnUsage struct {
 	// At is when the runtime recorded the turn as finished.
 	At         Timestamp `json:"at"`
-	Input      int64     `json:"input"`
-	Output     int64     `json:"output"`
-	CacheRead  int64     `json:"cacheRead"`
-	CacheWrite int64     `json:"cacheWrite"`
+	Input      *int64    `json:"input,omitempty"`
+	Output     *int64    `json:"output,omitempty"`
+	CacheRead  *int64    `json:"cacheRead,omitempty"`
+	CacheWrite *int64    `json:"cacheWrite,omitempty"`
 	Reasoning  *int64    `json:"reasoning,omitempty"`
 	Cost       *float64  `json:"cost,omitempty"`
 }
@@ -306,11 +312,7 @@ func sameContext(a, b *ContextSize) bool {
 }
 
 func sameFigures(a, b UsageFigures) bool {
-	if a.Input != b.Input || a.Output != b.Output || a.CacheRead != b.CacheRead || a.CacheWrite != b.CacheWrite {
-		return false
-	}
-	if (a.Reasoning == nil) != (b.Reasoning == nil) || (a.Reasoning != nil && *a.Reasoning != *b.Reasoning) {
-		return false
-	}
-	return (a.Cost == nil) == (b.Cost == nil) && (a.Cost == nil || *a.Cost == *b.Cost)
+	return sameFigure(a.Input, b.Input) && sameFigure(a.Output, b.Output) &&
+		sameFigure(a.CacheRead, b.CacheRead) && sameFigure(a.CacheWrite, b.CacheWrite) &&
+		sameFigure(a.Reasoning, b.Reasoning) && sameFigure(a.Cost, b.Cost)
 }

@@ -118,7 +118,7 @@ type usageContext struct {
 // no input at all is not a context size and leaves the figure as it was —
 // absent, never zero.
 func (m *usageMemo) noteContext(id string, f fleet.UsageFigures, model string, at time.Time) {
-	tokens := f.Input + f.CacheRead + f.CacheWrite
+	tokens := *f.Input + *f.CacheRead + *f.CacheWrite // feed builds f with Sums
 	if tokens <= 0 {
 		return
 	}
@@ -142,16 +142,8 @@ func (m *usageMemo) add(id string, f fleet.UsageFigures, at time.Time) {
 	delta := f
 	if id != "" {
 		if prev, ok := m.recent[id]; ok {
-			delta = fleet.UsageFigures{
-				Input:      maxZero(f.Input - prev.Input),
-				Output:     maxZero(f.Output - prev.Output),
-				CacheRead:  maxZero(f.CacheRead - prev.CacheRead),
-				CacheWrite: maxZero(f.CacheWrite - prev.CacheWrite),
-			}
-			m.recent[id] = fleet.UsageFigures{
-				Input: max64(f.Input, prev.Input), Output: max64(f.Output, prev.Output),
-				CacheRead: max64(f.CacheRead, prev.CacheRead), CacheWrite: max64(f.CacheWrite, prev.CacheWrite),
-			}
+			delta = f.Sub(prev)
+			m.recent[id] = prev.Add(delta) // the higher of each, seen so far
 		} else {
 			if m.recent == nil {
 				m.recent = map[string]fleet.UsageFigures{}
@@ -172,20 +164,6 @@ func (m *usageMemo) add(id string, f fleet.UsageFigures, at time.Time) {
 	}
 }
 
-func maxZero(v int64) int64 {
-	if v < 0 {
-		return 0
-	}
-	return v
-}
-
-func max64(a, b int64) int64 {
-	if a > b {
-		return a
-	}
-	return b
-}
-
 // feed consumes one decoded record line.
 func (m *usageMemo) feed(line []byte) {
 	var e usageEntry
@@ -203,9 +181,7 @@ func (m *usageMemo) feed(line []byte) {
 		m.turn = fleet.UsageFigures{}
 	case e.Type == "assistant" && e.Message.Usage != nil && !e.IsAPIErrorMessage && e.Message.Model != "<synthetic>":
 		u := e.Message.Usage
-		f := fleet.UsageFigures{
-			Input: u.Input, Output: u.Output, CacheRead: u.CacheRead, CacheWrite: u.CacheWrite,
-		}
+		f := fleet.Sums(u.Input, u.Output, u.CacheRead, u.CacheWrite)
 		m.add(e.Message.ID, f, at)
 		// A sidechain entry is a delegated agent's own request, with its own
 		// context: it is spend of this session (counted above) but not the

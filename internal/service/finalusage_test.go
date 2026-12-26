@@ -67,7 +67,7 @@ func usageServer(t *testing.T, svc *Service, d driver.Driver) *httptest.Server {
 func someUsage(input int64) fleet.ClosedUsage {
 	cost := 0.5
 	return fleet.ClosedUsage{
-		Input: input, Output: 7, CacheRead: 11, CacheWrite: 13, Cost: &cost,
+		Input: new(input), Output: new(int64(7)), CacheRead: new(int64(11)), CacheWrite: new(int64(13)), Cost: &cost,
 		Provider: "p", Model: "m", Source: fleet.ConfidenceObserved,
 		AsOf: time.Date(2026, 1, 1, 0, 0, 5, 0, time.UTC),
 	}
@@ -78,7 +78,7 @@ func wantUsage(t *testing.T, got *fleet.ClosedUsage, input int64) {
 	if got == nil {
 		t.Fatal("the closed record carries no usage")
 	}
-	if got.Input != input || got.Output != 7 || got.CacheRead != 11 || got.CacheWrite != 13 ||
+	if *got.Input != input || *got.Output != 7 || *got.CacheRead != 11 || *got.CacheWrite != 13 ||
 		got.Cost == nil || *got.Cost != 0.5 || got.Provider != "p" || got.Model != "m" ||
 		got.Source != fleet.ConfidenceObserved || !got.AsOf.Equal(someUsage(0).AsOf) {
 		t.Errorf("usage = %+v, want the figures the driver kept (input %d)", got, input)

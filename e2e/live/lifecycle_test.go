@@ -1257,10 +1257,10 @@ func usageDelta(before, after map[string]kit.Usage) *kit.Usage {
 // applied model and provider are not part of a usage reading — they live on the
 // session object — so there is nothing to carry forward here.
 func addUsage(a, b kit.Usage) kit.Usage {
-	a.Input += b.Input
-	a.Output += b.Output
-	a.CacheRead += b.CacheRead
-	a.CacheWrite += b.CacheWrite
+	a.Input = kit.AddSum(a.Input, b.Input)
+	a.Output = kit.AddSum(a.Output, b.Output)
+	a.CacheRead = kit.AddSum(a.CacheRead, b.CacheRead)
+	a.CacheWrite = kit.AddSum(a.CacheWrite, b.CacheWrite)
 	a.Reasoning += b.Reasoning
 	if b.Source != "" {
 		a.Source = b.Source

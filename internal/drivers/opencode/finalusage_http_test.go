@@ -121,7 +121,7 @@ func TestFinalUsage_ACloseOverHTTPLeavesTheFiguresInTheClosedListAcrossARestart(
 		}
 		c := col.Items()[0]
 		u := c.Usage
-		if u == nil || u.Input != 300 || u.Output != 30 || u.CacheRead != 3000 || u.CacheWrite != 50 ||
+		if u == nil || *u.Input != 300 || *u.Output != 30 || *u.CacheRead != 3000 || *u.CacheWrite != 50 ||
 			u.Reasoning == nil || *u.Reasoning != 12 || u.Cost == nil || *u.Cost != 0.75 ||
 			u.Provider != "provider-x" || u.Model != "model-y" || u.Source != fleet.ConfidenceObserved ||
 			u.AsOf.UnixMilli() != 1010 {

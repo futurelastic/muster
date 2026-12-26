@@ -7,6 +7,15 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **The four usage sums can be absent** (muster #891, ADR 805 § 8): `input`,
+  `output`, `cacheRead` and `cacheWrite` were always written; a runtime that knows
+  only the size of the context now leaves them out of `state.usage`, `lastTurn`,
+  a closed session's `usage` and `finalUsage`. No runtime in this release does,
+  and those that count tokens answer as before. **What to do:** read an absent sum
+  as "not reported", never as zero. A peer on an older build that relays such a
+  block writes the four back as zeros, so update every machine before using such
+  a runtime. Go importers: the four fields are now `*int64`.
+
 - **`permissionMode: "auto"` is offered on the opencode 2.x line too** (muster #798,
   opencode runtime): a session that asks nothing, with a guard plugin the operator
   configured checking its tool calls. A 2.x guard is not asked about a script of

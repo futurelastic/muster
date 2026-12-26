@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/url"
 	"path"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -18,10 +19,11 @@ type (
 	// provider here: a session's usage is a property of the session, and the
 	// session's model and effort live on the session itself (see Session.Model).
 	Usage struct {
-		Input      int64    `json:"input"`
-		Output     int64    `json:"output"`
-		CacheRead  int64    `json:"cacheRead"`
-		CacheWrite int64    `json:"cacheWrite"`
+		// The four sums are nil when the runtime reports none, never zero.
+		Input      *int64   `json:"input,omitempty"`
+		Output     *int64   `json:"output,omitempty"`
+		CacheRead  *int64   `json:"cacheRead,omitempty"`
+		CacheWrite *int64   `json:"cacheWrite,omitempty"`
 		Reasoning  int64    `json:"reasoning"`
 		Cost       *float64 `json:"cost"`
 		Credential string   `json:"credential"`
@@ -155,7 +157,8 @@ type (
 // reading is "not reported", not "none spent": a session that has not run yet
 // and one whose runtime cannot account look the same.
 func UsageKnown(u Usage) bool {
-	return u.Input != 0 || u.Output != 0 || u.CacheRead != 0 || u.CacheWrite != 0 ||
+	some := func(n *int64) bool { return n != nil && *n != 0 }
+	return some(u.Input) || some(u.Output) || some(u.CacheRead) || some(u.CacheWrite) ||
 		u.Reasoning != 0 || u.Cost != nil || u.Source != ""
 }
 
@@ -189,13 +192,43 @@ func SubUsage(before, after Usage) *Usage {
 		return nil
 	}
 	return &Usage{
-		Input:      after.Input - before.Input,
-		Output:     after.Output - before.Output,
-		CacheRead:  after.CacheRead - before.CacheRead,
-		CacheWrite: after.CacheWrite - before.CacheWrite,
+		Input:      subSum(after.Input, before.Input),
+		Output:     subSum(after.Output, before.Output),
+		CacheRead:  subSum(after.CacheRead, before.CacheRead),
+		CacheWrite: subSum(after.CacheWrite, before.CacheWrite),
 		Reasoning:  after.Reasoning - before.Reasoning,
 		Source:     after.Source,
 	}
+}
+
+// subSum is after minus before, nil when either reading lacked the sum.
+func subSum(after, before *int64) *int64 {
+	if after == nil || before == nil {
+		return nil
+	}
+	d := *after - *before
+	return &d
+}
+
+// AddSum adds two sums. One that was not reported contributes nothing, and the
+// result is nil when neither was.
+func AddSum(a, b *int64) *int64 {
+	if a == nil {
+		return b
+	}
+	if b == nil {
+		return a
+	}
+	s := *a + *b
+	return &s
+}
+
+// FormatSum prints a sum for a report: "?" for one that was not reported.
+func FormatSum(n *int64) string {
+	if n == nil {
+		return "?"
+	}
+	return strconv.FormatInt(*n, 10)
 }
 
 // CreateOpts is what a lifecycle case passes to Create. Only Cell is required;

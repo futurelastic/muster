@@ -208,12 +208,14 @@ func usageOfMessage(w wireMessage) usageMsg {
 // figuresOf converts a wire breakdown. ok is false when the runtime reported
 // neither tokens nor cost — nothing to count, as against a reported zero.
 func figuresOf(t *wireTokens, cost *float64) (fleet.UsageFigures, bool) {
-	var f fleet.UsageFigures
 	if t == nil && cost == nil {
-		return f, false
+		return fleet.UsageFigures{}, false
 	}
+	// This runtime counts tokens, so the four sums are always reported: a
+	// breakdown that carried only a cost counts them as zero.
+	f := fleet.Sums(0, 0, 0, 0)
 	if t != nil {
-		f.Input, f.Output, f.CacheRead, f.CacheWrite = t.Input, t.Output, t.Cache.Read, t.Cache.Write
+		f = fleet.Sums(t.Input, t.Output, t.Cache.Read, t.Cache.Write)
 		if t.Reasoning != nil {
 			r := *t.Reasoning
 			f.Reasoning = &r

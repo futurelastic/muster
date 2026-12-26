@@ -392,7 +392,7 @@ func TestV2Wire_UsageSumsEveryStep(t *testing.T) {
 	}
 
 	u := v2Usage(t, ctx, d, srv, id, true)
-	if u.Input != wantIn || u.Output != wantOut {
+	if *u.Input != wantIn || *u.Output != wantOut {
 		t.Errorf("usage = %d in / %d out, want the seam's sum %d in / %d out", u.Input, u.Output, wantIn, wantOut)
 	}
 }

@@ -129,7 +129,7 @@ type usageClosableDriver struct {
 func (d *usageClosableDriver) Close(ctx context.Context, req fleet.Request, ref fleet.SessionRef) (fleet.Ack, error) {
 	d.mu.Lock()
 	d.kept = append(d.kept, driver.CapturedUsage{ID: ref.ID, Usage: fleet.ClosedUsage{
-		Input: 311, Output: 42, Provider: "p", Model: "m", Source: fleet.ConfidenceObserved,
+		Input: new(int64(311)), Output: new(int64(42)), Provider: "p", Model: "m", Source: fleet.ConfidenceObserved,
 		AsOf: time.Date(2026, 1, 1, 0, 0, 9, 0, time.UTC),
 	}})
 	d.mu.Unlock()
@@ -168,7 +168,7 @@ func TestFederatedClosedSessionsCarryThePeersFinalUsage(t *testing.T) {
 		t.Fatalf("want the peer's one closed session, got %+v", got.Items())
 	}
 	u := got.Items()[0].Usage
-	if u == nil || u.Input != 311 || u.Output != 42 || u.Provider != "p" || u.Model != "m" ||
+	if u == nil || *u.Input != 311 || *u.Output != 42 || u.Provider != "p" || u.Model != "m" ||
 		!u.AsOf.Equal(time.Date(2026, 1, 1, 0, 0, 9, 0, time.UTC)) {
 		t.Fatalf("usage = %+v, want the figure the peer kept", u)
 	}

@@ -48,7 +48,7 @@ func TestList_IDFilterReadsOnlyThatSessionsRecord(t *testing.T) {
 		t.Fatal(err)
 	}
 	items := col.Items()
-	if len(items) != 1 || items[0].ID != ref.ID || items[0].State.Usage == nil || items[0].State.Usage.Input != 10 {
+	if len(items) != 1 || items[0].ID != ref.ID || items[0].State.Usage == nil || *items[0].State.Usage.Input != 10 {
 		t.Fatalf("listing alpha = %+v, want only alpha, with its usage", items)
 	}
 	if *opens == 0 {
@@ -76,7 +76,7 @@ func TestList_RecordMaxAgeSkipsRecordsOfAnUnchangedScreen(t *testing.T) {
 				if s.State.Usage == nil {
 					return 0
 				}
-				return s.State.Usage.Input
+				return *s.State.Usage.Input
 			}
 		}
 		t.Fatal("alpha not listed")
