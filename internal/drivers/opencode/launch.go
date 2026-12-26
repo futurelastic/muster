@@ -206,15 +206,6 @@ func (d *Driver) startServerIn(ctx context.Context, spec fleet.SessionSpec, exis
 	// for the asking. Judged here, against the definition this start read, so a
 	// relaunch of a session whose stored definition no longer names a plugin is
 	// refused rather than run with every tool approved and nothing checking it.
-	//
-	// muster #781: auto is not offered on the 2.x line yet (#798). checkPermissionMode
-	// refuses it at a create; this refuses it here too, because a relaunch never
-	// passes checkPermissionMode and a 1.x auto record can be relaunched on a
-	// machine that has since moved to 2.x.
-	if spec.PermissionMode == permissionModeAuto && wire == wire2 {
-		return nil, d.permissionModeRefusal(spec.PermissionMode,
-			"this machine's runtime is on the 2.x line, where an auto session is not offered yet (#798)")
-	}
 	if spec.PermissionMode == permissionModeAuto && len(plugins) == 0 {
 		return nil, d.permissionModeRefusal(spec.PermissionMode, "its agent definition names no plugin, so there is no guard")
 	}
@@ -329,10 +320,13 @@ func (d *Driver) startServerIn(ctx context.Context, spec fleet.SessionSpec, exis
 	// relaunch, so a changed operator setting applies from the next start. The
 	// operator's agents (muster #396) ride in the same file for the same reason.
 	configuring := time.Now()
+	// muster #798: an auto session on 2.x is bypass's posture there, and what its
+	// guard's hook is not asked about is turned off and then proven off.
+	autoOn2x := spec.PermissionMode == permissionModeAuto && wire == wire2
 	// muster #778: with the project's configuration disabled the runtime reads none of
 	// the project's AGENTS.md, so the service reads them here, ahead of the operator's
 	// files, the order the runtime itself takes them in. Read again on a relaunch.
-	if projectConfigDisabled(bypass, wire) {
+	if projectConfigDisabled(allowAll, wire) {
 		instructions = append(d.projectInstructionsFor(spec.Cwd, plan), instructions...)
 	}
 	// The instruction files (the operator's, muster #504) are copied into the session's
@@ -367,7 +361,11 @@ func (d *Driver) startServerIn(ctx context.Context, spec fleet.SessionSpec, exis
 		// muster #631: after writeAgentSpecFiles, which rebuilds the directory the
 		// copies and receipts go in.
 		var pluginListing []string
-		pluginListing, pluginsLoaded, err = writePlugins(dir, string(spec.Cwd), plugins, wire)
+		var pluginOpts []pluginOption
+		if autoOn2x {
+			pluginOpts = append(pluginOpts, withGuardProof())
+		}
+		pluginListing, pluginsLoaded, err = writePlugins(dir, string(spec.Cwd), plugins, wire, pluginOpts...)
 		if err != nil {
 			driver.NotePhase(ctx, phaseConfig, configuring)
 			cleanup()
@@ -414,6 +412,17 @@ func (d *Driver) startServerIn(ctx context.Context, spec fleet.SessionSpec, exis
 	// file is unchanged.
 	if wire == wire2 && !allowAll {
 		configOpts = append(configOpts, withOutsideAskDefault())
+	}
+	// muster #798: in the file, and inline where nothing later can undo them.
+	if autoOn2x {
+		merged, mergeErr := mergeInlineAutoGuard(extra[envKey(openCodeConfigContentEnv)])
+		if mergeErr != nil {
+			driver.NotePhase(ctx, phaseConfig, configuring)
+			cleanup()
+			return nil, d.invalidStart(mergeErr)
+		}
+		extra[envKey(openCodeConfigContentEnv)] = merged
+		configOpts = append(configOpts, withAutoGuardDenies())
 	}
 	if err := writeSessionConfig(dir, allowAll, plan, d.providers, agents, instructionPaths, configOpts...); err != nil {
 		driver.NotePhase(ctx, phaseConfig, configuring)
@@ -466,6 +475,11 @@ func (d *Driver) startServerIn(ctx context.Context, spec fleet.SessionSpec, exis
 	// so the pre-approval is untouched.
 	if bypass {
 		args = append(args, bypassSessionArgs(wire)...)
+	}
+	// muster #798: an auto session on 2.x reads none of the project's
+	// configuration either; on 1.x it keeps the command line and environment of an
+	// ordinary session.
+	if projectConfigDisabled(allowAll, wire) {
 		for k, v := range bypassSessionEnv(wire) {
 			extra[k] = v
 		}
@@ -493,7 +507,7 @@ func (d *Driver) startServerIn(ctx context.Context, spec fleet.SessionSpec, exis
 		// budget with no reason beside it sends the operator looking for the wrong
 		// thing. A start that failed some other way (a refusal, a dead runtime)
 		// carries no such step timeout and is left as it is.
-		if startLoadsProjectPlugins(bypass, wire, len(plugins) > 0) {
+		if startLoadsProjectPlugins(allowAll, wire, len(plugins) > 0) {
 			addReadinessPluginHint(err, string(spec.Cwd))
 		}
 		addNamedPluginHint(err, plugins, wire)
@@ -513,6 +527,9 @@ func (d *Driver) startServerIn(ctx context.Context, spec fleet.SessionSpec, exis
 		srv.setMessaging(false, messaging.absent)
 	}
 	srv.plugins = pluginsLoaded
+	if autoOn2x && !d.noAutoProof {
+		srv.proveGuardIn = string(spec.Cwd)
+	}
 	srv.dir = dir
 	// muster #696: the marker afterStart will wait for. startServerWire already
 	// put the wire on srv.
@@ -585,6 +602,13 @@ func (d *Driver) afterStart(ctx context.Context, srv *server, kind fleet.Credent
 		// failure there is a start that must stop, the same as a failed window wait.
 		if wire2StartHook != nil {
 			if err := wire2StartHook(ctx, d, srv); err != nil {
+				return err
+			}
+		}
+		// muster #798: an auto session is not answered until the runtime shows
+		// that nothing its guard is not asked about can run.
+		if srv.proveGuardIn != "" {
+			if err := d.proveWire2AutoGuard(ctx, srv, srv.proveGuardIn); err != nil {
 				return err
 			}
 		}

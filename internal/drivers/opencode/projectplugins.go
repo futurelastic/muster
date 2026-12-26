@@ -254,9 +254,9 @@ func addReadinessPluginHint(err error, workdir string) {
 // A 2.x session that names a plugin loads no other: its `plugin.use` policy
 // denies every plugin then allows only the definition's directories (muster
 // #781), so the project's plugins are kept out too.
-func startLoadsProjectPlugins(bypass bool, wire wireProtocol, named bool) bool {
+func startLoadsProjectPlugins(preApproved bool, wire wireProtocol, named bool) bool {
 	if wire == wire2 && named {
 		return false
 	}
-	return !projectConfigDisabled(bypass, wire)
+	return !projectConfigDisabled(preApproved, wire)
 }

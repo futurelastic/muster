@@ -1670,8 +1670,12 @@ unrecognised value is a `400`; one the runtime does not list is refused
 `create` alone. On the `opencode` runtime `auto` (#656) asks nothing and is given
 only to a create whose `agentSpec.plugins` names a plugin the machine's operator
 configured, at least one of them with a `tool.execute.before` hook; a create
-without one is refused `unsupported`. It is listed only while the runtime is on
-the 1.x line: the 2.x line does not offer `auto` yet (#798).
+without one is refused `unsupported`. On the 2.x line the hook is
+`execute.before`, and the session is started without what that hook is not asked
+about (#798): no script tool (`execute`), no automations, no tool that creates a
+worktree, and none of the project's own configuration but its `AGENTS.md`. There
+a create is also refused where one of the machine's agents allows one of those
+tools again. A `read` of a `*.env` file still asks (#882).
 
 `201` with the session. Six fields — `env`, `trustCwd`, `consents`, `permissionMode`,
 `mcpConfig`, `settings` — additionally require the `send` grant on top of `create`, because

@@ -574,17 +574,50 @@ them needs all of:
    `execute` and `automation_create`, because a hook on `shell` sees neither a script's
    `fetch` nor a scheduled command.
 
-This driver now does 1 to 4 (muster #781); need 5, the stand-alone guard with no asks
-(`execute`, `automation_create`), is left to #798. `writePlugins` writes the directory per
+This driver does 1 to 4 (muster #781) and, for an `auto` session, 5 (muster #798, below).
+`writePlugins` writes the directory per
 plugin with a 2.x-shaped copy; the start holds on `GET /api/plugin` until every named
 plugin's directory is listed `active`, and refuses on a `failed` one, on one whose `setup`
 did not end within the budget, and on a caller that gives up; the policy and the inline
 merge keep a project from removing or replacing the guard; and the docs state the limits
 that remain.
 
-Not measured: macOS; a plugin named as a package; a server with the file watcher on;
-whether a permission rule that denies `execute` or the automation tools removes them; and
+Not measured: macOS; a plugin named as a package; a server with the file watcher on; and
 whether a sandbox can hold the copy read-only.
+
+## A guard that stands alone (muster #798)
+
+An `auto` session asks nothing, so everything that runs has to pass the guard's hook or be
+off. Measured on 2.6.6, Linux x64, with a stub model
+(`v2probe_plugin_integration_test.go`, `TestV2Plugin_M1_…` to `M6`):
+
+- **With nothing denied** the model is offered `execute`, a script's `fetch` reaches a
+  listener with no ask and no hook call of its own, and an automation the script stores
+  runs a shell command.
+- **A top-level deny removes the tool.** A rule `{action, resource: "*", effect: "deny"}`
+  under `permissions` takes the tool out of the offer, and a call answers `No tool named`.
+  With only `execute` denied, what a script could call is offered directly instead: six
+  `automation_*` tools (`create`, `delete`, `list`, `pause`, `resume`, `update`) and
+  `opencode_worktree_create`, among others. All three actions have to be denied.
+- **A universal rule replaces, a narrower one adds** (read from its source). A later rule
+  whose resource is `*`, `**` or `* *` replaces what came before for its action, and a
+  narrower one is added beside it. The action of a rule is matched as a wildcard: measured,
+  `*`, `execute *` and `exec?te` all reach `execute`.
+- **Agent rules come after the top-level ones**, so an agent definition can allow a denied
+  tool again, and a subagent can run as any listed agent.
+- **`automations: false`** stops a stored automation. A restarted server runs one that
+  is due about a minute after it starts; with automations off in the server's file and
+  inline none ran in 150 s. The inline value off beside a file that says on is off too.
+- **What is left is all asked about.** With one tool server, the offer is `classify`,
+  `edit`, `generate_image`, `generate_video`, `glob`, `grep`, eleven `opencode_*` tools,
+  `<server>_<tool>`, `question`, `read`, `shell`, `skill`, `subagent`, `webfetch`,
+  `websearch` and `write`, and `execute.before` is called for each. A subagent is offered
+  the same without `question`.
+- **The plugin list does not say what was registered.** A directory whose entry imports
+  the plugin and wraps its `setup` loads as the plugin did (`.js`, `.ts`, `.mjs`, one
+  importing the plugin package, one with no hook), keeps its options, and can say whether
+  `ctx.tool.hook("execute.before", …)` was called.
+
 
 ## A pre-approved session and the project's instructions (muster #778)
 

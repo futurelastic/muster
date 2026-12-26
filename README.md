@@ -168,7 +168,7 @@ survey behind "rare" is [`docs/positioning.md`](docs/positioning.md).
 | Engine | Driver | State |
 |---|---|---|
 | Claude Code | Terminal (`tmux`) | supported |
-| opencode 1.19.6 and 2.6.6 | Subprocess | supported; `auto` permission mode on 1.x only |
+| opencode 1.19.6 and 2.6.6 | Subprocess | supported |
 | Codex | A driver of its own ([ADR 901](docs/adr/901-codex-runs-on-a-driver-of-its-own-with-one-sign-in-per-session.md)) | **WIP**: designed and tested, driver not built yet ([#899](https://github.com/futurelastic/muster/issues/899)) |
 | DeepSeek Harness | A general Agent Client Protocol driver ([ADR 805](docs/adr/805-one-runtime-for-agents-that-speak-the-agent-client-protocol.md)) | **WIP**: designed and tested, driver not built yet ([#817](https://github.com/futurelastic/muster/issues/817)) |
 
@@ -386,7 +386,7 @@ Next:
   open: the same for every Claude Code session, and telling a session that asked
   when the other one stops without replying (#636).
 - ⬜ **opencode at parity with Claude Code** — the 2.x line is supported beside
-  1.x. Still open there: the `auto` permission mode, and proof on macOS that no
+  1.x. Still open there: proof on macOS that no
   tool server outlives its session (#654, #666).
 - ⬜ **More engines** — one general driver for agents that speak the Agent Client
   Protocol, with DeepSeek Harness first (#817), and a driver for Codex.

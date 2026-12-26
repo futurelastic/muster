@@ -7,6 +7,18 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **`permissionMode: "auto"` is offered on the opencode 2.x line too** (muster #798,
+  opencode runtime): a session that asks nothing, with a guard plugin the operator
+  configured checking its tool calls. A 2.x guard is not asked about a script of
+  the `execute` tool, a stored automation or the worktree tool, so an `auto`
+  session has none of them, reads none of the project's `opencode.json`, agents
+  or plugins (its `AGENTS.md` is read), and is refused unless every agent the
+  runtime lists denies them. **What to do:** write the guard for 2.x (a default
+  export with an `id` and a `setup` that calls
+  `ctx.tool.hook("execute.before", …)`), and check the machine's own agents: one
+  with `"permission": {"*": "allow"}` refuses every `auto` start there. A `read`
+  of a `*.env` file still asks (#882).
+
 - **A session's environment can no longer turn a project's configuration back on
   in a pre-approved 2.x session** (muster #886, opencode 2.x): the runtime reads
   `OPENCODE_CONFIG_PROJECT_DISABLE` ahead of the name the driver set, so a
@@ -101,8 +113,8 @@ every entry sits under the release that actually carries it.
   configuration on, but a `plugin.use` policy denies every other plugin and the
   named ones are listed again inline, so a project can neither remove nor replace
   a guard. A session that names a plugin therefore loads no project or user
-  plugin; an ordinary 1.x session still loads them. `auto` remains 1.x only
-  (#798), and pre-approved 2.x sessions still name no plugin.
+  plugin; an ordinary 1.x session still loads them. A `bypass` session on 2.x
+  is still refused a plugin.
   **What to do:** a plugin written for the 1.x line does not load on 2.x — rewrite
   it as a default export with an `id` and a `setup` function — **before** moving a
   machine to 2.x, because a relaunch of a session that names the old shape is

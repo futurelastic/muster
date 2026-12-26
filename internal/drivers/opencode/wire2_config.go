@@ -503,6 +503,9 @@ func wire2ConfigPolicies(doc []byte) []wire2PolicyEntry {
 //
 // It is not matchGlob: that one is the grammar of the driver's OWN provider
 // policy, which gives "?" and `\` no meaning.
+//
+// The runtime matches a permission rule's `action` the same way, so the proof of
+// an `auto` session's denies reads actions with this too (muster #798).
 func wire2ResourceMatches(pattern, s string) bool {
 	slash := func(v string) string { return strings.ReplaceAll(v, `\`, "/") }
 	expr := regexp.QuoteMeta(slash(pattern))

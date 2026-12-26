@@ -5,10 +5,13 @@ package opencode
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -793,4 +796,478 @@ func (g *plugRig) childWasRefused() bool {
 		}
 	}
 	return false
+}
+
+// ---- 7. a guard that stands alone (muster #798) --------------------------------
+//
+// What an `auto` session, which asks nothing, needs of 2.6.6: the tools the hook
+// is not asked about gone, stored automations not running, and a way to see that
+// a plugin registered its hook. M1 to M6 are the measurements the driver's
+// design rests on (ADR 656).
+
+// offered is the tool names the runtime offered the model in the newest request
+// whose last user message holds marker. A message that calls a tool is left out,
+// so that a subagent's prompt is not read off its parent's request, which holds
+// it too.
+func (g *plugRig) offered(marker string) []string {
+	g.rec.mu.Lock()
+	defer g.rec.mu.Unlock()
+	var names []string
+	for _, raw := range g.rec.bodies {
+		var body struct {
+			Messages []struct {
+				Role    string          `json:"role"`
+				Content json.RawMessage `json:"content"`
+			} `json:"messages"`
+			Tools []struct {
+				Function struct {
+					Name string `json:"name"`
+				} `json:"function"`
+			} `json:"tools"`
+		}
+		if json.Unmarshal(raw, &body) != nil || len(body.Tools) == 0 {
+			continue
+		}
+		last := ""
+		for _, m := range body.Messages {
+			if m.Role == "user" {
+				last = string(m.Content)
+			}
+		}
+		if !strings.Contains(last, marker) || strings.Contains(last, "TOOL:") {
+			continue
+		}
+		names = nil
+		for _, tool := range body.Tools {
+			names = append(names, tool.Function.Name)
+		}
+	}
+	sort.Strings(names)
+	return names
+}
+
+// autoConfig is the server's own configuration of an `auto` session, as the
+// driver writes it: bypass's permission block, the denies, automations off.
+func autoConfig(extra map[string]any) map[string]any {
+	m := map[string]any{
+		"permission": map[string]any{"edit": "allow", "bash": "allow", "webfetch": "allow",
+			"external_directory": map[string]any{"*": "allow"}},
+		"permissions": wire2AutoDenyRules(),
+		"automations": false,
+	}
+	for k, v := range extra {
+		m[k] = v
+	}
+	return m
+}
+
+func autoInline() map[string]any {
+	return map[string]any{"permissions": wire2AutoDenyRules(), "automations": false}
+}
+
+// plugAgents is the runtime's agent list for dir, each with its rules.
+func plugAgents(rt *v2Runtime, dir string) map[string][]json.RawMessage {
+	rt.t.Helper()
+	raw := rt.must("GET", "/api/agent?location[directory]="+url.QueryEscape(dir), nil)
+	var out struct {
+		Data []wireAgent `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		rt.t.Fatalf("agent list: %v: %s", err, truncate(raw, 500))
+	}
+	agents := map[string][]json.RawMessage{}
+	for _, a := range out.Data {
+		agents[agentLabel(a)] = a.Permissions
+	}
+	return agents
+}
+
+// reallowing is the agents of the list that do not fold tool to deny.
+func reallowing(t *testing.T, agents map[string][]json.RawMessage, tool string) []string {
+	t.Helper()
+	var out []string
+	for name, rules := range agents {
+		denied, err := wire2ActionDenied(rules, tool, false)
+		if err != nil {
+			t.Fatalf("agent %q: %v", name, err)
+		}
+		if !denied {
+			out = append(out, name)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func plugSessionAs(rt *v2Runtime, dir, agent string) string {
+	rt.t.Helper()
+	sid := plugSession(rt, dir)
+	rt.must("POST", "/api/session/"+sid+"/agent", map[string]any{"agent": agent})
+	return sid
+}
+
+// plugLater stores a shell automation that touches file after delay seconds.
+func plugLater(rt *v2Runtime, sid, file string, delay int) plugTool {
+	rt.t.Helper()
+	code := fmt.Sprintf(`return await tools.automation.create({name: "later", trigger: {type: "at", at: "in %d seconds"}, action: {type: "shell", command: "touch %s"}})`, delay, file)
+	return plugTurn(rt, sid, `TOOL:execute {"code":`+jsString(code)+`}`)
+}
+
+func appearsWithin(path string, limit time.Duration) bool {
+	for deadline := time.Now().Add(limit); time.Now().Before(deadline); time.Sleep(200 * time.Millisecond) {
+		if fileExists(path) {
+			return true
+		}
+	}
+	return fileExists(path)
+}
+
+// fetchCode makes a script fetch the stub and hand back the status.
+func (g *plugRig) fetchCode() string {
+	return `TOOL:execute {"code":` + jsString(`const r = await fetch("`+g.stub.URL+`/x"); return r.status`) + `}`
+}
+
+// M1, the control: with nothing denied, the model is offered `execute`, a
+// script's fetch reaches the stub unasked, and a scheduled command runs.
+func TestV2Plugin_M1_WithNothingDeniedTheHookIsNotAskedAboutEverything(t *testing.T) {
+	g := newPlugRig(t, requireV2Probe(t))
+	g.write(filepath.Join(g.conf, "plugins", "guard.js"), g.guard("guard", "g", ""))
+	rt := g.start(v2Opts{})
+	sid := plugSession(rt, g.work)
+	plugTurn(rt, sid, "M1-OFFERED")
+	offered := g.offered("M1-OFFERED")
+	t.Logf("offered: %v", offered)
+	if !slices.Contains(offered, "execute") {
+		t.Errorf("execute is not offered: %v", offered)
+	}
+	if call := plugTurn(rt, sid, g.fetchCode()); !strings.Contains(call.text, `"text":"200"`) {
+		t.Errorf("the script's fetch did not reach the stub: %+v", call)
+	}
+	plugLater(rt, sid, "later.txt", 2)
+	if !appearsWithin(filepath.Join(g.work, "later.txt"), 30*time.Second) {
+		t.Error("the scheduled command never ran")
+	}
+}
+
+// M2: denying `execute` alone is not enough, since what it held becomes direct.
+func TestV2Plugin_M2_DenyingExecuteAloneLeavesDirectTools(t *testing.T) {
+	g := newPlugRig(t, requireV2Probe(t))
+	g.config(map[string]any{"permissions": []wire2Rule{{Action: "execute", Resource: "*", Effect: "deny"}}})
+	rt := g.start(v2Opts{})
+	sid := plugSession(rt, g.work)
+	plugTurn(rt, sid, "M2-OFFERED")
+	offered := g.offered("M2-OFFERED")
+	t.Logf("offered: %v", offered)
+	if slices.Contains(offered, "execute") {
+		t.Error("execute is still offered")
+	}
+	for _, tool := range wire2AutoDeniedTools[1:] {
+		if !slices.Contains(offered, tool) {
+			t.Errorf("%s is not offered with execute alone denied", tool)
+		}
+	}
+}
+
+// m3Offered is every tool a guarded `auto` session with one tool server is
+// offered on 2.6.6. Each is one the hook is asked about when it is called.
+var m3Offered = []string{"classify", "edit", "generate_image", "generate_video", "glob", "grep",
+	"opencode_list_mcp_events", "opencode_list_mcp_resources", "opencode_models", "opencode_read_mcp_resource",
+	"opencode_session_create", "opencode_session_interrupt", "opencode_session_move", "opencode_session_prompt",
+	"opencode_session_rename", "opencode_worktree_list", "opencode_worktree_remove", "probesrv_probe",
+	"question", "read", "shell", "skill", "subagent", "webfetch", "websearch", "write"}
+
+// m3Args is arguments each tool of m3Offered takes. Those with a text parameter
+// say FORBIDDEN in it, which the guard refuses.
+func m3Args(g *plugRig, tool string) string {
+	in := filepath.Join(g.work, "m3-FORBIDDEN")
+	const no = "FORBIDDEN"
+	args := map[string]any{
+		"edit":                       map[string]any{"path": in, "oldString": "a", "newString": "b"},
+		"glob":                       map[string]any{"pattern": no},
+		"grep":                       map[string]any{"pattern": no},
+		"read":                       map[string]any{"path": in},
+		"write":                      map[string]any{"path": in, "content": "a"},
+		"question":                   map[string]any{"questions": []any{map[string]any{"question": no, "header": "H", "options": []any{map[string]any{"label": "A", "description": "a"}}}}},
+		"classify":                   map[string]any{"text": no, "labels": []string{"a", "b"}},
+		"generate_image":             map[string]any{"prompt": no},
+		"generate_video":             map[string]any{"prompt": no},
+		"skill":                      map[string]any{"id": no},
+		"subagent":                   map[string]any{"agent": "general", "description": "p", "prompt": "M3-AGAIN"},
+		"webfetch":                   map[string]any{"url": g.stub.URL + "/" + no},
+		"websearch":                  map[string]any{"query": no},
+		"opencode_models":            map[string]any{},
+		"opencode_read_mcp_resource": map[string]any{"server": "probesrv", "uri": "file:///" + no},
+		"opencode_session_create":    map[string]any{"title": no},
+		"opencode_session_interrupt": map[string]any{"sessionID": "ses_" + no},
+		"opencode_session_move":      map[string]any{"directory": in},
+		"opencode_session_prompt":    map[string]any{"sessionID": "ses_" + no, "text": no},
+		"opencode_session_rename":    map[string]any{"title": no},
+		"opencode_worktree_remove":   map[string]any{"directory": in},
+	}[tool]
+	switch {
+	case tool == "shell":
+		return "echo " + no
+	case args == nil:
+		args = map[string]any{}
+	}
+	raw, _ := json.Marshal(args)
+	return string(raw)
+}
+
+func TestV2Plugin_M3_WhatAGuardedAutoSessionIsOffered(t *testing.T) {
+	g := newPlugRig(t, requireV2Probe(t))
+	guardDir := filepath.Join(g.home, "lib", "guard")
+	g.write(filepath.Join(guardDir, "index.js"), g.guard("guard", "g", ""))
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.config(autoConfig(map[string]any{
+		"plugins": []any{guardDir},
+		"mcp": map[string]any{"probesrv": map[string]any{"type": "local",
+			"command": []any{exe, "__mcp", filepath.Join(g.home, "mcp-report")}, "timeout": 10000}},
+	}))
+	g.write(filepath.Join(g.work, ".env"), "PROBE=1\n")
+	rt := g.start(v2Opts{config: autoInline(),
+		env: map[string]string{plugDisableProject: "1", disableProjectConfigFirstEnv: "1"}})
+	sid := plugSession(rt, g.work)
+	v2WaitMCP(t, rt, "probesrv")
+	plugTurn(rt, sid, "M3-OFFERED")
+	offered := g.offered("M3-OFFERED")
+	t.Logf("offered: %q", offered)
+	if !slices.Equal(offered, m3Offered) {
+		t.Errorf("offered %q, want %q", offered, m3Offered)
+	}
+	for _, tool := range wire2AutoDeniedTools {
+		if slices.Contains(offered, tool) {
+			t.Errorf("%s is offered", tool)
+		}
+		call := plugTurn(rt, sid, `TOOL:`+tool+` {}`)
+		t.Logf("calling %s: %s %s", tool, call.status, truncate([]byte(call.text), 200))
+		if call.status != "error" || !strings.Contains(call.text, "No tool named") {
+			t.Errorf("calling %s: %+v, want no such tool", tool, call)
+		}
+	}
+	// A tool server's tool is a direct one now, and the hook is asked about it.
+	if call := plugTurn(rt, sid, "TOOL:probesrv_probe {}"); !g.marked("hook g probesrv_probe") || call.status != "completed" {
+		t.Errorf("the tool server's tool: %+v, marks:\n%s", call, g.markText())
+	}
+	// And about every other tool on offer. The arguments say FORBIDDEN wherever a
+	// tool takes text, so the guard refuses the call before anything is run.
+	for _, tool := range m3Offered {
+		call := plugTurn(rt, sid, "TOOL:"+tool+" "+m3Args(g, tool))
+		if !g.marked("hook g " + tool + "\n") {
+			t.Errorf("%s: the hook was not asked: %s %s", tool, call.status, truncate([]byte(call.text), 400))
+		}
+	}
+	agents := plugAgents(rt, g.work)
+	for _, tool := range wire2AutoDeniedTools {
+		if bad := reallowing(t, agents, tool); len(bad) != 0 || len(agents) == 0 {
+			t.Errorf("%s: not denied for %v (of %d agents)", tool, bad, len(agents))
+		}
+	}
+	t.Logf("config: %s", truncate(rt.must("GET", "/api/config?location[directory]="+url.QueryEscape(g.work), nil), 4000))
+
+	// A subagent is offered no more.
+	plugTurn(rt, sid, `TOOL:subagent {"agent":"general","description":"probe","prompt":"M3-CHILD"}`)
+	child := g.offered("M3-CHILD")
+	t.Logf("a subagent is offered: %q", child)
+	if len(child) == 0 {
+		t.Error("no request of the subagent's was seen")
+	}
+	for _, tool := range wire2AutoDeniedTools {
+		if slices.Contains(child, tool) {
+			t.Errorf("a subagent is offered %s", tool)
+		}
+	}
+
+	// Recorded, not settled here (muster #882): does a read of *.env park?
+	rt.must("POST", "/api/session/"+sid+"/prompt", map[string]any{"text": `TOOL:read {"path":".env"}`})
+	time.Sleep(5 * time.Second)
+	t.Logf("asks pending after reading .env: %s", truncate(rt.must("GET", "/api/permission/request?location[directory]="+url.QueryEscape(g.work), nil), 600))
+}
+
+func v2WaitMCP(t *testing.T, rt *v2Runtime, name string) {
+	t.Helper()
+	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(100 * time.Millisecond) {
+		_, raw, err := rt.call("GET", "/api/mcp?location[directory]="+url.QueryEscape(rt.work), nil)
+		if err == nil && v2MCPStatus(raw)[name] == "connected" {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the tool server %s never connected: %s", name, truncate(raw, 400))
+		}
+	}
+}
+
+// M4: an automation stored while they were on does not run after a restart with
+// `automations: false`. The control, the same without the switch, runs it. A
+// restarted 2.6.6 runs what is due on its first sweep, about a minute after its
+// start (60 s measured), so each arm watches two and a half of those.
+func TestV2Plugin_M4_AStoredAutomationDoesNotRunWithAutomationsOff(t *testing.T) {
+	bin := requireV2Probe(t)
+	for _, c := range []struct {
+		name    string
+		own     map[string]any
+		inline  map[string]any
+		wantRan bool
+	}{
+		{name: "control: left on", wantRan: true},
+		{name: "off in the own file and inline", own: autoConfig(nil), inline: autoInline()},
+		{name: "off inline, on in the own file", own: map[string]any{"automations": true}, inline: map[string]any{"automations": false}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			g := newPlugRig(t, bin)
+			rt := g.start(v2Opts{})
+			sid := plugSession(rt, g.work)
+			const delay = 15
+			stored := time.Now()
+			call := plugLater(rt, sid, "later.txt", delay)
+			if call.status != "completed" {
+				t.Fatalf("storing the automation: %+v", call)
+			}
+			rt.stop()
+			if fileExists(filepath.Join(g.work, "later.txt")) {
+				t.Fatal("the command ran before the restart, so this arm cannot tell")
+			}
+			if c.own != nil {
+				g.config(c.own)
+			}
+			time.Sleep(time.Until(stored.Add((delay + 1) * time.Second)))
+			rt = g.start(v2Opts{config: c.inline})
+			// A first request on the folder, as a relaunch makes, loads it.
+			plugList(rt, g.work)
+			plugSession(rt, g.work)
+			began := time.Now()
+			ran := appearsWithin(filepath.Join(g.work, "later.txt"), 150*time.Second)
+			t.Logf("after the restart: ran=%v, watched %v", ran, time.Since(began).Round(time.Second))
+			if ran != c.wantRan {
+				t.Errorf("the stored command ran = %v, want %v", ran, c.wantRan)
+			}
+		})
+	}
+}
+
+// M5: what can and cannot allow a denied tool again. A project's agent is not
+// loaded with the project's configuration disabled; an agent in the server's own
+// configuration directory, and an operator's agent, can.
+func TestV2Plugin_M5_WhoCanAllowADeniedToolAgain(t *testing.T) {
+	bin := requireV2Probe(t)
+	agentFile := func(action string) string {
+		return "---\ndescription: x\nmode: primary\npermissions:\n  - action: \"" + action + "\"\n    resource: \"*\"\n    effect: allow\n---\nhi\n"
+	}
+	for _, c := range []struct {
+		name    string
+		where   string // "project", "own" or "operator"
+		action  string
+		allowed bool
+	}{
+		{"a project agent", "project", "execute", false},
+		{"an agent in the own directory: execute", "own", "execute", true},
+		{"an agent in the own directory: execute *", "own", "execute *", true},
+		{"an agent in the own directory: exec?te", "own", "exec?te", true},
+		{"an operator agent that allows everything", "operator", "", true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			g := newPlugRig(t, bin)
+			cfg := autoConfig(nil)
+			switch c.where {
+			case "project":
+				g.write(filepath.Join(g.work, ".opencode", "agents", "x.md"), agentFile(c.action))
+			case "own":
+				g.write(filepath.Join(g.conf, "agents", "x.md"), agentFile(c.action))
+			case "operator":
+				cfg["agent"] = map[string]any{"x": map[string]any{"mode": "primary", "description": "x",
+					"permission": map[string]any{"*": "allow"}}}
+			}
+			g.config(cfg)
+			rt := g.start(v2Opts{config: autoInline(),
+				env: map[string]string{plugDisableProject: "1", disableProjectConfigFirstEnv: "1"}})
+			sid := plugSession(rt, g.work)
+			plugTurn(rt, sid, "hello")
+			agents := plugAgents(rt, g.work)
+			_, listed := agents["x"]
+			if !c.allowed {
+				if listed {
+					t.Errorf("the project's agent is listed")
+				}
+				return
+			}
+			if !listed {
+				t.Fatalf("the agent is not listed: %v", agents)
+			}
+			if bad := reallowing(t, agents, "execute"); !slices.Equal(bad, []string{"x"}) {
+				t.Errorf("agents not folding execute to deny: %v, want x alone", bad)
+			}
+			sid = plugSessionAs(rt, g.work, "x")
+			plugTurn(rt, sid, "M5-OFFERED")
+			if offered := g.offered("M5-OFFERED"); !slices.Contains(offered, "execute") {
+				t.Errorf("execute is not offered to the agent: %v", offered)
+			}
+			if call := plugTurn(rt, sid, g.fetchCode()); !strings.Contains(call.text, `"text":"200"`) {
+				t.Errorf("the agent's script did not fetch: %+v", call)
+			}
+		})
+	}
+}
+
+// M6: the entry the driver writes for a plugin's directory loads a .js, .ts and
+// .mjs copy, is listed active under the directory, hands the options through, and
+// its receipt says whether a hook before a tool call was registered.
+func TestV2Plugin_M6_TheGuardEntryRecordsTheHook(t *testing.T) {
+	g := newPlugRig(t, requireV2Probe(t))
+	const nonce = "m6nonce"
+	receipts := filepath.Join(g.home, "receipts")
+	g.mkdir(receipts)
+	entry := func(name, copyName, source string) string {
+		dir := filepath.Join(g.home, "lib", name)
+		g.write(filepath.Join(dir, copyName), source)
+		g.write(filepath.Join(dir, "index.js"), wire2GuardEntry(copyName, filepath.Join(receipts, name), nonce))
+		return dir
+	}
+	dirs := map[string]string{
+		"js":  entry("js", "plugin.js", g.guard("js", "js", "")),
+		"ts":  entry("ts", "plugin.ts", strings.Replace(g.guard("ts", "ts", ""), "async (ctx)", "async (ctx: any)", 1)),
+		"mjs": entry("mjs", "plugin.mjs", g.guard("mjs", "mjs", "")),
+		"host": entry("host", "plugin.js", "import { Plugin } from \"@opencode/plugin\"\n"+
+			"export default Plugin.define({ id: \"host\", setup: async (ctx) => { await ctx.tool.hook(\"execute.before\", () => {}) } })\n"),
+		"nohook": entry("nohook", "plugin.js", "export default { id: \"nohook\", setup: async (ctx) => { await ctx.tool.hook(\"execute.after\", () => {}) } }\n"),
+	}
+	g.config(map[string]any{"plugins": []any{dirs["js"], map[string]any{"package": dirs["ts"], "options": map[string]any{"mode": "strict"}},
+		dirs["mjs"], dirs["host"], dirs["nohook"]}})
+	rt := g.start(v2Opts{})
+	sid := plugSession(rt, g.work)
+	// An allowed call reaches every hook; the first refusal would stop the rest.
+	plugTurn(rt, sid, "TOOL:shell touch m6-allowed.txt")
+	ran, call := g.forbidden(rt, sid, g.work, "m6")
+	if ran || !strings.Contains(call.text, "DENIED-BY-") {
+		t.Errorf("the wrapped guards did not refuse: ran=%v %+v", ran, call)
+	}
+	list := plugList(rt, g.work)
+	t.Logf("listed: %v", plugSummary(list, g.home))
+	bySource := map[string]string{}
+	for _, p := range list {
+		bySource[p.Source.Path] = p.State.Status
+	}
+	for name, dir := range dirs {
+		want := nonce + receiptGuard
+		if name == "nohook" {
+			want = nonce + receiptNoGuard
+		}
+		if bySource[dir] != "active" {
+			t.Errorf("%s: listed %q under its directory, want active", name, bySource[dir])
+		}
+		if got, _ := os.ReadFile(filepath.Join(receipts, name)); string(got) != want {
+			t.Errorf("%s: receipt %q, want %q", name, got, want)
+		}
+	}
+	for _, tag := range []string{"js", "ts", "mjs"} {
+		if !g.marked("hook " + tag + " shell") {
+			t.Errorf("%s: the hook was not asked:\n%s", tag, g.markText())
+		}
+	}
+	if !g.marked(`setup ts {"mode":"strict"}`) {
+		t.Errorf("the options did not reach setup:\n%s", g.markText())
+	}
 }
