@@ -80,6 +80,9 @@ func TestCodexSetting(t *testing.T) {
 
 // muster #917: the driver is told which files are the service's own.
 func TestCodexDriverConfig(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the runtime is not offered on Windows")
+	}
 	cfg := codexCfg("/package")
 	cfg.Codex.Guard = &codexGuardConfig{Program: "/guard/run"}
 	got, on := codexDriverConfig(cfg, testGetenv(map[string]string{"FLEET_CONFIG": "muster.json", "FLEET_STATE_DIR": "/state"}))
@@ -100,10 +103,13 @@ func TestCodexDriverConfig(t *testing.T) {
 
 // A link the service was started by says which build runs next, so it counts too.
 func TestServiceBinaryNamesTheLinkItWasStartedBy(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the runtime is not offered on Windows")
+	}
 	exe := sandbox.SelfLauncher()
 	link := filepath.Join(t.TempDir(), "muster")
 	if err := os.Symlink(exe, link); err != nil {
-		t.Skipf("no links here: %v", err)
+		t.Fatal(err)
 	}
 	was := os.Args[0]
 	t.Cleanup(func() { os.Args[0] = was })
