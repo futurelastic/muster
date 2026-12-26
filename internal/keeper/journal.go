@@ -126,6 +126,9 @@ type Journal struct {
 	// fault, in a test, makes a step fail or stops the work at it, the way a full
 	// disk or a crash would. It is nil otherwise.
 	fault func(step string) error
+	// stamp, in a test, fixes the time a record carries and with it the record's
+	// length. It is nil otherwise.
+	stamp func() string
 }
 
 func (j *Journal) step(name string) error {
@@ -444,7 +447,11 @@ func (j *Journal) append(kind string, head Frame, body []byte) (uint64, error) {
 	}
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	head.K, head.S, head.T = kind, j.next, nowStamp()
+	stamp := nowStamp
+	if j.stamp != nil {
+		stamp = j.stamp
+	}
+	head.K, head.S, head.T = kind, j.next, stamp()
 	b, err := encodeRecord(head, body)
 	if err != nil {
 		return 0, err
@@ -547,10 +554,14 @@ func (j *Journal) openSegmentLocked() error {
 }
 
 // makeRoomLocked applies the bound: whole oldest segments go until a record of
-// extra bytes fits. The segment being written is never one of them, so a journal
-// can pass its bound by at most that segment.
+// extra bytes fits, with the header of the segment it will open when none is
+// open. The segment being written is never one of them, so a journal can pass its
+// bound by at most that segment.
 func (j *Journal) makeRoomLocked(extra int64) error {
 	total := extra
+	if !j.open {
+		total += int64(len(segmentHeader))
+	}
 	for _, s := range j.segs {
 		total += s.size
 	}

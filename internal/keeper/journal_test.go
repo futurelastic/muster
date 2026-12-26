@@ -211,6 +211,56 @@ func TestJournalTrimRewritesOneSegment(t *testing.T) {
 	want(t, "numbers after everything was trimmed", seqs, []uint64{11})
 }
 
+// segmentBytes is what the bound counts: every byte of every segment.
+func segmentBytes(t *testing.T, dir string) (size int64) {
+	t.Helper()
+	for name, b := range files(t, dir) {
+		if name != "floor" {
+			size += int64(len(b))
+		}
+	}
+	return size
+}
+
+// TestJournalBoundCountsTheHeader: a record that opens a segment needs room for
+// the segment's header too, and one that joins the open segment does not. The
+// time is fixed, so every record here is the same length.
+func TestJournalBoundCountsTheHeader(t *testing.T) {
+	const at, body = "2000-01-01T00:00:00Z", "0123456789"
+	rec, err := encodeRecord(Frame{K: kOut, S: 1, T: at}, []byte(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, h := int64(len(rec)), int64(len(segmentHeader))
+	for _, c := range []struct {
+		name    string
+		seg     int64 // a segment this long is full
+		before  int   // records there when the bound is set
+		bound   int64
+		through uint64 // what the next record drops
+	}{
+		{"a new segment, room for the record alone", 1, 2, 2*(h+r) + r, 1},
+		{"a new segment, one byte short of the header", 1, 2, 3*(h+r) - 1, 1},
+		{"a new segment, room for both", 1, 2, 3 * (h + r), 0},
+		{"the open segment, room for the record", h + 2*r, 3, (h + 2*r) + (h + r) + r, 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			dir := t.TempDir()
+			j := openTestJournal(t, dir, c.seg, 0)
+			j.stamp = func() string { return at }
+			for i := 0; i < c.before; i++ {
+				add(t, j, body)
+			}
+			j.bound = c.bound
+			add(t, j, body)
+			if size := segmentBytes(t, dir); size > c.bound {
+				t.Errorf("the journal is %d bytes, over its bound of %d", size, c.bound)
+			}
+			want(t, "dropped through", j.floorNow().Through, c.through)
+		})
+	}
+}
+
 // TestJournalBound: whole oldest segments go, counted, and any number of drops
 // read as one.
 func TestJournalBound(t *testing.T) {
@@ -227,13 +277,7 @@ func TestJournalBound(t *testing.T) {
 	for i := 0; i < 20; i++ {
 		add(t, j, "0123456789")
 	}
-	var size int
-	for name, b := range files(t, dir) {
-		if name != "floor" {
-			size += len(b)
-		}
-	}
-	if size > 600 {
+	if size := segmentBytes(t, dir); size > 600 {
 		t.Fatalf("the journal is %d bytes, over its bound", size)
 	}
 	_, seqs, gone := readAll(t, slow)
