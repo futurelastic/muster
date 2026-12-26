@@ -65,6 +65,9 @@ type accountRecord struct {
 	ID      string `json:"id"`
 	Address string `json:"address"`
 	Plan    string `json:"plan,omitempty"`
+	// UserID is the provider's id of the person, where Codex named one. It is kept
+	// so that a session's journal can leave it out (ADR 901 § 7).
+	UserID string `json:"userId,omitempty"`
 }
 
 type registerDoc struct {
@@ -88,6 +91,15 @@ func (r *registerDoc) seat(id string) *seatRecord {
 		return nil
 	}
 	return &r.Seats[i]
+}
+
+// heldBy is the seat holder has, "" for none.
+func (r *registerDoc) heldBy(holder string) string {
+	i := slices.IndexFunc(r.Seats, func(s seatRecord) bool { return holder != "" && s.Holder == holder })
+	if i < 0 {
+		return ""
+	}
+	return r.Seats[i].ID
 }
 
 func (r *registerDoc) account(id string) *accountRecord {
@@ -288,14 +300,14 @@ func (r *register) view() registerDoc {
 	return r.doc.clone()
 }
 
-// add enters a signed-in, empty seat, under the account address names, and returns
+// add enters a signed-in, empty seat, under the account a names, and returns
 // that account's id.
-func (r *register) add(id, address, plan string, at time.Time) (string, error) {
+func (r *register) add(id string, a who, at time.Time) (string, error) {
 	var account string
 	err := r.update(func(doc *registerDoc) error {
-		account = doc.digest(address)
-		if a := doc.account(account); a != nil {
-			a.Address, a.Plan = address, plan
+		account = doc.digest(a.Email)
+		if known := doc.account(account); known != nil {
+			known.Address, known.Plan, known.UserID = a.Email, a.Plan, a.UserID
 		} else {
 			if len(doc.Accounts) == 0 {
 				doc.Default = account
@@ -304,7 +316,7 @@ func (r *register) add(id, address, plan string, at time.Time) (string, error) {
 				// not go away because of it.
 				doc.Default = d
 			}
-			doc.Accounts = append(doc.Accounts, accountRecord{ID: account, Address: address, Plan: plan})
+			doc.Accounts = append(doc.Accounts, accountRecord{ID: account, Address: a.Email, Plan: a.Plan, UserID: a.UserID})
 		}
 		doc.Seats = append(doc.Seats, seatRecord{ID: id, Account: account, State: seatFree, AddedAt: at})
 		return nil
@@ -392,7 +404,11 @@ func signInRequired(accounts int, defaultAccount string) error {
 // giveBack empties holder's seat and frees it. The caller has already stopped every
 // process that used it. A seat that cannot be emptied stays not-settled and its
 // holder's, and giveBack may be called again; it is never handed on as it is.
-func (r *register) giveBack(id, holder string) error {
+func (r *register) giveBack(id, holder string) error { return r.giveBackAs(id, holder, false) }
+
+// giveBackAs is giveBack; lost says that the seat's sign-in is not the registered
+// one any more, so the seat is emptied and not handed out again.
+func (r *register) giveBackAs(id, holder string, lost bool) error {
 	r.mu.Lock()
 	if r.emptying[id] {
 		r.mu.Unlock()
@@ -431,8 +447,19 @@ func (r *register) giveBack(id, holder string) error {
 	return r.updateLocked(func(doc *registerDoc) error {
 		s := doc.seat(id)
 		s.Holder, s.State = "", seatFree
-		if found == signInGone {
+		if found == signInGone || lost {
 			s.State = seatSignInRequired
+		}
+		return nil
+	})
+}
+
+// unsettle records that holder is done with its seat and that something of it may
+// still run there. It stays holder's until giveBack succeeds.
+func (r *register) unsettle(id, holder string) error {
+	return r.update(func(doc *registerDoc) error {
+		if s := doc.seat(id); s != nil && s.Holder == holder && holder != "" {
+			s.State = seatNotSettled
 		}
 		return nil
 	})

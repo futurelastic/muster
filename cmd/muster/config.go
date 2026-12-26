@@ -741,6 +741,23 @@ type codexConfig struct {
 	// Package is the absolute path of the folder the pinned release's server package
 	// was unpacked in.
 	Package string `json:"package"`
+	// Guard is the program that judges every tool call of a session, with the files it
+	// needs (muster #902). Without it accounts can be signed in and no session starts.
+	Guard *codexGuardConfig `json:"guard,omitempty"`
+}
+
+type codexGuardConfig struct {
+	Program string   `json:"program"`
+	Files   []string `json:"files,omitempty"`
+}
+
+// codexGuard is the guard the file names, the zero value for none. Safe on a nil
+// receiver.
+func (c *fileConfig) codexGuard() codex.Guard {
+	if c == nil || c.Codex == nil || c.Codex.Guard == nil {
+		return codex.Guard{}
+	}
+	return codex.Guard{Program: c.Codex.Guard.Program, Files: c.Codex.Guard.Files}
 }
 
 // codexPackage is the codex runtime's package folder; on is false when the runtime

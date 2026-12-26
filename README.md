@@ -169,7 +169,7 @@ survey behind "rare" is [`docs/positioning.md`](docs/positioning.md).
 |---|---|---|
 | Claude Code | Terminal (`tmux`) | supported |
 | opencode 1.19.6 and 2.6.6 | Subprocess | supported |
-| Codex | A driver of its own ([ADR 901](docs/adr/901-codex-runs-on-a-driver-of-its-own-with-one-sign-in-per-session.md)) | **WIP**: accounts can be signed in on Linux, no session can start yet ([#899](https://github.com/futurelastic/muster/issues/899)) |
+| Codex | A driver of its own ([ADR 901](docs/adr/901-codex-runs-on-a-driver-of-its-own-with-one-sign-in-per-session.md)) | **WIP**: on Linux accounts can be signed in and a session can be created and closed; it takes no message yet ([#899](https://github.com/futurelastic/muster/issues/899)) |
 | DeepSeek Harness | A general Agent Client Protocol driver ([ADR 805](docs/adr/805-one-runtime-for-agents-that-speak-the-agent-client-protocol.md)) | **WIP**: designed and tested, driver not built yet ([#817](https://github.com/futurelastic/muster/issues/817)) |
 
 You install each engine yourself, and its vendor's terms apply to the account or

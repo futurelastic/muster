@@ -1031,8 +1031,8 @@ inside the configuration folder.
 
 ### Codex: signing accounts in
 
-This build signs accounts in to the Codex runtime, on Linux, and **starts no session on it yet**
-(ADR 901). It needs `FLEET_STATE_DIR`.
+This build signs accounts in to the Codex runtime and creates and closes sessions on it, on Linux
+(ADR 901). A session takes no message yet (muster #903). It needs `FLEET_STATE_DIR`.
 
 1. From release `rust-v0.180.0` of `openai/codex` take `codex-app-server-package-<your system>.tar.gz`
    and `codex-package_SHA256SUMS`, check the first against the second
@@ -1051,10 +1051,11 @@ This build signs accounts in to the Codex runtime, on Linux, and **starts no ses
 4. `POST /v1/runtimes/codex/accounts/login` (`credentials` grant) answers a `url` and a `code`: open the
    address on any device and type the code. Poll `…/accounts/login/<id>` until `approved`.
 
-**One open session will need one sign-in**, so sign the same account in once for each session you want
+**One open session needs one sign-in**, so sign the same account in once for each session you want
 open at a time. Each is a folder in `<FLEET_STATE_DIR>/codex/seats/`, owner-only; the service never reads
 the sign-in in it. Never copy one: two holders of a sign-in end each other. `muster doctor` rows
-`runtime.codex` and `runtime.codex.seats` report the package and the seats.
+`runtime.codex` and `runtime.codex.seats` report the package and the seats. A seat the second one names
+as kept back is tried again when the service starts.
 
 **Removing one, by hand** (until muster #796): `codex/register.json` in the state directory says which
 folder is whose. Stop the service, sign the folder out, remove it and start the service, which then
@@ -1068,6 +1069,43 @@ seat=<FLEET_STATE_DIR>/codex/seats/<id>
   <package>/bin/codex-app-server --listen stdio://      # {"id":2,"result":{}} is the sign-out
 rm -r "${seat:?}"
 ```
+
+### Codex: the guard and the first session
+
+A session starts only when two things are true, and `muster doctor` has a row for each:
+
+- **`runtime.codex.guard`: a guard is configured.** It is your program, and it judges every tool call
+  before it runs. Name it, and the files it needs, by absolute path, and restart:
+
+  ```json
+  { "codex": { "package": "/opt/codex-app-server-0.180.0",
+               "guard": { "program": "/opt/guard/guard", "files": ["/opt/guard/rules.json"] } } }
+  ```
+
+  Every start copies them into one folder of the session, which it can read and not write. So the
+  program finds its files beside itself, and a new version is used from the next session on. They must
+  be yours or the system's, not writable by everybody, and outside every folder a session works in.
+- **`runtime.codex.sandbox`: this machine can enforce the sandbox** (Linux 6.12 or newer; the row
+  `sandbox.host` has the details). A create must ask for it, itself or through `createPolicy`; an empty
+  `"sandbox": {}` is enough, and `network: "closed"` is refused.
+
+**What the guard has to answer.** Codex runs it with no argument, with one event as JSON on standard
+input, a system `PATH`, and its own folder as `HOME`. It has 30 seconds; one that fails, or answers
+later, blocks.
+
+| `hook_event_name` | Answer on standard output |
+|---|---|
+| `PreToolUse` | nothing to let the call run, or `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"…"}}` |
+| `UserPromptSubmit`, where `prompt` is `GUARD-PROBE <nonce>` | `{"decision":"block","reason":"GUARD-OK <nonce> <session_id>"}`, with the event's own `session_id`, and **only after its rules are loaded** |
+| `UserPromptSubmit`, any other prompt | nothing |
+
+The second row is the proof every start waits for. Without it the create is refused `unsupported` and
+nothing is left of it. Whether the rules are good is yours to know: the proof says only that the
+program runs on that session.
+
+**What a session can reach:** its working folder, what `sandbox` names, and its own seat, with the
+sign-in in it. Not another seat, the register, the journal or the guard. Closing it deletes the
+conversation.
 
 ### Which opencode runtime version to install
 

@@ -473,6 +473,7 @@ func runChecks(ctx context.Context, env doctorEnv) []doctorRow {
 	}
 
 	c.add(checkCodexRuntime(cfg, hostOS()))
+	c.add(checkCodexGuard(cfg, hostOS()))
 	c.add(checkCodexSeats(cfg, getenv("FLEET_STATE_DIR")))
 
 	// --- the slice session runtimes start in (#706) --------------------------------
@@ -504,6 +505,11 @@ func runChecks(ctx context.Context, env doctorEnv) []doctorRow {
 		c.add(doctorRow{ID: "sandbox.host"})
 	} else {
 		c.add(checkSandboxHost(measureHost()))
+	}
+	if c.skipped("runtime.codex.sandbox") {
+		c.add(doctorRow{ID: "runtime.codex.sandbox"})
+	} else {
+		c.add(checkCodexSandbox(cfg, hostOS(), measureHost))
 	}
 	// The operator's sandbox policy (#438), judged against the same host report. Only
 	// decidable once the file loads; a machine with no sandbox rule measures nothing.
@@ -1023,6 +1029,14 @@ func validateConfigExtras(cfg *fileConfig, getenv func(string) string) error {
 	// and never stops the service.
 	if dir, on := cfg.codexPackage(); on && !filepath.IsAbs(dir) {
 		return fmt.Errorf("codex.package %q must be the absolute path of the folder the codex server package was unpacked in", dir)
+	}
+	if cfg != nil && cfg.Codex != nil && cfg.Codex.Guard != nil {
+		g := cfg.codexGuard()
+		for _, p := range append([]string{g.Program}, g.Files...) {
+			if !filepath.IsAbs(p) {
+				return fmt.Errorf("codex.guard: %q must be an absolute path (`program` names the guard, `files` what it needs beside it)", p)
+			}
+		}
 	}
 	// Declared model lists (muster #400): the shape is judged here so the start,
 	// the doctor and a reload agree.
