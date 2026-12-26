@@ -162,16 +162,7 @@ seat is emptied except for its sign-in, and only then is it free. If a leftover 
 confirmed gone, the seat stays `not-settled` and `doctor` names it: a process of one session
 must never run in the seat of the next.
 
-As built on Linux (#902), a leftover is a process that descends from the server, read before the
-server is stopped, or a confined one whose command line, environment, working folder or open files
-name the seat. One that left the server's tree, gave up its environment and touches nothing in the
-seat is not found. A seat kept back is tried again when the service starts.
-
-**A closed session's conversation is deleted with it.** The rollout file and the journal go;
-the closed-session record keeps its figures, as today. So nothing of one session is in the
-seat when another gets it. Rejected for now: keeping the rollout file so a closed
-conversation can be opened again. One file is enough to do it (measured), so it can be added
-later as `resume` on create, with its own rule for who may read it and for how long.
+How the leftovers are found, and what a crash or a failed create leaves, is in § 2a.
 
 ### A lost sign-in
 
@@ -231,15 +222,6 @@ a session's tools can write. #900 used a file; the proof is the same.
 not:** that the guard's rules are loaded. So the two entries are never written apart, and
 the guard's program answers the probe only after it has loaded its rules.
 
-**The guard's part, as built (#902).** The configuration names one program and the files it needs
-(`codex.guard`). Each start copies them into a folder of the session that it can read and not
-write, so a guard can be replaced under running sessions and the next start takes the new one. The
-answer to the probe is a block whose reason is `GUARD-OK <nonce> <thread id>` and nothing else.
-Codex runs the program with a small environment of its own, not the session's: a script language
-reads start-up files from the home, which the session's tools can write. For the same reason a
-create may not set the variables a shell or the loader reads first (`BASH_ENV`, `LD_*` and the like).
-Whether Codex's own choice of shell reads a start-up file from the home was not measured.
-
 A caller's text that opens with the probe's word would be swallowed the same way. The driver
 refuses such a send `invalid`, so no message is lost to the probe.
 
@@ -257,6 +239,63 @@ list of methods, and no route passes one through.
 Rejected: **a session-start hook as the receipt** (it runs only when the first turn starts).
 Rejected: **`hooks/list`** (it does not show a hook passed per thread). Rejected: **trusting
 the hook by its hash in the settings file**, which a session's tool can rewrite.
+
+## 2a. What #902 settled, on Linux
+
+Three things this record had left open. The tests are in `internal/drivers/codex/`; they run the real
+keeper and the real sandbox, with a stand-in server and guard.
+
+**How the operator configures the guard.** `codex.guard` in the configuration file names one `program`
+and the `files` it needs, by absolute path. It is read at start; the files are read at every session
+start.
+
+- Each start copies them, side by side, into a folder of the session that it can read and run and not
+  write. So a guard can be replaced under running sessions, and the next start takes the new one.
+- Refused, before a seat is taken: no guard, a missing file, one that is another user's or that
+  everybody can write, and a session that could write the originals.
+- The proof is a block whose reason is `GUARD-OK <nonce> <thread id>`, and nothing else.
+- Codex runs the program with a small environment of its own, not the session's, because a script
+  language reads start-up files from the home and the session's tools can write there. For the same
+  reason a create may not set what a shell or the loader reads first (`BASH_ENV`, `LD_*` and the like).
+  Whether Codex's own choice of shell reads a file in the home was not measured.
+
+Rejected: running the originals in place, which would break every running session when the operator
+replaces one. Shown by `TestCreate_RefusedAndNothingIsLeft` (the `guard` cases),
+`TestSession_AToolIsKeptIn`, and in `cmd/muster` `TestCodexSetting` and `TestCheckCodexGuardAndSandbox`.
+
+**How leftover processes are found.** By two facts, and each process is then stopped by its own id, only
+while its start time still matches:
+
+1. it descends from the server, read before the server is stopped;
+2. it is confined (it can gain no privilege and runs under a system call filter, which every process of
+   a session does for good) and its command line, environment, working folder or an open file names the
+   seat. A person's own shell that looks into a seat is not confined, and is left alone.
+
+A server whose keeper died is settled first, by starting a keeper in its directory (ADR 890 § 5). After
+a crash of the service the same is done at the next start, for every create or close that did not finish
+and for every seat that is still kept back; if the server has died too, only the second fact is left.
+Not found: a process that left the server's tree, gave up its environment and touches nothing in the
+seat. Shown by `TestClose_StopsWhatTheSessionStarted`, `TestClose_WhenTheKeeperDied`,
+`TestRestart_FinishesWhatWasCutShort` and `TestRestart_AfterTheServiceWasKilledInACreate`.
+
+**The order of a create, and of undoing one.** A create writes the session's record, takes the seat,
+makes the session's folder, starts the keeper with the server, and passes the gate; only then does the
+record get the session's id. Undoing is one routine, the same for a refused create, a close and what a
+crash left, and it goes the other way:
+
+1. the server and its keeper are stopped. If that cannot be confirmed, everything stays, the seat reads
+   `not-settled`, and it is tried again;
+2. the leftovers are stopped;
+3. the session's folder is removed;
+4. the seat is emptied and given back, or kept back as `not-settled` when a leftover may still run;
+5. the record is removed, last.
+
+The record is there first and goes last, so at any moment of a crash the next start finds it; one with no
+id, or marked as ending, is undone. A record that cannot be read is left alone with its seat, and the log
+names it. Shown by `TestCreate_RefusedAndNothingIsLeft`, which looks for processes, folders, sockets and
+held seats after every refusal, `TestCreate_CutShort`, `TestRestart_FinishesACreateCutBeforeItsServer`,
+`TestRestart_AfterTheServiceWasKilledInACreate`, `TestClose_WhenItCannotBeToldThatTheServerStopped` and
+`TestClose_ASeatThatIsNotSettledIsNotHandedOn`.
 
 ## 3. Mapping
 

@@ -4,6 +4,7 @@ package codex
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/keeper"
 	"github.com/futurelastic/muster/internal/sandbox"
 )
@@ -89,7 +91,27 @@ func TestMain(m *testing.M) {
 		}
 	}
 	sandbox.SetLauncher(sandbox.SelfLauncher())
+	if len(os.Args) > 1 && os.Args[1] == serviceArg {
+		aService(os.Args[2:])
+	}
 	os.Exit(m.Run())
+}
+
+// serviceArg makes the test binary a service that creates one session and stays, so
+// that a test can kill a real one: package, state directory, guard, its rules, cwd.
+const serviceArg = "__service"
+
+func aService(args []string) {
+	l := quick()
+	d, err := New(Config{Machine: "testbox", Package: args[0], StateDir: args[1], Guard: Guard{Program: args[2], Files: args[3:4]}, goos: "linux", limits: &l})
+	if err == nil {
+		_, err = d.Create(context.Background(), fleet.Request{}, "k", fleet.SessionSpec{Cwd: fleet.AbsolutePath(args[4]), Sandbox: &fleet.SandboxSpec{}})
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		syscall.Exit(1)
+	}
+	time.Sleep(time.Hour)
 }
 
 // leave ends a stand-in at once: a binary built with the race detector waits a

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -575,13 +576,11 @@ func TestSession_AProjectsConfigurationIsNotLoaded(t *testing.T) {
 	}
 }
 
-// A process a tool left behind does not run in the seat of the next session.
-func TestClose_StopsWhatTheSessionStarted(t *testing.T) {
-	r, cfg := sessionRig(t)
-	d := open(t, cfg)
-	addAccount(t, r, d, "one@example.test")
-	cwd := t.TempDir()
-	s := mustCreate(t, d, in(cwd))
+// leaveBehind has a tool of the session leave three processes, each out of the server's
+// process group: one, one that ignores SIGTERM, and one that gave up its environment and
+// works in the seat.
+func leaveBehind(t *testing.T, cwd string) []proc {
+	t.Helper()
 	pids := strings.Fields(tool(t, cwd, `
 		setsid sleep 1001 >/dev/null 2>&1 & echo $!
 		(trap '' TERM; exec setsid sh -c 'trap "" TERM; while :; do sleep 0.2; done') >/dev/null 2>&1 & echo $!
@@ -598,6 +597,17 @@ func TestClose_StopsWhatTheSessionStarted(t *testing.T) {
 		}
 		started = append(started, got.proc)
 	}
+	return started
+}
+
+// A process a tool left behind does not run in the seat of the next session.
+func TestClose_StopsWhatTheSessionStarted(t *testing.T) {
+	r, cfg := sessionRig(t)
+	d := open(t, cfg)
+	addAccount(t, r, d, "one@example.test")
+	cwd := t.TempDir()
+	s := mustCreate(t, d, in(cwd))
+	started := leaveBehind(t, cwd)
 	mustClose(t, d, s)
 	for i, p := range started {
 		if p.runs() {
@@ -715,6 +725,44 @@ func TestClose_WhenTheKeeperDied(t *testing.T) {
 	r.nothingLeft(d, "the close")
 }
 
+// A server that cannot be confirmed stopped keeps everything: the folder is what names it.
+func TestClose_WhenItCannotBeToldThatTheServerStopped(t *testing.T) {
+	r, cfg := sessionRig(t)
+	d := open(t, cfg)
+	addAccount(t, r, d, "one@example.test")
+	r.script(script{Stubborn: true})
+	s := mustCreate(t, d, in(t.TempDir()))
+	held := d.find(s.ID)
+	file := filepath.Join(d.sessionDir(held.key), keeperName, "run.json")
+	raw, err := os.ReadFile(file)
+	must(t, err)
+	var run keeper.Run
+	must(t, json.Unmarshal(raw, &run))
+	must(t, syscall.Kill(run.Keeper.Pid, syscall.SIGKILL))
+	eventually(t, "the session is dead", func() bool { return statusOf(t, d, s) == fleet.StatusDead })
+	must(t, os.WriteFile(file, []byte("{"), 0o600)) // nothing says any more which process it was
+
+	_, err = d.Close(t.Context(), fleet.Request{}, s.SessionRef)
+	if kind, _, retry := kindOf(err); kind != fleet.ErrorUnreachable || !retry {
+		t.Errorf("the close answered %v", err)
+	}
+	if got := statusOf(t, d, s); got != fleet.StatusUnknown {
+		t.Errorf("the session reads %s", got)
+	}
+	if got := seatOf(d, held.rec.Seat); got.State != seatNotSettled || got.Holder != held.key {
+		t.Errorf("the seat is %+v", got)
+	}
+	if _, err := os.Stat(file); err != nil {
+		t.Error("the folder that names the server was removed")
+	}
+	if _, err := create(d, in(t.TempDir())); err == nil {
+		t.Error("the seat was handed on")
+	}
+	must(t, os.WriteFile(file, raw, 0o600))
+	mustClose(t, d, s)
+	r.nothingLeft(d, "the second close")
+}
+
 func TestServerEnds_TheSessionIsDeadAndClosable(t *testing.T) {
 	r, cfg := sessionRig(t)
 	d := open(t, cfg)
@@ -747,12 +795,19 @@ func TestRestart_FinishesWhatWasCutShort(t *testing.T) {
 			must(t, d.records.Save(key, record{Version: recordVersion, Cwd: rec.Cwd}))
 		},
 		"a session whose record is gone": func(_ *rig, d *Driver, key string, rec record) { d.forgetRecord(key) },
+		"a close, and the server has died": func(_ *rig, d *Driver, key string, rec record) {
+			rec.Ending = true
+			must(t, d.records.Save(key, rec))
+			must(t, syscall.Kill(rec.Server.Pid, syscall.SIGKILL)) // so nothing names what it started
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			r, cfg := sessionRig(t)
 			d := open(t, cfg)
 			addAccount(t, r, d, "one@example.test")
-			s := mustCreate(t, d, in(t.TempDir()))
+			cwd := t.TempDir()
+			s := mustCreate(t, d, in(cwd))
+			left := leaveBehind(t, cwd)
 			held := d.find(s.ID)
 			must(t, d.Shutdown())
 			cut(r, d, held.key, held.rec)
@@ -762,6 +817,11 @@ func TestRestart_FinishesWhatWasCutShort(t *testing.T) {
 				e, _ := os.ReadDir(d.records.Dir())
 				return len(e) == 0
 			})
+			for i, p := range left {
+				if p.runs() {
+					t.Errorf("process %d a tool left behind still runs", i)
+				}
+			}
 			r.nothingLeft(d, "the restart")
 		})
 	}
@@ -784,6 +844,68 @@ func TestRestart_FinishesWhatWasCutShort(t *testing.T) {
 		mustClose(t, d3, s)
 		r.nothingLeft(d3, "the close")
 	})
+}
+
+// The service is killed, and not stopped, in the middle of a create: it cleans nothing,
+// and the next start does.
+func TestRestart_AfterTheServiceWasKilledInACreate(t *testing.T) {
+	for name, at := range map[string]string{"the account is asked for": "account/read", "the guard is asked to prove itself": "turn/start"} {
+		t.Run(name, func(t *testing.T) {
+			r, cfg := sessionRig(t)
+			d := open(t, cfg)
+			addAccount(t, r, d, "one@example.test")
+			must(t, d.Shutdown())
+			r.script(script{MuteAt: at})
+			cwd := t.TempDir()
+			service := exec.Command(sandbox.Launcher(), serviceArg, r.pkg, r.state, cfg.Guard.Program, cfg.Guard.Files[0], cwd)
+			must(t, service.Start())
+			eventually(t, "the server runs", func() bool { return len(r.startsIn(cwd)) == 1 })
+			if at == "turn/start" {
+				eventually(t, "the thread is started", func() bool { _, err := os.Stat(filepath.Join(cwd, threadFile)); return err == nil })
+			}
+			must(t, service.Process.Kill())
+			_ = service.Wait()
+			if len(r.ours()) == 0 {
+				t.Fatal("nothing was left running, so the case is not made")
+			}
+			d = open(t, cfg)
+			eventually(t, "the seat is free", func() bool { return d.seats.view().Seats[0].State == seatFree })
+			eventually(t, "the record is gone", func() bool {
+				e, _ := os.ReadDir(d.records.Dir())
+				return len(e) == 0
+			})
+			r.nothingLeft(d, "the restart")
+			r.script(script{})
+			mustClose(t, d, mustCreate(t, d, in(t.TempDir())))
+		})
+	}
+}
+
+// The steps of a create before anything runs, each as a crash leaves it.
+func TestRestart_FinishesACreateCutBeforeItsServer(t *testing.T) {
+	for step, name := range []string{"the record", "the seat", "the folder"} {
+		t.Run("after "+name, func(t *testing.T) {
+			r, cfg := sessionRig(t)
+			d := open(t, cfg)
+			addAccount(t, r, d, "one@example.test")
+			key := newSeatID()
+			must(t, d.records.Save(key, record{Version: recordVersion, Cwd: "/"}))
+			if step >= 1 {
+				_, err := d.seats.take(key)
+				must(t, err)
+			}
+			if step >= 2 {
+				must(t, os.MkdirAll(filepath.Join(d.sessionDir(key), keeperName), 0o700))
+			}
+			must(t, d.Shutdown())
+			d = open(t, cfg)
+			eventually(t, "the record is gone", func() bool {
+				e, _ := os.ReadDir(d.records.Dir())
+				return len(e) == 0
+			})
+			r.nothingLeft(d, "the restart")
+		})
+	}
 }
 
 // A create is cut when the service stops or its caller leaves, and leaves nothing.
