@@ -547,6 +547,13 @@ func (d *Driver) planSandbox(spec fleet.SessionSpec, prog, configDir string, lay
 		// and a Linux rule can only be attached to a path that already exists.
 		transcripts = sandbox.PruneMissing(transcripts)
 	}
+	if linux {
+		// A session's own directory can itself be a link, and the launcher opens a
+		// path without following one.
+		for i, p := range transcripts {
+			transcripts[i] = sandbox.ResolvePath(p)
+		}
+	}
 	write = append(write, transcripts...)
 
 	// What the driver grants of its own accord can take the state directory in,

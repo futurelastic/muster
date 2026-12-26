@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -174,6 +175,33 @@ func TestLinuxSandboxMeasurementUsesTheLauncherAndMakesNoTranscriptDirectory(t *
 	// transcript tree for a path that was only ever a probe's.
 	if entries, err := os.ReadDir(filepath.Join(e.cfg, agentProjectsDir)); err == nil && len(entries) != 0 {
 		t.Errorf("a measurement left %d entries in the transcript tree", len(entries))
+	}
+}
+
+func TestLinuxSandboxPlanNamesWhatALinkedTranscriptDirectoryLeadsTo(t *testing.T) {
+	e := linuxEnv(t)
+	target := filepath.Join(filepath.Dir(e.home), "records")
+	link := filepath.Join(e.cfg, agentProjectsDir, recordDirFor(e.cwd))
+	mkdirs(t, target, filepath.Dir(link))
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	for _, create := range []bool{true, false} {
+		spec := fleet.SessionSpec{Cwd: fleet.AbsolutePath(e.cwd), Sandbox: &fleet.SandboxSpec{}}
+		layout := newSandboxLayout(t.TempDir(), "gamma")
+		mkdirs(t, layout.work)
+		plan, err := e.d.planSandbox(spec, testAgentPath, e.cfg, layout, sandbox.MechanismLinux, create)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Contains(plan.Write, target) {
+			t.Errorf("create=%v: write = %v, want %s", create, plan.Write, target)
+		}
+		for _, p := range plan.Read {
+			if r := sandbox.ResolvePath(p); r != p {
+				t.Errorf("create=%v: the plan names %s, a link to %s", create, p, r)
+			}
+		}
 	}
 }
 
