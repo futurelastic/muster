@@ -2,6 +2,7 @@ package driver
 
 import (
 	"context"
+	"unicode/utf8"
 
 	fleet "github.com/futurelastic/muster"
 )
@@ -28,8 +29,9 @@ import (
 type StopState string
 
 const (
-	// StopWaiting: the session reads as blocked on a prompt, after the message
-	// was taken. The request stays open (it may still be answered).
+	// StopWaiting: the session has not taken the message yet: it is not in the
+	// record, or nothing answered it so far. Whether the session is blocked on a
+	// prompt is not said here; that is the session's own state.
 	StopWaiting StopState = "waiting"
 	// StopRunning: the message was taken and its turn has not ended yet — a
 	// model response has not closed it, or a helper still runs.
@@ -56,8 +58,10 @@ type StopWatch struct {
 	// Delivery is the input-audit id of the send that wrote the message, when
 	// one was recorded. It links the message to the row the runtime wrote.
 	Delivery string
-	// Own holds the reply numbers of the same sender on the same receiving
-	// session: a message absorbed mid-turn of one's own is still the sender's.
+	// Own holds every reply number the same sender has on the same receiving
+	// session, this one included: another message of its own does not make an
+	// answer somebody else's. A peer's sender is not known, so there it is this
+	// number alone.
 	Own []int
 	// Scan is the driver's own resumable state for this watch, opaque to the
 	// service and handed back unchanged on the next call.
@@ -107,20 +111,51 @@ type StopCheck struct {
 // turn facts behind a watched message and say whether the receiving session
 // stopped without replying.
 //
-// A relaying driver does not implement it: the turn facts are the machine that
-// owns the session's. A peer's watch is relayed as a notice, not read.
+// A relaying driver does not implement it: the turn facts are the machine's that
+// owns the session. What crosses to a peer is the notice (StopRelayer).
 type StopPoller interface {
 	// StopCheck settles the starting state for a watch on this session, before
-	// the message is sent. cannot is a reason no turn fact can be told for it
-	// at all (not started by this service with hooks, hooks off, no record);
-	// empty when a watch can be armed. The error is a failure to answer, never
-	// a reason no fact can be told.
+	// the message is sent. cannot is why no turn fact can be told for it at all
+	// (not started by this service with hooks, hooks off, no record); empty when
+	// it can. The error is a failure to answer, and the service asks again.
 	StopCheck(ctx context.Context, ref fleet.SessionRef) (check StopCheck, cannot string, err error)
 
-	// StopPoll reads the turn facts of every watch given, for the one run named
-	// by instance. It returns one StopResult per watch, any order. A driver that
-	// can no longer resolve the run returns a state of StopUnknown rather than
-	// an error, so a transient reading never ends a watch; an error is a failure
-	// to read at all.
+	// StopPoll reads the turn facts of every watch given, for the run named by
+	// instance. It returns one StopResult per watch, in any order. It starts
+	// nothing: a session whose process is parked is answered from what is known.
+	// Watches with an empty Scan are read from the start of the record, which is
+	// safe because a reply number is never used twice. What cannot be told right
+	// now is StopUnknown, never an error; an error is a failure to read at all.
 	StopPoll(ctx context.Context, ref fleet.SessionRef, instance string, watches []StopWatch) ([]StopResult, error)
+}
+
+// StopRelayer is an OPTIONAL capability of a relaying driver (muster #718): it
+// carries a stop notice to the machine that owns a request, and fetches the
+// final message kept for one of this machine's own requests.
+type StopRelayer interface {
+	// RelayStop tells the peer that a session here stopped without answering the
+	// peer's request. Nil means the peer has it, and it is not told again.
+	RelayStop(ctx context.Context, req fleet.Request, request, reason string) error
+	// FinalMessage reads what the peer kept as the answer to a request origin,
+	// this machine, sent there.
+	FinalMessage(ctx context.Context, req fleet.Request, origin fleet.MachineId, request string) (fleet.FinalMessage, error)
+}
+
+// StopAnswerCap is the most bytes of a final message a driver keeps.
+const StopAnswerCap = 16 << 10
+
+// NewStopAnswer is text as an answer is kept: cut at StopAnswerCap, on a
+// character boundary. Empty text is no answer.
+func NewStopAnswer(text string) *StopAnswer {
+	if text == "" {
+		return nil
+	}
+	if len(text) <= StopAnswerCap {
+		return &StopAnswer{Text: text}
+	}
+	cut := StopAnswerCap
+	for cut > 0 && !utf8.RuneStart(text[cut]) {
+		cut--
+	}
+	return &StopAnswer{Text: text[:cut], Truncated: true}
 }

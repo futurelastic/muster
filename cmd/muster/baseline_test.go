@@ -10,7 +10,7 @@ import (
 )
 
 // muster #638: stored holds are released only after the startup baseline, since
-// releasing one lists the runtime.
+// releasing one lists the runtime. The watches of muster #718 start with them.
 
 type baselineLog []string
 
@@ -21,6 +21,7 @@ func (l *baselineLog) SetReconciling(on bool) {
 }
 
 func (l *baselineLog) StartHolds() { *l = append(*l, "holds") }
+func (l *baselineLog) StartStops() { *l = append(*l, "stops") }
 
 type reconcilingDriver struct {
 	stub.Driver
@@ -35,16 +36,16 @@ func (d *reconcilingDriver) Reconcile(context.Context) (tmux.Reconciliation, err
 
 func TestTakeBaseline_HoldsStartLast(t *testing.T) {
 	var got baselineLog
-	if !takeBaseline(&got, &reconcilingDriver{log: &got}) || !slices.Equal(got, baselineLog{"baseline", "window", "holds"}) {
+	if !takeBaseline(&got, &reconcilingDriver{log: &got}) || !slices.Equal(got, baselineLog{"baseline", "window", "holds", "stops"}) {
 		t.Fatalf("order = %v", got)
 	}
 	// A driver that does not reconcile, and no driver at all, still start them.
 	got = nil
-	if takeBaseline(&got, &stub.Driver{}) || !slices.Equal(got, baselineLog{"holds"}) {
+	if takeBaseline(&got, &stub.Driver{}) || !slices.Equal(got, baselineLog{"holds", "stops"}) {
 		t.Fatalf("without a reconcile = %v", got)
 	}
 	got = nil
-	if takeBaseline(&got, nil) || !slices.Equal(got, baselineLog{"holds"}) {
+	if takeBaseline(&got, nil) || !slices.Equal(got, baselineLog{"holds", "stops"}) {
 		t.Fatalf("without a driver = %v", got)
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	fleet "github.com/futurelastic/muster"
+	"github.com/futurelastic/muster/internal/logtext"
 	"github.com/futurelastic/muster/internal/peerkey"
 )
 
@@ -18,7 +19,9 @@ import (
 const replyPattern = "POST /v1/machines/{machine}/requests/{request}/input"
 
 // replyTarget is what turns a send into a reply: which request it answers, and,
-// on the machine that owns the request, the sending session's handle.
+// on the machine that owns the request, the sending session's handle. A stop
+// notice (muster #718) has the handle and no request: it goes to that session as a
+// reply does, and answers nothing.
 type replyTarget struct {
 	request string
 	handle  string
@@ -40,6 +43,9 @@ type sendRequest struct {
 	target string
 	// reply is what the receipt says.
 	reply *fleet.ReplyReceipt
+	// watched is the request this machine watches for its sender (muster #718),
+	// for a message that got a number here.
+	watched stopKey
 }
 
 func noNumber(reason string) sendRequest {
@@ -50,20 +56,18 @@ func noNumber(reason string) sendRequest {
 func (svc *Service) settle(sr sendRequest, receipt *fleet.DeliveryReceipt) {
 	switch {
 	case sr.forward != "":
-		// The sender keeps its own request id and takes only the number or the
-		// reason from the peer's answer: that answer is not signed.
+		// The sender keeps its own request id and takes only the number, the
+		// reasons and whether a stop is told (muster #718) from the peer's answer:
+		// that answer is not signed.
 		switch got := receipt.Reply; {
 		case got == nil:
 			receipt.Reply = &fleet.ReplyReceipt{Reason: "the other machine gave no reply number: it runs a version that does not record requests"}
 		case got.Number > 0:
 			svc.requests.setNumber(sr.outbound, got.Number)
-			// #718: the receiving machine armed a watch (or said why not); the
-			// sender keeps its own request id and takes only the number, the
-			// reason and those two facts from the peer's answer.
 			receipt.Reply = &fleet.ReplyReceipt{Request: sr.outbound, Number: got.Number,
-				Notice: got.Notice, NoticeReason: got.NoticeReason}
+				Notice: got.Notice, NoticeReason: logtext.Clip(got.NoticeReason, maxNoticeReason)}
 		default:
-			receipt.Reply = &fleet.ReplyReceipt{Reason: got.Reason, Notice: got.Notice, NoticeReason: got.NoticeReason}
+			receipt.Reply = &fleet.ReplyReceipt{Reason: got.Reason}
 		}
 	case sr.reply != nil:
 		receipt.Reply = sr.reply
@@ -124,7 +128,8 @@ func (svc *Service) recordRequest(ctx context.Context, cfg Config, req fleet.Req
 		return out
 	}
 	svc.requests.setNumber(rec.ID, number)
-	return sendRequest{outbound: rec.ID, number: number, target: target, reply: &fleet.ReplyReceipt{Request: rec.ID, Number: number}}
+	return sendRequest{outbound: rec.ID, number: number, target: target, watched: stopKey{svc.Self(), rec.ID},
+		reply: &fleet.ReplyReceipt{Request: rec.ID, Number: number}}
 }
 
 // targetHandle returns the credential handle of the session now at (runtime,
@@ -177,7 +182,8 @@ func (svc *Service) relayedRequest(cfg Config, r *http.Request, from *fleet.Mess
 		log.Printf("requests: could not record a request from %q: %v", origin, err)
 		return noNumber("the request could not be saved on the receiving machine, so this message carries no reply number")
 	}
-	return sendRequest{number: number, target: target, reply: &fleet.ReplyReceipt{Request: request, Number: number}}
+	return sendRequest{number: number, target: target, watched: stopKey{origin, request},
+		reply: &fleet.ReplyReceipt{Request: request, Number: number}}
 }
 
 // peerMayReply reports whether this machine would accept a send from the peer,

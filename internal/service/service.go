@@ -377,8 +377,8 @@ func NewWithState(self fleet.MachineId, st *state.Store) (*Service, error) {
 	if err := svc.requests.load(st); err != nil {
 		return nil, err
 	}
-	// muster #718: the watches that owe a sender a notice. Loaded after the
-	// requests they name, since a watch without its request is dropped.
+	// muster #718: the requests whose senders are told of a stop. Their loop
+	// waits for StartStops.
 	if err := svc.stops.load(st); err != nil {
 		return nil, err
 	}
@@ -511,6 +511,7 @@ func (s *Service) Close() error {
 	s.StopQuotaResume()
 	s.StopRelaunches()
 	s.stopCloser()
+	s.stopStops()
 	s.stopHolds()
 	s.stopStrands()
 	var err error

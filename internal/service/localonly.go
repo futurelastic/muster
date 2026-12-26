@@ -65,6 +65,11 @@ func (s *Service) localOnlyGate(p Principal, r *http.Request) *fleet.Error {
 	// included, and a push replaces it. It names no machine in its path and is
 	// about nothing but the others, so a pinned principal has no business with it.
 	fleetWide := r.URL.Path == "/v1/machine-list"
+	// muster #718: a peer reads what this machine kept for the peer's own request.
+	// The path names the machine that sent it, and nothing leaves this one.
+	if r.Pattern == finalMessagePattern && target == fleet.MachineId(p.Name) {
+		return nil
+	}
 	if !fleetWide && (target == "" || target == s.Self()) {
 		return nil
 	}

@@ -454,6 +454,13 @@ func grantForVerb(r *http.Request) Grant {
 		return GrantSend
 	case r.Method == http.MethodPost && strings.HasSuffix(path, "/input"):
 		return GrantSend
+	case r.Method == http.MethodPost && strings.HasSuffix(path, "/stop"),
+		r.Method == http.MethodGet && strings.HasSuffix(path, "/final-message"):
+		// The two ends of a request a session sent (muster #718): a notice is
+		// written into that session, and what its receiver last wrote is read, which
+		// is less than the turns the same grant reveals. Unlisted, either would read
+		// as a read.
+		return GrantSend
 	case r.Method == http.MethodPost && strings.HasSuffix(path, "/respond"):
 		// Answering a prompt drives the session, same blast radius as
 		// delivering input, so it shares that grant rather than inventing a

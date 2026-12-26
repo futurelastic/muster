@@ -528,6 +528,7 @@ func (s *Service) renumber(h holdRecord, runtime fleet.RuntimeId) (handle string
 	if err != nil {
 		return unbound()
 	}
+	s.renumberStop(inbound.Origin, inbound.Request, handle, number)
 	next := *h.Reply
 	next.Number = number
 	return handle, &next

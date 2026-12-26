@@ -14,6 +14,7 @@ import (
 	"time"
 
 	fleet "github.com/futurelastic/muster"
+	"github.com/futurelastic/muster/internal/driver"
 	"github.com/futurelastic/muster/internal/nextturn"
 	"github.com/futurelastic/muster/internal/sessioncred"
 	"github.com/futurelastic/muster/internal/state"
@@ -24,6 +25,15 @@ import (
 type rlTurnDriver struct {
 	*rlDriver
 	*turnBox
+	facts *stopFacts
+}
+
+func (d rlTurnDriver) StopCheck(context.Context, fleet.SessionRef) (driver.StopCheck, string, error) {
+	return d.facts.check()
+}
+
+func (d rlTurnDriver) StopPoll(_ context.Context, ref fleet.SessionRef, _ string, watches []driver.StopWatch) ([]driver.StopResult, error) {
+	return d.facts.poll(ref.ID, watches)
 }
 
 func (d rlTurnDriver) Capabilities() fleet.DriverCapabilities {
@@ -61,6 +71,7 @@ type rlWaitingRig struct {
 	*rlRig
 	turns *turnBox
 	creds *sessioncred.Store
+	facts *stopFacts
 }
 
 // newRlWaitingRig is a relaunch rig with one idle session, s01, whose sends are
@@ -69,6 +80,7 @@ func newRlWaitingRig(t *testing.T) *rlWaitingRig {
 	t.Helper()
 	clock := &rlClock{t: time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)}
 	d := newRlDriver(clock)
+	facts := newStopFacts()
 	turns := newTurnBox(t, func(id string) bool {
 		d.mu.Lock()
 		defer d.mu.Unlock()
@@ -98,16 +110,17 @@ func newRlWaitingRig(t *testing.T) *rlWaitingRig {
 	svc.relaunch.manual = true
 	svc.relaunch.now = clock.now
 	svc.setHoldPoll(5 * time.Millisecond)
-	if err := svc.RegisterLocalDriver(rlKind, rlTurnDriver{d, turns}); err != nil {
+	if err := svc.RegisterLocalDriver(rlKind, rlTurnDriver{d, turns, facts}); err != nil {
 		t.Fatal(err)
 	}
+	svc.stops.least, svc.stops.most = 2*time.Millisecond, 20*time.Millisecond
 	svc.StartHolds()
 	srv := httptest.NewServer(NewMux(svc, tokenCfg()))
 	t.Cleanup(srv.Close)
 	t.Cleanup(func() { _ = svc.Close() })
 	r := &rlRig{t: t, dir: dir, svc: svc, d: d, clock: clock, srv: srv, cwd: t.TempDir()}
 	r.sessions(1)
-	return &rlWaitingRig{rlRig: r, turns: turns, creds: creds}
+	return &rlWaitingRig{rlRig: r, turns: turns, creds: creds, facts: facts}
 }
 
 // sendWaiting sends s01 a message that waits, as token.
@@ -120,6 +133,33 @@ func (r *rlWaitingRig) sendWaiting(token, text string) fleet.DeliveryReceipt {
 		r.t.Fatalf("send = %d %s", code, raw)
 	}
 	return out
+}
+
+// withSender adds a second session, s02, and gives both credentials, as every
+// start of one does from here on. It returns s02's token.
+func (r *rlWaitingRig) withSender() string {
+	r.t.Helper()
+	mint := func(name string) string {
+		p, err := r.creds.Mint(rlKind)
+		if err != nil {
+			r.t.Fatal(err)
+		}
+		if err := p.Bind(name); err != nil {
+			r.t.Fatal(err)
+		}
+		p.Keep()
+		return readTokenFile(r.t, p.Path())
+	}
+	r.create("s02", "")
+	mint("s01")
+	sender := mint("s02")
+	r.d.afterCreate = func(prev func(string)) func(string) {
+		return func(name string) {
+			prev(name)
+			mint(name)
+		}
+	}(r.d.afterCreate)
+	return sender
 }
 
 func (r *rlWaitingRig) hold(id string) (state string, outcome fleet.Outcome) {
@@ -196,26 +236,7 @@ func TestNextTurn_ARelaunchThatFailsEndsWhatWaited(t *testing.T) {
 // another credential, so it is given one there.
 func TestNextTurn_ANumberedOneIsNumberedAgainAfterARelaunch(t *testing.T) {
 	r := newRlWaitingRig(t)
-	mint := func(name string) string {
-		p, err := r.creds.Mint(rlKind)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := p.Bind(name); err != nil {
-			t.Fatal(err)
-		}
-		p.Keep()
-		return readTokenFile(t, p.Path())
-	}
-	r.create("s02", "")
-	mint("s01")
-	sender := mint("s02")
-	r.d.afterCreate = func(prev func(string)) func(string) {
-		return func(name string) {
-			prev(name)
-			mint(name)
-		}
-	}(r.d.afterCreate)
+	sender := r.withSender()
 
 	got := r.sendWaiting(sender, "answer me")
 	if got.Reply == nil || got.Reply.Number == 0 {
@@ -352,7 +373,7 @@ func TestNextTurn_AMessageSurvivesARestartInTheMiddleOfARelaunch(t *testing.T) {
 	svc.relaunch.manual = true
 	svc.relaunch.now = r.clock.now
 	svc.setHoldPoll(5 * time.Millisecond)
-	if err := svc.RegisterLocalDriver(rlKind, rlTurnDriver{left, turns}); err != nil {
+	if err := svc.RegisterLocalDriver(rlKind, rlTurnDriver{left, turns, r.facts}); err != nil {
 		t.Fatal(err)
 	}
 	svc.StartHolds()
@@ -372,26 +393,7 @@ func TestNextTurn_AMessageSurvivesARestartInTheMiddleOfARelaunch(t *testing.T) {
 // (muster #750).
 func TestTurnLimit_AKeptReplyFollowsARenameAndARelaunch(t *testing.T) {
 	r := newRlWaitingRig(t)
-	mint := func(name string) string {
-		p, err := r.creds.Mint(rlKind)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := p.Bind(name); err != nil {
-			t.Fatal(err)
-		}
-		p.Keep()
-		return readTokenFile(t, p.Path())
-	}
-	r.create("s02", "")
-	mint("s01")
-	sender := mint("s02")
-	r.d.afterCreate = func(prev func(string)) func(string) {
-		return func(name string) {
-			prev(name)
-			mint(name)
-		}
-	}(r.d.afterCreate)
+	sender := r.withSender()
 
 	send := func(text string) fleet.DeliveryReceipt {
 		t.Helper()

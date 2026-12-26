@@ -2,6 +2,7 @@ package service
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -580,6 +581,7 @@ func (s *Service) endRow(run *relaunchRun, i int, st fleet.RelaunchRowState, rea
 	// the name.
 	if st != fleet.RelaunchRowResumed && st != fleet.RelaunchRowHeld {
 		s.dropCarried(row.ID)
+		s.landStops(run.Runtime, row.ID, "")
 		// muster #750: a session that did not come back takes its count along;
 		// one that came back under another id keeps it there.
 		if s.turnLimit != nil && s.turnLimit.forgetID(run.Runtime, row.ID) {
@@ -591,6 +593,8 @@ func (s *Service) endRow(run *relaunchRun, i int, st fleet.RelaunchRowState, rea
 		}
 	}
 	rr.unmark(run.Runtime, row.ID)
+	// muster #718: the watches kept through the relaunch follow the session.
+	s.landStops(run.Runtime, row.ID, cmp.Or(row.NewID, row.ID))
 	rr.update(func() {
 		row.State, row.Reason, row.Error = st, reason, errText
 		delete(rr.env, relaunchRowRef{run.ID, i})

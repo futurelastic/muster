@@ -1,10 +1,12 @@
 package service
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"log"
+	"slices"
 	"sort"
-	"strconv"
 	"sync"
 	"time"
 
@@ -14,234 +16,226 @@ import (
 )
 
 // Stop notices — muster #718. See
-// docs/adr/718-a-session-is-told-when-the-other-stops.md for the decisions;
-// this file is the durable record of what was noticed and the words of the
-// notice. The loop that reads the driver's turn facts and relays each notice is
-// not in this change; the ADR records the design and the issue the remaining
-// work.
+// docs/adr/718-a-session-is-told-when-the-other-stops.md for the decisions. This
+// file is the receiving machine's half: the durable watch on each request a
+// session was given, and the loop that reads what became of it. What the sending
+// machine does with a notice, and the read of the final message, are in
+// stopnotice.go.
 //
-// # What this keeps
+// # One watch per inbound request
 //
-// One watch per inbound request on the receiving session's machine. A watch is
-// armed when the send that recorded the request was accepted or came back
-// unknown, never when it was refused: a refused message was never written, so
-// there is nothing to be told about. It is disarmed by an accepted reply (the
-// sender got its answer), by a final reason (the sender was already told), and
-// by the request record expiring.
+// A watch is written before the message goes to the driver, and armed when the
+// outcome says the message was taken in or may have been. A refused one drops
+// it: there is nothing to be told about. A process that stops in between comes
+// back to a watch that is not armed, and arms it: that send's outcome is unknown.
+//
+// A watch ends with an accepted reply, with a reason that closes the request, and
+// with the request record itself. The ended watch stays as long as that record,
+// because it holds the final message.
 //
 // # At most once
 //
-// Each (request, reason) is written here, durably, before it is relayed, so a
-// restart in the middle of a relay reads the notice as pending and sends it
-// again rather than losing it, and a notice already confirmed is never repeated.
-// A reason is added at most once per request: Reasons holds the confirmed ones
-// and Pending the ones saved but not yet confirmed, and the union is what a
-// relay must not repeat.
+// A reason is saved, with the driver's reading behind it, before it is relayed.
+// So a restart in the middle of a relay sends it again rather than losing it, and
+// the sending machine, which remembers what it was told, delivers it once.
 
 // stopStateName is this store's document in the state directory.
 const stopStateName = "stops"
 
-// The reasons a sender is told. They are the words on the notice line, and the
-// two that keep the request open are the two that do not close it.
+// The reasons a sender is told: the words on the notice line, and the closed set
+// a peer may relay.
 const (
-	// stopReasonClosed: the receiving session's own credential record ended,
-	// and not for a paced relaunch.
+	// stopReasonClosed: the receiving session's credential record ended, and not
+	// for a paced relaunch.
 	stopReasonClosed = "session closed"
-	// stopReasonFinished: the turn ended with a model response and no helper
-	// running.
+	// stopReasonFinished: the turn that took the message ended and no helper of
+	// the session still runs.
 	stopReasonFinished = "finished"
-	// stopReasonFailed: the newest outcome in the turn window is an error other
-	// than a usage limit.
+	// stopReasonFailed: that turn ended in an error.
 	stopReasonFailed = "failed"
-	// stopReasonWaiting: the session reads as blocked on a prompt, the same on
-	// two passes, after the message was taken. The request stays open.
+	// stopReasonWaiting: the session is blocked on a prompt.
 	stopReasonWaiting = "waiting for an answer"
-	// stopReasonUsageLimit: a usage-limit refusal in the window, or the driver's
-	// own limited flag. The request stays open.
+	// stopReasonUsageLimit: the session's turn was refused for a usage limit.
 	stopReasonUsageLimit = "usage limit"
 )
 
-// stopNotice is one reason a sender is told, and whether it closes the request.
-type stopNotice struct {
-	reason string
-	closed bool
+func validStopReason(reason string) bool {
+	return stopReasonFinal(reason) || reason == stopReasonWaiting || reason == stopReasonUsageLimit
 }
 
-// stopReasons maps a driver's reading of a message to the ordered reasons a
-// sender is told. A usage-limit refusal is reported before the outcome that
-// followed it (muster #718 revision 2): the limit is also a sticky flag, so one
-// pass that sees both the limit and the finished, resumed turn still sends both,
-// in that order. A running or unknown reading names no reason: nothing is said.
-func stopReasons(r driver.StopResult) []stopNotice {
-	var out []stopNotice
-	// The limit is named first when the driver kept it, whatever the newest
-	// outcome is (T4): a single pass can carry both.
-	if r.Limited {
-		out = append(out, stopNotice{stopReasonUsageLimit, false})
+// stopReasonFinal reports whether a reason closes the request: nothing further is
+// said about it. The two that do not, waiting and usage limit, leave it open.
+func stopReasonFinal(reason string) bool {
+	return reason == stopReasonClosed || reason == stopReasonFinished || reason == stopReasonFailed
+}
+
+// stopReasons maps a driver's reading to the reasons a sender is told, in order.
+// A usage limit comes first: it is a sticky flag, so one pass that sees both the
+// limit and the resumed turn's end says both.
+func stopReasons(r driver.StopResult) []string {
+	var out []string
+	if r.Limited || r.State == driver.StopUsageLimit {
+		out = append(out, stopReasonUsageLimit)
 	}
 	switch r.State {
 	case driver.StopFinished:
-		out = append(out, stopNotice{stopReasonFinished, true})
+		out = append(out, stopReasonFinished)
 	case driver.StopFailed:
-		out = append(out, stopNotice{stopReasonFailed, true})
-	case driver.StopUsageLimit:
-		// A driver may set the state without the sticky flag; then the limit is
-		// still one reason. With the flag it was already added above.
-		if !r.Limited {
-			out = append(out, stopNotice{stopReasonUsageLimit, false})
-		}
-	case driver.StopWaiting:
-		out = append(out, stopNotice{stopReasonWaiting, false})
-	default:
-		// StopRunning and StopUnknown say nothing at all: the turn is still
-		// going, or the driver cannot tell.
+		out = append(out, stopReasonFailed)
 	}
 	return out
 }
 
-// stopNoticeText is the whole of a notice: composed on the sender's machine,
-// with no peer-supplied text but the id the send named, cleaned as a label is
-// (LabelName). It is one line.
-func stopNoticeText(number int, id string, machine fleet.MachineId, reason string) string {
-	name := driver.LabelName(id)
-	if name == "" {
-		name = "unidentified"
-	}
-	return "request #" + strconv.Itoa(number) + ": session " + name + " on " + string(machine) + " stopped: " + reason
-}
-
-// storedStopAnswer is the final text kept for a request when finished or failed
-// was detected, copied out of the driver's reading so a later turn cannot
-// change or remove it.
+// storedStopAnswer is the final message kept for a request.
 type storedStopAnswer struct {
 	Text      string    `json:"text"`
 	Truncated bool      `json:"truncated,omitempty"`
 	At        time.Time `json:"at"`
 }
 
-// stopWatch is one request the receiving session's machine watches, keyed by
-// (handle, origin, request).
+// The states of a watch.
+const (
+	// stopPrepared: written before the send, whose outcome is not known yet.
+	stopPrepared = "prepared"
+	// stopArmed: being watched.
+	stopArmed = "armed"
+	// stopEnded: nothing more will be read. A reason may still be pending.
+	stopEnded = "ended"
+)
+
+// stopWatch is one request a session of this machine was given, keyed by the
+// machine that sent it and the id it has there.
 type stopWatch struct {
-	// Handle names the receiving session's credential record.
-	Handle string `json:"handle"`
-	// Origin is the machine that sent the request.
-	Origin fleet.MachineId `json:"origin"`
-	// Request is the id the origin machine gave it.
-	Request string `json:"request"`
-	// Number is the reply number the message was given here.
-	Number int `json:"number"`
-	// Delivery is the input-audit id of the send, when one was recorded.
+	Origin  fleet.MachineId `json:"origin"`
+	Request string          `json:"request"`
+	State   string          `json:"state"`
+	// Handle names the receiving session's credential record: the exact session,
+	// whatever it is called now.
+	Handle  string          `json:"handle"`
+	Runtime fleet.RuntimeId `json:"runtime,omitempty"`
+	// Number is what the message is labelled with there, and Delivery the
+	// input-audit id of its send.
+	Number   int    `json:"number"`
 	Delivery string `json:"delivery,omitempty"`
-	// Session is the receiving session's id on this machine, the one the
-	// watch is read against. A later session under the same name is another
-	// one; the driver tells them apart by Instance.
-	Session string `json:"session,omitempty"`
-	// Runtime is the receiving session's runtime, and Instance the run the
-	// watch follows. A later session under the same name is another one.
-	Runtime  fleet.RuntimeId `json:"runtime,omitempty"`
-	Instance string          `json:"instance,omitempty"`
-	// Scan is the driver's own resumable state, opaque here. Cannot is the
-	// reason no turn fact can be told at all, empty when a watch was armed.
-	Scan   string `json:"scan,omitempty"`
-	Cannot string `json:"cannot,omitempty"`
-	// Armed is set once the send's outcome was accepted or unknown.
-	Armed bool `json:"armed,omitempty"`
-	// Reasons are the notices confirmed relayed, and Pending those saved but
-	// not yet confirmed. A reason is never in both.
+	// Checked says the driver has answered StopCheck for the run being watched:
+	// Instance and Scan are its own, Cannot why no turn fact can be told.
+	Checked  bool   `json:"checked,omitempty"`
+	Instance string `json:"instance,omitempty"`
+	Scan     string `json:"scan,omitempty"`
+	Cannot   string `json:"cannot,omitempty"`
+	// Taken is set once the driver has seen the session take the message.
+	Taken bool `json:"taken,omitempty"`
+	// Carrying is the id of a session a paced relaunch is closing and starting
+	// again: the watch waits for the run that comes back under it.
+	Carrying string `json:"carrying,omitempty"`
+	// Reasons are the notices the sending machine has, and Pending those saved
+	// and not yet handed over, in the order they were found.
 	Reasons []string `json:"reasons,omitempty"`
 	Pending []string `json:"pending,omitempty"`
-	// Answer is the final text kept when the turn ended.
+	// Answer is the final message, or NoAnswer why there is none.
 	Answer    *storedStopAnswer `json:"answer,omitempty"`
+	NoAnswer  string            `json:"noAnswer,omitempty"`
 	CreatedAt time.Time         `json:"createdAt"`
-	CheckedAt time.Time         `json:"checkedAt,omitempty"`
+
+	// prompt is the prompt the session showed on the last pass. In memory only.
+	prompt string
+	// read and relay say when the loop next reads this watch and next hands its
+	// pending reasons over. In memory only: a restart does both at once.
+	read, relay stopDue
 }
 
-// stops reports whether reason was already saved for this watch, in either half.
-func (w stopWatch) has(reason string) bool {
-	for _, r := range w.Reasons {
-		if r == reason {
-			return true
-		}
-	}
-	for _, r := range w.Pending {
-		if r == reason {
-			return true
-		}
-	}
-	return false
+func (w *stopWatch) key() stopKey { return stopKey{w.Origin, w.Request} }
+
+func (w *stopWatch) has(reason string) bool {
+	return slices.Contains(w.Reasons, reason) || slices.Contains(w.Pending, reason)
 }
 
-// stopReasonFinal reports whether a reason closes the request. `session closed`
-// closes it (the receiving session's record ended, so no answer can ever come),
-// as do finished and failed. The two that do not — waiting and usage limit —
-// leave it open.
-func stopReasonFinal(reason string) bool {
-	return reason == stopReasonClosed || reason == stopReasonFinished || reason == stopReasonFailed
+// final reports whether a reason that closes the request was found.
+func (w *stopWatch) final() bool {
+	return slices.ContainsFunc(w.Reasons, stopReasonFinal) || slices.ContainsFunc(w.Pending, stopReasonFinal)
 }
 
-// final reports whether a final reason (one that closes the request) was sent.
-func (w stopWatch) final() bool {
-	for _, r := range w.Reasons {
-		if stopReasonFinal(r) {
-			return true
-		}
-	}
-	for _, r := range w.Pending {
-		if stopReasonFinal(r) {
-			return true
-		}
-	}
-	return false
+type stopKey struct {
+	origin  fleet.MachineId
+	request string
 }
 
-type stopDoc struct {
-	Watches []*stopWatch `json:"watches"`
-}
+// The loop reads a watch every stopPollMin while something is happening, and
+// twice as seldom on every pass that finds nothing new, up to stopPollMax. A
+// request can stay open for as long as its record, and must not keep a listing
+// running all that time.
+const (
+	stopPollMin = 2 * time.Second
+	stopPollMax = 60 * time.Second
+)
 
-// stopStore is the durable set of watches on this machine. It is keyed by
-// (handle, origin, request): one inbound request, one watch.
-type stopStore struct {
-	mu      sync.Mutex
-	st      *state.Store
-	watches map[string]*stopWatch
-	now     func() time.Time
-
-	// The loop that reads turn facts. running, closed, wake and done mirror the
-	// hold loop (holds.go); restored gates the persisted watches until
-	// StartStops, the same way holds wait for StartHolds. due carries each
-	// armed watch's next read time, in memory only: a restart re-reads at once,
-	// which is the safe direction.
-	running  bool
-	closed   bool
-	restored bool
-	wake     chan struct{}
-	done     chan struct{}
-	poll     time.Duration
-	due      map[string]*stopDue
-}
-
-// stopDue is one armed watch's next read time and current interval. The
-// interval doubles while a watch reads the same thing and the turn is not
-// running, and drops back to the minimum once the turn is running or a reason
-// is found (muster #718 revision 2). It is not persisted.
+// stopDue is when something is next done, and how long after that again.
 type stopDue struct {
 	at    time.Time
 	every time.Duration
 }
 
-func newStopStore() *stopStore {
-	return &stopStore{
-		watches: map[string]*stopWatch{},
-		due:     map[string]*stopDue{},
-		wake:    make(chan struct{}, 1),
-		now:     time.Now,
+// next sets the time of the next pass: at the shortest interval when fast, else
+// at twice the last one.
+func (d *stopDue) next(now time.Time, fast bool, least, most time.Duration) {
+	if fast {
+		d.every = least
+	} else {
+		d.every = min(max(2*d.every, least), most)
 	}
+	d.at = now.Add(d.every)
 }
 
-// stopKey is the map key of a watch. The three parts are concatenated with a
-// byte no id ever holds, so two different triples never collide.
-func stopKey(handle string, origin fleet.MachineId, request string) string {
-	return handle + "\x00" + string(origin) + "\x00" + request
+// stopDocCap bounds the document. What can grow in it is text: the oldest final
+// messages are left out first, then the oldest reading states, which only means
+// that a restart reads those records from the start. Watches are never dropped:
+// they are what keeps a notice from being sent twice.
+const stopDocCap = 1 << 20
+
+// stopFlushEvery is how long a new reading state alone may wait to be written.
+const stopFlushEvery = 15 * time.Second
+
+type stopDoc struct {
+	Watches []*stopWatch `json:"watches"`
+}
+
+type stopStore struct {
+	mu      sync.Mutex
+	st      *state.Store
+	watches map[stopKey]*stopWatch
+	now     func() time.Time
+	least   time.Duration
+	most    time.Duration
+
+	// The loop. restored holds it back until StartStops, as the holds wait for
+	// StartHolds; ctx ends what it is doing when the service closes.
+	running, closed, restored bool
+	wake                      chan struct{}
+	done                      chan struct{}
+	ctx                       context.Context
+	cancel                    context.CancelFunc
+	// unsaved is set while a reading state is only in memory, savedAt when the
+	// document was last written.
+	unsaved bool
+	savedAt time.Time
+
+	// delivering holds the requests whose notice this machine is writing into
+	// their sender right now (stopnotice.go).
+	delivering map[string]bool
+}
+
+func newStopStore() *stopStore {
+	ctx, cancel := context.WithCancel(context.Background())
+	return &stopStore{
+		watches:    map[stopKey]*stopWatch{},
+		now:        time.Now,
+		least:      stopPollMin,
+		most:       stopPollMax,
+		wake:       make(chan struct{}, 1),
+		ctx:        ctx,
+		cancel:     cancel,
+		delivering: map[string]bool{},
+	}
 }
 
 func (ss *stopStore) load(st *state.Store) error {
@@ -254,357 +248,661 @@ func (ss *stopStore) load(st *state.Store) error {
 		return err
 	}
 	for _, w := range doc.Watches {
-		if w != nil && w.Handle != "" && w.Request != "" {
-			ss.watches[stopKey(w.Handle, w.Origin, w.Request)] = w
+		if w == nil || w.Request == "" || w.Handle == "" {
+			continue
 		}
+		if w.State == stopPrepared {
+			// The process stopped during the send: the message may have arrived.
+			w.State = stopArmed
+		}
+		ss.watches[w.key()] = w
 	}
+	ss.restored = ss.workLocked()
 	return nil
 }
 
-// stopDocCap bounds the serialized stop document. A watch is small; the one
-// field that can grow is a kept answer (up to the driver's 16 KiB each). When
-// the document passes this, the oldest answers are dropped first: an old, long
-// answer must not crowd out a newer watch (muster #718, revision 2). Watches
-// themselves are never dropped — they carry the at-most-once record.
-const stopDocCap = 1 << 20
-
-func (ss *stopStore) saveLocked() error {
-	if ss.st == nil {
-		return nil
+// orderedLocked is every watch, oldest first.
+func (ss *stopStore) orderedLocked() []*stopWatch {
+	out := make([]*stopWatch, 0, len(ss.watches))
+	for _, w := range ss.watches {
+		out = append(out, w)
 	}
-	return ss.st.Save(stopStateName, ss.docLocked())
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.Before(out[j].CreatedAt)
+		}
+		return out[i].Request < out[j].Request
+	})
+	return out
 }
 
-// docLocked builds the document under the size bound. The watches are copied, so
-// dropping an answer from the document leaves the live watch — and a read within
-// this process — untouched.
+func jsonSize(v any) int {
+	raw, _ := json.Marshal(v)
+	return len(raw)
+}
+
+// docLocked is the document within its bound. What is left out of it stays with
+// the watch in memory.
 func (ss *stopStore) docLocked() stopDoc {
-	doc := stopDoc{Watches: make([]*stopWatch, 0, len(ss.watches))}
-	for _, w := range ss.watches {
-		cp := *w
-		doc.Watches = append(doc.Watches, &cp)
+	doc := stopDoc{Watches: ss.orderedLocked()}
+	raw, _ := json.MarshalIndent(doc, "", "  ")
+	excess := len(raw) - stopDocCap
+	for i := 0; excess > 0 && i < len(doc.Watches); i++ {
+		if w := doc.Watches[i]; w.Answer != nil {
+			cp := *w
+			excess -= jsonSize(w.Answer.Text)
+			cp.Answer = nil
+			doc.Watches[i] = &cp
+		}
 	}
-	sortWatchPointers(doc.Watches) // oldest first
-	ss.trimAnswers(&doc)
+	for i := 0; excess > 0 && i < len(doc.Watches); i++ {
+		if w := doc.Watches[i]; w.Scan != "" {
+			cp := *w
+			excess -= jsonSize(w.Scan)
+			cp.Scan = ""
+			doc.Watches[i] = &cp
+		}
+	}
 	return doc
 }
 
-// trimAnswers drops the oldest kept answers until the document serializes under
-// the bound. It measures the same encoding the store writes, so the bound is the
-// stored size. doc.Watches is oldest-first.
-func (ss *stopStore) trimAnswers(doc *stopDoc) {
-	raw, err := json.MarshalIndent(doc, "", "  ")
-	if err != nil || len(raw) <= stopDocCap {
+// saveLocked writes the document. A failure is logged: the watch is in force for
+// this process either way, and must not fail the send that made it.
+func (ss *stopStore) saveLocked() {
+	ss.unsaved, ss.savedAt = false, ss.now()
+	if ss.st == nil {
 		return
 	}
-	for _, w := range doc.Watches {
-		if w.Answer == nil {
-			continue
-		}
-		w.Answer = nil
-		if raw, err := json.MarshalIndent(doc, "", "  "); err == nil && len(raw) <= stopDocCap {
-			return
-		}
-	}
-}
-
-func (ss *stopStore) persistLocked() {
-	if err := ss.saveLocked(); err != nil {
-		// The watch is in force for this process either way; the next write
-		// carries it. A failed write must not fail the send that armed it.
+	if err := ss.st.Save(stopStateName, ss.docLocked()); err != nil {
 		log.Printf("stops: could not persist: %v", err)
 	}
 }
 
-// arm records a watch, or refines an existing one for the same (handle, origin,
-// request). The first arm stores the send's shape; a later arm with the same
-// request moves only the scan, instance, number and cannot reason.
-func (ss *stopStore) arm(w stopWatch) stopWatch {
+// prepare writes the watch of a send that is about to be made. A request already
+// watched, a repeat of the send, keeps its watch as it is.
+func (ss *stopStore) prepare(w stopWatch) {
 	ss.mu.Lock()
 	defer ss.mu.Unlock()
-	key := stopKey(w.Handle, w.Origin, w.Request)
-	if have, ok := ss.watches[key]; ok {
-		have.Number = w.Number
-		have.Delivery = w.Delivery
-		have.Runtime = w.Runtime
-		have.Instance = w.Instance
-		have.Scan = w.Scan
-		have.Cannot = w.Cannot
-		have.Armed = true
-		ss.persistLocked()
-		return *have
+	if have := ss.watches[w.key()]; have != nil && have.State != stopEnded {
+		return
 	}
-	w.CreatedAt = ss.now()
-	w.Armed = true
-	cp := w
-	ss.watches[key] = &cp
-	// A new watch is read at once.
-	ss.due[key] = &stopDue{at: ss.now()}
-	ss.persistLocked()
-	return cp
+	w.State, w.CreatedAt = stopPrepared, ss.now()
+	ss.watches[w.key()] = &w
+	ss.saveLocked()
 }
 
-// disarm drops a watch, reporting whether there was one. It is called when the
-// sender is answered, when a final reason was sent, and when the request record
-// expires.
-func (ss *stopStore) disarm(handle string, origin fleet.MachineId, request string) bool {
+// settle arms the watch of a send the session may have, and drops the one of a
+// send it does not. It reports whether the request is watched. A watch an earlier
+// attempt armed stays: that attempt may have arrived.
+func (ss *stopStore) settle(key stopKey, arrived bool) bool {
 	ss.mu.Lock()
 	defer ss.mu.Unlock()
-	key := stopKey(handle, origin, request)
-	if _, ok := ss.watches[key]; !ok {
+	w := ss.watches[key]
+	if w == nil {
 		return false
 	}
-	delete(ss.watches, key)
-	delete(ss.due, key)
-	ss.persistLocked()
-	return true
+	if w.State == stopPrepared {
+		if arrived {
+			w.State = stopArmed
+		} else {
+			delete(ss.watches, key)
+		}
+		ss.saveLocked()
+	}
+	return w.State == stopArmed
 }
 
-// get returns the watch for one request.
-func (ss *stopStore) get(handle string, origin fleet.MachineId, request string) (stopWatch, bool) {
+// end stops a watch without a notice, and drops the ones still pending.
+func (ss *stopStore) end(key stopKey, noAnswer string) {
 	ss.mu.Lock()
 	defer ss.mu.Unlock()
-	if w, ok := ss.watches[stopKey(handle, origin, request)]; ok {
+	w := ss.watches[key]
+	if w == nil || (w.State == stopEnded && len(w.Pending) == 0) {
+		return
+	}
+	w.State, w.Pending, w.Scan = stopEnded, nil, ""
+	if w.Answer == nil && w.NoAnswer == "" {
+		w.NoAnswer = noAnswer
+	}
+	ss.saveLocked()
+}
+
+func (ss *stopStore) forget(key stopKey) {
+	ss.mu.Lock()
+	defer ss.mu.Unlock()
+	if ss.watches[key] != nil {
+		delete(ss.watches, key)
+		ss.saveLocked()
+	}
+}
+
+// get returns the watch of one request.
+func (ss *stopStore) get(key stopKey) (stopWatch, bool) {
+	ss.mu.Lock()
+	defer ss.mu.Unlock()
+	if w := ss.watches[key]; w != nil {
 		return *w, true
 	}
 	return stopWatch{}, false
 }
 
-// note saves a reason for a watch before it is relayed, and the new scan and
-// answer that came with it. It reports whether the reason was newly added: a
-// reason already saved (pending or confirmed) is not added again, which is the
-// at-most-once rule. A watch that is not armed records nothing.
-//
-// A pass that reads nothing new (same scan, no answer, no reason) is not
-// written: the loop calls this on every pass and a quiet watch must not rewrite
-// the document each time. CheckedAt stays in memory for such a pass.
-func (ss *stopStore) note(handle string, origin fleet.MachineId, request, reason, scan string, answer *storedStopAnswer) bool {
+// change edits an armed watch and saves it.
+func (ss *stopStore) change(key stopKey, edit func(*stopWatch)) {
 	ss.mu.Lock()
 	defer ss.mu.Unlock()
-	w, ok := ss.watches[stopKey(handle, origin, request)]
-	if !ok || !w.Armed {
-		return false
+	if w := ss.watches[key]; w != nil && w.State == stopArmed {
+		edit(w)
+		ss.saveLocked()
 	}
-	w.CheckedAt = ss.now()
-	changed := false
-	if scan != w.Scan {
-		w.Scan = scan
-		changed = true
-	}
-	if answer != nil && w.Answer == nil {
-		w.Answer = answer
-		changed = true
-	}
-	if reason == "" {
-		if changed {
-			ss.persistLocked()
-		}
-		return false
-	}
-	if w.has(reason) {
-		if changed {
-			ss.persistLocked()
-		}
-		return false
-	}
-	w.Pending = append(w.Pending, reason)
-	ss.persistLocked()
-	return true
 }
 
-// sent marks a reason confirmed relayed, moving it out of Pending. It is a
-// no-op when the reason was already confirmed.
-func (ss *stopStore) sent(handle string, origin fleet.MachineId, request, reason string) {
+// note records what a pass found: the driver's reading, and the reasons to tell
+// the sender that were not told yet. A reason that closes the request ends the
+// watch, and nothing is added after it.
+func (ss *stopStore) note(key stopKey, reasons []string, read *driver.StopResult) {
 	ss.mu.Lock()
 	defer ss.mu.Unlock()
-	w, ok := ss.watches[stopKey(handle, origin, request)]
-	if !ok {
+	w := ss.watches[key]
+	if w == nil || w.State != stopArmed {
 		return
 	}
-	moved := false
-	pending := w.Pending[:0]
-	for _, r := range w.Pending {
-		if r == reason {
-			moved = true
+	must := false
+	if read != nil {
+		if read.Scan != w.Scan {
+			w.Scan, ss.unsaved = read.Scan, true
+		}
+		if !w.Taken && read.State != driver.StopWaiting && read.State != driver.StopUnknown {
+			w.Taken, must = true, true
+		}
+	}
+	for _, reason := range reasons {
+		if w.has(reason) {
 			continue
 		}
-		pending = append(pending, r)
+		w.Pending, must = append(w.Pending, reason), true
+		w.relay = stopDue{}
+		if !stopReasonFinal(reason) {
+			continue
+		}
+		w.State, w.Scan, w.Carrying = stopEnded, "", ""
+		if read != nil && read.Answer != nil {
+			w.Answer = &storedStopAnswer{Text: read.Answer.Text, Truncated: read.Answer.Truncated, At: ss.now()}
+		} else if read != nil {
+			w.NoAnswer = read.NoAnswer
+		}
+		break
 	}
-	w.Pending = pending
-	if moved {
-		w.Reasons = append(w.Reasons, reason)
-		ss.persistLocked()
+	if must || (ss.unsaved && ss.now().Sub(ss.savedAt) >= stopFlushEvery) {
+		ss.saveLocked()
 	}
 }
 
-// armedNow returns every armed watch, oldest first.
-func (ss *stopStore) armedNow() []stopWatch {
+// sent records that the sending machine has a reason.
+func (ss *stopStore) sent(key stopKey, reason string) {
 	ss.mu.Lock()
 	defer ss.mu.Unlock()
-	var out []stopWatch
+	w := ss.watches[key]
+	if w == nil || !slices.Contains(w.Pending, reason) {
+		return
+	}
+	w.Pending = slices.DeleteFunc(slices.Clone(w.Pending), func(r string) bool { return r == reason })
+	w.Reasons = append(w.Reasons, reason)
+	ss.saveLocked()
+}
+
+// workLocked reports whether the loop has anything to do.
+func (ss *stopStore) workLocked() bool {
 	for _, w := range ss.watches {
-		if w.Armed {
-			out = append(out, *w)
-		}
-	}
-	sortWatches(out)
-	return out
-}
-
-// pendingRelays returns every (handle, origin, request, reason) with a saved but
-// unconfirmed reason, oldest watch first. Ordering is by the watch's CreatedAt,
-// so a restart relays notices in the order they were made, not in map order.
-func (ss *stopStore) pendingRelays() []stopRelay {
-	ss.mu.Lock()
-	defer ss.mu.Unlock()
-	watches := make([]stopWatch, 0, len(ss.watches))
-	for _, w := range ss.watches {
-		watches = append(watches, *w)
-	}
-	sortWatches(watches)
-	var out []stopRelay
-	for _, w := range watches {
-		for _, r := range w.Pending {
-			out = append(out, stopRelay{Handle: w.Handle, Origin: w.Origin, Request: w.Request, Reason: r})
-		}
-	}
-	return out
-}
-
-// stopRelay is one saved-but-unconfirmed notice the relay must (re)send.
-type stopRelay struct {
-	Handle  string
-	Origin  fleet.MachineId
-	Request string
-	Reason  string
-}
-
-// sortWatches orders watches oldest first, then by key so the order is stable.
-func sortWatches(ws []stopWatch) {
-	sort.SliceStable(ws, func(i, j int) bool {
-		a, b := ws[i], ws[j]
-		if !a.CreatedAt.Equal(b.CreatedAt) {
-			return a.CreatedAt.Before(b.CreatedAt)
-		}
-		return stopKey(a.Handle, a.Origin, a.Request) < stopKey(b.Handle, b.Origin, b.Request)
-	})
-}
-
-// sortWatchPointers is sortWatches for the document's pointers.
-func sortWatchPointers(ws []*stopWatch) {
-	sort.SliceStable(ws, func(i, j int) bool {
-		a, b := ws[i], ws[j]
-		if !a.CreatedAt.Equal(b.CreatedAt) {
-			return a.CreatedAt.Before(b.CreatedAt)
-		}
-		return stopKey(a.Handle, a.Origin, a.Request) < stopKey(b.Handle, b.Origin, b.Request)
-	})
-}
-
-// stopPollMin and stopPollMax bound the loop's per-watch read interval. A
-// running turn is read at the minimum; a quiet one doubles towards the maximum,
-// so a watch that never changes costs almost nothing (muster #718 revision 2).
-const (
-	stopPollMin = 2 * time.Second
-	stopPollMax = 60 * time.Second
-)
-
-// armedCountLocked is the number of armed watches. Caller holds mu.
-func (ss *stopStore) armedCountLocked() int {
-	n := 0
-	for _, w := range ss.watches {
-		if w.Armed {
-			n++
-		}
-	}
-	return n
-}
-
-// pendingCountLocked is the number of saved-but-unconfirmed notices.
-func (ss *stopStore) pendingCountLocked() int {
-	n := 0
-	for _, w := range ss.watches {
-		n += len(w.Pending)
-	}
-	return n
-}
-
-// seedDue gives every armed watch a due time, so a watch restored from disk is
-// read at once rather than after a restart's first backoff.
-func (ss *stopStore) seedDue() {
-	ss.mu.Lock()
-	defer ss.mu.Unlock()
-	now := ss.now()
-	for key, w := range ss.watches {
-		if w.Armed {
-			if _, ok := ss.due[key]; !ok {
-				ss.due[key] = &stopDue{at: now}
-			}
-		}
-	}
-}
-
-// advanceDueLocked sets a watch's next read time. fast resets the interval to
-// the minimum — the turn is running or a reason was just found — and otherwise
-// the interval doubles up to the maximum. Caller holds mu.
-func (ss *stopStore) advanceDueLocked(key string, fast bool) {
-	d := ss.due[key]
-	if d == nil {
-		d = &stopDue{}
-		ss.due[key] = d
-	}
-	switch {
-	case fast:
-		d.every = stopPollMin
-	case d.every < stopPollMin:
-		d.every = stopPollMin
-	default:
-		d.every *= 2
-		if d.every > stopPollMax {
-			d.every = stopPollMax
-		}
-	}
-	d.at = ss.now().Add(d.every)
-}
-
-// nextWaitLocked is how long the loop may sleep before the earliest due watch.
-// A test poll, when set, caps it so tests run at their own cadence. Caller holds
-// mu.
-func (ss *stopStore) nextWaitLocked(now time.Time) time.Duration {
-	wait := stopPollMax
-	for _, d := range ss.due {
-		u := d.at.Sub(now)
-		if u < 0 {
-			u = 0
-		}
-		if u < wait {
-			wait = u
-		}
-	}
-	if ss.poll > 0 && ss.poll < wait {
-		wait = ss.poll
-	}
-	return wait
-}
-
-// settled reports whether a watch may be dropped: a final reason is confirmed
-// relayed (so the sender was told the request is over) and nothing is left
-// pending. A final reason that is pending, or a non-final reason still pending,
-// keeps the watch so the relay can finish. A missing watch is settled.
-func (ss *stopStore) settled(handle string, origin fleet.MachineId, request string) bool {
-	ss.mu.Lock()
-	defer ss.mu.Unlock()
-	w, ok := ss.watches[stopKey(handle, origin, request)]
-	if !ok {
-		return true
-	}
-	if len(w.Pending) > 0 {
-		return false
-	}
-	for _, r := range w.Reasons {
-		if stopReasonFinal(r) {
+		if w.State == stopArmed || len(w.Pending) > 0 {
 			return true
 		}
 	}
 	return false
+}
+
+// armed is every watch being read, oldest first, and dueRuntimes the runtimes at
+// least one of them is due on.
+func (ss *stopStore) armed() (all []stopWatch, dueRuntimes map[fleet.RuntimeId]bool) {
+	ss.mu.Lock()
+	defer ss.mu.Unlock()
+	now := ss.now()
+	dueRuntimes = map[fleet.RuntimeId]bool{}
+	for _, w := range ss.orderedLocked() {
+		if w.State != stopArmed {
+			continue
+		}
+		all = append(all, *w)
+		if !now.Before(w.read.at) {
+			dueRuntimes[w.Runtime] = true
+		}
+	}
+	return all, dueRuntimes
+}
+
+// passed sets when a watch is read next.
+func (ss *stopStore) passed(key stopKey, fast bool) {
+	ss.mu.Lock()
+	defer ss.mu.Unlock()
+	if w := ss.watches[key]; w != nil {
+		w.read.next(ss.now(), fast, ss.least, ss.most)
+	}
+}
+
+// waitLocked is how long nothing is due.
+func (ss *stopStore) waitLocked() time.Duration {
+	now, wait := ss.now(), ss.most
+	for _, w := range ss.watches {
+		if w.State == stopArmed {
+			wait = min(wait, w.read.at.Sub(now))
+		}
+		if len(w.Pending) > 0 {
+			wait = min(wait, w.relay.at.Sub(now))
+		}
+	}
+	return max(wait, 0)
+}
+
+// ---------------------------------------------------------------------------
+// Arming
+// ---------------------------------------------------------------------------
+
+// noStopFacts is why a runtime that keeps no turn facts can only say when the
+// session closes.
+const noStopFacts = "this session's runtime cannot say when a turn ends: only the session's close is told"
+
+// maxNoticeReason bounds a noticeReason a peer sends.
+const maxNoticeReason = 512
+
+// prepareStop writes the watch of a numbered message before it is sent, and says
+// on its receipt that a notice will come.
+func (s *Service) prepareStop(ctx context.Context, d driver.Driver, runtime fleet.RuntimeId, id, delivery string, sr sendRequest) {
+	if sr.watched == (stopKey{}) {
+		return
+	}
+	w := stopWatch{Origin: sr.watched.origin, Request: sr.watched.request, Handle: sr.target,
+		Runtime: runtime, Number: sr.number, Delivery: delivery}
+	s.checkStop(ctx, d, id, &w)
+	sr.reply.Notice, sr.reply.NoticeReason = true, w.Cannot
+	s.stops.prepare(w)
+}
+
+// checkStop asks the driver what a watch on the session starts from. An answer
+// that did not come leaves the watch to ask again.
+func (s *Service) checkStop(ctx context.Context, d driver.Driver, id string, w *stopWatch) {
+	sp, ok := d.(driver.StopPoller)
+	if !ok {
+		w.Checked, w.Cannot = true, noStopFacts
+		return
+	}
+	check, cannot, err := sp.StopCheck(ctx, fleet.SessionRef{Machine: s.self, ID: id})
+	if err != nil {
+		return
+	}
+	w.Checked, w.Cannot, w.Instance = true, cannot, check.Instance
+	if w.Scan == "" {
+		w.Scan = check.Scan
+	}
+}
+
+// settleStop arms or drops the watch once the send's outcome is known, and says
+// on the receipt which.
+func (s *Service) settleStop(sr sendRequest, arrived bool) {
+	if sr.watched == (stopKey{}) {
+		return
+	}
+	if !s.stops.settle(sr.watched, arrived) {
+		sr.reply.Notice, sr.reply.NoticeReason = false, ""
+		return
+	}
+	s.kickStops()
+}
+
+// watchOf finds the request a held message carries.
+func (s *Service) watchOf(h holdRecord) (stopKey, bool) {
+	if h.TargetHandle == "" || h.replyNumber() == 0 {
+		return stopKey{}, false
+	}
+	rec, ok := s.requests.byNumber(h.TargetHandle, h.replyNumber())
+	return stopKey{rec.Origin, rec.Request}, ok
+}
+
+// stopUndelivered ends the watch of a held message that expired, was refused or
+// was cancelled: it never reached the session, whose stops are then none of the
+// sender's.
+func (s *Service) stopUndelivered(h holdRecord) {
+	if key, ok := s.watchOf(h); ok {
+		s.stops.end(key, "the message was never delivered")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// The loop
+// ---------------------------------------------------------------------------
+
+// kickStops makes sure the loop is running and awake.
+func (s *Service) kickStops() {
+	ss := s.stops
+	ss.mu.Lock()
+	defer ss.mu.Unlock()
+	if ss.closed || ss.restored {
+		return
+	}
+	select {
+	case ss.wake <- struct{}{}:
+	default:
+	}
+	if ss.running || !ss.workLocked() {
+		return
+	}
+	ss.running, ss.done = true, make(chan struct{})
+	go s.stopLoop()
+}
+
+// StartStops starts reading the watches a previous run stored (muster #718). Call
+// it after StartHolds, for the same reason: a pass lists the runtimes, and a
+// listing made before the startup reconcile holds its baseline says nothing about
+// which sessions have closed.
+func (s *Service) StartStops() {
+	s.stops.mu.Lock()
+	s.stops.restored = false
+	s.stops.mu.Unlock()
+	s.kickStops()
+}
+
+// stopStops ends the loop and waits for it, so no state write is in flight after
+// Close.
+func (s *Service) stopStops() {
+	ss := s.stops
+	ss.mu.Lock()
+	ss.closed = true
+	done := ss.done
+	ss.mu.Unlock()
+	ss.cancel()
+	if done != nil {
+		<-done
+	}
+	ss.mu.Lock()
+	defer ss.mu.Unlock()
+	if ss.unsaved {
+		ss.saveLocked()
+	}
+}
+
+// stopLoop reads and relays until no watch is armed and no notice is pending; the
+// next send starts it again.
+func (s *Service) stopLoop() {
+	ss := s.stops
+	timer := time.NewTimer(0)
+	defer timer.Stop()
+	for {
+		s.readStops(ss.ctx)
+		s.relayStops(ss.ctx)
+		ss.mu.Lock()
+		// Deciding to stop and recording it are one critical section, so a kick
+		// after an arm is either seen here or starts the next loop.
+		if ss.closed || !ss.workLocked() {
+			ss.running = false
+			close(ss.done)
+			ss.mu.Unlock()
+			return
+		}
+		wait := ss.waitLocked()
+		ss.mu.Unlock()
+		timer.Reset(wait)
+		select {
+		case <-timer.C:
+		case <-ss.wake:
+			timer.Stop()
+		case <-ss.ctx.Done():
+		}
+	}
+}
+
+// readStops makes one pass over the watches. Every runtime with a due watch is
+// listed once, and every watch of that runtime is looked at, so a session that
+// closed is noticed whatever its own watch was waiting for.
+func (s *Service) readStops(ctx context.Context) {
+	ss := s.stops
+	creds := s.sessionCredentialStore()
+	watches, due := ss.armed()
+	byRuntime := map[fleet.RuntimeId][]stopWatch{}
+	for _, w := range watches {
+		if !due[w.Runtime] {
+			continue
+		}
+		answered, known := s.requests.inboundState(w.key().origin, w.Request)
+		switch {
+		case !known:
+			// The request record expired or was dropped, and the watch with it.
+			ss.forget(w.key())
+		case answered:
+			ss.end(w.key(), stopReplied)
+		case creds == nil:
+			// Without credentials no session can be told from another.
+			ss.passed(w.key(), false)
+		default:
+			byRuntime[w.Runtime] = append(byRuntime[w.Runtime], w)
+		}
+	}
+	for runtime, watches := range byRuntime {
+		if ctx.Err() != nil {
+			return
+		}
+		s.readRuntimeStops(ctx, runtime, watches)
+	}
+}
+
+// stopReplied is why a request that was answered has no final message.
+const stopReplied = "the session replied to this request: its reply is the answer"
+
+// readRuntimeStops reads the watches of one runtime against one listing of it.
+func (s *Service) readRuntimeStops(ctx context.Context, runtime fleet.RuntimeId, watches []stopWatch) {
+	ss, creds := s.stops, s.sessionCredentialStore()
+	rows, _ := s.reconcileRuntime(driver.WithPassReason(ctx, driver.PassHold), fleet.Request{}, runtime, 0)
+	now := ss.now()
+	bySession := map[string][]stopWatch{}
+	for _, w := range watches {
+		id, open := creds.Resolve(w.Handle)
+		if w.Carrying != "" {
+			if s.relaunch.markedID(w.Carrying) {
+				ss.passed(w.key(), true)
+				continue
+			}
+			if !open {
+				if handle, ok := creds.HandleOf(runtime, w.Carrying); ok {
+					// The session is back, with another credential.
+					ss.change(w.key(), func(w *stopWatch) {
+						w.Handle, w.Carrying, w.Checked = handle, "", false
+					})
+					w.Handle, w.Carrying, w.Checked = handle, "", false
+					id, open = creds.Resolve(handle)
+				}
+			} else {
+				ss.change(w.key(), func(w *stopWatch) { w.Carrying = "" })
+			}
+		}
+		if !open {
+			ss.note(w.key(), []string{stopReasonClosed}, nil)
+			continue
+		}
+		if now.Before(w.read.at) {
+			continue
+		}
+		bySession[id.ID] = append(bySession[id.ID], w)
+	}
+	for id, watches := range bySession {
+		var row *fleet.Session
+		if i := slices.IndexFunc(rows, func(r fleet.Session) bool { return r.ID == id }); i >= 0 {
+			row = &rows[i]
+		}
+		s.readSessionStops(ctx, runtime, id, row, watches)
+	}
+}
+
+// readSessionStops asks the driver about one session's watches and notes what it
+// says. row is the session's listing, nil when there is none to go by.
+func (s *Service) readSessionStops(ctx context.Context, runtime fleet.RuntimeId, id string, row *fleet.Session, watches []stopWatch) {
+	ss := s.stops
+	d, _, _, resErr := s.resolveSessionDriver(ctx, fleet.Request{}, s.self, id, runtime, 0)
+	if resErr != nil {
+		for _, w := range watches {
+			ss.passed(w.key(), false)
+		}
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, effectiveDeadline(d.Capabilities().DeadlineMs, 0))
+	defer cancel()
+	results := s.pollStops(ctx, d, id, watches)
+	for _, w := range watches {
+		read, ok := results[w.key()]
+		if !ok {
+			ss.passed(w.key(), false)
+			continue
+		}
+		reasons := stopReasons(read)
+		taken := w.Taken || (read.State != driver.StopWaiting && read.State != driver.StopUnknown)
+		prompt := ""
+		if row != nil && taken {
+			switch st := row.State; {
+			case st.Status == fleet.StatusQuotaBlocked:
+				reasons = append([]string{stopReasonUsageLimit}, reasons...)
+			case st.Status == fleet.StatusWaitingInput && st.WaitingOn == fleet.WaitingPrompt:
+				prompt = promptKey(st.Prompt)
+				// The same prompt on two passes: one may be answered at once.
+				if prompt == w.prompt {
+					reasons = append([]string{stopReasonWaiting}, reasons...)
+				}
+			}
+		}
+		ss.note(w.key(), reasons, &read)
+		fast := read.State == driver.StopRunning && (row == nil || row.State.Status != fleet.StatusQuotaBlocked)
+		if row != nil {
+			fast = fast || row.State.Status == fleet.StatusWorking || row.State.Status == fleet.StatusStarting ||
+				(prompt != "" && prompt != w.prompt)
+		}
+		ss.mu.Lock()
+		if live := ss.watches[w.key()]; live != nil {
+			live.prompt = prompt
+		}
+		ss.mu.Unlock()
+		ss.passed(w.key(), fast)
+	}
+}
+
+// promptKey tells one prompt from another.
+func promptKey(p *fleet.SessionPrompt) string {
+	raw, _ := json.Marshal(p)
+	return "prompt " + string(raw)
+}
+
+// pollStops reads the turn facts of one session's watches. A watch missing from
+// the answer could not be read, or has no turn facts at all.
+func (s *Service) pollStops(ctx context.Context, d driver.Driver, id string, watches []stopWatch) map[stopKey]driver.StopResult {
+	out := map[stopKey]driver.StopResult{}
+	byInstance := map[string][]stopWatch{}
+	for _, w := range watches {
+		if !w.Checked {
+			s.checkStop(ctx, d, id, &w)
+			if !w.Checked {
+				continue
+			}
+			s.stops.change(w.key(), func(have *stopWatch) {
+				have.Checked, have.Cannot, have.Instance, have.Scan = true, w.Cannot, w.Instance, w.Scan
+			})
+		}
+		if w.Cannot == "" {
+			byInstance[w.Instance] = append(byInstance[w.Instance], w)
+		}
+	}
+	sp, ok := d.(driver.StopPoller)
+	if !ok {
+		return out
+	}
+	for instance, watches := range byInstance {
+		ask := make([]driver.StopWatch, len(watches))
+		for i, w := range watches {
+			ask[i] = driver.StopWatch{Number: w.Number, Delivery: w.Delivery, Scan: w.Scan,
+				Own: s.requests.ownNumbers(w.Origin, w.Request, w.Number)}
+		}
+		results, err := sp.StopPoll(ctx, fleet.SessionRef{Machine: s.self, ID: id}, instance, ask)
+		if err != nil {
+			if !errors.Is(err, fleet.ErrNoSuchSession) && ctx.Err() == nil {
+				log.Printf("stops: could not read the turns of session %q: %v", id, err)
+			}
+			continue
+		}
+		for _, r := range results {
+			if i := slices.IndexFunc(watches, func(w stopWatch) bool { return w.Number == r.Number }); i >= 0 {
+				out[watches[i].key()] = r
+			}
+		}
+	}
+	return out
+}
+
+// ---------------------------------------------------------------------------
+// Closing and relaunching
+// ---------------------------------------------------------------------------
+
+// watchesOf is every armed watch of the session now at (runtime, id).
+func (s *Service) watchesOf(runtime fleet.RuntimeId, id string) []stopWatch {
+	handle, ok := s.sessionCredentialStore().HandleOf(runtime, id)
+	if !ok {
+		return nil
+	}
+	all, _ := s.stops.armed()
+	return slices.DeleteFunc(all, func(w stopWatch) bool { return w.Handle != handle })
+}
+
+// readBeforeClose reads a session's turn facts while it is still there, so a turn
+// that had already ended is told as that and not as a close.
+func (s *Service) readBeforeClose(ctx context.Context, d driver.Driver, runtime fleet.RuntimeId, id string) {
+	watches := s.watchesOf(runtime, id)
+	if len(watches) == 0 {
+		return
+	}
+	for key, read := range s.pollStops(ctx, d, id, watches) {
+		s.stops.note(key, stopReasons(read), &read)
+	}
+}
+
+// readStopsNow makes the loop look at a runtime's watches at once.
+func (s *Service) readStopsNow(runtime fleet.RuntimeId) {
+	ss := s.stops
+	ss.mu.Lock()
+	for _, w := range ss.watches {
+		if w.Runtime == runtime {
+			w.read = stopDue{}
+		}
+	}
+	ss.mu.Unlock()
+	s.kickStops()
+}
+
+// carryStops keeps a session's watches for the run a paced relaunch starts in its
+// place.
+func (s *Service) carryStops(runtime fleet.RuntimeId, id string) {
+	for _, w := range s.watchesOf(runtime, id) {
+		s.stops.change(w.key(), func(w *stopWatch) { w.Carrying = id })
+	}
+}
+
+// landStops ends a carry: now is the id the session came back under, empty when it
+// did not come back. The loop does the rest.
+func (s *Service) landStops(runtime fleet.RuntimeId, id, now string) {
+	all, _ := s.stops.armed()
+	for _, w := range all {
+		if w.Runtime == runtime && w.Carrying == id {
+			s.stops.change(w.key(), func(w *stopWatch) { w.Carrying = now })
+		}
+	}
+	s.readStopsNow(runtime)
+}
+
+// renumberStop follows a message that waited through a relaunch: it has another
+// number in the new run.
+func (s *Service) renumberStop(origin fleet.MachineId, request, handle string, number int) {
+	s.stops.change(stopKey{origin, request}, func(w *stopWatch) {
+		w.Handle, w.Number, w.Carrying, w.Checked = handle, number, "", false
+	})
 }

@@ -2,6 +2,7 @@ package service
 
 import (
 	"encoding/json"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -13,300 +14,225 @@ import (
 )
 
 func TestStopNoticeText(t *testing.T) {
-	cases := []struct {
-		name    string
+	for _, tc := range []struct {
 		number  int
 		id      string
 		machine fleet.MachineId
 		reason  string
 		want    string
 	}{
-		{
-			name: "finished", number: 3, id: "alice", machine: "one", reason: stopReasonFinished,
-			want: "request #3: session alice on one stopped: finished",
-		},
-		{
-			name: "a doubtful id falls back", number: 12, id: "\x00\x01", machine: "peer-2", reason: stopReasonClosed,
-			want: "request #12: session unidentified on peer-2 stopped: session closed",
-		},
-		{
-			name: "an id holding a bracket cannot forge a label", number: 1, id: "a[b]c", machine: "m", reason: stopReasonWaiting,
-			want: "request #1: session abc on m stopped: waiting for an answer",
-		},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := stopNoticeText(tc.number, tc.id, tc.machine, tc.reason); got != tc.want {
-				t.Errorf("stopNoticeText = %q, want %q", got, tc.want)
-			}
-		})
+		{3, "alice", "one", stopReasonFinished, "request #3: session alice on one stopped: finished"},
+		{12, "\x00\x01", "peer-2", stopReasonClosed, "request #12: session unidentified on peer-2 stopped: session closed"},
+		// The number never reached this machine.
+		{0, "alice", "one", stopReasonFailed, "request: session alice on one stopped: failed"},
+	} {
+		if got := stopNoticeText(tc.number, tc.id, tc.machine, tc.reason); got != tc.want {
+			t.Errorf("stopNoticeText = %q, want %q", got, tc.want)
+		}
 	}
 }
 
 func TestStopReasons(t *testing.T) {
-	cases := []struct {
+	for _, tc := range []struct {
 		name string
 		in   driver.StopResult
-		want []stopNotice
+		want []string
 	}{
-		{name: "finished", in: driver.StopResult{State: driver.StopFinished}, want: []stopNotice{{stopReasonFinished, true}}},
-		{name: "failed", in: driver.StopResult{State: driver.StopFailed}, want: []stopNotice{{stopReasonFailed, true}}},
-		{name: "usage limit alone", in: driver.StopResult{State: driver.StopUsageLimit}, want: []stopNotice{{stopReasonUsageLimit, false}}},
-		{name: "waiting", in: driver.StopResult{State: driver.StopWaiting}, want: []stopNotice{{stopReasonWaiting, false}}},
-		{name: "running", in: driver.StopResult{State: driver.StopRunning}},
-		{name: "unknown", in: driver.StopResult{State: driver.StopUnknown}},
-		{
-			// T4: one pass sees the limit and the finished, resumed turn; both
-			// notices go out, usage limit first.
-			name: "limit then finished",
-			in:   driver.StopResult{State: driver.StopFinished, Limited: true},
-			want: []stopNotice{{stopReasonUsageLimit, false}, {stopReasonFinished, true}},
-		},
-		{
-			name: "limit then failed",
-			in:   driver.StopResult{State: driver.StopFailed, Limited: true},
-			want: []stopNotice{{stopReasonUsageLimit, false}, {stopReasonFailed, true}},
-		},
-		{
-			// The flag without a newest outcome still names the limit, once.
-			name: "flag with a running turn",
-			in:   driver.StopResult{State: driver.StopRunning, Limited: true},
-			want: []stopNotice{{stopReasonUsageLimit, false}},
-		},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			got := stopReasons(tc.in)
-			if len(got) != len(tc.want) {
-				t.Fatalf("stopReasons = %+v, want %+v", got, tc.want)
-			}
-			for i := range got {
-				if got[i] != tc.want[i] {
-					t.Fatalf("stopReasons = %+v, want %+v", got, tc.want)
-				}
-			}
-		})
-	}
-}
-
-func TestStopReasonFinal(t *testing.T) {
-	final := map[string]bool{
-		stopReasonFinished:   true,
-		stopReasonFailed:     true,
-		stopReasonClosed:     true,
-		stopReasonWaiting:    false,
-		stopReasonUsageLimit: false,
-	}
-	for reason, want := range final {
-		if got := stopReasonFinal(reason); got != want {
-			t.Errorf("stopReasonFinal(%q) = %v, want %v", reason, got, want)
+		{"finished", driver.StopResult{State: driver.StopFinished}, []string{stopReasonFinished}},
+		{"failed", driver.StopResult{State: driver.StopFailed}, []string{stopReasonFailed}},
+		{"usage limit", driver.StopResult{State: driver.StopUsageLimit}, []string{stopReasonUsageLimit}},
+		{"usage limit, both ways", driver.StopResult{State: driver.StopUsageLimit, Limited: true}, []string{stopReasonUsageLimit}},
+		{"the limit, then the resumed turn's end, in one pass", driver.StopResult{State: driver.StopFinished, Limited: true},
+			[]string{stopReasonUsageLimit, stopReasonFinished}},
+		{"the limit, then a failure", driver.StopResult{State: driver.StopFailed, Limited: true},
+			[]string{stopReasonUsageLimit, stopReasonFailed}},
+		{"resumed and still running", driver.StopResult{State: driver.StopRunning, Limited: true}, []string{stopReasonUsageLimit}},
+		// Not taken yet is not a prompt, and unknown is not finished.
+		{"waiting", driver.StopResult{State: driver.StopWaiting}, nil},
+		{"running", driver.StopResult{State: driver.StopRunning}, nil},
+		{"unknown", driver.StopResult{State: driver.StopUnknown}, nil},
+	} {
+		if got := stopReasons(tc.in); !slices.Equal(got, tc.want) {
+			t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
 		}
 	}
 }
 
-// watching is the shape the send path arms: one inbound request on a session.
-func watching(handle string, origin fleet.MachineId, request string, number int) stopWatch {
-	return stopWatch{
-		Handle: handle, Origin: origin, Request: request, Number: number,
-		Runtime: "tmux", Instance: "run-1",
-	}
-}
-
-func TestStopStore_ArmNoteSentDisarm(t *testing.T) {
-	ss := newStopStore()
-	ss.now = func() time.Time { return time.Unix(100, 0).UTC() }
-
-	if _, ok := ss.get("bob", "alice-machine", "req-1"); ok {
-		t.Fatal("a watch appeared before it was armed")
-	}
-	ss.arm(watching("bob", "alice-machine", "req-1", 4))
-	if w, ok := ss.get("bob", "alice-machine", "req-1"); !ok || !w.Armed || w.Number != 4 {
-		t.Fatalf("get after arm = %+v, %v", w, ok)
-	}
-
-	if added := ss.note("bob", "alice-machine", "req-1", stopReasonFinished, "scan-2", &storedStopAnswer{Text: "hi"}); !added {
-		t.Fatal("a first reason must be added")
-	}
-	if w, _ := ss.get("bob", "alice-machine", "req-1"); len(w.Pending) != 1 || w.Pending[0] != stopReasonFinished || w.Scan != "scan-2" || w.Answer == nil {
-		t.Fatalf("after note = %+v", w)
-	}
-	// At most once: the same reason is not added again.
-	if added := ss.note("bob", "alice-machine", "req-1", stopReasonFinished, "scan-3", nil); added {
-		t.Fatal("the same reason was added twice")
-	}
-
-	ss.sent("bob", "alice-machine", "req-1", stopReasonFinished)
-	w, _ := ss.get("bob", "alice-machine", "req-1")
-	if len(w.Pending) != 0 || len(w.Reasons) != 1 || w.Reasons[0] != stopReasonFinished {
-		t.Fatalf("after sent = %+v", w)
-	}
-	// Confirmed reasons are never repeated.
-	if added := ss.note("bob", "alice-machine", "req-1", stopReasonFinished, "scan-4", nil); added {
-		t.Fatal("a confirmed reason was added again")
-	}
-	if !w.final() {
-		t.Fatal("a sent finished must read as final")
-	}
-
-	if !ss.disarm("bob", "alice-machine", "req-1") {
-		t.Fatal("disarm reported no watch")
-	}
-	if _, ok := ss.get("bob", "alice-machine", "req-1"); ok {
-		t.Fatal("the watch survived disarm")
-	}
-	if ss.disarm("bob", "alice-machine", "req-1") {
-		t.Fatal("disarm reported a watch twice")
-	}
-}
-
-// A reason on a watch that was never armed records nothing: a refused send has
-// nothing to be told about.
-func TestStopStore_NoteOnUnarmedWatchDoesNothing(t *testing.T) {
-	ss := newStopStore()
-	ss.arm(stopWatch{Handle: "bob", Origin: "alice-machine", Request: "req-1", Number: 1})
-	// Force the unarmed state the send path would leave on a refusal.
-	w, _ := ss.get("bob", "alice-machine", "req-1")
-	w.Armed = false
-	ss.watches[stopKey("bob", "alice-machine", "req-1")] = &w
-
-	if added := ss.note("bob", "alice-machine", "req-1", stopReasonFinished, "s", nil); added {
-		t.Fatal("an unarmed watch recorded a reason")
-	}
-}
-
-// "Waiting" keeps the request open: a waiting watch is not final.
-func TestStopStore_WaitingIsNotFinal(t *testing.T) {
-	ss := newStopStore()
-	ss.arm(watching("bob", "alice-machine", "req-1", 1))
-	ss.note("bob", "alice-machine", "req-1", stopReasonWaiting, "s", nil)
-	ss.sent("bob", "alice-machine", "req-1", stopReasonWaiting)
-	w, _ := ss.get("bob", "alice-machine", "req-1")
-	if w.final() {
-		t.Fatal("waiting must not close the request")
-	}
-}
-
-// Pending relays are offered oldest watch first, even though the watches live in
-// a map: a restart must not relay in map order.
-func TestStopStore_PendingRelaysOldestFirst(t *testing.T) {
-	ss := newStopStore()
-	base := time.Unix(100, 0).UTC()
-	clock := base
-	ss.now = func() time.Time { return clock }
-	for i, req := range []string{"req-old", "req-mid", "req-new"} {
-		clock = base.Add(time.Duration(i) * time.Minute)
-		ss.arm(watching("bob", "m", req, i+1))
-		ss.note("bob", "m", req, stopReasonUsageLimit, "", nil)
-	}
-	got := ss.pendingRelays()
-	if len(got) != 3 {
-		t.Fatalf("pendingRelays = %d, want 3", len(got))
-	}
-	want := []string{"req-old", "req-mid", "req-new"}
-	for i := range want {
-		if got[i].Request != want[i] {
-			t.Fatalf("pendingRelays order = %v, want %v", got, want)
-		}
-	}
-}
-
-// The stops document has a total size bound: when it is passed, the oldest
-// answers are dropped first, and the newest survive.
-func TestStopStore_AnswersDroppedOldestFirst(t *testing.T) {
-	st, err := state.Open(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	ss := newStopStore()
-	base := time.Unix(1000, 0).UTC()
-	clock := base
-	ss.now = func() time.Time { return clock }
-	if err := ss.load(st); err != nil {
-		t.Fatal(err)
-	}
-	big := strings.Repeat("x", 16<<10)
-	const n = 90
-	for i := 0; i < n; i++ {
-		clock = base.Add(time.Duration(i) * time.Second)
-		req := "req-" + strconv.Itoa(i)
-		ss.arm(watching("bob", "m", req, i+1))
-		ss.note("bob", "m", req, stopReasonFinished, "", &storedStopAnswer{Text: big, At: clock})
-	}
-
-	back := newStopStore()
-	if err := back.load(st); err != nil {
-		t.Fatal(err)
-	}
-	watches := back.armedNow() // oldest first
-	if len(watches) != n {
-		t.Fatalf("got %d watches after reload, want %d", len(watches), n)
-	}
-	if watches[len(watches)-1].Answer == nil {
-		t.Fatal("the newest answer was dropped")
-	}
-	if watches[0].Answer != nil {
-		t.Fatal("the oldest answer survived past the bound")
-	}
-	raw, err := json.MarshalIndent(back.docLocked(), "", "  ")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(raw) > stopDocCap {
-		t.Fatalf("document = %d bytes, over the %d cap", len(raw), stopDocCap)
-	}
-}
-
-// A kept answer is dropped from the durable document but not from the live
-// watch of this process.
-func TestStopStore_TrimLeavesLiveWatch(t *testing.T) {
-	ss := newStopStore()
-	ss.now = func() time.Time { return time.Unix(5, 0).UTC() }
-	ss.arm(watching("bob", "m", "req-1", 1))
-	ss.note("bob", "m", "req-1", stopReasonFinished, "", &storedStopAnswer{Text: "kept"})
-	doc := ss.docLocked()
-	if len(doc.Watches) != 1 || doc.Watches[0].Answer == nil {
-		t.Fatal("the answer is missing from the document under the cap")
-	}
-	w, _ := ss.get("bob", "m", "req-1")
-	if w.Answer == nil {
-		t.Fatal("the live watch lost its answer")
-	}
-}
-
-// A saved-but-unconfirmed reason survives a restart and is offered again; a
-// confirmed one is not.
-func TestStopStore_SurvivesARestart(t *testing.T) {
-	dir := t.TempDir()
+func stopStoreAt(t *testing.T, dir string, clock *time.Time) *stopStore {
+	t.Helper()
 	st, err := state.Open(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	a := newStopStore()
-	a.now = func() time.Time { return time.Unix(200, 0).UTC() }
-	if err := a.load(st); err != nil {
+	ss := newStopStore()
+	ss.now = func() time.Time { return *clock }
+	if err := ss.load(st); err != nil {
 		t.Fatal(err)
 	}
-	a.arm(watching("bob", "alice-machine", "req-1", 1))
-	a.arm(watching("bob", "alice-machine", "req-2", 2))
-	a.note("bob", "alice-machine", "req-1", stopReasonUsageLimit, "s1", nil) // stays open, unconfirmed
-	a.note("bob", "alice-machine", "req-2", stopReasonFinished, "s2", nil)
-	a.sent("bob", "alice-machine", "req-2", stopReasonFinished) // confirmed
+	return ss
+}
 
-	b := newStopStore()
-	if err := b.load(st); err != nil {
-		t.Fatal(err)
+// watched arms a watch the way a send does.
+func watched(ss *stopStore, request string, number int) stopKey {
+	key := stopKey{"m", request}
+	ss.prepare(stopWatch{Origin: "m", Request: request, Handle: "bob", Runtime: "r", Number: number, Checked: true})
+	ss.settle(key, true)
+	return key
+}
+
+// Each reason is offered once, whether it is still pending or was handed over, and
+// nothing follows the one that closes the request.
+func TestStopStore_EachReasonOnce(t *testing.T) {
+	ss := newStopStore()
+	key := watched(ss, "a", 1)
+	limited := driver.StopResult{State: driver.StopUsageLimit, Limited: true, Scan: "s1"}
+	ss.note(key, stopReasons(limited), &limited)
+	ss.note(key, stopReasons(limited), &limited)
+	if w, _ := ss.get(key); !slices.Equal(w.Pending, []string{stopReasonUsageLimit}) || w.State != stopArmed || !w.Taken || w.Scan != "s1" {
+		t.Fatalf("after the limit: %+v", w)
 	}
-	// Both watches came back armed.
-	if got := b.armedNow(); len(got) != 2 {
-		t.Fatalf("armedAfterRestart = %d watches, want 2", len(got))
+	ss.sent(key, stopReasonUsageLimit)
+	done := driver.StopResult{State: driver.StopFinished, Limited: true, Answer: &driver.StopAnswer{Text: "hi"}, Scan: "s2"}
+	ss.note(key, stopReasons(done), &done)
+	w, _ := ss.get(key)
+	if !slices.Equal(w.Pending, []string{stopReasonFinished}) || !slices.Equal(w.Reasons, []string{stopReasonUsageLimit}) ||
+		w.State != stopEnded || w.Answer == nil || w.Answer.Text != "hi" || w.Scan != "" {
+		t.Fatalf("after the end: %+v", w)
 	}
-	// Only the unconfirmed reason is pending.
-	pending := b.pendingRelays()
-	if len(pending) != 1 || pending[0].Reason != stopReasonUsageLimit || pending[0].Request != "req-1" {
-		t.Fatalf("pendingRelays = %+v", pending)
+	ss.note(key, []string{stopReasonClosed}, nil)
+	if w, _ := ss.get(key); len(w.Pending) != 1 {
+		t.Fatalf("something was added after the end: %+v", w)
 	}
-	w2, _ := b.get("bob", "alice-machine", "req-2")
-	if len(w2.Reasons) != 1 || w2.Reasons[0] != stopReasonFinished {
-		t.Fatalf("the confirmed reason did not survive: %+v", w2)
+}
+
+func TestStopStore_ARefusedSendIsNotWatched(t *testing.T) {
+	ss := newStopStore()
+	key := stopKey{"m", "a"}
+	ss.prepare(stopWatch{Origin: "m", Request: "a", Handle: "bob"})
+	ss.note(key, []string{stopReasonFinished}, nil)
+	if w, _ := ss.get(key); len(w.Pending) != 0 {
+		t.Fatalf("noted before the send had an outcome: %+v", w)
+	}
+	if ss.settle(key, false) {
+		t.Fatal("a refused send is watched")
+	}
+	if _, ok := ss.get(key); ok {
+		t.Fatal("its watch was kept")
+	}
+	// A refused repeat leaves the watch an earlier attempt armed.
+	watched(ss, "a", 1)
+	ss.prepare(stopWatch{Origin: "m", Request: "a", Handle: "bob"})
+	if !ss.settle(key, false) {
+		t.Fatal("a refused repeat dropped the first attempt's watch")
+	}
+}
+
+// What was found and not handed over is offered again after a restart, oldest
+// request first; what was handed over is not. A send whose outcome was never
+// known is watched.
+func TestStopStore_ARestart(t *testing.T) {
+	dir, clock := t.TempDir(), time.Unix(1000, 0).UTC()
+	ss := stopStoreAt(t, dir, &clock)
+	var keys []stopKey
+	for i, req := range []string{"c", "a", "b"} {
+		clock = clock.Add(time.Minute)
+		keys = append(keys, watched(ss, req, i+1))
+		ss.note(keys[i], []string{stopReasonFinished}, nil)
+	}
+	ss.sent(keys[2], stopReasonFinished)
+	ss.prepare(stopWatch{Origin: "m", Request: "interrupted", Handle: "bob"})
+
+	back := stopStoreAt(t, dir, &clock)
+	if !back.restored {
+		t.Fatal("the loop does not wait for StartStops")
+	}
+	var pending []string
+	for _, w := range back.orderedLocked() {
+		if len(w.Pending) > 0 {
+			pending = append(pending, w.Request)
+		}
+	}
+	if !slices.Equal(pending, []string{"c", "a"}) {
+		t.Fatalf("pending = %v", pending)
+	}
+	if w, _ := back.get(stopKey{"m", "interrupted"}); w.State != stopArmed {
+		t.Fatalf("the interrupted send is %q", w.State)
+	}
+}
+
+// Over the size bound the oldest answers are left out of the document, and no
+// watch is.
+func TestStopStore_TheOldestAnswersGoFirst(t *testing.T) {
+	dir, clock := t.TempDir(), time.Unix(1000, 0).UTC()
+	ss := stopStoreAt(t, dir, &clock)
+	const n = 90
+	text := strings.Repeat("x", driver.StopAnswerCap)
+	for i := range n {
+		clock = clock.Add(time.Second)
+		key := watched(ss, strconv.Itoa(i), i+1)
+		ss.note(key, []string{stopReasonFinished}, &driver.StopResult{State: driver.StopFinished, Answer: &driver.StopAnswer{Text: text}})
+	}
+	if raw, _ := json.MarshalIndent(ss.docLocked(), "", "  "); len(raw) > stopDocCap {
+		t.Fatalf("the document is %d bytes", len(raw))
+	}
+	back := stopStoreAt(t, dir, &clock).orderedLocked()
+	if len(back) != n || back[0].Answer != nil || back[n-1].Answer == nil {
+		t.Fatalf("%d watches, the oldest has an answer: %v, the newest: %v", len(back), back[0].Answer != nil, back[n-1].Answer != nil)
+	}
+	if w, _ := ss.get(stopKey{"m", "0"}); w.Answer == nil {
+		t.Fatal("the running service lost an answer it still holds")
+	}
+}
+
+// A new reading state alone is written now and then, not on every pass.
+func TestStopStore_AReadingStateIsNotWrittenEveryPass(t *testing.T) {
+	dir, clock := t.TempDir(), time.Unix(1000, 0).UTC()
+	ss := stopStoreAt(t, dir, &clock)
+	key := watched(ss, "a", 1)
+	read := func(scan string) string {
+		ss.note(key, nil, &driver.StopResult{State: driver.StopRunning, Scan: scan})
+		w, _ := stopStoreAt(t, dir, &clock).get(key)
+		return w.Scan
+	}
+	if got := read("s1"); got != "s1" {
+		t.Fatalf("the pass that saw the message taken wrote %q", got)
+	}
+	if got := read("s2"); got != "s1" {
+		t.Fatalf("the next pass wrote %q", got)
+	}
+	clock = clock.Add(stopFlushEvery)
+	if got := read("s3"); got != "s3" {
+		t.Fatalf("after a while the document has %q", got)
+	}
+}
+
+// The schedule: 2 s while something happens, doubling to 60 s when nothing does.
+func TestStopDue_SlowsToAMinute(t *testing.T) {
+	now := time.Unix(0, 0)
+	var d stopDue
+	var got []time.Duration
+	for range 7 {
+		d.next(now, false, stopPollMin, stopPollMax)
+		got = append(got, d.at.Sub(now))
+	}
+	want := []time.Duration{2 * time.Second, 4 * time.Second, 8 * time.Second, 16 * time.Second, 32 * time.Second, time.Minute, time.Minute}
+	if !slices.Equal(got, want) {
+		t.Fatalf("intervals = %v, want %v", got, want)
+	}
+	if d.next(now, true, stopPollMin, stopPollMax); d.every != stopPollMin {
+		t.Fatalf("a working session is read every %v", d.every)
+	}
+}
+
+func TestNewStopAnswer(t *testing.T) {
+	if driver.NewStopAnswer("") != nil {
+		t.Fatal("no text is an answer")
+	}
+	if a := driver.NewStopAnswer("done"); a.Text != "done" || a.Truncated {
+		t.Fatalf("answer = %+v", a)
+	}
+	a := driver.NewStopAnswer(strings.Repeat("é", driver.StopAnswerCap))
+	if !a.Truncated || len(a.Text) > driver.StopAnswerCap || strings.Trim(a.Text, "é") != "" {
+		t.Fatalf("cut to %d bytes, truncated=%v", len(a.Text), a.Truncated)
 	}
 }
