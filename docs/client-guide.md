@@ -751,9 +751,9 @@ you for one session, half of what the session takes; 100 or 512 KiB from you in
 all) is `refused` too.
 
 **Whether a session can message others is in its state:** `messagingTool`
-(`opencode` sessions, muster #639), with the reason when it cannot. On the 1.x
-line the reason can be that the runtime has not answered yet, and a later
-`session.state` event replaces it. And a session
+(`opencode` sessions, muster #639, and `codex` ones, #903), with the reason when
+it cannot. On the opencode 1.x line and on `codex` the reason can be that the
+runtime has not answered yet, and a later `session.state` event replaces it. And a session
 takes at most 20 messages an hour from other sessions by default: a send over
 that bound is `deferred` with `limited: true` and a `holdId`, and waits for the
 receiver's next turn. The reason names the bound. `state.messageLimit` and a

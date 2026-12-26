@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -29,9 +30,19 @@ type client struct {
 	n   int
 }
 
-func serve(t *testing.T, cfg Config) *client {
+func serve(t *testing.T, cfg Config) *client { return serveAs(t, cfg, service.New("testbox")) }
+
+// serveAs is serve for a service the test has set up. Its address is known before the
+// driver is built, as in the service's own start.
+func serveAs(t *testing.T, cfg Config, svc *service.Service) *client {
 	t.Helper()
-	svc := service.New("testbox")
+	var mux atomic.Pointer[http.Handler]
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { (*mux.Load()).ServeHTTP(w, r) }))
+	early := svc.StartupHandler()
+	mux.Store(&early)
+	if cfg.Credentials != nil {
+		cfg.MessagingURL = srv.URL + service.MCPPath
+	}
 	var built *Driver
 	stop := svc.StartOptionalRuntime(context.Background(), service.OptionalRuntime{Runtime: DefaultRuntime, DeadlineMs: DefaultDeadlineMs,
 		Build: func(context.Context, int) (driver.Driver, error) {
@@ -42,9 +53,10 @@ func serve(t *testing.T, cfg Config) *client {
 			built = d
 			return d, nil
 		}})
-	srv := httptest.NewServer(service.NewMux(svc, service.Config{Principals: []service.Principal{
-		{Name: "ops", Token: "tok-ops", Grants: []service.Grant{service.GrantRead, service.GrantCreate, service.GrantSend, service.GrantClose, service.GrantCredentials}},
+	all := http.Handler(service.NewMux(svc, service.Config{Principals: []service.Principal{
+		{Name: "ops", Token: "tok-ops", Grants: []service.Grant{service.GrantRead, service.GrantCreate, service.GrantSend, service.GrantClose, service.GrantCredentials, service.GrantInterrupt}},
 	}}))
+	mux.Store(&all)
 	t.Cleanup(func() {
 		srv.Close()
 		stop()

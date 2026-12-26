@@ -2,9 +2,10 @@
 // signed-in home, a seat, per session.
 //
 // This build signs seats in (muster #911) and creates and closes sessions on them
-// (muster #902), on Linux and macOS (muster #906). A session starts only in this
-// service's sandbox and only once its guard has proved itself (gate.go). It takes no
-// message yet: turns are muster #903.
+// (muster #902), on Linux and macOS (muster #906). A session starts only in this service's sandbox and only
+// once its guard has proved itself (gate.go). It takes messages, is stopped, and goes on
+// over a restart of the service (muster #903). One whose server has ended is not started
+// again yet (muster #929), and nobody is asked for an approval yet (muster #904).
 //
 // # What the service knows of a sign-in
 //
@@ -25,6 +26,7 @@ import (
 	"github.com/futurelastic/muster/internal/driver"
 	"github.com/futurelastic/muster/internal/privfs"
 	"github.com/futurelastic/muster/internal/sandbox"
+	"github.com/futurelastic/muster/internal/sessioncred"
 	"github.com/futurelastic/muster/internal/sessionenv"
 	"github.com/futurelastic/muster/internal/sessionslice"
 	"github.com/futurelastic/muster/internal/state"
@@ -38,9 +40,6 @@ const DefaultDeadlineMs = 30000
 
 // provider is Codex's own id for the provider an account signs in to.
 const provider = "openai"
-
-// noTurnsYet is why a session of this build takes no message.
-const noTurnsYet = "this build creates and closes sessions on the codex runtime and sends them nothing yet (muster #903)"
 
 // limits are the bounds of a sign-in and of a session's start. Tests shorten them.
 type limits struct {
@@ -64,12 +63,21 @@ type limits struct {
 	relink time.Duration
 	// rehost is how long "this host cannot confine a session" is believed.
 	rehost time.Duration
+	// models bounds asking a session's server for its models, and answer any other
+	// question to it.
+	models, answer time.Duration
+	// confirm is how long a message's id, or the answer to one whose turn has ended, is
+	// waited for.
+	confirm time.Duration
+	// commands bounds ending the commands of an interrupted turn.
+	commands time.Duration
 }
 
 func defaultLimits() limits {
 	return limits{lifetime: 15 * time.Minute, grace: 20 * time.Second, start: 45 * time.Second,
 		name: time.Minute, retry: 2 * time.Second, logout: 5 * time.Second, stop: 5 * time.Second,
-		gate: 25 * time.Second, relink: 2 * time.Second, rehost: 30 * time.Second}
+		gate: 25 * time.Second, relink: 2 * time.Second, rehost: 30 * time.Second,
+		models: 5 * time.Second, answer: 10 * time.Second, confirm: 5 * time.Second, commands: 3 * time.Second}
 }
 
 // Driver is the codex runtime on one machine.
@@ -96,6 +104,11 @@ type Driver struct {
 	problem     func() string
 	creates     driver.CreateLog
 	watchers    driver.Fanout
+	// credentials mints each session a credential of its own, nil where the machine has
+	// that off; messagingURL is where a session reaches the messaging tool.
+	credentials  *sessioncred.Store
+	messagingURL string
+	prompts      driver.PromptOutcomes
 	// removeAll removes a session's folder. A test looks at what is on disk before it.
 	removeAll func(string) error
 
@@ -114,6 +127,8 @@ type Driver struct {
 	sandbox    *fleet.SandboxSupport
 	sandboxWhy string
 	sandboxAt  time.Time
+	// models is the newest list a session's server gave.
+	models fleet.RuntimeModels
 }
 
 // Config is what New needs.
@@ -132,6 +147,11 @@ type Config struct {
 	ServiceFiles []string
 	// Slice places a session outside the service's own control group; nil does not.
 	Slice *sessionslice.Launcher
+	// Credentials mints a credential for each session (muster #637); nil mints none.
+	Credentials *sessioncred.Store
+	// MessagingURL is the messaging tool's address on this machine's loopback, "" when the
+	// service has none (muster #639).
+	MessagingURL string
 	// Logf receives the driver's notices; nil drops them.
 	Logf func(format string, args ...any)
 
@@ -168,6 +188,7 @@ func New(cfg Config) (*Driver, error) {
 	}
 	d := &Driver{machine: cfg.Machine, pkg: cfg.Package, guard: cfg.Guard, logf: cfg.Logf, now: time.Now, limits: defaultLimits(),
 		sessionEnv: cfg.SessionEnv, service: cfg.ServiceFiles, slice: cfg.Slice, host: cfg.host, sessions: map[string]*session{},
+		credentials: cfg.Credentials, messagingURL: cfg.MessagingURL,
 		removeAll: privfs.RemoveAll, labels: goos == "darwin", endLabelled: cfg.endLabelled, problem: cfg.problem}
 	if d.host == nil {
 		d.host = sandbox.HostSupport
@@ -196,6 +217,7 @@ func New(cfg Config) (*Driver, error) {
 	}
 	d.ctx, d.stop = context.WithCancel(context.Background())
 	if err == nil {
+		d.loadModels()
 		d.lookAtHost()
 		err = d.takeOver()
 	}
@@ -252,6 +274,9 @@ func (d *Driver) Capabilities() fleet.DriverCapabilities {
 	d.mu.Unlock()
 	return fleet.DriverCapabilities{
 		ObservesState:          true,
+		ConfirmsDelivery:       true,
+		SupportsPin:            fleet.PinSupport{Model: true, Effort: true},
+		ValidatesModel:         true,
 		ObservesPermissionMode: true,
 		CreatePermissionModes: []string{string(fleet.PermissionModeDefault), string(fleet.PermissionModeAuto),
 			string(fleet.PermissionModeBypass)},
@@ -280,24 +305,27 @@ func (d *Driver) noSession(ref fleet.SessionRef) error {
 		Message: "the codex runtime has no session with this id"}
 }
 
-// notYet answers a call this build cannot serve on a session it holds.
-func (d *Driver) notYet(ref fleet.SessionRef) error {
-	if d.find(ref.ID) == nil {
-		return d.noSession(ref)
-	}
-	return &fleet.Error{Kind: fleet.ErrorUnsupported, Machine: d.machine, Session: &ref, Message: noTurnsYet}
-}
-
-func (d *Driver) Send(_ context.Context, _ fleet.Request, ref fleet.SessionRef, _ string, _ driver.SendOptions) (fleet.DeliveryReceipt, error) {
-	return fleet.DeliveryReceipt{}, d.notYet(ref)
-}
-
+// Respond: nothing is ever asked. The driver declines each approval itself (rpc.go).
 func (d *Driver) Respond(_ context.Context, _ fleet.Request, ref fleet.SessionRef, _ fleet.Response) (fleet.DeliveryReceipt, error) {
-	return fleet.DeliveryReceipt{}, d.notYet(ref)
+	if d.find(ref.ID) == nil {
+		return fleet.DeliveryReceipt{}, d.noSession(ref)
+	}
+	return fleet.DeliveryReceipt{}, &fleet.Error{Kind: fleet.ErrorUnsupported, Machine: d.machine, Session: &ref,
+		Message: "this build asks nobody for an approval on the codex runtime: it declines each one itself (muster #904)"}
 }
 
-func (d *Driver) Interrupt(_ context.Context, _ fleet.Request, ref fleet.SessionRef) (fleet.Ack, error) {
-	return fleet.Ack{}, d.notYet(ref)
+// SetPromptOutcomes implements driver.PromptOutcomeReporter. It is called before the
+// driver takes a call.
+func (d *Driver) SetPromptOutcomes(p driver.PromptOutcomes) { d.prompts = p }
+
+// enter counts one more thing that Shutdown waits for, unless the service is stopping.
+func (d *Driver) enter() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !d.closed {
+		d.wg.Add(1)
+	}
+	return !d.closed
 }
 
 // Discard: there is no composer.
@@ -323,6 +351,8 @@ func (d *Driver) Rename(_ context.Context, _ fleet.Request, ref fleet.SessionRef
 var (
 	_ driver.Driver                 = (*Driver)(nil)
 	_ driver.FixedIDHolder          = (*Driver)(nil)
+	_ driver.ModelsReporter         = (*Driver)(nil)
+	_ driver.PromptOutcomeReporter  = (*Driver)(nil)
 	_ driver.RecordHolder           = (*Driver)(nil)
 	_ driver.RuntimeRefusalReporter = (*Driver)(nil)
 )

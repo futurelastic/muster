@@ -51,7 +51,7 @@ func pinnedServer(t *testing.T, cwd string) (run func(command string) string) {
 	if d.labels {
 		label = sandbox.NewLabel()
 	}
-	argv, err := g.plan(sup.Mechanism, seatDir, filepath.Dir(program), label).WrapInline(
+	argv, err := g.plan(sup.Mechanism, seatDir, filepath.Dir(program), "", label).WrapInline(
 		[]string{filepath.Join(d.pkg, filepath.FromSlash(serverProgram)), "--listen", "stdio://"})
 	must(t, err)
 	opt := d.keeperOptions(keeperDir)
@@ -71,8 +71,9 @@ func pinnedServer(t *testing.T, cwd string) (run func(command string) string) {
 			}
 		}
 	})
-	l, err := openLink(keeperDir, 0, func(message) {})
+	cl, err := attach(keeperDir, "", 0)
 	must(t, err)
+	l := newLink(cl, func(*link, keeper.Frame, []byte) {}, func(message) {})
 	t.Cleanup(l.close)
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	t.Cleanup(cancel)
@@ -83,7 +84,7 @@ func pinnedServer(t *testing.T, cwd string) (run func(command string) string) {
 		} `json:"thread"`
 	}
 	if err := l.call(ctx, "thread/start", map[string]any{"cwd": g.cwd, "approvalPolicy": policies[string(fleet.PermissionModeDefault)],
-		"sandbox": "danger-full-access", "config": threadConfig(program, filepath.Join(seatDir, homeName))}, &made); err != nil {
+		"sandbox": "danger-full-access", "config": threadConfig(program, filepath.Join(seatDir, homeName), nil)}, &made); err != nil {
 		t.Fatalf("the server started no thread: %#v", err)
 	}
 	if !isThreadID(made.Thread.ID) {

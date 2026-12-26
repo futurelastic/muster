@@ -67,6 +67,8 @@ func (d *Driver) checkSandbox(sb *fleet.SandboxSpec) (*fleet.SandboxSupport, err
 type grants struct {
 	cwd         string
 	read, write []string
+	// asked are the folders the create itself named, never nil: a start judges them again.
+	askedRead, askedWrite []string
 }
 
 // checkGrants resolves the working folder and the paths a create names, and refuses
@@ -74,7 +76,7 @@ type grants struct {
 // register, a journal, the guard, the server's package, and the service's own
 // configuration and binary.
 func (d *Driver) checkGrants(spec fleet.SessionSpec, sup *fleet.SandboxSupport) (grants, error) {
-	var g grants
+	g := grants{askedRead: []string{}, askedWrite: []string{}}
 	home, _ := os.UserHomeDir()
 	if home != "" {
 		home = sandbox.ResolvePath(home)
@@ -109,7 +111,7 @@ func (d *Driver) checkGrants(spec fleet.SessionSpec, sup *fleet.SandboxSupport) 
 		if err != nil {
 			return g, err
 		}
-		g.write = append(g.write, r)
+		g.write, g.askedWrite = append(g.write, r), append(g.askedWrite, r)
 	}
 	named := slices.Clone(g.write)
 	g.read = append(sandbox.SystemReadRootsFor(sup.Mechanism), sandbox.ResolvePath(d.pkg))
@@ -118,7 +120,7 @@ func (d *Driver) checkGrants(spec fleet.SessionSpec, sup *fleet.SandboxSupport) 
 		if err != nil {
 			return g, err
 		}
-		g.read, named = append(g.read, r), append(named, r)
+		g.read, g.askedRead, named = append(g.read, r), append(g.askedRead, r), append(named, r)
 	}
 	// What the create names, and not the system folders every session reads: the
 	// binary may be installed in one.
@@ -154,11 +156,15 @@ func overlaps(a, b string) bool {
 const preferences = "com.openai.codex"
 
 // plan is the sandbox of a session on the seat at seatDir, with its guard's copy in
-// guardDir. The session's own folder, which holds the journal, is not in it. label is
-// the session's on macOS, and "" elsewhere.
-func (g grants) plan(mechanism, seatDir, guardDir, label string) *sandbox.Plan {
+// guardDir. tokenFile is the session's own credential, "" for none: the one file of the
+// state directory besides, and it can only be read. The session's own folder, which holds
+// the journal, is not in it. label is the session's on macOS, and "" elsewhere.
+func (g grants) plan(mechanism, seatDir, guardDir, tokenFile, label string) *sandbox.Plan {
 	write := sandbox.Dedupe(append([]string{sandbox.ResolvePath(seatDir)}, g.write...))
 	read := append([]string{sandbox.ResolvePath(guardDir)}, g.read...)
+	if tokenFile != "" {
+		read = append(read, sandbox.ResolvePath(tokenFile))
+	}
 	plan := &sandbox.Plan{Mechanism: mechanism, Network: fleet.SandboxNetworkOpen,
 		Read: sandbox.Dedupe(append(read, write...)), Write: write}
 	if label != "" {

@@ -3566,13 +3566,14 @@ agent's own `initialize` answer can only lower that:
 A send while a turn is in flight or a permission is pending is held and released by the service
 (`deferred`, §2.4): the driver never writes a second prompt into an unanswered one.
 
-### 4.6 The Codex runtime (create and close built, turns not)
+### 4.6 The Codex runtime (create, turns and close built)
 
-**A session can be created and closed, and takes no message yet** (muster #902, on Linux and macOS). `send`,
-`respond`, `interrupt` and a create that names a `prompt`, a `model` or an `effort` are refused
-`unsupported` (muster #903). After a restart of the service a session whose server still runs goes on;
-one whose server has ended reads `dead` and can only be closed. The driver declares what this build
-does and nothing of the list below that is still to come. Where the package, the guard or the sandbox
+**A session can be created, written to, interrupted and closed** (muster #902, #903, on Linux and macOS). After a
+restart of the service a session whose server still runs goes on, and so does its turn; one whose
+server has ended reads `dead` and can only be closed (muster #929). **Nobody is asked for an approval
+yet** (muster #904): `respond` is `unsupported`, and the driver declines each request itself at once, so
+in permission mode `default`, also what a create without a mode gets, no command and no file change is
+allowed. The driver declares what this build does and nothing of the list below that is still to come. Where the package, the guard or the sandbox
 is missing the runtime's row reads `unavailable` with that reason, and so it does on a macOS that cannot
 show the end of a session (#906).
 The decision is ADR 901 (muster #901); this section says what the runtime is and what it may
@@ -3582,7 +3583,9 @@ One driver, `codex`, drives Codex over its app-server on standard input and outp
 its own server and its own signed-in home, a seat**, held from create to close. A person signs a seat
 in with a device code and Codex renews it; the service never reads the sign-in. A create with no free
 seat of the runtime's default account is refused `conflict` with reason `no-free-seat`; with none
-signed in, `sign-in-required`. A session never moves to another account.
+signed in, `sign-in-required`. A send is refused `sign-in-required` too, and nothing is written, when
+the last turn failed for the sign-in and Codex then names no account, or another one. A session never
+moves to another account.
 
 **No session starts without an enforced `sandbox`** (§2.1), because an unconfined one would reach the
 sign-in of every seat. A create that has none, after its `posture` and the machine's create policy are
@@ -3598,8 +3601,15 @@ A start that cannot prove it is refused `unsupported`, never retried without it.
 **What the runtime may declare:**
 
 - `observesState` true, `quota_blocked` included; `observesStall` false.
-- `confirmsDelivery` true: a send is `submitted` when its own id comes back on a user message. A send
-  while a turn runs steers that turn. One while an approval is pending is `deferred` (§2.4).
+- `confirmsDelivery` true: a send is `submitted` when its own id comes back on a user message, and not
+  when Codex answers the call, which it also does for a message it then loses. A send while a turn runs
+  steers that turn. One the turn has not read within the bound is `queued`; if the turn ends without
+  reading it, the driver writes it once more, with the same id. It is never written a third time, and
+  not a second time either when the journal does not prove that the first was lost: that is `unknown`.
+  One that starts a turn the guard ends is `refused`. One while an approval is pending is `deferred`
+  (§2.4).
+- `interrupt` ends the turn and then the commands that turn started, and says of any it could not confirm
+  ended. A command an earlier turn left running is not touched.
 - `deliversRawKeys`, `observesControlChannel`, `reportsRuntimeSurface`, `isolatesConfiguration`,
   `deliversNextTurn`, `relaunches`, `supportsAgentSpec` false. `composerDigest`, `discard`, `keys` and
   `rename` do not exist on it.

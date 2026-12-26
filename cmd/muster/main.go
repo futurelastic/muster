@@ -975,7 +975,8 @@ func main() {
 	})
 	// The messaging tool's address, empty when a session is not given it.
 	messagingURL := ""
-	if sessionCreds != nil && getenv("FLEET_RUNTIME_OPENCODE", "") == "1" {
+	codexCfg, codexOn := codexDriverConfig(cfgFile, os.Getenv)
+	if sessionCreds != nil && (getenv("FLEET_RUNTIME_OPENCODE", "") == "1" || codexOn) {
 		first, rest := splitLoopback(addrs)
 		serving.use(svc.StartupHandler())
 		if err := listeners.start(first); err != nil {
@@ -1187,9 +1188,10 @@ func main() {
 			},
 		})
 	}
-	if cfg, on := codexDriverConfig(cfgFile, os.Getenv); on {
-		cfg.Machine, cfg.SessionEnv, cfg.Slice = self, sessionEnvEntries, sessionSlice
-		stopCodex = startCodex(svc, cfg)
+	if codexOn {
+		codexCfg.Machine, codexCfg.SessionEnv, codexCfg.Slice = self, sessionEnvEntries, sessionSlice
+		codexCfg.Credentials, codexCfg.MessagingURL = sessionCreds, messagingURL
+		stopCodex = startCodex(svc, codexCfg)
 	}
 	for _, id := range cfgFile.acpRuntimes() {
 		c := cfgFile.ACP[string(id)]

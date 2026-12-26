@@ -240,7 +240,7 @@ jobs:
       # This runner is arm64; the same three commands are run by hand on an Intel Mac.
       - name: the codex runtime, the label of a session
         run: ./scripts/ci-macos-codex.sh label
-      - name: the codex runtime, sign-in and sessions
+      - name: the codex runtime, sign-in, sessions and turns
         run: ./scripts/ci-macos-codex.sh driver
       - name: the codex runtime, the pinned server (0.180.0)
         run: ./scripts/ci-macos-codex.sh pinned

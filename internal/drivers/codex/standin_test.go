@@ -65,6 +65,8 @@ type script struct {
 	PolicyReachesHooks bool
 	// SignedInAs replaces the account of a server that starts with a sign-in; "-" is none.
 	SignedInAs string
+	// NoModels refuses the list of models.
+	NoModels bool
 }
 
 // What the person does on the provider's page, written to a file named act.
@@ -193,7 +195,7 @@ func standIn() {
 			account = chatgpt(sc.SignedInAs)
 		}
 	}
-	threads := &standInThreads{sc: sc, out: func(format string, args ...any) { fmt.Printf(format+"\n", args...) }}
+	threads := &standInThreads{sc: sc, out: out}
 	completed := func(login string, ok bool, why string) {
 		errText := "null"
 		if why != "" {
@@ -256,10 +258,19 @@ func standIn() {
 			continue
 		}
 		switch m.Method {
-		case "thread/start", "turn/start":
-			mu.Lock()
+		case "thread/start", "turn/start", "turn/steer", "turn/interrupt", "thread/read", "thread/turns/list",
+			"thread/backgroundTerminals/list", "thread/backgroundTerminals/terminate", "thread/backgroundTerminals/clean":
 			threads.take(m.Method, m.ID, m.Params)
-			mu.Unlock()
+		case "":
+			threads.answered(m.ID, in.Text())
+		case "model/list":
+			if sc.NoModels {
+				out(`{"error":{"code":-32603,"message":"could not read https://models.example.test/list"},"id":%s}`, m.ID)
+				continue
+			}
+			var p struct{ Cursor string }
+			_ = json.Unmarshal(m.Params, &p)
+			out(`{"id":%s,"result":%s}`, m.ID, modelPages[p.Cursor])
 		case "initialize":
 			out(`{"id":%s,"result":{"userAgent":"muster/%s (Ubuntu 26.4.0; x86_64) unknown (muster; dev)","codexHome":%q,"platformFamily":"unix","platformOs":"linux"}}`, m.ID, sc.Version, home)
 			out(`{"method":"remoteControl/status/changed","params":{"status":"disabled"},"emittedAtMs":1}`)
@@ -282,6 +293,13 @@ func standIn() {
 			mu.Lock()
 			a := account
 			mu.Unlock()
+			switch raw, _ := os.ReadFile(accountFile); string(raw) { // in a session's folder
+			case "none":
+				a = "null"
+			case "fails":
+				out(`{"error":{"code":-32603,"message":"could not read https://auth.example.test/me"},"id":%s}`, m.ID)
+				continue
+			}
 			out(`{"id":%s,"result":{"account":%s,"userId":%s,"requiresOpenaiAuth":true,"workspaceRouting":null}}`, m.ID, a, userID(a))
 		case "account/logout":
 			_ = os.Remove(auth)
@@ -404,7 +422,8 @@ func (r *rig) startsIn(dir string) []started {
 func quick() limits {
 	return limits{lifetime: time.Minute, grace: time.Second, start: 20 * time.Second, name: 5 * time.Second,
 		retry: 5 * time.Millisecond, logout: 5 * time.Second, stop: 5 * time.Second,
-		gate: 20 * time.Second, relink: 20 * time.Millisecond}
+		gate: 20 * time.Second, relink: 20 * time.Millisecond,
+		models: 5 * time.Second, answer: 2 * time.Second, confirm: time.Second, commands: 3 * time.Second}
 }
 
 func (r *rig) config(l limits) Config {

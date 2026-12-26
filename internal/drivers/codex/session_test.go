@@ -479,7 +479,10 @@ func TestCreate_RefusedAndNothingIsLeft(t *testing.T) {
 		"it would move another shell's start-up folder": {spec: func(_ *rig, s *fleet.SessionSpec) {
 			s.Env = map[string]string{"XDG_CONFIG_HOME": "/x"}
 		}, kind: fleet.ErrorInvalid, say: "XDG_CONFIG_HOME"},
-		"a prompt":  {spec: func(_ *rig, s *fleet.SessionSpec) { s.Prompt = "hello" }, kind: unsupported, say: "#903"},
+		"a prompt the guard would answer": {spec: func(_ *rig, s *fleet.SessionSpec) { s.Prompt = " GUARD-PROBE 12" }, kind: fleet.ErrorInvalid, say: "GUARD-PROBE"},
+		"it would name its own credential": {spec: func(_ *rig, s *fleet.SessionSpec) {
+			s.Env = map[string]string{"muster_session_token_file": "/x"}
+		}, kind: fleet.ErrorInvalid, say: "reserved"},
 		"an agent":  {spec: func(_ *rig, s *fleet.SessionSpec) { s.Agent = "x" }, kind: unsupported, say: "agent"},
 		"plan mode": {spec: func(_ *rig, s *fleet.SessionSpec) { s.PermissionMode = string(fleet.PermissionModePlan) }, kind: unsupported, say: "plan"},
 
@@ -1276,10 +1279,12 @@ func TestRoutes_ASessionIsCreatedAndClosed(t *testing.T) {
 		t.Errorf("the account reads %+v", a)
 	}
 	path := "/v1/machines/testbox/sessions/" + s.ID
-	c.call("POST", path+"/input", `{"text":"hello"}`, 501, &e)
-	if !strings.Contains(e.Message, "#903") {
-		t.Errorf("a message answered %+v", e)
+	var got fleet.DeliveryReceipt
+	c.call("POST", path+"/input", `{"text":"hello"}`, 200, &got)
+	if got.Outcome != fleet.OutcomeSubmitted {
+		t.Errorf("a message answered %+v", got)
 	}
+	c.call("POST", path+"/interrupt", `{}`, 202, nil)
 	ids := func() (out []string) {
 		var list fleet.Collection[fleet.Session]
 		c.call("GET", "/v1/sessions", "", 200, &list)
