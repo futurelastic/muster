@@ -1154,6 +1154,10 @@ func (s *Service) drainStream(ctx context.Context, stream driver.EventStream, rt
 			continue
 		}
 		resolve(ev)
+		// muster #872: a driver's frame carries the name the runtime knows.
+		if rt != "" && (ev.Machine == "" || ev.Machine == s.self) {
+			ev = s.stampHeldName(rt, ev)
+		}
 		// muster #694: what the closer follows, and the reason it closed a session.
 		s.closerObserve(ev)
 		ev = s.annotateClosed(ev)

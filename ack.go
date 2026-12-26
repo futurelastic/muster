@@ -42,6 +42,11 @@ type Ack struct {
 type RenameAck struct {
 	Accepted bool `json:"accepted"`
 
+	// ID is set only where the rename left the id alone (muster #872): it is
+	// that id. A machine relaying the call reads it, so that it does not
+	// announce an id move that did not happen.
+	ID string `json:"id,omitempty"`
+
 	// Title is nil when nothing is stated about the runtime's own title at
 	// all — a peer built before this field existed, or a decode of an
 	// unrecognised shape from one built AFTER it but ahead of this build
@@ -57,6 +62,7 @@ type RenameAck struct {
 // the whole decode.
 type renameAckWire struct {
 	Accepted bool            `json:"accepted"`
+	ID       string          `json:"id,omitempty"`
 	Title    json.RawMessage `json:"title,omitempty"`
 }
 
@@ -74,7 +80,7 @@ func (a *RenameAck) UnmarshalJSON(b []byte) error {
 	if err := json.Unmarshal(b, &w); err != nil {
 		return err
 	}
-	*a = RenameAck{Accepted: w.Accepted}
+	*a = RenameAck{Accepted: w.Accepted, ID: w.ID}
 	if len(w.Title) == 0 {
 		return nil
 	}

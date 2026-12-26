@@ -1281,7 +1281,11 @@ func (d *Driver) watchExit(s *server) {
 	d.announceProcessGone(s)
 }
 
-var _ driver.Driver = (*Driver)(nil)
+var (
+	_ driver.Driver        = (*Driver)(nil)
+	_ driver.FixedIDHolder = (*Driver)(nil)
+	_ driver.TitleSyncer   = (*Driver)(nil)
+)
 
 // Capabilities declares what this driver can do (§4.3, #55).
 //
@@ -1314,6 +1318,8 @@ func (d *Driver) Capabilities() fleet.DriverCapabilities {
 		// muster #714: not a relaunch: closing one of these sessions drops the
 		// conversation with it, so there is nothing a resume could continue.
 		Relaunches: fleet.Declared(false),
+		// muster #872: the service holds the name; SyncTitle sets the title.
+		Renames: fleet.Declared(true),
 		SupportsPin: fleet.PinSupport{
 			Model:  true,
 			Effort: true,

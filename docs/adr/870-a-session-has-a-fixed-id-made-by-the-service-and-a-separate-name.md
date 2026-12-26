@@ -3,8 +3,10 @@
 Status: **accepted, partly built** (muster #870, the contract of the epic whose
 build issues are #871–#873). Muster **#871 has landed**: resolving an address
 through an earlier name, `previousNames` on a session, the `Fleet-Name-Moved`
-header, and the five verbs refused through an old name. The minted id, the
-fixed-id event form and `rename` on every runtime (#872, #873) are still to build;
+header, and the five verbs refused through an old name. Muster **#872 has landed**:
+`rename` is served on every runtime, and a runtime with ids of its own keeps the id
+and gets the fixed-id event form (its `202` carries that `id`, and capabilities say
+`renames`). The minted id on the terminal runtime (#873) is still to build;
 every other statement below about what the service does is a decision to be built,
 with the build issues named where the contract stops and their work begins.
 

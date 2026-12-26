@@ -1472,6 +1472,7 @@ func (d *Driver) Capabilities() fleet.DriverCapabilities {
 		// muster #714: a relaunch resumes a conversation this driver reads, so it
 		// needs the same record source.
 		Relaunches: fleet.Declared(d.conversations != nil),
+		Renames:    fleet.Declared(true),
 		// muster #444: the format the record route is served in, declared exactly
 		// when it can be read at all — the page's own fleet.RecordFormat, so the
 		// capability and the route cannot disagree.

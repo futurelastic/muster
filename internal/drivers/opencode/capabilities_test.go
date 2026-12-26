@@ -35,6 +35,9 @@ func TestCapabilities_DeclaresObservedStateAndItsRealLimits(t *testing.T) {
 	if !caps.SupportsPin.Effort {
 		t.Error("SupportsPin.Effort = false; Create honours an effort hint as the model's variant and checks it against the model's catalog (muster #657)")
 	}
+	if caps.Renames == nil || !*caps.Renames {
+		t.Errorf("Renames = %v; the service holds the name and this driver sets the title (muster #872)", caps.Renames)
+	}
 	if !caps.ValidatesModel {
 		t.Error("ValidatesModel = false; Create checks a model against the runtime's own catalog (#287)")
 	}

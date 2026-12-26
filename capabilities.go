@@ -515,6 +515,13 @@ type DriverCapabilities struct {
 	// A runtime that cannot resume a conversation declares false, since a relaunch
 	// would delete what it meant to keep.
 	Relaunches *bool `json:"relaunches,omitempty"`
+	// Renames reports whether POST …/rename is served on this runtime (muster
+	// #872). A client reads it to decide whether to offer rename. true: the call
+	// changes the session's name; whether the id moves with it is said by the
+	// form of session.renamed, not here. false: every call is unsupported. Absent
+	// means NOT DECLARED (§5.7) — a peer on a build that predates the field, or
+	// one not reached — never "no".
+	Renames *bool `json:"renames,omitempty"`
 	// Respond declares which prompts POST …/respond answers.
 	Respond *RespondSupport `json:"respond,omitempty"`
 	// PermissionModeChange declares whether a RUNNING session's permission mode

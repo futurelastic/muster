@@ -770,8 +770,10 @@ func (st *cellState) l4(ctx context.Context) error {
 	return nil
 }
 
-// l5a renames the session: the old id must stop resolving, the new one must
-// resolve and keep the run label.
+// l5a renames the session. Where the id moves, the old id must stop resolving,
+// the new one must resolve and keep the run label. Where the id is fixed (the
+// ack carries it, muster #872), the same id must list under the new name and
+// keep the label.
 func (st *cellState) l5a(ctx context.Context) error {
 	if err := st.requireGrant(kit.GrantRename); err != nil {
 		return err
@@ -784,6 +786,26 @@ func (st *cellState) l5a(ctx context.Context) error {
 	}
 	if err := renameVerdict(resp, st.relayed()); err != nil {
 		return err
+	}
+	var ack struct {
+		ID string `json:"id"`
+	}
+	if err := resp.Decode(&ack); err != nil {
+		return fmt.Errorf("rename ack: %w", err)
+	}
+	if ack.ID != "" {
+		sess, err := st.h.sessions.Get(ctx, st.cell.Target, ack.ID)
+		if err != nil {
+			return fmt.Errorf("renamed session: %w", err)
+		}
+		if sess.ID != old || sess.Name != newName {
+			return fmt.Errorf("after the rename, id %q is named %q; want id %q named %q", sess.ID, sess.Name, old, newName)
+		}
+		if sess.Labels["e2e-run"] != st.h.cfg.RunID {
+			return errors.New("renamed session lost the run label")
+		}
+		st.sess = sess
+		return nil
 	}
 	if _, err := st.h.sessions.Get(ctx, st.cell.Target, old); err == nil {
 		return fmt.Errorf("old id %s still resolves after rename", old)

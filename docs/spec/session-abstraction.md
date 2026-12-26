@@ -571,8 +571,9 @@ name is the service's alone. Where a runtime already addresses its sessions by a
 fixed id of its own — the subprocess runtime, whose session id does not move on a
 rename — the service **adopts that id** rather than mint one over it, and such a
 session's `session.renamed` takes the fixed form whatever the setting (§3). The
-runtime's own session id is never the name. As built today
-the resolved name *is* the id and a rename moves it.
+runtime's own session id is never the name. That half is built (muster #872): on
+such a runtime a rename changes the name and leaves the id. On the terminal
+runtime, as built today, the resolved name *is* the id and a rename moves it.
 
 **Accepted, not built (#870).** **A service-made id is never given to another
 session.** It is machine-scoped, so
@@ -1377,13 +1378,14 @@ the session, and a caller never branches on it (muster #473).
 ```
 RenameAck {
   accepted : boolean
+  id?      : string           // present when the session's id is fixed: the id, unchanged; absent = the id moved with the name
   title?   : TitleSync
 }
 
 TitleSync {
   status   : "synced" | "pending" | "failed" | "not_applicable"
   evidence : string           // prose, never parsed (§2.3)
-  receipt? : DeliveryReceipt  // the title-sync delivery's own receipt, when one was attempted
+  receipt? : DeliveryReceipt  // the title-sync delivery's own receipt, when the title was set by a delivery to the session
 }
 ```
 
@@ -2884,15 +2886,16 @@ driver may ignore `force` (treat it as unset) before a prior call has proven
 this residue futile; forcing is a remedy for proven futility, not a shortcut
 around attempting the ordinary pass first.
 
-**Accepted, not built (#870 / #871 / #872 / #873).** `rename` changes a session's
-**name**, not its id. On a substrate where the
+**Accepted, partly built (#870 / #871 / #872 / #873).** `rename` changes a session's
+**name**, not its id. Built where the runtime's session ids are already fixed (#872);
+the terminal runtime, whose id is its name, waits for #873. On a substrate where the
 name is what an operator sees and every command targets, the name is the
 substrate handle — but the id the service minted at create is a separate,
 opaque string (§2.2), and it does not move. A caller that holds the id keeps
 holding it across any number of renames; a caller that holds the name updates
-it from the event below. **As built today the resolved name *is* the id**, so a
-rename moves it; this paragraph is the contract those issues build, not the
-behaviour to rely on now.
+it from the event below. **As built today the terminal runtime's resolved name *is*
+the id**, so a rename moves it there; for those sessions this paragraph is the
+contract #873 builds, not the behaviour to rely on now.
 
 That is the whole of the change: the id is no longer **mutable**, and a
 service-made id is never given to another session (§2.2) — §5.4 still forbids
@@ -2906,16 +2909,17 @@ Four consequences are normative:
   than a wrong close and no less bad: it succeeds silently on a session the
   caller never meant, and leaves that session wearing a name belonging to
   somebody else's work.
-- **Accepted, not built (#872 / #873).** **The service emits `session.renamed`
+- **Built for a fixed id (#872); accepted, not built for a minted one (#873).**
+  **The service emits `session.renamed`
   carrying the unchanging id and both names** (`id`, `name`, `previousName`;
   api-http.md §4). It must not reuse
   `from`/`to`: those named the id that changed, and a subscriber built before
   this contract re-keys on them, so a name in `to` would make it read the frame
   as a new session. With the id carried and unchanged, a subscriber filtering
   by id needs no re-key at all, and one filtering by name updates from
-  `previousName` to `name`. The fixed form arrives with **#872** for a session
-  whose id is already fixed (the subprocess runtime) and with **#873** for the
-  terminal runtime while the setting is on; **every other session keeps
+  `previousName` to `name`. The fixed form is served since **#872** for a session
+  whose id is already fixed (the subprocess and protocol runtimes) and arrives with
+  **#873** for the terminal runtime while the setting is on; **every other session keeps
   `from`/`to`**. **#871 does not change the event.**
 - **An old name is an address, not an identity.**
   The service resolves a
@@ -2945,12 +2949,23 @@ Four consequences are normative:
   title along too is what keeps that invariant true across a rename and not
   merely at birth.
 
-**Accepted, not built (#872).** **`rename` is served on every runtime**. Where the substrate has a
-handle to move, the driver moves it; where it has none — an agent runtime that
-speaks a protocol, or one whose substrate offers no renaming — the service
-changes the name it holds and the driver's own `Rename` returns `unsupported`
-(§5.6), which is "nothing to move", not a failure of the `rename` verb. The
-runtime's own title is set where it has one.
+**`rename` is served on every runtime** (muster #872). Where the substrate has a
+handle to move, the driver moves it; where its sessions have an id of their own — an
+agent runtime that speaks a protocol, or one whose substrate offers no renaming — the
+service changes the name it holds, the id stays, and the driver's own `Rename` returns
+`unsupported` (§5.6), which is "nothing to move", not a failure of the `rename` verb.
+The runtime's own title is set where it has one. A driver that serves no sessions at
+all declares `renames: false` (§4.4).
+
+The name the service holds is listed in every read, event and closed record of the
+session, survives a restart of the service, and belongs to that run alone: a later
+session under the same id takes nothing of it. A name it is asked to hold is refused,
+never cleaned: `invalid` when it is not UTF-8, holds a control character or is longer
+than 512 bytes; `conflict` when it is the current name or the id of another live
+session on the machine. An earlier name (above) and the name of a session that has
+ended are free. The same refusal answers a rename that moves an id onto a name the
+service holds. Renaming to the name the session already has changes nothing and
+announces nothing; it re-attempts the title.
 
 `subscribe` is not optional garnish. Federated callers must be able to learn
 about state changes without polling — see §5.5.
@@ -3016,6 +3031,7 @@ DriverCapabilities {
   recordFormat?   : number    // the RecordPage `format` this runtime's record is read in (§2.16, muster #444); present exactly when `readsRecord` is true; absent = NOT DECLARED (an older peer, one not reached, or a runtime that cannot read a record), never a format of 0
   reportsConversation?: boolean // looks for the runtime's record of a session's conversation (`conversation`, §2.9); absent = not declared; false = an absent `conversation` will never arrive; true = the driver looks, so an absent one is "not yet" (muster #379)
   revives?        : boolean   // POST …/revive can bring back a session a restart left `unknown` for want of its caller's environment (§3, muster #427); absent = not declared; false = every call is `unsupported`; true does not promise any one session can be revived — only one listed `unknown` for that reason, which the call says when it is not (`not-revivable`)
+  renames?        : boolean   // `rename` (§3) is served for this runtime's sessions (muster #872); absent = NOT DECLARED (an older peer, or one not reached), never "cannot"; false = every call is `unsupported`
   relaunches?     : boolean   // a paced relaunch (POST …/relaunch, muster #714) can close this runtime's sessions and resume their conversations; absent = NOT DECLARED and, like false, no run is started
   respond?        : { kinds: PromptKind[], unclassified: boolean } // which prompts `respond` (§3) answers: one whose `kind` is listed, or one carrying NO kind when `unclassified` is true; absent = not declared; {kinds:[],unclassified:false} = answers none (muster #379)
   permissionModeChange?: { live: boolean, via?: string } // whether a RUNNING session's permission mode can be changed: live false = fixed at create (choose it from `createPermissionModes`), live true names the mechanism in `via` (`keys` today: one BTab press advances the mode, read back from `permissionMode`); absent = not declared (muster #379)
@@ -3382,6 +3398,9 @@ table above, **absent meaning "as its runtime says"**.
   a remote driver always implements it as a relay, and a driver with no state directory implements
   it where nothing is ever left to revive. It reports what the **runtime's driver** can do for a
   session it holds a record of; a peer's value passes through the relay unchanged.
+- **`renames`** (muster #872) follows the same three-valued rule. A client offers rename where it is
+  true, and may try where it is absent. It does not say which kind of rename it is: the `202`'s `id`
+  does (§2.5a), present where only the name changed.
 - **`relaunches`** (muster #714) follows the same three-valued rule, with one difference in what
   a caller may do with silence: a run closes sessions, so only a declared **true** starts one. A
   runtime that cannot resume a conversation declares false, because closing its session would

@@ -3486,6 +3486,21 @@ func handleRename(svc *Service) http.HandlerFunc {
 		ctx, cancel := context.WithTimeout(a.Ctx, deadline)
 		defer cancel()
 
+		if via != resolvedPeer {
+			// muster #872: a fixed id stays; only the name the service holds
+			// changes. A peer decides this for its own sessions.
+			if fixedIDs(d) {
+				svc.renameFixed(ctx, w, req, a, name, deadline)
+				return
+			}
+			// The rename below moves the id, and its runtime cannot see a name
+			// the service holds for another runtime's session.
+			if name != id && svc.heldNameInUse(ctx, req, resolvedRuntime, id, name) {
+				writeError(w, nameInUse(machine, name))
+				return
+			}
+		}
+
 		// Read the time BEFORE the driver's Rename (muster #637, revision 2):
 		// a create that takes the OLD name between the driver renaming and this
 		// bookkeeping must not be moved along by the service's Rename, so the
@@ -3529,7 +3544,12 @@ func handleRename(svc *Service) http.HandlerFunc {
 		// id-change announcement must stay exactly as timely as it was before
 		// that step existed — nothing about bringing the runtime's title along
 		// is allowed to delay a subscriber learning the id itself already moved.
-		svc.publishRename(machine, id, name, req.Expect.StartedAt)
+		// muster #872: an ack carrying an id is a peer saying the id did not
+		// move. Its own session.renamed arrives on its event stream, so nothing
+		// is announced here: from/to would report a move that did not happen.
+		if ack.ID == "" {
+			svc.publishRename(machine, id, name, req.Expect.StartedAt)
+		}
 		// Labels follow the session to its new id (muster #153), and the
 		// title half is synced on the runtime, on a LOCAL driver only — via ==
 		// resolvedPeer means d is a remote driver, and the peer machine's own

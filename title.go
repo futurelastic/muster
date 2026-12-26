@@ -6,9 +6,9 @@ import (
 )
 
 // TitleSyncStatus is the closed vocabulary TitleSync reports (muster
-// #222): a rename changes a session's id unconditionally (Ack.Accepted /
-// RenameAck.Accepted); on a substrate whose runtime ALSO keeps its own idea
-// of a title, apart from the id, this is whether that second, separate fact
+// #222): an accepted rename changes the session's name (RenameAck.Accepted),
+// and its id too where the id is the name; on a substrate whose runtime ALSO
+// keeps its own idea of a title, this is whether that second, separate fact
 // was brought along too.
 //
 // This is deliberately its own vocabulary rather than a reuse of Outcome
@@ -72,7 +72,8 @@ type TitleSync struct {
 	Evidence string `json:"evidence"`
 
 	// Receipt is the "/rename <name>" delivery's own DeliveryReceipt, when
-	// a delivery was actually attempted — nil when nothing was ever sent
+	// a delivery was actually attempted — nil when nothing was ever sent,
+	// or the title was set over the runtime's own API with no delivery
 	// (TitleNotApplicable always; TitleFailed sometimes, when the name
 	// itself was refused before any send — e.g. it contained a control
 	// character, or no session could be found to send it to). This is the

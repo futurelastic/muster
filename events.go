@@ -7,7 +7,8 @@ const (
 	EventSessionCreated EventKind = "session.created"
 	EventSessionState   EventKind = "session.state"
 	EventSessionClosed  EventKind = "session.closed"
-	// EventSessionRenamed carries a session whose ID has CHANGED. A subscriber
+	// EventSessionRenamed carries a rename. Where the session's id is fixed only
+	// its name changed (SessionRenamed). Otherwise the ID has CHANGED, and a subscriber
 	// filtering by id must re-key on this or it silently stops matching a
 	// session that is still very much alive — which is why a rename cannot be
 	// a quiet mutation. Without the event, a rename is indistinguishable from

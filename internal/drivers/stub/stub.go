@@ -39,6 +39,7 @@ func (d *Driver) Capabilities() fleet.DriverCapabilities {
 		ConfirmsDelivery: false,
 		SupportsResume:   false,
 		Relaunches:       fleet.Declared(false),
+		Renames:          fleet.Declared(false),
 		SupportsPin:      fleet.PinSupport{},
 		// muster #379: this driver supports no operation, and says so — the
 		// declared "cannot" form of each person-facing capability.
