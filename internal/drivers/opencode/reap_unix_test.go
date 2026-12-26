@@ -157,11 +157,32 @@ func TestClose_ARefusedCloseOfAnUnknownSessionStopsNothing(t *testing.T) {
 func TestReapStale_AStrangerOnTheRecordedPidIsLeftAlone(t *testing.T) {
 	stranger := spawnStandIn(t, standIn{tmpdir: "/tmp", leader: true})
 	rec := &sessionRecord{ID: "ses_x", Pid: stranger.pid, Port: stranger.port + 1, Bin: "/no/such/opencode"}
-	if reapStale(rec) {
+	if stopped, _, _ := reapStale(rec, false); stopped {
 		t.Error("reapStale stopped a process that is not the recorded server")
 	}
 	if !alive(stranger.pid) {
 		t.Error("an unrelated process was stopped")
+	}
+}
+
+// Any pid can be reused between listing a process and signalling it. The start
+// time is what tells the two apart: a process whose start time is not the listed
+// one is never signalled, however its pid was listed.
+func TestStopListed_AnotherStartTimeIsNotSignalled(t *testing.T) {
+	needsProcessScan(t)
+	pid := spawnStray(t, strayAt{tmpdir: os.TempDir()})
+	real, ok := entryOf(pid)
+	if !ok {
+		t.Skip("the process table cannot be read for this pid")
+	}
+	listed := []listedProc{{pid: pid, start: real.start + "-other", dir: "muster-opencode-1"}}
+
+	stopped, left := stopListed(0, "muster-opencode-1", listed)
+	if len(stopped) != 0 || len(left) != 0 {
+		t.Errorf("stopped = %+v, left = %+v; want nothing: the start time is not the listed one", stopped, left)
+	}
+	if !alive(pid) {
+		t.Error("a process whose start time differs from the listed one was signalled")
 	}
 }
 
@@ -343,6 +364,31 @@ func TestSweep_StopsAServerWhoseRecordAndDirectoryAreGone(t *testing.T) {
 	if !logged.has("stopped a server left running", "pid "+strconv.Itoa(oldPid)) {
 		t.Errorf("no log line says the server was stopped: %q", logged.all())
 	}
+}
+
+// muster #763: a service that crashed left its engine running, and the engine
+// left a tool server that ignores its closed input, with a child of its own. The
+// start-up reap of the recorded server lists the server's descendants by parent
+// pid before stopping it, so the hidden tool server and its child go too — the
+// environment sweep alone would not name them. Adoption is off, as it was in the
+// service that crashed, so the recorded server is reaped rather than taken over.
+func TestOpen_StopsTheHiddenDescendantOfAnEngineACrashedServiceLeft(t *testing.T) {
+	needsProcessScan(t)
+	state := t.TempDir()
+	d1 := newStateDriver(t, state, withStraySweep())
+	t.Cleanup(func() { _ = d1.Shutdown() })
+	sess := mustCreate(t, d1, "k1", fleet.SessionSpec{Name: "crashed"})
+	engine := inside(t, d1, sess.ID).Pid
+	child, grand := hiddenDescendantAt(t, d1, sess.ID)
+	// No Shutdown: the service "crashed", and its engine is still running.
+	simulateCrash(d1)
+	t.Cleanup(func() { killGroupOf(engine) })
+
+	d2 := newStateDriver(t, state, withoutStartSweep(), withStraySweep())
+	t.Cleanup(func() { _ = d2.Shutdown() })
+	waitGone(t, "the previous service's engine", engine)
+	waitGone(t, "the hidden descendant of the crashed service's engine", child)
+	waitGone(t, "the grandchild of the crashed service's engine", grand)
 }
 
 // ---- scoped directories no record names (muster #399) -------------------------

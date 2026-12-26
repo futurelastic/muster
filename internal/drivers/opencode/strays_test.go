@@ -113,3 +113,49 @@ func TestStopStraysIn_OnlyActsOnAScopedDirectoryByName(t *testing.T) {
 		}
 	}
 }
+
+// muster #763: the descendant walk follows the parent link and never a process
+// group, and a branch ends at a parent that is absent, another user's, a zombie
+// or skipped. It is a pure function of a process table, so it is tested as one on
+// any platform; the tests that start real processes are in strays_unix_test.go.
+func TestDescendants_WalksParentsNotGroups(t *testing.T) {
+	const uid = 501
+	table := map[int]procEntry{
+		10: {pid: 10, ppid: 1, uid: uid},                // the root (the engine)
+		11: {pid: 11, ppid: 10, uid: uid},               // its child
+		12: {pid: 12, ppid: 11, uid: uid},               // its grandchild
+		13: {pid: 13, ppid: 1, uid: uid},                // a group-mate, not a descendant
+		14: {pid: 14, ppid: 10, uid: uid, zombie: true}, // a zombie child: not walked through
+		15: {pid: 15, ppid: 10, uid: uid + 1},           // another user's child
+		16: {pid: 16, ppid: 14, uid: uid},               // a child of the zombie: unreachable
+		17: {pid: 17, ppid: 15, uid: uid + 1},           // a child of another user's process
+		18: {pid: 18, ppid: 19, uid: uid},               // a cycle, never rooted
+		19: {pid: 19, ppid: 18, uid: uid},
+	}
+	pids := func(entries []procEntry) []int {
+		out := make([]int, len(entries))
+		for i, e := range entries {
+			out[i] = e.pid
+		}
+		return out
+	}
+
+	got := pids(descendantsOf(table, uid, nil, 10))
+	if len(got) != 2 || got[0] != 11 || got[1] != 12 {
+		t.Errorf("descendantsOf(root 10) = %v; want [11 12]", got)
+	}
+
+	// A skip cuts the branch at that process and everything under it.
+	if got := pids(descendantsOf(table, uid, map[int]bool{11: true}, 10)); len(got) != 0 {
+		t.Errorf("descendantsOf(root 10, skip 11) = %v; want nothing", got)
+	}
+
+	// Two roots answer together, and no root under 2 answers at all: pid 1 is
+	// never a process of ours to walk from.
+	if got := pids(descendantsOf(table, uid, nil, 10, 11)); len(got) != 1 || got[0] != 12 {
+		t.Errorf("descendantsOf(roots 10 and 11) = %v; want [12]", got)
+	}
+	if got := descendantsOf(table, uid, nil, 1); len(got) != 0 {
+		t.Errorf("descendantsOf(root 1) = %v; want nothing", pids(got))
+	}
+}

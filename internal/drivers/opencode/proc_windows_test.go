@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 
 	"github.com/futurelastic/muster/internal/procgroup"
@@ -38,6 +39,41 @@ func longSleeper() *exec.Cmd { return exec.Command("ping", "-n", "600", "127.0.0
 func detachedStray() *exec.Cmd {
 	exe, _ := os.Executable()
 	return exec.Command(exe, "__stray")
+}
+
+// descendantStray is the command for a process that starts a grandchild and
+// lingers, both with NO environment (muster #763). Windows has no session to
+// leave, so it is the test binary re-exec'd as "__descendant" with an empty
+// environment; pidfile is where it writes the grandchild's pid.
+func descendantStray(pidfile string) *exec.Cmd {
+	exe, _ := os.Executable()
+	cmd := exec.Command(exe, "__descendant", pidfile)
+	cmd.Env = []string{}
+	return cmd
+}
+
+// runDescendantStray is what the re-exec'd test binary runs for "__descendant"
+// (muster #763): it starts a grandchild ("__stray") with no environment, writes
+// the grandchild's pid to pidfile, and then waits until it is killed. Windows has
+// no setsid, so neither process leaves a group to model; the parent link is what
+// the stop uses.
+func runDescendantStray(pidfile string) {
+	exe, err := os.Executable()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "descendant:", err)
+		os.Exit(1)
+	}
+	grand := exec.Command(exe, "__stray")
+	grand.Env = []string{}
+	if err := grand.Start(); err != nil {
+		fmt.Fprintln(os.Stderr, "descendant:", err)
+		os.Exit(1)
+	}
+	if err := os.WriteFile(pidfile, []byte(strconv.Itoa(grand.Process.Pid)), 0o600); err != nil {
+		fmt.Fprintln(os.Stderr, "descendant:", err)
+	}
+	_ = grand.Wait()
+	os.Exit(0)
 }
 
 // detachedCommand starts the program in the tool's own group: Windows has no

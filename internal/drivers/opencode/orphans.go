@@ -149,6 +149,22 @@ func (d *Driver) sweepOrphans() {
 	if len(stop) == 0 {
 		return
 	}
+	// muster #763: an engine an earlier service left behind is usually still
+	// alive and still the parent of the tool servers it started, including one
+	// that hid its environment from the sweep. List each engine's descendants
+	// before its group is stopped, so the parent link is read while it holds.
+	var listed map[int][]listedProc
+	if !d.noStraySweep {
+		listed = map[int][]listedProc{}
+		for _, p := range stop {
+			if p.dir == "" {
+				continue
+			}
+			if l, err := listDescendants(p.pid, p.dir); err == nil && len(l) > 0 {
+				listed[p.pid] = l
+			}
+		}
+	}
 	pids := make([]int, len(stop))
 	for i, p := range stop {
 		pids[i] = p.pid
@@ -163,6 +179,19 @@ func (d *Driver) sweepOrphans() {
 			continue
 		}
 		d.say("opencode: stopped a server left running by an earlier service (pid %d, port %d, dir %s)", p.pid, p.port, p.dir)
+	}
+	// The listed descendants are stopped after the groups, in engine pid order so
+	// the log is stable.
+	var engines []serverProc
+	for _, p := range stop {
+		if len(listed[p.pid]) > 0 {
+			engines = append(engines, p)
+		}
+	}
+	sort.Slice(engines, func(i, j int) bool { return engines[i].pid < engines[j].pid })
+	for _, p := range engines {
+		stopped, rem := stopListed(p.pid, p.dir, listed[p.pid])
+		d.sayStrays("left running by an earlier service", stopped, rem)
 	}
 }
 

@@ -110,6 +110,14 @@ func TestMain(m *testing.M) {
 			// tool-process test can make a detached process on macOS, which has no
 			// setsid(1), as well as on Linux.
 			platformDetach(os.Args[2:])
+		case "__descendant":
+			// muster #763: a process that starts a grandchild of its own and then
+			// lingers, both with NO environment and (on Unix) in a session of their
+			// own, so neither the group stop nor the environment sweep reaches them.
+			// It stands in for a tool server the engine started that ignores its
+			// closed input and hides its environment: only the parent link names it.
+			runDescendantStray(os.Args[2])
+			os.Exit(0)
 		case "__stopfrom":
 			// muster #405: runs the stray sweep from inside a process, to show what it
 			// does to the one running it and to its parent.
@@ -895,6 +903,26 @@ func runFakeOpencode(args []string) {
 			// browser a tool started with setsid does (muster #405). It inherits this
 			// server's environment, so its TMPDIR is the session's.
 			cmd := detachedStray()
+			if err := cmd.Start(); err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			go func() { _ = cmd.Wait() }()
+			writeJSON(w, map[string]any{"pid": cmd.Process.Pid})
+		case path == "/__test/descendants" && r.Method == http.MethodPost:
+			// A tool server the engine started that ignores its closed input and
+			// hides its environment (muster #763): a child in a session of its own
+			// with NO environment, which starts a grandchild of its own. Neither
+			// carries a scoped TMPDIR and neither names a session path, so neither
+			// the environment nor the command-line fact can match them — only the
+			// parent link names them at a stop. The child writes the grandchild's
+			// pid to the pidfile the body names, and the reply carries the child's
+			// own pid.
+			var body struct {
+				Pidfile string `json:"pidfile"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			cmd := descendantStray(body.Pidfile)
 			if err := cmd.Start(); err != nil {
 				http.Error(w, err.Error(), http.StatusInternalServerError)
 				return

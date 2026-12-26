@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"syscall"
+	"time"
 )
 
 // alive reports whether a process with this pid exists.
@@ -33,6 +35,48 @@ func detachedStray() *exec.Cmd {
 	cmd := exec.Command(exe, "__stray")
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	return cmd
+}
+
+// descendantStray is the command for a process that will start a grandchild of
+// its own and linger, both with NO environment and in a session of their own
+// (muster #763). It is the test binary re-exec'd as "__descendant"; pidfile is
+// where that process writes the grandchild's pid. It stands in for a tool server
+// the engine started that ignores its closed input and hides its environment, so
+// nothing but the parent link names it at a stop.
+func descendantStray(pidfile string) *exec.Cmd {
+	exe, _ := os.Executable()
+	cmd := exec.Command(exe, "__descendant", pidfile)
+	// An empty, non-nil environment: the child inherits nothing, so the
+	// environment fact cannot match it.
+	cmd.Env = []string{}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	return cmd
+}
+
+// runDescendantStray is what the re-exec'd test binary runs for "__descendant"
+// (muster #763): it starts a grandchild ("__stray") with no environment and in a
+// session of its own, writes the grandchild's pid to pidfile, and then lingers
+// until it is killed. Neither process is reachable by a process-group stop or by
+// the environment sweep; the stop finds them by the parent link alone.
+func runDescendantStray(pidfile string) {
+	exe, err := os.Executable()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "descendant:", err)
+		os.Exit(1)
+	}
+	grand := exec.Command(exe, "__stray")
+	grand.Env = []string{}
+	grand.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if err := grand.Start(); err != nil {
+		fmt.Fprintln(os.Stderr, "descendant:", err)
+		os.Exit(1)
+	}
+	if err := os.WriteFile(pidfile, []byte(strconv.Itoa(grand.Process.Pid)), 0o600); err != nil {
+		fmt.Fprintln(os.Stderr, "descendant:", err)
+	}
+	go func() { _ = grand.Wait() }()
+	time.Sleep(10 * time.Minute)
+	os.Exit(0)
 }
 
 // detachedCommand is a tool command string that starts a program in a session of

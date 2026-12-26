@@ -46,6 +46,11 @@ const (
 	strayByExecutable  strayBy = "executable"
 	strayByProfile     strayBy = "profile"
 	strayByEnvironment strayBy = "environment"
+	// strayByDescendant names a process found by its parent, not by its directory
+	// (muster #763): a tool server that ignores its closed input and whose
+	// environment the sweep cannot read is still a child of the engine that
+	// started it, and the parent link is what names it at a stop.
+	strayByDescendant strayBy = "descendant"
 )
 
 // strayProc is one process, in any process group, that belongs to a scoped
@@ -55,6 +60,80 @@ type strayProc struct {
 	// dir is the scoped directory's name (muster-opencode-<digits>), never its path.
 	dir string
 	by  strayBy
+}
+
+// procEntry is one process in a snapshot of the process table, holding only what
+// the descendant walk needs (muster #763). It carries no command line and no
+// environment: unlike the stray rule, this rule is by parent alone, so nothing
+// that could hold a credential is read.
+type procEntry struct {
+	pid, ppid, uid int
+	// start is the process's start time as its platform shows it, compared as
+	// text: Linux /proc's starttime (clock ticks since boot), macOS ps's lstart
+	// (one-second grain). Two readings differ when the pid has been reused, so a
+	// signal is sent only when the recorded text still matches.
+	start string
+	// zombie is a process that has exited but not been reaped. It answers a
+	// signal without being a running process, so it counts as gone.
+	zombie bool
+}
+
+// descendantsOf returns every process in table that descends from one of roots.
+// The walk follows parent ids, never process groups: a process that shares a
+// group with a descendant but whose parent chain does not reach a root is not
+// one (the rule stopStrays already follows). Roots themselves are not returned.
+//
+// A process is only reached when every step from a root to it is an entry of the
+// same uid that is neither a zombie nor in skip; a parent that is absent,
+// another user's, a zombie, or in skip ends the branch there. A zombie is never
+// walked through because a process that has exited has had its children
+// re-parented away. The answer is sorted by pid, so a caller's log and merge are
+// stable.
+func descendantsOf(table map[int]procEntry, uid int, skip map[int]bool, roots ...int) []procEntry {
+	if len(table) == 0 || len(roots) == 0 {
+		return nil
+	}
+	root := map[int]bool{}
+	for _, r := range roots {
+		if r > 1 {
+			root[r] = true
+		}
+	}
+	var out []procEntry
+	for pid, e := range table {
+		if pid <= 1 || root[pid] || skip[pid] || e.uid != uid || e.zombie {
+			continue
+		}
+		seen := map[int]bool{pid: true}
+		for cur := e.ppid; cur > 1; {
+			if root[cur] {
+				out = append(out, e)
+				break
+			}
+			p, ok := table[cur]
+			if !ok || p.uid != uid || p.zombie || skip[cur] || seen[cur] {
+				break
+			}
+			seen[cur] = true
+			cur = p.ppid
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].pid < out[j].pid })
+	return out
+}
+
+// listedProc is one descendant of an engine, recorded before the engine is
+// stopped (muster #763): the process, its start time as the platform showed it,
+// and the scoped directory the engine owns, so a stop can report it like any
+// other process the session started. Platform-independent, so the stop path
+// compiles everywhere; only unix fills it in.
+type listedProc struct {
+	pid int
+	// start is the process's start time as read when it was listed; a later read
+	// that differs names a different process on the same pid.
+	start string
+	// dir is the scoped directory's name (muster-opencode-<digits>), never its path.
+	dir string
 }
 
 // strayMatcher decides, for one command line (followed by the environment where it
@@ -119,6 +198,57 @@ func stopStraysIn(dir string) (stopped, left []strayProc) {
 	}
 	stopped, left, _ = stopStrays(filepath.Dir(dir), name)
 	return stopped, left
+}
+
+// mergeStrays combines two lists of the same kind, one entry per pid. An entry
+// in extra replaces an entry for the same pid in base: the later source (the
+// descendant walk, muster #763) names the directory it recorded the process
+// under. The answer is sorted by pid and nil when there is nothing to report, so
+// two stops that found nothing read the same.
+func mergeStrays(base, extra []strayProc) []strayProc {
+	if len(base) == 0 && len(extra) == 0 {
+		return nil
+	}
+	byPid := make(map[int]strayProc, len(base)+len(extra))
+	for _, p := range base {
+		byPid[p.pid] = p
+	}
+	for _, p := range extra {
+		byPid[p.pid] = p
+	}
+	out := make([]strayProc, 0, len(byPid))
+	for _, p := range byPid {
+		out = append(out, p)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].pid < out[j].pid })
+	return out
+}
+
+// pidsSet maps every pid in procs to true, or nil for an empty list.
+func pidsSet(procs []strayProc) map[int]bool {
+	if len(procs) == 0 {
+		return nil
+	}
+	m := make(map[int]bool, len(procs))
+	for _, p := range procs {
+		m[p.pid] = true
+	}
+	return m
+}
+
+// withoutPidsSet drops every process whose pid is in gone. A pid a stop already
+// reported as stopped is never also reported as left (muster #763).
+func withoutPidsSet(procs []strayProc, gone map[int]bool) []strayProc {
+	if len(gone) == 0 {
+		return procs
+	}
+	var out []strayProc
+	for _, p := range procs {
+		if !gone[p.pid] {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 // sweepOrphanStrays stops, before anything is resumed, every process that belongs
