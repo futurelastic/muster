@@ -18,6 +18,7 @@ import (
 
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/driver"
+	"github.com/futurelastic/muster/internal/pluginloader"
 	"github.com/futurelastic/muster/internal/privfs"
 	"github.com/futurelastic/muster/internal/sandbox"
 )
@@ -293,15 +294,12 @@ type pluginCheck struct {
 	needsGuard bool
 }
 
-// guardHook is the runtime's hook that runs before every tool call and can deny
-// it. A plugin without it checks nothing, whatever else it does (muster #656).
-const guardHook = "tool.execute.before"
-
-// What a loader writes after the nonce: whether the plugin's hooks include
-// guardHook. Both are spelled out, so a receipt read short is neither.
+// The receipt of a plugin and the loader that writes it are shared with the
+// driver over the Agent Client Protocol (internal/pluginloader, muster #892).
 const (
-	receiptGuard   = " guard"
-	receiptNoGuard = " no-guard"
+	guardHook      = pluginloader.Hook
+	receiptGuard   = pluginloader.Guard
+	receiptNoGuard = pluginloader.NoGuard
 )
 
 func pluginNumber(i int) string { return fmt.Sprintf("%02d", i+1) }
@@ -490,26 +488,8 @@ func jsString(s string) string {
 	return string(b)
 }
 
-// pluginLoader is the module the runtime is given in the plugin's place. It
-// exports one function only: the runtime calls every function a module exports.
-func pluginLoader(module, receipt, nonce string) string {
-	return "// Written by the service for this start (muster #631).\n" +
-		"import * as plugin from " + jsString(module) + ";\n" +
-		"import { writeFileSync } from \"node:fs\";\n" +
-		"\n" +
-		"export default async function (input, options) {\n" +
-		"  const found = [...new Set(Object.values(plugin).filter((v) => typeof v === \"function\"))];\n" +
-		"  if (found.length !== 1 || typeof plugin.default?.server === \"function\")\n" +
-		"    throw new Error(\"muster: the plugin file must export exactly one function\");\n" +
-		"  const hooks = await found[0](input, options);\n" +
-		"  if (hooks === null || typeof hooks !== \"object\")\n" +
-		"    throw new Error(\"muster: the plugin function returned no hooks\");\n" +
-		"  const guard = typeof hooks[" + jsString(guardHook) + "] === \"function\";\n" +
-		"  writeFileSync(" + jsString(receipt) + ", " + jsString(nonce) + " + (guard ? " + jsString(receiptGuard) +
-		" : " + jsString(receiptNoGuard) + "), { mode: 0o600 });\n" +
-		"  return hooks;\n" +
-		"}\n"
-}
+// pluginLoader is the module the runtime is given in the plugin's place.
+var pluginLoader = pluginloader.Source
 
 // checkPlugins asks the started server for the session's agents, which makes the
 // runtime load the session's configuration and its plugins, and then requires
@@ -703,24 +683,7 @@ func (d *Driver) checkPlugins2(ctx context.Context, srv *server, c *pluginCheck)
 
 // readReceipt reports whether path holds this start's receipt, and whether the
 // plugin that wrote it has guardHook.
-func readReceipt(path, nonce string) (loaded, guard bool) {
-	f, err := os.Open(path)
-	if err != nil {
-		return false, false
-	}
-	defer f.Close()
-	got, err := io.ReadAll(io.LimitReader(f, int64(len(nonce)+len(receiptNoGuard))+1))
-	if err != nil {
-		return false, false
-	}
-	switch string(got) {
-	case nonce + receiptGuard:
-		return true, true
-	case nonce + receiptNoGuard:
-		return true, false
-	}
-	return false, false
-}
+var readReceipt = pluginloader.Read
 
 // addNamedPluginHint tells the reader of a readiness timeout that this start also
 // had the runtime fetching what the named plugins are built against. A 2.x plugin

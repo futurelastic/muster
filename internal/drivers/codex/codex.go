@@ -86,8 +86,8 @@ type Driver struct {
 	sessionEnv []sessionenv.Entry
 	slice      *sessionslice.Launcher
 	host       func() (*fleet.SandboxSupport, string)
-	creates    createLog
-	watchers   watchers
+	creates    driver.CreateLog
+	watchers   driver.Fanout
 
 	// ctx ends when the service stops; wg counts what still runs for it: a sign-in, a
 	// create, a close, and the watch of each session.
