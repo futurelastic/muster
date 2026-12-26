@@ -52,7 +52,8 @@ plugins; a named plugin is there or the session is not).
      the inline one;
    - is not answered until the runtime shows it. Every agent it lists has to fold
      each of the denied tools to `deny`, matched as the runtime matches an action,
-     and every configuration document has to leave automations off. Every agent,
+     and the configuration it reports has to have automations off (read as the
+     runtime reads it: the last document that sets it wins). Every agent,
      not the session's own: a subagent runs as any listed agent, and an agent's
      own rules come after the top-level ones;
    - learns that a named plugin registered `execute.before` from a receipt: the
