@@ -54,6 +54,100 @@ func textsOf(p fleet.TurnsPage) []string {
 	return out
 }
 
+// assistantID is an assistant text line carrying its own uuid (muster #851).
+func assistantID(t *testing.T, i int, id string, blocks ...map[string]any) string {
+	t.Helper()
+	return withID(t, assistant(t, i, blocks...), id)
+}
+
+// One uuid is one turn (muster #851): a repeated assistant row reads as one
+// turn, in the place of the first copy with the content of the last; rows
+// without a uuid and equal texts under two ids stay as they are.
+func TestReadTurns_OneUUIDIsOneTurn(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		lines []string
+		want  []string
+	}{
+		{"a row written twice",
+			[]string{assistantID(t, 1, "a1", textBlock("reply one")), assistantID(t, 1, "a1", textBlock("reply one"))},
+			[]string{"reply one"}},
+		{"last copy's content at the first copy's place",
+			[]string{
+				assistantID(t, 1, "a1", textBlock("first")),
+				assistantID(t, 2, "a2", textBlock("middle")),
+				assistantID(t, 3, "a1", textBlock("last")),
+			},
+			[]string{"last", "middle"}},
+		{"equal texts under two ids",
+			[]string{assistantID(t, 1, "a1", textBlock("same")), assistantID(t, 2, "a2", textBlock("same"))},
+			[]string{"same", "same"}},
+		{"rows without a uuid",
+			[]string{assistant(t, 1, textBlock("plain")), assistant(t, 2, textBlock("plain"))},
+			[]string{"plain", "plain"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			page, err := readTurns(writeTurnsRecord(t, tc.lines...), "", 10)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := textsOf(page)
+			if strings.Join(got, "|") != strings.Join(tc.want, "|") {
+				t.Fatalf("turns = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// A since read that starts between the two copies of an assistant row does not
+// serve the turn again (muster #851), including through the index when the first
+// copy lies beyond the plain look-back.
+func TestReadTurns_RepeatedRowAfterTheCursorIsNotServedAgain(t *testing.T) {
+	line := assistantID(t, 1, "a1", textBlock("reply one"))
+	for _, tc := range []struct {
+		name string
+		ix   bool
+		pad  bool
+	}{
+		{"plain", false, false},
+		{"indexed, first copy beyond the plain look-back", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var ix *recIndexStore
+			if tc.ix {
+				ix = newIndexStore(t)
+			}
+			lines := []string{line}
+			if tc.pad {
+				lines = append(lines, padBeyondLookback(t))
+			}
+			p := writeTurnsRecord(t, lines...)
+			read := func(since string) fleet.TurnsPage {
+				t.Helper()
+				page, err := readTurnsIdx(p, since, 10, "conv-1", ix)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return page
+			}
+			first := read("")
+			if got := textsOf(first); strings.Join(got, "|") != "reply one" {
+				t.Fatalf("first page = %q", got)
+			}
+			appendLines(t, p, line)
+			repeat := read(first.Next)
+			if got := textsOf(repeat); len(got) != 0 {
+				t.Fatalf("a poll after a repeat sent %q, want nothing", got)
+			}
+			appendLines(t, p, line, assistantID(t, 2, "a2", textBlock("reply two")))
+			next := read(repeat.Next)
+			if got := textsOf(next); strings.Join(got, "|") != "reply two" {
+				t.Fatalf("after the repeats = %q, want [reply two]", got)
+			}
+		})
+	}
+}
+
 // The ruling's own test: a record holding all three kinds — agent text, tool
 // output, inbound message text — returns the first and none of the others.
 func TestReadTurns_ReturnsAssistantTextOnly(t *testing.T) {
