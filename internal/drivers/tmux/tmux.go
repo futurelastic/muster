@@ -2973,6 +2973,7 @@ func (d *Driver) finishListing(ctx context.Context, filter driver.ListFilter, wa
 		// Pins, labelled as a request.
 		observedAgent := agents[r.session]
 		s.Agent = fleet.AgentId(observedAgent)
+		s.Account, _ = d.runningAccount(r.account, rowCredential(r)) // muster #795
 		// #84/#85/#86: this session's own create record, if one is still on
 		// file — see createrecord.go. Absent means either nothing was
 		// requested that this record would carry, or the record already
@@ -6297,11 +6298,26 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	if err := sessioncred.CheckCallerEnv(spec.Env); err != nil {
 		return fleet.Session{}, fmt.Errorf("create: %w", err)
 	}
-	mergedEnv, err := d.provisionSessionEnv(spec, name)
+	// muster #795: which account the session is bound to, decided before any
+	// side effect so a create that cannot have it starts nothing.
+	bound, err := d.bindAccount(spec)
+	if err != nil {
+		return fleet.Session{}, err
+	}
+	mergedEnv, err := d.provisionSessionEnv(spec, name, bound.id != "")
 	if err != nil {
 		return fleet.Session{}, err
 	}
 	spec.Env = mergedEnv
+	if bound.folder != "" {
+		// A copy: spec.Env may be the caller's own map.
+		env := maps.Clone(spec.Env)
+		if env == nil {
+			env = map[string]string{}
+		}
+		env[configDirVar] = bound.folder
+		spec.Env = env
+	}
 	if err := validateEnv(spec.Env); err != nil {
 		return fleet.Session{}, fmt.Errorf("create: %w", err)
 	}
@@ -6618,6 +6634,13 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 		}()
 	}
 
+	// muster #795: a bound session's agent is started through env, which takes
+	// out what the shell's startup files or this service's own environment would
+	// otherwise hand it to run on. Outside the sandbox, inside the login shell.
+	if bound.id != "" {
+		argv = append(d.accountCommand(bound), argv...)
+	}
+
 	// Wrap the agent in a login+interactive shell so it inherits the same
 	// environment a launcher-created session does, and stage a record of what
 	// it actually ended up with. See environment.go for why interactive is not
@@ -6712,6 +6735,8 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	}
 	if account != "" {
 		attempt.Account = filepath.Base(account)
+	} else if bound.id == primaryAccountID {
+		attempt.Account = primaryAccountID
 	}
 	// Intent first, immediately before the call: a pending record means
 	// new-session may have been asked. A crash from here on leaves one, which
@@ -6845,7 +6870,8 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	if attempt.PromptCarried {
 		deliveredBy = req.DeliveryID
 	}
-	if err := d.idem.complete(key, ref, deliveredBy); err != nil {
+	accountID, accountDigest := d.runningAccount(attempt.Account, attempt.Credential)
+	if err := d.idem.complete(key, ref, deliveredBy, accountID, accountDigest); err != nil {
 		if attempt.PromptCarried {
 			// Nothing will type it now: the delivery below is never started.
 			d.notePromptDelivered(name, req.DeliveryID, fleet.OutcomeRefused, adoptedPromptEvidence)
@@ -6876,6 +6902,7 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	// and shared with the idempotent-replay answers through replayOf.
 	return fleet.Session{
 		SessionRef: ref, Cwd: spec.Cwd,
+		Account: accountID, AccountDigest: accountDigest,
 		Pins: pins, RuntimeSurface: surface, PromptDelivery: prompt,
 		Conversation:      conversationCapturedRef(spec.ConversationId),
 		IdentityAssertion: d.identityAssertionForCreate(name),

@@ -768,6 +768,9 @@ type peerHealthBody struct {
 	// SupportsNextTurn is absent on a peer that predates a send's `turn`
 	// (muster #749).
 	SupportsNextTurn *bool `json:"supportsNextTurn"`
+	// SupportsAccount is absent on a peer that predates the `account` create
+	// field (muster #795). Not cached: see requireAccount.
+	SupportsAccount *bool `json:"supportsAccount"`
 }
 
 // learnHealthLocked stores everything a health answer says that this driver
@@ -1041,6 +1044,29 @@ func (d *Driver) requireNextTurn(ctx context.Context, req fleet.Request) error {
 			Kind: fleet.ErrorUnsupported,
 			Message: fmt.Sprintf("peer %s does not carry turn \"next\" (older build); the message was not sent, "+
 				"because it could only be delivered there as an ordinary send that starts a turn", d.machine),
+			Machine: d.machine,
+		}
+	}
+	return nil
+}
+
+// requireAccount refuses relaying a create that names an account to a peer that
+// would drop the field and start the session on another one (muster #795). The
+// peer is asked each time: a yes from a build it has since been moved off is not
+// enough to start a session on.
+func (d *Driver) requireAccount(ctx context.Context, req fleet.Request) error {
+	h, err := d.peerHealth(ctx, req)
+	if err != nil {
+		return fmt.Errorf("remote: could not confirm %s carries \"account\", so no session was started on it: %w", d.machine, err)
+	}
+	d.mu.Lock()
+	d.learnHealthLocked(h)
+	d.mu.Unlock()
+	if h.SupportsAccount == nil || !*h.SupportsAccount {
+		return &fleet.Error{
+			Kind: fleet.ErrorUnsupported,
+			Message: fmt.Sprintf("peer %s does not carry \"account\" (older build); no session was started, because it "+
+				"could only be started there on another account", d.machine),
 			Machine: d.machine,
 		}
 	}
@@ -2037,6 +2063,11 @@ type createBody struct {
 	// to whatever tooling on THAT machine groups sessions by type.
 	Marker string `json:"marker,omitempty"`
 
+	// Account travels with the create (muster #795). Create refuses a peer that
+	// has not confirmed it carries the field — see requireAccount — because an
+	// older peer would drop it and start the session on another account.
+	Account string `json:"account,omitempty"`
+
 	// RemoteControl must stay a *bool, forwarded as the caller's pointer, not
 	// copied through a plain bool. fleet.SessionSpec.RemoteControl is a
 	// tri-state on purpose: nil ("give me whatever a first-class session
@@ -2093,6 +2124,12 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 		IsolateConfiguration: spec.IsolateConfiguration,
 		Sandbox:              spec.Sandbox,
 		StatusLinePlanLimits: spec.StatusLinePlanLimits,
+		Account:              spec.Account,
+	}
+	if spec.Account != "" {
+		if err := d.requireAccount(ctx, req); err != nil {
+			return fleet.Session{}, err
+		}
 	}
 	if len(spec.Labels) > 0 {
 		if err := d.requireLabels(ctx, req); err != nil {

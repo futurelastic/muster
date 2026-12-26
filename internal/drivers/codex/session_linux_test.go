@@ -385,6 +385,7 @@ func TestCreate_RefusedAndNothingIsLeft(t *testing.T) {
 		"a sandbox this host cannot enforce": {set: func(_ *rig, c *Config) {
 			c.host = func() (*fleet.SandboxSupport, string) { return nil, "the kernel has no Landlock" }
 		}, kind: unsupported, say: "the kernel has no Landlock"},
+		"an account":       {spec: func(_ *rig, s *fleet.SessionSpec) { s.Account = "work" }, kind: unsupported, say: `"account"`},
 		"a closed network": {spec: func(_ *rig, s *fleet.SessionSpec) { s.Sandbox.Network = fleet.SandboxNetworkClosed }, kind: unsupported, say: "open"},
 		"no guard configured": {set: func(_ *rig, c *Config) { c.Guard = Guard{} }, kind: unsupported,
 			reason: fleet.ReasonRuntimeUnavailable, say: "no guard is configured"},

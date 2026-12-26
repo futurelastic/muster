@@ -353,6 +353,7 @@ func TestCreate_RefusedAndNothingIsLeft(t *testing.T) {
 		"a sandbox": spec(fleet.ErrorUnsupported, "#896", func(_ *rig, s *fleet.SessionSpec) {
 			s.Sandbox = &fleet.SandboxSpec{}
 		}),
+		"an account":   spec(fleet.ErrorUnsupported, `"account"`, func(_ *rig, s *fleet.SessionSpec) { s.Account = "work" }),
 		"a resume":     spec(fleet.ErrorUnsupported, `"resume"`, func(_ *rig, s *fleet.SessionSpec) { s.Resume = "ses_x" }),
 		"an agent":     spec(fleet.ErrorUnsupported, `"agent"`, func(_ *rig, s *fleet.SessionSpec) { s.Agent = "writer" }),
 		"an effort":    spec(fleet.ErrorUnsupported, `"effort"`, func(_ *rig, s *fleet.SessionSpec) { s.Effort = "high" }),

@@ -132,6 +132,10 @@ unless a case documents one. Among them:
   `unsupported` is a runtime that cannot enforce the required profile, the `invalid` a
   create whose own `sandbox` (or confining `posture`) grants more than the profile does.
   `retryable: false`; `message` names the grant and what would be accepted. See §3.2.
+- `account-unknown` on an `invalid`, and `default-account-gone` and `account-bound` on a
+  `conflict` (muster #795) — a `create` naming an account the machine does not hold, naming none
+  while the chosen default is no longer held, or resuming a conversation on another account than
+  its own. All `retryable: false`, and nothing is started. See §3.3.
 - `no-free-seat` and `sign-in-required` on a `conflict` (muster #911) — a `create`
   on a runtime where each open session needs a sign-in of its own (a seat): the
   first (`retryable: true`) when every seat of the default account is in use,
@@ -192,6 +196,7 @@ GET /v1/health
         "supportsLaunchSettings": true,
         "supportsStatusLinePlanLimits": true,
         "supportsNextTurn": true,
+        "supportsAccount": true,
         "launchSettingsOutsideBypass": ["crossSessionInbound"],
         "drivers": [ { "machine": "...", "runtime": "...",
                        "status": "available",
@@ -1370,11 +1375,10 @@ AccountDefault {
   whole request fails (`unreachable`); it never answers with counts of zero.
 - **At most one account is the default.** A client does not assume that one is, or that the
   machine's own sign-in (`_primary`) is listed: removing accounts (muster #796) may leave a
-  machine with neither. The terminal runtime today marks the machine's own sign-in until another
-  is named, and again when the named one is no longer held. Naming the default writes one record
-  and touches no running session. **A create does not read it yet**:
-  starting a session on a named or default account, and keeping it there, is muster #795. Until
-  then a create starts where it did before.
+  machine with neither. The terminal runtime marks the machine's own sign-in until another is
+  named, and marks none when the named one is no longer held. Naming the default writes one record
+  and touches no running session. **A create that names no account starts on it** (§3.3,
+  muster #795), and is refused when it is no longer held.
 - **A runtime with one sign-in** lists it, built from its `credentials` rows: the subscription
   sign-in only (a key is not an account), `default` when it is the only one, no `sessions`.
   Naming its default answers `501 unsupported`. A runtime that reports no `credentials` at all
@@ -1703,7 +1707,8 @@ A service keeps **one record per local session that ended**, for a configured
 retention period, across restarts (muster #179). It is deliberately not a
 persisted event window: the record carries only the metadata the live record
 already carried as last seen (`machine`, `id`, `name`, `runtime`, `cwd`,
-`startedAt`, `agent` when a sighting reported one, `model`, `effort`,
+`startedAt`, `agent` when a sighting reported one, `account` when the session was bound to one
+(muster #795), `model`, `effort`,
 `modelObserved`, `openedBy` and `parent` when known (session-abstraction.md
 §2.12a), `labels` as of the last sighting, and `conversation` when it
 was known), never content, plus
@@ -2080,6 +2085,7 @@ Idempotency-Key: <caller-supplied, required>
   "posture": {"attendance": "unattended", "files": {"writePaths": ["/abs"], "readPaths": ["/abs"]},
               "network": "closed", "isolatedEnvironment": true,
               "configuration": "given"},   ← instead of the fields above (#344, #392)
+  "account": "<account id>",                                ← optional: the account the session runs on (#795, below)
   "resume": "<conversation id>", "conversationId": "<caller-chosen uuid>",
   "permissionMode": "bypass", "consents": ["folder-trust"],
   "mcpConfig": ["/abs/servers.json"],
@@ -2104,6 +2110,46 @@ Idempotency-Key: <caller-supplied, required>
 rejected with `invalid`. The rationale is §10: a timed-out federated create
 that gets retried produces two agents writing to the same working directory,
 and the caller cannot detect it afterwards.
+
+**The account a session runs on (muster #795).** `account` is an id from the runtime's account
+list (*The accounts of a runtime*, above). It chooses among accounts the machine already holds, so
+it needs `create` and no other grant. A session is bound to one account for its life, and no route
+changes it.
+
+| the create | the session |
+|---|---|
+| names an account the machine holds | runs on it |
+| names an id the machine does not hold | `400 invalid`, `reason: "account-unknown"`; nothing is started |
+| names none, and a default account was chosen | runs on the default |
+| names none, and the chosen default is no longer held | `409 conflict`, `reason: "default-account-gone"`, `retryable: false`; nothing is started |
+| names none, and no default was chosen | starts as it did before this field |
+| names none, and hands the session a token or a configuration folder of its own (`env`, `settings.env`, `settings.apiKeyHelper`) | runs on what it was handed; no default is applied |
+| names one, and also hands it a token or another configuration folder | `400 invalid`; nothing is started |
+
+- **The session runs on that account and nothing else.** When it names an account, or starts on a
+  chosen default, no `sessionEnv` entry that names a token or the configuration folder reaches it,
+  a `required` one included, and the same variables are removed from what the login shell or the
+  service's own environment would hand the agent. The machine's shared settings are not: an `env`
+  token or an `apiKeyHelper` written there applies to every account, and no create can undo it.
+- **The answer says it.** `account` is on the `201`, on the session in every listing, and on its
+  closed record. It is absent when the session is bound to none the service can name: it was handed
+  a token, was started outside this service, or runs on the machine's own sign-in without having
+  been put there. An absent `account` never means the default.
+- **A resume keeps it.** A create that resumes a conversation and names no account runs on the
+  account the conversation's session ran on, and reports it in `carried.account`. One that names
+  another is refused `409 conflict`, `reason: "account-bound"`. A conversation that ran on none
+  stays on none: a default chosen since does not move it. What a conversation ran on is kept for as
+  long as closed records are.
+- **A relaunch keeps it** (§4), and checks before it closes anything that the account is still held.
+- **An account at its usage limit is not skipped.** The create starts the session on it and the
+  `201` carries `state.quota`, with `resetsAt` when the runtime gave one. It is never started on
+  another account. An account that needs a new sign-in is not skipped either.
+- **Only the terminal runtime binds a session to a named account.** Every other runtime answers a
+  create that names one `501 unsupported`.
+- **One audit line per bind**, with who asked, the session and the account's digest.
+- **Across a relay**, a create that names an account is sent only to a peer whose health says
+  `supportsAccount`; otherwise it is refused `501 unsupported` before the peer sees it. A create
+  that names none is relayed as before, and the peer applies its own default.
 
 **A create that got no answer keeps its key (terminal runtime, muster #757).**
 When the call that starts the session ends without an answer (the deadline, a

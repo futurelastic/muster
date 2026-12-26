@@ -1023,8 +1023,15 @@ if a session needs one of those.
 **Listing the accounts.** `GET /v1/runtimes/{runtime}/accounts` lists the default sign-in and one
 account per folder, with its state and the sessions on it, and
 `PUT /v1/runtimes/{runtime}/accounts/default` names the default one
-([api-http.md](spec/api-http.md#the-accounts-of-a-runtime)). A create does not read the default yet
-(muster #795): a session still starts on a folder only when `CLAUDE_CONFIG_DIR` names it.
+([api-http.md](spec/api-http.md#the-accounts-of-a-runtime)).
+
+**Which account a session runs on** (muster #795). A create names one with `account`, by its id in
+that list; one that names none starts on the default account, once a default has been chosen. The
+session keeps its account through a resume and a relaunch. Such a session gets no `sessionEnv` entry
+that names a token or `CLAUDE_CONFIG_DIR`, a `required` one included, and those variables are removed
+from what its login shell would hand it. What the shared `settings.json` sets applies to every
+account, so keep tokens and `apiKeyHelper` out of it on a machine with several accounts
+([client-guide.md](client-guide.md#creating-a-session)).
 
 **Where the sign-in is kept.** On Linux the agent CLI writes it to `.credentials.json` (mode 0600)
 inside the configuration folder.

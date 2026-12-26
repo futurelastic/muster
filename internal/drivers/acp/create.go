@@ -117,6 +117,7 @@ func (d *Driver) admit(ctx context.Context, spec fleet.SessionSpec) (admission, 
 		field string
 		set   bool
 	}{
+		{"account", spec.Account != ""},
 		{"agent", spec.Agent != ""}, {"agentSpec", spec.AgentSpec != nil}, {"resume", spec.Resume != ""},
 		{"conversationId", spec.ConversationId != ""}, {"mcpConfig", len(spec.McpConfig) > 0}, {"settings", len(spec.Settings) > 0},
 		{"isolateConfiguration", spec.IsolateConfiguration}, {"contextRef", spec.ContextRef != ""}, {"effort", spec.Effort != ""},

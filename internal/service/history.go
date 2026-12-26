@@ -87,16 +87,19 @@ const DefaultClosedRetention = 14 * 24 * time.Hour
 const seenFlushInterval = 5 * time.Minute
 
 type seenRecord struct {
-	Runtime       fleet.RuntimeId        `json:"runtime,omitempty"`
-	ID            string                 `json:"id"`
-	Name          string                 `json:"name,omitempty"`
-	PreviousNames []string               `json:"previousNames,omitempty"`
-	Cwd           fleet.AbsolutePath     `json:"cwd,omitempty"`
-	Agent         fleet.AgentId          `json:"agent,omitempty"`
-	Labels        map[string]string      `json:"labels,omitempty"`
-	StartedAt     *fleet.Timestamp       `json:"startedAt,omitempty"`
-	Conversation  *fleet.ConversationRef `json:"conversation,omitempty"`
-	LastSeen      time.Time              `json:"lastSeen"`
+	Runtime       fleet.RuntimeId    `json:"runtime,omitempty"`
+	ID            string             `json:"id"`
+	Name          string             `json:"name,omitempty"`
+	PreviousNames []string           `json:"previousNames,omitempty"`
+	Cwd           fleet.AbsolutePath `json:"cwd,omitempty"`
+	Agent         fleet.AgentId      `json:"agent,omitempty"`
+	// Account is the account a listing or the create named for this run (muster
+	// #795).
+	Account      string                 `json:"account,omitempty"`
+	Labels       map[string]string      `json:"labels,omitempty"`
+	StartedAt    *fleet.Timestamp       `json:"startedAt,omitempty"`
+	Conversation *fleet.ConversationRef `json:"conversation,omitempty"`
+	LastSeen     time.Time              `json:"lastSeen"`
 
 	// ObsMode is the permission mode this session last reported
 	// (state.permissionMode), kept only when the driver actually read one.
@@ -153,6 +156,9 @@ type launchFacts struct {
 	// Conversation is the conversation the create named (resume or
 	// conversationId), known before the session's own record shows up.
 	Conversation string `json:"conversation,omitempty"`
+	// Account is the account the session was bound to (muster #795), as the
+	// driver answered it, for a resume and a relaunch to start on the same one.
+	Account string `json:"account,omitempty"`
 	// Recipe is how the create launched the session (muster #713): the caller's
 	// environment by name, the model and effort, the sandbox the create asked
 	// for, and the rest of what a relaunch needs to start it the same way. A
@@ -180,8 +186,11 @@ type launchRecord struct {
 	SendAuth bool            `json:"sendAuth,omitempty"`
 	// IsolateConfiguration is launchFacts.IsolateConfiguration, kept for the
 	// next resume (muster #392).
-	IsolateConfiguration bool      `json:"isolateConfiguration,omitempty"`
-	At                   time.Time `json:"at"`
+	IsolateConfiguration bool `json:"isolateConfiguration,omitempty"`
+	// Account is the account the conversation's last session ran on (muster
+	// #795), empty when it was bound to none.
+	Account string    `json:"account,omitempty"`
+	At      time.Time `json:"at"`
 }
 
 type historyDoc struct {
@@ -488,7 +497,7 @@ func (h *historyStore) sightLocked(rt fleet.RuntimeId, s fleet.Session, at time.
 	mode := observedMode(s)
 	r, had := h.seen[k]
 	if !had {
-		r = &seenRecord{Runtime: rt, ID: s.ID, Name: s.Name, Cwd: s.Cwd, Agent: s.Agent,
+		r = &seenRecord{Runtime: rt, ID: s.ID, Name: s.Name, Cwd: s.Cwd, Agent: s.Agent, Account: s.Account,
 			Labels: fleet.CopyLabels(s.Labels), StartedAt: s.StartedAt, Conversation: conv, LastSeen: at, ObsMode: mode,
 			ObservedModel: s.ModelObserved, FirstSeen: at}
 		h.seen[k] = r
@@ -530,6 +539,9 @@ func (h *historyStore) sightLocked(rt fleet.RuntimeId, s fleet.Session, at time.
 	if s.Agent != "" && s.Agent != r.Agent {
 		r.Agent, changed = s.Agent, true
 	}
+	if s.Account != "" && s.Account != r.Account {
+		r.Account, changed = s.Account, true
+	}
 	// muster #613: a sighting carries the labels as of that listing. A nil
 	// means the caller read none this time (a driver-only test, a path that
 	// never learned them) and must not erase what an earlier sighting kept;
@@ -556,7 +568,7 @@ func (h *historyStore) sightLocked(rt fleet.RuntimeId, s fleet.Session, at time.
 // it. Name, directory, agent, labels and conversation are replaced by the next
 // sighting instead. The name history belongs to the run, so it goes too.
 func (r *seenRecord) startRun(at time.Time) {
-	r.Launch, r.ObsMode = nil, ""
+	r.Launch, r.ObsMode, r.Account = nil, "", ""
 	r.SetModel, r.SetEffort, r.ObservedModel = "", "", ""
 	r.PendingModel, r.PendingEffort = nil, nil
 	r.SetModelAt, r.SetEffortAt = time.Time{}, time.Time{}
@@ -662,16 +674,21 @@ func (h *historyStore) syncLaunchLocked(r *seenRecord, at time.Time) bool {
 	if prev != nil {
 		next.Mode, next.Settings, next.SendAuth = prev.Mode, prev.Settings, prev.SendAuth
 		next.IsolateConfiguration = prev.IsolateConfiguration
+		next.Account = prev.Account
 	}
 	if r.Launch != nil {
+		next.Account = r.Launch.Account
 		next.Mode, next.Settings, next.SendAuth = r.Launch.Mode, r.Launch.Settings, r.Launch.SendAuth
 		next.IsolateConfiguration = r.Launch.IsolateConfiguration
 	}
 	if r.ObsMode != "" {
 		next.Mode = r.ObsMode
 	}
+	if r.Account != "" {
+		next.Account = r.Account
+	}
 	if prev != nil && prev.Mode == next.Mode && prev.SendAuth == next.SendAuth &&
-		prev.IsolateConfiguration == next.IsolateConfiguration &&
+		prev.IsolateConfiguration == next.IsolateConfiguration && prev.Account == next.Account &&
 		string(prev.Settings) == string(next.Settings) {
 		// Nothing a resume would read has changed, so this is not a reason to
 		// write — but the conversation is still being seen, and its record must
@@ -770,6 +787,7 @@ func (h *historyStore) appendClosedLocked(r *seenRecord, closedAt time.Time, by 
 		Runtime:       r.Runtime,
 		Cwd:           r.Cwd,
 		Agent:         r.Agent,
+		Account:       r.Account,
 		Model:         r.model(),
 		Effort:        r.effort(),
 		ModelObserved: r.ObservedModel,

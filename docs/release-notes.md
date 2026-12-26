@@ -20,6 +20,15 @@ every entry sits under the release that actually carries it.
   with its sign-in kept back until a reboot, and a sign-in that the older build had
   already kept back stays so until then as well.
 
+- **A create names the account a session runs on, and the session keeps it** (muster #795):
+  `account` on a create, on the session and on its closed record. A create that names none starts on
+  the default account once one has been chosen, and is refused `default-account-gone` when that
+  account is no longer held. Such a session gets no token and no configuration folder from
+  `sessionEnv` or from the login shell. A resume and a relaunch start on the same account.
+  Terminal runtime only; the others refuse the field. **What to do:** a default chosen with an
+  earlier build takes effect with this one, so check it in the account list
+  (`GET /v1/runtimes/{runtime}/accounts`). Update both machines before naming an account on a peer.
+
 - **The Linux sandbox opens granted paths without following links** (muster #918):
   links are resolved when the policy is built, and a path that is a link when the
   launcher opens it refuses the start, naming the path. **What to do:** nothing.
