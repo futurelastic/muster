@@ -107,8 +107,12 @@ func TestLinuxPolicyCarriesPathsAndAPostureAndNothingElse(t *testing.T) {
 	if !reflect.DeepEqual(doc.Read, []string{"/usr", "/w"}) || !reflect.DeepEqual(doc.Write, []string{"/w"}) || !reflect.DeepEqual(doc.BindTCP, []int{4100}) {
 		t.Errorf("policy = %+v", doc)
 	}
-	if !reflect.DeepEqual(doc.Devices, LinuxDevices) {
-		t.Errorf("devices = %v, want the driver-carried list", doc.Devices)
+	var devices []string
+	for _, d := range LinuxDevices {
+		devices = append(devices, ResolvePath(d))
+	}
+	if !reflect.DeepEqual(doc.Devices, devices) {
+		t.Errorf("devices = %v, want the driver-carried list, resolved", doc.Devices)
 	}
 	// The shared memory directory is the one device-looking path a session must
 	// never be handed.
@@ -116,6 +120,32 @@ func TestLinuxPolicyCarriesPathsAndAPostureAndNothingElse(t *testing.T) {
 		if strings.Contains(d, "shm") {
 			t.Errorf("devices carry %s", d)
 		}
+	}
+}
+
+func TestLinuxPolicyNamesWhatADeviceLinkLeadsTo(t *testing.T) {
+	dir := ResolvePath(t.TempDir())
+	target, link, absent := filepath.Join(dir, "target"), filepath.Join(dir, "link"), filepath.Join(dir, "absent")
+	if err := os.WriteFile(target, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("this host makes no links: %v", err)
+	}
+	was := LinuxDevices
+	LinuxDevices = []string{link, absent}
+	defer func() { LinuxDevices = was }()
+
+	text, err := (&Plan{Mechanism: MechanismLinux}).Policy()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc LinuxPolicy
+	if err := json.Unmarshal(text, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{target, absent}; !reflect.DeepEqual(doc.Devices, want) {
+		t.Errorf("devices = %v, want %v", doc.Devices, want)
 	}
 }
 

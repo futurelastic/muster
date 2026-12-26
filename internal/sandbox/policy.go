@@ -74,7 +74,9 @@ type LinuxPolicy struct {
 	Version int `json:"version"`
 	// Network is "open" or "closed".
 	Network string `json:"network"`
-	// Read are the directories (or files) readable, writable ones included.
+	// Read are the directories (or files) readable, writable ones included. Every
+	// path here and in Write and Devices is resolved: the launcher refuses one with
+	// a symbolic link in any part.
 	Read []string `json:"read"`
 	// Write are the directories (or files) readable and writable.
 	Write []string `json:"write"`
@@ -146,7 +148,9 @@ func (p *Plan) mechanism() string {
 }
 
 // Policy renders the plan as the text the mechanism's launcher reads: profile
-// text on macOS, a policy document on Linux.
+// text on macOS, a policy document on Linux. The plan's own paths are resolved
+// already, where they were checked, and are written as they are; the device list
+// is resolved here.
 func (p *Plan) Policy() ([]byte, error) {
 	if p.mechanism() != MechanismLinux {
 		s, err := p.Profile()
@@ -156,12 +160,16 @@ func (p *Plan) Policy() ([]byte, error) {
 	if network == "" {
 		network = string(fleet.SandboxNetworkOpen)
 	}
+	devices := make([]string, len(LinuxDevices))
+	for i, p := range LinuxDevices {
+		devices[i] = ResolvePath(p)
+	}
 	doc := LinuxPolicy{
 		Version: PolicyVersion,
 		Network: network,
 		Read:    nonNil(p.Read),
 		Write:   nonNil(p.Write),
-		Devices: append([]string(nil), LinuxDevices...),
+		Devices: devices,
 		OwnTTY:  true,
 		BindTCP: append([]int{}, p.BindTCP...),
 	}

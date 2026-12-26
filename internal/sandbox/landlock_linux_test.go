@@ -2,6 +2,7 @@ package sandbox
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -427,6 +428,79 @@ func TestTheLauncherRefusesBeforeItRunsAnythingAndNeverRunsUnconfined(t *testing
 	if r.exit != 127 || !strings.Contains(r.stderr, "starting") {
 		t.Errorf("a program that cannot be started: exit %d, %q", r.exit, r.stderr)
 	}
+}
+
+func TestAPolicyPathThatIsALinkRefusesTheStart(t *testing.T) {
+	requireABI(t, 3)
+	write, read, _ := threeDirs(t)
+	marker := filepath.Join(write, "ran")
+	sub := filepath.Join(read, "sub")
+	if err := os.Mkdir(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	last := filepath.Join(filepath.Dir(write), "link")
+	if err := os.Symlink(read, last); err != nil {
+		t.Fatal(err)
+	}
+	middle := filepath.Join(last, "sub")
+
+	base, err := plan(t, fleet.SandboxNetworkOpen, write).Policy()
+	if err != nil {
+		t.Fatal(err)
+	}
+	launch := func(add func(*LinuxPolicy)) result {
+		t.Helper()
+		var doc LinuxPolicy
+		if err := json.Unmarshal(base, &doc); err != nil {
+			t.Fatal(err)
+		}
+		add(&doc)
+		text, err := json.Marshal(doc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Remove(marker)
+		return start(t, []string{self(t), LauncherArg, "--policy", string(text), "--", self(t), "__probe", "write", marker}, nil)
+	}
+
+	for where, link := range map[string]string{"the last part": last, "a part on the way": middle} {
+		for list, add := range map[string]func(*LinuxPolicy){
+			"read":    func(d *LinuxPolicy) { d.Read = append(d.Read, link) },
+			"write":   func(d *LinuxPolicy) { d.Write = append(d.Write, link) },
+			"devices": func(d *LinuxPolicy) { d.Devices = append(d.Devices, link) },
+		} {
+			r := launch(add)
+			if r.exit != LauncherRefusedStatus || !strings.Contains(r.stderr, link+":") || !strings.Contains(r.stderr, "symbolic link") {
+				t.Errorf("%s, %s is a link: exit %d, %q", list, where, r.exit, r.stderr)
+			}
+			if _, err := os.Stat(marker); err == nil {
+				t.Errorf("%s, %s is a link: the program ran", list, where)
+			}
+		}
+	}
+
+	// The control: the same folder under its own name starts.
+	if r := launch(func(d *LinuxPolicy) { d.Read = append(d.Read, sub) }); r.exit != 0 || r.out != "ok" {
+		t.Errorf("a path with no link: exit %d, %q %q", r.exit, r.out, r.stderr)
+	}
+}
+
+func TestFoldersReachedThroughLinksAreGrantedOnceResolved(t *testing.T) {
+	requireABI(t, 3)
+	write, read, outside := threeDirs(t)
+	links := t.TempDir()
+	for name, target := range map[string]string{"write": write, "read": read} {
+		if err := os.Symlink(target, filepath.Join(links, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p := plan(t, fleet.SandboxNetworkOpen, filepath.Join(links, "write"))
+	p.Read = Dedupe(append(p.Read, ResolvePath(filepath.Join(links, "read"))))
+
+	need(t, probe(t, p, "write", filepath.Join(links, "write", "new")), "ok")
+	need(t, probe(t, p, "read", filepath.Join(links, "read", "file")), "ok")
+	need(t, probe(t, p, "write", filepath.Join(links, "read", "new")), "EACCES")
+	need(t, probe(t, p, "read", filepath.Join(outside, "file")), "EACCES")
 }
 
 func TestADescriptorTheLauncherWasHandedDoesNotSurviveIntoTheProgram(t *testing.T) {

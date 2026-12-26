@@ -7,6 +7,10 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **The Linux sandbox opens granted paths without following links** (muster #918):
+  links are resolved when the policy is built, and a path that is a link when the
+  launcher opens it refuses the start, naming the path. **What to do:** nothing.
+
 - **The four usage sums can be absent** (muster #891, ADR 805 § 8): `input`,
   `output`, `cacheRead` and `cacheWrite` were always written; a runtime that knows
   only the size of the context now leaves them out of `state.usage`, `lastTurn`,
