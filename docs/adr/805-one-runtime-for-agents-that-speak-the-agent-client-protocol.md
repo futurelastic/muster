@@ -221,12 +221,15 @@ qualify, because work would run while the session reads `idle`.
 
 ## 3. The record, and a restart
 
-**A keeper process owns each agent's pipes, and its journal is the record.**
+**A keeper process owns each agent's pipes, and its journal is the record.** The keeper
+is specified in ADR
+`890-a-keeper-holds-an-agents-pipes-and-journal`; this section is the ACP driver's use
+of it. Where the two disagree, ADR 890 is the specification.
 
-The keeper is a subcommand of the service's own binary, one per session. It starts the
-agent (through the sandbox launcher where there is one), and copies lines both ways
+The keeper is a subcommand of the service's own binary, one per agent server. It starts
+the agent (through the sandbox launcher where there is one), and copies lines both ways
 between the agent and a socket the service connects to. It writes every line, in both
-directions, to the session's journal before forwarding it, and writes the agent's exit
+directions, to the agent's journal before forwarding it, and writes the agent's exit
 status at the end. It reads nothing but line boundaries, so an update of the service
 does not need a new keeper. Its socket protocol is small, versioned and frozen; a
 service that finds a version it does not speak stops that keeper and resumes the
@@ -248,32 +251,33 @@ already leave what it started running when it stops, so a keeper survives.
   joined by `messageId`, thoughts, tool calls by `toolCallId` with their last state,
   plans, usage and stop reasons. An agent that sends no token deltas yields whole
   messages, with no difference to a reader.
-- **Bounds:** per line and per session; past the session bound the oldest turns are
-  dropped and a marker says so.
+- **Bounds:** per line and per session; past the session bound the oldest records are
+  dropped and a `drop` stands for them (ADR 890 §6). The keeper cannot know where a turn
+  begins, so the **driver** skips to the next whole turn after a `drop`.
 - **Lifetime:** removed when the session is closed, after the closed-session figures are
   taken.
 
 **Reconciliation after a restart of the service**, per session record:
 
 1. The keeper is alive (process id and start time both match) and answers: attach, read
-   the journal from the start, and rebuild state. A prompt without an answer is
-   `working`; an agent request without an answer is `waiting_input`, and can still be
-   answered. The session is **adopted**.
+   the journal from the driver's own cursor — the start, where it has none — and rebuild
+   state. A prompt without an answer is `working`; an agent request without an answer is
+   `waiting_input`, and can still be answered. The session is **adopted**.
 2. No live keeper, and the agent can resume: start a new one on the same home, with the
-   guard checked again, and `session/resume` where declared, else `session/load`.
-   **Whatever arrives before a load's answer is replay and is not recorded again.** The
-   turn in flight when the process was lost is `lastTurn` interrupted, and its pending
-   permission request is gone. A caller-environment session is `unknown` until revived.
+   guard checked again, and `session/resume` where declared, else `session/load`. A
+   load's replay **is** in the journal, because the keeper cannot tell one record from
+   another; the driver, which sees the load request and its answer, does not **serve** it
+   again (muster #895). The turn in flight when the process was lost is `lastTurn`
+   interrupted, and its pending permission request is gone. A caller-environment session
+   is `unknown` until revived.
 3. No live keeper and no way to resume: `dead`, with evidence.
 
 A second process is never started on a session while the first is not confirmed gone:
-one lock per session record, held by its keeper, because the agent itself may not refuse
+one lock per agent home, held by its keeper, because the agent itself may not refuse
 (measured).
 
 Rejected: **the service holding the pipes itself.** It is the smaller build, and it ends
-every running turn at every update. It is what the first build does before the keeper
-exists, where a restart goes straight to step 2; that is a stated, temporary limit, not
-the design. Rejected: **relying on the agent to keep the record** — one of the two
+every running turn at every update. Rejected: **relying on the agent to keep the record** — one of the two
 measured restores without replay, and `load` replay carries none of the service's own
 delivery facts. Rejected: **a keeper that speaks ACP**, which would be a second driver
 to keep in step across versions.
@@ -422,7 +426,7 @@ attended session's unasked calls to nothing.
   everything it starts. The home is inside the session's directory and writable by the
   process; the guard and the journal are not writable by it. An agent's own sandbox may
   be turned on as well by its profile; `state.sandbox` reports only the service's.
-- **Exclusivity and clean-up** are the service's: one lock per session, process-group
+- **Exclusivity and clean-up** are the service's: one lock per agent home, process-group
   stops, the memory bound and the session slice as for other runtimes, and the home and
   journal removed on close.
 
@@ -487,19 +491,23 @@ give this runtime one.
 
 ## Build issues that follow
 
-Not filed. The epic's order holds: the open gaps of the opencode runtime come first.
+Filed, keeper first: #890 to #897. The epic's order holds: the open gaps of the opencode
+runtime come first.
 
-1. **The `acp` driver and the `opencode` profile:** runtime configuration and probe,
+1. **The keeper (#890):** one process per agent server, holding the pipes, journaling both
+   directions and serving the versioned socket protocol, so turns and pending requests
+   survive a restart. Specified in ADR
+   `890-a-keeper-holds-an-agents-pipes-and-journal`.
+2. **The `acp` driver and the `opencode` profile:** runtime configuration and probe,
    create with the guard check, environment and home, state, send and hold, interrupt,
-   close, list, subscribe, the journal held by the service, resume after a restart,
-   `doctor` rows, the messaging tool, and context size with the sums optional on the
-   wire. A session without a guard is never possible, so the guard is not a later step.
-2. **Permission requests** as `state.prompt` and `respond`.
-3. **The record routes** (`turns`, `record`) from the journal.
-4. **The sandbox** around ACP sessions, measured per profile.
-5. **The keeper:** turns and pending requests survive a restart.
-6. **The proof:** the new live-suite cells, the way to run the sandbox probe, and the
-   run beside the native driver. New agents wait for it.
+   close, list, subscribe, resume after a restart, `doctor` rows, the messaging tool, and
+   context size with the sums optional on the wire. A session without a guard is never
+   possible, so the guard is not a later step.
+3. **Permission requests** as `state.prompt` and `respond`.
+4. **The record routes** (`turns`, `record`) from the keeper's journal.
+5. **The sandbox** around ACP sessions, measured per profile.
+6. **The proof:** the new live-suite cells, the way to run the sandbox probe, and the run
+   beside the native driver. New agents wait for it.
 7. **The DeepSeek Harness profile** (#817).
 8. Later: summed usage, `agentSpec`, an instruction file for
    `contextRef`, a package cache, `plan`.
