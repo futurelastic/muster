@@ -1539,7 +1539,7 @@ the same fact. And anything about the *target*, which stays an argument.
 SessionPrompt {
   question?: string
   questionLines?   : string[]  // question split into the rows the screen drew it on, line breaks kept; fails to absent; not in nonce
-  questionPartial? : boolean   // question's top was cut off — above the capture, or by an unnumbered menu's row bound; fails to absent
+  questionPartial? : boolean   // the start of the question is not known — earlier rows may be missing (above the capture, or a dialog with nothing marking where it began); fails to absent
   options  : string[]      // in order, 1-based when referenced
   selected?: number        // the highlighted option
   nonce    : string        // changes when the prompt changes

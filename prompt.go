@@ -336,15 +336,17 @@ type SessionPrompt struct {
 	// the field existed. It is NOT part of Nonce.
 	QuestionLines []string `json:"questionLines,omitempty"`
 
-	// QuestionPartial reports that Question is only the tail of the dialog's
-	// question and earlier rows are missing: because its top was above the
-	// capture (muster#581), or because a shape with no rule to anchor read only
-	// as far back as its own row bound (muster#661). It is set only on shapes the
-	// driver can still read — a tool-permission dialog whose footer identifies it
-	// even with its opening rule off-screen, or an unnumbered menu bounded above
-	// by its own question-row limit — so a reader can say the question is partial
-	// and offer the raw screen. Absent means the driver did not report the
-	// question as cut off at the top; it does not promise the driver saw every row.
+	// QuestionPartial reports that the driver does not know where the question
+	// starts, so earlier rows may be missing: because its top was above the
+	// capture (muster#581), because an unnumbered menu read only as far back as
+	// its own question-row limit (muster#661), or because nothing on the screen
+	// marked where the question starts and only the last rows were kept
+	// (muster#662). It is set only on shapes the driver can still read — a
+	// tool-permission dialog whose footer identifies it even with its opening
+	// rule off-screen, or a menu whose rows and options it read whole up to its
+	// own bound — so a reader can say the question is partial and offer the raw
+	// screen. Absent means the driver did not report it; it does not promise the
+	// driver saw every row.
 	QuestionPartial bool `json:"questionPartial,omitempty"`
 
 	// Options in the order shown, 1-based when referenced by Response.Choice.
