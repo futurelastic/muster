@@ -364,6 +364,7 @@ import (
 	"github.com/futurelastic/muster/internal/drivers/tmux"
 	"github.com/futurelastic/muster/internal/grant"
 	"github.com/futurelastic/muster/internal/humanproof"
+	"github.com/futurelastic/muster/internal/keeper"
 	"github.com/futurelastic/muster/internal/sandbox"
 	"github.com/futurelastic/muster/internal/service"
 	"github.com/futurelastic/muster/internal/sessioncred"
@@ -397,6 +398,18 @@ func main() {
 	// case: it runs inside the agent's own turn and reads nothing but its spool.
 	if len(os.Args) > 1 && os.Args[1] == nextTurnHookArg {
 		os.Exit(runNextTurnHook(os.Args[2:], os.Stdin, os.Stderr))
+	}
+	// The keeper (muster #890) is this same binary, started once per agent
+	// server. `__keeper` reads its start spec from standard input and holds the
+	// agent's pipes and journal for the life of the turn; `__keeper-exec` waits
+	// for its release byte and becomes the agent program. Both run before any
+	// configuration is read, like the launchers above.
+	if len(os.Args) > 1 && os.Args[1] == keeper.KeeperArg {
+		keeper.Build = fleet.SelfBuild().Short()
+		os.Exit(keeper.KeeperMain(os.Stdin, os.Stdout))
+	}
+	if len(os.Args) > 1 && os.Args[1] == keeper.KeeperExecArg {
+		os.Exit(keeper.ExecMain())
 	}
 	// Name this executable as that launcher before any driver is built: the Linux
 	// mechanism is offered only when there is one to start a session through.

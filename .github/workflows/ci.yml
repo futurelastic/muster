@@ -250,7 +250,13 @@ jobs:
       # before it ships (#233). One file, not a hand-copied list of steps: a
       # local gate that reruns this list from memory is exactly how #230
       # reached trunk gofmt-dirty while build/vet/test all passed.
+      #
+      # MUSTER_KEEPER_INTEGRATION: the keeper's tests (#890) run real processes on
+      # a unix socket and skip where a sandbox refuses one. Here a refusal is a
+      # failure, so a green run cannot be one in which they did not run.
       - name: gate (scripts/gate.sh)
+        env:
+          MUSTER_KEEPER_INTEGRATION: "1"
         run: ./scripts/gate.sh
 
   # The platform layer on Windows (#303, #306). The Linux job above already

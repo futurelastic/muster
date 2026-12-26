@@ -26,7 +26,9 @@ outside the Go standard library.
 | Subprocess driver | `internal/drivers/opencode` | One agent server process per session, spoken to over HTTP and SSE |
 | Remote driver | `internal/drivers/remote` | One per peer: every operation becomes a call to the peer's public API |
 | Stub driver | `internal/drivers/stub` | Answers "unsupported" to everything; for tests of routing and error mapping |
+| Agent pipe-holder | `internal/keeper` | One process per agent server: starts the agent held, holds its pipes, journals both directions, and serves the versioned socket protocol so a turn survives a service restart (#890). Imports no driver |
 | State store | `internal/state` | The state directory: one atomic file per concern, one lock |
+| File locks | `internal/filelock` | Whole-file advisory locks, used by the state directory and by the keeper's one-lock-per-agent-home rule (#890, #507) |
 | Shared by drivers | `internal/sandbox`, `sessionenv`, `sessioncred`, `grant`, `agentdef`, `compat`, `delivery` | The sandbox, the session's environment and credential, the provider sign-in, agent definitions, compat checks, delivery modules |
 | Shared by the service | `internal/peerkey`, `machinelist`, `humanproof`, `createpolicy`, `telemetry` | Signed peer requests, the signed machine list, proof that a person asked, the operator's create policy, timings |
 

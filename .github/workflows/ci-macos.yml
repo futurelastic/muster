@@ -76,6 +76,20 @@ jobs:
           go-version-file: go.mod
       - name: Build
         run: go build -o "$RUNNER_TEMP/muster" ./cmd/muster
+      # The keeper (#890) starts a real agent, holds its pipes over a unix socket
+      # in an owner-only directory, and journals both ways. Its process-identity
+      # branch (kern.bootsessionuuid, ps -o lstart=) and its shorter socket-path
+      # limit are macOS-only, and the lock is shared with the state directory
+      # (internal/filelock). The Linux job runs the same tests and can show none of
+      # that, so they run here too, with the race detector on. A skip is not a pass:
+      # MUSTER_KEEPER_INTEGRATION makes the tests fail, not skip, when the host
+      # refuses a socket.
+      - name: keeper and file lock (race, macOS identity)
+        env:
+          MUSTER_KEEPER_INTEGRATION: "1"
+        run: |
+          go test -race ./internal/keeper ./internal/filelock -count=1 -v
+          go test -race ./internal/state -run '^TestAcquire_' -count=1 -v
       - name: install --no-start, lint the plist, second install, uninstall
         run: ./scripts/e2e-service.sh lint "$RUNNER_TEMP/muster"
       # The package-cache copy (#433) reaches clonefileat(2) by a literal system

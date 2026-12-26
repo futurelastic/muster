@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/futurelastic/muster/internal/filelock"
 	"github.com/futurelastic/muster/internal/privfs"
 )
 
@@ -79,8 +80,9 @@ func (e *HeldError) Error() string {
 	return b.String()
 }
 
-// errHeld is what a platform's lockFile answers when another holder has the lock.
-var errHeld = errors.New("state: directory lock held")
+// errHeld is what the platform lock answers when another holder has the lock.
+// It is the same sentinel the keeper's own lock uses (muster #890).
+var errHeld = filelock.ErrHeld
 
 // Lock is this process's ownership of a state directory. Hold it for the life of
 // the service and keep it reachable: the lock lives as long as the open file under
@@ -109,7 +111,7 @@ func Acquire(dir string) (*Lock, error) {
 	if err != nil {
 		return nil, fmt.Errorf("state: opening the directory lock: %w", err)
 	}
-	if err := lockFile(f); err != nil {
+	if err := filelock.Lock(f); err != nil {
 		holder := readHolder(f)
 		_ = f.Close()
 		if errors.Is(err, errHeld) {
@@ -175,7 +177,7 @@ func (l *Lock) Release() error {
 	l.f = nil
 	// The file stays: removing it would let a second service create a new one and
 	// lock that while the first still holds the old, which is two owners.
-	uerr := unlockFile(f)
+	uerr := filelock.Unlock(f)
 	cerr := f.Close()
 	if uerr != nil {
 		return uerr
