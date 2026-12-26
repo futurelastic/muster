@@ -80,9 +80,10 @@ jobs:
       # in an owner-only directory, and journals both ways. Its process-identity
       # branch (kern.bootsessionuuid, ps -o lstart=) and its shorter socket-path
       # limit are macOS-only, and the lock is shared with the state directory
-      # (internal/filelock). No hosted Linux job measures either, so they run here
-      # with the race detector on. A skip is not a pass: MUSTER_KEEPER_INTEGRATION
-      # makes the tests fail, not skip, when the host refuses a socket.
+      # (internal/filelock). The Linux job runs the same tests and can show none of
+      # that, so they run here too, with the race detector on. A skip is not a pass:
+      # MUSTER_KEEPER_INTEGRATION makes the tests fail, not skip, when the host
+      # refuses a socket.
       - name: keeper and file lock (race, macOS identity)
         env:
           MUSTER_KEEPER_INTEGRATION: "1"

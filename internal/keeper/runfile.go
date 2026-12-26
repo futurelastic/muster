@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"time"
 )
 
 // run.json is what survives a restart (ADR 890 § 3). It is replaced
@@ -21,7 +20,9 @@ import (
 // RunVersion is the run.json version this build writes.
 const RunVersion = 1
 
-// KeeperInfo names the keeper process itself.
+// KeeperInfo names the keeper process itself. Started is what processStart
+// answers for it, the same as for the agent: it is compared, never read as a
+// time.
 type KeeperInfo struct {
 	Pid     int    `json:"pid"`
 	Started string `json:"started"`
@@ -52,9 +53,8 @@ func readRun(dir string) (Run, error) {
 	}
 	var r Run
 	if err := json.Unmarshal(b, &r); err != nil {
-		// An unreadable run.json is treated as absent, not fatal: Stop still
-		// needs only the lock, and the next keeper settles from a fresh file.
-		return Run{}, nil
+		// Not the same as absent: it may name an agent that is still running.
+		return Run{}, fmt.Errorf("keeper: run.json does not parse: %w", err)
 	}
 	return r, nil
 }
@@ -69,6 +69,3 @@ func writeRun(dir string, r Run) error {
 	b = append(b, '\n')
 	return writeFileSync(runPath(dir), b)
 }
-
-// nowStamp is the time format both run.json and the journal use for a moment.
-func nowStamp() string { return time.Now().UTC().Format(time.RFC3339Nano) }

@@ -10,9 +10,11 @@ import (
 	"io"
 	"net"
 	"os"
+	"os/signal"
 	"path/filepath"
-	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/futurelastic/muster/internal/filelock"
@@ -40,18 +42,24 @@ const (
 	LockName = "keeper.lock"
 )
 
-// Build is the build string the keeper reports in `hello`. It is set from the
-// service's own version at start; "dev" otherwise.
+// Build is the build the keeper reports in `hello`. The binary sets it.
 var Build = "dev"
 
-// Config are the tunables that come in the start spec. Changing a default is
-// not a protocol change.
+// protocols is every protocol version this build's keeper speaks.
+var protocols = []int{Protocol}
+
+// maxMaxLine is the highest line limit a keeper takes. A line and the form
+// recorded in its place must fit in one frame together.
+const maxMaxLine = maxFrameBody / 2
+
+// Config are the tunables that come in the start spec; zero is the default.
+// Changing a default is not a protocol change.
 type Config struct {
-	MaxLine    int64
-	Segment    int64
-	Bound      int64
-	MaxWaiting int
-	GraceMs    int
+	MaxLine    int64 `json:"maxLine,omitempty"`    // bytes in one line, 32 MiB; at most 64 MiB
+	Segment    int64 `json:"segment,omitempty"`    // bytes in one journal segment, 8 MiB
+	Bound      int64 `json:"bound,omitempty"`      // bytes in the journal, 128 MiB
+	MaxWaiting int   `json:"maxWaiting,omitempty"` // lines waiting for the agent, 16
+	GraceMs    int   `json:"graceMs,omitempty"`    // time an agent is given to stop, 5 s
 }
 
 func (c Config) withDefaults() Config {
@@ -76,289 +84,291 @@ func (c Config) withDefaults() Config {
 // StartSpec is what the service hands the keeper over its standard input. It is
 // not frozen: starter and keeper are the same build at that moment.
 type StartSpec struct {
-	Dir     string `json:"dir"`
-	Socket  string `json:"socket"`
-	Argv    []string
-	Env     []string
-	WorkDir string `json:"workDir"`
-	Mask    []Mask `json:"mask"`
-	MaxLine int64  `json:"maxLine"`
-	Segment int64  `json:"segment"`
-	Bound   int64  `json:"bound"`
-	MaxWait int    `json:"maxWaiting"`
-	GraceMs int    `json:"graceMs"`
+	Dir    string   `json:"dir"`
+	Socket string   `json:"socket"`
+	Agent  execSpec `json:"agent"`
+	Mask   []Mask   `json:"mask"`
+	Config Config   `json:"config"`
 }
 
-func (s StartSpec) config() Config {
-	return Config{MaxLine: s.MaxLine, Segment: s.Segment, Bound: s.Bound, MaxWaiting: s.MaxWait, GraceMs: s.GraceMs}
+// answer is the one line the keeper writes on standard output: ready, or a
+// refusal with one of the codes below and, for a person, why.
+type answer struct {
+	Ready  bool   `json:"ready,omitempty"`
+	Error  string `json:"error,omitempty"`
+	Detail string `json:"detail,omitempty"`
 }
 
-// refusal is the one line the keeper writes on standard output when it will not
-// serve, with the code the plan lists.
+// The refusal codes (ADR 890 § 1).
+const (
+	codeHeld          = "held"
+	codeAgentNotGone  = "agent-not-gone"
+	codeSocketTooLong = "socket-path-too-long"
+	codeJournal       = "journal"
+	codeJournalNewer  = "journal-newer"
+	codeStart         = "start-failed"
+)
+
+// refusal is why a keeper did not start.
 type refusal struct {
-	Error string `json:"error"`
+	code string
+	err  error
 }
 
-type readyMsg struct {
-	Ready bool `json:"ready"`
-}
+func (r *refusal) Error() string { return r.code + ": " + r.err.Error() }
+
+func refuse(code string, err error) *refusal { return &refusal{code: code, err: err} }
 
 // KeeperMain is the body of `muster __keeper`. It returns the process exit
 // code. The start spec is read from standard input; readiness or a refusal is
 // written to standard output.
 func KeeperMain(stdin io.Reader, stdout io.Writer) int {
+	// The service that starts a keeper may be gone before the answer is written,
+	// and its terminal long before the keeper ends. The two signals are taken and
+	// dropped, not ignored: an ignored signal would stay ignored in the agent.
+	dropped := make(chan os.Signal, 1)
+	signal.Notify(dropped, syscall.SIGHUP, syscall.SIGPIPE)
+	go func() {
+		for range dropped {
+		}
+	}()
+	term := make(chan os.Signal, 1)
+	signal.Notify(term, syscall.SIGTERM)
+
 	var spec StartSpec
 	if err := json.NewDecoder(stdin).Decode(&spec); err != nil {
-		writeJSONLine(stdout, refusal{Error: "start-failed"})
+		reply(stdout, answer{Error: codeStart, Detail: "the start spec does not parse"})
 		return 1
 	}
-	k, code, errcode := newKeeper(spec)
-	if errcode != "" {
-		writeJSONLine(stdout, refusal{Error: errcode})
-		return code
-	}
-	writeJSONLine(stdout, readyMsg{Ready: true})
-	if err := k.serve(); err != nil {
-		fmt.Fprintln(os.Stderr, "keeper:", err)
+	k, ref := newKeeper(spec)
+	if ref != nil {
+		reply(stdout, answer{Error: ref.code, Detail: ref.err.Error()})
 		return 1
 	}
+	reply(stdout, answer{Ready: true})
+	k.serve(term)
+	_ = k.lock.Release()
 	return 0
 }
 
-// ExecMain is the body of `muster __keeper-exec`: read the exec spec from fd 3,
-// wait for one byte on fd 4, then become the agent program. If the release pipe
-// closes first, the program never runs.
-func ExecMain() int {
-	specR := os.NewFile(3, "spec")
-	relR := os.NewFile(4, "release")
-	if specR == nil || relR == nil {
-		return 2
-	}
-	var spec execSpec
-	if err := json.NewDecoder(specR).Decode(&spec); err != nil {
-		return 2
-	}
-	_ = specR.Close()
-	var one [1]byte
-	if _, err := io.ReadFull(relR, one[:]); err != nil {
-		return 0 // released by a closing pipe: never run
-	}
-	_ = relR.Close()
-	if err := execReplace(spec.Argv, spec.Env); err != nil {
-		fmt.Fprintln(os.Stderr, "keeper-exec:", err)
-		return 127
-	}
-	return 0
+func reply(w io.Writer, a answer) {
+	b, _ := json.Marshal(a)
+	_, _ = w.Write(append(b, '\n'))
 }
 
-func writeJSONLine(w io.Writer, v any) {
-	b, _ := json.Marshal(v)
-	b = append(b, '\n')
-	_, _ = w.Write(b)
-}
-
-// keeper is the running process. Its zero value is not usable; newKeeper makes
-// one, having taken the lock and settled any earlier agent.
+// keeper is the running process. newKeeper makes one, having taken the lock and
+// settled any earlier agent.
+//
+// mu is the state lock (ADR 890 § 7): who is attached, which lines wait and which
+// one is being written change under it, and so does every journal record that says
+// what became of a line. That is what makes a valid attach a single cut-off.
+// The journal's own lock is taken inside it, never the other way round.
 type keeper struct {
 	dir    string
 	socket string
 	cfg    Config
 	j      *Journal
-	run    Run
 	lock   *filelock.Guard
 	ln     net.Listener
+	agent  *agentProc
 
-	mu      sync.Mutex
-	agent   *agentProc
-	masks   []Mask
-	writing *uint64
-	exited  *Exit
-	blocked bool
-	closed  bool
-	sends   chan *pending
-	streams map[*conn]struct{}
-
+	mu       sync.Mutex
+	turn     *sync.Cond // a line waits, or no more will be written
+	run      Run
+	masks    []Mask
+	cur      *conn // the attached connection, or the last one that was
+	waiting  []*pending
+	writing  *uint64
+	ending   bool // no more lines are taken: the agent ended or is being stopped
+	blocked  bool
+	watching bool // a goroutine looks for the disk to come back
+	closed   bool
+	opened   map[*conn]struct{} // connected, not attached
+	exitSeq  uint64             // the agent's exit record, 0 before
 	stderr   []byte
-	shutOnce sync.Once
+	cutErr   bool // stderr is no longer the whole of it
+
+	retrying atomic.Int32 // records waiting for the disk
+
+	stopOnce  sync.Once
+	stopping  chan struct{} // stop was asked
+	stopped   chan struct{} // and has done what it can
+	agentGone chan struct{} // the agent was collected
+	told      chan struct{} // a service has been sent the exit
+	tellOnce  sync.Once
+	giveUp    chan struct{} // stop trying to record; the keeper ends
+	done      chan struct{}
 }
 
 // pending is one line on its way to the agent.
 type pending struct {
+	from *conn
 	id   string
 	line []byte
-	rec  []byte
+	rec  []byte // nil: record the line
 	mask []Mask
 }
 
-// newKeeper takes the lock, settles an earlier agent, opens the journal and
-// writes run.json, listening on the socket only when the caller serves.
-func newKeeper(spec StartSpec) (*keeper, int, string) {
-	cfg := spec.config()
-	if spec.Dir == "" || spec.Socket == "" {
-		return nil, 1, "start-failed"
+// newKeeper takes the lock, settles an earlier agent, opens the journal, listens,
+// and starts the agent.
+func newKeeper(spec StartSpec) (_ *keeper, ref *refusal) {
+	cfg := spec.Config.withDefaults()
+	switch {
+	case !filepath.IsAbs(spec.Dir) || !filepath.IsAbs(spec.Socket):
+		return nil, refuse(codeStart, errors.New("the keeper's directory and socket must be absolute paths"))
+	case cfg.MaxLine > maxMaxLine:
+		return nil, refuse(codeStart, fmt.Errorf("a line limit of %d bytes is over %d", cfg.MaxLine, int64(maxMaxLine)))
+	case len(spec.Socket) > socketPathMax:
+		return nil, refuse(codeSocketTooLong, fmt.Errorf("%d bytes, %d allowed: %s", len(spec.Socket), socketPathMax, spec.Socket))
 	}
-	if max := socketPathMax(); max > 0 && len(spec.Socket) > max {
-		return nil, 1, "socket-path-too-long"
+	if err := os.Chdir("/"); err != nil {
+		return nil, refuse(codeStart, err)
 	}
 	if err := os.MkdirAll(spec.Dir, 0o700); err != nil {
-		return nil, 1, "start-failed"
+		return nil, refuse(codeStart, err)
 	}
-	g, err := filelock.Acquire(filepath.Join(spec.Dir, LockName))
+	lock, err := filelock.Acquire(filepath.Join(spec.Dir, LockName))
+	if errors.Is(err, filelock.ErrHeld) {
+		return nil, refuse(codeHeld, err)
+	}
 	if err != nil {
-		return nil, 1, "held"
+		return nil, refuse(codeStart, err)
 	}
-	boot, _ := bootID()
 	k := &keeper{
-		dir:     spec.Dir,
-		socket:  spec.Socket,
-		cfg:     cfg,
-		lock:    g,
-		masks:   append([]Mask(nil), spec.Mask...),
-		sends:   make(chan *pending, cfg.MaxWaiting),
-		streams: map[*conn]struct{}{},
+		dir: spec.Dir, socket: spec.Socket, cfg: cfg, lock: lock,
+		opened:   map[*conn]struct{}{},
+		stopping: make(chan struct{}), stopped: make(chan struct{}),
+		agentGone: make(chan struct{}), told: make(chan struct{}),
+		giveUp: make(chan struct{}), done: make(chan struct{}),
 	}
-	if code, errcode := k.settle(boot); errcode != "" {
-		g.Release()
-		return nil, code, errcode
-	}
-	j, err := openJournal(filepath.Join(spec.Dir, "journal"), cfg.Segment, cfg.Bound)
-	if err != nil {
-		g.Release()
-		if errors.Is(err, ErrJournalNewer) {
-			return nil, 1, "journal-newer"
+	k.turn = sync.NewCond(&k.mu)
+	k.addMasksLocked(spec.Mask)
+	defer func() {
+		if ref == nil {
+			return
 		}
-		return nil, 1, "journal"
+		if k.agent != nil {
+			k.agent.abandon()
+		}
+		if k.ln != nil {
+			_ = k.ln.Close()
+		}
+		if k.j != nil {
+			_ = k.j.close()
+		}
+		_ = lock.Release()
+	}()
+
+	boot, err := bootID()
+	if err != nil {
+		return nil, refuse(codeStart, fmt.Errorf("reading the boot id: %w", err))
 	}
-	k.j = j
+	if err := settle(spec.Dir, boot); err != nil {
+		return nil, refuse(codeAgentNotGone, err)
+	}
+	k.j, err = openJournal(filepath.Join(spec.Dir, "journal"), cfg.Segment, cfg.Bound)
+	if errors.Is(err, ErrJournalNewer) {
+		return nil, refuse(codeJournalNewer, err)
+	}
+	if err != nil {
+		return nil, refuse(codeJournal, err)
+	}
+	if err := removeTemporary(spec.Dir); err != nil {
+		return nil, refuse(codeStart, err)
+	}
+	self, err := processStart(os.Getpid())
+	if err != nil {
+		return nil, refuse(codeStart, fmt.Errorf("reading the keeper's start time: %w", err))
+	}
 	k.run = Run{
-		V:      RunVersion,
-		Boot:   boot,
-		Run:    newRunID(),
-		Socket: spec.Socket,
-		Keeper: KeeperInfo{Pid: os.Getpid(), Started: nowStamp()},
-	}
-	if prior, err := readRun(spec.Dir); err == nil && prior.Exit != nil {
-		k.exited = prior.Exit
+		Boot: boot, Run: newRunID(), Socket: spec.Socket,
+		Keeper: KeeperInfo{Pid: os.Getpid(), Started: self},
 	}
 	if err := writeRun(spec.Dir, k.run); err != nil {
-		g.Release()
-		return nil, 1, "start-failed"
+		return nil, refuse(codeStart, err)
 	}
-	k.j.append(kStart, Frame{Run: k.run.Run, Build: Build}, nil)
-
 	// Listen before the agent is started, so a service that reads `ready` can
 	// always connect (ADR 890 § 1, the order inside the keeper).
 	if err := k.listen(); err != nil {
-		g.Release()
-		return nil, 1, "start-failed"
+		return nil, refuse(codeStart, err)
 	}
-
-	agent, err := startAgent(execSpec{Argv: spec.Argv, Env: spec.Env, Dir: spec.WorkDir})
+	k.agent, err = startAgent(spec.Agent)
 	if err != nil {
-		_ = k.ln.Close()
-		g.Release()
-		return nil, 1, "start-failed"
+		return nil, refuse(codeStart, err)
 	}
-	k.agent = agent
-	k.run.Agent = &AgentInfo{Pid: agent.pid, Started: agent.started, Pgrp: agent.pgrp}
+	k.run.Agent = &k.agent.info
 	if err := writeRun(spec.Dir, k.run); err != nil {
-		agent.abandon()
-		_ = k.ln.Close()
-		g.Release()
-		return nil, 1, "start-failed"
+		return nil, refuse(codeStart, err)
 	}
-	k.j.append(kStart, Frame{Agent: k.run.Agent}, nil)
-	agent.release()
-	return k, 0, ""
+	if _, err := k.j.append(kStart, Frame{Run: k.run.Run, Build: Build, Agent: k.run.Agent}, nil); err != nil {
+		return nil, refuse(codeJournal, err)
+	}
+	if err := k.agent.release(); err != nil {
+		return nil, refuse(codeStart, err)
+	}
+	return k, nil
 }
 
-// listen creates the keeper's unix socket. It is called once, before the agent
-// starts, and its listener is closed by shutdown so serve can return.
+// listen creates the keeper's socket, owner-only in an owner-only folder.
 func (k *keeper) listen() error {
-	_ = os.Remove(k.socket)
-	if err := os.MkdirAll(filepathDir(k.socket), 0o700); err != nil {
+	folder := filepath.Dir(k.socket)
+	if err := os.MkdirAll(folder, 0o700); err != nil {
+		return err
+	}
+	st, err := os.Stat(folder)
+	if err != nil {
+		return err
+	}
+	if st.Mode().Perm()&0o077 != 0 {
+		return fmt.Errorf("the socket's folder is open to others (%v): %s", st.Mode().Perm(), folder)
+	}
+	// The lock is held, so whatever is there belongs to no running keeper.
+	if err := os.Remove(k.socket); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	ln, err := net.Listen("unix", k.socket)
 	if err != nil {
 		return err
 	}
-	if err := os.Chmod(k.socket, 0o600); err != nil {
-		_ = ln.Close()
+	k.ln = ln
+	return os.Chmod(k.socket, 0o600)
+}
+
+// settleGrace is how long an agent an earlier keeper left is given to stop.
+const settleGrace = 5 * time.Second
+
+// settle deals with an earlier agent (ADR 890 § 5). A free lock says that no
+// keeper runs, not that its agent is gone. It answers nil only when nothing of
+// that agent's group runs any more; anything it cannot tell is an error.
+func settle(dir, boot string) error {
+	prior, err := readRun(dir)
+	if err != nil {
 		return err
 	}
-	k.ln = ln
-	return nil
-}
-
-// settle deals with an earlier agent a free lock left behind (ADR 890 § 5). It
-// returns a refusal code only when the agent cannot be confirmed gone.
-func (k *keeper) settle(boot string) (int, string) {
-	prior, err := readRun(k.dir)
-	if err != nil || prior.Agent == nil {
-		return 0, ""
-	}
 	a := prior.Agent
-	// Another boot, or no such process: gone.
-	if prior.Boot != "" && boot != "" && prior.Boot != boot {
-		return 0, ""
+	if a == nil || (prior.Boot != "" && boot != "" && prior.Boot != boot) {
+		return nil
 	}
-	if !processAlive(a.Pid) {
-		return 0, ""
-	}
-	start, _ := processStart(a.Pid)
-	if start != "" && a.Started != "" && start != a.Started {
-		return 0, "" // the id was reused: signal nothing
-	}
-	// The agent is still there. Stop its group and wait.
-	_ = killGroupTerm(a.Pgrp)
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if !groupAlive(a.Pgrp) {
-			return 0, ""
+	_, err = processStart(a.Pid)
+	if errors.Is(err, errNoProcess) {
+		// The agent's own process is gone; what it started may not be.
+		empty, err := leftBehind(*a)
+		if err != nil || empty {
+			return err
 		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	_ = killGroupKill(a.Pgrp)
-	for i := 0; i < 40; i++ {
-		if !groupAlive(a.Pgrp) {
-			return 0, ""
+	} else {
+		same, err := sameProcess(a.Pid, a.Started)
+		if err != nil {
+			return err
 		}
-		time.Sleep(50 * time.Millisecond)
+		if !same {
+			return nil // the id was given to another process: signal nothing
+		}
 	}
-	return 1, "agent-not-gone"
-}
-
-// recordFrame renders one journal record as a wire frame.
-func recordFrame(r Record) Frame {
-	f := r.Head
-	f.K = r.Kind
-	f.S = r.Seq
-	f.T = r.T
-	return f
-}
-
-// hello builds the opening snapshot.
-func (k *keeper) hello() Frame {
-	first := k.j.last() + 1
-	if recs, _ := k.j.since(k.j.floorSnapshot().Through + 1); len(recs) > 0 {
-		first = recs[0].Seq
+	if !endGroup(a.Pgrp, settleGrace) {
+		return fmt.Errorf("the group of the earlier agent (process %d) is still running", a.Pid)
 	}
-	k.mu.Lock()
-	exited := k.exited
-	agent := k.run.Agent
-	k.mu.Unlock()
-	return Frame{
-		K:         kHello,
-		Protocols: []int{Protocol},
-		Run:       k.run.Run,
-		Pid:       os.Getpid(),
-		Build:     Build,
-		Agent:     agent,
-		First:     first,
-		Last:      k.j.last(),
-		Exited:    exited,
-	}
+	return nil
 }
 
 func newRunID() string {
@@ -367,66 +377,26 @@ func newRunID() string {
 	return hex.EncodeToString(b[:])
 }
 
-// maskBytes replaces every registered secret in b. Longest values first, so a
-// shorter value inside a longer one cannot split it.
-func maskBytes(b []byte, masks []Mask) []byte {
-	if len(masks) == 0 || len(b) == 0 {
-		return b
-	}
-	ordered := append([]Mask(nil), masks...)
-	for i := 1; i < len(ordered); i++ {
-		for j := i; j > 0 && len(ordered[j].Value) > len(ordered[j-1].Value); j-- {
-			ordered[j], ordered[j-1] = ordered[j-1], ordered[j]
-		}
-	}
-	s := string(b)
-	changed := false
-	for _, m := range ordered {
-		if len(m.Value) < minMaskLen || m.Value == "" {
-			continue
-		}
-		if strings.Contains(s, m.Value) {
-			s = strings.ReplaceAll(s, m.Value, "[secret:"+m.Name+"]")
-			changed = true
-		}
-	}
-	if !changed {
-		return b
-	}
-	return []byte(s)
-}
-
-// recordMasked renders a body for the journal: the recorded form when the
-// driver gave one, otherwise the line with the current masks applied.
-func (k *keeper) recordMasked(rec, line []byte) []byte {
-	if rec != nil {
-		return rec
-	}
-	return maskBytes(line, k.snapshotMasks())
-}
-
-func (k *keeper) snapshotMasks() []Mask {
-	k.mu.Lock()
-	defer k.mu.Unlock()
-	return append([]Mask(nil), k.masks...)
-}
-
-func (k *keeper) addMasks(masks []Mask) {
-	k.mu.Lock()
-	defer k.mu.Unlock()
+// addMasksLocked registers secrets for the rest of the run.
+func (k *keeper) addMasksLocked(masks []Mask) {
 	for _, m := range masks {
-		if m.Value == "" || len(m.Value) < minMaskLen {
+		if len(m.Value) < minMaskLen {
 			continue
 		}
 		dup := false
 		for _, e := range k.masks {
-			if e.Name == m.Name && e.Value == m.Value {
-				dup = true
-				break
-			}
+			dup = dup || e == m
 		}
 		if !dup {
-			k.masks = append(k.masks, m)
+			// A new array each time: a reader may hold the old one.
+			k.masks = append(k.masks[:len(k.masks):len(k.masks)], m)
 		}
 	}
+}
+
+// secrets is every value registered so far. It is not changed afterwards.
+func (k *keeper) secrets() []Mask {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return k.masks
 }

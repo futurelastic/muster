@@ -1,6 +1,7 @@
 package keeper
 
 import (
+	"os"
 	"os/exec"
 	"strings"
 	"testing"
@@ -11,11 +12,14 @@ import (
 func TestNoDriverDependency(t *testing.T) {
 	goBin, err := exec.LookPath("go")
 	if err != nil {
+		if os.Getenv("MUSTER_KEEPER_INTEGRATION") == "1" {
+			t.Fatal(err)
+		}
 		t.Skip("go tool not on PATH")
 	}
 	out, err := exec.Command(goBin, "list", "-deps", "github.com/futurelastic/muster/internal/keeper").CombinedOutput()
 	if err != nil {
-		t.Skipf("go list unavailable here: %v: %s", err, out)
+		t.Fatalf("go list: %v: %s", err, out)
 	}
 	for _, line := range strings.Split(string(out), "\n") {
 		if strings.HasSuffix(strings.TrimSpace(line), "internal/drivers") ||

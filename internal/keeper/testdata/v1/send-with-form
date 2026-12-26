@@ -1,0 +1,2 @@
+{"k":"send","id":"id-1","mask":[{"name":"TOKEN","value":"abcd1234"}],"n":16,"r":22}
+{"x":"abcd1234"}{"x":"[secret:TOKEN]"}

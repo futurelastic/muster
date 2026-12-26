@@ -5,32 +5,35 @@ package keeper
 import (
 	"errors"
 	"os/exec"
+	"time"
 )
 
 // This build is for platforms the keeper does not run on (Windows and the BSDs
-// other than the two above). The package compiles so that a service binary
-// builds everywhere; Start answers unsupported and nothing here is reached.
+// other than macOS). The package compiles so that a service binary builds
+// everywhere; Start answers ErrUnsupported and the rest finds nothing running.
 
-// errUnsupported is what every platform call answers off Linux and macOS.
-var errUnsupported = errors.New("keeper: unsupported on this platform")
-
-func bootID() (string, error)              { return "", errUnsupported }
-func processStart(pid int) (string, error) { return "", errUnsupported }
-func processAlive(pid int) bool            { return false }
-func groupAlive(pgrp int) bool             { return false }
-
-func killGroupTerm(pgrp int) error { return errUnsupported }
-func killGroupKill(pgrp int) error { return errUnsupported }
-
-func prepareChild(cmd *exec.Cmd) {}
-func setsidDetach(cmd *exec.Cmd) {}
-
-func execReplace(argv, env []string) error { return errUnsupported }
-
-func signalName(ee *exec.ExitError) string { return "" }
+// supported says whether a keeper can run on this platform.
+const supported = false
 
 // socketPathMax is the longest unix-socket path this platform accepts.
-func socketPathMax() int { return 0 }
+const socketPathMax = 0
 
-// killPid asks one process to stop. Unsupported off Linux and macOS.
-func killPid(pid int) error { return errUnsupported }
+const killWait = time.Second
+
+var errNoProcess = errors.New("keeper: no such process")
+
+func bootID() (string, error)                     { return "", ErrUnsupported }
+func processStart(pid int) (string, error)        { return "", ErrUnsupported }
+func sameProcess(pid int, s string) (bool, error) { return false, ErrUnsupported }
+
+func leftBehind(a AgentInfo) (bool, error)          { return false, ErrUnsupported }
+func endGroup(pgrp int, grace time.Duration) bool   { return false }
+func waitGroupEmpty(pgrp int, d time.Duration) bool { return false }
+func askToStop(pid int) error                       { return ErrUnsupported }
+
+func ownGroup(cmd *exec.Cmd)   {}
+func ownSession(cmd *exec.Cmd) {}
+
+func execReplace(argv, env []string) error { return ErrUnsupported }
+
+func signalName(ee *exec.ExitError) string { return "" }

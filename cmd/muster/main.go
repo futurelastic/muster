@@ -405,6 +405,7 @@ func main() {
 	// for its release byte and becomes the agent program. Both run before any
 	// configuration is read, like the launchers above.
 	if len(os.Args) > 1 && os.Args[1] == keeper.KeeperArg {
+		keeper.Build = fleet.SelfBuild().Short()
 		os.Exit(keeper.KeeperMain(os.Stdin, os.Stdout))
 	}
 	if len(os.Args) > 1 && os.Args[1] == keeper.KeeperExecArg {

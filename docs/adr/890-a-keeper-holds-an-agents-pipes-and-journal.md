@@ -39,14 +39,19 @@ earlier or later build made. Every later build must honour all of the following.
    directory's cleaned absolute path>.s`, mode 0600 in a 0700 folder outside
    every session grant. A reader takes the path from `run.json`; nothing may
    guess it. About 103 bytes are allowed on macOS and 107 on Linux; a longer
-   path is refused by name (`socket-path-too-long`), never moved elsewhere.
+   path is refused by name (`socket-path-too-long`), never moved elsewhere. A
+   folder that others can enter is refused (`start-failed`).
 4. **`run.json`**, replaced atomically:
    `{"v":1,"boot","run","socket","keeper":{"pid","started"},"agent":{"pid","started","pgrp"}|null,"exit":{"code"|"signal"}|null}`.
    **Only ever added to:** no later version renames, removes or changes a field,
    so any build can read any `run.json` well enough to stop the keeper and check
-   the agent.
+   the agent. Both `started` values are the process start time of § 5: they are
+   compared, never read as a time.
 5. **The journal's format** (§ 6): segments and a floor file, each carrying its
    version.
+
+The exact bytes of every version 1 message, record and file are in
+`internal/keeper/testdata/v1/`, and a test compares them.
 
 The keeper's `hello` carries a snapshot; nothing about a `send` is decided from
 it. The start spec (§ 1) and the exec spec are **not** frozen: starter and
@@ -57,12 +62,21 @@ keeper are the same build at that moment.
 `muster __keeper` is dispatched in `main` right after the sandbox launcher,
 before any configuration is read. The service starts it with `keeper.Start`:
 
+- in a session of its own (`setsid`), in the folder `/`, with an environment that
+  holds a system `PATH` and nothing of the service's, and placed in the session
+  slice where there is one. If the placed start ends without an answer, it is
+  started once more without the slice, as the subprocess driver does; a refusal is
+  an answer and is not retried;
 - the start spec (argv with the driver's sandbox prefix, environment, folder,
   limits, masks, socket path) goes over the keeper's **standard input**, never
   argv or disk;
 - the keeper answers one line on standard output: `{"ready":true}`, or a refusal
   with a code (`held`, `agent-not-gone`, `socket-path-too-long`, `journal`,
-  `journal-newer`, `start-failed`).
+  `journal-newer`, `start-failed`) and, for a person, the reason. A keeper that
+  does not answer within 60 s is ended.
+
+The service that started a keeper collects it when it ends; after a restart of the
+service the system does.
 
 Order inside the keeper: take the lock → confirm an earlier agent is gone (§ 5)
 → check the journal's version, then repair its tail → write `run.json` → listen
@@ -74,7 +88,10 @@ makes `ready` a promise a service can act on.
 inherited pipe (fd 3), then waits for one byte on a second pipe (fd 4) and only
 then execs the real argv; if the release pipe closes first, it exits without
 running the program. Pid and start time do not change across the exec, so no
-agent ever runs that no file names.
+agent ever runs that no file names. The agent gets exactly the environment and the
+folder the driver named (`/` when it named none) and a group of its own; no signal
+is ignored in it because the keeper takes no notice of one. Its program and its
+folder are absolute paths.
 
 ## 2. What belongs to what: one session or several
 
@@ -101,20 +118,25 @@ A unix stream socket, mode 0600, in a 0700 folder outside every session grant.
 head has `n`, a body of `n` raw bytes (`n`+`r` for a `send` that also carries a
 recorded form) follows, then one LF. No field other than `n` and `r` ever gives
 a length, so a message nobody knows can still be skipped. An agent's line is
-always raw body bytes, never JSON inside JSON, and never holds its ending LF.
+always raw body bytes, never JSON inside JSON, and never holds its ending LF. A
+number that is 0, an empty text and a null are left out of a head, with two
+exceptions: `r` is written as `0` for an empty recorded form, because leaving it
+out means "record the line", and an exit `code` is written as `0`. One body is at
+most 128 MiB and one head on the wire 4 MiB.
 
 **Handshake.** The keeper speaks first:
 `{"k":"hello","protocols":[1],"run","pid","build","agent","first","last","exited"}`.
 The service answers `attach` with the highest common version. With none in
 common it does not attach: it stops the keeper by signal (§ 5), which needs no
-protocol, and the driver resumes the session.
+protocol, and the driver resumes the session. `first` is the oldest sequence kept,
+`last` the newest, and `exited` is this run's exit, never an earlier run's.
 
 | Service → keeper | Meaning |
 |---|---|
 | `attach {protocol, from}` | the first and only message allowed before attaching. `from` is the first sequence wanted, at most `last`+1; `0` asks for everything, and a `drop` stands for what is gone |
-| `send {id, n, r, mask}` | the line, then the `r` bytes to record in its place (`r` absent: record the line). `id` is the driver's, never reused within one keeper directory |
+| `send {id, n, r, mask}` | the line, then the `r` bytes to record in its place (`r` absent: record the line). `id` is the driver's, never empty and never reused within one keeper directory |
 | `trim {through}` | the service has its own copy up to here (§ 6) |
-| `stop {graceMs}` | close the agent's input, wait, terminate its group, kill it; record the exit; end |
+| `stop {graceMs}` | close the agent's input, wait half of the grace, terminate its group, wait the other half, kill it; record the exit; end. `0` is the start spec's grace (5 s) |
 
 | Keeper → service | Meaning |
 |---|---|
@@ -122,11 +144,11 @@ protocol, and the driver resumes the session.
 | journal records, exactly as on disk | `start`, `in`, `sent`, `fail`, `out`, `cut`, `exit` (§ 6) |
 | `drop {through, trimmed, lines, bytes}` | stands for records that are gone (§ 6) |
 | `live {last}` | everything kept has been sent; what follows is new |
-| `result {id, error}` | a `send` is **refused**: nothing is recorded and nothing ever will be. `bad-line` (holds a LF), `too-large`, `busy`, `journal`, `mask`, `closed`, `unknown` |
+| `result {id, error}` | a `send` is **refused**: nothing is recorded and nothing ever will be. `bad-line` (the line or its form holds a LF), `too-large` (either is over the line limit), `busy`, `journal`, `mask`, `closed` (the agent has ended or is being stopped), `unknown` |
 | `trimmed {through, error}` | the trim is done, or `journal` |
-| `status {blocked}` | the journal cannot be written, or can again |
-| `stderr {n}` | the masked tail of standard error, after an exit; never on disk |
-| `bye {reason}` | `replaced`, `bad-cursor`, `bad-message`, `stopping` |
+| `status {blocked}` | the journal cannot be written, or can again. A connection that attaches while it cannot is told so right after `attached` |
+| `stderr {n}` | the masked tail of standard error, at most 4 KiB, right after the `exit` record; never on disk |
+| `bye {reason}` | `replaced`, `bad-cursor`, `bad-message`, `stopping`. After `stopping` everything in the journal has been sent, unless the service did not read it within 2 s |
 
 Unknown fields are ignored. An unknown message is ignored by the service; the
 keeper answers one that has an `id` with `result … unknown`. An unknown error
@@ -144,14 +166,20 @@ attaches.
   the agent's own environment. The keeper holds the values in memory for the
   run, registers a send's masks before it records or writes that line, and
   replaces each value of **8 bytes or more** with `[secret:NAME]` in every later
-  line, both ways, before writing it, longest first.
+  line, both ways, before writing it. That includes the recorded form: a later
+  line's form that repeats an earlier line's secret is masked too. Values that
+  overlap are replaced as one, under the name of the longest, so none leaves a
+  part.
 - **Replacement comes before any cut.** For `cut` and the standard-error tail
-  the keeper works on 4 KiB plus the longest mask, replaces, then cuts, so no
-  part of a value is left at an edge.
+  the keeper holds at least 4 KiB plus the longest mask, replaces, then cuts. The
+  last bytes it holds (for the tail, the first), one fewer than the longest mask,
+  may be a part of a value whose rest is not there to be recognised; they are left
+  out. So no part of a value is left at an edge, and either can be shorter than
+  4 KiB.
 - A value with a quote or backslash is spelled differently inside JSON: the
   driver passes that spelling as a second mask under the same name.
 - **Fails closed:** a recorded form that still contains one of the send's values
-  is refused `mask`, with nothing written or forwarded.
+  of 8 bytes or more is refused `mask`, with nothing written or forwarded.
 - **Limits.** Another encoding of a value is not recognised, and values under
   8 bytes are protected by the recorded form only — replacing `1` everywhere
   would break an ordinary line.
@@ -173,7 +201,10 @@ attaches.
 | the pid with the same start time | stop the group, wait, go on; still there: refuse `agent-not-gone` |
 | the pid with **another** start time | the id was reused: signal nothing; go on |
 | the leader gone, the group not empty | stop it only if every member is this user's and started no earlier than the agent; else refuse |
+| it cannot be told: `run.json` does not parse, or a start time is missing or cannot be read | refuse `agent-not-gone` |
 
+- A process that has ended and was not collected yet counts as gone everywhere
+  here: it runs nothing. The group is asked with SIGTERM, given 5 s, then killed.
 - **Boot id:** Linux `/proc/sys/kernel/random/boot_id`; macOS
   `kern.bootsessionuuid` (`syscall.Sysctl`), not the boot time, which moves when
   the clock is corrected. **Start time:** Linux `/proc/<pid>/stat` field 22;
@@ -182,27 +213,42 @@ attaches.
 - An agent normally exits by itself when its pipe closes; this covers one that
   does not. Processes that left the group stay the drivers' job (their stray
   sweeps, as in #763).
-- `keeper.Stop(dir)` uses `stop` when it can attach, else signals the keeper,
-  only if pid **and** start time match `run.json`, and returns once the lock is
-  free.
-- The keeper on SIGTERM does what `stop` does. It ignores SIGHUP and SIGPIPE.
+- `keeper.Stop(dir)` uses `stop` when it can attach. With no common version, no
+  socket, or no effect it signals the keeper, only if boot, pid **and** start time
+  match `run.json`. It returns nil once the lock is free, and an error if that does
+  not happen.
+- `Stop` ends a running keeper and its agent. It does **not** settle an agent whose
+  keeper died; the next `Start` on the directory does. So a driver that finds a
+  session's keeper gone must not delete the directory on the strength of `Stop`
+  alone: `run.json` is what names the agent.
+- The keeper on SIGTERM does what `stop` does. SIGHUP and SIGPIPE do nothing to it.
 
 ## 6. Journal
 
 **Files.** `<dir>/journal/<first seq>.j`, owner-only segments of about 8 MiB,
 each opening with the line `{"journal":1}`; and `<dir>/journal/floor`. A
 record's head has `k`, `s` (sequence), `t` (time) and, with a body, `n` and `c`
-(CRC-32 of the body). The sequence never restarts in a directory.
+(CRC-32 of the body). The sequence never restarts in a directory and has no hole
+above the floor. A file is named by the sequence its first record had when the file
+was made; a rewrite (below) keeps the name, so the first record in it can be a later
+one.
+
+**The files are the journal.** The keeper remembers one small entry per segment and
+reads records from the files when a service wants them, so its memory does not grow
+with the journal (*Measured*, below).
 
 | Record | Holds |
 |---|---|
-| `start {run, agent, build}` | a new keeper run |
+| `start {run, agent, build}` | a new keeper run, one record |
 | `in {id}` + body | the recorded form of a line about to be written to the agent |
 | `sent {of}` | the whole line of `in` number `of` was accepted by the agent's input pipe. It is not proof the agent read it |
 | `fail {of, error}` | that line was not wholly written, and why |
-| `out` + body | a line from the agent |
-| `cut {size}` + body | an oversize line (default over 32 MiB): read to its end without being held, recorded as its size and first 4 KiB. A line *to* the agent over the limit is refused |
-| `exit {code or signal}` | also copied into `run.json`, so it outlives a trim |
+| `out` + body | a line from the agent. What an agent wrote without a last LF before it ended is a line too |
+| `cut {size}` + body | an oversize line (default over 32 MiB): read to its end without being held, recorded as its size and at most its first 4 KiB. A line *to* the agent over the limit is refused |
+| `exit {code or signal}` | the last record of a run, after every line the agent wrote. Also in `run.json`, so it outlives a trim |
+
+A process the agent leaves behind can hold its output open for ever. Once the agent
+itself has ended, the keeper reads what was already in the pipe and no more.
 
 **Versions.** A v1 reader ignores unknown fields, skips unknown record kinds and
 keeps their bytes through a rewrite. A change unsafe to ignore is version 2. A
@@ -212,30 +258,35 @@ needs only `run.json` and the lock). Rolling forward restores the session. So a
 new version is read by one release before any release writes it.
 
 **Order: journal, then forward**, both ways. No fsync per line: what a power cut
-can lose, the agent did not survive either. A segment is synced when it is
-closed. A torn last record in the newest segment is cut off at the next open; a
-bad record anywhere else is refused `journal`.
+can lose, the agent did not survive either. A segment is synced when it is closed,
+before the next one is made, so only the newest can be damaged by that. The newest
+is cut at its **first** bad record at the next open, with whatever follows it; a bad
+record anywhere else, or a segment missing from the middle, is refused `journal`. An
+open with nothing to repair writes nothing.
 
 **`drop` is not a record.** It has no sequence number. The floor file holds
 `{"journal":1,"through","trimmed","lines","bytes"}`: everything up to `through`
 is gone (it only grows); `trimmed` is the highest the service itself trimmed (by
 trimming it has accounted for everything up to there, an earlier `drop`
 included); `lines` and `bytes` count, cumulatively, what the **bound**
-discarded. A connection is sent `drop` only when the record it is due next is at
+discarded: its `in`, `out` and `cut` records and the size of their bodies. A connection is sent `drop` only when the record it is due next is at
 or below `through`: at attach, or mid-stream when the bound overtakes a slow
 reader. One `drop` stands for all of it and the stream goes on at `through`+1,
 so any number of drops read as one. If `through` ≤ `trimmed`, the reader lost
 nothing it did not take; otherwise the records after the later of its cursor and
 `trimmed`, up to `through`, are lost.
 
-**Bound** (default 128 MiB): whole oldest segments go. The keeper cannot know
-where a turn begins, so the *driver* skips to the next whole turn.
+**Bound** (default 128 MiB): whole oldest segments go, before a record that would
+not fit is written. The segment being written is never one of them, so a journal
+can pass the bound by at most that segment. The keeper cannot know where a turn
+begins, so the *driver* skips to the next whole turn.
 
 **`trim {through: T}` guarantees:** when `trimmed` arrives, no file under the
 keeper directory holds a byte of any record numbered T or lower. Segments wholly
 covered are deleted; the one partly covered, **the open one included**, is
-rewritten without those records (new file, sync, rename) and appending goes on
-in the new one. It costs at most one segment's copy. T above `last` is `bye
+rewritten without those records (new file, sync, rename over the old one) and
+appending goes on in the new one. The rest is copied byte for byte, and no other
+segment is touched. It costs at most one segment's copy. T above `last` is `bye
 bad-cursor` and trims nothing; T at or below the floor is answered at once; a
 connection lost before `trimmed` just sends it again. It is a promise about
 files, not about erased disk blocks.
@@ -243,15 +294,20 @@ files, not about erased disk blocks.
 **Crash safety.** The floor file is replaced first, then files are deleted or
 rewritten; the next open finishes the work and removes leftover temporary files.
 The next sequence is one above the higher of the floor and the newest record, so
-an emptied journal does not restart the count.
+an emptied journal does not restart the count. A floor file that cannot be written
+deletes nothing. A trim that failed half way is answered `trimmed … journal` and can
+be sent again.
 
 **The journal cannot be written** (disk full): nothing unrecorded is forwarded.
 An agent's line is held, the agent is not read, `status` is sent and the write
-retried; a `send` is refused `journal`; an outcome that cannot be recorded yet
-stays `writing` until it can. `stop` still works.
+retried; a `send` is refused `journal` when its turn comes; an outcome that cannot
+be recorded yet stays `writing` until it can. A write that got half way is taken
+back and uses up no sequence number. The keeper finds out by itself when the disk
+takes writes again. `stop` still works: it goes on trying to record the exit for 3 s
+and then ends without it.
 
 After an exit the keeper stays up to 30 s for a service that has not yet been
-sent the `exit`. Limits come in the start spec, so changing a default is not a
+sent the `exit`, and ends as soon as one has. Limits come in the start spec, so changing a default is not a
 protocol change.
 
 ## 7. Attach, handover and replay
@@ -259,22 +315,26 @@ protocol change.
 - The sender to a connection always reads **from the journal**, old records
   first, then new ones as they are written. So there is no gap between replay
   and live, no queue that grows, and a slow or absent service never slows the
-  agent.
+  agent. Nothing but that sender writes to the connection, so nothing else waits
+  for a service to read. When 64 answers wait for a service that does not read
+  them, its own messages are left unread until it does.
 - **Connecting changes nothing.** Any connection gets `hello`. Until it sends a
   valid `attach` it can do nothing else: any other message, a protocol not
   offered or a cursor out of range ends *that* connection only. Unattached
-  connections are closed after 10 s.
+  connections are closed after 10 s, and there are at most 16 of them.
 - **A valid `attach` is the only cut-off.** In one step under the keeper's state
   lock: the old connection is no longer read (`bye replaced`), its waiting lines
-  are discarded, and `last` and `writing` are taken. A disconnect alone discards
-  nothing.
+  are discarded, and `last` and `writing` are taken. A line is taken from the queue
+  and recorded in one step under the same lock, and a message still in the old
+  connection's buffer is looked at under it and dropped. So a line is in the journal
+  up to `last` or never will be. A disconnect alone discards nothing.
 - **The journal cannot tell a session-load replay from ordinary agent output.**
   A `session/load` makes the agent resend its history; the keeper records every
   line, so that replay **is** in the journal. A driver that drives a load sees the
   request and its answer, so it must not **serve** that replay a second time from
   the journal (muster #895).
 - **Writing to the agent** has its own goroutine: one line in progress, up to 16
-  waiting, then `busy`. **Waiting lines are not in the journal.** When a line's
+  waiting and no more bytes among them than one line may hold, then `busy`. **Waiting lines are not in the journal.** When a line's
   turn comes, the keeper appends `in` under the same state lock — so a line is
   either recorded before a cut-off or dropped by it — writes the line, then
   appends `sent` or `fail`. The `in` order is therefore the order the agent got
@@ -298,9 +358,10 @@ protocol change.
 
 ## 8. What the drivers get
 
-`Start`, `Attach` (`Send`, `Records`, `Trim`), `Stop`, `Inspect(dir)` (alive,
-ended with its exit, or gone) and `OpenJournal(dir)`, which reads without a
-keeper and applies the floor the same way. `internal/keeper` imports no driver.
+`Start`, `Attach` (`Send`, `Next`, `Trim`, `Stop`), `Stop(dir)`, `Inspect(dir)`
+(alive, ended with its exit, or gone; an error when it cannot be told) and
+`OpenJournal(dir)`, which reads without a keeper, applies the floor the same way and
+returns what a `drop` would say with the records it kept. `internal/keeper` imports no driver.
 Linux and macOS; on Windows it compiles and `Start` answers unsupported.
 
 ## Decisions the plan review asked to settle in this record
@@ -314,9 +375,9 @@ Linux and macOS; on Windows it compiles and `Start` answers unsupported.
   complete** back to the driver's cursor. § 7 adds the `drop` row: where records
   were discarded, the outcome cannot be told, and no driver may send a prompt
   twice on the strength of a missing `in`.
-- **A power cut.** Segments are synced when closed, and a torn last record is
-  cut off at the newest segment's first bad record; a bad record anywhere else
-  is refused `journal` rather than silently dropped. The driver that saved a
+- **A power cut.** Segments are synced when closed, and the newest is cut at its
+  first bad record; a bad record anywhere else is refused `journal` rather than
+  silently dropped. The driver that saved a
   cursor saves the `run` id with it (§ 7).
 
 ## Limits
@@ -327,7 +388,8 @@ Linux and macOS; on Windows it compiles and `Start` answers unsupported.
   new group and that group's leader has also gone, the unrelated members pass the
   test and are stopped. It needs pid reuse within one boot.
 - **The two size defaults (32 MiB a line, 128 MiB a session) are estimates**, not
-  frozen; #893 should measure a long session.
+  frozen; #893 should measure a long session. The line limit can be set to 64 MiB
+  at most, because a line and its recorded form share one body.
 - **Frequent trims** each copy up to one segment; a driver that trims after every
   turn pays that, unmeasured.
 - **The sandbox** must refuse the socket and the journal folder from inside a
@@ -337,16 +399,27 @@ Linux and macOS; on Windows it compiles and `Start` answers unsupported.
   which is safe. **Overwriting the running binary's file in place is not**:
   roll out the way the install does.
 
+## Measured
+
+On Linux, the released form of the binary (no race detector), resident memory of one
+keeper: 15 MB idle with an empty journal, of which 3 MB is its own and the rest the
+binary's shared pages; 22 MB after 160 MB of 4 KB lines had gone through it, with the
+journal at its 128 MiB bound; 22 MB after replaying those 121 MiB to a second service.
+
 ## Not verified
 
-- **macOS.** The process-identity code (`kern.bootsessionuuid`, `ps -o lstart=`)
-  and the socket path limit are exercised by a step in the macOS CI workflow
-  (`.github/workflows/ci-macos.yml`) and must be run by hand where a branch push
-  gets no hosted Mac. Until that step is green, the macOS half is unverified.
 - **Survival under the real service units.** The tests kill a service process;
   survival under the systemd and launchd units is shown when a driver uses this
   (#897).
-- The keeper's idle memory, reported for the record, not as a gate.
+- **A disk that is really full, and a power cut.** The tests take away the right to
+  create files from a running keeper, make a write fail half way, stop a trim at each
+  of its steps, and damage the files.
+- **macOS** has its own process identity (`kern.bootsessionuuid`, `ps -o lstart=`)
+  and socket path limit. They are exercised only by the keeper step of the macOS CI
+  workflow (`.github/workflows/ci-macos.yml`), which a branch push may get no runner
+  for; the hand-off of a change here says which run showed it. A start time there is
+  to the second, so an id given to another process within the same second as the agent
+  started would be taken for the agent.
 
 ## Rejected
 

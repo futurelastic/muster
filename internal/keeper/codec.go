@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"math"
 )
 
 // The wire protocol and the journal share one encoding (ADR 890 § 3): a JSON
@@ -18,12 +19,13 @@ import (
 // agent's line is always raw body bytes, never JSON inside JSON, and never holds
 // its ending LF.
 //
-// A Frame is the union of every version 1 head. Fields carry omitempty, and an
-// absent field reads as its zero value; a later version may add a field and an
+// A Frame is the union of every version 1 head. Fields carry omitempty: an
+// absent field reads as its zero value, or as "none" where the zero value would
+// be a different thing (a pointer here). A later version may add a field and an
 // older reader ignores it.
 
-// The message kinds. Journal kinds (start, in, sent, fail, out, cut, exit,
-// drop, live) are the same bytes on the wire and on disk.
+// The message kinds. A journal record (start, in, sent, fail, out, cut, exit) is
+// the same bytes on the wire and on disk.
 const (
 	// handshake
 	kHello    = "hello"
@@ -57,10 +59,14 @@ const (
 // knows; the service attaches at the highest they share.
 const Protocol = 1
 
-// maxFrameBody bounds a single frame's declared body on the wire. A line over
-// the session's own limit is refused before it is framed; this is the guard
-// against a hostile or corrupt n.
+// maxFrameBody bounds one body, on the wire and in the journal, so whatever one
+// side writes the other will read. It is the guard against a hostile or corrupt
+// n. The limit on an agent's line is Config.MaxLine and is lower.
 const maxFrameBody = 1 << 27 // 128 MiB
+
+// maxHead bounds one head line on the wire. Only a send's masks make a head
+// longer than a few hundred bytes.
+const maxHead = 4 << 20 // 4 MiB
 
 // Mask is a secret value the driver wants kept out of the journal. Name is the
 // variable or header it came from; Value is the bytes to replace. A value
@@ -112,9 +118,11 @@ type Frame struct {
 	ID   string `json:"id,omitempty"`
 	Mask []Mask `json:"mask,omitempty"`
 
-	// body framing (present on any message with a body)
+	// body framing. R is present, even as 0, when a send carries a recorded
+	// form: absent means "record the line itself", which is not the same as
+	// recording an empty line.
 	N int64  `json:"n,omitempty"`
-	R int64  `json:"r,omitempty"`
+	R *int64 `json:"r,omitempty"`
 	C uint32 `json:"c,omitempty"`
 
 	// journal records
@@ -138,16 +146,28 @@ type Frame struct {
 	GraceMs int    `json:"graceMs,omitempty"`
 }
 
-// FrameError is a body count this build will not frame, or a head it cannot
-// parse: a bad-message that ends one connection and nothing else.
+// errBadFrame is a head this build cannot parse or a body count it will not
+// read. The stream cannot be followed past it, so it ends one connection and
+// nothing else.
 var errBadFrame = errors.New("keeper: bad frame")
 
+// recLen is the length of the recorded form, 0 when there is none.
+func (f Frame) recLen() int64 {
+	if f.R == nil {
+		return 0
+	}
+	return *f.R
+}
+
 // writeFrame writes one framed message. body is the message's raw bytes; rec
-// (send only) is the recorded form. The body count on the head is set here, so
-// callers never have to keep n and the slice in step.
+// (send only) is the recorded form, nil for none. The counts on the head are set
+// here, so callers never have to keep them and the slices in step.
 func writeFrame(w io.Writer, f Frame, body, rec []byte) error {
-	f.N, f.R = int64(len(body)), int64(len(rec))
-	// len 0 is written as an absent field, which reads as 0.
+	f.N, f.R = int64(len(body)), nil
+	if rec != nil {
+		r := int64(len(rec))
+		f.R = &r
+	}
 	head, err := json.Marshal(f)
 	if err != nil {
 		return err
@@ -164,52 +184,103 @@ func writeFrame(w io.Writer, f Frame, body, rec []byte) error {
 	return err
 }
 
-// readHead reads and decodes one head line. The returned raw line is the head
-// without its LF, kept so a caller can re-check a field's presence.
-func readHead(r *bufio.Reader) (Frame, []byte, error) {
-	line, err := r.ReadBytes('\n')
-	if err != nil {
-		return Frame{}, nil, err
+// readHeadLine reads one line of at most limit bytes, without its LF.
+func readHeadLine(r *bufio.Reader, limit int) ([]byte, error) {
+	var line []byte
+	for {
+		chunk, err := r.ReadSlice('\n')
+		line = append(line, chunk...)
+		if len(line) > limit {
+			return nil, fmt.Errorf("%w: head over %d bytes", errBadFrame, limit)
+		}
+		switch {
+		case err == nil:
+			return line[:len(line)-1], nil
+		case errors.Is(err, bufio.ErrBufferFull):
+			continue
+		case errors.Is(err, io.EOF) && len(line) > 0:
+			return nil, io.ErrUnexpectedEOF
+		default:
+			return nil, err
+		}
 	}
-	raw := line[:len(line)-1]
-	var f Frame
-	if err := json.Unmarshal(raw, &f); err != nil {
-		return Frame{}, raw, fmt.Errorf("%w: %v", errBadFrame, err)
-	}
-	if f.K == "" {
-		return f, raw, fmt.Errorf("%w: no kind", errBadFrame)
-	}
-	return f, raw, nil
 }
 
-// readBody reads n+rec raw bytes and the closing LF, as the head declared.
-func readBody(r *bufio.Reader, n, rec int64) ([]byte, []byte, error) {
-	if n < 0 || rec < 0 || n+rec > maxFrameBody {
-		return nil, nil, fmt.Errorf("%w: body of %d bytes", errBadFrame, n+rec)
+// parseHead decodes one head line and checks the counts it declares.
+func parseHead(line []byte) (Frame, error) {
+	var f Frame
+	if err := json.Unmarshal(line, &f); err != nil {
+		return Frame{}, fmt.Errorf("%w: %v", errBadFrame, err)
 	}
-	total := n + rec
-	if total == 0 {
-		return nil, nil, nil
+	if f.K == "" {
+		return f, fmt.Errorf("%w: no kind", errBadFrame)
 	}
-	buf := make([]byte, total)
-	if _, err := io.ReadFull(r, buf); err != nil {
-		return nil, nil, fmt.Errorf("%w: reading body: %v", errBadFrame, err)
+	if f.N < 0 || f.recLen() < 0 || f.N > math.MaxInt64/4 || f.recLen() > math.MaxInt64/4 {
+		return f, fmt.Errorf("%w: body of %d+%d bytes", errBadFrame, f.N, f.recLen())
 	}
-	lf, err := r.ReadByte()
-	if err != nil || lf != '\n' {
-		return nil, nil, fmt.Errorf("%w: body did not end in LF", errBadFrame)
+	return f, nil
+}
+
+func readHead(r *bufio.Reader) (Frame, error) {
+	line, err := readHeadLine(r, maxHead)
+	if err != nil {
+		return Frame{}, err
 	}
-	return buf[:n], buf[n:], nil
+	return parseHead(line)
+}
+
+// readBody reads the body and the recorded form the head declared, and the
+// closing LF. rec is nil when the head has no r.
+func readBody(r *bufio.Reader, f Frame) (body, rec []byte, err error) {
+	n, rn := f.N, f.recLen()
+	if n+rn > maxFrameBody {
+		return nil, nil, fmt.Errorf("%w: body of %d bytes", errBadFrame, n+rn)
+	}
+	if n+rn > 0 {
+		buf := make([]byte, n+rn+1)
+		if _, err := io.ReadFull(r, buf); err != nil {
+			return nil, nil, fmt.Errorf("%w: reading body: %v", errBadFrame, err)
+		}
+		if buf[n+rn] != '\n' {
+			return nil, nil, fmt.Errorf("%w: body did not end in LF", errBadFrame)
+		}
+		if n > 0 {
+			body = buf[:n:n]
+		}
+		rec = buf[n : n+rn]
+	}
+	if f.R == nil {
+		return body, nil, nil
+	}
+	if rec == nil {
+		rec = []byte{}
+	}
+	return body, rec, nil
+}
+
+// skipBody passes over a body that will not be held, however long it is.
+func skipBody(r *bufio.Reader, f Frame) error {
+	n := f.N + f.recLen()
+	if n == 0 {
+		return nil
+	}
+	if _, err := io.CopyN(io.Discard, r, n); err != nil {
+		return fmt.Errorf("%w: skipping body: %v", errBadFrame, err)
+	}
+	if lf, err := r.ReadByte(); err != nil || lf != '\n' {
+		return fmt.Errorf("%w: body did not end in LF", errBadFrame)
+	}
+	return nil
 }
 
 // readFrame reads a whole framed message: head, then body, then the recorded
 // form (send only).
 func readFrame(r *bufio.Reader) (Frame, []byte, []byte, error) {
-	f, _, err := readHead(r)
+	f, err := readHead(r)
 	if err != nil {
 		return f, nil, nil, err
 	}
-	body, rec, err := readBody(r, f.N, f.R)
+	body, rec, err := readBody(r, f)
 	return f, body, rec, err
 }
 

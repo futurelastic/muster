@@ -3,481 +3,725 @@ package keeper
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"net"
 	"os"
-	"os/signal"
+	"slices"
 	"sync"
-	"syscall"
 	"time"
 )
 
-// conn is one service connection. Only one is attached at a time; a second
-// valid attach replaces the first (ADR 890 § 7).
+const (
+	// attachWait is how long a connection may stay without a valid attach, and
+	// maxOpened how many of those there may be.
+	attachWait = 10 * time.Second
+	maxOpened  = 16
+	// maxAnswers is how many answers may wait for a service that does not read
+	// them before its own messages are left unread.
+	maxAnswers = 64
+	// partWait bounds the last words to a connection that is being ended.
+	partWait = 2 * time.Second
+	// exitWait is how long a keeper stays after the agent's exit for a service
+	// that has not been sent it.
+	exitWait = 30 * time.Second
+	// retryEvery is how often a record that could not be written is tried again.
+	retryEvery = 100 * time.Millisecond
+	// recordWait is how long a stopped keeper goes on trying to record the exit.
+	recordWait = 3 * time.Second
+)
+
+// Why a connection is ended (`bye`).
+const (
+	byeReplaced   = "replaced"
+	byeBadCursor  = "bad-cursor"
+	byeBadMessage = "bad-message"
+	byeStopping   = "stopping"
+)
+
+// serve runs the keeper until its agent is gone and the last word is said.
+func (k *keeper) serve(term <-chan os.Signal) {
+	go func() {
+		<-term
+		k.stop(0)
+	}()
+
+	lines, tail, written := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	go func() { defer close(lines); k.readAgent() }()
+	go func() { defer close(tail); k.readStderr() }()
+	go func() { defer close(written); k.writeLoop() }()
+	go k.waitAgent(lines, tail, written)
+	go k.accept()
+	<-k.done
+}
+
+func (k *keeper) accept() {
+	for {
+		c, err := k.ln.Accept()
+		if err != nil {
+			select {
+			case <-k.done:
+				return
+			case <-time.After(retryEvery): // out of files, for one
+				if errors.Is(err, net.ErrClosed) {
+					return
+				}
+				continue
+			}
+		}
+		go k.handle(c)
+	}
+}
+
+// ---- One connection.
+
+// conn is one service connection. Once attached, a goroutine of its own is the
+// only one that writes to it, so nothing else in the keeper ever waits for a
+// service to read.
 type conn struct {
-	k    *keeper
-	c    net.Conn
-	w    *bufio.Writer
-	mu   sync.Mutex
-	done chan struct{}
-	once sync.Once
+	c net.Conn
 
-	from     uint64
-	attached bool
+	mu      sync.Mutex
+	answers []Frame // messages that are not journal records
+	blocked *bool   // the newest journal state it has not been told
+	bye     string  // why it is being ended, "" while it is not
+
+	wake chan struct{} // something above changed
+	room chan struct{} // answers were taken
+	over chan struct{} // closed when the writer has ended
 }
 
-func newConn(k *keeper, c net.Conn) *conn {
-	return &conn{k: k, c: c, w: bufio.NewWriter(c), done: make(chan struct{})}
+func newConn(c net.Conn) *conn {
+	return &conn{c: c, wake: make(chan struct{}, 1), room: make(chan struct{}, 1), over: make(chan struct{})}
 }
 
-func (cn *conn) send(f Frame, body, rec []byte) error {
+func nudge(ch chan struct{}) {
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
+}
+
+func (cn *conn) answer(f Frame) {
+	cn.mu.Lock()
+	cn.answers = append(cn.answers, f)
+	cn.mu.Unlock()
+	nudge(cn.wake)
+}
+
+func (cn *conn) refuse(id, code string) { cn.answer(Frame{K: kResult, ID: id, Error: code}) }
+
+func (cn *conn) setBlocked(v bool) {
+	cn.mu.Lock()
+	cn.blocked = &v
+	cn.mu.Unlock()
+	nudge(cn.wake)
+}
+
+// end asks the writer to finish: at once when replaced or refused, after the rest
+// of the journal when the keeper is stopping. The first reason stands.
+func (cn *conn) end(reason string) {
+	cn.mu.Lock()
+	if cn.bye == "" {
+		cn.bye = reason
+		_ = cn.c.SetWriteDeadline(time.Now().Add(partWait))
+	}
+	cn.mu.Unlock()
+	nudge(cn.wake)
+}
+
+// waitRoom holds the connection's own reading back while its answers pile up.
+func (cn *conn) waitRoom() {
+	for {
+		cn.mu.Lock()
+		full := len(cn.answers) >= maxAnswers
+		cn.mu.Unlock()
+		if !full {
+			return
+		}
+		select {
+		case <-cn.room:
+		case <-cn.over:
+			return
+		}
+	}
+}
+
+// takeOut hands the writer everything there is to say besides the journal.
+func (cn *conn) takeOut() (out []Frame, bye string) {
 	cn.mu.Lock()
 	defer cn.mu.Unlock()
-	if err := writeFrame(cn.w, f, body, rec); err != nil {
-		return err
+	out, cn.answers = cn.answers, nil
+	if cn.blocked != nil {
+		out = append(out, Frame{K: kStatus, Blocked: cn.blocked})
+		cn.blocked = nil
 	}
-	return cn.w.Flush()
+	nudge(cn.room)
+	return out, cn.bye
 }
 
-func (cn *conn) close() {
-	cn.once.Do(func() {
-		close(cn.done)
-		_ = cn.c.Close()
-	})
+// handle serves one connection. Connecting changes nothing: until a valid attach
+// it is sent hello and can do nothing else, and ending it ends nothing else.
+func (k *keeper) handle(c net.Conn) {
+	cn := newConn(c)
+	defer c.Close()
+	k.mu.Lock()
+	if k.closed || len(k.opened) >= maxOpened {
+		k.mu.Unlock()
+		return
+	}
+	k.opened[cn] = struct{}{}
+	k.mu.Unlock()
+	forget := func() {
+		k.mu.Lock()
+		delete(k.opened, cn)
+		k.mu.Unlock()
+	}
+
+	_ = c.SetDeadline(time.Now().Add(attachWait))
+	br := bufio.NewReader(c)
+	refused := ""
+	var from uint64
+	if err := writeFrame(c, k.hello(), nil, nil); err != nil {
+		forget()
+		return
+	}
+	f, err := readHead(br)
+	switch {
+	case err != nil && !errors.Is(err, errBadFrame):
+		forget()
+		return // it went away, or never spoke
+	case err != nil || f.K != kAttach || f.N != 0 || f.R != nil || !slices.Contains(protocols, f.Protocol):
+		refused = byeBadMessage
+	case f.From > k.j.last()+1:
+		refused = byeBadCursor
+	default:
+		from = f.From
+	}
+	forget()
+	if refused != "" {
+		_ = writeFrame(c, Frame{K: kBye, Reason: refused}, nil, nil)
+		return
+	}
+	_ = c.SetDeadline(time.Time{})
+	if !k.attach(cn, from) {
+		_ = writeFrame(c, Frame{K: kBye, Reason: byeStopping}, nil, nil)
+		return
+	}
+
+	for {
+		cn.waitRoom()
+		f, body, rec, over, err := k.readMessage(br)
+		if err != nil {
+			if errors.Is(err, errBadFrame) {
+				cn.end(byeBadMessage)
+				<-cn.over
+			}
+			// The service went away. That discards nothing: what it sent is still
+			// written, until another one attaches.
+			return
+		}
+		if !k.dispatch(cn, f, body, rec, over) {
+			<-cn.over
+			return
+		}
+	}
 }
 
-// serve runs the keeper: accept connections, and end on stop or 30 s after the
-// agent exits. The listener was made before the agent started.
-func (k *keeper) serve() error {
-	sigs := make(chan os.Signal, 4)
-	signal.Notify(sigs, syscall.SIGTERM)
-	signal.Ignore(syscall.SIGHUP, syscall.SIGPIPE)
-	go func() {
-		<-sigs
-		k.doStop(k.cfg.GraceMs)
-		k.shutdown()
-	}()
+// readMessage reads one message of an attached connection. A body longer than any
+// line may be is passed over, not held.
+func (k *keeper) readMessage(br *bufio.Reader) (f Frame, body, rec []byte, over bool, err error) {
+	f, err = readHead(br)
+	if err != nil {
+		return f, nil, nil, false, err
+	}
+	if f.N > k.cfg.MaxLine || f.recLen() > k.cfg.MaxLine {
+		return f, nil, nil, true, skipBody(br, f)
+	}
+	body, rec, err = readBody(br, f)
+	return f, body, rec, false, err
+}
 
-	go k.writeLoop()
-	go k.readAgent()
-	go k.readStderr()
-	go k.waitAgent()
+// hello is the opening snapshot. Nothing about a line is decided from it.
+func (k *keeper) hello() Frame {
+	first, last := k.j.floorNow().Through+1, k.j.last()
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return Frame{
+		K: kHello, Protocols: protocols,
+		Run: k.run.Run, Pid: os.Getpid(), Build: Build, Agent: k.run.Agent,
+		First: first, Last: last, Exited: k.run.Exit,
+	}
+}
 
-	done := make(chan struct{})
-	go func() {
-		for {
-			c, err := k.ln.Accept()
-			if err != nil {
-				close(done)
+// attach makes cn the live connection. In this one step the old connection stops
+// being read, its waiting lines are dropped, and the newest sequence number and
+// the line being written are taken: a line is either in the journal up to `last`
+// or will never be.
+func (k *keeper) attach(cn *conn, from uint64) bool {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.closed {
+		return false
+	}
+	if k.cur != nil {
+		k.cur.end(byeReplaced)
+	}
+	k.cur = cn
+	k.waiting = nil
+	first := Frame{K: kAttached, Last: k.j.last()}
+	if k.writing != nil {
+		seq := *k.writing
+		first.Writing = &seq
+	}
+	if k.blocked {
+		cn.setBlocked(true)
+	}
+	go k.stream(cn, first, from)
+	return true
+}
+
+// stream is the one goroutine that writes to an attached connection. Records come
+// from the journal's files, old ones first and new ones as they are written, so
+// there is no gap between the two, no queue that grows, and a slow service slows
+// only itself.
+func (k *keeper) stream(cn *conn, first Frame, from uint64) {
+	defer close(cn.over)
+	defer cn.c.Close()
+	w := bufio.NewWriterSize(cn.c, 32<<10)
+	r := k.j.reader(from)
+	defer r.close()
+	if writeFrame(w, first, nil, nil) != nil {
+		return
+	}
+	live, tailSent := false, false
+	for {
+		changed := k.j.changed()
+		out, bye := cn.takeOut()
+		for _, f := range out {
+			if writeFrame(w, f, nil, nil) != nil {
 				return
 			}
-			go k.handle(c)
 		}
-	}()
-	<-done
-	return nil
-}
-
-func filepathDir(p string) string {
-	for i := len(p) - 1; i >= 0; i-- {
-		if p[i] == '/' {
-			return p[:i]
+		caughtUp := false
+		if bye == "" || bye == byeStopping {
+			_, raw, gone, err := r.read()
+			switch {
+			case errors.Is(err, errCaughtUp):
+				caughtUp = true
+			case err != nil:
+				return // the files cannot be read; the service sees the stream end
+			case gone != nil:
+				err = writeFrame(w, Frame{K: kDrop, Through: gone.Through, Trimmed: gone.Trimmed, Lines: gone.Lines, Bytes: gone.Bytes}, nil, nil)
+			default:
+				_, err = w.Write(raw)
+			}
+			if !caughtUp {
+				if err != nil {
+					return
+				}
+				continue
+			}
+			if !live {
+				live = true
+				if writeFrame(w, Frame{K: kLive, Last: r.next - 1}, nil, nil) != nil {
+					return
+				}
+			}
+			if exit := k.exitRecord(); exit != 0 && r.next > exit && !tailSent {
+				tailSent = true
+				if tail := k.stderrTail(); len(tail) > 0 && writeFrame(w, Frame{K: kStderr}, tail, nil) != nil {
+					return
+				}
+				if w.Flush() != nil {
+					return
+				}
+				k.tellOnce.Do(func() { close(k.told) })
+			}
 		}
-	}
-	return "."
-}
-
-// shutdown ends every connection, closes the listener (so serve returns) and
-// removes the socket. It is safe to call more than once.
-func (k *keeper) shutdown() {
-	k.shutOnce.Do(func() {
-		k.mu.Lock()
-		k.closed = true
-		for cn := range k.streams {
-			cn.send(Frame{K: kBye, Reason: "stopping"}, nil, nil)
-			cn.close()
-		}
-		k.streams = map[*conn]struct{}{}
-		ln := k.ln
-		k.mu.Unlock()
-		if ln != nil {
-			_ = ln.Close()
-		}
-		_ = os.Remove(k.socket)
-	})
-}
-
-func (k *keeper) handle(c net.Conn) {
-	cn := newConn(k, c)
-	defer cn.close()
-	if err := cn.send(k.hello(), nil, nil); err != nil {
-		return
-	}
-
-	br := bufio.NewReader(c)
-	// Until a valid attach, only attach is allowed, and the connection is
-	// short-lived.
-	_ = c.SetReadDeadline(time.Now().Add(10 * time.Second))
-	f, _, _, err := readFrame(br)
-	if err != nil {
-		return
-	}
-	if f.K != kAttach {
-		_ = cn.send(Frame{K: kBye, Reason: "bad-message"}, nil, nil)
-		return
-	}
-	if !offers(f.Protocol) {
-		_ = cn.send(Frame{K: kBye, Reason: "bad-message"}, nil, nil)
-		return
-	}
-	if f.From > k.j.last()+1 {
-		_ = cn.send(Frame{K: kBye, Reason: "bad-cursor"}, nil, nil)
-		return
-	}
-	_ = c.SetReadDeadline(time.Time{})
-	k.attach(cn, f.From)
-
-	for {
-		f, body, rec, err := readFrame(br)
-		if err != nil {
+		if bye != "" {
+			_ = writeFrame(w, Frame{K: kBye, Reason: bye}, nil, nil)
+			_ = w.Flush()
 			return
 		}
-		if k.dispatch(cn, f, body, rec) {
+		if w.Flush() != nil {
 			return
 		}
-	}
-}
-
-func offers(v int) bool { return v == Protocol }
-
-// attach makes cn the live connection, cutting off whatever was there.
-func (k *keeper) attach(cn *conn, from uint64) {
-	k.mu.Lock()
-	for prev := range k.streams {
-		_ = prev.send(Frame{K: kBye, Reason: "replaced"}, nil, nil)
-		prev.close()
-	}
-	k.streams = map[*conn]struct{}{cn: {}}
-	k.drainQueueLocked()
-	last := k.j.last()
-	writing := k.writing
-	k.mu.Unlock()
-
-	cn.from = from
-	cn.attached = true
-	_ = cn.send(Frame{K: kAttached, Last: last, Writing: writing}, nil, nil)
-	if tail := k.stderrMasked(); tail != nil {
-		_ = cn.send(Frame{K: kStderr}, tail, nil)
-	}
-	go k.stream(cn)
-}
-
-// stderrMasked returns the agent's standard-error tail, masked and cut, or nil
-// if the agent has not exited. Replacement comes before the cut (ADR 890 § 4).
-func (k *keeper) stderrMasked() []byte {
-	k.mu.Lock()
-	exited := k.exited != nil
-	raw := append([]byte(nil), k.stderr...)
-	k.mu.Unlock()
-	if !exited || len(raw) == 0 {
-		return nil
-	}
-	masked := maskBytes(raw, k.snapshotMasks())
-	const keep = 4096
-	if len(masked) > keep {
-		masked = masked[len(masked)-keep:]
-	}
-	return masked
-}
-
-func (k *keeper) drainQueueLocked() {
-	for {
 		select {
-		case <-k.sends:
-		default:
-			return
+		case <-changed:
+		case <-cn.wake:
 		}
 	}
 }
 
-// dispatch handles one message on an attached connection. It returns true when
-// the connection should end.
-func (k *keeper) dispatch(cn *conn, f Frame, body, rec []byte) bool {
+func (k *keeper) exitRecord() uint64 {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return k.exitSeq
+}
+
+// dispatch handles one message on an attached connection. It answers false when
+// the connection is over. A replaced connection may still have messages in its
+// buffer; each case looks again, under the state lock, whether it is the live one.
+func (k *keeper) dispatch(cn *conn, f Frame, body, rec []byte, over bool) bool {
 	switch f.K {
 	case kSend:
-		k.handleSend(cn, f, body, rec)
-	case kTrim:
-		last := k.j.last()
-		if f.Through > last {
-			_ = cn.send(Frame{K: kBye, Reason: "bad-cursor"}, nil, nil)
-			return true
-		}
-		ec := ""
-		if err := k.j.trim(f.Through); err != nil {
-			ec = "journal"
-		}
-		_ = cn.send(Frame{K: kTrimmed, Through: f.Through, Error: ec}, nil, nil)
-	case kStop:
-		k.doStop(f.GraceMs)
-		_ = cn.send(Frame{K: kBye, Reason: "stopping"}, nil, nil)
-		k.shutdown()
-		return true
-	default:
-		if f.ID != "" {
-			_ = cn.send(Frame{K: kResult, ID: f.ID, Error: "unknown"}, nil, nil)
-		}
-	}
-	return false
-}
-
-func (k *keeper) handleSend(cn *conn, f Frame, body, rec []byte) {
-	fail := func(code string) { _ = cn.send(Frame{K: kResult, ID: f.ID, Error: code}, nil, nil) }
-	switch {
-	case bytes.IndexByte(body, '\n') >= 0:
-		fail("bad-line")
-		return
-	case int64(len(body)) > k.cfg.MaxLine:
-		fail("too-large")
-		return
-	}
-	if !k.checkMask(f.Mask, rec) {
-		fail("mask")
-		return
-	}
-	if k.isClosed() {
-		fail("closed")
-		return
-	}
-	p := &pending{id: f.ID, line: append([]byte(nil), body...), mask: f.Mask}
-	if rec != nil {
-		p.rec = append([]byte(nil), rec...)
-	}
-	select {
-	case k.sends <- p:
-	default:
-		fail("busy")
-	}
-}
-
-// checkMask refuses a recorded form that still contains one of the send's own
-// values (ADR 890 § 4, fails closed).
-func (k *keeper) checkMask(masks []Mask, rec []byte) bool {
-	if rec == nil {
-		return true
-	}
-	for _, m := range masks {
-		if len(m.Value) < minMaskLen || m.Value == "" {
-			continue
-		}
-		if bytes.Contains(rec, []byte(m.Value)) {
+		if f.ID == "" {
+			cn.end(byeBadMessage)
 			return false
 		}
+		return k.takeLine(cn, f, body, rec, over)
+	case kTrim:
+		return k.trim(cn, f.Through)
+	case kStop:
+		k.mu.Lock()
+		live := k.cur == cn
+		k.mu.Unlock()
+		if live {
+			go k.stop(f.GraceMs)
+		}
+		return live
+	default:
+		if f.ID != "" {
+			cn.refuse(f.ID, "unknown")
+		}
+		return true
+	}
+}
+
+func (k *keeper) trim(cn *conn, through uint64) bool {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.cur != cn {
+		return false
+	}
+	if through > k.j.last() {
+		cn.end(byeBadCursor)
+		return false
+	}
+	done := Frame{K: kTrimmed, Through: through}
+	if err := k.j.trim(through); err != nil {
+		done.Error = codeJournal
+	}
+	cn.answer(done)
+	return true
+}
+
+// ---- Lines to the agent.
+
+// takeLine puts one line behind the ones that wait, or refuses it. It is not in
+// the journal until its turn comes.
+func (k *keeper) takeLine(cn *conn, f Frame, body, rec []byte, over bool) bool {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.cur != cn {
+		return false
+	}
+	held := int64(len(body))
+	for _, p := range k.waiting {
+		held += int64(len(p.line))
+	}
+	switch {
+	case over:
+		cn.refuse(f.ID, "too-large")
+	case bytes.IndexByte(body, '\n') >= 0 || bytes.IndexByte(rec, '\n') >= 0:
+		cn.refuse(f.ID, "bad-line")
+	case holdsSecret(rec, f.Mask):
+		cn.refuse(f.ID, "mask")
+	case k.ending:
+		cn.refuse(f.ID, "closed")
+	case len(k.waiting) >= k.cfg.MaxWaiting || (len(k.waiting) > 0 && held > k.cfg.MaxLine):
+		cn.refuse(f.ID, "busy")
+	default:
+		k.waiting = append(k.waiting, &pending{from: cn, id: f.ID, line: body, rec: rec, mask: f.Mask})
+		k.turn.Signal()
 	}
 	return true
 }
 
-func (k *keeper) isClosed() bool {
+// writeLoop gives the agent the waiting lines, one at a time. It ends when no
+// more will be written.
+func (k *keeper) writeLoop() {
+	for {
+		p, seq, ok := k.nextLine()
+		if !ok {
+			return
+		}
+		_, werr := k.agent.stdin.Write(append(p.line, '\n'))
+		k.retry(func() error {
+			k.mu.Lock()
+			defer k.mu.Unlock()
+			outcome, head := kSent, Frame{Of: seq}
+			if werr != nil {
+				outcome, head.Error = kFail, werr.Error()
+			}
+			if _, err := k.j.append(outcome, head, nil); err != nil {
+				return err // it stays `writing` until its outcome is recorded
+			}
+			k.writing = nil
+			return nil
+		})
+	}
+}
+
+// nextLine waits for a line's turn and records it. Taking it from the queue and
+// recording it are one step under the state lock, so no cut-off falls between
+// them. A line that cannot be recorded is refused and never written.
+func (k *keeper) nextLine() (*pending, uint64, bool) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	return k.closed
-}
-
-// writeLoop moves waiting lines to the agent, one at a time, recording each
-// turn's outcome. The `in` record is appended under the state lock, so a
-// cut-off sees either a recorded line or a dropped one, never a gap.
-func (k *keeper) writeLoop() {
-	for p := range k.sends {
-		k.writeOne(p)
-	}
-}
-
-func (k *keeper) writeOne(p *pending) {
-	k.addMasks(p.mask)
-	body := k.recordMasked(p.rec, p.line)
-	seq, err := k.appendRetry(kIn, Frame{ID: p.id}, body)
-	if err != nil {
-		// The journal could not be written; the line is dropped rather than
-		// forwarded unrecorded.
-		return
-	}
-	k.mu.Lock()
-	k.writing = &seq
-	agent := k.agent
-	k.mu.Unlock()
-	if agent == nil {
-		return
-	}
-	_, werr := agent.stdin.Write(append(append([]byte(nil), p.line...), '\n'))
-	k.mu.Lock()
-	if werr != nil {
-		k.j.append(kFail, Frame{Of: seq, Error: werr.Error()}, nil)
-	} else {
-		k.j.append(kSent, Frame{Of: seq}, nil)
-	}
-	k.writing = nil
-	k.mu.Unlock()
-}
-
-// appendRetry appends a record, retrying while the journal cannot be written
-// and reporting `status blocked` in the meantime.
-func (k *keeper) appendRetry(kind string, head Frame, body []byte) (uint64, error) {
 	for {
-		seq, err := k.j.appendErr(kind, head, body)
+		for len(k.waiting) == 0 && !k.ending {
+			k.turn.Wait()
+		}
+		if k.ending {
+			return nil, 0, false
+		}
+		p := k.waiting[0]
+		k.waiting = k.waiting[1:]
+		k.addMasksLocked(p.mask)
+		record := p.rec
+		if record == nil {
+			record = p.line
+		}
+		seq, err := k.j.append(kIn, Frame{ID: p.id}, maskBytes(record, k.masks))
 		if err == nil {
-			k.setBlocked(false)
-			return seq, nil
+			k.setBlockedLocked(false)
+			k.writing = &seq
+			return p, seq, true
 		}
-		k.setBlocked(true)
-		time.Sleep(100 * time.Millisecond)
-		if k.isClosed() {
-			return 0, err
+		if errors.Is(err, errBodyTooLarge) {
+			p.from.refuse(p.id, "too-large")
+			continue
 		}
+		p.from.refuse(p.id, codeJournal)
+		k.setBlockedLocked(true)
 	}
 }
 
-func (k *keeper) setBlocked(v bool) {
-	k.mu.Lock()
-	was := k.blocked
-	k.blocked = v
-	conns := make([]*conn, 0, len(k.streams))
-	for cn := range k.streams {
-		conns = append(conns, cn)
-	}
-	k.mu.Unlock()
-	if was == v {
-		return
-	}
-	for _, cn := range conns {
-		_ = cn.send(Frame{K: kStatus, Blocked: &v}, nil, nil)
-	}
-}
+// ---- The journal cannot be written.
 
-// readAgent reads the agent's standard output and records every line, masked.
-func (k *keeper) readAgent() {
-	if k.agent == nil {
-		return
-	}
-	br := bufio.NewReaderSize(k.agent.stdout, 64*1024)
+// retry tries to record something until it succeeds, the service being told that
+// the journal is blocked meanwhile. It answers false when the keeper is ending
+// and has waited long enough.
+func (k *keeper) retry(record func() error) bool {
+	k.retrying.Add(1)
+	defer k.retrying.Add(-1)
 	for {
-		data, over, size, err := readLine(br, k.cfg.MaxLine)
+		err := record()
+		k.mu.Lock()
+		k.setBlockedLocked(err != nil)
+		k.mu.Unlock()
+		if err == nil {
+			return true
+		}
+		select {
+		case <-k.giveUp:
+			return false
+		case <-time.After(retryEvery):
+		}
+	}
+}
+
+func (k *keeper) setBlockedLocked(v bool) {
+	if k.blocked == v {
+		return
+	}
+	k.blocked = v
+	if k.cur != nil {
+		k.cur.setBlocked(v)
+	}
+	if v && !k.watching {
+		k.watching = true
+		go k.watchDisk()
+	}
+}
+
+// watchDisk notices that the journal can be written again when nothing waits to
+// be recorded: a refused line is not tried a second time.
+func (k *keeper) watchDisk() {
+	for {
+		select {
+		case <-k.done:
+			return
+		case <-time.After(2 * retryEvery):
+		}
+		k.mu.Lock()
+		if !k.blocked {
+			k.watching = false
+			k.mu.Unlock()
+			return
+		}
+		k.mu.Unlock()
+		if k.retrying.Load() > 0 || k.j.probe() != nil {
+			continue
+		}
+		k.mu.Lock()
+		k.setBlockedLocked(false)
+		k.mu.Unlock()
+	}
+}
+
+// ---- Lines from the agent.
+
+// readAgent records every line the agent writes, masked. While the journal
+// cannot be written it holds the line and does not read on.
+func (k *keeper) readAgent() {
+	br := bufio.NewReaderSize(k.agent.stdout, 64<<10)
+	keep := func() int { return keepCut + longestMask(k.secrets()) }
+	for {
+		data, size, err := readLine(br, k.cfg.MaxLine, keep)
 		if err != nil {
 			return
 		}
-		if over {
-			if _, err := k.appendRetry(kCut, Frame{Size: size}, maskBytes(data, k.snapshotMasks())); err != nil {
-				return
-			}
-		} else {
-			if _, err := k.appendRetry(kOut, Frame{}, maskBytes(data, k.snapshotMasks())); err != nil {
-				return
-			}
+		kind, head, body := kOut, Frame{}, []byte(nil)
+		if size <= k.cfg.MaxLine {
+			body = maskBytes(data, k.secrets())
+		}
+		if size > k.cfg.MaxLine || len(body) > maxFrameBody {
+			kind, head.Size = kCut, size
+			held := data[:min(len(data), keep())]
+			body = maskHead(held, int64(len(held)) < size, k.secrets())
+		}
+		if !k.retry(func() error { _, err := k.j.append(kind, head, body); return err }) {
+			return
 		}
 	}
 }
 
-// stderrTail bounds how much of the agent's standard error is kept to send to a
-// service that asks after the exit. It is never on disk (ADR 890 § 4).
-const stderrTail = 8 << 10
-
-// readStderr drains the agent's standard error, keeping a masked tail. Draining
-// it also keeps the agent from blocking on a full pipe.
+// readStderr reads the agent's standard error, so the agent never blocks on it,
+// and keeps its end for after the exit. It is never on disk.
 func (k *keeper) readStderr() {
-	if k.agent == nil || k.agent.stderr == nil {
-		return
-	}
 	buf := make([]byte, 4096)
 	for {
 		n, err := k.agent.stderr.Read(buf)
-		if n > 0 {
-			k.mu.Lock()
-			k.stderr = append(k.stderr, buf[:n]...)
-			if len(k.stderr) > stderrTail {
-				k.stderr = k.stderr[len(k.stderr)-stderrTail:]
-			}
-			k.mu.Unlock()
+		k.mu.Lock()
+		k.stderr = append(k.stderr, buf[:n]...)
+		if spare := len(k.stderr) - 2*(keepCut+longestMask(k.masks)); spare > 0 {
+			k.stderr = append([]byte(nil), k.stderr[spare:]...)
+			k.cutErr = true
 		}
+		k.mu.Unlock()
 		if err != nil {
 			return
 		}
 	}
 }
 
-// waitAgent reaps the agent, records its exit, and keeps the keeper up to 30 s
-// for a service that has not yet been sent it.
-func (k *keeper) waitAgent() {
-	if k.agent == nil {
-		return
-	}
-	werr := k.agent.wait()
-	exit := exitOf(werr)
+func (k *keeper) stderrTail() []byte {
 	k.mu.Lock()
-	k.exited = &exit
-	k.run.Exit = &exit
-	run := k.run
+	defer k.mu.Unlock()
+	return maskTail(k.stderr, k.cutErr, k.masks)
+}
+
+// ---- The end.
+
+// endLocked stops taking lines. Those that wait are refused: they are in no
+// journal and the agent never gets them.
+func (k *keeper) endLocked() {
+	k.ending = true
+	for _, p := range k.waiting {
+		p.from.refuse(p.id, "closed")
+	}
+	k.waiting = nil
+	k.turn.Broadcast()
+}
+
+// waitAgent collects the agent, records its exit as the last record of the run,
+// waits for a service to be told, and ends the keeper.
+func (k *keeper) waitAgent(lines, tail, written <-chan struct{}) {
+	exit := exitOf(k.agent.cmd.Wait())
+	k.mu.Lock()
+	k.endLocked()
 	k.mu.Unlock()
-	_ = writeRun(k.dir, run)
-	k.j.append(kExit, Frame{Exited: &exit}, nil)
-	time.Sleep(30 * time.Second)
+	close(k.agentGone)
+	_ = k.agent.stdin.Close() // a line half written to an agent that is gone fails
+	k.agent.stdout.agentGone()
+	k.agent.stderr.agentGone()
+	<-written
+	<-lines
+	<-tail
+
+	recorded := k.retry(func() error {
+		k.mu.Lock()
+		defer k.mu.Unlock()
+		run := k.run
+		run.Exit = &exit
+		if err := writeRun(k.dir, run); err != nil {
+			return err
+		}
+		k.run = run
+		seq, err := k.j.append(kExit, Frame{Code: exit.Code, Signal: exit.Signal}, nil)
+		if err != nil {
+			return err
+		}
+		k.exitSeq = seq
+		return nil
+	})
+	if recorded {
+		select {
+		case <-k.told:
+		case <-k.stopping:
+		case <-time.After(exitWait):
+		}
+	}
+	select {
+	case <-k.stopping:
+		<-k.stopped
+	default:
+	}
 	k.shutdown()
 }
 
-// stream sends journal records to cn, old first then new, emitting `live` after
-// the replay and `drop` when the floor has overtaken the cursor.
-func (k *keeper) stream(cn *conn) {
-	cursor := cn.from
-	live := false
-	for {
-		ch := k.j.changed()
-		v := k.j.versionNow()
+// stop ends the agent and, with it, the keeper: its input is closed, then its
+// group is asked to stop, then it is ended. Half of the grace is for the first
+// step and half for the second. Nothing in it waits for the agent to read or for
+// the journal's disk.
+func (k *keeper) stop(graceMs int) {
+	k.stopOnce.Do(func() {
+		if graceMs <= 0 {
+			graceMs = k.cfg.GraceMs
+		}
+		half := time.Duration(graceMs) * time.Millisecond / 2
+		k.mu.Lock()
+		k.endLocked()
+		k.mu.Unlock()
+		close(k.stopping)
+		defer close(k.stopped)
+		defer time.AfterFunc(recordWait, func() { close(k.giveUp) })
 
-		fl := k.j.floorSnapshot()
-		if cursor <= fl.Through {
-			_ = cn.send(Frame{K: kDrop, Through: fl.Through, Trimmed: fl.Trimmed, Lines: fl.Lines, Bytes: fl.Bytes}, nil, nil)
-			cursor = fl.Through + 1
-		}
-		recs, _ := k.j.since(cursor)
-		for _, r := range recs {
-			if err := cn.send(recordFrame(r), r.Body, nil); err != nil {
-				return
-			}
-			cursor = r.Seq + 1
-		}
-		if !live {
-			_ = cn.send(Frame{K: kLive, Last: k.j.last()}, nil, nil)
-			live = true
-		}
-		if k.j.versionNow() != v {
-			continue
+		_ = k.agent.stdin.Close()
+		select {
+		case <-k.agentGone:
+		case <-time.After(half):
 		}
 		select {
-		case <-ch:
-		case <-cn.done:
-			return
+		case <-k.agentGone:
+			// Its number may be anyone's by now, so what is left is looked at first.
+			if empty, err := leftBehind(k.agent.info); err != nil || empty {
+				return
+			}
+		default:
 		}
-	}
+		endGroup(k.agent.info.Pgrp, half)
+	})
 }
 
-// doStop closes the agent's input, then stops its group, waiting is the caller's
-// business. It is safe to call more than once.
-func (k *keeper) doStop(graceMs int) {
+// shutdown says goodbye to every connection and removes the socket. The lock is
+// given up last, when the keeper returns.
+func (k *keeper) shutdown() {
 	k.mu.Lock()
-	agent := k.agent
+	k.closed = true
+	cur := k.cur
+	for cn := range k.opened {
+		_ = cn.c.Close()
+	}
 	k.mu.Unlock()
-	if agent == nil {
-		return
+	if cur != nil {
+		cur.end(byeStopping)
+		<-cur.over
 	}
-	if agent.stdin != nil {
-		_ = agent.stdin.Close()
-	}
-	_ = killGroupTerm(agent.pgrp)
-	if graceMs <= 0 {
-		graceMs = k.cfg.GraceMs
-	}
-	deadline := time.Now().Add(time.Duration(graceMs) * time.Millisecond)
-	for time.Now().Before(deadline) {
-		if !groupAlive(agent.pgrp) {
-			return
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	_ = killGroupKill(agent.pgrp)
+	_ = k.ln.Close()
+	_ = os.Remove(k.socket)
+	_ = k.j.close()
+	close(k.done)
 }

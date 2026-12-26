@@ -2,10 +2,13 @@ package keeper
 
 import (
 	"bytes"
-	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
+	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -15,287 +18,511 @@ func openTestJournal(t *testing.T, dir string, seg, bound int64) *Journal {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = j.close() })
 	return j
 }
 
-// TestJournalAppendSince checks records come back in order and the sequence
-// never restarts.
-func TestJournalAppendSince(t *testing.T) {
-	dir := t.TempDir()
-	j := openTestJournal(t, dir, 0, 0)
-	a := j.append(kOut, Frame{}, []byte("a"))
-	b := j.append(kOut, Frame{}, []byte("b"))
-	c := j.append(kIn, Frame{ID: "x"}, []byte("c"))
-	if a != 1 || b != 2 || c != 3 {
-		t.Fatalf("seqs = %d,%d,%d, want 1,2,3", a, b, c)
-	}
-	recs, gap := j.since(0)
-	if gap {
-		t.Fatal("unexpected gap")
-	}
-	if len(recs) != 3 || string(recs[0].Body) != "a" || string(recs[2].Body) != "c" {
-		t.Fatalf("recs = %+v", recs)
-	}
-	recs, gap = j.since(2)
-	if len(recs) != 2 || recs[0].Seq != 2 || gap {
-		t.Fatalf("since(2) = %+v gap=%v", recs, gap)
-	}
-}
-
-// TestJournalReopen checks the sequence continues after a reopen, not from one.
-func TestJournalReopen(t *testing.T) {
-	dir := t.TempDir()
-	j := openTestJournal(t, dir, 0, 0)
-	j.append(kOut, Frame{}, []byte("a"))
-	j.append(kOut, Frame{}, []byte("b"))
-	if err := j.close(); err != nil {
-		t.Fatal(err)
-	}
-	j2 := openTestJournal(t, dir, 0, 0)
-	if got := j2.append(kOut, Frame{}, []byte("c")); got != 3 {
-		t.Fatalf("next seq = %d, want 3", got)
-	}
-	recs, _ := j2.since(0)
-	if len(recs) != 3 {
-		t.Fatalf("reopened with %d records, want 3", len(recs))
-	}
-}
-
-// TestJournalTrim checks a trim rewrites files and that nothing numbered at or
-// below the trim survives on disk.
-func TestJournalTrim(t *testing.T) {
-	dir := t.TempDir()
-	j := openTestJournal(t, dir, 0, 0)
-	j.append(kOut, Frame{}, []byte("a"))
-	j.append(kOut, Frame{}, []byte("b"))
-	j.append(kOut, Frame{}, []byte("c"))
-	if err := j.trim(2); err != nil {
-		t.Fatal(err)
-	}
-	onDisk, err := OpenJournal(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, r := range onDisk {
-		if r.Seq <= 2 {
-			t.Fatalf("record %d survived a trim through 2", r.Seq)
+func add(t *testing.T, j *Journal, bodies ...string) {
+	t.Helper()
+	for _, b := range bodies {
+		if _, err := j.append(kOut, Frame{}, []byte(b)); err != nil {
+			t.Fatal(err)
 		}
 	}
-	if len(onDisk) != 1 || onDisk[0].Seq != 3 {
-		t.Fatalf("on disk = %+v", onDisk)
+}
+
+// readAll follows a reader until it has caught up: bodies, numbers, and what it
+// was told is gone.
+func readAll(t *testing.T, r *reader) (text []string, seqs []uint64, gone []floor) {
+	t.Helper()
+	for {
+		f, raw, fl, err := r.read()
+		switch {
+		case errors.Is(err, errCaughtUp):
+			return text, seqs, gone
+		case err != nil:
+			t.Fatal(err)
+		case fl != nil:
+			gone = append(gone, *fl)
+		default:
+			_, body, _, err := readFrame(newReader(raw))
+			if err != nil {
+				t.Fatalf("record %d is not a frame: %v", f.S, err)
+			}
+			text, seqs = append(text, string(body)), append(seqs, f.S)
+		}
 	}
 }
 
-// TestJournalBound checks whole segments are dropped and the floor records it.
-func TestJournalBound(t *testing.T) {
-	dir := t.TempDir()
-	// One record per segment, and a bound that holds about two.
-	j := openTestJournal(t, dir, 64, 260)
-	for i := 0; i < 20; i++ {
-		j.append(kOut, Frame{}, []byte("0123456789"))
-	}
-	fl := j.floorSnapshot()
-	if fl.Through == 0 {
-		t.Fatal("bound dropped nothing")
-	}
-	if fl.Lines == 0 {
-		t.Fatal("floor did not count dropped lines")
-	}
-	recs, gap := j.since(1)
-	if !gap {
-		t.Fatal("expected a gap for a reader at the dropped floor")
-	}
-	if len(recs) == 0 {
-		t.Fatal("nothing kept")
-	}
-	// Reopen and confirm the floor is honoured and files match memory.
-	j2 := openTestJournal(t, dir, 64, 260)
-	recs2, _ := j2.since(0)
-	if len(recs2) != len(recs) {
-		t.Fatalf("reopen kept %d, want %d", len(recs2), len(recs))
-	}
-}
-
-// TestJournalTornTail checks a half-written last record is cut off at the next
-// open, not refused.
-func TestJournalTornTail(t *testing.T) {
-	dir := t.TempDir()
-	j := openTestJournal(t, dir, 0, 0)
-	j.append(kOut, Frame{}, []byte("good"))
-	if err := j.close(); err != nil {
-		t.Fatal(err)
-	}
-	// Append a torn record: a head with no body and no LF.
-	names, _ := readSegmentNames(filepath.Join(dir, "journal"))
-	seg := filepath.Join(dir, "journal", names[len(names)-1])
-	f, err := os.OpenFile(seg, os.O_WRONLY|os.O_APPEND, 0o600)
+// files is every file of the journal, by name.
+func files(t *testing.T, dir string) map[string]string {
+	t.Helper()
+	ents, err := os.ReadDir(filepath.Join(dir, "journal"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.WriteString(`{"k":"out","s":2,"t":"x"`); err != nil {
-		t.Fatal(err)
-	}
-	_ = f.Close()
-
-	j2 := openTestJournal(t, dir, 0, 0)
-	recs, _ := j2.since(0)
-	if len(recs) != 1 {
-		t.Fatalf("kept %d records, want 1 (the torn one cut)", len(recs))
-	}
-	// The next sequence continues after the good record.
-	if got := j2.append(kOut, Frame{}, []byte("next")); got != 2 {
-		t.Fatalf("next seq = %d, want 2", got)
-	}
-}
-
-// TestJournalNewerRefused checks a higher version is refused with no change.
-func TestJournalNewerRefused(t *testing.T) {
-	dir := t.TempDir()
-	jdir := filepath.Join(dir, "journal")
-	if err := os.MkdirAll(jdir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	seg := filepath.Join(jdir, "0000000000000001.j")
-	if err := os.WriteFile(seg, []byte(`{"journal":2}`+"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	before, _ := os.ReadFile(seg)
-	_, err := openJournal(jdir, 0, 0)
-	if !errors.Is(err, ErrJournalNewer) {
-		t.Fatalf("err = %v, want ErrJournalNewer", err)
-	}
-	after, _ := os.ReadFile(seg)
-	if !bytes.Equal(before, after) {
-		t.Fatal("a newer journal was changed")
-	}
-}
-
-// TestJournalSegmentHeader checks every segment opens with the version line.
-func TestJournalSegmentHeader(t *testing.T) {
-	dir := t.TempDir()
-	j := openTestJournal(t, dir, 64, 0)
-	for i := 0; i < 5; i++ {
-		j.append(kOut, Frame{}, []byte("0123456789"))
-	}
-	names, _ := readSegmentNames(filepath.Join(dir, "journal"))
-	if len(names) < 2 {
-		t.Fatalf("expected several segments, got %v", names)
-	}
-	for _, n := range names {
-		b, err := os.ReadFile(filepath.Join(dir, "journal", n))
+	all := map[string]string{}
+	for _, e := range ents {
+		b, err := os.ReadFile(filepath.Join(dir, "journal", e.Name()))
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !bytes.HasPrefix(b, []byte(`{"journal":1}`+"\n")) {
-			t.Fatalf("segment %s has no header: %q", n, b[:min(20, len(b))])
+		all[e.Name()] = string(b)
+	}
+	return all
+}
+
+func kept(t *testing.T, dir string) (text []string, k Kept) {
+	t.Helper()
+	k, err := OpenJournal(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range k.Records {
+		text = append(text, string(r.Body))
+	}
+	return text, k
+}
+
+func want(t *testing.T, what string, got, want any) {
+	t.Helper()
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("%s = %v, want %v", what, got, want)
+	}
+}
+
+func TestJournalAppendAndRead(t *testing.T) {
+	dir := t.TempDir()
+	j := openTestJournal(t, dir, 200, 0) // a few records a segment
+	r := j.reader(0)
+	add(t, j, "a", "", "c")
+	text, seqs, gone := readAll(t, r)
+	want(t, "text", text, []string{"a", "", "c"})
+	want(t, "numbers", seqs, []uint64{1, 2, 3})
+	want(t, "gone", len(gone), 0)
+	// The same reader goes on, over segment edges.
+	add(t, j, "d", "e", "f", "g")
+	text, _, _ = readAll(t, r)
+	want(t, "text", text, []string{"d", "e", "f", "g"})
+	text, seqs, _ = readAll(t, j.reader(5))
+	want(t, "text from 5", text, []string{"e", "f", "g"})
+	want(t, "numbers from 5", seqs, []uint64{5, 6, 7})
+	if n := len(files(t, dir)); n < 2 {
+		t.Fatalf("%d segments; the edges were not tested", n)
+	}
+	for name, b := range files(t, dir) {
+		if !strings.HasPrefix(b, segmentHeader) {
+			t.Fatalf("%s has no header", name)
 		}
 	}
 }
 
-// writeFloorFile drops a floor file with the given through, as a keeper would
-// have left it before a crash.
-func writeFloorFile(t *testing.T, jdir string, through uint64) {
-	t.Helper()
-	if err := os.MkdirAll(jdir, 0o700); err != nil {
+// TestJournalOpenChangesNothing: a journal with nothing to repair is only read.
+func TestJournalOpenChangesNothing(t *testing.T) {
+	dir := t.TempDir()
+	j := openTestJournal(t, dir, 150, 0)
+	add(t, j, "one", "two", "three", "four", "five")
+	if err := j.close(); err != nil {
 		t.Fatal(err)
 	}
-	b, _ := json.Marshal(floor{Journal: segmentVersion, Through: through})
-	if err := os.WriteFile(filepath.Join(jdir, "floor"), append(b, '\n'), 0o600); err != nil {
+	stat := func() map[string]os.FileInfo {
+		all := map[string]os.FileInfo{}
+		for name := range files(t, dir) {
+			st, err := os.Stat(filepath.Join(dir, "journal", name))
+			if err != nil {
+				t.Fatal(err)
+			}
+			all[name] = st
+		}
+		return all
+	}
+	before, content := stat(), files(t, dir)
+	j = openTestJournal(t, dir, 150, 0)
+	after := stat()
+	want(t, "files", files(t, dir), content)
+	for name, st := range before {
+		if !os.SameFile(st, after[name]) || !st.ModTime().Equal(after[name].ModTime()) {
+			t.Errorf("%s was written again by opening it", name)
+		}
+	}
+	add(t, j, "six")
+	text, k := kept(t, dir)
+	want(t, "text", text, []string{"one", "two", "three", "four", "five", "six"})
+	want(t, "the last number", k.Records[5].Seq, uint64(6))
+}
+
+// TestJournalTrimRewritesOneSegment: whole segments go, the one covered in part
+// is rewritten, the others are not touched, and a reader in the middle of it all
+// goes on.
+func TestJournalTrimRewritesOneSegment(t *testing.T) {
+	dir := t.TempDir()
+	j := openTestJournal(t, dir, 180, 0) // three records a segment
+	for i := 1; i <= 9; i++ {
+		add(t, j, fmt.Sprintf("body%d", i))
+	}
+	behind, ahead := j.reader(0), j.reader(6)
+	if _, _, _, err := ahead.read(); err != nil { // has the file open that is replaced
 		t.Fatal(err)
+	}
+	names, err := segmentNames(filepath.Join(dir, "journal"))
+	if err != nil || len(names) != 3 {
+		t.Fatalf("segments %v, %v, want 3", names, err)
+	}
+	newest := filepath.Join(dir, "journal", names[2])
+	before, _ := os.Stat(newest)
+	if err := j.trim(5); err != nil {
+		t.Fatal(err)
+	}
+	after, _ := os.Stat(newest)
+	if !os.SameFile(before, after) || !before.ModTime().Equal(after.ModTime()) {
+		t.Error("a segment the trim does not touch was written again")
+	}
+	for name, b := range files(t, dir) {
+		for i := 1; i <= 5; i++ {
+			if strings.Contains(b, fmt.Sprintf("body%d", i)) {
+				t.Errorf("%s still holds record %d", name, i)
+			}
+		}
+	}
+	add(t, j, "body10")
+	_, seqs, gone := readAll(t, behind)
+	want(t, "numbers behind the trim", seqs, []uint64{6, 7, 8, 9, 10})
+	if len(gone) != 1 || gone[0].Through != 5 || gone[0].Trimmed != 5 || gone[0].Lines != 0 {
+		t.Fatalf("gone = %+v", gone)
+	}
+	_, seqs, gone = readAll(t, ahead)
+	want(t, "numbers ahead of the trim", seqs, []uint64{7, 8, 9, 10})
+	want(t, "drops ahead of the trim", len(gone), 0)
+
+	// All of it: the count does not start again, not even after another open.
+	if err := j.trim(10); err != nil {
+		t.Fatal(err)
+	}
+	if names, _ := segmentNames(filepath.Join(dir, "journal")); len(names) != 0 {
+		t.Fatalf("left %v", names)
+	}
+	if err := j.trim(11); err == nil {
+		t.Fatal("a trim past the last record was taken")
+	}
+	_ = j.close()
+	j = openTestJournal(t, dir, 180, 0)
+	add(t, j, "body11")
+	_, seqs, _ = readAll(t, j.reader(0))
+	want(t, "numbers after everything was trimmed", seqs, []uint64{11})
+}
+
+// TestJournalBound: whole oldest segments go, counted, and any number of drops
+// read as one.
+func TestJournalBound(t *testing.T) {
+	dir := t.TempDir()
+	j := openTestJournal(t, dir, 1, 600) // one record a segment
+	slow := j.reader(1)
+	add(t, j, "0123456789")
+	if _, _, _, err := slow.read(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := j.append(kSent, Frame{Of: 1}, nil); err != nil { // not a line
+		t.Fatal(err)
+	}
+	for i := 0; i < 20; i++ {
+		add(t, j, "0123456789")
+	}
+	var size int
+	for name, b := range files(t, dir) {
+		if name != "floor" {
+			size += len(b)
+		}
+	}
+	if size > 600 {
+		t.Fatalf("the journal is %d bytes, over its bound", size)
+	}
+	_, seqs, gone := readAll(t, slow)
+	if len(gone) != 1 {
+		t.Fatalf("a reader the bound overtook was told %d times: %+v", len(gone), gone)
+	}
+	fl := gone[0]
+	if fl.Trimmed != 0 || fl.Lines != int64(fl.Through)-1 || fl.Bytes != 10*fl.Lines {
+		t.Fatalf("floor = %+v: every record but one is a line of 10 bytes", fl)
+	}
+	want(t, "the first number after the drop", seqs[0], fl.Through+1)
+	want(t, "the last number", seqs[len(seqs)-1], uint64(22))
+	_, k := kept(t, dir)
+	if k.Through != fl.Through || k.Lines != fl.Lines || k.Records[0].Seq != fl.Through+1 {
+		t.Fatalf("read without a keeper: %+v, want what the floor says: %+v", k, fl)
+	}
+	// By trimming, the service has accounted for the drop.
+	if err := j.trim(fl.Through - 1); err != nil {
+		t.Fatal(err)
+	}
+	now := j.floorNow()
+	if now.Through != fl.Through || now.Trimmed != fl.Through-1 || now.Lines != fl.Lines {
+		t.Fatalf("floor after a trim below it = %+v, was %+v", now, fl)
 	}
 }
 
-// TestJournalRecoversFloorAheadOfFiles covers oracle 9's crash between the floor
-// file and the delete, and during a rewrite: the floor already records records
-// gone while the segment files still hold them. The next open drops them and
-// rewrites the files to match memory.
-func TestJournalRecoversFloorAheadOfFiles(t *testing.T) {
-	dir := t.TempDir()
-	jdir := filepath.Join(dir, "journal")
-	writeFloorFile(t, jdir, 2)
-
-	var seg []byte
-	seg = append(seg, `{"journal":1}`+"\n"...)
-	seg = append(seg, encodeRecord(Record{Kind: kOut, Seq: 1, T: "t", Body: []byte("one")})...)
-	seg = append(seg, encodeRecord(Record{Kind: kOut, Seq: 2, T: "t", Body: []byte("two")})...)
-	seg = append(seg, encodeRecord(Record{Kind: kOut, Seq: 3, T: "t", Body: []byte("three")})...)
-	if err := os.WriteFile(filepath.Join(jdir, "0000000000000001.j"), seg, 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	j := openTestJournal(t, dir, 0, 0)
-	recs, _ := j.since(0)
-	if len(recs) != 1 || recs[0].Seq != 3 {
-		t.Fatalf("kept %+v, want only seq 3", recs)
-	}
-	// The files were rewritten to match memory: nothing at or below the floor.
-	onDisk, err := OpenJournal(dir)
+// TestJournalTorn: the newest segment is cut at its first bad record, whatever is
+// wrong with it. Anywhere else it is refused.
+func TestJournalTorn(t *testing.T) {
+	good, err := encodeRecord(Frame{K: kOut, S: 2, T: "t"}, []byte("two"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(onDisk) != 1 || onDisk[0].Seq != 3 {
-		t.Fatalf("on disk = %+v, want only seq 3", onDisk)
+	flipped := bytes.Replace(good, []byte("two"), []byte("tvo"), 1)
+	for name, tail := range map[string][]byte{
+		"half a head": good[:10],
+		"half a body": good[:len(good)-2],
+		"no last LF":  good[:len(good)-1],
+		"a wrong sum": append(flipped, good...),
+		"zeros":       make([]byte, 500),
+		"no number":   []byte(`{"k":"out"}` + "\n"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			j := openTestJournal(t, dir, 0, 0)
+			add(t, j, "one")
+			_ = j.close()
+			path := filepath.Join(dir, "journal", "0000000000000001.j")
+			whole, _ := os.ReadFile(path)
+			if err := os.WriteFile(path, append(whole, tail...), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			text, _ := kept(t, dir)
+			want(t, "read without a keeper", text, []string{"one"})
+			j = openTestJournal(t, dir, 0, 0)
+			want(t, "the file", files(t, dir)["0000000000000001.j"], string(whole))
+			add(t, j, "next")
+			text, k := kept(t, dir)
+			want(t, "text", text, []string{"one", "next"})
+			want(t, "the number", k.Records[1].Seq, uint64(2))
+			_ = j.close()
+
+			// The same damage with a segment after it.
+			if err := os.WriteFile(path, append(whole, tail...), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			later := filepath.Join(dir, "journal", "0000000000000009.j")
+			if err := os.WriteFile(later, []byte(segmentHeader), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := openJournal(filepath.Join(dir, "journal"), 0, 0); !errors.Is(err, ErrJournalCorrupt) {
+				t.Fatalf("damage in the middle = %v, want ErrJournalCorrupt", err)
+			}
+			if _, err := OpenJournal(dir); !errors.Is(err, ErrJournalCorrupt) {
+				t.Fatalf("read without a keeper = %v, want ErrJournalCorrupt", err)
+			}
+		})
 	}
-	// The next sequence continues above the floor, not from one.
-	if got := j.append(kOut, Frame{}, []byte("four")); got != 4 {
-		t.Fatalf("next seq = %d, want 4", got)
+	// A segment that was only being created holds nothing.
+	for _, b := range []string{"", `{"jour`} {
+		dir := t.TempDir()
+		j := openTestJournal(t, dir, 1, 0)
+		add(t, j, "one")
+		_ = j.close()
+		if err := os.WriteFile(filepath.Join(dir, "journal", "0000000000000002.j"), []byte(b), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		j = openTestJournal(t, dir, 1, 0)
+		add(t, j, "two")
+		text, _ := kept(t, dir)
+		want(t, "text", text, []string{"one", "two"})
+	}
+	// A segment missing from the middle is not a shorter journal.
+	dir := t.TempDir()
+	j := openTestJournal(t, dir, 1, 0)
+	add(t, j, "one", "two", "three")
+	_ = j.close()
+	if err := os.Remove(filepath.Join(dir, "journal", "0000000000000002.j")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := openJournal(filepath.Join(dir, "journal"), 1, 0); !errors.Is(err, ErrJournalCorrupt) {
+		t.Fatalf("a missing segment = %v, want ErrJournalCorrupt", err)
 	}
 }
 
-// TestJournalEmptiedContinuesSequence covers oracle 9's emptied journal: with a
-// floor but no records, the next sequence is one above the floor, so the count
-// never restarts in a directory.
-func TestJournalEmptiedContinuesSequence(t *testing.T) {
-	dir := t.TempDir()
-	writeFloorFile(t, filepath.Join(dir, "journal"), 5)
+// TestJournalCrash stops the work at every step of a trim and of a bound, the way
+// a crash would, and opens the journal again. Nothing that was to stay is lost or
+// doubled, nothing that was to go is left, and no temporary file stays.
+func TestJournalCrash(t *testing.T) {
+	crash := errors.New("crash")
+	for _, step := range []string{"floor", "delete", "rewrite", "rename"} {
+		t.Run(step, func(t *testing.T) {
+			dir := t.TempDir()
+			j := openTestJournal(t, dir, 180, 0)
+			for i := 1; i <= 8; i++ {
+				add(t, j, fmt.Sprintf("body%d", i))
+			}
+			hit := false
+			j.fault = func(s string) error {
+				if s == step {
+					hit = true
+					return crash
+				}
+				return nil
+			}
+			if err := j.trim(5); !errors.Is(err, crash) || !hit {
+				t.Fatalf("trim = %v, the step was reached: %v", err, hit)
+			}
+			// What a reader without a keeper sees is right already.
+			text, _ := kept(t, dir)
+			want(t, "right after the crash", text, []string{"body6", "body7", "body8"})
 
-	j := openTestJournal(t, dir, 0, 0)
-	if got := j.append(kOut, Frame{}, []byte("x")); got != 6 {
-		t.Fatalf("next seq = %d, want 6", got)
+			j = openTestJournal(t, dir, 180, 0)
+			for name, b := range files(t, dir) {
+				if strings.HasPrefix(name, tmpPrefix) {
+					t.Errorf("%s was left behind", name)
+				}
+				if strings.Contains(b, "body5") || strings.Contains(b, "body1") {
+					t.Errorf("%s holds what was trimmed", name)
+				}
+			}
+			add(t, j, "body9")
+			text, k := kept(t, dir)
+			want(t, "after the next open", text, []string{"body6", "body7", "body8", "body9"})
+			want(t, "the number", k.Records[3].Seq, uint64(9))
+		})
 	}
 }
 
-// TestJournalUnknownKindSurvivesRewrite covers oracle 8's forward compatibility:
-// a record kind this build does not know is kept, and a trim's rewrite does not
-// drop it.
-func TestJournalUnknownKindSurvivesRewrite(t *testing.T) {
+// TestJournalFailedTrimCanBeRepeated: the service is answered `journal` and sends
+// the same trim again.
+func TestJournalFailedTrimCanBeRepeated(t *testing.T) {
 	dir := t.TempDir()
-	jdir := filepath.Join(dir, "journal")
-	if err := os.MkdirAll(jdir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	var seg []byte
-	seg = append(seg, `{"journal":1}`+"\n"...)
-	seg = append(seg, encodeRecord(Record{Kind: kOut, Seq: 1, T: "t", Body: []byte("a")})...)
-	seg = append(seg, `{"k":"future","s":2,"t":"t"}`+"\n"...)
-	seg = append(seg, encodeRecord(Record{Kind: kOut, Seq: 3, T: "t", Body: []byte("c")})...)
-	if err := os.WriteFile(filepath.Join(jdir, "0000000000000001.j"), seg, 0o600); err != nil {
-		t.Fatal(err)
-	}
-
 	j := openTestJournal(t, dir, 0, 0)
-	recs, _ := j.since(0)
-	if len(recs) != 3 || recs[1].Kind != "future" || recs[1].Seq != 2 {
-		t.Fatalf("parsed %+v, want the unknown record kept", recs)
+	add(t, j, "secret one", "two")
+	full := errors.New("disk full")
+	j.fault = func(s string) error {
+		if s == "rewrite" {
+			return full
+		}
+		return nil
 	}
-	// Trim below it: the rewrite must keep it, not drop it as unreadable.
+	if err := j.trim(1); !errors.Is(err, full) {
+		t.Fatalf("trim = %v", err)
+	}
+	add(t, j, "three") // the trim's trouble is not the next line's
+	j.fault = nil
 	if err := j.trim(1); err != nil {
 		t.Fatal(err)
 	}
-	onDisk, err := OpenJournal(dir)
-	if err != nil {
+	if b := files(t, dir)["0000000000000001.j"]; strings.Contains(b, "secret one") {
+		t.Fatalf("still there: %q", b)
+	}
+	text, _ := kept(t, dir)
+	want(t, "text", text, []string{"two", "three"})
+}
+
+// TestJournalFailedWrite: a write that got half way uses up no number and leaves
+// nothing in the file for the next record to follow.
+func TestJournalFailedWrite(t *testing.T) {
+	dir := t.TempDir()
+	j := openTestJournal(t, dir, 0, 0)
+	add(t, j, "one")
+	full := errors.New("disk full")
+	j.fault = func(s string) error {
+		if s == "write" {
+			return full
+		}
+		return nil
+	}
+	long := bytes.Repeat([]byte("long"), 1000)
+	r := j.reader(0)
+	for i := 0; i < 3; i++ {
+		if _, err := j.append(kOut, Frame{}, long); !errors.Is(err, full) {
+			t.Fatalf("append = %v", err)
+		}
+	}
+	text, _, _ := readAll(t, r)
+	want(t, "read meanwhile", text, []string{"one"})
+	j.fault = nil
+	add(t, j, "two") // shorter than what the failed write left
+	_ = j.close()
+	text, k := kept(t, dir)
+	want(t, "text", text, []string{"one", "two"})
+	want(t, "the number", k.Records[1].Seq, uint64(2))
+	if b := files(t, dir)["0000000000000001.j"]; strings.Contains(b, "long") {
+		t.Fatal("a part of the failed record is still in the file")
+	}
+	j = openTestJournal(t, dir, 0, 0)
+	want(t, "the last number after another open", j.last(), uint64(2))
+	// A body no reader would take is refused before anything is written.
+	if _, err := j.append(kOut, Frame{}, make([]byte, maxFrameBody+1)); !errors.Is(err, errBodyTooLarge) {
+		t.Fatalf("append of a body over the limit = %v", err)
+	}
+	want(t, "the last number", j.last(), uint64(2))
+}
+
+// TestJournalKeepsWhatItCannotRead: fields and kinds of a later version of the
+// same format are there, byte for byte, after a rewrite and for the service.
+func TestJournalKeepsWhatItCannotRead(t *testing.T) {
+	dir := t.TempDir()
+	jdir := filepath.Join(dir, "journal")
+	if err := os.Mkdir(jdir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	var sawFuture bool
-	for _, r := range onDisk {
-		if r.Seq == 1 {
-			t.Fatalf("seq 1 survived a trim through 1")
-		}
-		if r.Kind == "future" && r.Seq == 2 {
-			sawFuture = true
-		}
+	const header = `{"journal":1,"later":"a field"}` + "\n"
+	const first = `{"k":"out","s":1,"t":"t"}` + "\n"
+	rest := `{"k":"future","s":2,"t":"t","x":{"y":[1, 2]}}` + "\n" +
+		`{"k":"out","later":7,"s":3,"t":"t","n":2,"c":3633523372}` + "\nhi\n"
+	if err := os.WriteFile(filepath.Join(jdir, "0000000000000001.j"), []byte(header+first+rest), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	if !sawFuture {
-		t.Fatalf("unknown record kind did not survive the rewrite: %+v", onDisk)
+	j := openTestJournal(t, dir, 0, 0)
+	if err := j.trim(1); err != nil {
+		t.Fatal(err)
 	}
+	want(t, "the file after a rewrite", files(t, dir)["0000000000000001.j"], header+rest)
+	var sent string
+	for r := j.reader(2); ; {
+		_, raw, _, err := r.read()
+		if err != nil {
+			break
+		}
+		sent += string(raw)
+	}
+	want(t, "what a service is sent", sent, rest)
+	add(t, j, "next")
+	text, _ := kept(t, dir)
+	want(t, "text", text, []string{"", "hi", "next"})
+}
+
+func TestJournalNewerIsLeftAlone(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "journal"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(floorPath(filepath.Join(dir, "journal")), []byte(`{"journal":2,"through":"other"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	before := files(t, dir)
+	if _, err := openJournal(filepath.Join(dir, "journal"), 0, 0); !errors.Is(err, ErrJournalNewer) {
+		t.Fatalf("a newer floor = %v", err)
+	}
+	want(t, "the files", files(t, dir), before)
+}
+
+// TestJournalIsNotHeldInMemory: a full journal costs what an empty one does.
+func TestJournalIsNotHeldInMemory(t *testing.T) {
+	dir := t.TempDir()
+	heap := func() int64 {
+		var m runtime.MemStats
+		runtime.GC()
+		runtime.GC()
+		runtime.ReadMemStats(&m)
+		return int64(m.HeapAlloc)
+	}
+	line := strings.Repeat("0123456789abcdef", 256) // 4 KiB
+	before := heap()
+	j := openTestJournal(t, dir, 1<<20, 0)
+	for i := 0; i < 8192; i++ { // 32 MiB
+		add(t, j, line)
+	}
+	if grown := heap() - before; grown > 2<<20 {
+		t.Errorf("writing 32 MiB grew the heap by %d bytes", grown)
+	}
+	_ = j.close()
+	j = openTestJournal(t, dir, 1<<20, 0)
+	if grown := heap() - before; grown > 2<<20 {
+		t.Errorf("opening 32 MiB grew the heap by %d bytes", grown)
+	}
+	runtime.KeepAlive(j)
 }

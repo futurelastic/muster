@@ -4,6 +4,7 @@ package keeper
 
 import (
 	"errors"
+	"fmt"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -11,101 +12,85 @@ import (
 	"time"
 )
 
+// socketPathMax is the longest unix-socket path this platform accepts.
+const socketPathMax = 103
+
 // bootID is this boot's identity, from the kernel. It moves on reboot (and not
 // when the clock is corrected, which the boot time would).
 func bootID() (string, error) {
 	return syscall.Sysctl("kern.bootsessionuuid")
 }
 
-// processStart is the process's start time as an RFC 3339 string, read the same
-// way on every macOS machine (UTC, C locale) so two reads compare equal.
+// ps runs the system's ps the same way on every machine (UTC, C locale), so two
+// reads of one process compare equal. It is named by path: the keeper runs with
+// an environment of its own.
+func ps(args ...string) (string, error) {
+	cmd := exec.Command("/bin/ps", args...)
+	cmd.Env = []string{"TZ=UTC", "LC_ALL=C"}
+	out, err := cmd.Output()
+	return string(out), err
+}
+
+// processStart is the process's start time as an RFC 3339 string, to the second.
 func processStart(pid int) (string, error) {
 	if pid <= 0 {
-		return "", errors.New("keeper: no pid")
+		return "", errNoProcess
 	}
-	cmd := exec.Command("ps", "-o", "lstart=", "-p", strconv.Itoa(pid))
-	cmd.Env = append(cmd.Environ(), "TZ=UTC", "LC_ALL=C")
-	out, err := cmd.Output()
-	if err != nil {
+	out, err := ps("-o", "stat=,lstart=", "-p", strconv.Itoa(pid))
+	fields := strings.Fields(out)
+	if len(fields) == 0 {
+		// ps exits 1 and prints nothing when no process has the id.
+		var exit *exec.ExitError
+		if err == nil || errors.As(err, &exit) {
+			return "", errNoProcess
+		}
 		return "", err
 	}
-	s := strings.TrimSpace(string(out))
-	if s == "" {
-		return "", errors.New("keeper: no such process")
+	if ended(fields[0]) {
+		return "", errNoProcess
 	}
-	t, err := time.Parse("Mon Jan _2 15:04:05 2006", s)
+	return parseStart(fields[1:])
+}
+
+func ended(stat string) bool { return strings.HasPrefix(stat, "Z") }
+
+func parseStart(fields []string) (string, error) {
+	t, err := time.Parse("Mon Jan 2 15:04:05 2006", strings.Join(fields, " "))
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("keeper: a start time does not parse: %w", err)
 	}
 	return t.UTC().Format(time.RFC3339), nil
 }
 
-// processAlive reports whether a process with this id exists.
-func processAlive(pid int) bool {
-	if pid <= 0 {
-		return false
+// startedBefore compares two of processStart's answers.
+func startedBefore(a, b string) (bool, error) {
+	x, errX := time.Parse(time.RFC3339, a)
+	y, errY := time.Parse(time.RFC3339, b)
+	if err := errors.Join(errX, errY); err != nil {
+		return false, fmt.Errorf("keeper: start times do not compare: %w", err)
 	}
-	err := syscall.Kill(pid, 0)
-	return err == nil || errors.Is(err, syscall.EPERM)
+	return x.Before(y), nil
 }
 
-// groupAlive reports whether any process remains in this process group.
-func groupAlive(pgrp int) bool {
-	if pgrp <= 0 {
-		return false
+// groupMembers lists the running processes of a group.
+func groupMembers(pgrp int) ([]member, error) {
+	out, err := ps("-A", "-o", "pid=,pgid=,uid=,stat=,lstart=")
+	if err != nil {
+		return nil, err
 	}
-	err := syscall.Kill(-pgrp, 0)
-	return err == nil || errors.Is(err, syscall.EPERM)
-}
-
-// killGroupTerm asks a whole process group to stop (SIGTERM).
-func killGroupTerm(pgrp int) error { return ignoreGone(syscall.Kill(-pgrp, syscall.SIGTERM)) }
-
-// killGroupKill ends a whole process group (SIGKILL).
-func killGroupKill(pgrp int) error { return ignoreGone(syscall.Kill(-pgrp, syscall.SIGKILL)) }
-
-// prepareChild puts the child in its own process group.
-func prepareChild(cmd *exec.Cmd) {
-	if cmd.SysProcAttr == nil {
-		cmd.SysProcAttr = &syscall.SysProcAttr{}
+	var found []member
+	for _, line := range strings.Split(out, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 5 || fields[1] != strconv.Itoa(pgrp) || ended(fields[3]) {
+			continue
+		}
+		pid, errPid := strconv.Atoi(fields[0])
+		uid, errUID := strconv.Atoi(fields[2])
+		started, errStart := parseStart(fields[4:])
+		if err := errors.Join(errPid, errUID, errStart); err != nil {
+			return nil, err
+		}
+		found = append(found, member{pid: pid, uid: uid, started: started})
 	}
-	cmd.SysProcAttr.Setpgid = true
+	return found, nil
 }
-
-// execReplace becomes argv[0], replacing this process image.
-func execReplace(argv, env []string) error {
-	if len(argv) == 0 {
-		return errors.New("keeper: exec with no program")
-	}
-	return syscall.Exec(argv[0], argv, env)
-}
-
-// setsidDetach puts this process in a new session.
-func setsidDetach(cmd *exec.Cmd) {
-	if cmd.SysProcAttr == nil {
-		cmd.SysProcAttr = &syscall.SysProcAttr{}
-	}
-	cmd.SysProcAttr.Setsid = true
-}
-
-func ignoreGone(err error) error {
-	if errors.Is(err, syscall.ESRCH) || errors.Is(err, syscall.EPERM) {
-		return nil
-	}
-	return err
-}
-
-// signalName is the name of the signal that ended a process, or "" if it
-// exited normally.
-func signalName(ee *exec.ExitError) string {
-	if ws, ok := ee.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
-		return ws.Signal().String()
-	}
-	return ""
-}
-
-// socketPathMax is the longest unix-socket path this platform accepts.
-func socketPathMax() int { return 103 }
-
-// killPid asks one process to stop (SIGTERM).
-func killPid(pid int) error { return ignoreGone(syscall.Kill(pid, syscall.SIGTERM)) }
