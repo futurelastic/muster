@@ -41,7 +41,8 @@ server) stands.
 - Naming a plugin needs no grant beyond `create` (ruled at review): the operator chooses
   which plugins exist, and a caller can already leave one out. So the operator must not
   list a plugin that approves permission requests by itself.
-- No plugins on the 2.x runtime line: its plugin interface is another one.
+- The 2.x runtime line takes a plugin of its own shape, one directory per plugin, and the start is
+  refused unless the runtime lists every named plugin `active` by its directory (docs/adr/575, #781).
 
 ## A note for the next test
 

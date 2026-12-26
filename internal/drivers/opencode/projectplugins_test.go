@@ -91,17 +91,20 @@ func TestStartLoadsProjectPlugins(t *testing.T) {
 		name   string
 		bypass bool
 		wire   wireProtocol
+		named  bool
 		want   bool
 	}{
-		{"an ordinary 1.x session", false, wire1, true},
-		{"an ordinary 2.x session", false, wire2, true},
-		{"a pre-approved 1.x session, --pure does not stop the project's own", true, wire1, true},
-		{"a pre-approved 2.x session, project config disabled", true, wire2, false},
+		{"an ordinary 1.x session", false, wire1, false, true},
+		{"an ordinary 2.x session with no plugin", false, wire2, false, true},
+		{"a 2.x session that names a plugin, kept out by its policy", false, wire2, true, false},
+		{"a pre-approved 1.x session, --pure does not stop the project's own", true, wire1, false, true},
+		{"a pre-approved 2.x session that names a plugin", true, wire2, true, false},
+		{"a pre-approved 2.x session, project config disabled", true, wire2, false, false},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			if got := startLoadsProjectPlugins(c.bypass, c.wire); got != c.want {
-				t.Errorf("startLoadsProjectPlugins(%v, %v) = %v, want %v", c.bypass, c.wire, got, c.want)
+			if got := startLoadsProjectPlugins(c.bypass, c.wire, c.named); got != c.want {
+				t.Errorf("startLoadsProjectPlugins(%v, %v, %v) = %v, want %v", c.bypass, c.wire, c.named, got, c.want)
 			}
 		})
 	}

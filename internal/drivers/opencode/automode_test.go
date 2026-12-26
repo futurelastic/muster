@@ -68,19 +68,13 @@ func TestAutoMode_A2xRuntimeListsNoAutoAndRefusesIt(t *testing.T) {
 	widenSupportedRuntime(t)
 	t.Setenv("FAKE_OPENCODE_VERSION", "2.6.6")
 	d, root := newIsolatedDriver(t, withGuard(t, pluginFile(t, "g.js", guardSource)))
-	// The first create reads the runtime's version; the list is judged from that.
-	err := refusedCreate(t, d, fleet.SessionSpec{PermissionMode: permissionModeAuto})
-	assertAutoRefused(t, err, "")
 	if slices.Contains(d.Capabilities().CreatePermissionModes, permissionModeAuto) {
 		t.Error("auto is listed on the 2.x line")
 	}
 	assertAutoRefused(t, refusedCreate(t, d, fleet.SessionSpec{PermissionMode: permissionModeAuto}), "2.x")
-	// With a plugin named, the definition's own refusal answers first.
-	err = refusedCreate(t, d, autoSpec())
-	if kindOfErr(err) != fleet.ErrorUnsupported || !strings.Contains(err.Error(), "agentSpec.plugins") {
-		t.Errorf("err = %v, want unsupported naming the part", err)
-	}
-	assertNoWayAroundThePlugin(t, err)
+	// A definition naming a plugin does not change it: the mode is not offered
+	// on this line at all (#798).
+	assertAutoRefused(t, refusedCreate(t, d, autoSpec()), "2.x")
 	if entries, _ := os.ReadDir(root); len(entries) != 0 || len(d.live) != 0 {
 		t.Errorf("a refused create left %v and %d servers", entries, len(d.live))
 	}
@@ -333,5 +327,32 @@ func TestAutoMode_AParkedSessionReadsAutoAfterARestart(t *testing.T) {
 	}
 	if st := parkState(t, again, sess.SessionRef); st.PermissionMode != fleet.PermissionModeAuto {
 		t.Errorf("PermissionMode = %q, want auto", st.PermissionMode)
+	}
+}
+
+// A record made on 1.x in auto is not relaunched as auto on the 2.x line, where
+// auto is not offered yet (muster #798): it stays unknown and says why.
+func TestAutoMode_A1xAutoRecordIsRefusedWhenRelaunchedOn2x(t *testing.T) {
+	skipOnWindows(t, "starts the stand-in runtime as a real child process")
+	state := t.TempDir()
+	source := pluginFile(t, "g.js", hookedSource)
+	first := newStateDriver(t, state, withGuard(t, source))
+	spec := autoSpec()
+	spec.Prompt = "go"
+	sess := mustCreate(t, first, "k-auto-line", spec)
+	if err := first.Shutdown(); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("FAKE_OPENCODE_VERSION", "2.6.6")
+	widenSupportedRuntime(t)
+	second := newStateDriver(t, state, withGuard(t, source))
+	t.Cleanup(func() { _ = second.Shutdown() })
+	got, ok := listed(t, second)[sess.ID]
+	if !ok || got.State.Status != fleet.StatusUnknown || !strings.Contains(got.State.Evidence, "2.x") {
+		t.Fatalf("the session after the move = %+v (listed %v); want unknown saying 2.x", got.State, ok)
+	}
+	if len(second.live) != 0 {
+		t.Errorf("a refused relaunch left %d server(s) running", len(second.live))
 	}
 }

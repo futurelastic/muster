@@ -206,6 +206,15 @@ func (d *Driver) startServerIn(ctx context.Context, spec fleet.SessionSpec, exis
 	// for the asking. Judged here, against the definition this start read, so a
 	// relaunch of a session whose stored definition no longer names a plugin is
 	// refused rather than run with every tool approved and nothing checking it.
+	//
+	// muster #781: auto is not offered on the 2.x line yet (#798). checkPermissionMode
+	// refuses it at a create; this refuses it here too, because a relaunch never
+	// passes checkPermissionMode and a 1.x auto record can be relaunched on a
+	// machine that has since moved to 2.x.
+	if spec.PermissionMode == permissionModeAuto && wire == wire2 {
+		return nil, d.permissionModeRefusal(spec.PermissionMode,
+			"this machine's runtime is on the 2.x line, where an auto session is not offered yet (#798)")
+	}
 	if spec.PermissionMode == permissionModeAuto && len(plugins) == 0 {
 		return nil, d.permissionModeRefusal(spec.PermissionMode, "its agent definition names no plugin, so there is no guard")
 	}
@@ -278,7 +287,7 @@ func (d *Driver) startServerIn(ctx context.Context, spec fleet.SessionSpec, exis
 			cleanup()
 			return nil, err
 		}
-		if err := d.checkPluginsSandbox(plugins, plan); err != nil {
+		if err := d.checkPluginsSandbox(plugins, plan, wire); err != nil {
 			cleanup()
 			return nil, err
 		}
@@ -357,15 +366,30 @@ func (d *Driver) startServerIn(ctx context.Context, spec fleet.SessionSpec, exis
 		instructionPaths = append(instructionPaths, defPaths...)
 		// muster #631: after writeAgentSpecFiles, which rebuilds the directory the
 		// copies and receipts go in.
-		var pluginURLs []string
-		pluginURLs, pluginsLoaded, err = writePlugins(dir, string(spec.Cwd), plugins)
+		var pluginListing []string
+		pluginListing, pluginsLoaded, err = writePlugins(dir, string(spec.Cwd), plugins, wire)
 		if err != nil {
 			driver.NotePhase(ctx, phaseConfig, configuring)
 			cleanup()
 			return nil, d.invalidStart(err)
 		}
-		if len(pluginURLs) > 0 {
-			configOpts = append(configOpts, withPlugins(pluginURLs))
+		if len(pluginListing) > 0 {
+			if wire == wire2 {
+				configOpts = append(configOpts, withPluginDirs(pluginListing))
+				// muster #781: the inline configuration is applied after the
+				// project's, so listing ours there undoes a project's removal of a
+				// plugin by id. A session may already carry one; the dirs are
+				// appended and every other member is kept.
+				merged, mergeErr := mergeInlinePluginDirs(extra[envKey(openCodeConfigContentEnv)], pluginListing)
+				if mergeErr != nil {
+					driver.NotePhase(ctx, phaseConfig, configuring)
+					cleanup()
+					return nil, d.invalidStart(mergeErr)
+				}
+				extra[envKey(openCodeConfigContentEnv)] = merged
+			} else {
+				configOpts = append(configOpts, withPlugins(pluginListing))
+			}
 		}
 		// muster #656: afterStart then holds an auto session to having a guard.
 		if pluginsLoaded != nil {
@@ -460,10 +484,10 @@ func (d *Driver) startServerIn(ctx context.Context, spec fleet.SessionSpec, exis
 		// budget with no reason beside it sends the operator looking for the wrong
 		// thing. A start that failed some other way (a refusal, a dead runtime)
 		// carries no such step timeout and is left as it is.
-		if startLoadsProjectPlugins(bypass, wire) {
+		if startLoadsProjectPlugins(bypass, wire, len(plugins) > 0) {
 			addReadinessPluginHint(err, string(spec.Cwd))
 		}
-		addNamedPluginHint(err, plugins)
+		addNamedPluginHint(err, plugins, wire)
 		return nil, d.startFailure(err)
 	}
 	if preApproved(spec.PermissionMode) {
