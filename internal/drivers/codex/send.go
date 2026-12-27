@@ -47,7 +47,9 @@ func whyNotTaken(e *rpcError) notTaken {
 	}
 	_ = json.Unmarshal(e.Data, &data)
 	switch {
-	case data.Info["activeTurnNotSteerable"] != nil, strings.HasPrefix(e.Message, "cannot steer a "):
+	// A new turn during a compaction is refused with no data, and names it in the message.
+	case data.Info["activeTurnNotSteerable"] != nil, strings.HasPrefix(e.Message, "cannot steer a "),
+		strings.HasPrefix(e.Message, "failed to submit turn input: ActiveTurnNotSteerable "):
 		return notSteerable
 	case e.Message == "no active turn to steer", strings.HasPrefix(e.Message, "expected active turn id "):
 		return noTurn
