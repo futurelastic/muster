@@ -3050,6 +3050,14 @@ reason as its result and the name `unknown`, because Codex does not name it. It 
 `status: "error"` when its turn ends, a command when its server ends. The
 test stub declares `readsRecord: false` and answers `501`.
 
+An Agent Client Protocol runtime reads one as well (muster #895, ADR 805 § 3), from the same kind of journal: what
+the service sent as `text` of the user, the agent's messages as `text` and its thoughts as `reasoning`, a plan as
+`text` with a line per step, `tool` entries, and a `system` entry for a turn that did not end as it should, whose
+`error` is the protocol's stop reason or `error` and whose text is the service's own. There are no `image` or
+`summary` entries. A message of the agent's is there once it is whole, which is when a tool call, a plan or the end
+of the turn follows it. After the journal's bound dropped records the oldest page starts with a `system` entry
+saying that earlier entries are gone, and a cursor behind them is `409`.
+
 **A `tool` message is updated by id.** A call goes out where it was recorded with
 `tool.status: "running"` and no result unless the same page reads the result too; a
 later page that reads the result carries the same message again, complete — the same

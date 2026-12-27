@@ -1162,7 +1162,7 @@ folders right again by itself, with one exception: if it does not start because 
 
 Agents that speak the Agent Client Protocol run through one driver (ADR 805). Sessions on it are
 created, take messages one turn at a time, ask before a call, are interrupted, closed, and taken up
-again after a restart. It has no sandbox (muster #896) and keeps no record to read (#895). It needs
+again after a restart, and their record can be read. It has no sandbox (muster #896). It needs
 `FLEET_STATE_DIR` and runs on Linux and macOS; it has been measured on Linux only.
 
 **Which calls a person is asked about is the agent's own configuration** (muster #894), and only in
@@ -1225,6 +1225,10 @@ lists sessions, sends to one and answers one, in the protocol's `session/new`, `
 the agent has called the tool once. The reasons for not giving it are those of the `opencode` runtime
 below, and that the agent takes no tool server over HTTP. A credential for the service's own tool is
 also in the session's environment, as `MUSTER_SESSION_TOKEN_FILE`. Give `FLEET_ADDR` a fixed port.
+
+**The record and the turns** (muster #895) are read from the journal the session's keeper keeps in the
+session's folder, up to 128 MiB per session; past that the oldest entries are dropped and the record says
+so. The journal goes when the session is closed. Reading the record needs the `record` grant.
 
 **After a restart of the service** a session whose agent still runs goes on, and so does its turn.
 One whose agent has ended is started again and takes its conversation up, with its guard proved

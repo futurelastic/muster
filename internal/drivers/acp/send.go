@@ -70,7 +70,7 @@ func (d *Driver) Send(ctx context.Context, _ fleet.Request, ref fleet.SessionRef
 		}
 		return fleet.DeliveryReceipt{}, notReady("an earlier message or interrupt of this session is still being written")
 	}
-	return d.deliver(ctx, s, block, release, opts.Writing)
+	return d.deliver(ctx, s, outgoing{text: block, delivery: opts.DeliveryID, labelled: block != text, writing: opts.Writing}, release)
 }
 
 func deref(r *fleet.DeliveryReceipt) fleet.DeliveryReceipt {
@@ -96,6 +96,15 @@ func (s *session) hold(ctx context.Context) (release func(), err error) {
 			<-s.writing
 		}
 	}, nil
+}
+
+// outgoing is one message to be written: delivery is the call that asked for it,
+// "" for none, and writing is called just before the write (muster #605), and may
+// be nil.
+type outgoing struct {
+	text, delivery string
+	labelled       bool
+	writing        func()
 }
 
 // ready says why a session cannot take a message now: a receipt, or an error. Both
@@ -136,9 +145,8 @@ func (d *Driver) reached(s *session) (*fleet.DeliveryReceipt, error) {
 // deliver writes a message as the session's prompt and waits a moment to hear that
 // it was written. The caller holds the session, and release is called once the
 // journal holds the prompt. A caller that leaves does not stop the write: the
-// driver goes on following it. writing is called just before the write (muster
-// #605), and may be nil.
-func (d *Driver) deliver(ctx context.Context, s *session, text string, release, writing func()) (fleet.DeliveryReceipt, error) {
+// driver goes on following it.
+func (d *Driver) deliver(ctx context.Context, s *session, m outgoing, release func()) (fleet.DeliveryReceipt, error) {
 	if receipt, err := d.ready(s); receipt != nil || err != nil {
 		release()
 		return deref(receipt), err
@@ -155,7 +163,7 @@ func (d *Driver) deliver(ctx context.Context, s *session, text string, release, 
 	go func() {
 		defer d.wg.Done()
 		defer release()
-		receipt, err := d.put(s, text, release, writing)
+		receipt, err := d.put(s, m, release)
 		done <- answer{receipt, err}
 	}()
 	select {
@@ -179,7 +187,7 @@ func (d *Driver) enter() bool {
 }
 
 // put writes the prompt and waits to hear what became of the line (await).
-func (d *Driver) put(s *session, text string, release, writing func()) (fleet.DeliveryReceipt, error) {
+func (d *Driver) put(s *session, m outgoing, release func()) (fleet.DeliveryReceipt, error) {
 	s.mu.Lock()
 	l, sessionID := s.link, s.rec.ID
 	s.mu.Unlock()
@@ -187,18 +195,19 @@ func (d *Driver) put(s *session, text string, release, writing func()) (fleet.De
 		return fleet.DeliveryReceipt{}, notReady("the session's agent is being reached")
 	}
 	id := l.nextID()
-	if writing != nil {
-		writing()
+	unlink := d.link(sessionID, id, m.text, m.delivery, m.labelled)
+	if m.writing != nil {
+		m.writing()
 	}
 	notTaken, forget, err := l.prompt(id, map[string]any{"sessionId": sessionID,
-		"prompt": []any{map[string]string{"type": "text", "text": text}}})
+		"prompt": []any{map[string]string{"type": "text", "text": m.text}}})
 	if err != nil {
 		// The connection to the keeper broke while the line was on it.
 		d.giveUp(s, l, "the connection to the session's agent broke while a message was written, and is made again")
 		return unknown("the connection to the session's agent broke while the message was written"), nil
 	}
 	defer forget()
-	return d.await(s, l, id, func(v *view) written { return v.write }, notTaken, release, "message", queued())
+	return d.await(s, l, id, func(v *view) written { return v.write }, notTaken, unlink, release, "message", queued())
 }
 
 // await reads from the journal what became of a line that was handed to the
@@ -207,8 +216,9 @@ func (d *Driver) put(s *session, text string, release, writing func()) (fleet.De
 // the session: where it cannot say that the journal holds the line, the link is
 // given up first, so that nobody writes a second one over it. Attaching again is
 // the keeper's cut-off (ADR 890 § 7): the line is in the journal by then, or
-// never will be.
-func (d *Driver) await(s *session, l *link, id int64, fate func(*view) written, notTaken <-chan string, release func(),
+// never will be. notWritten is called where the keeper says that nothing of the
+// line reached the agent.
+func (d *Driver) await(s *session, l *link, id int64, fate func(*view) written, notTaken <-chan string, notWritten, release func(),
 	what string, sent fleet.DeliveryReceipt) (fleet.DeliveryReceipt, error) {
 	broke := "the connection to the session's agent broke while the " + what + " was written, and is made again"
 	deadline := time.NewTimer(d.limits.confirm)
@@ -241,8 +251,10 @@ func (d *Driver) await(s *session, l *link, id int64, fate func(*view) written, 
 		case why := <-notTaken:
 			switch why {
 			case "busy", "journal", "closed":
+				notWritten()
 				return fleet.DeliveryReceipt{}, notReady("the session's agent takes no input now")
 			case "too-large", "bad-line", "mask":
+				notWritten()
 				return refused("the %s is one the agent's keeper does not take (%s), and nothing was written", what, why), nil
 			}
 			return unknown("the agent's keeper did not take the " + what + ", and does not say that nothing of it was written"), nil
@@ -265,7 +277,7 @@ func (d *Driver) await(s *session, l *link, id int64, fate func(*view) written, 
 // openWith gives the session the prompt of its create, and tells what became of
 // it. The create does not wait for that.
 func (d *Driver) openWith(s *session, prompt string, release func()) {
-	receipt, err := d.deliver(d.ctx, s, prompt, release, nil)
+	receipt, err := d.deliver(d.ctx, s, outgoing{text: prompt}, release)
 	if err != nil {
 		receipt = refused("%s", err.Error())
 	}

@@ -7,6 +7,13 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **The record and the turns of an `acp` session can be read** (muster #895, ADR 805 § 3). `GET …/record` and
+  `GET …/turns` answered `501` on these runtimes; their rows now declare `readsTurns`, `readsRecord`, `recordFormat`
+  and `reportsConversation`, a session carries `conversation`, and `session.record` says that a record grew. It reads
+  the same after a restart of the service and after a resume. A message of the agent's appears once it is whole.
+  **What to do:** nothing. The record needs the `record` grant, and a session that is open over this update has its
+  record from its beginning, as far as its journal goes back.
+
 - **A permission request of an `acp` session can be answered** (muster #894, ADR 805 § 4). Where the agent asks
   before a call in permission mode `default`, the session reads `waiting_input` with a prompt of kind
   `tool-permission`: the call's title, kind and input, and the agent's own options in its order. The row now
