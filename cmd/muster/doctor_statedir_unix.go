@@ -7,7 +7,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
+
+	"github.com/futurelastic/muster/internal/state"
 )
 
 // W_OK for access(2). Spelled out because the syscall package does not export
@@ -28,6 +31,19 @@ func checkStateDir(dir string) doctorRow {
 		row.Status = statusFail
 		row.Summary = "FLEET_STATE_DIR names something that is not a directory"
 	case err == nil:
+		if lost := state.LostAccess(dir); len(lost) > 0 {
+			// muster #920: said before the write check below, which would call
+			// this a failure although the next start repairs it.
+			said := make([]string, len(lost))
+			for i, r := range lost {
+				said[i] = fmt.Sprintf("%s is mode %04o, becomes %04o", r.Path, r.From.Perm(), r.To.Perm())
+			}
+			row.Status = statusWarn
+			row.Summary = fmt.Sprintf("FLEET_STATE_DIR: %s is mode %04o, without owner access; the service gives it back when it starts",
+				lost[0].Path, lost[0].From.Perm())
+			row.Detail = strings.Join(said, "; ")
+			return row
+		}
 		if syscall.Access(dir, accessWriteOK) != nil {
 			row.Status = statusFail
 			row.Summary = "FLEET_STATE_DIR is not writable by this user"

@@ -7,6 +7,13 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **A service whose state directory lost its owner permissions now starts** (muster #920). It failed with
+  `permission denied` before it could take the lock. A start now gives the owner back read, write and search on the
+  directory, and read and write on `muster.lock`, when this user owns them and neither is a link, and logs one line
+  with both modes. Group and other bits are left as they are. So a directory made read-only for its owner on purpose
+  is made writable again. `muster doctor` reports such a directory as a warning, not a failure.
+  **What to do:** nothing.
+
 - **A change asked of a stopped session server answers by its deadline** (muster #828, terminal runtime). A
   send, close, rename, key or create sent to a server that was stopped or wedged held its caller until the
   server ran again, past the deadline, and then could read as refused. It now returns about half a second
