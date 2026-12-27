@@ -187,7 +187,8 @@ the same on every machine running one build.
 | `GET` | `/v1/machine-list` | The owner-signed machine list this machine has in force, byte for byte | `read` | this machine only |
 | `PUT` | `/v1/machine-list` | Hand this machine a newer signed machine list; it is written and put in force live | `push-list` | this machine only |
 | `PUT` · `DELETE` | `/v1/runtimes/{runtime}/credentials/{provider}/api-key` | Link (store, or rotate) · unlink a provider API key for a runtime; the value is passed once and never readable back | `credentials` | this machine only |
-| `POST` · `GET` · `PUT` · `DELETE` | `/v1/runtimes/{runtime}/credentials/{provider}/subscription/login` · `…/login/{id}` · `…/subscription` | Start the subscription sign-in (the address, and the code for a device flow, to show a person) · the machine's state or one attempt · answer an attempt with the code the person was given · sign out | `credentials` | this machine only |
+| `POST` · `GET` · `PUT` · `DELETE` | `/v1/runtimes/{runtime}/credentials/{provider}/subscription/login` · `…/login/{id}` · `…/subscription` | Start the subscription sign-in (the address, and the code for a device flow, to show a person) · the machine's state or one attempt · answer an attempt with the code the person was given · sign out (on the terminal runtime this revokes the login, with `?confirmRevoke=true`) | `credentials` | this machine only |
+| `GET` · `DELETE` | `/v1/runtimes/{runtime}/saved-credentials` · `…/{digest}` | List the token files saved on the machine that belong to no account, by digest · remove one (revokes nothing; `?force=true` for one `sessionEnv` still points at) | `credentials` | this machine only |
 | `GET` | `/v1/runtimes/{runtime}/accounts` | The accounts this machine holds for a runtime: state, plan figures, sessions on each, which is the default | `read` | this machine only |
 | `PUT` | `/v1/runtimes/{runtime}/accounts/default` | Name the default account; no running session is touched | `credentials` | this machine only |
 | `POST` · `GET` · `PUT` | `/v1/runtimes/{runtime}/accounts/login` · `…/login/{id}` | Add an account through the runtime's own sign-in: start (the address to show a person) · where it stands · hand over the code. Listed only once proved; on the Codex runtime the person types a code instead, and the same address again adds a sign-in | `credentials` | this machine only |
@@ -641,8 +642,17 @@ waiting for the throwaway proof run an approval needs. A code is never logged, e
 readable back. `DELETE …/subscription` signs out. A variable the operator declared in
 `sessionEnv` is refused with 409 (the config decides), a provider the machine's policy
 does not permit with 400 (a credential makes a provider usable, never allowed), and a
-runtime whose keys or sign-out the service cannot write with 501. Local to the machine:
+runtime whose keys the service cannot write with 501. Local to the machine:
 never relayed. See `docs/spec/api-http.md` §3.1.3.
+
+**Signing the terminal runtime out revokes the login** (#628), on every machine it was issued
+to. `DELETE …/anthropic/subscription` therefore takes `?confirmRevoke=true`, and
+`&account=<id>` where the machine holds several accounts. It answers which account and kind of
+login it signed out, and `state: "signed-out"` only after a new session in that context was
+refused. No running session is moved or closed. **Saved token files** that belong to no
+account are listed with `GET …/saved-credentials` and removed with
+`DELETE …/saved-credentials/{digest}`, by digest and never by value; removing one revokes
+nothing.
 
 A runtime the operator enabled is listed **even when it has no working driver**
 (#297). Its row has `status: "unavailable"`, a `cause` (`not-installed`,

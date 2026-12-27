@@ -1,7 +1,8 @@
 #!/bin/sh
 # fakeclaude-signin.sh — a stand-in for the agent CLI's sign-in surface, for the
 # live sign-in tests (muster #617). It answers only the three things the driver
-# reads: `auth login`, `auth status --json` and the throwaway `-p` proof run.
+# reads: `auth login`, `auth status --json` and the throwaway `-p` proof run, and
+# `auth logout` for the revoking sign-out (muster #628).
 #
 # State lives under $FIXTURE_ROOT/$FIXTURE_CONTEXT. Both are injected into the
 # sessions' environment by the test, so a run OUTSIDE the service (no
@@ -14,7 +15,10 @@
 # the proof read them back. While $root/hold-proof exists the proof run waits.
 #
 # The fixture never opens a browser and never turns bracketed paste on. Every
-# run of `auth logout` writes a tripwire file; the tests assert it never exists.
+# run of `auth logout` writes a tripwire file, so a sign-in test can assert it
+# never exists. It then signs out its own context or folder, and no other. While
+# $root/logout-unconfirmed exists it warns that the revocation was not confirmed;
+# while $root/logout-noop exists it says it is done and changes nothing.
 
 set -u
 
@@ -86,9 +90,19 @@ auth)
 		exit 1
 		;;
 	logout)
-		# Signing out is #628. If this lane ever runs it, the tripwire says so.
+		# If the sign-in lane ever runs it, the tripwire says so.
 		: > "$root/tripwire"
-		printf 'Signed out.\n'
+		if [ -f "$root/logout-unconfirmed" ]; then
+			printf 'Logged out on this computer, but the revocation was not confirmed.\n' >&2
+		fi
+		if [ ! -f "$root/logout-noop" ]; then
+			if [ -n "$folder" ]; then
+				command rm -f "$folder/.fixture-address" "$folder/.credentials.json"
+			else
+				command rm -f "$d/signed-in"
+			fi
+		fi
+		printf 'Successfully logged out from your Anthropic account.\n'
 		exit 0
 		;;
 	*)

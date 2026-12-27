@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
 	"html"
 	"io"
@@ -88,55 +87,6 @@ const (
 // usual machine reaches.
 const defaultHealthStartWait = 30 * time.Minute
 
-func usageService() string {
-	return strings.Join([]string{
-		"usage: muster service install [--addr HOST:PORT[,HOST:PORT...]] [--serves-peers] [--adopt UNIT] [--machine ID] [--tmux PATH] [--no-start]",
-		"       muster service status",
-		"       muster service restore",
-		"       muster service uninstall [--purge]",
-		"",
-		"Sets up this binary as a per-user service for the current user: launchd (Background",
-		"domain) on macOS, `systemd --user` on Linux. Idempotent: a second run changes nothing and",
-		"says so; a run after an upgrade updates the installed binary and restarts the service.",
-		"",
-		"  install    create the state directory and a principal table (never overwriting one), write",
-		"             the unit, run `doctor` under the unit's environment, copy the binary to",
-		"             ~/.local/bin, load the unit and check /v1/health; a service running another",
-		"             build than the installed binary is restarted",
-		"  --addr     listen address, or a comma-separated list (default " + svcDefaultAddr + "); an address that is not",
-		"             loopback is refused unless --serves-peers declares it (or the unit already has it)",
-		"  --serves-peers  this machine serves federation peers: allow --addr to name a specific interface address",
-		"             (never 0.0.0.0). A rerun keeps an address the unit already has; the service always adds loopback",
-		"  --adopt    take over the unit UNIT (a launchd label or a systemd unit name, or the path of its file) that",
-		"             already runs muster here: its address and every FLEET_*, LANG, LC_* variable move into the",
-		"             standard unit and the old one is stopped and put away, so no second muster is left beside it;",
-		"             without it, install refuses while another unit that sets FLEET_ADDR sits beside the standard one",
-		"  --machine  this machine's id (default: the short hostname)",
-		"  --tmux     the multiplexer binary (default: the one found on PATH)",
-		"  --no-start write the files and run doctor; do not load or start the unit",
-		"  status     unit present, loaded, healthy, and which binary it runs; exits 1 unless all hold",
-		"  restore    put the installed unit back: load it into the Background domain (moving a copy out of",
-		"             gui/<uid> first), start it if it is stopped, check /v1/health; rewrites no unit or",
-		"             configuration, except that on macOS it puts LimitLoadToSessionType=Background back in a unit",
-		"             that lost it (launchd refuses the load without it). On macOS install also writes a login item that does the load at each",
-		"             GUI login, which is how the service comes back after a reboot",
-		"  uninstall  unload and remove the unit; configuration, tokens, state and the binary stay",
-		"  --purge    with uninstall: also delete them (the tokens go too)",
-		"",
-		"install keeps every other FLEET_* variable and every LANG / LC_* variable the unit already",
-		"has, so a runtime switched on by the environment survives an update; status lists their",
-		"names. FLEET_STATE_DIR and FLEET_CONFIG are the layout's: a different value is reset, said aloud.",
-		"On macOS install keeps the unit's PATH too, and writes one when there is none (~/.local/bin,",
-		"then the usual system directories): launchd's own default has neither, and a tool a session",
-		"or a module looks up on PATH would not be found. status shows it.",
-		"",
-		"install exits 0 when done, 3 when it refused before changing anything (the machine is as it was),",
-		"2 for a usage error and 1 for any other failure, which may have left something written.",
-		"",
-		"Peers, delivery modules and Windows are not covered: docs/install.md continues there.",
-	}, "\n")
-}
-
 // svcEnv is everything install, status and uninstall touch outside their own
 // arguments, so a test can run them against a temporary home and a fake
 // service manager.
@@ -212,69 +162,54 @@ func runService(args []string, stdout, stderr io.Writer) (handled bool, code int
 	}
 	env, err := defaultSvcEnv(stdout, stderr)
 	if err != nil {
-		fmt.Fprintf(stderr, "muster service: %v\n", err)
-		return true, 1
+		// Help is answered even where the environment cannot be read.
+		if !slices.ContainsFunc(args[1:], isHelpFlag) {
+			fmt.Fprintf(stderr, "muster service: %v\n", err)
+			return true, 1
+		}
+		env = svcEnv{Out: stdout, Err: stderr}
 	}
 	return true, runServiceWith(context.Background(), env, args[1:])
 }
 
-// svcSubcommands is what `muster service` accepts. The dispatcher and the
-// top-level usage both read it, so `muster -h` cannot fall behind (muster #785).
-var svcSubcommands = []string{"install", "status", "restore", "uninstall"}
+// svcSubcommands is what `muster service` accepts, as the registry says. The
+// top-level usage reads it, so `muster -h` cannot fall behind (muster #785).
+var svcSubcommands = subVerbs("service")
 
 func runServiceWith(ctx context.Context, env svcEnv, args []string) int {
-	if len(args) == 0 {
-		fmt.Fprintln(env.Err, usageService())
-		return 2
-	}
-	switch args[0] {
-	case "-h", "--help", "help":
-		fmt.Fprintln(env.Out, usageService())
+	path, rest, done, err := groupArgs("service", args, env.Out)
+	if done {
 		return 0
 	}
-	if !slices.Contains(svcSubcommands, args[0]) {
-		fmt.Fprintf(env.Err, "muster service: unknown command %q\n%s\n", args[0], usageService())
-		return 2
-	}
-	fs := flag.NewFlagSet("service "+args[0], flag.ContinueOnError)
-	fs.SetOutput(env.Err)
-	fs.Usage = func() { fmt.Fprintln(env.Err, usageService()) }
-	var opts svcInstallOpts
-	var purge bool
-	switch args[0] {
-	case "install":
-		fs.StringVar(&opts.Addr, "addr", "", "")
-		fs.StringVar(&opts.Machine, "machine", "", "")
-		fs.StringVar(&opts.Tmux, "tmux", "", "")
-		fs.BoolVar(&opts.NoStart, "no-start", false, "")
-		fs.BoolVar(&opts.ServesPeers, "serves-peers", false, "")
-		fs.StringVar(&opts.Adopt, "adopt", "", "")
-	case "uninstall":
-		fs.BoolVar(&purge, "purge", false, "")
-	}
-	if err := fs.Parse(args[1:]); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
+	var p parsedVerb
+	if err == nil {
+		p, done, err = parseVerb(path, rest, env.Out)
+		if done {
 			return 0
 		}
-		return 2
 	}
-	if fs.NArg() != 0 {
-		fmt.Fprintf(env.Err, "muster service %s: unexpected argument %q\n", args[0], fs.Arg(0))
-		return 2
-	}
-	var err error
-	switch args[0] {
-	case "install":
-		err = svcInstall(ctx, env, opts)
-	case "status":
-		err = svcStatus(ctx, env)
-	case "restore":
-		err = svcRestore(ctx, env)
-	case "uninstall":
-		err = svcUninstall(ctx, env, purge)
+	if err == nil {
+		err = noArgs(path, p.pos)
 	}
 	if err != nil {
-		fmt.Fprintf(env.Err, "muster service %s: %v\n", args[0], err)
+		fmt.Fprintln(env.Err, err)
+		return 2
+	}
+	switch path {
+	case "service install":
+		err = svcInstall(ctx, env, svcInstallOpts{
+			Addr: p.Addr, Machine: p.Machine, Tmux: p.Tmux, NoStart: p.NoStart,
+			ServesPeers: p.ServesPeers, Adopt: p.Adopt,
+		})
+	case "service status":
+		err = svcStatus(ctx, env, p.JSON)
+	case "service restore":
+		err = svcRestore(ctx, env)
+	case "service uninstall":
+		err = svcUninstall(ctx, env, p.Purge)
+	}
+	if err != nil {
+		fmt.Fprintf(env.Err, "muster %s: %v\n", path, err)
 		var unchanged *errNothingChanged
 		if errors.As(err, &unchanged) {
 			return svcExitNothingChanged
@@ -354,7 +289,7 @@ func svcLayout(goos, home string) (svcPaths, error) {
 		p.Unit = filepath.Join(home, ".config", "systemd", "user", svcUnitName)
 	default:
 		return p, fmt.Errorf("no per-user service manager is supported on %s: launchd (macOS) and systemd --user (Linux) are; "+
-			"docs/install.md, \"Windows\", has the scheduled-task procedure", goos)
+			"`muster guide setup`, \"Windows\", has the scheduled-task procedure", goos)
 	}
 	return p, nil
 }
@@ -516,7 +451,7 @@ func checkListenAddr(addr string, known map[string]bool, servesPeers bool) error
 		if known[a] || servesPeers {
 			if ip == nil || ip.IsUnspecified() {
 				return fmt.Errorf("--addr %q: a machine that serves peers names one specific interface address (a VPN or LAN address), not %q: "+
-					"the service binds exactly what it is given, and a peer is told one address that works (docs/multi-machine.md)", a, host)
+					"the service binds exactly what it is given, and a peer is told one address that works", a, host)
 			}
 			continue
 		}
@@ -1630,7 +1565,7 @@ func (e svcEnv) printNext(p svcPaths, s svcSettings) {
 		fmt.Fprintf(e.Out, "After a reboot, a login item (%s) puts the service back into the Background domain at the next GUI login.\n"+
 			"If it is ever not running, `muster service restore` does the same by hand; never `launchctl load` it.\n", filepath.Base(p.LoginUnit))
 	}
-	fmt.Fprintf(e.Out, "Peers, delivery modules and tmux 3.7+ are not set up here: docs/install.md steps 6, 7 and 8 continue from this point.\n")
+	fmt.Fprintf(e.Out, "Peers, delivery modules and tmux 3.7+ are not set up here: muster guide setup continues from this point.\n")
 }
 
 func (e svcEnv) logHint(p svcPaths) string {
@@ -1925,27 +1860,49 @@ func svcRestore(ctx context.Context, e svcEnv) error {
 
 // ---- status ------------------------------------------------------------
 
-func svcStatus(ctx context.Context, e svcEnv) error {
+// svcStatusReport is `muster service status --json`.
+type svcStatusReport struct {
+	Installed bool           `json:"installed"`
+	OK        bool           `json:"ok"`
+	Rows      []svcStatusRow `json:"rows"`
+}
+
+type svcStatusRow struct {
+	Name   string `json:"name"`
+	OK     bool   `json:"ok"`
+	Detail string `json:"detail,omitempty"`
+}
+
+func svcStatus(ctx context.Context, e svcEnv, asJSON bool) error {
 	p, err := svcLayout(e.GOOS, e.Home)
 	if err != nil {
 		return err
 	}
 	raw, err := os.ReadFile(p.Unit)
 	if err != nil {
-		fmt.Fprintf(e.Out, "unit      missing    %s\nmuster is not installed as a service here: muster service install\n", p.Unit)
+		if asJSON {
+			if err := writeJSON(e.Out, svcStatusReport{Rows: []svcStatusRow{{Name: "unit", Detail: p.Unit}}}); err != nil {
+				return err
+			}
+		} else {
+			fmt.Fprintf(e.Out, "unit      missing    %s\nmuster is not installed as a service here: muster service install\n", p.Unit)
+		}
 		return errors.New("not installed")
 	}
 	s, bin := parseUnit(e.GOOS, string(raw))
 	if bin == "" {
 		bin = p.Bin
 	}
-	ok := true
+	report := svcStatusReport{Installed: true, OK: true}
 	row := func(what string, good bool, detail string) {
 		state := "ok"
 		if !good {
-			state, ok = "NOT OK", false
+			state, report.OK = "NOT OK", false
 		}
-		fmt.Fprintf(e.Out, "%-9s %-8s %s\n", what, state, detail)
+		report.Rows = append(report.Rows, svcStatusRow{what, good, detail})
+		if !asJSON {
+			fmt.Fprintf(e.Out, "%-9s %-8s %s\n", what, state, detail)
+		}
 	}
 	row("unit", true, p.Unit)
 	if len(s.Carried) > 0 {
@@ -2012,7 +1969,12 @@ func svcStatus(ctx context.Context, e svcEnv) error {
 	default:
 		row("health", true, "http://"+probe+"/v1/health"+buildDetail(hb))
 	}
-	if !ok {
+	if asJSON {
+		if err := writeJSON(e.Out, report); err != nil {
+			return err
+		}
+	}
+	if !report.OK {
 		return errors.New("one or more checks did not pass")
 	}
 	return nil

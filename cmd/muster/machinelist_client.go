@@ -285,8 +285,24 @@ func listFetch(f listFlags, getenv func(string) string, stdout, stderr io.Writer
 	d := v.Document
 	fmt.Fprintf(stderr, "%s holds fleet %q seq %d (%d machine(s), signed by %s); verified here\n",
 		e.machine, d.Fleet, d.Seq, len(d.Machines), peerkey.Fingerprint(v.Signer))
-	if out := f.one["out"]; out != "" {
-		return machinelist.WriteFile(out, raw)
+	out := f.one["out"]
+	if out != "" {
+		if err := machinelist.WriteFile(out, raw); err != nil {
+			return err
+		}
+	}
+	if f.one["json"] == "true" {
+		report := map[string]any{
+			"machine": e.machine, "fleet": d.Fleet, "seq": d.Seq, "machines": len(d.Machines),
+			"fingerprint": peerkey.Fingerprint(v.Signer),
+		}
+		if out == "" {
+			report["list"] = json.RawMessage(raw)
+		}
+		return writeJSON(stdout, report)
+	}
+	if out != "" {
+		return nil
 	}
 	_, err = stdout.Write(raw)
 	return err

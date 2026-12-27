@@ -13,6 +13,16 @@ every entry sits under the release that actually carries it.
   means not known; `/v1/runtimes` says `reportsOpenTasks`. It is not in listings or events.
   **What to do:** a client that takes `idle` for "finished" should also check this list.
 
+- **`muster guide` sets up, repairs and calls the service from the binary alone** (muster #745). `muster guide`
+  lists the topics (`setup`, `repair`, `api`) and prints one as Markdown, offline. A failing `muster doctor` row
+  names its `repair` entry (`repair` in `--json`). `--help` works after every command and covers that command;
+  every command that reads takes `--json`. A bad command line is now **one line** with the next command and, for a
+  near miss, "did you mean", instead of the whole usage. **What to do:** a script that read the usage text from an
+  error must not. These are now refused (exit 2) where they were ignored before: an unknown `machine-list` flag,
+  a stray word or flag after `principal add|list`, a stray word after `version` or
+  `machine-list keygen|create|sign`, and a flag on a `key` or `grant` command that does not take it.
+  `muster principal add --help` prints help; it enrolled a principal of that name before.
+
 - **Every terminal-runtime session starts with the messaging tool** (muster #640, ADR 640). With
   `sessionCredentials` on, a create, a resume and a relaunch give the agent the service's tool server
   `muster-sessions`, beside any `mcpConfig` the create names, and its calls are not asked about, so a
@@ -23,6 +33,18 @@ every entry sits under the release that actually carries it.
   using it, write a deny rule `mcp__muster-sessions` in the settings it loads. Rename a tool server of
   your own called `muster-sessions`. Sessions that send with a client token from their shell keep
   working. A session already running gets the tool when it is next started.
+
+- **The terminal runtime can be signed out, and saved token files removed, through the API** (muster #628).
+  `DELETE …/anthropic/subscription` answered `501`; it now runs the runtime's own sign-out, which **revokes the
+  login** at the provider, and takes `confirmRevoke=true` (and `account=<id>` where several accounts are held).
+  `GET` and `DELETE /v1/runtimes/{runtime}/saved-credentials` list and remove token files that belong to no
+  account. All are behind the `credentials` grant. **What to do:** nothing; before you give a client the
+  `credentials` grant, know that it can now revoke a login.
+
+- **A held or waiting message leaves its queue in one step** (muster #923, #967). A held message that was then
+  refused, expired or cancelled could, for a moment, read as gone while its stop notice was still being watched,
+  so a sender could be told the other session "stopped: finished" for a message it never got. A waiting message
+  could likewise be listed as neither waiting nor ended, or as both. **What to do:** nothing.
 
 - **A session renamed right after its create keeps its environment record** (muster #849, terminal runtime). A
   record read after the rename was stored under the old name, so the renamed session had none and a new session of

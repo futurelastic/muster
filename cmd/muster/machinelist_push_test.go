@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"crypto/ed25519"
+	"encoding/json"
 	"fmt"
 	"net/http/httptest"
 	"os"
@@ -799,6 +800,22 @@ func TestMachineListPushAndFetch_EndToEnd(t *testing.T) {
 	}
 	if !strings.Contains(errOut, "verified here") || !strings.Contains(errOut, "seq 2") {
 		t.Errorf("fetch said: %s", errOut)
+	}
+	// --json (muster #745): the facts, and the list itself only when it did not
+	// go to a file.
+	for _, args := range [][]string{{"fetch", "test-machine", "--json"}, {"fetch", "test-machine", "--json", "--out=" + out2}} {
+		code, out, errOut := p.run(args...)
+		var got struct {
+			Fleet string
+			Seq   uint64
+			List  json.RawMessage
+		}
+		if err := json.Unmarshal([]byte(out), &got); code != 0 || err != nil {
+			t.Fatalf("%v: exit %d, %v\n%s%s", args, code, err, out, errOut)
+		}
+		if got.Fleet != "fleet-1" || got.Seq != 2 || (got.List == nil) != (len(args) == 4) {
+			t.Errorf("%v: %s", args, out)
+		}
 	}
 	// The same list again is not newer: a refusal, exit 1, and B is unchanged.
 	code, out, _ = p.run("push", "test-machine")

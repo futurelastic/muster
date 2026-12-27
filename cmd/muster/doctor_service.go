@@ -149,12 +149,12 @@ func judgeTask(info taskInfo, exe string) doctorRow {
 	case "":
 		row.Status = statusFail
 		row.Summary = "the task has no execution time limit set, which Task Scheduler reads as 72 hours — it will end the service after that"
-		row.Detail = "set the limit to PT0S (no limit) in the task's settings; docs/install.md has the definition"
+		row.Detail = "set the limit to PT0S (no limit) in the task's settings; `muster guide setup`, \"Windows\", has the definition"
 		return row
 	default:
 		row.Status = statusFail
 		row.Summary = fmt.Sprintf("the task's execution time limit is %s, not PT0S — Task Scheduler will end the service when it runs out", info.ExecutionTimeLimit)
-		row.Detail = "set the limit to PT0S (no limit) in the task's settings; docs/install.md has the definition"
+		row.Detail = "set the limit to PT0S (no limit) in the task's settings; `muster guide setup`, \"Windows\", has the definition"
 		return row
 	}
 
@@ -172,7 +172,7 @@ func judgeTask(info taskInfo, exe string) doctorRow {
 	}
 	if len(notes) > 0 {
 		row.Status = statusWarn
-		row.Summary = "the scheduled task exists with no time limit, but it is not set up as the install guide describes"
+		row.Summary = "the scheduled task exists with no time limit, but it is not set up as `muster guide setup` describes"
 		row.Detail = strings.Join(notes, "; ")
 		return row
 	}

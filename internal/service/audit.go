@@ -76,6 +76,11 @@ type auditWriter struct {
 	// account is the opaque digest of the account a request named (muster #792),
 	// for the credentials audit line: never an address or an id.
 	account string
+	// credential and credentialType are the opaque digest of a saved credential a
+	// request named and the kind of credential it reached (muster #628), for the
+	// same line: never a value or a path.
+	credential     string
+	credentialType string
 }
 
 // noteOutcome is how a handler that answers 200 with a refusal receipt tells

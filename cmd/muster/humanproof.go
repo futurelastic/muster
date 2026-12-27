@@ -34,60 +34,45 @@ import (
 // hundred bytes per key.
 const maxKeyListBytes = 1 << 20
 
-func usageHumanProof() string {
-	return strings.Join([]string{
-		"usage: muster human-proof trust   <absolute path> [--config=PATH]   trust the signed proofs of a key list",
-		"       muster human-proof untrust <absolute path> [--config=PATH]   stop trusting it",
-		"       muster human-proof list    [--config=PATH]                   the trusted lists and how many keys each holds",
-		"",
-		"The config is FLEET_CONFIG or --config=PATH. A change is written atomically after a dated backup",
-		"beside it. Which files are trusted is read when the service starts, so a change takes a restart.",
-	}, "\n")
-}
-
 // runHumanProof handles `muster human-proof ...` and reports whether it
 // consumed the invocation.
 func runHumanProof(args []string, getenv func(string) string, out io.Writer) (handled bool, err error) {
 	if len(args) == 0 || args[0] != "human-proof" {
 		return false, nil
 	}
-	cfgPath := getenv("FLEET_CONFIG")
-	var positional []string
-	for _, a := range args[1:] {
-		switch {
-		case a == "-h" || a == "--help":
-			fmt.Fprintln(out, usageHumanProof())
-			return true, nil
-		case strings.HasPrefix(a, "--config="):
-			cfgPath = strings.TrimPrefix(a, "--config=")
-		case strings.HasPrefix(a, "-") && len(a) > 1:
-			return true, fmt.Errorf("unknown flag %q\n%s", a, usageHumanProof())
-		default:
-			positional = append(positional, a)
-		}
+	path, rest, done, err := groupArgs("human-proof", args[1:], out)
+	if done || err != nil {
+		return true, err
 	}
-	verb := ""
-	if len(positional) > 0 {
-		verb = positional[0]
+	p, done, err := parseVerb(path, rest, out)
+	if done || err != nil {
+		return true, err
 	}
 	switch {
-	case verb == "list" && len(positional) == 1:
-	case (verb == "trust" || verb == "untrust") && len(positional) == 2:
-	default:
-		return true, errors.New(usageHumanProof())
+	case path == "human-proof list":
+		err = noArgs(path, p.pos)
+	case len(p.pos) != 1:
+		err = badUsage(path, "name one absolute path")
+	}
+	if err != nil {
+		return true, err
+	}
+	cfgPath := p.Config
+	if cfgPath == "" {
+		cfgPath = getenv("FLEET_CONFIG")
 	}
 	if cfgPath == "" {
 		return true, errors.New("no config: set FLEET_CONFIG or pass --config=PATH")
 	}
-	if verb == "list" {
-		return true, listTrust(cfgPath, out)
+	if path == "human-proof list" {
+		return true, listTrust(cfgPath, p.JSON, out)
 	}
-	path := positional[1]
-	if !filepath.IsAbs(path) {
-		return true, fmt.Errorf("%q is not an absolute path", path)
+	list := p.pos[0]
+	if !filepath.IsAbs(list) {
+		return true, fmt.Errorf("%q is not an absolute path", list)
 	}
 	return true, editTrust(trustEdit{
-		cfgPath: cfgPath, path: path, remove: verb == "untrust",
+		cfgPath: cfgPath, path: list, remove: path == "human-proof untrust",
 		stateDir: getenv("FLEET_STATE_DIR"), now: time.Now(),
 	}, out)
 }
@@ -252,22 +237,43 @@ func keyListCount(path string) (int, error) {
 	return len(humanproof.ParseKeyList(raw)), nil
 }
 
-func listTrust(cfgPath string, out io.Writer) error {
+// trustedList is one row of `muster human-proof list --json`.
+type trustedList struct {
+	Path  string `json:"path"`
+	Keys  int    `json:"keys"`
+	Error string `json:"error,omitempty"`
+}
+
+func listTrust(cfgPath string, asJSON bool, out io.Writer) error {
 	c, err := loadConfig(cfgPath)
 	if err != nil {
 		return err
+	}
+	lists := []trustedList{}
+	if c.HumanProof != nil {
+		for _, p := range c.HumanProof.Trust {
+			row := trustedList{Path: p}
+			if n, err := keyListCount(p); err != nil {
+				row.Error = err.Error()
+			} else {
+				row.Keys = n
+			}
+			lists = append(lists, row)
+		}
+	}
+	if asJSON {
+		return writeJSON(out, map[string]any{"trust": lists})
 	}
 	if c.HumanProof == nil {
 		fmt.Fprintln(out, "no key list is trusted: no signed human proof verifies on this machine")
 		return nil
 	}
-	for _, p := range c.HumanProof.Trust {
-		n, err := keyListCount(p)
-		if err != nil {
-			fmt.Fprintf(out, "%s  0 keys, cannot be read: %v\n", p, err)
+	for _, l := range lists {
+		if l.Error != "" {
+			fmt.Fprintf(out, "%s  0 keys, cannot be read: %s\n", l.Path, l.Error)
 			continue
 		}
-		fmt.Fprintf(out, "%s  %d key(s)\n", p, n)
+		fmt.Fprintf(out, "%s  %d key(s)\n", l.Path, l.Keys)
 	}
 	return nil
 }

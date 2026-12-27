@@ -1176,7 +1176,8 @@ this is its write side. A client stores what people choose and asks here to make
 credential exist; it never runs the runtime's own programs or this service's command line
 on the machine.
 
-Every route is under `/v1/runtimes/{runtime}/credentials/{provider}/…`, needs the
+Every route is under `/v1/runtimes/{runtime}/credentials/{provider}/…`, or, for saved token
+files, `/v1/runtimes/{runtime}/saved-credentials` (below), needs the
 **`credentials`** grant (§5), and is **local**: the path names no machine, so it is never
 relayed to a peer — a peer's credentials are changed on that peer, by a principal that
 holds the grant there. `{runtime}` is a runtime id this machine has (`GET /v1/runtimes`),
@@ -1190,7 +1191,7 @@ holds the grant there. `{runtime}` is a runtime id this machine has (`GET /v1/ru
 | `GET` | `subscription/login` | The sign-in state with no attempt id: what this machine's sessions sign in as |
 | `GET` | `subscription/login/{id}` | Where one attempt stands |
 | `PUT` | `subscription/login/{id}` | Answer a pending attempt with the code the person was given |
-| `DELETE` | `subscription` | Forget the stored sign-in |
+| `DELETE` | `subscription` | Sign out: forget the stored sign-in, and on the terminal runtime revoke it |
 
 **`PUT …/api-key`** takes `{"value": "<the key>"}` and nothing else, at most 8 KiB, and
 answers the `RuntimeCredential` row the view now shows (`source: "linked"`). The value is
@@ -1214,10 +1215,9 @@ keep the key they started with; the change reaches the next create.
   A declaration added after a key was linked shadows it: the view shows the operator's
   credential, and `DELETE` still removes the linked file.
 - A machine with no state directory, or a runtime this service did not start (shared
-  mode), or one whose **API keys** the service cannot write — the terminal runtime, whose
-  keys and sign-out are a separate change (#628) — answers `501 unsupported`. The terminal
-  runtime's own subscription sign-in *is* served here and is the one credential write the
-  service does for it.
+  mode), or one whose **API keys** the service cannot write — the terminal runtime — answers
+  `501 unsupported`. The terminal runtime's own subscription sign-in and sign-out *are* served
+  here.
 
 **`DELETE …/api-key`** answers `{provider, kind, removed}` and is idempotent: nothing
 linked is `removed: false`, not an error. It removes a *linked* key only.
@@ -1308,11 +1308,100 @@ polling.
   on a machine that is signed in some other way, an operator-supplied token included: no
   proof run and no account — or `approved` with account and proof, or `failed`.
 
-`DELETE …/subscription` forgets the stored sign-in and answers `{provider, kind, removed}`.
-It is idempotent, and it is **`501 unsupported` for the terminal runtime**: forgetting the
-session's sign-in is a separate change (#628), and `PUT`/`DELETE …/api-key` are refused the
-same way there. For `openai` it is unchanged, and sessions already running keep the access
-token they hold until it lapses.
+**`DELETE …/subscription` signs out.** What that does is the runtime's.
+
+For `openai` it forgets the stored sign-in and answers `{provider, kind, removed}`. It is
+idempotent, sessions already running keep the access token they hold until it lapses, and it
+takes no `account` (`400 invalid`).
+
+**For the terminal runtime (`anthropic`, #628) it revokes the login at the provider.** The
+service runs the runtime's own sign-out for one account, in the context that account's
+sessions run in. If the provider issued the login to several machines, **they all lose it**,
+and nothing undoes that. Removing an account from a machine without revoking it is a
+different action and not this route.
+
+```
+DELETE …/anthropic/subscription?confirmRevoke=true&account=_primary  →  200
+{ "provider": "anthropic", "kind": "subscription", "removed": true, "state": "signed-out",
+  "accountId": "_primary", "account": {"email": "…", "plan"?: "…"},
+  "loginKind": "interactive", "revocation": "confirmed", "sessions": 2,
+  "stillSignedInBy"?: ["CLAUDE_CODE_OAUTH_TOKEN"], "reason"?: "…" }
+```
+
+- **`confirmRevoke=true` is required.** Without it, `400 invalid`, `reason:
+  "confirm-revoke-required"`, and nothing is run.
+- **`account`** is an id from `GET …/accounts`. It may be left out only where the machine
+  holds one account; otherwise `400 invalid`, `reason: "account-required"`. An id the machine
+  does not hold is `404 not_found`, `reason: "account-unknown"`. The call never picks one.
+- **`state` is the proof.** `signed-out` means the runtime then read nobody signed in **and**
+  a throwaway run in the same context was refused. `failed` means the sign-in is still there
+  (`removed: false`). `shadowed` means the subscription sign-in is gone and something else
+  still signs the runtime in (`removed: true`). Nobody signed in to begin with is
+  `removed: false`, `state: "signed-out"`, and nothing is run.
+- **A proof that could not be made is not "signed out"**: `502 unreachable`, `reason:
+  "outcome-unknown"`. The sign-out was run; read `GET …/accounts` before running it again.
+- **`revocation`** is `confirmed` only when the runtime said so and said nothing else.
+  `unconfirmed` means the machine may be signed out while the login still works until it is
+  revoked at the provider; `reason` says so.
+- **`loginKind`** is `interactive` (a sign-in a person approved) or `long-lived-token` (a
+  token kept as the stored sign-in). It is `long-lived-token` only when the stored sign-in can
+  be read and shows no way to renew itself; where it is kept somewhere the service does not
+  read, it is `interactive`.
+- **A token handed to sessions by their environment is not a stored sign-in.** The sign-out
+  runs without it and never revokes it; `stillSignedInBy` names the variables the operator's
+  `sessionEnv` hands a session that names no account, so such sessions are still signed in.
+- A runtime that reads signed in some other way, such as a key helper or a cloud provider,
+  is `409 conflict` and nothing is run.
+- **No session is moved or closed**, and the call is not refused for one. `sessions` is how
+  many live sessions were on the account just before; they run until the provider refuses
+  them. It is absent when they could not be counted.
+- **One at a time, and not beside a sign-in.** While a sign-in or an account add is pending,
+  and while another sign-out runs, the call is `409 conflict`, and so is starting a sign-in
+  while a sign-out runs.
+- On macOS a sign-out of an account other than the machine's own is `501 unsupported`,
+  `reason: "unsafe_server_context"`, outside the Background context.
+- The call answers when the proof is done, which can take some minutes, and a caller that
+  goes away does not stop it.
+- The runtime's own sign-out may also clear other sign-ins it keeps beside this one, such as
+  those of connected tool servers.
+
+#### Saved token files
+
+Token files on the machine that belong to **no account**, listed and removed by digest. They
+are behind the `credentials` grant and local, like the rest of this section; a `machine` query
+naming another machine is `501 unsupported`. A runtime that keeps none answers `501`.
+
+```
+GET /v1/runtimes/{runtime}/saved-credentials  →  200
+{ "machine": "…", "runtime": "…", "complete": true, "reason"?: "…",
+  "credentials": [ { "digest": "c-0123456789ab", "kind": "long-lived-token", "copies": 1,
+                     "modifiedAt": "…", "referencedBy"?: [{"variable": "…", "required": true}] } ] }
+
+DELETE /v1/runtimes/{runtime}/saved-credentials/{digest}[?force=true]  →  200
+{ "digest": "c-0123456789ab", "kind": "long-lived-token", "removed": true,
+  "copiesRemoved": 1, "copiesLeft": 0, "revoked": false, "referencedBy"?: […], "reason"?: "…" }
+```
+
+- **Where the terminal runtime looks:** the files the operator's `sessionEnv` hands it
+  `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` or `CLAUDE_CODE_OAUTH_TOKEN` from, and the plain
+  files directly beside them. A file beside them counts only when its whole content is one
+  token of a shape the provider issues. A declared file is listed whatever its shape. The
+  account folders, the default folder's sign-in and the service's state directory are never
+  looked at, and the stores of other programs are not read.
+- **Never a value, never a path.** `digest` is the name a session handed that token has its
+  limits kept under. `kind` is `api-key`, `long-lived-token` or `auth-token`.
+- **`complete: false`** means a place could not be read whole, so the list may be short. The
+  bounds are 16 folders, 1000 names a folder and 4 KiB a file.
+- **`DELETE` removes the local copies and revokes nothing** (`revoked` is always `false`). Each
+  file is read and matched again just before it is removed; one that changed is kept and
+  counted in `copiesLeft`.
+- **A file `sessionEnv` points at** — for any variable and any runtime — is `409 conflict`,
+  `reason: "credential-referenced"`, naming the variables, unless `force=true`. Removing a
+  required one makes creates fail until a file is put there.
+- **A configured path that is a link** is `409 conflict` even with `force`: removing the link
+  would leave the token where it leads.
+- An unknown digest is `404 not_found`; where not every place could be read, `502
+  unreachable` instead, since the file may be in the part that was not.
 
 An attempt's code is what signs this machine in to whichever account approves it, so
 **reading an attempt needs the grant too**, not only starting one.
@@ -1321,7 +1410,10 @@ An attempt's code is what signs this machine in to whichever account approves it
 or refused by the driver — is
 `audit: actor=… verb=credentials route=… target=<machine>/<runtime> provider=… kind=… action=link|unlink|login-start|login-current|login-status|login-code|sign-out outcome=…`.
 It names what was done and to which provider and kind, and never a value, a code or an
-attempt id.
+attempt id. A revoking sign-out adds `account=<digest>` and, once known, `login=<loginKind>`
+after `action`. The saved-file routes write `kind=… digest=… action=saved-list|saved-remove`
+in place of the provider and kind, `-` where none was reached. None carries an address or a
+path.
 
 #### The accounts of a runtime
 
