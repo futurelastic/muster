@@ -3642,7 +3642,7 @@ time, the oldest first, also a sub-agent's, and one stays open over a restart of
 its server: a session that comes back asks nothing until its agent does. One that was lost with a part of the
 session's journal is not shown again; the state's `evidence` then says that this may have happened, on `working`,
 on `idle` and on `quota_blocked`, until a turn starts or an interrupt is answered. A send
-meanwhile is `deferred`, and an interrupt withdraws what the turn asked. Whatever would allow more than the
+while a request waits is `deferred`, and an interrupt withdraws what was asked, a sub-agent's too. Whatever would allow more than the
 one call shown is refused at once by the driver, and so is a question of the agent to its user.
 
 **Usage and the plan's limits are reported** (muster #905). `usage` grows with each request, sub-agents included,
@@ -3708,8 +3708,12 @@ sets it, and so is `ask` unless the machine's policy gives the session a sandbox
   not a second time either when the journal does not prove that the first was lost: that is `unknown`.
   One that starts a turn the guard ends is `refused`. One while an approval is pending is `deferred`
   (§2.4).
-- `interrupt` ends the turn and then the commands that turn started, and says of any it could not confirm
-  ended. A command an earlier turn left running is not touched.
+- `interrupt` means that the session stops working (muster #945). It ends the turn that runs and the turn of every
+  sub-agent, at any depth, also when only sub-agents work, and then the commands those turns started. It says of any
+  command it could not confirm ended. A command an earlier turn of the session's own thread left running is not
+  touched. **A sub-agent that could not be confirmed stopped is not a success:** the call fails `unreachable`,
+  retryable, and says whether the session's own turn was stopped.
+- While only a sub-agent works, the session reads `working`, and a send starts a turn of its own.
 - `deliversRawKeys`, `observesControlChannel`, `reportsRuntimeSurface`, `isolatesConfiguration`,
   `deliversNextTurn`, `relaunches` false. `composerDigest`, `discard`, `keys` and
   `rename` do not exist on it.

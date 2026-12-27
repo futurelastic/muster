@@ -7,6 +7,13 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **An interrupt of a `codex` session stops its sub-agents too** (muster #945, ADR 901 § 5). It ended only the
+  session's own turn: a sub-agent and its commands ran on, and the session read `idle` while one worked. Now every
+  turn of the session is stopped with its commands, and while only a sub-agent works the session reads `working`.
+  `interrupt` can now fail `unreachable` (retryable) when a sub-agent could not be confirmed stopped, and no longer
+  answers with a note that a sub-agent waits for an approval: its request ends with its turn. **What to do:** ask
+  again on that error. A client that answered a sub-agent's request after an interrupt has nothing left to answer.
+
 - **An Agent Client Protocol runtime lists its models** (muster #919, ADR 805 § 1). Its row of `GET /v1/runtimes`
   answered `models.source` `none`; it is now `runtime`, with the ids the agent offers, shortly after the service
   starts. To read them the service starts one agent per such runtime for a moment, with its guard and no prompt, and
