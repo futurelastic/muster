@@ -10,6 +10,11 @@ first final that carried it; a final that carried no entry has no heading.
 
 ## Next version (unreleased)
 
+- **A waiting message is no longer staged into a session a paced relaunch has just taken** (muster #922).
+  A pass over the messages sent with `turn: next` that was already under way when the relaunch marked the
+  session could still stage one into the run about to be closed. The mark now waits for that pass to end.
+  **What to do:** nothing.
+
 - **A machine can continue past the account-changed dialog by itself** (muster #735, terminal runtime). The new
   setting `accountChanged` is `ask` (the default) or `continue`. With `continue`, a resumed conversation whose
   folder was signed in to another account goes on with no client action, which shares it with that account.
