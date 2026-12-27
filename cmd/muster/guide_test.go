@@ -17,6 +17,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/futurelastic/muster/internal/drivers/opencode"
 	"github.com/futurelastic/muster/internal/service"
 )
 
@@ -401,6 +402,28 @@ func TestDoctorFailingRowNamesItsRepairEntry(t *testing.T) {
 		}
 		if _, ok := repairHeadings(md)[r.Repair]; r.Repair != "" && !ok {
 			t.Errorf("row %s names the entry %q, which the guide does not have", r.ID, r.Repair)
+		}
+	}
+}
+
+// muster #971: two messages outside this package send an operator to the guide,
+// so the guide of the same build has to hold what they name.
+func TestGuideHoldsWhatOtherMessagesName(t *testing.T) {
+	md, _ := guideText("repair")
+	if !strings.Contains(md, "\n## "+opencode.ReadyTimeoutPluginEntry+"\n") {
+		t.Errorf("the repair guide has no %q entry, which the readiness timeout names", opencode.ReadyTimeoutPluginEntry)
+	}
+	raw, err := os.ReadFile("../../.github/downloads/install.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	named := regexp.MustCompile(`muster guide ([a-z-]+)`).FindAllStringSubmatch(string(raw), -1)
+	if len(named) == 0 {
+		t.Fatal("the installer names no guide topic; the put-back message should")
+	}
+	for _, m := range named {
+		if _, ok := guideText(m[1]); !ok {
+			t.Errorf("the installer names `muster guide %s`, which this build does not have", m[1])
 		}
 	}
 }

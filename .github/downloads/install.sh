@@ -277,7 +277,14 @@ if [ "$had_previous" = 1 ]; then
     echo "muster install: $previous stopped at the same doctor gate: $(why "$tmp/prev.out" "$tmp/prev.err")" >&2
     echo "muster install: the service that was running is still healthy and was never stopped, so nothing needs putting back" >&2
   else
-    echo "muster install: could not put the previous version back: $(why "$tmp/prev.out" "$tmp/prev.err"); run 'muster service status' and see docs/install.md" >&2
+    # Name the guide only where the installed binary has it: what is on the path now may be a release older than the
+    # guide (muster #971). Such a binary refuses the word and starts nothing.
+    if "$installed" guide repair </dev/null >/dev/null 2>&1; then
+      next="run 'muster service status', then 'muster guide repair'"
+    else
+      next="run 'muster service status' and 'muster doctor'"
+    fi
+    echo "muster install: could not put the previous version back: $(why "$tmp/prev.out" "$tmp/prev.err"); $next" >&2
   fi
 fi
 exit 1
