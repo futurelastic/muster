@@ -753,8 +753,9 @@ you for one session, half of what the session takes; 100 or 512 KiB from you in
 all) is `refused` too.
 
 **Whether a session can message others is in its state:** `messagingTool`
-(`opencode` sessions, muster #639, and `codex` ones, #903), with the reason when
-it cannot. On the opencode 1.x line and on `codex` the reason can be that the
+(terminal sessions, muster #640; `opencode` ones, #639; `codex` ones, #903), with
+the reason when it cannot. A terminal session reads `available: false` for the
+moment between its create and its first connect. On the opencode 1.x line and on `codex` the reason can be that the
 runtime has not answered yet, and a later `session.state` event replaces it. And a session
 takes at most 20 messages an hour from other sessions by default: a send over
 that bound is `deferred` with `limited: true` and a `holdId`, and waits for the
@@ -1153,7 +1154,7 @@ Idempotency-Key: 4f1c9e2a-…          ← REQUIRED
   "consents": ["folder-trust"],      ← optional, the general form of the line above; also "external-imports"
   "env": {"MY_SESSION_ID": "…"},     ← optional, delivered out of band — never argv
   "isolateEnvironment": true,        ← optional REQUIREMENT: only a built environment, nothing from the service; `unsupported` where the runtime cannot (api.md)
-  "isolateConfiguration": true,      ← optional REQUIREMENT: load only the settings, tool servers and context this create names, nothing from the service user's account; an `agent` must then be project-level; `unsupported` where the runtime cannot (api.md)
+  "isolateConfiguration": true,      ← optional REQUIREMENT: load only the settings, tool servers and context this create names (and the service's own messaging tool), nothing from the service user's account; an `agent` must then be project-level; `unsupported` where the runtime cannot (api.md)
   "sandbox": {"network": "open"},    ← optional REQUIREMENT: an OS sandbox (files, unix sockets, system services denied outside the grants); `unsupported` where the runtime cannot (api.md)
   "account": "<account id>",         ← optional: which of the machine's accounts it runs on; omitted means the default (see below)
   "resume": "<conversation id>",     ← optional, continue a prior conversation

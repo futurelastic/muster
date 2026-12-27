@@ -35,7 +35,26 @@ type (
 	// bare string: the service reports the question and, when it has them, the
 	// choices it is offering.
 	Prompt struct {
-		Question string `json:"question"`
+		Question string   `json:"question"`
+		Options  []string `json:"options"`
+		Kind     string   `json:"kind"`
+		// Nonce changes whenever the prompt does; an answer names it.
+		Nonce string `json:"nonce"`
+	}
+
+	// Pins is what a runtime said of the model and effort asked for, for the
+	// runtimes that confirm a switch with the next turn.
+	Pins struct {
+		Model  *Pin `json:"model"`
+		Effort *Pin `json:"effort"`
+	}
+
+	// Pin is one such value. Honoured is nil while nothing has confirmed it.
+	Pin struct {
+		Requested string `json:"requested"`
+		Applied   string `json:"applied"`
+		Honoured  *bool  `json:"honoured"`
+		Source    string `json:"source"`
 	}
 
 	// State is a session's reported status.
@@ -90,6 +109,8 @@ type (
 		// ModelObserved is the model the runtime itself last named for this
 		// run; empty until it named one.
 		ModelObserved string `json:"modelObserved"`
+		// Pins is absent on a runtime that pins nothing.
+		Pins *Pins `json:"pins"`
 	}
 
 	// SessionList is `GET /v1/sessions`.
@@ -266,6 +287,10 @@ type CreateOpts struct {
 	// for (network, paths, package cache). Nil omits it, which is the
 	// unconfined none row and every lifecycle cell that wants no sandbox.
 	Sandbox map[string]any
+	// NoSandbox keeps the create without a sandbox on a runtime that would
+	// otherwise be given one (see RuntimeTraits.NeedsSandbox): only a cell
+	// about that refusal sets it.
+	NoSandbox bool
 	// McpConfig lists the local tool-server config files the runtime should
 	// start with the session (the `mcpConfig` array). A confined cell starts
 	// its probe script this way: a tool server is a child of the confined
@@ -302,6 +327,11 @@ type Sessions struct {
 	// and ReconcilePoll the pause between tries (zero means 5s).
 	ReconcileWait time.Duration
 	ReconcilePoll time.Duration
+
+	// RawSeatRefusals returns a create refused for want of a seat as the
+	// service answered it, for the cell that is about that refusal. Otherwise
+	// it is a Skip saying how many seats the case needs.
+	RawSeatRefusals bool
 
 	created map[string]struct{}
 	open    map[string]MachineID
@@ -409,8 +439,13 @@ func (s *Sessions) Create(ctx context.Context, opts CreateOpts) (*Session, error
 	if len(opts.Env) > 0 {
 		body["env"] = opts.Env
 	}
-	if opts.Sandbox != nil {
+	switch {
+	case opts.Sandbox != nil:
 		body["sandbox"] = opts.Sandbox
+	case opts.Posture == nil && !opts.NoSandbox && Traits(opts.Cell.Runtime).NeedsSandbox:
+		// A posture that confines lowers into a sandbox of its own, and the
+		// service refuses the two together.
+		body["sandbox"] = OpenSandbox()
 	}
 	if len(opts.McpConfig) > 0 {
 		body["mcpConfig"] = opts.McpConfig
@@ -440,7 +475,13 @@ func (s *Sessions) Create(ctx context.Context, opts CreateOpts) (*Session, error
 		// A StatusError, not a formatted string: a caller must be able to tell
 		// a 403 (grant), a 400 (credential) and a 501 (unsupported posture)
 		// apart to decide whether to skip with the service's own reason.
-		return nil, resp.AsStatusError()
+		serr := resp.AsStatusError()
+		if !s.RawSeatRefusals {
+			if skip := SeatRefusal(serr, opts.Cell.Runtime, opts.Cell.Target, opts.Case); skip != nil {
+				return nil, skip
+			}
+		}
+		return nil, serr
 	}
 	var sess Session
 	if err := resp.Decode(&sess); err != nil {

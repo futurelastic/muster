@@ -32,7 +32,10 @@ Two layers, both reported:
   process *trying and failing*, every runtime on every machine in each of the
   four sandbox columns, plus the four create refusals. See
   [Sandbox matrix](#sandbox-matrix-full-only) below.
-- **Disruptive** (`D0`–`D3`) — restarts an installed service and shows what
+- **The Codex runtime** (`C1`–`C12`) — the cells for the one runtime where each
+  open session holds a sign-in of its own. See
+  [The Codex runtime](#the-codex-runtime-full-only) below.
+- **Disruptive** (`D0`–`D4`) — restarts an installed service and shows what
   survives. It runs in a tier of its own, never beside the cells above. See
   [Disruptive](#disruptive-its-own-tier) below.
 
@@ -41,8 +44,8 @@ Tiers:
 | Tier | Cells |
 |---|---|
 | `smoke` (default) | `L1` `L2` `L3` `L8` for each runtime on the entry machine and through each peer |
-| `full` | all of the lifecycle cells, plus `FX1`, the federation cells `F1`–`F10`, the cross-runtime cells `X1`–`X7`, and the sandbox matrix `S1`–`S14` |
-| `disruptive` | preflight and `D0`–`D3` only. It **restarts services**, so it also needs `MUSTER_E2E_DISRUPTIVE` |
+| `full` | all of the lifecycle cells, plus `FX1`, the federation cells `F1`–`F10`, the cross-runtime cells `X1`–`X7`, the sandbox matrix `S1`–`S14`, and `C1`–`C12` on a machine that serves the Codex runtime |
+| `disruptive` | preflight and `D0`–`D4` only. It **restarts services**, so it also needs `MUSTER_E2E_DISRUPTIVE` |
 
 ## Federation (full only)
 
@@ -190,6 +193,93 @@ address to bind, `S6` skips.
 **Full-tier only.** `S1`–`S14` create a session per runtime per column and (for
 `S9`) hold a package cache, which the smoke budget does not carry.
 
+## The Codex runtime (full only)
+
+[ADR 901](adr/901-codex-runs-on-a-driver-of-its-own-with-one-sign-in-per-session.md)
+§10 says what this runtime has to show. It differs from the others in one way
+that reaches the whole suite: **every open session holds a seat**, a sign-in of
+its own, and a create with no free seat is refused.
+
+### Seats a run needs, and how they are signed in
+
+A full run needs **two free seats on every machine that serves the runtime**,
+plus one for each session a person keeps open there while it runs. Cells run one
+at a time: `F1`–`F9` hold two (`F1`'s session stays open), `X4` holds both ends,
+`C9` and `C11` need an account signed in twice, and everything else holds one.
+`C3` takes every free seat, up to four, and gives them back. `C8` takes none.
+
+A seat is added by signing the account in once more:
+[Codex: signing accounts in](install.md#codex-signing-accounts-in). With too few
+free seats a cell **skips** and says how many it needs.
+
+### What the shared cells do differently
+
+| Cells | For this runtime |
+|---|---|
+| every cell that creates | names `sandbox: {"network":"open"}`, because a create without one is refused. A cell that runs commands also asks for the `bypass` permission mode or an unattended posture |
+| `P1`–`P7` | need no model named: the account's own default applies |
+| `L6` | the switch is confirmed with the next turn, in the session's `pins`: the cell sends one turn and reads it |
+| `L9` | skips: nothing resumes a closed conversation |
+| `S`, `none` column | the create is refused `unsupported` and leaves no session, which `S1` records as its pass. The other rows of the column skip. The control for a denied effect is another runtime's `none` row on the same machine, named in the note; with none the row skips |
+| `S`, `open` and `unattended` | a create takes no tool server, so the probe script runs from the session's own shell. In `unattended` only the `tool` rows are judged |
+| `S6`, `S7` and the `closed` column | skip: `closed` is not declared |
+| `S9` | skips: there is no package cache |
+| `F3` | the direct side of a changing verb is the session `F1` left open |
+| `X4`, `X5` | also run with this runtime on both sides |
+| `X6`, no sandbox | a sender of this runtime does not exist: the refused create is the pass |
+| `D1`, `D1t` | the server outlives the service, under its keeper |
+| `D2` | the service starts an ended server again by itself, so the case grants the session a folder, turns it into a link before it ends the server, and puts it back before the revive. It needs that machine's files |
+
+### Cells of its own
+
+Each makes its own sessions and closes them. What a cell needs to know of a
+session's files it has a command print, and reads from the record's tool
+results, never from what the model says.
+
+| Case | What it proves |
+|---|---|
+| `C1` | A second input into a running turn reads `submitted`, the session is not idle before the reply holds both, and the record has each input once. |
+| `C2` | A second input followed by an interrupt at once, after 50 ms and after 200 ms reaches the model exactly once. |
+| `C3` | With every free seat taken a create is refused `409 no-free-seat`, retryable, and leaves no session; after a close the same create works. |
+| `C4` | A second session on a used seat finds no file, no added setting and no conversation of the first, and does not know its token. Skips when the service gave it another seat. |
+| `C5` | A tool rewrites the settings in its home; after the server is started again the settings are the service's and a denied command is still denied. Needs `MUSTER_E2E_<ID>_DENIED_COMMAND`. |
+| `C6` | A session whose granted folder leads elsewhere reads `unknown` when its server ends, no prompt is written while it cannot be started, and it comes back with its conversation once the folder is back. No input is sent meanwhile, since the service holds it and writes it later. That a resume which fails the guard's proof writes no prompt is shown by the driver's own tests and `muster compat --codex`. |
+| `C7` | An interrupt ends the running command and leaves one an earlier turn left running; then the same for a sub-agent's command, a step noted as not run when the model starts no sub-agent. A close ends the rest. |
+| `C8` | A create with no sandbox is refused `501 unsupported`, takes no seat and leaves no session or process. |
+| `C9` | A session's tool cannot open another seat's sign-in, the register or a journal, and cannot write a guard. Only whether each file opened is printed: **no sign-in content is read**. |
+| `C10` | A model and an effort asked for are honoured by the next turn (`pins`). |
+| `C11` | A sign-in ended at the provider moves the session to another seat with its history, and the lost seat is counted. A person signs the seat out when the run prints it; needs `MUSTER_E2E_<ID>_REVOKE=1`. |
+| `C12` | After a turn the account's `planLimits` holds a window with its use and reset time. |
+
+`D4`, in the disruptive tier:
+
+| Case | What it proves |
+|---|---|
+| `D4` | A request that is open when the service restarts is open after it under the same nonce, the command has not run, and one `Allow` runs it once. On the entry. |
+
+`C3`, `C8`, `C9`, `C11` and `C12` read seats from the machine's own service, so a
+peer needs `MUSTER_E2E_<ID>_URL` and `_TOKEN_FILE`. `C5`, `C6`, `C7` and `C9`
+read files and processes there, so a peer needs `MUSTER_E2E_<ID>_SSH`.
+
+### What has no cell, and why
+
+| Point | Why there is none |
+|---|---|
+| what the plan figures say when several windows are used up | a run cannot use a plan up |
+| web search and images with a real account | both are switched off in every seat's settings; `muster compat --codex` checks that neither is offered |
+| more than two sign-ins of one account | `C3` holds every free seat a run finds, up to four; what the provider thinks of many is not something a run can ask |
+| two seats of one account on macOS | no cell of its own: a run on a macOS machine with two seats shows it through the cells above |
+| how fast a long session fills the journal | no route says how full a journal is |
+| a request open for hours | no test lane waits that long |
+| what a resume takes from the conversation's file beyond the settings measured, and items said again after one | nothing outside the server shows it |
+| an interrupt with a gap in the journal, a sub-agent that does not stop, or one that starts meanwhile | a real model cannot be made to do any of them; shown with a stand-in server |
+| the shell the hook runs in, and a machine-wide configuration | the first is reported by no check; the second needs an administrator's folder |
+| natural expiry of a sign-in over days | longer than any run |
+| macOS with System Integrity Protection on, and macOS 14 | no machine of the run can be assumed to be either |
+
+The guard cells that ADR 901 §10 takes from the other new runtime are **still to
+come** (#897): this suite has none of them yet.
+
 ## Disruptive (its own tier)
 
 Restarting the service is how every change reaches a machine, and it is where the
@@ -202,11 +292,13 @@ by hand, on a fleet they are willing to restart.
 | `D1` | A session open across a restart is still listed, with the same id and start time, and the runtime processes it had before are the same processes (pid and start time). Once per runtime, on the entry and on one peer. |
 | `D1t` | The turn that was running finishes, and the session does not report it `interrupted`. Skipped as `the turn ended before the restart` when the turn was too short to be restarted under. |
 | `D2` | A session the restart left `unknown` comes back with `POST …/revive`: the case ends the engine of **its own** session, restarts, and revives it with the caller environment it was created with. A wrong variable name is refused, a second revive answers `not-revivable`, and the new engine holds the variable. Only for a runtime that declares `capabilities.revives`, on the entry. |
+| `D4` | A request that is open over a restart is still open and is answered once. For the Codex runtime, on the entry; see [The Codex runtime](#the-codex-runtime-full-only). |
 | `D3` | A peer restarts while the entry streams its events: the stream stays open, the peer reads `unreachable` and then `ok`, the gap is announced once, and nothing is delivered twice. |
 | `D0` | Sessions this run did not create are still there after each restart. Only under `shared`. |
 
 There are three rounds, one restart each: a peer (`D3` and `D1`), the entry
-(`D1`), the entry again (`D2`). With several peers listed, the first one fully
+(`D1`), the entry again (`D2`), and a fourth on the entry (`D4`) where it serves
+the Codex runtime. With several peers listed, the first one fully
 configured is restarted. A round's sessions are closed before the next one, and
 nothing runs beside a restart.
 
@@ -293,6 +385,8 @@ machine:
 - **Both shipped runtimes on the entry**, each enabled with a usable
   credential, and a model named for each with a credential
   (`MUSTER_E2E_MODEL_<RUNTIME>` when the alias search cannot pick one).
+- **Seats**, where a machine serves the Codex runtime: see
+  [Seats a run needs](#seats-a-run-needs-and-how-they-are-signed-in).
 
 ## Environment
 
@@ -314,6 +408,8 @@ machine:
 | `MUSTER_E2E_<ID>_TOKEN_FILE` | That machine's own token file | unset |
 | `MUSTER_E2E_<ID>_SSH` | An ssh destination for that machine | unset |
 | `MUSTER_E2E_<ID>_OS` | `linux` or `darwin` | asked for where possible |
+| `MUSTER_E2E_<ID>_DENIED_COMMAND` | A shell command that machine's guard refuses, with `{file}` where the file it would leave goes (`C5`) | unset |
+| `MUSTER_E2E_<ID>_REVOKE` | `1` when a person is there to sign a seat out at the provider during the run (`C11`) | unset |
 | `MUSTER_E2E_MODEL_<RUNTIME>` | The model id to use for that runtime | the cheapest usable alias |
 | `MUSTER_E2E_VERSION_<ID>_<RUNTIME>` | The runtime version, for a fixture filename | `unknown` |
 
@@ -332,6 +428,10 @@ MUSTER_E2E_LIVE=1 go test -tags live -count=1 -v -timeout 20m ./e2e/live/
 `full` is the same command with `MUSTER_E2E_TIER=full` and `-timeout 90m`.
 `disruptive` also needs its opt-in and `-timeout 60m`; see
 [Opting in](#opting-in).
+
+Where a machine serves the Codex runtime, give `full` more, for example
+`-timeout 150m`: its own cells run one at a time and several wait for minutes.
+No run has measured this yet.
 
 Both flags are load-bearing:
 

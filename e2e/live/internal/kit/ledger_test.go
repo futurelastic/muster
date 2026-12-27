@@ -72,7 +72,7 @@ func TestLedgerX6GridEntries(t *testing.T) {
 		t.Fatalf("LoadLedgerFile: %v", err)
 	}
 	// The two X6 entries must excuse exactly the cells #636 is open for: the
-	// open sender on either runtime, and the unsandboxed sender on the
+	// open sender on either of the two runtimes it was measured on, and the unsandboxed sender on the
 	// non-terminal runtime that cannot run the send command. The unsandboxed
 	// terminal sender can run it, so its cell must stay uncovered: a failure
 	// there is real, not an expected gap.
@@ -84,6 +84,8 @@ func TestLedgerX6GridEntries(t *testing.T) {
 		{"X6-open/peer/claude-code-tmux/cross/entry", true},
 		{"X6-none/peer/opencode/cross/entry", true},
 		{"X6-none/peer/claude-code-tmux/cross/entry", false},
+		// A runtime whose driver adds the messaging tool is not excused.
+		{"X6-open/peer/codex/cross/entry", false},
 	}
 	for _, c := range cases {
 		e := l.Match(c.key)

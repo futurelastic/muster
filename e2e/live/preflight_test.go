@@ -319,7 +319,7 @@ func (h *harness) p4AndModels() {
 				Model:   choice.Model,
 				Rule:    choice.Rule,
 			})
-			if choice.Model == "" {
+			if choice.Model == "" && !kit.Traits(row.Runtime).NoModelOK {
 				h.blockCell(row.Machine, row.Runtime,
 					"no model named: set MUSTER_E2E_MODEL_"+kit.NormalizeID(string(row.Runtime)))
 				continue

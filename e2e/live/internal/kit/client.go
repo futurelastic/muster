@@ -236,6 +236,17 @@ func ErrorReasonCode(body []byte) string {
 	return env.Error.Reason
 }
 
+// ErrorRetryable reports whether an error body says the call may be tried
+// again.
+func ErrorRetryable(body []byte) bool {
+	var env struct {
+		Error struct {
+			Retryable bool `json:"retryable"`
+		} `json:"error"`
+	}
+	return json.Unmarshal(body, &env) == nil && env.Error.Retryable
+}
+
 // GrantRefusal classifies an answer that could be a refused grant. It returns
 // nil when the answer is not one, so a caller keeps its own handling for every
 // other status. A refusal is a 401 (the service's status for kind

@@ -2430,7 +2430,8 @@ or nothing is forwarded.
 configuration the create names — its `settings`, `mcpConfig` and `contextRef` plus the working
 directory's own project settings (`.claude/settings.json`, not the per-machine
 `.claude/settings.local.json`) — and nothing from the account the service runs as: no user-level
-hooks, plugins, permission rules or enabled tools, and no tool server the create did not list. A
+hooks, plugins, permission rules or enabled tools, and no tool server the create did not list but the
+service's own messaging tool (muster #640). A
 runtime that can start a session so reports `isolatesConfiguration: true` in `/v1/runtimes`; against
 any other the create is refused before anything is started, and a relay to a peer whose `/v1/health`
 lacks `supportsIsolateConfiguration` is refused on this side, before the peer sees it. It needs only

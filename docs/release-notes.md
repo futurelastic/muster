@@ -7,6 +7,17 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **Every terminal-runtime session starts with the messaging tool** (muster #640, ADR 640). With
+  `sessionCredentials` on, a create, a resume and a relaunch give the agent the service's tool server
+  `muster-sessions`, beside any `mcpConfig` the create names, and its calls are not asked about, so a
+  session in any permission mode but plan can list sessions and write to them without a person.
+  `isolateConfiguration` sessions have it too. Where a session has a proxy, the loopback addresses are
+  added to its `NO_PROXY`. Its state now carries `messagingTool`, with the reason when it is without
+  the tool; on Linux a sandbox with a closed network is one. **What to do:** to keep a session from
+  using it, write a deny rule `mcp__muster-sessions` in the settings it loads. Rename a tool server of
+  your own called `muster-sessions`. Sessions that send with a client token from their shell keep
+  working. A session already running gets the tool when it is next started.
+
 - **A held or waiting message leaves its queue in one step** (muster #923, #967). A held message that was then
   refused, expired or cancelled could, for a moment, read as gone while its stop notice was still being watched,
   so a sender could be told the other session "stopped: finished" for a message it never got. A waiting message
