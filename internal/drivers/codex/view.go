@@ -51,7 +51,8 @@ type view struct {
 	// Exited is set when the server has ended.
 	Exited bool `json:"exited,omitempty"`
 
-	// Torn: the gap was in the turn that runs, or may have been.
+	// Torn: a request that waits for an answer may have been lost in a gap, the session's own
+	// or a sub-agent's. It is said until a turn starts or an interrupt is answered.
 	Torn bool `json:"torn,omitempty"`
 
 	// Asks are the server's requests that have no answer yet, by their raw id.
@@ -353,7 +354,8 @@ func (v *view) answer(req int64, m taken, at time.Time) {
 	case v.Last != nil && s.turn == v.Last.ID:
 		s.over = true
 	case v.Turn == "" && s.turn != "" && !s.over:
-		v.begin(s.turn, at) // the notice of it follows
+		v.Torn = v.Torn && v.Blind // where none ran, this is a new one
+		v.begin(s.turn, at)        // the notice of it follows
 	}
 }
 
@@ -389,6 +391,9 @@ func (v *view) told(method string, params json.RawMessage, at time.Time) {
 	switch method {
 	case "turn/started", "turn/completed", "item/started", "item/completed", "serverRequest/resolved",
 		"mcpServer/startupStatus/updated", "thread/settings/updated":
+	case "item/fileChange/patchUpdated":
+		v.rewritten(readPatchUpdate(params))
+		return
 	default:
 		return
 	}
@@ -409,11 +414,7 @@ func (v *view) told(method string, params json.RawMessage, at time.Time) {
 	case method == "turn/completed":
 		v.turnOver(p.ThreadID, p.Turn.ID)
 	case p.Item.Type == "fileChange":
-		change := &patch{thread: p.ThreadID, turn: p.TurnID, item: p.Item.ID}
-		if json.Unmarshal(p.Item.Changes, &change.files) != nil {
-			change.files = nil // what was read of it is not all of it
-		}
-		v.announced(change, method == "item/completed")
+		v.announced(newPatch(p.ThreadID, p.TurnID, p.Item.ID, p.Item.Changes), method == "item/completed")
 	}
 	if p.ThreadID != v.Thread {
 		if method == "turn/completed" && p.Turn.Error != nil {
@@ -470,7 +471,7 @@ func (v *view) begin(turn string, at time.Time) {
 }
 
 func (v *view) end(e turnEnd, at time.Time) {
-	v.Blind, v.Torn = false, false
+	v.Blind = false // but not Torn: a sub-agent's request does not end with this turn
 	v.Last = &e
 	if v.Turn == e.ID || v.Turn == "" {
 		v.Turn, v.Since = "", at
@@ -491,7 +492,7 @@ func (v *view) overBut(turn string) {
 // newer record has said it.
 func (v *view) found(turn string, at time.Time) {
 	if v.Blind {
-		v.Turn, v.Since, v.Blind, v.Torn = turn, at, false, turn != ""
+		v.Turn, v.Since, v.Blind = turn, at, false
 	}
 }
 
@@ -538,9 +539,18 @@ func (v *view) state() fleet.SessionState {
 	case v.Turn != "":
 		return fleet.ObservedState(fleet.StatusWorking, "a turn has started and has not ended", since())
 	}
-	st := fleet.ObservedState(fleet.StatusIdle, "the thread is loaded, its guard is proved, and no turn runs", since())
+	st := fleet.ObservedState(fleet.StatusIdle, "the thread is loaded, its guard is proved, and no turn runs"+v.mayHaveLost(), since())
 	st.LastTurn = v.Last.report()
 	return st
+}
+
+// mayHaveLost ends the evidence of every state with no turn after a gap, "" where there was none.
+func (v *view) mayHaveLost() string {
+	if !v.Torn {
+		return ""
+	}
+	return ". A part of the session's journal is gone: a sub-agent's request that waits for an answer may have been lost with it. " +
+		"This is said until a turn starts or an interrupt is answered"
 }
 
 // report is how the turn ended, for a client: nil when it completed.

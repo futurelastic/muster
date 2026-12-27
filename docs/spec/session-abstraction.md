@@ -3631,14 +3631,17 @@ context is gone. A session created with `env` waits for a revive after a restart
 **In permission mode `default`, also what a create without a mode gets, a person is asked** (muster #904)
 before a command, a file change and the call of a tool server; only the service's own messaging tool needs
 no answer. The session reads `waiting_input` with a prompt of kind `tool-permission`, and
-the options are `Allow` and `Refuse`, in that order. Nothing is highlighted, so `respond` needs a `choice` or `cancel`.
+the options are `Refuse` and `Allow`, in that order (muster #937). Nothing is highlighted, so `respond` needs a `choice` or `cancel`.
 **A `choice` needs the `nonce`**, which covers the whole text: the options are the same on every request. An answer to
 another request or another text than the one shown now is refused and nothing is sent. **What is not shown in full
-cannot be allowed**: the only option is then `Refuse`, and the question says why. So read the options, and do not
-take choice 1 for an allow. `cancel` needs no nonce; it refuses, and ends the turn if a command or a file
+cannot be allowed**: the only option is then `Refuse`, and the question says why. So choice 1 always refuses, and
+choice 2 allows, or is refused as an answer where nothing can be allowed. The text can change while the request is
+open, and then the nonce does too. `cancel` needs no nonce; it refuses, and ends the turn if a command or a file
 change was asked about. Several requests are shown one at a
 time, the oldest first, also a sub-agent's, and one stays open over a restart of the service. It ends with
-its server: a session that comes back asks nothing until its agent does. A send
+its server: a session that comes back asks nothing until its agent does. One that was lost with a part of the
+session's journal is not shown again; the state's `evidence` then says that this may have happened, on `working`,
+on `idle` and on `quota_blocked`, until a turn starts or an interrupt is answered. A send
 meanwhile is `deferred`, and an interrupt withdraws what the turn asked. Whatever would allow more than the
 one call shown is refused at once by the driver, and so is a question of the agent to its user.
 

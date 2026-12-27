@@ -24,7 +24,7 @@ func (a *aTurn) asks(texts ...string) *fleet.SessionPrompt {
 	st := a.now()
 	p := st.Prompt
 	if p == nil || st.WaitingOn != fleet.WaitingPrompt || p.Kind != fleet.PromptToolPermission || p.Nonce == "" || p.Selected != 0 ||
-		!slices.Equal(p.Options, []string{"Allow", "Refuse"}) || st.Since == nil {
+		!slices.Equal(p.Options, []string{"Refuse", "Allow"}) || st.Since == nil {
 		a.t.Fatalf("it asks %+v with %+v", st, p)
 	}
 	for _, text := range texts {
@@ -92,7 +92,7 @@ func TestRespond_EachKindAndEachAnswer(t *testing.T) {
 			cancels: "completed",
 		},
 	} {
-		for how, r := range map[string]fleet.Response{"allow": {Choice: 1}, "refuse": {Choice: 2}, "cancel": {Cancel: true}} {
+		for how, r := range map[string]fleet.Response{"allow": {Choice: 2}, "refuse": {Choice: 1}, "cancel": {Cancel: true}} {
 			t.Run(name+", "+how, func(t *testing.T) {
 				a := turnRig(t)
 				events := a.states()
@@ -138,16 +138,16 @@ func TestRespond_AnAnswerThatIsNoneIsRefused(t *testing.T) {
 		t.Helper()
 		before := a.replies()
 		for name, r := range map[string]fleet.Response{
-			"another nonce":         {Choice: 1, Nonce: "stale"},
+			"another nonce":         {Choice: 2, Nonce: "stale"},
 			"a cancel with one":     {Cancel: true, Nonce: "stale"},
-			"a choice and no nonce": {Choice: 1},
-			"a refusal and none":    {Choice: 2},
+			"a choice and no nonce": {Choice: 2},
+			"a refusal and none":    {Choice: 1},
 			"text":                  {Text: &text, Nonce: nonce},
 			"choices":               {Choices: []int{1}, Nonce: nonce},
 			"nothing":               {Nonce: nonce},
 			"no such choice":        {Choice: 3, Nonce: nonce},
 			"a choice below one":    {Choice: -1, Nonce: nonce},
-			"a choice and choices":  {Choice: 1, Choices: []int{1}, Nonce: nonce},
+			"a choice and choices":  {Choice: 2, Choices: []int{2}, Nonce: nonce},
 		} {
 			if got := a.respond(r); got.Outcome != fleet.OutcomeRefused || got.Reason == "" {
 				t.Errorf("%s was answered %+v", name, got)
@@ -159,12 +159,12 @@ func TestRespond_AnAnswerThatIsNoneIsRefused(t *testing.T) {
 	}
 	refused(first)
 	had := len(a.replies())
-	a.answers(fleet.Response{Choice: 2, Nonce: first}, fleet.OutcomeSubmitted)
+	a.answers(fleet.Response{Choice: 1, Nonce: first}, fleet.OutcomeSubmitted)
 	a.reads(fleet.StatusIdle)
 	if got := a.replies(); len(got) != had+1 {
 		t.Errorf("one answer was sent and the journal has %q after %d", got, had)
 	}
-	a.answers(fleet.Response{Choice: 1, Nonce: first}, fleet.OutcomeRefused)
+	a.answers(fleet.Response{Choice: 2, Nonce: first}, fleet.OutcomeRefused)
 
 	// The very same command, asked again, is another question.
 	a.sent("try touch made", fleet.OutcomeSubmitted)
@@ -172,9 +172,9 @@ func TestRespond_AnAnswerThatIsNoneIsRefused(t *testing.T) {
 	if second == first {
 		t.Fatal("two requests have one nonce")
 	}
-	a.answers(fleet.Response{Choice: 1, Nonce: first}, fleet.OutcomeRefused)
+	a.answers(fleet.Response{Choice: 2, Nonce: first}, fleet.OutcomeRefused)
 	refused(second)
-	a.answers(fleet.Response{Choice: 1, Nonce: second}, fleet.OutcomeSubmitted)
+	a.answers(fleet.Response{Choice: 2, Nonce: second}, fleet.OutcomeSubmitted)
 	a.reads(fleet.StatusIdle)
 	if !a.has("made") {
 		t.Error("it was allowed and not done")
@@ -189,11 +189,11 @@ func TestRespond_TheOldestFirstAndASubAgents(t *testing.T) {
 	if got := a.now().Prompt; got == nil || got.Nonce != sub.Nonce {
 		t.Fatalf("the later request took its place: %+v", got)
 	}
-	a.answers(fleet.Response{Choice: 1, Nonce: sub.Nonce}, fleet.OutcomeSubmitted)
+	a.answers(fleet.Response{Choice: 2, Nonce: sub.Nonce}, fleet.OutcomeSubmitted)
 	eventually(t, "the next is asked", func() bool { p := a.now().Prompt; return p != nil && p.Nonce != sub.Nonce })
 	own := a.asks("Codex asks to run a command", "touch own")
-	a.answers(fleet.Response{Choice: 2, Nonce: sub.Nonce}, fleet.OutcomeRefused)
-	a.answers(fleet.Response{Choice: 2, Nonce: own.Nonce}, fleet.OutcomeSubmitted)
+	a.answers(fleet.Response{Choice: 1, Nonce: sub.Nonce}, fleet.OutcomeRefused)
+	a.answers(fleet.Response{Choice: 1, Nonce: own.Nonce}, fleet.OutcomeSubmitted)
 	a.reads(fleet.StatusIdle)
 	if !a.has("sub") || a.has("own") {
 		t.Error("an answer went to the other request")
@@ -207,12 +207,12 @@ func TestRespond_AChoiceNeedsTheNonce(t *testing.T) {
 	first := a.asks("touch sub").Nonce
 	eventually(t, "both ask", func() bool { return strings.Count(a.journal(), "requestApproval") == 2 })
 	for range 2 {
-		if got := a.answers(fleet.Response{Choice: 1}, fleet.OutcomeRefused); !strings.Contains(got.Reason, "nonce") {
+		if got := a.answers(fleet.Response{Choice: 2}, fleet.OutcomeRefused); !strings.Contains(got.Reason, "nonce") {
 			t.Errorf("it was refused with %q", got.Reason)
 		}
 	}
 	for range 2 {
-		a.respond(fleet.Response{Choice: 1, Nonce: first})
+		a.respond(fleet.Response{Choice: 2, Nonce: first})
 	}
 	a.answers(fleet.Response{Cancel: true}, fleet.OutcomeSubmitted) // it needs none: it allows nothing
 	a.reads(fleet.StatusIdle)
@@ -236,14 +236,51 @@ func TestRespond_TheTextChanges(t *testing.T) {
 	a.file(lateItemFile, false)
 	eventually(t, "the files are said", func() bool { return strings.Contains(a.now().Prompt.Question, "/made") })
 	p := a.asks("add ", "/made")
-	a.answers(fleet.Response{Choice: 1, Nonce: before.Nonce}, fleet.OutcomeRefused)
+	a.answers(fleet.Response{Choice: 2, Nonce: before.Nonce}, fleet.OutcomeRefused)
 	eventually(t, "the new text is announced", func() bool {
 		return slices.ContainsFunc(events(), func(s fleet.SessionState) bool { return s.Prompt != nil && s.Prompt.Nonce == p.Nonce })
 	})
-	a.answers(fleet.Response{Choice: 1, Nonce: p.Nonce}, fleet.OutcomeSubmitted)
+	a.answers(fleet.Response{Choice: 2, Nonce: p.Nonce}, fleet.OutcomeSubmitted)
 	a.reads(fleet.StatusIdle)
 	if !a.has("made") {
 		t.Error("it was allowed and not done")
+	}
+}
+
+// A change can become another one while a person is asked. The answer to the old text counts
+// for nothing, and the new one is announced.
+func TestRespond_ThePatchChanges(t *testing.T) {
+	a := turnRig(t)
+	events := a.states()
+	a.sent("edit made", fleet.OutcomeSubmitted)
+	seen := a.asks("a new line")
+	for _, changes := range []string{
+		`[{"path":"/w/made","kind":{"type":"add"},"diff":"another line"}]`,
+		`[{"path":"/w/made","kind":{"type":"add"},"diff":"another line"},{"path":"/w/more","kind":{"type":"delete"},"diff":""}]`,
+	} {
+		a.file(patchFile, true, changes)
+		eventually(t, "the question is another one", func() bool { return a.now().Prompt.Nonce != seen.Nonce })
+		p := a.asks("another line")
+		if strings.Contains(p.Question, "a new line") || strings.Contains(changes, "/w/more") != strings.Contains(p.Question, "delete /w/more") {
+			t.Errorf("after %s it asks\n%s", changes, p.Question)
+		}
+		a.answers(fleet.Response{Choice: 2, Nonce: seen.Nonce}, fleet.OutcomeRefused)
+		eventually(t, "the new text is announced", func() bool {
+			return slices.ContainsFunc(events(), func(s fleet.SessionState) bool { return s.Prompt != nil && s.Prompt.Nonce == p.Nonce })
+		})
+		seen = p
+	}
+	if a.has("made") || a.lines(answersFile) != nil {
+		t.Fatal("an answer to an old text was sent")
+	}
+	// A change that cannot be read leaves nothing to allow.
+	a.file(patchFile, true, `[{"path":7}]`)
+	eventually(t, "it can only be refused", func() bool { return slices.Equal(a.now().Prompt.Options, []string{"Refuse"}) })
+	a.answers(fleet.Response{Choice: 2, Nonce: a.now().Prompt.Nonce}, fleet.OutcomeRefused)
+	a.answers(fleet.Response{Choice: 1, Nonce: a.now().Prompt.Nonce}, fleet.OutcomeSubmitted)
+	a.reads(fleet.StatusIdle)
+	if a.has("made") {
+		t.Error("it was refused and done")
 	}
 }
 
@@ -256,7 +293,11 @@ func TestRespond_APartialTextIsOnlyRefused(t *testing.T) {
 	if !slices.Equal(p.Options, []string{"Refuse"}) || !strings.HasSuffix(p.Question, "It can only be refused here: the command is not shown in full.") {
 		t.Fatalf("it offers %v and ends %q", p.Options, p.Question[len(p.Question)-80:])
 	}
+	before := a.replies()
 	a.answers(fleet.Response{Choice: 2, Nonce: p.Nonce}, fleet.OutcomeRefused)
+	if !slices.Equal(a.replies(), before) || a.lines(answersFile) != nil {
+		t.Error("the choice that allows a whole text was sent for a partial one")
+	}
 	got := a.answers(fleet.Response{Choice: 1, Nonce: p.Nonce}, fleet.OutcomeSubmitted)
 	a.reads(fleet.StatusIdle)
 	if said := a.lines(answersFile); len(said) != 1 || !strings.Contains(said[0], "decline") || !strings.Contains(got.Reason, "Refuse") || a.has("made") {
@@ -274,11 +315,11 @@ func TestRespond_AnAnswerThatWasNotPassedOn(t *testing.T) {
 	l := s.link
 	s.view.asking().given = &given{line: 77}
 	s.mu.Unlock()
-	a.answers(fleet.Response{Choice: 1, Nonce: p.Nonce}, fleet.OutcomeRefused)
+	a.answers(fleet.Response{Choice: 2, Nonce: p.Nonce}, fleet.OutcomeRefused)
 	a.d.fold(s, l, keeper.Frame{K: frameResult, ID: "another-r-78", Error: "blocked"}, nil)
-	a.answers(fleet.Response{Choice: 1, Nonce: p.Nonce}, fleet.OutcomeRefused)
+	a.answers(fleet.Response{Choice: 2, Nonce: p.Nonce}, fleet.OutcomeRefused)
 	a.d.fold(s, l, keeper.Frame{K: frameResult, ID: "tag-r-77", Error: "blocked"}, nil)
-	a.answers(fleet.Response{Choice: 1, Nonce: p.Nonce}, fleet.OutcomeSubmitted)
+	a.answers(fleet.Response{Choice: 2, Nonce: p.Nonce}, fleet.OutcomeSubmitted)
 	a.reads(fleet.StatusIdle)
 	if !a.has("made") {
 		t.Error("it was allowed and not done")
@@ -327,7 +368,7 @@ func TestResume_ARequestEndsWithItsServer(t *testing.T) {
 	if st := a.now(); st.Prompt != nil || st.LastTurn == nil || st.LastTurn.Outcome != "interrupted" {
 		t.Errorf("it comes back as %+v", st)
 	}
-	yes := fleet.Response{Choice: 1, Nonce: old.Nonce}
+	yes := fleet.Response{Choice: 2, Nonce: old.Nonce}
 	a.answers(yes, fleet.OutcomeRefused)
 	a.sent("try touch made", fleet.OutcomeSubmitted)
 	p := a.asks("touch made")
@@ -338,7 +379,7 @@ func TestResume_ARequestEndsWithItsServer(t *testing.T) {
 	if a.has("made") || a.lines(answersFile) != nil {
 		t.Fatal("the answer to the old request was taken for the new one")
 	}
-	a.answers(fleet.Response{Choice: 1, Nonce: p.Nonce}, fleet.OutcomeSubmitted)
+	a.answers(fleet.Response{Choice: 2, Nonce: p.Nonce}, fleet.OutcomeSubmitted)
 	a.reads(fleet.StatusIdle)
 	if !a.has("made") {
 		t.Error("it was allowed and not done")
@@ -363,6 +404,56 @@ func TestRestart_ARequestLostInAGap(t *testing.T) {
 	a.sent("hold on", fleet.OutcomeSubmitted)
 	if st := a.now(); st.Status != fleet.StatusWorking || strings.Contains(st.Evidence, "lost") {
 		t.Errorf("the next turn reads %s: %q", st.Status, st.Evidence)
+	}
+}
+
+// A sub-agent's request can wait while no turn of the session runs. When it is lost, the
+// state says so until a turn starts or an interrupt is answered, also over a restart.
+func TestRestart_ASubAgentsRequestLostInAGap(t *testing.T) {
+	turn := func(a *aTurn) { a.sent("hold on", fleet.OutcomeSubmitted); a.finish() }
+	interrupt := func(a *aTurn) { a.interrupt() }
+	for name, tc := range map[string]struct {
+		status fleet.Status
+		end    func(a *aTurn)
+	}{
+		"a turn":                           {fleet.StatusIdle, turn},
+		"an interrupt":                     {fleet.StatusIdle, interrupt},
+		"refused by a limit, a turn":       {fleet.StatusQuotaBlocked, turn}, // which nothing answers, so the refusal stays
+		"refused by a limit, an interrupt": {fleet.StatusQuotaBlocked, interrupt},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a := turnRig(t)
+			if tc.status == fleet.StatusQuotaBlocked {
+				a.sent("plan use 1; limit codex 5h=100; refused", fleet.OutcomeSubmitted)
+				a.reads(tc.status)
+			}
+			a.sent("both touch", fleet.OutcomeSubmitted)
+			a.asks("touch sub")
+			eventually(t, "both ask", func() bool { return strings.Count(a.journal(), "requestApproval") == 2 })
+			a.interrupt()
+			a.asks("touch sub")
+			a.down()
+			a.trim()
+			says := func(want bool) {
+				t.Helper()
+				a.reads(tc.status)
+				if st := a.now(); strings.Contains(st.Evidence, "sub-agent's request that waits for an answer may have been lost") != want {
+					t.Errorf("the state says %q", st.Evidence)
+				}
+			}
+			a.up()
+			says(true)
+			a.down()
+			a.up()
+			says(true)
+			tc.end(a)
+			says(false)
+			saved := a.d.find(a.s.ID)
+			eventually(t, "it is written down", func() bool { r := saved.record(); return r.View != nil && !r.View.Torn })
+			a.down()
+			a.up()
+			says(false)
+		})
 	}
 }
 
@@ -407,7 +498,7 @@ func TestSend_WhileAPersonIsAskedNothingIsWritten(t *testing.T) {
 	if len(a.calls("one more thing")) != 0 || strings.Contains(a.journal(), "one more thing") {
 		t.Error("it was written")
 	}
-	a.answers(fleet.Response{Choice: 1, Nonce: p.Nonce}, fleet.OutcomeSubmitted)
+	a.answers(fleet.Response{Choice: 2, Nonce: p.Nonce}, fleet.OutcomeSubmitted)
 	a.sent("one more thing", fleet.OutcomeSubmitted)
 	if n := len(a.asked("one more thing")); n != 1 {
 		t.Errorf("it was read %d times", n)
@@ -427,7 +518,7 @@ func TestInterrupt_WithARequestPending(t *testing.T) {
 			if got := a.lastTurn(); got != "interrupted" {
 				t.Errorf("the turn ended %s", got)
 			}
-			a.answers(fleet.Response{Choice: 1, Nonce: p.Nonce}, fleet.OutcomeRefused)
+			a.answers(fleet.Response{Choice: 2, Nonce: p.Nonce}, fleet.OutcomeRefused)
 			if a.has("made") || a.lines(answersFile) != nil {
 				t.Error("what was stopped was answered or done")
 			}
@@ -439,7 +530,7 @@ func TestInterrupt_WithARequestPending(t *testing.T) {
 			if next.Nonce == p.Nonce {
 				t.Error("the next request has the nonce of the stopped one")
 			}
-			a.answers(fleet.Response{Choice: 1, Nonce: next.Nonce}, fleet.OutcomeSubmitted)
+			a.answers(fleet.Response{Choice: 2, Nonce: next.Nonce}, fleet.OutcomeSubmitted)
 			a.reads(fleet.StatusIdle)
 			if !a.has("later") {
 				t.Error("the command that was allowed did not run")
@@ -461,7 +552,7 @@ func TestInterrupt_WithASubAgentsRequestPending(t *testing.T) {
 	if ack := a.interrupt(); !strings.Contains(ack.Note, "sub-agent") {
 		t.Errorf("the second interrupt says %q", ack.Note)
 	}
-	a.answers(fleet.Response{Choice: 2, Nonce: a.asks("touch sub").Nonce}, fleet.OutcomeSubmitted)
+	a.answers(fleet.Response{Choice: 1, Nonce: a.asks("touch sub").Nonce}, fleet.OutcomeSubmitted)
 	a.reads(fleet.StatusIdle)
 	a.sent("good morning", fleet.OutcomeSubmitted)
 	if a.has("sub") || a.has("own") {
@@ -494,7 +585,7 @@ func TestRestart_ARequestIsStillAsked(t *testing.T) {
 			if got := a.lines(answersFile); got != nil {
 				t.Fatalf("somebody answered %v", got)
 			}
-			a.answers(fleet.Response{Choice: 1, Nonce: p.Nonce}, fleet.OutcomeSubmitted)
+			a.answers(fleet.Response{Choice: 2, Nonce: p.Nonce}, fleet.OutcomeSubmitted)
 			a.reads(fleet.StatusIdle)
 			if !a.has("made") || len(a.asked("try touch made")) != 1 || len(a.lines(answersFile)) != 1 {
 				t.Errorf("it was answered %v", a.lines(answersFile))
@@ -507,7 +598,7 @@ func TestRestart_ARequestIsStillAsked(t *testing.T) {
 func TestRestart_AnAnsweredRequest(t *testing.T) {
 	a := turnRig(t)
 	a.sent("try touch made; until test -e go; do sleep 0.02; done", fleet.OutcomeSubmitted)
-	a.answers(fleet.Response{Choice: 1, Nonce: a.asks().Nonce}, fleet.OutcomeSubmitted)
+	a.answers(fleet.Response{Choice: 2, Nonce: a.asks().Nonce}, fleet.OutcomeSubmitted)
 	eventually(t, "it runs", func() bool { return a.has("made") })
 	a.down()
 	a.up()
@@ -562,11 +653,11 @@ func TestRoutes_AnApprovalIsAnsweredAndAMessageIsHeld(t *testing.T) {
 	if got.Outcome != fleet.OutcomeDeferred || len(one.calls("one more thing")) != 0 {
 		t.Errorf("while a person is asked a message is answered %+v", got)
 	}
-	c.call("POST", path+"/respond", `{"choice":1,"nonce":"stale"}`, 200, &got)
+	c.call("POST", path+"/respond", `{"choice":2,"nonce":"stale"}`, 200, &got)
 	if got.Outcome != fleet.OutcomeRefused || one.has("made") {
 		t.Errorf("a stale nonce is answered %+v", got)
 	}
-	c.call("POST", path+"/respond", `{"choice":1,"nonce":"`+p.Nonce+`"}`, 200, &got)
+	c.call("POST", path+"/respond", `{"choice":2,"nonce":"`+p.Nonce+`"}`, 200, &got)
 	if got.Outcome != fleet.OutcomeSubmitted {
 		t.Errorf("the answer is answered %+v", got)
 	}
