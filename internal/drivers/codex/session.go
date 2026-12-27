@@ -165,7 +165,7 @@ type session struct {
 func newSession(key string, rec record) *session {
 	s := &session{key: key, rec: rec, writing: make(chan struct{}, 1), kick: make(chan struct{}, 1),
 		changed: make(chan struct{}), followed: map[string]bool{}}
-	if rec.View != nil && rec.View.Run == rec.Run {
+	if rec.View != nil { // also one of an earlier keeper run: startRun says what of it goes on
 		s.view = *rec.View.atRest()
 	}
 	s.view.Thread = rec.ID
@@ -754,10 +754,8 @@ func (d *Driver) start(ctx context.Context, s *session, seat seatRecord, a admis
 	if err := d.change(s, false, func(r *record) {
 		s.view.Thread, s.told = thread.id, true
 		r.ID, r.Unproved = thread.id, false
-		if s.view.quiet() {
+		if r.Cursor = 0; s.view.quiet() { // else the one of the last run stays, and the journal is read whole
 			r.Cursor, r.View = s.view.Seq, s.view.atRest()
-		} else {
-			r.Cursor, r.View = 0, nil
 		}
 		if file := d.inSeat(seat.ID, thread.file); file != "" || !o.again {
 			start := *r.Start
@@ -985,7 +983,7 @@ func (d *Driver) saveAtRest(s *session, l *link) {
 	s.mu.Lock()
 	s.view.sent = slices.DeleteFunc(s.view.sent, func(m *sent) bool { return m.settled() && !s.followed[m.id] })
 	last, saved, start := s.view.Last, s.rec.View, s.rec.Start
-	due := s.view.quiet() && last != nil && (saved == nil || saved.Last == nil || saved.Last.ID != last.ID)
+	due := s.view.quiet() && last != nil && (saved == nil || saved.Run != s.view.Run || saved.Last == nil || saved.Last.ID != last.ID)
 	seat, thread := s.rec.Seat, s.rec.ID
 	s.mu.Unlock()
 	if !due {

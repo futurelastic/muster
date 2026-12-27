@@ -832,6 +832,8 @@ func TestRestart_TheSessionGoesOn(t *testing.T) {
 		if damaged { // a cursor of another keeper run
 			rec := d.find(s.ID).rec
 			rec.Run, rec.Cursor = "another", 1<<40
+			rec.View = rec.View.atRest()
+			rec.View.Run, rec.View.Seq = "another", 1<<40
 			must(t, d.records.Save(key, rec))
 		}
 		d = open(t, cfg)

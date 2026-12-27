@@ -1191,6 +1191,9 @@ func TestSwitch_GoesWithTheNextTurn(t *testing.T) {
 	}
 	a.finish()
 	a.reads(fleet.StatusIdle)
+	if got := pin(); got == nil || got.Honoured != nil {
+		t.Errorf("after the turn it was switched in the model reads %+v", got)
+	}
 	turn := func(text string) {
 		t.Helper()
 		a.sent(text, fleet.OutcomeSubmitted)

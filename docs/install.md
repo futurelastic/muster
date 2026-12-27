@@ -1045,9 +1045,16 @@ needs `FLEET_STATE_DIR`.
 yet (muster #904), so in `default`, which is also what a create without one gets, every command and
 every file change is refused. In all three modes the guard judges every tool call and the sandbox holds.
 
-A session whose server has ended is not started again yet (muster #929): it reads `dead`, and closing
-it frees its sign-in. Close the open `codex` sessions before an update from a build that sent them no
-messages: such a session has no messaging tool, and no later build can start it again.
+A session whose server has ended is started again by itself, with its conversation, also after a restart of
+the service or the machine (muster #929). While that cannot be done it reads `unknown` and says why, and it is
+tried again. `dead` means that it never can be, and only closing it is left. Close the open `codex` sessions
+before an update from a build that sent them no messages: such a session has no messaging tool, and once its
+server ends it reads `dead`.
+
+- **It needs the same folders.** A working folder, or a folder in `sandbox`, that was replaced by a link keeps
+  the session waiting until the folder is back.
+- **A session created with `env`** waits after a restart of the service for its caller to bring the same
+  variables again: `POST …/{id}/revive`, [api.md](api.md).
 
 1. From release `rust-v0.180.0` of `openai/codex` take `codex-app-server-package-<your system>.tar.gz`
    and `codex-package_SHA256SUMS`, check the first against the second
@@ -1076,6 +1083,11 @@ of seat that are kept back after their session:
 - one kept back **until this machine starts again**: the session's keeper was killed, so it cannot be shown
   that nothing of that session still runs there. Restart the machine, or remove the seat by hand as below
   and sign the account in once more.
+
+**Keep one sign-in more than you open sessions.** A session whose sign-in is lost, or whose keeper was killed,
+goes on in another free one of the **same** account. Until there is one it waits, or, where only its sign-in is
+lost, refuses input `sign-in-required`; signing the account in once more is enough, and the session goes on by
+itself. A killed keeper costs one sign-in more at most for each session until the machine starts again.
 
 **Removing one, by hand** (until muster #796): `codex/register.json` in the state directory says which
 folder is whose. Close its session, stop the service, sign the folder out, remove it and start the service,

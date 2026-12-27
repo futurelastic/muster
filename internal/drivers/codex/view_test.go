@@ -228,6 +228,20 @@ func TestView_TheNextServerOfTheJournal(t *testing.T) {
 	}
 }
 
+// What a saved view says of the session outlives the keeper run it was saved in: a service
+// that ends while the next server is started finds it again.
+func TestView_TheSavedOneOfAnEarlierRun(t *testing.T) {
+	last := &turnEnd{ID: "t1", Outcome: "failed", Cause: "usageLimitExceeded"}
+	s := newSession("key", record{ID: mainThread, Run: "next", View: &view{Run: "first", Seq: 9, Last: last, Model: "old"}})
+	if s.view.Last == nil || s.view.Last.ID != "t1" || s.view.Run != "first" {
+		t.Errorf("the session starts from %+v", s.view)
+	}
+	s.view.startRun("next")
+	if v := s.view; v.Run != "next" || v.Seq != 0 || v.Model != "" || v.Thread != mainThread || v.Last == nil || v.Last.ID != "t1" {
+		t.Errorf("in the next run it is %+v", v)
+	}
+}
+
 func TestView_ALostSteer(t *testing.T) {
 	id := messageID(1, "more")
 	running := func() *aJournal {

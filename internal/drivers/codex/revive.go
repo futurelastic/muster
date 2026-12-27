@@ -55,6 +55,8 @@ func (d *Driver) Revive(ctx context.Context, req fleet.Request, ref fleet.Sessio
 		case <-time.After(10 * time.Millisecond):
 		case <-ctx.Done():
 			return fleet.Session{}, d.fail(fleet.ErrorUnreachable, true, "revive: the session is being started or closed; read its state")
+		case <-d.ctx.Done():
+			return fleet.Session{}, d.fail(fleet.ErrorUnreachable, true, "the service is stopping")
 		}
 	}
 	held := true
