@@ -49,7 +49,14 @@ func checked(t *testing.T, version string, sc script, only ...string) (*rig, com
 			}
 		}
 	})
-	// Another run's keeper is no concern of this one, so not rig.nothingRuns.
+	noServerLeft(t, r)
+	return r, rep
+}
+
+// noServerLeft fails when a server of the rig still runs. Another run's keeper is no
+// concern of this one, so not rig.nothingRuns.
+func noServerLeft(t *testing.T, r *rig) {
+	t.Helper()
 	var left []string
 	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
 		left = nil
@@ -59,11 +66,37 @@ func checked(t *testing.T, version string, sc script, only ...string) (*rig, com
 			}
 		}
 		if len(left) == 0 {
-			return r, rep
+			return
 		}
 	}
 	t.Errorf("after the run these still run:\n%s", strings.Join(left, "\n"))
-	return r, rep
+}
+
+// The end of a run closes every session it started, also one that a check did not.
+func TestCompat_TeardownClosesEverySession(t *testing.T) {
+	if sup, why := sandbox.HostSupport(); sup == nil {
+		if os.Getenv("MUSTER_SANDBOX_REQUIRE") == "1" {
+			t.Fatalf("this lane must be able to confine a session: %s", why)
+		}
+		t.Skip("this host cannot confine a session: " + why)
+	}
+	if runtime.GOOS != "darwin" {
+		t.Setenv("TMPDIR", shortDir(t))
+	}
+	r := newRig(t)
+	r.manifest(PinnedVersion)
+	r.script(script{})
+	c, err := describeCandidate(r.pkg)
+	must(t, err)
+	run := &compatRun{found: map[string][]compat.Verdict{}}
+	t.Cleanup(func() { _ = run.close() })
+	must(t, run.open(c))
+	_, err = run.create(t.Context(), autoMode)
+	must(t, err)
+	if err := run.close(); err != nil {
+		t.Errorf("the end of the run: %v", err)
+	}
+	noServerLeft(t, r)
 }
 
 type syncText struct {

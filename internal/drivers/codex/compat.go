@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -301,11 +302,13 @@ func (r *compatRun) signedIn(dir string, now time.Time) error {
 func (r *compatRun) close() error {
 	var problems []error
 	if r.d != nil {
-		for _, s := range []*compatSession{r.main, r.still, r.file, r.provider} {
-			if s == nil {
-				continue
-			}
-			if _, err := r.d.Close(context.Background(), fleet.Request{}, s.ref); err != nil {
+		// Every session the driver still holds, also one a check could not close: Shutdown
+		// leaves a session running, as it does for the service.
+		r.d.mu.Lock()
+		left := slices.Collect(maps.Values(r.d.sessions))
+		r.d.mu.Unlock()
+		for _, s := range left {
+			if _, err := r.d.Close(context.Background(), fleet.Request{}, r.d.ref(s)); err != nil {
 				problems = append(problems, fmt.Errorf("a session of the check could not be closed: %w", err))
 			}
 		}
