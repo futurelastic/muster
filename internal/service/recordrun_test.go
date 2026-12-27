@@ -7,6 +7,7 @@ package service
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -602,6 +603,45 @@ func TestSeenRecordMoveName(t *testing.T) {
 	}
 	if r2.PreviousNames[0] != fmt.Sprintf("s%d", maxPreviousNames+4) {
 		t.Fatalf("newest name = %q, want the last one", r2.PreviousNames[0])
+	}
+}
+
+// muster #928: a record made before any name was read takes its first name as
+// its name, not as a rename, whichever write made the record. The id and the
+// name differ here, as they do on a runtime whose ids never change.
+func TestHistory_FirstNameIsNotARename(t *testing.T) {
+	named := func(r *runRig, name string) fleet.Session {
+		row := runRow("ses_1", r.tick())
+		row.Name = name
+		return row
+	}
+	for how, start := range map[string]func(r *runRig) fleet.Session{
+		"a create": func(r *runRig) fleet.Session {
+			at := r.tick()
+			row := named(r, "one")
+			r.created(runKind, row, createdFacts{at: at})
+			return row
+		},
+		"a write before any listing": func(r *runRig) fleet.Session {
+			row := named(r, "one")
+			r.onRun(runKind, row.ID, row.StartedAt, r.tick(), func(*seenRecord) {})
+			r.list(true, r.tick(), row)
+			return row
+		},
+	} {
+		t.Run(how, func(t *testing.T) {
+			r := newRunRig()
+			row := start(r)
+			if got := r.said(row); got.Name != "one" || len(got.PreviousNames) != 0 {
+				t.Fatalf("a new session reads %q %v, want one and no earlier name", got.Name, got.PreviousNames)
+			}
+			// A rename after that is still recorded.
+			row.Name = "two"
+			r.list(true, r.tick(), row)
+			if got := r.said(row); got.Name != "two" || !slices.Equal(got.PreviousNames, []string{"one"}) {
+				t.Errorf("after a rename it reads %q %v, want two and [one]", got.Name, got.PreviousNames)
+			}
+		})
 	}
 }
 

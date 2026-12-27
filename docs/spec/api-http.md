@@ -2577,6 +2577,17 @@ The resolved string is the session's **`name`**, its human-facing handle. **As
 built today it is also the id** — a caller reads the returned `id`, and a rename
 moves it, so it can be taken again by a later session.
 
+**A create numbers around every name on the machine** (muster #926), not only
+its own runtime's: a name another live session answers to, as its id or as its
+current name, is taken, as is one that a create or rename still in progress has
+claimed. The new session gets the next free number (`web-2`, the number before a
+marker); it is not refused for the name. A create whose outcome is unknown
+(`create-outcome-unknown`) keeps its name for ten minutes, so that the retry
+under the same `Idempotency-Key` gets it; another create numbers past it. The
+claim is in memory: it does not survive a restart of the service. A session the
+service has not yet listed is not counted, and a create with no `name` is not
+numbered against a runtime's own default title.
+
 > **Accepted, not built (#869 / #870 / #873).** The contract separates the two:
 > the service mints the `id` itself — 10 characters, lower-case letters and
 > digits, URL-safe (muster #869) — opaque, fixed for the session's life, and
@@ -3739,9 +3750,10 @@ the clean form the caller could retry with.
 **On a fixed id the service holds the name** (muster #872), and refuses rather than
 cleans it: `400` when it is not UTF-8, holds a control character or is longer than
 512 bytes; `409` when it is the current name or the id of another live session on the
-machine (a name a session only used to have, or that of an ended session, is free).
-Nothing is numbered. The same `409` answers a terminal rename onto a name held this
-way. The held name is the one every read, event and closed record carries, across a
+machine (a name a session only used to have, or that of an ended session, is free),
+or one a create or rename still in progress has claimed (muster #926).
+A rename numbers nothing. The same `409` answers a terminal rename onto a name held
+this way or claimed. The held name is the one every read, event and closed record carries, across a
 restart of the service, until that run of the session ends.
 
 **Accepted, not built (#873).** **A session created with the fixed-id setting on**

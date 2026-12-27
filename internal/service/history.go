@@ -227,6 +227,10 @@ type historyStore struct {
 	// memory only: it spans one request (a close) or one listing (an absence or
 	// an exit), and the tombstone that takes it is what persists.
 	pending map[labelKey]pendingFinal
+	// reserved holds the names creates and moving renames have claimed, and
+	// claimCalls numbers those calls (muster #926). In memory only.
+	reserved   map[string]nameReservation
+	claimCalls uint64
 	// scanned counts the tombstones withdrawLocked has examined. It exists so a
 	// test can measure what the index removes; nothing reads it in production.
 	scanned   int64
@@ -272,6 +276,7 @@ func newHistoryStore(self fleet.MachineId) *historyStore {
 		seen:      map[labelKey]*seenRecord{},
 		launches:  map[labelKey]*launchRecord{},
 		ended:     map[labelKey][]*endedRecord{},
+		reserved:  map[string]nameReservation{},
 		retention: DefaultClosedRetention,
 		now:       time.Now,
 	}
@@ -529,8 +534,11 @@ func (h *historyStore) sightLocked(rt fleet.RuntimeId, s fleet.Session, at time.
 	if !r.NameHeld && s.Name != "" && s.Name != r.Name {
 		// muster #871: a name that changes under a fixed id is the same run
 		// renamed, so the old name joins the history. A new run has already
-		// cleared the list in startRun above; its name is just set.
-		if replaced {
+		// cleared the list in startRun above; its name is just set. So is the
+		// first name of a record that has none (muster #928): a create, or a
+		// write about a session not yet listed, makes the record before any
+		// name is read, and the id it is still addressed by is no earlier name.
+		if replaced || r.Name == "" {
 			r.Name = s.Name
 		} else {
 			r.moveName(s.ID, s.Name)
