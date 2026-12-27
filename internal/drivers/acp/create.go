@@ -106,10 +106,11 @@ func (d *Driver) replay(key string, prior driver.Created, req fleet.Request) (fl
 
 // admission is what the checks before a process settled.
 type admission struct {
-	cwd   string
-	env   map[string]string
-	mode  string
-	model string
+	cwd    string
+	env    map[string]string
+	mode   string
+	model  string
+	effort string
 }
 
 func (a admission) preApproved() bool { return a.mode != string(fleet.PermissionModeDefault) }
@@ -124,7 +125,7 @@ func (d *Driver) admit(ctx context.Context, spec fleet.SessionSpec) (admission, 
 		{"account", spec.Account != ""},
 		{"agent", spec.Agent != ""}, {"agentSpec", spec.AgentSpec != nil}, {"resume", spec.Resume != ""},
 		{"conversationId", spec.ConversationId != ""}, {"mcpConfig", len(spec.McpConfig) > 0}, {"settings", len(spec.Settings) > 0},
-		{"isolateConfiguration", spec.IsolateConfiguration}, {"contextRef", spec.ContextRef != ""}, {"effort", spec.Effort != ""},
+		{"isolateConfiguration", spec.IsolateConfiguration}, {"contextRef", spec.ContextRef != ""},
 		{"remoteControl", spec.RemoteControl != nil && *spec.RemoteControl},
 		{"statusLinePlanLimits", spec.StatusLinePlanLimits != nil && *spec.StatusLinePlanLimits},
 	} {
@@ -145,16 +146,41 @@ func (d *Driver) admit(ctx context.Context, spec fleet.SessionSpec) (admission, 
 	if !slices.Contains(d.Capabilities().CreatePermissionModes, a.mode) {
 		return a, d.refuse(fleet.ErrorUnsupported, "permissionMode %q is not one the %s runtime has", a.mode, d.runtime)
 	}
+	if err := d.judgeEffort(spec); err != nil {
+		return a, err
+	}
 	if _, why, refused := d.RuntimeRefusal(ctx); refused {
 		return a, &fleet.Error{Kind: fleet.ErrorUnsupported, Machine: d.machine, Reason: fleet.ReasonRuntimeUnavailable, Message: "create: " + why}
 	}
-	a.model = spec.Model
+	a.model, a.effort = spec.Model, spec.Effort
 	var err error
 	if a.env, err = d.callerEnv(spec); err != nil {
 		return a, err
 	}
 	a.cwd, err = d.checkCwd(spec.Cwd)
 	return a, err
+}
+
+// judgeEffort refuses an effort level before anything starts, where that can be
+// told (§2.1, muster #956). A level is a model's own, so it needs one named; it is
+// judged against the levels the read of the models found for it. A model that
+// read did not reach is carried unchecked, and its own new session judges it.
+func (d *Driver) judgeEffort(spec fleet.SessionSpec) error {
+	if spec.Effort == "" {
+		return nil
+	}
+	if spec.Model == "" {
+		return d.refuse(fleet.ErrorInvalid, `"effort": a level is one of a model's own, so it needs a "model" beside it`)
+	}
+	levels, read := d.Models().Efforts[spec.Model]
+	switch {
+	case !read || slices.Contains(levels, spec.Effort):
+		return nil
+	case len(levels) == 0:
+		return d.refuse(fleet.ErrorUnsupported, "model %q takes no effort level", plain(spec.Model, 120))
+	}
+	return d.refuse(fleet.ErrorUnsupported, "the model %q does not take the effort level %q; it takes %s",
+		plain(spec.Model, 120), plain(spec.Effort, 120), plain(strings.Join(levels, ", "), 200))
 }
 
 // checkCwd resolves the working folder. One that holds the session's guard or
@@ -225,7 +251,8 @@ func (d *Driver) create(ctx context.Context, spec fleet.SessionSpec, call string
 	}
 	rec := record{Version: recordVersion, Cwd: string(spec.Cwd), Name: name,
 		StartedAt: d.now().UTC().Truncate(time.Millisecond), Mode: fleet.PermissionModeState(a.mode),
-		Start: &startRecord{Cwd: a.cwd, Marker: spec.Marker, Model: spec.Model, EnvNames: slices.Sorted(maps.Keys(spec.Env))}}
+		Start: &startRecord{Cwd: a.cwd, Marker: spec.Marker, Model: spec.Model, Effort: spec.Effort,
+			EnvNames: slices.Sorted(maps.Keys(spec.Env))}}
 	if rec.Start.EnvNames == nil {
 		rec.Start.EnvNames = []string{}
 	}
@@ -684,6 +711,15 @@ func (d *Driver) start(outer context.Context, s *session, a admission, credentia
 	options, err := chooseModel(o.ctx, o.link, o.id, o.options, a.model, o.hidden)
 	if err != nil {
 		return stepError(outer, o.link, err, "the model was chosen")
+	}
+	options, err = chooseEffort(o.ctx, o.link, o.id, options, a.effort, o.hidden)
+	if err != nil {
+		return stepError(outer, o.link, err, "the effort level was chosen")
+	}
+	// The session is reported at the level asked for, so an answer that names
+	// another one is a refusal.
+	if set, found := effortSetting(options); found && a.effort != "" && set.current() != "" && !said(set.current(), a.effort, o.hidden) {
+		return refusal("the agent says it has another effort level than the one that was asked for")
 	}
 
 	if d.find(o.id) != nil {

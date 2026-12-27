@@ -215,7 +215,14 @@ like any other.
 - A model switch keeps the session's level where the new model takes it, setting it again, and drops
   it where not: the receipt says so and `effort` is no longer reported. Rejected: refusing the model
   switch, which would leave a session with no way to a model without levels.
-- A create still refuses `effort`; `supportsPin.effort` is false.
+- A create takes `effort` (muster #956), as §2.1 of the session spec has it for a level that is a
+  model's own: it needs a `model`, and it is judged against the probe's levels for that model before
+  anything starts. Where the probe has none for the model it is carried, and the new session's own
+  answer judges it. It is set after the model, kept in the session's record and set again at every
+  start. An agent that answers and names another level refuses the create. `supportsPin.effort` is
+  true once the probe has read a level on any model. Rejected: judging only after the agent has
+  started, which makes and removes a session for a level already known to be wrong; and letting an
+  `effort` apply to the agent's default model, which a working folder's configuration can change.
 - The environment is the names and `PATH` of what the newest start gave the agent; the credential rows
   are the `operator-env` keys the profile's agent reads by name.
 
@@ -232,7 +239,7 @@ like any other.
 | `confirmsDelivery` | false (§5) |
 | `supportsResume` | true where the agent declares `loadSession` or `sessionCapabilities.resume` and the driver has a state directory |
 | `revives`, `relaunches` | `revives` as `supportsResume`; `relaunches` false: a close removes the home the conversation is in |
-| `supportsPin` | `model` and `effort` where the agent lists the option; `agent` false. A create takes no `effort` yet (muster #936) |
+| `supportsPin` | `model` and `effort` where the agent lists the option (`effort` once the probe has read a level); `agent` false |
 | `validatesModel` | true where the agent lists models; checked against the list before the first prompt |
 | `switch` | from the same list; absent where there is none |
 | `supportsAgentSpec` | false; `agentSpecParts` not declared |

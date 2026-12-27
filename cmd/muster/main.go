@@ -484,11 +484,17 @@ func main() {
 		os.Exit(code)
 	}
 
+	// muster #920: a state directory that lost its owner bits gets them back
+	// before anything opens a file in it — the log file may be one — and before
+	// the lock is taken. It is said below, once the log is wired.
+	repaired, repairErr := state.RepairAccess(os.Getenv("FLEET_STATE_DIR"))
+
 	// From here on this process is the service. FLEET_LOG_FILE is wired before
 	// anything can log or fail, so a refusal to start is in the file too.
 	if path := os.Getenv("FLEET_LOG_FILE"); path != "" {
 		f, err := openLogFile(path)
 		if err != nil {
+			logAccessRepair(repaired, repairErr)
 			log.Fatalf("muster: %v", err)
 		}
 		defer f.Close()
@@ -505,6 +511,7 @@ func main() {
 	selfBuild := fleet.SelfBuild()
 	log.Printf("muster: build %s (%s)", selfBuild.Short(), selfBuild.Go)
 	startedAt := time.Now()
+	logAccessRepair(repaired, repairErr)
 
 	// A principal table, when configured, decides everything about who may
 	// do what (§6). Without one the service runs in single-token mode,

@@ -452,6 +452,17 @@ order of this page and the order of its output are the same.
    every restart (defect D5). The service creates it if it is missing; creating
    it yourself lets you choose the owner. Row: `state.dir`.
 
+   **Lost owner access is given back at start** (Linux and macOS). A state
+   directory, or the `muster.lock` in it, that no longer lets its owner read and
+   write it gets the owner bits back before the service takes the lock, and one
+   log line names each path with its old and new mode. Group and other bits stay
+   as they are. Nothing is changed through a link, on a directory another user
+   owns, or on any other file in the directory. `muster doctor` says when a start
+   would repair it. An installed macOS unit writes its log into this directory,
+   and the service manager opens that file before the service runs; whether it
+   still starts the service then has not been measured, so if nothing starts, run
+   `chmod u+rwx` on the directory yourself.
+
    **One service owns a state directory at a time.** The service takes it before
    it reads or changes anything in it, by holding a lock on `muster.lock` there
    for as long as it runs; the system drops the lock when the process ends,
