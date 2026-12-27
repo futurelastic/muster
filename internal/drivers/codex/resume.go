@@ -447,7 +447,7 @@ func (d *Driver) admitAgain(key string, rec record, env map[string]string) (admi
 		return a, err
 	}
 	a.mechanism = sup.Mechanism
-	if f := CheckPackage(d.pkg); f != nil {
+	if f := d.candidate.checkPackage(d.pkg); f != nil {
 		return a, d.unusable(f.Problem)
 	}
 	if why := CheckGuard(d.guard); why != "" {

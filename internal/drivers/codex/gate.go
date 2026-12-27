@@ -134,7 +134,7 @@ func (m madeThread) asGiven(policy string) bool {
 }
 
 // threadUnknown opens the server's refusal to go on with a thread it has no file of, as
-// its source words it (0.180.0; not seen on the real server, muster #907).
+// release 0.180.0 words it (measured; `muster compat` checks it as CX-UNKNOWN).
 const threadUnknown = "no rollout found for "
 
 // pass takes a started server through the gate and returns its thread. It is the one way
@@ -152,7 +152,7 @@ func (d *Driver) pass(ctx context.Context, l *link, box *inbox, g gateRequest) (
 		case outer.Err() != nil:
 			return outer.Err()
 		case errors.Is(err, errServerVersion):
-			return gateRefusal("the codex server did not say it is version " + PinnedVersion + ", the only one this service runs")
+			return gateRefusal("the codex server did not say it is version " + d.candidate.runs() + ", the only one this service runs")
 		case errors.Is(err, errServerGone):
 			return gateRefusal("the codex server stopped while " + what + " (" + exitText(l.ended()) + ")")
 		case errors.Is(err, context.DeadlineExceeded):

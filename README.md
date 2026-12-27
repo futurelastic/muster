@@ -268,7 +268,7 @@ across the hop) is [`docs/driving-a-machine.md`](docs/driving-a-machine.md).
 | `muster key init \| show \| rotate` | This machine's key for signed requests to peers |
 | `muster machine-list …` | The owner-signed list of machines, peers and grants |
 | `muster grant login \| import \| status \| logout` | One provider sign-in per machine, for the subprocess runtime |
-| `muster compat --claude PATH \| --opencode PATH` | Checks a candidate runtime build in isolation and prints a versioned report |
+| `muster compat --claude PATH \| --opencode PATH \| --codex DIR` | Checks a candidate runtime build in isolation and prints a versioned report |
 
 ## Who it serves
 

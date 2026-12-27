@@ -7,7 +7,8 @@
 #   scripts/ci-macos-codex.sh driver   sign-in, sessions and the doctor's rows, with a
 #                                      stand-in server
 #   scripts/ci-macos-codex.sh pinned   the pinned server itself, downloaded and checked
-#                                      against its published digest; nobody is signed in
+#                                      against its published digest; nobody is signed in.
+#                                      `muster compat --codex` must pass on it
 #
 # A skipped test fails the part, and so does one that is not there: a proof that went
 # away with a rename or a build tag must not leave the step green.
@@ -57,7 +58,12 @@ label)
 		TestProfile_WithoutASessionIsUnchanged
 	;;
 driver)
-	passed ./internal/drivers/codex '^Test(SignIn_|Session_[^O]|Create_|Close_|Restart_|Resume_|Seat_|Revive_|Rollout_|Switch_|Routes_|Send_|Respond_|Interrupt_|View_|Take_|GiveBack_|Start_|SystemProblem)' \
+	passed ./internal/drivers/codex '^Test(SignIn_|Session_[^O]|Create_|Close_|Restart_|Resume_|Seat_|Revive_|Rollout_|Switch_|Routes_|Send_|Respond_|Interrupt_|View_|Take_|GiveBack_|Start_|SystemProblem|Compat_|Candidate_)' \
+		TestCompat_StandInPasses \
+		TestCompat_EveryCheckCanFail \
+		TestCompat_NothingTriedIsAnError \
+		TestCompat_AnotherVersion \
+		TestCandidate_OnlyTheCheck \
 		TestSignIn_SeatIsEmptyClosedAndServerIsGone \
 		TestSignIn_ServerGetsABuiltEnvironment \
 		TestSignIn_EveryOtherEndLeavesNothing \
@@ -138,25 +144,12 @@ driver)
 	passed ./cmd/muster '^TestCheckCodex' TestCheckCodexRuntime TestCheckCodexGuardAndSandbox TestCheckCodexSeats
 	;;
 pinned)
-	case "$(uname -m)" in
-	arm64)
-		arch=aarch64
-		digest=7ccbc8fe7dee6e607b6c112327a1462c794f4a494eb3ce5f8d8a2b3764c43588
-		;;
-	*)
-		arch=x86_64
-		digest=cc067ea3b7eb44755eb0f1bdfd7181189f2f9982aa189924bd3eca27cf958fff
-		;;
-	esac
-	curl -fsSL -o "$work/package.tar.gz" \
-		"https://github.com/openai/codex/releases/download/rust-v0.180.0/codex-app-server-package-$arch-apple-darwin.tar.gz"
-	echo "$digest  $work/package.tar.gz" | shasum -a 256 -c -
-	mkdir "$work/package"
-	tar -xzf "$work/package.tar.gz" -C "$work/package"
+	./scripts/codex-package.sh "$work/package"
 	export MUSTER_CODEX_PACKAGE="$work/package"
 	passed ./internal/drivers/codex '^(TestPinnedServer_|TestSession_OtherPreferences$)' \
 		TestPinnedServer_StartsAThreadUnderTheProfile \
 		TestSession_OtherPreferences
+	./scripts/ci-codex-compat.sh "$work/package"
 	;;
 *)
 	echo "usage: $0 label|driver|pinned" >&2

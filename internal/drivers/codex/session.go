@@ -334,6 +334,7 @@ func (d *Driver) connect(s *session, cl *keeper.Client, notice func(message)) *l
 		a.given = nil // the journal says whether the last link's answer got through
 	}
 	s.link = newLink(cl, func(l *link, f keeper.Frame, body []byte) { d.fold(s, l, f, body) }, notice)
+	s.link.version = d.candidate.runs()
 	return s.link
 }
 
@@ -444,7 +445,7 @@ func (d *Driver) admit(spec fleet.SessionSpec) (admission, error) {
 	if policies[a.mode] == "" {
 		return a, d.refuse(fleet.ErrorUnsupported, "permissionMode %q is not one the codex runtime has", a.mode)
 	}
-	if f := CheckPackage(d.pkg); f != nil {
+	if f := d.candidate.checkPackage(d.pkg); f != nil {
 		return a, d.unusable(f.Problem)
 	}
 	if why := CheckGuard(d.guard); why != "" {
@@ -678,7 +679,7 @@ func (d *Driver) folders(ctx context.Context, s *session, seat string, a admissi
 	if err := emptySeat(ctx, seatDir, d.seats.remove); err != nil {
 		return "", err
 	}
-	if err := writeSettings(seatDir, a.grants.cwd); err != nil {
+	if err := writeSettings(seatDir, a.grants.cwd, d.candidate); err != nil {
 		return "", err
 	}
 	if o.again {
@@ -738,6 +739,7 @@ func (d *Driver) start(ctx context.Context, s *session, seat seatRecord, a admis
 		env[k] = v
 	}
 	exemptLoopback(env)
+	d.candidate.addEnv(env)
 	if o.token != "" {
 		env[sessioncred.EnvName] = o.token
 	}
