@@ -7,6 +7,10 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **A new session no longer lists its own id in `previousNames`** (muster #928). On a runtime whose session ids never
+  change, the first name of a new session was recorded as a rename from its id. A session created by an earlier build
+  keeps that extra entry until its run ends. **What to do:** nothing.
+
 - **A message to a `codex` session that compacts is held** (muster #907, ADR 901 § 5). One that met a compaction as
   a new turn read `unknown`, although nothing was taken. It is now refused as one that clears by itself, so the
   service holds it and sends it later. **What to do:** nothing.
