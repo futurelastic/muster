@@ -11,6 +11,13 @@ every entry sits under the release that actually carries it.
   a new turn read `unknown`, although nothing was taken. It is now refused as one that clears by itself, so the
   service holds it and sends it later. **What to do:** nothing.
 
+- **A `close` on the terminal runtime can no longer end another session** (muster #856, #863). The kill named the
+  session by its name, so a session that ended just before it could take a sibling with it (`probe` gone, `probe-2`
+  killed), or a new session that had taken the same name. It now names the session it checked. A close that loses that
+  race answers `404 not_found`, or `409 conflict` where another session already has the name. A sandboxed session
+  whose create saw the clock set back is listed with its `sandbox` again, for sessions started from this build on.
+  **What to do:** nothing.
+
 - **A running session of an `acp` runtime can be switched to another model** (muster #936, ADR 805 § 1).
   `POST …/model` and `…/effort` answered `501`; the runtime's row now declares `capabilities.switch`, the models
   it lists and, where a model has any, their effort levels, which its `models` block now carries too. A

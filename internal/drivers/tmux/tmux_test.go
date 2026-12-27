@@ -449,7 +449,10 @@ type fakeSession struct {
 	cwd     string
 	pid     int
 	created int64
-	dead    bool
+	// id is #{session_id} ("$3"). Empty models a listing that gives none, and
+	// a kill then names the session by its exact name (killTarget).
+	id   string
+	dead bool
 	// deadStatus is pane_dead_status (muster #235). Meaningful only
 	// alongside dead: true.
 	deadStatus int
@@ -643,8 +646,13 @@ func (f *fakeMux) exec(ctx context.Context, name string, args ...string) ([]byte
 			if s.managed {
 				managed = "1"
 			}
+			// The id shares the start time's field, and comes only when asked.
+			created := itoa64(s.created)
+			if strings.Contains(strings.Join(args, " "), "#{session_id}") {
+				created += s.id
+			}
 			fields := []string{
-				s.name, s.paneID, s.cwd, itoa(s.pid), itoa64(s.created), dead,
+				s.name, s.paneID, s.cwd, itoa(s.pid), created, dead,
 				itoa(s.deadStatus), s.title, managed, s.launchRC, s.credential,
 			}
 			// The account comes only when the listing asked for it (#792), so a

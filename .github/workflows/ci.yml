@@ -554,7 +554,7 @@ jobs:
       - name: the driver and the federation path, on servers the tests start
         run: |
           set -o pipefail
-          names='TestLiveListParsesRealSessions TestLiveListFilterNarrows TestLiveStateAgreesWithList TestLiveCloseRefusesUnobservedTargetWithoutKilling TestLiveSubscribeSeesASessionAppearAndDisappear TestFederatedListOfRealSessionsThroughARemoteDriver'
+          names='TestLiveListParsesRealSessions TestLiveListFilterNarrows TestLiveStateAgreesWithList TestLiveCloseRefusesUnobservedTargetWithoutKilling TestLiveCloseEndsOnlyTheSessionItChecked TestLiveSubscribeSeesASessionAppearAndDisappear TestFederatedListOfRealSessionsThroughARemoteDriver'
           go test ./internal/drivers/tmux ./internal/drivers/remote -run "^($(echo "$names" | tr ' ' '|'))\$" -count=1 -v -timeout 5m | tee "$RUNNER_TEMP/live.log"
           if grep -F -- '--- SKIP' "$RUNNER_TEMP/live.log"; then
             echo "a live test was skipped; it must run against a private server" >&2

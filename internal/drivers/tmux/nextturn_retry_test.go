@@ -380,11 +380,14 @@ func TestNextTurn_ACloseKeepsOnlyADirectoryWithSomethingLeft(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
-				dirs := r.d.closingDirs(context.Background(), "gamma")
+				dirs, err := r.d.closingDirs(context.Background(), listedRow(t, r.d, "gamma"))
+				if err != nil {
+					t.Fatal(err)
+				}
 				r.remove("gamma")
 				r.d.removeSessionDirs(dirs)
 				r.d.releaseDirs(dirs)
-				_, err := os.Stat(dir)
+				_, err = os.Stat(dir)
 				if !waiting && !os.IsNotExist(err) {
 					t.Fatalf("an empty directory outlived its session: %v", err)
 				}
