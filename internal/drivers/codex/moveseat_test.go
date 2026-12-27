@@ -183,13 +183,15 @@ func TestSeat_TheLimitsOfAMove(t *testing.T) {
 
 // ---- what takes long ---------------------------------------------------------------
 
-// drip is a file that is read a little at a time and never ends.
+// drip is a file that is read a little at a time and does not end before the test.
 func drip(t *testing.T) *os.File {
 	r, w, err := os.Pipe()
 	must(t, err)
+	var over atomic.Bool
+	t.Cleanup(func() { over.Store(true) })
 	go func() {
 		defer w.Close()
-		for {
+		for !over.Load() {
 			if _, err := w.Write([]byte("x")); err != nil {
 				return // nobody reads it any more
 			}

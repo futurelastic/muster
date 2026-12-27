@@ -3591,8 +3591,9 @@ seat of the runtime's default account is refused `conflict` with reason `no-free
 signed in, `sign-in-required`. A send is refused `sign-in-required` too, and nothing is written, when
 the last turn failed for the sign-in and Codex then names no account, or another one. A session never
 moves to another account. It moves to another free seat **of its own account** for two reasons only: its seat
-has lost its sign-in, or its keeper was killed, so that something of it may still run in that seat. The second
-one costs the account at most one more seat per session until the machine starts again (ADR 901 §1).
+has lost its sign-in, or it was not shown that all it started there has ended, which on Linux takes a killed
+keeper. For the first it moves once, and again only after a person has signed in a seat of the account. For the
+second it moves at most once until the machine starts again (ADR 901 §1).
 
 **No session starts without an enforced `sandbox`** (§2.1), because an unconfined one would reach the
 sign-in of every seat. A create that has none, after its `posture` and the machine's create policy are

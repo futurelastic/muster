@@ -1088,7 +1088,10 @@ of seat that are kept back after their session:
 **Keep one sign-in more than you open sessions.** A session whose sign-in is lost, or whose keeper was killed,
 goes on in another free one of the **same** account. Until there is one it waits, or, where only its sign-in is
 lost, refuses input `sign-in-required`; signing the account in once more is enough, and the session goes on by
-itself. A killed keeper costs one sign-in more at most for each session until the machine starts again.
+itself. On Linux a killed keeper costs one sign-in more at most for each session until the machine starts again;
+on macOS it costs none as a rule. **After a lost sign-in a session goes to a free one by itself once.** When that
+one is lost too, it waits until you sign the account in once more, although another one may be free: the provider
+may have the account itself in doubt, and one session does not use up all of them.
 
 **Removing one, by hand** (until muster #796): `codex/register.json` in the state directory says which
 folder is whose. Close its session, stop the service, sign the folder out, remove it and start the service,

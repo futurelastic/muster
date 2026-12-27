@@ -201,17 +201,31 @@ A session leaves its seat for **two reasons only** (#929):
 2. its server ended and it was **not shown that all of the session has ended there** (`kept`, § 2a), which
    takes a killed keeper. Something of the session may still write in that seat, and everything a start
    writes there goes by name, so a link in the right moment would lead the service's own write out of the
-   seat. The seat is not touched again until the machine has started again.
+   seat. The seat is not touched again until the machine has started again, or on macOS until the system shows
+   that nothing of the session runs there.
 
 It goes to a free seat of the same account, never to another account and never for a limit, so it is not
 rotation. With none free it reads `unknown` with the reason, nothing runs, and it goes on as soon as one
 is free: signed in, or given back.
 
-**The second reason costs the account at most one more seat per session and boot.** The keeper's folder
-says "not shown" for the rest of the boot, so the next seat would be kept back too, and each try after it
-would take one more. So a session that was moved for this reason once is not moved for it again: it reads
-`unknown` with the reason until the machine starts again or it is closed. The count is what the register
-says of the seats it left, so a restart of the service does not reset it.
+**Each reason has its own limit**, so that one session cannot take every seat of its account:
+
+- **A lost sign-in moves a session once, and again only after a person has signed in a seat of that account.**
+  A moved seat is spent for good, and the answer "no account" can be wrong for every seat of the account at
+  once: without a limit one session would use up all of them. The session's own record holds the move, the
+  seat it left and the seats the account had then, and is written before the register, so a restart of the
+  service keeps the count. A move that was cut before the register was written does not count.
+- **Not shown clear moves a session once in a boot.** On Linux the keeper's folder says "not shown" for the
+  rest of the boot, so the next seat would be kept back too, and each try after it would take one more. The
+  session then reads `unknown` with the reason until the machine starts again or it is closed. The count is
+  what the register says of the seats it left. On macOS the system is asked again after each wait, and the
+  session goes on in its own seat once it shows that nothing runs there.
+
+A move for both reasons needs both, and counts for both. A server that runs is left alone while its session has
+no move left. A gate that finds no account is a try that failed: the session waits as after any other (§ 7),
+also when a seat is free, and then moves if it may, or else asks again on its own seat. If the answer was wrong,
+it goes on there. Shown by `TestSeat_OneMoveAfterALostSignIn`, `TestSeat_TheLimitsOfAMove`,
+`TestSeat_AGateThatFindsNoAccountWaits` and `TestResume_OneMoreSeatInABoot`.
 
 The register is the truth of a move. One write of it gives the new seat to the session and leaves the old
 one nobody's; before it nothing has changed, and after it the next start of the service goes on in the new
@@ -327,12 +341,19 @@ goes before its seat does:
 | `none` | when the seat is taken | nothing was started: the seat is given back |
 | `started`, with this boot's id | before the keeper is started | the keeper's folder is asked, and the answer is written as one of the next two |
 | `clear` | before the session's folder is removed | the seat is given back |
-| `kept`, with this boot's id | before the session's folder is removed | the seat stays back; in this boot nothing is asked again |
+| `kept`, with this boot's id | before the session's folder is removed | the seat stays back; on Linux nothing is asked again in this boot |
 | none of them: a seat an older build left | | as `started`; a folder that no longer says is `kept` |
 
 Since #929 `clear` and `kept` are also written before a server is started again, and `kept` moves the session to
 another seat (§ 1). A seat that was left keeps its own answer; when the session's folder later says "not shown",
 that is written for the seats it left as well.
+
+What empties a seat can take long, because a session can fill one with a great many files. Seats that a session
+left are therefore emptied beside the start of the service and not in it. A copy of a conversation and the
+emptying of a seat stop when the session is closed or the service ends: a close goes on with its own emptying,
+and what is not done by 2 s after the end of the service is done by the next start. Shown by
+`TestRestart_ASeatThatWasLeftIsEmptiedInTheBackground`, `TestResume_ALongCopyStopsWithItsSession`,
+`TestClose_StopsTheEmptyingOfAResume` and `TestClose_ALongEmptyingEndsWithTheService`.
 
 No process outlives its boot, so in another boot every seat is clear. One place gives a seat back, and it
 refuses one that is not clear, whoever asks. An answer that cannot be read is no answer: the close fails,
@@ -363,7 +384,7 @@ process is left (other programs are confined the same way, and `/proc` can hide 
 is inherited by every child and cannot be taken off. So each session's profile allows one name that no
 other profile allows, `muster.session.` and 32 random hex digits, and the kernel can be asked of any
 process whether it carries it (`sandbox_check`). The label is written in the register with `started`,
-before the keeper starts, and is forgotten only with `clear`.
+before the keeper starts, and stays until the seat is emptied.
 
 - **Asking.** Two questions: the label is allowed, and a second name, which every session's profile
   refuses, is refused. An unconfined process allows both, so it is not taken for the session's.
@@ -378,6 +399,12 @@ before the keeper starts, and is forgotten only with `clear`.
   session is asked under the lock on the keeper's folder, as on Linux.
 - **The mark `kept` does not end the matter there.** The label is in the kernel and not in the keeper, so
   the system is asked again at each start of the service, and a killed keeper costs no seat.
+- **A server that is started again** (muster #929) gets the label its seat already has, because a keeper of the
+  session that comes late carries that one too. Before each start the system is asked, under the lock on the
+  keeper's folder, that nothing carries it, also when the answer was "clear" before. A session that is moved
+  gets a new label with the new seat. The old seat keeps the old one, and is asked about by itself, before
+  each start and before it is emptied. Shown by `TestResume_TheLabelIsAskedAboutBeforeEachStart` and
+  `TestResume_ASeatThatIsShownClearLater`.
 - **The service tests the mechanism on the machine itself** before the first create: it labels a process,
   sees the label on it and not on itself, and ends it. Where that fails, every create is refused
   `unsupported` before a seat is taken.
@@ -589,6 +616,25 @@ Rejected: `…/clean`, which ends the earlier ones too.
 
 A message sent before the interrupt and not yet read is delivered after it, as above.
 
+**What a resume takes from the conversation's file.** `thread/resume` takes each setting it is not given from
+that file, and the session's tools can write there (0.180.0, from the source). So a start and a resume name
+the same ones, and the answer must say them back:
+
+| Setting | From the file when it is not named | Here |
+|---|---|---|
+| approval policy, `approvalPolicy` | yes | named, and the answer is checked |
+| who decides approvals, `approvalsReviewer` | yes; on a start the server may choose `auto_review`, where a model decides and nobody is asked | named `user`, and checked |
+| Codex's own sandbox, `sandbox` | yes, as a permission profile | named, and checked |
+| the provider, `modelProvider` | yes | named `openai`, the one a seat's sign-in is for, and checked. The server refuses a resume that names another one than the file |
+| the folder, `cwd` | yes | named |
+| the hooks, the tool servers, the developer instructions | no: gone | named (§ 7) |
+| the model and the effort | only while the provider is not named | the session's own with each turn; where it has none the server chooses, as on a start |
+| the service tier, the summary of the reasoning, the personality, the base instructions, the tools a client adds, the workspace folders | yes | **not named.** They change what the session's own model is told and what a turn costs. None of them lets a call pass the guard, widens this service's sandbox or sends the conversation elsewhere |
+
+An answer with another policy, reviewer, sandbox or provider is refused like a guard that does not prove itself.
+Shown by `TestResume_TheConversationChoosesNoSetting` and `TestCreate_RefusedAndNothingIsLeft`; that the real
+server says all four back on a start, by `TestPinnedServer_StartsAThreadUnderTheProfile`.
+
 Rejected: **always `turn/start`**, which steers too when a turn runs. The driver could then not
 tell a new turn from a joined one, and a model switch would change a running turn. Rejected:
 **holding every send until the turn ends**, as ADR 805 must: steering is what this protocol
@@ -692,22 +738,26 @@ If another keeper of the session was started earlier and comes first, it is stop
 change every name in its seat. Its recorded path must lie where Codex keeps conversations and carry the
 thread's id. It is opened once, from the seat's folder, with `openat2` and no link followed in any part of the
 path. What was opened is judged: a plain file of this user with one name, at most 1 GiB. The copy reads the same
-descriptor. Linux only; macOS needs a way of its own (#906).
+descriptor. macOS has no `openat2`. There the whole path is opened at once with `O_NOFOLLOW_ANY`, which refuses a
+link in any part of it. What lies above the seat, where no session can write, has its own links resolved first.
+Shown by `TestRollout_Take` and `TestSeat_TheRolloutIsALink` on both systems.
 
 | What stops a resume | State | Next |
 |---|---|---|
 | the gate, a folder, the package, a disk, anything that may pass | `unknown` with the reason | again after 5 s, 30 s, 2 min, then every 10 min |
 | no free seat to move to (§ 1) | `unknown` | when a seat of the account is free |
+| the sign-in is lost and the session had its move for that (§ 1) | `unknown` | once a person has signed in a seat of the account; asked again meanwhile, as in the first row |
 | the caller's environment is not in memory any more | `unknown` | a revive with exactly the same names; `auto` and `bypass` also need the `send` grant |
-| the one more seat of this boot is used (§ 1) | `unknown` | in the next boot |
+| the one more seat of this boot is used (§ 1) | `unknown` | in the next boot; on macOS once the system shows that nothing runs in its seat |
 | the conversation or the context is gone or not what it was, Codex does not know the thread, or an older build made the session and did not record its start | `dead` | only a close |
 
 A server that ends within a minute of being started again counts as a try that failed, so a crash does not
 loop. A close ends a try that is under way and leaves nothing.
 
 What is passed again on every resume, because Codex forgets it or a tool could have changed
-it: the hooks, the settings, the tool servers, the approval policy, the model, the effort and
-the developer instructions.
+it: the hooks, the settings, the tool servers, the approval policy, who decides approvals, the provider, the
+model, the effort and the developer instructions. What a resume takes from the conversation's file when it is
+not named is in § 5.
 
 ## 8. Sandbox and environment
 
@@ -825,7 +875,14 @@ file edits, which the server makes itself, and it does nothing on macOS.
   until the folder is back.
 - **A resume needs room for a second copy of the conversation** for a moment, and reads the session's whole
   journal once.
+- **An answer "no account" that is wrong costs one seat per session** (§ 1): the seat it leaves is removed, and a
+  person has to sign in another one. A session whose sign-in goes again after its move stays without one, although
+  another seat may be free, until a person signs the account in once more.
+- **A tool can keep its own session from being started again** by what it writes in the conversation's file, for
+  example another provider (§ 5). The session then reads `unknown` with the refusal.
 - Every open session holds a seat, also when it does nothing.
+- **On macOS the file of a conversation is opened by its whole path** (§ 7). A folder above the state directory that
+  is replaced while the service runs is not noticed; no session can do that.
 - **On Linux a keeper that is killed costs the seat until the machine starts again** (§ 2a), and the seat its
   session is moved to as well, once that session's server ends or it is closed: two seats at most (§ 1). A session cannot
   kill it; the system can, when memory runs out. `docs/install.md` has the way out without a reboot.
@@ -878,7 +935,7 @@ file edits, which the server makes itself, and it does nothing on macOS.
 | #911 seats and sign-in | §1: the server package and its check, the seats, the register, taking and giving back a seat, the accounts routes, the three counts, the two `doctor` rows. Built first and split from #902; no session can be created |
 | #902 create and close | taking a seat at create and giving it back at close; the check that the account of a started server is the registered one; the gate; the two refusal reasons on a create; hosted tools off; the rebuild before every start; **no session without an enforced sandbox**: a create with none is refused `unsupported` before a seat is taken. So the server starts under the service's sandbox from this issue on, and on a host where it does not yet start that way every create is refused |
 | #903 turns | the two-step interrupt; delivery by client id; the second send of a lost steer; a running turn over a restart of the service; the messaging tool; the check of a model and an effort |
-| #929 starting again | the resume of a session whose server has ended, through the whole gate; revive; the move to another seat, after a lost sign-in or a killed keeper; the switch of a model or an effort. The sweep on macOS is #906's |
+| #929 starting again | the resume of a session whose server has ended, through the whole gate; revive; the move to another seat, after a lost sign-in or a killed keeper; the switch of a model or an effort. Both systems |
 | #904 approval requests | the three requests of §6. A question to the user is **not** shown |
 | #905 record, usage, limits | refusals taken from `hook/completed`; figures per account; seat counts on the account list |
 | #906 sandbox | built: the macOS rules and the label of § 2a, and the probe on both systems. `closed` is refused, so its "Done when" can ask only for an open network |
@@ -910,6 +967,8 @@ next turn, resuming after a limit, images in the record, a plan mode, questions 
   - the words for a thread the server does not know (`no rollout found for …`, from the source). Other words are
     taken as a refusal that may pass, and the session is tried again;
   - a model and an effort on `turn/start` after a resume;
+  - what a resume takes from the conversation's file (§ 5), and that it says back who decides approvals and the
+    provider: read in the source;
   - a sign-in that is really lost, and a move between two real seats.
 - That the pinned release passes the gate as built in #902. It was built against the messages
   measured above and the release's source, and run with a stand-in server and guard only. With
