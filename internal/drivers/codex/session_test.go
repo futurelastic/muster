@@ -506,6 +506,19 @@ func TestCreate_RefusedAndNothingIsLeft(t *testing.T) {
 		"it would name its own credential": {spec: func(_ *rig, s *fleet.SessionSpec) {
 			s.Env = map[string]string{"muster_session_token_file": "/x"}
 		}, kind: fleet.ErrorInvalid, say: "reserved"},
+		"a definition that asks for no sandbox, with one": {spec: func(_ *rig, s *fleet.SessionSpec) {
+			s.AgentSpec = &fleet.AgentSpec{Name: "pilot", Access: fleet.AgentAccessAllow}
+		}, kind: unsupported, say: "`allow`"},
+		"a definition with a tool server": {spec: func(_ *rig, s *fleet.SessionSpec) {
+			s.AgentSpec = &fleet.AgentSpec{Name: "pilot", McpServers: []string{"notes"}}
+		}, kind: unsupported, reason: fleet.ReasonAgentSpecUnsupported, say: "agentSpec.mcpServers"},
+		"a definition whose home holds the sign-ins": {spec: func(r *rig, s *fleet.SessionSpec) {
+			s.AgentSpec = &fleet.AgentSpec{Name: "pilot", Knowledge: knows(r.state, filepath.Join(r.state, "x"))}
+		}, kind: fleet.ErrorInvalid, say: "state directory"},
+		"a definition whose home holds the guard, to write": {spec: func(r *rig, s *fleet.SessionSpec) {
+			s.AgentSpec = &fleet.AgentSpec{Name: "pilot", Knowledge: knows(filepath.Dir(r.guardUsed.Program), r.guardUsed.Files[0])}
+			s.AgentSpec.Knowledge.Write = true
+		}, kind: fleet.ErrorInvalid, say: "its own guard"},
 		"an agent":  {spec: func(_ *rig, s *fleet.SessionSpec) { s.Agent = "x" }, kind: unsupported, say: "agent"},
 		"plan mode": {spec: func(_ *rig, s *fleet.SessionSpec) { s.PermissionMode = string(fleet.PermissionModePlan) }, kind: unsupported, say: "plan"},
 
@@ -655,7 +668,7 @@ func TestCreate_AContextThatTurnsIntoAPipe(t *testing.T) {
 	go func() {
 		defer close(done)
 		for begun := time.Now(); time.Since(begun) < 2*time.Second || read == 0 || refused == 0; {
-			text, err := d.readContext(fleet.AbsolutePath(path))
+			text, err := d.readText("contextRef", fleet.AbsolutePath(path), contextMaxBytes, nil)
 			switch kind, _, _ := kindOf(err); {
 			case err == nil && text == "the notes":
 				read++

@@ -256,20 +256,6 @@ func (d *Driver) checkNamedToolServers(def fleet.AgentSpec, chosen toolServerCon
 	return nil
 }
 
-// commandsNote is the instruction file a definition's commands become.
-func commandsNote(commands []fleet.AgentCommand) string {
-	var b strings.Builder
-	b.WriteString("# Commands\n\nWhen a message starts with /<name>, follow that command's instruction below. " +
-		"The rest of the message is its argument.\n")
-	for _, c := range commands {
-		b.WriteString("\n## /" + c.Name + "\n\n" + c.Prompt)
-		if !strings.HasSuffix(c.Prompt, "\n") {
-			b.WriteByte('\n')
-		}
-	}
-	return b.String()
-}
-
 // storedDefinitionName is the file a definition is kept in: its own name when it
 // uses an optional part, so that a build which predates the parts finds none.
 func storedDefinitionName(def fleet.AgentSpec) string {
@@ -382,7 +368,7 @@ func writeAgentSpecFiles(dir string, r *renderedAgentSpec) (json.RawMessage, []s
 		paths = append(paths, p)
 	}
 	if len(r.def.Commands) > 0 {
-		p, err := write(agentSpecCommandsFile, []byte(commandsNote(r.def.Commands)))
+		p, err := write(agentSpecCommandsFile, []byte(agentdef.CommandsNote(r.def.Commands)))
 		if err != nil {
 			return nil, nil, err
 		}

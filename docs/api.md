@@ -171,6 +171,7 @@ the same on every machine running one build.
 | `POST` | `/v1/machines/{machine}/requests/{request}/stop` | Tell the machine that sent a request that its receiver stopped (a peer's call) | `send` | — |
 | `POST` | `/v1/mcp` | The list, send, reply and read-answer tools for a session, over MCP (loopback only) | a session's own credential | this machine only |
 | `GET` | `/v1/machines/{machine}/input-audit` | Which principal sent which text (by hash) to which session, and when | `read` | this machine only |
+| `GET` | `/v1/machines/{machine}/sessions/{id}/speaker` | Who typed the input the session is now acting on | `read` (a session: only its own) | this machine only |
 | `POST` | `…/{id}/respond` | Answer a prompt the session is blocked on | `send` | yes |
 | `POST` | `…/{id}/keys` | Deliver one raw key to the screen (incl. `BTab`: cycles the permission mode) | `keys` ⚠️ | yes |
 | `POST` | `…/{id}/interrupt` | The equivalent of Ctrl-C | `interrupt` | yes |
@@ -726,9 +727,9 @@ answered, not that the peer cannot.
 **`supportsAgentSpec`** (#509) is declared the same way: `true` means the runtime translates a
 portable agent definition (`agentSpec`, create above), `false` means every create carrying one is `501`
 with `reason: "agent-spec-unsupported"` — except one whose definition names a plugin, which carries no
-reason (below) — and absent means not declared (an older peer, or one not reached). Both local runtimes
-declare `true` where they can (the terminal runtime needs a state directory and its default command
-builder; opencode not in shared mode).
+reason (below) — and absent means not declared (an older peer, or one not reached). The terminal
+runtime, `opencode` and `codex` declare `true` where they can (the terminal runtime needs a state directory
+and its default command builder; opencode not in shared mode); `acp` declares `false`.
 
 **`agentSpecParts`** (#631) says which of a definition's optional parts that runtime translates:
 `{"commands": bool, "mcpServers": bool, "plugins": bool}`. A create that uses a part declared `false`
@@ -739,7 +740,8 @@ advises leaving something out, because the session would then start without its 
 **Absent means a build that predates the parts**, and such a build does not refuse a part: it ignores
 the field and starts the session without it. So send a part only where it is declared `true`.
 `opencode` (not in shared mode) declares `commands`, `mcpServers` and `plugins` on both runtime lines
-(their shape differs by line, docs/install.md); the terminal runtime declares all three `false`.
+(their shape differs by line, docs/install.md); `codex` declares `commands` only (#910); the terminal
+runtime declares all three `false`.
 
 The terminal runtime, with its record root configured, declares all four yes
 (`respond` lists every kind and `unclassified: true`; `permissionModeChange` is
@@ -1259,6 +1261,55 @@ recorded under the id the caller used; a query uses the same id.
 The `sha256` is of the text as the caller sent it. On the `opencode` runtime a
 labelled message's turn begins with its `[from: …]` line (muster #638), so a
 hash of that turn's text no longer matches the record's.
+
+### `GET /v1/machines/{machine}/sessions/{id}/speaker`
+
+Who typed the input the session is now acting on (muster #605). A tool that does
+something for "the person at the session" asks here, instead of trusting a name
+written in the text.
+
+```json
+{"person": "u-42", "issuer": "<key fingerprint>", "inputId": "<input-audit id>", "at": "2026-01-01T10:00:00Z"}
+```
+
+```json
+{"person": null}
+```
+
+A name is given only for an input that carried a valid human proof (§3.3 of the
+spec). `person: null` means no name can be given: the last input carried no
+proof, or the service cannot tell whose text the session is acting on. It is
+never a way to say "could not look": no such session is `404`, and a session that
+could not be read is an error.
+
+- **Who may ask:** the session's own credential, for its own session only
+  (another session's id is `401`, reason `session-credential`), and a principal
+  with `read`. Ask the machine that owns the session: another machine's name in
+  the path is `400 invalid`.
+- **It changes as the text goes in.** While a send is being written it already
+  answers that send's person, or `null` when the writers disagree. A send that
+  is refused, or held and not yet released, changes nothing. A held send that is
+  released counts as its own sender's.
+- **`null` after:** a send with no proof; an answer to another session's request;
+  text staged with `submit: false`; a send whose fate is `unknown` when it was
+  another person's; two writes that overlapped from different senders; a text the
+  service or the driver wrote on its own (a stranded delivery it finishes, a
+  message `codex` writes once more, a resume after a usage limit), even when that
+  text was the named person's.
+
+**What it cannot see.** Read these before acting on a name:
+
+- Text typed at the session's terminal does not pass through the service, so the
+  last name stays.
+- `keys` with Enter submits whatever is in the composer and changes no name.
+- A send made while a turn is running takes over at once, although the session
+  may still be working on the earlier text.
+- A send with `turn: "next"` changes no name: it starts no turn, and is read
+  inside one that something else starts.
+- A send answered `unknown` can still reach the session after a later sender's.
+
+The name follows a rename and survives a restart of the service. It ends with
+its session: a new session under the same id answers `null`.
 
 ### `GET /v1/machines/{machine}/sessions/{id}/turns`
 
@@ -1869,13 +1920,15 @@ and model the person picks:
 - **`prompt` and `instructions`** reach the runtime as the agent's system prompt and instruction
   layers, in that order. Never on a command line, and for opencode never inside its configuration
   either (its configuration expands `{file:…}` and `{env:…}` in a string; the text is written to
-  owner-only files the configuration points at, and is not expanded). At most 64 KiB each, 32
+  owner-only files the configuration points at, and is not expanded). On `codex` the whole definition is
+  developer instructions, in front of the `contextRef`'s text (#910). At most 64 KiB each, 32
   instructions, 256 KiB in all.
 - **`knowledge`** is the agent's memory home, as absolute paths **you** choose; the service assumes no
   layout. `index` must be a file inside `home`. The index is **read live from the file at every
   create** (and every opencode relaunch), up to 256 KiB, never a copy kept across sessions; the agent is
   told the home path and given the index as it stood then, and a running session keeps what it started
-  with. A file that cannot be used refuses the create, with the reason and never the content.
+  with; a `codex` session also when it is started again. A file that cannot be used refuses the create, with the
+  reason and never the content; on `codex` so does a link to a file outside what the session may read.
   The home is granted to the session under any sandbox or posture: readable, and writable when `write`
   is `true`. Naming a home is the same trust as `sandbox.readPaths`, `sandbox.writePaths` and
   `contextRef`.
@@ -1890,7 +1943,7 @@ and model the person picks:
   with `/<name>`; the rest of the message is its argument. The name is 1 to 64 lower-case letters,
   digits and hyphens, not starting or ending with a hyphen — not the shape of a server's or a plugin's.
   The prompts become one instruction file, never the runtime's own command configuration, so nothing in
-  them is expanded or run. **`/<name>` is ordinary input on the opencode runtime**: the leading-slash
+  them is expanded or run. **`/<name>` is ordinary input on the `opencode` and `codex` runtimes**: the leading-slash
   refusal described elsewhere on this page is the terminal runtime's. At most 32 commands, 64 KiB each;
   the prompts count toward the definition's 256 KiB.
 - **`plugins`** (#631) **names** plugin files this machine's operator has configured
@@ -1913,9 +1966,11 @@ and model the person picks:
   operating-system sandbox). `allow` and `sandboxed` need `send` on top of `create`. They are lowered
   onto fields this API already has (`permissionMode` and an unattended `posture`), so a host that cannot
   enforce one **refuses** it (`sandboxed` on a runtime that cannot confine is `501`
-  `posture-unenforceable`) and never weakens it. `allow` becomes the `send`-gated bypass on both
-  runtimes, unconfined where the create names no sandbox; ask for `sandboxed` to keep a runtime that can
-  confine inside its sandbox.
+  `posture-unenforceable`) and never weakens it. `allow` becomes the `send`-gated bypass on the terminal
+  and `opencode` runtimes, unconfined where the create names no sandbox; ask for `sandboxed` to keep a runtime
+  that can confine inside its sandbox. **`codex` starts no session without a sandbox** (#910): `allow` is `501`
+  `unsupported` there, also when the operator's policy sets it, and so is `ask` unless the policy gives the
+  agent a sandbox. Send `sandboxed`, or no `access` and your own `sandbox`.
 - **A per-machine operator policy may set or raise `access`** for an agent by name
   (`createPolicy`, docs/install.md), for instance `allow` on a host with no enforceable sandbox. The
   operator's value wins over yours, `GET …/sessions/{id}` shows what was applied

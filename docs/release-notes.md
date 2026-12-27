@@ -7,6 +7,13 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **A `codex` session can be started from an agent definition** (muster #910, ADR 901 § 3). A create takes
+  `agentSpec`: the model gets its prompt, instructions, commands and knowledge index, also after the session is
+  started again, and the session reports its name. Capabilities read `supportsAgentSpec` and `reportsAgent` true,
+  and `agentSpecParts` has `commands` only. The guard and the sandbox are those of any other create: `access`
+  `allow` is refused, and so is `ask` unless `createPolicy` gives the agent a sandbox. `agent` stays refused.
+  **What to do:** nothing; to use it, send `agentSpec` with `sandbox`, or with `access` `sandboxed`.
+
 - **A `codex` session reports its usage, its plan's limits and a refusal by one** (muster #905, ADR 901 § 9).
   `usage`, with `lastTurn` and `context`, follows each turn, sub-agents included, and is kept when the session
   closes. Each account of the runtime has `planLimits`, with the windows and their reset times, on the accounts list
@@ -16,6 +23,13 @@ every entry sits under the release that actually carries it.
   runtime**, where it had only those of the runtime the event came from. **What to do:** a scheduler that reads `idle`
   as "may be sent work" already has to look at `quota`; it now has to on this runtime too. A session that is open over
   this update counts from the total Codex names next.
+
+- **A session can read who typed its current turn** (muster #605, ADR 605):
+  `GET /v1/machines/{machine}/sessions/{id}/speaker` answers the person a valid
+  human proof named for the last input, or `{"person": null}`. A session's own
+  credential reads it for its own session only. **What to do:** nothing; to use
+  it, turn on human proofs and `sessionCredentials`, and read the limits in
+  [api.md](api.md#get-v1machinesmachinesessionsidspeaker).
 
 - **Sessions on an `acp` runtime take messages** (muster #893, ADR 805): state, one turn at a time
   with later messages held, `interrupt`, the messaging tool, the context's size, and resume after a

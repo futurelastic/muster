@@ -87,6 +87,17 @@ func (e *UnavailableError) Retryable() bool { return e.Cause.Retryable() }
 type SendOptions struct {
 	Submit bool
 
+	// OnWrite (muster #605) is told that this Send is about to write: the
+	// driver calls it, through Writing, immediately before the first byte that
+	// could reach the session. It may run more than once, from another
+	// goroutine, or after Send has returned (a write a caller gave up on). A
+	// Send that writes nothing never calls it. It is not forwarded to a peer:
+	// the machine that owns the session sets its own.
+	//
+	// A write path that does not call it costs a name, never a wrong one: the
+	// service then answers nobody for who typed the session's turn.
+	OnWrite func()
+
 	// NextTurn (muster #749) asks that the message wait for the session's next
 	// turn and never start one. Only a RELAYING driver is ever handed it, to
 	// forward to the machine that owns the session: that machine's service
@@ -298,6 +309,13 @@ type SendOptions struct {
 	// valid proof is a repeat only of one whose proof was valid too: a lapsed
 	// one reached the session as nobody's, and must not stand for the person's.
 	PersonLapsed bool
+}
+
+// Writing calls OnWrite, if the caller asked to be told.
+func (o SendOptions) Writing() {
+	if o.OnWrite != nil {
+		o.OnWrite()
+	}
 }
 
 // SenderLabel renders from as "agent · session · machine", skipping empty
@@ -1154,7 +1172,18 @@ type NextTurnRelayer interface {
 // finishes its own strand.
 type StrandFinisher interface {
 	StrandedSessions() []string
-	FinishStranded(ctx context.Context, req fleet.Request, ref fleet.SessionRef) (receipt fleet.DeliveryReceipt, handled bool, err error)
+	// onWrite is the SendOptions.OnWrite of the write it makes (muster #605);
+	// nil is allowed.
+	FinishStranded(ctx context.Context, req fleet.Request, ref fleet.SessionRef, onWrite func()) (receipt fleet.DeliveryReceipt, handled bool, err error)
+}
+
+// UnaskedWriter is implemented by a driver that can write text into a session on
+// its own, outside any Send (muster #605): a message it believes lost, written
+// once more. It calls the function it was given with the session's id before the
+// write, holding none of its own locks. The service then no longer knows whose
+// text the session is acting on.
+type UnaskedWriter interface {
+	SetUnaskedWrites(func(sessionID string))
 }
 
 // MarkerEnvironment is an OPTIONAL capability (muster #714): a driver whose

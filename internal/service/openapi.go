@@ -300,6 +300,11 @@ func apiRoutes() []apiRoute {
 				inQuery("sha256", "The sha256 of the message text, in hex."),
 				inQuery("since", "From this time.").as(timeSchema), inQuery("until", "Up to this time.").as(timeSchema), pLimit},
 			answers: okJSON[InputAuditPage]()},
+		{pattern: speakerPattern, summary: "Who typed the input the session is acting on",
+			description: "Takes the `read` grant. A session's own credential reads its own session and no other. " +
+				"`person` is null when the last input carried no valid human proof, or whose text the session is " +
+				"acting on cannot be told.",
+			params: onSession, answers: okJSON[fleet.Speaker]()},
 		{pattern: "POST " + sessionPath + "/respond", summary: "Answer the session's question",
 			params: onChange, body: jsonBody[fleet.Response](), answers: okJSON[fleet.DeliveryReceipt]()},
 		{pattern: "POST " + sessionPath + "/interrupt", summary: "Interrupt the turn",
