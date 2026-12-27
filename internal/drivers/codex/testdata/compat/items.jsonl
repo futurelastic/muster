@@ -1,0 +1,2 @@
+{"type":"fileChange","id":"exec-1","changes":[{"path":"/work/ask-patch","kind":{"type":"add"},"diff":"muster-compat-patched\n"}],"status":"inProgress","startedAtMs":1,"completedAtMs":null}
+{"type":"subAgentActivity","model":"gpt-6.3-astra","reasoningEffort":"low","id":"call_parent_0","kind":"started","agentThreadId":"01a00000-0000-7000-8000-000000000003","agentPath":"/root/asker","startedAtMs":1,"completedAtMs":null}
