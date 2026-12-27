@@ -170,7 +170,7 @@ func TestPermission_WaitsAndAnInterruptCancelsIt(t *testing.T) {
 	s := mustCreate(t, d, in(t.TempDir()))
 	mustQueue(t, d, s, "ASK")
 	st := waitStatus(t, d, s, fleet.StatusWaitingInput)
-	if st.Prompt != nil || !strings.Contains(st.Evidence, "#894") {
+	if st.Prompt == nil || st.WaitingOn != fleet.WaitingPrompt {
 		t.Errorf("the state is %+v", st)
 	}
 	if receipt := send(t, d, s, "more"); receipt.Outcome != fleet.OutcomeRefused || !receipt.ClearsByItself {
