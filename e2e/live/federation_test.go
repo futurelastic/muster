@@ -745,7 +745,13 @@ func (st *fedState) probe(ctx context.Context, p fedProbe, id string) error {
 		return st.judge(p, entry, fedAnswer{}, false)
 	}
 	directID := id
-	if p.mutating {
+	switch {
+	case p.mutating && kit.Traits(st.cell.Runtime).Seats && st.f1ID != "" && st.f1ID != id:
+		// Each open session holds a seat, so the direct side of a changing verb
+		// is the session F1 left open, not a third one.
+		directID = st.f1ID
+		st.note("%s: the direct side is the session F1 left open", p.name)
+	case p.mutating:
 		// A state-changing verb on the same session would make the second call
 		// see a different session, so each side gets its own fresh throwaway.
 		other, err := st.open(ctx, kit.CreateOpts{

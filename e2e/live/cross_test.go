@@ -141,7 +141,9 @@ func (h *harness) runCross() {
 //     several senders stay distinct in the ledger and the report.
 func (h *harness) crossPlans() []crossPlan {
 	var out []crossPlan
-	entryRows := h.runtimeRows(h.entryID)
+	// A runtime that needs no seat leads the pairs, so that the pair of a
+	// seat runtime with itself has a case key of its own.
+	entryRows := kit.SeatlessFirst(h.runtimeRows(h.entryID))
 
 	for _, target := range h.targets {
 		for _, row := range h.runtimeRows(target) {
@@ -160,6 +162,18 @@ func (h *harness) crossPlans() []crossPlan {
 			receiver: endpoint{h.entryID, entryRows[1].Runtime},
 		})
 	}
+	seated := kit.SeatRuntimes(entryRows)
+	for _, rt := range seated {
+		if len(entryRows) >= 2 && entryRows[0].Runtime == rt {
+			continue // the pair above has this case key already
+		}
+		out = append(out, crossPlan{
+			cell:     kit.Cell{Entry: h.entryID, Target: h.entryID, Runtime: rt, Mode: kit.ModeCross},
+			cases:    []string{"X4"},
+			sender:   endpoint{h.entryID, rt},
+			receiver: endpoint{h.entryID, rt},
+		})
+	}
 
 	for _, peer := range h.targets {
 		if peer == h.entryID {
@@ -175,6 +189,18 @@ func (h *harness) crossPlans() []crossPlan {
 			sender:   endpoint{h.entryID, entryRows[0].Runtime},
 			receiver: endpoint{peer, peerRows[0].Runtime},
 		})
+		for _, rt := range seated {
+			// The pair above has this case key when the runtime leads the entry's.
+			if !hasRuntime(peerRows, rt) || entryRows[0].Runtime == rt {
+				continue
+			}
+			out = append(out, crossPlan{
+				cell:     kit.Cell{Entry: h.entryID, Target: peer, Runtime: rt, Mode: kit.ModeCross},
+				cases:    []string{"X5"},
+				sender:   endpoint{h.entryID, rt},
+				receiver: endpoint{peer, rt},
+			})
+		}
 		for _, er := range entryRows {
 			out = append(out, crossPlan{
 				cell:     kit.Cell{Entry: h.entryID, Target: peer, Runtime: er.Runtime, Mode: kit.ModeCross},
@@ -185,6 +211,15 @@ func (h *harness) crossPlans() []crossPlan {
 		}
 	}
 	return out
+}
+
+func hasRuntime(rows []kit.RuntimeRow, rt kit.RuntimeID) bool {
+	for _, r := range rows {
+		if r.Runtime == rt {
+			return true
+		}
+	}
+	return false
 }
 
 // skipCrossPlan records a skip (or the deadline fail) for every case a plan
@@ -832,6 +867,9 @@ func (st *crossState) x6(ctx context.Context, mode string) error {
 		}
 		posture = p
 	case "none":
+		if kit.Traits(st.sender.runtime).NeedsSandbox {
+			return st.x6Refused(ctx)
+		}
 		perm = "bypass"
 	default:
 		return kit.Skipf("no implementation for X6 mode %q", mode)
@@ -841,6 +879,33 @@ func (st *crossState) x6(ctx context.Context, mode string) error {
 		return err
 	}
 	return st.judgeMessaging(ctx, res, true)
+}
+
+// x6Refused is the unsandboxed column of a sender whose runtime starts no
+// session without a sandbox: there is no such sender, and the refusal is the
+// pass.
+func (st *crossState) x6Refused(ctx context.Context) error {
+	cs, ok := st.cells[key(st.sender.machine, st.sender.runtime)]
+	if !ok {
+		return kit.Skipf("no setup for %s", key(st.sender.machine, st.sender.runtime))
+	}
+	opts := cs.fillCreate(kit.CreateOpts{Case: "X6-none-a", PermissionMode: "bypass", NoSandbox: true})
+	opts.Attempt = st.attempt
+	opts.IdempotencyKey = st.api.IdempotencyKey(opts.Case, st.attempt)
+	sess, err := st.api.Create(ctx, opts)
+	if err == nil {
+		st.h.registerSession(sess)
+		st.sessions = appendUnique(st.sessions, sess.ID)
+		st.caseSessions = appendUnique(st.caseSessions, sess.ID)
+		st.machines[sess.ID] = st.sender.machine
+		return fmt.Errorf("a create with no sandbox started session %s", sess.ID)
+	}
+	var se *kit.StatusError
+	if errors.As(err, &se) && se.Status == 501 && kit.ErrorKind(se.Body) == "unsupported" {
+		st.note("the sender's runtime starts no session without a sandbox, so the create is refused: %s", kit.ErrorReason(se.Body))
+		return nil
+	}
+	return st.createErr(st.sender.machine, err)
 }
 
 // x7 requires a runtime that reports usage to report a non-zero reading after a

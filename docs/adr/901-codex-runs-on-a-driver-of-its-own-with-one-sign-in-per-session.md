@@ -1031,7 +1031,8 @@ side and nothing of a new release. Shown by `TestCandidate_OnlyTheCheck` and the
 | `F1`–`F9`, `X4`–`X6` | need two seats at once |
 | `D1`, `D1t` | run with the keeper |
 
-**Cells to add**, beside the guard cells of #897, which are used as they are:
+**Cells to add**, beside the guard cells of #897, which are used as they are. Cell *n* below
+is `C`*n* of the live suite ([live-suite.md](../live-suite.md#the-codex-runtime-full-only)):
 
 1. A steer into a running turn is confirmed by its id, and the turn is one turn.
 2. A steer followed at once by an interrupt is delivered exactly once.
@@ -1180,17 +1181,17 @@ a model's habits. What is left needs signed-in seats at a run, and is a cell of 
 
 **Cells of the live suite (#944):**
 
-- The account's own `model/list`, and a model and effort on `turn/start`, with a signed-in account.
+- The account's own `model/list`, and a model and effort on `turn/start`, with a signed-in account (`C10`).
 - A sign-in that is really revoked, and a move of a conversation to another seat with a real account. In the source,
-  the check that a thread's creator matches the account is off by default and does not apply to this kind of client.
-- A request that is open over a restart of the service, on the real server.
+  the check that a thread's creator matches the account is off by default and does not apply to this kind of client (`C11`).
+- A request that is open over a restart of the service, on the real server (`D4`).
 - That a session on the real server cannot read another seat, the register or the journal, and cannot write its
-  guard (cell 9 of § 10). With a stand-in server and the real sandbox it could not, on Linux and macOS.
+  guard (cell 9 of § 10, `C9`). With a stand-in server and the real sandbox it could not, on Linux and macOS.
 - Web search and images with a real account, more than two sign-ins of one account and what the provider thinks of
   many, and two seats of one account on macOS (two accounts there were measured).
 - Paid plans, since every run with an account was on a free one: what `account/rateLimits/read` answers, what it says
   when several windows are used up, and that `account/read` names the provider's id under `workspaceRouting` for
-  every kind of plan.
+  every kind of plan (`C12` asks for the figures; what they say of several used-up windows stays open).
 - `X7`, the record's cells, how fast a long session fills the journal, and everything above with a real model.
 
 **Stays open:**

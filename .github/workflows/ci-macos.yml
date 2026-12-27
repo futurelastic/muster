@@ -145,7 +145,7 @@ jobs:
       # directory, ps -E for the environment. These tests start real children,
       # and the ordinary jobs run them on Linux only.
       - name: live suite kit (process table, engine stop, restart command)
-        run: go test ./e2e/live/internal/kit -run '^(TestRuntimeProcs|TestSameRoots|TestStopOwnEngine|TestEnvHolds|TestRunRestart|TestRestart|TestCheckRestartCommand)' -count=1 -v
+        run: go test ./e2e/live/internal/kit -run '^(TestRuntimeProcs|TestSameRoots|TestStopOwnEngine|TestEnvHolds|TestRunRestart|TestRestart|TestCheckRestartCommand|TestIsServer|TestReplaceWithLink)' -count=1 -v
 
       - name: account folders (links, state file, sandbox grant)
         run: |
