@@ -7,6 +7,10 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **A message to a `codex` session that compacts is held** (muster #907, ADR 901 § 5). One that met a compaction as
+  a new turn read `unknown`, although nothing was taken. It is now refused as one that clears by itself, so the
+  service holds it and sends it later. **What to do:** nothing.
+
 - **The record and the turns of an `acp` session can be read** (muster #895, ADR 805 § 3). `GET …/record` and
   `GET …/turns` answered `501` on these runtimes; their rows now declare `readsTurns`, `readsRecord`, `recordFormat`
   and `reportsConversation`, a session carries `conversation`, and `session.record` says that a record grew. It reads
@@ -35,9 +39,10 @@ every entry sits under the release that actually carries it.
   removes it again. The list has no default and no efforts. **What to do:** nothing.
 
 - **`muster compat --codex` checks a Codex build before you take it** (muster #907): it runs this service's driver
-  on an unpacked package with a scripted model, and needs no account and no network. Nine `must` checks say whether
-  the guard is still asked of every call and obeyed, and whether a session still comes back as it was. The report has
-  an additive `codex` object, and the schema stays 1. The service still runs its one supported release only.
+  on an unpacked package with a scripted model, and needs no account and no network. Its `must` checks say whether
+  the guard is still asked of every call and obeyed, whether a session still comes back as it was, and whether
+  messages, interrupts, approvals, models, usage and a lost sign-in still work as the driver reads them; two more
+  checks only warn. The report has an additive `codex` object, and the schema stays 1. The service still runs its one supported release only.
   **What to do:** nothing; see [compat.md](compat.md#isolation--the-codex-runtime---codex).
 
 - **The record and the turns of a `codex` session can be read** (muster #931, ADR 901 § 7). `GET …/record` and

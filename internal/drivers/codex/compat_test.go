@@ -194,6 +194,7 @@ func TestCompat_EveryCheckCanFail(t *testing.T) {
 		{sc: breaks(breaksBusyWords), fails: []string{words}, alone: true},
 		// A command that is not ended has no completion either.
 		{sc: breaks(breaksKeeps), fails: []string{commands, items}, alone: true},
+		{sc: breaks(breaksStubborn), fails: []string{commands}, alone: true},
 		{sc: breaks(breaksNoParams), fails: []string{ask}, alone: true},
 		{sc: breaks(breaksAskKind), fails: []string{ask}, alone: true},
 		{sc: breaks(breaksItemAfter), fails: []string{ask}, alone: true},

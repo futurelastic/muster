@@ -400,7 +400,7 @@ var catalogue = []Spec{
 		ID:       "CX-WORDS",
 		Runtime:  RuntimeCodex,
 		Gate:     GateMust,
-		Asserts:  "The refusals of a message and of an interrupt come in the words the driver reads: no turn, another turn, a thread nobody has, and a turn that takes no message, as during a compaction. A message refused during a compaction is refused to its sender.",
+		Asserts:  "The refusals of a message and of an interrupt come in the words the driver reads: no turn, another turn, a thread nobody has, and a turn that takes no message, as during a compaction. A message sent during a compaction is refused as one that clears by itself, so the service holds it.",
 		ReliedOn: []string{"internal/drivers/codex/send.go#whyNotTaken", "internal/drivers/codex/interrupt.go#turnIsOver", "internal/drivers/codex/interrupt.go#threadIsGone"},
 	},
 	{

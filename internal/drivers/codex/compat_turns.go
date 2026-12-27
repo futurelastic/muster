@@ -528,8 +528,8 @@ func (r *compatRun) refusalWords(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if receipt.Outcome == fleet.OutcomeRefused {
-		r.passed(id, "the driver refuses a message during a compaction")
+	if receipt.Outcome == fleet.OutcomeRefused && receipt.ClearsByItself {
+		r.passed(id, "the driver refuses a message during a compaction, as one the service holds")
 	} else {
 		r.failed(id, "the driver says %s of a message during a compaction: %s", receipt.Outcome, receipt.Reason)
 	}

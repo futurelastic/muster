@@ -59,6 +59,7 @@ const (
 	breaksLateItem     = "a message that joins a turn comes back after the turn's end"
 	breaksNoClientID   = "a message that joins a turn comes back without its id"
 	breaksBusyWords    = "a new turn during a compaction is refused in other words"
+	breaksStubborn     = "a sub-agent's turn is not stopped"
 	breaksKeeps        = "an interrupted turn's command is not ended"
 	breaksNoParams     = "a tool call is asked about without its arguments"
 	breaksAskKind      = "a tool call is asked about as another kind"

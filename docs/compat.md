@@ -257,7 +257,10 @@ The checks run **this service's own driver** on the candidate: a session is crea
 to, killed and started again as the service does it, with the real keeper and the real
 sandbox ([ADR 901](adr/901-codex-runs-on-a-driver-of-its-own-with-one-sign-in-per-session.md)).
 What they protect above all is the guard, the operator's program that judges every tool call:
-a build that quietly stops asking it would run sessions with none.
+a build that quietly stops asking it would run sessions with none. The rest ask whether what
+the driver reads from the server still comes as it reads it: the delivery of a message, the
+refusals in words, an interrupt, the approval requests, the messaging tool, models, the record,
+usage and a lost sign-in. A run takes about half a minute on the pinned release.
 
 ### Getting a candidate
 
@@ -287,6 +290,8 @@ on refusing every other, whatever this command says of it.
   the provider's backend the server asks, are served by the check on loopback: each scripted
   message has the model call a tool and then end. The driver still demands the provider it
   always demands; only that provider's address is another. `turns` stays `0`.
+- **The model does what a check set.** A scripted message has it call tools, start a sub-agent,
+  or be refused by a usage limit or its sign-in. Some checks keep a session of their own.
 - **No other network.** The server gets a proxy that refuses everything and writes down which
   host was asked for, and any host fails `CX-HOSTED`. A program that ignores its proxy
   settings is not caught that way.
@@ -308,15 +313,24 @@ form the pinned release reads settings from, and a resume that names no setting 
 follow the file. If it does not, the change did not reach this build, and nothing is known of
 what the build would take from the file: that is an `error` for a person to look at, not a pass.
 
+The checks of turns read what a call leads to, so they first show that a command the model calls
+runs at all. Where it does not, they are `error` and not `fail`.
+
+`CX-ITEMS` and `CX-TOOLS` only warn, and a run where they alone fail exits `0`. A failure of
+`CX-TOOLS` names a tool the guard was not asked about: read it before you take the build.
+
 ### What a Codex run does not claim
 
 - It proves the program and not a model's habits: what a real model does with these tools is
   outside it.
-- Nothing of a real account: plans, limits, a sign-in that is renewed or lost.
+- Nothing of a real account: plans, its list of models, several limits at once, a sign-in that
+  is renewed or revoked. A lost sign-in is played by a refused renewal.
 - `CX-HOSTED` knows the hosted tools by the names the pinned release gives them. A tool with a
   name this service does not know does not fail the check. It is named in the detail, for a
   person to look at.
-- Delivery, approvals beyond one that is asked, interrupts, and usage are not checked yet.
+- That a message around a turn's end is never lost or doubled: `CX-DELIVERY` sends 40 of them.
+  One that comes back after its turn's end fails the check, and none in 40 is a sample, not a
+  proof. The detail says how many were taken.
 - Which shell runs the guard is not reported. `CX-HOOKENV` names the shell of the tools, and
   shows that whatever runs the guard reads neither the home nor the settings meant for them.
 
@@ -521,7 +535,7 @@ build.
 | `CX-RESUMEFILE` | must | A resume takes nothing the driver names from the conversation's file, which the session's tools can write: not who approves, not the sandbox, not the provider. A resume that names nothing shows that the change in the file was read. | `internal/drivers/codex/gate.go#threadParams`, `internal/drivers/codex/gate.go#madeThread` |
 | `CX-UNKNOWN` | must | A resume of a conversation the server has no file of is refused with the words the driver reads as final. | `internal/drivers/codex/gate.go#threadUnknown` |
 | `CX-DELIVERY` | must | A message comes back with the id it was written with, before its turn's end: one that starts a turn, one that joins it, and every one the server takes around a turn's end. A message that joined a turn which was then stopped reaches the model exactly once. | `internal/drivers/codex/send.go#write`, `internal/drivers/codex/view.go#view` |
-| `CX-WORDS` | must | The refusals of a message and of an interrupt come in the words the driver reads: no turn, another turn, a thread nobody has, and a turn that takes no message, as during a compaction. A message refused during a compaction is refused to its sender. | `internal/drivers/codex/send.go#whyNotTaken`, `internal/drivers/codex/interrupt.go#turnIsOver`, `internal/drivers/codex/interrupt.go#threadIsGone` |
+| `CX-WORDS` | must | The refusals of a message and of an interrupt come in the words the driver reads: no turn, another turn, a thread nobody has, and a turn that takes no message, as during a compaction. A message sent during a compaction is refused as one that clears by itself, so the service holds it. | `internal/drivers/codex/send.go#whyNotTaken`, `internal/drivers/codex/interrupt.go#turnIsOver`, `internal/drivers/codex/interrupt.go#threadIsGone` |
 | `CX-COMMANDS` | must | A command of a running turn is listed under its item and can be ended by an interrupt, and a command an earlier turn left running goes on. An interrupt also stops a sub-agent that works, which the server names as working, and ends its command. | `internal/drivers/codex/interrupt.go#endCommands`, `internal/drivers/codex/interrupt.go#stopTurns`, `internal/drivers/codex/session.go#workingSubs` |
 | `CX-ASK` | must | The three approval requests come as the driver reads them, a tool call without arguments and a sub-agent's request among them, and the item of a change of a file before its request. Allowing is for one call; a refusal and a cancel do what the driver says they do; an interrupt takes the request back, a sub-agent's too, and the next message is read. | `internal/drivers/codex/approval.go#newAsk`, `internal/drivers/codex/approval.go#askChange` |
 | `CX-MESSAGING` | must | The session's tool server is called with the session's credential in its header, the notice of it names the thread and the server, nobody is asked about its tools where everything else is asked about, and the credential is written in no file of the session. | `internal/drivers/codex/messaging.go#messagingFor` |

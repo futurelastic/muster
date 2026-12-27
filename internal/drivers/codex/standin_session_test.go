@@ -528,7 +528,7 @@ func (s *standInThreads) interruptSub(id json.RawMessage, thread, turn string) {
 		s.refuse(id, "no active turn to interrupt", "")
 	case a.turn != turn:
 		s.refuse(id, fmt.Sprintf("expected active turn id %s but found %s", turn, a.turn), "")
-	case thereIs(stubbornFile):
+	case thereIs(stubbornFile) || s.sc.Breaks == breaksStubborn:
 		s.refuse(id, "the stand-in does not stop it", "")
 	default:
 		if line, err := os.ReadFile(meanwhileFile); err == nil {
