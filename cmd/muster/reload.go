@@ -179,10 +179,11 @@ func (b *peerBuilder) build(pe peerEntry, spec peerSpec) (*remote.Driver, error)
 	if pe.machine == b.self {
 		return nil, fmt.Errorf("peer %q is this machine; fan-out is one hop and peers never recurse (§13.1)", pe.machine)
 	}
-	// No credential is handed to the peer driver for forwarding a caller's
-	// authority, and none exists to hand: it presents the authority of whoever
-	// made the request (§13). WithSelf lets the probe ask the peer whether it
-	// lists this machine back (muster #154).
+	// The driver gets this machine's own credential on that peer (a key or a
+	// token) when there is one: it then authenticates as this machine and the
+	// caller travels as an assertion. With neither it forwards the caller's
+	// credential and holds none of its own (§13, ADR 860). WithSelf lets the
+	// probe ask the peer whether it lists this machine back (muster #154).
 	opts := []remote.Option{remote.WithDeadline(3 * time.Second), remote.WithSelf(b.self)}
 	switch {
 	case spec.Auth == peerAuthKey:

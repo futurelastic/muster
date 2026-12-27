@@ -17,11 +17,11 @@ import (
 //
 // Forwarded as Record is, for the same reason: the session, its record, the
 // reference's meaning and the `record` grant are all on the peer, which applies
-// them to the caller's asserted identity (§13). This driver never reads or
-// rewrites the bytes; it carries them back as they came, after checking that what
-// the peer sent is an image of a type this API names within the size cap. A peer
-// is another machine's service, and these bytes end up under a viewer: nothing
-// else is passed on.
+// the grant to the relaying machine and not to the caller it names (§13,
+// ADR 860). This driver never reads or rewrites the bytes; it carries them back
+// as they came, after checking that what the peer sent is an image of a type
+// this API names within the size cap. A peer is another machine's service, and
+// these bytes end up under a viewer: nothing else is passed on.
 func (d *Driver) RecordMedia(ctx context.Context, req fleet.Request, ref fleet.SessionRef, media string) (fleet.RecordMedia, error) {
 	ctx, cancel := d.bounded(ctx)
 	defer cancel()

@@ -246,11 +246,11 @@ const (
 	//
 	// For a peer target it does NOT additionally require relay, the ruling #81
 	// made for reads (reaching is not changing). The machine that owns the session
-	// applies its own table to the asserted caller, so a read relayed through
-	// machine A needs `record` on A's principal and, on the owner, on the
-	// principal A relays as. Absent means denied, so no existing principal gains
-	// it by upgrading. The operator's second lock, whatever grants are held, is
-	// Config.RefuseRecord.
+	// applies its own table to the machine that relays, not to the caller it names
+	// (ADR 860), so a read relayed through machine A needs `record` on the
+	// caller's principal at A and, on the owner, on the principal A authenticates
+	// as. Absent means denied, so no existing principal gains it by upgrading. The
+	// operator's second lock, whatever grants are held, is Config.RefuseRecord.
 	GrantRecord Grant = "record"
 	// GrantCredentials lets a principal link and unlink a runtime's provider
 	// credentials over HTTP (muster #498): an API key written into this service's
@@ -535,9 +535,11 @@ func grantForVerb(r *http.Request) Grant {
 //
 // # Why an assertion and not a forwarded credential
 //
-// §13 requires a proxy to present the ORIGINAL caller's authority. With one
-// shared token that was literal: forward the caller's credential and the peer
-// accepts it, because it is the peer's credential too.
+// §13 first said a proxy presents the original caller's authority, never its
+// own. With one shared token that was literal: forward the caller's credential
+// and the peer accepts it, because it is the peer's credential too. What holds
+// now is ADR 860
+// (docs/adr/860-a-relayed-call-is-judged-by-what-the-peer-grants-the-relaying-machine.md).
 //
 // Per-peer credentials remove that coincidence. A caller's token is meaningless
 // on another machine, so there is nothing to forward. The authority a proxied
