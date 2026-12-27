@@ -231,6 +231,10 @@ seat. The old seat keeps its own answer (§ 2a) in its own row, with `left`, the
 left it. It is settled once the session's new keeper runs, at the session's close, or in another boot,
 and only when that row says it is clear: one without its sign-in is removed, any other is emptied and
 free. A build that does not know `left` reads the row's state and hands the seat to nobody.
+Settling a seat can take long, so each is judged by its row as it is when its turn comes, and is freed or
+removed only if that row still says the same when it is empty and is still clear (muster #933). A seat that
+was left again meanwhile, or is now kept back, waits for a later pass. Shown by
+`TestRestart_ASeatThatIsLeftAgainIsNotFreed` and `TestSettle_ASeatWhoseRowChangesMeanwhileIsNotFreed`.
 
 Rejected: making every write in a seat safe against a process that works against it. Rejected: settling
 the old seat at once, because a keeper that was started before the move can still come late and run there.

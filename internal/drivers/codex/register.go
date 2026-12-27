@@ -505,14 +505,17 @@ func (r *register) giveBackAs(id, holder string, lost bool) error {
 		return err
 	}
 	r.emptying[id] = true
+	was := *r.doc.seat(id)
 	r.mu.Unlock()
-	return r.emptyAndFree(r.ctx, id, lost)
+	return r.emptyAndFree(r.ctx, was, lost)
 }
 
 // emptyAndFree empties a seat that nobody uses and frees it. The caller has put it into
-// emptying, which this ends. One that is stopped by ctx leaves the seat as it was, and is
-// done again.
-func (r *register) emptyAndFree(ctx context.Context, id string, lost bool) error {
+// emptying, which this ends, and was is its row as it was then. One that is stopped by ctx
+// leaves the seat as it was, and is done again. A seat that was left stays as it is, without
+// an error, where its row says something else by now (stillLeftAs).
+func (r *register) emptyAndFree(ctx context.Context, was seatRecord, lost bool) error {
+	id := was.ID
 	err := emptySeat(ctx, r.seatDir(id), r.remove)
 	found := signInUnknown
 	if err == nil {
@@ -529,6 +532,11 @@ func (r *register) emptyAndFree(ctx context.Context, id string, lost bool) error
 		return &fleet.Error{Kind: fleet.ErrorUnreachable, Retryable: true, Message: "the session's signed-in home could not be emptied"}
 	}
 	return r.updateLocked(func(doc *registerDoc) error {
+		if was.Left != "" {
+			if same, err := doc.stillLeftAs(was); err != nil || !same {
+				return err
+			}
+		}
 		s := doc.seat(id)
 		s.Holder, s.State, s.Tree, s.Boot, s.Label, s.Left = "", seatFree, "", "", "", ""
 		if found == signInGone || lost {
