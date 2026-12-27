@@ -592,7 +592,9 @@ func (d *Driver) lookForSignIn(s *session, l *link) bool {
 // another one now. Until then its server is left alone.
 func (d *Driver) canLeave(s *session) bool {
 	s.mu.Lock()
-	rec, lost := s.rec, s.lost && s.live && s.view.Turn == "" && !s.gone
+	// Another server would end a sub-agent that still works, so it is waited for too.
+	_, subs := s.view.subsAtWork()
+	rec, lost := s.rec, s.lost && s.live && s.view.Turn == "" && subs == 0 && !s.view.unlisted && !s.interrupting && !s.gone
 	s.mu.Unlock()
 	return lost && rec.Start != nil && rolloutPath(rec.Start.Rollout, rec.ID) == nil && d.canMove(s)
 }

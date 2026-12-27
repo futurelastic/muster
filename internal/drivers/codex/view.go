@@ -20,7 +20,8 @@ import (
 // frames came one by one or all at once after a restart.
 //
 // It is about the session's own thread. A sub-agent has a thread of its own, whose
-// turns are not this session's.
+// turns are not this session's: of those it keeps what runs and which commands it
+// started (subThread), since the session works while one of them does.
 type view struct {
 	// Run and Seq are the keeper run and the newest frame of it that was taken. A frame
 	// that is not newer is passed over, so one that comes twice counts once.
@@ -50,6 +51,18 @@ type view struct {
 	Blind bool `json:"blind,omitempty"`
 	// Exited is set when the server has ended.
 	Exited bool `json:"exited,omitempty"`
+
+	// Tracked: the view was saved by a build that follows the sub-agents' turns. One
+	// without it says nothing of them.
+	Tracked bool `json:"tracked,omitempty"`
+
+	// subs are the threads of sub-agents that were heard of. They are not saved: the view is
+	// saved only when none of them works.
+	subs []*subThread
+	// unlisted: which sub-agents work is not known, until the server has said it (listed).
+	// gaps counts the gaps, so that an answer older than one is not taken.
+	unlisted bool
+	gaps     int
 
 	// Torn: a request that waits for an answer may have been lost in a gap, the session's own
 	// or a sub-agent's. It is said until a turn starts or an interrupt is answered.
@@ -88,6 +101,26 @@ type view struct {
 	// never saved: the view is saved only when there are none.
 	patches []*patch
 }
+
+// subThread is the thread of a sub-agent of the session, at any depth (ADR 901 § 5). It is
+// kept after its turn has ended: an interrupt ends that turn's commands then.
+type subThread struct {
+	thread string
+	// turn is the running one, "" for none, and since when it runs; over is the newest that
+	// is known to have ended.
+	turn  string
+	since time.Time
+	over  string
+	// commands are the command items of the turn commandsOf, the newest that had any.
+	commandsOf string
+	commands   []string
+	// unnamed: the turn's start was not read, so records that named commands of it may be
+	// gone, and every command of the thread is taken for one of them.
+	unnamed bool
+}
+
+// turnRef names a turn: a thread's id and the turn's.
+type turnRef struct{ thread, turn string }
 
 type turnEnd struct {
 	ID string `json:"id"`
@@ -216,6 +249,7 @@ func (v *view) serverGone(at time.Time) {
 	v.learnt.ask = false // nobody is there to be asked
 	v.endAllAsks(askTurnOver)
 	v.ProbeCall, v.Exited, v.Blind, v.Torn = 0, true, false, false
+	v.subs, v.unlisted = nil, false // the sub-agents were the server's
 }
 
 // gap: records are gone. What they said of a message or a turn cannot be told.
@@ -224,6 +258,8 @@ func (v *view) gap() {
 	v.endAllAsks(askLost)
 	v.Calls = nil // each began before the gap, so its entry is gone too
 	v.Turn, v.ProbeCall, v.Blind, v.Torn = "", 0, true, true
+	v.subs, v.unlisted = nil, true
+	v.gaps++
 }
 
 func (v *view) unsureAll() {
@@ -417,6 +453,17 @@ func (v *view) told(method string, params json.RawMessage, at time.Time) {
 		v.announced(newPatch(p.ThreadID, p.TurnID, p.Item.ID, p.Item.Changes), method == "item/completed")
 	}
 	if p.ThreadID != v.Thread {
+		// While the session's own thread is not named yet, any turn can be its own.
+		if v.Thread != "" && p.ThreadID != "" {
+			switch {
+			case method == "turn/started":
+				v.subBegan(p.ThreadID, p.Turn.ID, at)
+			case method == "turn/completed":
+				v.subOver(turnRef{p.ThreadID, p.Turn.ID}, at)
+			case method == "item/started" && p.Item.Type == "commandExecution":
+				v.subRan(p.ThreadID, p.TurnID, p.Item.ID, at)
+			}
+		}
 		if method == "turn/completed" && p.Turn.Error != nil {
 			v.spentTurn(false, failureCause(p.Turn.Error.Info), at)
 		}
@@ -488,6 +535,136 @@ func (v *view) overBut(turn string) {
 	}
 }
 
+// sub is what is kept of a sub-agent's thread, made when there is none yet.
+func (v *view) sub(thread string) *subThread {
+	if t := v.subOf(thread); t != nil {
+		return t
+	}
+	t := &subThread{thread: thread}
+	v.subs = append(v.subs, t)
+	return t
+}
+
+func (v *view) subOf(thread string) *subThread {
+	for _, t := range v.subs {
+		if t.thread == thread {
+			return t
+		}
+	}
+	return nil
+}
+
+func (v *view) subBegan(thread, turn string, at time.Time) {
+	if turn == "" {
+		return
+	}
+	if t := v.sub(thread); t.turn != turn {
+		t.turn, t.since = turn, at
+		t.commandsOf, t.commands, t.unnamed = turn, nil, false // each is named from here on
+	}
+}
+
+// subOver: a sub-agent's turn has ended.
+func (v *view) subOver(of turnRef, at time.Time) {
+	if of.turn == "" {
+		return
+	}
+	t := v.sub(of.thread)
+	t.over = of.turn
+	if t.turn != of.turn {
+		return
+	}
+	t.turn = ""
+	if _, n := v.subsAtWork(); n == 0 && v.Turn == "" {
+		v.Since = at // the session is at rest from here on
+	}
+}
+
+// subRan: a turn of a sub-agent has started a command, which says that it runs.
+func (v *view) subRan(thread, turn, item string, at time.Time) {
+	if turn == "" || item == "" {
+		return
+	}
+	t := v.sub(thread)
+	if t.turn == "" && t.over != turn {
+		t.turn, t.since = turn, at
+	}
+	if t.commandsOf != turn { // its start was not read
+		t.commandsOf, t.commands, t.unnamed = turn, nil, v.gaps > 0 || v.unlisted
+	}
+	if !slices.Contains(t.commands, item) {
+		t.commands = append(t.commands, item)
+	}
+}
+
+// subsAtWork says how many sub-agents have a turn running, and since when the first of
+// them does.
+func (v *view) subsAtWork() (since time.Time, n int) {
+	for _, t := range v.subs {
+		if t.turn == "" {
+			continue
+		}
+		if n == 0 || t.since.Before(since) {
+			since = t.since
+		}
+		n++
+	}
+	return since, n
+}
+
+// running are the turns that run: the session's own first, then its sub-agents'.
+func (v *view) running() (out []turnRef) {
+	if v.Turn != "" {
+		out = append(out, turnRef{v.Thread, v.Turn})
+	}
+	for _, t := range v.subs {
+		if t.turn != "" {
+			out = append(out, turnRef{t.thread, t.turn})
+		}
+	}
+	return out
+}
+
+// commandsOf are the command items a turn is known to have started. unnamed says that
+// there may be others, which cannot be named.
+func (v *view) commandsOf(of turnRef) (items []string, unnamed bool) {
+	if of.thread == v.Thread {
+		if v.CommandsOf != of.turn {
+			return nil, false
+		}
+		return slices.Clone(v.Commands), false
+	}
+	switch t := v.subOf(of.thread); {
+	case t == nil: // a gap took what was known of the thread
+		return nil, v.gaps > 0
+	case t.commandsOf == of.turn:
+		return slices.Clone(t.commands), t.unnamed
+	}
+	return nil, false // another turn of the thread has begun since
+}
+
+// listed is what the server said of the sub-agents' turns that run, asked when the view had
+// counted this many gaps. The journal is newer where it has spoken of a thread's turn.
+// complete says that the answer covers every sub-agent.
+func (v *view) listed(running []turnRef, complete bool, gaps int, at time.Time) {
+	if v.gaps != gaps || v.Exited {
+		return
+	}
+	for _, r := range running {
+		t := v.sub(r.thread)
+		if t.turn != "" || t.over == r.turn {
+			continue
+		}
+		t.turn, t.since = r.turn, at
+		if t.commandsOf != r.turn { // the journal has not said that it started
+			t.commandsOf, t.commands, t.unnamed = r.turn, nil, v.gaps > 0 || v.unlisted
+		}
+	}
+	if complete {
+		v.unlisted = false
+	}
+}
+
 // found is what the server said the thread does, after a gap. It counts only while no
 // newer record has said it.
 func (v *view) found(turn string, at time.Time) {
@@ -499,7 +676,8 @@ func (v *view) found(turn string, at time.Time) {
 // quiet: no turn runs and nothing is outstanding, so the frames up to here need not be
 // read again.
 func (v *view) quiet() bool {
-	return v.Turn == "" && !v.Blind && !v.Exited && v.ProbeCall == 0 && len(v.Asks) == 0 && len(v.patches) == 0 &&
+	_, subs := v.subsAtWork()
+	return v.Turn == "" && subs == 0 && !v.unlisted && !v.Blind && !v.Exited && v.ProbeCall == 0 && len(v.Asks) == 0 && len(v.patches) == 0 &&
 		!slices.ContainsFunc(v.sent, func(m *sent) bool { return !m.settled() })
 }
 
@@ -507,6 +685,7 @@ func (v *view) quiet() bool {
 func (v *view) atRest() *view {
 	c := *v
 	c.sent, c.patches, c.Commands, c.Calls, c.Asks = nil, nil, slices.Clone(v.Commands), slices.Clone(v.Calls), nil
+	c.subs, c.Tracked = nil, true
 	for _, a := range v.Asks {
 		kept := *a
 		c.Asks = append(c.Asks, &kept)
@@ -521,13 +700,15 @@ func (v *view) unauthorized() bool { return v.Last != nil && v.Last.Cause == cau
 
 // state is the session's, from the journal alone.
 func (v *view) state() fleet.SessionState {
-	since := func() *fleet.Timestamp {
-		if v.Since.IsZero() {
+	stamp := func(t time.Time) *fleet.Timestamp {
+		if t.IsZero() {
 			return nil
 		}
-		at := v.Since.UTC()
+		at := t.UTC()
 		return &at
 	}
+	since := func() *fleet.Timestamp { return stamp(v.Since) }
+	subSince, subs := v.subsAtWork()
 	switch {
 	case v.Blind:
 		return fleet.UnknownState(fleet.ConfidenceObserved, "a part of the session's journal is gone, and its server has not said yet what it does")
@@ -538,6 +719,10 @@ func (v *view) state() fleet.SessionState {
 			"If the turn does not go on, an interrupt ends it", since())
 	case v.Turn != "":
 		return fleet.ObservedState(fleet.StatusWorking, "a turn has started and has not ended", since())
+	case subs > 0:
+		return fleet.ObservedState(fleet.StatusWorking, "no turn of the session itself runs, and a sub-agent of it works"+v.mayHaveLost(), stamp(subSince))
+	case v.unlisted:
+		return fleet.UnknownState(fleet.ConfidenceObserved, "a part of the session's journal is gone, and its server has not said yet which of its sub-agents work")
 	}
 	st := fleet.ObservedState(fleet.StatusIdle, "the thread is loaded, its guard is proved, and no turn runs"+v.mayHaveLost(), since())
 	st.LastTurn = v.Last.report()

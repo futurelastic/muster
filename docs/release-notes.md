@@ -14,6 +14,13 @@ every entry sits under the release that actually carries it.
   **What to do:** nothing. The record needs the `record` grant, and a session that is open over this update has its
   record from its beginning, as far as its journal goes back.
 
+- **An interrupt of a `codex` session stops its sub-agents too** (muster #945, ADR 901 § 5). It ended only the
+  session's own turn: a sub-agent and its commands ran on, and the session read `idle` while one worked. Now every
+  turn of the session is stopped with its commands, and while only a sub-agent works the session reads `working`.
+  `interrupt` can now fail `unreachable` (retryable) when a sub-agent could not be confirmed stopped, and no longer
+  answers with a note that a sub-agent waits for an approval: its request ends with its turn. **What to do:** ask
+  again on that error. A client that answered a sub-agent's request after an interrupt has nothing left to answer.
+
 - **A permission request of an `acp` session can be answered** (muster #894, ADR 805 § 4). Where the agent asks
   before a call in permission mode `default`, the session reads `waiting_input` with a prompt of kind
   `tool-permission`: the call's title, kind and input, and the agent's own options in its order. The row now

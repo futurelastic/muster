@@ -147,6 +147,8 @@ type session struct {
 
 	// What starting the session again needs (resume.go).
 
+	// interrupting is set while an interrupt speaks to the server, which is not left then.
+	interrupting bool
 	// switching is held while a model or an effort is switched (switch.go).
 	switching sync.Mutex
 	// env is the caller's environment, in memory only: nil after a restart of the service.
@@ -185,6 +187,8 @@ func newSession(key string, rec record) *session {
 		changed: make(chan struct{}), followed: map[string]bool{}}
 	if rec.View != nil { // also one of an earlier keeper run: startRun says what of it goes on
 		s.view = *rec.View.atRest()
+		// A record that an earlier build saved says nothing of the sub-agents.
+		s.view.unlisted = !rec.View.Tracked
 	}
 	s.view.Thread = rec.ID
 	return s
@@ -997,6 +1001,9 @@ func (d *Driver) tend(s *session, l *link) (again time.Duration) {
 	if blind && !d.lookAgain(s, l) {
 		again = d.limits.retry
 	}
+	if !d.lookForSubs(s, l) {
+		again = d.limits.retry
+	}
 	if !d.lookForSignIn(s, l) {
 		again = d.limits.answer
 	}
@@ -1038,17 +1045,10 @@ func (d *Driver) lookAgain(s *session, l *link) bool {
 	switch got.Thread.Status.Type {
 	case "idle", "systemError":
 	case "active":
-		var turns struct {
-			Data []struct {
-				ID     string `json:"id"`
-				Status string `json:"status"`
-			} `json:"data"`
-		}
-		err := l.call(ctx, "thread/turns/list", map[string]any{"threadId": thread, "limit": 1, "sortDirection": "desc", "itemsView": "notLoaded"}, &turns)
-		if err != nil || len(turns.Data) == 0 || turns.Data[0].Status != "inProgress" {
+		var err error
+		if turn, err = runningTurn(ctx, l, thread); err != nil || turn == "" {
 			return false
 		}
-		turn = turns.Data[0].ID
 	default:
 		return false
 	}
@@ -1056,6 +1056,98 @@ func (d *Driver) lookAgain(s *session, l *link) bool {
 	defer s.mu.Unlock()
 	s.view.found(turn, d.now())
 	return true
+}
+
+// lookForSubs asks the server which sub-agents work, when the journal cannot say it. It
+// answers false when that is to be asked again.
+func (d *Driver) lookForSubs(s *session, l *link) bool {
+	s.mu.Lock()
+	unlisted, thread, gaps := s.view.unlisted, s.rec.ID, s.view.gaps
+	s.mu.Unlock()
+	if !unlisted {
+		return true
+	}
+	ctx, cancel := context.WithTimeout(d.ctx, d.limits.answer)
+	defer cancel()
+	running, complete, err := workingSubs(ctx, l, thread)
+	if err != nil {
+		return false
+	}
+	d.amend(s, func(v *view) { v.listed(running, complete, gaps, d.now()) })
+	return complete
+}
+
+// workingSubs asks the server which sub-agents of the thread, at any depth, have a turn
+// running. complete is false when one reads active with no turn in progress: its turn is
+// about to start, or has just ended.
+func workingSubs(ctx context.Context, l *link, thread string) (running []turnRef, complete bool, err error) {
+	params := map[string]any{"ancestorThreadId": thread}
+	var active []string
+	for {
+		var page struct {
+			Data []struct {
+				ID     string `json:"id"`
+				Status struct {
+					Type string `json:"type"`
+				} `json:"status"`
+			} `json:"data"`
+			Next *string `json:"nextCursor"`
+		}
+		if err := l.call(ctx, "thread/list", params, &page); err != nil {
+			return nil, false, err
+		}
+		for _, t := range page.Data {
+			if t.Status.Type == "active" && t.ID != thread {
+				active = append(active, t.ID)
+			}
+		}
+		if page.Next == nil || *page.Next == "" {
+			break
+		}
+		params["cursor"] = *page.Next
+	}
+	complete = true
+	for _, id := range active {
+		turn, err := runningTurn(ctx, l, id)
+		if err != nil {
+			return nil, false, err
+		}
+		if turn == "" {
+			complete = false
+			continue
+		}
+		running = append(running, turnRef{id, turn})
+	}
+	return running, complete, nil
+}
+
+// runningTurn is the id of the thread's turn in progress, "" for none.
+func runningTurn(ctx context.Context, l *link, thread string) (string, error) {
+	var turns struct {
+		Data []struct {
+			ID     string `json:"id"`
+			Status string `json:"status"`
+		} `json:"data"`
+	}
+	err := l.call(ctx, "thread/turns/list", map[string]any{"threadId": thread, "limit": 1, "sortDirection": "desc", "itemsView": "notLoaded"}, &turns)
+	if err != nil || len(turns.Data) == 0 || turns.Data[0].Status != "inProgress" {
+		return "", err
+	}
+	return turns.Data[0].ID, nil
+}
+
+// amend changes what the view says by something else than a frame of the journal, and says
+// the new state.
+func (d *Driver) amend(s *session, change func(*view)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	before := d.current(s)
+	change(&s.view)
+	if s.live && s.told && !s.gone && d.current(s).MateriallyDiffers(before) {
+		d.announceNow(s)
+	}
+	close(s.changed)
+	s.changed = make(chan struct{})
 }
 
 // saveAtRest saves the view once a turn has ended and nothing is outstanding, so that a

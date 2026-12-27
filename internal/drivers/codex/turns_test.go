@@ -572,6 +572,149 @@ func TestInterrupt_EndsItsCommandAndNoOther(t *testing.T) {
 	a.sent("good morning", fleet.OutcomeSubmitted)
 }
 
+// ---- interrupt, and sub-agents --------------------------------------------------
+
+// sleeper is a command that writes its process id to the file and stays. What the
+// stand-in adds after it is a comment.
+func sleeper(file string) string { return "echo $$ >> " + file + "; exec sleep 1000 #" }
+
+// running waits for so many process ids in the file.
+func (a *aTurn) running(file string, n int) (pids []int) {
+	a.t.Helper()
+	eventually(a.t, file+" runs", func() bool {
+		raw, _ := os.ReadFile(filepath.Join(a.cwd, file))
+		pids = nil
+		for _, line := range strings.Fields(string(raw)) {
+			if pid, err := strconv.Atoi(line); err == nil {
+				pids = append(pids, pid)
+			}
+		}
+		return len(pids) == n
+	})
+	return pids
+}
+
+// gone checks that none of them runs.
+func (a *aTurn) gone(pids []int) {
+	a.t.Helper()
+	eventually(a.t, "the commands are gone", func() bool {
+		return !slices.ContainsFunc(pids, func(pid int) bool { return syscall.Kill(pid, 0) == nil })
+	})
+}
+
+// stopsIt interrupts and finds the session at rest, and usable.
+func (a *aTurn) stopsIt() {
+	a.t.Helper()
+	if ack := a.interrupt(); ack.Note != "" {
+		a.t.Errorf("the interrupt says %q", ack.Note)
+	}
+	a.reads(fleet.StatusIdle)
+	a.sent("good morning", fleet.OutcomeSubmitted)
+}
+
+// An interrupt stops the turns of the sub-agents and ends their commands, whether the
+// session's own turn runs or is over. A command that an earlier turn of the session's own
+// thread left running goes on.
+func TestInterrupt_StopsASubAgent(t *testing.T) {
+	for name, message := range map[string]string{"beside the session's own turn": "spawnheld ", "after it": "spawn "} {
+		t.Run(name, func(t *testing.T) {
+			a := turnRig(t)
+			a.sent("leave "+sleeper("first"), fleet.OutcomeSubmitted)
+			a.reads(fleet.StatusIdle)
+			first := a.running("first", 1)
+			a.sent(message+sleeper("sub"), fleet.OutcomeSubmitted)
+			sub := a.running("sub", 1)
+			if name == "after it" {
+				eventually(t, "only the sub-agent works", func() bool {
+					st := a.now()
+					return st.Status == fleet.StatusWorking && strings.Contains(st.Evidence, "sub-agent")
+				})
+			}
+			a.stopsIt()
+			a.gone(sub)
+			if syscall.Kill(first[0], 0) != nil {
+				t.Error("a command that an earlier turn of the session left running was ended too")
+			}
+		})
+	}
+}
+
+func TestInterrupt_ASubAgentOfASubAgent(t *testing.T) {
+	a := turnRig(t)
+	a.sent("spawnnested "+sleeper("both"), fleet.OutcomeSubmitted)
+	pids := a.running("both", 2)
+	a.stopsIt()
+	a.gone(pids)
+}
+
+// One that starts while the others are asked to stop is stopped too.
+func TestInterrupt_ASubAgentThatStartsMeanwhile(t *testing.T) {
+	a := turnRig(t)
+	a.sent("spawn "+sleeper("sub"), fleet.OutcomeSubmitted)
+	sub := a.running("sub", 1)
+	a.file(meanwhileFile, true, sleeper("late"))
+	a.stopsIt()
+	a.gone(append(sub, a.running("late", 1)...))
+}
+
+// A sub-agent that is not confirmed stopped makes the interrupt fail: it does not read as
+// done. What could be stopped is stopped, and asking again finishes it.
+func TestInterrupt_ASubAgentThatCannotBeStopped(t *testing.T) {
+	a := turnRig(t)
+	a.sent("spawnheld "+sleeper("sub"), fleet.OutcomeSubmitted)
+	sub := a.running("sub", 1)
+	a.file(stubbornFile, true)
+	_, err := a.d.Interrupt(a.t.Context(), fleet.Request{}, a.s.SessionRef)
+	var failed *fleet.Error
+	if !errors.As(err, &failed) || failed.Kind != fleet.ErrorUnreachable || !failed.Retryable ||
+		!strings.Contains(failed.Message, "the session's own turn was stopped") || !strings.Contains(failed.Message, "1 sub-agent") {
+		t.Fatalf("the interrupt answered %v", err)
+	}
+	if st := a.now(); st.Status != fleet.StatusWorking {
+		t.Errorf("the session is %+v", st)
+	}
+	if got := a.lastTurn(); got != "interrupted" {
+		t.Errorf("the session's own turn ended %s", got)
+	}
+	a.file(stubbornFile, false)
+	a.stopsIt()
+	a.gone(sub)
+}
+
+// While only a sub-agent works, a message starts a turn of the session's own.
+func TestSend_WhileOnlyASubAgentWorks(t *testing.T) {
+	a := turnRig(t)
+	a.sent("spawn "+sleeper("sub"), fleet.OutcomeSubmitted)
+	a.running("sub", 1)
+	eventually(t, "the session's own turn is over", func() bool { return a.lastTurn() == "completed" })
+	a.sent("good morning", fleet.OutcomeSubmitted)
+	if got := a.calls("good morning"); !slices.Equal(got, []string{"turn/start"}) {
+		t.Errorf("it was written as %v", got)
+	}
+	a.interrupt()
+}
+
+// After a gap the server says that a sub-agent works, and an interrupt ends its command
+// although the record that named it is gone.
+func TestRestart_ASubAgentWorksAfterAGap(t *testing.T) {
+	a := turnRig(t)
+	a.sent("spawn "+sleeper("sub"), fleet.OutcomeSubmitted)
+	sub := a.running("sub", 1)
+	eventually(t, "the session's own turn is over", func() bool { return a.lastTurn() == "completed" })
+	a.down()
+	a.trim()
+	a.up()
+	eventually(t, "it says that a sub-agent works", func() bool {
+		st := a.now()
+		if st.Status == fleet.StatusIdle {
+			t.Fatalf("it reads idle: %+v", st)
+		}
+		return st.Status == fleet.StatusWorking && strings.Contains(st.Evidence, "sub-agent")
+	})
+	a.stopsIt()
+	a.gone(sub)
+}
+
 // ---- a restart of the service ---------------------------------------------------
 
 func TestRestart_ARunningTurnFinishes(t *testing.T) {
