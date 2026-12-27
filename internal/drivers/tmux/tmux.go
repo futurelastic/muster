@@ -447,10 +447,10 @@ type Driver struct {
 	// waiting message reaches it (muster #749, WithNextTurnHook). Empty
 	// refuses such a message.
 	nextTurnExe string
-	// promptUsed is the hook events that filled in a prompt, by run, so that
+	// promptMatched is the hook events that matched a prompt, by run, so that
 	// each is removed once its dialog is gone (muster #663, promptfacts.go).
-	promptMu   sync.Mutex
-	promptUsed map[string][]string
+	promptMu      sync.Mutex
+	promptMatched map[string][]string
 	// recIndex is the append-only offset index of each conversation's record
 	// (muster #651); recIndexSwept is the last sweep of its directory, under
 	// sandboxMu. Nil when there is no state directory to keep an index in.

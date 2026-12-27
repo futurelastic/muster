@@ -2757,8 +2757,9 @@ exist: the transcript does not carry the question until it is answered.
   `questionLines`, `options`, their descriptions), a `Bash` permission (the
   command as written, whole even where the dialog cuts it off), and a new file
   whose dialog is cut off (the whole file). Every other dialog is read from the
-  screen. So is a sandboxed session's, a session this service did not start, and
-  any dialog the report does not match. Absent means the screen.
+  screen. So is a sandboxed session's, a session this service did not start, any
+  dialog the report does not match, and a dialog that two waiting requests fit
+  with different words. Absent means the screen.
 
 **Multi-select questions** report `prompt.multiSelect: true`; their leading
 options are checkboxes, painted `[ ] Label` / `[✔] Label`. Answer them with a set

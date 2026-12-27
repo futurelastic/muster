@@ -235,6 +235,56 @@ func TestPromptFacts_AReadTakesAMatchingEventAndNeverAnAnsweredOne(t *testing.T)
 	}
 }
 
+// cutPermissionDialog is a permission dialog taller than the screen: its title
+// and the start of its command are above the capture, rows are the command's
+// end.
+func cutPermissionDialog(rows ...string) string {
+	out := make([]string, 60)
+	for _, row := range rows {
+		out = append(out, "   "+row)
+	}
+	return strings.Join(append(out,
+		"",
+		strings.Repeat("╌", 60),
+		" This command requires approval",
+		"",
+		" Do you want to proceed?",
+		" ❯ 1. Yes",
+		"   2. No",
+		"",
+		" Esc to cancel · Tab to amend",
+	), "\n")
+}
+
+// Two requests waiting whose commands end alike: the dialog on screen shows
+// neither's start, so neither is reported, and both are over once it is.
+func TestPromptFacts_ACutDialogTwoRequestsFitIsReadFromTheScreen(t *testing.T) {
+	const one, two = "echo the first line both of them end with", "echo and the second"
+	r, ref, pane, dir := promptedSession(t, "unused")
+	r.f.setCapture(pane, cutPermissionDialog(one, two))
+	screenState, screenList := readPrompts(t, r, ref)
+	if screenState == nil || screenList == nil || !screenState.QuestionPartial {
+		t.Fatalf("setup: state %+v list %+v", screenState, screenList)
+	}
+
+	requestEvent(t, dir, "cp safe /a\n"+one+"\n"+two)
+	if p, _ := readPrompts(t, r, ref); p == nil || p.ContentSource != fleet.PromptContentHook || p.QuestionPartial {
+		t.Fatalf("setup: one request fits and is not reported: %+v", p)
+	}
+
+	requestEvent(t, dir, "rm -rf /b\n"+one+"\n"+two)
+	state, list := readPrompts(t, r, ref)
+	if !reflect.DeepEqual(state, screenState) || !reflect.DeepEqual(list, screenList) {
+		t.Fatalf("two requests fit and the read is not the screen's: %+v", state)
+	}
+
+	r.f.setCapture(pane, idleFixtureFor("gamma"))
+	readPrompts(t, r, ref)
+	if n := openEvents(t, dir); n != 0 {
+		t.Errorf("%d events open after the composer came back, want none", n)
+	}
+}
+
 // A screen that was not understood is not an answered dialog.
 func TestPromptFacts_AnUnreadScreenRetiresNothing(t *testing.T) {
 	const command = "touch probe-file"

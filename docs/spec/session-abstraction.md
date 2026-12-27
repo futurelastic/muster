@@ -1608,7 +1608,9 @@ the screen cut them off, and with the line breaks the agent wrote. It never
 raises a prompt, and never changes `kind`, `selected`, `nonce`, or the number and
 order of `options`, so a `Response` means the same with it and without it. A
 report that the screen does not show MUST NOT be used, and one whose dialog has
-been answered or dismissed MUST NOT be used again.
+been answered or dismissed MUST NOT be used again. Where the dialog on screen
+fits more than one open report and they would not fill the prompt in the same
+way, a driver MUST NOT use any of them.
 
 `sign-in-required` is the screen a new session stops on, before its first turn,
 when the credential it was started with is refused. It is not a question for a

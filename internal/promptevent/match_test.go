@@ -27,7 +27,7 @@ func event(t *testing.T, tool string, input any) Event {
 func apply(t *testing.T, p *fleet.SessionPrompt, events ...Event) (*fleet.SessionPrompt, bool) {
 	t.Helper()
 	before, _ := json.Marshal(p)
-	out, from, ok := Apply(p, events)
+	out, matched, ok := Apply(p, events)
 	if after, _ := json.Marshal(p); string(after) != string(before) {
 		t.Fatalf("Apply changed the screen's prompt: %s -> %s", before, after)
 	}
@@ -37,7 +37,7 @@ func apply(t *testing.T, p *fleet.SessionPrompt, events ...Event) (*fleet.Sessio
 		}
 		return out, false
 	}
-	if out.ContentSource != fleet.PromptContentHook || out.ContentAt == nil || !out.ContentAt.Equal(from.At) {
+	if out.ContentSource != fleet.PromptContentHook || out.ContentAt == nil || !out.ContentAt.Equal(matched[0].At) {
 		t.Errorf("provenance = %q %v", out.ContentSource, out.ContentAt)
 	}
 	if out.Nonce != p.Nonce || out.Selected != p.Selected || out.Kind != p.Kind || out.FreeText != p.FreeText ||
@@ -266,6 +266,64 @@ func TestTheNewestMatchingEventIsTaken(t *testing.T) {
 	out, ok := apply(t, screen, event(t, "Bash", map[string]any{"command": "pwd"}), newer, older)
 	if !ok || !out.ContentAt.Equal(asked) {
 		t.Fatalf("%v %v", ok, out.ContentAt)
+	}
+}
+
+// Two open requests can both fit what is on screen. The screen cannot say which
+// of them it is asking about, so where they would not say the same words its own
+// read stands, whichever of them came last.
+func TestEventsThatFitTheDialogAndDisagreeChangeNothing(t *testing.T) {
+	const end = "echo the first line both of them end with\necho and the second"
+	cutCommand := bashDialog(true, "echo the first line both of them end with", "echo and the second", "Do you want to proceed?")
+	cutFile := writeDialog("2 second", "3 third", "Do you want to create notes.txt?")
+	write := func(path string) Event {
+		return event(t, "Write", map[string]any{"file_path": path, "content": "first\nsecond\nthird\n"})
+	}
+	long := "echo " + strings.Repeat("a", maxQuestion) + "\n" + end
+	question := &fleet.SessionPrompt{Question: "Which way?", Options: []string{"Alpha", "Beta"}}
+	described := func(about string) Event {
+		return event(t, "AskUserQuestion", askInput(map[string]any{"question": "Which way?",
+			"options": []map[string]any{{"label": "Alpha", "description": about}, {"label": "Beta"}}}))
+	}
+	for name, c := range map[string]struct {
+		screen       *fleet.SessionPrompt
+		older, newer Event
+	}{
+		"two commands with one end": {cutCommand, bash(t, "cp safe /a\n"+end), bash(t, "rm -rf /b\n"+end)},
+		"two files with one end":    {cutFile, write("/a/notes.txt"), write("/b/notes.txt")},
+		// Too long to report is not the same as not on screen.
+		"one too long to report": {cutCommand, bash(t, "cp safe /a\n"+end), bash(t, long)},
+		// A space lost where a row ends reads like none.
+		"two commands a row cannot tell apart": {
+			bashDialog(false, "Bash command", "echo aaaa", "bbbb", "Do you want to proceed?"),
+			bash(t, "echo aaaa bbbb"), bash(t, "echo aaaabbbb")},
+		"two descriptions of one question": {question, described("keeps the data"), described("deletes the data")},
+	} {
+		for order, events := range map[string][]Event{"newer first": {c.newer, c.older}, "older first": {c.older, c.newer}} {
+			if out, ok := apply(t, c.screen, events...); ok {
+				t.Errorf("%s, %s: matched: %q %+v", name, order, out.QuestionLines, out.OptionDetails)
+			}
+		}
+	}
+}
+
+func TestEventsThatFitTheDialogAndAgreeFillItIn(t *testing.T) {
+	const command = "cp safe /a\necho the first line both of them end with\necho and the second"
+	cut := bashDialog(true, "echo the first line both of them end with", "echo and the second", "Do you want to proceed?")
+	out, ok := apply(t, cut, bash(t, command), bash(t, command))
+	if !ok || out.QuestionPartial || out.QuestionLines[2] != "cp safe /a" {
+		t.Fatalf("%v %+v", ok, out)
+	}
+}
+
+// One call's questions can end alike too, and a cut dialog has lost the tab bar
+// that says which of them is on screen.
+func TestQuestionsOfOneCallThatFitAndDisagreeChangeNothing(t *testing.T) {
+	cut := &fleet.SessionPrompt{Question: "Go on?", QuestionPartial: true, Options: []string{"Yes", "No"}}
+	e := event(t, "AskUserQuestion", askInput(
+		ask("Delete the old copy.\nGo on?", false, "Yes", "No"), ask("Keep the old copy.\nGo on?", false, "Yes", "No")))
+	if out, ok := apply(t, cut, e); ok {
+		t.Errorf("matched: %q", out.QuestionLines)
 	}
 }
 

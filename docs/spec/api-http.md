@@ -4938,7 +4938,10 @@ was read from the screen alone, which is every peer and runtime that predates it
 Nothing that decides an answer moves: the screen still says that a dialog is
 open, which row is highlighted and what its `nonce` is, so a `respond` needs no
 change. Two reads of one dialog may differ in this: the report arrives beside the
-dialog, not before it, so the first look can be the screen's.
+dialog, not before it, so the first look can be the screen's. They may differ the
+other way too: once a second request that fits the same dialog is reported, and
+the two would not say the same words, the prompt is read from the screen again,
+with `questionPartial` where it had it.
 
 A question whose options carry a preview is drawn with the option list and a
 box side by side, and `state.prompt` reads the LIST only (muster issue

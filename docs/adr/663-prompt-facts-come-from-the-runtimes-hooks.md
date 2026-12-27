@@ -36,9 +36,15 @@ source that may only add to what the screen shows.
   - `Bash`: the command read as whole rows of the dialog; where the dialog is cut, its end. White space
     may be lost only where a row ends, so a command that differs by a space does not stand in;
   - `Write`, cut off only: every numbered row on screen is that line of the file, to the last line.
+- **Where several open events fit the dialog and would not say the same words, none is used.** Two sub-agents
+  can wait at once, and a refused request leaves its event behind. A cut dialog shows only an end that two
+  commands or two files can share; two commands can differ in a space lost where a row ends; two questions can
+  differ only in what their options describe. The screen cannot say which is asked, so its read stands,
+  `questionPartial` included. Words too long to report still count as differing. Where they all say the
+  same, the newest is taken. The same holds for two questions of one `AskUserQuestion` call.
 - **The screen keeps** that a dialog is open, its kind, highlight, nonce, and the number of options.
-- **Retiring.** The hooks drop events. Because Escape runs none, the driver also removes an event it used
-  once the session is read with its composer back.
+- **Retiring.** The hooks drop events. Because Escape runs none, the driver also removes every event that
+  matched a dialog, used or not, once the session is read with its composer back.
 - **A sandboxed session gets no prompt hooks.** A tool call inside the box runs with the same write grants
   as a hook started there, so it could forge an event and change what a person reads before approving.
   Its prompts are read from the screen.
@@ -54,6 +60,8 @@ source that may only add to what the screen shows.
   These keep the screen's read.
 - **`PreToolUse`**, which has a call id: it runs for every call and holds up the dialog.
 - **Loosening the match to ignore all white space:** it lets one command stand for another.
+- **Taking the newest of several events that fit:** the older one can be the one on screen, so a person would
+  approve from another request's words, marked as whole.
 - **Hooks in a sandbox with a signed event:** the key would be readable by what it is meant to shut out.
 
 ## Consequences
@@ -64,4 +72,7 @@ source that may only add to what the screen shows.
 - Anything running as the same user outside a sandbox can write the events directory, as it can already
   write the settings and the runtime's own files. The match against the screen bounds what a forged event
   could change to what the screen does not show: the rows cut off, a line break, a description.
+- Only events that are held can be compared. A dialog whose own event is not there (not landed yet, or an input
+  over 256 KiB, which is not kept) can still be filled in from one other open request that fits what shows.
+  The event has no id of the call, so nothing on screen rules this out. Not seen on the real runtime.
 - A session started before this has no hooks and reads as before until it is restarted.

@@ -33,8 +33,8 @@ import (
 // promptHookArg is the subcommand of the service's binary the hooks run.
 const promptHookArg = "prompt-hook"
 
-// maxUsedPrompts bounds how many runs this driver remembers a matched event of.
-const maxUsedPrompts = 1024
+// maxMatchedPrompts bounds how many runs this driver remembers a matched event of.
+const maxMatchedPrompts = 1024
 
 // promptClearEvents are the hooks that drop an event once it is over. The one
 // that keeps it is PermissionRequest.
@@ -62,8 +62,9 @@ func promptHooks(exe, dir string) []sessionHook {
 // events. It only ever adds to what the screen showed, and leaves st as it is
 // when nothing matches. It may run the multiplexer, so d.mu must not be held.
 //
-// An event it used is removed once the session is read with its composer back:
-// that dialog is over, whether or not a hook said so (Escape says nothing).
+// An event that matched is removed once the session is read with its composer
+// back: that dialog is over, whether or not a hook said so (Escape says
+// nothing). Also when nothing was taken from it because another one matched too.
 func (d *Driver) foldPromptFacts(ctx context.Context, rows []paneRow, r paneRow, st *fleet.SessionState) {
 	root := d.nextTurnRoot()
 	if root == "" || r.dead {
@@ -85,31 +86,35 @@ func (d *Driver) foldPromptFacts(ctx context.Context, rows []paneRow, r paneRow,
 			log.Printf("tmux: a prompt is read from the screen alone: its events could not be listed: %s (#663)",
 				logtext.Text(err.Error(), logErrorMax))
 		}
-		filled, from, ok := promptevent.Apply(st.Prompt, events)
-		if !ok {
+		filled, matched, ok := promptevent.Apply(st.Prompt, events)
+		if len(matched) == 0 {
 			continue
 		}
-		st.Prompt = filled
-		d.notePromptUsed(key, filepath.Join(spool.Dir, from.File))
+		for _, e := range matched {
+			d.notePromptMatched(key, filepath.Join(spool.Dir, e.File))
+		}
+		if ok {
+			st.Prompt = filled
+		}
 		return
 	}
 }
 
-func (d *Driver) notePromptUsed(key, path string) {
+func (d *Driver) notePromptMatched(key, path string) {
 	d.promptMu.Lock()
 	defer d.promptMu.Unlock()
-	if d.promptUsed == nil || len(d.promptUsed) >= maxUsedPrompts {
-		d.promptUsed = map[string][]string{}
+	if d.promptMatched == nil || len(d.promptMatched) >= maxMatchedPrompts {
+		d.promptMatched = map[string][]string{}
 	}
-	if !slices.Contains(d.promptUsed[key], path) {
-		d.promptUsed[key] = append(d.promptUsed[key], path)
+	if !slices.Contains(d.promptMatched[key], path) {
+		d.promptMatched[key] = append(d.promptMatched[key], path)
 	}
 }
 
 func (d *Driver) retirePrompts(key string) {
 	d.promptMu.Lock()
-	paths := d.promptUsed[key]
-	delete(d.promptUsed, key)
+	paths := d.promptMatched[key]
+	delete(d.promptMatched, key)
 	d.promptMu.Unlock()
 	for _, p := range paths {
 		_ = os.Remove(p)

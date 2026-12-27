@@ -7,10 +7,15 @@ package promptevent
 // screen contradicts. No match changes nothing. The nonce, the highlight and
 // the number and order of the options are the screen's, so an answer lands
 // where it did before.
+//
+// Several requests can be open at once, and what is on screen can fit more than
+// one: two commands that end alike, seen cut off. Where those that fit would not
+// say the same words, none is used.
 
 import (
 	"encoding/json"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
@@ -36,30 +41,52 @@ const (
 	minTail = 32
 )
 
-// Apply is p filled in from the newest of events that matches it, and that
-// event. ok is false when none does. p itself is not changed.
-func Apply(p *fleet.SessionPrompt, events []Event) (filled *fleet.SessionPrompt, from Event, ok bool) {
+// Apply is p filled in from the events that match it, and matched is those
+// events, newest first. ok is false when none matches, and when those that do
+// would fill p in differently: nothing on screen says which of them it is, so
+// the screen's read stands. p itself is not changed.
+func Apply(p *fleet.SessionPrompt, events []Event) (filled *fleet.SessionPrompt, matched []Event, ok bool) {
 	if p == nil {
-		return nil, Event{}, false
+		return nil, nil, false
 	}
+	agree := true
 	for _, e := range events {
-		var out *fleet.SessionPrompt
+		var fits []*fleet.SessionPrompt
 		switch e.Tool {
 		case toolAskUserQuestion:
-			out = askUserQuestion(p, e.Input)
+			fits = askUserQuestion(p, e.Input)
 		case toolBash:
-			out = bashPermission(p, e.Input)
+			fits = some(bashPermission(p, e.Input))
 		case toolWrite:
-			out = writePermission(p, e.Input)
+			fits = some(writePermission(p, e.Input))
 		}
-		if out == nil {
+		if len(fits) == 0 {
 			continue
 		}
-		at := e.At
-		out.ContentSource, out.ContentAt = fleet.PromptContentHook, &at
-		return out, e, true
+		matched = append(matched, e)
+		for _, out := range fits {
+			if filled == nil {
+				filled = out
+			}
+			agree = agree && reflect.DeepEqual(filled, out)
+		}
 	}
-	return p, Event{}, false
+	// The length is looked at last: a match too long to report is still a rival
+	// of a shorter one.
+	if filled == nil || !agree || len(filled.Question) > maxQuestion {
+		return p, matched, false
+	}
+	at := matched[0].At
+	filled.ContentSource, filled.ContentAt = fleet.PromptContentHook, &at
+	return filled, matched, true
+}
+
+// some is out as a list, empty when out is nil.
+func some(out *fleet.SessionPrompt) []*fleet.SessionPrompt {
+	if out == nil {
+		return nil
+	}
+	return []*fleet.SessionPrompt{out}
 }
 
 // clean drops control characters: an event's text is the agent's own and was
@@ -122,9 +149,9 @@ func checkbox(option string, multi bool) (box, label string) {
 	return "", option
 }
 
-// askUserQuestion fills in the one question of the call that is on screen: the
-// tab's, or the one whose text and option labels the screen shows.
-func askUserQuestion(p *fleet.SessionPrompt, input json.RawMessage) *fleet.SessionPrompt {
+// askUserQuestion fills in the question of the call that is on screen: the
+// tab's, or each one whose text and option labels the screen shows.
+func askUserQuestion(p *fleet.SessionPrompt, input json.RawMessage) []*fleet.SessionPrompt {
 	var in struct {
 		Questions []question `json:"questions"`
 	}
@@ -141,12 +168,11 @@ func askUserQuestion(p *fleet.SessionPrompt, input json.RawMessage) *fleet.Sessi
 	case p.Tabs != nil:
 		return nil // the review screen: no question is on it
 	}
+	var fits []*fleet.SessionPrompt
 	for _, q := range candidates {
-		if out := fillQuestion(p, q); out != nil {
-			return out
-		}
+		fits = append(fits, some(fillQuestion(p, q))...)
 	}
-	return nil
+	return fits
 }
 
 func fillQuestion(p *fleet.SessionPrompt, q question) *fleet.SessionPrompt {
@@ -168,10 +194,6 @@ func fillQuestion(p *fleet.SessionPrompt, q question) *fleet.SessionPrompt {
 		options[i] = box + oneLine(o.Label)
 	}
 	rows := lines(q.Question)
-	joined := strings.Join(rows, " ")
-	if len(joined) > maxQuestion {
-		return nil
-	}
 
 	details := make([]fleet.PromptOptionDetail, len(options))
 	drawn := false
@@ -195,19 +217,15 @@ func fillQuestion(p *fleet.SessionPrompt, q question) *fleet.SessionPrompt {
 	}
 
 	out := *p
-	out.Question, out.QuestionLines, out.QuestionPartial = joined, rows, false
+	out.Question, out.QuestionLines, out.QuestionPartial = strings.Join(rows, " "), rows, false
 	out.Options, out.OptionDetails = options, details
 	return &out
 }
 
 // withQuestion is p asking rows.
 func withQuestion(p *fleet.SessionPrompt, rows []string, partial bool) *fleet.SessionPrompt {
-	joined := strings.Join(rows, " ")
-	if len(joined) > maxQuestion {
-		return nil
-	}
 	out := *p
-	out.Question, out.QuestionLines, out.QuestionPartial = joined, rows, partial
+	out.Question, out.QuestionLines, out.QuestionPartial = strings.Join(rows, " "), rows, partial
 	return &out
 }
 
