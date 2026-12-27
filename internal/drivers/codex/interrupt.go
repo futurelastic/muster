@@ -39,8 +39,11 @@ func (d *Driver) Interrupt(ctx context.Context, _ fleet.Request, ref fleet.Sessi
 		return slices.Clone(s.view.Commands)
 	}
 	s.mu.Lock()
-	turn, thread := s.view.Turn, s.rec.ID
+	turn, thread, asking := s.view.Turn, s.rec.ID, s.view.asking() != nil
 	s.mu.Unlock()
+	if turn == "" && asking {
+		return fleet.Ack{Accepted: true, Note: "no turn of the session itself runs; " + subAgentAsks}, nil
+	}
 	if turn == "" {
 		return fleet.Ack{Accepted: true, Note: "no turn runs"}, nil
 	}
@@ -62,8 +65,17 @@ func (d *Driver) Interrupt(ctx context.Context, _ fleet.Request, ref fleet.Sessi
 			its = append(its, c)
 		}
 	}
-	return fleet.Ack{Accepted: true, Note: d.endCommands(l, thread, its)}, nil
+	note := d.endCommands(l, thread, its)
+	s.mu.Lock()
+	if a := s.view.asking(); note == "" && a != nil && a.Thread != thread {
+		note = "the turn was stopped; " + subAgentAsks
+	}
+	s.mu.Unlock()
+	return fleet.Ack{Accepted: true, Note: note}, nil
 }
+
+// subAgentAsks: an interrupt is of the session's own turn, so this one stays.
+const subAgentAsks = "a sub-agent of it waits for the answer to an approval request, which can be refused or cancelled"
 
 // endCommands ends the running commands among the given items, and says of what it could
 // not confirm. It never sends …/clean, which would end every other one too.

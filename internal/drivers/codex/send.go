@@ -157,6 +157,11 @@ func (d *Driver) ready(s *session) (*link, error) {
 // put writes one message. settled means the receipt is the answer; otherwise the
 // journal has it. The caller holds the session.
 func (d *Driver) put(s *session, l *link, id, text string) (receipt fleet.DeliveryReceipt, settled bool, err error) {
+	if s.waitsForAPerson() {
+		// The server would take it and show it to the model only after the answer, and an
+		// interrupt in between would lose it.
+		return refusal("the session waits for the answer to an approval request, and nothing was written").Clearing(), true, nil
+	}
 	if d.signInLost(s, l) {
 		return receipt, true, d.signInRefusal(d.ref(s))
 	}
@@ -171,6 +176,12 @@ func (d *Driver) put(s *session, l *link, id, text string) (receipt fleet.Delive
 		return refusal("the running turn takes no message (it compacts or reviews the conversation), and nothing was written").Clearing(), true, nil
 	}
 	return receipt, false, nil
+}
+
+func (s *session) waitsForAPerson() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.view.asking() != nil
 }
 
 func (d *Driver) signInRefusal(ref fleet.SessionRef) error {
@@ -301,7 +312,7 @@ func (d *Driver) judge(s *session) (rewrite bool, again time.Duration) {
 		switch {
 		case m.settled():
 		case m.again():
-			rewrite = rewrite || m.waitFor != s.view.lastID()
+			rewrite = rewrite || (m.waitFor != s.view.lastID() && s.view.asking() == nil)
 		case m.lost():
 			d.giveUp(m, "a second try was lost too, or the journal does not show that the first was")
 		case m.answered:
@@ -336,7 +347,8 @@ func (d *Driver) rewriteLost(s *session, l *link) {
 				break
 			}
 		}
-		stop := next == nil || s.link != l || s.gone
+		// While a person is asked nothing is written; the answer wakes the watcher.
+		stop := next == nil || s.link != l || s.gone || s.view.asking() != nil
 		var id, text string
 		if !stop {
 			id, text = next.id, next.text

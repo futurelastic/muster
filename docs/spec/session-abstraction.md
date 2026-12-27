@@ -1739,7 +1739,7 @@ option is highlighted, so there is no default to accept. The keys that answer
 them are the card's, not the options' positions: `choice` 3 is delivered as the
 key `0`. `respond` refuses `cancel` (Escape on an empty composer dismisses the card
 and is sometimes followed by a question about turning drafts off), a missing
-`choice`, `choices` and `text`, and — for this kind alone — a missing `nonce`,
+`choice`, `choices` and `text`, and — as for a choice on a Codex approval (§4.6) — a missing `nonce`,
 because the options are identical on every draft and only the nonce ties an
 answer to this one. The key goes once, alone, and the receipt reads what came of
 it. Choosing `send` does not send: the runtime asks to confirm first, in a state
@@ -1854,7 +1854,8 @@ needs a way to say so other than picking one anyway.
 caller reads a prompt, shows it to a human, and answers seconds or minutes
 later; by then the session may be showing a *different* question in the same
 place, and an answer submitted by index alone would be applied to it
-silently. Quoting the nonce back turns that into a refusal. It is optional
+silently. Quoting the nonce back turns that into a refusal. Where the options are
+the same on every prompt it is required (§2.7, §4.6). Elsewhere it is optional
 only for a human answering something they are looking at right now; an
 automated caller that omits it is choosing to answer whatever happens to be
 on screen, and a driver that answers unchecked must say so in the receipt.
@@ -3603,7 +3604,7 @@ agent's own `initialize` answer can only lower that:
 `readsTurns`, `readsRecord`, `reportsConversation`, `respond` and `sandbox` are what a later build
 adds (muster #894, #895, #896): this one declares none of them.
 
-### 4.6 The Codex runtime (create, turns, resume and close built)
+### 4.6 The Codex runtime (create, turns, approvals, resume and close built)
 
 **A session can be created, written to, interrupted and closed** (muster #902, #903, on Linux and macOS). After a
 restart of the service a session whose server still runs goes on, and so does its turn. **One whose
@@ -3612,10 +3613,23 @@ not: the turn that was cut reads `interrupted` and is not sent again. While it h
 not proved yet, it reads `unknown` with the reason and a send is refused `session-not-ready`; it is tried
 again by itself, later each time. It reads `dead` only when it can never go on: its conversation or its
 context is gone. A session created with `env` waits for a revive after a restart of the service
-(§2.1). **Nobody is asked for an approval
-yet** (muster #904): `respond` is `unsupported`, and the driver declines each request itself at once, so
-in permission mode `default`, also what a create without a mode gets, no command and no file change is
-allowed. The driver declares what this build does and nothing of the list below that is still to come. Where the package, the guard or the sandbox
+(§2.1).
+
+**In permission mode `default`, also what a create without a mode gets, a person is asked** (muster #904)
+before a command, a file change and the call of a tool server; only the service's own messaging tool needs
+no answer. The session reads `waiting_input` with a prompt of kind `tool-permission`, and
+the options are `Allow` and `Refuse`, in that order. Nothing is highlighted, so `respond` needs a `choice` or `cancel`.
+**A `choice` needs the `nonce`**, which covers the whole text: the options are the same on every request. An answer to
+another request or another text than the one shown now is refused and nothing is sent. **What is not shown in full
+cannot be allowed**: the only option is then `Refuse`, and the question says why. So read the options, and do not
+take choice 1 for an allow. `cancel` needs no nonce; it refuses, and ends the turn if a command or a file
+change was asked about. Several requests are shown one at a
+time, the oldest first, also a sub-agent's, and one stays open over a restart of the service. It ends with
+its server: a session that comes back asks nothing until its agent does. A send
+meanwhile is `deferred`, and an interrupt withdraws what the turn asked. Whatever would allow more than the
+one call shown is refused at once by the driver, and so is a question of the agent to its user.
+
+The driver declares what this build does and nothing of the list below that is still to come. Where the package, the guard or the sandbox
 is missing the runtime's row reads `unavailable` with that reason, and so it does on a macOS that cannot
 show the end of a session (#906).
 The decision is ADR 901 (muster #901); this section says what the runtime is and what it may

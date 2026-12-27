@@ -2579,7 +2579,10 @@ whatever is currently highlighted. Returns the same delivery receipt as `input`.
 The `nonce` comes from `state.prompt.nonce` on the session you just read, and
 changes whenever the prompt changes. Send it always. If it no longer matches,
 the driver refuses rather than applying your answer by index to a question that
-has changed underneath you — which is the entire reason it exists.
+has changed underneath you — which is the entire reason it exists. A `codex`
+approval refuses a `choice` without one, because every such prompt has the same
+options. Read the options each time: on a call that cannot be shown in full the
+only one is `Refuse`, so `choice` 1 is not always an allow.
 
 On a numbered menu the choice is delivered as its digit. On a menu whose options
 carry no numbers (the runtime paints the folder-trust question that way), a digit

@@ -156,6 +156,21 @@ func (a *aTurn) journal() string {
 	return b.String()
 }
 
+// trim drops all that the journal holds, while the service is down.
+func (a *aTurn) trim() {
+	a.t.Helper()
+	cl, err := keeper.Attach(filepath.Join(a.d.sessionDir(a.d.find(a.s.ID).key), keeperName), 0)
+	must(a.t, err)
+	must(a.t, cl.Trim(cl.Hello.Last))
+	for {
+		if f, _, err := cl.Next(); err != nil || f.K == "trimmed" {
+			must(a.t, err)
+			break
+		}
+	}
+	must(a.t, cl.Close())
+}
+
 // states collects the session.state events of a session from now on.
 func (a *aTurn) states() func() []fleet.SessionState {
 	a.t.Helper()
@@ -387,7 +402,6 @@ func TestSend_AfterAGapNothingIsSentAgain(t *testing.T) {
 			a.sent("hold on", fleet.OutcomeSubmitted)
 			a.file(deafFile, true)
 			a.sent("lost one", fleet.OutcomeQueued)
-			dir := filepath.Join(a.d.sessionDir(a.d.find(a.s.ID).key), keeperName)
 			a.down()
 			if ended {
 				a.finish()
@@ -395,16 +409,7 @@ func TestSend_AfterAGapNothingIsSentAgain(t *testing.T) {
 					return strings.Count(a.journal(), `"turn/completed"`) == 2 // the probe's is the first
 				})
 			}
-			cl, err := keeper.Attach(dir, 0)
-			must(t, err)
-			must(t, cl.Trim(cl.Hello.Last))
-			for {
-				if f, _, err := cl.Next(); err != nil || f.K == "trimmed" {
-					must(t, err)
-					break
-				}
-			}
-			must(t, cl.Close())
+			a.trim()
 			a.up()
 			if ended {
 				a.reads(fleet.StatusIdle)
@@ -514,26 +519,6 @@ func TestSend_AfterALostSignIn(t *testing.T) {
 	}
 }
 
-func TestSend_AnApprovalIsDeclined(t *testing.T) {
-	a := turnRig(t)
-	for method, want := range map[string]string{
-		"item/commandExecution/requestApproval": `"decision":"decline"`,
-		"item/fileChange/requestApproval":       `"decision":"decline"`,
-		"mcpServer/elicitation/request":         `"action":"decline"`,
-		"item/tool/requestUserInput":            `"code":-32601`,
-	} {
-		before := len(a.lines(answersFile))
-		a.sent("ask "+method, fleet.OutcomeSubmitted)
-		a.reads(fleet.StatusIdle)
-		if got := a.lines(answersFile); len(got) != before+1 || !strings.Contains(got[before], want) {
-			t.Errorf("%s was answered %v", method, got[before:])
-		}
-	}
-	if _, err := a.d.Respond(t.Context(), fleet.Request{}, a.s.SessionRef, fleet.Response{}); err == nil {
-		t.Error("an answer to nothing was taken")
-	}
-}
-
 // ---- interrupt ------------------------------------------------------------------
 
 func TestInterrupt_EndsItsCommandAndNoOther(t *testing.T) {
@@ -621,23 +606,6 @@ func TestRestart_ARunningTurnFinishes(t *testing.T) {
 				t.Errorf("the message was read %d times", n)
 			}
 		})
-	}
-}
-
-func TestRestart_ARequestLeftOpenIsAnswered(t *testing.T) {
-	a := turnRig(t)
-	a.file(deafFile, true)
-	a.sent("ask item/commandExecution/requestApproval", fleet.OutcomeSubmitted)
-	a.down()
-	a.file(deafFile, false)
-	eventually(t, "it asks", func() bool { return strings.Contains(a.journal(), `"ask-1"`) })
-	if got := a.lines(answersFile); got != nil {
-		t.Fatalf("somebody answered %v", got)
-	}
-	a.up()
-	a.reads(fleet.StatusIdle)
-	if got := a.lines(answersFile); len(got) != 1 || !strings.Contains(got[0], "decline") {
-		t.Errorf("it was answered %v", got)
 	}
 }
 

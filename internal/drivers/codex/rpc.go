@@ -53,6 +53,9 @@ type conn struct {
 	put func(id int64, l line) error
 	// notice receives what the server says unasked. It must not block.
 	notice func(message)
+	// person reports whether a request of the server waits for a person, who answers it
+	// with Respond. nil: nobody is asked, and each is refused.
+	person func(message) bool
 	// done is closed when nothing more can come from the server.
 	done chan struct{}
 
@@ -94,7 +97,9 @@ func (c *conn) take(raw []byte) {
 	}
 	switch {
 	case m.Method != "" && m.ID != nil:
-		c.refuse(m.ID, m.Method)
+		if c.person == nil || !c.person(m) {
+			c.refuse(m.ID, m.Method)
+		}
 	case m.Method != "":
 		c.notice(m)
 	default:
@@ -105,20 +110,26 @@ func (c *conn) take(raw []byte) {
 	}
 }
 
-// refuse answers a request of the server, because one without an answer holds the turn.
-// Nobody is asked yet (muster #904): an approval is declined, which the agent is told
-// and which lets its turn go on, and anything else is not served.
+// refuse answers a request of the server that nobody is asked about, because one without an
+// answer holds the turn. What asks for an approval is declined, which the agent is told and
+// which lets its turn go on, and anything else is not served.
 func (c *conn) refuse(id json.RawMessage, method string) {
 	answer := message{ID: id}
 	switch method {
-	case "item/commandExecution/requestApproval", "item/fileChange/requestApproval":
-		answer.Result = json.RawMessage(`{"decision":"decline"}`)
-	case "mcpServer/elicitation/request": // also how the call of a tool server is asked about
-		answer.Result = json.RawMessage(`{"action":"decline","content":null,"_meta":null}`)
+	case askCommand, askChange, askTool:
+		answer.Result = (&ask{Method: method}).verdict(verdictRefuse)
 	default:
 		answer.Error = &rpcError{Code: -32601, Message: "not served"}
 	}
 	_ = c.write(0, answer)
+}
+
+// number is a new one for a line.
+func (c *conn) number() int64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.last++
+	return c.last
 }
 
 // answer hands m to whoever waits for the request id.
