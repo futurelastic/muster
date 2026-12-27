@@ -489,6 +489,37 @@ func TestAcceptPushed_ConcurrentPushesSerialize(t *testing.T) {
 	}
 }
 
+// muster #859: Accept asks for the scrubber after acceptPushed has released
+// rl.mu, so another push, or the poll, may be inside swapIn writing rl.applied
+// at that moment. The scrubber waits for the swap and is built from what the
+// swap left.
+func TestScrubberWaitsForASwapInProgress(t *testing.T) {
+	r, _ := newListRig(t, "only", 1, map[string]string{"m-a": "http://127.0.0.1:1"})
+	h := pushHolder(r)
+
+	// Stand in for the other push: hold the lock swapIn runs under.
+	r.rl.mu.Lock()
+	built := make(chan func(string) string, 1)
+	go func() { built <- h.scrubber() }()
+	select {
+	case <-built:
+		r.rl.mu.Unlock()
+		t.Fatal("the scrubber read the reloader's state while another goroutine held its lock")
+	case <-time.After(200 * time.Millisecond):
+	}
+	next := *r.rl.applied
+	ml := *next.MachineList
+	ml.Path = filepath.Join(r.dir, "swapped.json")
+	next.MachineList = &ml
+	r.rl.applied = &next
+	r.rl.mu.Unlock()
+
+	scrub := <-built
+	if got := scrub(ml.Path); got != "swapped.json" {
+		t.Errorf("the list's path was answered as %q, want only its file name", got)
+	}
+}
+
 // --- push-list comes from the operator, never from the list --------------------
 
 func TestPushListComesFromTheOperatorNotTheList(t *testing.T) {
