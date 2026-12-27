@@ -3777,8 +3777,8 @@ func (d *Driver) send(ctx context.Context, req fleet.Request, ref fleet.SessionR
 				return fleet.DeliveryReceipt{}, fmt.Errorf("%s; nothing was written, send again in a moment: %w", why, driver.ErrSessionNotReady)
 			}
 		}
-		if receipt, handled := d.sendViaModule(ctx, req, ref, text, labelled, person, opts, forced, pinned, note); handled {
-			return receipt, nil
+		if receipt, handled, err := d.sendViaModule(ctx, req, ref, text, labelled, person, opts, forced, pinned, note); handled {
+			return receipt, err
 		}
 	} else {
 		note.path(d.moduleSkipReason(route, opts))
@@ -3869,7 +3869,11 @@ func noBaselineReceipt(why string) fleet.DeliveryReceipt {
 // composer lock and settled everything that is a decision about the request
 // alone; tr collects what this delivery amounted to, for the module's
 // counters.
-func (d *Driver) deliverViaPane(ctx context.Context, ref fleet.SessionRef, text string, opts driver.SendOptions, tr *sendTrace) (fleet.DeliveryReceipt, error) {
+//
+// want is the run the send is bound to (muster #938), nil for none. It is
+// judged on the row that also names the pane, and every write below is to that
+// pane, so no session that takes the name afterwards is written to.
+func (d *Driver) deliverViaPane(ctx context.Context, ref fleet.SessionRef, text string, opts driver.SendOptions, want *fleet.Timestamp, tr *sendTrace) (fleet.DeliveryReceipt, error) {
 	ctx, cancel := d.bounded(ctx)
 	defer cancel()
 
@@ -3883,6 +3887,9 @@ func (d *Driver) deliverViaPane(ctx context.Context, ref fleet.SessionRef, text 
 			target = &rows[i]
 			break
 		}
+	}
+	if want != nil && (target == nil || !target.created.Equal(*want)) {
+		return fleet.DeliveryReceipt{}, driver.ErrAnotherSession
 	}
 	if target == nil {
 		return d.noSuchSessionReceipt(ctx, rows, ref.ID), nil

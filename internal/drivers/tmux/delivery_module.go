@@ -21,7 +21,7 @@ func (tmuxModule) ReservedEnv() []string { return nil }
 
 func (m tmuxModule) Deliver(ctx context.Context, in delivery.Delivery) (delivery.Result, error) {
 	var tr sendTrace
-	receipt, err := m.d.deliverViaPane(ctx, in.Ref, in.Text, in.Opts, &tr)
+	receipt, err := m.d.deliverViaPane(ctx, in.Ref, in.Text, in.Opts, in.Req.Expect.StartedAt, &tr)
 	if err != nil {
 		return delivery.Result{}, err
 	}

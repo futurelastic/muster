@@ -3,10 +3,12 @@ package opencode
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/driver"
@@ -403,5 +405,32 @@ func TestAgent_AHalfNamedModelIsNotJudged(t *testing.T) {
 		if got != nil {
 			t.Errorf("checkAgent(%q) = %v, want nil: a half-named model is nothing to judge", agent, got)
 		}
+	}
+}
+
+// muster #938: a send bound to one run is written to that run or not at all.
+func TestSend_BoundToARunOfTheID(t *testing.T) {
+	f := newFakeServer(t)
+	d := newTestDriver(t, f)
+	s := mustCreate(t, d, "k", fleet.SessionSpec{})
+	// The listing is where the service learns when a session started.
+	listed, err := d.List(context.Background(), testReq, driver.ListFilter{})
+	if err != nil || len(listed.Items()) != 1 || listed.Items()[0].StartedAt == nil {
+		t.Fatalf("listing = %+v, %v", listed.Items(), err)
+	}
+	s.StartedAt = listed.Items()[0].StartedAt
+	other := s.StartedAt.Add(-time.Hour)
+	for name, ref := range map[string]fleet.SessionRef{"another run holds the id": s.SessionRef, "nothing holds the id": {ID: "nobody"}} {
+		req := testReq
+		req.Expect.StartedAt = &other
+		if _, err := d.Send(context.Background(), req, ref, "not for you", driver.SendOptions{Submit: true}); !errors.Is(err, driver.ErrAnotherSession) {
+			t.Errorf("%s: err = %v, want ErrAnotherSession", name, err)
+		}
+	}
+	req := testReq
+	req.Expect.StartedAt = s.StartedAt
+	got, err := d.Send(context.Background(), req, s.SessionRef, "for you", driver.SendOptions{Submit: true})
+	if err != nil || !got.Outcome.Accepted() {
+		t.Errorf("a send to the run that was meant = %+v, %v", got, err)
 	}
 }

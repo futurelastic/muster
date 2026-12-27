@@ -203,7 +203,7 @@ func (s *Service) noticeStop(ctx context.Context, request, reason string, from f
 	s.serveSend(out, r, Config{}, sendBody{
 		Text: stopNoticeText(rec.Number, rec.Session, rec.Machine, reason),
 		From: &fleet.MessageFrom{Agent: "muster"},
-	}, &replyTarget{handle: rec.Handle, runtime: sender.Runtime})
+	}, &replyTarget{handle: rec.Handle, runtime: sender.Runtime, startedAt: sender.StartedAt})
 
 	var receipt fleet.DeliveryReceipt
 	if out.status == http.StatusOK && json.Unmarshal(out.body.Bytes(), &receipt) == nil &&

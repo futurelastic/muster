@@ -26,6 +26,9 @@ type replyTarget struct {
 	request string
 	handle  string
 	runtime fleet.RuntimeId
+	// startedAt is when that session started (muster #938): the write lands on
+	// that run or on nothing. Nil on a machine that does not own the request.
+	startedAt *fleet.Timestamp
 }
 
 // sendRequest is what one send does about being answered. The zero value does
@@ -271,7 +274,7 @@ func handleReply(svc *Service, cfg Config) http.HandlerFunc {
 			writeError(w, ferr)
 			return
 		}
-		target.handle, target.runtime = rec.Handle, sender.Runtime
+		target.handle, target.runtime, target.startedAt = rec.Handle, sender.Runtime, sender.StartedAt
 		r.SetPathValue("id", sender.ID)
 		// This route names no session, so mutating() saw none: the mark of a paced
 		// relaunch (muster #714) is checked here, on the one the reply goes to.
@@ -289,6 +292,11 @@ func handleReply(svc *Service, cfg Config) http.HandlerFunc {
 type senderAddress struct {
 	Runtime fleet.RuntimeId
 	ID      string
+	// StartedAt goes with a write to that id (muster #938): the check made here
+	// and the write are two steps, and a new session can take the name between
+	// them. Nil when the runtime reports no start time, and the write is then by
+	// name alone.
+	StartedAt *fleet.Timestamp
 }
 
 // resolveSender turns a handle into the session it names now. It first lists
@@ -315,5 +323,5 @@ func (svc *Service) resolveSender(ctx context.Context, req fleet.Request, handle
 		return senderAddress{}, &fleet.Error{Kind: fleet.ErrorUnreachable, Machine: svc.Self(), Retryable: true,
 			Message: "this machine could not verify that the sending session is still open: send the reply again"}
 	}
-	return senderAddress{Runtime: id.Runtime, ID: id.ID}, nil
+	return senderAddress{Runtime: id.Runtime, ID: id.ID, StartedAt: id.StartedAt}, nil
 }

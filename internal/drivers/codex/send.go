@@ -66,8 +66,13 @@ func unknown(reason string) fleet.DeliveryReceipt {
 }
 
 // Send implements driver.Driver: a message starts a turn, or joins the running one.
-func (d *Driver) Send(ctx context.Context, _ fleet.Request, ref fleet.SessionRef, text string, opts driver.SendOptions) (fleet.DeliveryReceipt, error) {
+func (d *Driver) Send(ctx context.Context, req fleet.Request, ref fleet.SessionRef, text string, opts driver.SendOptions) (fleet.DeliveryReceipt, error) {
 	s := d.find(ref.ID)
+	// muster #938: s is what gets written to, so a run that is the one meant here
+	// stays the one written to.
+	if want := req.Expect.StartedAt; want != nil && (s == nil || !s.record().StartedAt.Equal(*want)) {
+		return fleet.DeliveryReceipt{}, driver.ErrAnotherSession
+	}
 	switch {
 	case s == nil:
 		return fleet.DeliveryReceipt{}, d.noSession(ref)

@@ -496,8 +496,8 @@ func TestActingOnOneSessionCapturesOnlyItsPane(t *testing.T) {
 			}},
 		"module write refusal": {screen: idleFixtureFor("beta"), passes: 1,
 			act: func(t *testing.T, d *Driver) {
-				if r := d.laneWriteRefusal(ctx, ref); r != nil {
-					t.Fatalf("laneWriteRefusal = %+v, want none", r)
+				if r, err := d.laneWriteRefusal(ctx, ref, nil); r != nil || err != nil {
+					t.Fatalf("laneWriteRefusal = %+v, %v, want none", r, err)
 				}
 			}},
 		// The dialog does not redraw, so the confirmation loop reads again and

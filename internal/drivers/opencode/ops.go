@@ -729,6 +729,14 @@ func (d *Driver) Send(ctx context.Context, req fleet.Request, ref fleet.SessionR
 	if !opts.Submit {
 		return fleet.DeliveryReceipt{}, driver.ErrUnsupported
 	}
+	// muster #938: an id here is the runtime's own conversation id, so a later run
+	// under it is that conversation resumed, which is what a start time tells.
+	if want := req.Expect.StartedAt; want != nil {
+		known, ok := d.wasSeen(ref.ID)
+		if !ok || (!known.startedAt.IsZero() && !known.startedAt.Equal(*want)) {
+			return fleet.DeliveryReceipt{}, driver.ErrAnotherSession
+		}
+	}
 	// muster #670: the post runs DETACHED from this caller (sendledger.go). A
 	// caller that runs out of time after the runtime may already have read the
 	// request is answered `unknown`, never a retry-inviting `unreachable`, so a

@@ -639,3 +639,23 @@ func TestCreate_NumbersAHeldName(t *testing.T) {
 	}
 	mustClose(t, d, s)
 }
+
+// muster #938: a send bound to one run is written to that run or not at all.
+func TestSend_BoundToARunOfTheName(t *testing.T) {
+	_, cfg := sessionRig(t)
+	d := open(t, cfg)
+	s := mustCreate(t, d, in(t.TempDir()))
+	other := s.StartedAt.Add(-time.Hour)
+	for name, ref := range map[string]fleet.SessionRef{"another run holds the name": s.SessionRef, "nothing holds the name": {ID: "nobody"}} {
+		req := fleet.Request{Expect: fleet.Expectation{StartedAt: &other}}
+		if _, err := d.Send(t.Context(), req, ref, "not for you", driver.SendOptions{Submit: true}); !errors.Is(err, driver.ErrAnotherSession) {
+			t.Errorf("%s: err = %v, want ErrAnotherSession", name, err)
+		}
+	}
+	req := fleet.Request{Expect: fleet.Expectation{StartedAt: s.StartedAt}}
+	got, err := d.Send(t.Context(), req, s.SessionRef, "for you", driver.SendOptions{Submit: true})
+	must(t, err)
+	if got.Outcome != fleet.OutcomeQueued {
+		t.Errorf("a send to the run that was meant = %+v", got)
+	}
+}

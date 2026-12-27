@@ -5,10 +5,12 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	fleet "github.com/futurelastic/muster"
+	"github.com/futurelastic/muster/internal/driver"
 	"github.com/futurelastic/muster/internal/peerkey"
 )
 
@@ -145,6 +147,161 @@ func TestReply_AClosedSenderIsRefused(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+// takenAtTheWrite arms m so that the next write to id finds another session
+// under that name: the sender ends outside the service, and a new session takes
+// the name, after every check the service made and before the text is written
+// (muster #938). The hook is set here, before anything else runs, and does
+// nothing until it is armed.
+func (m *chatMachine) takenAtTheWrite(t *testing.T, id string) (arm func(replace func())) {
+	t.Helper()
+	var pending atomic.Pointer[func()]
+	m.d.onSend = func(to string) {
+		if to != id {
+			return
+		}
+		if replace := pending.Swap(nil); replace != nil {
+			(*replace)()
+		}
+	}
+	return func(replace func()) { pending.Store(&replace) }
+}
+
+func TestReply_ANameTakenAtTheWriteGetsNothing(t *testing.T) {
+	t.Run("a reply", func(t *testing.T) {
+		both(t, false, func(t *testing.T, one, to *chatMachine) {
+			arm := one.takenAtTheWrite(t, "alice")
+			alice := one.join(t, "alice")
+			bob := to.join(t, "bob")
+			one.send(t, alice, to, "bob", "ping")
+			arm(func() { one.d.drop("alice"); one.join(t, "alice") })
+			a := to.replyTool(t, bob, 1, "pong")
+			if !a.isError || a.Kind != fleet.ErrorNotFound || a.Reason != fleet.ReasonSenderClosed {
+				t.Fatalf("reply to a closed sender = %+v", a)
+			}
+			if got := one.d.got("alice"); len(got) != 0 {
+				t.Fatalf("the reply reached somebody: %+v", got)
+			}
+		})
+	})
+	t.Run("a held reply", func(t *testing.T) {
+		both(t, false, func(t *testing.T, one, to *chatMachine) {
+			arm := one.takenAtTheWrite(t, "alice")
+			sub, _, _ := one.svc.events.add(ScopeLocal, driver.SubscribeFilter{}, 0, "")
+			defer one.svc.events.remove(sub.id)
+			alice := one.join(t, "alice")
+			bob := to.join(t, "bob")
+			one.send(t, alice, to, "bob", "ping")
+			one.d.setMode("alice", "busy")
+			if a := to.replyTool(t, bob, 1, "pong"); a.Outcome != fleet.OutcomeDeferred {
+				t.Fatalf("reply to a busy sender = %+v", a)
+			}
+			arm(func() {
+				one.d.drop("alice")
+				one.join(t, "alice")
+				one.d.setMode("alice", "")
+			})
+			one.holdsEnded(t, "alice")
+			if got := one.d.got("alice"); len(got) != 0 {
+				t.Fatalf("the held reply reached somebody: %+v", got)
+			}
+			if why := endingReason(t, sub.ch); why != "the session being answered has closed" {
+				t.Fatalf("the hold ended as %q", why)
+			}
+		})
+	})
+	// The sender is still open under another name: the reply follows it there.
+	t.Run("renamed and the name taken", func(t *testing.T) {
+		both(t, false, func(t *testing.T, one, to *chatMachine) {
+			arm := one.takenAtTheWrite(t, "alice")
+			alice := one.join(t, "alice")
+			bob := to.join(t, "bob")
+			one.send(t, alice, to, "bob", "ping")
+			arm(func() {
+				one.rename(t, "alice", "alice2")
+				one.join(t, "alice")
+			})
+			if a := to.replyTool(t, bob, 1, "pong"); a.isError || a.Outcome != fleet.OutcomeDeferred {
+				t.Fatalf("reply to a sender renamed at the write = %+v", a)
+			}
+			eventually(t, "the reply to reach the renamed sender", func() bool { return len(one.d.got("alice2")) == 1 })
+			if got := one.d.got("alice"); len(got) != 0 {
+				t.Fatalf("the new session of the old name received %+v", got)
+			}
+		})
+	})
+}
+
+// A held message that carries a number is for the session it was addressed to.
+func TestHold_ANumberedMessageIsNotWrittenToTheNextSessionOfTheName(t *testing.T) {
+	both(t, false, func(t *testing.T, one, to *chatMachine) {
+		arm := to.takenAtTheWrite(t, "bob")
+		alice := one.join(t, "alice")
+		to.join(t, "bob")
+		to.d.setMode("bob", "busy")
+		if a := one.send(t, alice, to, "bob", "ping"); a.Outcome != fleet.OutcomeDeferred {
+			t.Fatalf("send to a busy session = %+v", a)
+		}
+		arm(func() {
+			to.d.drop("bob")
+			to.join(t, "bob")
+			to.d.setMode("bob", "")
+		})
+		to.holdsEnded(t, "bob")
+		if got := to.d.got("bob"); len(got) != 0 {
+			t.Fatalf("the held message reached somebody: %+v", got)
+		}
+	})
+}
+
+// A reply over the receiver's message bound is kept for the sender's next turn.
+// Which run that is, is read by name, so the sender is verified again after it.
+func TestReply_KeptOverTheBoundIsNotKeptForTheNextSessionOfTheName(t *testing.T) {
+	both(t, false, func(t *testing.T, one, to *chatMachine) {
+		one.d.takeTurns(t)
+		alice := one.join(t, "alice")
+		bob := to.join(t, "bob")
+		one.send(t, alice, to, "bob", "ping")
+		one.svc.SetSessionMessagesPerHour(1)
+		to.svc.SetSessionMessagesPerHour(1)
+		if a := to.replyTool(t, bob, 1, "takes the hour's one place"); a.isError || a.Outcome != fleet.OutcomeQueued {
+			t.Fatalf("the first reply = %+v", a)
+		}
+		var armed atomic.Bool
+		one.d.turns.set(func() {
+			one.d.turns.live = func(id string) bool {
+				if id == "alice" && armed.CompareAndSwap(true, false) {
+					one.d.drop("alice")
+					one.join(t, "alice")
+				}
+				return one.d.has(id)
+			}
+		})
+		armed.Store(true)
+		a := to.replyTool(t, bob, 1, "pong")
+		if !a.isError || a.Kind != fleet.ErrorNotFound || a.Reason != fleet.ReasonSenderClosed {
+			t.Fatalf("reply to a sender that closed while it was being kept = %+v", a)
+		}
+		if q := one.svc.waiting.queueOf("alice"); len(q) != 0 {
+			t.Fatalf("the reply is waiting for the new session: %+v", q)
+		}
+	})
+}
+
+// endingReason is why the first hold to end ended.
+func endingReason(t *testing.T, events <-chan fleet.Event) string {
+	t.Helper()
+	for {
+		select {
+		case e := <-events:
+			if e.Kind == fleet.EventDeliveryEnded {
+				return e.Payload.(fleet.DeliveryHoldPayload).Reason
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("no hold ended")
+		}
 	}
 }
 
