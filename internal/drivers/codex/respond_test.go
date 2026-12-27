@@ -3,6 +3,7 @@
 package codex
 
 import (
+	"encoding/json"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -267,12 +268,72 @@ func TestRespond_AnAnswerThatWasNotPassedOn(t *testing.T) {
 	s := a.d.find(a.s.ID)
 	s.mu.Lock()
 	l := s.link
-	s.view.asking().given = 77
+	s.view.asking().given = &given{line: 77}
 	s.mu.Unlock()
 	a.answers(fleet.Response{Choice: 1, Nonce: p.Nonce}, fleet.OutcomeRefused)
 	a.d.fold(s, l, keeper.Frame{K: frameResult, ID: "another-r-78", Error: "blocked"}, nil)
 	a.answers(fleet.Response{Choice: 1, Nonce: p.Nonce}, fleet.OutcomeRefused)
 	a.d.fold(s, l, keeper.Frame{K: frameResult, ID: "tag-r-77", Error: "blocked"}, nil)
+	a.answers(fleet.Response{Choice: 1, Nonce: p.Nonce}, fleet.OutcomeSubmitted)
+	a.reads(fleet.StatusIdle)
+	if !a.has("made") {
+		t.Error("it was allowed and not done")
+	}
+}
+
+// The numbers of lines begin again on every link, so an answer is told from the one that was
+// not passed on by itself, and not by its number.
+func TestRespond_TwoAnswersOfOneNumber(t *testing.T) {
+	a := turnRig(t)
+	s := a.d.find(a.s.ID)
+	id := json.RawMessage(`0`)
+	request, first, second := &ask{ID: id, Shown: true}, &given{line: 5}, &given{line: 5}
+	s.mu.Lock()
+	s.view.Asks = []*ask{request}
+	request.given = first
+	s.view.notPassedOn(5)
+	request.given = second
+	s.mu.Unlock()
+	if got := a.d.settledAs(t.Context(), s, request, first, "chose option 1"); got.Outcome != fleet.OutcomeRefused {
+		t.Errorf("the one that was not passed on is %s: %s", got.Outcome, got.Reason)
+	}
+	if got := a.d.settledAs(t.Context(), s, request, second, "chose option 2"); got.Outcome != fleet.OutcomeUnknown {
+		t.Errorf("the one on its way is %s: %s", got.Outcome, got.Reason)
+	}
+	s.mu.Lock()
+	s.view.answeredAsk(id)
+	s.view.resolvedAsk(id)
+	s.mu.Unlock()
+	if got := a.d.settledAs(t.Context(), s, request, second, "chose option 2"); got.Outcome != fleet.OutcomeSubmitted {
+		t.Errorf("the one that was taken is %s: %s", got.Outcome, got.Reason)
+	}
+	if got := a.d.settledAs(t.Context(), s, request, &given{line: 6}, "chose option 1"); got.Outcome != fleet.OutcomeUnknown {
+		t.Errorf("one from before is %s: %s", got.Outcome, got.Reason)
+	}
+}
+
+// A request ends with its server, and the next server numbers its own from 0 again. An
+// answer to the old one is not one to the new one, although both ask the same.
+func TestResume_ARequestEndsWithItsServer(t *testing.T) {
+	a := turnRig(t)
+	a.sent("try touch made", fleet.OutcomeSubmitted)
+	old, before := a.asks("touch made"), a.server()
+	a.killServer()
+	a.runs(before)
+	if st := a.now(); st.Prompt != nil || st.LastTurn == nil || st.LastTurn.Outcome != "interrupted" {
+		t.Errorf("it comes back as %+v", st)
+	}
+	yes := fleet.Response{Choice: 1, Nonce: old.Nonce}
+	a.answers(yes, fleet.OutcomeRefused)
+	a.sent("try touch made", fleet.OutcomeSubmitted)
+	p := a.asks("touch made")
+	if p.Question != old.Question || p.Nonce == old.Nonce {
+		t.Errorf("the new request asks %q with the nonce %s, and the old one was %s", p.Question, p.Nonce, old.Nonce)
+	}
+	a.answers(yes, fleet.OutcomeRefused)
+	if a.has("made") || a.lines(answersFile) != nil {
+		t.Fatal("the answer to the old request was taken for the new one")
+	}
 	a.answers(fleet.Response{Choice: 1, Nonce: p.Nonce}, fleet.OutcomeSubmitted)
 	a.reads(fleet.StatusIdle)
 	if !a.has("made") {

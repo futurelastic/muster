@@ -143,10 +143,12 @@ func (d *Driver) ready(s *session) (*link, error) {
 	switch {
 	case s.gone:
 		return nil, d.noSession(ref)
-	case s.view.Exited || s.state.Status == fleet.StatusDead:
+	case s.down && s.state.Status == fleet.StatusDead:
 		return nil, &fleet.Error{Kind: fleet.ErrorConflict, Machine: d.machine, Session: &ref,
-			Message: "the session's Codex server has ended, and nothing was written; close the session"}
-	case s.link == nil || !s.live || s.view.Blind:
+			Message: "the session's Codex server has ended and cannot be started again, and nothing was written; close the session"}
+	case s.down && s.lost:
+		return nil, d.signInRefusal(ref)
+	case s.link == nil || !s.live || s.proving || s.view.Blind || s.view.Exited:
 		return nil, fmt.Errorf("the session's server is not reached yet, or has not said what it does; nothing was written, send again in a moment: %w", driver.ErrSessionNotReady)
 	}
 	return s.link, nil
@@ -161,9 +163,7 @@ func (d *Driver) put(s *session, l *link, id, text string) (receipt fleet.Delive
 		return refusal("the session waits for the answer to an approval request, and nothing was written").Clearing(), true, nil
 	}
 	if d.signInLost(s, l) {
-		ref := d.ref(s)
-		return receipt, true, &fleet.Error{Kind: fleet.ErrorConflict, Machine: d.machine, Session: &ref, Reason: fleet.ReasonSignInRequired,
-			Message: "the session's signed-in home is no longer signed in to its account, and nothing was written"}
+		return receipt, true, d.signInRefusal(d.ref(s))
 	}
 	err = d.write(s, l, id, text)
 	var refused *rpcError
@@ -184,24 +184,45 @@ func (s *session) waitsForAPerson() bool {
 	return s.view.asking() != nil
 }
 
+func (d *Driver) signInRefusal(ref fleet.SessionRef) error {
+	return &fleet.Error{Kind: fleet.ErrorConflict, Machine: d.machine, Session: &ref, Reason: fleet.ReasonSignInRequired,
+		Message: "the session's signed-in home is no longer signed in to its account, and nothing was written"}
+}
+
 // signInLost asks, after a turn that was refused for the sign-in, whether the seat still
-// has one. Only a server that says so counts: a question that fails is no answer.
+// has one.
 func (d *Driver) signInLost(s *session, l *link) bool {
+	lost, _ := d.askSignIn(s, l)
+	return lost
+}
+
+// askSignIn is signInLost, and says whether the server answered. Only a server that says
+// so counts: a question that fails is no answer.
+func (d *Driver) askSignIn(s *session, l *link) (lost, answered bool) {
 	s.mu.Lock()
 	ask, seat := s.view.unauthorized(), s.rec.Seat
 	s.mu.Unlock()
 	if !ask {
-		return false
+		return false, true
 	}
 	ctx, cancel := context.WithTimeout(d.ctx, d.limits.answer)
 	defer cancel()
 	a, named, _, err := l.readAccount(ctx)
 	if err != nil {
-		return false
+		return false, false
 	}
 	doc := d.seats.view()
 	row := doc.seat(seat)
-	return !named || (row != nil && !isAccount(&doc, row.Account, a.Email))
+	lost = !named || (row != nil && !isAccount(&doc, row.Account, a.Email))
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.link == l && s.view.unauthorized() {
+		if s.askedFor = s.view.Last.ID; lost && !s.lost {
+			defer s.wake() // it may go to another seat (canLeave)
+		}
+		s.lost = lost
+	}
+	return lost, true
 }
 
 // write gives one message to the thread: to the running turn, or as a new one. The

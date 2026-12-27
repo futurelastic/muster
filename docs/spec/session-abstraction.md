@@ -3567,11 +3567,16 @@ agent's own `initialize` answer can only lower that:
 A send while a turn is in flight or a permission is pending is held and released by the service
 (`deferred`, §2.4): the driver never writes a second prompt into an unanswered one.
 
-### 4.6 The Codex runtime (create, turns, approvals and close built)
+### 4.6 The Codex runtime (create, turns, approvals, resume and close built)
 
 **A session can be created, written to, interrupted and closed** (muster #902, #903, on Linux and macOS). After a
-restart of the service a session whose server still runs goes on, and so does its turn; one whose
-server has ended reads `dead` and can only be closed (muster #929).
+restart of the service a session whose server still runs goes on, and so does its turn. **One whose
+server has ended is started again with its conversation** (muster #929), whether the service was up or
+not: the turn that was cut reads `interrupted` and is not sent again. While it has no server, or its guard is
+not proved yet, it reads `unknown` with the reason and a send is refused `session-not-ready`; it is tried
+again by itself, later each time. It reads `dead` only when it can never go on: its conversation or its
+context is gone. A session created with `env` waits for a revive after a restart of the service
+(§2.1).
 
 **In permission mode `default`, also what a create without a mode gets, a person is asked** (muster #904)
 before a command, a file change and the call of a tool server; only the service's own messaging tool needs
@@ -3582,7 +3587,8 @@ another request or another text than the one shown now is refused and nothing is
 cannot be allowed**: the only option is then `Refuse`, and the question says why. So read the options, and do not
 take choice 1 for an allow. `cancel` needs no nonce; it refuses, and ends the turn if a command or a file
 change was asked about. Several requests are shown one at a
-time, the oldest first, also a sub-agent's, and one stays open over a restart of the service. A send
+time, the oldest first, also a sub-agent's, and one stays open over a restart of the service. It ends with
+its server: a session that comes back asks nothing until its agent does. A send
 meanwhile is `deferred`, and an interrupt withdraws what the turn asked. Whatever would allow more than the
 one call shown is refused at once by the driver, and so is a question of the agent to its user.
 
@@ -3598,7 +3604,10 @@ in with a device code and Codex renews it; the service never reads the sign-in. 
 seat of the runtime's default account is refused `conflict` with reason `no-free-seat`; with none
 signed in, `sign-in-required`. A send is refused `sign-in-required` too, and nothing is written, when
 the last turn failed for the sign-in and Codex then names no account, or another one. A session never
-moves to another account.
+moves to another account. It moves to another free seat **of its own account** for two reasons only: its seat
+has lost its sign-in, or it was not shown that all it started there has ended, which on Linux takes a killed
+keeper. For the first it moves once, and again only after a person has signed in a seat of the account. For the
+second it moves at most once until the machine starts again (ADR 901 §1).
 
 **No session starts without an enforced `sandbox`** (§2.1), because an unconfined one would reach the
 sign-in of every seat. A create that has none, after its `posture` and the machine's create policy are
@@ -3609,7 +3618,8 @@ accepted by the owner on 2026-12-26, on the condition that the sandbox is enforc
 its guard or the server package, is refused `invalid`.
 
 **No prompt is written before the guard is proved on that thread**, at every create and every resume.
-A start that cannot prove it is refused `unsupported`, never retried without it.
+A create that cannot prove it is refused `unsupported`, never retried without it; a resume that cannot
+leaves the session `unknown`.
 
 **What the runtime may declare:**
 
@@ -3632,7 +3642,8 @@ A start that cannot prove it is refused `unsupported`, never retried without it.
   `observesPermissionMode` true, `permissionModeChange` `{live: false}`.
 - `respond` `{kinds: ["tool-permission"], unclassified: false}`.
 - `supportsResume` and `revives` true with a state directory; without one the runtime is unavailable.
-- `validatesModel`, `supportsPin` and `switch` for model and effort.
+- `validatesModel`, `supportsPin` and `switch` for model and effort. A switch is `queued`: it goes with the next
+  turn and never changes the running one. A model and an effort that do not go together are refused.
 - `readsTurns`, `readsRecord`, `reportsConversation`, `reportsUsage`, `reportsContext` true.
 - `sandbox` with `network` `open` only; absent, with `sandboxUnavailable`, where the host cannot enforce
   it, and then no session starts.

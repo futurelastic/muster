@@ -179,7 +179,7 @@ func TestClose_NotShownKeepsTheSeat(t *testing.T) {
 	mustClose(t, d, next)
 }
 
-// A label is forgotten only when nothing carries it: no start puts another in its place.
+// A label is forgotten only with the seat's holder: no start puts another in its place.
 func TestTake_ALabelIsNotReplaced(t *testing.T) {
 	r := newRig(t)
 	d := r.driver(quick())
@@ -188,8 +188,8 @@ func TestTake_ALabelIsNotReplaced(t *testing.T) {
 	must(t, err)
 	one, two := sandbox.NewLabel(), sandbox.NewLabel()
 	must(t, d.seats.markStarted(seat.ID, "s", one))
-	for _, tree := range []seatTree{treeStarted, treeKept} {
-		if tree == treeKept {
+	for _, tree := range []seatTree{treeStarted, treeKept, treeClear} { // clear too: a keeper can come late
+		if tree != treeStarted {
 			must(t, d.seats.mark(seat.ID, "s", tree))
 		}
 		if err := d.seats.markStarted(seat.ID, "s", two); err == nil {
@@ -199,6 +199,9 @@ func TestTake_ALabelIsNotReplaced(t *testing.T) {
 			t.Errorf("the seat is %+v", got)
 		}
 	}
-	must(t, d.seats.mark(seat.ID, "s", treeClear))
+	must(t, d.seats.giveBack(seat.ID, "s"))
+	if seat, err = d.seats.take("s"); err != nil || seat.Label != "" {
+		t.Fatalf("the next holder got %+v, %v", seat, err)
+	}
 	must(t, d.seats.markStarted(seat.ID, "s", two))
 }

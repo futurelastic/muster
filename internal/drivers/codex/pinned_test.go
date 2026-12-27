@@ -42,7 +42,7 @@ func pinnedServer(t *testing.T, cwd string) (run func(command string) string) {
 	seatDir, dir := d.seats.seatDir(newSeatID()), d.sessionDir(key)
 	keeperDir := filepath.Join(dir, keeperName)
 	must(t, os.MkdirAll(seatDir, 0o700))
-	must(t, emptySeat(seatDir))
+	must(t, emptySeat(t.Context(), seatDir, d.seats.remove))
 	must(t, writeSettings(seatDir, g.cwd))
 	must(t, os.MkdirAll(keeperDir, 0o700))
 	program, err := d.guard.CopyTo(filepath.Join(dir, guardName), 0o500)
@@ -78,14 +78,14 @@ func pinnedServer(t *testing.T, cwd string) (run func(command string) string) {
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	t.Cleanup(cancel)
 	must(t, l.handshake(ctx, map[string]any{"experimentalApi": true}))
-	var made struct {
-		Thread struct {
-			ID string `json:"id"`
-		} `json:"thread"`
-	}
-	if err := l.call(ctx, "thread/start", map[string]any{"cwd": g.cwd, "approvalPolicy": policies[string(fleet.PermissionModeDefault)],
-		"sandbox": "danger-full-access", "config": threadConfig(program, filepath.Join(seatDir, homeName), nil)}, &made); err != nil {
+	var made madeThread
+	policy := policies[string(fleet.PermissionModeDefault)]
+	if err := l.call(ctx, "thread/start", threadParams(gateRequest{cwd: g.cwd, policy: policy, program: program,
+		home: filepath.Join(seatDir, homeName)}, false), &made); err != nil {
 		t.Fatalf("the server started no thread: %#v", err)
+	}
+	if !made.asGiven(policy) {
+		t.Errorf("the thread is not as it was given: %+v", made)
 	}
 	if !isThreadID(made.Thread.ID) {
 		t.Fatalf("the thread is %q", made.Thread.ID)

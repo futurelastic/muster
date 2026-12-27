@@ -83,7 +83,9 @@ func (t *darwinTable) list() ([]int, bool, error) {
 }
 
 func (*darwinTable) ask(pid int, label string) answer {
-	mine, other := mayLookUp(pid, label), mayLookUp(pid, labelNobody)
+	// Nobody's name first. An ending process is refused both, so an unconfined one that
+	// ends between the two would read as labelled the other way round (muster #929).
+	other, mine := mayLookUp(pid, labelNobody), mayLookUp(pid, label)
 	switch {
 	case mine < 0 || other < 0:
 		return cannotTell

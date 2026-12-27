@@ -100,7 +100,7 @@ func checkCodexRuntime(cfg *fileConfig, goos string) doctorRow {
 	}
 	row.Status = statusPass
 	row.Summary = "codex runtime enabled; its server package is version " + codex.PinnedVersion + " and complete"
-	row.Detail = "this build runs sessions and does not start one again whose server has ended (#929); in permission mode default a person is asked before every command and file change: create with auto or bypass where nobody watches"
+	row.Detail = "this build runs sessions, and starts one again whose server has ended; in permission mode default a person is asked before every command and file change: create with auto or bypass where nobody watches"
 	return row
 }
 

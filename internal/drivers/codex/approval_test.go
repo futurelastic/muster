@@ -202,11 +202,14 @@ func TestView_HowAnApprovalEnds(t *testing.T) {
 	if v.state().Status != fleet.StatusUnknown || len(v.Asks) != 0 || a.ended != askLost {
 		t.Errorf("after a gap the session is %+v", v.state())
 	}
-	v = begin().view(nil)
-	a = v.asking()
-	v.apply(keeper.Frame{S: v.Seq + 1, K: frameExit}, nil)
-	if len(v.Asks) != 0 || a.ended != askTurnOver {
-		t.Errorf("after the server's end there are %+v", v.Asks)
+	// Its end is written down, or the next one starts in the same journal.
+	for _, kind := range []string{frameExit, frameStart} {
+		v = begin().view(nil)
+		a = v.asking()
+		v.apply(keeper.Frame{S: v.Seq + 1, K: kind}, []byte(`{}`))
+		if len(v.Asks) != 0 || a.ended != askTurnOver {
+			t.Errorf("after the server's end (%s) there are %+v", kind, v.Asks)
+		}
 	}
 }
 

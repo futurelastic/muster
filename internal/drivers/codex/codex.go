@@ -4,9 +4,10 @@
 // This build signs seats in (muster #911) and creates and closes sessions on them
 // (muster #902), on Linux and macOS (muster #906). A session starts only in this
 // service's sandbox and only once its guard has proved itself (gate.go). It takes
-// messages, is stopped, and goes on over a restart of the service (muster #903), and its
-// approval requests are questions a person answers (muster #904). One whose server has
-// ended is not started again yet (muster #929).
+// messages, is stopped, and goes on over a restart of the service (muster #903). One
+// whose server has ended is started again with its conversation, in the same way as a new
+// one (resume.go, muster #929). Its approval requests are questions a person answers
+// (approval.go, muster #904).
 //
 // # What the service knows of a sign-in
 //
@@ -18,6 +19,7 @@ package codex
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"runtime"
 	"sync"
@@ -72,13 +74,19 @@ type limits struct {
 	confirm time.Duration
 	// commands bounds ending the commands of an interrupted turn.
 	commands time.Duration
+	// again are the waits between two tries to start a session again, the last one for
+	// every later one. A server that ends before steady after it was started again counts
+	// as a try that failed.
+	again  []time.Duration
+	steady time.Duration
 }
 
 func defaultLimits() limits {
 	return limits{lifetime: 15 * time.Minute, grace: 20 * time.Second, start: 45 * time.Second,
 		name: time.Minute, retry: 2 * time.Second, logout: 5 * time.Second, stop: 5 * time.Second,
 		gate: 25 * time.Second, relink: 2 * time.Second, rehost: 30 * time.Second,
-		models: 5 * time.Second, answer: 10 * time.Second, confirm: 5 * time.Second, commands: 3 * time.Second}
+		models: 5 * time.Second, answer: 10 * time.Second, confirm: 5 * time.Second, commands: 3 * time.Second,
+		again: []time.Duration{5 * time.Second, 30 * time.Second, 2 * time.Minute, 10 * time.Minute}, steady: time.Minute}
 }
 
 // Driver is the codex runtime on one machine.
@@ -112,6 +120,16 @@ type Driver struct {
 	prompts      driver.PromptOutcomes
 	// removeAll removes a session's folder. A test looks at what is on disk before it.
 	removeAll func(string) error
+	// openRollout opens a conversation's file in a seat (rollout_unix.go). A test looks at
+	// what runs before it.
+	openRollout func(seatDir, rel string) (*os.File, error)
+	// fault, in a test, stops the work at a step, as the end of the service there would.
+	fault func(step string) error
+	// starting bounds how many sessions a start of the service brings back at once.
+	starting chan struct{}
+	// left is how many sessions the start of this driver found waiting for their caller's
+	// environment.
+	left int
 
 	// ctx ends when the service stops; wg counts what still runs for it: a sign-in, a
 	// create, a close, and the watch of each session.
@@ -131,6 +149,10 @@ type Driver struct {
 	// models is the newest list a session's server gave.
 	models fleet.RuntimeModels
 }
+
+// emptyingGrace is how long the end of the service waits for a seat that is given back to
+// be emptied. The next start does what is left.
+const emptyingGrace = 2 * time.Second
 
 // Config is what New needs.
 type Config struct {
@@ -161,6 +183,8 @@ type Config struct {
 	host        func() (*fleet.SandboxSupport, string)
 	endLabelled func(label string) (bool, error)
 	problem     func() string
+	remove      func(path string) error
+	openRollout func(seatDir, rel string) (*os.File, error)
 }
 
 // RunsOn reports whether the runtime is offered on this system.
@@ -190,12 +214,16 @@ func New(cfg Config) (*Driver, error) {
 	d := &Driver{machine: cfg.Machine, pkg: cfg.Package, guard: cfg.Guard, logf: cfg.Logf, now: time.Now, limits: defaultLimits(),
 		sessionEnv: cfg.SessionEnv, service: cfg.ServiceFiles, slice: cfg.Slice, host: cfg.host, sessions: map[string]*session{},
 		credentials: cfg.Credentials, messagingURL: cfg.MessagingURL,
-		removeAll: privfs.RemoveAll, labels: goos == "darwin", endLabelled: cfg.endLabelled, problem: cfg.problem}
+		removeAll: privfs.RemoveAll, openRollout: openRollout, starting: make(chan struct{}, 2),
+		labels: goos == "darwin", endLabelled: cfg.endLabelled, problem: cfg.problem}
 	if d.host == nil {
 		d.host = sandbox.HostSupport
 	}
 	if d.endLabelled == nil {
 		d.endLabelled = sandbox.EndLabelled
+	}
+	if cfg.openRollout != nil {
+		d.openRollout = cfg.openRollout
 	}
 	if d.problem == nil {
 		d.problem = SystemProblem
@@ -206,17 +234,25 @@ func New(cfg Config) (*Driver, error) {
 	if d.logf == nil {
 		d.logf = func(string, ...any) {}
 	}
+	d.ctx, d.stop = context.WithCancel(context.Background())
 	stateDir, err := filepath.Abs(cfg.StateDir)
 	if err == nil {
 		// Resolved, because a process is matched to its seat by the path the kernel gives.
 		d.stateDir = sandbox.ResolvePath(stateDir)
 		repairAllModes(d.stateDir)
-		d.seats, err = openRegister(d.stateDir, d.logf)
+		// What a close or a refused create is emptying may be finished when the service
+		// ends, if that is soon.
+		emptying, end := context.WithCancel(context.WithoutCancel(d.ctx))
+		context.AfterFunc(d.ctx, func() { time.AfterFunc(emptyingGrace, end) })
+		d.seats, err = openRegister(emptying, d.stateDir, d.logf, d.endLabelled)
+	}
+	if err == nil && cfg.remove != nil {
+		d.seats.remove = cfg.remove
 	}
 	if err == nil {
+		d.seats.freed = func() { go d.kickAll() }
 		d.records, err = openRecords(d.stateDir)
 	}
-	d.ctx, d.stop = context.WithCancel(context.Background())
 	if err == nil {
 		d.loadModels()
 		d.lookAtHost()
@@ -274,6 +310,8 @@ func (d *Driver) Capabilities() fleet.DriverCapabilities {
 	sup, why := d.sandbox, d.sandboxWhy
 	d.mu.Unlock()
 	return fleet.DriverCapabilities{
+		SupportsResume:         true,
+		Switch:                 switches(d.Models()),
 		ObservesState:          true,
 		ConfirmsDelivery:       true,
 		SupportsPin:            fleet.PinSupport{Model: true, Effort: true},
@@ -286,7 +324,7 @@ func (d *Driver) Capabilities() fleet.DriverCapabilities {
 		SandboxUnavailable:   why,
 		Relaunches:           fleet.Declared(false),
 		Renames:              fleet.Declared(true), // the service holds the name (#872)
-		Revives:              fleet.Declared(false),
+		Revives:              fleet.Declared(true),
 		ReadsTurns:           fleet.Declared(false),
 		ReadsRecord:          fleet.Declared(false),
 		ReportsConversation:  fleet.Declared(false),
@@ -346,5 +384,8 @@ var (
 	_ driver.ModelsReporter         = (*Driver)(nil)
 	_ driver.PromptOutcomeReporter  = (*Driver)(nil)
 	_ driver.RecordHolder           = (*Driver)(nil)
+	_ driver.RecreationReporter     = (*Driver)(nil)
+	_ driver.Reviver                = (*Driver)(nil)
 	_ driver.RuntimeRefusalReporter = (*Driver)(nil)
+	_ driver.Switcher               = (*Driver)(nil)
 )

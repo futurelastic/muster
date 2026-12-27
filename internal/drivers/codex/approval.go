@@ -47,6 +47,13 @@ const (
 
 var verdicts = map[string]string{optionAllow: verdictAllow, optionRefuse: verdictRefuse}
 
+// given is one answer that was written. A line's number is only of its link, so it does not
+// tell two answers apart.
+type given struct {
+	line   int64
+	unsent bool // the keeper did not pass it on
+}
+
 // ask is a request of the server that is still open.
 type ask struct {
 	ID     json.RawMessage `json:"id"`
@@ -70,11 +77,10 @@ type ask struct {
 	// took one.
 	Answered bool `json:"answered,omitempty"`
 
-	// Not of the journal. given is the line of the answer that was written to the link
-	// there is now, 0 for none, and unsent the last one that the keeper did not pass on
-	// (notPassedOn). ended is how the request ended.
-	given, unsent int64
-	ended         askEnd
+	// Not of the journal: the answer that was written to the link there is now, nil for
+	// none, and how the request ended.
+	given *given
+	ended askEnd
 }
 
 type askEnd int
@@ -435,8 +441,8 @@ func (v *view) waitingFor(a *ask) fleet.SessionState {
 // whether or not somebody still waits for the first answer.
 func (v *view) notPassedOn(line int64) {
 	for _, a := range v.Asks {
-		if line != 0 && a.given == line {
-			a.given, a.unsent = 0, line
+		if line != 0 && a.given != nil && a.given.line == line {
+			a.given.unsent, a.given = true, nil
 		}
 	}
 }
@@ -471,7 +477,7 @@ func (d *Driver) Respond(ctx context.Context, _ fleet.Request, ref fleet.Session
 	if err != nil {
 		return fleet.DeliveryReceipt{}, err
 	}
-	line := l.number()
+	mine := &given{line: l.number()}
 	word, said, why := verdictCancel, "cancelled the request", ""
 	s.mu.Lock()
 	a := s.view.asking()
@@ -480,7 +486,7 @@ func (d *Driver) Respond(ctx context.Context, _ fleet.Request, ref fleet.Session
 		why = "the session waits for no approval. Nothing was sent"
 	case resp.Nonce != "" && resp.Nonce != s.view.nonce(a):
 		why = "the request changed since it was read, and this answer was meant for another one. Nothing was sent"
-	case a.given != 0:
+	case a.given != nil:
 		why = "another answer to this request is on its way. Nothing was sent"
 	case !resp.Cancel:
 		options := a.options()
@@ -491,37 +497,40 @@ func (d *Driver) Respond(ctx context.Context, _ fleet.Request, ref fleet.Session
 		word, said = verdicts[options[resp.Choice-1]], fmt.Sprintf("chose option %d (%s)", resp.Choice, options[resp.Choice-1])
 	}
 	if why == "" {
-		a.given = line
+		a.given = mine
 	}
 	s.mu.Unlock()
 	if why != "" {
 		return refusal("%s", why), nil
 	}
-	err = l.write(line, message{ID: a.ID, Result: a.verdict(word)})
+	err = l.write(mine.line, message{ID: a.ID, Result: a.verdict(word)})
 	release()
 	release = func() {}
 	if err != nil {
 		// It is asked again once the server is reached and its journal has no answer.
 		return unknown(said + "; the connection to the session's server broke, and it cannot be told whether the answer reached it"), nil
 	}
-	return d.settledAs(ctx, s, a, line, said), nil
+	return d.settledAs(ctx, s, a, mine, said), nil
 }
 
 // settledAs waits a moment for the server to say that it took the answer.
-func (d *Driver) settledAs(ctx context.Context, s *session, a *ask, line int64, said string) fleet.DeliveryReceipt {
+func (d *Driver) settledAs(ctx context.Context, s *session, a *ask, mine *given, said string) fleet.DeliveryReceipt {
 	bound := time.NewTimer(d.limits.confirm)
 	defer bound.Stop()
 	for late := false; ; {
 		s.mu.Lock()
-		more, answered, ended, unsent := s.changed, a.Answered, a.ended, a.unsent == line
+		more, answered, ended := s.changed, a.Answered, a.ended
+		unsent, another := mine.unsent, a.given != nil && a.given != mine
 		s.mu.Unlock()
 		switch {
+		case unsent:
+			return refusal("the session's server takes no more input now, and nothing was sent; answer again")
+		case another:
+			return unknown(said + "; the request was answered again since, and it cannot be told whether this answer reached the session's server")
 		case answered && ended == askResolved:
 			return fleet.DeliveryReceipt{Outcome: fleet.OutcomeSubmitted, Reason: said}
 		case !answered && (ended == askResolved || ended == askTurnOver):
 			return refusal("the request fell away before the answer reached the session's server, and nothing was applied")
-		case unsent:
-			return refusal("the session's server takes no more input now, and nothing was sent; answer again")
 		case ended != askOpen, late:
 			return unknown(said + "; the session's server has not said that it took the answer")
 		}

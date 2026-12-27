@@ -153,6 +153,8 @@ func pins(rec record, v *view) *fleet.PinOutcome {
 		switch {
 		case asked == "":
 			return nil
+		case b.SwitchedAt != "" && b.SwitchedAt == v.newest():
+			return fleet.PinUnresolved(asked, "it was switched and goes with the session's next turn")
 		case v.Model == "":
 			return fleet.PinUnresolved(asked, "it was checked against the server's list and goes with every turn; the server has not named the thread's settings yet")
 		}

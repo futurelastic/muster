@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -38,6 +39,7 @@ type aTurn struct {
 	d   *Driver
 	s   fleet.Session
 	cwd string
+	cut *atomic.Bool // cutAt
 }
 
 func turnRig(t *testing.T, change ...func(*Config, *fleet.SessionSpec)) *aTurn {
@@ -75,7 +77,8 @@ func (a *aTurn) file(name string, there bool, text ...string) {
 	a.t.Helper()
 	path := filepath.Join(a.cwd, name)
 	if there {
-		must(a.t, os.WriteFile(path, []byte(strings.Join(text, "")), 0o600))
+		must(a.t, os.WriteFile(path+".new", []byte(strings.Join(text, "")), 0o600))
+		must(a.t, os.Rename(path+".new", path)) // nobody reads half of it
 	} else {
 		must(a.t, os.Remove(path))
 	}
@@ -774,7 +777,7 @@ func TestCreate_TheRecordSaysWhatItWasStartedWith(t *testing.T) {
 
 // A session of an earlier build has no word of how it was started. While its server
 // runs it is like any other.
-func TestRestart_ARecordThatDoesNotSay(t *testing.T) {
+func TestResume_ARecordThatDoesNotSay(t *testing.T) {
 	a := turnRig(t)
 	a.sent("one", fleet.OutcomeSubmitted)
 	a.reads(fleet.StatusIdle)
@@ -793,6 +796,12 @@ func TestRestart_ARecordThatDoesNotSay(t *testing.T) {
 	a.reads(fleet.StatusDead)
 	if st := a.now(); !strings.Contains(st.Evidence, "earlier build") {
 		t.Errorf("it is dead with %q", st.Evidence)
+	}
+	a.down() // and one whose server is gone when the service starts
+	a.up()
+	a.reads(fleet.StatusDead)
+	if got := a.r.startsIn(a.cwd); len(got) != 1 {
+		t.Errorf("a server was started %d times", len(got))
 	}
 	if _, err := a.d.Send(t.Context(), fleet.Request{}, a.s.SessionRef, "three", driver.SendOptions{Submit: true}); err == nil {
 		t.Error("a dead session took a message")
