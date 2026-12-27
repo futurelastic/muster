@@ -2268,7 +2268,9 @@ session configuration, so there the helper model is the runtime's own.
 configuration file's `sessionEnv`, not a field of the create. An entry's `appliesTo.runtimes` lists
 runtime ids (the `runtime` values of `GET /v1/runtimes`); the entry is provisioned only for sessions
 created on one of them. It combines with the other selectors as `runtimes` AND (`agents` OR
-`markers`), and an empty selector means "any". **An entry with no `appliesTo.runtimes` reaches
+`markers`), and an empty selector means "any". `appliesTo.exceptUnder` (#885) lists absolute folders:
+a session whose `cwd` is one of them or below it is outside the entry's reach whatever the other
+selectors say, on create, resume and relaunch. **An entry with no `appliesTo.runtimes` reaches
 every runtime the machine registers, including one registered later** — scope a credential that
 belongs to one runtime. An id the service does not know is a startup error. The same variable name
 may be declared more than once only when every entry names `appliesTo.runtimes` and no two lists

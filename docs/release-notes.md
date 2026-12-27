@@ -11,6 +11,17 @@ every entry sits under the release that actually carries it.
   change, the first name of a new session was recorded as a rename from its id. A session created by an earlier build
   keeps that extra entry until its run ends. **What to do:** nothing.
 
+- **A message to a `codex` session that compacts is held** (muster #907, ADR 901 § 5). One that met a compaction as
+  a new turn read `unknown`, although nothing was taken. It is now refused as one that clears by itself, so the
+  service holds it and sends it later. **What to do:** nothing.
+
+- **A create no longer takes a name another session answers to** (muster #926). The terminal runtime
+  numbered a new session's name against its own sessions only, and runtimes with ids of their own numbered nothing,
+  so a create could share a name with another session, one whose name the service holds included. A call by that name then answered `409 ambiguous-name`, or on the
+  terminal runtime reached the new session. The create is now numbered (`web-2`), and two runtimes with ids of
+  their own no longer give two sessions one name. A rename onto a name that is still being created answers
+  `409`. **What to do:** read the returned `name`, as the contract already says.
+
 - **A record page reads its sub-task files through an index** (muster #898, ADR 898). A newest or `before=` page
   of a session with many delegated sub-tasks no longer rescans each of their files. On a record whose times go back,
   or that holds a row twice, such a page could differ from a full read; it now matches it. The record indexes on
@@ -65,9 +76,10 @@ every entry sits under the release that actually carries it.
   removes it again. The list has no default and no efforts. **What to do:** nothing.
 
 - **`muster compat --codex` checks a Codex build before you take it** (muster #907): it runs this service's driver
-  on an unpacked package with a scripted model, and needs no account and no network. Nine `must` checks say whether
-  the guard is still asked of every call and obeyed, and whether a session still comes back as it was. The report has
-  an additive `codex` object, and the schema stays 1. The service still runs its one supported release only.
+  on an unpacked package with a scripted model, and needs no account and no network. Its `must` checks say whether
+  the guard is still asked of every call and obeyed, whether a session still comes back as it was, and whether
+  messages, interrupts, approvals, models, usage and a lost sign-in still work as the driver reads them; two more
+  checks only warn. The report has an additive `codex` object, and the schema stays 1. The service still runs its one supported release only.
   **What to do:** nothing; see [compat.md](compat.md#isolation--the-codex-runtime---codex).
 
 - **The record and the turns of a `codex` session can be read** (muster #931, ADR 901 § 7). `GET …/record` and

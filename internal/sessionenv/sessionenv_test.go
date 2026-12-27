@@ -911,3 +911,143 @@ func TestAgentFilesListsTheFolderWithoutThePath(t *testing.T) {
 		t.Errorf("a missing folder = %+v, want an empty non-nil slice", got)
 	}
 }
+
+// muster #885: appliesTo.exceptUnder takes a session out of an entry's reach by
+// its working folder, whatever its agent or marker.
+func TestScopeExceptUnderLeavesOutAFolderAndWhatIsUnderIt(t *testing.T) {
+	root := t.TempDir()
+	mkdir := func(parts ...string) string {
+		p := filepath.Join(append([]string{root}, parts...)...)
+		if err := os.MkdirAll(p, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	chat := mkdir("chat")
+	under := mkdir("chat", "room", "deep")
+	sibling := mkdir("chat-archive")
+	work := mkdir("work")
+
+	s := Scope{Agents: []string{"sid"}, Markers: []string{"-bot"}, ExceptUnder: []string{chat}}
+	matches := func(cwd string) bool {
+		return s.Matches("r", fleet.SessionSpec{Agent: "sid", Cwd: fleet.AbsolutePath(cwd)})
+	}
+	for name, c := range map[string]struct {
+		cwd  string
+		want bool
+	}{
+		"an ordinary folder":              {work, true},
+		"the parent of the folder":        {root, true},
+		"a sibling with the same prefix":  {sibling, true},
+		"the folder":                      {chat, false},
+		"the folder, trailing separator":  {chat + string(filepath.Separator), false},
+		"below the folder":                {under, false},
+		"a relative folder":               {"chat", false},
+		"a folder that is not there":      {filepath.Join(root, "gone"), false},
+		"no folder, as a sign-in run has": {"", true},
+	} {
+		if got := matches(c.cwd); got != c.want {
+			t.Errorf("%s (%q): matches = %v, want %v", name, c.cwd, got, c.want)
+		}
+	}
+
+	// The exclusion wins over a marker too, and over a scope that names no axis.
+	if s.Matches("r", fleet.SessionSpec{Marker: "-bot", Cwd: fleet.AbsolutePath(under)}) {
+		t.Error("a session selected by its marker kept the entry under an excluded folder")
+	}
+	everyone := Scope{ExceptUnder: []string{chat}}
+	if everyone.Matches("r", fleet.SessionSpec{Cwd: fleet.AbsolutePath(under)}) {
+		t.Error("an entry for every session reached one under an excluded folder")
+	}
+	// An exclusion that is not there holds nothing, and takes nothing out.
+	if s := (Scope{ExceptUnder: []string{filepath.Join(root, "never-made")}}); !s.Matches("r", fleet.SessionSpec{Cwd: fleet.AbsolutePath(work)}) {
+		t.Error("a folder that does not exist excluded a session outside it")
+	}
+}
+
+func TestScopeExceptUnderComparesFoldersNotSpellings(t *testing.T) {
+	root := t.TempDir()
+	chat := filepath.Join(root, "chat")
+	room := filepath.Join(chat, "room")
+	work := filepath.Join(root, "work", "project")
+	for _, p := range []string{room, work} {
+		if err := os.MkdirAll(p, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	link := func(target string, parts ...string) string {
+		p := filepath.Join(append([]string{root}, parts...)...)
+		if err := os.Symlink(target, p); err != nil {
+			t.Skipf("symbolic links are not available here: %v", err)
+		}
+		return p
+	}
+	into := link(room, "into-chat")          // outside by name, inside in fact
+	alias := link(chat, "chat-alias")        // another name for the folder itself
+	out := link(work, "chat", "out-of-chat") // inside by name, outside in fact
+	sep := string(filepath.Separator)
+	// The kernel follows the link and then takes "..": work. A shell's cd drops
+	// "link/.." from the text first: chat. Either is enough to leave it out.
+	viaDots := chat + sep + "out-of-chat" + sep + ".."
+
+	for name, c := range map[string]struct {
+		except, cwd string
+		want        bool
+	}{
+		"a link that leads into the folder":   {chat, into, false},
+		"a folder named by a link":            {alias, room, false},
+		"a link that leads out of the folder": {chat, out, true},
+		"dot-dot behind a link":               {chat, viaDots, false},
+	} {
+		s := Scope{ExceptUnder: []string{c.except}}
+		if got := s.Matches("r", fleet.SessionSpec{Cwd: fleet.AbsolutePath(c.cwd)}); got != c.want {
+			t.Errorf("%s (%q): matches = %v, want %v", name, c.cwd, got, c.want)
+		}
+	}
+
+	// On a volume that ignores letter case, another spelling is the same folder.
+	upper := filepath.Join(root, "CHAT", "room")
+	if _, err := os.Stat(upper); err == nil {
+		s := Scope{ExceptUnder: []string{chat}}
+		if s.Matches("r", fleet.SessionSpec{Cwd: fleet.AbsolutePath(upper)}) {
+			t.Errorf("another letter case of an excluded folder (%q) kept the entry", upper)
+		}
+	}
+}
+
+// An entry left out by its folder is out of reach entirely: a required one does
+// not refuse the create, whether its file is there or not.
+func TestProvisionLeavesAnExcludedSessionAlone(t *testing.T) {
+	chat := t.TempDir()
+	entries := []Entry{
+		{Name: "TOKEN", FromFile: writeValue(t, "secret"), Required: true,
+			AppliesTo: Scope{ExceptUnder: []string{chat}}},
+		{Name: "BROKEN", FromFile: filepath.Join(chat, "absent"), Required: true,
+			AppliesTo: Scope{ExceptUnder: []string{chat}}},
+	}
+	got, err := Provision(entries, fleet.SessionSpec{Cwd: fleet.AbsolutePath(chat),
+		Env: map[string]string{"TOKEN": "the-caller's-own"}}, "m", "r", "s1", nil)
+	if err != nil {
+		t.Fatalf("an excluded session was refused for an entry that does not reach it: %v", err)
+	}
+	if got["TOKEN"] != "the-caller's-own" || len(got) != 1 {
+		t.Errorf("env = %v, want the caller's own and nothing of the machine's", got)
+	}
+}
+
+func TestValidateRefusesARelativeExceptUnder(t *testing.T) {
+	good := writeValue(t, "x")
+	entry := func(paths ...string) []Entry {
+		return []Entry{{Name: "A", FromFile: good, AppliesTo: Scope{ExceptUnder: paths}}}
+	}
+	if err := Validate(entry(t.TempDir(), filepath.Join(t.TempDir(), "not-made-yet")), nil); err != nil {
+		t.Errorf("absolute folders were refused: %v", err)
+	}
+	sep := string(filepath.Separator)
+	for _, rel := range []string{"", "chat", "." + sep + "chat", "~" + sep + "chat"} {
+		err := Validate(entry(t.TempDir(), rel), nil)
+		if err == nil || !strings.Contains(err.Error(), "exceptUnder") || !strings.Contains(err.Error(), "absolute") {
+			t.Errorf("%q: err = %v, want the absolute-path refusal naming exceptUnder", rel, err)
+		}
+	}
+}

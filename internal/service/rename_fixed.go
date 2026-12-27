@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -66,18 +67,24 @@ func nameInUse(machine fleet.MachineId, name string) *fleet.Error {
 	}
 }
 
-// heldNameInUse reports whether another live session holds name, for a rename
-// that moves an id: the runtime that makes it sees only its own sessions. A hit
-// is checked again after a listing, so a session that has ended does not keep
-// its name.
-func (svc *Service) heldNameInUse(ctx context.Context, req fleet.Request, rt fleet.RuntimeId, id, name string) bool {
+// claimMovingName takes name for a rename that moves an id: the runtime that
+// makes it sees only its own sessions, so another session's held name and a name
+// being created are refused here (muster #872, #926). A refusal is checked again
+// after a listing, so a session that has ended does not keep its name. release
+// is called when the rename has been recorded, and calls after the first do
+// nothing.
+func (svc *Service) claimMovingName(ctx context.Context, req fleet.Request, rt fleet.RuntimeId, id, name string) (release func(), ok bool) {
 	self := labelKey{rt, id}
-	if !svc.history.heldByOther(self, name, svc.servedRuntimes()) {
-		return false
+	call := svc.history.newClaimCall()
+	if !svc.history.claimForRename(call, self, name, svc.servedRuntimes()) {
+		// An error leaves the record as it was, and the name stays refused.
+		_, _ = svc.ListSessions(ctx, req, ScopeLocal, driver.ListFilter{}, 0)
+		if !svc.history.claimForRename(call, self, name, svc.servedRuntimes()) {
+			return nil, false
+		}
 	}
-	// An error leaves the record as it was, and the name stays refused.
-	_, _ = svc.ListSessions(ctx, req, ScopeLocal, driver.ListFilter{}, 0)
-	return svc.history.heldByOther(self, name, svc.servedRuntimes())
+	var once sync.Once
+	return func() { once.Do(func() { svc.history.endNameClaim("", call, claimFailed) }) }, true
 }
 
 // renameFixed serves a rename of a local session whose id is fixed. The driver's

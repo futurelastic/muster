@@ -81,7 +81,9 @@ kept only when it can be attributed to this sender alone:
 | usage limit, then another session's labelled message | goes on | none |
 | a message of the same sender absorbed mid-turn | goes on | kept |
 | anyone else's message absorbed mid-turn | goes on | none |
-| a hand-over batch without this request; a new turn; an interrupted turn then new input | ends | none |
+| a hand-over batch without this request | ends | kept: the text before it; none if a helper was still running |
+| a new turn | ends | kept: the text before it; none if a helper was still running |
+| an interrupted turn then new input | ends | none |
 
 How the message **arrived** also matters: one that opens a turn is `kept`; one
 in a hand-over batch opens the window at its row and its answer is kept only if

@@ -85,7 +85,7 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 		}
 		return fleet.Session{}, err
 	}
-	d.creates.Done(key, driver.Created{ID: s.rec.ID, Digest: req.BodyDigest, At: d.now()})
+	d.creates.Done(key, driver.Created{ID: s.record().ID, Digest: req.BodyDigest, At: d.now()})
 	return d.describe(s), nil
 }
 
@@ -215,6 +215,13 @@ func (d *Driver) create(ctx context.Context, spec fleet.SessionSpec, call string
 	name := spec.Name
 	if !strings.HasSuffix(name, spec.Marker) {
 		name += spec.Marker
+	}
+	if spec.Name != "" {
+		// muster #926: numbered around a name another session answers to.
+		var free bool
+		if name, free = driver.ClaimNumbered(ctx, name); !free {
+			return nil, d.refuse(fleet.ErrorConflict, "create: too many sessions already answer to %q", spec.Name)
+		}
 	}
 	rec := record{Version: recordVersion, Cwd: string(spec.Cwd), Name: name,
 		StartedAt: d.now().UTC().Truncate(time.Millisecond), Mode: fleet.PermissionModeState(a.mode),

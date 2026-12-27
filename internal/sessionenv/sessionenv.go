@@ -44,6 +44,7 @@ import (
 	"strings"
 
 	fleet "github.com/futurelastic/muster"
+	"github.com/futurelastic/muster/internal/sandbox"
 	"github.com/futurelastic/muster/internal/sessioncred"
 )
 
@@ -61,6 +62,8 @@ import (
 // The axes combine as Runtimes AND (Agents OR Markers). An empty axis means
 // "any". The agents-or-markers pair kept the meaning it had before Runtimes
 // existed; Runtimes is a gate in front of it, never a third alternative.
+// ExceptUnder is the one axis that takes sessions away, and it wins over all
+// three (muster #885).
 type Scope struct {
 	// Runtimes matches the runtime the session is created on — the id of the
 	// driver serving the create, not a hint the caller sent (a caller that
@@ -72,6 +75,14 @@ type Scope struct {
 	Agents []string
 	// Markers matches SessionSpec.Marker.
 	Markers []string
+	// ExceptUnder takes out of the scope every session whose working folder is
+	// one of these folders or below it (muster #885). The paths are absolute
+	// (Validate) and compared as folders, after symbolic links are resolved.
+	//
+	// Only a sessionEnv entry reads it from the configuration. The create policy,
+	// the credential rule and the operator's tool servers share this type and
+	// refuse the key: their overlap checks do not weigh it.
+	ExceptUnder []string
 }
 
 // Matches reports whether a session created by the driver for runtime, with
@@ -85,9 +96,11 @@ type Scope struct {
 // delivered for. A scope naming Runtimes never matches an empty runtime —
 // withheld rather than delivered when the runtime is not known.
 func (s Scope) Matches(runtime fleet.RuntimeId, spec fleet.SessionSpec) bool {
-	if !s.ReachesRuntime(runtime) {
-		return false
-	}
+	return s.ReachesRuntime(runtime) && s.selects(spec) && !s.excludes(spec.Cwd)
+}
+
+// selects is the agents-or-markers pair.
+func (s Scope) selects(spec fleet.SessionSpec) bool {
 	if len(s.Agents) == 0 && len(s.Markers) == 0 {
 		return true
 	}
@@ -102,6 +115,41 @@ func (s Scope) Matches(runtime fleet.RuntimeId, spec fleet.SessionSpec) bool {
 	for _, m := range s.Markers {
 		if spec.Marker == m {
 			return true
+		}
+	}
+	return false
+}
+
+// excludes reports whether ExceptUnder takes a session with working folder cwd
+// out of the scope.
+//
+// No folder is not an excluded one: the sign-in, status and proof runs provision
+// for no session and name none, and every create is refused without one before
+// it starts anything. A folder that is named but cannot be resolved (relative,
+// missing, unreadable) is excluded, because the service cannot show that it lies
+// outside.
+//
+// The path is asked twice when it holds "..": as the kernel resolves it, and as a
+// shell's "cd" does, which drops ".." from the text before it follows a link.
+// Either one inside an excluded folder is enough.
+func (s Scope) excludes(cwd fleet.AbsolutePath) bool {
+	if len(s.ExceptUnder) == 0 || cwd == "" {
+		return false
+	}
+	if !filepath.IsAbs(string(cwd)) {
+		return true
+	}
+	for _, spelling := range []string{string(cwd), filepath.Clean(string(cwd))} {
+		folder, err := filepath.EvalSymlinks(spelling)
+		if err != nil {
+			return true
+		}
+		for _, except := range s.ExceptUnder {
+			// The same directory, or an ancestor of it: asked of the directories,
+			// so another letter case on a volume that ignores case is still caught.
+			if sandbox.CoversHome(except, folder) {
+				return true
+			}
 		}
 	}
 	return false
@@ -318,6 +366,14 @@ func Validate(entries []Entry, knownRuntimes []fleet.RuntimeId) error {
 			}
 		}
 		seen[e.Name] = append(seen[e.Name], e.AppliesTo.Runtimes)
+		for _, p := range e.AppliesTo.ExceptUnder {
+			// A relative path would be read against whatever folder the service
+			// happens to run in, and an exclusion that names the wrong folder is
+			// a variable delivered where it was to be withheld.
+			if !filepath.IsAbs(p) {
+				return fmt.Errorf("sessionEnv: %q's appliesTo.exceptUnder %q must be an absolute path", e.Name, p)
+			}
+		}
 		for _, r := range e.AppliesTo.Runtimes {
 			// An empty id would never match anything, so the entry would be
 			// silently inert — the same fault a typo is, caught the same way.

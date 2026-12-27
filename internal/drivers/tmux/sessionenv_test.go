@@ -649,3 +649,77 @@ func TestOptionalEntryWithAnUnusableFileIsLoggedOnEveryCreate(t *testing.T) {
 		t.Errorf("%s = %d, want 2", counterSessionEnvOptionalUnusable, got)
 	}
 }
+
+// muster #885: a create and a resume under an excluded folder are started without
+// the variable, however the folder is spelled; a sibling sharing its prefix and
+// the agent's ordinary session get it. Read from what the create staged for the
+// session's own shell.
+func TestAnExceptedFolderIsLeftOutOfACreateAndAResume(t *testing.T) {
+	root := t.TempDir()
+	chat := filepath.Join(root, "chat")
+	room := filepath.Join(chat, "room")
+	sibling := filepath.Join(root, "chat-archive")
+	for _, p := range []string{room, sibling} {
+		if err := os.MkdirAll(p, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	link := filepath.Join(root, "into-chat")
+	linked := os.Symlink(room, link) == nil
+	credFile := filepath.Join(root, "cred")
+	writeFile(t, credFile, "machine-identity")
+
+	start := func(t *testing.T, cwd, resume string) string {
+		t.Helper()
+		f := twoSessions()
+		staged := ""
+		watch := func(ctx context.Context, name string, args ...string) ([]byte, error) {
+			if len(args) > 0 && args[0] == "new-session" {
+				for _, a := range args {
+					if strings.HasPrefix(filepath.Base(a), stagedEnvPrefix) {
+						if raw, err := os.ReadFile(a); err == nil {
+							staged = string(raw)
+						}
+					}
+				}
+			}
+			return f.exec(ctx, name, args...)
+		}
+		d := New("testbox", withExec(watch), withNonce(func() string { return testNonce }),
+			WithSessionEnv([]SessionEnvEntry{{Name: "FLEET_IDENTITY", FromFile: credFile, Required: true,
+				AppliesTo: SessionEnvScope{Agents: []string{"sid"}, ExceptUnder: []string{chat}}}}))
+		// The caller's own variable makes sure something is staged either way.
+		if _, err := d.Create(context.Background(), testCaller, "k-except", fleet.SessionSpec{
+			Name: "e", Cwd: fleet.AbsolutePath(cwd), Agent: "sid", Resume: resume,
+			Env: map[string]string{"TASK": "t"},
+		}); err != nil {
+			t.Fatalf("Create in %q: %v", cwd, err)
+		}
+		if !strings.Contains(staged, "TASK=t\n") {
+			t.Fatalf("Create in %q staged no environment this test could read: %q", cwd, staged)
+		}
+		return staged
+	}
+
+	for name, c := range map[string]struct {
+		cwd, resume string
+		want        bool
+	}{
+		"an ordinary session":       {root, "", true},
+		"a sibling with the prefix": {sibling, "", true},
+		"an ordinary resume":        {root, "7b0c5e0e-1111-4222-8333-944455556666", true},
+		"a create under the folder": {room, "", false},
+		"a resume under the folder": {room, "7b0c5e0e-1111-4222-8333-944455556666", false},
+		"reached through a symlink": {link, "", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if c.cwd == link && !linked {
+				t.Skip("symbolic links are not available here")
+			}
+			staged := start(t, c.cwd, c.resume)
+			if got := strings.Contains(staged, "FLEET_IDENTITY=machine-identity\n"); got != c.want {
+				t.Errorf("the session was given the variable: %v, want %v", got, c.want)
+			}
+		})
+	}
+}

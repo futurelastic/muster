@@ -13,6 +13,7 @@ import (
 	"github.com/futurelastic/muster/internal/driver"
 	"github.com/futurelastic/muster/internal/keeper"
 	"github.com/futurelastic/muster/internal/privfs"
+	"github.com/futurelastic/muster/internal/sessionenv"
 )
 
 func kill(t *testing.T, d *Driver, s fleet.Session) {
@@ -359,5 +360,32 @@ func TestResume_AHomeWithLinks(t *testing.T) {
 				t.Errorf("in the link's place there is %v, %v", fi, err)
 			}
 		})
+	}
+}
+
+// muster #885: a sessionEnv entry that leaves a folder out leaves it out of a
+// start again too, not only of the create.
+func TestRestart_AnExceptedFolderStaysLeftOut(t *testing.T) {
+	r, cfg := sessionRig(t)
+	root := t.TempDir()
+	chat, work := filepath.Join(root, "chat"), filepath.Join(root, "work")
+	for _, p := range []string{chat, work} {
+		must(t, os.MkdirAll(p, 0o700))
+	}
+	cfg.SessionEnv = []sessionenv.Entry{{Name: "MACHINE_NOTE", FromFile: write(t, "machine-value-1234"),
+		AppliesTo: sessionenv.Scope{ExceptUnder: []string{chat}}}}
+	d := open(t, cfg)
+	starts := 0
+	for _, c := range []struct{ cwd, want string }{{work, "machine-value-1234"}, {chat, ""}} {
+		s := mustCreate(t, d, in(c.cwd))
+		kill(t, d, s)
+		r.restarted(d, s, starts+2)
+		for i, when := range []string{"create", "start again"} {
+			if got := envOf(r.starts()[starts+i])["MACHINE_NOTE"]; got != c.want {
+				t.Errorf("the %s in %s: MACHINE_NOTE = %q, want %q", when, filepath.Base(c.cwd), got, c.want)
+			}
+		}
+		starts += 2
+		mustClose(t, d, s)
 	}
 }

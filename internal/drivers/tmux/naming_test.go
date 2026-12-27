@@ -3,6 +3,8 @@ package tmux
 import (
 	"context"
 	"testing"
+
+	"github.com/futurelastic/muster/internal/driver"
 )
 
 func TestSanitizeName(t *testing.T) {
@@ -250,5 +252,22 @@ func TestResolveNameNonASCIICollision(t *testing.T) {
 				t.Fatalf("resolveName(%q) = %q, ok=%v, want %q", requested, got, ok, want)
 			}
 		})
+	}
+}
+
+// muster #926: a create whose name the service holds for another session is
+// numbered before the marker.
+func TestClaimName_NumbersAroundANameTheServiceHolds(t *testing.T) {
+	f := &fakeMux{captures: map[string]string{}}
+	d := New("testbox", withExec(f.exec))
+	ctx := driver.WithNameClaim(context.Background(), func(name string) bool { return name != "web§" })
+
+	claim, release, ok := d.claimName(ctx, "web", "§")
+	if !ok {
+		t.Fatal("no name claimed")
+	}
+	defer release()
+	if claim.name != "web-2§" || !claim.markerApplied {
+		t.Errorf("claim = %+v, want web-2§ with the marker applied", claim)
 	}
 }
