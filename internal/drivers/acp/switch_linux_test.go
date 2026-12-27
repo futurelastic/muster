@@ -365,3 +365,136 @@ func TestCredentials_TheKeysASessionIsGiven(t *testing.T) {
 		}
 	}
 }
+
+// muster #956: a create may name a level its model takes. It is set after the
+// model, recorded, and set again when the agent is started again.
+func TestCreate_AnEffort(t *testing.T) {
+	r, _, d, first := switchRig(t, map[string][]string{"a/two": lowHigh})
+	mustClose(t, d, first)
+	if pins := d.Capabilities().SupportsPin; !pins.Model || !pins.Effort {
+		t.Errorf("with levels read the pins are %+v", pins)
+	}
+	spec := in(t.TempDir())
+	spec.Model, spec.Effort = "a/two", "high"
+	before := len(r.got())
+	s := mustCreate(t, d, spec)
+	if got := r.set(before); !slices.Equal(got, []string{"model a/two", "effort high"}) {
+		t.Errorf("the agent was asked %v", got)
+	}
+	if got := startOf(d, s); got.Model != "a/two" || got.Effort != "high" {
+		t.Errorf("the record starts %+v", got)
+	}
+	if o := d.find(s.ID).record().Offers; o == nil || o.Effort != "effort" || !slices.Equal(o.Levels, lowHigh) {
+		t.Errorf("the record offers %+v", o)
+	}
+
+	starts, before := len(r.starts()), len(r.got())
+	kill(t, d, s)
+	r.restarted(d, s, starts+1)
+	if got := r.set(before); !slices.Equal(got, []string{"model a/two", "effort high"}) {
+		t.Errorf("after the agent ended it was asked %v", got)
+	}
+	mustClose(t, d, s)
+}
+
+// A level the read of the models says the model does not take is refused before
+// anything of the session exists.
+func TestCreate_AnEffortTheModelDoesNotTake(t *testing.T) {
+	r, _, d, first := switchRig(t, map[string][]string{"a/two": lowHigh})
+	mustClose(t, d, first)
+	for _, c := range []struct{ model, says string }{
+		{"a/two", "takes low, high"},
+		{"a/one", "takes no effort level"},
+	} {
+		spec := in(t.TempDir())
+		spec.Model, spec.Effort = c.model, "max"
+		starts := len(r.starts())
+		_, err := create(d, spec)
+		if kind, _ := kindOf(err); kind != fleet.ErrorUnsupported || !strings.Contains(err.Error(), c.says) {
+			t.Errorf("%s: the create answered %v, want unsupported saying %q", c.model, err, c.says)
+		}
+		if got := len(r.starts()); got != starts {
+			t.Errorf("%s: the agent was started %d times for a create refused beforehand", c.model, got-starts)
+		}
+		r.nothingLeft(d, "the refused level")
+	}
+}
+
+// Where the levels are not read the level is carried, and the new session's own
+// answer judges it: nothing is left of one it refuses.
+func TestCreate_AnEffortWithTheLevelsUnread(t *testing.T) {
+	r, cfg := sessionRig(t)
+	r.script(script{Levels: map[string][]string{"a/two": lowHigh}})
+	d := open(t, cfg)
+	if d.Capabilities().SupportsPin.Effort {
+		t.Error("an effort pin is declared with no level read")
+	}
+	spec := in(t.TempDir())
+	spec.Model, spec.Effort = "a/two", "max"
+	_, err := create(d, spec)
+	if kind, _ := kindOf(err); kind != fleet.ErrorUnsupported || !strings.Contains(err.Error(), "does not take the effort level") {
+		t.Errorf("a level the session does not offer answered %v", err)
+	}
+	r.nothingLeft(d, "the refused level")
+
+	spec.Effort = "low"
+	s := mustCreate(t, d, spec)
+	if got := startOf(d, s); got.Effort != "low" {
+		t.Errorf("the record starts %+v", got)
+	}
+	mustClose(t, d, s)
+}
+
+// An agent that answers and keeps another level does not make the session.
+func TestCreate_AnEffortTheAgentDoesNotTakeUp(t *testing.T) {
+	r, cfg := sessionRig(t)
+	r.script(script{Levels: map[string][]string{"a/two": lowHigh}, SwitchIgnores: "effort"})
+	d := open(t, cfg)
+	spec := in(t.TempDir())
+	spec.Model, spec.Effort = "a/two", "high"
+	_, err := create(d, spec)
+	if kind, _ := kindOf(err); kind != fleet.ErrorUnsupported || !strings.Contains(err.Error(), "another effort level") {
+		t.Errorf("the create answered %v", err)
+	}
+	r.nothingLeft(d, "the refused level")
+}
+
+// Over the service: the session reports the level its create named, also after
+// its agent is started again.
+func TestHTTP_ACreateWithAnEffort(t *testing.T) {
+	r, cfg := probeRig(t, time.Hour)
+	r.script(script{Levels: map[string][]string{"a/two": lowHigh}})
+	c := serve(t, cfg)
+	eventually(t, "the runtime declares the effort pin", func() bool {
+		var list fleet.Collection[fleet.RuntimeInfo]
+		c.call("GET", "/v1/runtimes", "", 200, &list)
+		for _, row := range list.Items() {
+			if row.Runtime == "agent" {
+				return row.Capabilities.SupportsPin.Effort
+			}
+		}
+		return false
+	})
+	cwd := strconv.Quote(t.TempDir())
+	c.call("POST", "/v1/machines/testbox/sessions", `{"runtime":"agent","effort":"high","cwd":`+cwd+`}`, 400, nil)
+	var made fleet.Session
+	c.call("POST", "/v1/machines/testbox/sessions", `{"runtime":"agent","model":"a/two","effort":"high","cwd":`+cwd+`}`, 201, &made)
+	at := "/v1/machines/testbox/sessions/" + made.ID
+	read := func() (got fleet.Session) {
+		c.call("GET", at, "", 200, &got)
+		return got
+	}
+	if got := read(); got.Model != "a/two" || got.Effort != "high" {
+		t.Errorf("the session reads model %q effort %q", got.Model, got.Effort)
+	}
+	starts, asked := len(r.starts()), len(r.got())
+	var receipt fleet.DeliveryReceipt
+	c.call("POST", at+"/input", `{"text":"DIE","submit":true}`, 200, &receipt)
+	eventually(t, "a new agent is up", func() bool { return len(r.starts()) > starts && read().State.Status == fleet.StatusIdle })
+	if got := r.set(asked); !slices.Equal(got, []string{"model a/two", "effort high"}) {
+		t.Errorf("after the agent ended it was asked %v", got)
+	}
+	if got := read(); got.Model != "a/two" || got.Effort != "high" {
+		t.Errorf("after the agent was started again the session reads model %q effort %q", got.Model, got.Effort)
+	}
+}

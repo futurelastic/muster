@@ -67,8 +67,9 @@ type script struct {
 	// the measured release does.
 	Levels map[string][]string
 	// SwitchFails answers session/set_config_option of this option with an error,
-	// SwitchMute never answers it. Both are read anew at each request.
-	SwitchFails, SwitchMute string
+	// SwitchMute never answers it, and SwitchIgnores answers it and changes
+	// nothing. Each is read anew at each request.
+	SwitchFails, SwitchMute, SwitchIgnores string
 }
 
 // The words of a prompt that say what the stand-in does with its turn. "WAIT x"
@@ -373,6 +374,8 @@ func (a *agentStandIn) take(m standInMessage) {
 		_ = json.Unmarshal(raw, &now)
 		switch {
 		case now.SwitchMute == option:
+		case now.SwitchIgnores == option:
+			a.reply(m.ID, map[string]any{"configOptions": a.options()})
 		case now.SwitchFails == option:
 			a.refuse(m.ID, -32603, "Internal error: not now /some/private/path")
 		case option == "model" && slices.Contains(standInModels, value):

@@ -7,6 +7,12 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **A create on an `acp` runtime takes an `effort`** (muster #956, ADR 805 § 1). It was refused `unsupported`.
+  It needs a `model` beside it (`invalid` without one); a level the model does not take is `unsupported` before
+  anything starts. The session starts at that level, reports it, and is set to it again whenever its agent is
+  started again. `capabilities.supportsPin.effort` is `true` once the runtime has read a level on any model.
+  **What to do:** nothing; a caller that set the level with a second call may name it on the create.
+
 - **A service whose state directory lost its owner permissions now starts** (muster #920). It failed with
   `permission denied` before it could take the lock. A start now gives the owner back read, write and search on the
   directory, and read and write on `muster.lock`, when this user owns them and neither is a link, and logs one line

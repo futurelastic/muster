@@ -477,7 +477,13 @@ form can offer a picker instead of a free-text box. Every row has one:
   It has no `default`. Its `efforts` (#936) are read by choosing each model once on that
   scratch session, since the agent lists a model's levels only while it is chosen; the field
   is absent where no model has one. The kept list is dropped when the runtime's
-  profile or binary changes, and emptied by a read that offers no model.
+  profile or binary changes, and emptied by a read that offers no model. A create
+  may name an `effort` (#956), and it needs a `model` beside it (`invalid` without
+  one). It is judged by this `efforts` entry before anything starts, so a level
+  that only a working folder's own configuration adds is refused; where the model
+  has no entry, the new session's own answer judges it. The level is set again at
+  every start of the session's agent, and `capabilities.supportsPin.effort` is
+  `true` once the read found a level on any model.
 - `"stored": true` — on a `source: "runtime"` list, the read is one an earlier run of
   the service made and this run has not replaced yet (#496); `readAt` is that read's
   time, not the restart's. Offer `ids` exactly as you would a fresh list. Absent
