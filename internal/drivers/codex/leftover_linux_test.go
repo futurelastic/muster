@@ -398,6 +398,7 @@ func TestRestart_ASeatNotShownClearStaysKept(t *testing.T) {
 
 func twoStarts(t *testing.T, r *rig, d *Driver, cfg Config, seat string, free bool) {
 	t.Helper()
+	looked := strings.Count(r.logged(), "is not used again until this machine")
 	for n := 1; n <= 2; n++ {
 		must(t, d.Shutdown())
 		d = open(t, cfg)
@@ -405,7 +406,7 @@ func twoStarts(t *testing.T, r *rig, d *Driver, cfg Config, seat string, free bo
 			eventually(t, "the seat is free", func() bool { return seatOf(d, seat).State == seatFree })
 			continue
 		}
-		eventually(t, "the start looked at the seat", func() bool { return strings.Count(r.logged(), "is not used again until this machine") == n })
+		eventually(t, "the start looked at the seat", func() bool { return strings.Count(r.logged(), "is not used again until this machine") == looked+n })
 		if got := seatOf(d, seat); got.State != seatNotSettled || got.Tree != treeKept || got.Boot == "" {
 			t.Errorf("after start %d the seat is %+v", n, got)
 		}

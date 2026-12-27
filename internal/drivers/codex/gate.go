@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"strings"
 	"sync"
 	"time"
 
@@ -57,6 +58,7 @@ func (b *inbox) take() []message {
 // gateRequest is what the gate starts the thread with.
 type gateRequest struct {
 	account   string // the register's id of the seat's account
+	thread    string // the thread to go on with, "" for a new one
 	cwd       string
 	policy    string
 	developer string
@@ -67,7 +69,7 @@ type gateRequest struct {
 	messaging messagingStart
 }
 
-// startedThread is the thread the gate made. file is its conversation's, as the server names it.
+// startedThread is the thread the gate made, or went on with. file is its conversation's, as the server names it.
 type startedThread struct{ id, file string }
 
 // gateError is why a start was refused. lost says that the seat's sign-in is not the
@@ -86,8 +88,14 @@ func gateRefusal(text string) *gateError {
 	return &gateError{kind: fleet.ErrorUnsupported, text: text}
 }
 
-// pass takes a started server through the gate and returns the thread it made. An
-// error that is not a *gateError is ctx's own.
+// threadUnknown opens the server's refusal to go on with a thread it has no file of, as
+// its source words it (0.180.0; not seen on the real server, muster #907).
+const threadUnknown = "no rollout found for "
+
+// pass takes a started server through the gate and returns its thread. It is the one way
+// to a thread: a new one and one that goes on are given the same, because Codex keeps
+// nothing of it (measured), and prove the same. An error that is neither a *gateError
+// nor final is ctx's own.
 func (d *Driver) pass(ctx context.Context, l *link, box *inbox, g gateRequest) (thread startedThread, err error) {
 	defer box.close()
 	outer := ctx
@@ -108,6 +116,14 @@ func (d *Driver) pass(ctx context.Context, l *link, box *inbox, g gateRequest) (
 		return gateRefusal("the codex server refused while " + what)
 	}
 
+	// The journal of a session that was started before can be long.
+	select {
+	case <-l.live:
+	case <-l.done:
+		return thread, step(errServerGone, "it was started")
+	case <-ctx.Done():
+		return thread, step(ctx.Err(), "its journal was read")
+	}
 	if err := l.handshake(ctx, map[string]any{"experimentalApi": true}); err != nil {
 		return thread, step(err, "it was started")
 	}
@@ -133,7 +149,14 @@ func (d *Driver) pass(ctx context.Context, l *link, box *inbox, g gateRequest) (
 		if g.developer != "" {
 			p["developerInstructions"] = g.developer
 		}
+		if g.thread != "" {
+			p["threadId"], p["excludeTurns"] = g.thread, true
+		}
 		return p
+	}
+	method, doing := "thread/start", "a thread was started"
+	if g.thread != "" {
+		method, doing = "thread/resume", "its conversation was taken up again"
 	}
 	var made struct {
 		Thread struct {
@@ -145,14 +168,20 @@ func (d *Driver) pass(ctx context.Context, l *link, box *inbox, g gateRequest) (
 			Type string `json:"type"`
 		} `json:"sandbox"`
 	}
-	if err := l.callAs(ctx, "thread/start", params(false), params(true), g.messaging.masks(), &made); err != nil {
-		return thread, step(err, "a thread was started")
+	if err := l.callAs(ctx, method, params(false), params(true), g.messaging.masks(), &made); err != nil {
+		var refused *rpcError
+		if g.thread != "" && errors.As(err, &refused) && strings.HasPrefix(refused.Message, threadUnknown) {
+			return thread, final("Codex no longer knows its conversation")
+		}
+		return thread, step(err, doing)
 	}
 	var policy string
 	_ = json.Unmarshal(made.ApprovalPolicy, &policy)
 	switch {
 	case !isThreadID(made.Thread.ID):
 		return thread, gateRefusal("the codex server named no usable thread")
+	case g.thread != "" && made.Thread.ID != g.thread:
+		return thread, gateRefusal("the codex server took up another conversation than the session's")
 	case policy != g.policy || made.Sandbox.Type != "dangerFullAccess":
 		// A machine-wide Codex configuration can change both.
 		return thread, gateRefusal("the codex server started the thread with other approval or sandbox settings than it was given")

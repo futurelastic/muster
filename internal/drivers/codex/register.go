@@ -61,8 +61,12 @@ type seatRecord struct {
 	// Tree is what is known of the processes the holder started, and Boot the boot it
 	// is about. A later pass believes this and not the session's folder, which goes
 	// before the seat does.
-	Tree    seatTree  `json:"tree,omitempty"`
-	Boot    string    `json:"boot,omitempty"`
+	Tree seatTree `json:"tree,omitempty"`
+	Boot string   `json:"boot,omitempty"`
+	// Left names the session that was moved off this seat to another one (moveseat.go).
+	// The seat has no holder then and is nobody's until it is settled. A build that does
+	// not know the field reads the state, and hands the seat to nobody either.
+	Left    string    `json:"left,omitempty"`
 	AddedAt time.Time `json:"addedAt"`
 }
 
@@ -176,6 +180,8 @@ type register struct {
 	// emptying holds the seats being emptied right now, so that one is not freed,
 	// taken and then emptied under its new holder.
 	emptying map[string]bool
+	// freed is called after a seat has become free, nil for nobody. It must not wait.
+	freed func()
 }
 
 // openRegister reads the register, or starts one, and removes the seat folders it
@@ -323,7 +329,14 @@ func (r *register) updateLocked(change func(*registerDoc) error) error {
 		return &fleet.Error{Kind: fleet.ErrorUnreachable, Retryable: true,
 			Message: "the record of the codex runtime's signed-in homes could not be written"}
 	}
+	before := r.doc
 	r.doc = next
+	if r.freed != nil && slices.ContainsFunc(next.Seats, func(s seatRecord) bool {
+		was := before.seat(s.ID)
+		return s.State == seatFree && (was == nil || was.State != seatFree)
+	}) {
+		r.freed()
+	}
 	return nil
 }
 
@@ -466,8 +479,13 @@ func (r *register) giveBackAs(id, holder string, lost bool) error {
 	}
 	r.emptying[id] = true
 	r.mu.Unlock()
+	return r.emptyAndFree(id, lost)
+}
 
-	err = emptySeat(r.seatDir(id))
+// emptyAndFree empties a seat that nobody uses and frees it. The caller has put it into
+// emptying, which this ends.
+func (r *register) emptyAndFree(id string, lost bool) error {
+	err := emptySeat(r.seatDir(id))
 	found := signInUnknown
 	if err == nil {
 		found = lookAtSignIn(r.seatDir(id))
@@ -484,7 +502,7 @@ func (r *register) giveBackAs(id, holder string, lost bool) error {
 	}
 	return r.updateLocked(func(doc *registerDoc) error {
 		s := doc.seat(id)
-		s.Holder, s.State, s.Tree, s.Boot = "", seatFree, "", ""
+		s.Holder, s.State, s.Tree, s.Boot, s.Left = "", seatFree, "", "", ""
 		if found == signInGone || lost {
 			s.State = seatSignInRequired
 		}
@@ -504,7 +522,8 @@ func (r *register) unsettle(id, holder string) error {
 }
 
 // mark records what is known of the processes of holder's seat. treeKept ends the
-// holder's use of it, and treeStarted does not replace it in the same boot.
+// holder's use of it, and treeStarted does not replace it in the same boot. In another
+// boot the holder goes on with it.
 func (r *register) mark(id, holder string, tree seatTree) error {
 	boot, err := keeper.BootID()
 	if err != nil {
@@ -522,8 +541,11 @@ func (r *register) mark(id, holder string, tree seatTree) error {
 		if tree == treeClear {
 			s.Boot = ""
 		}
-		if tree == treeKept {
+		switch tree {
+		case treeKept:
 			s.State = seatNotSettled
+		case treeStarted:
+			s.State = seatHeld
 		}
 		return nil
 	})

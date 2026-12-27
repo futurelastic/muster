@@ -56,7 +56,18 @@ func InspectSeats(stateDir string) (SeatReport, error) {
 		return rep, err
 	}
 	rep.Accounts, rep.Seats = len(doc.Accounts), len(doc.Seats)
+	unsettled := func(s seatRecord) {
+		if clear, err := s.clear(); s.Tree == treeKept && (err != nil || !clear) {
+			rep.KeptBack = append(rep.KeptBack, s.ID)
+		} else {
+			rep.NotSettled = append(rep.NotSettled, s.ID)
+		}
+	}
 	for _, s := range doc.Seats {
+		if s.Left != "" { // whatever its sign-in: the service has still to settle it
+			unsettled(s)
+			continue
+		}
 		switch s.State {
 		case seatFree:
 			if lookAtSignIn(filepath.Join(seats, s.ID)) == signInGone {
@@ -69,11 +80,7 @@ func InspectSeats(stateDir string) (SeatReport, error) {
 		case seatSignInRequired:
 			rep.SignInRequired++
 		default:
-			if clear, err := s.clear(); s.Tree == treeKept && (err != nil || !clear) {
-				rep.KeptBack = append(rep.KeptBack, s.ID)
-			} else {
-				rep.NotSettled = append(rep.NotSettled, s.ID)
-			}
+			unsettled(s)
 		}
 	}
 	for _, id := range folders {

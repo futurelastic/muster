@@ -140,10 +140,11 @@ type taken struct {
 }
 
 // startRun begins a keeper run. Another run than the one the view is of starts it
-// again from nothing: its numbers name other records.
+// again from nothing: its numbers name other records. How the last turn ended is kept,
+// for a journal whose oldest part is gone.
 func (v *view) startRun(run string) {
 	if v.Run != run {
-		*v = view{Run: run, Thread: v.Thread}
+		*v = view{Run: run, Thread: v.Thread, Last: v.Last}
 	}
 }
 
@@ -167,12 +168,22 @@ func (v *view) apply(f keeper.Frame, body []byte) {
 	case frameOut:
 		v.heard(body, at)
 	case frameExit:
-		v.unsureAll() // first: a turn that ends with its server says nothing of its messages
-		if v.Turn != "" {
-			v.end(turnEnd{ID: v.Turn, Outcome: "interrupted"}, at)
-		}
-		v.Asks, v.Exited, v.Blind = nil, true, false
+		v.serverGone(at)
+	case frameStart:
+		// The next server of the same journal. What the one before left is over, also when
+		// its keeper was killed and wrote no exit.
+		v.serverGone(at)
+		v.Exited, v.Probe, v.Tool, v.Model, v.Effort = false, "", "", "", ""
 	}
+}
+
+// serverGone: the server has ended, and with it the turn that ran.
+func (v *view) serverGone(at time.Time) {
+	v.unsureAll() // first: a turn that ends with its server says nothing of its messages
+	if v.Turn != "" {
+		v.end(turnEnd{ID: v.Turn, Outcome: "interrupted"}, at)
+	}
+	v.Asks, v.ProbeCall, v.Exited, v.Blind = nil, 0, true, false
 }
 
 // gap: records are gone. What they said of a message or a turn cannot be told.

@@ -3,7 +3,6 @@ package codex
 import (
 	"os"
 	"path/filepath"
-	"slices"
 	"unicode/utf8"
 
 	fleet "github.com/futurelastic/muster"
@@ -50,6 +49,11 @@ func (d *Driver) checkSandbox(sb *fleet.SandboxSpec) (*fleet.SandboxSupport, err
 	if sb.PackageCache != nil {
 		return nil, d.refuse(fleet.ErrorUnsupported, "sandbox.packageCache is not offered by the codex runtime")
 	}
+	return d.mustConfine()
+}
+
+// mustConfine is what this host can enforce, or a refusal.
+func (d *Driver) mustConfine() (*fleet.SandboxSupport, error) {
 	sup, why := d.lookAtHost()
 	if sup == nil {
 		return nil, d.refuse(fleet.ErrorUnsupported, "this machine cannot enforce the sandbox every session of the codex runtime needs: %s", why)
@@ -66,58 +70,101 @@ type grants struct {
 	askedRead, askedWrite []string
 }
 
-// checkGrants resolves the working folder and the paths a create names, and refuses
-// one that would open what the sandbox is there to close: a home, a seat, the
-// register, a journal, the guard, the server's package, and the service's own
-// configuration and binary.
+// folder is one path a session was given, resolved, and as it was named.
+type folder struct{ field, named, path string }
+
+// asked are the folders a session names: its working folder, and what it may read and
+// write besides.
+type asked struct {
+	cwd         folder
+	read, write []folder
+}
+
+// checkGrants resolves the working folder and the paths a create names, and judges them.
 func (d *Driver) checkGrants(spec fleet.SessionSpec, sup *fleet.SandboxSupport) (grants, error) {
-	g := grants{askedRead: []string{}, askedWrite: []string{}}
+	var a asked
+	resolve := func(field string, p fleet.AbsolutePath) (folder, error) {
+		if !filepath.IsAbs(string(p)) {
+			return folder{}, d.refuse(fleet.ErrorInvalid, "%s: %q is not an absolute path", field, string(p))
+		}
+		return folder{field, string(p), sandbox.ResolvePath(string(p))}, nil
+	}
+	var err error
+	if a.cwd, err = resolve("cwd", spec.Cwd); err != nil {
+		return grants{}, err
+	}
+	for _, p := range spec.Sandbox.WritePaths {
+		f, err := resolve("sandbox.writePaths", p)
+		if err != nil {
+			return grants{}, err
+		}
+		a.write = append(a.write, f)
+	}
+	for _, p := range spec.Sandbox.ReadPaths {
+		f, err := resolve("sandbox.readPaths", p)
+		if err != nil {
+			return grants{}, err
+		}
+		a.read = append(a.read, f)
+	}
+	return d.judgeGrants(a, sup)
+}
+
+// savedGrants judges the folders a session was created with once more, before its server
+// is started again. Each must still be the folder it was then: the session could write
+// in them, and by putting a link in the place of one, or of a folder above it, would
+// choose its own grants, wherever the link leads.
+func (d *Driver) savedGrants(start *startRecord, sup *fleet.SandboxSupport) (grants, error) {
+	a := asked{cwd: folder{"cwd", start.Cwd, start.Cwd}}
+	for _, p := range start.Write {
+		a.write = append(a.write, folder{"sandbox.writePaths", p, p})
+	}
+	for _, p := range start.Read {
+		a.read = append(a.read, folder{"sandbox.readPaths", p, p})
+	}
+	for _, f := range append(append([]folder{a.cwd}, a.write...), a.read...) {
+		if sandbox.ResolvePath(f.path) != f.path {
+			return grants{}, d.refuse(fleet.ErrorInvalid, "%s: %q leads somewhere else than when the session was created", f.field, f.path)
+		}
+	}
+	return d.judgeGrants(a, sup)
+}
+
+// judgeGrants refuses a folder that would open what the sandbox is there to close: a
+// home, a seat, the register, a journal, the guard, the server's package, and the
+// service's own configuration and binary. The folders are resolved.
+func (d *Driver) judgeGrants(a asked, sup *fleet.SandboxSupport) (grants, error) {
+	g := grants{cwd: a.cwd.path, askedRead: []string{}, askedWrite: []string{}}
 	home, _ := os.UserHomeDir()
 	if home != "" {
 		home = sandbox.ResolvePath(home)
 	}
-	resolve := func(field string, p fleet.AbsolutePath) (string, error) {
-		if !filepath.IsAbs(string(p)) {
-			return "", d.refuse(fleet.ErrorInvalid, "%s: %q is not an absolute path", field, string(p))
+	named := []string{}
+	for _, f := range append(append([]folder{a.cwd}, a.write...), a.read...) {
+		if err := sandbox.RequireExist(f.field, []string{f.path}); err != nil {
+			return g, d.refuse(fleet.ErrorInvalid, "%s", err.Error())
 		}
-		r := sandbox.ResolvePath(string(p))
-		if err := sandbox.RequireExist(field, []string{r}); err != nil {
-			return "", d.refuse(fleet.ErrorInvalid, "%s", err.Error())
+		if home != "" && sandbox.CoversHome(f.path, home) {
+			return g, d.refuse(fleet.ErrorInvalid, "%s: %q is, or contains, the service user's home directory; name the folder the session needs", f.field, f.named)
 		}
-		if home != "" && sandbox.CoversHome(r, home) {
-			return "", d.refuse(fleet.ErrorInvalid, "%s: %q is, or contains, the service user's home directory; name the folder the session needs", field, string(p))
-		}
-		return r, nil
-	}
-	var err error
-	if g.cwd, err = resolve("cwd", spec.Cwd); err != nil {
-		return g, err
+		named = append(named, f.path)
 	}
 	if fi, err := os.Stat(g.cwd); err != nil || !fi.IsDir() {
-		return g, d.refuse(fleet.ErrorInvalid, "cwd %q is not a directory", string(spec.Cwd))
+		return g, d.refuse(fleet.ErrorInvalid, "cwd %q is not a directory", a.cwd.named)
 	}
 	if !utf8.ValidString(g.cwd) {
 		// It could not be written into the settings, which name it as untrusted.
 		return g, d.refuse(fleet.ErrorInvalid, "cwd %q is not UTF-8", g.cwd)
 	}
 	g.write = []string{g.cwd}
-	for _, p := range spec.Sandbox.WritePaths {
-		r, err := resolve("sandbox.writePaths", p)
-		if err != nil {
-			return g, err
-		}
-		g.write, g.askedWrite = append(g.write, r), append(g.askedWrite, r)
+	for _, f := range a.write {
+		g.write, g.askedWrite = append(g.write, f.path), append(g.askedWrite, f.path)
 	}
-	named := slices.Clone(g.write)
 	g.read = append(sandbox.SystemReadRootsFor(sup.Mechanism), sandbox.ResolvePath(d.pkg))
-	for _, p := range spec.Sandbox.ReadPaths {
-		r, err := resolve("sandbox.readPaths", p)
-		if err != nil {
-			return g, err
-		}
-		g.read, g.askedRead, named = append(g.read, r), append(g.askedRead, r), append(named, r)
+	for _, f := range a.read {
+		g.read, g.askedRead = append(g.read, f.path), append(g.askedRead, f.path)
 	}
-	// What the create names, and not the system folders every session reads: the
+	// What the session names, and not the system folders every session reads: the
 	// binary may be installed in one.
 	for _, file := range d.service {
 		if sandbox.CoversAny(named, sandbox.PathsThrough(file)) {
