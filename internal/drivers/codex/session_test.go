@@ -1344,3 +1344,20 @@ func TestRoutes_ASessionIsCreatedAndClosed(t *testing.T) {
 	}
 	r.nothingRuns("the close")
 }
+
+// muster #926: a create whose name the service holds for another session is
+// numbered before the marker.
+func TestCreate_NumbersAHeldName(t *testing.T) {
+	r, cfg := sessionRig(t)
+	d := open(t, cfg)
+	addAccount(t, r, d, "one@example.test")
+	ctx := driver.WithNameClaim(t.Context(), func(name string) bool { return name != "build+" })
+	spec := in(t.TempDir())
+	spec.Name, spec.Marker = "build", "+"
+	s, err := d.Create(ctx, fleet.Request{}, "held", spec)
+	must(t, err)
+	if s.Name != "build-2+" {
+		t.Errorf("the create answered the name %q, want build-2+", s.Name)
+	}
+	mustClose(t, d, s)
+}

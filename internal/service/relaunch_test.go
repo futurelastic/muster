@@ -90,6 +90,8 @@ type rlDriver struct {
 	// envMarker is a marker this machine's environment is scoped to.
 	envMarker   string
 	createFails func(fleet.SessionSpec) error
+	// failClaimed fails a create after its name is chosen.
+	failClaimed func(name string) error
 	// checkAccount, when set, is what CheckAccount answers (muster #795).
 	checkAccount func(fleet.SessionSpec) error
 	// closeFails, when set, is what a close answers, with nothing closed.
@@ -184,8 +186,19 @@ func (d *rlDriver) Create(ctx context.Context, _ fleet.Request, key string, spec
 	if spec.Marker != "" && !strings.HasSuffix(name, spec.Marker) {
 		name += spec.Marker
 	}
-	if _, taken := d.sessions[name]; taken {
-		name += "-2"
+	// Numbered around its own sessions and around what the service holds
+	// (muster #926), as the terminal driver does.
+	for n, asked := 1, name; n <= driver.MaxNameAttempts; n++ {
+		name = driver.NumberedName(asked, n)
+		if _, taken := d.sessions[name]; !taken && driver.ClaimName(ctx, name) {
+			break
+		}
+	}
+	if d.failClaimed != nil {
+		if err := d.failClaimed(name); err != nil {
+			d.mu.Unlock()
+			return fleet.Session{}, err
+		}
 	}
 	conv := spec.Resume
 	if conv == "" {
@@ -1636,5 +1649,49 @@ func TestRelaunch_ARepeatStillHasItsRecipe(t *testing.T) {
 	r.d.reset()
 	if run := r.finish(r.start(`{}`).ID); rowOf(t, run, "work").State != fleet.RelaunchRowResumed {
 		t.Fatalf("rows = %+v", run.Sessions)
+	}
+}
+
+// muster #926: a name taken after the close is not taken twice; the session is
+// started under the next one and the row says so.
+func TestRelaunch_ANameHeldMeanwhileEndsNameTaken(t *testing.T) {
+	r := newRlRig(t, tokenCfg())
+	other := newClaimingDriver(true)
+	if err := r.svc.RegisterLocalDriver("ids", other); err != nil {
+		t.Fatal(err)
+	}
+	r.sessions(1)
+	r.d.afterClose = func(name string) {
+		code, _ := postNamedCreate(t, r.srv.URL, "testbox", "ids", name, "taker")
+		if code != http.StatusCreated {
+			t.Errorf("create of %s on the other runtime = %d", name, code)
+		}
+	}
+	run := r.finish(r.start(`{}`).ID)
+
+	row := rowOf(t, run, "s01")
+	if row.State != fleet.RelaunchRowFailed || row.Reason != fleet.RelaunchNameTaken || row.NewSession != "s01-2" {
+		t.Fatalf("row = %+v", row)
+	}
+}
+
+// A try whose outcome was never learned keeps the name for the next one, though
+// each try has an idempotency key of its own.
+func TestRelaunch_ARetryAfterAnUnknownOutcomeKeepsItsName(t *testing.T) {
+	r := newRlRig(t, tokenCfg())
+	r.sessions(1)
+	failed := false
+	r.d.failClaimed = func(name string) error {
+		if failed {
+			return nil
+		}
+		failed = true
+		return unknownOutcome(name)
+	}
+	run := r.finish(r.start(`{}`).ID)
+
+	row := rowOf(t, run, "s01")
+	if !failed || row.State != fleet.RelaunchRowResumed || row.NewSession != "s01" {
+		t.Fatalf("failed=%v row = %+v", failed, row)
 	}
 }

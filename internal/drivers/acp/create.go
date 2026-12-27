@@ -216,6 +216,13 @@ func (d *Driver) create(ctx context.Context, spec fleet.SessionSpec, call string
 	if !strings.HasSuffix(name, spec.Marker) {
 		name += spec.Marker
 	}
+	if spec.Name != "" {
+		// muster #926: numbered around a name another session answers to.
+		var free bool
+		if name, free = driver.ClaimNumbered(ctx, name); !free {
+			return nil, d.refuse(fleet.ErrorConflict, "create: too many sessions already answer to %q", spec.Name)
+		}
+	}
 	rec := record{Version: recordVersion, Cwd: string(spec.Cwd), Name: name,
 		StartedAt: d.now().UTC().Truncate(time.Millisecond), Mode: fleet.PermissionModeState(a.mode),
 		Start: &startRecord{Cwd: a.cwd, Marker: spec.Marker, Model: spec.Model, EnvNames: slices.Sorted(maps.Keys(spec.Env))}}
