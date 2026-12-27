@@ -610,17 +610,21 @@ func (f *fakeMux) exec(ctx context.Context, name string, args ...string) ([]byte
 			}
 			return []byte(b.String()), nil
 		}
-		// The targeted listing of one session (ProbeSession, #728): only that
-		// session's row, in the fields it asks for, and the real multiplexer's
-		// refusal when there is none.
+		// The targeted listing of one session: only that session's row, in the
+		// fields it asks for, and the real multiplexer's refusal when there is
+		// none. ProbeSession (#728) asks for three fields; the targeted row
+		// read (#688) asks for a full listing's row, built below.
+		only := ""
 		if i := slices.Index(args, "-t"); i >= 0 && i+1 < len(args) && strings.HasPrefix(args[i+1], "=") {
-			name := strings.TrimSuffix(strings.TrimPrefix(args[i+1], "="), ":")
-			for _, s := range f.sessions {
-				if s.name == name {
-					return []byte(s.name + sep + itoa64(s.created) + sep + s.cwd + "\n"), nil
-				}
+			only = strings.TrimSuffix(strings.TrimPrefix(args[i+1], "="), ":")
+			j := slices.IndexFunc(f.sessions, func(s fakeSession) bool { return s.name == only })
+			if j < 0 {
+				return nil, errors.New("can't find session: " + only)
 			}
-			return nil, errors.New("can't find session: " + name)
+			if !strings.Contains(args[len(args)-1], "#{pane_id}") {
+				s := f.sessions[j]
+				return []byte(s.name + sep + itoa64(s.created) + sep + s.cwd + "\n"), nil
+			}
 		}
 		// What follows the last expansion in the format is printed after every
 		// row, before the line break, as the real multiplexer does.
@@ -628,6 +632,9 @@ func (f *fakeMux) exec(ctx context.Context, name string, args ...string) ([]byte
 		end := format[strings.LastIndex(format, "}")+1:]
 		var b strings.Builder
 		for _, s := range f.sessions {
+			if only != "" && s.name != only {
+				continue
+			}
 			dead := "0"
 			if s.dead {
 				dead = "1"
