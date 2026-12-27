@@ -55,6 +55,10 @@ answer, a discard or a composer read (#767); and a screen served from the captur
 cache (#449) is not counted. A verb's own capture of one pane outside a pass is
 not a pass and is not counted here.
 
+A record or turns read asks the multiplexer for the one session's row first, and
+that targeted listing is its pass, with no pane (#688). It lists every session
+only when the targeted read did not find it.
+
 The set of reasons is closed:
 
 | reason | whose passes |

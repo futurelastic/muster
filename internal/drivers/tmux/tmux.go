@@ -1827,21 +1827,13 @@ func (d *Driver) moveMovedNames(noted map[string]notedRun, rows []paneRow) {
 	}
 }
 
-// enumerateServer is enumerateWith for one server: the one the context is
-// tagged for, or the only one there is.
-// The screens it reads from the multiplexer are added to captured.
-func (d *Driver) enumerateServer(ctx context.Context, want paneSelect, reuseIdle bool, captured *int) ([]paneRow, map[string]paneCapture, error) {
-	nonce := d.nonce()
-	sep := nonce + "F"
-	mark := nonce + "P"
-	// muster #830: each row ends in a mark of its own, not in the line break the
-	// multiplexer prints after it. A session option and a working directory are
-	// printed as they are, line breaks and all.
-	end := nonce + "R"
+// activePaneOnly restricts a listing to the active pane of the active window:
+// one row per session. A session with several windows is still one session.
+const activePaneOnly = "#{&&:#{pane_active},#{window_active}}"
 
-	// Restrict to the active pane of the active window: one row per
-	// session. A session with several windows is still one session.
-	const activeOnly = "#{&&:#{pane_active},#{window_active}}"
+// rowFormat is the format of one listed row, which parseRows reads: the fields
+// joined by sep, the row closed by end.
+func (d *Driver) rowFormat(sep, end string) string {
 	fields := []string{
 		"#{session_name}", "#{pane_id}", "#{pane_current_path}",
 		"#{pane_pid}", "#{session_created}", "#{pane_dead}",
@@ -1877,9 +1869,22 @@ func (d *Driver) enumerateServer(ctx context.Context, want paneSelect, reuseIdle
 	if d.reuse != nil {
 		fields = append(fields, captureReuseFormat...)
 	}
-	format := strings.Join(fields, sep) + end
+	return strings.Join(fields, sep) + end
+}
 
-	args := []string{"list-panes", "-a", "-f", activeOnly, "-F", format}
+// enumerateServer is enumerateWith for one server: the one the context is
+// tagged for, or the only one there is.
+// The screens it reads from the multiplexer are added to captured.
+func (d *Driver) enumerateServer(ctx context.Context, want paneSelect, reuseIdle bool, captured *int) ([]paneRow, map[string]paneCapture, error) {
+	nonce := d.nonce()
+	sep := nonce + "F"
+	mark := nonce + "P"
+	// muster #830: each row ends in a mark of its own, not in the line break the
+	// multiplexer prints after it. A session option and a working directory are
+	// printed as they are, line breaks and all.
+	end := nonce + "R"
+
+	args := []string{"list-panes", "-a", "-f", activePaneOnly, "-F", d.rowFormat(sep, end)}
 
 	// The listing must happen before the captures can be named, so this is
 	// two subprocesses on a cold call and one thereafter... except it need

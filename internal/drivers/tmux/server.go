@@ -300,6 +300,22 @@ func (d *Driver) installServerBase() {
 	}
 }
 
+type pinnedServerKey struct{}
+
+// pinnedToServer tags ctx with a server and has the route send the call there
+// and nowhere else (muster #688). The route otherwise reads the server off the
+// target, and asks the default one again when the service's own has no session
+// by the name, so an answer would not say which server it came from: the caller
+// that needs that, to qualify a pane id, asks each in turn itself.
+func pinnedToServer(ctx context.Context, t serverTag) context.Context {
+	return context.WithValue(withServerTag(ctx, t), pinnedServerKey{}, true)
+}
+
+func isPinned(ctx context.Context) bool {
+	v, _ := ctx.Value(pinnedServerKey{}).(bool)
+	return v
+}
+
 // installServerRoute sends the calls meant for the default server straight to
 // the runner with no -L, past the command channel (whose clients are attached
 // to the named server). Called after the command channel is installed.
@@ -310,6 +326,12 @@ func (d *Driver) installServerRoute() {
 	inner := d.run
 	d.run = func(ctx context.Context, name string, args ...string) ([]byte, error) {
 		if name != d.bin {
+			return inner(ctx, name, args...)
+		}
+		if isPinned(ctx) {
+			if serverTagOf(ctx) == tagDefault {
+				return d.runDefault(forDefaultServer(ctx, args), name, args)
+			}
 			return inner(ctx, name, args...)
 		}
 		toDefault, stripped, err := d.routeArgs(ctx, args)
