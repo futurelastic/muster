@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -870,6 +871,62 @@ func TestPrincipalKind_RefusesUnknownAndPerson(t *testing.T) {
 		}
 		if _, err := loadConfig(path); err == nil || !strings.Contains(err.Error(), "kind") {
 			t.Errorf("kind %q: err = %v, want it refused", kind, err)
+		}
+	}
+}
+
+// muster #885: appliesTo.exceptUnder reaches a sessionEnv entry, is checked at
+// startup, and is refused on the other appliesTo objects, which would ignore it
+// in their overlap checks.
+func TestSessionEnvExceptUnderIsLoadedAndOnlyThere(t *testing.T) {
+	load := func(section string) (*fileConfig, error) {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), "config.json")
+		body := `{"principals": [{"name": "op", "token": "tok", "grants": ["read"]}], ` + section + `}`
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return loadConfig(path)
+	}
+	quoted := func(p string) string {
+		b, err := json.Marshal(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	folder := filepath.Join(t.TempDir(), "chat")
+	source := quoted(filepath.Join(t.TempDir(), "value"))
+
+	cfg, err := load(`"sessionEnv": [{"name": "TOKEN", "fromFile": ` + source +
+		`, "appliesTo": {"agents": ["sid"], "exceptUnder": [` + quoted(folder) + `]}}]`)
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+	entries := cfg.sessionEnv()
+	if len(entries) != 1 || !slices.Equal(entries[0].AppliesTo.ExceptUnder, []string{folder}) {
+		t.Fatalf("sessionEnv() = %+v, want exceptUnder %q", entries, folder)
+	}
+	if err := sessionenv.Validate(entries, knownRuntimeIDs()); err != nil {
+		t.Errorf("an absolute folder was refused: %v", err)
+	}
+
+	relative, err := load(`"sessionEnv": [{"name": "TOKEN", "fromFile": ` + source +
+		`, "appliesTo": {"exceptUnder": ["chat"]}}]`)
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+	if err := sessionenv.Validate(relative.sessionEnv(), knownRuntimeIDs()); err == nil ||
+		!strings.Contains(err.Error(), "exceptUnder") {
+		t.Errorf("a relative folder: err = %v, want a startup refusal", err)
+	}
+
+	for key, rule := range map[string]string{
+		"providerCredentials": `{"provider": "openai", "use": "api-key", "appliesTo": {"exceptUnder": []}}`,
+		"createPolicy":        `{"access": "ask", "appliesTo": {"exceptUnder": []}}`,
+	} {
+		if _, err := load(`"` + key + `": [` + rule + `]`); err == nil || !strings.Contains(err.Error(), "exceptUnder") {
+			t.Errorf("%s with exceptUnder: err = %v, want it refused as an unknown key", key, err)
 		}
 	}
 }
