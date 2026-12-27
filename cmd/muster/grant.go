@@ -8,7 +8,6 @@ import (
 	"io"
 	"os"
 	"os/signal"
-	"strings"
 	"time"
 
 	"github.com/futurelastic/muster/internal/grant"
@@ -26,29 +25,6 @@ import (
 // access token alone (internal/grant). Nothing here starts a session or reaches a
 // running service: the service notices a change in the store within half a minute.
 
-func usageGrant() string {
-	return strings.Join([]string{
-		"usage: muster grant login         [--state-dir=DIR]",
-		"       muster grant import PATH   [--state-dir=DIR]",
-		"       muster grant status        [--state-dir=DIR]",
-		"       muster grant logout        [--state-dir=DIR]",
-		"",
-		"login prints a web address and a short code; open the address on any device, type the code, and approve.",
-		"import reads the `openai` sign-in out of an opencode auth.json instead (for a machine with no browser flow",
-		"you can reach). After an import, sign the source file out: muster rotates the refresh token from then on,",
-		"so the source copy stops working the first time muster renews.",
-		"status says whether the sign-in is ok, degraded (a renewal is failing and being retried), revoked, or",
-		"absent; it exits 1 unless it is ok. logout deletes the stored sign-in; sessions already running keep the",
-		"access token they hold until it lapses.",
-		"",
-		"A session gets this sign-in only on a machine whose FLEET_OPENCODE_PROVIDERS names openai (or names no",
-		"provider at all). Whether one subscription may be shared by automated sessions is a question of the",
-		"provider's terms; muster does not decide it for you.",
-		"",
-		"The state directory is --state-dir, else FLEET_STATE_DIR, else the service installer's default.",
-	}, "\n")
-}
-
 // loginTimeout bounds how long `muster grant login` waits for an approval.
 const loginTimeout = 15 * time.Minute
 
@@ -64,45 +40,50 @@ func runGrantWith(args []string, getenv func(string) string, stdout, stderr io.W
 	if len(args) == 0 || args[0] != "grant" {
 		return false, 0
 	}
-	if len(args) < 2 {
-		fmt.Fprintln(stderr, usageGrant())
-		return true, 2
+	verb, rest, done, err := groupArgs("grant", args[1:], stdout)
+	if done {
+		return true, 0
 	}
-	sub := args[1]
-	var stateFlag, importPath string
-	for _, a := range args[2:] {
-		switch {
-		case a == "-h" || a == "--help":
-			fmt.Fprintln(stdout, usageGrant())
+	var p parsedVerb
+	if err == nil {
+		p, done, err = parseVerb(verb, rest, stdout)
+		if done {
 			return true, 0
-		case strings.HasPrefix(a, "--state-dir="):
-			stateFlag = strings.TrimPrefix(a, "--state-dir=")
-		case sub == "import" && importPath == "" && !strings.HasPrefix(a, "-"):
-			importPath = a
-		default:
-			fmt.Fprintf(stderr, "muster grant: unknown argument %q\n%s\n", a, usageGrant())
-			return true, 2
 		}
 	}
-	dir, err := keyStateDir(stateFlag, getenv)
+	var importPath string
+	if err == nil {
+		switch {
+		case verb != "grant import":
+			err = noArgs(verb, p.pos)
+		case len(p.pos) != 1:
+			err = badUsage(verb, "name the auth.json to read")
+		default:
+			importPath = p.pos[0]
+		}
+	}
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return true, 2
+	}
+	dir, err := keyStateDir(p.StateDir, getenv)
 	if err != nil {
 		fmt.Fprintln(stderr, "muster grant:", err)
 		return true, 2
 	}
 	store := grant.NewStore(dir)
 
-	switch sub {
-	case "login":
+	switch verb {
+	case "grant login":
 		return true, grantLogin(store, client, now, stdout, stderr)
-	case "import":
-		if importPath == "" {
-			fmt.Fprintf(stderr, "muster grant import: name the auth.json to read\n%s\n", usageGrant())
-			return true, 2
-		}
+	case "grant import":
 		return true, grantImport(store, importPath, now, stdout, stderr)
-	case "status":
+	case "grant status":
+		if p.JSON {
+			return true, grantStatusJSON(store, now, stdout, stderr)
+		}
 		return true, grantStatus(store, now, stdout)
-	case "logout":
+	default: // grant logout
 		if err := store.Remove(); err != nil {
 			fmt.Fprintln(stderr, "muster grant logout:", err)
 			return true, 1
@@ -110,8 +91,6 @@ func runGrantWith(args []string, getenv func(string) string, stdout, stderr io.W
 		fmt.Fprintln(stdout, "signed out: the stored sign-in is deleted (sessions already running keep the access token they hold until it lapses)")
 		return true, 0
 	}
-	fmt.Fprintln(stderr, usageGrant())
-	return true, 2
 }
 
 func grantLogin(store *grant.Store, client *grant.Client, now func() time.Time, stdout, stderr io.Writer) int {
@@ -230,6 +209,53 @@ func grantStatus(store *grant.Store, now func() time.Time, stdout io.Writer) int
 	fmt.Fprintf(stdout, "\n  store %s\n", store.Path())
 	if !g.ExpiresAt().After(t) {
 		fmt.Fprintln(stdout, "  the access token has lapsed: the service renews it on its next pass, or is not running")
+		return 1
+	}
+	return 0
+}
+
+// grantReport is `muster grant status --json`. It never carries a token.
+type grantReport struct {
+	Provider    string `json:"provider"`
+	Status      string `json:"status"` // ok, lapsed, revoked, absent or unreadable
+	ExpiresAt   string `json:"expiresAt,omitempty"`
+	SignedInAt  string `json:"signedInAt,omitempty"`
+	RefreshedAt string `json:"refreshedAt,omitempty"`
+	Store       string `json:"store"`
+	Error       string `json:"error,omitempty"`
+}
+
+// grantStatusJSON answers as grantStatus does, with the same exit code.
+func grantStatusJSON(store *grant.Store, now func() time.Time, stdout, stderr io.Writer) int {
+	r := grantReport{Provider: grant.ProviderOpenAI, Status: "ok", Store: store.Path()}
+	g, err := store.Load()
+	switch {
+	case errors.Is(err, grant.ErrNoGrant):
+		r.Status = "absent"
+	case err != nil:
+		r.Status, r.Error = "unreadable", err.Error()
+	default:
+		stamp := func(ms int64) string {
+			if ms <= 0 {
+				return ""
+			}
+			return time.UnixMilli(ms).Format(time.RFC3339)
+		}
+		r.ExpiresAt = g.ExpiresAt().Format(time.RFC3339)
+		r.SignedInAt, r.RefreshedAt = stamp(g.SignedInAtMs), stamp(g.RefreshedAtMs)
+		switch {
+		case g.Revoked != nil:
+			r.Status = "revoked"
+			r.Error = (&grant.RevokedError{Status: g.Revoked.Status, Code: g.Revoked.Code}).Error()
+		case !g.ExpiresAt().After(now()):
+			r.Status = "lapsed"
+		}
+	}
+	if err := writeJSON(stdout, r); err != nil {
+		fmt.Fprintln(stderr, "muster grant status:", err)
+		return 1
+	}
+	if r.Status != "ok" {
 		return 1
 	}
 	return 0

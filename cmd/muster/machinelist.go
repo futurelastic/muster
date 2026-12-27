@@ -455,59 +455,10 @@ func (o listOutcome) shadowDiff(base []peerEntry) []string {
 
 // --- the muster machine-list command ----------------------------------------
 
-func usageMachineList() string {
-	return strings.Join([]string{
-		"usage: muster machine-list keygen --out=FILE",
-		"       muster machine-list create --fleet=ID (--key=FILE | --signer=PUBKEY) [--next-signer=PUBKEY] [--seq=N]",
-		"                                  [--machine=ID,PUBKEY,ADDR|ADDR,GRANT|GRANT]... [--issuer=ID,PUBKEY]... [--out=FILE]",
-		"       muster machine-list sign   --in=DRAFT --key=FILE [--seq=N] [--out=FILE]",
-		"       muster machine-list verify FILE [--config=PATH | --fleet=ID --signer=PUBKEY [--min-seq=N]]",
-		"       muster machine-list show   FILE [--config=PATH | --fleet=ID --signer=PUBKEY]",
-		"       muster machine-list push   MACHINE... [--file=FILE] [--config=PATH] [--state-dir=DIR] [--self=ID]",
-		"       muster machine-list fetch  MACHINE [--out=FILE] [--config=PATH] [--state-dir=DIR] [--self=ID]",
-		"",
-		"keygen makes the owner's signing key. Keep it OFFLINE: the service never reads it.",
-		"create writes an unsigned draft; edit it by hand if you prefer. sign signs it with the key.",
-		"verify checks a list against what you pin (flags, or the machineList block of the config) and",
-		"exits 1 if it does not verify. show prints what a list says; it marks the contents unverified",
-		"unless you gave it something to verify against.",
-		"push hands the list this machine holds (the config's path, or --file) to each peer, signed with",
-		"this machine's key; the peer must hold the push-list grant for it, and takes the list only if it",
-		"verifies against ITS pinned signer and its seq is higher than any it has accepted. A list this",
-		"machine would not take itself is not sent. fetch reads the list a peer has in force (the peer",
-		"needs the read grant), verifies it against what you pin, and writes it to --out or stdout; it",
-		"never installs anything.",
-	}, "\n")
-}
-
 type listFlags struct {
 	one  map[string]string
 	many map[string][]string
 	pos  []string
-}
-
-func parseListFlags(args []string, repeatable ...string) (listFlags, error) {
-	f := listFlags{one: map[string]string{}, many: map[string][]string{}}
-	rep := map[string]bool{}
-	for _, r := range repeatable {
-		rep[r] = true
-	}
-	for _, a := range args {
-		if !strings.HasPrefix(a, "--") {
-			f.pos = append(f.pos, a)
-			continue
-		}
-		k, v, ok := strings.Cut(strings.TrimPrefix(a, "--"), "=")
-		if !ok {
-			return f, fmt.Errorf("%s needs a value: %s=VALUE", a, a)
-		}
-		if rep[k] {
-			f.many[k] = append(f.many[k], v)
-		} else {
-			f.one[k] = v
-		}
-	}
-	return f, nil
 }
 
 // runMachineList handles `muster machine-list ...`.
@@ -515,40 +466,47 @@ func runMachineList(args []string, getenv func(string) string, stdout, stderr io
 	if len(args) == 0 || args[0] != "machine-list" {
 		return false, 0
 	}
-	if len(args) < 2 {
-		fmt.Fprintln(stderr, usageMachineList())
+	verb, rest, done, err := groupArgs("machine-list", args[1:], stdout)
+	if done {
+		return true, 0
+	}
+	var p parsedVerb
+	if err == nil {
+		p, done, err = parseVerb(verb, rest, stdout)
+		if done {
+			return true, 0
+		}
+	}
+	if err != nil {
+		fmt.Fprintln(stderr, err)
 		return true, 2
 	}
-	for _, a := range args[2:] {
-		if a == "-h" || a == "--help" {
-			fmt.Fprintln(stdout, usageMachineList())
-			return true, 0
-		}
-	}
-	f, err := parseListFlags(args[2:], "machine", "issuer")
-	if err == nil {
-		switch args[1] {
-		case "keygen":
+	f := listFlags{one: p.set, many: map[string][]string{"machine": p.Machines, "issuer": p.Issuers}, pos: p.pos}
+	switch verb {
+	case "machine-list keygen":
+		if err = noArgs(verb, p.pos); err == nil {
 			err = listKeygen(f, stdout)
-		case "create":
-			err = listCreate(f, stdout)
-		case "sign":
-			err = listSign(f, stdout)
-		case "verify":
-			err = listVerify(f, getenv, stdout)
-		case "show":
-			err = listShow(f, getenv, stdout)
-		case "push":
-			err = listPush(f, getenv, stdout)
-		case "fetch":
-			err = listFetch(f, getenv, stdout, stderr)
-		case "-h", "--help":
-			fmt.Fprintln(stdout, usageMachineList())
-			return true, 0
-		default:
-			fmt.Fprintf(stderr, "muster machine-list: unknown command %q\n%s\n", args[1], usageMachineList())
-			return true, 2
 		}
+	case "machine-list create":
+		if err = noArgs(verb, p.pos); err == nil {
+			err = listCreate(f, stdout)
+		}
+	case "machine-list sign":
+		if err = noArgs(verb, p.pos); err == nil {
+			err = listSign(f, stdout)
+		}
+	case "machine-list verify":
+		err = listVerify(f, getenv, stdout)
+	case "machine-list show":
+		err = listShow(f, getenv, stdout)
+	case "machine-list push":
+		err = listPush(f, getenv, stdout)
+	case "machine-list fetch":
+		err = listFetch(f, getenv, stdout, stderr)
+	}
+	if isUsage(err) {
+		fmt.Fprintln(stderr, err)
+		return true, 2
 	}
 	if err != nil {
 		fmt.Fprintln(stderr, "muster machine-list:", err)
@@ -756,6 +714,13 @@ func listVerify(f listFlags, getenv func(string) string, stdout io.Writer) error
 	if _, err := machinePrincipals(got.Document); err != nil {
 		return err
 	}
+	if f.one["json"] == "true" {
+		return writeJSON(stdout, map[string]any{
+			"verified": true, "fleet": got.Document.Fleet, "seq": got.Document.Seq,
+			"fingerprint": peerkey.Fingerprint(got.Signer), "machines": len(got.Document.Machines),
+			"recovery": got.Recovery,
+		})
+	}
 	fmt.Fprintf(stdout, "ok: fleet %q seq %d signed by %s, %d machine(s)\n",
 		got.Document.Fleet, got.Document.Seq, peerkey.Fingerprint(got.Signer), len(got.Document.Machines))
 	if got.Recovery {
@@ -776,15 +741,29 @@ func listShow(f listFlags, getenv func(string) string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	status := "NOT VERIFIED (nothing to verify against)"
+	state, why := "not-verified", "nothing to verify against"
 	if v, ok, perr := pinsFor(f, getenv); perr != nil {
-		status = "NOT VERIFIED (" + perr.Error() + ")"
+		why = perr.Error()
 	} else if ok {
 		if _, verr := machinelist.Verify(raw, v); verr != nil {
-			status = "REFUSED: " + verr.Error()
+			state, why = "refused", verr.Error()
 		} else {
-			status = "verified"
+			state, why = "verified", ""
 		}
+	}
+	if f.one["json"] == "true" {
+		out := map[string]any{"signature": map[string]string{"status": state, "detail": why}, "document": doc}
+		if k, err := peerkey.ParsePublicKey(env.Signer); err == nil {
+			out["signedBy"] = map[string]string{"publicKey": env.Signer, "fingerprint": peerkey.Fingerprint(k)}
+		}
+		return writeJSON(stdout, out)
+	}
+	status := state
+	switch state {
+	case "not-verified":
+		status = "NOT VERIFIED (" + why + ")"
+	case "refused":
+		status = "REFUSED: " + why
 	}
 	fmt.Fprintf(stdout, "signature: %s\n", status)
 	fmt.Fprintf(stdout, "fleet:     %s\nseq:       %d\nissued:    %s\n", doc.Fleet, doc.Seq, doc.IssuedAt)

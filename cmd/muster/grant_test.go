@@ -172,7 +172,7 @@ func TestGrantRefusesUnknownArgumentsAndDoesNotTouchOtherCommands(t *testing.T) 
 	if handled, _ := runGrantWith([]string{"key", "show"}, func(string) string { return "" }, &out, &errb, nil, time.Now); handled {
 		t.Fatal("grant consumed another command")
 	}
-	if code, _, errs := grantRun(t, t.TempDir(), nil, "login", "--bogus"); code != 2 || !strings.Contains(errs, "unknown argument") {
+	if code, _, errs := grantRun(t, t.TempDir(), nil, "login", "--bogus"); code != 2 || !strings.Contains(errs, "unknown flag --bogus") {
 		t.Fatalf("code %d %q", code, errs)
 	}
 	if code, _, _ := grantRun(t, t.TempDir(), nil, "import"); code != 2 {
