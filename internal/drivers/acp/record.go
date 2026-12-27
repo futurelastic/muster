@@ -181,26 +181,26 @@ func (v *view) call(announces bool, id, status string) {
 		return
 	}
 	id = entryID(id)
-	i := slices.IndexFunc(v.Calls, func(c openCall) bool { return c.ID == id })
+	i := slices.IndexFunc(v.OpenCalls, func(c openCall) bool { return c.ID == id })
 	over := status == "completed" || status == "failed"
 	if i < 0 {
 		if !announces {
 			return // of a call that is over, or that was never announced
 		}
 		v.settle()
-		if len(v.Calls) == maxOpenCalls {
-			v.closeCall(v.Calls[0], overTurn)
-			v.Calls = slices.Delete(v.Calls, 0, 1)
+		if len(v.OpenCalls) == maxOpenCalls {
+			v.closeCall(v.OpenCalls[0], overTurn)
+			v.OpenCalls = slices.Delete(v.OpenCalls, 0, 1)
 		}
-		v.Calls = append(v.Calls, openCall{ID: id, From: v.Seq, At: v.at})
-		i = len(v.Calls) - 1
+		v.OpenCalls = append(v.OpenCalls, openCall{ID: id, From: v.Seq, At: v.at})
+		i = len(v.OpenCalls) - 1
 	}
-	c := &v.Calls[i]
+	c := &v.OpenCalls[i]
 	c.Last = v.Seq
 	switch {
 	case over:
 		v.mark(mark{kind: markResult, at: c.At, from: c.From, to: v.Seq, key: c.ID, begin: c.Shown})
-		v.Calls = slices.Delete(v.Calls, i, i+1)
+		v.OpenCalls = slices.Delete(v.OpenCalls, i, i+1)
 	case c.Shown == 0 && status != "pending":
 		v.show(c)
 	}
@@ -224,8 +224,8 @@ func (v *view) asked(params json.RawMessage) {
 		return
 	}
 	id := entryID(p.ToolCall.ID)
-	for i := range v.Calls {
-		if c := &v.Calls[i]; c.ID == id && c.Shown == 0 {
+	for i := range v.OpenCalls {
+		if c := &v.OpenCalls[i]; c.ID == id && c.Shown == 0 {
 			v.written()
 			v.show(c)
 		}
@@ -238,10 +238,10 @@ func (v *view) closeCall(c openCall, how overKind) {
 
 // closeCalls closes what a turn, or a server, leaves open.
 func (v *view) closeCalls(how overKind) {
-	for _, c := range v.Calls {
+	for _, c := range v.OpenCalls {
 		v.closeCall(c, how)
 	}
-	v.Calls = nil
+	v.OpenCalls = nil
 }
 
 // markEnded says in the record that a turn did not end as it should.

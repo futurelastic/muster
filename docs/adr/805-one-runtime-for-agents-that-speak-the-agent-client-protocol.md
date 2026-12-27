@@ -2,8 +2,9 @@
 
 Status: **accepted, partly built** (muster #805, first child of #817). The driver creates and
 closes sessions with the `opencode` profile (muster #892), runs their turns, with resume
-after a restart (muster #893), lists their models (muster #919) and serves their record and
-turns (muster #895); permission requests and the sandbox are not built.
+after a restart (muster #893), lists their models (muster #919), shows and answers their
+permission requests (muster #894) and serves their record and turns (muster #895); the sandbox
+is not built.
 Every other statement about what the runtime does is a decision to be built. Statements under
 *What was measured* are things an agent did.
 
@@ -33,6 +34,16 @@ loopback):
   says nothing of whether it was. Its tools are named `<server>_<tool>`, and are run without asking
   where the session's configuration allows that pattern.
 - A failed turn answers with a JSON-RPC error whose message holds the provider's own text.
+
+Measured while building permission requests (opencode 1.19.6, Linux x64, the same stub):
+
+- A request for a shell call and one for a file write each carry the call id, a title, a kind, raw
+  input and `Allow once`, `Always allow`, `Reject`. Request ids start at 0 in every process.
+- The request's raw input repeats only a part of the call's: a shell call's has `command`, and
+  `description` and `cwd` come in a `tool_call_update` that is written sometimes before the request
+  and sometimes after it.
+- `Allow once` runs the call. `Reject` and `cancelled` leave it unrun and end the turn `end_turn`
+  with no further request to the model.
 
 ## Context
 
@@ -309,6 +320,8 @@ already leave what it started running when it stops, so a keeper survives.
 - A tool call is an entry at its first notice that does not say `pending`, at its next one, or when
   a permission is asked for it: the measured agent says what a call was given only after it
   announced it. Its name is the first title, since the agent later puts a description there.
+  It may say a part of it only after the request too: while such a call waits, its entry can lack
+  that part. The question has it, and so does the entry of the call's result.
 - A `plan` is an assistant `text` entry and not a turn. A turn that did not end `end_turn` adds a
   `system` entry with the service's own words for why, never the agent's error text.
 - After a `drop` the record starts at the first prompt that is whole, with a `system` entry before
@@ -362,6 +375,18 @@ A `session/request_permission` becomes `state.prompt`:
 refused. A response with neither `choice` nor `cancel` is refused, as there is no
 highlighted option to accept. `allow_always` is offered as the agent offers it: it
 widens what the agent asks about, never what the guard judges.
+
+**As built** (muster #894), over the rules above:
+
+- The input's fields are joined, the later word over the earlier, from the `tool_call`, its updates
+  and the request, also where the request has an input of its own: the measured agent repeats only
+  a part there, and sends the rest before or after it (measured). Title and kind: the later word.
+- Of a title or an input longer than its bound the middle is left out and the question says so.
+  The options stay: they are the agent's, and the permission request is not a boundary (§6).
+- The `nonce` also covers the whole question, which can change while a request is open, and the
+  request's place in the journal, since an agent counts its requests anew at each start.
+- A `choice` without a nonce is refused, as the options are the same from one request to the next.
+- The receipt of a written answer is `queued`, as a send's: the protocol confirms nothing.
 
 A request is never answered by the service on its own, except the `cancelled` of an
 interrupt or a close. An unanswered one blocks the call, which is the safe side. Any

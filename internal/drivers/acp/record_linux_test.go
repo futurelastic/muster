@@ -197,14 +197,74 @@ func TestRecord_ATurnUnderWay(t *testing.T) {
 	s := mustCreate(t, d, in(t.TempDir()))
 	mustQueue(t, d, s, "ASK")
 	waitStatus(t, d, s, fleet.StatusWaitingInput)
-	equal(t, "the record", all(t, d, s), []string{"user text ASK", "assistant tool bash running  -> "})
+	equal(t, "the record", all(t, d, s), []string{"user text ASK", `assistant tool bash running {"command":"make t1"} -> `})
 	next := page(t, d, s, fleet.RecordQuery{}).Next
 	_, err := d.Interrupt(t.Context(), fleet.Request{}, s.SessionRef)
 	must(t, err)
 	waitStatus(t, d, s, fleet.StatusIdle)
-	want := []string{"assistant tool bash error  -> " + turnOver, "assistant system " + reasonStopped}
+	want := []string{`assistant tool bash error {"command":"make t1"} -> ` + turnOver, "assistant system " + reasonStopped}
 	equal(t, "what came since", entries(page(t, d, s, fleet.RecordQuery{Since: next})), want)
 	equal(t, "the record", all(t, d, s), append([]string{"user text ASK"}, want...))
+}
+
+// A turn that asks for permission is in the record the same before and after a
+// restart of the service: while the request is open, and once it is answered,
+// whichever way (muster #894, #895).
+func TestRecord_ATurnThatAsksOverRestarts(t *testing.T) {
+	for name, c := range map[string]struct {
+		answer fleet.Response
+		want   []string
+	}{
+		"allowed": {fleet.Response{Choice: 1}, []string{
+			`assistant tool bash completed {"command":"make t1"} -> completed t1`, "assistant text done"}},
+		"rejected": {fleet.Response{Choice: 2}, []string{
+			`assistant tool bash error {"command":"make t1"} -> failed t1`, "assistant text done"}},
+		"cancelled": {fleet.Response{Cancel: true}, []string{
+			`assistant tool bash error {"command":"make t1"} -> ` + turnOver, "assistant system " + reasonStopped}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, cfg := sessionRig(t)
+			d := open(t, cfg)
+			s := mustCreate(t, d, in(t.TempDir()))
+			first := page(t, d, s, fleet.RecordQuery{}).Next
+			_, firstTurn := turnsOf(t, d, s, "", 0)
+			restarted := func(what string) {
+				t.Helper()
+				was := everyRead(t, d, s, first, firstTurn)
+				must(t, d.Shutdown())
+				d = open(t, cfg)
+				eventually(t, "the session is reached again", func() bool {
+					st := statusOf(t, d, s)
+					return st == fleet.StatusIdle || st == fleet.StatusWaitingInput
+				})
+				if is := everyRead(t, d, s, first, firstTurn); is != was {
+					t.Errorf("%s, after a restart the reads are\n%s\nwere\n%s", what, is, was)
+				}
+			}
+
+			mustQueue(t, d, s, "ASK")
+			prompt := asked(t, d, s, "make t1")
+			open1 := []string{"user text ASK", `assistant tool bash running {"command":"make t1"} -> `}
+			equal(t, "the record with the request open", all(t, d, s), open1)
+			restarted("with the request open")
+			equal(t, "the record with the request open, after it", all(t, d, s), open1)
+
+			answer := c.answer
+			answer.Nonce = asked(t, d, s, "make t1").Nonce
+			if answer.Nonce != prompt.Nonce {
+				t.Errorf("the nonce moved from %q to %q", prompt.Nonce, answer.Nonce)
+			}
+			if receipt := respond(t, d, s, answer); receipt.Outcome != fleet.OutcomeQueued {
+				t.Fatalf("the answer got %+v", receipt)
+			}
+			waitStatus(t, d, s, fleet.StatusIdle)
+			want := append([]string{"user text ASK"}, c.want...)
+			equal(t, "the record", all(t, d, s), want)
+			restarted("once answered")
+			equal(t, "the record after it", all(t, d, s), want)
+			mustClose(t, d, s)
+		})
+	}
 }
 
 // Pages, and the cursors that are not one of this session's or of this route's.
@@ -301,8 +361,9 @@ func TestRecord_WhatTheBoundDropped(t *testing.T) {
 }
 
 type links struct {
-	mu   sync.Mutex
-	kept []driver.DeliveryLink
+	mu      sync.Mutex
+	kept    []driver.DeliveryLink
+	removed []string
 }
 
 func (l *links) PutLink(link driver.DeliveryLink) string {
@@ -312,7 +373,11 @@ func (l *links) PutLink(link driver.DeliveryLink) string {
 	l.kept = append(l.kept, link)
 	return link.ID
 }
-func (l *links) RemoveLink(string) {}
+func (l *links) RemoveLink(id string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.removed = append(l.removed, id)
+}
 func (l *links) Links(conversation, _ string) (out []driver.DeliveryLink) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -362,6 +427,28 @@ func TestRecord_WhoSentItAndThatItGrew(t *testing.T) {
 		if got := page(t, d, s, fleet.RecordQuery{Since: p.Cursor}); len(got.Messages) == 0 {
 			return // the event's cursor is where the record had reached
 		}
+	}
+}
+
+// A message that nothing of reached the agent gives up its delivery link, so
+// that no later entry is taken for it.
+func TestRecord_AMessageNotTakenHasNoLink(t *testing.T) {
+	_, cfg := sessionRig(t)
+	cfg.limits.journal = keeper.Config{MaxLine: 16 << 10}
+	d := open(t, cfg)
+	kept := &links{}
+	d.SetDeliveryLinks(kept)
+	s := mustCreate(t, d, in(t.TempDir()))
+	receipt, err := d.Send(t.Context(), fleet.Request{}, s.SessionRef, strings.Repeat("x", 64<<10),
+		driver.SendOptions{Submit: true, DeliveryID: "in_1"})
+	must(t, err)
+	if receipt.Outcome != fleet.OutcomeRefused || !strings.Contains(receipt.Reason, "the message is one") {
+		t.Fatalf("the send answered %+v", receipt)
+	}
+	kept.mu.Lock()
+	defer kept.mu.Unlock()
+	if len(kept.kept) != 1 || !slices.Equal(kept.removed, []string{kept.kept[0].ID}) {
+		t.Errorf("the links kept are %+v, the removed %q", kept.kept, kept.removed)
 	}
 }
 
