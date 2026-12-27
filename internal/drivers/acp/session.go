@@ -82,6 +82,8 @@ type session struct {
 	writing chan struct{}
 	// kick wakes the session's watcher: something it looks at has changed.
 	kick chan struct{}
+	// indexing is held while the index of the record is made.
+	indexing sync.Mutex
 
 	mu   sync.Mutex
 	rec  record // changed by Driver.change only
@@ -92,6 +94,13 @@ type session struct {
 	up    bool
 	state fleet.SessionState
 	view  view
+	// index is the record's marks, nil until a page is read (record.go). newest
+	// is the newest of the live ones, unsaid until a session.record says it, and
+	// saying while one is due.
+	index  *index
+	newest mark
+	unsaid bool
+	saying bool
 	// told: the state was announced since the agent came up, and each change of it is.
 	told    bool
 	changed chan struct{} // closed, and made anew, when the view changes
@@ -223,7 +232,8 @@ func (d *Driver) describe(s *session) fleet.Session {
 	defer s.mu.Unlock()
 	started := s.rec.StartedAt
 	return fleet.Session{SessionRef: d.refTo(s.rec), Runtime: d.runtime, Cwd: fleet.AbsolutePath(s.rec.Cwd),
-		StartedAt: &started, State: d.current(s), PromptDelivery: s.rec.Prompt}
+		StartedAt: &started, State: d.current(s), PromptDelivery: s.rec.Prompt,
+		Conversation: fleet.ResolvedConversation(s.rec.ID, fleet.ConversationCaptured, "the agent's own id of the session, which the journal of its record is kept for")}
 }
 
 func (d *Driver) announce(rec record, kind fleet.EventKind, payload any) {
@@ -269,6 +279,10 @@ func (d *Driver) fold(s *session, l *link, f keeper.Frame, body []byte) {
 	}
 	before := d.current(s)
 	s.view.apply(f, body)
+	if f.K == frameDrop && s.index != nil {
+		s.index.drop(f.Through)
+	}
+	d.grew(s, s.view.marks)
 	if s.up && s.told && !s.gone && d.current(s).MateriallyDiffers(before) {
 		d.announceNow(s)
 	}
@@ -288,6 +302,7 @@ func (d *Driver) connect(ctx context.Context, s *session, cl *keeper.Client) (*l
 		s.view = view{Run: cl.Hello.Run, Session: s.view.Session, Tool: s.view.Tool}
 	}
 	s.up, s.told = false, false
+	s.index = nil // the journal may hold what no view was given
 	var l *link
 	ready := make(chan struct{})
 	l = newLink(cl, func(at *link, f keeper.Frame, body []byte) {
@@ -310,6 +325,7 @@ func (d *Driver) connect(ctx context.Context, s *session, cl *keeper.Client) (*l
 // lock, and announces.
 func (d *Driver) cameUp(s *session) {
 	s.up, s.upAt, s.answered, s.wanted = true, d.now(), s.view.Answered, false
+	d.grew(s, nil)
 	s.moved()
 }
 
@@ -357,7 +373,7 @@ func (d *Driver) drop(s *session, l *link, evidence string) bool {
 		return false
 	}
 	before := d.current(s)
-	s.link, s.up = nil, false
+	s.link, s.up, s.index = nil, false, nil
 	s.state = fleet.UnknownState(fleet.ConfidenceObserved, evidence)
 	if d.current(s).MateriallyDiffers(before) {
 		d.announceNow(s)

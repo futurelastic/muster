@@ -7,6 +7,13 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **The record and the turns of an `acp` session can be read** (muster #895, ADR 805 § 3). `GET …/record` and
+  `GET …/turns` answered `501` on these runtimes; their rows now declare `readsTurns`, `readsRecord`, `recordFormat`
+  and `reportsConversation`, a session carries `conversation`, and `session.record` says that a record grew. It reads
+  the same after a restart of the service and after a resume. A message of the agent's appears once it is whole.
+  **What to do:** nothing. The record needs the `record` grant, and a session that is open over this update has its
+  record from its beginning, as far as its journal goes back.
+
 - **An interrupt of a `codex` session stops its sub-agents too** (muster #945, ADR 901 § 5). It ended only the
   session's own turn: a sub-agent and its commands ran on, and the session read `idle` while one worked. Now every
   turn of the session is stopped with its commands, and while only a sub-agent works the session reads `working`.
