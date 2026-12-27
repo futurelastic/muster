@@ -951,6 +951,10 @@ func TestSeat_ALostSignInMovesToTheSameAccount(t *testing.T) {
 			if a.seat() != next || a.held().record().Seat != next {
 				t.Errorf("it is on seat %s, want %s", a.seat(), next)
 			}
+			// Wherever it was cut: a restart must not give it a second move.
+			if m := a.held().record().LostMove; m == nil || m.From != old {
+				t.Errorf("the move is not counted: %+v", m)
+			}
 			eventually(t, "the old seat is gone", func() bool {
 				doc := a.d.seats.view()
 				return doc.seat(old) == nil && !thereIs(a.d.seats.seatDir(old))
