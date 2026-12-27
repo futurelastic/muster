@@ -326,8 +326,9 @@ const ReasonUnsafeServerContext = "unsafe_server_context"
 const ReasonLocalOnly = "local-only"
 
 // ReasonSessionCredential is the reason on the unauthorized (401) answer to a
-// session credential that presented a verb beyond the two it holds (muster
-// #637): listing sessions and sending input. The Kind alone would read as a
+// session credential that presented a route beyond the few it holds (muster
+// #637): listing sessions, sending input, and the reads about itself the API
+// document names. The Kind alone would read as a
 // missing grant; the Reason says the caller is a session, whose authority is
 // narrow by construction, so a client does not go asking its operator for a
 // grant no session is ever given. The same reason is returned to a token that

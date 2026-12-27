@@ -70,7 +70,7 @@ func (d *Driver) Send(ctx context.Context, _ fleet.Request, ref fleet.SessionRef
 		}
 		return fleet.DeliveryReceipt{}, notReady("an earlier message or interrupt of this session is still being written")
 	}
-	return d.deliver(ctx, s, block, release)
+	return d.deliver(ctx, s, block, release, opts.Writing)
 }
 
 func deref(r *fleet.DeliveryReceipt) fleet.DeliveryReceipt {
@@ -126,8 +126,9 @@ func (d *Driver) ready(s *session) (*fleet.DeliveryReceipt, error) {
 // deliver writes a message as the session's prompt and waits a moment to hear that
 // it was written. The caller holds the session, and release is called once the
 // journal holds the prompt. A caller that leaves does not stop the write: the
-// driver goes on following it.
-func (d *Driver) deliver(ctx context.Context, s *session, text string, release func()) (fleet.DeliveryReceipt, error) {
+// driver goes on following it. writing is called just before the write (muster
+// #605), and may be nil.
+func (d *Driver) deliver(ctx context.Context, s *session, text string, release, writing func()) (fleet.DeliveryReceipt, error) {
 	if receipt, err := d.ready(s); receipt != nil || err != nil {
 		release()
 		return deref(receipt), err
@@ -144,7 +145,7 @@ func (d *Driver) deliver(ctx context.Context, s *session, text string, release f
 	go func() {
 		defer d.wg.Done()
 		defer release()
-		receipt, err := d.put(s, text, release)
+		receipt, err := d.put(s, text, release, writing)
 		done <- answer{receipt, err}
 	}()
 	select {
@@ -172,7 +173,7 @@ func (d *Driver) enter() bool {
 // journal holds the prompt, the link is given up first, so that nobody writes a
 // second one over it. Attaching again is the keeper's cut-off (ADR 890 § 7): the
 // line is in the journal by then, or never will be.
-func (d *Driver) put(s *session, text string, release func()) (fleet.DeliveryReceipt, error) {
+func (d *Driver) put(s *session, text string, release, writing func()) (fleet.DeliveryReceipt, error) {
 	s.mu.Lock()
 	l, sessionID := s.link, s.rec.ID
 	s.mu.Unlock()
@@ -180,6 +181,9 @@ func (d *Driver) put(s *session, text string, release func()) (fleet.DeliveryRec
 		return fleet.DeliveryReceipt{}, notReady("the session's agent is being reached")
 	}
 	id := l.nextID()
+	if writing != nil {
+		writing()
+	}
 	notTaken, forget, err := l.prompt(id, map[string]any{"sessionId": sessionID,
 		"prompt": []any{map[string]string{"type": "text", "text": text}}})
 	if err != nil {
@@ -242,7 +246,7 @@ func (d *Driver) put(s *session, text string, release func()) (fleet.DeliveryRec
 // openWith gives the session the prompt of its create, and tells what became of
 // it. The create does not wait for that.
 func (d *Driver) openWith(s *session, prompt string, release func()) {
-	receipt, err := d.deliver(d.ctx, s, prompt, release)
+	receipt, err := d.deliver(d.ctx, s, prompt, release, nil)
 	if err != nil {
 		receipt = refused("%s", err.Error())
 	}

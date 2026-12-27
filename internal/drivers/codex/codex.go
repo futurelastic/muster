@@ -127,6 +127,8 @@ type Driver struct {
 	messagingURL string
 	prompts      driver.PromptOutcomes
 	links        driver.DeliveryLinks
+	// unasked is told of a write no Send asked for (muster #605).
+	unasked func(sessionID string)
 	// removeAll removes a session's folder. A test looks at what is on disk before it.
 	removeAll func(string) error
 	// openRollout opens a conversation's file in a seat (rollout_unix.go). A test looks at
@@ -383,6 +385,10 @@ func (d *Driver) noSession(ref fleet.SessionRef) error {
 // driver takes a call.
 func (d *Driver) SetPromptOutcomes(p driver.PromptOutcomes) { d.prompts = p }
 
+// SetUnaskedWrites implements driver.UnaskedWriter (muster #605). It is called
+// before the driver takes a call.
+func (d *Driver) SetUnaskedWrites(f func(sessionID string)) { d.unasked = f }
+
 // enter counts one more thing that Shutdown waits for, unless the service is stopping.
 func (d *Driver) enter() bool {
 	d.mu.Lock()
@@ -422,6 +428,7 @@ var (
 	_ driver.ModelsReporter         = (*Driver)(nil)
 	_ driver.PromptOutcomeReporter  = (*Driver)(nil)
 	_ driver.QuotaReporter          = (*Driver)(nil)
+	_ driver.UnaskedWriter          = (*Driver)(nil)
 	_ driver.RecordHolder           = (*Driver)(nil)
 	_ driver.RecordReader           = (*Driver)(nil)
 	_ driver.RecreationReporter     = (*Driver)(nil)

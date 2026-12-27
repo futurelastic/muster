@@ -85,14 +85,16 @@ func (d *Driver) Send(ctx context.Context, _ fleet.Request, ref fleet.SessionRef
 	if err != nil {
 		return fleet.DeliveryReceipt{}, &driver.StepTimeout{Step: "waiting for an earlier message or interrupt of this session; nothing was written", Err: err}
 	}
-	return d.deliver(ctx, s, outgoing{text: block, delivery: opts.DeliveryID, labelled: block != text}, release)
+	return d.deliver(ctx, s, outgoing{text: block, delivery: opts.DeliveryID, labelled: block != text, writing: opts.Writing}, release)
 }
 
 // outgoing is a message to a session: its text as it is written, the call it is of, "" for
-// a prompt of a create, and whether the service put a line before what the caller said.
+// a prompt of a create, whether the service put a line before what the caller said, and what
+// is called just before the write (muster #605), nil for nothing.
 type outgoing struct {
 	text, delivery string
 	labelled       bool
+	writing        func()
 }
 
 // hold takes the session's turn at writing. Everything that looks at the thread and then
@@ -173,6 +175,9 @@ func (d *Driver) put(s *session, l *link, id string, m outgoing) (receipt fleet.
 		return receipt, true, d.signInRefusal(d.ref(s))
 	}
 	unlink := d.link(s, id, m)
+	if m.writing != nil {
+		m.writing()
+	}
 	err = d.write(s, l, id, m.text)
 	var refused *rpcError
 	switch {
@@ -371,6 +376,9 @@ func (d *Driver) rewriteLost(s *session, l *link) {
 		}
 		lost := d.signInLost(s, l)
 		if !lost {
+			if d.unasked != nil {
+				d.unasked(d.ref(s).ID) // muster #605: no caller's send is behind this write
+			}
 			err = d.write(s, l, id, text)
 		}
 		if l.over() || d.ctx.Err() != nil {

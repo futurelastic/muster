@@ -171,6 +171,7 @@ the same on every machine running one build.
 | `POST` | `/v1/machines/{machine}/requests/{request}/stop` | Tell the machine that sent a request that its receiver stopped (a peer's call) | `send` | — |
 | `POST` | `/v1/mcp` | The list, send, reply and read-answer tools for a session, over MCP (loopback only) | a session's own credential | this machine only |
 | `GET` | `/v1/machines/{machine}/input-audit` | Which principal sent which text (by hash) to which session, and when | `read` | this machine only |
+| `GET` | `/v1/machines/{machine}/sessions/{id}/speaker` | Who typed the input the session is now acting on | `read` (a session: only its own) | this machine only |
 | `POST` | `…/{id}/respond` | Answer a prompt the session is blocked on | `send` | yes |
 | `POST` | `…/{id}/keys` | Deliver one raw key to the screen (incl. `BTab`: cycles the permission mode) | `keys` ⚠️ | yes |
 | `POST` | `…/{id}/interrupt` | The equivalent of Ctrl-C | `interrupt` | yes |
@@ -1259,6 +1260,55 @@ recorded under the id the caller used; a query uses the same id.
 The `sha256` is of the text as the caller sent it. On the `opencode` runtime a
 labelled message's turn begins with its `[from: …]` line (muster #638), so a
 hash of that turn's text no longer matches the record's.
+
+### `GET /v1/machines/{machine}/sessions/{id}/speaker`
+
+Who typed the input the session is now acting on (muster #605). A tool that does
+something for "the person at the session" asks here, instead of trusting a name
+written in the text.
+
+```json
+{"person": "u-42", "issuer": "<key fingerprint>", "inputId": "<input-audit id>", "at": "2026-01-01T10:00:00Z"}
+```
+
+```json
+{"person": null}
+```
+
+A name is given only for an input that carried a valid human proof (§3.3 of the
+spec). `person: null` means no name can be given: the last input carried no
+proof, or the service cannot tell whose text the session is acting on. It is
+never a way to say "could not look": no such session is `404`, and a session that
+could not be read is an error.
+
+- **Who may ask:** the session's own credential, for its own session only
+  (another session's id is `401`, reason `session-credential`), and a principal
+  with `read`. Ask the machine that owns the session: another machine's name in
+  the path is `400 invalid`.
+- **It changes as the text goes in.** While a send is being written it already
+  answers that send's person, or `null` when the writers disagree. A send that
+  is refused, or held and not yet released, changes nothing. A held send that is
+  released counts as its own sender's.
+- **`null` after:** a send with no proof; an answer to another session's request;
+  text staged with `submit: false`; a send whose fate is `unknown` when it was
+  another person's; two writes that overlapped from different senders; a text the
+  service or the driver wrote on its own (a stranded delivery it finishes, a
+  message `codex` writes once more, a resume after a usage limit), even when that
+  text was the named person's.
+
+**What it cannot see.** Read these before acting on a name:
+
+- Text typed at the session's terminal does not pass through the service, so the
+  last name stays.
+- `keys` with Enter submits whatever is in the composer and changes no name.
+- A send made while a turn is running takes over at once, although the session
+  may still be working on the earlier text.
+- A send with `turn: "next"` changes no name: it starts no turn, and is read
+  inside one that something else starts.
+- A send answered `unknown` can still reach the session after a later sender's.
+
+The name follows a rename and survives a restart of the service. It ends with
+its session: a new session under the same id answers `null`.
 
 ### `GET /v1/machines/{machine}/sessions/{id}/turns`
 

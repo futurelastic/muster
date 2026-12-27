@@ -41,7 +41,7 @@ func TestFinishStrandedSubmitsOwnLiveStrandOnceWithNoRetry(t *testing.T) {
 	if got := d.StrandedSessions(); len(got) != 1 || got[0] != ref.ID {
 		t.Fatalf("StrandedSessions = %v, want [%s]", got, ref.ID)
 	}
-	receipt, handled, err := d.FinishStranded(context.Background(), testCaller, ref)
+	receipt, handled, err := d.FinishStranded(context.Background(), testCaller, ref, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -55,7 +55,7 @@ func TestFinishStrandedSubmitsOwnLiveStrandOnceWithNoRetry(t *testing.T) {
 		t.Fatalf("strand_finish.finished = %d, want 1", got)
 	}
 	// Finished: nothing is left to finish, so a second pass writes nothing.
-	if _, handled, _ := d.FinishStranded(context.Background(), testCaller, ref); handled {
+	if _, handled, _ := d.FinishStranded(context.Background(), testCaller, ref, nil); handled {
 		t.Fatal("a delivery that was already finished was handled again")
 	}
 	if n := submitsIn(f.callsSnapshot()) - before; n != 1 {
@@ -74,7 +74,7 @@ func TestFinishStrandedSubmitsAHandedBackQueuedDelivery(t *testing.T) {
 	handBack(f, handbackText, handbackFrom)
 	before := submitsIn(f.callsSnapshot())
 
-	receipt, handled, err := d.FinishStranded(context.Background(), testCaller, ref)
+	receipt, handled, err := d.FinishStranded(context.Background(), testCaller, ref, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,7 +89,7 @@ func TestFinishStrandedSubmitsAHandedBackQueuedDelivery(t *testing.T) {
 func TestFinishStrandedSubmitsAfterTheLiveRecordLapsed(t *testing.T) {
 	f, d, ref := strandThenAge(t, finishText)
 	before := submitsIn(f.callsSnapshot())
-	receipt, handled, err := d.FinishStranded(context.Background(), testCaller, ref)
+	receipt, handled, err := d.FinishStranded(context.Background(), testCaller, ref, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -112,7 +112,7 @@ func TestFinishStrandedNeverSubmitsAPersonsDraft(t *testing.T) {
 	f.setCapture("%1", composerHolding(draft))
 	before := len(f.callsSnapshot())
 
-	_, handled, err := d.FinishStranded(context.Background(), testCaller, ref)
+	_, handled, err := d.FinishStranded(context.Background(), testCaller, ref, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -137,7 +137,7 @@ func TestFinishStrandedLeavesAComposerItHasNoMemoryOfAlone(t *testing.T) {
 	if got := d.StrandedSessions(); len(got) != 0 {
 		t.Fatalf("StrandedSessions = %v, want none", got)
 	}
-	if _, handled, _ := d.FinishStranded(context.Background(), testCaller, ref); handled {
+	if _, handled, _ := d.FinishStranded(context.Background(), testCaller, ref, nil); handled {
 		t.Fatal("a composer with no delivery memory was handled")
 	}
 	if got := len(f.callsSnapshot()); got != before {
@@ -154,7 +154,7 @@ func TestFinishStrandedWaitsForAnIdleSession(t *testing.T) {
 	if st := stateOf(t, d, ref); st.Status != fleet.StatusWorking {
 		t.Fatalf("setup: status = %s, want working", st.Status)
 	}
-	_, handled, err := d.FinishStranded(context.Background(), testCaller, ref)
+	_, handled, err := d.FinishStranded(context.Background(), testCaller, ref, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
