@@ -7,6 +7,11 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **A refused turn under a prompt is seen, and a prompt with an empty line is not one** (muster #883, terminal
+  runtime). The echo of a prompt is left out of the failed-turn check. It took in an error notice drawn directly
+  under the prompt, so that turn had no `lastTurn`, and it stopped at an empty line in the prompt, so the words
+  `API Error` below that line gave `failed` with no turn answered. **What to do:** nothing.
+
 - **A session read lists the background work it is still waiting for** (muster #963, terminal runtime).
   `GET /v1/machines/{machine}/sessions/{id}` carries `state.openTasks`: `[{id, kind, tool, since}]`, with `kind`
   `mcp`, `shell` or `agent`. An `idle` session with open tasks stays `idle`. `[]` means none and an absent field
