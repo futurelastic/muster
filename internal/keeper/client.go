@@ -205,8 +205,8 @@ func (s State) String() string {
 }
 
 // Inspect says whether a directory's keeper is alive, ended with its agent's
-// exit, or gone. It reads run.json and looks at the process it names. An error means it
-// could not be told, and the state is then no answer.
+// exit, or gone. It reads run.json and looks at the process it names and at the lock.
+// An error means it could not be told, and the state is then no answer.
 func Inspect(dir string) (State, *Exit, error) {
 	run, err := readRun(dir)
 	if err != nil {
@@ -217,9 +217,11 @@ func Inspect(dir string) (State, *Exit, error) {
 		if err != nil {
 			return Gone, nil, err
 		}
-		if alive && run.Exit != nil {
-			// It is on its way out, and is gone as a keeper once it has given the
-			// lock up, which is a moment before the process ends.
+		if alive {
+			// A keeper holds the lock from before it writes run.json until it is on
+			// its way out, and is gone as a keeper once it has given it up. That is a
+			// moment before the process ends, whether it left by itself or was killed
+			// (muster #961). A held lock is only looked at: none is taken.
 			free, err := lockFree(dir)
 			if err != nil {
 				return Gone, nil, err

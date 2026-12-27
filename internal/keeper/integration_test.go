@@ -730,6 +730,42 @@ func TestStopDoesNotSignalAStranger(t *testing.T) {
 	}
 }
 
+// TestInspectAKeeperThatHasLetItsLockGo: the kernel frees a killed keeper's lock a
+// moment before the process is gone, and a keeper in that moment is no keeper.
+// Here the moment is made to last: run.json names a process that runs, this one,
+// and the lock is held and then let go (muster #961).
+func TestInspectAKeeperThatHasLetItsLockGo(t *testing.T) {
+	if !supported {
+		t.Skip("no keeper runs on this platform")
+	}
+	boot, err := bootID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	started, err := processStart(os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	if err := writeRun(dir, Run{Boot: boot, Run: "r", Keeper: KeeperInfo{Pid: os.Getpid(), Started: started}}); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := filelock.Acquire(filepath.Join(dir, LockName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = lock.Release() })
+	if s, _, err := Inspect(dir); err != nil || s != Alive {
+		t.Fatalf("Inspect of a keeper that holds its lock = %v, %v, want alive", s, err)
+	}
+	if err := lock.Release(); err != nil {
+		t.Fatal(err)
+	}
+	if s, _, err := Inspect(dir); err != nil || s != Gone {
+		t.Fatalf("Inspect of a keeper that has let its lock go = %v, %v, want gone", s, err)
+	}
+}
+
 // ---- Oracle 9: the disk, and an agent that does not read.
 
 // TestIntegrationJournalCannotBeWritten takes the right to create files away from
