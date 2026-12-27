@@ -534,8 +534,11 @@ func (h *historyStore) sightLocked(rt fleet.RuntimeId, s fleet.Session, at time.
 	if !r.NameHeld && s.Name != "" && s.Name != r.Name {
 		// muster #871: a name that changes under a fixed id is the same run
 		// renamed, so the old name joins the history. A new run has already
-		// cleared the list in startRun above; its name is just set.
-		if replaced {
+		// cleared the list in startRun above; its name is just set. So is the
+		// first name of a record that has none (muster #928): a create, or a
+		// write about a session not yet listed, makes the record before any
+		// name is read, and the id it is still addressed by is no earlier name.
+		if replaced || r.Name == "" {
 			r.Name = s.Name
 		} else {
 			r.moveName(s.ID, s.Name)
