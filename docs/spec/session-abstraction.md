@@ -291,8 +291,10 @@ the folder already has, a link included, is kept and logged.
 
 Answers a person gave once (folder trust, imports, one-time questions, tool-server and API-key
 approvals) are then carried between the folders, adding only: an answer is never turned into its
-opposite, and where two folders answered one question differently neither answer is carried. Tool
-servers are copied from the default account only.
+opposite, and where two folders answered one question differently neither answer is carried. One
+exception: for the runtime's browser-tools question the default account's answer is the one carried,
+to the folders that have none, and a folder with its own keeps it (muster #887). Tool servers are
+copied from the default account only.
 
 A folder that cannot be prepared, or a path under the account root that is not such a folder, is
 refused `invalid` and no session is started; a refused preparation may already have made some of the

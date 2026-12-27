@@ -1002,7 +1002,9 @@ What the folder holds:
 Answers a person gave once travel between the folders at each create and on the same interval as the
 trust seed (`FLEET_TRUST_SEED_INTERVAL`): folder trust, external imports, one-time notices,
 tool-server and API-key approvals. Answers are only ever added. Where one folder approved and another
-refused the same thing, neither answer is carried, and the next folder asks. A tool server you add to
+refused the same thing, neither answer is carried, and the next folder asks. The browser-tools
+question is the exception: your default account's answer, yes or no, goes to every folder that has
+none, and a folder with its own keeps it. A tool server you add to
 the default account reaches the others; one added under another account stays there, and removing one
 from the default does not remove it from them. `muster`'s health counters report it under
 `account_folder.*`.
