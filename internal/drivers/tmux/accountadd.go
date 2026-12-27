@@ -78,6 +78,10 @@ func (d *Driver) StartAccountLogin(added func(digest string)) (fleet.CredentialL
 	d.sweepSignInSessions(ctx, m)
 
 	m.mu.Lock()
+	if m.signingOut {
+		m.mu.Unlock()
+		return none, d.errSigningOut()
+	}
 	// An attempt being proved is live past its deadline: replacing it would run
 	// two adds at once.
 	if a := m.adding; a != nil && !a.settled && (a.login.State == fleet.LoginProving || d.now().Before(a.deadline)) {
@@ -237,14 +241,43 @@ func (d *Driver) discardStaged(path string) {
 // Background context. Unlike guardServerStart it asks about the server the
 // sign-in would run in, and the operator's override does not apply.
 func (d *Driver) guardAccountAdd(ctx context.Context) error {
-	if !d.contextAware() {
-		return nil
+	where, err := d.outsideFolderContext(ctx,
+		"the context the sign-in would run in could not be read, so it was not started")
+	if err != nil || where == "" {
+		return err
 	}
-	unread := &fleet.Error{Kind: fleet.ErrorUnreachable, Machine: d.machine, Retryable: true,
-		Message: "the context the sign-in would run in could not be read, so it was not started"}
+	return &fleet.Error{Kind: fleet.ErrorUnsupported, Reason: fleet.ReasonUnsafeServerContext, Machine: d.machine,
+		Message: "a new account's sign-in would run in the " + where + " context, where it can be stored in the " +
+			"system's keychain instead of the account's folder; run the service and its session server " +
+			"in the Background context"}
+}
+
+// guardAccountSignOut is guardAccountAdd for a sign-out of an account folder
+// (muster #628): elsewhere the CLI could act on a keychain entry instead of the
+// folder's file.
+func (d *Driver) guardAccountSignOut(ctx context.Context) error {
+	where, err := d.outsideFolderContext(ctx,
+		"the context the sign-out would run in could not be read, so nothing was signed out")
+	if err != nil || where == "" {
+		return err
+	}
+	return &fleet.Error{Kind: fleet.ErrorUnsupported, Reason: fleet.ReasonUnsafeServerContext, Machine: d.machine,
+		Message: "a sign-out of this account would run in the " + where + " context, where it can act on the " +
+			"system's keychain instead of the account's folder; run the service and its session server " +
+			"in the Background context"}
+}
+
+// outsideFolderContext is the context a sign-in or sign-out of an account
+// folder would run in when that is not the one the folder's file is kept in,
+// and "" when it is. unread is what to say when it cannot be told.
+func (d *Driver) outsideFolderContext(ctx context.Context, unread string) (string, error) {
+	if !d.contextAware() {
+		return "", nil
+	}
+	cannot := &fleet.Error{Kind: fleet.ErrorUnreachable, Machine: d.machine, Retryable: true, Message: unread}
 	running, err := d.serverRunning(ctx)
 	if err != nil {
-		return unread
+		return "", cannot
 	}
 	var where string
 	if running {
@@ -258,14 +291,11 @@ func (d *Driver) guardAccountAdd(ctx context.Context) error {
 	}
 	switch where {
 	case contextBackground:
-		return nil
+		return "", nil
 	case contextUnknown:
-		return unread
+		return "", cannot
 	}
-	return &fleet.Error{Kind: fleet.ErrorUnsupported, Reason: fleet.ReasonUnsafeServerContext, Machine: d.machine,
-		Message: "a new account's sign-in would run in the " + where + " context, where it can be stored in the " +
-			"system's keychain instead of the account's folder; run the service and its session server " +
-			"in the Background context"}
+	return where, nil
 }
 
 // inFolder is env with the runtime pointed at folder, over any value env held.

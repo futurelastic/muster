@@ -18,6 +18,13 @@ every entry sits under the release that actually carries it.
   your own called `muster-sessions`. Sessions that send with a client token from their shell keep
   working. A session already running gets the tool when it is next started.
 
+- **The terminal runtime can be signed out, and saved token files removed, through the API** (muster #628).
+  `DELETE …/anthropic/subscription` answered `501`; it now runs the runtime's own sign-out, which **revokes the
+  login** at the provider, and takes `confirmRevoke=true` (and `account=<id>` where several accounts are held).
+  `GET` and `DELETE /v1/runtimes/{runtime}/saved-credentials` list and remove token files that belong to no
+  account. All are behind the `credentials` grant. **What to do:** nothing; before you give a client the
+  `credentials` grant, know that it can now revoke a login.
+
 - **A held or waiting message leaves its queue in one step** (muster #923, #967). A held message that was then
   refused, expired or cancelled could, for a moment, read as gone while its stop notice was still being watched,
   so a sender could be told the other session "stopped: finished" for a message it never got. A waiting message

@@ -437,12 +437,20 @@ func TestSignInArgvNeverSignsOut(t *testing.T) {
 	}
 }
 
-// The source scan: no string literal in the sign-in lane's files is the
-// sign-out subcommand. The doc comments are allowed to mention it — they must,
-// to say what the lane refuses to do — so this parses the files rather than
-// grepping them.
-func TestNoStringLiteralInTheSignInLaneSpellsSignOut(t *testing.T) {
-	for _, file := range []string{"credlogin.go", "credmanage.go", "accountadd.go"} {
+// The source scan: the sign-out subcommand is a string literal in one file of
+// this package and no other. It revokes a login, so nothing but the confirmed
+// route (credsignout.go, muster #628) may build it. The doc comments are
+// allowed to mention it, so this parses the files rather than grepping them.
+func TestOnlyTheSignOutFileSpellsSignOut(t *testing.T) {
+	files, err := filepath.Glob("*.go")
+	if err != nil || len(files) == 0 {
+		t.Fatalf("listing the package: %v", err)
+	}
+	spelled := map[string]bool{}
+	for _, file := range files {
+		if strings.HasSuffix(file, "_test.go") {
+			continue
+		}
 		fset := token.NewFileSet()
 		src, err := parser.ParseFile(fset, file, nil, 0)
 		if err != nil {
@@ -450,23 +458,23 @@ func TestNoStringLiteralInTheSignInLaneSpellsSignOut(t *testing.T) {
 		}
 		ast.Inspect(src, func(n ast.Node) bool {
 			lit, ok := n.(*ast.BasicLit)
-			if !ok || lit.Kind != token.STRING {
-				return true
-			}
-			if strings.Trim(lit.Value, "`\"") == "logout" {
-				t.Errorf("%s:%d spells the sign-out subcommand; signing out is #628", file, fset.Position(lit.Pos()).Line)
+			if ok && lit.Kind == token.STRING && strings.Trim(lit.Value, "`\"") == "logout" {
+				spelled[file] = true
 			}
 			return true
 		})
+	}
+	if len(spelled) != 1 || !spelled["credsignout.go"] {
+		t.Errorf("the sign-out subcommand is spelled in %v, want credsignout.go alone", spelled)
 	}
 }
 
 // --- U4b: the three refused write verbs -------------------------------------
 
-// credmanage.go answers the key routes and the sign-out route with a refusal
-// of its own kind and nothing else: a provider key is not how these sessions
-// sign in, and signing out is #628's separate route. Each is refused before
-// anything is started, so the multiplexer is never asked to run the CLI (and
+// credmanage.go answers the key verbs and the unconfirmable sign-out with a
+// refusal of its own kind and nothing else: a provider key is not how these
+// sessions sign in, and SignOut has no way to confirm a revocation (#628's
+// RevokeLogin does). Each is refused before anything is started, so the multiplexer is never asked to run the CLI (and
 // in particular never its sign-out). The key is zeroed on the way out, because
 // a refusal is still a path that held it.
 func TestEveryRefusedCredentialWriteRunsNothingAndKeepsItsKind(t *testing.T) {
@@ -486,12 +494,9 @@ func TestEveryRefusedCredentialWriteRunsNothingAndKeepsItsKind(t *testing.T) {
 		t.Fatalf("UnlinkKey: %v", err)
 	}
 	_, err := d.SignOut("anthropic")
-	if !isKind(err, fleet.ErrorUnsupported) {
-		t.Fatalf("SignOut: %v", err)
-	}
 	var fe *fleet.Error
-	if !errors.As(err, &fe) || !strings.Contains(fe.Message, "#628") {
-		t.Fatalf("SignOut's refusal does not name the route that will serve it: %v", err)
+	if !errors.As(err, &fe) || fe.Kind != fleet.ErrorInvalid || fe.Reason != fleet.ReasonConfirmRevokeRequired {
+		t.Fatalf("SignOut: %v, want the unconfirmed refusal", err)
 	}
 
 	f.mu.Lock()
