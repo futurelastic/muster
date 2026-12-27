@@ -1,9 +1,11 @@
 package acp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -397,7 +399,30 @@ func (r *rig) freeze(d *Driver, s fleet.Session) (thaw func()) {
 	must(r.t, syscall.Kill(run.Keeper.Pid, syscall.SIGSTOP))
 	thaw = func() { _ = syscall.Kill(run.Keeper.Pid, syscall.SIGCONT) }
 	r.t.Cleanup(thaw) // a test that fails must not leave it stopped
+	// The signal is only on its way. Until every thread has stopped, the keeper can
+	// still take a line.
+	eventually(r.t, "the keeper has stopped", func() bool { return stopped(r.t, run.Keeper.Pid) })
 	return thaw
+}
+
+// stopped reports whether every thread of the process is stopped by a signal.
+func stopped(t *testing.T, pid int) bool {
+	t.Helper()
+	threads, err := filepath.Glob(fmt.Sprintf("/proc/%d/task/*/stat", pid))
+	must(t, err)
+	for _, path := range threads {
+		raw, err := os.ReadFile(path)
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ESRCH) {
+			return false // a thread ended meanwhile: look again
+		}
+		must(t, err)
+		// "pid (name) state ...", and the name may hold anything.
+		_, rest, _ := strings.Cut(string(raw[bytes.LastIndexByte(raw, ')')+1:]), " ")
+		if !strings.HasPrefix(rest, "T") {
+			return false
+		}
+	}
+	return len(threads) > 0
 }
 
 // cut breaks the session's connection to its keeper. The keeper and the agent go
@@ -554,53 +579,100 @@ func (r *rig) cancels() (n int) {
 	return n
 }
 
+// inTime runs a test that must do something to a session before an interrupt of it has
+// waited limits.settle, and then sees that limit run out. No limit is long enough for
+// every machine, so try says whether it was in time, and one that was not is run again
+// with twice the limit.
+func inTime(t *testing.T, try func(t *testing.T, settle time.Duration) (made bool)) {
+	t.Helper()
+	settle := quick().settle
+	for range 5 {
+		made := false
+		t.Run(settle.String(), func(t *testing.T) { made = try(t, settle) })
+		if made || t.Failed() {
+			return
+		}
+		t.Logf("the case was not set up within %s", settle)
+		settle *= 2
+	}
+	t.Error("the case was never set up: the machine is far too slow, or what the test waits for does not come")
+}
+
+// within waits until ok, and reports whether that was so less than limit after began.
+func within(began time.Time, limit time.Duration, ok func() bool) bool {
+	for time.Since(began) < limit {
+		if ok() {
+			return time.Since(began) < limit // ok may have taken long
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	return false
+}
+
 // The connection breaks while an interrupt waits: the turn is cancelled again on
 // the next one, and one that still does not settle gets a new agent.
 func TestInterrupt_TheConnectionBreaks(t *testing.T) {
-	r, cfg := sessionRig(t)
-	d := open(t, cfg)
-	s := mustCreate(t, d, in(t.TempDir()))
-	mustQueue(t, d, s, "DEAF")
-	r.waitPrompts(1)
-	done := r.interrupting(d, s)
-	cut(d, s)
-	got := <-done
-	must(t, got.err)
-	if !got.ack.Accepted || got.ack.Note != unsettled {
-		t.Errorf("the interrupt answered %+v", got.ack)
-	}
-	eventually(t, "a new agent is up", func() bool { return len(r.starts()) == 2 && statusOf(t, d, s) == fleet.StatusIdle })
-	if n := r.cancels(); n != 2 {
-		t.Errorf("the agent was sent %d cancels, want one on each connection", n)
-	}
+	inTime(t, func(t *testing.T, settle time.Duration) bool {
+		r, cfg := sessionRig(t)
+		cfg.limits.settle = settle
+		d := open(t, cfg)
+		s := mustCreate(t, d, in(t.TempDir()))
+		mustQueue(t, d, s, "DEAF")
+		r.waitPrompts(1)
+		began := time.Now()
+		done := r.interrupting(d, s)
+		cut(d, s)
+		// With the second cancel the wait begins anew.
+		if !within(began, settle, func() bool { return r.cancels() == 2 }) {
+			return false
+		}
+		got := <-done
+		must(t, got.err)
+		if !got.ack.Accepted || got.ack.Note != unsettled {
+			t.Errorf("the interrupt answered %+v", got.ack)
+		}
+		eventually(t, "a new agent is up", func() bool { return len(r.starts()) == 2 && statusOf(t, d, s) == fleet.StatusIdle })
+		if n := r.cancels(); n != 2 {
+			t.Errorf("the agent was sent %d cancels, want one on each connection", n)
+		}
+		return true
+	})
 }
 
 // And when it cannot be made again in time, the answer says that nobody knows.
 func TestInterrupt_TheAgentIsNotReached(t *testing.T) {
-	r, cfg := sessionRig(t)
-	d := open(t, cfg)
-	s := mustCreate(t, d, in(t.TempDir()))
-	mustQueue(t, d, s, "DEAF")
-	r.waitPrompts(1)
-	done := r.interrupting(d, s)
-	thaw := r.freeze(d, s)
-	cut(d, s)
-	got := <-done
-	must(t, got.err)
-	if !got.ack.Accepted || got.ack.Note != unreached {
-		t.Errorf("the interrupt answered %+v", got.ack)
-	}
-	_, err := d.Interrupt(t.Context(), fleet.Request{}, s.SessionRef)
-	if kind, retryable := kindOf(err); kind != fleet.ErrorUnreachable || !retryable {
-		t.Errorf("an interrupt while the agent is not reached answered %v", err)
-	}
-	thaw()
-	if st := waitStatus(t, d, s, fleet.StatusWorking); st.LastTurn != nil {
-		t.Errorf("the turn still runs and the state is %+v", st)
-	}
-	if len(r.starts()) != 1 {
-		t.Errorf("the agent started %d times; nothing said it would be replaced", len(r.starts()))
-	}
+	inTime(t, func(t *testing.T, settle time.Duration) bool {
+		r, cfg := sessionRig(t)
+		cfg.limits.settle = settle
+		d := open(t, cfg)
+		s := mustCreate(t, d, in(t.TempDir()))
+		mustQueue(t, d, s, "DEAF")
+		r.waitPrompts(1)
+		began := time.Now()
+		done := r.interrupting(d, s)
+		thaw := r.freeze(d, s)
+		cut(d, s)
+		if !within(began, settle, func() bool { return statusOf(t, d, s) == fleet.StatusUnknown }) {
+			return false
+		}
+		got := <-done
+		must(t, got.err)
+		if !got.ack.Accepted || got.ack.Note != unreached {
+			t.Errorf("the interrupt answered %+v", got.ack)
+		}
+		_, err := d.Interrupt(t.Context(), fleet.Request{}, s.SessionRef)
+		if kind, retryable := kindOf(err); kind != fleet.ErrorUnreachable || !retryable {
+			t.Errorf("an interrupt while the agent is not reached answered %v", err)
+		}
+		thaw()
+		if st := waitStatus(t, d, s, fleet.StatusWorking); st.LastTurn != nil {
+			t.Errorf("the turn still runs and the state is %+v", st)
+		}
+		if len(r.starts()) != 1 {
+			t.Errorf("the agent started %d times; nothing said it would be replaced", len(r.starts()))
+		}
+		return true
+	})
 }
 
 // A link that has ended is not written to, also in the moment before the watcher

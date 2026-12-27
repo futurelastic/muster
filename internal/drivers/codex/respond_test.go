@@ -136,7 +136,7 @@ func TestRespond_AnAnswerThatIsNoneIsRefused(t *testing.T) {
 	first := a.asks("touch made").Nonce
 	refused := func(nonce string) {
 		t.Helper()
-		before := a.journal()
+		before := a.replies()
 		for name, r := range map[string]fleet.Response{
 			"another nonce":         {Choice: 1, Nonce: "stale"},
 			"a cancel with one":     {Cancel: true, Nonce: "stale"},
@@ -153,13 +153,17 @@ func TestRespond_AnAnswerThatIsNoneIsRefused(t *testing.T) {
 				t.Errorf("%s was answered %+v", name, got)
 			}
 		}
-		if a.journal() != before || a.has("made") {
-			t.Error("a refused answer reached the server")
+		if got := a.replies(); !slices.Equal(got, before) || a.has("made") {
+			t.Errorf("a refused answer reached the server: it had %q and has %q", before, got)
 		}
 	}
 	refused(first)
+	had := len(a.replies())
 	a.answers(fleet.Response{Choice: 2, Nonce: first}, fleet.OutcomeSubmitted)
 	a.reads(fleet.StatusIdle)
+	if got := a.replies(); len(got) != had+1 {
+		t.Errorf("one answer was sent and the journal has %q after %d", got, had)
+	}
 	a.answers(fleet.Response{Choice: 1, Nonce: first}, fleet.OutcomeRefused)
 
 	// The very same command, asked again, is another question.
