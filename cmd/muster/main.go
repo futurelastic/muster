@@ -1313,6 +1313,13 @@ func main() {
 		log.Printf("muster: sessions a usage limit cut off are resumed after the reset (quota.resumeAfterReset, #623)")
 	}
 
+	// muster #735: continuing past the account-changed dialog. Off by default.
+	if cfgFile.continuesAccountChanged() {
+		svc.SetAccountChangedContinue(true)
+		log.Printf("muster: the account-changed dialog is continued without asking (accountChanged, #735): " +
+			"the new account's organization may be able to read the conversation")
+	}
+
 	// muster #694: the closer. On by default; it acts only on a session that carries
 	// `done` or `idle-close`, so a fleet that never sets either sees no change.
 	closerCfg, closerNotes := parseCloser(os.Getenv("FLEET_AUTO_CLOSE"), os.Getenv("FLEET_DONE_IDLE"))
@@ -1526,6 +1533,8 @@ func main() {
 	svc.StopRelaunches()
 	// muster #623: and sends nothing more to a session.
 	svc.StopQuotaResume()
+	// muster #735: and answers no more dialogs.
+	svc.StopAccountChanged()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	listeners.stop()

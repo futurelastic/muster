@@ -169,6 +169,9 @@ type Service struct {
 	// quotaResume sends the sessions a usage limit cut off back to work (muster
 	// #623) — see quotaresume.go.
 	quotaResume *quotaResumer
+	// accountChanged continues past the account-changed dialog where the
+	// machine is set to (muster #735) — see accountchanged.go.
+	accountChanged accountChangedWatch
 	// closer closes a session that is done or past its idle lease (muster #694)
 	// — see closer.go.
 	closer *closerState
@@ -523,6 +526,7 @@ func newService(self fleet.MachineId) *Service {
 // reclaim.
 func (s *Service) Close() error {
 	s.StopQuotaResume()
+	s.StopAccountChanged()
 	s.StopRelaunches()
 	s.stopCloser()
 	s.stopStops()

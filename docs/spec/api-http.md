@@ -4815,9 +4815,11 @@ signed-in account changed (options `["Exit Claude Code", "Change login",
 "Copy to <new> and continue", "Continue, and don't ask again for <old> → <new>"]`,
 with the account names as the runtime prints them). It is classified from option
 text, not as a `tool-permission`, and it is never consentable: continuing shares
-the conversation history with the new account, so which option to pick stays a
-person's decision answered through `POST .../respond`. See
-session-abstraction.md §2.7.
+the conversation history with the new account, so which option to pick is a
+person's decision answered through `POST .../respond`, unless the machine's
+operator has set `accountChanged` to `continue`. The service then continues on
+its own in the one case session-abstraction.md §2.7 describes, and a client may
+see the session leave the dialog without having answered it.
 
 `feedback-review` is the runtime's feedback-draft card, and it is the one kind
 that is **never auto-answered by anything**: it is not consentable, and a
@@ -5683,8 +5685,8 @@ QuotaResumeRun {
 
 `sessions[].state` is `sent` (written, nothing recorded since), `resumed` (its
 record shows an answer), `refused` (its record shows the limit again) or
-`account_changed_dialog` (it stands on the *account-changed* dialog; the service
-reports it and **never answers it**). `reason` is `completed`, `probe_refused`,
+`account_changed_dialog` (it stands on the *account-changed* dialog; the resume
+reports it and **never answers it**, whatever `accountChanged` is set to). `reason` is `completed`, `probe_refused`,
 `refused`, `probe_timeout`, `still_blocked`, `nothing_sent`, `nothing_eligible`,
 `credential_refused` or `setting_off`. Both sets, and the skip reasons (`prompt`, `working`,
 `unsent_input`, `not_waiting`, `hold`, `done`, `relaunching`, `state_unread`,

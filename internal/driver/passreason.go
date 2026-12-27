@@ -29,6 +29,7 @@ const (
 	PassReconcile PassReason = "reconcile" // the start-up reconcile
 	PassRelaunch  PassReason = "relaunch"  // a paced relaunch run (muster #714)
 	PassResume    PassReason = "resume"    // a usage-limit resume run (muster #623)
+	PassAccount   PassReason = "account"   // looking for the account-changed dialog (muster #735)
 	PassOther     PassReason = "other"     // a reason this list does not have
 )
 
@@ -37,6 +38,7 @@ var passReasons = map[PassReason]bool{
 	PassCloser: true, PassProbe: true, PassRecord: true, PassSend: true,
 	PassVerb: true, PassLane: true, PassCreate: true, PassReconcile: true,
 	PassRelaunch: true, PassResume: true, PassSweep: true, PassOther: true,
+	PassAccount: true,
 }
 
 type passReasonKey struct{}

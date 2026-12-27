@@ -848,7 +848,7 @@ to it.
   `efforts` (the effort levels a client may switch a running session to, `POST …/effort`),
   `maxInputBytes`, `gateRemoteControlInput`, `statusLinePlanLimits`, `closedRetentionDays`,
   `inputAuditRetentionDays`, `deferredExpiryHours`, `profilingEndpoint`, `refuseRecordReads`, `sessionCredentials`, `humanProof`,
-  `humanRelay`, `quota` and `machineList` are read at start, so an edit that
+  `humanRelay`, `quota`, `accountChanged` and `machineList` are read at start, so an edit that
   changes one of them is **refused whole**, naming it, and none of that edit —
   principals and peers included — is applied until the service restarts. This is
   the same whole-file refusal an invalid file gets, for a different reason: the
@@ -2146,6 +2146,41 @@ Two things to know before turning it on:
 
 The runtime has its own "continue automatically" for some limits. A session it
 has already continued reads `working` and is skipped.
+
+### The account-changed dialog: `accountChanged`
+
+A resumed conversation stops on a dialog when the signed-in account is no longer
+the one that started it, and waits there until a person or a client answers. This
+machine can answer it itself:
+
+```json
+"accountChanged": "continue"
+```
+
+`ask` is the default and leaves every dialog alone. **Read this before setting
+`continue`:** continuing shares the conversation, including files the agent read,
+with the new account, whose organization's administrators may be able to read it.
+The setting is read at start and needs `FLEET_STATE_DIR`, where the service
+records which dialogs it has answered so that none is answered twice.
+
+With `continue` the service looks at its terminal sessions every 15 seconds and
+chooses "Continue, and don't ask again", never "Change login" or "Copy to". It
+answers only for a replaced sign-in: the account the session runs on now is
+signed in under the new address, and no other account on this machine
+([account folders](#account-folders-a-second-account-for-the-terminal-runtime))
+holds the old one. It leaves the dialog for a person, and says why once in its
+log, when:
+
+| the log says | what it means |
+|---|---|
+| `no-single-option` | the dialog does not offer exactly one option to continue and not be asked again, or that option is the highlighted one |
+| `other-account` | continuing would move the conversation from or to another account this machine holds |
+| `account-unknown` | the session's account cannot be told (it was handed a token, or two accounts share the address), an account's sign-in cannot be read, or the option names no address |
+| `not-recorded` | the answer could not be recorded, so it was not given |
+| `refused` | the screen moved, or another message was being typed; it is tried again |
+
+The answering rules were written from the dialog's wording, not from a screen
+captured live. A dialog worded differently is left unanswered.
 
 ### Sampling a slow service: the profiling endpoint
 

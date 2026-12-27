@@ -416,6 +416,12 @@ type fileConfig struct {
 	// /remote-control through input either way. Config-file-only and per
 	// machine, read at start: changing it needs a restart.
 	HumanRelay string `json:"humanRelay,omitempty"`
+	// AccountChanged is what this machine does about the dialog a resumed
+	// conversation stops on when the signed-in account changed (muster #735):
+	// "ask", the default, leaves it for a person or a client; "continue" has the
+	// service continue the conversation on the new account, which shares it with
+	// that account.
+	AccountChanged string `json:"accountChanged,omitempty"`
 
 	// MachineList points at an owner-signed list of the fleet's machines that
 	// the service reads in place of (or over) hand-written peers (muster #351).
@@ -464,6 +470,20 @@ const (
 	humanRelayModeGrant     = "grant"
 	humanRelayModeProofOnly = "proof-only"
 )
+
+// The two values accountChanged accepts (muster #735). "ask" is the default:
+// continuing shares a conversation with another account.
+const (
+	accountChangedAsk      = "ask"
+	accountChangedContinue = "continue"
+)
+
+// continuesAccountChanged reports whether the service continues past the
+// account-changed dialog by itself. Safe on a nil file: a machine with no
+// configuration file asks.
+func (c *fileConfig) continuesAccountChanged() bool {
+	return c != nil && c.AccountChanged == accountChangedContinue
+}
 
 // humanRelayProofOnly reports whether this machine trusts only signed proofs
 // for the human-relay fact. Safe on a nil receiver (no config file at all):
@@ -627,6 +647,12 @@ func parseConfig(path string, raw []byte) (*fileConfig, error) {
 	}
 	if err := c.Quota.validate(); err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	// #735: a closed set, so a typo is refused and not read as "ask".
+	switch c.AccountChanged {
+	case "", accountChangedAsk, accountChangedContinue:
+	default:
+		return nil, fmt.Errorf("%s: accountChanged %q is not %q or %q", path, c.AccountChanged, accountChangedAsk, accountChangedContinue)
 	}
 	// #566: a closed set, so a typo ("proof_only", "proof") cannot silently keep
 	// the wide grant behaviour an operator meant to retire.

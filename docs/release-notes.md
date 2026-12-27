@@ -10,6 +10,11 @@ first final that carried it; a final that carried no entry has no heading.
 
 ## Next version (unreleased)
 
+- **A machine can continue past the account-changed dialog by itself** (muster #735, terminal runtime). The new
+  setting `accountChanged` is `ask` (the default) or `continue`. With `continue`, a resumed conversation whose
+  folder was signed in to another account goes on with no client action, which shares it with that account.
+  **What to do:** nothing to keep asking. To continue, read [docs/install.md](install.md) first.
+
 - **A session's environment record is read only when it is finished** (muster #965, terminal runtime). A read
   that landed while the record was being written answered `known: true` with the session's `PATH` and no names,
   and stayed so. The record is now written beside its path and renamed into place. **What to do:** nothing.
