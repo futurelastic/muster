@@ -250,13 +250,7 @@ func (d *Driver) create(ctx context.Context, spec fleet.SessionSpec, call string
 		} else if ctx.Err() != nil {
 			err = &driver.StepTimeout{Step: "starting the agent and proving its guard", Err: ctx.Err()}
 		}
-		s.mu.Lock()
-		l := s.link
-		s.link = nil
-		s.mu.Unlock()
-		if l != nil {
-			l.close()
-		}
+		s.unlink()
 		if terr := d.tearDown(s.key); terr != nil {
 			d.logf("%s: what a refused create started could not be confirmed stopped; the next start of the service tries again: %s",
 				d.runtime, logtext.Text(bareCause(terr), logMax))
@@ -279,6 +273,7 @@ func (d *Driver) create(ctx context.Context, spec fleet.SessionSpec, call string
 	s.mu.Unlock()
 	d.announce(s.record(), fleet.EventSessionCreated, d.describe(s))
 	go d.watch(s)
+	d.probeSoon()
 	if release != nil {
 		d.wg.Add(1) // the create itself is counted until it returns
 		go func() {
@@ -551,40 +546,56 @@ func chooseModel(ctx context.Context, l *link, sessionID string, options []confi
 	if model == "" {
 		return nil
 	}
-	i := slices.IndexFunc(options, func(o configOption) bool { return o.Category == "model" || o.ID == "model" })
-	if i < 0 {
+	o, found := modelSetting(options)
+	if !found {
 		return refusal("the agent offers no choice of model")
 	}
-	if !offers(options[i].Options, model, hidden) {
+	if !offers(o.Options, model, hidden) {
 		return &startError{kind: fleet.ErrorInvalid, text: fmt.Sprintf("model %q is not one the agent lists", plain(model, 120))}
 	}
 	return l.call(ctx, "session/set_config_option",
-		map[string]any{"sessionId": sessionID, "configId": options[i].ID, "value": model}, nil)
+		map[string]any{"sessionId": sessionID, "configId": o.ID, "value": model}, nil)
 }
 
-// start starts a new session's agent and takes it to a session whose guard is
-// proved (ADR 805 § 6). No prompt is written. The caller tears down after an
-// error.
-func (d *Driver) start(ctx context.Context, s *session, a admission, credential *sessioncred.Pending) error {
-	tool := d.toolFor(credential.Path())
-	h, p, hidden, err := d.launch(s.key, a, tool, credential.Path())
+// opened is a started agent's new session whose guard is proved.
+type opened struct {
+	link    *link
+	says    agentSays
+	id      string
+	options []configOption
+	tool    toolStart
+	hidden  []keeper.Mask
+	// ctx bounds what is left of the start, and done releases it.
+	ctx  context.Context
+	done context.CancelFunc
+}
+
+// openSession starts an agent and takes it to a new session whose guard is proved
+// (ADR 805 § 6). No prompt is written. outer is what the start's own bound is
+// inside, credential the file of the session's own, "" for none. The caller tears
+// down after an error, and calls done without one.
+func (d *Driver) openSession(outer context.Context, s *session, a admission, tool toolStart, credential string) (o opened, err error) {
+	h, p, hidden, err := d.launch(s.key, a, tool, credential)
 	if err != nil {
-		return err
+		return o, err
 	}
 	if err := d.change(s, false, func(r *record) { r.Server, r.Run = h.Run.Agent, h.Run.Run }); err != nil {
-		return d.storeFailed(err)
+		return o, d.storeFailed(err)
 	}
 
-	outer := ctx
-	ctx, cancel := context.WithTimeout(ctx, d.limits.start)
-	defer cancel()
+	ctx, cancel := context.WithTimeout(outer, d.limits.start)
+	defer func() {
+		if err != nil {
+			cancel()
+		}
+	}()
 	l, err := d.join(ctx, s)
 	if err != nil {
-		return stepError(outer, nil, err, "it was started")
+		return o, stepError(outer, nil, err, "it was started")
 	}
 	says, err := d.greet(ctx, l, hidden)
 	if err != nil {
-		return stepError(outer, l, err, "it was started")
+		return o, stepError(outer, l, err, "it was started")
 	}
 	if !says.http {
 		tool = tool.without(messagingNoHTTP)
@@ -595,33 +606,46 @@ func (d *Driver) start(ctx context.Context, s *session, a admission, credential 
 		ConfigOptions []configOption `json:"configOptions"`
 	}
 	if err := l.call(ctx, "session/new", map[string]any{"cwd": a.cwd, "mcpServers": tool.servers()}, &made); err != nil {
-		return stepError(outer, l, err, "a session was opened")
+		return o, stepError(outer, l, err, "a session was opened")
 	}
 	if !isSessionID(made.SessionID) {
-		return refusal("the agent named no usable session")
+		return o, refusal("the agent named no usable session")
 	}
 	s.mu.Lock()
 	s.view.Session, s.view.Tool = made.SessionID, tool.record.Name
 	s.mu.Unlock()
 
 	if err := d.proveGuard(ctx, p); err != nil {
-		return stepError(outer, l, err, "its guard was looked for")
+		return o, stepError(outer, l, err, "its guard was looked for")
 	}
-	if err := chooseModel(ctx, l, made.SessionID, made.ConfigOptions, a.model, hidden); err != nil {
-		return stepError(outer, l, err, "the model was chosen")
+	return opened{link: l, says: says, id: made.SessionID, options: made.ConfigOptions,
+		tool: tool, hidden: hidden, ctx: ctx, done: cancel}, nil
+}
+
+// start starts a new session's agent, takes it to a session whose guard is proved
+// and makes that the session of s. No prompt is written. The caller tears down
+// after an error.
+func (d *Driver) start(outer context.Context, s *session, a admission, credential *sessioncred.Pending) error {
+	o, err := d.openSession(outer, s, a, d.toolFor(credential.Path()), credential.Path())
+	if err != nil {
+		return err
+	}
+	defer o.done()
+	if err := chooseModel(o.ctx, o.link, o.id, o.options, a.model, o.hidden); err != nil {
+		return stepError(outer, o.link, err, "the model was chosen")
 	}
 
-	if d.find(made.SessionID) != nil {
+	if d.find(o.id) != nil {
 		return refusal("the agent gave the session the id of another one")
 	}
-	if err := credential.Bind(made.SessionID); err != nil {
+	if err := credential.Bind(o.id); err != nil {
 		return d.storeFailed(err)
 	}
 	s.mu.Lock()
 	seen := s.view.atRest()
 	s.mu.Unlock()
 	if err := d.change(s, false, func(r *record) {
-		r.ID, r.Closes, r.Resume, r.Tool = made.SessionID, says.closes, says.resume, &tool.record
+		r.ID, r.Closes, r.Resume, r.Tool = o.id, o.says.closes, o.says.resume, &o.tool.record
 		r.Run, r.Cursor, r.View = seen.Run, seen.Seq, seen
 	}); err != nil {
 		return d.storeFailed(err)

@@ -7,6 +7,11 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **An Agent Client Protocol runtime lists its models** (muster #919, ADR 805 § 1). Its row of `GET /v1/runtimes`
+  answered `models.source` `none`; it is now `runtime`, with the ids the agent offers, shortly after the service
+  starts. To read them the service starts one agent per such runtime for a moment, with its guard and no prompt, and
+  removes it again. The list has no default and no efforts. **What to do:** nothing.
+
 - **The record and the turns of a `codex` session can be read** (muster #931, ADR 901 § 7). `GET …/record` and
   `GET …/turns` answered `501` on this runtime; the row now declares `readsTurns`, `readsRecord`, `recordFormat` and
   `reportsConversation`, and `session.record` says that a record grew. It holds both sides' text, reasoning summaries,

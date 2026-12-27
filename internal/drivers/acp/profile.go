@@ -70,6 +70,7 @@ const (
 	guardName   = "guard" // the guard's copy and the loader; not the session's to write
 	receiptName = "receipt"
 	keeperName  = "keeper"
+	workName    = "work" // the working folder of a probe's scratch session (models.go)
 	// pluginName is the guard's copy inside guardName, loaderName the module the
 	// agent is given in its place.
 	pluginName = "plugin"

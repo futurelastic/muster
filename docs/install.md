@@ -1193,6 +1193,11 @@ after changing it.
 It is one more local runtime: where the machine had one, name that one in `defaultRuntime`, or a
 create that names no runtime is refused.
 
+**One agent is started for a moment after each start of the service**, once per runtime, to read the
+models it offers (muster #919): guarded like any session, given no prompt, listed nowhere and removed
+with its folder. A model provider that `sessionEnv` gives only to some sessions is not asked. Why a
+runtime lists no models is in the service log.
+
 **What the guard has to be.** A `.js`, `.mjs` or `.ts` plugin of the agent that exports exactly one
 function, whose hooks include `tool.execute.before`; a throw there refuses the call. A session installs
 no packages, so it may use only what the agent ships and the files named in `files`. They must be yours
@@ -2061,7 +2066,9 @@ that ran with the relay keeps it unless the resuming create says otherwise (#594
 `GET /v1/runtimes` carries a `models` list on every row, so a client can offer a
 picker instead of a free-text box (`docs/api.md`, `GET /v1/runtimes`). The
 `opencode` runtime reports what its own runtime lists, filtered by the provider
-policy, and needs no configuration. The Claude Code runtime has no catalogue to
+policy, and needs no configuration. An Agent Client Protocol runtime reports what
+a scratch session of its agent offers, read after each start of the service, and
+takes no declared list either. The Claude Code runtime has no catalogue to
 ask, so it reports the aliases its CLI documents (`opus`, `sonnet`, `haiku`). To
 offer other ids, declare them in the file `FLEET_CONFIG` names, keyed by runtime
 id:

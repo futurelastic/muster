@@ -61,6 +61,8 @@ type script struct {
 	// NoResume does not declare session/resume, NoLoad no session/load, and NoHTTP
 	// no tool server over HTTP.
 	NoResume, NoLoad, NoHTTP bool
+	// Offers is what a new session offers, in place of the stand-in's own.
+	Offers []any
 }
 
 // The words of a prompt that say what the stand-in does with its turn. "WAIT x"
@@ -296,7 +298,11 @@ func (a *agentStandIn) take(m standInMessage) {
 		// A request of its own, which the driver offers nothing for.
 		a.send(map[string]any{"id": 7, "method": "fs/read_text_file",
 			"params": map[string]any{"sessionId": sessionID, "path": "x"}})
-		a.reply(m.ID, map[string]any{"sessionId": sessionID, "configOptions": modelOption(standInModels[0])})
+		offers := modelOption(standInModels[0])
+		if sc.Offers != nil {
+			offers = sc.Offers
+		}
+		a.reply(m.ID, map[string]any{"sessionId": sessionID, "configOptions": offers})
 		a.update(sessionID, map[string]any{"sessionUpdate": "available_commands_update"})
 	case "session/resume", "session/load":
 		said, err := os.ReadFile(a.conversation(sessionID))
