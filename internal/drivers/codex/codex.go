@@ -127,6 +127,7 @@ type Driver struct {
 	credentials  *sessioncred.Store
 	messagingURL string
 	prompts      driver.PromptOutcomes
+	links        driver.DeliveryLinks
 	// unasked is told of a write no Send asked for (muster #605).
 	unasked func(sessionID string)
 	// removeAll removes a session's folder. A test looks at what is on disk before it.
@@ -359,9 +360,10 @@ func (d *Driver) Capabilities() fleet.DriverCapabilities {
 		Relaunches:           fleet.Declared(false),
 		Renames:              fleet.Declared(true), // the service holds the name (#872)
 		Revives:              fleet.Declared(true),
-		ReadsTurns:           fleet.Declared(false),
-		ReadsRecord:          fleet.Declared(false),
-		ReportsConversation:  fleet.Declared(false),
+		ReadsTurns:           fleet.Declared(true),
+		ReadsRecord:          fleet.Declared(true),
+		RecordFormat:         fleet.DeclaredInt(fleet.RecordFormat),
+		ReportsConversation:  fleet.Declared(true),
 		ReportsUsage:         true,
 		ReportsContext:       true,
 		SupportsAgentSpec:    fleet.Declared(true),
@@ -422,6 +424,7 @@ func (d *Driver) Rename(_ context.Context, _ fleet.Request, ref fleet.SessionRef
 var (
 	_ driver.Driver                 = (*Driver)(nil)
 	_ driver.CredentialReporter     = (*Driver)(nil)
+	_ driver.DeliveryLinker         = (*Driver)(nil)
 	_ driver.FinalUsageReporter     = (*Driver)(nil)
 	_ driver.FixedIDHolder          = (*Driver)(nil)
 	_ driver.ModelsReporter         = (*Driver)(nil)
@@ -429,8 +432,10 @@ var (
 	_ driver.QuotaReporter          = (*Driver)(nil)
 	_ driver.UnaskedWriter          = (*Driver)(nil)
 	_ driver.RecordHolder           = (*Driver)(nil)
+	_ driver.RecordReader           = (*Driver)(nil)
 	_ driver.RecreationReporter     = (*Driver)(nil)
 	_ driver.Reviver                = (*Driver)(nil)
 	_ driver.RuntimeRefusalReporter = (*Driver)(nil)
 	_ driver.Switcher               = (*Driver)(nil)
+	_ driver.TurnReader             = (*Driver)(nil)
 )

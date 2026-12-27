@@ -54,7 +54,7 @@ func serveAs(t *testing.T, cfg Config, svc *service.Service) *client {
 			return d, nil
 		}})
 	all := http.Handler(service.NewMux(svc, service.Config{Principals: []service.Principal{
-		{Name: "ops", Token: "tok-ops", Grants: []service.Grant{service.GrantRead, service.GrantCreate, service.GrantSend, service.GrantClose, service.GrantCredentials, service.GrantInterrupt}},
+		{Name: "ops", Token: "tok-ops", Grants: []service.Grant{service.GrantRead, service.GrantCreate, service.GrantSend, service.GrantClose, service.GrantCredentials, service.GrantInterrupt, service.GrantRecord}},
 	}}))
 	mux.Store(&all)
 	t.Cleanup(func() {

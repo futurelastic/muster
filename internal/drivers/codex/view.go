@@ -34,6 +34,8 @@ type view struct {
 	// Commands are the command items of the turn CommandsOf, the newest that had any.
 	CommandsOf string   `json:"commandsOf,omitempty"`
 	Commands   []string `json:"commands,omitempty"`
+	// Calls are the tool calls of the thread that have begun and not ended (record.go).
+	Calls []openCall `json:"calls,omitempty"`
 	// Last is how the last real turn ended, nil when none has.
 	Last *turnEnd `json:"last,omitempty"`
 
@@ -203,6 +205,7 @@ func (v *view) apply(f keeper.Frame, body []byte) learned {
 
 // serverGone: the server has ended, and with it the turn that ran.
 func (v *view) serverGone(at time.Time) {
+	v.allCallsOver()
 	v.unsureAll() // first: a turn that ends with its server says nothing of its messages
 	if v.Turn != "" {
 		v.end(turnEnd{ID: v.Turn, Outcome: "interrupted"}, at)
@@ -218,6 +221,7 @@ func (v *view) serverGone(at time.Time) {
 func (v *view) gap() {
 	v.unsureAll()
 	v.endAllAsks(askLost)
+	v.Calls = nil // each began before the gap, so its entry is gone too
 	v.Turn, v.ProbeCall, v.Blind, v.Torn = "", 0, true, true
 }
 
@@ -381,6 +385,7 @@ func (v *view) told(method string, params json.RawMessage, at time.Time) {
 		} `json:"threadSettings"`
 	}
 	v.money(method, params, at)
+	v.recorded(method, params)
 	switch method {
 	case "turn/started", "turn/completed", "item/started", "item/completed", "serverRequest/resolved",
 		"mcpServer/startupStatus/updated", "thread/settings/updated":
@@ -433,6 +438,7 @@ func (v *view) told(method string, params json.RawMessage, at time.Time) {
 		if p.Turn.Error != nil {
 			e.Cause = failureCause(p.Turn.Error.Info)
 		}
+		v.callsOver(e.ID)
 		v.end(e, at)
 		v.spentTurn(true, e.Cause, at)
 	case "item/started", "item/completed":
@@ -499,7 +505,7 @@ func (v *view) quiet() bool {
 // atRest is a copy for the record.
 func (v *view) atRest() *view {
 	c := *v
-	c.sent, c.patches, c.Commands, c.Asks = nil, nil, slices.Clone(v.Commands), nil
+	c.sent, c.patches, c.Commands, c.Calls, c.Asks = nil, nil, slices.Clone(v.Commands), slices.Clone(v.Calls), nil
 	for _, a := range v.Asks {
 		kept := *a
 		c.Asks = append(c.Asks, &kept)

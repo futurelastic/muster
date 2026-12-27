@@ -106,7 +106,7 @@ var catalogue = []Spec{
 	{
 		ID:       "F-MODE",
 		Gate:     GateWarn,
-		Asserts:  "The driver reads the permission mode a live session shows: a session started in the default mode reads as default and one started in bypass-permissions mode reads as bypass, and the candidate still contains the wording of the accept-edits, plan and auto indicator rows. The other three modes cannot be entered without pressing keys in a session other checks share, so their wording is checked statically.",
+		Asserts:  "The driver reads the permission mode a live session shows: a session created with the permission mode `default` reads as default and one started in bypass-permissions mode reads as bypass, and the candidate still contains the wording of the accept-edits, plan and auto indicator rows. What a session created without a mode comes up in is reported as an observation and never judged: it is the runtime's own default. The other three modes cannot be entered without pressing keys in a session other checks share, so their wording is checked statically.",
 		ReliedOn: []string{"internal/drivers/tmux/permissionmode.go#permissionModeOf"},
 	},
 	{

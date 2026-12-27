@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -569,4 +570,135 @@ func TestJournalIsNotHeldInMemory(t *testing.T) {
 		t.Errorf("opening 32 MiB grew the heap by %d bytes", grown)
 	}
 	runtime.KeepAlive(j)
+}
+
+// numbers reads the records from to to, and what of them is gone.
+func numbers(t *testing.T, dir string, from, to uint64, each func(Record)) (seqs []uint64, through uint64) {
+	t.Helper()
+	through, err := ReadJournal(dir, from, to, func(r Record) error {
+		if want := fmt.Sprintf("record %d", r.Seq); string(r.Body) != want {
+			t.Errorf("record %d holds %q", r.Seq, r.Body)
+		}
+		seqs = append(seqs, r.Seq)
+		if each != nil {
+			each(r)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return seqs, through
+}
+
+func upTo(from, to uint64) (out []uint64) {
+	for ; from <= to; from++ {
+		out = append(out, from)
+	}
+	return out
+}
+
+func TestReadJournal(t *testing.T) {
+	dir := t.TempDir()
+	if seqs, through := numbers(t, dir, 1, 9, nil); seqs != nil || through != 0 {
+		t.Fatalf("no journal reads as %v, through %d", seqs, through)
+	}
+	j := openTestJournal(t, dir, 200, 0) // a few records a segment
+	for n := 1; n <= 40; n++ {
+		add(t, j, fmt.Sprintf("record %d", n))
+	}
+	if n := len(files(t, dir)); n < 8 {
+		t.Fatalf("the journal is in %d files", n)
+	}
+	for _, r := range [][2]uint64{{1, 40}, {1, 1}, {7, 23}, {40, 40}, {38, 99}, {12, 12}} {
+		seqs, through := numbers(t, dir, r[0], r[1], nil)
+		want(t, fmt.Sprint(r), seqs, upTo(r[0], min(r[1], 40)))
+		want(t, "through", through, uint64(0))
+	}
+	if seqs, _ := numbers(t, dir, 5, 4, nil); seqs != nil {
+		t.Errorf("an empty range reads as %v", seqs)
+	}
+	if err := j.trim(10); err != nil {
+		t.Fatal(err)
+	}
+	seqs, through := numbers(t, dir, 1, 15, nil)
+	want(t, "after a trim", seqs, upTo(11, 15))
+	want(t, "through", through, uint64(10))
+
+	// The floor moves before the files do, so a read can meet records that are gone.
+	fl := j.floorNow()
+	fl.Trimmed, fl.Through = 13, 13
+	j.mu.Lock()
+	err := j.setFloorLocked(fl)
+	j.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	seqs, through = numbers(t, dir, 1, 15, nil)
+	want(t, "between the floor and the files", seqs, upTo(14, 15))
+	want(t, "through", through, uint64(13))
+
+	stop := errors.New("stop")
+	if _, err := ReadJournal(dir, 1, 40, func(Record) error { return stop }); !errors.Is(err, stop) {
+		t.Errorf("an error of the caller's is answered %v", err)
+	}
+}
+
+// The keeper goes on writing: each read has every record that was whole when it began, in
+// order, and never half of one.
+func TestReadJournal_WhileTheKeeperWrites(t *testing.T) {
+	dir := t.TempDir()
+	j := openTestJournal(t, dir, 400, 0)
+	const all = 600
+	failed := make(chan error, 1)
+	go func() {
+		defer close(failed)
+		for n := 1; n <= all; n++ {
+			if _, err := j.append(kOut, Frame{}, fmt.Appendf(nil, "record %d", n)); err != nil {
+				failed <- err
+				return
+			}
+		}
+	}()
+	for have := uint64(0); have < all; {
+		before := j.last()
+		seqs, _ := numbers(t, dir, 1, 1<<40, nil)
+		if have = uint64(len(seqs)); have < before {
+			t.Fatalf("a read that began at record %d has %d", before, have)
+		}
+		want(t, "the records", seqs, upTo(1, have))
+	}
+	if err := <-failed; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The keeper drops segments during the read: what is missing is said to be gone.
+func TestReadJournal_WhileSegmentsGo(t *testing.T) {
+	dir := t.TempDir()
+	j := openTestJournal(t, dir, 200, 2000)
+	next := 0
+	write := func() {
+		next++
+		add(t, j, fmt.Sprintf("record %d", next))
+	}
+	for range 20 {
+		write()
+	}
+	if j.floorNow().Through != 0 {
+		t.Fatal("the bound is passed already")
+	}
+	last := j.last()
+	seqs, through := numbers(t, dir, 1, last, func(r Record) {
+		if r.Seq == 1 {
+			for j.floorNow().Through < 10 {
+				write()
+			}
+		}
+	})
+	if through < 10 || seqs[0] != 1 || slices.Contains(seqs, 9) {
+		t.Fatalf("read %v, through %d", seqs, through)
+	}
+	above := slices.IndexFunc(seqs, func(n uint64) bool { return n > through })
+	want(t, "all that is kept", seqs[above:], upTo(through+1, last))
 }

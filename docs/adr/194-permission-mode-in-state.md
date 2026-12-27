@@ -100,6 +100,10 @@ of each is `default` and `bypass`. The other three modes cannot be entered witho
 keys in a session other checks share, so their wording is checked statically, the way the
 remote-control labels are.
 
+**Amended (#867).** The session read as `default` is created with that mode named. A create that
+names none starts in the runtime's own default, which current builds can start in `auto`; the check
+reports what such a session comes up in and does not judge it.
+
 **Gate: `warn`.** A candidate that rewords the indicator still delivers, confirms and
 classifies dialogs exactly as before; only this read degrades. `warn` puts a failing row in
 the report before a fleet takes the build without rejecting one for a cosmetic loss. This

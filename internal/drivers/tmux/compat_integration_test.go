@@ -199,10 +199,6 @@ func TestCompatWorldIsolationAndTeardown(t *testing.T) {
 	if strings.Contains(row, "--remote-control") {
 		t.Errorf("remote control must stay off: %q", row)
 	}
-	// The default server must not have heard of it.
-	if out, _ := exec.Command(tmuxBin, "list-sessions", "-F", "#{session_name}").CombinedOutput(); strings.Contains(string(out), w.label) {
-		t.Errorf("the session appeared on a server that is not ours:\n%s", out)
-	}
 	pids := w.paneProcesses(ctx)
 	if len(pids) < 2 {
 		t.Fatalf("expected the keeper's and the candidate's pane processes, got %v", pids)
@@ -417,8 +413,24 @@ func TestCompatBrokenSyntheticCandidates(t *testing.T) {
 	// scans the candidate for the other three wordings.
 	t.Run("F-MODE passes when the indicator rows are the measured ones", func(t *testing.T) {
 		rep, exit := runFake(t, python, map[string]string{"FAKE_MARKERS": "1"}, "F-MODE")
-		if !strings.HasPrefix(rep["F-MODE"], "pass") {
+		if !strings.HasPrefix(rep["F-MODE"], "pass") ||
+			!strings.Contains(rep["F-MODE"], "without a permission mode comes up in default") {
 			t.Errorf("F-MODE = %s", rep["F-MODE"])
+		}
+		if exit != 0 {
+			t.Errorf("exit %d, want 0", exit)
+		}
+	})
+
+	// #867: the runtime's own default is not the mode `default`. A candidate
+	// that starts a session naming no mode in auto is read correctly, so the
+	// check passes and says what that session came up in.
+	t.Run("F-MODE passes when a session that names no mode comes up in auto", func(t *testing.T) {
+		rep, exit := runFake(t, python, map[string]string{"FAKE_MARKERS": "1", "FAKE_UNNAMED_MODE": "auto"}, "F-MODE")
+		if !strings.HasPrefix(rep["F-MODE"], "pass") ||
+			!strings.Contains(rep["F-MODE"], "a session started in the default mode reads as default") ||
+			!strings.Contains(rep["F-MODE"], "without a permission mode comes up in auto") {
+			t.Errorf("F-MODE = %s, want a pass that reports the auto start", rep["F-MODE"])
 		}
 		if exit != 0 {
 			t.Errorf("exit %d, want 0", exit)

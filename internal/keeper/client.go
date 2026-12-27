@@ -10,6 +10,8 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/futurelastic/muster/internal/filelock"
@@ -364,11 +366,7 @@ func OpenJournal(dir string) (Kept, error) {
 			if f.S <= fl.Through {
 				return nil
 			}
-			rec := Record{Kind: f.K, Seq: f.S, T: f.T, Head: f}
-			if f.N > 0 {
-				rec.Body = raw[int64(len(raw))-1-f.N : len(raw)-1]
-			}
-			kept.Records = append(kept.Records, rec)
+			kept.Records = append(kept.Records, recordOf(f, raw))
 			return nil
 		})
 		if err != nil {
@@ -379,4 +377,78 @@ func OpenJournal(dir string) (Kept, error) {
 		}
 	}
 	return kept, nil
+}
+
+// ReadJournal gives each the records numbered from to to, both included, oldest first,
+// and returns the number up to which records are gone. It holds one record at a time,
+// writes nothing, and the keeper may go on writing meanwhile: a record it has not
+// finished is left out. A segment the keeper drops during the read is left out too, so a
+// caller that was given a record numbered up to through has one that is no longer kept,
+// and one that misses a record above it has a broken journal.
+//
+// An error of each ends the read and is returned.
+func ReadJournal(dir string, from, to uint64, each func(Record) error) (through uint64, err error) {
+	jdir := filepath.Join(dir, "journal")
+	names, err := segmentNames(jdir)
+	if err != nil {
+		return 0, err
+	}
+	// After the listing: a segment that is gone from it is covered by this floor.
+	fl, err := readFloor(jdir)
+	if err != nil {
+		return 0, err
+	}
+	enough := errors.New("read enough")
+	for i, name := range names {
+		newest := i == len(names)-1
+		first := firstOf(name)
+		if first > to {
+			break
+		}
+		if !newest && firstOf(names[i+1]) <= max(from, fl.Through+1) {
+			continue
+		}
+		_, _, bad, err := scan(filepath.Join(jdir, name), -1, newest, true, func(f Frame, _, _ int64, raw []byte) error {
+			switch {
+			case f.S <= fl.Through || f.S < from:
+				return nil
+			case f.S > to:
+				return enough
+			}
+			return each(recordOf(f, raw))
+		})
+		switch {
+		case errors.Is(err, enough):
+		case errors.Is(err, os.ErrNotExist):
+			// The floor moves before a file goes.
+			if fl, err = readFloor(jdir); err != nil {
+				return 0, err
+			}
+			if first > fl.Through {
+				return 0, fmt.Errorf("%w: %s is gone, and the floor is %d", ErrJournalCorrupt, name, fl.Through)
+			}
+		case err != nil:
+			return 0, err
+		case bad != nil && !newest:
+			return 0, fmt.Errorf("%w: %s: %v", ErrJournalCorrupt, name, bad)
+		}
+	}
+	if fl, err = readFloor(jdir); err != nil {
+		return 0, err
+	}
+	return fl.Through, nil
+}
+
+// firstOf is the number of the record a segment was begun with.
+func firstOf(name string) uint64 {
+	n, _ := strconv.ParseUint(strings.TrimSuffix(name, ".j"), 10, 64) // segmentNames has read it
+	return n
+}
+
+func recordOf(f Frame, raw []byte) Record {
+	r := Record{Kind: f.K, Seq: f.S, T: f.T, Head: f}
+	if f.N > 0 {
+		r.Body = raw[int64(len(raw))-1-f.N : len(raw)-1]
+	}
+	return r
 }
