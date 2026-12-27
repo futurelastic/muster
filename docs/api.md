@@ -727,9 +727,9 @@ answered, not that the peer cannot.
 **`supportsAgentSpec`** (#509) is declared the same way: `true` means the runtime translates a
 portable agent definition (`agentSpec`, create above), `false` means every create carrying one is `501`
 with `reason: "agent-spec-unsupported"` — except one whose definition names a plugin, which carries no
-reason (below) — and absent means not declared (an older peer, or one not reached). Both local runtimes
-declare `true` where they can (the terminal runtime needs a state directory and its default command
-builder; opencode not in shared mode).
+reason (below) — and absent means not declared (an older peer, or one not reached). The terminal
+runtime, `opencode` and `codex` declare `true` where they can (the terminal runtime needs a state directory
+and its default command builder; opencode not in shared mode); `acp` declares `false`.
 
 **`agentSpecParts`** (#631) says which of a definition's optional parts that runtime translates:
 `{"commands": bool, "mcpServers": bool, "plugins": bool}`. A create that uses a part declared `false`
@@ -740,7 +740,8 @@ advises leaving something out, because the session would then start without its 
 **Absent means a build that predates the parts**, and such a build does not refuse a part: it ignores
 the field and starts the session without it. So send a part only where it is declared `true`.
 `opencode` (not in shared mode) declares `commands`, `mcpServers` and `plugins` on both runtime lines
-(their shape differs by line, docs/install.md); the terminal runtime declares all three `false`.
+(their shape differs by line, docs/install.md); `codex` declares `commands` only (#910); the terminal
+runtime declares all three `false`.
 
 The terminal runtime, with its record root configured, declares all four yes
 (`respond` lists every kind and `unclassified: true`; `permissionModeChange` is
@@ -1931,13 +1932,15 @@ and model the person picks:
 - **`prompt` and `instructions`** reach the runtime as the agent's system prompt and instruction
   layers, in that order. Never on a command line, and for opencode never inside its configuration
   either (its configuration expands `{file:…}` and `{env:…}` in a string; the text is written to
-  owner-only files the configuration points at, and is not expanded). At most 64 KiB each, 32
+  owner-only files the configuration points at, and is not expanded). On `codex` the whole definition is
+  developer instructions, in front of the `contextRef`'s text (#910). At most 64 KiB each, 32
   instructions, 256 KiB in all.
 - **`knowledge`** is the agent's memory home, as absolute paths **you** choose; the service assumes no
   layout. `index` must be a file inside `home`. The index is **read live from the file at every
   create** (and every opencode relaunch), up to 256 KiB, never a copy kept across sessions; the agent is
   told the home path and given the index as it stood then, and a running session keeps what it started
-  with. A file that cannot be used refuses the create, with the reason and never the content.
+  with; a `codex` session also when it is started again. A file that cannot be used refuses the create, with the
+  reason and never the content; on `codex` so does a link to a file outside what the session may read.
   The home is granted to the session under any sandbox or posture: readable, and writable when `write`
   is `true`. Naming a home is the same trust as `sandbox.readPaths`, `sandbox.writePaths` and
   `contextRef`.
@@ -1952,7 +1955,7 @@ and model the person picks:
   with `/<name>`; the rest of the message is its argument. The name is 1 to 64 lower-case letters,
   digits and hyphens, not starting or ending with a hyphen — not the shape of a server's or a plugin's.
   The prompts become one instruction file, never the runtime's own command configuration, so nothing in
-  them is expanded or run. **`/<name>` is ordinary input on the opencode runtime**: the leading-slash
+  them is expanded or run. **`/<name>` is ordinary input on the `opencode` and `codex` runtimes**: the leading-slash
   refusal described elsewhere on this page is the terminal runtime's. At most 32 commands, 64 KiB each;
   the prompts count toward the definition's 256 KiB.
 - **`plugins`** (#631) **names** plugin files this machine's operator has configured
@@ -1975,9 +1978,11 @@ and model the person picks:
   operating-system sandbox). `allow` and `sandboxed` need `send` on top of `create`. They are lowered
   onto fields this API already has (`permissionMode` and an unattended `posture`), so a host that cannot
   enforce one **refuses** it (`sandboxed` on a runtime that cannot confine is `501`
-  `posture-unenforceable`) and never weakens it. `allow` becomes the `send`-gated bypass on both
-  runtimes, unconfined where the create names no sandbox; ask for `sandboxed` to keep a runtime that can
-  confine inside its sandbox.
+  `posture-unenforceable`) and never weakens it. `allow` becomes the `send`-gated bypass on the terminal
+  and `opencode` runtimes, unconfined where the create names no sandbox; ask for `sandboxed` to keep a runtime
+  that can confine inside its sandbox. **`codex` starts no session without a sandbox** (#910): `allow` is `501`
+  `unsupported` there, also when the operator's policy sets it, and so is `ask` unless the policy gives the
+  agent a sandbox. Send `sandboxed`, or no `access` and your own `sandbox`.
 - **A per-machine operator policy may set or raise `access`** for an agent by name
   (`createPolicy`, docs/install.md), for instance `allow` on a host with no enforceable sandbox. The
   operator's value wins over yours, `GET …/sessions/{id}` shows what was applied

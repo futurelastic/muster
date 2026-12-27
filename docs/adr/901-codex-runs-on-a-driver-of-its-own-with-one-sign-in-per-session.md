@@ -6,9 +6,9 @@ session (#902): taking a seat and giving it back, the start gate of §2 on a cre
 sandbox and environment of §8. So are turns (#903): the state of §4, §5, the
 messaging tool and the models of §3, and a restart of the service while the server lives (§7). So is
 starting a session again whose server has ended (#929): the resume of §7 through the gate of §2, the move
-to another seat of §1, and the switch of a model and an effort. So are approval requests (§6, #904), and
-usage, plan limits and `quota_blocked` (§9, #905), and the record and `turns` of §7 (#931).
-All of it runs on Linux and macOS (#906).
+to another seat of §1, and the switch of a model and an effort. So are approval requests (§6, #904),
+usage, plan limits and `quota_blocked` (§9, #905), an agent definition on a create (§3, #910), and the record
+and `turns` of §7 (#931). All of it runs on Linux and macOS (#906).
 Every other statement about what the driver does is a decision to be built.
 Statements under *What was measured* are things the agent did.
 
@@ -68,6 +68,8 @@ sign-in rows used made-up tokens and a local stand-in for the renewal server).
 | Model and effort on `turn/start` | hold for later turns; `thread/settings/updated` says so | #901 |
 | Hosted tools | by default the server **opens a connection to the provider's own tool server**; `features.apps=false` stops it | #901 |
 | The sign-in file, from a session's shell under the service's sandbox | **readable and replaceable** | #901 |
+| Developer instructions on a start | whole, also 700 kB of them: a developer message in front of the first user message. A message that opens with `/word` arrives as it is | #910 (Linux) |
+| **Developer instructions on a resume** | the same text: there once, also after a compaction. **None: gone with the next compaction. Another text: the model goes on with the old one until a compaction** | #910 (Linux) |
 | Cost | 0.15 s from process start to a resumed, probed thread; about 150 MB resident after a few turns | #901 |
 
 ## The shape
@@ -479,11 +481,43 @@ is not the name. It stayed the same in another home, so it also survives a move 
 seat. This is the exception of ADR 870 for a runtime with a fixed id of its own.
 
 A create serves `cwd`, `name`, `marker`, `labels`, `prompt`, `model`, `effort`, `env`,
-`isolateEnvironment`, `sandbox` (§8), `permissionMode` and `contextRef` (sent as developer
-instructions, which are not a person's words, and sent again on every resume). It refuses
-`unsupported`, before a seat is taken: `agent`, `agentSpec`, `resume`, `conversationId`,
+`isolateEnvironment`, `sandbox` (§8), `permissionMode`, `contextRef` (sent as developer
+instructions, which are not a person's words, and sent again on every resume) and `agentSpec`
+(below). It refuses `unsupported`, before a seat is taken: `agent`, `resume`, `conversationId`,
 `mcpConfig`, `settings`, `isolateConfiguration`, `remoteControl: true`,
 `statusLinePlanLimits: true`, and a create that ends up with no sandbox (§8).
+
+### An agent definition
+
+As built in #910. A definition (`agentSpec`, #509) becomes **developer instructions** of the thread, in this
+order: the name with the description, the prompt, the instructions, the commands, the note on the memory home
+with the index, and then the text of the `contextRef`. The model goes where the top-level `model` goes. The
+session reports the definition's name, from its own record.
+
+- **The text is kept with the session and sent again as it was**, checked by its digest, on every start. The
+  index is therefore read once, at the create. Rejected: reading it again on a resume, as the opencode driver
+  does at a relaunch. The model would go on with the old text until a compaction (measured), and a file that has
+  gone would keep the session from coming back.
+- **The index must lie in what the session may read**, once its links are followed, and is otherwise judged
+  like a `contextRef`. The service reads it unconfined, and a session that may write in its home could put a
+  link in its place for the next one.
+- **A definition changes nothing of §2 and §8.** It is text and brings no setting: the guard, the probe, the
+  sandbox and the approval policy are the ones of any other create. The memory home is one more folder of the
+  sandbox and is judged like each of them.
+- **`access`**: `sandboxed` is a session that asks nobody, in the sandbox. `allow` means one with no sandbox,
+  so it is refused `unsupported`, also where the machine's policy sets it or would add a sandbox. `ask` brings no
+  sandbox and may not be sent with one, so it is refused too unless the machine's policy gives one.
+- **Optional parts (#631)**: `commands` is translated, as text the model follows. `mcpServers` and `plugins`
+  are not: they name what an operator configured, and this build has neither on this runtime.
+- **What the machine adds for one agent** (`sessionEnv`) comes back on a resume too, by the recorded name.
+- **`agent` stays refused.** Codex has agent roles, and they are for the sub-agents a session starts: a role
+  changes the settings of a child, and `thread/start` takes none (read in the source of the release). So there
+  is nothing a name could point to.
+
+Rejected: **the base instructions**, which replace Codex's own and with them what the model is told of its
+tools. Rejected: **an `AGENTS.md` in the seat**, which reaches the model as a user's words (measured), and which
+the session's tools can rewrite. Shown by `TestSession_AnAgentDefinition`, `TestResume_ADefinitionThatIsGone`,
+`TestCreate_TheIndexOfADefinition` and `TestRoutes_AnAgentDefinition`.
 
 ### Optional interfaces
 
@@ -511,20 +545,21 @@ instructions, which are not a person's words, and sent again on every resume). I
 |---|---|
 | `observesState` | true |
 | `confirmsDelivery` | true (§5) |
-| `deliversRawKeys`, `observesControlChannel`, `observesStall`, `reportsRuntimeSurface`, `reportsAgent`, `reportsModelFacts`, `deliversNextTurn` | false |
+| `deliversRawKeys`, `observesControlChannel`, `observesStall`, `reportsRuntimeSurface`, `reportsModelFacts`, `deliversNextTurn` | false |
 | `createPermissionModes` | `default`, `auto`, `bypass` |
 | `observesPermissionMode`, `permissionModeChange` | true (the driver set it); `{live: false}` |
 | `respond` | `{kinds: ["tool-permission"], unclassified: false}` |
 | `supportsResume`, `revives` | true with a state directory. Without one the runtime is unavailable: seats have nowhere to be |
 | `relaunches` | false: a close deletes the conversation |
 | `supportsPin`, `validatesModel`, `switch` | `model` and `effort`, from `model/list`; `agent` false |
-| `supportsAgentSpec` | false |
+| `supportsAgentSpec`, `reportsAgent` | true. A session without a definition runs as no agent |
+| `agentSpecParts` | `commands` true, `mcpServers` and `plugins` false |
 | `readsTurns`, `readsRecord`, `recordFormat`, `reportsConversation` | true, true, the current format, true |
 | `reportsUsage`, `reportsContext` | true, true (§9) |
 | `reportsMemory` | true on Linux |
 | `isolatesEnvironment`, `isolatesConfiguration` | true; false: the project's `AGENTS.md` still loads |
 | `sandbox`, `sandboxUnavailable` | §8; the reason, where the host cannot enforce it. Every create is then refused |
-| `remoteControl`, `agentSpecParts`, `deliveryModules` | not declared |
+| `remoteControl`, `deliveryModules` | not declared |
 | `deadlineMs`, `source` | the driver's own bound on a call; the pinned version, as read from the server |
 
 **Permission modes.** `default` sends the policy `untrusted`: Codex asks before each command
@@ -637,7 +672,8 @@ the same ones, and the answer must say them back:
 | Codex's own sandbox, `sandbox` | yes, as a permission profile | named, and checked |
 | the provider, `modelProvider` | yes | named `openai`, the one a seat's sign-in is for, and checked. The server refuses a resume that names another one than the file |
 | the folder, `cwd` | yes | named |
-| the hooks, the tool servers, the developer instructions | no: gone | named (§ 7) |
+| the hooks, the tool servers | no: gone | named (§ 7) |
+| the developer instructions | those in the conversation stay until a compaction, and are gone then | named, the same text (§ 3) |
 | the model and the effort | only while the provider is not named | the session's own with each turn; where it has none the server chooses, as on a start |
 | the service tier, the summary of the reasoning, the personality, the base instructions, the tools a client adds, the workspace folders | yes | **not named.** They change what the session's own model is told and what a turn costs. None of them lets a call pass the guard, widens this service's sandbox or sends the conversation elsewhere |
 
@@ -719,8 +755,8 @@ not, on Linux: that the keeper be the reaper of what its agent starts (§ 2a, AD
   has been read, or refused if it is not one that is shown (§6). Without that its turn would wait for ever.
 - **The record says what the session was started with**, and it is started again with that: the
   folders the create named, the names of the caller's variables and never their values, the marker, the
-  context file with a digest of its text, the model, the effort, and where the conversation's file is. The
-  context's text is kept beside it. A session made before #903 has none of this and cannot be started again.
+  context file, the agent's name, a digest of the developer instructions (§ 3), the model, the effort, and where
+  the conversation's file is. The text of the instructions is kept beside it. A session made before #903 has none of this and cannot be started again.
 - **Recorded form:** `thread/start` and `thread/resume` hold the tool servers' environment and
   headers, so the driver gives the keeper a copy with names only. **Masks:** those values,
   the session's own credential, and the account's address and ids, which `account/read`
@@ -777,7 +813,7 @@ start of the service, two sessions at a time. In this order:
 1. What is left of the last server is stopped, and the answer of § 2a is in the register, before anything
    else is done.
 2. What the create was allowed is judged again by the rules of today: the host's sandbox, the package, the
-   guard, the caller's environment, the text of the context by its digest, and the folders. A folder must
+   guard, the caller's environment, the developer instructions by their digest, and the folders. A folder must
    also **still be the folder it was**: one that is a link by now, or lies below one, is refused wherever it
    leads, because the session could write there and would choose its own grants.
 3. The rollout file is copied out of the seat, for this seat or for the next one.
@@ -803,7 +839,7 @@ Shown by `TestRollout_Take` and `TestSeat_TheRolloutIsALink` on both systems.
 | the sign-in is lost and the session had its move for that (§ 1) | `unknown` | once a person has signed in a seat of the account; asked again meanwhile, as in the first row |
 | the caller's environment is not in memory any more | `unknown` | a revive with exactly the same names; `auto` and `bypass` also need the `send` grant |
 | the one more seat of this boot is used (§ 1) | `unknown` | in the next boot; on macOS once the system shows that nothing runs in its seat |
-| the conversation or the context is gone or not what it was, Codex does not know the thread, or an older build made the session and did not record its start | `dead` | only a close |
+| the conversation or the developer instructions are gone or not what they were, Codex does not know the thread, or an older build made the session and did not record its start | `dead` | only a close |
 
 A server that ends within a minute of being started again counts as a try that failed, so a crash does not
 loop. A close ends a try that is under way and leaves nothing.
@@ -888,8 +924,8 @@ not named is in § 5.
 `muster compat` for a candidate version (#907) fails when: a hook passed per thread is
 skipped; a crashed hook lets a call run; the probe's receipt does not come back; typed
 terminal input passes the hook; a client id does not come back; an interrupted turn's command
-cannot be ended; a home with only the rollout file does not resume; a hosted tool is offered
-with the settings of §2.
+cannot be ended; a home with only the rollout file does not resume; the developer instructions a resume
+was given are not there after a compaction; a hosted tool is offered with the settings of §2.
 
 **Live-suite cells that must pass:** the ones ADR 805 §9 lists, with these differences:
 
@@ -992,6 +1028,8 @@ file edits, which the server makes itself, and it does nothing on macOS.
   needs them.
 - **Work that another service does for a session** over a loopback TCP port is not the session's process
   and not in its sandbox, so nothing here ends it.
+- **A session's tools can change the definition in the conversation's file**, like the rest of its history. The
+  text the service keeps is out of their reach, and is what the model gets after the next compaction.
 - **An interrupt ends the commands of the session's own thread.** What it does to a sub-agent that works, and to
   that one's commands, is not known (#907).
 - **A session that is open over the update to #905** has no count of what it spent before. Its sums begin with the
@@ -1024,9 +1062,10 @@ file edits, which the server makes itself, and it does nothing on macOS.
 | #905 usage and limits | built: §9, the state `quota_blocked`, and the provider's id of an account in the masks |
 | #931 record and turns | built: what the record is made of (§7); refusals taken from `hook/completed` |
 | #906 sandbox | built: the macOS rules and the label of § 2a, and the probe on both systems. `closed` is refused, so its "Done when" can ask only for an open network |
+| #910 agent definitions | built: § 3 |
 | #907 proof | §10 |
 
-Later, not filed: parking (§8), which is a stop and then the resume of §7, `resume` of a closed conversation, `agentSpec`, messages for the
+Later, not filed: parking (§8), which is a stop and then the resume of §7, `resume` of a closed conversation, messages for the
 next turn, resuming after a limit, images in the record, a plan mode, questions as prompts.
 
 ## Not verified
