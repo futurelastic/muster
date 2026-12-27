@@ -7,6 +7,11 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **An Agent Client Protocol runtime lists its models** (muster #919, ADR 805 § 1). Its row of `GET /v1/runtimes`
+  answered `models.source` `none`; it is now `runtime`, with the ids the agent offers, shortly after the service
+  starts. To read them the service starts one agent per such runtime for a moment, with its guard and no prompt, and
+  removes it again. The list has no default and no efforts. **What to do:** nothing.
+
 - **`muster compat --codex` checks a Codex build before you take it** (muster #907): it runs this service's driver
   on an unpacked package with a scripted model, and needs no account and no network. Nine `must` checks say whether
   the guard is still asked of every call and obeyed, and whether a session still comes back as it was. The report has
