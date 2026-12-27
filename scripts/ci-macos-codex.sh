@@ -24,7 +24,7 @@ passed() {
 	pattern="$2"
 	shift 2
 	code=0
-	go test "$package" -run "$pattern" -count=1 -v -timeout 10m >"$work/log" 2>&1 || code=$?
+	go test "$package" -run "$pattern" -count=1 -v -timeout 15m >"$work/log" 2>&1 || code=$?
 	grep -v '^=== \| audit: ' "$work/log" || true
 	[ "$code" = 0 ] || exit "$code"
 	if grep -F -- '--- SKIP' "$work/log"; then
@@ -53,6 +53,7 @@ label)
 		TestEndLabelled_AProcessWhoseMainThreadEnded \
 		TestEndLabelled_TouchesNoOther \
 		TestLabel_CannotBeLeft \
+		TestLabel_AnUnrelatedProcessThatEnds \
 		TestProfile_WithoutASessionIsUnchanged
 	;;
 driver)

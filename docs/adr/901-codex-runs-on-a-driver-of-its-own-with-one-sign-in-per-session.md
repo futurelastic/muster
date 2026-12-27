@@ -387,7 +387,9 @@ process whether it carries it (`sandbox_check`). The label is written in the reg
 before the keeper starts, and stays until the seat is emptied.
 
 - **Asking.** Two questions: the label is allowed, and a second name, which every session's profile
-  refuses, is refused. An unconfined process allows both, so it is not taken for the session's.
+  refuses, is refused. An unconfined process allows both, so it is not taken for the session's. The
+  second name is asked about first: an ending process is refused both, and an unconfined one that ended between
+  the two questions would read as the session's the other way round (seen on Intel, 28 of 1.5 million).
 - **One pass:** list all processes (`proc_listpids`, under the kernel's list lock), ask each one, and
   only then read its state. A process that is ending answers "not labelled" although a child of it can
   run, so its answer counts for nothing. It is passed over only when, before this pass took its list, it
