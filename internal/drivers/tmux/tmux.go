@@ -1175,6 +1175,7 @@ func New(machine fleet.MachineId, opts ...Option) *Driver {
 	d.installServerBase()
 	d.installCommandChannel()
 	d.installServerRoute()
+	d.installChangeMarker() // muster #828
 	if d.reuse != nil {
 		// muster #449: any input this driver sends to a pane drops that pane's
 		// reusable screen. One place, because input goes out from more than twenty.
@@ -1273,17 +1274,22 @@ func runReal(ctx context.Context, name string, args ...string) ([]byte, error) {
 
 func runExec(ctx context.Context, name string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
-	if outputMayBeAbandoned(ctx) {
+	change := isChange(ctx)
+	if change || outputMayBeAbandoned(ctx) {
 		// muster #857: a server that is stopped keeps the pipe of the client it
 		// was given, and Output would wait for it long after the client was
-		// killed. A client that ends well with the pipe still held answers
+		// killed. A read whose client ends well with the pipe still held answers
 		// exec.ErrWaitDelay: what it wrote may be cut short, so the read failed.
+		// A change that ends so worked (muster #828, changeanswer.go).
 		cmd.WaitDelay = abandonOutputAfter
 	}
 	out, err := cmd.Output()
 	var exitErr *exec.ExitError
 	if errors.As(err, &exitErr) && len(bytes.TrimSpace(exitErr.Stderr)) > 0 {
-		return out, &stderrExitError{ExitError: exitErr}
+		err = &stderrExitError{ExitError: exitErr}
+	}
+	if change && err != nil {
+		err = changeAnswer(ctx, cmd.ProcessState, err)
 	}
 	return out, err
 }
@@ -3519,7 +3525,8 @@ func (d *Driver) absentAnswer(ctx context.Context, rows []paneRow, id string) (f
 // message containing something like "C-c" is a live hazard; the paste
 // buffer takes bytes and interprets none of them.
 func (d *Driver) Send(ctx context.Context, req fleet.Request, ref fleet.SessionRef, text string, opts driver.SendOptions) (fleet.DeliveryReceipt, error) {
-	return d.sendAllowing(ctx, req, ref, text, opts, "")
+	// muster #828: a change the multiplexer did not answer is `unknown`.
+	return unansweredAsReceipt(d.sendAllowing(ctx, req, ref, text, opts, ""))
 }
 
 // sendAllowing is Send with one exemption from the slash-command refusal: text
@@ -4521,6 +4528,16 @@ func (d *Driver) deliverViaPane(ctx context.Context, ref fleet.SessionRef, text 
 			d.dropLink(link.link.ID)
 			return fleet.DeliveryReceipt{Outcome: fleet.OutcomeRefused, Reason: err.Error()}, nil
 		}
+		if isUnanswered(err) && opts.Submit {
+			// muster #828: the paste may still land once the server runs
+			// again, with no Enter after it. It is remembered, so a resume of
+			// the same text submits what is there rather than pasting beside
+			// it. Not NeverRendered, which would license a second paste.
+			d.noteStranded(ref.ID, target.cwd, text, "")
+			d.keepLink(ref.ID, target.cwd, text, link.link.ID)
+			return fleet.DeliveryReceipt{}, fmt.Errorf("send: the text may still reach the composer, unsubmitted; "+
+				"the same send with resumeIfStranded submits it if it is there: %w", err)
+		}
 		return fleet.DeliveryReceipt{}, err
 	}
 	// Nothing of a lost first paste ever reached the runtime, so its link ends
@@ -4751,6 +4768,8 @@ func (d *Driver) deliverViaPane(ctx context.Context, ref fleet.SessionRef, text 
 				} else {
 					submitEvidence = first + "; a second submit was pressed and did not register either (" + submitEvidence + ")"
 				}
+			} else if isUnanswered(err) {
+				submitEvidence += "; a second submit got no answer, so whether it was pressed is not known"
 			}
 		}
 	}
@@ -7176,6 +7195,12 @@ func safeArgvValue(v string) bool {
 // past its first question — which is how a fleet loses a session to a dialog
 // nobody can reach.
 func (d *Driver) Respond(ctx context.Context, req fleet.Request, ref fleet.SessionRef, resp fleet.Response) (fleet.DeliveryReceipt, error) {
+	// muster #828: a change the multiplexer did not answer is `unknown`.
+	return unansweredAsReceipt(d.answerDialog(ctx, req, ref, resp))
+}
+
+// answerDialog is Respond's body.
+func (d *Driver) answerDialog(ctx context.Context, req fleet.Request, ref fleet.SessionRef, resp fleet.Response) (fleet.DeliveryReceipt, error) {
 	// Terminal path v2 / D4 — see Send's identical acquisition, and
 	// lockComposerOpsCtx's own doc comment for why the caller's ctx governs
 	// the wait rather than a bare, uninterruptible Lock(). Answering a

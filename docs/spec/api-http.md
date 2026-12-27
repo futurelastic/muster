@@ -87,6 +87,18 @@ unless a case documents one. Among them:
 
 - `idempotency-key-reused` on a `conflict` — a create whose `Idempotency-Key`
   was first used with another body (§3.3, muster #758).
+- `outcome-unknown` on an `unreachable` (muster #828, terminal runtime) — a
+  `close`, `rename`, `interrupt`, `discard` or other change was asked of the
+  multiplexer and got no answer by the deadline: a stopped or wedged session
+  server. **It may have happened, and may still happen** once the server answers
+  again, so read the session before repeating it. It never means the change was
+  refused, and never that there is no such session. `retryable: true`. A send,
+  `respond` or `keys` answers `200` with the `unknown` receipt instead, a create
+  its own `create-outcome-unknown`, and a model or effort switch the `unknown`
+  receipt with what was typed. A send whose text got as far as the multiplexer
+  is remembered, so `resumeIfStranded` submits it if it turns up in the
+  composer. A change the multiplexer refused keeps its usual answer. A read is
+  not covered by this reason.
 - `replay-of-ended-session` on a `conflict` — `create`'s own (§3.3). It also
   carries `session` (the ended session's own ref) and `closedAt` (when this
   machine observed the absence, an upper bound on the true end — the same rule
