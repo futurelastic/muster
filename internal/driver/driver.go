@@ -1538,6 +1538,42 @@ type CredentialManager interface {
 	SignOut(provider string) (fleet.CredentialRemoval, error)
 }
 
+// RevokeRequest is what a revoking sign-out was asked for.
+type RevokeRequest struct {
+	// Account is the id, in the account list, of the account to sign out. Empty
+	// is allowed only on a machine holding one.
+	Account string
+	// Confirmed is the caller's word that the login is to be revoked.
+	Confirmed bool
+}
+
+// CredentialRevoker is another OPTIONAL capability: a driver whose sign-out
+// revokes the login at the provider (muster #628). The sign-out route calls it
+// in place of CredentialManager.SignOut. Because every machine the login was
+// issued to loses it, an unconfirmed request is refused with nothing run.
+//
+// digest is the account's opaque credential digest for the audit line, "" when
+// no account was reached. It is returned with an error too, as is the login
+// kind in the removal once known, so a sign-out that ran and could not be
+// proved is still audited. Neither the removal's Reason nor an error may carry
+// an address, a path, a value or the runtime's own output.
+type CredentialRevoker interface {
+	RevokeLogin(ctx context.Context, provider string, req RevokeRequest) (removal fleet.CredentialRemoval, digest string, err error)
+}
+
+// SavedCredentialManager is another OPTIONAL capability: a driver that can list
+// the tokens saved in files that belong to none of its accounts, and remove one
+// by digest (muster #628). Removing revokes nothing. Neither answer carries a
+// value or a path, and neither does an error.
+type SavedCredentialManager interface {
+	// SavedCredentials lists them. An answer that could not read everything
+	// says so in Complete, never by being short alone.
+	SavedCredentials(ctx context.Context) (fleet.SavedCredentials, error)
+	// RemoveSavedCredential removes every file known to hold the token digest
+	// names. A file sessionEnv still points at is refused unless force.
+	RemoveSavedCredential(ctx context.Context, digest string, force bool) (fleet.SavedCredentialRemoval, error)
+}
+
 // CredentialLoginCoder is another OPTIONAL capability, separate from
 // CredentialManager: a driver whose subscription sign-in returns an address whose
 // page shows a code a person must submit to finish (muster #617, the Claude Code

@@ -162,13 +162,10 @@ func (hs *holdStore) land(id, instance, handle string, reply *fleet.ReplyReceipt
 	return *r, true
 }
 
-// noteEnded records how a waiting message ended.
-func (hs *holdStore) noteEnded(e endedHold) {
-	hs.mu.Lock()
-	defer hs.mu.Unlock()
+// noteEndedLocked records how a waiting message ended. The caller saves.
+func (hs *holdStore) noteEndedLocked(e endedHold) {
 	hs.ended = append(hs.ended, e)
 	hs.pruneEndedLocked()
-	hs.saveLocked()
 }
 
 func (hs *holdStore) pruneEndedLocked() {
@@ -179,18 +176,23 @@ func (hs *holdStore) pruneEndedLocked() {
 	}
 }
 
-// endedOf lists the ended messages principal sent to session.
-func (hs *holdStore) endedOf(session, principal string) []fleet.Hold {
+// openAndEnded reads, at one moment, the messages principal sent to session:
+// those still in the queue, head first, and those that ended lately.
+func (hs *holdStore) openAndEnded(session, principal string) (open []holdRecord, ended []fleet.Hold) {
 	hs.mu.Lock()
 	defer hs.mu.Unlock()
 	hs.pruneEndedLocked()
-	var out []fleet.Hold
-	for _, e := range hs.ended {
-		if e.Hold.Ref.ID == session && e.Principal == principal {
-			out = append(out, e.Hold)
+	for _, r := range hs.queueLocked(session) {
+		if r.Principal == principal {
+			open = append(open, r)
 		}
 	}
-	return out
+	for _, e := range hs.ended {
+		if e.Hold.Ref.ID == session && e.Principal == principal {
+			ended = append(ended, e.Hold)
+		}
+	}
+	return open, ended
 }
 
 func utf16Len(s string) int { return len(utf16.Encode([]rune(s))) }
@@ -206,17 +208,6 @@ func (s *Service) storeOf(h holdRecord) *holdStore {
 		return s.waiting
 	}
 	return s.holds
-}
-
-// settled is called for every record that leaves a queue: a waiting message
-// keeps its ending for its sender to read.
-func (s *Service) settled(h holdRecord, state string, outcome fleet.Outcome, reason string) {
-	if h.Turn != turnNext {
-		return
-	}
-	w := holdWire(s.self, h, 0)
-	w.State, w.Outcome, w.Reason = state, outcome, reason
-	s.waiting.noteEnded(endedHold{Principal: h.Principal, EndedAt: s.waiting.now(), Hold: w})
 }
 
 // openWaiting reports whether any message is waiting.
@@ -699,9 +690,8 @@ func (s *Service) cancelWaiting(ctx context.Context, id string) (rec holdRecord,
 			return rec, true, true
 		}
 	}
-	if _, ok := s.waiting.remove(id); !ok {
+	if _, ok := s.waiting.remove(id, s.cancelledBySender()); !ok {
 		return holdRecord{}, false, false
 	}
-	s.settled(rec, fleet.HoldCancelled, "", "cancelled by the sender")
 	return rec, true, false
 }

@@ -923,6 +923,16 @@ const maxStateBytes = 64 << 20
 // readPlain reads a state file. Only a plain file is read, opened so that a
 // pipe put in its place cannot block the read, or the lock held around it.
 func readPlain(path string, follow bool) ([]byte, os.FileInfo, error) {
+	return ReadBounded(path, follow, maxStateBytes)
+}
+
+// ErrTooLarge is what ReadBounded answers for a file past its bound.
+var ErrTooLarge = errors.New("the file is larger than the bound")
+
+// ReadBounded reads a plain file of at most max bytes, never waiting on a pipe,
+// and returns what the open file says of itself. follow says whether a link at
+// path may be followed. Its errors name the path.
+func ReadBounded(path string, follow bool, max int) ([]byte, os.FileInfo, error) {
 	file, err := openNonBlocking(path, follow)
 	if err != nil {
 		return nil, nil, err
@@ -935,12 +945,12 @@ func readPlain(path string, follow bool) ([]byte, os.FileInfo, error) {
 	if !info.Mode().IsRegular() {
 		return nil, nil, fmt.Errorf("%s is not a plain file", path)
 	}
-	raw, err := io.ReadAll(io.LimitReader(file, maxStateBytes+1))
+	raw, err := io.ReadAll(io.LimitReader(file, int64(max)+1))
 	if err != nil {
 		return nil, nil, err
 	}
-	if len(raw) > maxStateBytes {
-		return nil, nil, fmt.Errorf("%s is larger than %d bytes", path, maxStateBytes)
+	if len(raw) > max {
+		return nil, nil, fmt.Errorf("%s is larger than %d bytes: %w", path, max, ErrTooLarge)
 	}
 	return raw, info, nil
 }

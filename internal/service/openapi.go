@@ -222,7 +222,18 @@ func apiRoutes() []apiRoute {
 		{pattern: "PUT " + credentialPath + "/subscription/login/{id}", summary: "Submit the sign-in page's code",
 			body: strictBody[loginCodeBody]("code"), answers: login},
 		{pattern: "DELETE " + credentialPath + "/subscription", summary: "Sign out of a subscription",
+			params: []apiParam{pVerifyOne,
+				inQuery("confirmRevoke", "`true` confirms that the login is revoked at the provider, on every "+
+					"machine it was issued to. A runtime whose sign-out revokes refuses the call without it.").as(enumSchema("true")),
+				inQuery("account", "The account to sign out, by its id in the account list. Needed where the "+
+					"machine holds more than one.")},
 			answers: okJSON[fleet.CredentialRemoval]()},
+		{pattern: "GET " + runtimePath + "/saved-credentials", summary: "Token files saved on this machine",
+			params: []apiParam{pVerifyOne}, answers: okJSON[fleet.SavedCredentials]()},
+		{pattern: "DELETE " + runtimePath + "/saved-credentials/{digest}", summary: "Remove a saved token file",
+			params: []apiParam{pVerifyOne,
+				inQuery("force", "`true` removes a file a sessionEnv entry still points at.").as(enumSchema("true"))},
+			answers: okJSON[fleet.SavedCredentialRemoval]()},
 
 		{pattern: "GET " + runtimePath + "/accounts", summary: "The runtime's accounts",
 			params: []apiParam{pVerifyOne}, answers: okJSON[fleet.RuntimeAccounts]()},
@@ -395,6 +406,7 @@ var pathParams = map[string]string{
 	"holdId":   "The `holdId` of a held send.",
 	"request":  "The number of the request being answered.",
 	"name":     "A profile name, from GET /v1/debug/pprof/.",
+	"digest":   "A saved credential's digest, from the saved-credentials list.",
 }
 
 var wildcard = regexp.MustCompile(`\{([A-Za-z0-9_]+)\}`)

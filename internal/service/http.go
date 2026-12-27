@@ -134,6 +134,10 @@ func buildMux(svc *Service, cfg Config) *timedMux {
 	mux.HandleFunc("GET /v1/runtimes/{runtime}/credentials/{provider}/subscription/login/{id}", withAuth(svc, cfg, credentialsGate(svc, handleLoginStatus(svc))))
 	mux.HandleFunc("PUT /v1/runtimes/{runtime}/credentials/{provider}/subscription/login/{id}", withAuth(svc, cfg, credentialsGate(svc, handleLoginCode(svc))))
 	mux.HandleFunc("DELETE /v1/runtimes/{runtime}/credentials/{provider}/subscription", withAuth(svc, cfg, credentialsGate(svc, handleSignOut(svc))))
+	// Token files saved on this machine that belong to no account (muster #628).
+	// Local, like the routes above.
+	mux.HandleFunc("GET /v1/runtimes/{runtime}/saved-credentials", withAuth(svc, cfg, credentialsGate(svc, handleSavedCredentials(svc))))
+	mux.HandleFunc("DELETE /v1/runtimes/{runtime}/saved-credentials/{digest}", withAuth(svc, cfg, credentialsGate(svc, handleRemoveSavedCredential(svc))))
 	// The accounts of a runtime (muster #792, #794). The list is a read; naming
 	// the default decides what new sessions bill, and adding an account signs
 	// this machine in, so both are behind the credentials grant. Local to this
