@@ -2040,7 +2040,8 @@ session-abstraction.md §4.3 for the exact base environment and what isolation d
 names — your `settings`, your `mcpConfig`, your `contextRef` — plus the working directory's own project
 settings (`.claude/settings.json`; the per-machine `.claude/settings.local.json` is not loaded), and
 nothing from the account the service runs as: no user-level hooks, plugins, permission
-rules or enabled tools, and no tool server you did not list. That is the request for a client that runs
+rules or enabled tools, and no tool server you did not list, except the service's own messaging tool
+(below, #640). That is the request for a client that runs
 sessions on behalf of other people: denying the owner's servers one by one leaves open any server the
 owner adds later, while this leaves it unreachable. A runtime that cannot do that
 (`isolatesConfiguration: false` in `GET /v1/runtimes`) answers `unsupported` before anything is started.
@@ -2646,9 +2647,10 @@ header `Authorization: Bearer <token>`, the token read from the file named by
 `MUSTER_SESSION_TOKEN_FILE`. It needs `sessionCredentials` on (see
 [install.md](install.md)).
 
-An `opencode` session started in isolated mode needs none of that: it is given
-this endpoint in its own configuration (muster #639), and its state says so in
-`messagingTool` (`{"available", "reason"?}`; absent = the driver does not say).
+A session of the terminal runtime (muster #640) or an `opencode` one in isolated
+mode (muster #639) needs none of that: it is given this endpoint when it is
+started, and its state says so in `messagingTool` (`{"available", "reason"?}`;
+absent = the driver does not say). So are the `acp` and `codex` runtimes'.
 
 A token that has just been minted, for a session that does not have an id yet,
 may connect and list the tools; a tool call with it answers a tool result of kind

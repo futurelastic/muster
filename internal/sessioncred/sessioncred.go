@@ -137,9 +137,27 @@ type record struct {
 	// UpdatedAt is when this record last changed on this machine's clock.
 	UpdatedAt time.Time `json:"updatedAt"`
 
+	// Tool is what the session was given of the messaging tool (muster #640),
+	// nil on a record made without saying. It lasts as long as the record, so it
+	// follows a rename and survives a restart.
+	Tool *ToolMark `json:"tool,omitempty"`
+
 	// open is true until Keep or Leave settles the record. It is never stored:
 	// a record loaded from disk is settled.
 	open bool
+}
+
+// ToolMark is what a record keeps of the messaging tool (muster #640). It holds
+// no credential.
+type ToolMark struct {
+	// URL is where the session was told to reach the tool, "" when it was given
+	// none.
+	URL string `json:"url,omitempty"`
+	// Absent is why it was given none.
+	Absent string `json:"absent,omitempty"`
+	// Connected is set once the tool endpoint has had the handshake of a client
+	// holding this record's token.
+	Connected bool `json:"connected,omitempty"`
 }
 
 // pendingDoc is the serialized state: an ordered list so the file is stable to
@@ -327,6 +345,87 @@ func (p *Pending) Bind(id string) error {
 	}
 	delete(p.store.unbound, r.Hash)
 	return nil
+}
+
+// NoteTool writes on the bound record what the session is given of the
+// messaging tool (muster #640). Call it before the session is started, so that a
+// client connecting at once finds the record ready to be marked. A write that
+// fails is made good by the next save of the store.
+func (p *Pending) NoteTool(mark ToolMark) {
+	if p == nil || p.store == nil || p.done {
+		return
+	}
+	p.store.mu.Lock()
+	defer p.store.mu.Unlock()
+	if p.rec == nil {
+		return
+	}
+	p.rec.Tool = &mark
+	p.rec.UpdatedAt = time.Now()
+	_ = p.store.saveLocked()
+}
+
+// ToolConnected records that the client holding token opened the tool endpoint
+// (muster #640). Only the first time writes anything, and a record that never
+// said it was given the tool is left alone.
+func (s *Store) ToolConnected(token string) {
+	if s == nil || !IsToken(token) {
+		return
+	}
+	want := hashToken(token)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, r := range s.recs {
+		if subtle.ConstantTimeCompare([]byte(r.Hash), []byte(want)) != 1 {
+			continue
+		}
+		if r.Tool != nil && r.Tool.URL != "" && !r.Tool.Connected {
+			r.Tool.Connected = true
+			r.UpdatedAt = time.Now()
+			_ = s.saveLocked()
+		}
+		return
+	}
+}
+
+// ToolOf is what the session at (rt, id) that started at started was given of
+// the messaging tool. It reports false when no record of that very session says.
+//
+// A record with that start time is the session's. Failing one, a create still
+// running for the name is the newest holder, and then a settled record no
+// listing has yet given a start time. A record with another start time belongs
+// to an earlier session of the name and is never read.
+func (s *Store) ToolOf(rt fleet.RuntimeId, id string, started time.Time) (ToolMark, bool) {
+	if s == nil {
+		return ToolMark{}, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var best *record
+	bestRank := 0
+	for _, r := range s.recs {
+		if r.Runtime != rt || r.ID != id {
+			continue
+		}
+		rank := 0
+		switch {
+		case r.StartedAt != nil:
+			if r.StartedAt.Equal(started) {
+				rank = 3
+			}
+		case r.open:
+			rank = 2
+		default:
+			rank = 1
+		}
+		if rank > bestRank || (rank == bestRank && rank > 0 && r.ClaimedAt.After(best.ClaimedAt)) {
+			best, bestRank = r, rank
+		}
+	}
+	if best == nil || best.Tool == nil {
+		return ToolMark{}, false
+	}
+	return *best.Tool, true
 }
 
 // Keep records that the session started: it settles this record, sets its claim

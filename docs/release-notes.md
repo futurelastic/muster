@@ -7,6 +7,17 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **Every terminal-runtime session starts with the messaging tool** (muster #640, ADR 640). With
+  `sessionCredentials` on, a create, a resume and a relaunch give the agent the service's tool server
+  `muster-sessions`, beside any `mcpConfig` the create names, and its calls are not asked about, so a
+  session in any permission mode but plan can list sessions and write to them without a person.
+  `isolateConfiguration` sessions have it too. Where a session has a proxy, the loopback addresses are
+  added to its `NO_PROXY`. Its state now carries `messagingTool`, with the reason when it is without
+  the tool; on Linux a sandbox with a closed network is one. **What to do:** to keep a session from
+  using it, write a deny rule `mcp__muster-sessions` in the settings it loads. Rename a tool server of
+  your own called `muster-sessions`. Sessions that send with a client token from their shell keep
+  working. A session already running gets the tool when it is next started.
+
 - **The terminal runtime can be signed out, and saved token files removed, through the API** (muster #628).
   `DELETE …/anthropic/subscription` answered `501`; it now runs the runtime's own sign-out, which **revokes the
   login** at the provider, and takes `confirmRevoke=true` (and `account=<id>` where several accounts are held).
