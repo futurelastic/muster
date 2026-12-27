@@ -254,8 +254,10 @@ const (
 	GrantRecord Grant = "record"
 	// GrantCredentials lets a principal link and unlink a runtime's provider
 	// credentials over HTTP (muster #498): an API key written into this service's
-	// state, the subscription sign-in's start, poll and sign-out. Every route under
-	// /v1/runtimes/{runtime}/credentials/ needs it, reading a pending sign-in
+	// state, the subscription sign-in's start, poll and sign-out. A sign-out can
+	// revoke a login, and the saved-credentials routes remove token files (muster
+	// #628). Every route under /v1/runtimes/{runtime}/credentials/ and
+	// …/saved-credentials needs it, reading a pending sign-in
 	// attempt included (the code it shows signs this machine in to whichever
 	// account approves it). Naming the default account (muster #792) needs it too.
 	// Seeing which credentials or accounts exist is not this grant: that is

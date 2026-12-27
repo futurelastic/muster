@@ -376,11 +376,11 @@ func (hs *holdStore) movedOrRenaming(id, attempted string) bool {
 	return ok && (r.Session != attempted || hs.renaming[attempted] > 0)
 }
 
-// removeGone removes a hold whose release found no session under its id, and
-// reports whether it did. It does not when that says nothing about the session:
-// the hold has moved to another id since the attempt read it, or the id is being
-// renamed right now. The hold then stays for a later pass.
-func (hs *holdStore) removeGone(id, attempted string) bool {
+// removeGone removes a hold whose release found no session under its id, as d
+// says, and reports whether it did. It does not when that says nothing about the
+// session: the hold has moved to another id since the attempt read it, or the id
+// is being renamed right now. The hold then stays for a later pass.
+func (hs *holdStore) removeGone(id, attempted string, d departure) bool {
 	hs.mu.Lock()
 	defer hs.mu.Unlock()
 	r, ok := hs.recs[id]
@@ -395,9 +395,48 @@ func (hs *holdStore) removeGone(id, attempted string) bool {
 		hs.saveLocked()
 		return false
 	}
-	delete(hs.recs, id)
-	hs.saveLocked()
+	hs.dropLocked(*r, d)
 	return true
+}
+
+// departure is how a record leaves its queue. All of it is done in the same hold
+// of the store's lock that removes the record, so a reader finds the message
+// either still in the queue or with all of it done (muster #923, #967). Only the
+// caller that removes the record does any of it: one that finds the record gone
+// already does nothing.
+type departure struct {
+	// machine, state, outcome and reason are what the ending of a waiting
+	// message tells its sender.
+	machine fleet.MachineId
+	state   string
+	outcome fleet.Outcome
+	reason  string
+	// unwatch ends the stop watch of a message that never reached its session;
+	// nil leaves the watch alone. It runs under the store's lock, so it must not
+	// call into a hold store. It takes the request and watch stores' locks, so
+	// neither of those may be held while a hold store is entered.
+	unwatch func(holdRecord)
+}
+
+// dropLocked takes r, a record of this queue, out of it as d says.
+func (hs *holdStore) dropLocked(r holdRecord, d departure) {
+	delete(hs.recs, r.ID)
+	if hs.attempting == r.ID {
+		hs.attempting = ""
+	}
+	// A waiting message keeps its ending for its sender to read.
+	if r.Turn == turnNext {
+		w := holdWire(d.machine, r, 0)
+		w.State, w.Outcome, w.Reason = d.state, d.outcome, d.reason
+		hs.noteEndedLocked(endedHold{Principal: r.Principal, EndedAt: hs.now(), Hold: w})
+	}
+	hs.saveLocked()
+	// After the queue is written. The two are separate documents, and a process
+	// that stops between them must not come back to a message it still has to
+	// deliver and whose watch is already ended.
+	if d.unwatch != nil {
+		d.unwatch(r)
+	}
 }
 
 // unbind drops the number from a held message, and with it the tie to one
@@ -491,19 +530,15 @@ func (hs *holdStore) sessions() []string {
 	return out
 }
 
-// remove drops a hold and reports whether it was open.
-func (hs *holdStore) remove(id string) (holdRecord, bool) {
+// remove drops a hold as d says, and reports whether it was open.
+func (hs *holdStore) remove(id string, d departure) (holdRecord, bool) {
 	hs.mu.Lock()
 	defer hs.mu.Unlock()
 	r, ok := hs.recs[id]
 	if !ok {
 		return holdRecord{}, false
 	}
-	delete(hs.recs, id)
-	if hs.attempting == id {
-		hs.attempting = ""
-	}
-	hs.saveLocked()
+	hs.dropLocked(*r, d)
 	return *r, true
 }
 
@@ -537,8 +572,8 @@ func (hs *holdStore) endAttempt(id, reason string) {
 	hs.saveLocked()
 }
 
-// cancel removes an open hold that is not being released right now.
-func (hs *holdStore) cancel(id string) (rec holdRecord, found, busy bool) {
+// cancel removes an open hold that is not being released right now, as d says.
+func (hs *holdStore) cancel(id string, d departure) (rec holdRecord, found, busy bool) {
 	hs.mu.Lock()
 	defer hs.mu.Unlock()
 	r, ok := hs.recs[id]
@@ -548,8 +583,7 @@ func (hs *holdStore) cancel(id string) (rec holdRecord, found, busy bool) {
 	if hs.attempting == id {
 		return *r, true, true
 	}
-	delete(hs.recs, id)
-	hs.saveLocked()
+	hs.dropLocked(*r, d)
 	return *r, true, false
 }
 
@@ -822,10 +856,9 @@ func (s *Service) attemptRelease(h holdRecord) bool {
 // also end `unknown` (the text may have reached the composer and is never sent
 // again), and an unknown accepted nothing, so `done` must stay.
 func (s *Service) finishHold(h holdRecord, state string, outcome fleet.Outcome, reason string) {
-	if _, ok := s.storeOf(h).remove(h.ID); !ok {
+	if _, ok := s.storeOf(h).remove(h.ID, s.leaving(state, outcome, reason)); !ok {
 		return
 	}
-	s.settled(h, state, outcome, reason)
 	rec := h.Audit
 	rec.ID, rec.At, rec.HoldID = "", s.holds.now(), h.ID
 	rec.Direction = "released"
@@ -870,28 +903,42 @@ func (r holdRecord) replyNumber() int {
 // endGoneHold ends a hold whose session the driver no longer knows, unless a
 // rename explains that. It reports whether the hold ended.
 func (s *Service) endGoneHold(h holdRecord) bool {
-	if !s.storeOf(h).removeGone(h.ID, h.Session) {
+	const reason = "the session ended before the text could be delivered"
+	// No unwatch: a session that ended is told as that (muster #718).
+	if !s.storeOf(h).removeGone(h.ID, h.Session, s.leaving(fleet.HoldEnded, "", reason)) {
 		return false
 	}
 	s.releaseTurnLimit(h)
-	s.settled(h, fleet.HoldEnded, "", "the session ended before the text could be delivered")
-	s.publishHold(h, fleet.EventDeliveryEnded, fleet.HoldEnded, "", "the session ended before the text could be delivered")
+	s.publishHold(h, fleet.EventDeliveryEnded, fleet.HoldEnded, "", reason)
 	return true
 }
 
+// leaving is the departure of a record that ends like this.
+func (s *Service) leaving(state string, outcome fleet.Outcome, reason string) departure {
+	return departure{machine: s.self, state: state, outcome: outcome, reason: reason}
+}
+
+// cancelledBySender is the departure of a message its sender took back.
+func (s *Service) cancelledBySender() departure {
+	d := s.leaving(fleet.HoldCancelled, "", cancelledReason)
+	d.unwatch = s.stopUndelivered
+	return d
+}
+
+const cancelledReason = "cancelled by the sender"
+
 // endHold ends a hold without delivering it.
 func (s *Service) endHold(h holdRecord, state string, outcome fleet.Outcome, reason string) {
-	if _, ok := s.storeOf(h).remove(h.ID); !ok {
-		return
-	}
-	s.releaseTurnLimit(h)
-	// At once: until then the message is neither waiting nor ended to a reader.
-	s.settled(h, state, outcome, reason)
+	d := s.leaving(state, outcome, reason)
 	// A session that ended is told as that (muster #718), a message it never got
 	// is not.
 	if state != fleet.HoldEnded {
-		s.stopUndelivered(h)
+		d.unwatch = s.stopUndelivered
 	}
+	if _, ok := s.storeOf(h).remove(h.ID, d); !ok {
+		return
+	}
+	s.releaseTurnLimit(h)
 	s.publishHold(h, fleet.EventDeliveryEnded, state, outcome, reason)
 }
 
@@ -1104,15 +1151,13 @@ func handleListHolds(svc *Service) http.HandlerFunc {
 		}
 		// muster #749: the waiting messages, numbered among the caller's own, and
 		// the ones that ended lately, so a sender can read how.
-		own = 0
-		for _, h := range svc.waiting.queueOf(id) {
-			if h.Principal != principal {
-				continue
-			}
-			own++
-			out.Holds = append(out.Holds, holdWire(svc.Self(), h, own))
+		// Both in one reading: a message that ends meanwhile is in one of them,
+		// not in neither and not in both (muster #967).
+		open, ended := svc.waiting.openAndEnded(id, principal)
+		for i, h := range open {
+			out.Holds = append(out.Holds, holdWire(svc.Self(), h, i+1))
 		}
-		out.Holds = append(out.Holds, svc.waiting.endedOf(id, principal)...)
+		out.Holds = append(out.Holds, ended...)
 		writeJSON(w, http.StatusOK, out)
 	}
 }
@@ -1189,7 +1234,7 @@ func handleCancelHold(svc *Service) http.HandlerFunc {
 		if isWaiting {
 			rec, found, busy = svc.cancelWaiting(r.Context(), holdID)
 		} else {
-			rec, found, busy = svc.holds.cancel(holdID)
+			rec, found, busy = svc.holds.cancel(holdID, svc.cancelledBySender())
 		}
 		switch {
 		case !found:
@@ -1203,8 +1248,7 @@ func handleCancelHold(svc *Service) http.HandlerFunc {
 		}
 		// A cancel delivered nothing, so a counted hold gives its place back.
 		svc.releaseTurnLimit(rec)
-		svc.stopUndelivered(rec)
-		svc.publishHold(rec, fleet.EventDeliveryEnded, fleet.HoldCancelled, "", "cancelled by the sender")
+		svc.publishHold(rec, fleet.EventDeliveryEnded, fleet.HoldCancelled, "", cancelledReason)
 		h := holdWire(svc.Self(), rec, 0)
 		h.State = fleet.HoldCancelled
 		writeJSON(w, http.StatusOK, h)

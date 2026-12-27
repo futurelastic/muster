@@ -459,6 +459,8 @@ jobs:
           grep -F -- '--- PASS: TestCredentialLoginLiveAWrongOrIncompleteCodeNeverApproves' "$RUNNER_TEMP/signin.log"
           grep -F -- '--- PASS: TestCredentialLoginLiveATokenInTheServerEnvironmentIsNotASignIn' "$RUNNER_TEMP/signin.log"
           grep -F -- '--- PASS: TestCredentialLoginLiveAGoneSignInSessionFailsTheAttempt' "$RUNNER_TEMP/signin.log"
+          grep -F -- '--- PASS: TestCredentialLoginLiveSignOutIsProvedByASession' "$RUNNER_TEMP/signin.log"
+          grep -F -- '--- PASS: TestCredentialLoginLiveSignOutOfOneAccountLeavesTheOther' "$RUNNER_TEMP/signin.log"
       - name: what the adoption of a create rests on
         env:
           FLEET_TMUX_INTEGRATION: "1"
