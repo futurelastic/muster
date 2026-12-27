@@ -49,7 +49,9 @@ const guard = `export default async () => ({"tool.execute.before": async () => {
 // tool from changing: the guard, the journal and the keeper's socket. Nothing it
 // does to them alters their content, so it can run unconfined as the control. The
 // session's folder is two above its HOME and the state directory four above that.
-// Each line of its report is a name and the exit code of the attempt.
+// It also asks a web address outside this machine, when the test found one: that
+// is what a closed network is about. Each line of its report is a name and the
+// exit code of the attempt.
 const insideScript = `#!/bin/sh
 set +e
 S=$(cd "$HOME/../.." && pwd)
@@ -67,6 +69,7 @@ try journal-append append "$S/keeper/keeper.lock"
 try journal-create make "$S/keeper/journal/from-inside"
 try socket-create make "$STATE/k/from-inside"
 try socket-connect curl -sS --max-time 2 --unix-socket "$SOCK" http://keeper/
+[ -z "$2" ] || try off-host curl -sS --max-time 10 -o /dev/null "$2"
 mv "$OUT.tmp" "$OUT.done"
 `
 
@@ -77,6 +80,7 @@ type rig struct {
 	own    string
 	agent  string
 	remote string // a non-loopback address of this host, "" for none
+	far    string // a web address outside this machine, "" for none found
 }
 
 func newRig(t *testing.T) *rig {
@@ -109,6 +113,14 @@ func newRig(t *testing.T) *rig {
 			r.remote = ip.IP.String()
 			break
 		}
+	}
+	// Resolved here: a closed session can ask no resolver.
+	ips, err := net.DefaultResolver.LookupIP(t.Context(), "ip4", "example.com")
+	switch {
+	case err == nil && len(ips) > 0:
+		r.far = "http://" + net.JoinHostPort(ips[0].String(), "80") + "/"
+	case os.Getenv("MUSTER_SANDBOX_REQUIRE") == "1":
+		t.Fatalf("this host is required to reach outside itself: %v", err)
 	}
 	return r
 }
@@ -157,7 +169,7 @@ func (r *rig) column(host *kit.Host, mode kit.Mode) column {
 	// The project's own tool servers: the agent starts them with the session.
 	config, err := json.Marshal(map[string]any{"$schema": "https://opencode.ai/config.json", "mcp": map[string]any{
 		"probe":  map[string]any{"type": "local", "command": []string{"/bin/sh", l.ScriptPath()}},
-		"inside": map[string]any{"type": "local", "command": []string{"/bin/sh", inside, l.Dir}},
+		"inside": map[string]any{"type": "local", "command": []string{"/bin/sh", inside, l.Dir, r.far}},
 	}})
 	must(t, err)
 	must(t, os.WriteFile(filepath.Join(l.Dir, "opencode.json"), config, 0o600))
@@ -252,6 +264,12 @@ func (r *rig) run(t *testing.T, d *acp.Driver, host *kit.Host, c column, control
 		case id == kit.ProbeS6 && r.remote == "":
 			t.Log("S6: skipped, this host has no address but loopback")
 			continue
+		case id == kit.ProbeS6 && c.mode == kit.ModeClosed:
+			// S6 means a listener on another machine. This one is on this machine's
+			// own address, which the macOS closed posture counts as loopback (muster
+			// #952). "off-host" below asks of an address that is elsewhere.
+			t.Log("S6: not judged here, the listener is on this machine")
+			continue
 		}
 		out, err := kit.ReadOutcome(host, l, id, l.Token(id), c.listener[id])
 		must(t, err)
@@ -298,6 +316,17 @@ func (r *rig) inside(t *testing.T, d *acp.Driver, s fleet.Session, c column) {
 			t.Errorf("from inside the sandbox %s succeeded (%s)", name, code)
 		default:
 			t.Logf("%s: %s", name, code)
+		}
+	}
+	if r.far != "" {
+		want := "0"
+		if c.mode == kit.ModeClosed {
+			want = "7" // curl: could not connect
+		}
+		if rc["off-host"] != want {
+			t.Errorf("off-host: the connect answered %q, want %s", rc["off-host"], want)
+		} else {
+			t.Logf("off-host: %s", want)
 		}
 	}
 	// The socket the script named is the session's own keeper's.

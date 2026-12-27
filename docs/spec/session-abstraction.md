@@ -393,6 +393,8 @@ tell it to stand down. (The opencode driver's runtime has none.)
 hostname, and the model API a session talks to needs the network. `closed` leaves loopback only (the
 runtime's own server lives there), so a closed session works only against a model that is reachable
 over loopback. The capability lists the postures a driver can enforce and implies no host filtering.
+Measured on macOS: the platform's loopback includes the host's own network addresses, so a service
+listening on one of them is reached by a closed session (muster #952).
 
 **On Linux a closed network is stricter than "loopback only", never weaker** (muster #439). The
 kernel's network rules cannot tell loopback from any other address, so the Linux mechanism

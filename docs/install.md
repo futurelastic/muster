@@ -1225,7 +1225,8 @@ in.
 - **Linux** (6.12 or newer): `network` `open` only. The agent calls its own server over loopback,
   which a closed network on Linux refuses, so a rule that requires `closed` refuses every create on
   these runtimes; `muster doctor` says so.
-- **macOS**: `open` and `closed` (loopback only).
+- **macOS**: `open` and `closed` (loopback only; this machine's own network addresses count as
+  loopback there, muster #952).
 - There is no `packageCache`.
 
 `sandbox` is in the runtime's row of `GET /v1/runtimes` once the agent answered its version from inside
