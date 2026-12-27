@@ -120,7 +120,7 @@ driven. Set it, or move to a principal table.
 Check the `humanRelay` setting of the config file; `proof-only` needs a trusted
 key list (`muster human-proof list`).
 
-### humanProof.&lt;n&gt;
+### `humanProof.<n>`
 
 A trusted key list cannot be read or holds no usable key. Fix the file, or stop
 trusting it: `muster human-proof untrust <absolute path>`, then restart.
@@ -139,24 +139,24 @@ in the config file (or `FLEET_PEERS`), then run `muster doctor` again.
 This machine has nothing to present to its peers. Add a principal for it, or use
 a signing key: `muster key init`, and set `"auth": "key"` on each peer.
 
-### peer.&lt;machine&gt;.url
+### `peer.<machine>.url`
 
 A peer's address is not an `http` or `https` URL with a host. Correct it in the
 config file.
 
-### peer.&lt;machine&gt;.credential
+### `peer.<machine>.credential`
 
 This machine has nothing to present to that peer. Give the peer entry a token, or
 `"auth": "key"` with `muster key init` here and `muster principal add --public-key`
 there.
 
-### peer.&lt;machine&gt;.reachable
+### `peer.<machine>.reachable`
 
 No answer from the peer, or it refused the credential. A silence is the address
 or the network: check the peer's `muster service status` and that it listens on
 an address this machine can reach. A 401 is the credential.
 
-### peer.&lt;machine&gt;.grants
+### `peer.<machine>.grants`
 
 The peer does not give this machine a grant it needs. Grant it on the peer with
 `muster principal grant <name> <grant>`, then run `muster doctor` there too.
@@ -243,12 +243,12 @@ service. If the register file is missing, put it back from a backup.
 No Agent Client Protocol runtime is configured, or this system has none. Add an
 `acp` entry to the config file (`muster guide setup`).
 
-### runtime.acp.&lt;id&gt;
+### `runtime.acp.<id>`
 
 The agent program is missing, or is a version the profile was not measured on.
 Point `binary` at a supported version, then restart.
 
-### runtime.acp.&lt;id&gt;.guard
+### `runtime.acp.<id>.guard`
 
 The guard is missing, writable by others or not a plugin file. Fix `guard` in the
 config file, then restart.

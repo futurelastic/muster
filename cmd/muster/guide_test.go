@@ -166,6 +166,8 @@ func TestGuideAndHelpHoldNoRepositoryFileOrAddress(t *testing.T) {
 		"a repository document":    regexp.MustCompile(`\.md\b|\bADR\b|§|README`),
 		"an e-mail address":        regexp.MustCompile(`[A-Za-z0-9._-]+@[A-Za-z0-9-]+\.[a-z]{2,}`),
 		"a token or key":           regexp.MustCompile(`[A-Za-z0-9_-]{32,}|ed25519:[A-Za-z0-9+/]{20,}`),
+		// The guide is read in a terminal as often as rendered.
+		"an HTML entity": regexp.MustCompile(`&[a-z]+;|&#\d+;`),
 	}
 	ip := regexp.MustCompile(`\b\d{1,3}(\.\d{1,3}){3}\b`)
 	texts := []string{usageTop()}
@@ -336,18 +338,25 @@ func rowIDPatterns(t *testing.T) []string {
 	return ids
 }
 
+// repairHeadings is the entry names of the repair topic, as a reader sees them.
+// Backticks keep a name with <…> in it from being read as an HTML tag.
+func repairHeadings(md string) map[string]bool {
+	headings := map[string]bool{}
+	for _, line := range strings.Split(md, "\n") {
+		if h, ok := strings.CutPrefix(line, "### "); ok {
+			headings[strings.Trim(h, "`")] = false
+		}
+	}
+	return headings
+}
+
 // Every doctor row has its repair entry, and every entry has its row.
 func TestEveryDoctorRowHasARepairEntry(t *testing.T) {
 	md, ok := guideText("repair")
 	if !ok {
 		t.Fatal("no repair topic")
 	}
-	headings := map[string]bool{}
-	for _, line := range strings.Split(md, "\n") {
-		if h, ok := strings.CutPrefix(line, "### "); ok {
-			headings[strings.NewReplacer("&lt;", "<", "&gt;", ">").Replace(h)] = false
-		}
-	}
+	headings := repairHeadings(md)
 	ids := rowIDPatterns(t)
 	if len(ids) < 40 {
 		t.Fatalf("only %d row ids read; the scan is broken", len(ids))
@@ -390,7 +399,7 @@ func TestDoctorFailingRowNamesItsRepairEntry(t *testing.T) {
 		if (r.Status == statusFail) != (r.Repair != "") {
 			t.Errorf("row %s is %s with repair %q", r.ID, r.Status, r.Repair)
 		}
-		if r.Repair != "" && !strings.Contains(md, "\n### "+strings.NewReplacer("<", "&lt;", ">", "&gt;").Replace(r.Repair)+"\n") {
+		if _, ok := repairHeadings(md)[r.Repair]; r.Repair != "" && !ok {
 			t.Errorf("row %s names the entry %q, which the guide does not have", r.ID, r.Repair)
 		}
 	}
