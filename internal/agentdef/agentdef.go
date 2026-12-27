@@ -1,8 +1,8 @@
 // Package agentdef is what the drivers share when they translate a portable agent
 // definition (fleet.AgentSpec, muster #509) into their runtime's own form: reading
-// the knowledge index a definition names, and the note that tells the agent where
-// its memory is. The translation itself — a plugin directory, a session
-// configuration entry — is each driver's own.
+// the knowledge index a definition names, the note that tells the agent where its
+// memory is, and the text of its commands. The translation itself — a plugin
+// directory, a session configuration entry — is each driver's own.
 //
 // It lives in its own package, not in a driver, for the reason internal/sessionenv
 // does: more than one driver reads the index, and "how it is read, and when a read
@@ -75,6 +75,21 @@ func Note(k fleet.AgentKnowledge, index []byte) string {
 	b.Write(index)
 	if len(index) > 0 && index[len(index)-1] != '\n' {
 		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
+// CommandsNote is the text a definition's commands become, for a runtime that gets
+// them as instructions: a caller runs one by sending `/<name>` as ordinary input.
+func CommandsNote(commands []fleet.AgentCommand) string {
+	var b strings.Builder
+	b.WriteString("# Commands\n\nWhen a message starts with /<name>, follow that command's instruction below. " +
+		"The rest of the message is its argument.\n")
+	for _, c := range commands {
+		b.WriteString("\n## /" + c.Name + "\n\n" + c.Prompt)
+		if !strings.HasSuffix(c.Prompt, "\n") {
+			b.WriteByte('\n')
+		}
 	}
 	return b.String()
 }
