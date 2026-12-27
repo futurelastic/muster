@@ -436,6 +436,9 @@ Two rules that will save you an incident:
   `unsent-input` (the composer holds text nobody submitted — do NOT send more;
   `since` is its age). Empty means the service could not tell, which is "go
   look", not any particular cause.
+- **`idle` does not mean the session is done.** It may be waiting for work it
+  started: check `state.openTasks` on the single-session read, and wait for the
+  kinds you care about. An absent field is "not known", not "none".
 - **`idle` does not mean the last turn succeeded.** Check `state.lastTurn`: a
   session whose turn died on a transient error looks exactly like one that
   finished — same empty composer, same settled status line. If `lastTurn.outcome`

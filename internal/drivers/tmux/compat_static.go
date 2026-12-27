@@ -264,6 +264,17 @@ var compatStaticMarkers = map[string][]string{
 	// against. The record is written by a live turn, which a check never has, so
 	// this is wording only.
 	"F-USAGE": {"input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "issidechain"},
+	// openTaskRow and mcpMovedPattern (#963): the result fields that say work
+	// went to the background, the two halves of the moved MCP call's sentence,
+	// the tag of a completion notice, the words that mark an agent's notice as
+	// interim and the row a /clear leaves. A candidate that rewords one of these
+	// makes a session read as waiting for nothing. The record is written by live
+	// turns, so this is wording only.
+	"F-OPENTASKS": {
+		"backgroundtaskid", "async_launched", "resumedagentid", "is still running after ",
+		"moved to the background as task ", "<task-notification>",
+		"stopped with background work of its own still running", "derived-from",
+	},
 	// isDialogOverflowNotice (#544): the reason the runtime prints after the
 	// count on the row a hook-flagged write dialog paints between its options
 	// and its footer. Measured present as a literal in the runtime binary the
@@ -386,7 +397,7 @@ func (h *compatHarness) addStatic(s *compat.Suite) {
 			return nil
 		},
 	})
-	for _, id := range []string{"F-LIMIT", "F-APIERR", "H-RC", "H-RCREC", "F-FEEDBACK", "F-USAGE", "F-DIALOG", "F-SIGNIN", "F-ACCOUNT"} {
+	for _, id := range []string{"F-LIMIT", "F-APIERR", "H-RC", "H-RCREC", "F-FEEDBACK", "F-USAGE", "F-DIALOG", "F-SIGNIN", "F-ACCOUNT", "F-OPENTASKS"} {
 		id := id
 		s.Checks = append(s.Checks, compat.Check{
 			ID: id, Probes: []string{probe},

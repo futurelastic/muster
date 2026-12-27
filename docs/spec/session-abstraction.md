@@ -637,8 +637,16 @@ SessionState {
   usage?         : Usage           // what the session has spent, as its RUNTIME reports it (#285): summed over every request; absent = not yet known, never zero
   scratch?       : ScratchUsage    // how much the session's scratch directory holds (#419, #431); absent = no such directory, or not measured yet — never zero
   memory?        : ResidentMemory  // the resident memory the session's runtime processes hold (#535); Linux only; absent = no process of the session's own to measure, or not measured yet — never zero
+  openTasks?     : OpenTask[]      // background work the session started and has not heard back from (#963); on the single-session read only; `[]` = none, absent = not known; never changes `status`
   messagingTool? : MessagingTool   // whether the session was started with the service's messaging tool (#639); absent = the driver does not say, never "it has none"
   messageLimit?  : MessageLimitState // the open occurrence of the per-session message bound (#750); absent = no occurrence is open, never "nothing has arrived"
+}
+
+OpenTask {
+  id    : string                     // the runtime's own id for the task
+  kind  : "mcp" | "shell" | "agent"  // open on read: a client must keep a kind it does not know
+  tool  : string                     // the tool that started it, as the runtime names it
+  since : Timestamp                  // when the runtime recorded it as started in, or moved to, the background
 }
 
 MessageLimitState {
@@ -990,6 +998,19 @@ Stall {
 > gone when the close returns, and what was in it is deleted afterwards. It is not a
 > material change: it moves with every file written, so a feed that fired on it would
 > storm. A poller reads it off the state.
+
+> **`openTasks` is the background work a session has started and not heard back
+> from (muster issue #963).** A session reads `idle` while its runtime still owes
+> it a result: the turn that started the work has ended. A task enters the list
+> when the runtime records it as started in, or moved to, the background, and
+> leaves when its completion notice is recorded or it is stopped. It is read from
+> the conversation record, so it survives a service restart, and it names the work
+> without carrying it: no arguments, results or message text. `[]` says none;
+> absent says not known, and a driver answers absent rather than a list it cannot
+> stand behind. `status` keeps its meaning. `kind` and `tool` are there because
+> not all work ends: a client decides which kinds it waits for. It is carried by
+> the single-session read alone — not by a listing and not by an event, so it is
+> not a material change.
 
 > **`memory` is the resident memory the session's runtime processes hold (muster
 > issue #535).** The driver already measures it to enforce
@@ -3040,6 +3061,7 @@ DriverCapabilities {
   observesStall   : boolean   // judges a `working` session stalled (`stalled`, §2.3, muster #391) and answers a send to one `stalled` (§2.4); absent stalled is answerable only against this: true = "not judged stalled" (not "healthy"), false = this driver never looks
   reportsUsage    : boolean   // can read `usage` (§2.3, muster #285) from its runtime; absent usage is answerable only against this: true = "not yet known", false = the sums never arrive (a `usage` block may still carry `context`, #891)
   reportsContext  : boolean   // can read `usage.context` (§2.3, muster #313), the size of the context the newest request carried, from its runtime; separate from `reportsUsage` because a runtime can report summed spend without per-request figures; absent context is answerable only against this: true = "not yet known", false = never
+  reportsOpenTasks: boolean   // can tell `openTasks` (§2.3, muster #963), the background work a session has not heard back from; absent openTasks is answerable only against this: true = "not known at this read", false = never
   reportsMemory   : boolean   // can read `memory` (§2.3, muster #535), the resident memory of the session's runtime processes, where the platform lets it be measured (Linux); absent memory is answerable only against this: true = no process of the session's own to measure (parked, dead, shared mode) or not measured yet, false = never (a non-Linux host, or a driver that does not measure)
   reportsAgent    : boolean   // can read `agent` (§2.1/§2.12, muster #301) for any live session it lists, not only one it created; absent agent is answerable only against this: true = the runtime was started without one, false = never reported (and an `agent` list filter matches nothing)
   reportsModelFacts: boolean  // reads, for each model in the runtime's own list, the input modalities it takes (`RuntimeModels.input`, muster #665) and the largest input it takes in tokens (`RuntimeModels.context`); absent input/context is answerable only against this: true = the runtime named none for that model (never "takes no image"/"unbounded"), false = the driver never reads the two facts, so their absence says nothing

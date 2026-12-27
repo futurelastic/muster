@@ -446,6 +446,13 @@ func (s *conversationStore) remembered(key conversationKey, pid int) (*fleet.Con
 	return memo.ref, memo.process.startedAt, true
 }
 
+// held is the answer remembered for a session, or nil.
+func (s *conversationStore) held(key conversationKey) *fleet.ConversationRef {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.memo[key].ref
+}
+
 // noteStart records the start time of the process a held answer belongs to,
 // measured by a caller that found the live process naming that same
 // conversation (muster #688). An answer derived before the runtime had written

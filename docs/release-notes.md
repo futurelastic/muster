@@ -7,6 +7,12 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **A session read lists the background work it is still waiting for** (muster #963, terminal runtime).
+  `GET /v1/machines/{machine}/sessions/{id}` carries `state.openTasks`: `[{id, kind, tool, since}]`, with `kind`
+  `mcp`, `shell` or `agent`. An `idle` session with open tasks stays `idle`. `[]` means none and an absent field
+  means not known; `/v1/runtimes` says `reportsOpenTasks`. It is not in listings or events.
+  **What to do:** a client that takes `idle` for "finished" should also check this list.
+
 - **`muster guide` sets up, repairs and calls the service from the binary alone** (muster #745). `muster guide`
   lists the topics (`setup`, `repair`, `api`) and prints one as Markdown, offline. A failing `muster doctor` row
   names its `repair` entry (`repair` in `--json`). `--help` works after every command and covers that command;

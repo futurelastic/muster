@@ -4787,6 +4787,15 @@ whether it can ever arrive, and is separate from `reportsUsage` (an unreached pe
 reports it `assumed`). No threshold or "full" judgement is made here. A change in
 `tokens`, `model` or `window` fires `session.state` (§4); `at` alone does not.
 
+`state.openTasks` (muster #963) is the background work the session started and
+has not heard back from: `[{id, kind, tool, since}]`, with `kind` one of `mcp`,
+`shell`, `agent` and open on read. It is carried by
+`GET /v1/machines/{machine}/sessions/{id}` alone — no listing and no event —
+and relayed from a peer untouched. **`[]` means none; an absent field means not
+known**, never none: `reportsOpenTasks` in `/v1/runtimes` says whether it can
+ever arrive. It never changes `status`. No arguments, results or message text
+are in it. See session-abstraction.md §2.3.
+
 `state.prompt.kind` — when present — names what is being asked
 (`resume-chooser`, `folder-trust`, `external-imports`, `settings-trust`,
 `tool-permission`, `feedback-review`, `sign-in-required`, `account-changed`). `bypass-permissions` is deliberately absent from what CLASSIFICATION can produce:
@@ -5560,11 +5569,12 @@ before the close, or the row keeps its session and says why:
   text and no held send (`working`, `unsent-input`, `prompt`, `input-pending`,
   `state-unread`). The close quotes the listed `startedAt`.
 
-**What these checks cannot see.** Work the agent left running in the
-background under an idle screen is not visible in the session's state, and is
-**lost with the close**. So is what a person is typing into an attached terminal
-between the last read and the close: the mark holds back calls to this service,
-not a keyboard. Leave such a session out with `exclude`.
+**What these checks do not look at.** Work the agent left running in the
+background under an idle screen is **lost with the close**: the run does not read
+`state.openTasks` (muster #963), so read it yourself first. So is what a person
+is typing into an attached terminal between the last read and the close: the mark
+holds back calls to this service, not a keyboard. Leave such a session out with
+`exclude`.
 
 Under `"at-idle"` a session the listing shows busy is not read on its own, and a
 pass in which nothing changes writes nothing.
