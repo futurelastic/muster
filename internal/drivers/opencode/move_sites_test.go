@@ -165,8 +165,10 @@ func servePid(t *testing.T, dir string) int {
 	deadline := time.Now().Add(20 * time.Second)
 	for time.Now().Before(deadline) {
 		raw, err := os.ReadFile(path)
-		if err == nil {
-			pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+		// The stand-in's write creates the file empty and then fills it, so an
+		// empty one is not written yet (muster #949).
+		if text := strings.TrimSpace(string(raw)); err == nil && text != "" {
+			pid, err := strconv.Atoi(text)
 			if err != nil {
 				t.Fatalf("reading %s: %v", path, err)
 			}
@@ -176,6 +178,27 @@ func servePid(t *testing.T, dir string) int {
 	}
 	t.Fatalf("the stand-in never wrote its pid in %s", dir)
 	return 0
+}
+
+// muster #949: a pid file read between its creation and its first write is
+// empty, and servePid waits for the pid rather than failing on it.
+func TestServePidWaitsForThePidNotOnlyTheFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, ".fake-serving-pid")
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	written := make(chan error, 1)
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		written <- os.WriteFile(path, []byte("4321"), 0o600)
+	}()
+	if got := servePid(t, dir); got != 4321 {
+		t.Errorf("servePid = %d, want 4321", got)
+	}
+	if err := <-written; err != nil {
+		t.Fatal(err)
+	}
 }
 
 // plantMarker writes an empty marker file in dir, so the stand-in sees it.
