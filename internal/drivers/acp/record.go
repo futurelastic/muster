@@ -77,8 +77,9 @@ type mark struct {
 	from, to uint64
 	// key is the message's or the call's id, as the agent gave it.
 	key string
-	// begin is, for a call's result, the frame of the mark it was announced with,
-	// 0 when there was none. over is set when it never had a result.
+	// begin is, for a call's result and for a call's entry made again, the frame
+	// of the mark the call was first made an entry with, 0 when there was none.
+	// over is set when it never had a result.
 	begin uint64
 	over  overKind
 	// why and cause are, for a turn that ended badly, the service's own words.
@@ -212,7 +213,9 @@ func (v *view) show(c *openCall) {
 	v.mark(mark{kind: markCall, at: c.At, from: c.From, to: v.Seq, key: c.ID})
 }
 
-// asked shows the call a request for permission is about, if it was waiting.
+// asked takes a request for permission into the call it is about, which says of
+// the call what no notice may have said yet: a call that was waiting is shown,
+// and one that is an entry already is made one again, up to the request.
 func (v *view) asked(params json.RawMessage) {
 	var p struct {
 		SessionID string `json:"sessionId"`
@@ -225,9 +228,16 @@ func (v *view) asked(params json.RawMessage) {
 	}
 	id := entryID(p.ToolCall.ID)
 	for i := range v.OpenCalls {
-		if c := &v.OpenCalls[i]; c.ID == id && c.Shown == 0 {
+		c := &v.OpenCalls[i]
+		if c.ID != id {
+			continue
+		}
+		c.Last = v.Seq // and so a result that is made with no further notice holds it
+		if c.Shown == 0 {
 			v.written()
 			v.show(c)
+		} else {
+			v.mark(mark{kind: markCall, at: c.At, from: c.From, to: v.Seq, key: c.ID, begin: c.Shown})
 		}
 	}
 }
@@ -380,9 +390,13 @@ type building struct {
 	text  strings.Builder
 	parts int
 	id    string
-	// name, kind, input, result and status are of a tool call.
+	// name, kind, input, result and status are of a tool call. input is what the
+	// newest notice that says one said, and every that of all notices and
+	// requests joined, which is what a question about the call shows.
 	name, kindOfTool, result, status string
-	input                            json.RawMessage
+	input, every                     json.RawMessage
+	// asked: a permission was asked for the call, in the entry's frames.
+	asked bool
 }
 
 // add appends a piece to the text, and stops once there is more than a page shows.
@@ -402,6 +416,8 @@ type line struct {
 		// parse here as it did in the view, whatever else it holds.
 		Prompt json.RawMessage `json:"prompt"`
 		Update updateOf        `json:"update"`
+		// ToolCall is read of a request for permission only.
+		ToolCall json.RawMessage `json:"toolCall"`
 	} `json:"params"`
 }
 
@@ -495,8 +511,20 @@ func (b *building) heard(seq uint64, kind, sessionID string, l *line) {
 		b.text.WriteString(strings.Join(texts, "\n\n"))
 		return
 	}
+	if kind != frameOut || l.Params.SessionID != sessionID {
+		return
+	}
+	if l.Method == requestPermission && (b.kind == markCall || b.kind == markResult) {
+		var c toolCall
+		_ = json.Unmarshal(l.Params.ToolCall, &c) // as the question reads it (requested)
+		if entryID(c.ID) == b.key {
+			b.asked = true
+			b.given(c.Input)
+		}
+		return
+	}
 	u := l.Params.Update
-	if kind != frameOut || l.Method != "session/update" || l.Params.SessionID != sessionID {
+	if l.Method != "session/update" {
 		return
 	}
 	switch b.kind {
@@ -521,8 +549,8 @@ func (b *building) heard(seq uint64, kind, sessionID string, l *line) {
 		if b.kindOfTool == "" {
 			b.kindOfTool = u.ToolKind
 		}
-		if raw := bytes.TrimSpace(u.RawInput); len(raw) > 0 && string(raw) != "null" && string(raw) != "{}" {
-			b.input = slices.Clone(u.RawInput)
+		if said := b.given(u.RawInput); said != nil {
+			b.input = said
 		}
 		if out, ok := u.output(); ok {
 			b.result = out
@@ -531,6 +559,40 @@ func (b *building) heard(seq uint64, kind, sessionID string, l *line) {
 			b.status = u.Status
 		}
 	}
+}
+
+// given takes what a notice, or a request for permission, says of a call's
+// input, and returns it. An input of nothing says nothing, and is nil.
+func (b *building) given(input json.RawMessage) json.RawMessage {
+	switch string(bytes.TrimSpace(input)) {
+	case "", "null", "{}":
+		return nil
+	}
+	b.every = joinedInput(b.every, input)
+	return slices.Clone(input)
+}
+
+// joinedInput is old with what newer says over it. An agent repeats only some of
+// an input's fields, so they are joined as the question's are (callText.with).
+// Where newer says every field again it is kept as the agent wrote it, and it
+// takes old's place where the two cannot be joined: one is no object, or both
+// together are too long.
+func joinedInput(old, newer json.RawMessage) json.RawMessage {
+	var was, is map[string]json.RawMessage
+	if len(old) > 0 && json.Unmarshal(old, &was) == nil && json.Unmarshal(newer, &is) == nil && was != nil && is != nil {
+		said := len(is)
+		for name, value := range was {
+			if _, again := is[name]; !again {
+				is[name] = value
+			}
+		}
+		if len(is) > said {
+			if raw := encode(is); len(raw) > 0 && len(raw) <= fieldsMax {
+				return raw
+			}
+		}
+	}
+	return slices.Clone(newer)
 }
 
 const (
@@ -564,7 +626,11 @@ func (b *building) done() entry {
 			}
 			name = name[:end]
 		}
-		tool := &fleet.RecordTool{ID: b.key, Name: name, Input: b.input, Status: fleet.RecordToolRunning}
+		input := b.input
+		if b.asked {
+			input = b.every
+		}
+		tool := &fleet.RecordTool{ID: b.key, Name: name, Input: input, Status: fleet.RecordToolRunning}
 		if b.kind == markResult {
 			tool.Result, tool.Status = b.result, fleet.RecordToolError
 			switch {

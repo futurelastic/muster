@@ -249,6 +249,37 @@ func TestHopBareGetOfAnEndedIdIsDead(t *testing.T) {
 	}
 }
 
+// A bare id one runtime holds live and the other only remembers as ended is held
+// by both, so the read is the peer's ambiguity, naming the two — not the live row
+// picked for the caller. Naming the live one answers its row (muster #912).
+func TestHopBareGetOfAnIdOneRuntimeHoldsAndTheOtherRemembersIsAmbiguous(t *testing.T) {
+	alpha := &holder{Driver: stub.Driver{DeadlineMs: 500}, rt: "alpha", knows: "live"}
+	beta := &holder{Driver: stub.Driver{DeadlineMs: 500}, rt: "beta", knows: "ended"}
+	entry := hopRig(t, alpha, beta)
+
+	status, body := hopCall(t, entry, http.MethodGet, "/v1/machines/owner/sessions/s1", "")
+	if status != http.StatusBadRequest {
+		t.Fatalf("a bare id held live and remembered as ended = %d %s, want 400", status, body)
+	}
+	for _, want := range []string{"?runtime=", "alpha", "beta"} {
+		if !strings.Contains(string(body), want) {
+			t.Errorf("the refusal %s does not mention %q", body, want)
+		}
+	}
+
+	status, body = hopCall(t, entry, http.MethodGet, "/v1/machines/owner/sessions/s1?runtime=alpha", "")
+	if status != http.StatusOK {
+		t.Fatalf("?runtime=alpha: status %d: %s", status, body)
+	}
+	var got fleet.Session
+	if err := json.Unmarshal(body, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Runtime != alpha.rt || got.Cwd != "/work/alpha" || got.State.Status != fleet.StatusIdle {
+		t.Fatalf("?runtime=alpha answered %+v, want alpha's live row", got)
+	}
+}
+
 // A runtime that does not hold the id is not silently replaced by one that
 // does: the peer's own answer reaches the caller.
 func TestHopGetSessionUnderARuntimeThePeerLacksIsRefusedByThePeer(t *testing.T) {

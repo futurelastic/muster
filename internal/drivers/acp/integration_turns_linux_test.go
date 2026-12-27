@@ -403,6 +403,10 @@ func TestRealAgent_PermissionRequests(t *testing.T) {
 	p = ask("RUN echo D > restarted.txt", "restarted.txt", `"cwd"`)
 	pending := all(t, d, s)
 	t.Logf("the record with the request open:\n%s", strings.Join(pending, "\n"))
+	// The running call holds what the request says of it (muster #954).
+	if call := pending[len(pending)-1]; !strings.Contains(call, "restarted.txt") || !strings.Contains(call, `"cwd"`) {
+		t.Errorf("the call that waits reads %s", call)
+	}
 	must(t, d.Shutdown())
 	d = open(t, cfg)
 	after := asked(t, d, s, "restarted.txt", `"cwd"`)
