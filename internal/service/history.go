@@ -227,6 +227,10 @@ type historyStore struct {
 	// memory only: it spans one request (a close) or one listing (an absence or
 	// an exit), and the tombstone that takes it is what persists.
 	pending map[labelKey]pendingFinal
+	// reserved holds the names creates and moving renames have claimed, and
+	// claimCalls numbers those calls (muster #926). In memory only.
+	reserved   map[string]nameReservation
+	claimCalls uint64
 	// scanned counts the tombstones withdrawLocked has examined. It exists so a
 	// test can measure what the index removes; nothing reads it in production.
 	scanned   int64
@@ -272,6 +276,7 @@ func newHistoryStore(self fleet.MachineId) *historyStore {
 		seen:      map[labelKey]*seenRecord{},
 		launches:  map[labelKey]*launchRecord{},
 		ended:     map[labelKey][]*endedRecord{},
+		reserved:  map[string]nameReservation{},
 		retention: DefaultClosedRetention,
 		now:       time.Now,
 	}
