@@ -533,14 +533,18 @@ func (v *view) state() fleet.SessionState {
 	case v.Turn != "":
 		return fleet.ObservedState(fleet.StatusWorking, "a turn has started and has not ended", since())
 	}
-	evidence := "the thread is loaded, its guard is proved, and no turn runs"
-	if v.Torn {
-		evidence += ". A part of the session's journal is gone: a sub-agent's request that waits for an answer may have been lost with it. " +
-			"This is said until a turn starts or an interrupt is answered"
-	}
-	st := fleet.ObservedState(fleet.StatusIdle, evidence, since())
+	st := fleet.ObservedState(fleet.StatusIdle, "the thread is loaded, its guard is proved, and no turn runs"+v.mayHaveLost(), since())
 	st.LastTurn = v.Last.report()
 	return st
+}
+
+// mayHaveLost ends the evidence of every state with no turn after a gap, "" where there was none.
+func (v *view) mayHaveLost() string {
+	if !v.Torn {
+		return ""
+	}
+	return ". A part of the session's journal is gone: a sub-agent's request that waits for an answer may have been lost with it. " +
+		"This is said until a turn starts or an interrupt is answered"
 }
 
 // report is how the turn ended, for a client: nil when it completed.

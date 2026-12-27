@@ -996,7 +996,8 @@ file edits, which the server makes itself, and it does nothing on macOS.
 - **A limit of one model that refused a session** reads `reset_due` when its time has passed, with no event of its own.
 - **A request that was open when a part of the journal was dropped is not shown again.** The server does
   not repeat it, and the state says that a request may have been lost. While a turn of the session runs it reads
-  `working`, and an interrupt ends the turn. With none it reads `idle`, and the request can be a sub-agent's.
+  `working`, and an interrupt ends the turn. With none it reads `idle`, or `quota_blocked` after a refusal
+  by a usage limit, and the request can be a sub-agent's.
   The state says so until a turn starts or an interrupt is answered (ruled on #937), also after a restart of the
   service. Neither is known to end a sub-agent's request (#907).
 - **A lost message is written again on the word of the journal**: its steer was answered, its turn ended, and its

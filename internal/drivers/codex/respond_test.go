@@ -406,12 +406,23 @@ func TestRestart_ARequestLostInAGap(t *testing.T) {
 // A sub-agent's request can wait while no turn of the session runs. When it is lost, the
 // state says so until a turn starts or an interrupt is answered, also over a restart.
 func TestRestart_ASubAgentsRequestLostInAGap(t *testing.T) {
-	for name, end := range map[string]func(a *aTurn){
-		"a turn":       func(a *aTurn) { a.sent("hold on", fleet.OutcomeSubmitted); a.finish() },
-		"an interrupt": func(a *aTurn) { a.interrupt() },
+	turn := func(a *aTurn) { a.sent("hold on", fleet.OutcomeSubmitted); a.finish() }
+	interrupt := func(a *aTurn) { a.interrupt() }
+	for name, tc := range map[string]struct {
+		status fleet.Status
+		end    func(a *aTurn)
+	}{
+		"a turn":                           {fleet.StatusIdle, turn},
+		"an interrupt":                     {fleet.StatusIdle, interrupt},
+		"refused by a limit, a turn":       {fleet.StatusQuotaBlocked, turn}, // which nothing answers, so the refusal stays
+		"refused by a limit, an interrupt": {fleet.StatusQuotaBlocked, interrupt},
 	} {
 		t.Run(name, func(t *testing.T) {
 			a := turnRig(t)
+			if tc.status == fleet.StatusQuotaBlocked {
+				a.sent("plan use 1; limit codex 5h=100; refused", fleet.OutcomeSubmitted)
+				a.reads(tc.status)
+			}
 			a.sent("both touch", fleet.OutcomeSubmitted)
 			a.asks("touch sub")
 			eventually(t, "both ask", func() bool { return strings.Count(a.journal(), "requestApproval") == 2 })
@@ -421,7 +432,7 @@ func TestRestart_ASubAgentsRequestLostInAGap(t *testing.T) {
 			a.trim()
 			says := func(want bool) {
 				t.Helper()
-				a.reads(fleet.StatusIdle)
+				a.reads(tc.status)
 				if st := a.now(); strings.Contains(st.Evidence, "sub-agent's request that waits for an answer may have been lost") != want {
 					t.Errorf("the state says %q", st.Evidence)
 				}
@@ -431,7 +442,7 @@ func TestRestart_ASubAgentsRequestLostInAGap(t *testing.T) {
 			a.down()
 			a.up()
 			says(true)
-			end(a)
+			tc.end(a)
 			says(false)
 			saved := a.d.find(a.s.ID)
 			eventually(t, "it is written down", func() bool { r := saved.record(); return r.View != nil && !r.View.Torn })

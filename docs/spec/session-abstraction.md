@@ -3627,8 +3627,8 @@ open, and then the nonce does too. `cancel` needs no nonce; it refuses, and ends
 change was asked about. Several requests are shown one at a
 time, the oldest first, also a sub-agent's, and one stays open over a restart of the service. It ends with
 its server: a session that comes back asks nothing until its agent does. One that was lost with a part of the
-session's journal is not shown again; the state's `evidence` then says that this may have happened, on `working` and
-on `idle`, until a turn starts or an interrupt is answered. A send
+session's journal is not shown again; the state's `evidence` then says that this may have happened, on `working`,
+on `idle` and on `quota_blocked`, until a turn starts or an interrupt is answered. A send
 meanwhile is `deferred`, and an interrupt withdraws what the turn asked. Whatever would allow more than the
 one call shown is refused at once by the driver, and so is a question of the agent to its user.
 
