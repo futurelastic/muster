@@ -1566,6 +1566,16 @@ type ReservedEnvPrefixReporter interface {
 	ReservedEnvPrefixes() []string
 }
 
+// QuotaReporter is an OPTIONAL capability: a driver that knows which credentials
+// refuse work now says so from memory (muster #905). A machine.quota event names
+// every blocked credential of the machine, so the service adds to one runtime's
+// event what the others answer here. It is asked while such an event waits to be
+// sent: it must not block, and must have a change before it announces it.
+type QuotaReporter interface {
+	// QuotaBlocks lists every credential's block as it stands.
+	QuotaBlocks() []fleet.QuotaBlock
+}
+
 // QuotaResumer is an OPTIONAL capability: a driver that remembers which sessions
 // a usage limit cut off, and can keep the durable mark that stops any of them
 // being resumed twice (muster #623). The service runs the resume; the driver
@@ -1576,8 +1586,7 @@ type QuotaResumer interface {
 	// that no later send or answer has ended, oldest refusal first, then id.
 	// From memory: it reads no screen and no record.
 	CutOffs() []CutOff
-	// QuotaBlocks lists every credential's block as it stands.
-	QuotaBlocks() []fleet.QuotaBlock
+	QuotaReporter
 	// ClaimResume marks one refusal of one session's conversation as spent on a
 	// resume, so the mark holds for a later process of that conversation too. It
 	// returns only once that mark is on disk. It fails, leaving nothing

@@ -284,8 +284,8 @@ func TestUsage_AFailureDoesNotEraseTheNextGoodReading(t *testing.T) {
 
 func TestWindowName(t *testing.T) {
 	for secs, want := range map[int64]string{18000: "5h", 604800: "weekly", 86400: "1d", 7200: "2h", 90: "90s", 2592000: "30d"} {
-		if got := windowName(secs); got != want {
-			t.Errorf("windowName(%d) = %q, want %q", secs, got, want)
+		if got := WindowName(secs); got != want {
+			t.Errorf("WindowName(%d) = %q, want %q", secs, got, want)
 		}
 	}
 }

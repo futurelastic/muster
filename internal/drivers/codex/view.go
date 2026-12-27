@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -60,6 +61,23 @@ type view struct {
 	// Model and Effort are what the server last said the thread runs with.
 	Model  string `json:"model,omitempty"`
 	Effort string `json:"effort,omitempty"`
+
+	// Spent is what the session spent, Refused the refusal by a usage limit that no answer
+	// has followed, and Said the last notice of each limit (usage.go). They are of the
+	// session and not of a keeper run.
+	Spent   *ledger                `json:"spent,omitempty"`
+	Refused *limitRefusal          `json:"refused,omitempty"`
+	Said    map[string]limitNotice `json:"said,omitempty"`
+
+	// fresh: Spent has not looked at this frame before. learnt is what it said of the account.
+	fresh  bool
+	learnt learned
+	// Of the turn that runs: the newest limits notice, whether it can be a refusal's own,
+	// whether one named the plan's limit; and what the newest count was.
+	notice    *limitNotice
+	noticeOwn bool
+	planSaid  bool
+	pair      pairing
 
 	// sent are the messages this driver wrote whose fate is still of interest. The view
 	// is saved only when none is, so they are never on disk but in the journal.
@@ -143,27 +161,31 @@ type taken struct {
 
 // startRun begins a keeper run. Another run than the one the view is of starts it
 // again from nothing: its numbers name other records. How the last turn ended is kept,
-// for a journal whose oldest part is gone.
+// for a journal whose oldest part is gone, and so is what the session spent.
 func (v *view) startRun(run string) {
 	if v.Run != run {
-		*v = view{Run: run, Thread: v.Thread, Last: v.Last}
+		*v = view{Run: run, Thread: v.Thread, Last: v.Last, Spent: v.Spent, Refused: v.Refused, Said: v.Said}
 	}
 }
 
-// apply takes one frame.
-func (v *view) apply(f keeper.Frame, body []byte) {
+// apply takes one frame, and returns what it says of the session's account.
+func (v *view) apply(f keeper.Frame, body []byte) learned {
 	if f.K == frameDrop {
 		if f.Through > v.Seq {
 			v.Seq = f.Through
 			v.gap()
 		}
-		return
+		return learned{}
 	}
 	if f.S == 0 || f.S <= v.Seq {
-		return
+		return learned{}
 	}
 	v.Seq = f.S
 	at, _ := time.Parse(time.RFC3339Nano, f.T)
+	if v.Spent == nil {
+		v.Spent = &ledger{}
+	}
+	v.fresh, v.learnt = v.Spent.counts(f.S, at), learned{at: at}
 	switch f.K {
 	case frameIn:
 		v.wrote(body)
@@ -177,6 +199,7 @@ func (v *view) apply(f keeper.Frame, body []byte) {
 		v.serverGone(at)
 		v.Exited, v.Probe, v.Tool, v.Model, v.Effort = false, "", "", "", ""
 	}
+	return v.learnt
 }
 
 // serverGone: the server has ended, and with it the turn that ran.
@@ -184,7 +207,10 @@ func (v *view) serverGone(at time.Time) {
 	v.unsureAll() // first: a turn that ends with its server says nothing of its messages
 	if v.Turn != "" {
 		v.end(turnEnd{ID: v.Turn, Outcome: "interrupted"}, at)
+		v.spentTurn(true, "", at)
 	}
+	v.beginTurn()
+	v.learnt.ask = false // nobody is there to be asked
 	v.endAllAsks(askTurnOver)
 	v.ProbeCall, v.Exited, v.Blind, v.Torn = 0, true, false, false
 }
@@ -298,6 +324,7 @@ func (v *view) answer(req int64, m taken, at time.Time) {
 	}
 	i := slices.IndexFunc(v.sent, func(s *sent) bool { return s.req == req && !s.answered })
 	if i < 0 {
+		v.limitsRead(m.Result)
 		return
 	}
 	s := v.sent[i]
@@ -355,6 +382,7 @@ func (v *view) told(method string, params json.RawMessage, at time.Time) {
 			Effort string `json:"effort"`
 		} `json:"threadSettings"`
 	}
+	v.money(method, params, at)
 	switch method {
 	case "turn/started", "turn/completed", "item/started", "item/completed", "serverRequest/resolved",
 		"mcpServer/startupStatus/updated", "thread/settings/updated":
@@ -384,6 +412,9 @@ func (v *view) told(method string, params json.RawMessage, at time.Time) {
 		v.announced(newPatch(p.ThreadID, p.TurnID, p.Item.ID, p.Item.Changes), method == "item/completed")
 	}
 	if p.ThreadID != v.Thread {
+		if method == "turn/completed" && p.Turn.Error != nil {
+			v.spentTurn(false, failureCause(p.Turn.Error.Info), at)
+		}
 		return
 	}
 	switch method {
@@ -404,6 +435,7 @@ func (v *view) told(method string, params json.RawMessage, at time.Time) {
 			e.Cause = failureCause(p.Turn.Error.Info)
 		}
 		v.end(e, at)
+		v.spentTurn(true, e.Cause, at)
 	case "item/started", "item/completed":
 		switch {
 		case p.Item.Type == "userMessage" && p.Item.ClientID != "":
@@ -426,6 +458,7 @@ func (v *view) told(method string, params json.RawMessage, at time.Time) {
 func (v *view) begin(turn string, at time.Time) {
 	v.Blind = false
 	if v.Turn != turn {
+		v.beginTurn()
 		v.overBut(turn)
 		v.Turn, v.Since = turn, at
 	}
@@ -472,6 +505,8 @@ func (v *view) atRest() *view {
 		kept := *a
 		c.Asks = append(c.Asks, &kept)
 	}
+	c.Spent, c.Said = v.Spent.clone(), maps.Clone(v.Said)
+	c.fresh, c.learnt = false, learned{}
 	return &c
 }
 
@@ -532,7 +567,7 @@ var turnFailures = map[string]struct {
 	again  bool
 }{
 	causeUnauthorized:                {reason: "the provider refused the session's sign-in"},
-	"usageLimitExceeded":             {reason: "the account's usage limit is reached"},
+	causeUsageLimit:                  {reason: "the account's usage limit is reached"},
 	"sessionBudgetExceeded":          {reason: "the session's budget is used up"},
 	"rateLimitExceeded":              {reason: "the provider limited the rate of requests", again: true},
 	"contextWindowExceeded":          {reason: "the conversation no longer fits the model"},

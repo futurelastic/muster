@@ -88,6 +88,9 @@ type ender struct {
 	key    string
 	server *keeper.AgentInfo
 	label  string // the session's, on macOS
+	// stopped, nil for nothing, is called when its keeper has ended and its folder is still
+	// there. It can be called again by a later try.
+	stopped func()
 	// until is when it gives up; zero while the server was not killed for it.
 	until time.Time
 }

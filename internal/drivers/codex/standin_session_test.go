@@ -140,7 +140,11 @@ const (
 	lateItemFile = "late-item"
 	// patchFile holds the changes of a notice that the open file change is another one now.
 	// Release 0.180.0 sends it only before the item (source), so this order is made up.
-	patchFile = "patch"
+	patchFile  = "patch"
+	planFile   = "plan"        // what account/rateLimits/read answers (planAnswer)
+	limitReads = "limits.read" // the parameters of each of those
+	// lastUseFile has it say, when its input closes, the count of so many requests.
+	lastUseFile = "last-use"
 	// busyFile: while it is there, the running turn takes no message, as in a compaction.
 	busyFile = "busy"
 )
@@ -154,6 +158,11 @@ const (
 	sayFail  = "fail"  // the turn fails with the word that follows
 	sayAsk   = "ask"   // it sends the request that follows and ends once it is answered
 	sayCall  = "call"  // it calls a tool of the messaging server
+	// sayPlan has it say what its requests cost, in steps with "; " between them: "use 3"
+	// is the third request of the thread and "again 3" its count once more, "sub 1" the
+	// same of a sub-agent, and "limit codex 5h=40 weekly=10" what is used of a limit.
+	// "wait" holds the turn until it is told to end. "refused" ends it at a usage limit.
+	sayPlan = "plan"
 	// These ask for an approval where the thread's policy has them ask, each only once
 	// deafFile is gone. What is refused is not done, and the turn goes on to its end.
 	sayTry  = "try"  // it runs a command
@@ -409,6 +418,9 @@ func (s *standInThreads) run(t *standInTurn, first standInMessage) {
 		s.ask(s.id, t.id, `"method":%q,"params":{"threadId":%q,"turnId":%q,"itemId":"x"}`, rest, s.id, t.id)
 		end("completed", "null")
 		return
+	case sayPlan:
+		s.plan(t, rest, end)
+		return
 	case sayTry:
 		if s.try(s.id, t.id, rest) == "cancel" {
 			end("interrupted", "null")
@@ -481,6 +493,30 @@ func (s *standInThreads) run(t *standInTurn, first standInMessage) {
 			end("completed", "null")
 		}
 	}
+}
+
+func (s *standInThreads) plan(t *standInTurn, steps string, end func(status, failure string)) {
+	for _, step := range strings.Split(steps, "; ") {
+		word, rest, _ := strings.Cut(step, " ")
+		n, _ := strconv.ParseInt(rest, 10, 64)
+		switch word {
+		case "use", "again":
+			s.out("%s", spentNotice(s.id, t.id, in100(n), in100(1)))
+		case "sub":
+			s.out("%s", spentNotice(otherThread, "sub", in100(n), in100(1)))
+		case "limit":
+			id, windows := planLimitOf(rest)
+			s.out("%s", limitsNotice(id, windows...))
+		case "wait":
+			for os.Remove(finishFile) != nil {
+				time.Sleep(time.Millisecond)
+			}
+		case "refused":
+			end("failed", `{"message":"You have hit your usage limit. Try again at 4:05 PM.","codexErrorInfo":"usageLimitExceeded","additionalDetails":null}`)
+			return
+		}
+	}
+	end("completed", "null")
 }
 
 // command starts one that outlives its turn.

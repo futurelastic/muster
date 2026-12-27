@@ -3,10 +3,11 @@
 Status: **accepted, partly built** (muster #901, the design record of epic #899). The seats,
 their register and the sign-in of §1 are built (#911), and so are creating and closing a
 session (#902): taking a seat and giving it back, the start gate of §2 on a create, and the
-sandbox and environment of §8. So are turns (#903): the state of §4 but for `quota_blocked`, §5, the
+sandbox and environment of §8. So are turns (#903): the state of §4, §5, the
 messaging tool and the models of §3, and a restart of the service while the server lives (§7). So is
 starting a session again whose server has ended (#929): the resume of §7 through the gate of §2, the move
-to another seat of §1, and the switch of a model and an effort. So are approval requests (§6, #904).
+to another seat of §1, and the switch of a model and an effort. So are approval requests (§6, #904), and
+usage, plan limits and `quota_blocked` (§9, #905). The record and `turns` of §7 are to be built (#931).
 All of it runs on Linux and macOS (#906).
 Every other statement about what the driver does is a decision to be built.
 Statements under *What was measured* are things the agent did.
@@ -489,8 +490,9 @@ instructions, which are not a person's words, and sent again on every resume). I
 | Interface | Answer |
 |---|---|
 | `RecordHolder`, `DeliveryLinker`, `PromptOutcomeReporter`, `EnvironmentReporter` (names only), `ReservedEnvReporter`, `RuntimeRefusalReporter`, `FinalUsageReporter` | served |
+| `QuotaReporter` | served: the accounts that refuse work now (§9). It was part of `QuotaResumer` before #905 |
 | `ModelsReporter` | served, from `model/list` |
-| `TurnReader`, `RecordReader` | served, from the journal (§7) |
+| `TurnReader`, `RecordReader` | served, from the journal (§7); to be built (#931) |
 | `Reviver`, `RecreationReporter` | served, as the opencode driver |
 | `Switcher` | served; the value goes with the next turn (below) |
 | `CredentialReporter` | served: one row per account, with its plan windows (§9) |
@@ -558,7 +560,7 @@ session that cannot have the tool starts without it, and `messagingTool` says wh
 | `starting` | from taking the seat until the gate has passed |
 | `working` | a turn has started and not completed, and nothing is waiting for an answer |
 | `waiting_input` | an approval request is unanswered |
-| `quota_blocked` | the last turn failed with a usage-limit error and no later turn was served |
+| `quota_blocked` | a usage limit refused the last request of the session, and none was answered since (§9). A message the guard blocks changes nothing |
 | `idle` | the thread is loaded and no turn runs; also a parked session |
 | `dead` | the server is gone and cannot be resumed |
 | `unknown` | after a restart before the journal is read, waiting to be revived, a failed gate on resume, or a server that does not answer within the deadline |
@@ -736,7 +738,10 @@ not, on Linux: that the keeper be the reaper of what its agent starts (§ 2a, AD
 - **Recorded form:** `thread/start` and `thread/resume` hold the tool servers' environment and
   headers, so the driver gives the keeper a copy with names only. **Masks:** those values,
   the session's own credential, and the account's address and ids, which `account/read`
-  returns and no log may hold.
+  returns and no log may hold. One id is the provider's name for the account, which that answer and the one
+  with the plan's figures carry. So it is kept in the register with the seat, and the server's keeper masks it
+  from the start. A seat signed in before #905 has none there: its next session learns it from an answer, which
+  is in that session's journal once, and it is masked from the next line on.
 - Closing the server's input ends it with status 0. A tool's command runs in a process group
   of its own, so stopping the server's group does not reach it. On Linux the keeper ends it as
   the reaper of the tree. macOS has no such reaper; there the driver ends what carries the
@@ -843,16 +848,36 @@ not named is in § 5.
 
 ## 9. Usage and plan limits
 
-- `usage` sums come from `total` and the context size from `last`, both on
-  `thread/tokenUsage/updated`; the window as Codex gives it. Sub-agents are threads of their
-  own: the session's sums are the sum over its threads. Cost is not given and not guessed.
+- `usage` comes from `thread/tokenUsage/updated`: a running `total` for each thread, and `last` for its newest
+  request, which gives the context size; the window as Codex gives it. Sub-agents are threads of their own.
+  **The session's sum is what the totals grew by, not the totals added up:** in one of Codex's history modes a
+  sub-agent begins with its parent's count, so of the first count of another thread only `last` is taken. A
+  total that is lower than before has begun again and takes nothing away. Cost is not given and not guessed.
+- What a turn added, sub-agents included, is `lastTurn` when it ends. The sums are saved with the view and go on
+  over another server and a gap in the journal. A frame that is read again is known by its number and its time.
+- **A close keeps the figure.** The rest of the journal is read once the server has ended, before the folder
+  goes, so a request that ended with it counts. The figure is on `session.closed` and in the closed record, also
+  when a start of the service finishes the close.
 - **Plan limits belong to the account, not to the seat.** `account/rateLimits/updated` comes
-  with turns, and `account/rateLimits/read` fills in after a start. The newest figure from any
-  session of the account is the account's. A notice with empty windows means "not said" and
-  never clears a figure. With no session running, the last figure stays with its time.
-- A usage-limit error makes the session `quota_blocked`, with the reset time of the window
-  that is used up. The account reads `limited`, and its other sessions carry the block as an
-  annotation (#622). **No session is moved to another account.**
+  with turns. The newest figure from any session of the account is the account's, window by window. A notice with
+  empty windows means "not said" and never clears a figure, and one that repeats what the session said before is
+  no reading: Codex sends its stored figures again. With no session running, the last figure stays with its time.
+- **`account/rateLimits/read` is asked** after a start, after a turn in which no notice named the plan's own limit,
+  and after a refusal without a notice of its own; at most once in 2 minutes for each account. Its answer is all the
+  limits there are, so one that is missing there is dropped. It is not asked for an account whose provider id is
+  not known, because the answer could not be masked; the account's row then says so.
+- The figures are in `limits.json` in the driver's folder, by the account's opaque id. A file that
+  cannot be read is no figure yet and stops nothing.
+- **A usage-limit error makes the session `quota_blocked`**, with the reset time of the limit that refused it: of
+  its windows that are used up the latest, and no time where one of them has none. Codex has one word for three
+  errors and only one of them brings a notice of its own. So a refusal is the account's unless its own notice names
+  another limit that is used up. That one holds up only the session.
+- **The account's block** makes it read `limited`, and its other sessions carry it as an annotation (#622). It
+  begins with a refusal and ends when any session of the account is answered after it; the reset time never ends
+  it, and 2 minutes after that it reads `reset_due` (as #490). It is told on `machine.quota`, kept over a restart,
+  and an old refusal that is read again does not bring it back. **No session is moved to another account.**
+- `machine.quota` names every blocked credential of the machine, and a driver knows its own runtime's only. So
+  the service adds those of the other runtimes, and asks and publishes in one step.
 
 ## 10. Proof
 
@@ -965,6 +990,10 @@ file edits, which the server makes itself, and it does nothing on macOS.
   and not in its sandbox, so nothing here ends it.
 - **An interrupt ends the commands of the session's own thread.** What it does to a sub-agent that works, and to
   that one's commands, is not known (#907).
+- **A session that is open over the update to #905** has no count of what it spent before. Its sums begin with the
+  total Codex names next, and if the first request after the update is refused, the reset time is missing once.
+- **The name of the account's workspace**, which `account/read` can carry, is not masked in the journal.
+- **A limit of one model that refused a session** reads `reset_due` when its time has passed, with no event of its own.
 - **A request that was open when a part of the journal was dropped is not shown again.** The server does
   not repeat it, and the state says that a request may have been lost. While a turn of the session runs it reads
   `working`, and an interrupt ends the turn. With none it reads `idle`, and the request can be a sub-agent's.
@@ -987,7 +1016,8 @@ file edits, which the server makes itself, and it does nothing on macOS.
 | #903 turns | the two-step interrupt; delivery by client id; the second send of a lost steer; a running turn over a restart of the service; the messaging tool; the check of a model and an effort |
 | #929 starting again | the resume of a session whose server has ended, through the whole gate; revive; the move to another seat, after a lost sign-in or a killed keeper; the switch of a model or an effort. Both systems |
 | #904 approval requests | built: the three requests of §6. A question to the user is **not** shown |
-| #905 record, usage, limits | refusals taken from `hook/completed`; figures per account; seat counts on the account list |
+| #905 usage and limits | built: §9, the state `quota_blocked`, and the provider's id of an account in the masks |
+| #931 record and turns | what the record is made of (§7); refusals taken from `hook/completed` |
 | #906 sandbox | built: the macOS rules and the label of § 2a, and the probe on both systems. `closed` is refused, so its "Done when" can ask only for an open network |
 | #907 proof | §10 |
 
@@ -1049,7 +1079,12 @@ next turn, resuming after a limit, images in the record, a plan mode, questions 
   hook. They were offered and not tried.
 - An approval request for a tool-server call, and one from a sub-agent: read in the source.
 - What the agent does after its question to the user is answered with an error.
-- That a sub-agent's usage is not already in its parent's sum.
 - What a machine-wide Codex configuration, which the system folders may hold, adds to a
   session.
-- `account/rateLimits/read` and the limits notice when several windows are used up at once.
+- What #905 built, with the real server and a paid plan (#907). The notices, their order and the three errors were
+  read in the release's source, and the stand-in server sends them in that form. Open are:
+  - that a sub-agent's count is not in its parent's, and that it begins with a copy only in the one history mode;
+  - that a refused request repeats its thread's total and then sends the notice of the limit that refused it;
+  - what `account/rateLimits/read` answers for a paid plan, and what it says when several windows are used up;
+  - that `account/read` names the provider's id under `workspaceRouting` for every kind of plan;
+  - that the count of the last request comes before the server ends when its input is closed.

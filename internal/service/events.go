@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -1190,8 +1191,46 @@ func (s *Service) drainStream(ctx context.Context, stream driver.EventStream, rt
 		if ev.Kind == fleet.EventSessionClosed && (ev.Machine == "" || ev.Machine == s.self) {
 			s.requestSweep()
 		}
+		if ev.Kind == fleet.EventMachineQuota && (ev.Machine == "" || ev.Machine == s.self) && rt != "" {
+			s.publishQuota(rt, ev)
+			continue
+		}
 		s.events.publish(ev)
 	}
+}
+
+// publishQuota publishes a local runtime's machine.quota with every blocked
+// credential of the machine in it, which is what `quotas` promises (muster #905).
+// A driver knows its own runtime's only, so the others are asked for theirs. A
+// peer's event is relayed as received: its own service has completed it.
+//
+// Asking and publishing are one step. An event completed first and published last
+// would otherwise be the last word on the feed, and could name a block that ended
+// in between: the runtime it ended on has announced that already.
+func (s *Service) publishQuota(rt fleet.RuntimeId, ev fleet.Event) {
+	p, ok := ev.Payload.(fleet.MachineQuotaPayload)
+	if !ok {
+		s.events.publish(ev)
+		return
+	}
+	s.mu.RLock()
+	var others []driver.QuotaReporter
+	for id, d := range s.local {
+		if q, ok := d.(driver.QuotaReporter); ok && id != rt {
+			others = append(others, q)
+		}
+	}
+	s.mu.RUnlock()
+	s.quotaFeed.Lock()
+	defer s.quotaFeed.Unlock()
+	all := append([]fleet.QuotaBlock{}, p.Quotas...)
+	for _, q := range others {
+		all = append(all, q.QuotaBlocks()...)
+	}
+	slices.SortStableFunc(all, func(a, b fleet.QuotaBlock) int { return strings.Compare(a.Credential, b.Credential) })
+	p.Quotas = all
+	ev.Payload = p
+	s.events.publish(ev)
 }
 
 // announceFeedGap says that this machine's changes are no longer being

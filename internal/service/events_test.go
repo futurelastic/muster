@@ -5,7 +5,9 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -383,4 +385,134 @@ func (d *sessionDriver) List(ctx context.Context, req fleet.Request, f driver.Li
 	}
 	return fleet.NewCollection([]fleet.Session{s},
 		[]fleet.SourceStatus{{Machine: "testbox", Status: fleet.SourceOK, ObservedAt: time.Now()}})
+}
+
+// quotaDriver is a runtime with blocks of its own and a stream of its events.
+type quotaDriver struct {
+	stub.Driver
+	mu     sync.Mutex
+	blocks []fleet.QuotaBlock
+	fan    driver.Fanout
+	// asked, when set, runs each time the service asks for the blocks.
+	asked func()
+}
+
+func (d *quotaDriver) Subscribe(_ context.Context, _ fleet.Request, f driver.SubscribeFilter) (driver.EventStream, error) {
+	return d.fan.Subscribe(f), nil
+}
+
+func (d *quotaDriver) QuotaBlocks() []fleet.QuotaBlock {
+	d.mu.Lock()
+	out, asked := slices.Clone(d.blocks), d.asked
+	d.mu.Unlock()
+	if asked != nil {
+		asked()
+	}
+	return out
+}
+
+// set changes the one block the runtime can have, and then says so, with its own list.
+func (d *quotaDriver) set(credential string, blocked bool) {
+	p := fleet.MachineQuotaPayload{Machine: "testbox", Credential: credential, Blocked: blocked, Quotas: []fleet.QuotaBlock{}}
+	if blocked {
+		q := fleet.QuotaBlock{Credential: credential}
+		p.Quota, p.Quotas = &q, []fleet.QuotaBlock{q}
+	}
+	d.mu.Lock()
+	d.blocks = p.Quotas
+	d.mu.Unlock()
+	d.fan.PublishAll(fleet.Event{Machine: "testbox", Kind: fleet.EventMachineQuota, Payload: p})
+}
+
+// Every machine.quota names every blocked credential of the machine, whichever runtime
+// it came from, so a client that believes the last one is never wrong (muster #905).
+func TestEvents_QuotasOfEveryRuntime(t *testing.T) {
+	one, two := &quotaDriver{}, &quotaDriver{}
+	s := New("testbox")
+	for rt, d := range map[fleet.RuntimeId]driver.Driver{"one": one, "two": two} {
+		if err := s.RegisterLocalDriver(rt, d); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sub, _, _ := s.events.add(ScopeFleet, driver.SubscribeFilter{}, 0, "")
+	follow := func(rt fleet.RuntimeId, d *quotaDriver) {
+		stream := d.fan.Subscribe(driver.SubscribeFilter{})
+		ctx, stop := context.WithCancel(t.Context())
+		ended := make(chan struct{})
+		go func() {
+			defer close(ended)
+			_ = s.drainStream(ctx, stream, rt, func(fleet.Event) {})
+		}()
+		t.Cleanup(func() { stop(); <-ended })
+	}
+	follow("one", one)
+	follow("two", two)
+	next := func() fleet.MachineQuotaPayload {
+		t.Helper()
+		select {
+		case ev := <-sub.ch:
+			return ev.Payload.(fleet.MachineQuotaPayload)
+		case <-time.After(10 * time.Second):
+			t.Fatal("no event came")
+		}
+		return fleet.MachineQuotaPayload{}
+	}
+	hears := func(what string, want ...string) {
+		t.Helper()
+		got := []string{}
+		p := next()
+		for _, q := range p.Quotas {
+			got = append(got, q.Credential)
+		}
+		if p.Quotas == nil || !slices.Equal(got, want) && len(got)+len(want) > 0 {
+			t.Errorf("%s: the event names %v, want %v", what, got, want)
+		}
+	}
+
+	for name, x := range map[string]struct {
+		first, second *quotaDriver
+	}{"the first is blocked": {one, two}, "the second is blocked": {two, one}} {
+		x.first.set("a", true)
+		hears(name, "a")
+		x.second.set("b", true)
+		hears(name+", and the other begins", "a", "b")
+		x.second.set("b", false)
+		hears(name+", and the other ends", "a")
+		x.first.set("a", false)
+		hears(name + ", and then no more")
+	}
+
+	// The second's block ends while an event of the first is between asking and
+	// publishing. The last event must not name it.
+	two.set("b", true)
+	hears("before", "b")
+	held, goOn := make(chan struct{}), make(chan struct{})
+	two.mu.Lock()
+	two.asked = sync.OnceFunc(func() { close(held); <-goOn })
+	two.mu.Unlock()
+	one.set("a", true)
+	select {
+	case <-held:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the other runtime is not asked for its blocks")
+	}
+	two.set("b", false)
+	// The end is published now, if nothing holds it back.
+	time.Sleep(50 * time.Millisecond)
+	close(goOn)
+	var last fleet.MachineQuotaPayload
+	for range 2 {
+		last = next()
+	}
+	if len(last.Quotas) != 1 || last.Quotas[0].Credential != "a" || last.Credential != "b" || last.Blocked {
+		t.Errorf("the last word is %+v", last)
+	}
+
+	// A peer's own service has completed its event.
+	peer := &quotaDriver{}
+	stream := peer.fan.Subscribe(driver.SubscribeFilter{})
+	go func() { _ = s.drainStream(t.Context(), stream, "", func(fleet.Event) {}) }()
+	peer.fan.PublishAll(fleet.Event{Machine: "peerbox", Kind: fleet.EventMachineQuota,
+		Payload: fleet.MachineQuotaPayload{Machine: "peerbox", Quotas: []fleet.QuotaBlock{}}})
+	hears("a peer's event")
 }
