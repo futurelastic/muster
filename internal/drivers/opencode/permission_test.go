@@ -262,7 +262,8 @@ func TestBypassInASandboxConfiguresOnlyThatSessionsOwnRuntime(t *testing.T) {
 	if err := json.Unmarshal(raw, &cfg); err != nil {
 		t.Fatalf("config is not JSON: %v", err)
 	}
-	for _, tool := range []string{"edit", "bash", "webfetch"} {
+	// doom_loop (muster #966) is the 1.x line's question about a repeated call.
+	for _, tool := range []string{"edit", "bash", "webfetch", "doom_loop"} {
 		if got := string(cfg.Permission[tool]); got != `"allow"` {
 			t.Errorf("permission.%s = %s, want \"allow\"", tool, got)
 		}

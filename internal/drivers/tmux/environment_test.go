@@ -576,6 +576,38 @@ func TestEnvironmentRecordAppearsWhenItsNamesCannotBeListed(t *testing.T) {
 	}
 }
 
+// muster #974: a record whose names could not be listed holds the PATH line
+// alone. It is finished, so the capture takes it, and it must not read as a
+// session that had no variables.
+func TestARecordWhoseNamesCouldNotBeListedIsNotReportedAsKnown(t *testing.T) {
+	sh := shellForTest(t)
+	record := filepath.Join(t.TempDir(), "rec")
+	path := t.TempDir()
+	cmd := exec.Command(sh, "-c", envRecordScript, "muster", record, "", "", "/bin/echo", "ran")
+	cmd.Env = append(os.Environ(), "PATH="+path)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("wrapper failed: %v (%s)", err, out)
+	}
+
+	d := New("testbox")
+	d.beginEnvironment("s", "", record)
+	d.captureEnvironment(record)
+	env, err := d.Environment(context.Background(), testCaller, fleet.SessionRef{ID: "s"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if env.Known || len(env.Names) != 0 {
+		t.Errorf("environment = %+v, want the names reported as unknown", env)
+	}
+	if !strings.Contains(env.Reason, "could not be listed") {
+		t.Errorf("reason = %q, want it to say the names could not be listed", env.Reason)
+	}
+	// What the record did hold is what explains it.
+	if len(env.Path) != 1 || env.Path[0] != path {
+		t.Errorf("path = %q, want the PATH the record held", env.Path)
+	}
+}
+
 // #151: the pane must end up in the requested directory even when the process
 // that starts it has a working directory that no longer exists.
 //

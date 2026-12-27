@@ -141,6 +141,10 @@ const (
 	// refused without human-relay. The value must be one the runtime advertises
 	// under capabilities.switch. Absent means denied, like every other grant, and
 	// neither is in `muster service install`'s default set.
+	//
+	// What they reach is wider than the session named (muster #847): the terminal
+	// runtime's command also saves the value as the user's default for new
+	// sessions (api-http §3.3).
 	GrantModel  Grant = "model"
 	GrantEffort Grant = "effort"
 	// GrantHumanRelay marks a principal as a HUMAN relay (muster round-3

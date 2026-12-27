@@ -428,3 +428,98 @@ func TestIntegration_APreApprovedSessionReadsAnEnvFileWithoutAsking(t *testing.T
 		})
 	}
 }
+
+// muster #966: the 1.x line asks before it runs a tool call the model has made
+// several times over (`doom_loop`), and nobody answers in a pre-approved
+// session. An ordinary 1.x session parking on the same answer is the control:
+// without it, a runtime that stopped asking would make the pre-approved cases
+// pass for nothing. The 2.x line was not seen to ask, so it has no control.
+func TestIntegration_APreApprovedSessionRepeatsACallWithoutAsking(t *testing.T) {
+	v1, v2 := integrationRuntimes(t)
+	const calls = 4
+	for _, line := range []struct {
+		name, bin, pathKey, guard string
+		asks                      bool
+	}{
+		{"1.x", v1, "filePath", guardPlugin, true},
+		{"2.x", v2, "path", guardPlugin2x, false},
+	} {
+		t.Run(line.name, func(t *testing.T) {
+			if line.bin == "" {
+				t.Skip("no binary for this line")
+			}
+			modes := []string{fleet.PermissionModeBypass, permissionModeAuto}
+			if line.asks {
+				modes = append([]string{"default"}, modes...)
+			}
+			for _, mode := range modes {
+				t.Run(mode, func(t *testing.T) {
+					stub, rec := v2RecordingStub(t)
+					stub.repeat = calls
+					d, _ := integrationDriver(t, line.bin,
+						withGuard(t, pluginFile(t, "guard.js", line.guard)), WithDeadline(180_000))
+					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+					defer cancel()
+
+					cwd := t.TempDir()
+					// The marker is on the wire only as the file's content, so
+					// its count is the number of reads that ran.
+					const marker = "REPEATED-READ-CONTENT-41c7"
+					path := filepath.Join(cwd, "same.txt")
+					if err := os.WriteFile(path, []byte(marker+"\n"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					spec := fleet.SessionSpec{
+						Cwd: fleet.AbsolutePath(cwd), Model: "stub/m", Env: v2StubEnv(t, stub, false),
+						Prompt: `TOOL:read {"` + line.pathKey + `":"` + path + `"}`,
+					}
+					if mode != "default" {
+						spec.PermissionMode = mode
+					}
+					if mode == permissionModeAuto {
+						spec.AgentSpec = &fleet.AgentSpec{Name: "guarded", Plugins: []string{"guard"}}
+					}
+					sess, err := d.Create(ctx, testReq, "k-repeat-"+mode, spec)
+					if err != nil {
+						t.Fatalf("Create: %v", err)
+					}
+					defer func() { _, _ = d.Close(context.Background(), testReq, sess.SessionRef) }()
+
+					ran := func() bool {
+						rec.mu.Lock()
+						defer rec.mu.Unlock()
+						for _, b := range rec.bodies {
+							if strings.Count(string(b), marker) >= calls {
+								return true
+							}
+						}
+						return false
+					}
+					deadline := time.Now().Add(90 * time.Second)
+					for {
+						st := stateOf(t, d, sess.ID)
+						if st.Status == fleet.StatusWaitingInput {
+							if mode != "default" {
+								t.Fatalf("a %s session parked: prompt=%+v", mode, st.Prompt)
+							}
+							if st.Prompt == nil || !strings.Contains(st.Prompt.Question, "doom_loop") {
+								t.Fatalf("an ordinary session parked on %+v, want the doom_loop ask", st.Prompt)
+							}
+							return
+						}
+						if ran() {
+							if mode == "default" {
+								t.Fatal("an ordinary session ran every repeated call without asking")
+							}
+							return
+						}
+						if time.Now().After(deadline) {
+							t.Fatalf("the %d reads neither ran nor parked: state=%+v", calls, st)
+						}
+						time.Sleep(200 * time.Millisecond)
+					}
+				})
+			}
+		})
+	}
+}

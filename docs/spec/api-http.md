@@ -2918,6 +2918,12 @@ park on the read. A `deny` for such a file that the project or an agent writes s
 paths outside the working directory a session may read is unchanged (below). An ordinary session
 still asks.
 
+**A repeated call is not asked about** (muster #966). The 1.x runtime asks (`doom_loop`) when one
+model answer holds the same tool call three times over. A `bypass` or `auto` session's own
+configuration allows it, so such a session does not park on it. The runtime has no deny that the
+model reads: one ends the turn as failed. The question covered one answer only; the same call
+repeated answer after answer was never asked about. An ordinary session still asks.
+
 **A path outside the working directory is decided by the boundary, not asked** (muster #298). A
 `bypass` session inside an enforced sandbox is configured so that a tool naming a path the sandbox
 does not open is denied with an error the model can read, and a path the sandbox does open is
@@ -3053,7 +3059,10 @@ will start normally and fail at its first tool call.
 "we never found out" are opposite answers, and a driver must not collapse them.
 A third is said the same way, with its own `reason`: the session's environment was
 withdrawn before its login shell read it, so the agent does not start (muster
-#836, under `env` on the create above).
+#836, under `env` on the create above). A fourth is a record that holds the
+session's `PATH` and whose variable names could not be listed, which happens when
+a startup file leaves a `PATH` without the tools that list them (muster #974):
+`known: false`, its `reason`, and that `path`, which is the cause.
 
 ```
 GET /v1/machines/{machine}/sessions/{id}/turns?since=&limit=&startedAt=&runtime=
@@ -4087,9 +4096,32 @@ POST /v1/machines/{machine}/sessions/{id}/effort?runtime=
 
 **Switch a RUNNING session's model or effort level** (muster #526). Each verb is
 its own grant (`model`, `effort`, §5), denied by default, and **neither is
-`human-relay`**: a holder of only `model` can change the model and nothing else,
-and `input` still refuses every other leading `/` as before. A client reads
+`human-relay`**: a holder of only `model` can type the model command and no
+other, and `input` still refuses every other leading `/` as before. A client reads
 `capabilities.switch` (§3.1) first and hides a picker whose field is absent.
+
+**On the terminal runtime the switch also moves the default** (muster #847,
+measured on CLI 2.1.358). The runtime's own command saves the value in the
+user-level `settings.json` of the configuration folder the session runs on, as
+the default for new sessions, those started outside this service included. An
+account folder's `settings.json` is a link to the default folder's (unless it
+already had its own), and the write goes through it, so a switch under one
+account moves the default of every account that shares it. A session with `isolateConfiguration` writes the file too, though it
+does not read it.
+
+- `/model` saves the value. A session started afterwards that names no `model`,
+  and reads user settings, starts on it. A session already running keeps its own.
+- `/effort` saves `low`, `medium`, `high` and `xhigh`, clears the saved level on
+  `auto`, and keeps `max` and `ultracode` to the session. In the measurement a
+  session started afterwards still began at the runtime's own level, so rely on a
+  saved level neither way.
+
+The runtime takes no typed form that switches one session only (`--session` is
+refused, as a model name and as an effort argument), and this service neither
+drives the runtime's picker nor rewrites its settings. So **a holder of `model`
+or `effort` can change what later sessions start with**: grant them on that
+understanding. A caller whose sessions must not be moved names `model` on each
+create.
 
 The advertised `values` are a **closed allow-list**, unlike `models`, whose
 declared list a create may go beyond: a value outside it is refused `400` before
