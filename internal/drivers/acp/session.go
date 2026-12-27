@@ -54,8 +54,13 @@ type record struct {
 	// Without it the journal is read from its beginning.
 	View *view `json:"view,omitempty"`
 
-	Start  *startRecord          `json:"start,omitempty"`
-	Tool   *toolRecord           `json:"tool,omitempty"`
+	Start *startRecord `json:"start,omitempty"`
+	Tool  *toolRecord  `json:"tool,omitempty"`
+	// Offers is what a switch needs of the settings the session offers, as the
+	// agent answered last. A record without it is an earlier build's.
+	Offers *offeredSettings `json:"offers,omitempty"`
+	// Env is what the newest start gave the agent's process, by name.
+	Env    *envRecord            `json:"env,omitempty"`
 	Prompt *fleet.PromptDelivery `json:"prompt,omitempty"`
 }
 
@@ -66,7 +71,10 @@ type startRecord struct {
 	// Cwd is the working folder, resolved.
 	Cwd    string `json:"cwd"`
 	Marker string `json:"marker"`
+	// Model and Effort are what a start of the agent sets: what the create named,
+	// and from then on what the session was last switched to.
 	Model  string `json:"model"`
+	Effort string `json:"effort,omitempty"`
 	// EnvNames are the caller's variables, by name only.
 	EnvNames []string `json:"envNames"`
 }

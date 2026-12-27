@@ -63,6 +63,12 @@ type script struct {
 	NoResume, NoLoad, NoHTTP bool
 	// Offers is what a new session offers, in place of the stand-in's own.
 	Offers []any
+	// Levels are the effort levels of a model, listed only while it is chosen, as
+	// the measured release does.
+	Levels map[string][]string
+	// SwitchFails answers session/set_config_option of this option with an error,
+	// SwitchMute never answers it. Both are read anew at each request.
+	SwitchFails, SwitchMute string
 }
 
 // The words of a prompt that say what the stand-in does with its turn. "WAIT x"
@@ -200,6 +206,9 @@ type agentStandIn struct {
 	// turn is the prompt in flight, tools the tool servers of the session.
 	turn  *standInTurn
 	tools []string
+	// model and effort are what the session has now. Neither outlives the process:
+	// a resume answers with the default again (measured).
+	model, effort string
 }
 
 type standInTurn struct {
@@ -208,6 +217,30 @@ type standInTurn struct {
 }
 
 var standInModels = []string{"a/one", "a/two"}
+
+// options is what the session offers: the model, and the effort levels where the
+// chosen model has any.
+func (a *agentStandIn) options() []any {
+	out := modelOption(a.model)
+	levels := a.sc.Levels[a.model]
+	if len(levels) == 0 {
+		return out
+	}
+	choices := []any{}
+	for _, l := range levels {
+		choices = append(choices, map[string]any{"value": l, "name": l})
+	}
+	return append(out, map[string]any{"id": "effort", "name": "Effort", "category": "thought_level", "type": "select",
+		"currentValue": a.effort, "options": choices})
+}
+
+// choose sets the model, which starts at its first effort level.
+func (a *agentStandIn) choose(model string) {
+	a.model, a.effort = model, ""
+	if levels := a.sc.Levels[model]; len(levels) > 0 {
+		a.effort = levels[0]
+	}
+}
 
 func modelOption(current string) []any {
 	choices := []any{}
@@ -308,7 +341,8 @@ func (a *agentStandIn) take(m standInMessage) {
 		// A request of its own, which the driver offers nothing for.
 		a.send(map[string]any{"id": 7, "method": "fs/read_text_file",
 			"params": map[string]any{"sessionId": sessionID, "path": "x"}})
-		offers := modelOption(standInModels[0])
+		a.choose(standInModels[0])
+		offers := a.options()
 		if sc.Offers != nil {
 			offers = sc.Offers
 		}
@@ -329,14 +363,27 @@ func (a *agentStandIn) take(m standInMessage) {
 			// Of the conversation replayed, so it says nothing of the context now.
 			a.update(sessionID, map[string]any{"sessionUpdate": "usage_update", "used": 999999, "size": 100000})
 		}
-		a.reply(m.ID, map[string]any{"configOptions": modelOption(standInModels[0])})
+		a.choose(standInModels[0])
+		a.reply(m.ID, map[string]any{"configOptions": a.options()})
 	case "session/set_config_option":
 		value, _ := m.Params["value"].(string)
-		if !slices.Contains(standInModels, value) {
-			a.refuse(m.ID, -32602, "Invalid params: model not found: "+value)
-			return
+		option, _ := m.Params["configId"].(string)
+		var now script
+		raw, _ := os.ReadFile(filepath.Join(a.dir, "script.json"))
+		_ = json.Unmarshal(raw, &now)
+		switch {
+		case now.SwitchMute == option:
+		case now.SwitchFails == option:
+			a.refuse(m.ID, -32603, "Internal error: not now /some/private/path")
+		case option == "model" && slices.Contains(standInModels, value):
+			a.choose(value)
+			a.reply(m.ID, map[string]any{"configOptions": a.options()})
+		case option == "effort" && slices.Contains(sc.Levels[a.model], value):
+			a.effort = value
+			a.reply(m.ID, map[string]any{"configOptions": a.options()})
+		default:
+			a.refuse(m.ID, -32602, "Invalid params: "+option+" not found: "+value)
 		}
-		a.reply(m.ID, map[string]any{"configOptions": modelOption(value)})
 	case "session/prompt":
 		var text string
 		if blocks, ok := m.Params["prompt"].([]any); ok && len(blocks) == 1 {

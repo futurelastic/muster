@@ -11,6 +11,15 @@ every entry sits under the release that actually carries it.
   a new turn read `unknown`, although nothing was taken. It is now refused as one that clears by itself, so the
   service holds it and sends it later. **What to do:** nothing.
 
+- **A running session of an `acp` runtime can be switched to another model** (muster #936, ADR 805 § 1).
+  `POST …/model` and `…/effort` answered `501`; the runtime's row now declares `capabilities.switch`, the models
+  it lists and, where a model has any, their effort levels, which its `models` block now carries too. A
+  `provider/model` id is accepted on these runtimes; the other runtimes take the same values as before. The switch
+  is kept over a restart of the service and of the session's agent. The same runtimes now answer
+  `GET …/environment` (names only) and list `credentials`. **What to do:** grant `model` or `effort` to a client
+  that should switch, as on any runtime. To read a model's levels, the service's scratch session now chooses each
+  model once after a start.
+
 - **The record and the turns of an `acp` session can be read** (muster #895, ADR 805 § 3). `GET …/record` and
   `GET …/turns` answered `501` on these runtimes; their rows now declare `readsTurns`, `readsRecord`, `recordFormat`
   and `reportsConversation`, a session carries `conversation`, and `session.record` says that a record grew. It reads

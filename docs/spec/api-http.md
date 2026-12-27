@@ -412,7 +412,10 @@ takes none; a key **absent** means the read did not carry effort names for that
 model, which a client must treat as **"not known"**, never as "takes none". The
 field is omitted entirely when the source is not `runtime`, or when the read
 carried no effort names at all, so a client that does not know the field reads
-the same row it always did. On 2.x the read does carry them (muster #710): a
+the same row it always did. An Agent Client Protocol runtime (muster #936) reads
+them too: its agent lists a model's levels only while that model is chosen, so
+the scratch session chooses each in turn (the first 256, inside the start's
+bound), and a model it did not reach has no key. On 2.x the read does carry them (muster #710): a
 model's declared variants from `GET /api/config`'s configuration document, and
 the full accepted set from `GET /api/model`, which on a driver-started 2.6.6
 server answers from the model list built into the binary right after readiness
@@ -604,6 +607,9 @@ PlanWindow {
   session itself, so a client may unlink it. A key the operator declared is
   `operator-env` and a client cannot remove it. A linked key whose file went missing or
   unusable reads `degraded`, and its reason says to link it again.
+- An Agent Client Protocol runtime (muster #936) reports `operator-env` rows only: the
+  entries its sessions are given, matched by the names its profile's agent reads. It
+  stores no sign-in and takes no linked key.
 - `source: "grant"` is the subscription sign-in this service stores and renews (muster
   #451), `kind: "subscription"`. Its `state` is the grant's own, with `ok` read as
   `usable`, and its `reason` is the grant's.
@@ -2901,6 +2907,11 @@ holding credentials, and a read that returned them would be a worse defect than
 any it diagnoses. `path` is the one value present, because a search path is not
 a secret and is the drift this endpoint was added for.
 
+A runtime that builds a session's environment and inherits none (`acp`, muster
+#936) answers with what the newest start of the session's agent was given:
+`names`, `path` and `capturedAt`, with `login` and `interactive` false, since no
+shell read it, and no `serviceNames` or `servicePath`.
+
 `serviceNames`/`servicePath` are the same enumeration for the **service's own**
 process, so a reader can see what the session's startup contributed rather than
 only what it ended up with. An empty difference is the interesting case: it
@@ -3889,7 +3900,11 @@ The advertised `values` are a **closed allow-list**, unlike `models`, whose
 declared list a create may go beyond: a value outside it is refused `400` before
 anything is typed into the session. A value must also be a plain token (1 to 128
 ASCII letters, digits and `. _ : [ ] -`, starting with a letter or digit), because
-it is typed into the session as part of a slash command. The set for `model` is
+it is typed into the session as part of a slash command. **A runtime that hands the
+value to its agent as data and types nothing is not held to that rule** (muster
+#936, the `acp` driver): it takes what it lists, up to 128 bytes of printable
+characters with no space, so a `provider/model` id is one. A relaying service
+forwards such a value, and the machine that owns the session judges it. The set for `model` is
 the runtime's declared models; the set for `effort` is whatever the operator
 declared for that machine and is absent when none was. A call to a peer
 additionally needs `relay`, and the peer applies its own grant and its own
@@ -3910,6 +3925,15 @@ event announces it, and a list can lag by up to 5 seconds. A command the runtime
 way (a person said no), or has not answered, changes neither, and nor does a command typed into a
 session that has since been replaced under the same id. Where the record holds no answer the command
 is waited on for as long as that run lives, so the same command later typed by hand is recorded too.
+
+**On an `acp` runtime** (muster #936, ADR 805 § 1) the row declares the switch once the models have
+been read after a start of the service, and the routes answer `501` until then. A switch is one request of the protocol, and the
+agent's answer confirms it: `submitted`. It is not made under a turn (`refused`, clears by itself), and
+`refused` also where the agent refuses it, or where the session's model does not take the effort level
+asked (the advertised levels are those of all its models together). `unknown` is an agent that did not
+answer, or a record that could not be written; switch again. The value is set again at every start of the
+session's agent. A model switch to a model without the level the session was switched to leaves the
+session with no level, and `effort` is no longer reported; the receipt's `reason` says so.
 
 ```
 POST /v1/machines/{machine}/sessions/{id}/revive?runtime=

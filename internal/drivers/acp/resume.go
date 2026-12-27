@@ -249,14 +249,20 @@ func (d *Driver) restart(ctx context.Context, s *session, rec record, env map[st
 	if err := d.proveGuard(ctx, p); err != nil {
 		return stepError(outer, l, err, "its guard was looked for")
 	}
-	if err := chooseModel(ctx, l, rec.ID, got.ConfigOptions, rec.Start.Model, hidden); err != nil {
+	options, err := chooseModel(ctx, l, rec.ID, got.ConfigOptions, rec.Start.Model, hidden)
+	if err != nil {
 		return stepError(outer, l, err, "the model was chosen")
+	}
+	options, err = chooseEffort(ctx, l, rec.ID, options, rec.Start.Effort, hidden)
+	if err != nil {
+		return stepError(outer, l, err, "the effort level was chosen")
 	}
 	s.mu.Lock()
 	seen := s.view.atRest()
 	s.mu.Unlock()
 	if err := d.change(s, false, func(r *record) {
 		r.Server, r.Closes, r.Resume, r.Tool = h.Run.Agent, says.closes, says.resume, &tool.record
+		r.Env, r.Offers = p.env, offeredBy(options)
 		r.Run, r.Cursor, r.View = seen.Run, seen.Seq, seen
 	}); err != nil {
 		return refusal("the session's record could not be written")
