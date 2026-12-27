@@ -514,7 +514,7 @@ func (d *Driver) removeAttemptFiles(a idemAttempt) {
 		_ = os.Remove(a.EnvPath)
 	}
 	if a.RecordPath != "" {
-		_ = os.Remove(a.RecordPath)
+		removeEnvRecord(a.RecordPath)
 	}
 }
 

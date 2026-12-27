@@ -612,6 +612,7 @@ func (d *Driver) startSignInSession(ctx context.Context, att *signInAttempt, env
 		// error, and the sweep of leftover sessions runs once per process
 		// (muster #844). ctx may be what ended, so the kill gets its own.
 		d.killSignInSession(context.Background(), att.name)
+		removeEnvRecord(att.record)
 		if envPath != "" {
 			_ = os.Remove(envPath)
 		}
@@ -665,7 +666,7 @@ func (d *Driver) watchSignIn(att *signInAttempt) {
 	ctx := context.Background()
 	// The wrapper's record goes before the attempt is reported settled, and
 	// only once: nothing done for this attempt afterwards can touch the next.
-	dropRecord := sync.OnceFunc(func() { _ = os.Remove(att.record) })
+	dropRecord := sync.OnceFunc(func() { removeEnvRecord(att.record) })
 	defer dropRecord()
 	for {
 		m := d.signIn()
