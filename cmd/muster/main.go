@@ -464,6 +464,10 @@ func main() {
 	if handled, code := runGrant(args, os.Getenv, os.Stdout, os.Stderr); handled {
 		os.Exit(code)
 	}
+	// guide (muster #745) prints the text built into this binary.
+	if handled, code := runGuide(args, os.Stdout, os.Stderr); handled {
+		os.Exit(code)
+	}
 	if handled, err := runPrincipal(args); handled {
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
@@ -548,7 +552,7 @@ func main() {
 	// to invoke main()'s os.Exit path.
 	token := os.Getenv("FLEET_TOKEN")
 	if requireToken(cfgFile) && token == "" {
-		log.Fatal("muster: FLEET_TOKEN must be set — there is no unauthenticated mode (api-http.md §5)")
+		log.Fatal("muster: FLEET_TOKEN must be set — there is no unauthenticated mode")
 	}
 
 	// Every start-up check that depends only on the file and the environment, in
@@ -1809,17 +1813,20 @@ func runAccountAnswersLoop(d *tmux.Driver, interval time.Duration) {
 func usageTop() string {
 	return strings.Join([]string{
 		"usage: muster serve                    start the service (configured by FLEET_* environment only)",
+		"       muster guide [setup|repair|api]  how to set up, repair and call the service (works offline)",
 		"       muster doctor [--json] ...      read-only installation check (muster doctor --help)",
 		"       muster compat --claude|--opencode|--codex PATH   check a candidate runtime build (muster compat --help)",
 		"       muster service " + strings.Join(svcSubcommands, "|") + "  set up this binary as a per-user service (muster service -h)",
-		"       muster principal add|list|grant|revoke   enrol, list or re-grant clients (muster principal)",
+		"       muster principal add|list|grant|revoke   enrol, list or re-grant clients (muster principal -h)",
 		"       muster human-proof trust|untrust|list    the key lists whose signed human proofs are believed (muster human-proof -h)",
 		"       muster key init|show|rotate     this machine's signing key for peers that authenticate by key (muster key -h)",
 		"       muster machine-list keygen|create|sign|verify|show|push|fetch   the owner-signed machine list (muster machine-list -h)",
 		"       muster grant login|import|status|logout   sign this machine in to a ChatGPT subscription once (muster grant -h)",
 		"       muster --version                print the build",
-		"       muster -h | --help              print this usage",
+		"       muster version                  the same",
+		"       muster help | -h | --help       print this usage",
 		"",
+		"`muster <command> --help` describes one command, with an example.",
 		"The service takes no arguments beyond `serve`. Anything else is refused before any startup work.",
 	}, "\n")
 }
@@ -1835,22 +1842,58 @@ func legacyBare(argv []string) bool {
 // main. A help flag prints usage and exits 0; --version prints the build and
 // exits 0. Anything else — a bare invocation, a typo, an unknown flag, a stray
 // word — is refused with exit 2, because the alternative is starting a full
-// instance nobody asked for (muster #177). Pure, so the gate has a test that
-// does not go through os.Exit.
+// instance nobody asked for (muster #177). A refusal is one line: what is wrong
+// and what to run next (muster #745). Pure, so the gate has a test that does
+// not go through os.Exit.
 func runUsage(args []string, stdout, stderr io.Writer) (handled bool, code int) {
 	if len(args) == 1 && args[0] == "serve" {
 		return false, 0
 	}
-	if len(args) == 0 {
-		fmt.Fprintf(stderr, "muster: no command given — nothing was started\n%s\n", usageTop())
+	refuse := func(format string, a ...any) (bool, int) {
+		fmt.Fprintf(stderr, "muster: "+format+"\n", a...)
 		return true, 2
 	}
+	if len(args) == 0 {
+		return refuse("no command given — nothing was started. Run: muster --help")
+	}
 	switch args[0] {
-	case "-h", "-help", "--help", "help":
+	case "-h", "-help", "--help":
 		fmt.Fprintln(stdout, usageTop())
 		return true, 0
+	case "serve":
+		p, done, err := parseVerb("serve", args[1:], stdout)
+		if done {
+			return true, 0
+		}
+		if err == nil {
+			// Even a bare `--`: only `serve` alone starts.
+			err = badUsage("serve", "it takes no argument, got %q", args[1])
+		}
+		if len(p.pos) > 0 {
+			err = noArgs("serve", p.pos)
+		}
+		return refuse("nothing was started — %s", strings.TrimPrefix(err.Error(), "muster serve: "))
+	case "help":
+		return true, runHelp(args[1:], stdout, stderr)
 	case "--version", "version":
+		p, done, err := parseVerb("version", args[1:], stdout)
+		if done {
+			return true, 0
+		}
+		if err == nil {
+			err = noArgs("version", p.pos)
+		}
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return true, 2
+		}
 		b := fleet.SelfBuild()
+		if p.JSON {
+			if err := writeJSON(stdout, b); err != nil {
+				return refuse("%v", err)
+			}
+			return true, 0
+		}
 		// The release tag leads when the build was stamped with one: it is
 		// the only part of this line a downloader can compare against the
 		// name a release binary was published under (#241).
@@ -1861,8 +1904,56 @@ func runUsage(args []string, stdout, stderr io.Writer) (handled bool, code int) 
 		}
 		return true, 0
 	}
-	fmt.Fprintf(stderr, "muster: unknown argument %q — nothing was started\n%s\n", args[0], usageTop())
-	return true, 2
+	what := "command"
+	if strings.HasPrefix(args[0], "-") {
+		what = "flag"
+	}
+	if near := nearest(args[0], topWords()); near != "" {
+		return refuse("unknown %s %q — nothing was started; did you mean %q? Run: muster --help", what, args[0], "muster "+near)
+	}
+	return refuse("unknown %s %q — nothing was started. Run: muster --help", what, args[0])
+}
+
+// runHelp is `muster help [<command>]`.
+func runHelp(args []string, stdout, stderr io.Writer) int {
+	p, done, err := parseVerb("help", args, stdout)
+	if done {
+		return 0
+	}
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 2
+	}
+	if len(p.pos) > 0 {
+		word := strings.Join(p.pos, " ")
+		if v, ok := findVerb(word); ok {
+			fmt.Fprintln(stdout, verbHelp(v))
+			return 0
+		}
+		if g, ok := findGroup(word); ok {
+			fmt.Fprintln(stdout, groupHelp(g))
+			return 0
+		}
+		fmt.Fprintln(stderr, unknownWord("", word, topWords()))
+		return 2
+	}
+	if !p.JSON {
+		fmt.Fprintln(stdout, usageTop())
+		return 0
+	}
+	type command struct {
+		Command string `json:"command"`
+		Summary string `json:"summary"`
+	}
+	var list []command
+	for _, v := range cliVerbs {
+		list = append(list, command{v.path, v.summary})
+	}
+	if err := writeJSON(stdout, map[string]any{"commands": list}); err != nil {
+		fmt.Fprintln(stderr, err)
+		return 2
+	}
+	return 0
 }
 
 // configureHumanProof wires the signed human proofs (muster #565) and the host's

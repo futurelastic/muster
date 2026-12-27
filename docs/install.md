@@ -396,7 +396,9 @@ supervising principal without the `keys` grant verifies clean and then refuses
 every keypress (#68).
 
 `muster doctor` reports each of these as a row — step 9 below — so the
-order of this page and the order of its output are the same.
+order of this page and the order of its output are the same. A failing row names
+its entry in `muster guide repair`, and `muster guide setup` is the short form of
+this page that the installed binary carries (muster #745).
 
 ## The procedure
 

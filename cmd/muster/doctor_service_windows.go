@@ -56,7 +56,7 @@ func checkServiceTask(getenv func(string) string) (doctorRow, bool) {
 		// shapes, so this is reported as a failure to find, with what it said.
 		row.Status = statusFail
 		row.Summary = fmt.Sprintf("no scheduled task named %q could be read — the service is not set up to start at log-on", name)
-		row.Detail = err.Error() + "; register it as docs/install.md describes, or name it with FLEET_TASK_NAME"
+		row.Detail = err.Error() + "; register it as `muster guide setup` describes under \"Windows\", or name it with FLEET_TASK_NAME"
 		return row, true
 	}
 	info, err := parseTaskXML(raw)

@@ -262,6 +262,7 @@ across the hop) is [`docs/driving-a-machine.md`](docs/driving-a-machine.md).
 |---|---|
 | `muster serve` | Starts the service. Configured by the `FLEET_*` environment and an optional config file |
 | `muster service install \| status \| restore \| uninstall` | A per-user service unit: launchd on macOS, `systemd --user` on Linux |
+| `muster guide [setup \| repair \| api]` | How to set up, repair and call the service, from the binary alone |
 | `muster doctor` | A read-only check of an installation; exits 1 on any failing row |
 | `muster principal add \| list \| grant \| revoke` | Enrol a client and change its grants; a running service picks the change up |
 | `muster human-proof trust \| untrust \| list` | The key lists whose signed proofs that a person asked are believed |
@@ -269,6 +270,8 @@ across the hop) is [`docs/driving-a-machine.md`](docs/driving-a-machine.md).
 | `muster machine-list …` | The owner-signed list of machines, peers and grants |
 | `muster grant login \| import \| status \| logout` | One provider sign-in per machine, for the subprocess runtime |
 | `muster compat --claude PATH \| --opencode PATH \| --codex DIR` | Checks a candidate runtime build in isolation and prints a versioned report |
+
+`muster <command> --help` describes one command, with an example.
 
 ## Who it serves
 
