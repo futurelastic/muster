@@ -2865,6 +2865,13 @@ Rules that follow from how the row behaves on the one runtime measured:
 safety property, and it is why raw keys are a separate endpoint rather than a
 flag here.
 
+**An env file, under `bypass`** (#882). The runtime asks before it reads a file
+named `*.env` or `*.env.*`, one in the working directory included. A `bypass` or
+`auto` session's own configuration allows both, so the read goes through and the
+session does not stop at `waiting_input`. A `deny` for such a file that the
+project or an agent writes still wins. Without `bypass` or `auto` the runtime
+still asks.
+
 **A path outside the working directory, under `bypass`** (#298). The runtime asks
 separately before a tool names a path outside the working directory directly, and
 an unattended session would stop there. Inside a sandbox that ask protects

@@ -7,6 +7,17 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **A session renamed right after its create keeps its environment record** (muster #849, terminal runtime). A
+  record read after the rename was stored under the old name, so the renamed session had none and a new session of
+  the old name could be shown it. It now follows the session, and is dropped when a later session took the name.
+  **What to do:** nothing.
+
+- **A `bypass` or `auto` `opencode` session reads an env file without asking** (muster #882). The runtime asks
+  before it reads a file named `*.env` or `*.env.*`, and such a session stopped at that question with nobody to
+  answer it. Its configuration now allows both. A `deny` the project or an agent writes still wins. **What to do:**
+  if a session must not read such a file, write that `deny`, or keep the file outside what its sandbox opens. A
+  session started by an earlier build keeps the old rules until it is started again.
+
 - **A create on an `acp` runtime takes an `effort`** (muster #956, ADR 805 § 1). It was refused `unsupported`.
   It needs a `model` beside it (`invalid` without one); a level the model does not take is `unsupported` before
   anything starts. The session starts at that level, reports it, and is set to it again whenever its agent is

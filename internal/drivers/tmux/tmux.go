@@ -661,10 +661,11 @@ type Driver struct {
 	// Environment.
 	environments map[string]fleet.SessionEnvironment
 
-	// envRuns names, per staged environment file still to be withdrawn, the
-	// session it was staged for. A later run of the name drops the entry, so
-	// what is learned late about an earlier run is not said of it (muster #771,
-	// #836).
+	// envRuns names, per file of a run still waited on — the staged environment
+	// still to be withdrawn, the record still to be read — the session it belongs
+	// to. A rename moves the entry, and a later run of the name drops it, so what
+	// is learned late about an earlier run is not said of it (muster #771, #836,
+	// #849).
 	envRuns map[string]string
 
 	// futile remembers, per session, that Discard's clear loop already
@@ -6870,7 +6871,8 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 			// shell: it stays until the key is settled. Outside the state
 			// directory nothing would ever find it again, so it goes as usual.
 			if envPath != "" && !d.keepsStagedEnv(envPath) {
-				d.beginEnvironment(name, envPath)
+				// No capture here: the adopting create starts one.
+				d.beginEnvironment(name, envPath, "")
 				go d.withdrawStagedEnv(envPath)
 			}
 			return fleet.Session{}, d.createOutcomeUnknown(
@@ -6929,7 +6931,12 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	// The server may be new; do not let a health read keep reporting "no
 	// server" for the rest of the cache window (muster #336).
 	d.forgetServerContext()
-	d.beginEnvironment(name, envPath)
+	d.beginEnvironment(name, envPath, recordPath)
+	// Started here, not at the end: it is what ends the entry just made for the
+	// record, and a return in between would leave that behind.
+	if recordPath != "" {
+		go d.captureEnvironment(recordPath)
+	}
 	if envPath != "" {
 		// The wrapper unlinks it the moment it has read it. This is the case
 		// where it never does — the shell died or is still starting — and a
@@ -6969,9 +6976,6 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 		return fleet.Session{}, fmt.Errorf("create: recording result: %w", err)
 	}
 
-	if recordPath != "" {
-		go d.captureEnvironment(name, recordPath)
-	}
 	// The step that answers a boot question runs whenever there is something for
 	// it to do: work to deliver once the session is ready, or a consent to spend
 	// on a question standing in front of it. A create carrying ONLY a consent —

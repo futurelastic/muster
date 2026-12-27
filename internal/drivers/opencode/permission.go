@@ -165,17 +165,27 @@ var runtimeOutputSubdirs = []string{"shell", "tool-output"}
 // session is started in names runs under --pure just the same).
 const pureFlag = "--pure"
 
-// bypassPermissions is the posture a bypass session is configured with: the three
-// tool families that ask by default, allowed. It is what writeSessionConfig writes
+// bypassPermissions is the posture a bypass session is configured with: what the
+// runtime asks about by default, allowed. It is what writeSessionConfig writes
 // into the session's own config (below). It is never sent in a create body: on the
 // 2.x line a create sends NO rule list (muster #697, docs/adr/575 section 2, the
 // #575 ruling's option A) — the rules that are in force are the ones the
 // session's own configuration resolves, because an allow in the create body beats
 // an agent's deny and would turn an operator's deny into an allow.
-var bypassPermissions = map[string]string{
+//
+// Three tool families are allowed whole. `read` is not: the runtime already allows
+// a read and asks only for a file named `*.env` or `*.env.*`, one in the working
+// directory included, so only those two patterns are answered (muster #882). The
+// narrow shape is also what survives a project's own `read` rules on the 1.x line:
+// the runtime merges its map with this one, where a plain "allow" would be
+// replaced by it and the ask would return. A deny the project or an agent writes
+// still wins. A path outside the working directory stays `external_directory`'s to
+// decide.
+var bypassPermissions = map[string]any{
 	"edit":     "allow",
 	"bash":     "allow",
 	"webfetch": "allow",
+	"read":     map[string]string{"*.env": "allow", "*.env.*": "allow"},
 }
 
 // bypassArgs are the command-line arguments a 1.x bypass session's server is
