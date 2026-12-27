@@ -494,6 +494,9 @@ type Driver struct {
 	signinOnce sync.Once
 	signin     *signInManager
 
+	// savedMu keeps two removals of saved credential files apart (muster #628).
+	savedMu sync.Mutex
+
 	store   *state.Store
 	idemErr error
 

@@ -7,6 +7,13 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **The terminal runtime can be signed out, and saved token files removed, through the API** (muster #628).
+  `DELETE …/anthropic/subscription` answered `501`; it now runs the runtime's own sign-out, which **revokes the
+  login** at the provider, and takes `confirmRevoke=true` (and `account=<id>` where several accounts are held).
+  `GET` and `DELETE /v1/runtimes/{runtime}/saved-credentials` list and remove token files that belong to no
+  account. All are behind the `credentials` grant. **What to do:** nothing; before you give a client the
+  `credentials` grant, know that it can now revoke a login.
+
 - **A session renamed right after its create keeps its environment record** (muster #849, terminal runtime). A
   record read after the rename was stored under the old name, so the renamed session had none and a new session of
   the old name could be shown it. It now follows the session, and is dropped when a later session took the name.

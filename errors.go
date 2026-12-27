@@ -387,6 +387,20 @@ const ReasonSwitchValueNotOffered = "switch-value-not-offered"
 // session. A client that read capabilities.switch never reaches it.
 const ReasonSwitchUnsupported = "switch-unsupported"
 
+// ReasonConfirmRevokeRequired is the reason on the invalid (400) answer to a
+// sign-out that would revoke a login and was not asked for with confirmRevoke
+// (muster #628). Nothing was run.
+const ReasonConfirmRevokeRequired = "confirm-revoke-required"
+
+// ReasonAccountRequired is the reason on the invalid (400) answer to a revoking
+// sign-out that names no account on a machine holding several (muster #628).
+const ReasonAccountRequired = "account-required"
+
+// ReasonCredentialReferenced is the reason on the conflict (409) answer to
+// removing a saved credential file the machine's sessionEnv still points at,
+// without force (muster #628). Nothing was removed.
+const ReasonCredentialReferenced = "credential-referenced"
+
 // ReasonNoSuchRoute marks the not_found (404) this service answers a request for
 // a path it has no route for, and ReasonMethodNotAllowed the invalid (405) it
 // answers a path it serves, asked with a method it does not (muster #744). Both

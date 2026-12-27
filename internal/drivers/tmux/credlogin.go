@@ -42,9 +42,10 @@ import (
 //
 // # What this file never does
 //
-// It never runs the CLI's `logout`. Signing out is a separate route and a
-// separate change (#628). No argv here, and no string literal in this file,
-// spells that subcommand — a static test in this package enforces both.
+// It never runs the CLI's `logout`. Signing out revokes the login at the
+// provider, so it is a separate route that must be confirmed (credsignout.go,
+// muster #628). No argv here, and no string literal in this file, spells that
+// subcommand — a static test in this package enforces both.
 //
 // The code the sign-in page shows a person is the thing that steers the
 // approval, so it is never put on an argv, never logged, and never kept in the
@@ -123,6 +124,9 @@ type signInManager struct {
 	// attempt is the one live attempt, if any (one at a time; a second POST
 	// returns it).
 	attempt *signInAttempt
+	// signingOut is true while a revoking sign-out runs (muster #628): no
+	// sign-in, add or sign-in proof starts beside it.
+	signingOut bool
 	// current is the id-less GET's cached answer and when it was reached, and
 	// refreshing is true while a shared refresh runs (muster #617 §7: a proof
 	// costs quota, so concurrent reads share one).
@@ -276,6 +280,10 @@ func (d *Driver) StartLogin(provider string) (fleet.CredentialLogin, error) {
 	}
 
 	m.mu.Lock()
+	if m.signingOut {
+		m.mu.Unlock()
+		return fleet.CredentialLogin{}, d.errSigningOut()
+	}
 	if a := m.attempt; a != nil && !a.settled && d.now().Before(a.deadline) {
 		out := a.login
 		m.mu.Unlock()
@@ -430,7 +438,8 @@ func (d *Driver) CurrentLogin(provider string) (fleet.CredentialLogin, error) {
 		m.mu.Unlock()
 		return out, nil
 	}
-	if m.refreshing {
+	if m.refreshing || m.signingOut {
+		// A proof run beside a sign-out could write the sign-in back.
 		m.mu.Unlock()
 		return fleet.CredentialLogin{State: fleet.LoginProving}, nil
 	}
@@ -532,7 +541,12 @@ func accountFromStatus(status signInStatus) *fleet.RuntimeCredentialAccount {
 // it. It reads stdout whatever the exit code: a signed-out run exits 1 with a
 // parseable body, and that is a valid answer, not an error.
 func (d *Driver) readAuthStatus(ctx context.Context, env map[string]string) (signInStatus, int, error) {
-	out, rc, err := d.runInContext(ctx, d.statusArgv(), env, statusTimeout)
+	return d.readAuthStatusFrom(ctx, d.statusArgv(), env)
+}
+
+// readAuthStatusFrom is readAuthStatus through the command argv.
+func (d *Driver) readAuthStatusFrom(ctx context.Context, argv []string, env map[string]string) (signInStatus, int, error) {
+	out, rc, err := d.runInContext(ctx, argv, env, statusTimeout)
 	if err != nil {
 		return signInStatus{}, rc, err
 	}
@@ -1126,10 +1140,13 @@ func (d *Driver) signInDir() string {
 
 // --- validation and small helpers ------------------------------------------
 
+// tokenVars are the variables that hand the runtime a key or a token.
+var tokenVars = []string{"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"}
+
 // shadowingEnv names the first environment variable that would shadow a
 // subscription sign-in, if the environment carries one.
 func shadowingEnv(env map[string]string) (string, bool) {
-	for _, name := range []string{"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"} {
+	for _, name := range tokenVars {
 		if _, ok := env[name]; ok {
 			return name, true
 		}
