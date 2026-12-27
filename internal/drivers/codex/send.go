@@ -85,7 +85,7 @@ func (d *Driver) Send(ctx context.Context, _ fleet.Request, ref fleet.SessionRef
 	if err != nil {
 		return fleet.DeliveryReceipt{}, &driver.StepTimeout{Step: "waiting for an earlier message or interrupt of this session; nothing was written", Err: err}
 	}
-	return d.deliver(ctx, s, block, release)
+	return d.deliver(ctx, s, block, release, opts.Writing)
 }
 
 // hold takes the session's turn at writing. Everything that looks at the thread and then
@@ -101,8 +101,9 @@ func (s *session) hold(ctx context.Context) (release func(), err error) {
 
 // deliver writes a message and waits a moment for its id. The caller holds the session,
 // and release is called once the message is written. A caller that leaves does not stop
-// the write: the driver goes on following it.
-func (d *Driver) deliver(ctx context.Context, s *session, text string, release func()) (fleet.DeliveryReceipt, error) {
+// the write: the driver goes on following it. writing is called just before the
+// write (muster #605), and may be nil.
+func (d *Driver) deliver(ctx context.Context, s *session, text string, release, writing func()) (fleet.DeliveryReceipt, error) {
 	l, err := d.ready(s)
 	if err == nil && !d.enter() {
 		err = d.fail(fleet.ErrorUnreachable, true, "the service is stopping")
@@ -120,7 +121,7 @@ func (d *Driver) deliver(ctx context.Context, s *session, text string, release f
 	go func() {
 		defer d.wg.Done()
 		defer s.interested(id, false)
-		receipt, settled, err := d.put(s, l, id, text)
+		receipt, settled, err := d.put(s, l, id, text, writing)
 		release()
 		if err == nil && !settled {
 			receipt = d.confirm(s, id)
@@ -156,7 +157,7 @@ func (d *Driver) ready(s *session) (*link, error) {
 
 // put writes one message. settled means the receipt is the answer; otherwise the
 // journal has it. The caller holds the session.
-func (d *Driver) put(s *session, l *link, id, text string) (receipt fleet.DeliveryReceipt, settled bool, err error) {
+func (d *Driver) put(s *session, l *link, id, text string, writing func()) (receipt fleet.DeliveryReceipt, settled bool, err error) {
 	if s.waitsForAPerson() {
 		// The server would take it and show it to the model only after the answer, and an
 		// interrupt in between would lose it.
@@ -164,6 +165,9 @@ func (d *Driver) put(s *session, l *link, id, text string) (receipt fleet.Delive
 	}
 	if d.signInLost(s, l) {
 		return receipt, true, d.signInRefusal(d.ref(s))
+	}
+	if writing != nil {
+		writing()
 	}
 	err = d.write(s, l, id, text)
 	var refused *rpcError
@@ -361,6 +365,9 @@ func (d *Driver) rewriteLost(s *session, l *link) {
 		}
 		lost := d.signInLost(s, l)
 		if !lost {
+			if d.unasked != nil {
+				d.unasked(d.ref(s).ID) // muster #605: no caller's send is behind this write
+			}
 			err = d.write(s, l, id, text)
 		}
 		if l.over() || d.ctx.Err() != nil {

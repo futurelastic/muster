@@ -269,7 +269,7 @@ func (l *sendLedger) send(ctx context.Context, req fleet.Request, id, text strin
 	if line := driver.FromLine(opts.From, opts.ReplyNumber); line != "" {
 		posted = line + "\n" + text
 	}
-	link := postLink{delivery: opts.DeliveryID, labelled: posted != text}
+	link := postLink{delivery: opts.DeliveryID, labelled: posted != text, writing: opts.OnWrite}
 	key := sendKey(id, req.Caller, opts.From, text, opts.ReplyTo, opts.PersonID)
 	join := []string{openKey}
 	if opts.PersonLapsed {
@@ -295,6 +295,9 @@ type postLink struct {
 	// opening is set for a create's opening prompt, to report how its post ends
 	// (muster #751). It is not a delivery link's.
 	opening *openingReport
+	// writing is the SendOptions.OnWrite of the call that posts (muster #605).
+	// A call that joins the post never announces.
+	writing func()
 }
 
 // submit joins the entry stored under key, or else the first under join ("" is
@@ -328,18 +331,24 @@ func (l *sendLedger) submit(ctx context.Context, id, text, key string, link post
 			// so the next identical send is a new message.
 			rec := e.result
 			rec.Reason = acceptedEarlierReason
+			rec.NothingWritten = true // muster #605
 			l.removeLocked(e)
 			l.mu.Unlock()
 			return rec, nil
 		case sendUnresolved:
 			rec := e.result
+			rec.NothingWritten = true // muster #605
 			l.mu.Unlock()
 			return rec, nil
 		}
 		// pending: join it.
 		e.waiters++
 		l.mu.Unlock()
-		return l.await(ctx, e)
+		rec, err := l.await(ctx, e)
+		if err == nil {
+			rec.NothingWritten = true // muster #605: the post is another call's
+		}
+		return rec, err
 	}
 	// The post is detached from ctx: the caller giving up must not abort a request
 	// the runtime may already have read. It is bounded by sendPostBound instead.
@@ -458,6 +467,9 @@ func (l *sendLedger) run(e *sendEntry, text string, post postLink) {
 	l.d.postNextTurn(ctx, known, e.id)
 	// muster #738: the message's id is chosen and linked before the post.
 	link := l.d.linkMessage(e.id, post.delivery, text, post.labelled)
+	if post.writing != nil {
+		post.writing() // muster #605
+	}
 	perr := l.d.sendPrompt(withProbe(ctx, e.probe), known.srv, e.id, text, known.specAgent, known.context, known.specEffort, link.Message)
 	switch {
 	case link.ID == "":

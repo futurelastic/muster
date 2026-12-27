@@ -604,7 +604,7 @@ func (d *Driver) create(ctx context.Context, spec fleet.SessionSpec, call string
 // openWith gives the session the prompt of its create, and tells what became of it. The
 // create does not wait for that.
 func (d *Driver) openWith(s *session, prompt string, release func()) {
-	receipt, err := d.deliver(d.ctx, s, prompt, release)
+	receipt, err := d.deliver(d.ctx, s, prompt, release, nil)
 	switch {
 	case err != nil:
 		receipt = refusal("%s", err.Error())

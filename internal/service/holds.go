@@ -739,7 +739,7 @@ func (s *Service) attemptRelease(h holdRecord) bool {
 			}
 		}
 	}
-	d, _, _, resErr := s.resolveSessionDriver(ctx, req, machine, h.Session, h.Runtime, 0)
+	d, runtime, _, resErr := s.resolveSessionDriver(ctx, req, machine, h.Session, h.Runtime, 0)
 	if resErr != nil {
 		// Drivers register after the state is loaded, and a runtime may be
 		// down for a while: neither says the session is gone.
@@ -757,7 +757,15 @@ func (s *Service) attemptRelease(h holdRecord) bool {
 	if !hs.beginAttempt(h.ID) {
 		return true // cancelled while this pass was reading the queue
 	}
+	// muster #605: the text is the held call's, and so is its proof. A reply
+	// names nobody.
+	person := ""
+	if h.ReplyTo == "" {
+		person = h.Audit.provenPerson()
+	}
+	spoken := s.beginSpeaker(runtime, h.Session, h.Audit.ID, person, h.Audit.Issuer)
 	receipt, err := d.Send(callCtx, req, ref, h.Text, driver.SendOptions{
+		OnWrite:          s.onWrite(spoken),
 		Submit:           true,
 		From:             h.From,
 		Person:           h.Person,
@@ -775,6 +783,7 @@ func (s *Service) attemptRelease(h holdRecord) bool {
 		PersonID:     h.repeatPerson(),
 		PersonLapsed: h.personLapsed(),
 	})
+	s.finishSpeaker(spoken, receipt, err)
 	switch {
 	case errors.Is(err, driver.ErrSessionNotReady):
 		hs.endAttempt(h.ID, "")

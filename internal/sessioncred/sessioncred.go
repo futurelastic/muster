@@ -5,8 +5,9 @@
 //
 // A session credential is a bearer token minted for one session, handed to the
 // session's own process through a file named by MUSTER_SESSION_TOKEN_FILE, and
-// limited to listing sessions and sending input. It sits BESIDE the per-agent
-// token and never replaces it (binding ruling of 2026-12-21).
+// limited to the few routes the service's session gate names, listing sessions and
+// sending input first among them. It sits BESIDE the per-agent token and never
+// replaces it (binding ruling of 2026-12-21).
 //
 // # Why the token is a file and not a value
 //

@@ -2179,8 +2179,9 @@ file, and a tool shell that prints `env` prints a path. A request presenting the
 token authenticates as `session:<machine>/<id>` and may reach only these:
 `GET /v1/sessions`, `POST …/sessions/{id}/input`, `GET /v1/whoami`,
 `POST /v1/mcp` (the list, send, reply and read-answer tools, on loopback),
-`POST …/requests/{request}/input` for a message it received and
-`GET …/requests/{request}/final-message` for one it sent.
+`POST …/requests/{request}/input` for a message it received,
+`GET …/requests/{request}/final-message` for one it sent, and
+`GET …/sessions/{id}/speaker` for its own session (who typed its current turn).
 Everything else answers `401 unauthorized`, reason `session-credential`. A send
 to a session on a peer is relayed under this machine's own identity, with the
 session asserted on the wire, so no session token ever reaches the peer.
