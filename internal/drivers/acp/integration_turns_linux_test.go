@@ -31,10 +31,13 @@ type stubModel struct {
 
 	mu   sync.Mutex
 	seen []string // the user messages of each request, joined
+	with []string // the model and the effort level of each, as "m1 high"
 }
 
 func (m *stubModel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var body struct {
+		Model    string `json:"model"`
+		Effort   string `json:"reasoning_effort"`
 		Messages []struct {
 			Role    string `json:"role"`
 			Content any    `json:"content"`
@@ -73,6 +76,7 @@ func (m *stubModel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if turn {
 		m.mu.Lock()
 		m.seen = append(m.seen, strings.Join(users, "\n"))
+		m.with = append(m.with, strings.TrimSpace(body.Model+" "+body.Effort))
 		m.mu.Unlock()
 	}
 	w.Header().Set("Content-Type", "text/event-stream")
@@ -129,6 +133,15 @@ func (m *stubModel) requests() []string {
 	return append([]string(nil), m.seen...)
 }
 
+func (m *stubModel) askedWith() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.with) == 0 {
+		return ""
+	}
+	return m.with[len(m.with)-1]
+}
+
 // toolServer is a tool server with one tool, as far as the agent needs one.
 func toolServer(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
@@ -178,7 +191,10 @@ func realTurns(t *testing.T) (*rig, Config, *stubModel) {
 	inline, err := json.Marshal(map[string]any{"model": "stub/m1", "small_model": "stub/m1",
 		"provider": map[string]any{"stub": map[string]any{"npm": "@ai-sdk/openai-compatible", "name": "stub",
 			"options": map[string]any{"baseURL": llm.URL + "/v1", "apiKey": "x"},
-			"models":  map[string]any{"m1": map[string]any{"name": "m1", "limit": map[string]any{"context": 100000, "output": 4000}}}}}})
+			"models": map[string]any{"m1": map[string]any{"name": "m1", "limit": map[string]any{"context": 100000, "output": 4000}},
+				// A model with effort levels, which the agent lists only while it is chosen.
+				"m2": map[string]any{"name": "m2", "limit": map[string]any{"context": 100000, "output": 4000}, "reasoning": true,
+					"variants": map[string]any{"low": map[string]any{"reasoningEffort": "low"}, "high": map[string]any{"reasoningEffort": "high"}}}}}}})
 	must(t, err)
 	file := filepath.Join(t.TempDir(), "inline.json")
 	must(t, os.WriteFile(file, inline, 0o600))
@@ -423,6 +439,59 @@ func TestRealAgent_PermissionRequests(t *testing.T) {
 	answer(fleet.Response{Choice: 1, Nonce: p.Nonce})
 	if !ran("written.txt") {
 		t.Error("the allowed write did not happen")
+	}
+	mustClose(t, d, s)
+	r.nothingLeft(d, "the close")
+}
+
+// muster #936: a running session is switched to another model and effort level,
+// the model server is asked with them, and an agent that was started again, which
+// comes back on its default, is given them again.
+func TestRealAgent_ASwitchOfModelAndEffort(t *testing.T) {
+	r, cfg, model := realTurns(t)
+	cfg.limits.probe = defaultLimits().probe
+	d := open(t, cfg)
+	got := waitModels(t, d)
+	if !slices.Contains(got.Efforts["stub/m2"], "high") || got.Efforts["stub/m1"] == nil || len(got.Efforts["stub/m1"]) != 0 {
+		t.Fatalf("the efforts read are %v", got.Efforts)
+	}
+	r.nothingLeft(d, "the probe")
+	s := mustCreate(t, d, in(t.TempDir()))
+	mustQueue(t, d, s, "first")
+	answered(t, d, s, model, 1)
+	if got := model.askedWith(); got != "m1" {
+		t.Fatalf("before the switch the model was asked with %q", got)
+	}
+
+	confirmed(t, s, switchModel(t, d, s, "stub/m2"))
+	confirmed(t, s, switchEffort(t, d, s, "high"))
+	mustQueue(t, d, s, "second")
+	answered(t, d, s, model, 2)
+	if got := model.askedWith(); got != "m2 high" {
+		t.Fatalf("after the switch the model was asked with %q", got)
+	}
+
+	pid := d.find(s.ID).record().Server.Pid
+	must(t, syscall.Kill(pid, syscall.SIGKILL))
+	eventually(t, "a new agent is up", func() bool {
+		return d.find(s.ID).record().Server.Pid != pid && statusOf(t, d, s) == fleet.StatusIdle
+	})
+	mustQueue(t, d, s, "third")
+	answered(t, d, s, model, 3)
+	if got := model.askedWith(); got != "m2 high" {
+		t.Errorf("after the agent was started again the model was asked with %q", got)
+	}
+
+	// Back to a model without levels: the level goes, and the session still answers.
+	receipt := switchModel(t, d, s, "stub/m1")
+	confirmed(t, s, receipt)
+	if !receipt.EffortDropped {
+		t.Errorf("the switch answered %+v", receipt)
+	}
+	mustQueue(t, d, s, "fourth")
+	answered(t, d, s, model, 4)
+	if got := model.askedWith(); got != "m1" {
+		t.Errorf("after the second switch the model was asked with %q", got)
 	}
 	mustClose(t, d, s)
 	r.nothingLeft(d, "the close")

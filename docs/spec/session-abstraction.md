@@ -2301,7 +2301,7 @@ ParentSession {
 
 | field | says |
 |---|---|
-| `model`, `effort` | the last value **set through this service**: a confirmed switch (api-http.md §3.3; confirmed during the call or read later), else what the create asked. Never filled from an observation: a caller could not then tell a request from a report |
+| `model`, `effort` | the last value **set through this service**: a confirmed switch (api-http.md §3.3; confirmed during the call or read later), else what the create asked; a level that a later model switch did not keep is no longer reported. Never filled from an observation: a caller could not then tell a request from a report |
 | `modelObserved` | the model the runtime last named for a request of **this run**. Its spelling can differ from `model` (an alias against a full id). Never filled from a request |
 | `openedBy` | who opened the session: `Opener` |
 | `parent` | the session it was opened from: `ParentSession` |
@@ -3643,7 +3643,13 @@ agent's own `initialize` answer can only lower that:
   the wire (#891).
 - `sandbox` as for any runtime: only where the agent was measured to start under the policy.
 
-`sandbox` is what a later build adds (muster #896): this one does not declare it.
+**A running session is switched** (muster #936, on Linux and macOS) to a model the runtime lists, and
+to an effort level where the agent lists an option of category `thought_level`: a setting of the
+protocol, confirmed by the agent's answer, not made under a turn, and set again at every start of the
+session's agent, which comes back on its own default (measured). Such a value is data and is never
+typed, so the plain-token rule of a typed switch does not apply and a `provider/model` id is a value.
+The driver also reports a session's environment by name, and the runtime's row the provider keys its
+sessions are given. `sandbox` is what a later build adds (muster #896): this one does not declare it.
 
 ### 4.6 The Codex runtime (create, agent definitions, turns, approvals, usage, record, resume and close built)
 

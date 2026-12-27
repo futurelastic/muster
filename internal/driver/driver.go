@@ -592,6 +592,15 @@ type Switcher interface {
 	SwitchEffort(ctx context.Context, req fleet.Request, ref fleet.SessionRef, effort string) (fleet.DeliveryReceipt, error)
 }
 
+// DataSwitcher is an OPTIONAL marker beside Switcher (muster #936): the driver
+// hands a switch value to its runtime as a field of a protocol and never types
+// it, so the service takes any value of the declared set that
+// fleet.ValidListedSwitchValue allows, also one the plain-token rule of a typed
+// value refuses, such as a "provider/model" id.
+type DataSwitcher interface {
+	SwitchesByData()
+}
+
 // SwitchSettler is an OPTIONAL capability beside Switcher: reading, after the
 // call has returned, what the runtime answered a switch command (muster #775) —
 // one typed before the runtime had written a record, or one that opened the

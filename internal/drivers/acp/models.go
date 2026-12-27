@@ -14,7 +14,8 @@ import (
 
 // The models (ADR 805 § 1). The protocol lists them only in what a new session
 // gives, so after a start of the service one scratch session is opened, the list
-// it gives is kept, and everything of it is removed. It is started and guarded as
+// it gives is kept, and everything of it is removed. A model's effort levels are
+// listed only while it is chosen, so the scratch session chooses each in turn. It is started and guarded as
 // any session is, is given no tool and no prompt, and is never one of the
 // driver's sessions. Its record never gets an id, so a start of the service
 // removes what a stopped one left.
@@ -39,6 +40,12 @@ func (d *Driver) Models() fleet.RuntimeModels {
 	}
 	got := d.models
 	got.IDs = slices.Clone(got.IDs)
+	if got.Efforts != nil {
+		got.Efforts = map[string][]string{}
+		for id, levels := range d.models.Efforts {
+			got.Efforts[id] = slices.Clone(levels)
+		}
+	}
 	return got
 }
 
@@ -86,13 +93,13 @@ func listed(choices []configChoice, ids []string, masked int) ([]string, int) {
 // keepModels makes what a new session offers the list. No default is named: a
 // working folder's own configuration may choose another model than the scratch
 // session's.
-func (d *Driver) keepModels(options []configOption) {
+func (d *Driver) keepModels(options []configOption, efforts map[string][]string) {
 	got := fleet.NoModels()
 	o, _ := modelSetting(options)
 	ids, masked := listed(o.Options, nil, 0)
 	if len(ids) > 0 {
 		at := d.now().UTC()
-		got = fleet.RuntimeModels{Source: fleet.ModelsFromRuntime, ReadAt: &at, IDs: ids}
+		got = fleet.RuntimeModels{Source: fleet.ModelsFromRuntime, ReadAt: &at, IDs: ids, Efforts: efforts}
 	}
 	if masked > 0 {
 		d.logf("%s: %d model ids hold a value of the session's environment and are not listed", d.runtime, masked)
@@ -121,13 +128,13 @@ func (d *Driver) probeModels() {
 	var left, said string // a scratch session not confirmed stopped, the failure last logged
 	failed := 0
 	for d.ctx.Err() == nil {
-		options, err := d.probe(&left)
+		options, efforts, err := d.probe(&left)
 		if d.ctx.Err() != nil {
 			return
 		}
 		if err == nil {
 			// Only now, so that a list that is there says nothing is left of its read.
-			d.keepModels(options)
+			d.keepModels(options, efforts)
 			failed, said = 0, ""
 			for read := d.now(); ; {
 				select {
@@ -159,26 +166,27 @@ func (d *Driver) probeModels() {
 // probe reads what a scratch session offers, and removes the session. left is the
 // key of one an earlier probe could not end: it is ended first, so there is never
 // more than one. The error's text is the service's own.
-func (d *Driver) probe(left *string) ([]configOption, error) {
+func (d *Driver) probe(left *string) ([]configOption, map[string][]string, error) {
+	failed := func(err error) ([]configOption, map[string][]string, error) { return nil, nil, err }
 	if *left != "" {
 		if err := d.tearDown(*left); err != nil {
-			return nil, errors.New("the scratch session of an earlier read could not be confirmed stopped")
+			return failed(errors.New("the scratch session of an earlier read could not be confirmed stopped"))
 		}
 		*left = ""
 	}
 	if _, why, refused := d.RuntimeRefusal(d.ctx); refused {
-		return nil, errors.New(why)
+		return failed(errors.New(why))
 	}
 	env, err := d.callerEnv(fleet.SessionSpec{})
 	if err != nil {
-		return nil, inOurWords(err)
+		return failed(inOurWords(err))
 	}
 	s := newSession(randomHex(16), record{Version: recordVersion, StartedAt: d.now().UTC().Truncate(time.Millisecond),
 		Mode: fleet.PermissionModeState(fleet.PermissionModeDefault)})
 	s.rec.Cwd = filepath.Join(d.sessionDir(s.key), workName)
 	// The record is written first: whatever is made after it can be found.
 	if err := d.records.Save(s.key, s.rec); err != nil {
-		return nil, errors.New("the scratch session's record could not be written")
+		return failed(errors.New("the scratch session's record could not be written"))
 	}
 	defer func() {
 		s.unlink()
@@ -188,12 +196,49 @@ func (d *Driver) probe(left *string) ([]configOption, error) {
 		}
 	}()
 	if err := privfs.MkdirAll(s.rec.Cwd); err != nil {
-		return nil, errors.New("the scratch session's folder could not be made")
+		return failed(errors.New("the scratch session's folder could not be made"))
 	}
 	o, err := d.openSession(d.ctx, s, admission{cwd: s.rec.Cwd, env: env, mode: string(s.rec.Mode)}, toolStart{}, "")
 	if err != nil {
-		return nil, err
+		return failed(err)
 	}
-	o.done()
-	return o.options, nil
+	defer o.done()
+	return o.options, d.effortLevels(o), nil
+}
+
+// mostRead bounds how many models a probe chooses to read their effort levels.
+const mostRead = 256
+
+// effortLevels reads, of a scratch session, the effort levels of each model the
+// session offers. A model that could not be chosen, or that was not reached
+// inside the start's bound, has no entry: its levels are not known. It is nil
+// when no model read has a level.
+func (d *Driver) effortLevels(o opened) map[string][]string {
+	setting, found := modelSetting(o.options)
+	if !found {
+		return nil
+	}
+	ids, _ := listed(setting.Options, nil, 0)
+	out, any := map[string][]string{}, false
+	options := o.options
+	for _, id := range ids[:min(len(ids), mostRead)] {
+		got, err := setOption(o.ctx, o.link, o.id, options, setting.ID, id)
+		var refused *rpcError
+		if errors.As(err, &refused) {
+			continue
+		}
+		if err != nil {
+			break // the agent is gone, or the start's bound is spent
+		}
+		options = got
+		levels := []string{}
+		if effort, has := effortSetting(options); has {
+			levels, _ = listed(effort.Options, levels, 0)
+		}
+		out[id], any = levels, any || len(levels) > 0
+	}
+	if !any {
+		return nil
+	}
+	return out
 }

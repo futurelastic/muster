@@ -7,7 +7,8 @@
 // A session starts only once its guard has proved that it loaded (muster #892). It
 // takes messages one turn at a time, can be interrupted, and is taken up again
 // when its agent ends or the service restarts (muster #893). The models a create
-// may name are read from a scratch session after a start (models.go, muster #919).
+// may name are read from a scratch session after a start (models.go, muster #919),
+// and a running session is switched to one of them (switch.go, muster #936).
 // An agent's request for permission is the session's prompt, answered with
 // Respond (approval.go, muster #894). Its record and its turns are read from its
 // keeper's journal (record.go, muster #895). This build has no sandbox (muster
@@ -282,6 +283,7 @@ func (d *Driver) Capabilities() fleet.DriverCapabilities {
 		IsolatesEnvironment:  true,
 		SandboxUnavailable:   "the service's sandbox is not yet around a session of this runtime (muster #896)",
 		SupportsPin:          fleet.PinSupport{Model: true},
+		Switch:               switches(d.Models()),
 		ValidatesModel:       true,
 		Relaunches:           fleet.Declared(false),
 		Renames:              fleet.Declared(true), // the service holds the name (#872)
@@ -349,4 +351,8 @@ var (
 	_ driver.TurnReader             = (*Driver)(nil)
 	_ driver.RecordReader           = (*Driver)(nil)
 	_ driver.DeliveryLinker         = (*Driver)(nil)
+	_ driver.Switcher               = (*Driver)(nil)
+	_ driver.DataSwitcher           = (*Driver)(nil)
+	_ driver.EnvironmentReporter    = (*Driver)(nil)
+	_ driver.CredentialReporter     = (*Driver)(nil)
 )
