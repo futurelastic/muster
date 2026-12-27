@@ -32,10 +32,10 @@ const (
 	frameResult = "result"
 )
 
-// requestPermission is the one request of the agent's that is left open: the
-// service answers it only as `cancelled`, for an interrupt or a close, and an
-// unanswered one blocks the call, which is the safe side (ADR 805 § 4; showing
-// it is muster #894).
+// requestPermission is the one request of the agent's that is left open: a
+// person is asked it (approval.go), the service answers it only as `cancelled`,
+// for an interrupt or a close, and an unanswered one blocks the call, which is
+// the safe side (ADR 805 § 4).
 const requestPermission = "session/request_permission"
 
 type message struct {
@@ -77,8 +77,8 @@ type link struct {
 	lines   int64
 	exit    *keeper.Exit
 	waiting map[int64]chan message
-	// refusals hears of a prompt's line that the keeper did not take, by the
-	// keeper's word for why. Nobody waits for a prompt's answer as for a call's.
+	// refusals hears of a prompt's or an answer's line that the keeper did not
+	// take, by the keeper's word for why. Nobody waits for them as for a call's.
 	refusals map[int64]chan string
 }
 
@@ -145,6 +145,17 @@ func (l *link) nextID() int64 {
 // write gives one line to the keeper, whose journal masks what it was told of
 // when the agent was started.
 func (l *link) write(m message) error {
+	// A request's id ends its line's, so that a line the keeper refuses ends the call.
+	var key string
+	if m.Method != "" && m.ID != nil {
+		key = string(m.ID)
+	}
+	return l.writeKeyed(m, key)
+}
+
+// writeKeyed is write, with key at the end of the line's id: what the keeper says
+// of the line is told apart by it. "" for a line nobody asks about.
+func (l *link) writeKeyed(m message, key string) error {
 	m.JSONRPC = "2.0"
 	raw, err := json.Marshal(m)
 	if err != nil {
@@ -156,9 +167,8 @@ func (l *link) write(m message) error {
 	l.lines++
 	id := l.tag + "-" + strconv.FormatInt(l.lines, 10)
 	l.mu.Unlock()
-	// A request's id ends its line's, so that a line the keeper refuses ends the call.
-	if m.Method != "" && m.ID != nil {
-		id += "-" + string(m.ID)
+	if key != "" {
+		id += "-" + key
 	}
 	return l.cl.Send(id, raw, nil, nil)
 }
@@ -181,6 +191,32 @@ func (l *link) reply(id json.RawMessage, result any) error {
 	return l.write(message{ID: id, Result: raw})
 }
 
+// decide answers a request a person was asked of, and returns the channel that
+// hears if the keeper does not take the line. forget drops it.
+func (l *link) decide(ask json.RawMessage, result any) (refused <-chan string, forget func(), err error) {
+	raw, err := json.Marshal(result)
+	if err != nil {
+		return nil, nil, err
+	}
+	key := l.nextID()
+	refused, forget = l.hear(key)
+	err = l.writeKeyed(message{ID: ask, Result: raw}, strconv.FormatInt(key, 10))
+	return refused, forget, err
+}
+
+// hear is the channel that is told why the keeper did not take the line of key.
+func (l *link) hear(key int64) (refused <-chan string, forget func()) {
+	ch := make(chan string, 1)
+	l.mu.Lock()
+	l.refusals[key] = ch
+	l.mu.Unlock()
+	return ch, func() {
+		l.mu.Lock()
+		delete(l.refusals, key)
+		l.mu.Unlock()
+	}
+}
+
 // refuse answers a request of the agent's that this driver serves nothing of.
 func (l *link) refuse(id json.RawMessage) error {
 	return l.write(message{ID: id, Error: &rpcError{Code: -32601, Message: "not served"}})
@@ -193,17 +229,9 @@ func (l *link) prompt(id int64, params any) (refused <-chan string, forget func(
 	if err != nil {
 		return nil, nil, err
 	}
-	ch := make(chan string, 1)
-	l.mu.Lock()
-	l.refusals[id] = ch
-	l.mu.Unlock()
-	forget = func() {
-		l.mu.Lock()
-		delete(l.refusals, id)
-		l.mu.Unlock()
-	}
+	refused, forget = l.hear(id)
 	err = l.write(message{ID: json.RawMessage(strconv.FormatInt(id, 10)), Method: "session/prompt", Params: raw})
-	return ch, forget, err
+	return refused, forget, err
 }
 
 // call sends one request and waits for its answer, ctx, or the link's end.

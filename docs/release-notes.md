@@ -7,6 +7,14 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **A permission request of an `acp` session can be answered** (muster #894, ADR 805 § 4). Where the agent asks
+  before a call in permission mode `default`, the session reads `waiting_input` with a prompt of kind
+  `tool-permission`: the call's title, kind and input, and the agent's own options in its order. The row now
+  declares `respond` for `tool-permission`, where it declared none, and `POST …/respond` answers `queued` where it
+  answered `501`. A choice must carry the prompt's `nonce`. **What to do:** nothing to configure. A client that
+  answers by position must read the options: the order is the agent's, and `1` allows with `opencode`, where on a
+  `codex` session it refuses.
+
 - **An Agent Client Protocol runtime lists its models** (muster #919, ADR 805 § 1). Its row of `GET /v1/runtimes`
   answered `models.source` `none`; it is now `runtime`, with the ids the agent offers, shortly after the service
   starts. To read them the service starts one agent per such runtime for a moment, with its guard and no prompt, and
@@ -54,9 +62,8 @@ every entry sits under the release that actually carries it.
   with later messages held, `interrupt`, the messaging tool, the context's size, and resume after a
   restart of the service or the end of an agent. The runtime's capabilities now read `supportsResume`,
   `revives` and `reportsContext` true. A session whose agent ends is started again where it used to
-  read `dead`. A permission request cannot be answered yet (#894). **What to do:** nothing to
-  configure; create with `permissionMode` `auto` or `bypass` until #894. A session the build before
-  this one created is taken over while its agent runs, and reads `dead` once that ends: close it.
+  read `dead`. **What to do:** nothing to configure. A session the build before this one created is
+  taken over while its agent runs, and reads `dead` once that ends: close it.
 
 - **A `codex` session asks before it acts** (muster #904, ADR 901 § 6). In permission mode `default`,
   which is also what a create without one gets, a command, a file change and the call of a tool server

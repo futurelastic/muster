@@ -105,6 +105,19 @@ func (s *session) hold(ctx context.Context) (release func(), err error) {
 func (d *Driver) ready(s *session) (*fleet.DeliveryReceipt, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if r, err := d.reached(s); r != nil || err != nil {
+		return r, err
+	}
+	if s.view.Prompt != 0 || len(s.view.permissions()) > 0 {
+		r := refused("a turn is running, and the agent takes one prompt at a time; nothing was written").Clearing()
+		return &r, nil
+	}
+	return nil, nil
+}
+
+// reached says why nothing can be written to a session's agent now, as ready does;
+// both are nil when something can. The caller has the session's lock.
+func (d *Driver) reached(s *session) (*fleet.DeliveryReceipt, error) {
 	switch {
 	case s.rec.Ending:
 		r := refused("a close of the session has begun, and nothing was written; close it again if it does not finish")
@@ -116,9 +129,6 @@ func (d *Driver) ready(s *session) (*fleet.DeliveryReceipt, error) {
 		return &r, nil
 	case !s.up || s.link == nil || s.link.over() || s.stuck != "" || s.view.Exited || s.view.Blind || s.view.Broken:
 		return nil, notReady("the session's agent is being started or reached")
-	case s.view.Prompt != 0 || len(s.view.permissions()) > 0:
-		r := refused("a turn is running, and the agent takes one prompt at a time; nothing was written").Clearing()
-		return &r, nil
 	}
 	return nil, nil
 }
@@ -168,11 +178,7 @@ func (d *Driver) enter() bool {
 	return true
 }
 
-// put writes the prompt and reads from the journal what became of the line. It
-// returns while the caller still holds the session: where it cannot say that the
-// journal holds the prompt, the link is given up first, so that nobody writes a
-// second one over it. Attaching again is the keeper's cut-off (ADR 890 § 7): the
-// line is in the journal by then, or never will be.
+// put writes the prompt and waits to hear what became of the line (await).
 func (d *Driver) put(s *session, text string, release, writing func()) (fleet.DeliveryReceipt, error) {
 	s.mu.Lock()
 	l, sessionID := s.link, s.rec.ID
@@ -192,30 +198,43 @@ func (d *Driver) put(s *session, text string, release, writing func()) (fleet.De
 		return unknown("the connection to the session's agent broke while the message was written"), nil
 	}
 	defer forget()
+	return d.await(s, l, id, func(v *view) written { return v.write }, notTaken, release, "message", queued())
+}
+
+// await reads from the journal what became of a line that was handed to the
+// keeper: the line of id in the view's fate, called what in the receipt, whose
+// receipt is sent once it was written. It returns while the caller still holds
+// the session: where it cannot say that the journal holds the line, the link is
+// given up first, so that nobody writes a second one over it. Attaching again is
+// the keeper's cut-off (ADR 890 § 7): the line is in the journal by then, or
+// never will be.
+func (d *Driver) await(s *session, l *link, id int64, fate func(*view) written, notTaken <-chan string, release func(),
+	what string, sent fleet.DeliveryReceipt) (fleet.DeliveryReceipt, error) {
+	broke := "the connection to the session's agent broke while the " + what + " was written, and is made again"
 	deadline := time.NewTimer(d.limits.confirm)
 	defer deadline.Stop()
 	lost, journaled := false, false
 	for {
 		s.mu.Lock()
-		w, exited, changed, current := s.view.write, s.view.Exited, s.changed, s.link == l
+		w, exited, changed, current := fate(&s.view), s.view.Exited, s.changed, s.link == l
 		s.mu.Unlock()
 		if w.id == id {
 			journaled = true
-			release() // the journal holds the prompt: whoever looks now sees a turn
+			release() // the journal holds the line: whoever looks now sees what it did
 			switch {
 			case w.failed:
-				return unknown("the message was not wholly written to the agent, which is being replaced"), nil
+				return unknown("the " + what + " was not wholly written to the agent, which is being replaced"), nil
 			case w.sent:
-				return queued(), nil
+				return sent, nil
 			}
 		}
 		if exited && current {
 			return fleet.DeliveryReceipt{Outcome: fleet.OutcomeEnded,
-				Reason: "the session's agent ended (" + exitText(l.ended()) + ") while the message was written to it"}, nil
+				Reason: "the session's agent ended (" + exitText(l.ended()) + ") while the " + what + " was written to it"}, nil
 		}
 		if lost || !current {
-			d.giveUp(s, l, "the connection to the session's agent broke while a message was written, and is made again")
-			return unknown("the connection to the session's agent broke before it was known whether the message was written"), nil
+			d.giveUp(s, l, broke)
+			return unknown("the connection to the session's agent broke before it was known whether the " + what + " was written"), nil
 		}
 		select {
 		case <-changed:
@@ -224,21 +243,21 @@ func (d *Driver) put(s *session, text string, release, writing func()) (fleet.De
 			case "busy", "journal", "closed":
 				return fleet.DeliveryReceipt{}, notReady("the session's agent takes no input now")
 			case "too-large", "bad-line", "mask":
-				return refused("the message is one the agent's keeper does not take (%s), and nothing was written", why), nil
+				return refused("the %s is one the agent's keeper does not take (%s), and nothing was written", what, why), nil
 			}
-			return unknown("the agent's keeper did not take the message, and does not say that nothing of it was written"), nil
+			return unknown("the agent's keeper did not take the " + what + ", and does not say that nothing of it was written"), nil
 		case <-l.done:
 			lost = true // what was read before the link ended is looked at once more
 		case <-deadline.C:
 			s.mu.Lock()
-			journaled = journaled || s.view.write.id == id
+			journaled = journaled || fate(&s.view).id == id
 			s.mu.Unlock()
 			if !journaled {
-				d.giveUp(s, l, "the session's agent has not taken a message in time, and the connection to it is made again")
+				d.giveUp(s, l, "the session's agent has not taken the "+what+" in time, and the connection to it is made again")
 			}
-			return unknown("it is not known whether the message was written: the agent has not taken it yet"), nil
+			return unknown("it is not known whether the " + what + " was written: the agent has not taken it yet"), nil
 		case <-d.ctx.Done():
-			return unknown("the service stopped before it was known whether the message was written"), nil
+			return unknown("the service stopped before it was known whether the " + what + " was written"), nil
 		}
 	}
 }

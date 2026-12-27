@@ -3539,6 +3539,24 @@ reads a list that is more than an hour old anew. The list is kept across a resta
 efforts, since a working folder's configuration can choose another model, and it is a hint: the create
 is checked against its own session's list.
 
+**Permission requests** (muster #894). A request of the agent's is the session's prompt, of kind
+`tool-permission`, and is answered with `respond`.
+
+- `question` is the call's title, kind and raw input, the input's fields joined from the request and
+  from what the agent told of the call, before or after it. Where the agent described nothing, it
+  says so and names the call. Of a part longer than its bound (2,000 characters of a title, 32,000
+  of an input) the middle is left out, and the question says so; the options stay.
+- `options` are the agent's own names in its order, at most 20; nothing is `selected`.
+- The `nonce` covers the agent's run, the request, the call, the options and the whole question, so
+  it changes when the question does. A restart of the service does not change it, and a request that
+  is pending over one can be answered.
+- `choice` selects that option and needs the nonce; `cancel` answers `cancelled` and needs none. A
+  nonce that does not match, a `choice` with no nonce or out of range, neither `choice` nor
+  `cancel`, `text` and `choices` are `refused` with nothing written. The receipt of an answer that
+  was written to the agent's input is `queued`: the protocol says nothing more of it.
+- Several requests are shown one at a time, the oldest first. The service answers none on its own,
+  except `cancelled` for an interrupt or a close.
+
 **Turns.**
 
 - A session holds one prompt. A send while a turn runs, or while the agent asks for permission, is
@@ -3552,8 +3570,7 @@ is checked against its own session's list.
 - A message that opens as one of the agent's commands (for `opencode`, `/`) is `refused` unless the
   caller holds `human-relay`, and a create's `prompt` that does so is `invalid`.
 - `state` is read from the protocol: `working` while a prompt is unanswered, `waiting_input` while a
-  permission request is, else `idle`. A permission request is not shown or answered yet (muster #894):
-  no `prompt` is on the state, and only an interrupt or a close ends the wait.
+  permission request is, else `idle`.
 - `lastTurn` is `failed` for a turn that reached a limit, was refused by the model or ended in an
   error, `interrupted` for one that was cancelled or whose agent stopped. The agent's own error text
   is never repeated.
@@ -3614,8 +3631,8 @@ agent's own `initialize` answer can only lower that:
   the wire (#891).
 - `sandbox` as for any runtime: only where the agent was measured to start under the policy.
 
-`readsTurns`, `readsRecord`, `reportsConversation`, `respond` and `sandbox` are what a later build
-adds (muster #894, #895, #896): this one declares none of them.
+`readsTurns`, `readsRecord`, `reportsConversation` and `sandbox` are what a later build adds (muster
+#895, #896): this one declares none of them.
 
 ### 4.6 The Codex runtime (create, agent definitions, turns, approvals, usage, record, resume and close built)
 

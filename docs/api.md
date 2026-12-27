@@ -755,8 +755,9 @@ The terminal runtime, with its record root configured, declares all four yes
 `keys`). `opencode` declares `readsTurns`, `readsRecord` and `reportsConversation` yes, `respond`
 `["tool-permission"]` with `unclassified: false` (its own structured question is
 never offered as a prompt), `permissionModeChange: {"live": false}`, and `revives` yes when it has a state directory. An `acp` runtime
-declares `readsTurns`, `readsRecord` and `reportsConversation` no, `respond` none,
-`permissionModeChange: {"live": false}` and `revives` yes. `codex` declares `readsTurns`,
+declares `readsTurns`, `readsRecord` and `reportsConversation` no, `respond`
+`["tool-permission"]` with `unclassified: false`, `permissionModeChange: {"live": false}` and
+`revives` yes. `codex` declares `readsTurns`,
 `readsRecord` and `reportsConversation` yes (muster #931). Every runtime that
 reads a record declares `recordFormat: 1`; the test runtime declares `readsRecord: false` and no
 format.
@@ -2660,6 +2661,7 @@ approval refuses a `choice` without one, because every such prompt has the same
 options. There `choice` 1 is always `Refuse` and 2 is `Allow`. On a call that
 cannot be shown in full `Refuse` is the only one, and a `choice` of 2 is refused
 with nothing sent. Other runtimes have an order of their own: read the options.
+An `acp` request refuses a `choice` without a nonce too.
 
 On a numbered menu the choice is delivered as its digit. On a menu whose options
 carry no numbers (the runtime paints the folder-trust question that way), a digit
@@ -2889,6 +2891,34 @@ the same call, sent to the runtime's own permission-reply endpoint:
   question answers `respond` with `unsupported` and says why; `interrupt` is how
   to leave it. A list of asks that could not be read is an error, not a refusal:
   an unasked question is not the answer "none".
+
+**A permission request on an `acp` session** (muster #894). Where the agent asks
+before a call (its own configuration decides, in permission mode `default`), the
+session reads `waiting_input` with `prompt.kind: "tool-permission"`:
+
+```json
+"prompt": { "question": "The agent asks for permission for a call (kind execute): …",
+            "questionLines": ["The agent asks for permission for a call (kind execute):",
+                              "    make test", "Its input:", "    {",
+                              "      \"command\": \"make test\"", "    }"],
+            "options": ["Allow once", "Always allow", "Reject"],
+            "kind": "tool-permission", "nonce": "…" }
+```
+
+- **The options are the agent's own, in its order**: read them, a `choice` of `1`
+  is not the same on every runtime. What "always" widens is the agent's own
+  meaning; the guard judges every call all the same.
+- **`choice` needs the `nonce`**, and `cancel` (refuse, choosing none of the
+  options) does not. A nonce that does not match is `refused`: the text of an
+  open request can change, and then the nonce does. Nothing is highlighted, so
+  `choice: 0` is refused, as are `text` and `choices`. A refusal writes nothing.
+- **The receipt is `queued`** once the answer was written to the agent's input.
+  The protocol has no acknowledgement; read the session's state for what followed.
+- **A call too long to show** has its middle left out, and the question says how
+  much. It can still be allowed.
+- Several requests are shown one at a time, the oldest first. One that is pending
+  over a restart of the service keeps its nonce. An interrupt answers every
+  pending request `cancelled`.
 
 ### `POST …/{id}/keys` — one raw key
 

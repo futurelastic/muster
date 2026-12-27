@@ -15,6 +15,8 @@ type journal struct {
 	seq uint64
 }
 
+func sentFrame(seq, of uint64) keeper.Frame { return keeper.Frame{K: frameSent, S: seq, Of: of} }
+
 func (j *journal) add(kind, body string) uint64 {
 	j.seq++
 	j.v.apply(keeper.Frame{K: kind, S: j.seq, T: "2026-01-02T03:04:05Z"}, []byte(body))

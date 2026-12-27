@@ -93,6 +93,10 @@ func (m *stubModel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, "data: [DONE]\n\n")
 	}
 	if turn && !after {
+		if _, path, ok := strings.Cut(last, "WRITE "); ok {
+			call("write", map[string]any{"filePath": path, "content": "written by the stub\n"})
+			return
+		}
 		if _, command, ok := strings.Cut(last, "RUN "); ok {
 			call("bash", map[string]any{"command": command, "description": "run it"})
 			return
@@ -293,6 +297,100 @@ export default async () => ({"tool.execute.before": async (input, output) => {
 	}
 	if st := answered(t, d, s, model, before+1); st.LastTurn != nil {
 		t.Errorf("the next turn ended %+v", st.LastTurn)
+	}
+	mustClose(t, d, s)
+	r.nothingLeft(d, "the close")
+}
+
+// asksFirst has the real agent ask before a shell command.
+func asksFirst(t *testing.T, cfg Config) {
+	t.Helper()
+	file := cfg.SessionEnv[0].FromFile
+	raw, err := os.ReadFile(file)
+	must(t, err)
+	var inline map[string]any
+	must(t, json.Unmarshal(raw, &inline))
+	inline["permission"] = map[string]any{"bash": "ask", "edit": "ask"}
+	raw, err = json.Marshal(inline)
+	must(t, err)
+	must(t, os.WriteFile(file, raw, 0o600))
+}
+
+// The real agent's requests: each answer does what it says, one that is pending
+// over a restart of the service can be answered, and after an interrupt with one
+// pending the next message is answered.
+func TestRealAgent_PermissionRequests(t *testing.T) {
+	r, cfg, model := realTurns(t)
+	asksFirst(t, cfg)
+	d := open(t, cfg)
+	cwd := t.TempDir()
+	s := mustCreate(t, d, in(cwd))
+	ran := func(name string) bool { _, err := os.Stat(filepath.Join(cwd, name)); return err == nil }
+	// The agent says a call's input in two notices, one of them sometimes after
+	// its request: the question is read once both are in.
+	ask := func(message string, about ...string) *fleet.SessionPrompt {
+		mustQueue(t, d, s, message)
+		p := asked(t, d, s, about...)
+		t.Logf("the question: %q, options %q", p.QuestionLines, p.Options)
+		return p
+	}
+	answer := func(resp fleet.Response) {
+		before := len(model.requests())
+		if receipt := respond(t, d, s, resp); receipt.Outcome != fleet.OutcomeQueued {
+			t.Fatalf("the answer got %+v", receipt)
+		}
+		eventually(t, "the turn is over", func() bool { return statusOf(t, d, s) == fleet.StatusIdle })
+		t.Logf("after %+v: last turn %+v, %d more requests to the model", resp, stateOf(t, d, s).LastTurn, len(model.requests())-before)
+	}
+
+	p := ask("RUN echo A > allowed.txt", "echo A > allowed.txt", `"cwd"`)
+	if receipt := respond(t, d, s, fleet.Response{Choice: 1, Nonce: "stale"}); receipt.Outcome != fleet.OutcomeRefused {
+		t.Errorf("a stale nonce got %+v", receipt)
+	}
+	if ran("allowed.txt") || p.Options[0] != "Allow once" || p.Options[2] != "Reject" {
+		t.Fatalf("before the answer: ran %v, options %q", ran("allowed.txt"), p.Options)
+	}
+	answer(fleet.Response{Choice: 1, Nonce: p.Nonce})
+	if !ran("allowed.txt") {
+		t.Error("the allowed command did not run")
+	}
+
+	p = ask("RUN echo B > rejected.txt", "rejected.txt", `"cwd"`)
+	answer(fleet.Response{Choice: 3, Nonce: p.Nonce})
+	p = ask("RUN echo C > cancelled.txt", "cancelled.txt", `"cwd"`)
+	answer(fleet.Response{Cancel: true, Nonce: p.Nonce})
+	if ran("rejected.txt") || ran("cancelled.txt") {
+		t.Error("a refused command ran")
+	}
+
+	p = ask("RUN echo D > restarted.txt", "restarted.txt", `"cwd"`)
+	must(t, d.Shutdown())
+	d = open(t, cfg)
+	after := asked(t, d, s, "restarted.txt", `"cwd"`)
+	if after.Nonce != p.Nonce {
+		t.Errorf("over a restart the question was %q and is %q", p.QuestionLines, after.QuestionLines)
+	}
+	answer(fleet.Response{Choice: 1, Nonce: p.Nonce})
+	if !ran("restarted.txt") {
+		t.Error("the command allowed after the restart did not run")
+	}
+
+	ask("RUN echo E > interrupted.txt", "interrupted.txt")
+	ack, err := d.Interrupt(t.Context(), fleet.Request{}, s.SessionRef)
+	must(t, err)
+	eventually(t, "the turn is over", func() bool { return statusOf(t, d, s) == fleet.StatusIdle })
+	if st := stateOf(t, d, s); !ack.Accepted || ack.Note != "" || turnOf(st) != "interrupted" || ran("interrupted.txt") {
+		t.Errorf("the interrupt answered %+v, the last turn is %+v", ack, st.LastTurn)
+	}
+	before := len(model.requests())
+	mustQueue(t, d, s, "next-message")
+	answered(t, d, s, model, before+1)
+
+	// Another tool than the shell.
+	p = ask("WRITE "+filepath.Join(cwd, "written.txt"), "written.txt", `"content"`, `"diff"`)
+	answer(fleet.Response{Choice: 1, Nonce: p.Nonce})
+	if !ran("written.txt") {
+		t.Error("the allowed write did not happen")
 	}
 	mustClose(t, d, s)
 	r.nothingLeft(d, "the close")

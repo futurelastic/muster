@@ -47,7 +47,7 @@ func (d *Driver) dead(s *session, why string) {
 // lost ends what was open: the agent that would have finished it is gone.
 func (v *view) lost(at time.Time) {
 	v.end(&turnEnd{Outcome: "interrupted", Reason: reasonLost}, at)
-	v.Asks, v.Loading = nil, 0
+	v.Asks, v.Loading, v.calls = nil, 0, nil
 }
 
 // bringBack replaces the agent of a session. why is what happened to it. It

@@ -70,6 +70,7 @@ type script struct {
 const (
 	sayWait   = "WAIT"   // answer once released
 	sayAsk    = "ASK"    // ask for permission first
+	sayAskTwo = "ASK2"   // ask for permission of two calls at once
 	sayHang   = "HANG"   // never answer, until cancelled
 	sayDeaf   = "DEAF"   // never answer, cancelled or not
 	sayRecall = "RECALL" // answer with every prompt of the conversation
@@ -197,7 +198,7 @@ type agentStandIn struct {
 
 type standInTurn struct {
 	cancelled chan struct{} // closed by session/cancel
-	answered  chan string   // hears the answer to a request for permission
+	answered  chan string   // hears the answers to requests for permission
 }
 
 var standInModels = []string{"a/one", "a/two"}
@@ -271,6 +272,9 @@ func (a *agentStandIn) take(m standInMessage) {
 	case "": // an answer to a request of the stand-in's
 		outcome, _ := m.Result["outcome"].(map[string]any)
 		word, _ := outcome["outcome"].(string)
+		if chosen, _ := outcome["optionId"].(string); chosen != "" {
+			word += " " + chosen
+		}
 		a.mu.Lock()
 		turn := a.turn
 		a.mu.Unlock()
@@ -391,12 +395,28 @@ func (a *agentStandIn) run(turn *standInTurn, id json.RawMessage, sessionID, tex
 		return
 	case says(sayDeaf):
 		return
-	case says(sayAsk):
-		a.send(map[string]any{"id": 0, "method": requestPermission, "params": map[string]any{"sessionId": sessionID,
-			"toolCall": map[string]any{"toolCallId": "t1", "title": "bash"},
-			"options":  []any{map[string]any{"optionId": "once", "kind": "allow_once"}}}})
-		// A cancel alone leaves the agent waiting for this answer.
-		if <-turn.answered == "cancelled" {
+	case says(sayAsk), says(sayAskTwo):
+		calls := []string{"t1"}
+		if says(sayAskTwo) {
+			calls = []string{"t1", "t3"}
+		}
+		for n, call := range calls {
+			// The call is told of first, and the request names it only.
+			a.update(sessionID, map[string]any{"sessionUpdate": "tool_call", "toolCallId": call, "title": "bash",
+				"kind": "execute", "status": "pending", "rawInput": map[string]any{"command": "make " + call}})
+			a.send(map[string]any{"id": n, "method": requestPermission, "params": map[string]any{"sessionId": sessionID,
+				"toolCall": map[string]any{"toolCallId": call},
+				"options": []any{map[string]any{"optionId": "once", "name": "Allow once", "kind": "allow_once"},
+					map[string]any{"optionId": "reject", "name": "Reject", "kind": "reject_once"}}}})
+		}
+		// A cancel alone leaves the agent waiting for these answers.
+		cancelled := false
+		for range calls {
+			got := <-turn.answered
+			appendLine(filepath.Join(a.dir, "answers"), got)
+			cancelled = cancelled || got == "cancelled"
+		}
+		if cancelled {
 			end("cancelled")
 			return
 		}
@@ -562,6 +582,11 @@ func (r *rig) prompts() (out []string) {
 func (r *rig) release(name string) {
 	r.t.Helper()
 	must(r.t, os.WriteFile(filepath.Join(r.agent, "release-"+name), nil, 0o600))
+}
+
+// answers are the answers to the agent's requests for permission, in order.
+func (r *rig) answers() []string {
+	return lines[string](r.t, filepath.Join(r.agent, "answers"))
 }
 
 // onePromptAtATime fails the test if the agent was given a second prompt while
