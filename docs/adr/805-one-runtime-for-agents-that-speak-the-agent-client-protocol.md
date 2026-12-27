@@ -355,8 +355,15 @@ already leave what it started running when it stops, so a keeper survives.
 - A tool call is an entry at its first notice that does not say `pending`, at its next one, or when
   a permission is asked for it: the measured agent says what a call was given only after it
   announced it. Its name is the first title, since the agent later puts a description there.
-  It may say a part of it only after the request too: while such a call waits, its entry can lack
-  that part. The question has it, and so does the entry of the call's result.
+- **A request says of its call too** (muster #954). The measured request holds the command, which
+  the notices before it often do not, so the entry of a call that was asked about joins the input of
+  the request and of every notice, field by field, as the question does (§ 4). A call nobody asked
+  about holds the input of its newest notice. A request for a call that is an entry already makes it
+  one again, up to the request: a page lists the call once, and a poll is given it again.
+- **A limit:** what the agent says of a call only in a notice after its request (measured:
+  `description`) is not in the entry while the call waits. The question has it, and so does the
+  entry of the call's result. Kept: an entry at each later notice would give a running call to a
+  poll again and again, for a part the question already shows.
 - A `plan` is an assistant `text` entry and not a turn. A turn that did not end `end_turn` adds a
   `system` entry with the service's own words for why, never the agent's error text.
 - After a `drop` the record starts at the first prompt that is whole, with a `system` entry before

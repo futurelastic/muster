@@ -3075,7 +3075,8 @@ the service sent as `text` of the user, the agent's messages as `text` and its t
 `text` with a line per step, `tool` entries, and a `system` entry for a turn that did not end as it should, whose
 `error` is the protocol's stop reason or `error` and whose text is the service's own. There are no `image` or
 `summary` entries. A message of the agent's is there once it is whole, which is when a tool call, a plan or the end
-of the turn follows it. After the journal's bound dropped records the oldest page starts with a `system` entry
+of the turn follows it. A call that is there already when the agent asks permission for it is given to a `since`
+read again, still `running`, with the input the request added (muster #954). After the journal's bound dropped records the oldest page starts with a `system` entry
 saying that earlier entries are gone, and a cursor behind them is `409`.
 
 **A `tool` message is updated by id.** A call goes out where it was recorded with

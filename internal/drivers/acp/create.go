@@ -85,7 +85,7 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 		}
 		return fleet.Session{}, err
 	}
-	d.creates.Done(key, driver.Created{ID: s.rec.ID, Digest: req.BodyDigest, At: d.now()})
+	d.creates.Done(key, driver.Created{ID: s.record().ID, Digest: req.BodyDigest, At: d.now()})
 	return d.describe(s), nil
 }
 
