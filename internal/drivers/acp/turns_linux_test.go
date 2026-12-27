@@ -474,6 +474,107 @@ func TestSend_AStalledKeeperNeverGivesTheAgentTwoPrompts(t *testing.T) {
 	r.onePromptAtATime()
 }
 
+// A message over the socket's buffer cannot be handed to a keeper that does not
+// read. The write is given up within the confirm limit and the connection with it,
+// and a close that comes meanwhile does not wait for the keeper (muster #942).
+func TestSend_ALargeMessageToAStalledKeeper(t *testing.T) {
+	large := "WAIT " + strings.Repeat("x", 4<<20)
+	// stalled is a session whose keeper does not read, on a connection the test
+	// holds, so that it can tell when the message is on it.
+	stalled := func(t *testing.T, confirm time.Duration) (*rig, *Driver, fleet.Session, func(), *link) {
+		r, cfg := sessionRig(t)
+		cfg.limits.confirm = confirm
+		d := open(t, cfg)
+		s := mustCreate(t, d, in(t.TempDir()))
+		thaw := r.freeze(d, s)
+		held := d.find(s.ID)
+		held.mu.Lock()
+		defer held.mu.Unlock()
+		return r, d, s, thaw, held.link
+	}
+	sending := func(d *Driver, s fleet.Session) <-chan fleet.DeliveryReceipt {
+		answered := make(chan fleet.DeliveryReceipt, 1)
+		go func() {
+			receipt, err := d.Send(context.Background(), fleet.Request{}, s.SessionRef, large, driver.SendOptions{Submit: true})
+			if err != nil {
+				receipt.Reason = err.Error()
+			}
+			answered <- receipt
+		}()
+		return answered
+	}
+	const slack = 3 * time.Second
+
+	t.Run("send", func(t *testing.T) {
+		const confirm = 300 * time.Millisecond
+		r, d, s, thaw, l := stalled(t, confirm)
+		select {
+		case receipt := <-sending(d, s):
+			if receipt.Outcome != fleet.OutcomeUnknown {
+				t.Errorf("a large send to a stalled keeper answered %+v", receipt)
+			}
+		case <-time.After(confirm + slack):
+			t.Fatalf("a large send to a stalled keeper has no answer after %v", confirm+slack)
+		}
+		if !l.over() {
+			t.Error("the connection the message was left half on is not given up")
+		}
+		thaw()
+		reached(t, d, s)
+		mustQueue(t, d, s, "three")
+		waitStatus(t, d, s, fleet.StatusIdle)
+		if got := r.prompts(); len(got) != 1 || got[0] != "three" {
+			t.Errorf("the agent was given %d prompts, want only the last message", len(got))
+		}
+	})
+
+	t.Run("close", func(t *testing.T) {
+		const confirm = time.Second
+		_, d, s, thaw, l := stalled(t, confirm)
+		answered := sending(d, s)
+		eventually(t, "the prompt is on the connection", func() bool {
+			l.mu.Lock()
+			defer l.mu.Unlock()
+			return len(l.refusals) == 1
+		})
+		// The keeper stays stopped until the close has answered. It gives up, as it
+		// does after a small message: nothing of the keeper can be ended while it
+		// is stopped. That takes the keeper's own limit for a stop, about 30 s.
+		closed := make(chan error, 1)
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_, err := d.Close(ctx, fleet.Request{}, s.SessionRef)
+			closed <- err
+		}()
+		select {
+		case receipt := <-answered:
+			if receipt.Outcome != fleet.OutcomeUnknown {
+				t.Errorf("a large send to a stalled keeper answered %+v", receipt)
+			}
+		case <-time.After(confirm + slack):
+			t.Fatalf("a large send has no answer after %v while a close waits", confirm+slack)
+		}
+		select {
+		case <-l.done:
+		case <-time.After(slack):
+			t.Fatal("the close still waits for the connection")
+		}
+		select {
+		case err := <-closed:
+			if err == nil {
+				t.Error("a close over a stopped keeper says the session is closed")
+			}
+		case <-time.After(45 * time.Second):
+			t.Fatal("the close has no answer while the keeper is stopped")
+		}
+		thaw()
+		if _, err := d.Close(t.Context(), fleet.Request{}, s.SessionRef); err != nil {
+			t.Errorf("closing again once the keeper runs: %v", err)
+		}
+	})
+}
+
 func TestSend_LinkCutWhileWriting(t *testing.T) {
 	r, cfg := sessionRig(t)
 	d := open(t, cfg)

@@ -27,12 +27,18 @@ var ErrNoProtocol = errors.New("keeper: no protocol in common")
 // ErrStillRunning is what Stop answers when the keeper did not end.
 var ErrStillRunning = errors.New("keeper: still running")
 
+// sendWait is how long one Send goes on writing to a keeper that does not read,
+// where the Client names no other limit.
+const sendWait = 5 * time.Second
+
 // Client is one attached connection.
 type Client struct {
 	c        net.Conn
 	r        *bufio.Reader
 	Hello    Frame
 	Attached Frame
+	// SendWait bounds one Send, 0 for sendWait. It is set before the first.
+	SendWait time.Duration
 }
 
 // speaks is every protocol version this build's client speaks.
@@ -139,8 +145,26 @@ func (cl *Client) Next() (Frame, []byte, error) {
 
 // Send hands one line to the keeper. rec, when not nil, is the form recorded in
 // its place; mask is the line's secrets.
+//
+// A line longer than the socket's buffer is written only as fast as the keeper
+// reads it, so the write has SendWait and no more (muster #942). A Send that
+// fails ends the connection: part of the line may be on it, and nothing may
+// follow that. The keeper never takes a line it has only part of. One Send at a
+// time.
 func (cl *Client) Send(id string, line, rec []byte, mask []Mask) error {
-	return writeFrame(cl.c, Frame{K: kSend, ID: id, Mask: mask}, line, rec)
+	wait := cl.SendWait
+	if wait <= 0 {
+		wait = sendWait
+	}
+	err := cl.c.SetWriteDeadline(time.Now().Add(wait))
+	if err == nil {
+		err = writeFrame(cl.c, Frame{K: kSend, ID: id, Mask: mask}, line, rec)
+	}
+	if err != nil {
+		_ = cl.c.Close()
+		return err
+	}
+	return cl.c.SetWriteDeadline(time.Time{}) // for what is written besides lines
 }
 
 // Trim tells the keeper the service has its own copy up to through.
@@ -181,8 +205,8 @@ func (s State) String() string {
 }
 
 // Inspect says whether a directory's keeper is alive, ended with its agent's
-// exit, or gone. It reads run.json and looks at the process it names. An error means it
-// could not be told, and the state is then no answer.
+// exit, or gone. It reads run.json and looks at the process it names and at the lock.
+// An error means it could not be told, and the state is then no answer.
 func Inspect(dir string) (State, *Exit, error) {
 	run, err := readRun(dir)
 	if err != nil {
@@ -193,9 +217,11 @@ func Inspect(dir string) (State, *Exit, error) {
 		if err != nil {
 			return Gone, nil, err
 		}
-		if alive && run.Exit != nil {
-			// It is on its way out, and is gone as a keeper once it has given the
-			// lock up, which is a moment before the process ends.
+		if alive {
+			// A keeper holds the lock from before it writes run.json until it is on
+			// its way out, and is gone as a keeper once it has given it up. That is a
+			// moment before the process ends, whether it left by itself or was killed
+			// (muster #961). A held lock is only looked at: none is taken.
 			free, err := lockFree(dir)
 			if err != nil {
 				return Gone, nil, err
