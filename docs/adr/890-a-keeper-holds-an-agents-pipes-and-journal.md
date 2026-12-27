@@ -399,7 +399,9 @@ protocol change.
 `Start`, `Attach` (`Send`, `Next`, `Trim`, `Stop`), `Stop(dir)`, `Inspect(dir)`
 (alive, ended with its exit, or gone; an error when it cannot be told) and
 `OpenJournal(dir)`, which reads without a keeper, applies the floor the same way and
-returns what a `drop` would say with the records it kept. `internal/keeper` imports no driver.
+returns what a `drop` would say with the records it kept. `ReadJournal(dir, from, to, each)` (muster #931) reads the
+records between two numbers one at a time, also while the keeper writes, and returns the number up to which records are
+gone; a record that is not finished is left out. `internal/keeper` imports no driver.
 Linux and macOS; on Windows it compiles and `Start` answers unsupported.
 
 ## Decisions the plan review asked to settle in this record

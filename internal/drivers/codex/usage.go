@@ -111,6 +111,8 @@ type learned struct {
 	refused *limitRefusal
 	// ask: the account's figures are not known well enough and should be asked for.
 	ask bool
+	// marks are the entries of the record the frame has (record.go).
+	marks []mark
 }
 
 func (l learned) nothing() bool {

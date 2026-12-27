@@ -166,6 +166,9 @@ const (
 	sayEdit = "edit" // it writes to a file
 	sayTool = "tool" // it calls a tool of a server "notes", which writes down what was decided
 	sayBoth = "both" // a sub-agent and then the thread itself run a command, with " sub" and " own" after it
+	// sayShow has it make the items it has no other word for, in steps with "; " between
+	// them: "think", "plan" and "answer" with a text, and "compact".
+	sayShow = "show"
 	// sayRecall has it write down all it knows of the conversation, which is what is in the
 	// conversation's file.
 	sayRecall = "recall"
@@ -418,6 +421,10 @@ func (s *standInThreads) run(t *standInTurn, first standInMessage) {
 	case sayPlan:
 		s.plan(t, rest, end)
 		return
+	case sayShow:
+		s.show(t.id, rest)
+		end("completed", "null")
+		return
 	case sayTry:
 		if s.try(s.id, t.id, rest) == "cancel" {
 			end("interrupted", "null")
@@ -516,10 +523,26 @@ func (s *standInThreads) plan(t *standInTurn, steps string, end func(status, fai
 	end("completed", "null")
 }
 
-// command starts one that outlives its turn.
+func (s *standInThreads) show(turn, steps string) {
+	for n, step := range strings.Split(steps, "; ") {
+		word, rest, _ := strings.Cut(step, " ")
+		text, _ := json.Marshal(rest)
+		id := fmt.Sprintf("item-%s-%s-%d", word, turn, n)
+		s.say(turn, map[string]string{
+			"think":   fmt.Sprintf(`{"type":"reasoning","id":%q,"summary":[%s],"content":["RAW-REASONING"]}`, id, text),
+			"plan":    fmt.Sprintf(`{"type":"plan","id":%q,"text":%s}`, id, text),
+			"answer":  fmt.Sprintf(`{"type":"agentMessage","id":%q,"text":%s,"phase":"final_answer","memoryCitation":null}`, id, text),
+			"compact": fmt.Sprintf(`{"type":"contextCompaction","id":%q}`, id),
+		}[word])
+	}
+}
+
+// command starts one that outlives its turn, unless it ends before.
 func (s *standInThreads) command(t *standInTurn, line string) {
 	cmd := exec.Command("/bin/bash", "-c", line)
 	cmd.Env, cmd.SysProcAttr = s.toolEnv(), &syscall.SysProcAttr{Setpgid: true}
+	var printed strings.Builder
+	cmd.Stdout = &printed
 	if cmd.Start() != nil {
 		return
 	}
@@ -531,9 +554,15 @@ func (s *standInThreads) command(t *standInTurn, line string) {
 	s.out(`{"method":"item/started","params":{"item":{"type":"commandExecution","id":%q,"command":%q,"cwd":%q,"processId":%q,"status":"inProgress"},"threadId":%q,"turnId":%q},"emittedAtMs":1}`,
 		c.item, line, s.cwd, c.process, s.id, t.id)
 	go func() {
-		_ = cmd.Wait()
+		err := cmd.Wait()
 		s.mu.Lock()
 		defer s.mu.Unlock()
+		status := "completed"
+		if err != nil {
+			status = "failed"
+		}
+		s.out(`{"method":"item/completed","params":{"item":{"type":"commandExecution","id":%q,"command":%q,"cwd":%q,"processId":%q,"status":%q,"aggregatedOutput":%q,"exitCode":%d},"threadId":%q,"turnId":%q},"emittedAtMs":1}`,
+			c.item, line, s.cwd, c.process, status, printed.String(), cmd.ProcessState.ExitCode(), s.id, t.id)
 		s.commands = slices.DeleteFunc(s.commands, func(o *standInCommand) bool { return o == c })
 	}()
 }
@@ -575,7 +604,7 @@ func (s *standInThreads) try(thread, turn, line string) string {
 	s.ran++
 	item := fmt.Sprintf("call_%d", s.ran)
 	s.mu.Unlock()
-	if s.hook("PreToolUse", turn, map[string]any{"tool_name": "Bash", "tool_input": map[string]any{"command": line}}) {
+	if s.hook("PreToolUse", turn, map[string]any{"tool_name": "Bash", "tool_input": map[string]any{"command": line}, "tool_use_id": item}) {
 		return ""
 	}
 	say := func(method, status string) {
@@ -823,8 +852,13 @@ func (s *standInThreads) hook(event, turn string, more map[string]any) (blocked 
 				entries = append(entries, map[string]string{"kind": "feedback", "text": a.HookSpecificOutput.PermissionDecisionReason})
 			}
 			text, _ := json.Marshal(entries)
-			s.out(`{"method":"hook/completed","params":{"threadId":%q,"turnId":%q,"run":{"id":"h","eventName":%q,"handlerType":"command","executionMode":"sync","scope":"turn","status":%q,"entries":%s}},"emittedAtMs":1}`,
-				s.id, turn, strings.ToLower(event[:1])+event[1:], status, text)
+			// The id of a run for a tool call ends with the call's (0.180.0, from the source).
+			run := "hook:0:/a/path/" + settingsName
+			if call, ok := more["tool_use_id"].(string); ok {
+				run += ":" + call
+			}
+			s.out(`{"method":"hook/completed","params":{"threadId":%q,"turnId":%q,"run":{"id":%q,"eventName":%q,"handlerType":"command","executionMode":"sync","scope":"turn","status":%q,"entries":%s}},"emittedAtMs":1}`,
+				s.id, turn, run, strings.ToLower(event[:1])+event[1:], status, text)
 			blocked = blocked || status == "blocked"
 		}
 	}
@@ -842,7 +876,7 @@ func (s *standInThreads) tools() {
 		}
 		_ = os.Remove(toolFile)
 		said := []byte("the guard refused it")
-		if !s.hook("PreToolUse", "t", map[string]any{"tool_name": "Bash", "tool_input": map[string]any{"command": string(raw)}}) {
+		if !s.hook("PreToolUse", "t", map[string]any{"tool_name": "Bash", "tool_input": map[string]any{"command": string(raw)}, "tool_use_id": "call_t"}) {
 			cmd := exec.Command("/bin/bash", "-c", string(raw))
 			cmd.Env, cmd.SysProcAttr = s.toolEnv(), &syscall.SysProcAttr{Setpgid: true}
 			said, _ = cmd.CombinedOutput()

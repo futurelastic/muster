@@ -7,6 +7,14 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **The record and the turns of a `codex` session can be read** (muster #931, ADR 901 § 7). `GET …/record` and
+  `GET …/turns` answered `501` on this runtime; the row now declares `readsTurns`, `readsRecord`, `recordFormat` and
+  `reportsConversation`, and `session.record` says that a record grew. It holds both sides' text, reasoning summaries,
+  tool calls, a call the guard refused with its reason, and a mark for a compaction. It has no images and nothing of what
+  a sub-agent did itself. It reads the same after a restart of the service. **What to do:** nothing. The record
+  needs the `record` grant, as on the other runtimes, and a session that is open over this update has its record from
+  its beginning, as far as its journal goes back.
+
 - **A `codex` session can be started from an agent definition** (muster #910, ADR 901 § 3). A create takes
   `agentSpec`: the model gets its prompt, instructions, commands and knowledge index, also after the session is
   started again, and the session reports its name. Capabilities read `supportsAgentSpec` and `reportsAgent` true,
