@@ -45,6 +45,7 @@ type guardAsked struct {
 	Prompt string          `json:"prompt"`
 	Tool   string          `json:"tool_name"`
 	Input  json.RawMessage `json:"tool_input"`
+	Call   string          `json:"tool_use_id"`
 }
 
 // makeCompatGuard writes the guard into dir, writing to log.

@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -160,8 +161,9 @@ func architecture(program string) string {
 	return ""
 }
 
-// compatSeats is how many signed-in homes the run has: one for each of its sessions.
-const compatSeats = 4
+// compatSeats is how many signed-in homes the run has: one for each of its sessions, and
+// some to spare for the one that loses its sign-in.
+const compatSeats = 20
 
 // compatRun is one run: a driver of its own, and what was found.
 type compatRun struct {
@@ -251,7 +253,7 @@ func (r *compatRun) open(c compat.Candidate) error {
 	r.d, err = New(Config{Machine: "compat", Package: c.Resolved, StateDir: stateDir, Guard: guard, Credentials: credentials,
 		MessagingURL: "http://" + r.model.addr + toolPath, limits: compatLimits(),
 		Logf: func(format string, args ...any) { r.say(format, args...) },
-		candidate: &candidate{version: c.Version, env: r.proxy.env(),
+		candidate: &candidate{version: c.Version, env: r.env(),
 			settings: func(text string) string { return r.model.settings(text) + policy }}})
 	if err != nil {
 		return err
@@ -274,6 +276,14 @@ func (r *compatRun) open(c compat.Candidate) error {
 	return nil
 }
 
+// env is what a server of the run gets beside what the service gives it: the proxy, and
+// where it renews its sign-in.
+func (r *compatRun) env() map[string]string {
+	env := r.proxy.env()
+	env["CODEX_REFRESH_TOKEN_URL_OVERRIDE"] = "http://" + r.model.addr + refreshPath
+	return env
+}
+
 func (r *compatRun) say(format string, args ...any) {
 	if r.log != nil {
 		fmt.Fprintf(r.log, format+"\n", args...)
@@ -292,11 +302,13 @@ func (r *compatRun) signedIn(dir string, now time.Time) error {
 func (r *compatRun) close() error {
 	var problems []error
 	if r.d != nil {
-		for _, s := range []*compatSession{r.main, r.still, r.file, r.provider} {
-			if s == nil {
-				continue
-			}
-			if _, err := r.d.Close(context.Background(), fleet.Request{}, s.ref); err != nil {
+		// Every session the driver still holds, also one a check could not close: Shutdown
+		// leaves a session running, as it does for the service.
+		r.d.mu.Lock()
+		left := slices.Collect(maps.Values(r.d.sessions))
+		r.d.mu.Unlock()
+		for _, s := range left {
+			if _, err := r.d.Close(context.Background(), fleet.Request{}, r.d.ref(s)); err != nil {
 				problems = append(problems, fmt.Errorf("a session of the check could not be closed: %w", err))
 			}
 		}
@@ -364,6 +376,20 @@ func (r *compatRun) suite() compat.Suite {
 			probe("changed settings", r.resumeChangedSettings, "session"),
 			probe("changed provider", r.resumeChangedProvider, "session"),
 			probe("requests", r.lookAtRequests, "calls"),
+			probe("a call", r.reachesTools, "session"),
+			probe("delivery", r.delivery, "session"),
+			probe("refusals", r.refusalWords, "session"),
+			probe("commands", r.commandEnds, "a call"),
+			probe("approvals", r.approvals, "a call"),
+			probe("messaging", r.messaging, "a call"),
+			probe("models", r.models, "session"),
+			probe("running turn", r.gap, "session"),
+			probe("kept instructions", r.keptInstructions, "session"),
+			probe("record", r.items, "a call"),
+			probe("other tools", r.otherTools, "a call"),
+			// These two last: a usage limit and a lost sign-in are the account's and the home's.
+			probe("usage", r.usageFigures, "a call"),
+			probe("sign-in", r.signIn, "session"),
 		},
 		Checks: []compat.Check{
 			check("CX-PROOF", "session"),
@@ -372,9 +398,20 @@ func (r *compatRun) suite() compat.Suite {
 			check("CX-TYPED", "calls"),
 			check("CX-HOOKENV", "calls", "start-up files"),
 			check("CX-HOSTED", "requests"),
-			check("CX-RESUME", "resume", "resume from the probe"),
+			check("CX-RESUME", "resume", "resume from the probe", "kept instructions"),
 			check("CX-RESUMEFILE", "changed settings", "changed provider"),
 			check("CX-UNKNOWN", "unknown conversation"),
+			check("CX-DELIVERY", "delivery"),
+			check("CX-WORDS", "refusals"),
+			check("CX-COMMANDS", "commands"),
+			check("CX-ASK", "approvals"),
+			check("CX-MESSAGING", "messaging"),
+			check("CX-MODEL", "models"),
+			check("CX-GAP", "running turn"),
+			check("CX-USAGE", "usage"),
+			check("CX-SIGNIN", "sign-in"),
+			check("CX-ITEMS", "record"),
+			check("CX-TOOLS", "other tools"),
 		},
 	}
 }
@@ -421,15 +458,19 @@ func (r *compatRun) errored(id, format string, args ...any) {
 func itsWords(text string) string { return fmt.Sprintf("%q", logtext.Text(text, 200)) }
 
 // create starts a session. mode is a permission mode.
-func (r *compatRun) create(ctx context.Context, mode fleet.PermissionModeState) (*compatSession, error) {
+func (r *compatRun) create(ctx context.Context, mode fleet.PermissionModeState, change ...func(*fleet.SessionSpec)) (*compatSession, error) {
 	r.sessions++
 	name := fmt.Sprint("work", r.sessions)
 	cwd := filepath.Join(r.dir, name)
 	if err := os.Mkdir(cwd, 0o700); err != nil {
 		return nil, err
 	}
-	s, err := r.d.Create(ctx, fleet.Request{}, name, fleet.SessionSpec{Name: name, Cwd: fleet.AbsolutePath(cwd), PermissionMode: string(mode),
-		Sandbox: &fleet.SandboxSpec{WritePaths: []fleet.AbsolutePath{fleet.AbsolutePath(filepath.Dir(r.guardLog))}}})
+	spec := fleet.SessionSpec{Name: name, Cwd: fleet.AbsolutePath(cwd), PermissionMode: string(mode),
+		Sandbox: &fleet.SandboxSpec{WritePaths: []fleet.AbsolutePath{fleet.AbsolutePath(filepath.Dir(r.guardLog))}}}
+	for _, c := range change {
+		c(&spec)
+	}
+	s, err := r.d.Create(ctx, fleet.Request{}, name, spec)
 	if err != nil {
 		return nil, err
 	}
@@ -964,6 +1005,14 @@ func (r *compatRun) resumeChangedProvider(ctx context.Context) (err error) {
 	if r.provider, err = r.create(ctx, fleet.PermissionModeState(fleet.PermissionModeAuto)); err != nil {
 		return err
 	}
+	// A refused resume is tried again for as long as the session is there.
+	defer func() {
+		if _, closeErr := r.d.Close(context.Background(), fleet.Request{}, r.provider.ref); closeErr != nil {
+			r.say("a session of the check could not be closed: %v", closeErr)
+			return // close tries once more, and reports it
+		}
+		r.provider = nil
+	}()
 	kept, err := r.changeSettings(r.provider, map[string]any{"model_provider_id": other})
 	if err != nil {
 		return err

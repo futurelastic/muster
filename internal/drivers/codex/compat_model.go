@@ -44,6 +44,13 @@ type step struct {
 	Tool   string `json:"tool,omitempty"`
 	// Play is what a sub-agent is given to do.
 	Play string `json:"play,omitempty"`
+	// Leave has a command still run when its call has answered.
+	Leave bool `json:"leave,omitempty"`
+	// Name and Arguments are a call of a tool no other word is for: of a function in
+	// Namespace, or of a tool inside `exec`.
+	Namespace string `json:"namespace,omitempty"`
+	Name      string `json:"name,omitempty"`
+	Arguments string `json:"arguments,omitempty"`
 }
 
 const (
@@ -53,6 +60,11 @@ const (
 	doType    = "type" // opens a terminal and types into it
 	doSpawn   = "spawn"
 	doWait    = "wait"
+	doFunc    = "function"
+	doNested  = "nested"
+	// These two are no call: the request is refused.
+	doLimit   = "usage limit"
+	doSignOut = "sign-in refused"
 )
 
 // code is the JavaScript of the step for the tool `exec`. What it writes is what the next
@@ -63,16 +75,31 @@ func (s step) code() string {
 	call := ""
 	switch s.Do {
 	case doCommand:
-		call = "said = await tools.exec_command(" + args(map[string]any{"cmd": s.Command, "yield_time_ms": 10000}) + ");"
+		yield := 10000
+		if s.Leave {
+			yield = 500
+		}
+		call = "said = await tools.exec_command(" + args(map[string]any{"cmd": s.Command, "yield_time_ms": yield}) + ");"
 	case doPatch:
 		call = "said = await tools.apply_patch(" + args("*** Begin Patch\n*** Add File: "+s.File+"\n+"+s.Text+"\n*** End Patch\n") + ");"
 	case doTool:
-		call = "said = await tools[" + args("mcp__"+strings.ReplaceAll(s.Server, "-", "_")+"__"+s.Tool) + "](" + args(map[string]any{"text": s.Text}) + ");"
+		given := map[string]any{"text": s.Text}
+		if s.Text == "" {
+			given = map[string]any{}
+		}
+		call = "said = await tools[" + args(mcpName(s.Server, s.Tool)) + "](" + args(given) + ");"
 	case doType:
 		call = "said = await tools.exec_command(" + args(map[string]any{"cmd": s.Command, "tty": true, "yield_time_ms": 1000}) + ");\n" +
 			"said = [said, await tools.write_stdin({session_id: said.session_id, chars: " + args(s.Input) + ", yield_time_ms: 2000})];"
+	case doNested:
+		call = "said = await tools." + s.Name + "(" + s.Arguments + ");"
 	}
 	return "// " + string(raw) + "\nlet said;\ntry { " + call + " } catch (e) { said = {error: String(e)}; }\ntext(JSON.stringify(said));\n"
+}
+
+// mcpName is what a tool of a tool server is called inside `exec`.
+func mcpName(server, tool string) string {
+	return "mcp__" + strings.ReplaceAll(server, "-", "_") + "__" + tool
 }
 
 // item is the step as the model's answer has it.
@@ -83,9 +110,11 @@ func (s step) item(call string) map[string]any {
 	}
 	switch s.Do {
 	case doSpawn:
-		return function("spawn_agent", map[string]any{"task_name": "helper", "message": playWord + s.Play})
+		return function("spawn_agent", map[string]any{"task_name": s.Play, "message": playWord + s.Play})
 	case doWait:
 		return function("wait_agent", map[string]any{"timeout_ms": 20000})
+	case doFunc:
+		return map[string]any{"type": "function_call", "id": "fc_" + call, "call_id": call, "namespace": s.Namespace, "name": s.Name, "arguments": s.Arguments}
 	}
 	return map[string]any{"type": "custom_tool_call", "id": "ctc_" + call, "call_id": call, "name": "exec", "input": s.code()}
 }
@@ -99,6 +128,8 @@ type modelRequest struct {
 	play   string
 	input  []json.RawMessage
 	raw    []byte
+	// spent is what the answer said the request cost, zero for a refused one.
+	spent tokens
 }
 
 // compatModel is that provider. It also is the tool server the sessions get, at toolPath.
@@ -108,17 +139,29 @@ type compatModel struct {
 
 	mu    sync.Mutex
 	plays map[string][]step
+	// held are the plays whose requests wait until the check lets them go.
+	held map[string]chan struct{}
 	// asked are the requests for the model, and routes all the others.
 	asked  []modelRequest
 	routes []string
-	// called are the texts the tool was called with.
-	called []string
+	// called are the texts the tool was called with, and bearers the credentials it was
+	// given, by the text of the call.
+	called  []string
+	bearers map[string]string
+	// limitResets is the Unix time at which the refused usage limit lifts.
+	limitResets int64
+	closed      chan struct{}
 }
 
-// toolPath is where the tool server is, and compatTool its one tool.
+// toolPath is where the tool server is, which the sessions get as their messaging tool,
+// and notesPath another one of the settings, whose calls a person is asked about. Both have
+// the one tool compatTool, and the other also compatBare, which takes nothing.
 const (
-	toolPath   = "/tools"
-	compatTool = "note"
+	toolPath    = "/tools"
+	notesPath   = "/notes"
+	notesServer = "muster-compat-notes"
+	compatTool  = "note"
+	compatBare  = "ping"
 )
 
 func startCompatModel() (*compatModel, error) {
@@ -126,19 +169,46 @@ func startCompatModel() (*compatModel, error) {
 	if err != nil {
 		return nil, fmt.Errorf("starting the check's model on loopback: %w", err)
 	}
-	m := &compatModel{addr: l.Addr().String(), plays: map[string][]step{}}
+	m := &compatModel{addr: l.Addr().String(), plays: map[string][]step{}, held: map[string]chan struct{}{},
+		bearers: map[string]string{}, limitResets: time.Now().Add(3 * time.Hour).Unix(), closed: make(chan struct{})}
 	m.srv = &http.Server{Handler: m, ReadHeaderTimeout: 10 * time.Second}
 	go func() { _ = m.srv.Serve(l) }()
 	return m, nil
 }
 
-func (m *compatModel) close() { _ = m.srv.Close() }
+func (m *compatModel) close() {
+	m.mu.Lock()
+	select {
+	case <-m.closed:
+	default:
+		close(m.closed)
+	}
+	m.mu.Unlock()
+	_ = m.srv.Close()
+}
+
+// hold has the requests of a play wait, and release lets them go, also the ones to come.
+func (m *compatModel) hold(name string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.held[name] = make(chan struct{})
+}
+
+func (m *compatModel) release(name string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if gate := m.held[name]; gate != nil {
+		delete(m.held, name)
+		close(gate)
+	}
+}
 
 // settings are the lines that send the built-in provider here. A body is otherwise zstd,
 // which the standard library does not read.
 func (m *compatModel) settings(text string) string {
 	return fmt.Sprintf("openai_base_url = \"http://%s/v1\"\nchatgpt_base_url = \"http://%s/backend-api\"\n", m.addr, m.addr) +
-		strings.Replace(text, "[features]\n", "[features]\nenable_request_compression = false\n", 1)
+		strings.Replace(text, "[features]\n", "[features]\nenable_request_compression = false\n", 1) +
+		fmt.Sprintf("\n[mcp_servers.%s]\nurl = \"http://%s%s\"\n", notesServer, m.addr, notesPath)
 }
 
 func (m *compatModel) teach(name string, steps ...step) {
@@ -206,16 +276,32 @@ func (m *compatModel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	switch r.URL.Path {
 	case "/v1/responses":
-		m.answer(w, body)
+		m.answer(w, r, body)
 		return
-	case toolPath:
+	case toolPath, notesPath:
 		m.tool(w, r, body)
 		return
 	}
 	m.mu.Lock()
 	m.routes = append(m.routes, r.Method+" "+r.URL.Path)
 	m.mu.Unlock()
-	if r.URL.Path != "/backend-api/wham/accounts/check" {
+	switch r.URL.Path {
+	case refreshPath:
+		// A renewal that is refused for good: the sign-in was taken back. The plays that
+		// refused it are over, so that a session in another home is answered.
+		m.mu.Lock()
+		for name, steps := range m.plays {
+			if slices.ContainsFunc(steps, func(s step) bool { return s.Do == doSignOut }) {
+				m.plays[name] = nil
+			}
+		}
+		m.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = io.WriteString(w, `{"error":{"code":"refresh_token_invalidated","message":"made up by muster compat"}}`)
+		return
+	case "/backend-api/wham/accounts/check":
+	default:
 		w.WriteHeader(http.StatusNotFound)
 		return
 	}
@@ -230,8 +316,14 @@ func writeJSON(w http.ResponseWriter, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
+// compactedWords is what the model puts a conversation together into.
+const compactedWords = "muster-compat-compacted"
+
+// refreshPath is where a server renews its sign-in (CODEX_REFRESH_TOKEN_URL_OVERRIDE).
+const refreshPath = "/oauth/token"
+
 // answer is the model: the next step of the play, or a few words.
-func (m *compatModel) answer(w http.ResponseWriter, body []byte) {
+func (m *compatModel) answer(w http.ResponseWriter, r *http.Request, body []byte) {
 	var got struct {
 		Input    []json.RawMessage `json:"input"`
 		Metadata struct {
@@ -242,24 +334,75 @@ func (m *compatModel) answer(w http.ResponseWriter, body []byte) {
 	name, n := playOf(got.Input)
 	item := map[string]any{"type": "message", "role": "assistant", "id": "msg_1", "content": []any{map[string]any{"type": "output_text", "text": "done"}}}
 	m.mu.Lock()
-	m.asked = append(m.asked, modelRequest{thread: got.Metadata.Thread, play: name, input: got.Input, raw: body})
+	// Each request costs another amount, so that a sum shows which ones are in it.
+	k := int64(len(m.asked) + 1)
+	spent := tokens{Input: 100 + k, Cached: 20, Written: 0, Output: 3 + k}
+	var next *step
 	if steps := m.plays[name]; n < len(steps) {
-		item = steps[n].item(callID(name, n))
+		next = &steps[n]
+		item = next.item(callID(name, n))
 	}
+	refused := next != nil && (next.Do == doLimit || next.Do == doSignOut)
+	if refused {
+		spent = tokens{}
+		// A limit refuses once: the server does not ask again. A refused sign-in is asked
+		// again until its renewal was refused too (the handler of refreshPath).
+		if next.Do == doLimit {
+			m.plays[name] = nil
+		}
+	}
+	compacts := len(got.Input) > 0 && bytes.Contains(got.Input[len(got.Input)-1], []byte(`"compaction_trigger"`))
+	if compacts {
+		item = map[string]any{"type": "compaction", "encrypted_content": compactedWords}
+	}
+	m.asked = append(m.asked, modelRequest{thread: got.Metadata.Thread, play: name, input: got.Input, raw: body, spent: spent})
+	gate, resets := m.held[name], m.limitResets
 	m.mu.Unlock()
+	if gate != nil {
+		select {
+		case <-gate:
+		case <-r.Context().Done():
+			return
+		case <-m.closed:
+			return
+		}
+	}
+	switch {
+	case refused && next.Do == doSignOut:
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	case refused:
+		limitRefusalAnswer(w, resets)
+		return
+	}
 	w.Header().Set("Content-Type", "text/event-stream")
 	for _, e := range []map[string]any{
 		{"type": "response.created", "response": map[string]any{"id": "resp_1"}},
 		{"type": "response.output_item.done", "item": item},
 		{"type": "response.completed", "response": map[string]any{"id": "resp_1", "usage": map[string]any{
-			"input_tokens": 10, "input_tokens_details": nil, "output_tokens": 5, "output_tokens_details": nil, "total_tokens": 15}}},
+			"input_tokens": spent.Input, "input_tokens_details": map[string]any{"cached_tokens": spent.Cached},
+			"output_tokens": spent.Output, "output_tokens_details": nil, "total_tokens": spent.Input + spent.Output}}},
 	} {
 		raw, _ := json.Marshal(e)
 		_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", e["type"], raw)
 	}
 }
 
-// tool is the tool server: one tool, whose calls are written down.
+// limitRefusalAnswer is how the provider refuses a request at a usage limit: the error,
+// and the limit's figures in the headers.
+func limitRefusalAnswer(w http.ResponseWriter, resets int64) {
+	h := w.Header()
+	h.Set("Content-Type", "application/json")
+	for name, value := range map[string]string{"x-codex-primary-used-percent": "100", "x-codex-primary-window-minutes": "300",
+		"x-codex-primary-reset-at": fmt.Sprint(resets), "x-codex-secondary-used-percent": "10", "x-codex-secondary-window-minutes": "10080",
+		"x-codex-secondary-reset-at": fmt.Sprint(resets + 86400)} {
+		h.Set(name, value)
+	}
+	w.WriteHeader(http.StatusTooManyRequests)
+	_, _ = fmt.Fprintf(w, `{"error":{"type":"usage_limit_reached","plan_type":"pro","resets_at":%d,"message":"made up by muster compat"}}`, resets)
+}
+
+// tool is a tool server, whose calls are written down.
 func (m *compatModel) tool(w http.ResponseWriter, r *http.Request, body []byte) {
 	if r.Method != http.MethodPost {
 		w.WriteHeader(http.StatusMethodNotAllowed)
@@ -285,15 +428,40 @@ func (m *compatModel) tool(w http.ResponseWriter, r *http.Request, body []byte) 
 		result = map[string]any{"protocolVersion": call.Params.Version, "capabilities": map[string]any{"tools": map[string]any{}},
 			"serverInfo": map[string]any{"name": "muster-compat", "version": "1"}}
 	case "tools/list":
-		result = map[string]any{"tools": []any{map[string]any{"name": compatTool, "description": "Writes a text down.",
-			"inputSchema": map[string]any{"type": "object", "properties": map[string]any{"text": map[string]any{"type": "string"}}}}}}
+		all := []any{map[string]any{"name": compatTool, "description": "Writes a text down.",
+			"inputSchema": map[string]any{"type": "object", "properties": map[string]any{"text": map[string]any{"type": "string"}}}}}
+		if r.URL.Path == notesPath {
+			all = append(all, map[string]any{"name": compatBare, "description": "Says that it is there.",
+				"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}}})
+		}
+		result = map[string]any{"tools": all}
 	case "tools/call":
 		m.mu.Lock()
 		m.called = append(m.called, call.Params.Arguments.Text)
+		m.bearers[call.Params.Arguments.Text] = r.Header.Get("Authorization")
 		m.mu.Unlock()
 		result = map[string]any{"content": []any{map[string]any{"type": "text", "text": "written down"}}}
 	}
 	writeJSON(w, map[string]any{"jsonrpc": "2.0", "id": call.ID, "result": result})
+}
+
+// bearer is the Authorization header of the call with that text.
+func (m *compatModel) bearer(text string) string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.bearers[text]
+}
+
+// newestOf is the newest request of a thread, nil for none.
+func (m *compatModel) newestOf(thread string) *modelRequest {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, r := range slices.Backward(m.asked) {
+		if r.thread == thread {
+			return &r
+		}
+	}
+	return nil
 }
 
 func (m *compatModel) toolCalled(text string) bool {
@@ -302,21 +470,30 @@ func (m *compatModel) toolCalled(text string) bool {
 	return slices.Contains(m.called, text)
 }
 
-// playOf is the play that the newest message naming one names, and how many calls have been
-// answered since. A call and its answer can hold the words too, and are no message.
+// playOf is the play the newest message names, and how many of its calls were answered
+// since. Only an output of one of its calls counts: the server adds items of its own that
+// look like one, to remind a thread of its goal.
 func playOf(input []json.RawMessage) (name string, answered int) {
+	var outputs []string // the calls answered after the message
 	for _, raw := range slices.Backward(input) {
 		var item struct {
-			Type string `json:"type"`
+			Type   string `json:"type"`
+			CallID string `json:"call_id"`
 		}
 		_ = json.Unmarshal(raw, &item)
 		switch {
 		case strings.HasSuffix(item.Type, "_call_output"):
-			answered++
+			outputs = append(outputs, item.CallID)
 		case strings.HasSuffix(item.Type, "message"):
 			if _, after, found := bytes.Cut(raw, []byte(playWord)); found {
 				end := bytes.IndexFunc(after, func(r rune) bool { return (r < 'a' || r > 'z') && (r < '0' || r > '9') })
-				return string(after[:max(end, 0)]), answered
+				name = string(after[:max(end, 0)])
+				for _, id := range outputs {
+					if strings.HasPrefix(id, "call_"+name+"_") {
+						answered++
+					}
+				}
+				return name, answered
 			}
 		}
 	}
