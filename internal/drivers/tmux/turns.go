@@ -251,7 +251,7 @@ func readOffsetEntries[T any](path, since, cursorVersion string, limit int, keep
 			}
 		}
 		before = func(f *os.File, off int64, ids []string) (map[string]bool, error) {
-			if prior, ok := ix.idsBefore(session, path, off, ids); ok {
+			if prior, ok := ix.idsBefore(session, "", path, off, ids); ok {
 				return prior, nil
 			}
 			return lookup(f, off, ids)
