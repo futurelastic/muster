@@ -28,6 +28,15 @@ import (
 
 const recordVersion = 1
 
+// confinedRecordVersion is the version of a sandboxed session's record. A build
+// that knows no sandbox leaves such a record alone, so it never starts that
+// session's agent again unconfined.
+const confinedRecordVersion = 2
+
+func knownRecord(version int) bool {
+	return version == recordVersion || version == confinedRecordVersion
+}
+
 // record is what is kept of a session on disk. It holds no environment value.
 // Fields are only ever added: a record of an earlier build lacks the newer ones.
 type record struct {
@@ -57,6 +66,8 @@ type record struct {
 	Start  *startRecord          `json:"start,omitempty"`
 	Tool   *toolRecord           `json:"tool,omitempty"`
 	Prompt *fleet.PromptDelivery `json:"prompt,omitempty"`
+	// Sandbox is what the newest start of the agent was confined by, nil for none.
+	Sandbox *fleet.SandboxState `json:"sandbox,omitempty"`
 }
 
 // startRecord is what a session was started with, for starting its agent again.
@@ -69,6 +80,8 @@ type startRecord struct {
 	Model  string `json:"model"`
 	// EnvNames are the caller's variables, by name only.
 	EnvNames []string `json:"envNames"`
+	// Sandbox is what the create asked for, resolved; null for none.
+	Sandbox *sandboxAsked `json:"sandbox"`
 }
 
 // session is one session this driver holds.
@@ -213,6 +226,7 @@ func (d *Driver) current(s *session) fleet.SessionState {
 		st.LastTurn = s.view.Last.report()
 	}
 	st.PermissionMode = s.rec.Mode
+	st.Sandbox = s.rec.Sandbox
 	st.MessagingTool = d.messagingTool(s.rec, s.view.ToolSeen)
 	st.Usage = s.view.usage()
 	return st
@@ -693,7 +707,7 @@ func (d *Driver) takeOver() error {
 			continue
 		}
 		var rec record
-		if _, err := d.records.Load(key, &rec); err != nil || rec.Version != recordVersion {
+		if _, err := d.records.Load(key, &rec); err != nil || !knownRecord(rec.Version) {
 			d.logf("%s: the record %s of a session cannot be read; the session is left as it is", d.runtime, key)
 			continue
 		}

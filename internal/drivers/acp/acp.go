@@ -8,8 +8,9 @@
 // takes messages one turn at a time, can be interrupted, and is taken up again
 // when its agent ends or the service restarts (muster #893). The models a create
 // may name are read from a scratch session after a start (models.go, muster #919).
-// This build shows no dialog (muster #894), has no record routes (muster #895)
-// and no sandbox (muster #896).
+// A create may ask for the service's sandbox around the agent (confine.go, muster
+// #896). This build shows no dialog (muster #894) and has no record routes (muster
+// #895).
 package acp
 
 import (
@@ -107,11 +108,19 @@ type Config struct {
 	MessagingURL string
 	// Slice places a session outside the service's own control group; nil does not.
 	Slice *sessionslice.Launcher
+	// ServiceFiles are the service's own: its configuration file and its binary. No
+	// sandboxed session may be given a folder they are reached through.
+	ServiceFiles []string
 	// Logf receives the driver's notices; nil drops them.
 	Logf func(format string, args ...any)
 
 	goos   string
 	limits *limits
+	// host answers what sandbox this machine can enforce; nil asks it
+	// (sandbox.HostSupport). toolchain is the macOS developer directory in force;
+	// nil asks the machine.
+	host      func() (*fleet.SandboxSupport, string)
+	toolchain func() (selected, clt string)
 }
 
 // Driver is one runtime row of the Agent Client Protocol on one machine.
@@ -147,6 +156,16 @@ type Driver struct {
 	// left counts the sessions the start found waiting for their callers'
 	// environment.
 	left int
+
+	goos         string
+	serviceFiles []string
+	toolchain    func() (selected, clt string)
+	// support is what the host can enforce around this runtime, or supportWhy why
+	// nothing; confined keeps whether the agent starts under it (confine.go).
+	support    *fleet.SandboxSupport
+	supportWhy string
+	confined   versionGate
+	measuring  bool // under mu
 
 	versions versionGate
 	creates  driver.CreateLog
@@ -193,7 +212,16 @@ func New(cfg Config) (*Driver, error) {
 	d := &Driver{machine: cfg.Machine, runtime: cfg.Runtime, profile: p, profileName: cfg.Profile, binary: cfg.Binary, path: cfg.Path,
 		guard: cfg.Guard, logf: cfg.Logf, now: time.Now, limits: defaultLimits(),
 		sessionEnv: cfg.SessionEnv, slice: cfg.Slice, sessions: map[string]*session{}, probed: make(chan struct{}, 1),
-		credentials: cfg.Credentials, messagingURL: cfg.MessagingURL}
+		credentials: cfg.Credentials, messagingURL: cfg.MessagingURL,
+		goos: goos, serviceFiles: cfg.ServiceFiles, toolchain: cfg.toolchain}
+	if d.toolchain == nil {
+		d.toolchain = sandbox.HostDeveloperToolchain
+	}
+	host := cfg.host
+	if host == nil {
+		host = sandbox.HostSupport
+	}
+	d.support, d.supportWhy = hostSandbox(host)
 	if cfg.limits != nil {
 		d.limits = *cfg.limits
 	}
@@ -255,7 +283,7 @@ func (d *Driver) RuntimeRefusal(ctx context.Context) (fleet.UnavailableCause, st
 	if why := CheckGuard(d.runtime, d.guard); why != "" {
 		return refused(fleet.CauseStartFailed, why)
 	}
-	if f := d.versions.check(ctx, d.profile, d.binary, d.path, d.stateDir, d.limits.version, d.now()); f != nil {
+	if f := d.versions.check(ctx, d.profile, d.binary, d.path, d.stateDir, d.limits.version, d.now(), nil); f != nil {
 		return refused(f.Cause, f.Problem)
 	}
 	return "", "", false
@@ -263,10 +291,11 @@ func (d *Driver) RuntimeRefusal(ctx context.Context) (fleet.UnavailableCause, st
 
 // Capabilities declares what this build does. ADR 805 § 1 lists what the finished
 // driver declares. They are the profile's measured facts, so they are observed,
-// also before a probe has answered: `assumed` would let a `default` sandbox rule
-// into a create, which is refused until muster #896. A model is checked against
-// the list its own new session gives, before the create is answered.
+// also before a probe has answered. `sandbox` is declared once the agent was seen
+// to start under it on this host (confine.go). A model is checked against the list
+// its own new session gives, before the create is answered.
 func (d *Driver) Capabilities() fleet.DriverCapabilities {
+	sup, why := d.sandboxSupport(d.ctx, false)
 	return fleet.DriverCapabilities{
 		ObservesState:          true,
 		ObservesPermissionMode: true,
@@ -275,7 +304,8 @@ func (d *Driver) Capabilities() fleet.DriverCapabilities {
 		SupportsResume:       true,
 		ReportsContext:       true, // the size of the newest request, and no sums
 		IsolatesEnvironment:  true,
-		SandboxUnavailable:   "the service's sandbox is not yet around a session of this runtime (muster #896)",
+		Sandbox:              sup,
+		SandboxUnavailable:   why,
 		SupportsPin:          fleet.PinSupport{Model: true},
 		ValidatesModel:       true,
 		Relaunches:           fleet.Declared(false),

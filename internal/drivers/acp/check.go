@@ -7,17 +7,19 @@ import (
 	"io/fs"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"regexp"
 	"runtime"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/guardfiles"
+	"github.com/futurelastic/muster/internal/logtext"
 	"github.com/futurelastic/muster/internal/privfs"
 	"github.com/futurelastic/muster/internal/procgroup"
+	"github.com/futurelastic/muster/internal/sandbox"
 )
 
 // What can be judged of a runtime row without starting a session: its guard's
@@ -95,10 +97,14 @@ func CheckBinary(ctx context.Context, profileName, binary string, path []string,
 	if !ok {
 		return &Fault{fleet.CauseStartFailed, "its profile is not one this build has"}
 	}
-	return checkBinary(ctx, p, binary, path, scratch, defaultLimits().version)
+	return checkBinary(ctx, p, binary, path, scratch, defaultLimits().version, nil)
 }
 
-func checkBinary(ctx context.Context, p profile, binary string, path []string, scratch string, bound time.Duration) *Fault {
+// wrapReport puts the version report, run with its home at home, inside something:
+// the sandbox a session would start in.
+type wrapReport func(home string, argv []string) ([]string, error)
+
+func checkBinary(ctx context.Context, p profile, binary string, path []string, scratch string, bound time.Duration, wrap wrapReport) *Fault {
 	fi, err := os.Stat(binary)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
@@ -108,23 +114,26 @@ func checkBinary(ctx context.Context, p profile, binary string, path []string, s
 	case !fi.Mode().IsRegular() || (runtime.GOOS != "windows" && fi.Mode().Perm()&0o111 == 0):
 		return &Fault{fleet.CauseNotExecutable, "its binary cannot be run"}
 	}
-	home, err := privfs.MkdirTemp(scratch, "muster-acp-version-")
+	home, err := makeScratch(scratch)
 	if err != nil {
 		return &Fault{fleet.CauseStartFailed, "no folder could be made to ask its binary for its version"}
 	}
 	defer func() { _ = privfs.RemoveAll(home) }()
-	for _, name := range homeFolders {
-		if err := privfs.MkdirAll(filepath.Join(home, name)); err != nil {
-			return &Fault{fleet.CauseStartFailed, "no folder could be made to ask its binary for its version"}
+
+	argv := []string{binary, "--version"}
+	if wrap != nil {
+		if argv, err = wrap(home, argv); err != nil {
+			return &Fault{fleet.CauseStartFailed, "its sandbox could not be prepared"}
 		}
 	}
-
 	ctx, cancel := context.WithTimeout(ctx, bound)
 	defer cancel()
-	out, err := output(ctx, binary, home, envList(p.baseEnv(home, path)))
+	out, said, err := output(ctx, argv, home, envList(p.baseEnv(home, path)))
 	switch {
 	case ctx.Err() != nil:
 		return &Fault{fleet.CauseProbeTimeout, "its binary did not say its version in time"}
+	case err != nil && declined(said) != "":
+		return &Fault{fleet.CauseProbeFailed, "the launcher declined to start it: " + declined(said)}
 	case err != nil:
 		return &Fault{fleet.CauseProbeFailed, "its binary could not say its version"}
 	case !p.supports(out):
@@ -133,24 +142,48 @@ func checkBinary(ctx context.Context, p profile, binary string, path []string, s
 	return nil
 }
 
-// output runs `binary --version` and returns the start of what it printed. The
-// whole process group goes with ctx.
-func output(ctx context.Context, binary, dir string, env []string) (string, error) {
-	cmd := exec.Command(binary, "--version")
+// declined is the line the sandbox launcher wrote of why it started nothing, in
+// words this service owns, or "".
+func declined(stderr string) string {
+	for _, line := range strings.Split(stderr, "\n") {
+		if why, ok := strings.CutPrefix(strings.TrimSpace(line), sandbox.LauncherMessagePrefix); ok {
+			return logtext.Text(why, logMax)
+		}
+	}
+	return ""
+}
+
+// head keeps the start of what is written to it.
+type head struct{ kept []byte }
+
+func (h *head) Write(p []byte) (int, error) {
+	if room := 1024 - len(h.kept); room > 0 {
+		h.kept = append(h.kept, p[:min(room, len(p))]...)
+	}
+	return len(p), nil
+}
+
+// output runs a version report and returns the start of what it printed, and of
+// what it said on standard error. The whole process group goes with ctx.
+func output(ctx context.Context, argv []string, dir string, env []string) (string, string, error) {
+	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Dir, cmd.Env = dir, env
+	var stderr head
+	cmd.Stderr = &stderr
+	cmd.WaitDelay = 2 * time.Second
 	procgroup.Prepare(cmd)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	if err := cmd.Start(); err != nil {
-		return "", err
+		return "", "", err
 	}
 	group, err := procgroup.Attach(cmd)
 	if err != nil {
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
-		return "", err
+		return "", "", err
 	}
 	defer func() { _ = group.Close() }()
 	stop := context.AfterFunc(ctx, func() { _ = group.Kill() })
@@ -158,10 +191,10 @@ func output(ctx context.Context, binary, dir string, env []string) (string, erro
 	_, _ = io.Copy(io.Discard, stdout)
 	err = cmd.Wait()
 	if !stop() {
-		return "", ctx.Err()
+		return "", "", ctx.Err()
 	}
 	_ = group.Kill() // what it may have started and left
-	return string(raw), errors.Join(readErr, err)
+	return string(raw), string(stderr.kept), errors.Join(readErr, err)
 }
 
 // versionGate remembers a verdict on the binary file it was made against. A pass
@@ -169,6 +202,9 @@ func output(ctx context.Context, binary, dir string, env []string) (string, erro
 // the agent itself as well. A refusal is asked again after a while, because what
 // a launcher script starts can change without the script changing.
 type versionGate struct {
+	// run lets one look at a time happen; mu guards the verdict, and is never held
+	// across a look.
+	run   sync.Mutex
 	mu    sync.Mutex
 	size  int64
 	mod   time.Time
@@ -178,21 +214,38 @@ type versionGate struct {
 
 const refusalKept = 30 * time.Second
 
-func (g *versionGate) check(ctx context.Context, p profile, binary string, path []string, scratch string, bound time.Duration, now time.Time) *Fault {
+// peek is the kept verdict on binary. known is whether there is one of the file as
+// it is now, and stale whether it is a refusal old enough to be asked again.
+func (g *versionGate) peek(binary string, now time.Time) (fault *Fault, known, stale bool) {
+	size, mod := fileMark(binary)
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	var size int64
-	var mod time.Time
-	if fi, err := os.Stat(binary); err == nil {
-		size, mod = fi.Size(), fi.ModTime()
+	if g.at.IsZero() || size != g.size || !mod.Equal(g.mod) {
+		return nil, false, false
 	}
-	if !g.at.IsZero() && size == g.size && mod.Equal(g.mod) && (g.fault == nil || now.Sub(g.at) < refusalKept) {
-		return g.fault
+	return g.fault, true, g.fault != nil && now.Sub(g.at) >= refusalKept
+}
+
+func fileMark(path string) (int64, time.Time) {
+	if fi, err := os.Stat(path); err == nil {
+		return fi.Size(), fi.ModTime()
 	}
-	fault := checkBinary(ctx, p, binary, path, scratch, bound)
+	return 0, time.Time{}
+}
+
+func (g *versionGate) check(ctx context.Context, p profile, binary string, path []string, scratch string, bound time.Duration, now time.Time, wrap wrapReport) *Fault {
+	g.run.Lock()
+	defer g.run.Unlock()
+	if fault, known, stale := g.peek(binary, now); known && !stale {
+		return fault
+	}
+	size, mod := fileMark(binary)
+	fault := checkBinary(ctx, p, binary, path, scratch, bound, wrap)
 	if ctx.Err() != nil {
 		return fault // the caller gave up: nothing is known of the binary
 	}
+	g.mu.Lock()
 	g.size, g.mod, g.at, g.fault = size, mod, now, fault
+	g.mu.Unlock()
 	return fault
 }

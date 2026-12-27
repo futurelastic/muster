@@ -197,9 +197,13 @@ func (d *Driver) restart(ctx context.Context, s *session, rec record, env map[st
 	if err != nil {
 		return inOurWords(err)
 	}
+	confine, err := d.savedSandbox(ctx, rec.Start)
+	if err != nil {
+		return inOurWords(err)
+	}
 	path := d.credentials.PathFor(d.runtime, rec.ID)
 	tool := d.toolFor(path)
-	h, p, hidden, err := d.launch(s.key, admission{cwd: cwd, env: full, mode: string(rec.Mode), model: rec.Start.Model}, tool, path)
+	h, p, hidden, err := d.launch(s.key, admission{cwd: cwd, env: full, mode: string(rec.Mode), model: rec.Start.Model, confine: confine}, tool, path)
 	if err != nil {
 		var refused *startError
 		if errors.As(err, &refused) {
@@ -254,7 +258,7 @@ func (d *Driver) restart(ctx context.Context, s *session, rec record, env map[st
 	seen := s.view.atRest()
 	s.mu.Unlock()
 	if err := d.change(s, false, func(r *record) {
-		r.Server, r.Closes, r.Resume, r.Tool = h.Run.Agent, says.closes, says.resume, &tool.record
+		r.Server, r.Closes, r.Resume, r.Tool, r.Sandbox = h.Run.Agent, says.closes, says.resume, &tool.record, p.sandbox
 		r.Run, r.Cursor, r.View = seen.Run, seen.Seq, seen
 	}); err != nil {
 		return refusal("the session's record could not be written")

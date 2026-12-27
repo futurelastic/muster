@@ -1162,9 +1162,9 @@ folders right again by itself, with one exception: if it does not start because 
 
 Agents that speak the Agent Client Protocol run through one driver (ADR 805). Sessions on it are
 created, take messages one turn at a time, are interrupted, closed, and taken up again after a
-restart. It has no sandbox (muster #896), shows no permission request (#894) and keeps no record to
-read (#895). It needs `FLEET_STATE_DIR` and runs on Linux and macOS; it has been measured on Linux
-only.
+restart, inside the service's sandbox when the create asks for one (below). It shows no permission
+request (muster #894) and keeps no record to read (#895). It needs `FLEET_STATE_DIR` and runs on
+Linux and macOS.
 
 **Create sessions with `permissionMode` `auto` or `bypass` for now.** A permission request cannot be
 answered yet (muster #894): where the agent's own configuration asks before a call, a session in
@@ -1213,10 +1213,26 @@ comes from `sessionEnv`, and the session's own shell can read it. A provider of 
 a `sessionEnv` entry `OPENCODE_CONFIG_CONTENT`; what the driver sets is merged over it. A project's own
 configuration and plugins in the working folder load too.
 
-**There is no sandbox yet.** A session's tools run as the service's user. The read-only modes of the
-guard's copy and of your guard's files do not stop a shell that owns them, so the guard's rules are
-what protects them; a service run as root is not held by modes at all. A `createPolicy` rule that
-*requires* a sandbox refuses every create on these runtimes.
+**The sandbox.** A create with `sandbox`, or one a `createPolicy` rule gives it, starts the agent and
+everything it starts inside the service's sandbox. It writes its working folder, `writePaths`, its
+own home and the folder of the guard's receipt. It reads the system's program folders, the agent's
+install, the folders in `path`, `readPaths`, its copy of the guard and its own credential. It cannot
+change the guard, the journal or the keeper's socket. A create whose folders are or hold a home,
+touch `FLEET_STATE_DIR` or the service's own files, or could write your guard or the agent's install
+is refused. Keep the agent, the guard and the service's configuration out of the folders sessions work
+in.
+
+- **Linux** (6.12 or newer): `network` `open` only. The agent calls its own server over loopback,
+  which a closed network on Linux refuses, so a rule that requires `closed` refuses every create on
+  these runtimes; `muster doctor` says so.
+- **macOS**: `open` and `closed` (loopback only).
+- There is no `packageCache`.
+
+`sandbox` is in the runtime's row of `GET /v1/runtimes` once the agent answered its version from inside
+the profile; otherwise `sandboxUnavailable` says why. **A session without a sandbox is not confined**:
+its tools run as the service's user. The read-only modes of the guard's copy and of your guard's files
+do not stop a shell that owns them, so there the guard's rules are what protects them; a service run as
+root is not held by modes at all.
 
 **The messaging tool.** With `sessionCredentials` on, a session is given the service's own tool that
 lists sessions, sends to one and answers one, in the protocol's `session/new`, `session/resume` or

@@ -3519,11 +3519,10 @@ produce is not a guarantee — it is a hope. Hence:
 - Exceeding it produces `unreachable` with the elapsed time as evidence.
 - A caller may supply a shorter deadline; never a longer one.
 
-### 4.5 The Agent Client Protocol runtime (turns built; dialogs, record and sandbox not)
+### 4.5 The Agent Client Protocol runtime (turns and sandbox built; dialogs and record not)
 
 **A session can be created, written to, interrupted and closed** (muster #892, #893, the `opencode`
-profile). `respond` and a create that names an `effort`, a `contextRef` or a `sandbox` are refused
-`unsupported`. The driver declares what this build does, from the profile's measured facts (`source:
+profile). `respond` and a create that names an `effort` or a `contextRef` are refused `unsupported`. The driver declares what this build does, from the profile's measured facts (`source:
 observed`, also before its start-up probe has answered): a model is checked against the list the new
 session gives, before the create is answered. The decision is ADR 805 (muster #805); this section says
 what the runtime is and what it may declare, so that nothing built toward it promises more.
@@ -3538,6 +3537,25 @@ reads a list that is more than an hour old anew. The list is kept across a resta
 `stored` until a probe replaces it, for the same profile and binary only. It names no default and no
 efforts, since a working folder's configuration can choose another model, and it is a hint: the create
 is checked against its own session's list.
+
+**The sandbox** (muster #896, ADR 805 § 7). A create may carry `sandbox` (§2.1); without one the session
+is not confined. The profile is around the process that holds the agent's pipes, so the agent and all it
+starts are inside it, at every start of the agent. Besides the create's own paths, a session writes its
+working folder, its home and the folder of the guard's receipt, and reads the system's program folders,
+the agent's install, the folders this machine puts on its `PATH`, its copy of the guard and its own
+credential. The guard, the journal and the keeper's socket are outside every grant that can change them.
+A create is refused `invalid`, before anything of the session exists, when a folder it names is or holds
+a home, holds or lies in the service's state directory (which holds every session's guard, journal and
+home), reaches the service's own configuration or binary, or could be written and holds the operator's
+guard or the agent's install. Before the agent is started again, every folder must still resolve to
+itself, else the session reads `dead` with the reason: a link a tool put in a folder's place does not
+choose the next grants. A path inside a folder the session may write is not granted by itself: the
+folder grants it, and `state.sandbox` lists the folder. So no grant sits at a path the session can move
+between that check and the start.
+
+**On Linux the network can only be `open`**, and `closed` is refused `unsupported`. The agent's protocol
+mode starts a server on loopback and calls it itself, and the Linux closed posture (§2.1) refuses every
+connection, loopback included. On macOS both postures are declared.
 
 **Turns.**
 
@@ -3612,10 +3630,13 @@ agent's own `initialize` answer can only lower that:
   profile names a source that counts every request, because the figures are sums (§2.3). With
   `reportsUsage` false, `usage` carries `context` and omits the sums, which are optional on
   the wire (#891).
-- `sandbox` as for any runtime: only where the agent was measured to start under the policy.
+- `sandbox` as for any runtime: only where the agent was measured to start under the policy. The
+  measurement is its version report through the same launcher, under the narrowest network declared. An
+  agent that did not answer it has `sandbox` absent with the reason in `sandboxUnavailable`, and a create
+  that needs confinement is refused with it. `network` is `open` only on Linux; no `packageCache` mode.
 
-`readsTurns`, `readsRecord`, `reportsConversation`, `respond` and `sandbox` are what a later build
-adds (muster #894, #895, #896): this one declares none of them.
+`readsTurns`, `readsRecord`, `reportsConversation` and `respond` are what a later build adds (muster
+#894, #895): this one declares none of them.
 
 ### 4.6 The Codex runtime (create, agent definitions, turns, approvals, usage, record, resume and close built)
 

@@ -51,6 +51,12 @@ func codexDriverConfig(cfg *fileConfig, getenv func(string) string) (out codex.C
 	if !on {
 		return codex.Config{}, false
 	}
+	return codex.Config{Package: dir, StateDir: getenv("FLEET_STATE_DIR"), Guard: cfg.codexGuard(), ServiceFiles: serviceFiles(getenv)}, true
+}
+
+// serviceFiles are the service's own, which no sandboxed session may reach: its
+// binary and its configuration file.
+func serviceFiles(getenv func(string) string) []string {
 	files := serviceBinary()
 	if path := getenv("FLEET_CONFIG"); path != "" {
 		if abs, err := filepath.Abs(path); err == nil {
@@ -58,7 +64,7 @@ func codexDriverConfig(cfg *fileConfig, getenv func(string) string) (out codex.C
 		}
 		files = append(files, path)
 	}
-	return codex.Config{Package: dir, StateDir: getenv("FLEET_STATE_DIR"), Guard: cfg.codexGuard(), ServiceFiles: files}, true
+	return files
 }
 
 // serviceBinary is the running executable, by its own path and by the one it was
