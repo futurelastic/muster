@@ -3346,7 +3346,9 @@ is going returns it with `joined: true`, and an automatic run joined this way
 becomes yours (`trigger: "manual"`). The service never sends to a session with
 a question on screen, unsent text, a held send or the `done` label, never twice
 for one refusal (a session resumed into the same conversation included), and never
-answers a dialog. Read each session's result in
+answers a dialog. (A machine set to `accountChanged: "continue"` answers the
+*account-changed* dialog on its own, resume or no resume:
+[`docs/install.md`](install.md).) Read each session's result in
 `GET /v1/health` (`quotaResume.runs[].sessions[].state`: `sent`, `resumed`,
 `refused`, `account_changed_dialog`), or follow `session.resumed` events.
 

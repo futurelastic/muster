@@ -390,6 +390,7 @@ func restartOnly(running, next *fileConfig) []string {
 	// would read as applied while every input kept the old decision. Compared by
 	// meaning: an absent key and an explicit "grant" are the same mode.
 	check("humanRelay", running.humanRelayProofOnly(), next.humanRelayProofOnly())
+	check("accountChanged", running.continuesAccountChanged(), next.continuesAccountChanged())
 	// The profiling endpoint (#450) is wired into the mux at start, so an edit that
 	// flipped it would otherwise read as applied while changing nothing. Compared
 	// by meaning: the key written false and the key absent are the same switch.

@@ -1672,8 +1672,26 @@ option description or as a fifth option. The kind is read from option text
 ahead of the `don't ask again` rule that used to claim the dialog as a
 `tool-permission`. Which option to pick is a person's decision — continuing
 shares the conversation history, including files the agent read, with the new
-account — so the kind is absent from `consentableKinds` and nothing answers it
-on a caller's behalf.
+account — so the kind is absent from `consentableKinds` and no create consents
+to it.
+
+**A machine may be set to continue by itself** (muster issue #735,
+`accountChanged: "continue"`, default `ask`). The service then looks at its
+terminal sessions every 15 seconds, with or without a client, and answers the
+dialog only when all of these hold:
+
+- Exactly one numbered option contains both "continue" and "don't ask again",
+  it opens with "Continue, and don't ask again for", and it is not the
+  highlighted one. A reworded dialog is left unanswered.
+- That option names both accounts as addresses, the session's own account is
+  known and signed in under the new address, and no other account the machine
+  holds has the old or is unreadable. This is the replaced sign-in of one
+  folder; a conversation is never carried between two accounts the machine
+  holds, and no session changes the account it is bound to.
+
+The answer is the same `respond` any caller gives, with the dialog's nonce, and
+is given at most once per session run and nonce. The record of it survives a
+restart. A dialog the service leaves is reported as `waiting_input` as before.
 
 **Options are enumerated, not described.** Evidence prose naming the
 highlighted option explains a state; it does not let a caller act on one. Two

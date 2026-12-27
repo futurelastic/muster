@@ -229,6 +229,8 @@ const (
 	// conversation's history — including files the agent read — with the new
 	// account, whose organization's administrators may be able to read it, so
 	// which option to pick is a person's decision, not a create-time consent.
+	// A machine's operator may make that decision for the whole machine
+	// (accountChanged: "continue", muster #735); the default is to ask.
 	PromptAccountChanged PromptKind = "account-changed"
 )
 

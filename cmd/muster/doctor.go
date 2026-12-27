@@ -1078,6 +1078,12 @@ func validateConfigExtras(cfg *fileConfig, getenv func(string) string) error {
 		return errors.New("quota.resumeAfterReset is on but FLEET_STATE_DIR is unset: " +
 			"the resume keeps whom it has sent to in this machine's state directory")
 	}
+	// The automatic answer to the account-changed dialog (muster #735) is given
+	// once per dialog, and the mark of it has to outlive a restart.
+	if cfg.continuesAccountChanged() && getenv("FLEET_STATE_DIR") == "" {
+		return errors.New("accountChanged is \"continue\" but FLEET_STATE_DIR is unset: " +
+			"the record of the dialogs already answered is kept in this machine's state directory")
+	}
 	// Per-session credentials (muster #637) are kept in this machine's state
 	// directory, owner-only, because a token file is how the session reads its
 	// own credential. A machine that switches the feature on with nowhere to
