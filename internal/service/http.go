@@ -171,6 +171,9 @@ func buildMux(svc *Service, cfg Config) *timedMux {
 	mux.HandleFunc("GET /v1/machines/{machine}/sessions/{id}/holds", withAuth(svc, cfg, reading(handleListHolds(svc))))
 	mux.HandleFunc("DELETE /v1/machines/{machine}/sessions/{id}/holds/{holdId}", withAuth(svc, cfg, mutating(svc, cfg, handleCancelHold(svc))))
 	mux.HandleFunc("GET /v1/machines/{machine}/input-audit", withAuth(svc, cfg, reading(handleInputAudit(svc))))
+	// muster #605: who typed the session's current turn. A session reads its own
+	// (sessionGate); everyone else takes the read grant.
+	mux.HandleFunc(speakerPattern, withAuth(svc, cfg, reading(handleSpeaker(svc))))
 	mux.HandleFunc("POST /v1/machines/{machine}/sessions/{id}/respond", withAuth(svc, cfg, mutating(svc, cfg, handleRespond(svc))))
 	mux.HandleFunc("POST /v1/machines/{machine}/sessions/{id}/interrupt", withAuth(svc, cfg, mutating(svc, cfg, handleInterrupt(svc))))
 	mux.HandleFunc("POST /v1/machines/{machine}/sessions/{id}/discard", withAuth(svc, cfg, mutating(svc, cfg, handleDiscard(svc))))
@@ -1990,6 +1993,11 @@ func handleCreateSession(svc *Service) http.HandlerFunc {
 			} else {
 				svc.inputAudit.settleCreate(ownClaim, sess.ID, createPromptOutcome(sess), sess.Replayed)
 			}
+			// muster #605: a new session's first turn is its creator's prompt. A
+			// replay handed nothing over.
+			if via != resolvedPeer && !sess.Replayed {
+				svc.speakCreatePrompt(resolvedRuntime, sess.ID, ownClaim.id, made.at)
+			}
 		}
 		// muster #751: the driver names the call whose prompt this session was
 		// handed; a record of it that never got a session id gets this one.
@@ -2149,6 +2157,9 @@ func (s *Service) completeCreate(ctx context.Context, r *http.Request, d driver.
 			// earlier session's. The labels are that create's, not this repeat's.
 			since, labels = a.FirstAsked, a.Labels
 		}
+		// muster #605: who typed to an earlier session of the name is not this
+		// one's. since is zero for a plain repeat, which drops nothing.
+		s.speakers.end(rt, sess.ID, since)
 		stored, added := s.labels.setIfAbsent(rt, sess.ID, sess.StartedAt, labels, since)
 		sess.Labels = stored
 		s.history.created(rt, *sess, createdFacts{launch: launch.facts, at: made.at, replayed: sess.Replayed, openedBy: made.openedBy, parent: made.parent})
@@ -2212,6 +2223,9 @@ func (s *Service) drainCreateExits(d driver.Driver, rt fleet.RuntimeId) {
 				s.endTurnLimitAt(rt, e.ID, e.Exit.At)
 			}
 		}
+	}
+	for _, e := range exits {
+		s.speakers.end(rt, e.ID, e.Exit.At) // muster #605
 	}
 	if s.sessionCreds != nil {
 		for _, e := range exits {
@@ -3036,7 +3050,20 @@ func (svc *Service) serveSend(w http.ResponseWriter, r *http.Request, cfg Config
 		// behind it even if the session could take it now.
 		receipt = hold("an earlier send to this session is held ahead of this one; held sends are delivered in order")
 	default:
-		receipt, err = d.Send(ctx, req, fleet.SessionRef{Machine: machine, ID: id}, body.Text, driver.SendOptions{DeliveryID: auditID, Sender: &caller, PersonID: repeatPerson, PersonLapsed: proof.repeatLapsed(), ReplyNumber: sr.number, ReplyRequest: sr.forward, ReplyTo: replyTo, HumanProof: forwardProof, Submit: submit, ResumeIfStranded: body.ResumeIfStranded, ReplaceIfStranded: body.ReplaceIfStranded, ExpectComposerDigest: body.Expect, From: from, Person: person, Route: route, HumanRelay: humanRelay, HumanRelayPerson: humanRelay && humanRelayByPerson, RemoteControl: svc.remoteControl(r), LiveLaneOnly: true, NextTurn: nextTurn})
+		// muster #605: the turn this starts is the proven person's. A reply is a
+		// session's, and text only staged starts no turn: both name nobody. A
+		// relayed send is judged by the machine that owns the session.
+		var spoken *speakerTicket
+		if via != resolvedPeer {
+			proven := ""
+			if submit && reply == nil {
+				proven = auditRec.provenPerson()
+			}
+			spoken = svc.beginSpeaker(resolvedRuntime, id, auditID, proven, auditRec.Issuer)
+		}
+		receipt, err = d.Send(ctx, req, fleet.SessionRef{Machine: machine, ID: id}, body.Text, driver.SendOptions{OnWrite: svc.onWrite(spoken), DeliveryID: auditID, Sender: &caller, PersonID: repeatPerson, PersonLapsed: proof.repeatLapsed(), ReplyNumber: sr.number, ReplyRequest: sr.forward, ReplyTo: replyTo, HumanProof: forwardProof, Submit: submit, ResumeIfStranded: body.ResumeIfStranded, ReplaceIfStranded: body.ReplaceIfStranded, ExpectComposerDigest: body.Expect, From: from, Person: person, Route: route, HumanRelay: humanRelay, HumanRelayPerson: humanRelay && humanRelayByPerson, RemoteControl: svc.remoteControl(r), LiveLaneOnly: true, NextTurn: nextTurn})
+		// Before any turning into a hold below: this is what the driver did.
+		svc.finishSpeaker(spoken, receipt, err)
 		switch {
 		case deferrable && err == nil && receipt.Outcome == fleet.OutcomeRefused && receipt.ClearsByItself:
 			receipt = hold(receipt.Reason)
@@ -3346,6 +3373,7 @@ func handleClose(svc *Service) http.HandlerFunc {
 // record that claimed the name after it.
 func (s *Service) afterLocalClose(d driver.Driver, runtime fleet.RuntimeId, id string, at time.Time) {
 	s.labels.remove(runtime, id, at)
+	s.speakers.end(runtime, id, at) // muster #605
 	// muster #750: a session's count ends with it, but what a paced relaunch
 	// will bring back keeps it: spare moves it to the id key for the new
 	// credential to adopt. Both read the handle BEFORE End, and the end reads
@@ -3567,6 +3595,7 @@ func handleRename(svc *Service) http.HandlerFunc {
 			svc.holds.rekey(resolvedRuntime, id, name)
 			svc.waiting.rekey(resolvedRuntime, id, name)
 			svc.turnLimit.rekey(resolvedRuntime, id, name)
+			svc.speakers.rekey(resolvedRuntime, id, name) // muster #605
 			renamed()
 			ack.Title = syncTitle(ctx, d, req, fleet.SessionRef{Machine: machine, ID: name})
 		}

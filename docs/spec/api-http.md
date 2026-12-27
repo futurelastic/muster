@@ -1920,6 +1920,33 @@ controls any label in the text.
 - The route is machine-local (`400 invalid` for another machine), needs `read`,
   and requires at least one of `session`, `sha256` or `since`.
 
+#### Speaker
+
+```
+GET /v1/machines/{machine}/sessions/{id}/speaker
+→ 200 {person, issuer, inputId, at} | 200 {person: null}
+```
+
+Who typed the input the session is now acting on (muster #605, ADR 605).
+`person`, `issuer` and `at` come from the input that was handed over, `inputId`
+is its input-audit record. It **must** name a person only for an input whose
+human proof verified (§3.3), written to this run of the session, and **must**
+answer `{"person": null}` whenever it cannot tell whose text the session is
+acting on. The answer carries `Cache-Control: no-store`.
+
+- It is machine-local (`400 invalid` for another machine). A session credential
+  **must** be served for its own session and refused for every other
+  (`401`, reason `session-credential`); any other caller needs `read`.
+- No such session is `404`; a session that could not be read is an error, never
+  `person: null`.
+- A send that wrote nothing changes nothing. A send with no proof that wrote, or
+  may have written, **must** end an earlier person's name. While a send is in
+  flight the name is the one it will have, or `null`.
+- A driver says when it starts writing. A send that never says so names nobody.
+- Input typed at the terminal, `keys`, and `turn: "next"` change no name.
+- The name moves with a rename, is kept across a restart of the service, and ends
+  with its session.
+
 ### 3.3 Deadlines
 
 Every request carries an effective deadline:
@@ -6055,7 +6082,9 @@ the only one, which is why the list has no `since=`.
   `POST /v1/machines/{machine}/requests/{request}/input` for
   a request it received (muster #638, §3.4), and
   `GET /v1/machines/{machine}/requests/{request}/final-message` for one it sent
-  (muster #718, §3.4); every other route answers
+  (muster #718, §3.4), and
+  `GET /v1/machines/{machine}/sessions/{id}/speaker` for its own id only
+  (muster #605, §3.2); every other route answers
   `401 unauthorized`, `reason: "session-credential"`. The
   credential holds no token for a peer: a send across a relay travels under the
   relaying machine's own identity, with the session asserted in

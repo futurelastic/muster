@@ -7,6 +7,13 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **A session can read who typed its current turn** (muster #605, ADR 605):
+  `GET /v1/machines/{machine}/sessions/{id}/speaker` answers the person a valid
+  human proof named for the last input, or `{"person": null}`. A session's own
+  credential reads it for its own session only. **What to do:** nothing; to use
+  it, turn on human proofs and `sessionCredentials`, and read the limits in
+  [api.md](api.md#get-v1machinesmachinesessionsidspeaker).
+
 - **The `codex` runtime runs on macOS** (muster #906, ADR 901 § 2a and § 8): signing accounts in, and
   everything a session does on Linux. A close ends everything the session started, and the sign-in is used
   again only when macOS shows that nothing of it runs; where it does not, the next start of the service

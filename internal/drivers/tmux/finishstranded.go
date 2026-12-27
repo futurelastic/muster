@@ -34,7 +34,7 @@ func (d *Driver) StrandedSessions() []string { return d.strandedSessionIDs() }
 
 // FinishStranded submits this driver's own proven stranded delivery in the
 // session, when the session is idle and holds it.
-func (d *Driver) FinishStranded(ctx context.Context, req fleet.Request, ref fleet.SessionRef) (fleet.DeliveryReceipt, bool, error) {
+func (d *Driver) FinishStranded(ctx context.Context, req fleet.Request, ref fleet.SessionRef, onWrite func()) (fleet.DeliveryReceipt, bool, error) {
 	if !d.holdsDeliveryMemory(ref.ID) {
 		return fleet.DeliveryReceipt{}, false, nil
 	}
@@ -53,7 +53,7 @@ func (d *Driver) FinishStranded(ctx context.Context, req fleet.Request, ref flee
 	}
 	d.counters.incr(counterStrandFinishAttempted)
 	receipt, err := d.Send(ctx, req, ref, text, driver.SendOptions{
-		Submit: true, ResumeIfStranded: true, Route: fleet.RouteTerminal,
+		Submit: true, ResumeIfStranded: true, Route: fleet.RouteTerminal, OnWrite: onWrite,
 	})
 	if err != nil {
 		return fleet.DeliveryReceipt{}, true, err
