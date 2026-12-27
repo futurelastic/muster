@@ -703,7 +703,20 @@ func TestResume_TheConversationChoosesNoSetting(t *testing.T) {
 	a.reads(fleet.StatusIdle)
 	rollout := filepath.Join(a.seatDir(), a.held().record().Start.Rollout)
 	server := a.server()
-	tool(t, a.cwd, `echo '{"reviewer":"auto_review"}' >> `+rollout)
+	said, err := os.ReadFile(rollout)
+	must(t, err)
+	was := lastSettings(said)
+	if was == nil {
+		t.Fatal("the conversation's file says no settings")
+	}
+	// change is a line of settings as a tool can write one.
+	change := func(change func(*standInSettings)) {
+		t.Helper()
+		to := *was
+		change(&to)
+		tool(t, a.cwd, "cat >> "+rollout+" <<'end'\n"+settingsLine(string(a.s.ID), to)+"\nend")
+	}
+	change(func(s *standInSettings) { s.Reviewer = "auto_review" })
 	a.killServer()
 	a.runs(server)
 	resumed, err := os.ReadFile(filepath.Join(a.cwd, threadFile))
@@ -722,7 +735,7 @@ func TestResume_TheConversationChoosesNoSetting(t *testing.T) {
 	a.r.script(script{})
 	a.runs(server)
 	// A conversation of another provider is not taken up.
-	tool(t, a.cwd, `echo '{"provider":"another"}' >> `+rollout)
+	change(func(s *standInSettings) { s.Provider = "another" })
 	a.killServer()
 	a.waits(fleet.StatusUnknown, "refused while its conversation was taken up again")
 }

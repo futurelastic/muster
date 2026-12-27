@@ -46,7 +46,7 @@ func (d *Driver) fail(kind fleet.ErrorKind, retryable bool, message string) erro
 // StartAccountLogin implements driver.AccountAdder.
 func (d *Driver) StartAccountLogin(added func(digest string)) (fleet.CredentialLogin, error) {
 	var none fleet.CredentialLogin
-	if f := CheckPackage(d.pkg); f != nil {
+	if f := d.candidate.checkPackage(d.pkg); f != nil {
 		return none, &fleet.Error{Kind: fleet.ErrorUnsupported, Machine: d.machine, Reason: fleet.ReasonRuntimeUnavailable,
 			Message: "an account cannot be signed in to the codex runtime: " + f.Problem}
 	}
@@ -93,7 +93,7 @@ func (d *Driver) startAttempt(a *attempt) (*server, fleet.CredentialLogin, error
 	dir := d.seats.seatDir(a.seat)
 	err := makeSeat(dir)
 	if err == nil {
-		err = writeSettings(dir, "")
+		err = writeSettings(dir, "", d.candidate)
 	}
 	if err != nil {
 		d.logf("codex: a new signed-in home could not be made: %s", logtext.Text(bareCause(err), logMax))
@@ -102,7 +102,7 @@ func (d *Driver) startAttempt(a *attempt) (*server, fleet.CredentialLogin, error
 	}
 	ctx, cancel := context.WithTimeout(d.ctx, d.limits.start)
 	defer cancel()
-	srv, err := startServer(ctx, d.pkg, dir, d.limits.stop)
+	srv, err := startServer(ctx, d.pkg, dir, d.limits.stop, d.candidate)
 	if err != nil {
 		d.seats.removeSeat(context.WithoutCancel(d.ctx), a.seat)
 		return nil, none, d.startRefusal(err)
@@ -138,7 +138,7 @@ func (d *Driver) startRefusal(err error) error {
 		return d.fail(fleet.ErrorUnreachable, true, "the service is stopping")
 	case errors.Is(err, errServerVersion):
 		return &fleet.Error{Kind: fleet.ErrorUnsupported, Machine: d.machine, Reason: fleet.ReasonRuntimeUnavailable,
-			Message: "the codex server did not say it is version " + PinnedVersion + ", the only one this service runs"}
+			Message: "the codex server did not say it is version " + d.candidate.runs() + ", the only one this service runs"}
 	case errors.As(err, &refused) && strings.Contains(refused.Message, "device code login is not enabled"):
 		return d.fail(fleet.ErrorConflict, false, "the provider offers no device-code sign-in here")
 	case errors.As(err, &refused):

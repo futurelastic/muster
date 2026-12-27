@@ -1,0 +1,4 @@
+{"error":{"code":-32600,"message":"no rollout found for thread id 01a00000-0000-7000-8000-000000000002"},"id":1}
+{"error":{"code":-32600,"message":"failed to load configuration: Cannot change this thread's model provider from `ollama` to `openai` on resume."},"id":2}
+{"error":{"code":-32600,"message":"no active turn to steer"},"id":3}
+{"error":{"code":-32600,"message":"no active turn to interrupt"},"id":4}

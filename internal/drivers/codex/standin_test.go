@@ -75,6 +75,9 @@ type script struct {
 	ReviewerSays, ProviderSays string
 	// NoProviderID has it name no account of the provider's (an answer the source allows).
 	NoProviderID bool
+	// Breaks is the one thing it does otherwise than the real server when a model decides
+	// what its turns do: a word of standin_model_test.go.
+	Breaks string
 }
 
 // What the person does on the provider's page, written to a file named act.
@@ -199,7 +202,11 @@ func standIn() {
 	}
 	// The sign-in file also says whose it is, for the servers started on it later.
 	if raw, err := os.ReadFile(auth); err == nil {
-		if _, address, _ := strings.Cut(string(raw), "\n"); sc.SignedInAs == "" && address != "" {
+		_, address, _ := strings.Cut(string(raw), "\n")
+		if of := signedInAs(raw); of != "" {
+			address = of
+		}
+		if sc.SignedInAs == "" && address != "" {
 			account = chatgpt(address)
 		} else if sc.SignedInAs != "-" {
 			account = chatgpt(sc.SignedInAs)

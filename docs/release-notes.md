@@ -12,6 +12,12 @@ every entry sits under the release that actually carries it.
   starts. To read them the service starts one agent per such runtime for a moment, with its guard and no prompt, and
   removes it again. The list has no default and no efforts. **What to do:** nothing.
 
+- **`muster compat --codex` checks a Codex build before you take it** (muster #907): it runs this service's driver
+  on an unpacked package with a scripted model, and needs no account and no network. Nine `must` checks say whether
+  the guard is still asked of every call and obeyed, and whether a session still comes back as it was. The report has
+  an additive `codex` object, and the schema stays 1. The service still runs its one supported release only.
+  **What to do:** nothing; see [compat.md](compat.md#isolation--the-codex-runtime---codex).
+
 - **The record and the turns of a `codex` session can be read** (muster #931, ADR 901 § 7). `GET …/record` and
   `GET …/turns` answered `501` on this runtime; the row now declares `readsTurns`, `readsRecord`, `recordFormat` and
   `reportsConversation`, and `session.record` says that a record grew. It holds both sides' text, reasoning summaries,

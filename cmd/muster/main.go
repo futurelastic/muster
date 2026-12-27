@@ -327,6 +327,7 @@
 //	                                  unit's environment.
 //	muster compat --claude PATH     check a candidate terminal-runtime build
 //	muster compat --opencode PATH   check a candidate HTTP-runtime build
+//	muster compat --codex DIR       check a candidate codex app-server package
 //	                                  against the assumptions this service makes
 //	                                  about it, each in its own isolated runtime,
 //	                                  and print a versioned report (compat.go,
@@ -1787,7 +1788,7 @@ func usageTop() string {
 	return strings.Join([]string{
 		"usage: muster serve                    start the service (configured by FLEET_* environment only)",
 		"       muster doctor [--json] ...      read-only installation check (muster doctor --help)",
-		"       muster compat --claude|--opencode PATH   check a candidate runtime build (muster compat --help)",
+		"       muster compat --claude|--opencode|--codex PATH   check a candidate runtime build (muster compat --help)",
 		"       muster service " + strings.Join(svcSubcommands, "|") + "  set up this binary as a per-user service (muster service -h)",
 		"       muster principal add|list|grant|revoke   enrol, list or re-grant clients (muster principal)",
 		"       muster human-proof trust|untrust|list    the key lists whose signed human proofs are believed (muster human-proof -h)",

@@ -43,7 +43,7 @@ func pinnedServer(t *testing.T, cwd string) (run func(command string) string) {
 	keeperDir := filepath.Join(dir, keeperName)
 	must(t, os.MkdirAll(seatDir, 0o700))
 	must(t, emptySeat(t.Context(), seatDir, d.seats.remove))
-	must(t, writeSettings(seatDir, g.cwd))
+	must(t, writeSettings(seatDir, g.cwd, nil))
 	must(t, os.MkdirAll(keeperDir, 0o700))
 	program, err := d.guard.CopyTo(filepath.Join(dir, guardName), 0o500)
 	must(t, err)

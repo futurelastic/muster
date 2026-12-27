@@ -76,12 +76,14 @@ func seatFolders(dir string) error {
 // folder, "" for a sign-in. It is written down as untrusted, because Codex would
 // otherwise trust it by itself, and the project's own Codex configuration could then
 // start a tool server or open terminals (measured).
-func writeSettings(dir, project string) error {
+//
+// c is nil but in `muster compat`.
+func writeSettings(dir, project string, c *candidate) error {
 	text := seatSettings
 	if project != "" {
 		text += "\n[projects." + tomlString(project) + "]\ntrust_level = \"untrusted\"\n"
 	}
-	return privfs.WriteFile(filepath.Join(dir, codexName, settingsName), []byte(text))
+	return privfs.WriteFile(filepath.Join(dir, codexName, settingsName), []byte(c.settingsOf(text)))
 }
 
 // tomlString writes s, which is UTF-8, as a TOML basic string.
