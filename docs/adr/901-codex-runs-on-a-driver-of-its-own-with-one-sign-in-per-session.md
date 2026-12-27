@@ -344,7 +344,8 @@ before the keeper starts, and is forgotten only with `clear`.
 |---|---|
 | 960 closes, 320 of them of sessions that fork and leave without a pause | all shown clear, none while something ran |
 | Time for one leftover | medians of 10 to 19 ms, 63 ms at most; with eight programs that start others without a pause, medians of 28 to 82 ms, 1.2 s at most |
-| Passing over every zombie, or listing with `kern.proc.all` | says clear while a process of the session runs |
+| Passing over every zombie | says clear while a process of the session runs |
+| A process that ran when the list was made, and is not in it | `proc_listpids`: none in 446,790 looks. `kern.proc.all`: 85 in 800,663, and with a rule that passed over zombies it said clear too early in 107 of 240 closes |
 
 Rejected on macOS: always keeping the seat (a device code or a reboot for each close). Rejected: never
 passing over an ending process (complete, but one unrelated process stuck there keeps every seat).

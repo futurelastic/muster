@@ -48,6 +48,7 @@ label)
 		TestEndLabelled_AnExitingProcess \
 		TestEndLabelled_TheQuestionComesFirst \
 		TestEndLabelled_ACutListIsNotClear \
+		TestEndLabelled_TheListLosesNoProcess \
 		TestEndLabelled_ChainsThatForkAndLeave \
 		TestEndLabelled_AProcessWhoseMainThreadEnded \
 		TestEndLabelled_TouchesNoOther \

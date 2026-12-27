@@ -1,6 +1,7 @@
 package sandbox
 
 import (
+	"bufio"
 	"bytes"
 	"io"
 	"os"
@@ -8,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -167,6 +169,114 @@ func TestEndLabelled_AnUnrelatedZombie(t *testing.T) {
 	}
 	if took > labelTerm+labelKill/2 {
 		t.Errorf("it took %s", took)
+	}
+}
+
+// hops is a chain that writes the id of each of its processes, in order.
+type hops struct {
+	mu    sync.Mutex
+	ids   []int
+	ended chan struct{}
+}
+
+func (h *hops) read() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.ids)
+}
+
+func startHops(t *testing.T) *hops {
+	t.Helper()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("/usr/bin/perl", "-e",
+		`use POSIX; my $end = time + 8; while (time < $end) { syswrite(STDOUT, "$$\n"); my $p = fork; POSIX::_exit(0) if $p; }`)
+	cmd.Stdout = w
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	_ = w.Close()
+	go func() { _ = cmd.Wait() }()
+	h := &hops{ended: make(chan struct{})}
+	go func() {
+		defer close(h.ended)
+		defer r.Close()
+		for lines := bufio.NewScanner(r); lines.Scan(); {
+			pid, _ := strconv.Atoi(lines.Text())
+			h.mu.Lock()
+			h.ids = append(h.ids, pid)
+			h.mu.Unlock()
+		}
+	}()
+	return h
+}
+
+// What label.go says of the list: a process that runs when it is made is in it. Each
+// process of a chain writes its id before it starts the next one. So a list made after the
+// k-th id was read has the k-th process or a later one, unless the list lost the one that
+// ended while it was made. kern.proc.all does, about once in ten thousand looks, so a list
+// made with it fails this test nearly always and not always (15 of 16 runs).
+func TestEndLabelled_TheListLosesNoProcess(t *testing.T) {
+	var chains [4]*hops
+	for i := range chains {
+		chains[i] = startHops(t)
+	}
+	type made struct {
+		before, after [len(chains)]int // how many ids of each had been read
+		ids           []int
+	}
+	var lists []made
+	cut := 0
+	table := &darwinTable{}
+	for begun := time.Now(); time.Since(begun) < 6*time.Second; time.Sleep(100 * time.Microsecond) {
+		var l made
+		for i, h := range chains {
+			l.before[i] = h.read()
+		}
+		ids, whole, err := table.list()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !whole {
+			cut++
+			continue
+		}
+		l.ids = ids
+		for i, h := range chains {
+			l.after[i] = h.read()
+		}
+		lists = append(lists, l)
+	}
+
+	judged, lost := 0, 0
+	for i, h := range chains {
+		<-h.ended
+		place := map[int]int{}
+		for n, pid := range h.ids {
+			place[pid] = n + 1
+		}
+		for _, l := range lists {
+			if l.before[i] == 0 || l.after[i] >= len(h.ids) {
+				continue // the chain may not have been running all the while
+			}
+			judged++
+			last := 0
+			for _, pid := range l.ids {
+				last = max(last, place[pid])
+			}
+			if last < l.before[i] {
+				lost++
+			}
+		}
+	}
+	t.Logf("%d lists and %d cut short; %d times a chain was looked for, %d times its running process was missing", len(lists), cut, judged, lost)
+	if lost > 0 {
+		t.Error("a list lacks a process that ran when it was made")
+	}
+	if judged < 1000 {
+		t.Error("that is too few to say anything")
 	}
 }
 
