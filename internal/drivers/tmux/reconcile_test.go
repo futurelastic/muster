@@ -654,13 +654,22 @@ func TestReconcileStartTimeReadNeedsABoundOfItsOwn(t *testing.T) {
 			return f.exec(ctx, name, args...)
 		}
 	}
-	run := func(ctx context.Context) Reconciliation {
+	// bound is the caller's bound on the whole reconcile, zero for none. It starts
+	// after the setup: started before it, a loaded runner can use all of it up
+	// before the listing is reached, and the reconcile fails instead (muster #815).
+	run := func(bound time.Duration) Reconciliation {
 		dir := remembered(t)
 		st, err := state.Open(dir)
 		if err != nil {
 			t.Fatal(err)
 		}
 		d := New("testbox", withExec(slow(twoSessions())), withNonce(func() string { return testNonce }), WithState(st))
+		ctx := context.Background()
+		if bound > 0 {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, bound)
+			defer cancel()
+		}
 		got, err := d.Reconcile(ctx)
 		if err != nil {
 			t.Fatal(err)
@@ -668,12 +677,10 @@ func TestReconcileStartTimeReadNeedsABoundOfItsOwn(t *testing.T) {
 		return got
 	}
 
-	bounded, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
-	defer cancel()
-	if got := run(bounded); got.Unjudged != 2 || !strings.Contains(got.ReadErr, "deadline exceeded") {
+	if got := run(60 * time.Millisecond); got.Unjudged != 2 || !strings.Contains(got.ReadErr, "deadline exceeded") {
 		t.Errorf("under a caller bound the listing outlives, the start-time read should have none left: %s", got)
 	}
-	if got := run(context.Background()); got.Unjudged != 0 || got.ReadErr != "" {
+	if got := run(0); got.Unjudged != 0 || got.ReadErr != "" {
 		t.Errorf("with no bound on the context the start-time read must judge identity: %s", got)
 	}
 }
