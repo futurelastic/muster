@@ -25,6 +25,15 @@ func TestSend_LabelCarriesTheNumber(t *testing.T) {
 	}
 }
 
+// muster #959: create gives the pane after the attach poll has started, so on a
+// loaded host the pane is late. The rig's poll must still be running when it
+// arrives, or the lane never reads live.
+func TestSend_ALaneWhosePaneIsLateStillAttaches(t *testing.T) {
+	r := newModRig(t, rigOptions{paneDelay: 3 * time.Second})
+	sess := r.create("lane1", nil)
+	r.waitLive(sess.ID)
+}
+
 // muster #760: a long agent name leaves the session and the machine on the line
 // this runtime pastes.
 func TestSend_ALongNameKeepsItsOriginInTheLabel(t *testing.T) {
