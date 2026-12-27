@@ -454,8 +454,12 @@ the service's own right to its folders. The driver therefore puts the modes back
 the service starts, before a create and a sign-in, and before and during a close. A tool that does it again
 and again beats every repair while it runs, and what ends it is the close. So where a step of a close is
 still not permitted after the repair, the server is killed by its process id at once, the keeper ends the
-rest, and the step is repeated for up to 10 s. Shown by `TestClose_AfterAToolClosedTheFolders`,
-`TestClose_WhileAToolKeepsClosingAFolder` and `TestRestart_RepairsWhatASessionClosed`.
+rest, and the step is repeated for up to 10 s. The repair also goes on every 50 ms while a step runs
+(muster #930): a step waits for the keeper, and the tool can close the keeper's folder once more
+after the last repair and before the keeper ends it, so that the keeper cannot record the end and the
+seat is kept back. Shown by `TestClose_AfterAToolClosedTheFolders`,
+`TestClose_WhileAToolKeepsClosingAFolder`, `TestEnder_RepairsWhileAStepRuns` and
+`TestRestart_RepairsWhatASessionClosed`.
 
 **The order of a create, and of undoing one.** A create writes the session's record, takes the seat,
 makes the session's folder, starts the keeper with the server, and passes the gate; only then does the
@@ -1086,7 +1090,8 @@ file edits, which the server makes itself, and it does nothing on macOS.
   session is moved to as well, once that session's server ends or it is closed: two seats at most (§ 1). A session cannot
   kill it; the system can, when memory runs out. `docs/install.md` has the way out without a reboot.
   A session can cost its own seat in the same way, by closing its keeper's folder in the moment the
-  keeper is stopped.
+  keeper ends with no close running: a close puts the modes back while it waits for the keeper (§ 8),
+  and an end nobody waits for is not repaired in time.
 - **A context is refused in the state directory by its place there.** A second name (a hard link) that a
   session's tool gave its own sign-in, in its working folder, is not known as one: a create whose caller
   names that file as `contextRef` reads it. And because it is judged once it is open, a `contextRef` that
