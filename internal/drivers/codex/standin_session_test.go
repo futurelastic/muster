@@ -393,10 +393,12 @@ func (s *standInThreads) read(t *standInTurn, m standInMessage) bool {
 		client = fmt.Sprintf("%q", m.id)
 	}
 	text, _ := json.Marshal(m.text)
-	s.say(t.id, fmt.Sprintf(`{"type":"userMessage","id":"item-u-%s","clientId":%s,"content":[{"type":"text","text":%s,"text_elements":[]}]}`, m.id, client, text))
+	// Kept and written down before it is said: a send answers as soon as it sees the
+	// message's id, and a test may look at the line right after that answer (#939). A
+	// test that sees the line first has to wait for whatever it needs the service to know.
 	s.keep("user", m.text)
-	// Written down once it was said, so that a test that sees it there can go on.
 	appendTo(modelFile, t.id+" "+m.text)
+	s.say(t.id, fmt.Sprintf(`{"type":"userMessage","id":"item-u-%s","clientId":%s,"content":[{"type":"text","text":%s,"text_elements":[]}]}`, m.id, client, text))
 	return true
 }
 
