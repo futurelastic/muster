@@ -627,6 +627,17 @@ func (a *inputAuditStore) finish(id, outcome string) {
 	a.appendLocked(*r, false, a.now())
 }
 
+// record returns a copy of the record with id.
+func (a *inputAuditStore) record(id string) (InputRecord, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	r, ok := a.byID[id]
+	if !ok {
+		return InputRecord{}, false
+	}
+	return *r, true
+}
+
 // createRecordID is the deterministic input-audit id for a create's prompt
 // (muster #743): the machine that made the create and its Idempotency-Key,
 // hashed. It is deterministic so a replay of the same create folds to one

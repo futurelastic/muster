@@ -137,6 +137,8 @@ type Service struct {
 	// inputAudit keeps one record per /input call for a bounded time (muster
 	// #330) — see inputaudit.go.
 	inputAudit *inputAuditStore
+	// speakers is who typed each session's current turn (muster #605).
+	speakers *speakerStore
 
 	// holds keeps the sends a session could not take yet, and the loop that
 	// delivers them (muster #588) — see holds.go.
@@ -370,6 +372,11 @@ func NewWithState(self fleet.MachineId, st *state.Store) (*Service, error) {
 	if err := svc.labels.load(st); err != nil {
 		return nil, err
 	}
+	// muster #605: before the holds, whose interrupted releases are finished
+	// below; what was saved of a name was saved before the write.
+	if err := svc.speakers.load(st); err != nil {
+		return nil, err
+	}
 	if err := svc.history.load(st); err != nil {
 		return nil, err
 	}
@@ -469,6 +476,7 @@ func newService(self fleet.MachineId) *Service {
 		peers:      make(map[fleet.MachineId]driver.Driver),
 		events:     newHub(self, now.UTC().Format(time.RFC3339Nano)),
 		labels:     newLabelStore(),
+		speakers:   newSpeakerStore(),
 		history:    newHistoryStore(self),
 		inputAudit: newInputAuditStore(),
 		holds:      newHoldStore(),
@@ -627,7 +635,11 @@ func (s *Service) RegisterLocalDriver(runtime fleet.RuntimeId, d driver.Driver) 
 	}
 	// And one that learns a create's prompt outcome late reports it there (#751).
 	if reporter, ok := d.(driver.PromptOutcomeReporter); ok {
-		reporter.SetPromptOutcomes(s.inputAudit)
+		reporter.SetPromptOutcomes(promptOutcomes{s})
+	}
+	// muster #605: a write no send asked for leaves who typed the turn unknown.
+	if w, ok := d.(driver.UnaskedWriter); ok {
+		w.SetUnaskedWrites(func(id string) { s.speakers.wroteUnasked(labelKey{runtime, id}, s.history.now()) })
 	}
 	s.mu.Lock()
 	s.local[runtime] = d
@@ -1071,6 +1083,10 @@ func (s *Service) listNarrowed(ctx context.Context, req fleet.Request, only flee
 				}
 			}
 		}
+		// muster #605: a session that exited takes who typed to it along.
+		for _, e := range exits {
+			s.speakers.end(rt, e.ID, e.Exit.At)
+		}
 		if s.sessionCreds != nil {
 			for _, e := range exits {
 				s.sessionCreds.End(rt, e.ID, e.Exit.At)
@@ -1124,6 +1140,12 @@ func (s *Service) listNarrowed(ctx context.Context, req fleet.Request, only flee
 			if s.turnLimit != nil {
 				s.turnLimit.rekey(m.runtime, m.from, m.to)
 			}
+			s.speakers.rekey(m.runtime, m.from, m.to)
+		}
+		// muster #605: after the moves above, so that a run listed under a new id
+		// is not taken for a session that is gone.
+		if complete && !reconciling {
+			s.speakers.retain(rt, its, listedAt)
 		}
 		for i := range its {
 			s.history.describe(rt, &its[i])

@@ -17,6 +17,13 @@ every entry sits under the release that actually carries it.
   as "may be sent work" already has to look at `quota`; it now has to on this runtime too. A session that is open over
   this update counts from the total Codex names next.
 
+- **A session can read who typed its current turn** (muster #605, ADR 605):
+  `GET /v1/machines/{machine}/sessions/{id}/speaker` answers the person a valid
+  human proof named for the last input, or `{"person": null}`. A session's own
+  credential reads it for its own session only. **What to do:** nothing; to use
+  it, turn on human proofs and `sessionCredentials`, and read the limits in
+  [api.md](api.md#get-v1machinesmachinesessionsidspeaker).
+
 - **Sessions on an `acp` runtime take messages** (muster #893, ADR 805): state, one turn at a time
   with later messages held, `interrupt`, the messaging tool, the context's size, and resume after a
   restart of the service or the end of an agent. The runtime's capabilities now read `supportsResume`,

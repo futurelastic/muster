@@ -222,6 +222,7 @@ func (m extModule) deliver(ctx context.Context, in delivery.Delivery, tr *module
 	// a keyboard. Everyone else's text is labelled before it gets here.
 	allowSlash := in.Opts.HumanRelay && strings.HasPrefix(strings.TrimLeftFunc(in.Text, runtimeTrimCutset), "/")
 
+	in.Opts.Writing() // muster #605
 	res, err := c.Send(ctx, modclient.SendArgs{LaneKey: key, Text: in.Text, AllowLeadingSlash: allowSlash})
 	if err != nil {
 		out := m.sendFailed(in.Ref.ID, err, tr)
@@ -626,7 +627,8 @@ func (d *Driver) answerFromModuleLedger(ctx context.Context, req fleet.Request, 
 		}
 		d.counters.incr(counterRouteGuardModuleUnconfirmed)
 		return fleet.DeliveryReceipt{
-			Outcome: fleet.OutcomeUnknown,
+			Outcome:        fleet.OutcomeUnknown,
+			NothingWritten: true,
 			Reason: fmt.Sprintf("an earlier send of this same text was written to delivery module %q's lane at %s and "+
 				"could not be confirmed (%s). It has NOT been sent again on any path: sending it again could "+
 				"deliver it twice. Read the session's transcript before deciding; this holds for %s or until the "+
@@ -655,6 +657,7 @@ func (d *Driver) answerFromModuleLedger(ctx context.Context, req fleet.Request, 
 			Outcome: fleet.OutcomeQueued,
 			Reason: "an earlier send of this same text was written to the session's module lane and the runtime has " +
 				"since accepted it; it was not sent again",
+			NothingWritten: true,
 		}.WithModule(e.Module), true
 	case "rejected":
 		d.dropUnconfirmed(ref.ID, key)

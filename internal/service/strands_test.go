@@ -55,7 +55,7 @@ func (d *strandSession) StrandedSessions() []string {
 	return nil
 }
 
-func (d *strandSession) FinishStranded(context.Context, fleet.Request, fleet.SessionRef) (fleet.DeliveryReceipt, bool, error) {
+func (d *strandSession) FinishStranded(context.Context, fleet.Request, fleet.SessionRef, func()) (fleet.DeliveryReceipt, bool, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.finishCalls++

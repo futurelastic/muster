@@ -902,13 +902,16 @@ func (s *Service) resumeOne(ctx context.Context, rt resumeRuntime, e *resumeEntr
 	cctx, cancel := s.driverCtx(ctx, rt.d)
 	defer cancel()
 	req := fleet.Request{Caller: fleet.Caller{Principal: run.Principal}, RuntimeHint: rt.id}
+	spoken := s.beginSpeaker(rt.id, c.ID, auditID, "", "") // muster #605: the service's own words
 	receipt, err := rt.d.Send(cctx, req, fleet.SessionRef{Machine: s.self, ID: c.ID}, text, driver.SendOptions{
+		OnWrite:      s.onWrite(spoken),
 		Submit:       true,
 		Route:        fleet.RouteAuto,
 		From:         &fleet.MessageFrom{Agent: "muster", Machine: s.self},
 		LiveLaneOnly: true,
 		DeliveryID:   auditID,
 	})
+	s.finishSpeaker(spoken, receipt, err)
 	outcome := receipt.Outcome
 	var notWritten, gone string
 	switch {
