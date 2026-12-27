@@ -38,10 +38,11 @@ func isRecordPath(path string) bool {
 // With a principal table the caller needs `record` and nothing else stands in
 // for it: not `read`, not `send` (which guards turns), not `relay`. It
 // deliberately does NOT also require relay for a peer target, the same ruling
-// #81 made for reads; the owning machine applies its own table to the asserted
-// caller (§13). Without a principal table the legacy model has no read/mutate
-// split to consult and a valid token is the credential, exactly as for turns —
-// which is why the operator switch (Config.RefuseRecord) exists.
+// #81 made for reads; the owning machine applies its own table to the machine
+// that relays, not to the caller it names (§13, ADR 860). Without a principal
+// table the legacy model has no read/mutate split to consult and a valid token
+// is the credential, exactly as for turns — which is why the operator switch
+// (Config.RefuseRecord) exists.
 //
 // The grant is checked BEFORE the switch (handleRecord), so a caller without it
 // learns nothing about how this machine is configured.
