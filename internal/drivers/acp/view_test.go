@@ -197,7 +197,9 @@ func TestView_SavedAndFoldedOnSaysTheSame(t *testing.T) {
 	}
 	said := func(v *view) string {
 		raw, err := json.Marshal([]any{v.atRest(), v.state()})
-		must(t, err)
+		if err != nil {
+			t.Fatal(err)
+		}
 		return string(raw)
 	}
 	var whole view
@@ -210,10 +212,14 @@ func TestView_SavedAndFoldedOnSaysTheSame(t *testing.T) {
 			continue
 		}
 		saved++
-		raw, err := json.Marshal(first.atRest())
-		must(t, err)
 		var again view
-		must(t, json.Unmarshal(raw, &again))
+		raw, err := json.Marshal(first.atRest())
+		if err == nil {
+			err = json.Unmarshal(raw, &again)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
 		fold(&again, cut, len(frames))
 		if said(&again) != said(&whole) {
 			t.Errorf("saved after %d frames it says %s, want %s", cut, said(&again), said(&whole))
