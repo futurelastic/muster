@@ -3038,6 +3038,13 @@ certainty are left out. The `opencode` runtime reads a record too (muster #443):
 kinds, one entry per part of a message rather than per message, no `parent` (its sub-tasks are
 sessions of their own), the settled parts of a message still being written, and a running call
 sent once and again, complete, under the same `tool.id`; it declares `readsRecord: true`. The
+`codex` runtime reads one too (muster #931, ADR 901 § 7), from what its server said: `text` in both directions (a
+plan is an assistant's `text`), the summary of a `reasoning`, `tool` for commands (`Bash`), file changes
+(`apply_patch`), calls of tool servers (`mcp__<server>__<tool>`) and what was asked of a sub-agent, and a fixed sentence
+as the `summary` of a compaction. A call the guard refused is a `tool` entry with `status: "error"`, the guard's
+reason as its result and the name `unknown`, because Codex does not name it. It has no `image`, no `model` and no
+`parent`: a sub-agent's own entries are left out. An entry comes when it is whole. A call that never ends is closed with
+`status: "error"` when its turn ends, a command when its server ends. The
 test stub declares `readsRecord: false` and answers `501`.
 
 **A `tool` message is updated by id.** A call goes out where it was recorded with

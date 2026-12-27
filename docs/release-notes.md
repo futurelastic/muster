@@ -7,6 +7,14 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **The record and the turns of a `codex` session can be read** (muster #931, ADR 901 § 7). `GET …/record` and
+  `GET …/turns` answered `501` on this runtime; the row now declares `readsTurns`, `readsRecord`, `recordFormat` and
+  `reportsConversation`, and `session.record` says that a record grew. It holds both sides' text, reasoning summaries,
+  tool calls, a call the guard refused with its reason, and a mark for a compaction. It has no images and nothing of what
+  a sub-agent did itself. It reads the same after a restart of the service. **What to do:** nothing. The record
+  needs the `record` grant, as on the other runtimes, and a session that is open over this update has its record from
+  its beginning, as far as its journal goes back.
+
 - **A `codex` session reports its usage, its plan's limits and a refusal by one** (muster #905, ADR 901 § 9).
   `usage`, with `lastTurn` and `context`, follows each turn, sub-agents included, and is kept when the session
   closes. Each account of the runtime has `planLimits`, with the windows and their reset times, on the accounts list

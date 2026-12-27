@@ -2621,7 +2621,8 @@ runtime emits the same kinds, one entry per part of a message and not per messag
 `parent` (its sub-tasks are sessions of their own): while a message is being written it
 returns the settled parts, sends a running call once and again, complete, under the same
 `tool.id`, and closes a call that a cut-off turn left without an outcome as `error`
-(muster #443). A kind a driver does not emit is absent from every page, not empty. The runtime's own record is the
+(muster #443). The Codex runtime emits `text`, `reasoning`, `tool` and `summary`, from the journal of what its server
+said (muster #931, §4.6). A kind a driver does not emit is absent from every page, not empty. The runtime's own record is the
 source and its entry shape can change in a release, so a reader fails closed: an entry
 it cannot classify with certainty is omitted, never guessed at. A driver declares
 whether it reads a record at all through `DriverCapabilities.readsRecord` (§4.3); one
@@ -3361,8 +3362,8 @@ not a bare `false`, so one type decodes both.
 All six are per **runtime**, not per session: nothing differs between the sessions of one runtime
 on one machine, and where one session cannot take part its own `state` and `conversation` already
 say so. A per-session declaration arrives the day something genuinely differs between sessions.
-**`readsRecord` and `recordFormat` have none today** (muster #444): both drivers that read a
-record read it for every session they hold, and a session whose record is not identified yet
+**`readsRecord` and `recordFormat` have none today** (muster #444): every driver that reads a
+record reads it for every session it holds, and a session whose record is not identified yet
 (`not_found`, retryable), is parked or has been replaced already says so on the route. Shipping a
 per-session value nothing produces would put a closed set in the contract that no driver fills
 (F52: a closed set nothing produces is in the contract all the same). It arrives with the first session whose runtime process is
@@ -3604,7 +3605,7 @@ agent's own `initialize` answer can only lower that:
 `readsTurns`, `readsRecord`, `reportsConversation`, `respond` and `sandbox` are what a later build
 adds (muster #894, #895, #896): this one declares none of them.
 
-### 4.6 The Codex runtime (create, turns, approvals, usage, resume and close built)
+### 4.6 The Codex runtime (create, turns, approvals, usage, record, resume and close built)
 
 **A session can be created, written to, interrupted and closed** (muster #902, #903, on Linux and macOS). After a
 restart of the service a session whose server still runs goes on, and so does its turn. **One whose
@@ -3637,8 +3638,15 @@ since. `quota` has the reset time where Codex names one. The block is the accoun
 `quota`, keep their own status, and it ends when any of them is answered. A limit of one model holds up only the
 session it refused. No session moves to another account.
 
-The driver declares what this build does and nothing of the list below that is still to come: `readsTurns` and
-`readsRecord` are (#931). Where the package, the guard or the sandbox
+**The record and the turns are read from the session's own journal** (muster #931), what this service and
+the server said to each other. So they read the same before and after a restart of the service, and a cursor holds over
+one. The journal is bounded: what it has dropped is gone from the record, `hasOlder` is then false at the oldest entry kept,
+and a cursor with dropped records after it is refused `conflict`. A message this service delivered names its sender
+only while the journal has exactly the text that was sent: a message with a value that is masked there reads
+`unknown`. `session.record` comes at most every 250 ms for one session. `conversation` is the thread's id,
+`captured` from the start. What a page holds is in api-http.md §3.2.
+
+The driver declares what this build does. Where the package, the guard or the sandbox
 is missing the runtime's row reads `unavailable` with that reason, and so it does on a macOS that cannot
 show the end of a session (#906).
 The decision is ADR 901 (muster #901); this section says what the runtime is and what it may
@@ -3878,7 +3886,7 @@ failure to observe will report its ignorance as the world's.*
 > reports about itself. The premises below were not outweighed; the thing they
 > were applied to was narrowed. Full argument and what it costs:
 > `docs/adr/258-assistant-turns-read.md`. The route is implemented per driver
-> (`driver.TurnReader`): the terminal runtime and `opencode` (muster #369) do, each
+> (`driver.TurnReader`): the terminal runtime, `opencode` (muster #369) and `codex` (#931) do, each
 > enforcing the allow-list at the point it reads its own record, and a driver that
 > does not answers `unsupported` (§5.6).
 >

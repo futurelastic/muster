@@ -7,7 +7,7 @@ sandbox and environment of §8. So are turns (#903): the state of §4, §5, the
 messaging tool and the models of §3, and a restart of the service while the server lives (§7). So is
 starting a session again whose server has ended (#929): the resume of §7 through the gate of §2, the move
 to another seat of §1, and the switch of a model and an effort. So are approval requests (§6, #904), and
-usage, plan limits and `quota_blocked` (§9, #905). The record and `turns` of §7 are to be built (#931).
+usage, plan limits and `quota_blocked` (§9, #905), and the record and `turns` of §7 (#931).
 All of it runs on Linux and macOS (#906).
 Every other statement about what the driver does is a decision to be built.
 Statements under *What was measured* are things the agent did.
@@ -492,7 +492,7 @@ instructions, which are not a person's words, and sent again on every resume). I
 | `RecordHolder`, `DeliveryLinker`, `PromptOutcomeReporter`, `EnvironmentReporter` (names only), `ReservedEnvReporter`, `RuntimeRefusalReporter`, `FinalUsageReporter` | served |
 | `QuotaReporter` | served: the accounts that refuse work now (§9). It was part of `QuotaResumer` before #905 |
 | `ModelsReporter` | served, from `model/list` |
-| `TurnReader`, `RecordReader` | served, from the journal (§7); to be built (#931) |
+| `TurnReader`, `RecordReader` | served, from the journal (§7) |
 | `Reviver`, `RecreationReporter` | served, as the opencode driver |
 | `Switcher` | served; the value goes with the next turn (below) |
 | `CredentialReporter` | served: one row per account, with its plan windows (§9) |
@@ -738,13 +738,31 @@ not, on Linux: that the keeper be the reaper of what its agent starts (§ 2a, AD
 | In the journal | In the record |
 |---|---|
 | user message | the sender's turn, linked to its delivery by the id |
-| agent message, reasoning summary, plan | the agent's text, a thought, a plan |
-| command, file change, tool-server call, sub-agent call | a tool call with its last state |
-| `hook/completed` that blocked a tool call | a refused call with the guard's reason. The only trace of it |
-| compaction | a summary marker |
-| the probe's turn | nothing |
+| agent message | the agent's text |
+| reasoning | its summary, as a thought. The raw reasoning is left out |
+| plan | the agent's text. The record has no kind for a plan, and it is no turn |
+| command, file change, tool-server call | a tool call with its last state, named `Bash`, `apply_patch` or `mcp__<server>__<tool>` |
+| call or activity of a sub-agent | a tool call: what was asked of which one. What it did and said is not included |
+| `hook/completed` that blocked a tool call | a refused call with the guard's reason. The only trace of it. The notice does not name the tool, so its name is `unknown` |
+| compaction | a summary marker, with a fixed sentence |
+| the probe's turn, a sub-agent's thread, and any item not in this table | nothing |
 
-`turns` is the agent's own text only (ADR 258).
+`turns` is the agent's own messages only (ADR 258).
+
+**How it is read (#931).** The view of the journal, which the state is read from too, marks each frame that
+belongs in the record: its number, its time and which kind of entry it is, and no text. A page takes its text from the
+journal's files. The marks of a session are kept in memory from its first read on; that read makes them, by one fold of
+the whole journal. So the record cannot differ before and after a restart, and a poll with nothing new reads no file.
+
+- A call is an entry when it starts, and again when it ends. One that never ended is closed as an error when its turn
+  ends. A command can outlive its turn, so it is closed when its server ends.
+- A page from the newest entries backwards has each call once, where it began and as it stands now.
+- A cursor names a frame by its number and its time, with the thread and the session's start. A number that was given
+  again after a power cut has another time, and the cursor is refused.
+- What the journal has dropped is not in the record. A cursor below what was dropped is refused, also when no entry
+  was among it, because nobody can tell any more.
+- An entry names its sender by the message's own id, which is kept with the call before the message is written.
+  It does so only while the journal has exactly the text that was delivered.
 
 **After a restart of the service**, per session: a live keeper is attached and the journal
 read; the session is **adopted**, a running turn goes on, and a pending approval can still
@@ -979,6 +997,9 @@ file edits, which the server makes itself, and it does nothing on macOS.
 - **A session that is open over the update to #905** has no count of what it spent before. Its sums begin with the
   total Codex names next, and if the first request after the update is refused, the reset time is missing once.
 - **The name of the account's workspace**, which `account/read` can carry, is not masked in the journal.
+- **A refused call has no tool name and no input in the record**, because Codex's notice has neither (§ 7).
+- **The first read of a session's record after a start of the service reads its whole journal**, at most 128 MiB, once.
+- **A message that holds a value the journal masks** names no sender, and is shown with the mask.
 - **A limit of one model that refused a session** reads `reset_due` when its time has passed, with no event of its own.
 - **A request that was open when a part of the journal was dropped is not shown again.** The server does
   not repeat it. The session reads `working`, the state says that a request may have been lost, and an
@@ -1001,7 +1022,7 @@ file edits, which the server makes itself, and it does nothing on macOS.
 | #929 starting again | the resume of a session whose server has ended, through the whole gate; revive; the move to another seat, after a lost sign-in or a killed keeper; the switch of a model or an effort. Both systems |
 | #904 approval requests | built: the three requests of §6. A question to the user is **not** shown |
 | #905 usage and limits | built: §9, the state `quota_blocked`, and the provider's id of an account in the masks |
-| #931 record and turns | what the record is made of (§7); refusals taken from `hook/completed` |
+| #931 record and turns | built: what the record is made of (§7); refusals taken from `hook/completed` |
 | #906 sandbox | built: the macOS rules and the label of § 2a, and the probe on both systems. `closed` is refused, so its "Done when" can ask only for an open network |
 | #907 proof | §10 |
 
@@ -1027,6 +1048,9 @@ next turn, resuming after a limit, images in the record, a plan mode, questions 
   call and one from a sub-agent; whether a tool server can mark a form of its own as the call of a tool;
   whether Codex always sends the arguments of a call, also of one that has none; that the item of a file
   change comes before its request; and that an interrupt takes back what its turn asked.
+- What #931 built, with the real server (#907). The items were read in the release's source, and the stand-in server
+  sends them in that form. Open are that the id of a hook's run ends with the id of the call; that every item that
+  begins is also completed, but for a call that was cut; and that a resumed thread does not say its old items again.
 - What #929 built, with the real server (#907), for the same reason. Open are:
   - that a resume keeps the real guard, with the tool servers in the same settings;
   - that a session whose server ends before its first real message can be resumed: only the probe's empty turn is

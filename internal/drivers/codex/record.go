@@ -30,7 +30,7 @@ type entry struct {
 	// call is the item's id, for a tool. outlives: it can go on after its turn.
 	call     string
 	outlives bool
-	// id is the message's own id, for one of a caller. parts counts its text parts.
+	// id is the message's own id, for one of a caller. parts counts all it is made of.
 	id    string
 	parts int
 	msg   fleet.RecordMessage
@@ -68,7 +68,7 @@ func entryOf(method string, params json.RawMessage) (e entry, ok bool) {
 		e.msg = fleet.RecordMessage{Kind: kind, Role: role, Text: text}
 		return e, done && text != ""
 	}
-	// input is what the call was asked, nil for what cannot be read.
+	// A call is running until its item is completed, whatever that says of it.
 	call := func(name string, input any, result string) (entry, bool) {
 		raw, err := json.Marshal(input)
 		if err != nil {
