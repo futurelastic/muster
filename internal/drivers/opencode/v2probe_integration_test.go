@@ -137,6 +137,7 @@ type v2Stub struct {
 	mu       sync.Mutex
 	hits     int
 	lastAuth string // the Authorization header of the most recent request
+	repeat   int    // how many identical calls one answer to "TOOL:" holds; 0 is one (muster #966)
 }
 
 func newV2Stub(t *testing.T) *v2Stub {
@@ -226,14 +227,16 @@ func (s *v2Stub) handle(w http.ResponseWriter, r *http.Request) {
 	// a real provider sends them.
 	emitTool := func(name string, args any) {
 		raw, _ := json.Marshal(args)
-		chunk(map[string]any{"role": "assistant", "content": nil, "tool_calls": []any{map[string]any{
-			"index": 0, "id": "call_1", "type": "function", "function": map[string]any{"name": name, "arguments": ""}}}}, nil, nil)
-		for i := 0; i < len(raw); i += 20 {
-			end := i + 20
-			if end > len(raw) {
-				end = len(raw)
+		for call := 0; call < max(s.repeat, 1); call++ {
+			chunk(map[string]any{"role": "assistant", "content": nil, "tool_calls": []any{map[string]any{
+				"index": call, "id": fmt.Sprintf("call_%d", call+1), "type": "function", "function": map[string]any{"name": name, "arguments": ""}}}}, nil, nil)
+			for i := 0; i < len(raw); i += 20 {
+				end := i + 20
+				if end > len(raw) {
+					end = len(raw)
+				}
+				chunk(map[string]any{"tool_calls": []any{map[string]any{"index": call, "function": map[string]any{"arguments": string(raw[i:end])}}}}, nil, nil)
 			}
-			chunk(map[string]any{"tool_calls": []any{map[string]any{"index": 0, "function": map[string]any{"arguments": string(raw[i:end])}}}}, nil, nil)
 		}
 		chunk(map[string]any{}, "tool_calls", usage)
 		done()

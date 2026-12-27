@@ -1618,6 +1618,9 @@ tool, automations, the worktree-creating tool and the project's own configuratio
 is still read), so that the guard sees everything that runs (#798). In `bypass` and `auto` alike, a
 file named `*.env` or `*.env.*` is read without a question (#882), although the runtime asks about it
 by default; a `deny` for it that the project or an agent writes still wins.
+Nor do they stop when the model repeats a tool call: the 1.x line asks (`doom_loop`) when one answer
+holds the same call three times over, and both modes allow it (#966), so those calls run. Do not count
+on the runtime to stop a model that loops; watch the session and interrupt it.
 Show a refusal to
 the person; do not retry it as `bypass`, which would run the session without the guard. `acceptEdits`, `auto` and `bypass` need the `send` grant
 like a consent does: a session in those modes acts with less asking than a plain

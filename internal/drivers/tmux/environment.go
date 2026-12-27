@@ -466,6 +466,11 @@ func (d *Driver) envRecordPath() string {
 	return filepath.Join(dir, "env-"+d.nonce())
 }
 
+// envNamesUnlistedReason explains a record that holds the PATH line and no names
+// (muster #974).
+const envNamesUnlistedReason = "the session's variable names could not be listed, so what it " +
+	"received is unknown: its login shell has to find env, tr, sed and sort on its PATH"
+
 // captureEnvironment waits for a created session to write its record, parses
 // it, and remembers it against the name the session has by then. The run is the
 // one beginEnvironment named for recordPath (muster #849).
@@ -487,10 +492,17 @@ func (d *Driver) captureEnvironment(recordPath string) {
 	for {
 		raw, err := os.ReadFile(recordPath)
 		if err == nil && len(raw) > 0 {
-			at := d.now()
-			env.Known = true
-			env.CapturedAt = &at
 			env.Path, env.Names = parseEnvRecord(string(raw))
+			// muster #974: a shell that exports no name at all does not
+			// exist (PWD at the least), so a record with none is one whose
+			// listing failed. The PATH it did hold stays: it is the cause.
+			if len(env.Names) == 0 {
+				env.Reason = envNamesUnlistedReason
+			} else {
+				at := d.now()
+				env.Known = true
+				env.CapturedAt = &at
+			}
 			env.ServicePath, env.ServiceNames = serviceEnvironment()
 			d.rememberEnvironment(recordPath, env)
 			return

@@ -2939,6 +2939,13 @@ session does not stop at `waiting_input`. A `deny` for such a file that the
 project or an agent writes still wins. Without `bypass` or `auto` the runtime
 still asks.
 
+**A repeated call, under `bypass`** (#966). The 1.x line asks (`doom_loop`) when
+one model answer holds the same tool call three times over. A `bypass` or `auto`
+session's own configuration allows it, so the calls run and the session does not
+stop at `waiting_input`. The question only ever counted the calls of one answer
+(measured on 1.19.6): a model repeating a call answer after answer was never
+asked about it. Without `bypass` or `auto` the runtime still asks.
+
 **A path outside the working directory, under `bypass`** (#298). The runtime asks
 separately before a tool names a path outside the working directory directly, and
 an unattended session would stop there. Inside a sandbox that ask protects
@@ -3245,8 +3252,21 @@ Switch a **running** session's model, or its effort level (#526). The runtime
 changes both through slash commands; `input` refuses a leading `/` unless the
 caller holds `human-relay`, which is far wider than a picker needs. These verbs
 are the narrow alternative: each is its own grant (`model`, `effort`), neither is
-`human-relay`, and a holder of them can change that one setting and nothing else
+`human-relay`, and a holder of them can type that one command and no other
 (`input` still refuses every other slash command).
+
+- **On the Claude Code runtime the switch also moves the default** (#847,
+  measured on CLI 2.1.358). The runtime saves the value in the user-level
+  `settings.json` as the default for new sessions, those started outside this
+  service included, and an account folder's file is a link to the default one, so
+  the default moves for every account that shares it. `/model` saves the value, and a later
+  session that names no `model` starts on it (one with `isolateConfiguration`
+  writes it but does not read it). `/effort` saves `low` to `xhigh`, clears the
+  saved level on `auto` and keeps `max` and `ultracode` to the session; in the
+  measurement a later session did not start at the saved level, so rely on it
+  neither way. Running sessions keep their own. The runtime has no typed switch
+  for one session only. Grant `model` and `effort` on that understanding, and
+  name `model` on a create that must not be moved.
 
 - **Read `capabilities.switch` first.** `{ "model": { "values": [...] }, "effort":
   { "values": [...] } }`. A field is absent for a setting the runtime cannot

@@ -181,11 +181,18 @@ const pureFlag = "--pure"
 // replaced by it and the ask would return. A deny the project or an agent writes
 // still wins. A path outside the working directory stays `external_directory`'s to
 // decide.
+//
+// `doom_loop` is what the 1.x line asks when one model answer holds the same call
+// three times over (muster #966, measured on 1.19.6). It is allowed, not denied:
+// a deny ends the whole turn as failed and the model is never given the error. The
+// question only ever covered the calls of one answer: the same call repeated
+// answer after answer runs without it.
 var bypassPermissions = map[string]any{
-	"edit":     "allow",
-	"bash":     "allow",
-	"webfetch": "allow",
-	"read":     map[string]string{"*.env": "allow", "*.env.*": "allow"},
+	"edit":      "allow",
+	"bash":      "allow",
+	"webfetch":  "allow",
+	"read":      map[string]string{"*.env": "allow", "*.env.*": "allow"},
+	"doom_loop": "allow",
 }
 
 // bypassArgs are the command-line arguments a 1.x bypass session's server is

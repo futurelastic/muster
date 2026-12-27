@@ -10,6 +10,28 @@ first final that carried it; a final that carried no entry has no heading.
 
 ## Next version (unreleased)
 
+- **The API now says that a model or effort switch also moves the default** (muster #847, terminal runtime). No
+  behaviour changed. `POST …/model` and `…/effort` type the runtime's own command, and the runtime saves the value
+  in the user's settings as the default for new sessions, for every account that shares that settings file. A later session that names no
+  `model` starts on a switched model. **What to do:** hold the `model` and `effort` grants on that understanding,
+  and name `model` on a create that must not be moved.
+
+- **A `bypass` or `auto` `opencode` session no longer stops on a repeated tool call** (muster #966). On the 1.x
+  line the runtime asks (`doom_loop`) when one model answer holds the same call three times over, and such a
+  session stayed at `waiting_input` with nobody to answer. Its configuration now allows it. A deny was not
+  chosen: it ends the turn as failed, and the model never reads it. **What to do:** nothing; a session started
+  by an earlier build keeps the old rule until it is started again.
+
+- **An environment whose variable names could not be listed is not reported as complete** (muster #974,
+  terminal runtime). A startup file that left a `PATH` without `env`, `tr`, `sed` or `sort` gave
+  `known: true` with the `PATH` and no names, which read as a session with no variables. It now answers
+  `known: false` with a `reason`, and still carries that `path`. **What to do:** nothing.
+
+- **A waiting message is no longer staged into a session a paced relaunch has just taken** (muster #922).
+  A pass over the messages sent with `turn: next` that was already under way when the relaunch marked the
+  session could still stage one into the run about to be closed. The mark now waits for that pass to end.
+  **What to do:** nothing.
+
 - **A terminal session can have an id of its own, apart from its name** (muster #873). With
   `FLEET_TMUX_FIXED_IDS=on` each new session gets a 10-character id the service makes, and a rename changes
   the name only: the id, labels, holds and history stay, and `session.renamed` carries `id`, `name` and
