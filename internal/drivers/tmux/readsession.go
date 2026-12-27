@@ -66,6 +66,7 @@ func (d *Driver) readSession(ctx context.Context, ref fleet.SessionRef, also []s
 	}
 
 	if read.Session != nil {
+		d.fillOpenTasks(ctx, read.Session, seed.rows) // muster #963
 		return read, nil
 	}
 	if seed.unread != nil {

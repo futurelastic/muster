@@ -341,6 +341,12 @@ type DriverCapabilities struct {
 	// every flag here it inherits `source: assumed` from an unreached peer
 	// (§4.3, D3).
 	ReportsContext bool `json:"reportsContext"`
+	// ReportsOpenTasks reports whether the driver can tell which background
+	// tasks a session has not heard back from (SessionState.OpenTasks, muster
+	// #963). On a driver declaring this an absent list means not known at this
+	// read; on one that does not, never. Like every flag here it inherits
+	// `source: assumed` from an unreached peer (§4.3, D3).
+	ReportsOpenTasks bool `json:"reportsOpenTasks"`
 	// ReportsMemory reports whether the driver measures the resident memory of
 	// a session's runtime processes (SessionState.Memory, muster #535).
 	//

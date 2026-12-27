@@ -845,6 +845,17 @@ type SessionState struct {
 	// thing: there is no separate turn-end event to miss (api-http.md §4).
 	Usage *Usage `json:"usage,omitempty"`
 
+	// OpenTasks is the background work this session started and has not yet
+	// heard back from (muster #963; see OpenTask): a session can be `idle` while
+	// it waits for one. An empty list says none. Absent says not known — another
+	// runtime, a conversation or record that cannot be read, or one not read to
+	// its end yet — and DriverCapabilities.ReportsOpenTasks says whether it can
+	// ever arrive. It never changes Status.
+	//
+	// Only the single-session read carries it: not a listing and not an event,
+	// so it is not a material change.
+	OpenTasks []OpenTask `json:"openTasks,omitzero"`
+
 	// Scratch is how much the session's scratch directory holds (muster #419; see
 	// ScratchUsage), so a session that waits for review on gigabytes of fixtures
 	// can be seen before the disk is full. Absent means no figure, never zero.
@@ -1057,6 +1068,9 @@ func UnknownBecause(confidence Confidence, why Ambiguity, evidence string) Sessi
 //
 // The rule for adding a field to this comparison: if a caller may branch on
 // it, it is material; if the documentation says not to parse it, it is not.
+//
+// OpenTasks (#963) is not compared although a caller branches on it: events are
+// made from listings, and no listing carries it.
 func (s SessionState) MateriallyDiffers(other SessionState) bool {
 	switch {
 	case s.Status != other.Status,

@@ -71,6 +71,12 @@ var catalogue = []Spec{
 		ReliedOn: []string{"internal/drivers/tmux/usagerecord.go#usageEntry"},
 	},
 	{
+		ID:       "F-OPENTASKS",
+		Gate:     GateWarn,
+		Asserts:  "The candidate still contains the wording the driver reads background tasks from in the runtime's record: the result fields of a command or agent sent to the background, the sentence of an MCP call moved there, the completion notice's tag, the mark of an agent's interim notice and the row a cleared conversation leaves. A reworded one makes a session read as waiting for nothing. Static text only: the record is written by live turns and a check never has one, and the words being present does not prove where the runtime writes them.",
+		ReliedOn: []string{"internal/drivers/tmux/opentasks.go#openTaskRow"},
+	},
+	{
 		ID:       "F-DIALOG",
 		Gate:     GateWarn,
 		Asserts:  "The candidate still contains the reason the runtime prints on the overflow row of a write-permission dialog a hook flagged, which the classifier needs to read past that row to the dialog's footer. Static text only: no probe can make a hook flag a write, and the footer's own words are composed at run time and cannot be searched.",

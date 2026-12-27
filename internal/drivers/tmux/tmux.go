@@ -621,6 +621,10 @@ type Driver struct {
 	// usagerecord.go.
 	usage usageReader
 
+	// openTaskRecords is what each runtime record says of background tasks
+	// (muster #963); see opentasks.go.
+	openTaskRecords openTaskReader
+
 	// records is what the last listing read from each session's runtime
 	// record, kept so a caller that accepts bounded staleness can skip
 	// rereading it (muster #339); see recordcache.go.
@@ -1447,6 +1451,9 @@ func (d *Driver) Capabilities() fleet.DriverCapabilities {
 		SandboxUnavailable: sandboxWhy,
 		ReportsUsage:       true, // muster #285: from the runtime's own record
 		ReportsContext:     true, // muster #313: the newest request's figures, same record
+		// muster #963: background tasks, from the same record, for the process
+		// the per-process record dates.
+		ReportsOpenTasks: d.reportsOpenTasks(),
 		// muster #301: true only once WithProcessAgent is wired, so an absent
 		// Session.Agent is answerable per machine rather than assumed.
 		ReportsAgent: d.agentFromProcess,

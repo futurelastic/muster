@@ -7,6 +7,12 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **A session read lists the background work it is still waiting for** (muster #963, terminal runtime).
+  `GET /v1/machines/{machine}/sessions/{id}` carries `state.openTasks`: `[{id, kind, tool, since}]`, with `kind`
+  `mcp`, `shell` or `agent`. An `idle` session with open tasks stays `idle`. `[]` means none and an absent field
+  means not known; `/v1/runtimes` says `reportsOpenTasks`. It is not in listings or events.
+  **What to do:** a client that takes `idle` for "finished" should also check this list.
+
 - **Every terminal-runtime session starts with the messaging tool** (muster #640, ADR 640). With
   `sessionCredentials` on, a create, a resume and a relaunch give the agent the service's tool server
   `muster-sessions`, beside any `mcpConfig` the create names, and its calls are not asked about, so a

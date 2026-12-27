@@ -3303,8 +3303,9 @@ unsent text, no held send, a conversation with something in it that no other
 session holds, a launch this service can repeat, and a new session that would be
 no less confined (same permission mode, sandbox and marker-scoped environment).
 No session is closed unless the run that can bring it back is saved to disk. Every other row says why it was left alone. **Background work
-under an idle screen cannot be seen and is lost with the close**; put such a
-session in `exclude`. A session created
+under an idle screen is lost with the close, and the relaunch does not check for
+it**: read each session's `state.openTasks` first and put one that has work you
+want in `exclude`. A session created
 with its own environment needs `env` for it in the request; the values are held in
 memory only. The request fields, the run, the row states and reasons, the pacing
 and the restart rules are in [`docs/spec/api-http.md`](spec/api-http.md),
@@ -3373,6 +3374,7 @@ whose own record holds it, even when that runtime cannot be read.
     "composerDigest": "…", "screenDigest": "…",
     "quota": { "credential": "…", "since": "…", "resetHint": "…", "resetsAt": "…", "state": "reset_due" },
     "lastTurn": { "outcome": "failed", "reason": "…", "retryable": true },
+    "openTasks": [ { "id": "b3q50khhw", "kind": "shell", "tool": "Bash", "since": "…" } ],
     "stalled": { "since": "…", "reason": "…" },
     "controlChannel": { "state": "active", "bridgeId": "…" },
     "permissionMode": "acceptEdits",
@@ -3388,6 +3390,37 @@ whose own record holds it, even when that runtime cannot be read.
   }
 }
 ```
+
+**`openTasks`** (#963) — the background work the session started and has not
+heard back from. **A session can be `idle` and still be waiting**: the runtime
+moves a slow tool call to the background, the agent says it is waiting and ends
+its turn, and the answer comes later. `status` stays `idle`; this list is how to
+tell the two apart.
+
+Each entry is `{id, kind, tool, since}` and nothing more: no arguments, results
+or message text. `kind` is `mcp` (an MCP call moved to the background), `shell`
+(a command left running, a monitor included) or `agent` (a delegated agent or
+another run of the runtime's own); keep a kind you do not know. `tool` is the
+runtime's name for what started it. Decide which kinds you wait for: a
+development server left in a shell never ends.
+
+- **`[]` means none. Absent means not known**, never none: a runtime that cannot
+  tell (`reportsOpenTasks` in `/v1/runtimes` is `false`), a session whose
+  conversation or process record cannot be read, or a large record not yet read
+  to its end — read again.
+- It is on **this route only**: not in a listing and not in an event, so poll it
+  when a session goes `idle`. **Read twice before calling a session finished**:
+  a completion notice is recorded a moment before the runtime starts the turn
+  that reads it.
+- It is read from the runtime's conversation record, so it survives a service
+  restart, and work started before the session's current process is not listed.
+  Work started before a `/clear` still is: it runs on.
+- **What it can get wrong.** A shell stopped from the runtime's own task screen
+  may leave no trace and stay listed until the process exits. Work that a
+  delegated agent left running is recorded with that agent, not the session, and
+  is not listed. It reads what the runtime writes: a later runtime that words it
+  differently can leave work unlisted, which is what `muster compat`
+  looks for.
 
 **`controlChannel`** — what the runtime says about its own remote-control
 channel: `active`, `connecting`, `reconnecting`, `failed`, or `off` (#269). `off`
