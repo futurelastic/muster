@@ -1105,8 +1105,9 @@ func (s SessionState) MateriallyDiffers(other SessionState) bool {
 // not fail to start because the tool could not be given to it. This is where
 // that is said instead.
 type MessagingTool struct {
-	// Available is true when the session's runtime reported the tool connected
-	// when it started.
+	// Available is true when the tool connected: the session's runtime reported
+	// it, or, where the runtime says nothing, the service answered the
+	// session's own handshake (muster #640).
 	Available bool `json:"available"`
 	// Reason says why the tool is not available, in words for a person. Empty
 	// when it is.

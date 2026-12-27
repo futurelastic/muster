@@ -501,6 +501,9 @@ type Driver struct {
 	// tracks it for the session's life (muster #637, WithSessionCredentials).
 	// Nil is a no-op: the driver behaves exactly as it did before the feature.
 	sessionCreds *sessioncred.Store
+	// messagingURL, when non-nil, answers where a session reaches the service's
+	// messaging tool (muster #640, WithMessagingTool).
+	messagingURL func() string
 
 	// reconciling is true from BeginReconcile until the reconcile has saved its
 	// result; reconcileBase is the record set BeginReconcile read (reconcile.go,
@@ -2936,6 +2939,7 @@ func (d *Driver) finishListing(ctx context.Context, filter driver.ListFilter, wa
 	// muster #345, #838: nil for a row unless that session is confined. Outside
 	// the lock: a run not seen before reads the multiplexer.
 	confined := d.sandboxStatesFor(ctx, rows, want)
+	tools := d.messagingToolsOf(rows) // muster #640; outside the lock too
 	d.mu.Lock()
 	for _, r := range rows {
 		// #729: a pane nobody asked about was not read, which is not the same as
@@ -2950,6 +2954,7 @@ func (d *Driver) finishListing(ctx context.Context, filter driver.ListFilter, wa
 		st, carried := d.stampSinceLocked(r.session, r.created, raw, now, captured)
 		st.CredentialGeneration = gens[r.paneID]
 		st.Sandbox = confined[r.paneID]
+		st.MessagingTool = tools[r.paneID]
 		// Published so a caller can quote it back on a raw key (keys.go). It
 		// is already computed for the classifier's own use; empty when the
 		// capture failed, which correctly leaves that session unkeyable rather
@@ -3459,6 +3464,7 @@ func (d *Driver) State(ctx context.Context, req fleet.Request, ref fleet.Session
 		st = d.upgradeTurnsFromRecord(ctx, st, r.cwd, r.session, r.created, r.paneID, r.pid)
 		st = d.upgradeUsageFromRecord(ctx, st, r.cwd, r.session, r.created, r.paneID, r.pid) // muster #285
 		st.Sandbox = d.sandboxStatesFor(ctx, rows, onlySession(r.session))[r.paneID]         // muster #345, #838
+		st.MessagingTool = d.messagingToolOf(r.session, r.created)                           // muster #640
 		d.foldPromptFacts(ctx, rows, r, &st)                                                 // muster #663
 		// Same rewrite List applies, generalised to a one-session read (#10)
 		// — see quotaBlockedState's own comment for why a session's own
@@ -6682,6 +6688,17 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 		}()
 	}
 	argv := d.build(built, contextFile)
+	// muster #640: the service's messaging tool. Added after the create's own
+	// configuration, and recorded on the credential before anything starts, so
+	// the session's first connect finds its record.
+	toolArgs, toolMark, err := d.messagingFor(spec, sandboxMech, credential)
+	if err != nil {
+		return fleet.Session{}, fmt.Errorf("create: naming the messaging tool: %w", err)
+	}
+	if credential != nil && d.messagingURL != nil {
+		credential.NoteTool(toolMark)
+	}
+	argv = append(argv, toolArgs...)
 	if waiting != nil {
 		argv = insertAfterProgram(argv, waiting.args)
 	}
@@ -6730,6 +6747,11 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	// otherwise hand it to run on. Outside the sandbox, inside the login shell.
 	if bound.id != "" {
 		argv = append(d.accountCommand(bound), argv...)
+	}
+	// muster #640: the tool's address is on this machine, and no proxy is to see
+	// it or its credential.
+	if len(toolArgs) > 0 {
+		argv = exemptLoopback(argv)
 	}
 
 	// Wrap the agent in a login+interactive shell so it inherits the same

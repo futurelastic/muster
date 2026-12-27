@@ -87,7 +87,7 @@ SessionSpec {
   contextRef?: AbsolutePath       // see §5.3 — never inline, never argv
   env?       : map<string,string> // out of band only, never argv (§5.3)
   isolateEnvironment?: boolean    // the session's process carries ONLY a built environment, never the service's own; a driver that cannot refuses `unsupported` (§4.3)
-  isolateConfiguration?: boolean  // the session loads ONLY the configuration this create names — no user-level settings, no tool server the create did not list; a driver that cannot refuses `unsupported` (§4.3, muster #392)
+  isolateConfiguration?: boolean  // the session loads ONLY the configuration this create names — no user-level settings, no tool server the create did not list but the service's own messaging tool (#640); a driver that cannot refuses `unsupported` (§4.3, muster #392)
   statusLinePlanLimits?: boolean  // opt this session in or out of the service's relay of the agent CLI's status line, where the plan's usage windows are reported (api-http.md §3.2 `planLimits`, muster #577); absent follows the machine's setting, which is off; with it off the service changes nothing about the status line; a driver that cannot relay refuses an explicit `true` `unsupported`; a resume that says nothing keeps the opt-in its conversation ran with (#594)
   sandbox?   : SandboxSpec        // an OS sandbox around the session's process: files, unix sockets and system services denied outside what is granted; a driver that cannot enforce it refuses `unsupported` (§4.3)
   resume?    : string             // a prior conversation this session continues
@@ -266,7 +266,9 @@ A session the service creates also loads the configuration of the account the se
 user-level settings (hooks, plugins, permission rules, enabled tools) and the user-level tool
 servers. `isolateConfiguration: true` asks that the session's configuration be exactly what the
 create named — its `settings`, its `mcpConfig`, its `contextRef` — plus the working directory's own
-project settings, and nothing from that account. It is the right request for a client that runs
+project settings, and nothing from that account. The one tool server it loads that the create did not
+list is the service's own messaging tool (muster #640, ADR 640), which is not configuration of that
+account. It is the right request for a client that runs
 sessions on behalf of other people: a rule that denies the owner's servers one by one leaves open
 any server the owner adds later, while this leaves it unreachable by construction. A driver that
 cannot deliver it (`isolatesConfiguration: false`, §4.3) refuses the create `unsupported`, before
@@ -277,6 +279,14 @@ consequence a caller must plan for: an `agent` named alongside it must be define
 directory's project level, because an agent defined only at user level is not loaded and the
 runtime refuses to start rather than substitute another. Engine-neutral callers spell it
 `posture.configuration: "given"` (api-http.md §3.3).
+
+**The terminal runtime gives every session the messaging tool** (muster #640, ADR 640). With
+`sessionCredentials` on, a create, a resume and a relaunch name the service's tool server
+`muster-sessions` to the agent after the create's own `mcpConfig`, approve its calls in advance, and
+keep the loopback address out of any proxy the session has. The credential is read from its file as
+the agent connects, so it is on no command line. A start never fails for want of the tool:
+`messagingTool` says why a session is without it, among the reasons a sandbox whose closed network
+closes loopback too (Linux).
 
 **An account folder is a configuration folder for a second account** (muster #790). On the terminal
 runtime a create whose `env` (or the machine's `sessionEnv`) sets `CLAUDE_CONFIG_DIR` to a direct
@@ -639,7 +649,7 @@ MessageLimitState {
 }
 
 MessagingTool {
-  available : boolean      // the session's runtime reported the tool connected when it started
+  available : boolean      // the tool connected: the session's runtime reported it, or (terminal runtime, #640) the service answered the session's handshake
   reason?   : string       // why the tool is not available, in words for a person; absent when it is
 }
 

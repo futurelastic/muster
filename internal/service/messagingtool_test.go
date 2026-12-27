@@ -10,6 +10,7 @@ import (
 
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/humanproof"
+	"github.com/futurelastic/muster/internal/sessioncred"
 )
 
 // muster #639: a session's runtime connects the messaging tool as soon as it is
@@ -365,5 +366,43 @@ func TestMessagingTool_TheEarlyHandshakeIsLoopbackOnly(t *testing.T) {
 				t.Errorf("%s: %s naming another host = %d, want 403", name, method, resp.StatusCode)
 			}
 		}
+	}
+}
+
+// muster #640: the handshake is what says a session's runtime reached the tool.
+// A tool list or a call of another session's credential says nothing of it.
+func TestMessagingTool_TheHandshakeMarksTheSessionConnected(t *testing.T) {
+	one, _ := chatPair(t, false)
+	p, err := one.store.Mint("fake")
+	if err != nil {
+		t.Fatal(err)
+	}
+	token := readTokenFile(t, p.Path())
+	one.d.put("alice")
+	if err := p.Bind("alice"); err != nil {
+		t.Fatal(err)
+	}
+	p.NoteTool(sessioncred.ToolMark{URL: "u"})
+	p.Keep()
+
+	connected := func() bool {
+		t.Helper()
+		m, ok := one.store.ToolOf("fake", "alice", time.Now())
+		if !ok {
+			t.Fatal("the record is gone")
+		}
+		return m.Connected
+	}
+	if code, out := one.rpc(t, token, rpcToolsList, nil); code != http.StatusOK || out["result"] == nil {
+		t.Fatalf("tools/list = %d %v", code, out)
+	}
+	if connected() {
+		t.Fatal("a tool list marked the session connected")
+	}
+	if code, out := one.rpc(t, token, rpcInitialize, nil); code != http.StatusOK || out["result"] == nil {
+		t.Fatalf("initialize = %d %v", code, out)
+	}
+	if !connected() {
+		t.Fatal("the handshake did not mark the session connected")
 	}
 }
