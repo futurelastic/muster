@@ -386,6 +386,11 @@ type sandboxRecord struct {
 	Session string              `json:"session"`
 	Created time.Time           `json:"created"`
 	State   *fleet.SandboxState `json:"state"`
+	// OwnDirectory says the create that wrote this made the directory it is in,
+	// under an id no other create had (claimDirID, muster #755). An older build,
+	// which named directories by session name, writes reports without it, over
+	// one of these included.
+	OwnDirectory bool `json:"ownDirectory,omitempty"`
 }
 
 // refuseSandbox is the one place a create that cannot be confined is turned
@@ -660,7 +665,7 @@ func writeSandboxFiles(layout sandboxLayout, plan *sandbox.Plan, session string,
 	if err := os.WriteFile(layout.policyFile(plan), policy, 0o600); err != nil {
 		return nil, err
 	}
-	rec := &sandboxRecord{Session: session, Created: now, State: plan.State()}
+	rec := &sandboxRecord{Session: session, Created: now, State: plan.State(), OwnDirectory: true}
 	b, err := json.Marshal(rec)
 	if err != nil {
 		return nil, err
@@ -757,8 +762,13 @@ func (d *Driver) sandboxReportOf(id string) *sandboxRecord {
 // starts its session, so a later one is another create's: under a build that
 // named directories by session name, a create wrote over the report of a renamed
 // session whose old name it took (muster #755).
+//
+// Only such a shared directory needs the times compared. A report marked
+// OwnDirectory is its own session's whatever the clock did in between: one set
+// back during a create dates the report after the start, and comparing would
+// hide a true report for good (muster #856).
 func (r *sandboxRecord) canBeOf(started time.Time) bool {
-	return started.IsZero() || r.Created.Before(started.Add(time.Second))
+	return r.OwnDirectory || started.IsZero() || r.Created.Before(started.Add(time.Second))
 }
 
 // sandboxStatesFor is the sandbox each row of want is listed with, by pane id.

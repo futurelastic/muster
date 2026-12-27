@@ -3844,6 +3844,11 @@ last sighting. That is strictly weaker: it proves only that nothing changed
 since the *driver* looked. A driver applying the weak check must say so when it
 refuses.
 
+**The destroy itself names what was checked.** An address that can come to mean
+another session between the check and the act does not satisfy this section: the
+terminal runtime kills by the multiplexer's own id for the session it checked,
+on that session's server (muster #856, #863).
+
 A proxy forwards the expectation and corroborates nothing itself. Checking on
 the relaying machine would compare against something a third party believes,
 which puts one more layer between the caller's observation and the destroy —
