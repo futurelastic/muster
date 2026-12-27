@@ -2041,7 +2041,7 @@ in-flight turns finish rather than starting new ones. It is not a statement abou
 the machine: it can run sessions on other credentials (a token you handed a
 create, a machine-declared one) that still have quota, and an event for one
 credential never tells you anything about the others, except through `quotas`:
-every event carries the credentials blocked once that event's change is applied,
+every event carries the credentials blocked once that event's change is applied, of all runtimes of the machine,
 so you never have to accumulate events to know the current set. A session says
 which credential it runs on through `state.quota.credential` once it is blocked,
 and `sources[].quotas` lists every credential currently blocked on a machine.

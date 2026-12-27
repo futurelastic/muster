@@ -1053,6 +1053,11 @@ tried again. `dead` means that it never can be, and only closing it is left. Clo
 before an update from a build that sent them no messages: such a session has no messaging tool, and once its
 server ends it reads `dead`.
 
+**What an account has used of its plan** is on its row in `GET /v1/runtimes/codex/accounts` and in the runtime's
+`credentials`, as the newest any of its sessions was told (muster #905). When the plan refuses a session it reads
+`quota_blocked`, with the reset time where Codex names one, and the account reads `limited`. Nothing is sent again by
+itself and no session goes to another account: send a message once the time has passed.
+
 - **It needs the same folders.** A working folder, or a folder in `sandbox`, that was replaced by a link keeps
   the session waiting until the folder is back.
 - **A session created with `env`** waits after a restart of the service for its caller to bring the same

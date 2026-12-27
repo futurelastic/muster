@@ -276,8 +276,10 @@ const (
 	// remove, grant is signed out).
 	SourceLinked CredentialSource = "linked"
 	// SourceEngineStore: the engine's own credential store, where sessions really
-	// read it under this service's isolation. No runtime here reports it today:
-	// every session runs with a store of its own, so the engine's is never read.
+	// read it under this service's isolation. The terminal runtime reports it for the
+	// accounts its sessions are signed in to, and the codex runtime for its accounts,
+	// whose sign-ins Codex keeps and renews itself (muster #905). The opencode
+	// runtime does not: each of its sessions has a store of its own.
 	SourceEngineStore CredentialSource = "engine-store"
 )
 

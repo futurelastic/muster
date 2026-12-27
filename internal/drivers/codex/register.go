@@ -71,8 +71,11 @@ type seatRecord struct {
 	// Label is on every process of the holder, where the system has that (macOS). It is
 	// written before anything is started and stays until the seat is emptied: a keeper of
 	// the holder that comes late carries it, whatever Tree said before.
-	Label   string    `json:"label,omitempty"`
-	AddedAt time.Time `json:"addedAt"`
+	Label string `json:"label,omitempty"`
+	// ProviderID is the provider's id of the account the seat is signed in to, "" until
+	// Codex has named it. It is kept so that a journal can leave it out (ADR 901 § 7).
+	ProviderID string    `json:"providerId,omitempty"`
+	AddedAt    time.Time `json:"addedAt"`
 }
 
 type seatTree string
@@ -392,10 +395,20 @@ func (r *register) add(id string, a who, at time.Time) (string, error) {
 			}
 			doc.Accounts = append(doc.Accounts, accountRecord{ID: account, Address: a.Email, Plan: a.Plan, UserID: a.UserID})
 		}
-		doc.Seats = append(doc.Seats, seatRecord{ID: id, Account: account, State: seatFree, AddedAt: at})
+		doc.Seats = append(doc.Seats, seatRecord{ID: id, Account: account, State: seatFree, AddedAt: at, ProviderID: a.ProviderID})
 		return nil
 	})
 	return account, err
+}
+
+// knowProvider keeps the provider's id of the account the seat is signed in to.
+func (r *register) knowProvider(id, provider string) error {
+	return r.update(func(doc *registerDoc) error {
+		if s := doc.seat(id); s != nil {
+			s.ProviderID = provider
+		}
+		return nil
+	})
 }
 
 // take hands a free seat of the default account to holder, until giveBack. It never

@@ -3567,7 +3567,7 @@ agent's own `initialize` answer can only lower that:
 A send while a turn is in flight or a permission is pending is held and released by the service
 (`deferred`, §2.4): the driver never writes a second prompt into an unanswered one.
 
-### 4.6 The Codex runtime (create, turns, approvals, resume and close built)
+### 4.6 The Codex runtime (create, turns, approvals, usage, resume and close built)
 
 **A session can be created, written to, interrupted and closed** (muster #902, #903, on Linux and macOS). After a
 restart of the service a session whose server still runs goes on, and so does its turn. **One whose
@@ -3592,7 +3592,16 @@ its server: a session that comes back asks nothing until its agent does. A send
 meanwhile is `deferred`, and an interrupt withdraws what the turn asked. Whatever would allow more than the
 one call shown is refused at once by the driver, and so is a question of the agent to its user.
 
-The driver declares what this build does and nothing of the list below that is still to come. Where the package, the guard or the sandbox
+**Usage and the plan's limits are reported** (muster #905). `usage` grows with each request, sub-agents included,
+`lastTurn` is what the last turn added, and the figure is kept when the session closes. `context` is the size of the
+newest request. Each account's row has the plan's windows with their reset times, the newest any session of the
+account was told. **`quota_blocked` means that a usage limit refused the session's last request** and none was answered
+since. `quota` has the reset time where Codex names one. The block is the account's: its other sessions carry it as
+`quota`, keep their own status, and it ends when any of them is answered. A limit of one model holds up only the
+session it refused. No session moves to another account.
+
+The driver declares what this build does and nothing of the list below that is still to come: `readsTurns` and
+`readsRecord` are (#931). Where the package, the guard or the sandbox
 is missing the runtime's row reads `unavailable` with that reason, and so it does on a macOS that cannot
 show the end of a session (#906).
 The decision is ADR 901 (muster #901); this section says what the runtime is and what it may

@@ -30,8 +30,11 @@ type fanStream struct {
 	err    error // set before ended is closed
 }
 
-// Subscribe opens a stream of what Publish sends that the filter matches.
-func (f *Fanout) Subscribe(filter SubscribeFilter) EventStream {
+// Subscribe opens a stream of what Publish sends that the filter matches, and of all
+// PublishAll sends. first are what it says before anything else, whatever the filter: a
+// caller that must miss nothing in between holds a lock of its own that its publishing
+// takes too. More of them than a stream keeps end it, as any other events would.
+func (f *Fanout) Subscribe(filter SubscribeFilter, first ...fleet.Event) EventStream {
 	s := &fanStream{from: f, filter: filter, events: make(chan fleet.Event, fanoutBuffer), ended: make(chan struct{})}
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -39,6 +42,9 @@ func (f *Fanout) Subscribe(filter SubscribeFilter) EventStream {
 		f.open = map[*fanStream]bool{}
 	}
 	f.open[s] = true
+	for _, ev := range first {
+		f.sendLocked(s, ev)
+	}
 	return s
 }
 
@@ -48,15 +54,31 @@ func (f *Fanout) Publish(id, cwd string, ev fleet.Event) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	for s := range f.open {
-		if !s.filter.Matches(id, cwd) {
-			continue
+		if s.filter.Matches(id, cwd) {
+			f.sendLocked(s, ev)
 		}
-		select {
-		case s.events <- ev:
-		default:
-			s.end(errFellBehind)
-			delete(f.open, s)
-		}
+	}
+}
+
+// PublishAll sends an event that is about no session. A filter names sessions, so it
+// keeps none of these back. It never blocks.
+func (f *Fanout) PublishAll(ev fleet.Event) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for s := range f.open {
+		f.sendLocked(s, ev)
+	}
+}
+
+func (f *Fanout) sendLocked(s *fanStream, ev fleet.Event) {
+	if !f.open[s] {
+		return
+	}
+	select {
+	case s.events <- ev:
+	default:
+		s.end(errFellBehind)
+		delete(f.open, s)
 	}
 }
 
