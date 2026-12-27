@@ -7,6 +7,14 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **A change asked of a stopped session server answers by its deadline** (muster #828, terminal runtime). A
+  send, close, rename, key or create sent to a server that was stopped or wedged held its caller until the
+  server ran again, past the deadline, and then could read as refused. It now returns about half a second
+  after the deadline as not known: the `unknown` receipt for a send, `respond` and `keys`, `504`
+  `outcome-unknown` for the others, `create-outcome-unknown` for a create as before. The change may still
+  take effect when the server runs again. A read of the service's own server is unchanged.
+  **What to do:** read the session before repeating a call answered `outcome-unknown`.
+
 - **A new session no longer lists its own id in `previousNames`** (muster #928). On a runtime whose session ids never
   change, the first name of a new session was recorded as a rename from its id. A session created by an earlier build
   keeps that extra entry until its run ends. **What to do:** nothing.

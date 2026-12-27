@@ -349,6 +349,11 @@ func (d *Driver) installServerRoute() {
 				if e2 == nil {
 					return o2, nil
 				}
+				if isUnanswered(e2) {
+					// muster #828: the default server was asked to change something
+					// and did not answer. "can't find session" would say it did nothing.
+					return o2, e2
+				}
 				if isDefaultUnanswered(e2) {
 					// muster #868: a default server that did not answer is unread,
 					// not empty. The named server's "can't find session" says nothing

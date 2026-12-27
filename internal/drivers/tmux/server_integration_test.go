@@ -812,3 +812,92 @@ func TestStopDefaultReadsEndsWaitingClients(t *testing.T) {
 		t.Errorf("a read after the stop took %s", took.Round(time.Millisecond))
 	}
 }
+
+// muster #828: a change sent to a stopped server answers by its deadline, as
+// unanswered, with the server still stopped. One that the server answers is done.
+func TestChangesToAStoppedServerAnswerByTheirDeadline(t *testing.T) {
+	r := newServerRig(t)
+	if o, err := r.mux("-L", r.name, "new-session", "-d", "-s", "own1", "exec cat"); err != nil {
+		t.Fatalf("server: %v %s", err, o)
+	}
+	o, err := r.mux("-L", r.name, "display-message", "-p", "#{pid} #{socket_path}")
+	f := strings.Fields(o)
+	if err != nil || len(f) < 2 || !strings.Contains(f[1], "fl-srv-") {
+		t.Fatalf("not the private server: %v %q", err, o)
+	}
+	pid, _ := strconv.Atoi(f[0])
+	if pid < 2 {
+		t.Fatalf("not the private server: %q", o)
+	}
+	resume := func() { _ = syscall.Kill(pid, syscall.SIGCONT) }
+	// Registered after the rig's cleanup, so it runs before it: ending a
+	// stopped server would hang.
+	t.Cleanup(resume)
+
+	d := New("testbox", WithBinary(r.wrapper), WithServer(r.name))
+	payload := filepath.Join(t.TempDir(), "payload")
+	if err := os.WriteFile(payload, []byte("text"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	changes := [][]string{
+		{"send-keys", "-t", "=own1:", "x"},
+		{"load-buffer", "-b", "b", payload, ";", "paste-buffer", "-d", "-b", "b", "-t", "=own1:"},
+		{"set-option", "-t", "own1", "@probe", "1"},
+		{"new-session", "-d", "-s", "own2", "exec cat"},
+		{"rename-session", "-t", "=own1", "own3"},
+		{"kill-session", "-t", "=own3"},
+	}
+	const limit = time.Second
+	run := func(args []string) (time.Duration, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), limit)
+		defer cancel()
+		begun := time.Now()
+		_, err := d.run(ctx, d.bin, args...)
+		return time.Since(begun), err
+	}
+
+	// Running, each one that names a session that is there is done.
+	healthy := [][]string{
+		changes[0], changes[1], changes[2],
+		{"new-session", "-d", "-s", "ok1", "exec cat"},
+		{"rename-session", "-t", "=ok1", "ok2"},
+		{"kill-session", "-t", "=ok2"},
+	}
+	for _, args := range healthy {
+		if _, err := run(args); err != nil {
+			t.Fatalf("%s on a running server: %v", args[0], err)
+		}
+	}
+
+	if err := syscall.Kill(pid, syscall.SIGSTOP); err != nil {
+		t.Fatal(err)
+	}
+	watchdog := time.AfterFunc(60*time.Second, resume) // so this test always ends
+	defer watchdog.Stop()
+
+	for _, args := range changes {
+		took, err := run(args)
+		t.Logf("%s: %s: %v", args[0], took.Round(100*time.Millisecond), err)
+		if took > limit+2*time.Second {
+			t.Errorf("%s took %s with a deadline of %s", args[0], took, limit)
+		}
+		var fe *fleet.Error
+		if !isUnanswered(err) || !errors.As(err, &fe) || fe.Reason != fleet.ReasonOutcomeUnknown {
+			t.Errorf("%s: err = %v, want outcome unknown", args[0], err)
+		}
+	}
+	if !watchdog.Stop() {
+		t.Fatal("the server was resumed before every command had answered")
+	}
+
+	// What the killed clients had sent runs once the server does: the answer
+	// was right to say it may still take effect.
+	resume()
+	if !cmdWaitFor(10*time.Second, func() bool {
+		o, _ := r.mux("-L", r.name, "list-sessions", "-F", "#{session_name}")
+		return strings.Contains(o, "own2")
+	}) {
+		o, err := r.mux("-L", r.name, "list-sessions", "-F", "#{session_name}")
+		t.Logf("after the resume: %q %v", o, err)
+	}
+}

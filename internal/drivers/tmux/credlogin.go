@@ -388,7 +388,13 @@ func (d *Driver) submitCode(id string, code []byte, slot func(*signInManager) *s
 		return fleet.CredentialLogin{}, &fleet.Error{Kind: fleet.ErrorUnreachable, Machine: d.machine, Retryable: true,
 			Message: "the sign-in session is not ready for a code yet"}
 	}
-	if err := d.deliverCode(context.Background(), pane, code); err != nil {
+	ctx, cancel := context.WithTimeout(context.Background(), d.deadline)
+	defer cancel()
+	if err := d.deliverCode(ctx, pane, code); err != nil {
+		if isUnanswered(err) {
+			// muster #828: it may have reached the sign-in session, or still may.
+			return fleet.CredentialLogin{}, err
+		}
 		return fleet.CredentialLogin{}, &fleet.Error{Kind: fleet.ErrorUnreachable, Machine: d.machine, Retryable: true,
 			Message: "the code could not be delivered to the sign-in session"}
 	}
@@ -584,7 +590,10 @@ func (d *Driver) startSignInSession(ctx context.Context, att *signInAttempt, env
 	argv := loginWrap(d.loginShell(), att.record, envPath, cwd, command)
 	args := append([]string{"new-session", "-d", "-x", "1000", "-s", att.name, "-c", cwd, "--"}, argv...)
 	args = append(args, ";", "set-option", "-t", att.name, "remain-on-exit", "on")
-	if _, err := d.newSession(ctx, att.name, args); err != nil {
+	// muster #828: the sign-in flow has no deadline of its own.
+	startCtx, cancelStart := context.WithTimeout(ctx, d.deadline)
+	defer cancelStart()
+	if _, err := d.newSession(startCtx, att.name, args); err != nil {
 		// The multiplexer may have made the session and still answered an
 		// error, and the sweep of leftover sessions runs once per process
 		// (muster #844). ctx may be what ended, so the kill gets its own.
@@ -831,7 +840,9 @@ func (d *Driver) runInContext(ctx context.Context, argv []string, env map[string
 	// Registered before the start: a call that answers an error can still have
 	// made the session (muster #844).
 	defer d.killSignInSession(context.Background(), name)
-	if _, err := d.newSession(ctx, name, args); err != nil {
+	startCtx, cancelStart := context.WithTimeout(ctx, d.deadline) // muster #828
+	defer cancelStart()
+	if _, err := d.newSession(startCtx, name, args); err != nil {
 		return nil, 0, err
 	}
 
@@ -1028,6 +1039,9 @@ func (d *Driver) killSignInSession(ctx context.Context, name string) {
 	if name == "" {
 		return
 	}
+	// muster #828: its callers have no deadline of their own.
+	ctx, cancel := context.WithTimeout(ctx, d.deadline)
+	defer cancel()
 	_, _ = d.run(ctx, d.bin, "kill-session", "-t", exactSession(name))
 }
 
@@ -1052,6 +1066,10 @@ func (d *Driver) sweepSignInSessions(ctx context.Context, m *signInManager) {
 		}
 	}
 }
+
+// deleteBufferTimeout bounds dropping the sign-in code's paste buffer after a
+// failed paste.
+const deleteBufferTimeout = 2 * time.Second
 
 // deliverCode writes the code to a 0600 file, pastes it unbracketed into the
 // pane through the multiplexer buffer, presses Enter, and drops the buffer and
@@ -1083,7 +1101,10 @@ func (d *Driver) deliverCode(ctx context.Context, pane string, code []byte) erro
 	if _, err := d.run(ctx, d.bin, "load-buffer", "-b", nonce, path, ";",
 		"paste-buffer", "-d", "-b", nonce, "-t", pane); err != nil {
 		// The paste may not have run; drop the buffer explicitly.
-		_, _ = d.run(ctx, d.bin, "delete-buffer", "-b", nonce)
+		// Its own time: ctx may be what ended, and the buffer holds the code.
+		dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deleteBufferTimeout)
+		defer cancel()
+		_, _ = d.run(dctx, d.bin, "delete-buffer", "-b", nonce)
 		return err
 	}
 	if _, err := d.run(ctx, d.bin, "send-keys", "-t", pane, "C-m"); err != nil {
