@@ -463,6 +463,14 @@ func grantForVerb(r *http.Request) Grant {
 		// is less than the turns the same grant reveals. Unlisted, either would read
 		// as a read.
 		return GrantSend
+	case r.Method == http.MethodPost && isSentOutcomePath(path):
+		// A peer saying how a message it held ended (muster #739): it is about a
+		// send, so it takes that grant. An unlisted route would read as a read.
+		return GrantSend
+	case r.Method == http.MethodGet && isSentPath(path):
+		// What a session sent carries its text (muster #739): the record grant,
+		// which recordGate checks, and never plain read.
+		return GrantRecord
 	case r.Method == http.MethodPost && strings.HasSuffix(path, "/respond"):
 		// Answering a prompt drives the session, same blast radius as
 		// delivering input, so it shares that grant rather than inventing a

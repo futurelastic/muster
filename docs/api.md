@@ -164,6 +164,7 @@ the same on every machine running one build.
 | `GET` | `…/{id}/turns` | What the session's agent wrote — assistant turns only | `send` | yes |
 | `GET` | `…/{id}/record` | One session's record: what the person and the agent wrote and did (text, reasoning, tool calls with results, sub-task entries, summaries, images by reference) | `record` ⚠️ | yes |
 | `GET` | `…/{id}/record/media/{ref}` | One image of that record, by the reference an `image` entry carries (the bytes, not JSON) | `record` ⚠️ | yes |
+| `GET` | `…/{id}/sent` | What one session sent to other sessions: target, text, how each send ended and which message answered it | `record` ⚠️ | yes |
 | `GET` | `…/{id}/composer` | The unsent text in the composer, with the digest `discard` accepts | `read` ⚠️ | yes |
 | `POST` | `…/{id}/input` | Deliver text to the composer | `send` | yes |
 | `POST` | `/v1/machines/{machine}/requests/{request}/input` | Answer a request a session sent, by its id | `send` (a session: only one it received) | yes |
@@ -1717,6 +1718,53 @@ expired, or no longer an image the reader admits. A reference handed to a differ
 session is one of these, so it never returns another session's image. A record that
 cannot be identified yet is the retryable `404` the record route has; an operator's
 switch is `501`; a runtime that carries no images is `501`.
+
+### `GET /v1/machines/{machine}/sessions/{id}/sent`
+
+What one session **sent** to other sessions, with how each send ended (muster #739;
+`docs/adr/739-what-a-session-sent-is-read-under-the-record-grant.md`;
+[spec](spec/api-http.md) §3.2 is the normative text). The runtime's own record holds
+only a tool call for a send, and the input audit keeps only a hash; this keeps the
+text and the ending, on the machine of the sending session.
+
+Query: `limit` (1–200, default 50), `startedAt`, `runtime`.
+
+```json
+{ "messages": [
+  { "id": "1a2b-7", "at": "2026-11-20T10:00:00Z",
+    "target": { "machine": "peer", "id": "reviewer", "name": "reviewer" },
+    "text": "is the branch ready?", "bytes": 20,
+    "outcome": "delivered", "receipt": "queued", "settledAt": "2026-11-20T10:00:01Z",
+    "request": "6f0c…",
+    "reply": { "state": "answered",
+               "answer": { "machine": "peer", "id": "9c4d-3", "session": "reviewer", "at": "2026-11-20T10:04:00Z" } } } ] }
+```
+
+| `outcome` | Meaning |
+|---|---|
+| `sending` | the send is under way |
+| `delivered` | the session has the text, or has it queued |
+| `held` | kept by the machine that owns the session; it changes when the hold ends |
+| `refused` | nothing was written, and the call or the release said no |
+| `undelivered` | a held message that expired, was cancelled or whose session ended |
+| `unconfirmed` | nothing says whether it was written, for example a peer that did not answer |
+
+`reply.state` is `waiting`, `answered` or `stopped` (the receiver stopped for good
+without replying; a late reply turns it into `answered`). A send that expects no
+answer has no `reply`. `reply.answer.id` is the answer's own `id` in the answering
+session's list on its machine. A reply lists as a send of its own, with
+`answersRequest`.
+
+The same link is on the record: a delivered entry carries `opensRequest` or
+`answersRequest` (`{machine, request}`), and `opensRequest.request` is the sender's
+`request`.
+
+**It takes the `record` grant**, not `read` or `send`, and the operator's
+`refuseRecordReads` switch refuses it (`501`, `record-off`); while it is on, no text
+is kept. Each read writes an `audit: content-read` line. Only sends made with the
+session's own credential appear. Kept: 200 per session, 2000 per machine, 30 days,
+16 KiB of text per message and 1 MiB of text in all (older texts go first:
+`textDropped`). `noUpdate` says why a message held on a peer will not change here.
 
 ### `GET /v1/machines/{machine}/sessions/{id}/composer`
 

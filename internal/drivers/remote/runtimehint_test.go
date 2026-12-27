@@ -92,6 +92,10 @@ var sessionOps = []struct {
 		_, err := d.Record(context.Background(), req, fleet.SessionRef{ID: "s1"}, fleet.RecordQuery{Since: "c1", Limit: 5})
 		return err
 	}},
+	{"Sent", func(d *Driver, req fleet.Request) error {
+		_, err := d.Sent(context.Background(), req, fleet.SessionRef{ID: "s1"}, 5)
+		return err
+	}},
 	{"RecordMedia", func(d *Driver, req fleet.Request) error {
 		_, err := d.RecordMedia(context.Background(), req, fleet.SessionRef{ID: "s1"}, "m1")
 		return err

@@ -158,11 +158,8 @@ func (svc *Service) relayedRequest(cfg Config, r *http.Request, from *fleet.Mess
 	if state == extensionAbsent {
 		return sendRequest{}
 	}
-	if r.Header.Get(onBehalfOfHeader) == "" || !svc.relayTrusted(r) || from == nil {
-		return sendRequest{}
-	}
-	origin := from.Machine
-	if _, isPeer := svc.peerDrivers()[origin]; !isPeer || origin == svc.Self() {
+	origin, ok := svc.relayOrigin(r, from)
+	if !ok {
 		return sendRequest{}
 	}
 	p, named := principalOf(r)
@@ -187,6 +184,37 @@ func (svc *Service) relayedRequest(cfg Config, r *http.Request, from *fleet.Mess
 	}
 	return sendRequest{number: number, target: target, watched: stopKey{origin, request},
 		reply: &fleet.ReplyReceipt{Request: request, Number: number}}
+}
+
+// relayOrigin is the configured peer a relayed call entered the fleet on: from
+// a trusted relay whose stamped machine is a peer of this one. That is the one
+// place anything this machine sends back about the call would go.
+func (svc *Service) relayOrigin(r *http.Request, from *fleet.MessageFrom) (fleet.MachineId, bool) {
+	if r.Header.Get(onBehalfOfHeader) == "" || !svc.relayTrusted(r) || from == nil {
+		return "", false
+	}
+	if _, isPeer := svc.peerDrivers()[from.Machine]; !isPeer || from.Machine == svc.Self() {
+		return "", false
+	}
+	return from.Machine, true
+}
+
+// relayedMessage reads the id a peer gave the session's message this call
+// relays (muster #739). It is honoured only where the peer relaying is the one
+// the call entered on.
+func (svc *Service) relayedMessage(r *http.Request, from *fleet.MessageFrom) (origin fleet.MachineId, message string, ok bool) {
+	origin, ok = svc.relayOrigin(r, from)
+	if !ok {
+		return "", "", false
+	}
+	if p, named := principalOf(r); named && p.Name != string(origin) {
+		return "", "", false
+	}
+	message, state := relayExtension(r, peerkey.DeliveryIDHeader)
+	if state != extensionHonoured || !plainValue(message, maxActingPartBytes) {
+		return "", "", false
+	}
+	return origin, message, true
 }
 
 // peerMayReply reports whether this machine would accept a send from the peer,

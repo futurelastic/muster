@@ -495,6 +495,9 @@ var receiptFieldNames = map[string]bool{
 	"holdId":     true,
 	"limited":    true,
 	"reply":      true,
+	// Between two machines only (muster #739): the owner's note to the
+	// sending machine, taken off before a caller is answered.
+	"message": true,
 }
 
 // TestWireReceiptFields holds receiptFieldNames to the fields a DeliveryReceipt

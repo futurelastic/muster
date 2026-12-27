@@ -156,6 +156,11 @@ func (s *Service) noticeStop(ctx context.Context, request, reason string, from f
 	if rec.closed() || slices.Contains(rec.Notified, reason) {
 		return nil
 	}
+	// muster #739: the sender's list says so whether or not the notice can be
+	// written into it just now.
+	if stopReasonFinal(reason) {
+		s.sent.stopped(request, reason)
+	}
 	// One at a time for a request: a relay repeated while the first is still being
 	// written must not be answered as if that one had arrived.
 	ss := s.stops

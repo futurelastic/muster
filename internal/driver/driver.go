@@ -300,6 +300,11 @@ type SendOptions struct {
 	// a driver recognises a repeat by.
 	DeliveryID string
 
+	// MessageID (muster #739) is set for a session's own send: the id of the
+	// sender's entry for it. Only a driver that forwards the call reads it, and
+	// sends it so the owning machine can report how a held message ended.
+	MessageID string
+
 	// Sender (muster #738) is what the service verified about the caller. Only a
 	// driver that forwards the call reads it: it travels in the Fleet-Sender
 	// header, and the owning machine judges it.

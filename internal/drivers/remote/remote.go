@@ -2573,6 +2573,14 @@ func (d *Driver) Send(ctx context.Context, req fleet.Request, ref fleet.SessionR
 		}
 		headers[peerkey.ReplyRequestHeader] = peerkey.EncodeExtension([]byte(opts.ReplyRequest))
 	}
+	// muster #739: the id of the sender's entry, so the owner can say how a
+	// message it held ended. A peer built before it ignores the header here.
+	if opts.MessageID != "" {
+		if headers == nil {
+			headers = map[string]string{}
+		}
+		headers[peerkey.DeliveryIDHeader] = peerkey.EncodeExtension([]byte(opts.MessageID))
+	}
 	// muster #738: who sent it, as this machine verified it, so the owner's
 	// record can say so. The owner judges each claim again.
 	if opts.Sender != nil {

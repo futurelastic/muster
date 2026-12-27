@@ -161,6 +161,10 @@ type holdStore struct {
 	// from, and renames records the finished ones: see beginRename.
 	renaming map[string]int
 	renames  []holdRename
+	// onEnd is told of every record that leaves this queue, under the store's
+	// lock (muster #739). It must not call into a hold store. Nil until the
+	// service wires it.
+	onEnd func(holdRecord, departure)
 }
 
 // holdRename is one finished rename, kept for renameMemory.
@@ -429,6 +433,11 @@ func (hs *holdStore) dropLocked(r holdRecord, d departure) {
 		w := holdWire(d.machine, r, 0)
 		w.State, w.Outcome, w.Reason = d.state, d.outcome, d.reason
 		hs.noteEndedLocked(endedHold{Principal: r.Principal, EndedAt: hs.now(), Hold: w})
+	}
+	// Before the queue is written (muster #739): a process that stops in between
+	// comes back to the record and ends it again, which changes nothing there.
+	if hs.onEnd != nil {
+		hs.onEnd(r, d)
 	}
 	hs.saveLocked()
 	// After the queue is written. The two are separate documents, and a process
@@ -898,6 +907,8 @@ func (s *Service) finishHold(h holdRecord, state string, outcome fleet.Outcome, 
 		s.clearDoneOnAcceptedInput(s.self, h.Runtime, h.Session, nil)
 		// muster #638: a held reply has now reached the sending session.
 		if h.ReplyTo != "" {
+			// muster #739: the sender's list names the reply.
+			s.sent.answered(h.ReplyTo, s.answerOf(h.Audit))
 			s.requests.answeredOutbound(h.ReplyTo)
 		}
 	}

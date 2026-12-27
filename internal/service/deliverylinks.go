@@ -103,6 +103,26 @@ func (a *inputAuditStore) senderOf(delivery string) *fleet.RecordSender {
 	return &s
 }
 
+// requestsOf names the request the text of a delivery opened and the one it
+// replies to (muster #739), nil where there is none.
+func (a *inputAuditStore) requestsOf(delivery string) (opens, answers *fleet.RequestRef) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	r, ok := a.byID[delivery]
+	if !ok {
+		return nil, nil
+	}
+	if r.Opens != nil {
+		ref := *r.Opens
+		opens = &ref
+	}
+	if r.Answers != nil {
+		ref := *r.Answers
+		answers = &ref
+	}
+	return opens, answers
+}
+
 // adoptLinkLocked folds a link into memory and reports whether it was kept.
 func (a *inputAuditStore) adoptLinkLocked(l driver.DeliveryLink) bool {
 	if l.ID == "" {
