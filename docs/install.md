@@ -1596,10 +1596,11 @@ authority than starting a session).
   you want clients to rely on the same everywhere. A relaunch is judged the same way against the file as
   it then stands: remove a server and a parked session that names it is listed with the reason until it
   is put back.
-- **Which sessions get it.** `appliesTo` has the shape of a
+- **Which sessions get it.** `appliesTo` has the three selectors of a
   [`sessionEnv`](session-identity.md) entry's (`runtimes`, `agents`, `markers`: a
   session matches when its runtime is listed and it names one of the agents or
-  markers; an axis left out means any) and one axis of its own, `permissionModes`.
+  markers; an axis left out means any; `exceptUnder`, which only `sessionEnv` takes,
+  is refused here) and one axis of its own, `permissionModes`.
   **A `bypass` session is excluded unless `permissionModes` names `"bypass"`**: left
   out, it means `["default"]`. Naming an agent or a marker that happens to run in
   `bypass` is not naming `bypass`. A remote server acts outside any sandbox by
@@ -1837,7 +1838,8 @@ that. So the operator chooses, in the file `FLEET_CONFIG` names:
 
 - **An entry names the provider (`openai`), the credential (`"subscription"` or
   `"api-key"`) and an optional `appliesTo`** with `runtimes`, `agents` and `markers`,
-  the same shape and the same matching as a `sessionEnv` entry's. **The first entry
+  the same shape and the same matching as those three of a `sessionEnv` entry's
+  (`exceptUnder` is `sessionEnv`'s alone and is refused here). **The first entry
   whose scope matches a session decides**, in file order. An entry written after one
   that already matches everything it could is refused at start, naming it: it would do
   nothing. A misspelt runtime id is refused the same way.
@@ -1911,7 +1913,8 @@ default `packageCache` for a confined one.
 ```
 
 - **`appliesTo` is optional**, with `runtimes`, `agents` and `markers`: the same shape and the same
-  matching as a `sessionEnv` entry's, and `agents` also matches an `agentSpec`'s name. **For each key,
+  matching as those three of a `sessionEnv` entry's (`exceptUnder` is `sessionEnv`'s alone and is
+  refused here), and `agents` also matches an `agentSpec`'s name. **For each key,
   the first rule that sets it and whose scope matches a create decides**, in file order. The keys are
   decided on their own: the `access` rule that matched says nothing about the sandbox, so a later rule
   that sets one still reaches the same create. A rule written after one that already decides every create

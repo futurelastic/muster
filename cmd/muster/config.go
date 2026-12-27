@@ -155,6 +155,9 @@ type fileConfig struct {
 			Runtimes []string `json:"runtimes,omitempty"`
 			Agents   []string `json:"agents,omitempty"`
 			Markers  []string `json:"markers,omitempty"`
+			// ExceptUnder leaves out sessions by working folder (#885). Only
+			// here: the other appliesTo objects refuse the key.
+			ExceptUnder []string `json:"exceptUnder,omitempty"`
 		} `json:"appliesTo,omitempty"`
 	} `json:"sessionEnv,omitempty"`
 
@@ -844,9 +847,10 @@ func (c *fileConfig) sessionEnv() []sessionenv.Entry {
 		entry := sessionenv.Entry{Name: e.Name, FromFile: e.FromFile, FromSession: e.FromSession, Required: e.Required}
 		if e.AppliesTo != nil {
 			entry.AppliesTo = sessionenv.Scope{
-				Runtimes: e.AppliesTo.Runtimes,
-				Agents:   e.AppliesTo.Agents,
-				Markers:  e.AppliesTo.Markers,
+				Runtimes:    e.AppliesTo.Runtimes,
+				Agents:      e.AppliesTo.Agents,
+				Markers:     e.AppliesTo.Markers,
+				ExceptUnder: e.AppliesTo.ExceptUnder,
 			}
 		}
 		out = append(out, entry)
