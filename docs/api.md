@@ -2581,8 +2581,9 @@ changes whenever the prompt changes. Send it always. If it no longer matches,
 the driver refuses rather than applying your answer by index to a question that
 has changed underneath you — which is the entire reason it exists. A `codex`
 approval refuses a `choice` without one, because every such prompt has the same
-options. Read the options each time: on a call that cannot be shown in full the
-only one is `Refuse`, so `choice` 1 is not always an allow.
+options. There `choice` 1 is always `Refuse` and 2 is `Allow`. On a call that
+cannot be shown in full `Refuse` is the only one, and a `choice` of 2 is refused
+with nothing sent. Other runtimes have an order of their own: read the options.
 
 On a numbered menu the choice is delivered as its digit. On a menu whose options
 carry no numbers (the runtime paints the folder-trust question that way), a digit

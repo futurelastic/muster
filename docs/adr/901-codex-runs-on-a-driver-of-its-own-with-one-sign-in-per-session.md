@@ -658,7 +658,7 @@ adds. Rejected: **reading the answer to a steer as the receipt** (measured wrong
 
 `kind` is `tool-permission`. `nonce` is a digest of the process run, the request's record in the
 journal, the request id, the options and the whole text: the server counts its ids from 0 in each process,
-and the files of a change can become known after its request. **A choice needs the nonce**, because the
+and the files of a change can become known, or change, after its request. **A choice needs the nonce**, because the
 options are the same on every request and the same choice sent twice would allow one that nobody
 read. `cancel` allows nothing and needs none. It sends `cancel`, which also ends the turn; of a tool-server
 call it drops only the call (in the source).
@@ -678,9 +678,23 @@ changes how the rest reads, is shown as its number.
 **What is not shown in full cannot be allowed** (ruled on #904). Of a text of more than 32,000 characters the
 middle is left out, and of a change of more than 200 files the rest. Then only refuse and `cancel` are
 offered, and the question says why. So it is where Codex does not say which files it would change, what it
-would change in one, in which folder a command would run, or with what a tool would be called. When the
+would change in one, in which folder a command would run, of which tool server a tool is, or with what it would
+be called. What is left out is not the same as what is empty: an added file with an empty `diff` is an empty file,
+and one with no `diff` can only be refused. When the
 missing files become known, the question is another one, with another nonce, and allow is offered. A reason
 that is cut does not count: it is not what is allowed.
+
+**Refuse is always choice 1, and allow, when it is offered, choice 2** (ruled on #937). The number of an option
+does not depend on the text, so a client that sends one without reading the options never allows by it what
+it was not shown. Rejected: allow first, as #904 built it, where 1 was allow on a full text and refuse on a
+partial one.
+
+**A changed patch changes the question** (#937). The notice `item/fileChange/patchUpdated` names the thread, the
+turn, the item and all its changes, and counts as the item does: the text is written again, with another nonce
+and a state event. Changes that cannot be read leave only refuse, and so does a notice that does not say which
+change it is of, for every open one. Release 0.180.0 sends it only while the model still writes the patch,
+before the item, and only with a feature that is off (in the source). It can then hold a part of the patch, so
+one for a change that has no item and no open request is passed over, and the item brings the whole.
 
 **An interrupt** ends the session's own turn and what it asked. A sub-agent's request stays, the interrupt's
 note says so, and it can still be answered.
@@ -952,8 +966,10 @@ file edits, which the server makes itself, and it does nothing on macOS.
 - **An interrupt ends the commands of the session's own thread.** What it does to a sub-agent that works, and to
   that one's commands, is not known (#907).
 - **A request that was open when a part of the journal was dropped is not shown again.** The server does
-  not repeat it. The session reads `working`, the state says that a request may have been lost, and an
-  interrupt ends the turn.
+  not repeat it, and the state says that a request may have been lost. While a turn of the session runs it reads
+  `working`, and an interrupt ends the turn. With none it reads `idle`, and the request can be a sub-agent's.
+  The state says so until a turn starts or an interrupt is answered (ruled on #937), also after a restart of the
+  service. Neither is known to end a sub-agent's request (#907).
 - **A lost message is written again on the word of the journal**: its steer was answered, its turn ended, and its
   id did not come. If the server ever wrote that id after the turn's end, the message would arrive twice.
 - **What the real server does with `shell_environment_policy` was not run** (#907). If it ignores it, tools

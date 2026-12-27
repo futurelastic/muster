@@ -138,6 +138,9 @@ const (
 	// lateItemFile: while it is there, the item of a file change is held back and its
 	// request is not.
 	lateItemFile = "late-item"
+	// patchFile holds the changes of a notice that the open file change is another one now.
+	// Release 0.180.0 sends it only before the item (source), so this order is made up.
+	patchFile = "patch"
 	// busyFile: while it is there, the running turn takes no message, as in a compaction.
 	busyFile = "busy"
 )
@@ -580,6 +583,21 @@ func (s *standInThreads) edit(turn, name string) string {
 	} else {
 		say("item/started", "inProgress")
 	}
+	asked := make(chan bool)
+	defer close(asked)
+	go func() {
+		for {
+			select {
+			case <-asked:
+				return
+			case <-time.After(time.Millisecond):
+			}
+			if changes, err := os.ReadFile(patchFile); err == nil {
+				_ = os.Remove(patchFile)
+				s.out(`{"method":"item/fileChange/patchUpdated","params":{"threadId":%q,"turnId":%q,"itemId":"patch_1","changes":%s},"emittedAtMs":1}`, s.id, turn, changes)
+			}
+		}
+	}()
 	word := decided(s.ask(s.id, turn, `"method":"item/fileChange/requestApproval","params":{"threadId":%q,"turnId":%q,"itemId":"patch_1","startedAtMs":1,"reason":null,"grantRoot":null}`, s.id, turn))
 	if word == "accept" {
 		appendTo(name, "a new line")

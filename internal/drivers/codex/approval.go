@@ -104,7 +104,8 @@ type changedFile struct {
 		Type string `json:"type"`
 		Move string `json:"move_path"`
 	} `json:"kind"`
-	Diff string `json:"diff"`
+	// Diff is nil when the server left it out, which is not an empty one.
+	Diff *string `json:"diff"`
 }
 
 // newAsk reads a request of the server. It is shown only when all it asks for can be said
@@ -164,7 +165,11 @@ func newAsk(m taken, at time.Time) *ask {
 	case askTool:
 		// A tool server's own request for data is not this, whatever it is marked as.
 		if a.Shown = p.Mode == "form" && p.Meta.Kind == "mcp_tool_call" && !p.Meta.Grant && p.Meta.Tool != "" && len(p.Schema.Properties) == 0; a.Shown {
-			a.Rows = []string{"call the tool " + visible(p.Meta.Tool) + " of the tool server " + visible(p.Server)}
+			server := "the tool server " + visible(p.Server)
+			if p.Server == "" {
+				server, a.Partial = "a tool server that Codex did not name", "Codex did not say of which tool server the tool is"
+			}
+			a.Rows = []string{"call the tool " + visible(p.Meta.Tool) + " of " + server}
 			if p.Meta.Params == nil {
 				a.Rows[0] += ", and Codex did not say with what"
 				a.Partial = "Codex did not say with what it would be called"
@@ -203,7 +208,7 @@ func (a *ask) describe(p *patch) {
 	files, all := p.files[:min(len(p.files), askFilesMax)], 0
 	for _, f := range files {
 		a.Rows = append(a.Rows, indent+f.says())
-		all += utf8.RuneCountInString(f.Diff)
+		all += utf8.RuneCountInString(f.text())
 	}
 	if more := len(p.files) - len(files); more > 0 {
 		a.Rows = append(a.Rows, fmt.Sprintf("(%d more files are not shown)", more))
@@ -214,9 +219,9 @@ func (a *ask) describe(p *patch) {
 		each /= len(files)
 	}
 	for _, f := range files {
-		if f.Diff != "" {
+		if text := f.text(); text != "" {
 			a.Rows = append(a.Rows, f.says()+":")
-			if !a.show(f.Diff, each) {
+			if !a.show(text, each) {
 				a.Partial = "the change is not shown in full"
 			}
 		}
@@ -228,24 +233,35 @@ func (a *ask) describe(p *patch) {
 	a.reason(a.Reason)
 }
 
-// saysAll reports whether a change says all it does. One with no text does for an empty
-// file, or one that is only moved.
+func (f changedFile) text() string {
+	if f.Diff == nil {
+		return ""
+	}
+	return *f.Diff
+}
+
+// saysAll reports whether a change says all it does. One with an empty text does for an
+// empty file, or one that is only moved; one whose text was left out never does.
 func (f changedFile) saysAll() bool {
+	if f.Path == "" || f.Diff == nil {
+		return false
+	}
 	switch f.Kind.Type {
 	case "add", "delete":
-		return f.Path != ""
+		return true
 	case "update":
-		return f.Path != "" && (f.Diff != "" || f.Kind.Move != "")
+		return *f.Diff != "" || f.Kind.Move != ""
 	}
 	return false
 }
 
-// options are the answers to a request, in the order a choice counts them.
+// options are the answers to a request, in the order a choice counts them. The number of
+// an option does not depend on the text: 1 never allows.
 func (a *ask) options() []string {
 	if a.Partial != "" {
 		return []string{optionRefuse}
 	}
-	return []string{optionAllow, optionRefuse}
+	return []string{optionRefuse, optionAllow}
 }
 
 func (f changedFile) says() string {
@@ -353,6 +369,46 @@ func (v *view) announced(p *patch, over bool) {
 		if a.Thread == p.thread && a.Item == p.item {
 			a.describe(p)
 		}
+	}
+}
+
+// readPatchUpdate reads item/fileChange/patchUpdated. What of it cannot be read is left out,
+// and so is every file when one is not read.
+func readPatchUpdate(params json.RawMessage) *patch {
+	var p struct {
+		ThreadID string          `json:"threadId"`
+		TurnID   string          `json:"turnId"`
+		ItemID   string          `json:"itemId"`
+		Changes  json.RawMessage `json:"changes"`
+	}
+	_ = json.Unmarshal(params, &p)
+	return newPatch(p.ThreadID, p.TurnID, p.ItemID, p.Changes)
+}
+
+func newPatch(thread, turn, item string, changes json.RawMessage) *patch {
+	p := &patch{thread: thread, turn: turn, item: item}
+	if json.Unmarshal(changes, &p.files) != nil {
+		p.files = nil // what was read of it is not all of it
+	}
+	return p
+}
+
+// rewritten takes a notice that a file change is another one now. The pinned server sends it
+// only while the model still writes the patch, so before the item: it can then be a part of
+// the patch, and the item brings all of it. It counts for a change whose item came, or that
+// a person is asked about.
+func (v *view) rewritten(p *patch) {
+	if p.thread == "" || p.turn == "" || p.item == "" {
+		// It can be about any of them, so none is known any more.
+		v.patches = nil
+		for _, a := range v.Asks {
+			a.describe(nil)
+		}
+		return
+	}
+	asked := func(a *ask) bool { return a.Shown && a.Thread == p.thread && a.Item == p.item }
+	if v.patchOf(p.thread, p.item) != nil || slices.ContainsFunc(v.Asks, asked) {
+		v.announced(p, false)
 	}
 }
 
