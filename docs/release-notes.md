@@ -7,6 +7,11 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **A record page reads its sub-task files through an index** (muster #898, ADR 898). A newest or `before=` page
+  of a session with many delegated sub-tasks no longer rescans each of their files. On a record whose times go back,
+  or that holds a row twice, such a page could differ from a full read; it now matches it. The record indexes on
+  disk are rebuilt once. **What to do:** nothing.
+
 - **A `close` on the terminal runtime can no longer end another session** (muster #856, #863). The kill named the
   session by its name, so a session that ended just before it could take a sibling with it (`probe` gone, `probe-2`
   killed), or a new session that had taken the same name. It now names the session it checked. A close that loses that
