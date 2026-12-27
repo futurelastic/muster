@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -301,7 +302,14 @@ func TestAWithdrawnEnvironmentIsReportedOnTheSession(t *testing.T) {
 		t.Error("an environment the session never had is reported as known")
 	}
 	// The record's own wait ends later and knows less: run it to its end.
-	r.d.captureEnvironment(s.ID, filepath.Join(t.TempDir(), "never-written"))
+	never := filepath.Join(t.TempDir(), "never-written")
+	r.d.mu.Lock()
+	if r.d.envRuns == nil {
+		r.d.envRuns = map[string]string{}
+	}
+	r.d.envRuns[never] = s.ID
+	r.d.mu.Unlock()
+	r.d.captureEnvironment(never)
 	if got := read().Reason; !strings.Contains(got, "withdrawn") {
 		t.Errorf("reason = %q, want the withdrawal kept", got)
 	}
@@ -318,7 +326,7 @@ func TestAWithdrawalDoesNotNameTheStagedFile(t *testing.T) {
 	if err := os.WriteFile(staged, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	d.beginEnvironment("s", staged)
+	d.beginEnvironment("s", staged, "")
 	d.withdrawStagedEnv(staged)
 	env, err := d.Environment(context.Background(), testCaller, fleet.SessionRef{ID: "s"})
 	if err != nil {
@@ -372,7 +380,7 @@ func TestOnlyAnUnreadEnvironmentOfTheCurrentRunIsReportedWithdrawn(t *testing.T)
 
 	// The session read it: there is nothing to withdraw and nothing to say.
 	read := staged()
-	d.beginEnvironment("read", read)
+	d.beginEnvironment("read", read, "")
 	if err := os.Remove(read); err != nil {
 		t.Fatal(err)
 	}
@@ -383,8 +391,8 @@ func TestOnlyAnUnreadEnvironmentOfTheCurrentRunIsReportedWithdrawn(t *testing.T)
 
 	// An earlier run's late withdrawal says nothing of the run that took its name.
 	first, second := staged(), staged()
-	d.beginEnvironment("name", first)
-	d.beginEnvironment("name", second)
+	d.beginEnvironment("name", first, "")
+	d.beginEnvironment("name", second, "")
 	d.withdrawStagedEnv(first)
 	if got := reason("name"); got != "" {
 		t.Errorf("the later session is reported %q", got)
@@ -394,14 +402,14 @@ func TestOnlyAnUnreadEnvironmentOfTheCurrentRunIsReportedWithdrawn(t *testing.T)
 		t.Errorf("reason = %q, want the withdrawal", got)
 	}
 	// And a new run of the name starts with nothing remembered of it.
-	d.beginEnvironment("name", "")
+	d.beginEnvironment("name", "", "")
 	if got := reason("name"); got != "" {
 		t.Errorf("a new session of the name is reported %q", got)
 	}
 
 	// A session renamed inside the window is reported under the name it has.
 	third := staged()
-	d.beginEnvironment("old", third)
+	d.beginEnvironment("old", third, "")
 	d.rekeySessionState("old", "old")
 	d.rekeySessionState("old", "new")
 	d.withdrawStagedEnv(third)
@@ -580,4 +588,126 @@ func contains(hay []string, needle string) bool {
 
 func fleetEnv(session, service []string) fleet.SessionEnvironment {
 	return fleet.SessionEnvironment{Known: true, Names: session, ServiceNames: service}
+}
+
+// recordPathOf is where the session started by args was told to write its record.
+func recordPathOf(t *testing.T, args []string) string {
+	t.Helper()
+	for i := 1; i+1 < len(args); i++ {
+		if args[i] == "muster" && args[i-1] == envRecordScript {
+			return args[i+1]
+		}
+	}
+	t.Fatalf("no record path in the start command %q", args)
+	return ""
+}
+
+// writeEnvRecord is the session's shell, arriving: PATH, then the names.
+func writeEnvRecord(t *testing.T, path, name string) {
+	t.Helper()
+	// Whole or not at all, as the capture may read at any moment.
+	if err := os.WriteFile(path+".part", []byte("/usr/bin\n"+name+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(path+".part", path); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// awaitNames waits until the capture of the record at path has ended, and
+// answers the names the session called id then reads.
+func awaitNames(t *testing.T, d *Driver, path, id string) []string {
+	t.Helper()
+	// The capture removes its record as its last act.
+	waitFor(t, "the capture to end", func() bool {
+		_, err := os.Stat(path)
+		return os.IsNotExist(err)
+	})
+	env, err := d.Environment(context.Background(), testCaller, fleet.SessionRef{ID: id})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !env.Known {
+		return nil
+	}
+	return env.Names
+}
+
+// renameObserved renames a session through the driver, which has to have seen it
+// first.
+func renameObserved(t *testing.T, r *retryEnv, ref fleet.SessionRef, to string) {
+	t.Helper()
+	if _, err := r.d.List(context.Background(), testCaller, listAll()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.d.Rename(context.Background(), testCaller, ref, to); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// muster #849: a record read after a rename belongs to the session under the
+// name it has now, not to the name it was started with.
+func TestALateEnvironmentRecordFollowsARename(t *testing.T) {
+	r := newRetryEnv(t)
+	first, err := r.create("k1", plainSpec(r, "gamma"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	renameObserved(t, r, first.SessionRef, "delta")
+	// A new session takes the old name while the first has not been read yet.
+	if _, err := r.create("k2", plainSpec(r, "gamma")); err != nil {
+		t.Fatal(err)
+	}
+	oldRecord, newRecord := recordPathOf(t, r.startArgs(0)), recordPathOf(t, r.startArgs(1))
+
+	writeEnvRecord(t, oldRecord, "FIRST_SESSION")
+	if got := awaitNames(t, r.d, oldRecord, "delta"); !slices.Equal(got, []string{"FIRST_SESSION"}) {
+		t.Errorf("the renamed session reads %q, want its own record", got)
+	}
+	if got := awaitNames(t, r.d, oldRecord, "gamma"); got != nil {
+		t.Errorf("the new session of the old name reads %q, the first session's", got)
+	}
+	writeEnvRecord(t, newRecord, "SECOND_SESSION")
+	if got := awaitNames(t, r.d, newRecord, "gamma"); !slices.Equal(got, []string{"SECOND_SESSION"}) {
+		t.Errorf("the new session reads %q, want its own record", got)
+	}
+}
+
+// muster #849: the capture an adopting create starts follows a rename too.
+func TestAnAdoptedSessionsLateRecordFollowsARename(t *testing.T) {
+	r := newRetryEnv(t)
+	r.plans = []startPlan{startLostKilled}
+	_, err := r.create("k", plainSpec(r, "gamma"))
+	unknownOutcome(t, err)
+	s, err := r.create("k", plainSpec(r, "gamma"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	renameObserved(t, r, s.SessionRef, "delta")
+	record := recordPathOf(t, r.startArgs(0))
+	writeEnvRecord(t, record, "ADOPTED_SESSION")
+	if got := awaitNames(t, r.d, record, "delta"); !slices.Equal(got, []string{"ADOPTED_SESSION"}) {
+		t.Errorf("the renamed session reads %q, want its own record", got)
+	}
+	if got := awaitNames(t, r.d, record, "gamma"); got != nil {
+		t.Errorf("the old name reads %q", got)
+	}
+}
+
+// muster #849: when a later session took the name without a rename, the earlier
+// one's late record is dropped, not said of the later one.
+func TestALateRecordOfAnEndedSessionIsDropped(t *testing.T) {
+	r := newRetryEnv(t)
+	if _, err := r.create("k1", plainSpec(r, "gamma")); err != nil {
+		t.Fatal(err)
+	}
+	r.remove("gamma")
+	if _, err := r.create("k2", plainSpec(r, "gamma")); err != nil {
+		t.Fatal(err)
+	}
+	record := recordPathOf(t, r.startArgs(0))
+	writeEnvRecord(t, record, "ENDED_SESSION")
+	if got := awaitNames(t, r.d, record, "gamma"); got != nil {
+		t.Errorf("the later session reads %q, the ended one's", got)
+	}
 }

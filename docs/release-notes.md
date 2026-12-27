@@ -7,6 +7,11 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **A session renamed right after its create keeps its environment record** (muster #849, terminal runtime). A
+  record read after the rename was stored under the old name, so the renamed session had none and a new session of
+  the old name could be shown it. It now follows the session, and is dropped when a later session took the name.
+  **What to do:** nothing.
+
 - **A `bypass` or `auto` `opencode` session reads an env file without asking** (muster #882). The runtime asks
   before it reads a file named `*.env` or `*.env.*`, and such a session stopped at that question with nobody to
   answer it. Its configuration now allows both. A `deny` the project or an agent writes still wins. **What to do:**

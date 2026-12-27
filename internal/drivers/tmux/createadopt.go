@@ -406,10 +406,10 @@ func (d *Driver) adoptStarted(ctx context.Context, req fleet.Request, key string
 		if !hit.latest || renamed {
 			d.closeStaleLane(ctx, a.Name, name)
 		}
-		d.beginEnvironment(name, a.EnvPath)
+		d.beginEnvironment(name, a.EnvPath, a.RecordPath)
 		d.adoptStagedFiles(rec, a)
 		if a.RecordPath != "" {
-			go d.captureEnvironment(name, a.RecordPath)
+			go d.captureEnvironment(a.RecordPath)
 		}
 		d.forgetServerContext()
 		d.noteStartFacts(name, cwd, a, rec.PromptCarried, fleet.OutcomeRefused, renamed,
