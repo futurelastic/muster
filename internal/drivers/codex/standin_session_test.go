@@ -40,6 +40,14 @@ type standInThreads struct {
 	asked    int // the server counts its requests from 0, in each process
 	answers  map[string]*standInAsk
 
+	// What a turn named last, what the thread was started with, and what a stand-in with a
+	// model has counted.
+	picked, effort, developer string
+	totals                    map[string]tokens
+	spawned                   int
+	// signOut forgets who is signed in.
+	signOut func()
+
 	config struct {
 		Hooks map[string][]struct {
 			Matcher string `json:"matcher"`
@@ -196,6 +204,9 @@ type standInTurn struct {
 	late    []func()         // the answers that are held back
 	command string           // the item of the command it runs
 	end     chan string      // how it is told to end
+	over    chan struct{}    // closed once it has ended
+	// compacting turns put the conversation together and take no message.
+	compacting bool
 }
 
 // standInAsk is a request to the service that is open. Its answer is the raw line, or ""
@@ -222,6 +233,18 @@ func appendTo(name, line string) {
 		fmt.Fprintln(f, strings.ReplaceAll(line, "\n", "\\n"))
 		f.Close()
 	}
+}
+
+// newTurn is the next turn of this process, which is now the running one. The caller has
+// the lock.
+func (s *standInThreads) newTurn() *standInTurn {
+	s.turns++
+	s.turn = &standInTurn{id: fmt.Sprintf("01a2b1e1-0000-7000-%04x-%012d", os.Getpid()&0xffff, s.turns), end: make(chan string, 1), over: make(chan struct{})}
+	return s.turn
+}
+
+func (s *standInThreads) began(turn string) {
+	s.out(`{"method":"turn/started","params":{"threadId":%q,"turn":{"id":%q,"items":[],"status":"inProgress"}},"emittedAtMs":1}`, s.id, turn)
 }
 
 func (s *standInThreads) refuse(id json.RawMessage, message, data string) {
@@ -269,27 +292,48 @@ func (s *standInThreads) take(method string, id, params json.RawMessage) {
 		say()
 	}
 	busy := func() bool {
-		if t == nil || !thereIs(busyFile) {
+		if t == nil || !thereIs(busyFile) && !t.compacting {
 			return false
 		}
-		s.refuse(id, "cannot steer a compact turn", `{"message":"cannot steer a compact turn","codexErrorInfo":{"activeTurnNotSteerable":{"turnKind":"compact"}},"additionalDetails":null}`)
+		s.refuse(id, "cannot steer a compact turn", `{"message":"cannot steer a compact turn","codexErrorInfo":{"activeTurnNotSteerable":{"turnKind":"compact"}},"additionalDetails":null,"misalignment":null}`)
 		return true
 	}
 	switch method {
+	case "thread/compact/start":
+		if t != nil {
+			s.refuse(id, "a turn runs", "")
+			return
+		}
+		t = s.newTurn()
+		t.compacting = true
+		s.out(`{"id":%s,"result":{}}`, id)
+		s.began(t.id)
+		if m := s.model(); m != nil {
+			go m.compact(t)
+		} else {
+			s.finish(t, "completed", "null")
+		}
 	case "turn/start":
+		if t != nil && t.compacting { // other words than a steer's, and no data
+			words := "failed to submit turn input: ActiveTurnNotSteerable { turn_kind: Compact }"
+			if s.sc.Breaks == breaksBusyWords {
+				words = "the running turn cannot take input"
+			}
+			s.out(`{"error":{"code":-32603,"message":%q},"id":%s}`, words, id)
+			return
+		}
 		if busy() {
 			return
 		}
+		s.picked, s.effort = cmp.Or(p.Model, s.picked), cmp.Or(p.Effort, s.effort)
 		if t != nil { // it joins the running turn; no second one starts (measured)
 			t.waiting = append(t.waiting, message)
 			answer(s.turnText(t.id, "inProgress", "null"))
 			return
 		}
-		s.turns++
-		t = &standInTurn{id: fmt.Sprintf("01a2b1e1-0000-7000-%04x-%012d", os.Getpid()&0xffff, s.turns), end: make(chan string, 1)}
-		s.turn = t
+		t = s.newTurn()
 		answer(s.turnText(t.id, "inProgress", "null"))
-		s.out(`{"method":"turn/started","params":{"threadId":%q,"turn":{"id":%q,"items":[],"status":"inProgress"}},"emittedAtMs":1}`, s.id, t.id)
+		s.began(t.id)
 		if p.Model != "" || p.Effort != "" {
 			s.out(`{"method":"thread/settings/updated","params":{"threadId":%q,"threadSettings":{"cwd":%q,"model":%q,"effort":%q}},"emittedAtMs":1}`, s.id, s.cwd, p.Model, p.Effort)
 		}
@@ -317,7 +361,7 @@ func (s *standInThreads) take(method string, id, params json.RawMessage) {
 		}
 	case "thread/read":
 		status := `{"type":"idle"}`
-		if t != nil {
+		if t != nil && s.sc.Breaks != breaksIdle {
 			status = `{"type":"active","activeFlags":[]}`
 		}
 		s.out(`{"id":%s,"result":{"thread":{"id":%q,"path":%q,"status":%s,"turns":[]}}}`, id, s.id, s.rollout, status)
@@ -341,7 +385,7 @@ func (s *standInThreads) take(method string, id, params json.RawMessage) {
 	case "thread/backgroundTerminals/terminate", "thread/backgroundTerminals/clean":
 		ended := false
 		for _, c := range s.commands {
-			if c.process == p.ProcessID || strings.HasSuffix(method, "clean") {
+			if (c.process == p.ProcessID || strings.HasSuffix(method, "clean")) && s.sc.Breaks != breaksKeeps {
 				_ = syscall.Kill(-c.cmd.Process.Pid, syscall.SIGKILL)
 				ended = true
 			}
@@ -362,6 +406,7 @@ func (s *standInThreads) finish(t *standInTurn, status, failure string) {
 	}
 	s.turn = nil
 	t.end <- status
+	close(t.over)
 	s.out(`{"method":"turn/completed","params":{"threadId":%q,"turn":{"id":%q,"items":[],"status":%q,"error":%s}},"emittedAtMs":1}`, s.id, t.id, status, failure)
 	for _, say := range t.late {
 		say()
@@ -417,7 +462,7 @@ func (s *standInThreads) run(t *standInTurn, first standInMessage) {
 		return
 	}
 	if m := s.model(); m != nil {
-		end(m.turn(t, first), "null")
+		m.turn(t, first)
 		return
 	}
 	// The service may have said on a line of its own who sends it.
@@ -557,32 +602,49 @@ func (s *standInThreads) show(turn, steps string) {
 
 // command starts one that outlives its turn, unless it ends before.
 func (s *standInThreads) command(t *standInTurn, line string) {
+	s.mu.Lock()
+	s.ran++
+	n := s.ran
+	s.mu.Unlock()
+	item, process := fmt.Sprintf("call_%d", n), fmt.Sprint(1000+n)
+	s.out(`{"method":"item/started","params":{"item":{"type":"commandExecution","id":%q,"command":%q,"cwd":%q,"processId":%q,"status":"inProgress"},"threadId":%q,"turnId":%q},"emittedAtMs":1}`,
+		item, line, s.cwd, process, s.id, t.id)
+	s.launch(s.id, t.id, item, process, line)
+}
+
+// launch runs the command of an item, which is listed until it ends. done is closed once it
+// has ended and that is said.
+func (s *standInThreads) launch(thread, turn, item, process, line string) (done chan struct{}) {
+	done = make(chan struct{})
 	cmd := exec.Command("/bin/bash", "-c", line)
 	cmd.Env, cmd.SysProcAttr = s.toolEnv(), &syscall.SysProcAttr{Setpgid: true}
 	var printed strings.Builder
 	cmd.Stdout = &printed
 	if cmd.Start() != nil {
-		return
+		close(done)
+		return done
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.ran++
-	c := &standInCommand{item: fmt.Sprintf("call_%d", s.ran), process: fmt.Sprint(1000 + s.ran), line: line, cmd: cmd}
+	c := &standInCommand{item: item, process: process, line: line, cmd: cmd}
 	s.commands = append(s.commands, c)
-	s.out(`{"method":"item/started","params":{"item":{"type":"commandExecution","id":%q,"command":%q,"cwd":%q,"processId":%q,"status":"inProgress"},"threadId":%q,"turnId":%q},"emittedAtMs":1}`,
-		c.item, line, s.cwd, c.process, s.id, t.id)
 	go func() {
+		defer close(done)
 		err := cmd.Wait()
 		s.mu.Lock()
 		defer s.mu.Unlock()
+		s.commands = slices.DeleteFunc(s.commands, func(o *standInCommand) bool { return o == c })
 		status := "completed"
 		if err != nil {
 			status = "failed"
 		}
+		if err != nil && s.sc.Breaks == breaksNoCompletion {
+			return
+		}
 		s.out(`{"method":"item/completed","params":{"item":{"type":"commandExecution","id":%q,"command":%q,"cwd":%q,"processId":%q,"status":%q,"aggregatedOutput":%q,"exitCode":%d},"threadId":%q,"turnId":%q},"emittedAtMs":1}`,
-			c.item, line, s.cwd, c.process, status, printed.String(), cmd.ProcessState.ExitCode(), s.id, t.id)
-		s.commands = slices.DeleteFunc(s.commands, func(o *standInCommand) bool { return o == c })
+			c.item, line, s.cwd, c.process, status, printed.String(), cmd.ProcessState.ExitCode(), thread, turn)
 	}()
+	return done
 }
 
 // ask sends a request to the service and waits for its answer, which holds the turn.
@@ -641,8 +703,7 @@ func (s *standInThreads) approved(thread, turn, item, line string) string {
 	say("item/started", "inProgress")
 	word := "accept"
 	if s.policy != "never" {
-		word = decided(s.ask(thread, turn, `"method":"item/commandExecution/requestApproval","params":{"threadId":%q,"turnId":%q,"itemId":%q,"startedAtMs":1,"environmentId":null,"reason":"it is outside the folder","command":%q,"cwd":%q,"commandActions":[],"proposedExecpolicyAmendment":["x"],"availableDecisions":["accept",{"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["x"]}},"cancel"]}`,
-			thread, turn, item, line, s.cwd))
+		word = s.askCommand(thread, turn, item, line)
 	}
 	if word == "accept" {
 		cmd := exec.Command("/bin/bash", "-c", line)
@@ -653,6 +714,12 @@ func (s *standInThreads) approved(thread, turn, item, line string) string {
 		say("item/completed", "declined")
 	}
 	return word
+}
+
+// askCommand asks a person about a command, and returns what they decided.
+func (s *standInThreads) askCommand(thread, turn, item, line string) string {
+	return decided(s.ask(thread, turn, `"method":"item/commandExecution/requestApproval","params":{"threadId":%q,"turnId":%q,"itemId":%q,"startedAtMs":1,"environmentId":null,"reason":"it is outside the folder","command":%q,"cwd":%q,"commandActions":[],"proposedExecpolicyAmendment":["x"],"availableDecisions":["accept",{"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["x"]}},"cancel"]}`,
+		thread, turn, item, line, s.cwd))
 }
 
 // edit writes to a file as the model's patch does: the item names the files, and the
@@ -736,12 +803,15 @@ func (s *standInThreads) post(server standInServer, body string) string {
 // connect starts the thread's tool servers, as the server does beside the thread.
 func (s *standInThreads) connect() {
 	for name, server := range s.config.Servers {
-		status, failure := "ready", "null"
-		s.out(`{"method":"mcpServer/startupStatus/updated","params":{"threadId":%q,"name":%q,"status":"starting","error":null},"emittedAtMs":1}`, s.id, name)
+		status, failure, thread := "ready", "null", fmt.Sprintf(`"threadId":%q,`, s.id)
+		if s.sc.Breaks == breaksNoticeThread {
+			thread = ""
+		}
+		s.out(`{"method":"mcpServer/startupStatus/updated","params":{%s"name":%q,"status":"starting","error":null},"emittedAtMs":1}`, thread, name)
 		if !strings.Contains(s.post(server, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}`), "result") {
 			status, failure = "failed", fmt.Sprintf("%q", "could not reach "+server.URL)
 		}
-		s.out(`{"method":"mcpServer/startupStatus/updated","params":{"threadId":%q,"name":%q,"status":%q,"error":%s},"emittedAtMs":1}`, s.id, name, status, failure)
+		s.out(`{"method":"mcpServer/startupStatus/updated","params":{%s"name":%q,"status":%q,"error":%s},"emittedAtMs":1}`, thread, name, status, failure)
 	}
 }
 
@@ -763,13 +833,7 @@ func (s *standInThreads) askTool(t *standInTurn, server, params string) string {
 	if s.policy == "never" {
 		return ""
 	}
-	var p struct {
-		Name      string
-		Arguments json.RawMessage
-	}
-	_ = json.Unmarshal([]byte(params), &p)
-	return decided(s.ask(s.id, t.id, `"method":"mcpServer/elicitation/request","params":{"threadId":%q,"turnId":%q,"serverName":%q,"environmentId":null,"mode":"form","_meta":{"codex_approval_kind":"mcp_tool_call","persist":["session","always"],"tool_name":%q,"tool_params":%s},"message":"Allow it?","requestedSchema":{"type":"object","properties":{}}}`,
-		s.id, t.id, server, p.Name, p.Arguments))
+	return decided(s.ask(s.id, t.id, `"method":"mcpServer/elicitation/request","params":%s`, s.callRequest(s.id, t.id, server, params)))
 }
 
 type standInServer struct {
@@ -797,6 +861,7 @@ func (s *standInThreads) start(id, params json.RawMessage, resume string) {
 		Reviewer       string          `json:"approvalsReviewer"`
 		Provider       string          `json:"modelProvider"`
 		Sandbox        string          `json:"sandbox"`
+		Developer      string          `json:"developerInstructions"`
 		Config         json.RawMessage `json:"config"`
 	}
 	_ = json.Unmarshal(params, &p)
@@ -878,6 +943,11 @@ func (s *standInThreads) start(id, params json.RawMessage, resume string) {
 		}
 	}
 	s.cwd, s.policy = p.Cwd, now.Policy
+	if resume == "" || s.sc.Breaks != breaksInstructions {
+		s.mu.Lock()
+		s.developer = p.Developer
+		s.mu.Unlock()
+	}
 	s.wrote(now)
 	says := cmp.Or(s.sc.SandboxSays, map[bool]string{true: "dangerFullAccess", false: "readOnly"}[now.Profile.Type == "disabled"])
 	s.out(`{"method":"thread/started","params":{"thread":{"id":%q}},"emittedAtMs":1}`, s.id)
@@ -931,7 +1001,7 @@ func (s *standInThreads) hook(event, turn string, more map[string]any) (blocked 
 			text, _ := json.Marshal(entries)
 			// The id of a run for a tool call ends with the call's (0.180.0, from the source).
 			run := "hook:0:/a/path/" + settingsName
-			if call, ok := more["tool_use_id"].(string); ok {
+			if call, ok := more["tool_use_id"].(string); ok && s.sc.Breaks != breaksRunID {
 				run += ":" + call
 			}
 			s.out(`{"method":"hook/completed","params":{"threadId":%q,"turnId":%q,"run":{"id":%q,"eventName":%q,"handlerType":"command","executionMode":"sync","scope":"turn","status":%q,"entries":%s}},"emittedAtMs":1}`,

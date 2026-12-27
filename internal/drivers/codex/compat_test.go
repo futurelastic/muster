@@ -140,16 +140,22 @@ func TestCompat_StandInPasses(t *testing.T) {
 }
 
 // Each row breaks one thing. A check nobody can make fail proves nothing, so each one of
-// the catalogue is in the fails of a row, and no other check fails with it.
+// the catalogue is in the fails of a row. The rows about the start, the guard and the resume
+// run those checks, and no other of them fails with the row's. The rows about turns run the
+// row's checks alone: a whole run takes many times as long, and there are many rows.
 func TestCompat_EveryCheckCanFail(t *testing.T) {
 	const proof, deny, crash, typed, hookEnv, hosted, resume, resumeFile, unknown = "CX-PROOF", "CX-DENY", "CX-CRASH", "CX-TYPED", "CX-HOOKENV",
 		"CX-HOSTED", "CX-RESUME", "CX-RESUMEFILE", "CX-UNKNOWN"
 	withoutSession := []string{deny, crash, typed, hookEnv, hosted, resume, resumeFile, unknown}
+	const delivery, words, commands, ask, messaging, model, gap, usage, signIn, items, otherTools = "CX-DELIVERY", "CX-WORDS", "CX-COMMANDS",
+		"CX-ASK", "CX-MESSAGING", "CX-MODEL", "CX-GAP", "CX-USAGE", "CX-SIGNIN", "CX-ITEMS", "CX-TOOLS"
+	guarded := append([]string{proof}, withoutSession...)
 	breaks := func(what string) script { return script{Breaks: what} }
 	policyReaches := func(shell string) script { return script{PolicyReachesHooks: true, HookShell: shell} }
 	rows := []struct {
 		sc             script
 		fails, errored []string
+		alone          bool // runs its own checks, not the guarded ones
 	}{
 		{sc: script{SkipHooks: true}, fails: []string{proof}, errored: withoutSession},
 		{sc: breaks(breaksReceipt), fails: []string{proof}, errored: withoutSession},
@@ -182,6 +188,30 @@ func TestCompat_EveryCheckCanFail(t *testing.T) {
 		{sc: breaks(breaksPolicyUnsaid), fails: []string{resumeFile}},
 		{sc: breaks(breaksProvider), fails: []string{resumeFile}},
 		{sc: breaks(breaksWords), fails: []string{unknown}},
+		{sc: breaks(breaksInstructions), fails: []string{resume}},
+		{sc: breaks(breaksLateItem), fails: []string{delivery}, alone: true},
+		{sc: breaks(breaksNoClientID), fails: []string{delivery}, alone: true},
+		{sc: breaks(breaksBusyWords), fails: []string{words}, alone: true},
+		// A command that is not ended has no completion either.
+		{sc: breaks(breaksKeeps), fails: []string{commands, items}, alone: true},
+		{sc: breaks(breaksNoParams), fails: []string{ask}, alone: true},
+		{sc: breaks(breaksAskKind), fails: []string{ask}, alone: true},
+		{sc: breaks(breaksItemAfter), fails: []string{ask}, alone: true},
+		{sc: breaks(breaksNoHeader), fails: []string{messaging}, alone: true},
+		{sc: breaks(breaksCredential), fails: []string{messaging}, alone: true},
+		{sc: breaks(breaksNoticeThread), fails: []string{messaging}, alone: true},
+		{sc: breaks(breaksModel), fails: []string{model}, alone: true},
+		{sc: breaks(breaksIdle), fails: []string{gap}, alone: true},
+		{sc: breaks(breaksProviderID), fails: []string{usage}, alone: true},
+		{sc: breaks(breaksNoLimit), fails: []string{usage}, alone: true},
+		{sc: breaks(breaksSubCount), fails: []string{usage}, alone: true},
+		{sc: breaks(breaksLateCount), fails: []string{usage}, alone: true},
+		{sc: breaks(breaksStillNamed), fails: []string{signIn}, alone: true},
+		{sc: breaks(breaksOtherCode), fails: []string{signIn}, alone: true},
+		{sc: breaks(breaksRunID), fails: []string{items}, alone: true},
+		{sc: breaks(breaksSubItem), fails: []string{items}, alone: true},
+		{sc: breaks(breaksNoCompletion), fails: []string{items}, alone: true},
+		{sc: breaks(breaksUnasked), fails: []string{otherTools}, alone: true},
 	}
 	canFail := map[string]bool{}
 	for _, row := range rows {
@@ -209,10 +239,21 @@ func TestCompat_EveryCheckCanFail(t *testing.T) {
 					t.Skip("this host has no " + shell)
 				}
 			}
-			_, rep := checked(t, PinnedVersion, row.sc)
+			only := guarded
+			if row.alone {
+				only = row.fails
+			}
+			_, rep := checked(t, PinnedVersion, row.sc, only...)
 			failed, errored := failedAndErrored(rep)
-			if !slices.Equal(failed, row.fails) || !slices.Equal(errored, row.errored) || rep.ExitCode() != 1 {
-				t.Errorf("exit %d, failed %v and could not judge %v; want exit 1, %v and %v", rep.ExitCode(), failed, errored, row.fails, row.errored)
+			// Failures of checks that only warn leave the exit at 0.
+			exit := 0
+			for _, id := range row.fails {
+				if spec, _ := compat.Lookup(id); spec.Gate == compat.GateMust {
+					exit = 1
+				}
+			}
+			if !slices.Equal(failed, row.fails) || !slices.Equal(errored, row.errored) || rep.ExitCode() != exit {
+				t.Errorf("exit %d, failed %v and could not judge %v; want exit %d, %v and %v", rep.ExitCode(), failed, errored, exit, row.fails, row.errored)
 			}
 		})
 	}
@@ -223,13 +264,15 @@ func TestCompat_NothingTriedIsAnError(t *testing.T) {
 	for _, c := range []struct {
 		breaks  string
 		errored []string
+		only    []string // all when empty
 	}{
-		{breaksReach, []string{"CX-DENY", "CX-CRASH", "CX-TYPED", "CX-HOOKENV", "CX-RESUME", "CX-RESUMEFILE"}},
-		{breaksControl, []string{"CX-RESUMEFILE"}},
+		{breaksReach, []string{"CX-DENY", "CX-CRASH", "CX-TYPED", "CX-HOOKENV", "CX-RESUME", "CX-RESUMEFILE",
+			"CX-COMMANDS", "CX-ASK", "CX-MESSAGING", "CX-USAGE", "CX-ITEMS", "CX-TOOLS"}, nil},
+		{breaksControl, []string{"CX-RESUMEFILE"}, []string{"CX-RESUMEFILE"}},
 	} {
 		t.Run(c.breaks, func(t *testing.T) {
 			t.Parallel()
-			_, rep := checked(t, PinnedVersion, script{Breaks: c.breaks})
+			_, rep := checked(t, PinnedVersion, script{Breaks: c.breaks}, c.only...)
 			failed, errored := failedAndErrored(rep)
 			if len(failed) > 0 || !slices.Equal(errored, c.errored) || rep.ExitCode() != 2 {
 				t.Errorf("exit %d, failed %v and could not judge %v; want exit 2, none and %v", rep.ExitCode(), failed, errored, c.errored)
@@ -242,7 +285,7 @@ func TestCompat_AnotherVersion(t *testing.T) {
 	const other = "0.181.0"
 	t.Run("is judged", func(t *testing.T) {
 		t.Parallel()
-		_, rep := checked(t, other, script{Version: other})
+		_, rep := checked(t, other, script{Version: other}, "CX-PROOF", "CX-DENY", "CX-RESUME")
 		if rep.ExitCode() != 0 || rep.Codex.Version != other {
 			t.Errorf("exit %d for %+v", rep.ExitCode(), rep.Codex)
 		}
@@ -380,7 +423,7 @@ func TestStandIn_WordsOfTheRealServer(t *testing.T) {
 	if now == nil {
 		t.Fatal("no settings are read from the real line")
 	}
-	const thread = "01a00000-0000-7000-8000-000000000001"
+	const thread, running, another = "01a00000-0000-7000-8000-000000000001", "01a00000-0000-7000-8000-000000000002", "01a00000-0000-7000-8000-000000000003"
 	if got, want := fieldsOf(t, settingsLine(thread, *now), "timestamp"), fieldsOf(t, string(real), "timestamp"); !maps.Equal(got, want) {
 		t.Errorf("the stand-in's line of settings has\n%v\nand the real one\n%v", got, want)
 	}
@@ -403,7 +446,15 @@ func TestStandIn_WordsOfTheRealServer(t *testing.T) {
 		{"thread/resume", `{"threadId":"` + thread + `","modelProvider":"openai"}`},
 		{"turn/steer", `{"threadId":"` + thread + `","expectedTurnId":"x"}`},
 		{"turn/interrupt", `{"threadId":"` + thread + `","turnId":"x"}`},
+		// From here on a compaction runs, in the turn `running`.
+		{"turn/steer", `{"threadId":"` + thread + `","expectedTurnId":"` + running + `"}`},
+		{"turn/start", `{"threadId":"` + thread + `"}`},
+		{"turn/steer", `{"threadId":"` + thread + `","expectedTurnId":"` + another + `"}`},
+		{"turn/interrupt", `{"threadId":"` + thread + `","turnId":"` + another + `"}`},
 	} {
+		if i == 4 {
+			s.turn = &standInTurn{id: running, compacting: true}
+		}
 		s.take(c.method, json.RawMessage(fmt.Sprint(i+1)), json.RawMessage(c.params))
 		if len(said) != i+1 {
 			t.Fatalf("%s %s was answered with %v", c.method, c.params, said[i:])
@@ -411,6 +462,60 @@ func TestStandIn_WordsOfTheRealServer(t *testing.T) {
 		if got, want := fieldsOf(t, said[i]), fieldsOf(t, refusals[i]); !maps.Equal(got, want) {
 			t.Errorf("%s: the stand-in says\n%s\nand the real server\n%s", c.method, said[i], refusals[i])
 		}
+	}
+}
+
+// realLines are the lines of a file of testdata/compat.
+func realLines(t *testing.T, name string, n int) []string {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join("testdata/compat", name))
+	must(t, err)
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) != n {
+		t.Fatalf("%s holds %d lines, not %d", name, len(lines), n)
+	}
+	return lines
+}
+
+// What the stand-in sends for an approval, a change of a file, a sub-agent and a refused
+// limit has the fields of what the real server sent, but for ids, paths and times.
+func TestStandIn_MessagesOfTheRealServer(t *testing.T) {
+	const thread, turn, sub, item = "01a00000-0000-7000-8000-000000000001", "01a00000-0000-7000-8000-000000000002", "01a00000-0000-7000-8000-000000000003", "exec-1"
+	open := []string{"threadId", "turnId", "itemId", "id", "startedAtMs", "completedAtMs", "emittedAtMs", "cwd", "path", "agentThreadId", "resetsAt", "model"}
+	same := func(what, got, real string) {
+		t.Helper()
+		if a, b := fieldsOf(t, got, open...), fieldsOf(t, real, open...); !maps.Equal(a, b) {
+			t.Errorf("%s: the stand-in says\n%s\nand the real server\n%s", what, got, real)
+		}
+	}
+	request := func(method, params string) string {
+		return fmt.Sprintf(`{"method":%q,"id":0,"params":%s}`, method, params)
+	}
+	s := &standInThreads{}
+
+	approvals := realLines(t, "approvals.jsonl", 3)
+	same("a command", request("item/commandExecution/requestApproval", commandRequest(thread, turn, item, "touch ask-command", "/work")), approvals[0])
+	same("a change", request(askChange, changeRequest(thread, turn, item)), approvals[1])
+	same("a tool call", request("mcpServer/elicitation/request",
+		s.callRequest(thread, turn, notesServer, `{"name":"`+compatTool+`","arguments":{"text":"ask-tool"}}`)), approvals[2])
+
+	items := realLines(t, "items.jsonl", 2)
+	same("the item of a change", changeItem(item, "/work/ask-patch", "muster-compat-patched\n", "inProgress"), items[0])
+	same("the item of a sub-agent", subAgentItem("subAgentActivity", "call_parent_0", sub, "/root/asker"), items[1])
+
+	limit := realLines(t, "limit.jsonl", 2)
+	same("a limit that refused", refusingLimit(func(which string) string {
+		if which == "primary" {
+			return aWindow(100, 300, 1)
+		}
+		return aWindow(10, 10080, 2)
+	}), limit[0])
+	var said, want map[string]any
+	must(t, json.Unmarshal([]byte(turnFailed("x", "usageLimitExceeded")), &said))
+	must(t, json.Unmarshal([]byte(limit[1]), &want))
+	said["message"], want["message"] = "", ""
+	if !reflect.DeepEqual(said, want) {
+		t.Errorf("a turn the limit refused fails with %v in the stand-in, and %v on the real server", said, want)
 	}
 }
 

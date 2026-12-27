@@ -12,6 +12,12 @@ import (
 	"github.com/futurelastic/muster/internal/driver"
 )
 
+// noTurnToInterrupt tells the refusals of an interrupt that say the turn is not there
+// any more.
+func noTurnToInterrupt(e *rpcError) bool {
+	return e.Message == "no active turn to interrupt" || strings.HasPrefix(e.Message, "expected active turn id ")
+}
+
 // Interrupt implements driver.Driver, in two steps (ADR 901 § 5): Codex ends a turn and
 // leaves its command running, so the turn's own commands are ended after it. One that an
 // earlier turn left running on purpose is not touched. A message the turn had not read
@@ -57,7 +63,7 @@ func (d *Driver) Interrupt(ctx context.Context, _ fleet.Request, ref fleet.Sessi
 	switch {
 	case err == nil:
 		s.interruptAnswered()
-	case errors.As(err, &refused) && (refused.Message == "no active turn to interrupt" || strings.HasPrefix(refused.Message, "expected active turn id ")):
+	case errors.As(err, &refused) && noTurnToInterrupt(refused):
 		s.interruptAnswered()
 		return fleet.Ack{Accepted: true, Note: "the turn had already ended"}, nil
 	default:
