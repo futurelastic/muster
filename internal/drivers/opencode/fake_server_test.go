@@ -944,6 +944,11 @@ func (f *fakeServer) handleEvent(w http.ResponseWriter, r *http.Request) {
 		case frame := <-c.events:
 			write(frame)
 		case <-c.cut:
+			// What was emitted before the cut goes out before the connection ends:
+			// the select may take the cut while frames still wait (#950).
+			for len(c.events) > 0 {
+				write(<-c.events)
+			}
 			return
 		case <-r.Context().Done():
 			return
