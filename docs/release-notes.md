@@ -7,6 +7,10 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **A session's environment record is read only when it is finished** (muster #965, terminal runtime). A read
+  that landed while the record was being written answered `known: true` with the session's `PATH` and no names,
+  and stayed so. The record is now written beside its path and renamed into place. **What to do:** nothing.
+
 - **A rename onto a name in use answers `409 conflict`** (muster #927, terminal runtime). It answered
   `400 invalid`, on its own machine and through a relay, while the API reference says `409` and a fixed-id
   session already answered it. **What to do:** a client that matched `invalid` for this refusal matches
