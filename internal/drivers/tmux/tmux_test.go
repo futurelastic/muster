@@ -2404,8 +2404,11 @@ func TestRenameCorroboratesLikeClose(t *testing.T) {
 		req.Expect.StartedAt = &started
 
 		_, err := d.Rename(ctx, req, fleet.SessionRef{Machine: "testbox", ID: "alpha💬"}, "beta")
-		if err == nil {
-			t.Error("renaming onto a live session's name must be refused, not left to the multiplexer")
+		// muster #927: the kind decides the status, and an untyped error
+		// reads as `400 invalid`.
+		var refused *fleet.Error
+		if !errors.As(err, &refused) || refused.Kind != fleet.ErrorConflict {
+			t.Errorf("renaming onto a live session's name = %v, want a conflict refusal", err)
 		}
 	})
 
