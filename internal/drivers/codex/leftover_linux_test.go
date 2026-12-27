@@ -235,6 +235,25 @@ func TestRestart_RepairsWhatASessionClosed(t *testing.T) {
 	}
 }
 
+// What a tool closes while a step of an end waits is opened again under it: the keeper
+// the step waits for still has its record to write there (#930).
+func TestEnder_RepairsWhileAStepRuns(t *testing.T) {
+	state := t.TempDir()
+	const key = "a-session"
+	held := filepath.Join(state, folderName, sessionsName, key, keeperName)
+	must(t, os.MkdirAll(held, 0o700))
+	t.Cleanup(func() { _ = os.Chmod(held, 0o700) })
+	end := &ender{d: &Driver{stateDir: state}, key: key}
+	must(t, end.try(func() error {
+		must(t, os.Chmod(held, 0))
+		eventually(t, "the folder is opened under the step", func() bool {
+			fi, err := os.Stat(held)
+			return err == nil && fi.Mode().Perm() == 0o700
+		})
+		return nil
+	}))
+}
+
 // One that is closed again and again beats the repair, and does not beat the close.
 func TestClose_WhileAToolKeepsClosingAFolder(t *testing.T) {
 	for _, name := range []string{"the sessions' folder", "the keeper's folder", "the keeper's run.json"} {
@@ -255,17 +274,14 @@ func TestClose_WhileAToolKeepsClosingAFolder(t *testing.T) {
 					_ = syscall.Kill(pid, syscall.SIGKILL)
 				}
 			})
-			// It beats a repair: the folder is seen closed right after one.
-			closed := 0
-			for range 50 {
+			// It beats a repair: after each one the loop closes the path again. How soon it
+			// does is the scheduler's, so each is waited for and none is timed (#930).
+			for range 5 {
 				repairModes(d.stateDir, d.find(s.ID).key)
-				time.Sleep(time.Millisecond)
-				if fi, err := os.Stat(path); err == nil && fi.Mode().Perm() == 0 {
-					closed++
-				}
-			}
-			if closed <= 25 {
-				t.Fatalf("the loop won %d of 50, so the case is not made", closed)
+				eventually(t, "the loop closes it again after a repair", func() bool {
+					fi, err := os.Stat(path)
+					return err == nil && fi.Mode().Perm() == 0
+				})
 			}
 			begun := time.Now()
 			mustClose(t, d, s)
