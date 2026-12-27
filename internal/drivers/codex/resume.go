@@ -181,6 +181,9 @@ func (d *Driver) pause(s *session, on waitsFor) bool {
 	s.mu.Lock()
 	failed := s.failed
 	s.mu.Unlock()
+	// A sign-in that is not there is asked for again after the ordinary waits, also when a
+	// seat is free. Only one that becomes free now ends the wait.
+	early := on == aSeat || on == aWhile && !d.canMove(s)
 	after := func(n int) <-chan time.Time {
 		return time.After(d.limits.again[min(max(n, 0), len(d.limits.again)-1)])
 	}
@@ -201,7 +204,7 @@ func (d *Driver) pause(s *session, on waitsFor) bool {
 		switch {
 		case gone:
 			return false
-		case hurry, on == aSeat && d.seats.spare(d.accountOf(s)) != "":
+		case hurry, early && d.canMove(s):
 			return true
 		}
 		select {
@@ -214,13 +217,19 @@ func (d *Driver) pause(s *session, on waitsFor) bool {
 	}
 }
 
-// accountOf is the account of the seat the session holds, "" for none.
-func (d *Driver) accountOf(s *session) string {
+// canMove reports whether the session, for what is known of its seat, would be given
+// another one now.
+func (d *Driver) canMove(s *session) bool {
 	doc := d.seats.view()
-	if row := doc.seat(doc.heldBy(s.key)); row != nil {
-		return row.Account
+	row := doc.seat(doc.heldBy(s.key))
+	s.mu.Lock()
+	lost := s.lost
+	s.mu.Unlock()
+	if row == nil || !lost && row.Tree != treeKept {
+		return false
 	}
-	return ""
+	to, _, err := d.another(s, *row, lost)
+	return err == nil && to != ""
 }
 
 // startAgain is one try. nil is a session that runs and whose guard has proved itself.
@@ -298,7 +307,15 @@ func (d *Driver) startAgain(s *session) (back *setback) {
 		s.mu.Lock()
 		s.lost = true
 		s.mu.Unlock()
-		return &setback{why: noSeatLost, on: aSeat}
+		// Asked for again after the ordinary waits, and maybe on another seat: the answer
+		// can be wrong.
+		doc := d.seats.view()
+		if row := doc.seat(doc.heldBy(s.key)); row != nil {
+			if to, none, err := d.another(s, *row, true); err == nil && to == "" {
+				return &setback{why: none.why}
+			}
+		}
+		return &setback{why: "its signed-in home has lost its sign-in; it is tried again later, and can go to another one of the same account"}
 	}
 	return &setback{why: "it could not be started again and is tried again later: " + whyNot(err)}
 }
@@ -308,10 +325,15 @@ func (b *setback) Error() string { return b.why }
 const (
 	noSeatLost = "its signed-in home has lost its sign-in and no other one of the same account is free: " +
 		"it goes on once the account is signed in once more, or another session on it is closed"
+	noSeatLostAgain = "its signed-in home has lost its sign-in, and it has been given another one for that already: " +
+		"it gets the next one once the account is signed in once more"
 	noSeatKept = "it was not shown that all its last server started has ended, so its signed-in home is not used again until this machine starts again, " +
 		"and no other one of the same account is free: it goes on once one is"
 	noSeatAgain = "it was not shown that all its last server started has ended, so its signed-in home is not used again until this machine starts again. " +
 		"It has been given another one for that already since this machine started, and gets no more: it goes on when this machine has started again"
+	// The same where the system can be asked again (macOS).
+	noSeatYet = "it is not shown yet that all its last server started has ended, so its signed-in home is not used, " +
+		"and no other one of the same account can be given to it now: it is looked at again later"
 )
 
 // whyNot is an error as the end of a sentence. The refusals it shares with a create name
@@ -360,12 +382,16 @@ func (d *Driver) once(ctx context.Context, s *session) error {
 	// 3. Take its conversation out of the seat, for this seat or for the next one.
 	doc := d.seats.view()
 	seat := *doc.seat(doc.heldBy(s.key)) // stopFor has found it
+	moved := false
 	if lost || !clear {
-		if seat, err = d.moveSeat(s, seat, lost); err != nil {
+		if seat, moved, err = d.moveSeat(ctx, s, seat, lost, clear); err != nil {
 			return err
 		}
-	} else if err := d.takeRollout(s, seat.ID, seat.ID); err != nil {
-		return err
+	}
+	if !moved {
+		if err := d.takeRollout(ctx, s, seat.ID, seat.ID); err != nil {
+			return err
+		}
 	}
 	if err := d.at("conversation taken"); err != nil {
 		return err
@@ -381,7 +407,7 @@ func (d *Driver) once(ctx context.Context, s *session) error {
 // whether nothing of it still runs. Until the caller releases held, no keeper can start.
 func (d *Driver) stopFor(s *session) (clear bool, held *keeper.Held, err error) {
 	keeperDir := filepath.Join(d.sessionDir(s.key), keeperName)
-	end := &ender{d: d, key: s.key, server: s.record().Server}
+	end := d.enderOf(s.key, s.record())
 	if err := end.try(func() (err error) {
 		held, err = keeper.Hold(keeperDir, keeper.SocketPath(d.stateDir, keeperDir), sandbox.Launcher())
 		return err
@@ -405,7 +431,7 @@ func (d *Driver) stopFor(s *session) (clear bool, held *keeper.Held, err error) 
 	}
 	s.mu.Unlock()
 	if look {
-		d.stopWhatIsFound(seat.ID)
+		d.stopWhatIsFound(seat.ID, seat.Label)
 	}
 	return clear, held, nil
 }
@@ -463,42 +489,81 @@ func (d *Driver) keptContext(key string, start *startRecord) (string, error) {
 	return string(raw), nil
 }
 
-// moveSeat gives the session another seat of its account, with its conversation, and
-// returns it (moveseat.go).
-func (d *Driver) moveSeat(s *session, old seatRecord, lost bool) (seatRecord, error) {
-	none := &setback{why: noSeatLost, on: aSeat}
-	if !lost {
-		none.why = noSeatKept
-		if off, err := d.seats.movedOff(s.key); err != nil {
-			return old, err
-		} else if off {
-			return old, &setback{why: noSeatAgain, on: aBoot}
+// another is the one rule for giving the session another seat of its account than old,
+// which has lost its sign-in or was not shown clear: it returns the seat, or why there is
+// none now. Whoever asks, and whoever waits, asks here.
+func (d *Driver) another(s *session, old seatRecord, lost bool) (to string, none *setback, err error) {
+	if kept := old.Tree == treeKept; kept {
+		if none = (&setback{why: noSeatKept, on: aSeat}); old.Label != "" {
+			none.why = noSeatYet
+		}
+		off, err := d.seats.movedOff(s.key)
+		if err != nil {
+			return "", nil, err
+		}
+		if off && old.Label == "" {
+			none = &setback{why: noSeatAgain, on: aBoot}
+		}
+		if off {
+			return "", none, nil
 		}
 	}
-	to := d.seats.spare(old.Account)
-	if to == "" {
-		return old, none
+	if lost {
+		none = &setback{why: noSeatLost, on: aSeat}
+		if doc := d.seats.view(); s.record().LostMove.spent(&doc, old) {
+			none.why = noSeatLostAgain
+			return "", none, nil
+		}
 	}
-	if err := d.takeRollout(s, old.ID, to); err != nil {
-		return old, err
+	return d.seats.spare(old.Account), none, nil
+}
+
+// moveSeat gives the session another seat of its account, with its conversation, and
+// returns it (moveseat.go). A session on a seat that is clear and has lost its sign-in,
+// and that gets no other one, stays there: its server is asked again.
+func (d *Driver) moveSeat(ctx context.Context, s *session, old seatRecord, lost, clear bool) (seat seatRecord, moved bool, err error) {
+	to, none, err := d.another(s, old, lost)
+	if err != nil {
+		return old, false, err
+	}
+	stay := func() (seatRecord, bool, error) {
+		if clear {
+			return old, false, nil
+		}
+		return old, false, none
+	}
+	if to == "" {
+		return stay()
+	}
+	if err := d.takeRollout(ctx, s, old.ID, to); err != nil {
+		return old, false, err
 	}
 	if err := d.at("copied for the next seat"); err != nil {
-		return old, err
+		return old, false, err
+	}
+	if lost {
+		doc := d.seats.view()
+		if err := d.change(s, false, func(r *record) { r.LostMove = &lostMove{From: old.ID, Seats: seatsOf(&doc, old.Account)} }); err != nil {
+			return old, false, d.storeFailed(err)
+		}
+		if err := d.at("move counted"); err != nil {
+			return old, false, err
+		}
 	}
 	if err := d.seats.move(s.key, old.ID, to, lost); errors.Is(err, errNoSpareSeat) {
-		return old, none
+		return stay()
 	} else if err != nil {
-		return old, err
+		return old, false, err
 	}
 	s.mu.Lock()
 	s.lost = false
 	s.mu.Unlock()
 	d.logf("codex: a session goes on in signed-in home %s, of the same account as %s, which it left", to, old.ID)
 	if err := d.at("moved"); err != nil {
-		return old, err
+		return old, false, err
 	}
 	doc := d.seats.view()
-	return *doc.seat(to), nil
+	return *doc.seat(to), true, nil
 }
 
 // lookForSignIn asks the server once after each turn that was refused for the sign-in
@@ -523,5 +588,5 @@ func (d *Driver) canLeave(s *session) bool {
 	s.mu.Lock()
 	rec, lost := s.rec, s.lost && s.live && s.view.Turn == "" && !s.gone
 	s.mu.Unlock()
-	return lost && rec.Start != nil && rolloutPath(rec.Start.Rollout, rec.ID) == nil && d.seats.spare(d.accountOf(s)) != ""
+	return lost && rec.Start != nil && rolloutPath(rec.Start.Rollout, rec.ID) == nil && d.canMove(s)
 }

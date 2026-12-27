@@ -92,6 +92,8 @@ type StartSpec struct {
 	Reap   bool     `json:"reap,omitempty"`
 	// Settles is a keeper End starts for the agent of an earlier one.
 	Settles bool `json:"settles,omitempty"`
+	// CallersDir: Dir is the caller's to make (StartOptions).
+	CallersDir bool `json:"callersDir,omitempty"`
 }
 
 // answer is the one line the keeper writes on standard output: ready, or a
@@ -235,7 +237,7 @@ func newKeeper(spec StartSpec) (_ *keeper, ref *refusal) {
 	// A keeper can come to run long after it was started, when the service that started
 	// it has gone and the next one has judged the folder and removed it. So where that is
 	// done, the folder is the caller's to make, and one that is gone starts nothing.
-	if !spec.Reap && !spec.Settles {
+	if !spec.Reap && !spec.Settles && !spec.CallersDir {
 		if err := os.MkdirAll(spec.Dir, 0o700); err != nil {
 			return nil, refuse(codeStart, err)
 		}

@@ -1,6 +1,7 @@
 package codex
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -66,7 +67,11 @@ type seatRecord struct {
 	// Left names the session that was moved off this seat to another one (moveseat.go).
 	// The seat has no holder then and is nobody's until it is settled. A build that does
 	// not know the field reads the state, and hands the seat to nobody either.
-	Left    string    `json:"left,omitempty"`
+	Left string `json:"left,omitempty"`
+	// Label is on every process of the holder, where the system has that (macOS). It is
+	// written before anything is started and stays until the seat is emptied: a keeper of
+	// the holder that comes late carries it, whatever Tree said before.
+	Label   string    `json:"label,omitempty"`
 	AddedAt time.Time `json:"addedAt"`
 }
 
@@ -80,13 +85,15 @@ const (
 	// treeClear: nothing that was started still runs.
 	treeClear seatTree = "clear"
 	// treeKept: that could not be shown, and the folder that could have is gone or
-	// going. In this boot the question is not asked again.
+	// going. In this boot the question is not asked again, unless the seat has a label:
+	// what it is asked of is then the system, and not the folder.
 	treeKept seatTree = "kept"
 	// A held or not-settled seat with none of them is one an older build left.
 )
 
 // clear reports whether nothing the seat's holder started can still run, by the
-// register alone. No process outlives its boot.
+// register alone. No process outlives its boot. shownClear is for a seat whose session
+// can still have a keeper on its way.
 func (s seatRecord) clear() (bool, error) {
 	if s.Tree == treeNone || s.Tree == treeClear {
 		return true, nil
@@ -182,17 +189,37 @@ type register struct {
 	emptying map[string]bool
 	// freed is called after a seat has become free, nil for nobody. It must not wait.
 	freed func()
+	// endLabelled stops what carries a label and says whether nothing does.
+	endLabelled func(label string) (bool, error)
+	// ctx ends the emptying of a seat that is given back, a moment after the service, and remove removes one thing that
+	// is not a full folder. A test makes it slow.
+	ctx    context.Context
+	remove func(path string) error
+}
+
+// shownClear reports whether nothing the seat's holder, or the session that left it,
+// started there still runs. Where the seat has a label the system is asked, whatever the
+// register says: what carries the label is stopped first.
+func (r *register) shownClear(s seatRecord) (bool, error) {
+	if s.Label == "" {
+		return s.clear()
+	}
+	if boot, err := keeper.BootID(); err != nil || boot != s.Boot {
+		return err == nil, err
+	}
+	return r.endLabelled(s.Label)
 }
 
 // openRegister reads the register, or starts one, and removes the seat folders it
 // does not know: what a sign-in that never finished left. A register that cannot be
 // read removes nothing.
-func openRegister(stateDir string, logf func(string, ...any)) (*register, error) {
+func openRegister(ctx context.Context, stateDir string, logf func(string, ...any), endLabelled func(string) (bool, error)) (*register, error) {
 	store, err := state.Open(filepath.Join(stateDir, folderName))
 	if err != nil {
 		return nil, err
 	}
-	r := &register{store: store, dir: filepath.Join(stateDir, folderName, seatsName), logf: logf, emptying: map[string]bool{}}
+	r := &register{store: store, dir: filepath.Join(stateDir, folderName, seatsName), logf: logf, emptying: map[string]bool{},
+		ctx: ctx, endLabelled: endLabelled, remove: privfs.RemoveAll}
 	if err := privfs.MkdirAll(r.dir); err != nil {
 		return nil, err
 	}
@@ -220,7 +247,7 @@ func openRegister(stateDir string, logf func(string, ...any)) (*register, error)
 	}
 	for _, id := range folders {
 		if r.doc.seat(id) == nil {
-			r.removeSeat(id)
+			r.removeSeat(ctx, id)
 		}
 	}
 	return r, r.forgetRemoved(folders)
@@ -286,11 +313,11 @@ func (r *register) seatDir(id string) string { return filepath.Join(r.dir, id) }
 
 // removeSeat removes a seat's folder. One that cannot be removed is not in the
 // register, so it is never used, and the next start tries again.
-func (r *register) removeSeat(id string) {
+func (r *register) removeSeat(ctx context.Context, id string) {
 	var err error
 	// A process just killed may still be writing.
 	for try := 0; try < 5; try++ {
-		if err = privfs.RemoveAll(r.seatDir(id)); err == nil {
+		if err = removeTree(ctx, r.seatDir(id), r.remove); err == nil || ctx.Err() != nil {
 			return
 		}
 		time.Sleep(50 * time.Millisecond)
@@ -401,7 +428,7 @@ func (r *register) take(holder string) (seatRecord, error) {
 					unread++
 				case signInThere:
 					if got == nil {
-						s.State, s.Holder, s.Tree, s.Boot = seatHeld, holder, treeNone, ""
+						s.State, s.Holder, s.Tree, s.Boot, s.Label = seatHeld, holder, treeNone, "", ""
 						got = s
 					}
 				}
@@ -479,13 +506,14 @@ func (r *register) giveBackAs(id, holder string, lost bool) error {
 	}
 	r.emptying[id] = true
 	r.mu.Unlock()
-	return r.emptyAndFree(id, lost)
+	return r.emptyAndFree(r.ctx, id, lost)
 }
 
 // emptyAndFree empties a seat that nobody uses and frees it. The caller has put it into
-// emptying, which this ends.
-func (r *register) emptyAndFree(id string, lost bool) error {
-	err := emptySeat(r.seatDir(id))
+// emptying, which this ends. One that is stopped by ctx leaves the seat as it was, and is
+// done again.
+func (r *register) emptyAndFree(ctx context.Context, id string, lost bool) error {
+	err := emptySeat(ctx, r.seatDir(id), r.remove)
 	found := signInUnknown
 	if err == nil {
 		found = lookAtSignIn(r.seatDir(id))
@@ -495,14 +523,14 @@ func (r *register) emptyAndFree(id string, lost bool) error {
 	defer r.mu.Unlock()
 	delete(r.emptying, id)
 	if err != nil || found == signInUnknown {
-		if err != nil {
+		if err != nil && ctx.Err() == nil {
 			r.logf("codex: signed-in home %s could not be emptied and is not used again: %s", id, logtext.Text(bareCause(err), logMax))
 		}
 		return &fleet.Error{Kind: fleet.ErrorUnreachable, Retryable: true, Message: "the session's signed-in home could not be emptied"}
 	}
 	return r.updateLocked(func(doc *registerDoc) error {
 		s := doc.seat(id)
-		s.Holder, s.State, s.Tree, s.Boot, s.Left = "", seatFree, "", "", ""
+		s.Holder, s.State, s.Tree, s.Boot, s.Label, s.Left = "", seatFree, "", "", "", ""
 		if found == signInGone || lost {
 			s.State = seatSignInRequired
 		}
@@ -525,6 +553,16 @@ func (r *register) unsettle(id, holder string) error {
 // holder's use of it, and treeStarted does not replace it in the same boot. In another
 // boot the holder goes on with it.
 func (r *register) mark(id, holder string, tree seatTree) error {
+	return r.markAs(id, holder, tree, "")
+}
+
+// markStarted is mark(treeStarted) for processes that carry the label, "" for none. A
+// seat that still has another label is refused: what carries that one would be forgotten.
+func (r *register) markStarted(id, holder, label string) error {
+	return r.markAs(id, holder, treeStarted, label)
+}
+
+func (r *register) markAs(id, holder string, tree seatTree, label string) error {
 	boot, err := keeper.BootID()
 	if err != nil {
 		return err
@@ -534,12 +572,18 @@ func (r *register) mark(id, holder string, tree seatTree) error {
 		if s == nil || holder == "" || s.Holder != holder {
 			return &fleet.Error{Kind: fleet.ErrorConflict, Message: "this session does not hold that signed-in home"}
 		}
-		if tree == treeStarted && s.Tree == treeKept && s.Boot == boot {
-			return nil
+		if tree == treeStarted {
+			if s.Label != "" && s.Label != label {
+				return &fleet.Error{Kind: fleet.ErrorConflict, Message: "something this session started may still run in that signed-in home"}
+			}
+			if s.Tree == treeKept && s.Boot == boot {
+				return nil
+			}
+			s.Label = label
 		}
 		s.Tree, s.Boot = tree, boot
-		if tree == treeClear {
-			s.Boot = ""
+		if tree == treeClear && s.Label == "" {
+			s.Boot = "" // a label is asked about in its own boot only
 		}
 		switch tree {
 		case treeKept:

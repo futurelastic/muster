@@ -1,3 +1,5 @@
+//go:build linux || darwin
+
 package codex
 
 import (
@@ -8,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -189,7 +192,7 @@ func TestResume_AfterTheServerIsKilled(t *testing.T) {
 			eventually(t, "the command runs", func() bool { return len(a.lines("pid")) == 1 })
 			var pid int
 			_, _ = fmt.Sscan(a.lines("pid")[0], &pid)
-			command, _ := readStat(pid)
+			command, _ := procOf(pid)
 			if !command.runs() {
 				t.Fatal("the command does not run")
 			}
@@ -485,11 +488,11 @@ func (a *aTurn) leftLinking(how, to string, names ...string) proc {
 	for _, n := range names {
 		args = append(args, "'"+n+"'")
 	}
-	pid := strings.TrimSpace(tool(a.t, a.cwd, fmt.Sprintf("cd /; env -i setsid %s/%s __linking %s %s %s %s %s >/dev/null 2>&1 </dev/null & echo $!",
-		a.r.pkg, serverProgram, how, filepath.Dir(dir), filepath.Base(dir), to, strings.Join(args, " "))))
+	pid := strings.TrimSpace(tool(a.t, a.cwd, fmt.Sprintf("cd /; env -i %s %s/%s __linking %s %s %s %s %s >/dev/null 2>&1 </dev/null & echo $!",
+		a.r.setsid(), a.r.pkg, serverProgram, how, filepath.Dir(dir), filepath.Base(dir), to, strings.Join(args, " "))))
 	var n int
 	_, _ = fmt.Sscan(pid, &n)
-	got, ok := readStat(n)
+	got, ok := procOf(n)
 	if !ok {
 		a.t.Fatalf("the tool started %q", pid)
 	}
@@ -498,7 +501,32 @@ func (a *aTurn) leftLinking(how, to string, names ...string) proc {
 			_ = syscall.Kill(n, syscall.SIGKILL)
 		}
 	})
-	return got.proc
+	return got
+}
+
+// keeperDies kills the session's keeper where that leaves it unknown what of the session
+// still runs. By itself that is so on Linux only: macOS shows it.
+func (a *aTurn) keeperDies() {
+	a.t.Helper()
+	a.r.cannotTell.Store(true)
+	a.r.kill(a.d, a.s)
+}
+
+// noSeat is what a session reads then while no other seat is free.
+func (a *aTurn) noSeat() string {
+	if a.d.labels {
+		return noSeatYet
+	}
+	return noSeatKept
+}
+
+// eachWay runs a test the two ways it can be shown that nothing of a session still runs:
+// by its keeper, and by a label. The answers about a label are the rig's (cannotTell).
+func eachWay(t *testing.T, test func(t *testing.T, way func(*Config, *fleet.SessionSpec))) {
+	if runtime.GOOS != "darwin" {
+		t.Run("by the keeper", func(t *testing.T) { test(t, func(*Config, *fleet.SessionSpec) {}) })
+	}
+	t.Run("by the label", func(t *testing.T) { test(t, func(c *Config, _ *fleet.SessionSpec) { c.goos = "darwin" }) })
 }
 
 func (a *aTurn) anotherBoot() {
@@ -528,11 +556,13 @@ func (a *aTurn) addSeat(address string) string {
 	return ""
 }
 
-func TestResume_TheKeeperWasKilled(t *testing.T) {
+func TestResume_TheKeeperWasKilled(t *testing.T) { eachWay(t, theKeeperWasKilled) }
+
+func theKeeperWasKilled(t *testing.T, way func(*Config, *fleet.SessionSpec)) {
 	// prepare leaves a process that works against the service in the seat of a session
 	// whose keeper is then killed, and returns what shows whether anything was written.
 	prepare := func(t *testing.T, spare bool) (a *aTurn, next string, left proc, untouched func(string)) {
-		a = turnRig(t)
+		a = turnRig(t, way)
 		if spare {
 			next = a.addSeat("one@example.test")
 		}
@@ -547,7 +577,7 @@ func TestResume_TheKeeperWasKilled(t *testing.T) {
 			_, err := os.Readlink(filepath.Join(old, codexName, "planted"))
 			return err == nil
 		})
-		a.r.kill(a.d, a.s)
+		a.keeperDies()
 		return a, next, left, func(when string) {
 			t.Helper()
 			if raw, err := os.ReadFile(victim); err != nil || string(raw) != "untouched" {
@@ -576,7 +606,7 @@ func TestResume_TheKeeperWasKilled(t *testing.T) {
 			t.Errorf("the history is\n%s", got)
 		}
 		a.guarded()
-		if rep, err := InspectSeats(a.r.state); err != nil || !slices.Contains(rep.KeptBack, old) {
+		if rep, err := InspectSeats(a.r.state); err != nil || !slices.Contains(append(rep.KeptBack, rep.NotSettled...), old) || a.d.labels != slices.Contains(rep.NotSettled, old) {
 			t.Errorf("the doctor says %+v, %v", rep, err)
 		}
 		a.down()
@@ -596,7 +626,7 @@ func TestResume_TheKeeperWasKilled(t *testing.T) {
 	t.Run("no other seat is free", func(t *testing.T) {
 		a, _, _, untouched := prepare(t, false)
 		server := a.server()
-		a.waits(fleet.StatusUnknown, noSeatKept)
+		a.waits(fleet.StatusUnknown, a.noSeat())
 		time.Sleep(200 * time.Millisecond)
 		if a.started() != 1 {
 			t.Errorf("a server was started %d times", a.started())
@@ -604,7 +634,7 @@ func TestResume_TheKeeperWasKilled(t *testing.T) {
 		untouched("while it waits")
 		a.down()
 		a.up()
-		a.waits(fleet.StatusUnknown, noSeatKept)
+		a.waits(fleet.StatusUnknown, a.noSeat())
 		untouched("after a restart")
 		a.addSeat("two@example.test") // another account's, which it never gets
 		time.Sleep(100 * time.Millisecond)
@@ -621,7 +651,7 @@ func TestResume_TheKeeperWasKilled(t *testing.T) {
 	t.Run("another boot", func(t *testing.T) {
 		a, _, left, _ := prepare(t, false)
 		server, seat := a.server(), a.seat()
-		a.waits(fleet.StatusUnknown, noSeatKept)
+		a.waits(fleet.StatusUnknown, a.noSeat())
 		must(t, syscall.Kill(left.pid, syscall.SIGKILL))
 		a.anotherBoot()
 		a.runs(server)
@@ -635,15 +665,21 @@ func TestResume_TheKeeperWasKilled(t *testing.T) {
 }
 
 // A killed keeper costs the account one more seat, and not one for every try after it.
-func TestResume_OneMoreSeatInABoot(t *testing.T) {
-	a := turnRig(t)
+func TestResume_OneMoreSeatInABoot(t *testing.T) { eachWay(t, oneMoreSeatInABoot) }
+
+func oneMoreSeatInABoot(t *testing.T, way func(*Config, *fleet.SessionSpec)) {
+	a := turnRig(t, way)
+	again := noSeatAgain
+	if a.d.labels {
+		again = noSeatYet
+	}
 	first := a.seat()
 	a.addSeat("one@example.test")
 	a.addSeat("one@example.test")
 	a.guardFails(true)
 	server := a.server()
-	a.r.kill(a.d, a.s)
-	a.waits(fleet.StatusUnknown, noSeatAgain)
+	a.keeperDies()
+	a.waits(fleet.StatusUnknown, again)
 	second := a.seat()
 	free := func(when string) {
 		t.Helper()
@@ -664,7 +700,7 @@ func TestResume_OneMoreSeatInABoot(t *testing.T) {
 	for range 2 {
 		a.down()
 		a.up()
-		a.waits(fleet.StatusUnknown, noSeatAgain)
+		a.waits(fleet.StatusUnknown, again)
 		free("after a restart")
 	}
 	if second == first {
@@ -694,8 +730,9 @@ func TestResume_AKeeperThatStartsLate(t *testing.T) {
 		if step != "folder given up" || late.Pid != 0 {
 			return nil
 		}
-		h, err := keeper.Start(keeper.StartOptions{Dir: dir, Socket: keeper.SocketPath(d.stateDir, dir),
-			Argv: []string{"/bin/sleep", "1006"}, WorkDir: "/", Exe: sandbox.Launcher(), Reap: true})
+		opt := d.keeperOptions(dir)
+		opt.Argv, opt.WorkDir = []string{"/bin/sleep", "1006"}, "/"
+		h, err := keeper.Start(opt)
 		if err != nil {
 			t.Errorf("the late keeper did not start: %v", err)
 			return nil
@@ -889,7 +926,7 @@ func (a *aTurn) loses() {
 }
 
 func TestSeat_ALostSignInMovesToTheSameAccount(t *testing.T) {
-	for _, step := range []string{"", "stopped", "copied for the next seat", "moved", "conversation taken", "keeper started", "old seat settled", "guard proved"} {
+	for _, step := range []string{"", "stopped", "copied for the next seat", "move counted", "moved", "conversation taken", "keeper started", "old seat settled", "guard proved"} {
 		t.Run("cut at "+step, func(t *testing.T) {
 			a := turnRig(t)
 			other := a.addSeat("two@example.test")
@@ -1011,7 +1048,7 @@ func TestSeat_TheRolloutIsALink(t *testing.T) {
 			must(t, os.WriteFile(victim, []byte("not the session's to read"), 0o600))
 			server := a.server()
 			left := a.leftLinking("swap", victim, a.held().record().Start.Rollout)
-			a.r.kill(a.d, a.s)
+			a.keeperDies()
 			eventually(t, "it is decided", func() bool {
 				st := a.now()
 				return st.Status == fleet.StatusDead || st.Status == fleet.StatusIdle && a.server() != server
@@ -1033,7 +1070,7 @@ func TestSeat_NothingRunsWhenTheFileIsTaken(t *testing.T) {
 	a.reads(fleet.StatusIdle)
 	var pid int
 	_, _ = fmt.Sscan(a.lines("pid")[0], &pid)
-	command, _ := readStat(pid)
+	command, _ := procOf(pid)
 	rec, old, server := a.held().record(), a.seat(), a.server()
 	theServer := proc{rec.Server.Pid, rec.Server.Started}
 	a.signedOut()
@@ -1065,7 +1102,7 @@ func TestSeat_TheOldSeatIsNotGranted(t *testing.T) {
 	a := turnRig(t)
 	next := a.addSeat("one@example.test")
 	old, server := a.seatDir(), a.server()
-	a.r.kill(a.d, a.s) // so the old seat stays there
+	a.keeperDies() // so the old seat stays there
 	a.runs(server)
 	if a.seat() != next {
 		t.Fatal("it did not move, so the case is not made")
@@ -1079,12 +1116,14 @@ func TestSeat_TheOldSeatIsNotGranted(t *testing.T) {
 	}
 }
 
-func TestSeat_TheOldSeatGoesWhenItIsClear(t *testing.T) {
+func TestSeat_TheOldSeatGoesWhenItIsClear(t *testing.T) { eachWay(t, theOldSeatGoesWhenItIsClear) }
+
+func theOldSeatGoesWhenItIsClear(t *testing.T, way func(*Config, *fleet.SessionSpec)) {
 	// That it goes at once when it is clear is in the test of the move.
-	a := turnRig(t)
+	a := turnRig(t, way)
 	old, server := a.seat(), a.server()
 	a.loses()
-	a.r.kill(a.d, a.s)
+	a.keeperDies()
 	a.waits(fleet.StatusUnknown, noSeatLost)
 	_, err := a.d.Send(t.Context(), fleet.Request{}, a.s.SessionRef, "hello", driver.SendOptions{Submit: true})
 	if _, reason, _ := kindOf(err); reason != fleet.ReasonSignInRequired {
@@ -1118,8 +1157,10 @@ func TestSeat_TheOldSeatGoesWhenItIsClear(t *testing.T) {
 
 // A keeper that was started before a move can come late and run on the seat that was left.
 // So what is not shown clear of the session is not shown clear of that seat either.
-func TestSeat_TheOldSeatIsKeptWithTheNewOne(t *testing.T) {
-	a := turnRig(t)
+func TestSeat_TheOldSeatIsKeptWithTheNewOne(t *testing.T) { eachWay(t, theOldSeatIsKeptWithTheNewOne) }
+
+func theOldSeatIsKeptWithTheNewOne(t *testing.T, way func(*Config, *fleet.SessionSpec)) {
+	a := turnRig(t, way)
 	old := a.seat()
 	a.loses()
 	a.cutAt("keeper started")
@@ -1128,9 +1169,14 @@ func TestSeat_TheOldSeatIsKeptWithTheNewOne(t *testing.T) {
 	if got := seatOf(a.d, old); a.seat() != next || got.Tree != treeClear || got.Left == "" {
 		t.Fatalf("it is on %s and the old seat is %+v, so the case is not made", a.seat(), got)
 	}
-	a.r.kill(a.d, a.s)
+	a.keeperDies()
 	a.up()
-	a.waits(fleet.StatusUnknown, noSeatKept)
+	// Nor is it known of two seats now, so it gets no other one.
+	want := noSeatAgain
+	if a.d.labels {
+		want = noSeatYet
+	}
+	a.waits(fleet.StatusUnknown, want)
 	if got := seatOf(a.d, old); got.Tree != treeKept || got.Left == "" || !thereIs(a.d.seats.seatDir(old)) {
 		t.Errorf("the old seat is %+v", got)
 	}

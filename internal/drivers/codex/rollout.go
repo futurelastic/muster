@@ -1,6 +1,7 @@
 package codex
 
 import (
+	"context"
 	"errors"
 	"io"
 	"io/fs"
@@ -58,7 +59,7 @@ func (d *Driver) rolloutCopy(key, seat string) string {
 // takeRollout makes a copy of the session's conversation for the seat to, which is own
 // or another one. The session's processes have ended, or could not be shown to have: then
 // one of them can change what is in the conversation, and nothing else.
-func (d *Driver) takeRollout(s *session, own, to string) error {
+func (d *Driver) takeRollout(ctx context.Context, s *session, own, to string) error {
 	rec := s.record()
 	mine := d.rolloutCopy(s.key, own)
 	if _, err := os.Lstat(mine); err == nil {
@@ -71,7 +72,7 @@ func (d *Driver) takeRollout(s *session, own, to string) error {
 			return err
 		}
 		defer from.Close()
-		return d.keepRollout(from, d.rolloutCopy(s.key, to))
+		return d.keepRollout(ctx, from, d.rolloutCopy(s.key, to))
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
@@ -83,18 +84,32 @@ func (d *Driver) takeRollout(s *session, own, to string) error {
 		return err
 	}
 	defer from.Close()
-	return d.keepRollout(from, d.rolloutCopy(s.key, to))
+	return d.keepRollout(ctx, from, d.rolloutCopy(s.key, to))
+}
+
+// until is a file that is read until ctx ends: the close of the session, or the end of the
+// service, does not wait for a long copy.
+type until struct {
+	ctx  context.Context
+	file *os.File
+}
+
+func (u until) Read(p []byte) (int, error) {
+	if err := u.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return u.file.Read(p)
 }
 
 // keepRollout copies from into a file that appears whole or not at all.
-func (d *Driver) keepRollout(from *os.File, to string) error {
+func (d *Driver) keepRollout(ctx context.Context, from *os.File, to string) error {
 	dir := filepath.Dir(to)
 	tmp, err := privfs.CreateTemp(dir, ".rollout-*")
 	if err != nil {
 		return err
 	}
 	defer os.Remove(tmp.Name()) // no-op once it has its name
-	n, err := io.Copy(tmp, io.LimitReader(from, rolloutMaxBytes+1))
+	n, err := io.Copy(tmp, io.LimitReader(until{ctx, from}, rolloutMaxBytes+1))
 	if err == nil && n > rolloutMaxBytes { // it grew since it was judged
 		err = rolloutTooBig
 	}
@@ -116,7 +131,7 @@ func (d *Driver) keepRollout(from *os.File, to string) error {
 // putRollout puts the copy made for the seat back into it, at the path Codex gave it. The
 // seat has just been emptied, and nothing runs in it. The copy goes only once the file is
 // on disk, and before anything is started: from then on the seat's file is the newer one.
-func (d *Driver) putRollout(s *session, seat string) error {
+func (d *Driver) putRollout(ctx context.Context, s *session, seat string) error {
 	rec, mine := s.record(), d.rolloutCopy(s.key, seat)
 	from, err := os.Open(mine)
 	if err != nil {
@@ -131,7 +146,7 @@ func (d *Driver) putRollout(s *session, seat string) error {
 	if err != nil {
 		return err
 	}
-	_, err = io.Copy(file, from)
+	_, err = io.Copy(file, until{ctx, from})
 	if err == nil {
 		err = file.Sync()
 	}

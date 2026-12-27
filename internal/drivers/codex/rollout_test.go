@@ -1,3 +1,5 @@
+//go:build linux || darwin
+
 package codex
 
 import (
@@ -82,7 +84,7 @@ func TestRollout_Take(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			d, s, seat, file := takes(t)
 			tc.change(t, s, file)
-			err := d.takeRollout(s, seat, "another")
+			err := d.takeRollout(t.Context(), s, seat, "another")
 			var why final
 			if tc.want == nil && err != nil || tc.want != nil && (!errors.Is(err, tc.want) || !errors.As(err, &why)) {
 				t.Errorf("it answered %v, want %v", err, tc.want)
@@ -108,11 +110,11 @@ func TestRollout_Take(t *testing.T) {
 // for another seat is made anew, and from the copy that is whole.
 func TestRollout_ACopyForItsOwnSeatComesFirst(t *testing.T) {
 	d, s, seat, file := takes(t)
-	must(t, d.takeRollout(s, seat, seat))
+	must(t, d.takeRollout(t.Context(), s, seat, seat))
 	must(t, os.WriteFile(file, []byte("cut sh"), 0o600))
 	must(t, os.WriteFile(d.rolloutCopy(s.key, "another"), []byte("older"), 0o600))
-	must(t, d.takeRollout(s, seat, seat))
-	must(t, d.takeRollout(s, seat, "another"))
+	must(t, d.takeRollout(t.Context(), s, seat, seat))
+	must(t, d.takeRollout(t.Context(), s, seat, "another"))
 	for _, to := range []string{seat, "another"} {
 		if raw, err := os.ReadFile(d.rolloutCopy(s.key, to)); err != nil || string(raw) != "the conversation" {
 			t.Errorf("the copy is %q, %v", raw, err)
@@ -123,7 +125,7 @@ func TestRollout_ACopyForItsOwnSeatComesFirst(t *testing.T) {
 		t.Error("the copy for a seat that is not the session's is still there")
 	}
 	must(t, os.RemoveAll(filepath.Join(d.seats.seatDir(seat), codexName, "sessions")))
-	must(t, d.putRollout(s, seat))
+	must(t, d.putRollout(t.Context(), s, seat))
 	if raw, err := os.ReadFile(file); err != nil || string(raw) != "the conversation" {
 		t.Errorf("the seat has %q, %v", raw, err)
 	}

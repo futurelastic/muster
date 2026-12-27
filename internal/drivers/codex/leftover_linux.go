@@ -93,8 +93,15 @@ func processes() (map[int]procStat, error) {
 	return out, nil
 }
 
+// certificates is a file the server has to be pointed at to read any: none here.
+const certificates = ""
+
+// SystemProblem says what of this system keeps a session from starting, apart from its
+// sandbox: nothing here.
+func SystemProblem() string { return "" }
+
 // killServer ends a session's server, if it is still that process.
-func killServer(server keeper.AgentInfo) {
+func killServer(server keeper.AgentInfo, _ string) {
 	if (proc{server.Pid, server.Started}).runs() {
 		_ = syscall.Kill(server.Pid, syscall.SIGKILL)
 	}

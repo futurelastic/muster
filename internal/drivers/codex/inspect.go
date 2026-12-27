@@ -16,8 +16,8 @@ type SeatReport struct {
 	// NotSettled are the seats whose session is over and that have not been
 	// confirmed empty. The service tries again when it starts.
 	NotSettled []string
-	// KeptBack are those of them whose session may have left something running. They
-	// stay so until the machine starts again.
+	// KeptBack are those of them whose session may have left something running that the
+	// service cannot ask the system about. They stay so until the machine starts again.
 	KeptBack []string
 	// Unknown is how many seat folders the register does not know. A running
 	// service has one during a sign-in, and removes the rest when it starts.
@@ -57,7 +57,7 @@ func InspectSeats(stateDir string) (SeatReport, error) {
 	}
 	rep.Accounts, rep.Seats = len(doc.Accounts), len(doc.Seats)
 	unsettled := func(s seatRecord) {
-		if clear, err := s.clear(); s.Tree == treeKept && (err != nil || !clear) {
+		if clear, err := s.clear(); s.Tree == treeKept && s.Label == "" && (err != nil || !clear) {
 			rep.KeptBack = append(rep.KeptBack, s.ID)
 		} else {
 			rep.NotSettled = append(rep.NotSettled, s.ID)

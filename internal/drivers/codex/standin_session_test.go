@@ -3,6 +3,7 @@
 package codex
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -78,8 +80,12 @@ func (s *standInThreads) hookCommand(command string) *exec.Cmd {
 	return cmd
 }
 
-// accountShell is the shell the system has for this account.
+// accountShell is the shell the system has for this account. macOS keeps it where a
+// confined process does not reach, and gives every new account zsh.
 func accountShell() string {
+	if runtime.GOOS == "darwin" {
+		return "/bin/zsh"
+	}
 	raw, _ := os.ReadFile("/etc/passwd")
 	for _, line := range strings.Split(string(raw), "\n") {
 		if f := strings.Split(line, ":"); len(f) == 7 && f[2] == fmt.Sprint(os.Getuid()) && f[6] != "" {
@@ -537,9 +543,14 @@ func (s *standInThreads) start(id, params json.RawMessage, resume string) {
 	var p struct {
 		Cwd            string          `json:"cwd"`
 		ApprovalPolicy string          `json:"approvalPolicy"`
+		Reviewer       string          `json:"approvalsReviewer"`
+		Provider       string          `json:"modelProvider"`
 		Config         json.RawMessage `json:"config"`
 	}
 	_ = json.Unmarshal(params, &p)
+	// What the request does not name is the machine's, and in a resume what the
+	// conversation's file says last (0.180.0, from the source).
+	was := struct{ Reviewer, Provider string }{"auto_review", "openai"}
 	_ = json.Unmarshal(p.Config, &s.config)
 	s.cwd, s.policy = p.Cwd, p.ApprovalPolicy
 	_ = os.WriteFile(threadFile, params, 0o600)
@@ -561,6 +572,14 @@ func (s *standInThreads) start(id, params json.RawMessage, resume string) {
 			return
 		}
 		s.id, s.rollout = resume, found[0]
+		raw, _ := os.ReadFile(s.rollout)
+		for _, line := range strings.Split(string(raw), "\n") {
+			_ = json.Unmarshal([]byte(line), &was)
+		}
+		if p.Provider != "" && p.Provider != was.Provider {
+			s.refuse(id, "Cannot change this thread's model provider from `"+was.Provider+"` to `"+p.Provider+"` on resume.", "")
+			return
+		}
 		if s.sc.ResumesAs != "" {
 			s.id = s.sc.ResumesAs
 		}
@@ -580,13 +599,11 @@ func (s *standInThreads) start(id, params json.RawMessage, resume string) {
 		_ = os.MkdirAll(filepath.Dir(s.rollout), 0o700)
 		s.keep("thread", s.id)
 	}
-	says := s.sc.SandboxSays
-	if says == "" {
-		says = "dangerFullAccess"
-	}
+	says := cmp.Or(s.sc.SandboxSays, "dangerFullAccess")
 	s.out(`{"method":"thread/started","params":{"thread":{"id":%q}},"emittedAtMs":1}`, s.id)
-	s.out(`{"id":%s,"result":{"thread":{"id":%q,"sessionId":%q,"path":%q,"cwd":%q,"turns":[]},"model":"gpt-6-luna","cwd":%q,"approvalPolicy":%q,"sandbox":{"type":%q}}}`,
-		id, s.id, s.id, s.rollout, p.Cwd, p.Cwd, p.ApprovalPolicy, says)
+	s.out(`{"id":%s,"result":{"thread":{"id":%q,"sessionId":%q,"path":%q,"cwd":%q,"turns":[]},"model":"gpt-6-luna","cwd":%q,"approvalPolicy":%q,"approvalsReviewer":%q,"modelProvider":%q,"sandbox":{"type":%q}}}`,
+		id, s.id, s.id, s.rollout, p.Cwd, p.Cwd, p.ApprovalPolicy, cmp.Or(s.sc.ReviewerSays, p.Reviewer, was.Reviewer),
+		cmp.Or(s.sc.ProviderSays, p.Provider, was.Provider), says)
 	go s.connect()
 	go s.tools()
 }

@@ -1,14 +1,15 @@
 # 901 — Codex runs on a driver of its own, with one sign-in per session
 
 Status: **accepted, partly built** (muster #901, the design record of epic #899). The seats,
-their register and the sign-in of §1 are built, on Linux (#911), and so are creating and closing a
+their register and the sign-in of §1 are built (#911), and so are creating and closing a
 session (#902): taking a seat and giving it back, the start gate of §2 on a create, and the
 sandbox and environment of §8. So are turns (#903): the state of §4 but for `waiting_input` and
 `quota_blocked`, §5, the messaging tool and the models of §3, and a restart of the service while the
 server lives (§7). So is starting a session again whose server has ended (#929): the resume of §7
 through the gate of §2, the move to another seat of §1, and the switch of a model and an effort. Nobody
 is asked for an approval yet (#904): the driver declines
-each request at once, so `default` allows no command. Every other statement about what the driver
+each request at once, so `default` allows no command. All of it runs on Linux and macOS (#906).
+Every other statement about what the driver
 does is a decision to be built.
 Statements under *What was measured* are things the agent did.
 
@@ -282,7 +283,7 @@ Rejected: **a session-start hook as the receipt** (it runs only when the first t
 Rejected: **`hooks/list`** (it does not show a hook passed per thread). Rejected: **trusting
 the hook by its hash in the settings file**, which a session's tool can rewrite.
 
-## 2a. What #902 settled, on Linux
+## 2a. What #902 settled
 
 Three things this record had left open. The tests are in `internal/drivers/codex/`; they run the real
 keeper and the real sandbox, with a stand-in server and guard.
@@ -358,7 +359,45 @@ process is left (other programs are confined the same way, and `/proc` can hide 
 `TestRestart_AfterTheServiceWasKilledInACreate`, `TestClose_StopsWhatEndedItsMainThread`,
 `TestClose_FindsWhatEndedItsMainThread` and `TestRestart_AKeeperThatStartsLate`.
 
-**What a session's tools can close.** The Linux sandbox does not limit `chmod`, so a tool can take away
+**On macOS a label in the sandbox shows it** (muster #906). macOS has no reaper, but a sandbox profile
+is inherited by every child and cannot be taken off. So each session's profile allows one name that no
+other profile allows, `muster.session.` and 32 random hex digits, and the kernel can be asked of any
+process whether it carries it (`sandbox_check`). The label is written in the register with `started`,
+before the keeper starts, and is forgotten only with `clear`.
+
+- **Asking.** Two questions: the label is allowed, and a second name, which every session's profile
+  refuses, is refused. An unconfined process allows both, so it is not taken for the session's.
+- **One pass:** list all processes (`proc_listpids`, under the kernel's list lock), ask each one, and
+  only then read its state. A process that is ending answers "not labelled" although a child of it can
+  run, so its answer counts for nothing. It is passed over only when, before this pass took its list, it
+  had been a zombie, or had been ending for 1 s. A list that is full, or lacks process 0 (the last of the
+  walk), or a process that cannot be told, makes the pass void.
+- **Clear** is a pass with nothing labelled and nothing void. One is enough: what is labelled comes only
+  from what is labelled, and a process that ran when the list was taken is in it.
+- What carries the label is sent SIGTERM for up to 2 s, then SIGKILL for up to 3 s. The end of the
+  session is asked under the lock on the keeper's folder, as on Linux.
+- **The mark `kept` does not end the matter there.** The label is in the kernel and not in the keeper, so
+  the system is asked again at each start of the service, and a killed keeper costs no seat.
+- **The service tests the mechanism on the machine itself** before the first create: it labels a process,
+  sees the label on it and not on itself, and ends it. Where that fails, every create is refused
+  `unsupported` before a seat is taken.
+
+| Measured (macOS 26.7 arm64, 15.8 x86_64) | |
+|---|---|
+| 960 closes, 320 of them of sessions that fork and leave without a pause | all shown clear, none while something ran |
+| Time for one leftover | medians of 10 to 19 ms, 63 ms at most; with eight programs that start others without a pause, medians of 28 to 82 ms, 1.2 s at most |
+| Passing over every zombie | says clear while a process of the session runs |
+| A process that ran when the list was made, and is not in it | `proc_listpids`: none in 446,790 looks. `kern.proc.all`: 85 in 800,663, and with a rule that passed over zombies it said clear too early in 107 of 240 closes |
+
+Rejected on macOS: always keeping the seat (a device code or a reboot for each close). Rejected: never
+passing over an ending process (complete, but one unrelated process stuck there keeps every seat).
+Rejected: following parent ids (a process whose parent left is process 1's) and the system's own grouping
+of processes (the service and all its sessions share one). Shown by the `TestEndLabelled_*` tests and
+`TestLabel_CannotBeLeft` in `internal/sandbox`, and here by `TestClose_NotShownKeepsTheSeat` and the tests
+above that name no thread, which run on both systems.
+
+**What a session's tools can close.** The Linux sandbox does not limit `chmod` (the macOS one refuses it
+outside the grants), so a tool can take away
 the service's own right to its folders. The driver therefore puts the modes back before it uses them: when
 the service starts, before a create and a sign-in, and before and during a close. A tool that does it again
 and again beats every repair while it runs, and what ends it is the close. So where a step of a close is
@@ -583,7 +622,7 @@ The guard runs before the approval, so an `accept` can never undo a refusal of t
 ## 7. The keeper, the record, and a restart
 
 The keeper of #890 serves this driver **with no message of its own**. It asks for one thing the others do
-not: that the keeper be the reaper of what its agent starts (§ 2a, ADR 890 § 5).
+not, on Linux: that the keeper be the reaper of what its agent starts (§ 2a, ADR 890 § 5).
 
 - **One keeper per session**, because there is one server per session. Its directory is in the
   session's directory, not in the seat: the journal belongs to the session and goes with it,
@@ -609,8 +648,8 @@ not: that the keeper be the reaper of what its agent starts (§ 2a, ADR 890 § 5
   returns and no log may hold.
 - Closing the server's input ends it with status 0. A tool's command runs in a process group
   of its own, so stopping the server's group does not reach it. On Linux the keeper ends it as
-  the reaper of the tree. macOS has no such reaper: #906 has to find a proof of its own there,
-  or every close would keep its seat until a reboot.
+  the reaper of the tree. macOS has no such reaper; there the driver ends what carries the
+  session's label (§ 2a).
 
 **What the record is made of:**
 
@@ -686,9 +725,15 @@ the developer instructions.
   writing, is refused `invalid`. So is a `contextRef` that is, or leads to, that file or that
   binary, or a file in the state directory. It is opened without waiting and judged by what was
   opened, so a name that turns into a pipe or another file meanwhile changes nothing (muster #925).
-- **macOS** needs two more things, both measured on #804: the preference service together with
-  a deny on all preferences but Codex's own, and `CODEX_CA_CERTIFICATE` naming a readable
-  certificate file.
+- **macOS** needs more (muster #906): the preference service, without which the server starts no
+  thread, together with a deny on all preferences but Codex's own; and `CODEX_CA_CERTIFICATE`
+  naming `/etc/ssl/cert.pem`, without which it does not reach the provider. A create is refused
+  `unsupported` where that file cannot be read. Two rules keep a session from the others, as the
+  Linux sandbox does: a signal reaches only processes of the same sandbox, and so does a look at
+  another process, its environment included (that takes a deny on `process-info*` and one on the
+  `kern.procargs` names; either alone leaves a way). The other runtimes' profile is unchanged.
+  Shown by `TestSession_AToolIsKeptIn`, `TestSession_OtherPreferences` and
+  `TestPinnedServer_StartsAThreadUnderTheProfile`.
 - **`network` is declared `open` only.** The model is always outside the machine, so a session
   with a closed network could never answer. A create that asks for `closed` is refused
   `unsupported`.
@@ -781,8 +826,8 @@ file edits, which the server makes itself, and it does nothing on macOS.
 - **A resume needs room for a second copy of the conversation** for a moment, and reads the session's whole
   journal once.
 - Every open session holds a seat, also when it does nothing.
-- **A keeper that is killed costs the seat until the machine starts again** (§ 2a), and the seat its session
-  is moved to as well, once that session's server ends or it is closed: two seats at most (§ 1). A session cannot
+- **On Linux a keeper that is killed costs the seat until the machine starts again** (§ 2a), and the seat its
+  session is moved to as well, once that session's server ends or it is closed: two seats at most (§ 1). A session cannot
   kill it; the system can, when memory runs out. `docs/install.md` has the way out without a reboot.
   A session can cost its own seat in the same way, by closing its keeper's folder in the moment the
   keeper is stopped.
@@ -790,7 +835,7 @@ file edits, which the server makes itself, and it does nothing on macOS.
   session's tool gave its own sign-in, in its working folder, is not known as one: a create whose caller
   names that file as `contextRef` reads it. And because it is judged once it is open, a `contextRef` that
   names a device or a pipe opens it before it is refused.
-- **`chmod` is not limited.** A tool can change the mode of any file the service's user owns, granted or
+- **On Linux `chmod` is not limited.** A tool can change the mode of any file the service's user owns, granted or
   not. The driver repairs what stands between the service and its sessions, and not other files, nor
   folders above the state directory. Between a change and its repair another user of the machine may
   look in.
@@ -801,6 +846,19 @@ file edits, which the server makes itself, and it does nothing on macOS.
   tried again), and a restart of the service can leave this runtime unavailable, because the records that
   name the server cannot be read. Closing that session first, ending the process or a reboot ends it. If
   the session's keeper has also died, killing the server does not end the tool.
+- **The proof on macOS rests on `sandbox_check`, which Apple does not document**, like the language of the
+  profiles. A macOS that changes it fails the service's own test, and starts no session.
+- **On macOS the 1 s for a process that is ending is a bound and not a proof.** It has no thread left once
+  it is a zombie; before that it could, in theory, still be starting a child. A list that the kernel cut
+  short is known by process 0 missing, which holds for the walk of live processes; that no process that is
+  ending is cut after it was read in the public source and not seen.
+- **On macOS a signal goes to a process id**, a moment after that process was asked: the system has no
+  handle to hold it by. And a clock set back during a pass, together with an id given out again, could
+  make a new process look old.
+- **What still keeps a seat back on macOS** is a session that starts processes faster than they can be
+  stopped for 5 s, or a process that cannot be killed. A start of the service asks again.
+- **On macOS a session's tools can read the settings an administrator manages for Codex**: the server
+  needs them.
 - **Work that another service does for a session** over a loopback TCP port is not the session's process
   and not in its sandbox, so nothing here ends it.
 - **An interrupt ends the commands of the session's own thread.** What it does to a sub-agent that works, and to
@@ -823,7 +881,7 @@ file edits, which the server makes itself, and it does nothing on macOS.
 | #929 starting again | the resume of a session whose server has ended, through the whole gate; revive; the move to another seat, after a lost sign-in or a killed keeper; the switch of a model or an effort. The sweep on macOS is #906's |
 | #904 approval requests | the three requests of §6. A question to the user is **not** shown |
 | #905 record, usage, limits | refusals taken from `hook/completed`; figures per account; seat counts on the account list |
-| #906 sandbox | the rest of the sandbox: the macOS rules, and the probe on both systems. `closed` is refused, so its "Done when" can ask only for an open network |
+| #906 sandbox | built: the macOS rules and the label of § 2a, and the probe on both systems. `closed` is refused, so its "Done when" can ask only for an open network |
 | #907 proof | §10 |
 
 Later, not filed: parking (§8), which is a stop and then the resume of §7, `resume` of a closed conversation, `agentSpec`, messages for the
@@ -832,7 +890,7 @@ next turn, resuming after a limit, images in the record, a plan mode, questions 
 ## Not verified
 
 - What #903 built, with the real server (#907). It was built against the release's source and the messages
-  measured above, and run with a stand-in server, the real keeper and the real sandbox on Linux. Open are:
+  measured above, and run with a stand-in server, the real keeper and the real sandbox on both systems. Open are:
   - that the messaging tool's header in the settings of `thread/start` is used, that the notice of its
     start names the thread, and that its approval setting holds under `untrusted`;
   - that Codex writes that header to no file but the conversation's own, if to that;
@@ -855,8 +913,11 @@ next turn, resuming after a limit, images in the record, a plan mode, questions 
   - a sign-in that is really lost, and a move between two real seats.
 - That the pinned release passes the gate as built in #902. It was built against the messages
   measured above and the release's source, and run with a stand-in server and guard only. With
-  them, and the real sandbox on Linux, a session could not read another seat, the register or the
-  journal, and could not write its guard; cell 9 of §10 checks it with the real server.
+  them, and the real sandbox on Linux and macOS, a session could not read another seat, the register or
+  the journal, and could not write its guard; cell 9 of §10 checks it with the real server. On macOS
+  the real server was seen to start a thread and run commands under a session's sandbox, with nobody
+  signed in.
+- A Mac with System Integrity Protection on: every hosted one has it off. macOS 14.
 - Which shell the real server runs the hook with, whether as a login shell, and with a pipe or a
   socket for its input: read in the source as the account's shell, `-c` and a pipe (#907).
 - More than two sign-ins of one account, and what the provider thinks of many.

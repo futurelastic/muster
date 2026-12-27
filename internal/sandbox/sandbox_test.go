@@ -1,6 +1,7 @@
 package sandbox
 
 import (
+	"os"
 	"runtime"
 	"strings"
 	"testing"
@@ -115,6 +116,46 @@ func TestHostSupportIsDeclaredOnlyWhereItCanBeEnforced(t *testing.T) {
 	default:
 		if sup != nil || why == "" {
 			t.Fatalf("declared a sandbox on %s, or gave no reason: %+v %q", runtime.GOOS, sup, why)
+		}
+	}
+}
+
+// The rules of a session whose end has to be shown are its alone: every other caller
+// gets the profile there was before them (testdata, written by the build before #906).
+func TestProfile_WithoutASessionIsUnchanged(t *testing.T) {
+	for _, network := range []fleet.SandboxNetwork{fleet.SandboxNetworkOpen, fleet.SandboxNetworkClosed} {
+		plan := &Plan{Network: network, Read: []string{"/usr", "/work"}, Write: []string{"/work"}}
+		got, err := plan.Profile()
+		if err != nil {
+			t.Fatal(err)
+		}
+		want, err := os.ReadFile("testdata/profile-" + string(network) + ".sb")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != strings.ReplaceAll(string(want), "\r\n", "\n") {
+			t.Errorf("the profile with a network that is %s is now\n%s", network, got)
+		}
+
+		plan.Session = &SessionRules{Label: NewLabel(), PreferenceDomain: "com.example.own"}
+		with, err := plan.Profile()
+		if err != nil {
+			t.Fatal(err)
+		}
+		more, isAfter := strings.CutPrefix(with, got)
+		if !isAfter {
+			t.Fatalf("a session's rules do not come last:\n%s", with)
+		}
+		for _, rule := range []string{plan.Session.Label, `(allow mach-lookup (global-name "com.apple.cfprefsd.agent"))`,
+			`(deny user-preference-read user-preference-write)`, `(preference-domain "com.example.own")`,
+			"(deny signal)", "(deny process-info*)", `(deny sysctl-read (sysctl-name-prefix "kern.procargs"))`} {
+			if !strings.Contains(more, rule) {
+				t.Errorf("a session's rules lack %s:\n%s", rule, more)
+			}
+		}
+		plan.Session.Label = `x") (allow default) ("`
+		if _, err := plan.Profile(); err == nil {
+			t.Error("a label that is none is written into a profile")
 		}
 	}
 }

@@ -1038,8 +1038,8 @@ inside the configuration folder.
 
 ### Codex: signing accounts in
 
-This build signs accounts in to the Codex runtime and runs sessions on it, on Linux (ADR 901). It
-needs `FLEET_STATE_DIR`.
+This build signs accounts in to the Codex runtime and runs sessions on it, on Linux and macOS
+(ADR 901). It needs `FLEET_STATE_DIR`.
 
 **Create sessions with `permissionMode` `auto` or `bypass` for now.** Nobody is asked for an approval
 yet (muster #904), so in `default`, which is also what a create without one gets, every command and
@@ -1080,9 +1080,10 @@ the sign-in in it. Never copy one: two holders of a sign-in end each other. `mus
 of seat that are kept back after their session:
 
 - one the service **tries again when it starts**: restart the service;
-- one kept back **until this machine starts again**: the session's keeper was killed, so it cannot be shown
-  that nothing of that session still runs there. Restart the machine, or remove the seat by hand as below
-  and sign the account in once more.
+- one kept back **until this machine starts again** (Linux): the session's keeper was killed, so it cannot
+  be shown that nothing of that session still runs there. Restart the machine, or remove the seat by hand
+  as below and sign the account in once more. On macOS the service can ask again, so such a seat is of
+  the first kind.
 
 **Keep one sign-in more than you open sessions.** A session whose sign-in is lost, or whose keeper was killed,
 goes on in another free one of the **same** account. Until there is one it waits, or, where only its sign-in is
@@ -1117,8 +1118,11 @@ A session starts only when two things are true, and `muster doctor` has a row fo
   Every start copies them into one folder of the session, which it can read and not write. So the
   program finds its files beside itself, and a new version is used from the next session on. They must
   be yours or the system's, not writable by everybody, and outside every folder a session works in.
-- **`runtime.codex.sandbox`: this machine can enforce the sandbox** (Linux 6.12 or newer; the row
-  `sandbox.host` has the details). A create must ask for it, itself or through `createPolicy`; an empty
+- **`runtime.codex.sandbox`: this machine can enforce the sandbox** (Linux 6.12 or newer, or macOS; the
+  row `sandbox.host` has the details). On macOS the row also says whether the end of a session can be
+  shown and whether `/etc/ssl/cert.pem` can be read; without either no session starts. Measured on macOS
+  26.7 (arm64) and 15.8 (x86_64). Every change is checked on arm64; x86_64 was checked when
+  this was built and is not on every change (`scripts/ci-macos-codex.sh` does it by hand). A create must ask for it, itself or through `createPolicy`; an empty
   `"sandbox": {}` is enough, and `network: "closed"` is refused.
 
 **What the guard has to answer.** Codex runs it with no argument, with one event as JSON on standard
@@ -1140,7 +1144,7 @@ sign-in in it. Not another seat, the register, the journal or the guard. A creat
 this service's configuration file or binary in it is refused, so keep both out of the folders sessions work
 in. Closing it deletes the conversation and ends everything it started.
 
-The sandbox does not keep a session from changing the **mode** of a file you own. The service puts its own
+On Linux the sandbox does not keep a session from changing the **mode** of a file you own. The service puts its own
 folders right again by itself, with one exception: if it does not start because it may not open
 `FLEET_STATE_DIR`, run `chmod 700` on that folder.
 

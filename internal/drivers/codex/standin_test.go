@@ -9,8 +9,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -68,6 +70,8 @@ type script struct {
 	NoModels bool
 	// ResumesAs is the id it gives a thread that is resumed, "" for the thread's own.
 	ResumesAs string
+	// ReviewerSays and ProviderSays replace what it reports for the thread.
+	ReviewerSays, ProviderSays string
 }
 
 // What the person does on the provider's page, written to a file named act.
@@ -114,6 +118,10 @@ func TestMain(m *testing.M) {
 	if len(os.Args) > 1 && os.Args[1] == serviceArg {
 		aService(os.Args[2:])
 	}
+	if runtime.GOOS == "darwin" {
+		// The usual one is long, and behind a link that the sandbox does not follow.
+		_ = os.Setenv("TMPDIR", "/private/tmp")
+	}
 	os.Exit(m.Run())
 }
 
@@ -123,7 +131,7 @@ const serviceArg = "__service"
 
 func aService(args []string) {
 	l := quick()
-	d, err := New(Config{Machine: "testbox", Package: args[0], StateDir: args[1], Guard: Guard{Program: args[2], Files: args[3:4]}, goos: "linux", limits: &l})
+	d, err := New(Config{Machine: "testbox", Package: args[0], StateDir: args[1], Guard: Guard{Program: args[2], Files: args[3:4]}, limits: &l})
 	if err == nil {
 		_, err = d.Create(context.Background(), fleet.Request{}, "k", fleet.SessionSpec{Cwd: fleet.AbsolutePath(args[4]), Sandbox: &fleet.SandboxSpec{}})
 	}
@@ -345,13 +353,17 @@ type rig struct {
 	// service are the service's own files, where a test names them.
 	service []string
 
-	mu   sync.Mutex
-	logs []string
+	// cannotTell: it is not shown of any label that nothing carries it (endLabelled).
+	cannotTell atomic.Bool
+
+	mu         sync.Mutex
+	logs       []string
+	askedAbout []string // the labels
 }
 
 func newRig(t *testing.T) *rig {
 	t.Helper()
-	r := &rig{t: t, pkg: t.TempDir(), state: t.TempDir()}
+	r := &rig{t: t, pkg: t.TempDir(), state: shortDir(t)}
 	self, err := os.Executable()
 	must(t, err)
 	must(t, os.Mkdir(filepath.Join(r.pkg, "bin"), 0o755))
@@ -367,6 +379,16 @@ func newRig(t *testing.T) *rig {
 	}
 	r.manifest(PinnedVersion)
 	return r
+}
+
+// shortDir is a folder with a short name: the state directory's path ends up in that of a
+// socket, which may have 103 bytes on macOS.
+func shortDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "cx")
+	must(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
 }
 
 func (r *rig) manifest(version string) {
@@ -416,7 +438,7 @@ func quick() limits {
 }
 
 func (r *rig) config(l limits) Config {
-	return Config{Machine: "testbox", Package: r.pkg, StateDir: r.state, goos: "linux", limits: &l,
+	return Config{Machine: "testbox", Package: r.pkg, StateDir: r.state, limits: &l,
 		Logf: func(f string, a ...any) {
 			r.mu.Lock()
 			defer r.mu.Unlock()
