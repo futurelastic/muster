@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"path"
 	"sort"
 	"strconv"
 	"strings"
@@ -185,8 +186,9 @@ const stopWait = 10 * time.Second
 // made again from a fresh reading of the process table, and a failed one means
 // nothing is signalled: the directory must be this run's, the pid must still be
 // working under it with the same start time, lead its own process group, and be
-// running `serve`.
-func (h *Host) StopOwnEngine(dir, runID string, target RuntimeProc) error {
+// running the runtime's server (IsServer, with the program the runtime's traits
+// name).
+func (h *Host) StopOwnEngine(dir, runID, program string, target RuntimeProc) error {
 	refuse := func(why string) error {
 		return fmt.Errorf("refusing to end process %d: %s", target.PID, why)
 	}
@@ -213,7 +215,7 @@ func (h *Host) StopOwnEngine(dir, runID string, target RuntimeProc) error {
 		return refuse("its start time changed, so it is another process")
 	case found.PGID != found.PID:
 		return refuse("it does not lead its own process group")
-	case !HasServeWord(found.Command):
+	case !IsServer(found.Command, program):
 		return refuse("it is not a runtime server")
 	}
 
@@ -237,10 +239,14 @@ func (h *Host) StopOwnEngine(dir, runID string, target RuntimeProc) error {
 	return nil
 }
 
-// HasServeWord reports whether a command line runs `serve`.
-func HasServeWord(command string) bool {
+// IsServer reports whether a command line is a runtime's server: it runs the
+// program named, or with none named it runs `serve`.
+func IsServer(command, program string) bool {
 	for _, w := range strings.Fields(command) {
-		if w == "serve" {
+		if program == "" && w == "serve" {
+			return true
+		}
+		if program != "" && path.Base(w) == program {
 			return true
 		}
 	}
@@ -275,4 +281,43 @@ func (h *Host) EnvHolds(pid int, name, value string) (bool, error) {
 		return false, fmt.Errorf("read the environment of process %d: %w", pid, err)
 	}
 	return n > 0, nil
+}
+
+// ReplaceWithLink moves a directory of this run aside and leaves a link to
+// another, empty directory in its place: a granted folder that now leads
+// somewhere else, which a runtime refuses to start a session on again.
+func (h *Host) ReplaceWithLink(dir, runID string) error {
+	if err := RemoveGuard(dir, runID); err != nil {
+		return err
+	}
+	if _, err := h.sh(`[ -d "$1" ] && [ ! -L "$1" ] && mv -- "$1" "$1.kept" && mkdir -p -- "$1.other" && ln -s -- "$1.other" "$1"`, dir); err != nil {
+		return fmt.Errorf("replace a granted folder with a link: %w", err)
+	}
+	return nil
+}
+
+// RestoreDir undoes ReplaceWithLink.
+func (h *Host) RestoreDir(dir, runID string) error {
+	if err := RemoveGuard(dir, runID); err != nil {
+		return err
+	}
+	if _, err := h.sh(`[ -L "$1" ] && rm -- "$1" && mv -- "$1.kept" "$1"`, dir); err != nil {
+		return fmt.Errorf("put a granted folder back: %w", err)
+	}
+	return nil
+}
+
+// List returns the names in a directory of the host.
+func (h *Host) List(dir string) ([]string, error) {
+	out, err := h.sh(`ls -1A -- "$1"`, dir)
+	if err != nil {
+		return nil, fmt.Errorf("list a directory: %w", err)
+	}
+	var names []string
+	for _, line := range strings.Split(string(out), "\n") {
+		if line != "" {
+			names = append(names, line)
+		}
+	}
+	return names, nil
 }

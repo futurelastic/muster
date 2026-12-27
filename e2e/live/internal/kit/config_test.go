@@ -1,6 +1,7 @@
 package kit
 
 import (
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -264,5 +265,22 @@ func TestLoadConfigReadsRestartKeys(t *testing.T) {
 		if _, err := LoadConfig(append(env, "MUSTER_E2E_RESTART_WAIT="+bad), cfgNow); err == nil {
 			t.Errorf("wait %q accepted", bad)
 		}
+	}
+}
+
+func TestDeniedCommandAndRevoke(t *testing.T) {
+	cfg, err := LoadConfig([]string{
+		"MUSTER_E2E_M1_DENIED_COMMAND=drop-it {file}",
+		"MUSTER_E2E_M1_REVOKE=1",
+	}, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mc := cfg.Machine("m1")
+	if mc.DeniedCommand != "drop-it {file}" || mc.Revoke != "1" {
+		t.Fatalf("machine config = %+v", mc)
+	}
+	if !slices.Contains(cfg.SensitiveStrings(), "drop-it {file}") {
+		t.Error("the denied command is not scrubbed from the report")
 	}
 }

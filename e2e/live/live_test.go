@@ -241,6 +241,9 @@ func TestLive(t *testing.T) {
 	// grid, which is more model calls than the smoke budget has room for. It
 	// runs after federation and before the fixtures.
 	h.runCross()
+	// The cells only one runtime has run after the shared ones, one at a time:
+	// some of them need every free seat.
+	h.runCodex()
 	if h.cfg.Tier == tierFull {
 		h.runFixtures()
 	}
@@ -395,6 +398,7 @@ func (h *harness) skipEverything(reason string) {
 	// The sandbox matrix is full-tier only; skipSandbox is a no-op otherwise,
 	// so smoke's report stays free of S rows.
 	h.skipSandbox(reason)
+	h.skipCodex(reason)
 	// The cross pass runs only in the full tier; skipCrossPlan is a no-op
 	// otherwise, so smoke's report stays free of X rows.
 	for _, p := range h.crossPlans() {
