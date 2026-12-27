@@ -67,6 +67,11 @@ name: Release (auto)
 # start-again. A PR from a fork gets a read-only token whatever is written here, so
 # this is not a reason to widen it.
 #
+# RELEASE NOTES BEFORE A CANDIDATE (#879). A final is followed by one commit a person makes: its entries in
+# docs/release-notes.md move from "Next version" to its own heading. scripts/release-notes-guard.sh runs before the
+# cut and makes the run red while that is owed. It is here and not in scripts/gate.sh so that a final does not turn
+# unrelated branches red; publishing an existing tag (the catch-up jobs below) does not depend on it.
+#
 # BOTH `CI` AND `CI macOS` WAKE A RELEASE (#865), and the two wakes for one commit
 # must not cut two candidates: the `release-auto` concurrency group serialises them,
 # and the cut is `release cut --auto`, which does nothing when the head is already a
@@ -164,6 +169,12 @@ jobs:
           result="$(scripts/release-macos-guard.sh "$SHA")" || rc=$?
           echo "result=$result" >> "$GITHUB_OUTPUT"
           exit "$rc"
+
+      # The release notes are filed by version by a person, right after a final
+      # (#879): this job writes no commit. Until that is done no further
+      # candidate is cut, so the file is never more than one final behind.
+      - name: Require the last final's release notes to be filed (#879)
+        run: scripts/release-notes-guard.sh
 
       - name: Cut a candidate (colab release cut --auto)
         id: cut
