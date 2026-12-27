@@ -7,6 +7,11 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **A session's screen is read again only when it changed, from two seconds after its last output** (muster #877).
+  A listing, the event stream's included, served a screen from its last capture only after the session had printed
+  nothing for two minutes; it now does after two seconds, so a machine reads far fewer screens between turns.
+  `FLEET_CAPTURE_IDLE_AFTER` still sets the bound. **What to do:** nothing. Set it to `2m` for the earlier behaviour.
+
 - **A `codex` session reports its usage, its plan's limits and a refusal by one** (muster #905, ADR 901 § 9).
   `usage`, with `lastTurn` and `context`, follows each turn, sub-agents included, and is kept when the session
   closes. Each account of the runtime has `planLimits`, with the windows and their reset times, on the accounts list

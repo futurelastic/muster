@@ -13,10 +13,12 @@ import (
 // capturereuse.go for why the first is not a back-off ladder.
 const (
 	// defaultCaptureIdleAfter is how long a pane must have produced no output
-	// before a listing may serve its screen from the last capture. Short enough
-	// that a fleet where most sessions are idle for hours stops paying for them,
-	// long enough that a session being worked with is read every pass as before.
-	defaultCaptureIdleAfter = 2 * time.Minute
+	// before a listing may serve its screen from the last capture. It is a margin
+	// only: the driver already refuses a capture taken in the same second as the
+	// pane's last output (capturereuse.go), and that is what makes a reused screen
+	// current. It was 2 minutes until muster #877, so that every pane printed
+	// within them was read on every pass although nothing on it had changed.
+	defaultCaptureIdleAfter = 2 * time.Second
 	// defaultCaptureIdleMax is the ceiling on how old a reused screen may be before
 	// it is read again whatever the multiplexer reports. It bounds the cost of a
 	// multiplexer that fails to report output: such a pane is at most this stale.
@@ -26,7 +28,7 @@ const (
 // parseCaptureReuse reads FLEET_CAPTURE_IDLE_AFTER and FLEET_CAPTURE_IDLE_MAX.
 //
 // Returns the two durations and whether reuse is on. Both absent or empty is the
-// default (on, 2m and 30s). A Go duration sets that bound; `0` or `off` on EITHER
+// default (on, 2s and 30s). A Go duration sets that bound; `0` or `off` on EITHER
 // turns reuse off, since a pane that must be quiet for no time, or reused for no
 // time, is one that is always read. Anything else — a typo, a negative, a bare
 // number with no unit — is not guessed at: it is reported in notes and the default

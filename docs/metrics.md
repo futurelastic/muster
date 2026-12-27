@@ -55,6 +55,11 @@ answer, a discard or a composer read (#767); and a screen served from the captur
 cache (#449) is not counted. A verb's own capture of one pane outside a pass is
 not a pass and is not counted here.
 
+On the `stream` row, `panes` over `count` is about the number of sessions that
+printed since the stream's previous pass, plus a slow share of quiet ones read
+again at the age ceiling (muster #877). It does not rise with the number of event
+subscribers, who share one subscription.
+
 The set of reasons is closed:
 
 | reason | whose passes |

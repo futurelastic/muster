@@ -2447,7 +2447,30 @@ func (d *Driver) captureChunk(ctx context.Context, chunkRows []indexedPaneRow, m
 	default:
 		att.cause = captureNoOutput
 	}
-	return splitCaptures(string(out), mark), att
+	got := splitCaptures(string(out), mark)
+	if err != nil {
+		markLastCut(got, string(out), mark)
+	}
+	return got, att
+}
+
+// markLastCut marks the capture printed last in out. An invocation that was
+// killed or exited with an error stops wherever it was, and every capture before
+// the last one is followed by the next one's marker, so it is whole.
+func markLastCut(got map[string]paneCapture, out, mark string) {
+	i := strings.LastIndex(out, mark)
+	if i < 0 {
+		return
+	}
+	header, _, ok := strings.Cut(out[i+len(mark):], "\n")
+	fields := strings.Fields(header)
+	if !ok || len(fields) == 0 {
+		return
+	}
+	if c, ok := got[fields[0]]; ok {
+		c.cut = true
+		got[fields[0]] = c
+	}
 }
 
 // captureSlice is the budget ONE capture invocation may spend, given the
@@ -2662,6 +2685,10 @@ func splitCaptures(out, mark string) map[string]paneCapture {
 type paneCapture struct {
 	text   string
 	height int
+	// cut marks the last capture of an invocation that failed: it may hold only
+	// part of the screen. The pass that read it uses it as it always did, and it
+	// is never kept for a later one (capturereuse.go, muster #877).
+	cut bool
 }
 
 // screen parses the capture with its visible-pane boundary.

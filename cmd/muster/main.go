@@ -288,8 +288,8 @@
 //	                       multiplexer reports the pane moved (output, resize,
 //	                       cursor, scrollback), and otherwise serves the last
 //	                       capture. IDLE_AFTER is how long a pane must have been
-//	                       quiet before that starts (default 2m: a session being
-//	                       worked with is read every pass, as before); IDLE_MAX is
+//	                       quiet before that starts (default 2s; it was 2m before
+//	                       muster #877, and setting 2m restores that); IDLE_MAX is
 //	                       the longest a captured screen is reused before it is
 //	                       read again regardless (default 30s). Go durations;
 //	                       `0` or `off` on either reads every pane every pass.

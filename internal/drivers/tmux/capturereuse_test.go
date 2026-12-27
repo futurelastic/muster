@@ -2,6 +2,7 @@ package tmux
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"os/exec"
@@ -35,6 +36,9 @@ type reuseRig struct {
 	// next capture: what happens to a pane between a listing and the read that
 	// follows it.
 	beforeRead func()
+	// cutRead, when set, fails the next capture invocation after it has printed
+	// all but the end of its output, as a killed one does.
+	cutRead bool
 
 	// old, when set, is the default multiplexer server beside f, which is then the
 	// driver's own (muster #545). seenOld is its half of seen; oldGone makes its
@@ -84,7 +88,16 @@ func startReuseRig(t *testing.T, r *reuseRig, opts ...Option) *reuseRig {
 					}
 				}
 			}
-			return mux.exec(ctx, name, args...)
+			out, err := mux.exec(ctx, name, args...)
+			if slices.Contains(args, "capture-pane") {
+				r.mu.Lock()
+				defer r.mu.Unlock()
+				if r.cutRead && len(out) > 20 {
+					r.cutRead = false
+					return out[:len(out)-20], errors.New("signal: killed")
+				}
+			}
+			return out, err
 		}),
 		withNonce(func() string { return testNonce }),
 		withClock(func() time.Time { r.mu.Lock(); defer r.mu.Unlock(); return r.now }),
@@ -847,5 +860,61 @@ func TestCaptureReuse_ANarrowedReadJudgesASuspectOnAnotherPane(t *testing.T) {
 	}
 	if n := r.d.Counters()[counterCaptureReuseMissed]; n != 1 {
 		t.Fatalf("capture.reuse_missed = %d after a read of another pane, want 1", n)
+	}
+}
+
+// A capture invocation that is killed hands back what it printed, so the last
+// screen in it may be part of a screen. The pass that asked uses it; keeping it
+// would show that part until the ceiling, now that a pane is reused seconds after
+// it printed (muster #877).
+func TestCaptureReuse_ACutCaptureIsNotKept(t *testing.T) {
+	r := newReuseRig(t, idleFleet(3), WithCaptureReuse(testIdleAfter, testMaxAge))
+	r.cutRead = true
+	if _, read := r.list(); len(read) != 3 {
+		t.Fatalf("the first listing read %v, want all three", read)
+	}
+	r.advance(time.Second)
+	if _, read := r.list(); !sameSet(read, []string{"%3"}) {
+		t.Fatalf("the listing after a cut read read %v, want the pane whose capture was cut", read)
+	}
+	r.advance(time.Second)
+	if _, read := r.list(); len(read) != 0 {
+		t.Fatalf("a whole capture was not kept: the next listing read %v", read)
+	}
+}
+
+// Listings overlap. One taken before the output that changed a screen can reach
+// the cache after the read that saw the change, and its fingerprint has not moved:
+// it must leave the suspect for a listing taken afterwards (muster #877).
+func TestCaptureReuse_AnOlderListingDoesNotSettleASuspect(t *testing.T) {
+	c := &captureReuse{idleAfter: testIdleAfter, maxAge: testMaxAge,
+		suspects: map[string]suspect{"%1": {sig: "a", at: reuseBase}}}
+	row := func(sig string) []paneRow { return []paneRow{{paneID: "%1", sig: sig}} }
+
+	dec := c.split(row("a"), nil, reuseBase.Add(-time.Second), 0)
+	if len(dec.confirmed) != 0 || dec.raced != 0 || len(c.suspects) != 1 {
+		t.Fatalf("a listing taken before the differing read judged it: confirmed %v, raced %d, suspects %d",
+			dec.confirmed, dec.raced, len(c.suspects))
+	}
+	dec = c.split(row("b"), nil, reuseBase.Add(time.Second), 0)
+	if len(dec.confirmed) != 0 || dec.raced != 1 || len(c.suspects) != 0 {
+		t.Fatalf("the listing taken after it did not clear it: confirmed %v, raced %d, suspects %d",
+			dec.confirmed, dec.raced, len(c.suspects))
+	}
+}
+
+// A wall clock that stepped back can bring round a second the cached capture
+// already covers, so new output would not move the fingerprint. Until the clock is
+// past the capture's listing again, the pane is read (muster #877).
+func TestCaptureReuse_AClockBehindTheCaptureReadsThePane(t *testing.T) {
+	r := newReuseRig(t, idleFleet(2), WithCaptureReuse(testIdleAfter, testMaxAge))
+	r.list()
+	r.advance(time.Second)
+	if _, read := r.list(); len(read) != 0 {
+		t.Fatalf("setup: a quiet fleet was read again: %v", read)
+	}
+	r.advance(-10 * time.Second)
+	if _, read := r.list(); !sameSet(read, []string{"%1", "%2"}) {
+		t.Fatalf("with the clock behind the capture the listing read %v, want both panes", read)
 	}
 }
