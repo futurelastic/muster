@@ -339,10 +339,10 @@ func TestView_AGapAndAnEnd(t *testing.T) {
 
 func TestView_RequestsOfTheServer(t *testing.T) {
 	j := probed()
-	j.out(`{"id":7,"method":"item/commandExecution/requestApproval","params":{"threadId":%q}}`, mainThread)
+	j.out(`{"id":7,"method":"item/tool/requestUserInput","params":{"threadId":%q}}`, mainThread)
 	j.out(`{"id":"8","method":"mcpServer/elicitation/request","params":{"threadId":%q}}`, otherThread)
 	j.out(`{"id":9,"method":"x","params":{}}`)
-	if v := j.view(nil); len(v.Asks) != 3 || v.quiet() {
+	if v := j.view(nil); len(v.Asks) != 3 || v.quiet() || v.state().Status != fleet.StatusIdle {
 		t.Errorf("open are %+v", v.Asks)
 	}
 	j.in(`{"id":7,"result":{"decision":"decline"}}`)

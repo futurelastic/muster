@@ -3,14 +3,12 @@
 Status: **accepted, partly built** (muster #901, the design record of epic #899). The seats,
 their register and the sign-in of §1 are built (#911), and so are creating and closing a
 session (#902): taking a seat and giving it back, the start gate of §2 on a create, and the
-sandbox and environment of §8. So are turns (#903): the state of §4 but for `waiting_input` and
-`quota_blocked`, §5, the messaging tool and the models of §3, and a restart of the service while the
-server lives (§7). So is starting a session again whose server has ended (#929): the resume of §7
-through the gate of §2, the move to another seat of §1, and the switch of a model and an effort. Nobody
-is asked for an approval yet (#904): the driver declines
-each request at once, so `default` allows no command. All of it runs on Linux and macOS (#906).
-Every other statement about what the driver
-does is a decision to be built.
+sandbox and environment of §8. So are turns (#903): the state of §4 but for `quota_blocked`, §5, the
+messaging tool and the models of §3, and a restart of the service while the server lives (§7). So is
+starting a session again whose server has ended (#929): the resume of §7 through the gate of §2, the move
+to another seat of §1, and the switch of a model and an effort. So are approval requests (§6, #904).
+All of it runs on Linux and macOS (#906).
+Every other statement about what the driver does is a decision to be built.
 Statements under *What was measured* are things the agent did.
 
 ## Context
@@ -561,6 +559,10 @@ session that cannot have the tool starts without it, and `messagingTool` says wh
 | `dead` | the server is gone and cannot be resumed |
 | `unknown` | after a restart before the journal is read, waiting to be revived, a failed gate on resume, or a server that does not answer within the deadline |
 
+Where two hold at once: a gap in the journal (`unknown`), then `waiting_input`, then `working`, then the
+last turn's refusal, then `idle`. A sub-agent's request makes the session `waiting_input` also when no turn
+of its own runs.
+
 All are `confidence: observed`: they come from `turn/started`, `turn/completed` and the
 server's requests. The thread's own status is a cross-check. Its `systemError` is not a
 status here: it is what a thread reads after a failed turn, and the next send works.
@@ -648,13 +650,36 @@ adds. Rejected: **reading the answer to a steer as the receipt** (measured wrong
 |---|---|---|
 | a command | the command, its folder and Codex's reason | allow (`accept`), refuse (`decline`) |
 | a file change | the files and the change, joined by item id, as the request names none | the same |
-| a tool-server call (it comes as an elicitation marked as a tool approval) | the server, the tool and its arguments | the same |
+| a tool-server call (it comes as an elicitation marked as a tool approval) | the server, the tool, its arguments and the message that came with it | the same |
 
-`kind` is `tool-permission`. `nonce` is a digest of the process run, the request id and the
-options. `cancel` sends `cancel`, which also ends the turn. Several requests are shown one at
-a time, oldest first, also those of a sub-agent. `serverRequest/resolved` clears one that was
-answered or fell away. A stale nonce, `text`, `choices`, or neither `choice` nor `cancel` is
-refused, as in ADR 805.
+`kind` is `tool-permission`. `nonce` is a digest of the process run, the request's record in the
+journal, the request id, the options and the whole text: the server counts its ids from 0 in each process,
+and the files of a change can become known after its request. **A choice needs the nonce**, because the
+options are the same on every request and the same choice sent twice would allow one that nobody
+read. `cancel` allows nothing and needs none. It sends `cancel`, which also ends the turn; of a tool-server
+call it drops only the call (in the source).
+
+Several requests are shown one at a time, oldest first, also those of a sub-agent.
+`serverRequest/resolved` clears one that was answered or fell away. A stale nonce, `text`, `choices`, or
+neither `choice` nor `cancel` is refused, as in ADR 805. A request also ends with its turn, and with its
+server: one that a server started again asks is a new one, also for the same command. One that is open over
+a restart of the service is asked again with the same nonce.
+
+**What is asked is all that is allowed.** A request is shown only when its text can say everything an
+answer would allow. A command request for a host to reach, for more than the sandbox or for input to a running
+command, a file change that would open a folder for the session, and a tool call that would allow all
+of a conversation's calls are refused at once. A character that cannot be seen, or that
+changes how the rest reads, is shown as its number.
+
+**What is not shown in full cannot be allowed** (ruled on #904). Of a text of more than 32,000 characters the
+middle is left out, and of a change of more than 200 files the rest. Then only refuse and `cancel` are
+offered, and the question says why. So it is where Codex does not say which files it would change, what it
+would change in one, in which folder a command would run, or with what a tool would be called. When the
+missing files become known, the question is another one, with another nonce, and allow is offered. A reason
+that is cut does not count: it is not what is allowed.
+
+**An interrupt** ends the session's own turn and what it asked. A sub-agent's request stays, the interrupt's
+note says so, and it can still be answered.
 
 **Not offered:** the answer that also changes Codex's own rules for similar commands. It
 writes to the home, which is rebuilt at the next start, so the "always" would be forgotten
@@ -684,8 +709,8 @@ not, on Linux: that the keeper be the reaper of what its agent starts (§ 2a, AD
 - **One view of the journal** answers for the state, a delivery and an interrupt. It takes each frame once,
   by its number, and says the same whether it is read as it grows or whole after a restart. When a turn
   has ended and nothing is open, it is saved in the session's record, so that a restart reads on from there.
-- A request of the server that nobody answered, because the service was down, is answered when the journal
-  has been read. Without that its turn would wait for ever.
+- A request of the server that nobody answered, because the service was down, is asked when the journal
+  has been read, or refused if it is not one that is shown (§6). Without that its turn would wait for ever.
 - **The record says what the session was started with**, and it is started again with that: the
   folders the create named, the names of the caller's variables and never their values, the marker, the
   context file with a digest of its text, the model, the effort, and where the conversation's file is. The
@@ -922,6 +947,9 @@ file edits, which the server makes itself, and it does nothing on macOS.
   and not in its sandbox, so nothing here ends it.
 - **An interrupt ends the commands of the session's own thread.** What it does to a sub-agent that works, and to
   that one's commands, is not known (#907).
+- **A request that was open when a part of the journal was dropped is not shown again.** The server does
+  not repeat it. The session reads `working`, the state says that a request may have been lost, and an
+  interrupt ends the turn.
 - **A lost message is written again on the word of the journal**: its steer was answered, its turn ended, and its
   id did not come. If the server ever wrote that id after the turn's end, the message would arrive twice.
 - **What the real server does with `shell_environment_policy` was not run** (#907). If it ignores it, tools
@@ -938,7 +966,7 @@ file edits, which the server makes itself, and it does nothing on macOS.
 | #902 create and close | taking a seat at create and giving it back at close; the check that the account of a started server is the registered one; the gate; the two refusal reasons on a create; hosted tools off; the rebuild before every start; **no session without an enforced sandbox**: a create with none is refused `unsupported` before a seat is taken. So the server starts under the service's sandbox from this issue on, and on a host where it does not yet start that way every create is refused |
 | #903 turns | the two-step interrupt; delivery by client id; the second send of a lost steer; a running turn over a restart of the service; the messaging tool; the check of a model and an effort |
 | #929 starting again | the resume of a session whose server has ended, through the whole gate; revive; the move to another seat, after a lost sign-in or a killed keeper; the switch of a model or an effort. Both systems |
-| #904 approval requests | the three requests of §6. A question to the user is **not** shown |
+| #904 approval requests | built: the three requests of §6. A question to the user is **not** shown |
 | #905 record, usage, limits | refusals taken from `hook/completed`; figures per account; seat counts on the account list |
 | #906 sandbox | built: the macOS rules and the label of § 2a, and the probe on both systems. `closed` is refused, so its "Done when" can ask only for an open network |
 | #907 proof | §10 |
@@ -959,7 +987,12 @@ next turn, resuming after a limit, images in the record, a plan mode, questions 
   - `model/list`, and a model and effort on `turn/start`, with a signed-in account;
   - an interrupt while a sub-agent works;
   - `unauthorized` followed by an `account/read` that names nobody, with a sign-in that is really lost;
-  - that `decline` on the approval of a tool-server call lets the turn go on.
+  - that `decline` on the approval of a tool-server call lets the turn go on, and so does `cancel`.
+- The rest of what #904 built, with the real server (#907). The fields of the three requests were read in the
+  release's source, and the stand-in server sends them in that form. Open are the request for a tool-server
+  call and one from a sub-agent; whether a tool server can mark a form of its own as the call of a tool;
+  whether Codex always sends the arguments of a call, also of one that has none; that the item of a file
+  change comes before its request; and that an interrupt takes back what its turn asked.
 - What #929 built, with the real server (#907), for the same reason. Open are:
   - that a resume keeps the real guard, with the tool servers in the same settings;
   - that a session whose server ends before its first real message can be resumed: only the probe's empty turn is

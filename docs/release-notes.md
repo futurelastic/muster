@@ -14,6 +14,15 @@ every entry sits under the release that actually carries it.
   it, turn on human proofs and `sessionCredentials`, and read the limits in
   [api.md](api.md#get-v1machinesmachinesessionsidspeaker).
 
+- **A `codex` session asks before it acts** (muster #904, ADR 901 § 6). In permission mode `default`,
+  which is also what a create without one gets, a command, a file change and the call of a tool server
+  you added become the session's prompt, `waiting_input` with the kind `tool-permission`, and
+  `respond` allows or refuses the one call shown. A choice must carry the prompt's `nonce`. A call that is
+  too long to show in full, or that Codex does not describe in full, can only be refused. A message sent
+  meanwhile is `deferred`, and a prompt stays open over a restart of the service. A request that would allow more than one call is refused, and
+  so is a question from the agent to its user. **What to do:** answer the prompts, or create with `auto` or
+  `bypass` where nobody watches. An open session in `default` starts to ask with this update.
+
 - **The `codex` runtime runs on macOS** (muster #906, ADR 901 § 2a and § 8): signing accounts in, and
   everything a session does on Linux. A close ends everything the session started, and the sign-in is used
   again only when macOS shows that nothing of it runs; where it does not, the next start of the service
@@ -115,10 +124,8 @@ every entry sits under the release that actually carries it.
   time. An interrupt also ends the commands of its own turn, and no other's. A turn that
   runs while the service restarts goes on and is reported. A create may name a `prompt`, a
   `model` and an `effort`, which are checked against what Codex has. Sessions get the
-  messaging tool, which needs no approval. **Nobody is asked for an approval yet (#904),
-  so in permission mode `default`, which is also what a create without one gets, every
-  command and every file change is refused.** Create with `auto` or `bypass` until then: the guard and the
-  sandbox still hold. **What to do:** close the open `codex` sessions before the update.
+  messaging tool, which needs no approval.
+  **What to do:** close the open `codex` sessions before the update.
   One left open takes messages, but it has no messaging tool, and once its server has ended
   it cannot be started again.
 

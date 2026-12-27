@@ -421,7 +421,8 @@ func (r *rig) startsIn(dir string) []started {
 	}
 	must(r.t, err)
 	var out []started
-	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+	lines := strings.Split(string(raw), "\n")
+	for _, line := range lines[:len(lines)-1] { // a server can be writing the last one now
 		var s started
 		must(r.t, json.Unmarshal([]byte(line), &s))
 		out = append(out, s)

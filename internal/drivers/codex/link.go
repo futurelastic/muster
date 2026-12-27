@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/futurelastic/muster/internal/keeper"
 )
@@ -69,6 +70,9 @@ func newLink(cl *keeper.Client, fold func(*link, keeper.Frame, []byte), notice f
 	_, _ = rand.Read(tag[:]) // never fails (crypto/rand)
 	l := &link{cl: cl, tag: hex.EncodeToString(tag[:]), live: make(chan struct{})}
 	l.conn = newConn(l.send, notice)
+	l.person = func(m message) bool {
+		return newAsk(taken{ID: m.ID, Method: m.Method, Params: m.Params}, time.Time{}).Shown
+	}
 	go l.read(fold)
 	return l
 }
@@ -115,13 +119,21 @@ func (l *link) read(fold func(*link, keeper.Frame, []byte)) {
 				l.take(body)
 			}
 		case frameResult:
-			if i := strings.LastIndexByte(f.ID, '-'); f.Error != "" && i >= 0 {
-				if id, err := strconv.ParseInt(f.ID[i+1:], 10, 64); err == nil {
-					l.answer(id, message{Error: &rpcError{Message: "the line was not passed on", unsent: true}})
-				}
+			if id := notPassedOn(f); id != 0 {
+				l.answer(id, message{Error: &rpcError{Message: "the line was not passed on", unsent: true}})
 			}
 		}
 	}
+}
+
+// notPassedOn is the number of the line that the keeper refused, 0 when f says no such thing.
+func notPassedOn(f keeper.Frame) int64 {
+	i := strings.LastIndexByte(f.ID, '-')
+	if f.K != frameResult || f.Error == "" || i < 0 {
+		return 0
+	}
+	id, _ := strconv.ParseInt(f.ID[i+1:], 10, 64)
+	return id
 }
 
 // ended is how the server ended, nil while it runs.
