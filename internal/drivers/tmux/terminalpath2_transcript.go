@@ -1017,7 +1017,7 @@ func (d *Driver) transcriptSourceFrom(ref fleet.SessionRef, target *paneRow, liv
 		if liveOK {
 			process = live.process
 		}
-		if conv := d.conversations.lookup(key, target.cwd, ref.ID, target.created, process,
+		if conv := d.conversations.lookup(key, target.cwd, target.muxName(), target.created, process,
 			d.liveConversationFrom(live, liveOK)); conv != nil && conv.Known {
 			if !liveOK || live.sessionID == "" || live.sessionID == conv.ID {
 				if liveOK && live.sessionID == conv.ID {

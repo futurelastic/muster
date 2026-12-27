@@ -94,9 +94,13 @@ type seenRecord struct {
 	// NameHeld marks a Name this service keeps itself (muster #872): a rename
 	// set it on a session whose id is fixed. No sighting replaces it, since the
 	// runtime may list its own older title or none.
-	NameHeld bool               `json:"nameHeld,omitempty"`
-	Cwd      fleet.AbsolutePath `json:"cwd,omitempty"`
-	Agent    fleet.AgentId      `json:"agent,omitempty"`
+	NameHeld bool `json:"nameHeld,omitempty"`
+	// NameAt is when a rename through this service last moved a handle that
+	// listings read (muster #873). Not saved: it only orders one process's
+	// listings against its renames.
+	NameAt time.Time          `json:"-"`
+	Cwd    fleet.AbsolutePath `json:"cwd,omitempty"`
+	Agent  fleet.AgentId      `json:"agent,omitempty"`
 	// Account is the account a listing or the create named for this run (muster
 	// #795).
 	Account      string                 `json:"account,omitempty"`
@@ -998,6 +1002,31 @@ func (h *historyStore) renamedUnseen(rt fleet.RuntimeId, from, to string, starte
 	h.saveLocked(now)
 }
 
+// handleRenamed records a rename that moved a runtime's handle and left the id
+// where it is (muster #873). The name is not held: the runtime's own is the
+// live one, so a later rename from outside this service is still seen. at is
+// when the rename took effect; a name read by a listing that began before it is
+// not believed. previous is the name the session had, "" when it had none.
+func (h *historyStore) handleRenamed(rt fleet.RuntimeId, id, previous, name string, startedAt *fleet.Timestamp) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	now := h.now()
+	k := labelKey{rt, id}
+	r, ok := h.seen[k]
+	if !ok {
+		r = &seenRecord{Runtime: rt, ID: id, Name: previous, StartedAt: startedAt, FirstSeen: now, LastSeen: now}
+		h.seen[k] = r
+	} else if r.StartedAt != nil && startedAt != nil && !r.StartedAt.Equal(*startedAt) {
+		return // the id holds another run
+	}
+	r.NameAt = now
+	if r.Name != name {
+		r.Name = name
+		r.pushPrevious(previous)
+	}
+	h.saveLocked(now)
+}
+
 // nameMatch is one way a session answers to a name that is not its id: its
 // current name, or one it held earlier in this run. Current tells the two apart
 // so a caller can prefer the session that holds the name now (muster #871).
@@ -1143,6 +1172,11 @@ func (h *historyStore) observe(rt fleet.RuntimeId, items []fleet.Session, comple
 		replaced := false
 		if r, had := h.seen[k]; had {
 			if sameRun(r, s.StartedAt, time.Time{}) {
+				// muster #873: a name read before a rename of this session
+				// took effect does not move it back.
+				if r.NameAt.After(listedAt) {
+					s.Name = ""
+				}
 				if h.sightLocked(rt, s, now) {
 					changed = true
 				}

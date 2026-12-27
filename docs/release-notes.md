@@ -10,6 +10,13 @@ first final that carried it; a final that carried no entry has no heading.
 
 ## Next version (unreleased)
 
+- **A terminal session can have an id of its own, apart from its name** (muster #873). With
+  `FLEET_TMUX_FIXED_IDS=on` each new session gets a 10-character id the service makes, and a rename changes
+  the name only: the id, labels, holds and history stay, and `session.renamed` carries `id`, `name` and
+  `previousName` instead of `from` and `to`. A session someone else started gets an id when first listed.
+  Off by default, and with it off nothing on the wire changes. **What to do:** nothing to keep today's
+  behaviour. Before turning it on, make sure no client assumes a session's `id` equals its name.
+
 - **A session's environment record is read only when it is finished** (muster #965, terminal runtime). A read
   that landed while the record was being written answered `known: true` with the session's `PATH` and no names,
   and stayed so. The record is now written beside its path and renamed into place. **What to do:** nothing.

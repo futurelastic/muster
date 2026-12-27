@@ -727,6 +727,16 @@ this page that the installed binary carries (muster #745).
        `kill-server` run from inside an *old* session still ends the old ones: they
        were started with the address in their environment, and a restart cannot take
        it back out.
+   - `FLEET_TMUX_FIXED_IDS=on` (muster #873, off by default) gives every new session
+     on the default runtime an id the service makes: 10 characters, fixed for the
+     session's life and never given to another one. The multiplexer session keeps
+     the readable name, so a rename moves the name and nothing kept by the id
+     moves with it. A session the service did not start gets an id when it is
+     first listed; sessions it already knew keep their name as their id. The id is
+     kept on the multiplexer session and in the state directory, and either copy
+     finds it again. Turning the setting off stops new ids being made and keeps the
+     ones made. A client that expects a create's `id` to equal the name it sent has
+     to read the returned `id` before this is turned on;
    - the default runtime offers a sandbox for the agent it starts (muster #345) on a
      host where the agent CLI was measured to start and authenticate inside the
      profile — `GET /v1/runtimes` shows `sandbox` there, or `sandboxUnavailable`

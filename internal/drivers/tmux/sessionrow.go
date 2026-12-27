@@ -84,7 +84,9 @@ func (d *Driver) sessionRowOn(ctx context.Context, id string) (paneRow, error) {
 	defer cancel()
 	// "=name:" is exactly that session's current window, and the filter its
 	// active pane.
-	out, err := d.run(listCtx, d.bin, "list-panes", "-t", "="+id+":", "-f", activePaneOnly, "-F", d.rowFormat(sep, end))
+	seq := d.idSeq()
+	mux := d.muxNameFor(id) // muster #873
+	out, err := d.run(listCtx, d.bin, "list-panes", "-t", "="+mux+":", "-f", activePaneOnly, "-F", d.rowFormat(sep, end))
 	if err != nil {
 		return paneRow{}, err
 	}
@@ -92,14 +94,17 @@ func (d *Driver) sessionRowOn(ctx context.Context, id string) (paneRow, error) {
 	if err != nil {
 		return paneRow{}, err
 	}
-	if len(rows) != 1 || rows[0].session != id {
+	if len(rows) != 1 || rows[0].session != mux {
 		return paneRow{}, errNotThatSession
 	}
-	row := rows[0]
 	if serverTagOf(ctx) == tagDefault {
-		row.paneID = qualifyDefaultPane(row.paneID)
+		rows[0].paneID = qualifyDefaultPane(rows[0].paneID)
 	}
-	return row, nil
+	// muster #873: a session a listing would first give an id is left to one.
+	if d.resolveIDs(ctx, rows, idPass{seq: seq}) || rows[0].session != id {
+		return paneRow{}, errNotThatSession
+	}
+	return rows[0], nil
 }
 
 // noSuchTarget reports whether err is the multiplexer saying the server it was
@@ -145,7 +150,7 @@ func (d *Driver) rememberedSource(ctx context.Context, ref fleet.SessionRef, tar
 	}
 	if rec.id != conv.ID {
 		d.counters.incr(counterTranscriptCacheStaleAfterClear)
-		d.conversations.lookup(key, target.cwd, ref.ID, target.created, processGeneration{pid: target.pid}, live)
+		d.conversations.lookup(key, target.cwd, target.muxName(), target.created, processGeneration{pid: target.pid}, live)
 		conv, startedAt, ok = d.conversations.remembered(key, target.pid)
 		if !ok || rec.id != conv.ID || !rec.startedAt.Equal(startedAt) {
 			return transcriptSource{}, false

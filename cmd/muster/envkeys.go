@@ -122,6 +122,7 @@ var envKeys = []envKey{
 	{Name: "FLEET_TMUX_ALLOW_DESKTOP_SERVER", Class: envOrdinary, Note: "1 allows a server started outside a Background session"},
 	{Name: "FLEET_TMUX_BIN", Class: envOrdinary, Note: "absolute path to the multiplexer binary", Issue: 483},
 	{Name: "FLEET_TMUX_COMMAND_CHANNEL", Class: envEscape, Note: "off puts every multiplexer read back on its own process", Issue: 543, Fixed: "v0.23.2"},
+	{Name: "FLEET_TMUX_FIXED_IDS", Class: envOrdinary, Note: "on gives new terminal sessions a fixed id apart from their name", Issue: 873},
 	{Name: "FLEET_TMUX_SANDBOX", Class: envOrdinary, Note: "off stops the terminal runtime offering a sandbox", Issue: 438},
 	{Name: "FLEET_TMUX_SERVER", Class: envOrdinary, Note: "overrides the multiplexer server name"},
 	{Name: "FLEET_TOKEN", Class: envOrdinary, Note: "the shared secret in single-token mode (may hold a credential)"},

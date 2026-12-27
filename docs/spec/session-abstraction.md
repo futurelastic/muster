@@ -569,7 +569,7 @@ shape the code has today (`spec_fields_test.go`); it is built by muster #871 and
 the wider contract is
 `docs/adr/870-a-session-has-a-fixed-id-made-by-the-service-and-a-separate-name.md`.
 
-**Accepted, not built (#873).** **The id is made by the service and does not
+**With the fixed-id setting on (#873).** **The id is made by the service and does not
 change; the `name` is a separate,
 mutable handle.** At create the service mints an opaque id — 10 characters,
 lower-case letters and digits, URL-safe (muster #869) — and the `name` follows the
@@ -583,11 +583,11 @@ name is the service's alone. Where a runtime already addresses its sessions by a
 fixed id of its own — the subprocess runtime, whose session id does not move on a
 rename — the service **adopts that id** rather than mint one over it, and such a
 session's `session.renamed` takes the fixed form whatever the setting (§3). The
-runtime's own session id is never the name. That half is built (muster #872): on
-such a runtime a rename changes the name and leaves the id. On the terminal
-runtime, as built today, the resolved name *is* the id and a rename moves it.
+runtime's own session id is never the name. On such a runtime a rename changes
+the name and leaves the id (muster #872). On the terminal runtime with the setting
+off, the resolved name *is* the id and a rename moves it.
 
-**Accepted, not built (#870).** **A service-made id is never given to another
+**A service-made id is never given to another
 session.** It is machine-scoped, so
 a caller must never treat it as a globally unique identity, but it does not
 recur: once a session closes, its id is not handed to a new one. Only ids minted
@@ -602,7 +602,7 @@ service resolves the address to a session and runs every check on **that
 session**. The decision is muster #870
 (`docs/adr/870-a-session-has-a-fixed-id-made-by-the-service-and-a-separate-name.md`).
 
-**Accepted, not built (#873).** **Fixed ids come behind a setting, off by
+**Fixed ids come behind a setting, off by
 default**: with it off
 nothing on the wire changes, and a session created with it off has the old shape —
 its id is the resolved name, a rename moves it, and `session.renamed` carries
@@ -2938,16 +2938,16 @@ driver may ignore `force` (treat it as unset) before a prior call has proven
 this residue futile; forcing is a remedy for proven futility, not a shortcut
 around attempting the ordinary pass first.
 
-**Accepted, partly built (#870 / #871 / #872 / #873).** `rename` changes a session's
-**name**, not its id. Built where the runtime's session ids are already fixed (#872);
-the terminal runtime, whose id is its name, waits for #873. On a substrate where the
+**(#870 / #871 / #872 / #873).** `rename` changes a session's
+**name**, not its id, where the id is fixed: on a runtime whose session ids already
+are (#872), and on the terminal runtime for a session made with the fixed-id setting
+on (#873). On a substrate where the
 name is what an operator sees and every command targets, the name is the
 substrate handle — but the id the service minted at create is a separate,
 opaque string (§2.2), and it does not move. A caller that holds the id keeps
 holding it across any number of renames; a caller that holds the name updates
-it from the event below. **As built today the terminal runtime's resolved name *is*
-the id**, so a rename moves it there; for those sessions this paragraph is the
-contract #873 builds, not the behaviour to rely on now.
+it from the event below. **With the setting off, the terminal runtime's resolved name
+*is* the id**, so a rename moves it there.
 
 That is the whole of the change: the id is no longer **mutable**, and a
 service-made id is never given to another session (§2.2) — §5.4 still forbids
@@ -2961,7 +2961,7 @@ Four consequences are normative:
   than a wrong close and no less bad: it succeeds silently on a session the
   caller never meant, and leaves that session wearing a name belonging to
   somebody else's work.
-- **Built for a fixed id (#872); accepted, not built for a minted one (#873).**
+- **Built for a runtime's own fixed id (#872) and for a minted one (#873).**
   **The service emits `session.renamed`
   carrying the unchanging id and both names** (`id`, `name`, `previousName`;
   api-http.md §4). It must not reuse

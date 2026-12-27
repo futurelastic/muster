@@ -2,6 +2,7 @@ package service
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -3603,9 +3604,34 @@ func handleRename(svc *Service) http.HandlerFunc {
 			renamed = func() { held(); waiting() }
 		}
 		defer renamed()
+		// muster #873: read before the rename, which is what moves it.
+		previous := ""
+		if namer, ok := d.(driver.HandleNamer); ok && via != resolvedPeer {
+			previous, _ = namer.HandleName(id)
+		}
 		ack, err := d.Rename(ctx, req, fleet.SessionRef{Machine: machine, ID: id}, name)
 		if err != nil {
 			writeDriverError(w, machine, deadline, err)
+			return
+		}
+		// muster #873: an ack carrying an id from a local driver is a session
+		// with a fixed id whose handle moved. Nothing kept by the id moves.
+		if via != resolvedPeer && ack.ID != "" {
+			startedAt := req.Expect.StartedAt
+			if r, ok := svc.history.seenRecipe(resolvedRuntime, id); ok {
+				startedAt = cmp.Or(startedAt, r.StartedAt)
+				previous = cmp.Or(previous, r.Name)
+			}
+			if previous != name {
+				svc.history.handleRenamed(resolvedRuntime, id, previous, name, startedAt)
+			}
+			releaseName()
+			if previous != name {
+				svc.publishFixedRename(machine, id, name, previous, startedAt)
+			}
+			renamed()
+			ack.Title = syncTitle(ctx, d, req, fleet.SessionRef{Machine: machine, ID: id, Name: name})
+			writeJSON(w, http.StatusAccepted, ack)
 			return
 		}
 

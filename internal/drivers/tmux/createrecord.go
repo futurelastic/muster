@@ -43,6 +43,9 @@ const createRecordRetention = 30 * time.Minute
 type createRecord struct {
 	Cwd string    `json:"cwd"`
 	At  time.Time `json:"at"`
+	// LaunchName is the name the session was started under, kept for one whose
+	// id is not that name (muster #873).
+	LaunchName string `json:"launchName,omitempty"`
 
 	// #84: what the create asked to pin. The APPLIED side is never stored
 	// here — this driver has no way to read it back (see pinOutcomeFor), and
