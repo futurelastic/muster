@@ -135,9 +135,9 @@ whole reading with a golden file.
 | Case | What it asks |
 |---|---|
 | `echo_once` | The record holds the sent message once, before the reply. |
-| `echo_none` | The same when the engine never writes the sent message. |
-| `echo_late` | The same when the engine writes it after its reply. |
-| `echo_twice` | The same when the engine writes it twice. |
+| `echo_none` | A message the engine never writes is not in the record: the reply stands alone. |
+| `echo_late` | A message the engine writes after its reply reads after the reply. |
+| `echo_twice` | The record holds a message the engine writes twice once, before the reply. |
 | `send_idle` | A send to an idle session is taken and read back. |
 | `second_send` | Two exchanges stay in order. |
 | `send_after_error` | A send after a refused turn works. |
@@ -146,6 +146,10 @@ whole reading with a golden file.
 | `permission_respond` | A permission ask shows as waiting, with options and a nonce, and is answered. |
 | `interrupt` | A running turn is cut and the next send works. |
 | `close` | A closed session is gone. |
+
+`/record` shows what the engine recorded, in its order (muster #811). The service does not
+add a message the engine never wrote and does not move one it wrote late, so `echo_none`
+and `echo_late` expect exactly that.
 
 Every case ends with a check that no engine process is left. A system entry (a runtime's notice of a refused turn) is not part of the exchange
 a predicate reads; a golden still pins it.

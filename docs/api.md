@@ -1439,6 +1439,13 @@ It sits beside `turns` and is a different thing from it: `turns` is the agent's 
 prose as bare `{at, text}`, on `send`; this is the whole conversation, on its own
 grant, **`record`**, which nothing implies and nobody holds by default.
 
+**The record shows what the runtime recorded, in its order** (muster #811). This holds for
+the runtimes whose record is the runtime's own, the terminal runtime and `opencode`. The
+service does not add or move a message it sent: if the runtime never writes it, the record
+has no `user` entry for it, and if the runtime writes it after its reply, it reads after the
+reply. So a missing entry does not mean the message was not sent. Go by the send's receipt for
+that.
+
 | Query | |
 |---|---|
 | `since` | A `next` from an earlier page of **this route**. Omit it for the most recent `limit` entries. A `turns` cursor is not accepted here (`400`), and this one is not accepted there. |

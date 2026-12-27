@@ -59,6 +59,16 @@ func oneTurn(h *harness) func(fleet.RecordPage, fleet.TurnsPage) error {
 	return wantEntries(1, "user", "assistant")
 }
 
+// mirrored sends one prompt and expects the entries the engine recorded, in its
+// order (muster #811): nothing is added for a message it never wrote, and one it
+// wrote late stays late.
+func mirrored(want ...string) func(*harness) func(fleet.RecordPage, fleet.TurnsPage) error {
+	return func(h *harness) func(fleet.RecordPage, fleet.TurnsPage) error {
+		h.ask("hello there")
+		return wantEntries(1, want...)
+	}
+}
+
 func both(a, b func(fleet.RecordPage, fleet.TurnsPage) error) func(fleet.RecordPage, fleet.TurnsPage) error {
 	return func(r fleet.RecordPage, t fleet.TurnsPage) error { return errors.Join(a(r, t), b(r, t)) }
 }
@@ -69,10 +79,10 @@ var contractCases = []contractCase{
 		act:      oneTurn},
 	{name: "echo_none",
 		scenario: turns(turn(says("reply one"), idle())),
-		act:      oneTurn},
+		act:      mirrored("assistant")},
 	{name: "echo_late",
 		scenario: turns(turn(says("reply one"), echo(), idle())),
-		act:      oneTurn},
+		act:      mirrored("assistant", "user")},
 	{name: "echo_twice",
 		scenario: turns(turn(echo(), echo(), says("reply one"), idle())),
 		act:      oneTurn},

@@ -7,6 +7,11 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **`/record` shows what the runtime recorded, in its order** (muster #811). Nothing changes in behaviour; it is
+  now stated. On the terminal runtime and `opencode`, a message the service sent that the runtime never records
+  has no `user` entry, and one it records after its reply reads after the reply. **What to do:** a client must not
+  wait for the `user` entry to learn that a send arrived; it goes by the send's receipt.
+
 - **`muster guide` sets up, repairs and calls the service from the binary alone** (muster #745). `muster guide`
   lists the topics (`setup`, `repair`, `api`) and prints one as Markdown, offline. A failing `muster doctor` row
   names its `repair` entry (`repair` in `--json`). `--help` works after every command and covers that command;
