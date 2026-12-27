@@ -7,6 +7,14 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **A change asked of a stopped session server answers by its deadline** (muster #828, terminal runtime). A
+  send, close, rename, key or create sent to a server that was stopped or wedged held its caller until the
+  server ran again, past the deadline, and then could read as refused. It now returns about half a second
+  after the deadline as not known: the `unknown` receipt for a send, `respond` and `keys`, `504`
+  `outcome-unknown` for the others, `create-outcome-unknown` for a create as before. The change may still
+  take effect when the server runs again. A read of the service's own server is unchanged.
+  **What to do:** read the session before repeating a call answered `outcome-unknown`.
+
 - **A message to a `codex` session that compacts is held** (muster #907, ADR 901 § 5). One that met a compaction as
   a new turn read `unknown`, although nothing was taken. It is now refused as one that clears by itself, so the
   service holds it and sends it later. **What to do:** nothing.

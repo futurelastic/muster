@@ -699,8 +699,10 @@ order of this page and the order of its output are the same.
        sessions are left out as unknown: their saved records stay, and they are not
        reported closed. A rename is refused then, because the new name cannot be
        shown free, and a new session is not given a name last seen there. A send
-       or other change already on its way to a server that does not answer can
-       still wait on it. That holds however long such a server is stopped: one
+       or other change already on its way to a server that does not answer is
+       given up at its deadline and answered as not known (`unknown` for a
+       delivery, `504` `outcome-unknown` otherwise, muster #828): the server may
+       still carry it out once it runs again. That holds however long such a server is stopped: one
        that stays stopped is never read as empty, and its sessions stay unknown,
        not given up, until it answers again (muster #868). A default server is
        given up only once it is really gone — a missing socket file, or an empty

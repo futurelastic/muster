@@ -1123,6 +1123,12 @@ func (s *Service) launchRow(ctx context.Context, run *relaunchRun, d driver.Driv
 // by a close that reported closeErr: if the same run is still there nothing
 // happened, and if it is gone it is brought back.
 func (s *Service) recoverClosing(ctx context.Context, run *relaunchRun, d driver.Driver, i int, closeErr error) {
+	// muster #828: a close nobody answered may still take effect, so it is not
+	// "refused". The row stays `closing`, and a later pass reads what became of it.
+	var unanswered *fleet.Error
+	if errors.As(closeErr, &unanswered) && unanswered.Reason == fleet.ReasonOutcomeUnknown {
+		return
+	}
 	rr := s.relaunch
 	row := run.Rows[i]
 	items, complete := s.runtimeSessions(ctx, d, run.Runtime)

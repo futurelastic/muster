@@ -2240,7 +2240,10 @@ open; one that does not must not be handed a guess.
 `reason` names a `conflict` more specifically than `kind` alone can, for the
 cases that have one — check it before parsing `message`. On a create, a `504`
 with `reason: "create-outcome-unknown"` is answered by repeating the same call
-with the same key (above).
+with the same key (above). A `504` with `reason: "outcome-unknown"` (muster #828)
+is a `close`, `rename`, `interrupt` or other change the terminal did not answer:
+it may have happened, or may still happen, so **read the session before you
+repeat it**. A send answers it as the `unknown` receipt.
 
 `message` names the grant you were missing, which makes a permissions problem a
 one-line fix rather than a guess.

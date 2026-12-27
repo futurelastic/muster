@@ -3705,6 +3705,11 @@ being down while only one session's runtime is stuck. Show the session's runtime
 as silent, not the machine. The reason is absent when you hung up (that says
 nothing about the runtime) and on an answer relayed from a peer.
 
+`"outcome-unknown"` (#828, terminal runtime) means a change was asked of the
+session server and got no answer by the deadline. It may have happened, and may
+still happen once the server answers again: read the session before repeating
+the call. A send, `respond` or `keys` answers the `unknown` receipt instead.
+
 ---
 
 ## What this API deliberately lacks

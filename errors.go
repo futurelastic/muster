@@ -142,6 +142,14 @@ type Error struct {
 // answer carries one.
 const ReasonCreateOutcomeUnknown = "create-outcome-unknown"
 
+// ReasonOutcomeUnknown marks the unreachable (504, retryable) a call answers
+// when it asked the runtime to change something and got no answer (muster
+// #828): the change may have happened, and may still happen once the runtime
+// answers again. The caller reads the session before repeating the call. A
+// delivery answers the `unknown` receipt instead, and a create its own
+// ReasonCreateOutcomeUnknown.
+const ReasonOutcomeUnknown = "outcome-unknown"
+
 // ReasonConversationId marks the ErrorNotFound a session-keyed read returns
 // when the id it was given is not a session id but IS the conversation id of a
 // live session (api-http.md, muster #268). The session exists; the caller

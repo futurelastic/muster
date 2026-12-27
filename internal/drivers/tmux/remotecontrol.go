@@ -95,7 +95,21 @@ func (d *Driver) SetRemoteControl(ctx context.Context, req fleet.Request, ref fl
 	unlock := d.rcLocks.lock(ref.ID)
 	defer unlock()
 	ctx = driver.WithPassReason(ctx, driver.PassVerb) // #730
-	return rcToggler{p: d, window: rcDialogWindow, interval: submitConfirmInterval * 2}.set(ctx, req, ref, enabled)
+	return rcToggler{p: rcDriver{d}, window: rcDialogWindow, interval: submitConfirmInterval * 2}.set(ctx, req, ref, enabled)
+}
+
+// rcDriver is the driver as the toggle types through it (muster #828): a
+// command or an answer the multiplexer did not take note of stays an error. As
+// an `unknown` receipt the toggle would read it as sent, and could answer
+// Accepted for a change nobody saw.
+type rcDriver struct{ *Driver }
+
+func (p rcDriver) Send(ctx context.Context, req fleet.Request, ref fleet.SessionRef, text string, opts driver.SendOptions) (fleet.DeliveryReceipt, error) {
+	return p.sendAllowing(ctx, req, ref, text, opts, "")
+}
+
+func (p rcDriver) Respond(ctx context.Context, req fleet.Request, ref fleet.SessionRef, resp fleet.Response) (fleet.DeliveryReceipt, error) {
+	return p.answerDialog(ctx, req, ref, resp)
 }
 
 // rcPort is the three operations the toggle is composed from, so the algorithm
