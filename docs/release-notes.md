@@ -7,6 +7,14 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **Sessions on an `acp` runtime take messages** (muster #893, ADR 805): state, one turn at a time
+  with later messages held, `interrupt`, the messaging tool, the context's size, and resume after a
+  restart of the service or the end of an agent. The runtime's capabilities now read `supportsResume`,
+  `revives` and `reportsContext` true. A session whose agent ends is started again where it used to
+  read `dead`. A permission request cannot be answered yet (#894). **What to do:** nothing to
+  configure; create with `permissionMode` `auto` or `bypass` until #894. A session the build before
+  this one created is taken over while its agent runs, and reads `dead` once that ends: close it.
+
 - **The `codex` runtime runs on macOS** (muster #906, ADR 901 § 2a and § 8): signing accounts in, and
   everything a session does on Linux. A close ends everything the session started, and the sign-in is used
   again only when macOS shows that nothing of it runs; where it does not, the next start of the service

@@ -1153,10 +1153,16 @@ folders right again by itself, with one exception: if it does not start because 
 
 ### Agent Client Protocol runtimes
 
-Agents that speak the Agent Client Protocol run through one driver (ADR 805). This build creates and
-closes sessions on it and sends them nothing yet (muster #893). It has no sandbox (#896), shows no
-permission request (#894) and keeps no record to read (#895). It needs `FLEET_STATE_DIR` and runs on
-Linux and macOS; it has been measured on Linux only.
+Agents that speak the Agent Client Protocol run through one driver (ADR 805). Sessions on it are
+created, take messages one turn at a time, are interrupted, closed, and taken up again after a
+restart. It has no sandbox (muster #896), shows no permission request (#894) and keeps no record to
+read (#895). It needs `FLEET_STATE_DIR` and runs on Linux and macOS; it has been measured on Linux
+only.
+
+**Create sessions with `permissionMode` `auto` or `bypass` for now.** A permission request cannot be
+answered yet (muster #894): where the agent's own configuration asks before a call, a session in
+`default` waits (`waiting_input`) until it is interrupted. In all three modes the guard judges every
+tool call.
 
 Each entry of the `acp` object in the file `FLEET_CONFIG` names is one runtime, under an id you
 choose (a lower-case letter, then letters, digits or hyphens; not one of the service's own). Restart
@@ -1199,6 +1205,21 @@ configuration and plugins in the working folder load too.
 guard's copy and of your guard's files do not stop a shell that owns them, so the guard's rules are
 what protects them; a service run as root is not held by modes at all. A `createPolicy` rule that
 *requires* a sandbox refuses every create on these runtimes.
+
+**The messaging tool.** With `sessionCredentials` on, a session is given the service's own tool that
+lists sessions, sends to one and answers one, in the protocol's `session/new`, `session/resume` or
+`session/load`, and approved in every permission mode. Its state reads
+`messagingTool: {"available": false}`, saying that the agent does not tell whether it connected, until
+the agent has called the tool once. The reasons for not giving it are those of the `opencode` runtime
+below, and that the agent takes no tool server over HTTP. A credential for the service's own tool is
+also in the session's environment, as `MUSTER_SESSION_TOKEN_FILE`. Give `FLEET_ADDR` a fixed port.
+
+**After a restart of the service** a session whose agent still runs goes on, and so does its turn.
+One whose agent has ended is started again and takes its conversation up, with its guard proved
+again; after three starts in a row that do not serve it reads `dead`. A session created with its
+caller's `env` reads `unknown` then, until it is revived (`POST …/revive`) or closed. Close the
+sessions of a build that sent them no messages before you rely on that: they are taken over while
+their agents run, and are never started again.
 
 `muster doctor` has two rows for each runtime: `runtime.acp.<id>` (it asks the binary for its version)
 and `runtime.acp.<id>.guard`. A runtime whose binary or guard cannot be used is listed `unavailable`

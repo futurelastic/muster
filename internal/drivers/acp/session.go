@@ -29,10 +29,12 @@ import (
 const recordVersion = 1
 
 // record is what is kept of a session on disk. It holds no environment value.
+// Fields are only ever added: a record of an earlier build lacks the newer ones.
 type record struct {
 	Version int `json:"version"`
 	// ID is the agent's session id, and the session's. It is empty until the guard
-	// is proved: a record without one is a create that never finished.
+	// is proved: a record without one is a create that never finished. With one,
+	// Run names a keeper run whose guard was proved.
 	ID string `json:"id,omitempty"`
 	// Ending is set when a close has begun.
 	Ending    bool                      `json:"ending,omitempty"`
@@ -41,51 +43,198 @@ type record struct {
 	StartedAt time.Time                 `json:"startedAt"`
 	Mode      fleet.PermissionModeState `json:"mode,omitempty"`
 	Server    *keeper.AgentInfo         `json:"server,omitempty"`
-	// Closes is whether the agent said it takes a close of its session.
-	Closes bool `json:"closes,omitempty"`
+	// Closes is whether the agent said it takes a close of its session, and Resume
+	// how it takes one up again: "resume", "load" or "" for not at all.
+	Closes bool   `json:"closes,omitempty"`
+	Resume string `json:"resume,omitempty"`
 	// Run and Cursor belong together: a cursor counts in the journal of one keeper run.
 	Run    string `json:"run,omitempty"`
 	Cursor uint64 `json:"cursor,omitempty"`
+	// View is what the journal said up to the cursor, saved when nothing was open.
+	// Without it the journal is read from its beginning.
+	View *view `json:"view,omitempty"`
+
+	Start  *startRecord          `json:"start,omitempty"`
+	Tool   *toolRecord           `json:"tool,omitempty"`
+	Prompt *fleet.PromptDelivery `json:"prompt,omitempty"`
+}
+
+// startRecord is what a session was started with, for starting its agent again.
+// A record without it is an earlier build's and says nothing of it, so every
+// field is written, also an empty one.
+type startRecord struct {
+	// Cwd is the working folder, resolved.
+	Cwd    string `json:"cwd"`
+	Marker string `json:"marker"`
+	Model  string `json:"model"`
+	// EnvNames are the caller's variables, by name only.
+	EnvNames []string `json:"envNames"`
 }
 
 // session is one session this driver holds.
 type session struct {
 	key string // names its record and its folder
-	rec record
 
-	// ending is held by the close that is under way.
+	// ending is held by the close that is under way, and by a start of the agent
+	// again.
 	ending sync.Mutex
+	// writing holds one value while somebody writes a prompt or interrupts.
+	writing chan struct{}
+	// kick wakes the session's watcher: something it looks at has changed.
+	kick chan struct{}
 
-	mu    sync.Mutex
-	gone  bool
-	link  *link
+	mu   sync.Mutex
+	rec  record // changed by Driver.change only
+	gone bool
+	link *link
+	// up: the agent runs, its guard is proved and the view is current. Until then,
+	// and once it is out of reach, state is the answer.
+	up    bool
 	state fleet.SessionState
+	view  view
+	// told: the state was announced since the agent came up, and each change of it is.
+	told    bool
+	changed chan struct{} // closed, and made anew, when the view changes
+
+	// env is what the caller added to the environment. It is in memory only, and
+	// nil when a restart of the service lost it.
+	env map[string]string
+	// wanted: the agent cannot be started again without that environment. counted:
+	// the start of the service found it so.
+	wanted, counted bool
+	// closing is set by a close, and cancel ends a start of the agent under way.
+	closing bool
+	cancel  context.CancelFunc
+	// stuck says why the agent must be replaced though it runs.
+	stuck string
+	// tries counts the starts again in a row, upAt is when the agent last came up
+	// and answered the turns answered by then.
+	tries    int
+	upAt     time.Time
+	answered uint64
+	// again is why the agent is to be started again, when the watcher has no link
+	// to tell it.
+	again string
+	// parked: the agent is not started again, until a caller brings the environment
+	// or for good.
+	parked bool
+	// attempts counts the starts again that have ended, and tried is how the
+	// newest of them failed, nil if it did not.
+	attempts int
+	tried    error
+
+	// opening is set while the create's prompt is being delivered, openedBy the
+	// call that carried it.
+	opening  bool
+	openedBy string
 }
 
-func (s *session) setState(st fleet.SessionState) {
-	st.PermissionMode = s.rec.Mode
+func newSession(key string, rec record) *session {
+	s := &session{key: key, rec: rec, writing: make(chan struct{}, 1), kick: make(chan struct{}, 1),
+		changed: make(chan struct{})}
+	if rec.View != nil && rec.View.Run == rec.Run {
+		s.view = *rec.View.atRest()
+	}
+	s.view.Session = rec.ID
+	if rec.Tool != nil {
+		s.view.Tool = rec.Tool.Name
+	}
+	return s
+}
+
+func (s *session) record() record {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.state = st
+	return s.rec
 }
 
-func (d *Driver) ref(s *session) fleet.SessionRef {
-	return fleet.SessionRef{Machine: d.machine, ID: s.rec.ID, Name: s.rec.Name}
+func (s *session) wake() {
+	select {
+	case s.kick <- struct{}{}:
+	default:
+	}
+}
+
+// moved tells whoever waits that the session is not what it was. The caller has
+// its lock.
+func (s *session) moved() {
+	close(s.changed)
+	s.changed = make(chan struct{})
+}
+
+var errClosed = errors.New("the session is closed")
+
+// change changes the record and saves it, or does neither. A session that is
+// being closed is changed by its close alone: a record written after it would
+// bring the session back.
+func (d *Driver) change(s *session, closing bool, f func(*record)) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.gone && !closing {
+		return errClosed
+	}
+	next := s.rec
+	f(&next)
+	if err := d.records.Save(s.key, next); err != nil {
+		return err
+	}
+	s.rec = next
+	return nil
+}
+
+func (d *Driver) refTo(rec record) fleet.SessionRef {
+	return fleet.SessionRef{Machine: d.machine, ID: rec.ID, Name: rec.Name}
+}
+
+func (d *Driver) ref(s *session) fleet.SessionRef { return d.refTo(s.record()) }
+
+// current is the session's state. The caller has its lock.
+func (d *Driver) current(s *session) fleet.SessionState {
+	st := s.state
+	if s.up {
+		st = s.view.state()
+		if st.Since == nil {
+			at := s.rec.StartedAt
+			st.Since = &at
+		}
+	} else if st.Status != fleet.StatusDead {
+		st.LastTurn = s.view.Last.report()
+	}
+	st.PermissionMode = s.rec.Mode
+	st.MessagingTool = d.messagingTool(s.rec, s.view.ToolSeen)
+	st.Usage = s.view.usage()
+	return st
 }
 
 func (d *Driver) describe(s *session) fleet.Session {
-	started := s.rec.StartedAt
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return fleet.Session{SessionRef: d.ref(s), Runtime: d.runtime, Cwd: fleet.AbsolutePath(s.rec.Cwd), StartedAt: &started, State: s.state}
+	started := s.rec.StartedAt
+	return fleet.Session{SessionRef: d.refTo(s.rec), Runtime: d.runtime, Cwd: fleet.AbsolutePath(s.rec.Cwd),
+		StartedAt: &started, State: d.current(s), PromptDelivery: s.rec.Prompt}
 }
 
-func (d *Driver) announce(s *session, kind fleet.EventKind, payload any) {
-	d.watchers.Publish(s.rec.ID, s.rec.Cwd, fleet.Event{Machine: d.machine, Kind: kind, Payload: payload})
+func (d *Driver) announce(rec record, kind fleet.EventKind, payload any) {
+	d.watchers.Publish(rec.ID, rec.Cwd, fleet.Event{Machine: d.machine, Kind: kind, Payload: payload})
 }
 
-func (d *Driver) announceState(s *session) {
-	d.announce(s, fleet.EventSessionState, fleet.SessionStatePayload{Ref: d.ref(s), State: d.describe(s).State})
+// announceNow publishes the state. The caller has the session's lock, so that two
+// events cannot change places; publishing never blocks.
+func (d *Driver) announceNow(s *session) {
+	d.announce(s.rec, fleet.EventSessionState, fleet.SessionStatePayload{Ref: d.refTo(s.rec), State: d.current(s)})
+}
+
+// setState says what the session is while its journal cannot, and tells the
+// subscribers of a session that has been told of.
+func (d *Driver) setState(s *session, st fleet.SessionState) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	before := d.current(s)
+	s.state, s.up = st, false
+	if s.rec.ID != "" && !s.gone && d.current(s).MateriallyDiffers(before) {
+		d.announceNow(s)
+	}
+	s.moved()
 }
 
 func (d *Driver) sessionDir(key string) string { return filepath.Join(d.records.Dir(), key) }
@@ -99,98 +248,280 @@ func bareCause(err error) string {
 	return err.Error()
 }
 
-func idle(at time.Time) fleet.SessionState {
-	at = at.UTC()
-	return fleet.ObservedState(fleet.StatusIdle, "the session is open, its guard is proved, and no prompt runs", &at)
+// fold takes one frame of the session's keeper, before anything else sees it.
+func (d *Driver) fold(s *session, l *link, f keeper.Frame, body []byte) {
+	s.mu.Lock()
+	if s.link != l {
+		s.mu.Unlock()
+		return
+	}
+	before := d.current(s)
+	s.view.apply(f, body)
+	if s.up && s.told && !s.gone && d.current(s).MateriallyDiffers(before) {
+		d.announceNow(s)
+	}
+	s.moved()
+	s.mu.Unlock()
+	s.wake()
 }
 
-// watch watches a session's agent until it ends, the session is closed or the
-// service stops. A connection to the keeper that breaks is made again.
+// errOtherRun is a keeper whose run is not the one the guard was proved in.
+var errOtherRun = errors.New("the agent was started by a run that did not finish")
+
+// connect makes cl the session's link and folds what the journal holds. The view
+// goes on where it is, unless the keeper is another one than it was made from.
+func (d *Driver) connect(ctx context.Context, s *session, cl *keeper.Client) (*link, error) {
+	s.mu.Lock()
+	if s.view.Run != cl.Hello.Run {
+		s.view = view{Run: cl.Hello.Run, Session: s.view.Session, Tool: s.view.Tool}
+	}
+	s.up, s.told = false, false
+	var l *link
+	ready := make(chan struct{})
+	l = newLink(cl, func(at *link, f keeper.Frame, body []byte) {
+		<-ready
+		d.fold(s, at, f, body)
+	})
+	s.link = l
+	s.mu.Unlock()
+	close(ready)
+	if err := l.catchUp(ctx); err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	l.above(s.view.MaxID)
+	s.mu.Unlock()
+	return l, nil
+}
+
+// cameUp marks the agent as running and reached. The caller has the session's
+// lock, and announces.
+func (d *Driver) cameUp(s *session) {
+	s.up, s.upAt, s.answered, s.wanted = true, d.now(), s.view.Answered, false
+	s.moved()
+}
+
+// reach attaches again to the keeper of a session whose agent runs.
+func (d *Driver) reach(s *session) error {
+	s.mu.Lock()
+	run, proved, seq := s.view.Run, s.rec.Run, s.view.Seq
+	s.mu.Unlock()
+	cl, err := attach(filepath.Join(d.sessionDir(s.key), keeperName), run, seq)
+	if err != nil {
+		return err
+	}
+	if cl.Hello.Run != proved {
+		_ = cl.Close()
+		return errOtherRun
+	}
+	ctx, cancel := context.WithTimeout(d.ctx, d.limits.start)
+	defer cancel()
+	l, err := d.connect(ctx, s, cl)
+	if err != nil {
+		return err
+	}
+	// What the agent asked while nobody was there, and is not a question for a
+	// person, holds its turn until it is answered.
+	s.mu.Lock()
+	open := slices.Clone(s.view.Asks)
+	if !s.gone && s.link == l {
+		d.cameUp(s)
+	}
+	s.mu.Unlock()
+	for _, a := range open {
+		if a.Method != requestPermission {
+			_ = l.refuse(a.ID)
+		}
+	}
+	return nil
+}
+
+// drop gives up a link that broke or whose agent is being replaced. The keeper
+// and the agent are not touched.
+func (d *Driver) drop(s *session, l *link, evidence string) {
+	s.mu.Lock()
+	if s.link != l || s.gone {
+		s.mu.Unlock()
+		return
+	}
+	before := d.current(s)
+	s.link, s.up = nil, false
+	s.state = fleet.UnknownState(fleet.ConfidenceObserved, evidence)
+	if d.current(s).MateriallyDiffers(before) {
+		d.announceNow(s)
+	}
+	s.moved()
+	s.mu.Unlock()
+}
+
+// watch watches a session's agent until it cannot be started again, the session
+// is closed or the service stops. A connection to the keeper that breaks is made
+// again, and an agent that ended is started again (ADR 805 § 3).
 func (d *Driver) watch(s *session) {
 	defer d.wg.Done()
 	dir := filepath.Join(d.sessionDir(s.key), keeperName)
 	var told string
 	for {
 		s.mu.Lock()
-		l, gone := s.link, s.gone
+		l, gone, parked := s.link, s.gone, s.parked
 		s.mu.Unlock()
-		if gone {
+		if gone || d.ctx.Err() != nil {
+			if l != nil {
+				l.close() // the keeper and its agent go on without this service
+			}
 			return
 		}
-		if l != nil {
+		if parked {
 			select {
-			case <-l.done:
+			case <-s.kick:
 			case <-d.ctx.Done():
-				l.close() // the keeper and its agent go on without this service
-				return
 			}
-			if e := l.ended(); e != nil {
-				d.agentEnded(s, "its agent ended ("+exitText(e)+")")
-				return
-			}
+			continue
+		}
+		if l != nil {
+			why := d.follow(s, l)
 			s.mu.Lock()
 			gone = s.gone
 			s.mu.Unlock()
 			if gone {
 				return // a close ended the link, and must be the only one to speak to the keeper
 			}
+			if d.ctx.Err() != nil {
+				l.close()
+				return
+			}
+			if why == "" {
+				if e := l.ended(); e != nil {
+					why = "its agent ended (" + exitText(e) + ")"
+				}
+			}
+			if why != "" {
+				d.bringBack(s, why)
+				continue
+			}
+			d.drop(s, l, "the connection to the session's agent broke, and is made again")
 		}
 		state, exit, err := keeper.Inspect(dir)
-		var next *link
+		why := s.pending()
 		switch {
-		case err != nil:
+		case why != "" || err != nil:
 		case state != keeper.Alive:
+			why = "the process that kept its agent is gone"
 			if exit != nil {
-				d.agentEnded(s, "its agent ended ("+exitText(exit)+")")
-			} else {
-				d.agentEnded(s, "the process that kept its agent is gone; a close stops what may be left of the agent")
+				why = "its agent ended (" + exitText(exit) + ")"
 			}
-			return
 		default:
-			ctx, cancel := context.WithTimeout(d.ctx, d.limits.start)
-			next, err = reopenLink(ctx, dir, s.rec.Run, s.rec.Cursor)
-			cancel()
+			err = d.reach(s)
+			switch {
+			case errors.Is(err, errOtherRun):
+				why = errOtherRun.Error()
+			case errors.Is(err, keeper.ErrNoProtocol):
+				why = "the process that keeps its agent speaks another protocol than this build"
+			}
 		}
-		if err != nil && told == "" {
+		if why != "" {
+			d.bringBack(s, why)
+			continue
+		}
+		if err == nil {
+			told = ""
+			continue
+		}
+		if told == "" {
 			told = logtext.Text(bareCause(err), logMax)
 			d.logf("%s: a session's agent cannot be reached and is tried again: %s", d.runtime, told)
 		}
-		s.mu.Lock()
-		if s.gone { // closed meanwhile
-			s.mu.Unlock()
-			if next != nil {
-				next.close()
-			}
-			return
-		}
-		s.link = next
-		s.mu.Unlock()
-		if next != nil {
-			told = ""
-			s.setState(idle(d.now()))
-			d.announceState(s)
-			continue
-		}
-		s.setState(fleet.UnknownState(fleet.ConfidenceObserved, "the session's agent cannot be reached; it is tried again"))
+		d.setState(s, fleet.UnknownState(fleet.ConfidenceObserved, "the session's agent cannot be reached; it is tried again"))
 		select {
 		case <-time.After(d.limits.relink):
+		case <-s.kick:
 		case <-d.ctx.Done():
 			return
 		}
 	}
 }
 
-func (d *Driver) agentEnded(s *session, how string) {
+// pending is why a session without a link is to be started again whatever its
+// keeper's state, "" when it is not.
+func (s *session) pending() string {
 	s.mu.Lock()
-	gone := s.gone
-	s.link = nil
-	s.mu.Unlock()
-	if gone {
+	defer s.mu.Unlock()
+	return s.again
+}
+
+// follow looks after a session while its link lasts. It answers why the agent
+// must be replaced, or "" when the link ended or the service stops.
+func (d *Driver) follow(s *session, l *link) string {
+	for {
+		s.mu.Lock()
+		why := ""
+		switch {
+		case s.gone || s.link != l:
+			s.mu.Unlock()
+			return ""
+		case s.stuck != "":
+			why = s.stuck
+		case s.view.Blind:
+			why = "a part of its journal is gone"
+		case s.view.Broken:
+			why = "a line to its agent was not wholly written"
+		case s.view.Exited:
+			why = "its agent ended (" + exitText(l.ended()) + ")"
+		}
+		s.mu.Unlock()
+		if why != "" {
+			return why
+		}
+		d.tend(s, l)
+		select {
+		case <-l.done:
+			return ""
+		case <-d.ctx.Done():
+			return ""
+		case <-s.kick:
+		}
+	}
+}
+
+// tend does what the view asks for: the state is announced once the agent is up,
+// a turn that ended is saved, and a create's prompt whose fate a restart left open
+// is settled.
+func (d *Driver) tend(s *session, l *link) {
+	s.mu.Lock()
+	if !s.up || s.link != l || s.gone {
+		s.mu.Unlock()
 		return
 	}
-	at := d.now().UTC()
-	s.setState(fleet.ObservedState(fleet.StatusDead, how+"; this build cannot resume it (muster #893), so close the session", &at))
-	d.announceState(s)
+	if !s.told {
+		s.told = true
+		d.announceNow(s)
+	}
+	saved := s.rec.View
+	due := s.view.quiet() && (saved == nil || saved.Run != s.view.Run || saved.Turns != s.view.Turns)
+	var prompt *fleet.PromptDelivery
+	if p := s.rec.Prompt; p != nil && p.Outcome == nil && !s.opening {
+		if s.view.Prompted {
+			prompt = fleet.PromptDelivered(fleet.OutcomeQueued, "the service was restarted; the session's journal shows that the prompt was written")
+		} else {
+			prompt = fleet.PromptDelivered(fleet.OutcomeRefused, "the service was restarted before the prompt was written")
+		}
+	}
+	s.mu.Unlock()
+	if !due && prompt == nil {
+		return
+	}
+	err := d.change(s, false, func(r *record) {
+		if prompt != nil {
+			r.Prompt = prompt
+		}
+		if s.view.quiet() { // else the next turn's end is time enough
+			r.Run, r.Cursor, r.View = s.view.Run, s.view.Seq, s.view.atRest()
+		}
+	})
+	if err != nil && !errors.Is(err, errClosed) {
+		d.logf("%s: a session's record could not be written; after a restart more of its journal is read: %s",
+			d.runtime, logtext.Text(bareCause(err), logMax))
+	}
 }
 
 func (d *Driver) find(id string) *session {
@@ -199,22 +530,32 @@ func (d *Driver) find(id string) *session {
 	return d.sessions[id]
 }
 
-// Close implements driver.Driver: the agent is asked to close its session where
-// it declared that, and its process group is stopped. An agent that cannot be
-// asked is closed the same way, and the answer says so (ADR 473).
+// Close implements driver.Driver: a running turn is cancelled, the agent is asked
+// to close its session where it declared that, and its process group is stopped.
+// An agent that cannot be asked is closed the same way, and the answer says so
+// (ADR 473).
 func (d *Driver) Close(ctx context.Context, req fleet.Request, ref fleet.SessionRef) (fleet.Ack, error) {
 	s := d.find(ref.ID)
 	if s == nil {
 		return fleet.Ack{}, d.noSession(ref)
 	}
+	rec := s.record()
+	if want := req.Expect.StartedAt; want != nil && !rec.StartedAt.Equal(*want) {
+		return fleet.Ack{}, fmt.Errorf("%w: id %q holds a session started at %s; the caller meant the one started at %s",
+			fleet.ErrAmbiguousTarget, ref.ID, rec.StartedAt.Format(time.RFC3339Nano), want.Format(time.RFC3339Nano))
+	}
+	// A start of the agent that is under way is given up first.
+	s.mu.Lock()
+	s.closing = true
+	if s.cancel != nil {
+		s.cancel()
+	}
+	s.mu.Unlock()
+	s.wake()
 	s.ending.Lock()
 	defer s.ending.Unlock()
 	if d.find(ref.ID) != s {
 		return fleet.Ack{}, d.noSession(ref) // another close was first
-	}
-	if want := req.Expect.StartedAt; want != nil && !s.rec.StartedAt.Equal(*want) {
-		return fleet.Ack{}, fmt.Errorf("%w: id %q holds a session started at %s; the caller meant the one started at %s",
-			fleet.ErrAmbiguousTarget, ref.ID, s.rec.StartedAt.Format(time.RFC3339Nano), want.Format(time.RFC3339Nano))
 	}
 	d.mu.Lock()
 	if d.closed {
@@ -225,37 +566,53 @@ func (d *Driver) Close(ctx context.Context, req fleet.Request, ref fleet.Session
 	d.mu.Unlock()
 	defer d.wg.Done()
 
-	ending := s.rec
-	ending.Ending = true
-	if err := d.records.Save(s.key, ending); err != nil {
+	if err := d.change(s, true, func(r *record) { r.Ending = true }); err != nil {
+		s.mu.Lock()
+		s.closing = false
+		s.mu.Unlock()
+		s.wake()
 		return fleet.Ack{}, d.fail(fleet.ErrorUnreachable, true, "close: the session's record could not be written; nothing was stopped")
 	}
 	s.mu.Lock()
+	// A session that is not being started again has no agent to ask.
+	status, parked := d.current(s).Status, s.parked
+	rec = s.rec
 	s.gone = true
-	l, status := s.link, s.state.Status
-	s.link = nil
+	l, running, asked := s.link, s.view.Prompt != 0, s.view.permissions()
+	s.link, s.up = nil, false
+	s.moved()
 	s.mu.Unlock()
-	note := d.askToClose(ctx, ending, l, status)
+	s.wake()
+	if l != nil && running {
+		// In this order: answered first, the turn would go on once more.
+		_ = l.notify("session/cancel", map[string]string{"sessionId": rec.ID})
+		for _, a := range asked {
+			_ = l.reply(a.ID, cancelledOutcome)
+		}
+	}
+	note := d.askToClose(ctx, rec, l, status == fleet.StatusDead || parked)
 	if err := d.tearDown(s.key); err != nil {
 		d.logf("%s: a session could not be ended, and is kept: %s", d.runtime, logtext.Text(bareCause(err), logMax))
-		s.setState(fleet.UnknownState(fleet.ConfidenceObserved, "a close did not finish, and the session's agent may still run; close it again"))
-		d.announceState(s)
+		d.setState(s, fleet.UnknownState(fleet.ConfidenceObserved, "a close did not finish, and the session's agent may still run; close it again"))
+		s.mu.Lock()
+		d.announceNow(s)
+		s.mu.Unlock()
 		return fleet.Ack{}, d.fail(fleet.ErrorUnreachable, true, "close: not everything of the session could be stopped and removed; it is kept, close it again")
 	}
 	d.mu.Lock()
-	delete(d.sessions, s.rec.ID)
+	delete(d.sessions, rec.ID)
 	d.mu.Unlock()
-	d.announce(s, fleet.EventSessionClosed, fleet.SessionStatePayload{Ref: d.ref(s),
+	d.announce(rec, fleet.EventSessionClosed, fleet.SessionStatePayload{Ref: d.refTo(rec),
 		State: fleet.ObservedState(fleet.StatusDead, "the session was closed", nil)})
 	return fleet.Ack{Accepted: true, Note: note}, nil
 }
 
 // askToClose asks a reachable agent to close its session, ends the link, and
 // returns what the close's answer says of it.
-func (d *Driver) askToClose(ctx context.Context, rec record, l *link, status fleet.Status) string {
+func (d *Driver) askToClose(ctx context.Context, rec record, l *link, ended bool) string {
 	const unasked = "the agent could not be asked to close its session; it was stopped"
 	if l == nil {
-		if status == fleet.StatusDead {
+		if ended {
 			return ""
 		}
 		return unasked
@@ -299,13 +656,15 @@ func isKey(s string) bool {
 }
 
 // takeOver takes over what an earlier run of the service left: its sessions,
-// whose keepers went on, and whatever a create or a close did not finish.
+// whose keepers went on or whose agents are started again, and whatever a create
+// or a close did not finish.
 func (d *Driver) takeOver() error {
 	entries, err := os.ReadDir(d.records.Dir())
 	if err != nil {
 		return err
 	}
 	var unfinished []string
+	var held []*session
 	for _, e := range entries {
 		key, isRecord := strings.CutSuffix(e.Name(), ".json")
 		if !isRecord || !isKey(key) {
@@ -320,9 +679,20 @@ func (d *Driver) takeOver() error {
 			unfinished = append(unfinished, key)
 			continue
 		}
-		s := &session{key: key, rec: rec}
-		s.setState(fleet.UnknownState(fleet.ConfidenceObserved, "the service has started and has not reached the session's agent yet"))
+		s := newSession(key, rec)
+		s.state = fleet.UnknownState(fleet.ConfidenceObserved, "the service has started and has not reached the session's agent yet")
+		// One whose agent did not go on, and whose caller's environment is lost.
+		if rec.Start != nil && len(rec.Start.EnvNames) > 0 {
+			// A keeper stays a while after its agent for a service to hear of the exit.
+			if state, exit, err := keeper.Inspect(filepath.Join(d.sessionDir(key), keeperName)); err == nil && (state != keeper.Alive || exit != nil) {
+				s.wanted, s.counted = true, true
+				d.left++
+			}
+		}
 		d.sessions[rec.ID] = s
+		held = append(held, s)
+	}
+	for _, s := range held {
 		d.wg.Add(1)
 		go d.watch(s)
 	}
