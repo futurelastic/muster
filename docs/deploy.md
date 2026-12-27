@@ -691,6 +691,11 @@ Nobody repoints it to publish something by hand.
 skipped per package, so naming an already-published tag ends green with every
 package reported as skipped, and re-running a half-finished publish completes it.
 
+**After a final, file its release notes.** Move the entries the final carries from
+"Next version (unreleased)" to its own heading in `docs/release-notes.md`, in a
+commit on trunk. `release-auto.yml` is red and cuts no further candidate until
+that is done (`scripts/release-notes-guard.sh`).
+
 A `release-npm.yml` dispatch with `dry_run: false` fails at once with a message
 naming the route above — it could only ever fail to authenticate (`ENEEDAUTH`).
 The reconcile only ever considers the newest final, never an older one: publishing
