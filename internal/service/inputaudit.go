@@ -203,6 +203,11 @@ type InputRecord struct {
 	// later replay tell that peer which of its records delivered. The
 	// input-audit route does not return it.
 	RelayedID string `json:"relayedId,omitempty" openapi:"-"`
+	// Opens and Answers name the request this text opened or replies to (muster
+	// #739). The record read serves them on the entry; this audit's own read
+	// does not.
+	Opens   *fleet.RequestRef `json:"opensRequest,omitempty" openapi:"-"`
+	Answers *fleet.RequestRef `json:"answersRequest,omitempty" openapi:"-"`
 }
 
 // The values of InputRecord.Via (muster #566). They name the path that made a
@@ -986,6 +991,7 @@ func handleInputAudit(svc *Service) http.HandlerFunc {
 		// and a peer's record id is only for that peer (#751).
 		for i := range page.Records {
 			page.Records[i].Sender, page.Records[i].RelayedID = nil, ""
+			page.Records[i].Opens, page.Records[i].Answers = nil, nil
 		}
 		writeJSON(w, http.StatusOK, page)
 	}

@@ -285,6 +285,14 @@ func apiRoutes() []apiRoute {
 			answers: okJSON[fleet.RecordPage]()},
 		{pattern: "GET " + sessionPath + "/record/media/{ref}", summary: "One image of the record",
 			params: onSession, answers: []apiAnswer{media}},
+		{pattern: sentPattern, summary: "What the session sent to other sessions",
+			description: "Takes the `record` grant and follows the record switch. Lists the sends made with the session's " +
+				"own credential, with how each ended and which message answered it.",
+			params: with(onSession, pLimit), answers: okJSON[fleet.SentPage]()},
+		{pattern: sentOutcomePattern, summary: "Say how a held message ended",
+			description: "For the machine a message was sent to, which held it. `machine` is the sending session's and " +
+				"`message` the id it gave.",
+			params: []apiParam{pDeadline}, body: strictBody[fleet.SentReport]("state"), answers: okJSON[fleet.Ack]()},
 		{pattern: "GET " + sessionPath + "/composer", summary: "Text typed into the session and not sent",
 			params: onSession, answers: okJSON[fleet.ComposerRead]()},
 		{pattern: "POST " + sessionPath + "/input", summary: "Send a message",
@@ -404,6 +412,7 @@ var pathParams = map[string]string{
 	"provider": "A provider id of that runtime.",
 	"ref":      "The reference an image entry of the record carries.",
 	"holdId":   "The `holdId` of a held send.",
+	"message":  "The id of a sent message, as the sending machine knows it.",
 	"request":  "The number of the request being answered.",
 	"name":     "A profile name, from GET /v1/debug/pprof/.",
 	"digest":   "A saved credential's digest, from the saved-credentials list.",

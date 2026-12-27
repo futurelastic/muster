@@ -237,6 +237,11 @@ type DeliveryReceipt struct {
 	// and on the receipt of a reply.
 	Reply *ReplyReceipt `json:"reply,omitempty"`
 
+	// Message (muster #739) is what the machine that owns the session adds to
+	// the receipt of a message a peer's session sent. It crosses between the two
+	// machines only: the sending one takes it off before it answers its caller.
+	Message *MessageReceipt `json:"message,omitempty"`
+
 	// ClearsByItself is a DRIVER's statement to its own service, never to a
 	// caller: this refusal's only cause is a session state that clears without
 	// anyone acting on this send, so the service may hold the text and deliver it
@@ -380,13 +385,14 @@ func (r *DeliveryReceipt) UnmarshalJSON(b []byte) error {
 			Route  Route  `json:"route"`
 			Module string `json:"module,omitempty"`
 		} `json:"delivery,omitempty"`
-		Reply *ReplyReceipt `json:"reply,omitempty"`
+		Reply   *ReplyReceipt   `json:"reply,omitempty"`
+		Message *MessageReceipt `json:"message,omitempty"`
 	}
 	var w wire
 	if err := json.Unmarshal(b, &w); err != nil {
 		return err
 	}
-	*r = DeliveryReceipt{Outcome: w.Outcome, Reason: w.Reason, SessionIds: w.SessionIds, HoldID: w.HoldID, Limited: w.Limited, Reply: w.Reply}
+	*r = DeliveryReceipt{Outcome: w.Outcome, Reason: w.Reason, SessionIds: w.SessionIds, HoldID: w.HoldID, Limited: w.Limited, Reply: w.Reply, Message: w.Message}
 	if w.Delivery != nil && w.Delivery.Route.IsPath() {
 		switch {
 		case w.Delivery.Route == RouteModule && w.Delivery.Module != "":

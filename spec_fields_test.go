@@ -103,6 +103,16 @@ var specFieldTypes = map[string]any{
 
 	// #638: what a send's receipt says about being answered.
 	"ReplyReceipt": ReplyReceipt{},
+
+	// #739: what a session sent, and what two machines say about it.
+	"MessageReceipt": MessageReceipt{},
+	"SentPage":       SentPage{},
+	"SentMessage":    SentMessage{},
+	"SentTarget":     SentTarget{},
+	"SentReply":      SentReply{},
+	"SentAnswer":     SentAnswer{},
+	"SentReport":     SentReport{},
+	"RequestRef":     RequestRef{},
 	// #631: the commands a definition carries, and which parts a runtime translates.
 	"AgentCommand":   AgentCommand{},
 	"AgentSpecParts": AgentSpecParts{},

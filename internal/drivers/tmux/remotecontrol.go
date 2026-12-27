@@ -109,7 +109,7 @@ func (p rcDriver) Send(ctx context.Context, req fleet.Request, ref fleet.Session
 }
 
 func (p rcDriver) Respond(ctx context.Context, req fleet.Request, ref fleet.SessionRef, resp fleet.Response) (fleet.DeliveryReceipt, error) {
-	return p.answerDialog(ctx, req, ref, resp)
+	return p.answerDialog(ctx, req, ref, resp, nil)
 }
 
 // rcPort is the three operations the toggle is composed from, so the algorithm

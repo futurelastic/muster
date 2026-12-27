@@ -300,6 +300,11 @@ type SendOptions struct {
 	// a driver recognises a repeat by.
 	DeliveryID string
 
+	// MessageID (muster #739) is set for a session's own send: the id of the
+	// sender's entry for it. Only a driver that forwards the call reads it, and
+	// sends it so the owning machine can report how a held message ended.
+	MessageID string
+
 	// Sender (muster #738) is what the service verified about the caller. Only a
 	// driver that forwards the call reads it: it travels in the Fleet-Sender
 	// header, and the owning machine judges it.
@@ -1728,4 +1733,50 @@ const (
 	ResumePending ResumeVerdict = "pending"
 	ResumeServed  ResumeVerdict = "served"
 	ResumeRefused ResumeVerdict = "refused"
+)
+
+// AccountChangeContinuer is an OPTIONAL capability: a driver whose runtime stops
+// a resumed conversation on a dialog saying the signed-in account changed, and
+// that can answer it on the machine's behalf (muster #735). The service calls it
+// only where the machine's configuration says to; a driver without it is never
+// asked.
+type AccountChangeContinuer interface {
+	// ContinueAccountChanges looks once at every session of this driver and
+	// answers each such dialog that may be answered, at most once per session
+	// run and dialog. It returns what there is to report: every answer, and each
+	// dialog left alone the first time it is left for that reason.
+	ContinueAccountChanges(ctx context.Context) ([]AccountChangeResult, error)
+}
+
+// AccountChangeResult is one dialog a ContinueAccountChanges pass answered or
+// left alone. It carries no text of the dialog: that names accounts.
+type AccountChangeResult struct {
+	// ID is the session's id.
+	ID string
+	// Outcome is what the answer's receipt said, "" when no key was sent.
+	Outcome fleet.Outcome
+	// Reason says why no key was sent, "" when one was.
+	Reason AccountChangeReason
+}
+
+// AccountChangeReason is why an account-changed dialog was left for a person.
+// The set is closed.
+type AccountChangeReason string
+
+const (
+	// AccountChangeNoOption: not exactly one numbered, unhighlighted option
+	// reads "Continue, and don't ask again for …".
+	AccountChangeNoOption AccountChangeReason = "no-single-option"
+	// AccountChangeOtherAccount: continuing would carry the conversation from,
+	// or to, another account this machine holds.
+	AccountChangeOtherAccount AccountChangeReason = "other-account"
+	// AccountChangeUnknownAccount: the session's account, or a held account's
+	// sign-in, could not be established.
+	AccountChangeUnknownAccount AccountChangeReason = "account-unknown"
+	// AccountChangeNotRecorded: the answer could not be recorded, so it was not
+	// given.
+	AccountChangeNotRecorded AccountChangeReason = "not-recorded"
+	// AccountChangeRefused: the answer was refused before any key, because the
+	// screen moved or another writer held the session. It is tried again.
+	AccountChangeRefused AccountChangeReason = "refused"
 )

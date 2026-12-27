@@ -585,6 +585,14 @@ type Driver struct {
 	// outlives a session's process.
 	resumeClaims []resumeClaim
 
+	// accountClaims is the account-changed dialogs this service has answered by
+	// itself (#735), kept in their own state document. accountSkips is the
+	// reason last reported for each dialog left alone, so it is said once.
+	// Both under mu.
+	accountClaims       []accountDialog
+	accountClaimsUnread bool
+	accountSkips        map[accountDialog]driver.AccountChangeReason
+
 	// stranded remembers, per session, text this driver delivered and could
 	// not confirm — the record a resume is checked against.
 	//
@@ -1215,6 +1223,7 @@ func New(machine fleet.MachineId, opts ...Option) *Driver {
 	d.idem.forget = func(envPath string) { _ = os.Remove(envPath) }
 	d.sweepStagedOnStart()
 	d.loadQuota()
+	d.loadAccountDialogs()
 	d.loadStranded()
 	d.loadIDs() // muster #873
 	d.loadDelivery()
@@ -7358,11 +7367,17 @@ func safeArgvValue(v string) bool {
 // nobody can reach.
 func (d *Driver) Respond(ctx context.Context, req fleet.Request, ref fleet.SessionRef, resp fleet.Response) (fleet.DeliveryReceipt, error) {
 	// muster #828: a change the multiplexer did not answer is `unknown`.
-	return unansweredAsReceipt(d.answerDialog(ctx, req, ref, resp))
+	return unansweredAsReceipt(d.answerDialog(ctx, req, ref, resp, nil))
 }
 
-// answerDialog is Respond's body.
-func (d *Driver) answerDialog(ctx context.Context, req fleet.Request, ref fleet.SessionRef, resp fleet.Response) (fleet.DeliveryReceipt, error) {
+// dialogGuard is a condition of the service's own on an answer it gives by
+// itself. It is asked about the row and the prompt of the capture the key will
+// be sent on, after the nonce matched and before any key. A reason other than ""
+// refuses the answer with it.
+type dialogGuard func(row paneRow, prompt *fleet.SessionPrompt, shape menuShape) string
+
+// answerDialog is Respond's body. guard is nil for a caller's own answer.
+func (d *Driver) answerDialog(ctx context.Context, req fleet.Request, ref fleet.SessionRef, resp fleet.Response, guard dialogGuard) (fleet.DeliveryReceipt, error) {
 	// Terminal path v2 / D4 — see Send's identical acquisition, and
 	// lockComposerOpsCtx's own doc comment for why the caller's ctx governs
 	// the wait rather than a bare, uninterruptible Lock(). Answering a
@@ -7505,6 +7520,11 @@ func (d *Driver) answerDialog(ctx context.Context, req fleet.Request, ref fleet.
 			Outcome: fleet.OutcomeRefused,
 			Reason:  "no such option on this prompt",
 		}, nil
+	}
+	if guard != nil {
+		if reason := guard(*target, before, shape); reason != "" {
+			return fleet.DeliveryReceipt{Outcome: fleet.OutcomeRefused, Reason: reason}, nil
+		}
 	}
 
 	// muster#176: a multi-select question is answered with a set, and

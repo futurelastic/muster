@@ -1876,6 +1876,31 @@ What you get, and what you do not:
   after the `next` you held when you sent the prompt. A reply still being written
   is not in the page yet — poll `state` for `idle`, then read.
 
+### Reading back what a session sent
+
+For a view of the messages between sessions (muster #739):
+
+```
+GET /v1/machines/{machine}/sessions/{id}/sent?limit=50
+→ 200 { "messages": [ { "id": "1a2b-7", "target": { "machine": "peer", "id": "reviewer" },
+                         "text": "is the branch ready?", "outcome": "delivered",
+                         "request": "6f0c…", "reply": { "state": "waiting" } } ] }
+```
+
+- **Read `outcome`, then `reply`.** `delivered`, `held`, `refused`, `undelivered`,
+  `unconfirmed` or `sending`. Treat `unconfirmed`, and any value you do not know,
+  as "may have arrived": do not show it as failed and do not resend on it alone.
+- **A `held` entry changes** when the hold ends, on a peer too. Read the list
+  again; if the entry has `noUpdate`, it will not change and that is why.
+- **Link the two sides by request.** A record entry's `opensRequest.request` is the
+  sender's `request`; `answersRequest` on a reply's entry names the same one, and
+  `reply.answer.id` is the answer's entry in the answering session's own list.
+- **It needs `record`**, the grant that reads a session's whole record, and follows
+  the record switch. It is not offered to a session's own credential.
+- **It is not an archive.** At most 200 per session for 30 days, and old texts are
+  dropped first. A session resumed or started again under the same name starts
+  with an empty list.
+
 ## 8. Events — subscribe, do not poll
 
 ```

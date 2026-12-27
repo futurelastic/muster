@@ -172,6 +172,12 @@ type RecordMessage struct {
 	// where it first occurs in Text. It comes and goes with Sender.
 	LabelLine string `json:"labelLine,omitempty"`
 
+	// OpensRequest (muster #739) names the request this message opened: the one
+	// its receiver answers by number. AnswersRequest names the request it is the
+	// reply to. Both link the entry to what its sender reads of its own sends.
+	OpensRequest   *RequestRef `json:"opensRequest,omitempty"`
+	AnswersRequest *RequestRef `json:"answersRequest,omitempty"`
+
 	// Delivery is the input-audit id a driver found the entry to belong to. It
 	// is how the driver's answer reaches the service, which turns it into
 	// Sender; it is never serialised.

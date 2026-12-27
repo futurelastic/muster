@@ -4,8 +4,10 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 
 	fleet "github.com/futurelastic/muster"
+	"github.com/futurelastic/muster/internal/accountfolder"
 	"github.com/futurelastic/muster/internal/driver"
 )
 
@@ -169,6 +171,106 @@ func (d *Driver) runningAccount(account, credential string) (id, digest string) 
 		return "", ""
 	}
 	return account, digest
+}
+
+// accountContinuePrefix opens the one option the service answers by itself, in
+// lower case with a plain apostrophe.
+const accountContinuePrefix = "continue, and don't ask again for "
+
+// accountChangeAddresses reads the two accounts out of that option's label,
+// "Continue, and don't ask again for <was> → <now>". Each is the first word on
+// its side, and each must be an address.
+func accountChangeAddresses(label string) (was, now string, ok bool) {
+	left, right, found := strings.Cut(label, "→")
+	at := len(accountContinuePrefix)
+	// The prefix is matched in the folded label; the apostrophe is the one
+	// character whose two forms differ in length.
+	left = strings.ReplaceAll(strings.TrimSpace(left), "’", "'")
+	if !found || len(left) < at || !strings.EqualFold(left[:at], accountContinuePrefix) {
+		return "", "", false
+	}
+	first := func(s string) string {
+		f := strings.Fields(s)
+		if len(f) == 0 || !strings.Contains(f[0], "@") {
+			return ""
+		}
+		return f[0]
+	}
+	was, now = first(left[at:]), first(right)
+	return was, now, was != "" && now != ""
+}
+
+// sessionAccount is the held account the session of row r runs on, when that is
+// known. A session this driver did not start names none, so it is taken to run
+// on the one held account signed in as signedIn.
+func (d *Driver) sessionAccount(r paneRow, held []heldAccount, address map[string]string, signedIn string) (string, bool) {
+	credential := rowCredential(r)
+	match := func(want func(heldAccount) bool) (string, bool) {
+		found, n := "", 0
+		for _, a := range held {
+			if want(a) {
+				found, n = a.id, n+1
+			}
+		}
+		return found, n == 1
+	}
+	switch {
+	case r.account != "":
+		id, _ := d.runningAccount(r.account, credential)
+		return match(func(a heldAccount) bool { return a.id == id })
+	case r.managed:
+		// A token names no held account.
+		return match(func(a heldAccount) bool { return a.digest == credential })
+	default:
+		return match(func(a heldAccount) bool { return strings.EqualFold(address[a.id], signedIn) })
+	}
+}
+
+// accountChangeAllowed says whether the service may continue past the
+// account-changed dialog of row r by itself, given the label of the option it
+// would choose; "" when it may (muster #735).
+//
+// It may in one case: the sign-in of the folder the session runs on was replaced
+// by another account's. Continuing never carries a conversation between two
+// accounts this machine holds (muster #789, #795), and what cannot be read is
+// not taken to be fine.
+func (d *Driver) accountChangeAllowed(r paneRow, label string) driver.AccountChangeReason {
+	was, now, ok := accountChangeAddresses(label)
+	if !ok {
+		return driver.AccountChangeUnknownAccount
+	}
+	held, err := d.heldAccounts()
+	if err != nil {
+		return driver.AccountChangeUnknownAccount
+	}
+	address := make(map[string]string, len(held))
+	state := make(map[string]fleet.AccountState, len(held))
+	for _, a := range held {
+		stateFile, follow, configDir := d.credentialPath, true, d.accounts.ConfigDir()
+		if a.folder != "" {
+			stateFile, follow, configDir = accountfolder.StateFileIn(a.folder), false, a.folder
+		}
+		account, st, _ := d.storedSignIn(stateFile, follow, configDir)
+		// An account nobody is signed in to holds no address. One that could not
+		// be read might hold either of the dialog's.
+		if st == fleet.AccountUnknown {
+			return driver.AccountChangeUnknownAccount
+		}
+		address[a.id], state[a.id] = account.Email, st
+	}
+	id, ok := d.sessionAccount(r, held, address, now)
+	if !ok || state[id] != fleet.AccountOK {
+		return driver.AccountChangeUnknownAccount
+	}
+	if !strings.EqualFold(address[id], now) {
+		return driver.AccountChangeOtherAccount
+	}
+	for _, a := range held {
+		if a.id != id && strings.EqualFold(address[a.id], was) {
+			return driver.AccountChangeOtherAccount
+		}
+	}
+	return ""
 }
 
 var _ driver.AccountChecker = (*Driver)(nil)

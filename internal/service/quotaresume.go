@@ -36,7 +36,8 @@ import (
 // It never creates a hold: a "continue" delivered hours later could land after
 // the person already continued. It sends only to a session that reads
 // quota_blocked, with no prompt, no unsent text, no waiting send and no `done`
-// label. It never answers a dialog.
+// label. It never answers a dialog; what a machine set to accountChanged:
+// "continue" answers is accountchanged.go's (muster #735).
 //
 // # Who may start and stop a run
 //
@@ -675,7 +676,7 @@ func (s *Service) sessionState(ctx context.Context, rt resumeRuntime, id string)
 }
 
 // onAccountDialog reports that the session stands on the runtime's
-// account-changed dialog. It is reported and never answered.
+// account-changed dialog. A resume reports it and never answers it.
 func (s *Service) onAccountDialog(ctx context.Context, rt resumeRuntime, id string) bool {
 	st, err := s.sessionState(ctx, rt, id)
 	return err == nil && st.Prompt != nil && st.Prompt.Kind == fleet.PromptAccountChanged

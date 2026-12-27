@@ -17,6 +17,11 @@ first final that carried it; a final that carried no entry has no heading.
   Off by default, and with it off nothing on the wire changes. **What to do:** nothing to keep today's
   behaviour. Before turning it on, make sure no client assumes a session's `id` equals its name.
 
+- **A machine can continue past the account-changed dialog by itself** (muster #735, terminal runtime). The new
+  setting `accountChanged` is `ask` (the default) or `continue`. With `continue`, a resumed conversation whose
+  folder was signed in to another account goes on with no client action, which shares it with that account.
+  **What to do:** nothing to keep asking. To continue, read [docs/install.md](install.md) first.
+
 - **A session's environment record is read only when it is finished** (muster #965, terminal runtime). A read
   that landed while the record was being written answered `known: true` with the session's `PATH` and no names,
   and stayed so. The record is now written beside its path and renamed into place. **What to do:** nothing.
@@ -30,6 +35,14 @@ first final that carried it; a final that carried no entry has no heading.
   runtime). The echo of a prompt is left out of the failed-turn check. It took in an error notice drawn directly
   under the prompt, so that turn had no `lastTurn`, and it stopped at an empty line in the prompt, so the words
   `API Error` below that line gave `failed` with no turn answered. **What to do:** nothing.
+
+- **A client can read what a session sent, with each send's outcome and answer** (muster #739).
+  `GET /v1/machines/{machine}/sessions/{id}/sent`, under the `record` grant, lists the sends a session made with its
+  own credential: the target, the text, `delivered`/`held`/`refused`/`undelivered`/`unconfirmed`, and whether and by
+  which message it was answered. A record entry now says which request it opened or answers. The service therefore
+  keeps the text of messages between sessions on disk (16 KiB each, 1 MiB in all, 30 days); the input audit still
+  keeps none. **What to do:** grant `record` to a client that should read it. Set `"refuseRecordReads": true` to keep
+  no text. A held message on a peer reports its ending only when both machines run this version.
 
 - **A session read lists the background work it is still waiting for** (muster #963, terminal runtime).
   `GET /v1/machines/{machine}/sessions/{id}` carries `state.openTasks`: `[{id, kind, tool, since}]`, with `kind`

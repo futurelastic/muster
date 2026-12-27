@@ -571,6 +571,7 @@ func TestAddress_EveryRouteUsesTheResolvedId(t *testing.T) {
 		"GET " + sessionPath + "/turns":              actsOnOldName,
 		"GET " + sessionPath + "/record":             actsOnOldName,
 		"GET " + sessionPath + "/record/media/{ref}": actsOnOldName,
+		"GET " + sessionPath + "/sent":               actsOnOldName,
 		"GET " + sessionPath + "/composer":           actsOnOldName,
 		"POST " + sessionPath + "/input":             actsOnOldName,
 		"GET " + sessionPath + "/holds":              actsOnOldName,
