@@ -755,7 +755,7 @@ The terminal runtime, with its record root configured, declares all four yes
 `keys`). `opencode` declares `readsTurns`, `readsRecord` and `reportsConversation` yes, `respond`
 `["tool-permission"]` with `unclassified: false` (its own structured question is
 never offered as a prompt), `permissionModeChange: {"live": false}`, and `revives` yes when it has a state directory. An `acp` runtime
-declares `readsTurns`, `readsRecord` and `reportsConversation` no, `respond` none,
+declares `readsTurns`, `readsRecord` and `reportsConversation` yes (muster #895), `respond` none,
 `permissionModeChange: {"live": false}` and `revives` yes. `codex` declares `readsTurns`,
 `readsRecord` and `reportsConversation` yes (muster #931). Every runtime that
 reads a record declares `recordFormat: 1`; the test runtime declares `readsRecord: false` and no

@@ -77,6 +77,12 @@ const (
 	sayDie    = "DIE"    // end during the turn
 	sayTool   = "TOOL"   // call the messaging tool
 	sayBig    = "BIG"    // report a context of bigContext tokens
+
+	// What a turn holds, for the record.
+	saySpeak = "SPEAK" // a thought, messages in pieces, a call, a plan
+	sayWhole = "WHOLE" // whole messages, as an agent with no deltas sends them
+	sayOpen  = "OPEN"  // a call that the turn ends before
+	sayLimit = "LIMIT" // end at the model's limit of output
 )
 
 const bigContext = 4321
@@ -359,6 +365,32 @@ func (a *agentStandIn) take(m standInMessage) {
 	}
 }
 
+// piece is one piece of a message with an id.
+func (a *agentStandIn) piece(sessionID, kind, id, text string) {
+	a.update(sessionID, map[string]any{"sessionUpdate": kind, "messageId": id, "content": map[string]any{"type": "text", "text": text}})
+}
+
+// speak has the shape of a turn of the measured release: pieces with ids, a call
+// that says it waits before it says what it was given, and a plan.
+func (a *agentStandIn) speak(sessionID string) {
+	a.piece(sessionID, "agent_thought_chunk", "th1", "thinking ")
+	a.piece(sessionID, "agent_thought_chunk", "th1", "hard.")
+	a.piece(sessionID, "agent_message_chunk", "m1", "Hello ")
+	// A field the protocol does not have here must not cost the piece.
+	a.send(map[string]any{"method": "session/update", "params": map[string]any{"sessionId": sessionID, "prompt": "?",
+		"update": map[string]any{"sessionUpdate": "agent_message_chunk", "messageId": "m1", "content": map[string]any{"type": "text", "text": "there."}}}})
+	// A piece of the user's is the agent's echo, and not the record's.
+	a.piece(sessionID, "user_message_chunk", "u1", "echo")
+	a.update(sessionID, map[string]any{"sessionUpdate": "tool_call", "toolCallId": "t3", "title": "bash", "kind": "execute",
+		"status": "pending", "rawInput": map[string]any{"cwd": "/x"}})
+	a.update(sessionID, map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "t3", "title": "echo out",
+		"status": "in_progress", "rawInput": map[string]any{"command": "echo out"}})
+	a.update(sessionID, map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "t3", "title": "echo out", "status": "completed",
+		"content": []any{map[string]any{"type": "content", "content": map[string]any{"type": "text", "text": "out"}}}})
+	a.update(sessionID, map[string]any{"sessionUpdate": "plan", "entries": []any{
+		map[string]any{"content": "look", "status": "completed"}, map[string]any{"content": "tell", "status": "pending"}}})
+}
+
 // run is one turn.
 func (a *agentStandIn) run(turn *standInTurn, id json.RawMessage, sessionID, text string) {
 	// The turn is over before its answer is written, so that the prompt which
@@ -377,6 +409,21 @@ func (a *agentStandIn) run(turn *standInTurn, id json.RawMessage, sessionID, tex
 	says := func(word string) bool { return slices.Contains(words, word) }
 	answer := "done"
 	switch {
+	case says(saySpeak):
+		a.speak(sessionID)
+	case says(sayWhole):
+		a.piece(sessionID, "agent_message_chunk", "w1", "the first whole one")
+		a.piece(sessionID, "agent_message_chunk", "w2", "the second whole one")
+		a.update(sessionID, map[string]any{"sessionUpdate": "tool_call", "toolCallId": "t4", "title": "read", "status": "completed",
+			"rawInput": map[string]any{"filePath": "a"},
+			"content":  []any{map[string]any{"type": "content", "content": map[string]any{"type": "text", "text": "alpha"}}}})
+	case says(sayOpen):
+		a.update(sessionID, map[string]any{"sessionUpdate": "tool_call", "toolCallId": "t5", "title": "bash", "status": "in_progress",
+			"rawInput": map[string]any{"command": "sleep"}})
+	case says(sayLimit):
+		a.chunk(sessionID, "agent_message_chunk", "cut off")
+		end("max_tokens")
+		return
 	case says(sayDie):
 		leave()
 	case says(sayFail):
@@ -392,6 +439,8 @@ func (a *agentStandIn) run(turn *standInTurn, id json.RawMessage, sessionID, tex
 	case says(sayDeaf):
 		return
 	case says(sayAsk):
+		a.update(sessionID, map[string]any{"sessionUpdate": "tool_call", "toolCallId": "t1", "title": "bash", "status": "pending",
+			"rawInput": map[string]any{}})
 		a.send(map[string]any{"id": 0, "method": requestPermission, "params": map[string]any{"sessionId": sessionID,
 			"toolCall": map[string]any{"toolCallId": "t1", "title": "bash"},
 			"options":  []any{map[string]any{"optionId": "once", "kind": "allow_once"}}}})

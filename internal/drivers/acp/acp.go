@@ -8,8 +8,8 @@
 // takes messages one turn at a time, can be interrupted, and is taken up again
 // when its agent ends or the service restarts (muster #893). The models a create
 // may name are read from a scratch session after a start (models.go, muster #919).
-// This build shows no dialog (muster #894), has no record routes (muster #895)
-// and no sandbox (muster #896).
+// Its record and its turns are read from its keeper's journal (muster #895).
+// This build shows no dialog (muster #894) and has no sandbox (muster #896).
 package acp
 
 import (
@@ -22,6 +22,7 @@ import (
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/driver"
 	"github.com/futurelastic/muster/internal/guardfiles"
+	"github.com/futurelastic/muster/internal/keeper"
 	"github.com/futurelastic/muster/internal/sandbox"
 	"github.com/futurelastic/muster/internal/sessioncred"
 	"github.com/futurelastic/muster/internal/sessionenv"
@@ -73,6 +74,9 @@ type limits struct {
 	// create or a resume has it made again.
 	probe    []time.Duration
 	probeAge time.Duration
+	// journal sets the keeper's bounds. Its zero value is the keeper's own, which
+	// is what a service runs; a test makes them small.
+	journal keeper.Config
 }
 
 func defaultLimits() limits {
@@ -140,6 +144,8 @@ type Driver struct {
 	messagingURL string
 	// prompts hears what became of a create's prompt (ADR 588).
 	prompts driver.PromptOutcomes
+	// links ties a delivery to its entry of the record (muster #738).
+	links driver.DeliveryLinks
 	// modelStore keeps the list of models, probed hears of a start that worked
 	// (models.go).
 	modelStore *state.Store
@@ -281,9 +287,10 @@ func (d *Driver) Capabilities() fleet.DriverCapabilities {
 		Relaunches:           fleet.Declared(false),
 		Renames:              fleet.Declared(true), // the service holds the name (#872)
 		Revives:              fleet.Declared(true),
-		ReadsTurns:           fleet.Declared(false),
-		ReadsRecord:          fleet.Declared(false),
-		ReportsConversation:  fleet.Declared(false),
+		ReadsTurns:           fleet.Declared(true),
+		ReadsRecord:          fleet.Declared(true),
+		RecordFormat:         fleet.DeclaredInt(fleet.RecordFormat),
+		ReportsConversation:  fleet.Declared(true),
 		SupportsAgentSpec:    fleet.Declared(false),
 		AgentSpecParts:       &fleet.AgentSpecParts{},
 		Respond:              &fleet.RespondSupport{},
@@ -348,4 +355,7 @@ var (
 	_ driver.Reviver                = (*Driver)(nil)
 	_ driver.RecreationReporter     = (*Driver)(nil)
 	_ driver.ModelsReporter         = (*Driver)(nil)
+	_ driver.TurnReader             = (*Driver)(nil)
+	_ driver.RecordReader           = (*Driver)(nil)
+	_ driver.DeliveryLinker         = (*Driver)(nil)
 )

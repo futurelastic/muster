@@ -104,6 +104,7 @@ func (d *Driver) bringBack(s *session, why string) {
 		s.mu.Unlock()
 		return
 	}
+	s.reread() // the journal now holds how the agent ended
 	switch {
 	case rec.Start == nil:
 		d.dead(s, why+", and the session was made by an earlier build, which did not record what it was started with")
@@ -162,6 +163,7 @@ func (d *Driver) bringBack(s *session, why string) {
 		if err == nil {
 			return
 		}
+		s.reread() // what the failed start wrote is in the journal
 		last = err.Error()
 		d.logf("%s: a session's agent could not be started again: %s", d.runtime, logtext.Text(last, logMax))
 		d.setState(s, fleet.ObservedState(fleet.StatusStarting, happened+"; it could not be started again ("+last+"), and is tried again", &at))

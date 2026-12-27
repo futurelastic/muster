@@ -3519,7 +3519,7 @@ produce is not a guarantee — it is a hope. Hence:
 - Exceeding it produces `unreachable` with the elapsed time as evidence.
 - A caller may supply a shorter deadline; never a longer one.
 
-### 4.5 The Agent Client Protocol runtime (turns built; dialogs, record and sandbox not)
+### 4.5 The Agent Client Protocol runtime (turns and record built; dialogs and sandbox not)
 
 **A session can be created, written to, interrupted and closed** (muster #892, #893, the `opencode`
 profile). `respond` and a create that names an `effort`, a `contextRef` or a `sandbox` are refused
@@ -3569,6 +3569,18 @@ is checked against its own session's list.
   so `messagingTool` is `{"available": false}` with a reason saying so until the agent has called one
   of its tools.
 
+**The record and the turns are read from the session's own journal** (muster #895, ADR 805 § 3),
+what this service and the agent said to each other. So they read the same before and after a restart
+of the service, and after a resume in which the agent sends the whole conversation again, which is
+not served a second time. The record holds what the service sent (an agent's echo of it is ignored),
+the agent's messages and thoughts, its plans as text, its tool calls with their last state, and a
+`system` entry for a turn that reached a limit, was refused, failed or was cut. `turns` is the
+agent's messages only. It has no images, summaries or sub-tasks. **A message of the agent's appears
+once it is whole**: the protocol does not say when one ends, so it is there when a tool call, a plan
+or the end of the turn follows. The journal is bounded: what it has dropped is gone, the record then
+starts with a `system` entry that says so, and a cursor with dropped records after it is refused
+`conflict`. `conversation` is the agent's own session id.
+
 **After a restart, or when an agent ends.** A live agent is taken over, and a turn it was running
 finishes and is reported. An agent that has ended, or cannot be spoken to as it is, is replaced: a new
 one takes the session up (`session/resume`, else `session/load`) and proves its guard again, under the
@@ -3614,8 +3626,7 @@ agent's own `initialize` answer can only lower that:
   the wire (#891).
 - `sandbox` as for any runtime: only where the agent was measured to start under the policy.
 
-`readsTurns`, `readsRecord`, `reportsConversation`, `respond` and `sandbox` are what a later build
-adds (muster #894, #895, #896): this one declares none of them.
+`respond` and `sandbox` are what a later build adds (muster #894, #896): this one declares neither.
 
 ### 4.6 The Codex runtime (create, agent definitions, turns, approvals, usage, record, resume and close built)
 

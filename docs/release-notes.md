@@ -7,6 +7,13 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **The record and the turns of an `acp` session can be read** (muster #895, ADR 805 § 3). `GET …/record` and
+  `GET …/turns` answered `501` on these runtimes; their rows now declare `readsTurns`, `readsRecord`, `recordFormat`
+  and `reportsConversation`, a session carries `conversation`, and `session.record` says that a record grew. It reads
+  the same after a restart of the service and after a resume. A message of the agent's appears once it is whole.
+  **What to do:** nothing. The record needs the `record` grant, and a session that is open over this update has its
+  record from its beginning, as far as its journal goes back.
+
 - **An Agent Client Protocol runtime lists its models** (muster #919, ADR 805 § 1). Its row of `GET /v1/runtimes`
   answered `models.source` `none`; it is now `runtime`, with the ids the agent offers, shortly after the service
   starts. To read them the service starts one agent per such runtime for a moment, with its guard and no prompt, and

@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -239,15 +240,35 @@ func TestRealAgent_TurnsAndAResume(t *testing.T) {
 	if !strings.Contains(last, "first-message") || !strings.Contains(last, "third-message") {
 		t.Errorf("after the resume the model was given %q", last)
 	}
+	// The record has both sides, and each message of the agent once.
+	record := all(t, d, s)
+	for _, want := range []string{"user text WAIT first-message", "assistant text ok", "user text third-message"} {
+		if !slices.Contains(record, want) {
+			t.Errorf("the record has no %q: %q", want, record)
+		}
+	}
+	if !slices.ContainsFunc(record, func(e string) bool {
+		return strings.HasPrefix(e, "assistant tool "+messagingName) && strings.Contains(e, " completed ") && strings.HasSuffix(e, " -> none")
+	}) {
+		t.Errorf("the record has no call of the messaging tool: %q", record)
+	}
 	// And over a restart of the service.
 	mustQueue(t, d, s, "WAIT fourth-message")
 	eventually(t, "the model is asked", func() bool { return len(model.requests()) == 5 })
+	eventually(t, "the message is in the record", func() bool { return slices.Contains(all(t, d, s), "user text WAIT fourth-message") })
+	before := all(t, d, s)
 	must(t, d.Shutdown())
 	d = open(t, cfg)
 	waitStatus(t, d, s, fleet.StatusWorking)
+	if got := all(t, d, s); !slices.Equal(got, before) {
+		t.Errorf("after a restart the record is %q, was %q", got, before)
+	}
 	model.release <- struct{}{}
 	if st := answered(t, d, s, model, 5); st.LastTurn != nil {
 		t.Errorf("the turn over the restart ended %+v", st.LastTurn)
+	}
+	if got := all(t, d, s); !slices.Equal(got, append(before, "assistant text ok")) {
+		t.Errorf("after the turn the record is %q", got)
 	}
 	mustClose(t, d, s)
 	r.nothingLeft(d, "the close")

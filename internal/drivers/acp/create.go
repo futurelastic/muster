@@ -427,7 +427,7 @@ func (d *Driver) launch(key string, a admission, tool toolStart, credential stri
 	keeperDir := filepath.Join(dir, keeperName)
 	h, err := keeper.Start(keeper.StartOptions{Dir: keeperDir, Socket: keeper.SocketPath(d.stateDir, keeperDir),
 		Argv: append([]string{d.binary}, d.profile.args...), Env: envList(env), WorkDir: a.cwd,
-		Mask: hidden, Slice: d.slice, Exe: sandbox.Launcher()})
+		Mask: hidden, Slice: d.slice, Exe: sandbox.Launcher(), Config: d.limits.journal})
 	if err != nil {
 		d.logf("%s: a session's agent could not be started: %s", d.runtime, logtext.Text(err.Error(), logMax))
 		return nil, p, nil, refusal("the agent could not be started")
