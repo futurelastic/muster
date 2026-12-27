@@ -63,7 +63,7 @@ func checkSandboxPolicy(policy createpolicy.Policy, enabled []fleet.RuntimeId, m
 	if len(rules) == 0 {
 		row.Status = statusPass
 		row.Summary = "no sandbox policy — a create is confined only when it asks for a sandbox"
-		row.Detail = "a machine-wide default or requirement is a `sandbox` key on a `createPolicy` rule (docs/install.md); it is read at start"
+		row.Detail = "a machine-wide default or requirement is a `sandbox` key on a `createPolicy` rule (`muster guide setup`); it is read at start"
 		return row
 	}
 

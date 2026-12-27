@@ -41,7 +41,7 @@ func checkPackageCachePolicy(policy createpolicy.Policy, enabled []fleet.Runtime
 	if len(rules) == 0 {
 		row.Status = statusPass
 		row.Summary = "no default package cache — a create starts from a cache only when it names one"
-		row.Detail = "a machine-wide default seed is a `packageCache` key on a `createPolicy` rule (docs/install.md); it is private only and read at start"
+		row.Detail = "a machine-wide default seed is a `packageCache` key on a `createPolicy` rule (`muster guide setup`); it is private only and read at start"
 		return row
 	}
 

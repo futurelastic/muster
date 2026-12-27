@@ -7,6 +7,16 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **`muster guide` sets up, repairs and calls the service from the binary alone** (muster #745). `muster guide`
+  lists the topics (`setup`, `repair`, `api`) and prints one as Markdown, offline. A failing `muster doctor` row
+  names its `repair` entry (`repair` in `--json`). `--help` works after every command and covers that command;
+  every command that reads takes `--json`. A bad command line is now **one line** with the next command and, for a
+  near miss, "did you mean", instead of the whole usage. **What to do:** a script that read the usage text from an
+  error must not. These are now refused (exit 2) where they were ignored before: an unknown `machine-list` flag,
+  a stray word or flag after `principal add|list`, a stray word after `version` or
+  `machine-list keygen|create|sign`, and a flag on a `key` or `grant` command that does not take it.
+  `muster principal add --help` prints help; it enrolled a principal of that name before.
+
 - **A reply cannot reach a new session that took its sender's name** (muster #938). A session that ended
   outside this service, with another started under its name while a reply to it was being written, could
   receive that reply. The write is now bound to the session that was checked, for a reply, a held reply, a

@@ -177,7 +177,7 @@ func specFor(pe peerEntry, cfg *fileConfig) peerSpec {
 
 func (b *peerBuilder) build(pe peerEntry, spec peerSpec) (*remote.Driver, error) {
 	if pe.machine == b.self {
-		return nil, fmt.Errorf("peer %q is this machine; fan-out is one hop and peers never recurse (§13.1)", pe.machine)
+		return nil, fmt.Errorf("peer %q is this machine; fan-out is one hop and peers never recurse", pe.machine)
 	}
 	// The driver gets this machine's own credential on that peer (a key or a
 	// token) when there is one: it then authenticates as this machine and the

@@ -58,54 +58,38 @@ type grantEdit struct {
 	now             time.Time
 }
 
-func usageGrants() string {
-	return strings.Join([]string{
-		"usage: muster principal grant  <name> <grant>... [--config PATH] [--allow-human-relay]",
-		"       muster principal revoke <name> <grant>... [--config PATH]",
-		"",
-		"grants: " + strings.Join(grantNames(), " · "),
-		"",
-		"Grants may be separated by spaces or commas. The config is rewritten atomically after a dated",
-		"backup beside it. A running service applies the change within seconds, without a restart.",
-		"human-relay is refused unless --allow-human-relay is given.",
-	}, "\n")
-}
-
 // runGrantEdit parses `muster principal grant|revoke ...` (args after the
 // subcommand word) and applies it.
 func runGrantEdit(revoke bool, args []string, out io.Writer) error {
-	cfgPath := os.Getenv("FLEET_CONFIG")
-	allow := false
-	var positional []string
-	for _, a := range args {
-		switch {
-		case strings.HasPrefix(a, "--config="):
-			cfgPath = strings.TrimPrefix(a, "--config=")
-		case a == "--allow-human-relay":
-			allow = true
-		case strings.HasPrefix(a, "-") && len(a) > 1:
-			return fmt.Errorf("unknown flag %q\n%s", a, usageGrants())
-		default:
-			positional = append(positional, a)
-		}
+	path := "principal grant"
+	if revoke {
+		path = "principal revoke"
+	}
+	p, done, err := parseVerb(path, args, out)
+	if done || err != nil {
+		return err
+	}
+	if len(p.pos) < 2 {
+		return badUsage(path, "name the principal and at least one grant")
+	}
+	cfgPath := p.Config
+	if cfgPath == "" {
+		cfgPath = os.Getenv("FLEET_CONFIG")
 	}
 	if cfgPath == "" {
 		return errors.New("no config: set FLEET_CONFIG or pass --config=PATH")
 	}
-	if len(positional) < 2 {
-		return errors.New(usageGrants())
-	}
 	var grants []string
-	for _, p := range positional[1:] {
-		for _, g := range strings.Split(p, ",") {
+	for _, word := range p.pos[1:] {
+		for _, g := range strings.Split(word, ",") {
 			if g = strings.TrimSpace(g); g != "" {
 				grants = append(grants, g)
 			}
 		}
 	}
 	return applyGrantEdit(grantEdit{
-		cfgPath: cfgPath, name: positional[0], grants: grants,
-		revoke: revoke, allowHumanRelay: allow, now: time.Now(),
+		cfgPath: cfgPath, name: p.pos[0], grants: grants,
+		revoke: revoke, allowHumanRelay: p.AllowHumanRelay, now: time.Now(),
 	}, out)
 }
 

@@ -44,6 +44,7 @@ dependencies.
 | Content type | `application/json` |
 
 There is no unauthenticated mode. Not on loopback, not in development.
+`muster guide api` prints the first call and how to read a receipt, offline.
 
 **Get your own principal.** Do not reuse a token that happens to be on the
 machine — the one lying around is rarely the one with the right grants, and

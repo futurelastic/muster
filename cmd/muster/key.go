@@ -37,21 +37,6 @@ const (
 	nextKeySuffix  = ".next"
 )
 
-func usageKey() string {
-	return strings.Join([]string{
-		"usage: muster key init   [--state-dir=DIR]",
-		"       muster key show   [--state-dir=DIR]",
-		"       muster key rotate [--state-dir=DIR] [--config=PATH] [--machine=ID]",
-		"",
-		"init creates this machine's signing key if none exists and prints its public half.",
-		"show prints the public key: give it to a peer with `muster principal add <this-machine> --public-key=...`.",
-		"rotate makes a new key, has every peer that lists this machine accept it (signed with the old one,",
-		"which the peer keeps accepting for ten minutes), then switches. Safe to re-run if a peer was down.",
-		"",
-		"The state directory is --state-dir, else FLEET_STATE_DIR, else the service installer's default.",
-	}, "\n")
-}
-
 // keyStateDir resolves where the key lives.
 func keyStateDir(flag string, getenv func(string) string) (string, error) {
 	switch {
@@ -108,36 +93,33 @@ func runKey(args []string, getenv func(string) string, stdout, stderr io.Writer)
 	if len(args) == 0 || args[0] != "key" {
 		return false, 0
 	}
-	if len(args) < 2 {
-		fmt.Fprintln(stderr, usageKey())
-		return true, 2
+	verb, rest, done, err := groupArgs("key", args[1:], stdout)
+	if done {
+		return true, 0
 	}
-	var stateFlag, cfgFlag, machineFlag string
-	for _, a := range args[2:] {
-		switch {
-		case a == "-h" || a == "--help":
-			fmt.Fprintln(stdout, usageKey())
+	var p parsedVerb
+	if err == nil {
+		p, done, err = parseVerb(verb, rest, stdout)
+		if done {
 			return true, 0
-		case strings.HasPrefix(a, "--state-dir="):
-			stateFlag = strings.TrimPrefix(a, "--state-dir=")
-		case strings.HasPrefix(a, "--config="):
-			cfgFlag = strings.TrimPrefix(a, "--config=")
-		case strings.HasPrefix(a, "--machine="):
-			machineFlag = strings.TrimPrefix(a, "--machine=")
-		default:
-			fmt.Fprintf(stderr, "muster key: unknown argument %q\n%s\n", a, usageKey())
-			return true, 2
 		}
 	}
-	dir, err := keyStateDir(stateFlag, getenv)
+	if err == nil {
+		err = noArgs(verb, p.pos)
+	}
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return true, 2
+	}
+	dir, err := keyStateDir(p.StateDir, getenv)
 	if err != nil {
 		fmt.Fprintln(stderr, "muster key:", err)
 		return true, 2
 	}
 	path := filepath.Join(dir, machineKeyFile)
 
-	switch args[1] {
-	case "init":
+	switch verb {
+	case "key init":
 		pub, created, err := ensureMachineKey(path)
 		if err != nil {
 			fmt.Fprintln(stderr, "muster key:", err)
@@ -150,22 +132,31 @@ func runKey(args []string, getenv func(string) string, stdout, stderr io.Writer)
 		}
 		fmt.Fprintln(stdout, peerkey.FormatPublicKey(pub))
 		return true, 0
-	case "show":
+	case "key show":
 		priv, err := peerkey.LoadPrivate(path)
 		if err != nil {
 			fmt.Fprintf(stderr, "muster key: no key at %s (%v); run `muster key init`\n", path, err)
 			return true, 1
 		}
 		pub := priv.Public().(ed25519.PublicKey)
+		if p.JSON {
+			if err := writeJSON(stdout, map[string]string{
+				"publicKey": peerkey.FormatPublicKey(pub), "fingerprint": peerkey.Fingerprint(pub),
+			}); err != nil {
+				fmt.Fprintln(stderr, "muster key show:", err)
+				return true, 1
+			}
+			return true, 0
+		}
 		fmt.Fprintf(stderr, "fingerprint %s\n", peerkey.Fingerprint(pub))
 		fmt.Fprintln(stdout, peerkey.FormatPublicKey(pub))
 		return true, 0
-	case "rotate":
-		cfgPath := cfgFlag
+	default: // key rotate
+		cfgPath := p.Config
 		if cfgPath == "" {
 			cfgPath = getenv("FLEET_CONFIG")
 		}
-		machine := machineFlag
+		machine := p.Machine
 		if machine == "" {
 			machine = getenv("FLEET_MACHINE")
 		}
@@ -175,8 +166,6 @@ func runKey(args []string, getenv func(string) string, stdout, stderr io.Writer)
 		}
 		return true, 0
 	}
-	fmt.Fprintln(stderr, usageKey())
-	return true, 2
 }
 
 // rotateMachineKey is `muster key rotate`.
