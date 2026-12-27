@@ -57,6 +57,7 @@ func (b *inbox) take() []message {
 
 // gateRequest is what the gate starts the thread with.
 type gateRequest struct {
+	seat      string
 	account   string // the register's id of the seat's account
 	thread    string // the thread to go on with, "" for a new one
 	cwd       string
@@ -171,7 +172,7 @@ func (d *Driver) pass(ctx context.Context, l *link, box *inbox, g gateRequest) (
 	if err := l.handshake(ctx, map[string]any{"experimentalApi": true}); err != nil {
 		return thread, step(err, "it was started")
 	}
-	if err := d.checkAccount(ctx, l, g.account); err != nil {
+	if err := d.checkAccount(ctx, l, g.seat, g.account); err != nil {
 		var refused *gateError
 		if errors.As(err, &refused) {
 			return thread, refused
@@ -223,7 +224,7 @@ func (d *Driver) pass(ctx context.Context, l *link, box *inbox, g gateRequest) (
 // checkAccount refuses a server whose sign-in is not the seat's: a tool of an earlier
 // session can have replaced it. An answer that fails is asked for again, because it
 // means "not known".
-func (d *Driver) checkAccount(ctx context.Context, l *link, account string) error {
+func (d *Driver) checkAccount(ctx context.Context, l *link, seat, account string) error {
 	ctx, cancel := context.WithTimeout(ctx, d.limits.name)
 	defer cancel()
 	for {
@@ -232,6 +233,7 @@ func (d *Driver) checkAccount(ctx context.Context, l *link, account string) erro
 			doc := d.seats.view()
 			switch {
 			case named && isAccount(&doc, account, a.Email):
+				d.learnProvider(l, seat, a.ProviderID)
 				return nil
 			case named:
 				return &gateError{kind: fleet.ErrorConflict, reason: fleet.ReasonSignInRequired, lost: true, again: true,

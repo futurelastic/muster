@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -72,6 +73,8 @@ type script struct {
 	ResumesAs string
 	// ReviewerSays and ProviderSays replace what it reports for the thread.
 	ReviewerSays, ProviderSays string
+	// NoProviderID has it name no account of the provider's (an answer the source allows).
+	NoProviderID bool
 }
 
 // What the person does on the provider's page, written to a file named act.
@@ -88,6 +91,8 @@ const (
 	// signInSecret is in every sign-in file the stand-in writes.
 	signInSecret = "sekret-refresh-token"
 	testUser     = "user-Zq83Lm2TtAb"
+	// testProvider is the provider's id of an account, but for the address after it.
+	testProvider = "3f0c1f5e-prov-4a4b-9a0a-"
 )
 
 // asTool are other programs the test binary is, for a tool of a session to run, by its
@@ -305,7 +310,13 @@ func standIn() {
 				out(`{"error":{"code":-32603,"message":"could not read https://auth.example.test/me"},"id":%s}`, m.ID)
 				continue
 			}
-			out(`{"id":%s,"result":{"account":%s,"userId":%s,"requiresOpenaiAuth":true,"workspaceRouting":null}}`, m.ID, a, userID(a))
+			out(`{"id":%s,"result":{"account":%s,"userId":%s,"requiresOpenaiAuth":true,"workspaceRouting":%s}}`, m.ID, a, userID(a), routing(sc, a))
+		case "account/rateLimits/read":
+			appendTo(limitReads, string(m.Params))
+			mu.Lock()
+			a := account
+			mu.Unlock()
+			out(`{"id":%s,"result":%s}`, m.ID, planAnswer(a))
 		case "account/logout":
 			_ = os.Remove(auth)
 			note(pkg, "logouts")
@@ -313,6 +324,10 @@ func standIn() {
 		}
 	}
 	threads.keep("last", "written when its input closed")
+	if raw, err := os.ReadFile(lastUseFile); err == nil { // a request that ends with the server
+		n, _ := strconv.ParseInt(strings.TrimSpace(string(raw)), 10, 64)
+		out("%s", spentNotice(threads.id, "t", in100(n), in100(1)))
+	}
 	for sc.Stubborn {
 		time.Sleep(time.Hour)
 	}
@@ -341,6 +356,56 @@ func userID(account string) string {
 		return "null"
 	}
 	return `"` + testUser + `"`
+}
+
+// routing is what it says of the provider's own account.
+func routing(sc script, account string) string {
+	if account == "null" || sc.NoProviderID {
+		return "null"
+	}
+	return fmt.Sprintf(`{"chatgptAccountId":%q,"backendOrigin":"https://api.example.test","accountRoutingOverride":"NO_CONSTRAINT"}`, providerOf(account))
+}
+
+// providerOf is one id for each address.
+func providerOf(account string) string {
+	var a struct{ Email string }
+	_ = json.Unmarshal([]byte(account), &a)
+	return testProvider + strings.ToUpper(strings.ReplaceAll(a.Email, "@", "-at-"))
+}
+
+// planAnswer is how much of the plan is used: what the file planFile in the session's
+// folder says, as in sayPlan, or a little.
+func planAnswer(account string) string {
+	said := "codex 5h=1 weekly=2"
+	if raw, err := os.ReadFile(planFile); err == nil {
+		said = strings.TrimSpace(string(raw))
+	}
+	var all []string
+	for _, one := range strings.Split(said, ";") {
+		id, windows := planLimitOf(one)
+		all = append(all, fmt.Sprintf("%q:%s", id, aLimit(id, windows...)))
+	}
+	id, windows := planLimitOf(said)
+	return fmt.Sprintf(`{"ordinaryUsageAllowed":true,"rateLimits":%s,"rateLimitsByLimitId":{%s},"rateLimitResetCredits":null,"accountId":%q,"rateLimitUpsell":null}`,
+		aLimit(id, windows...), strings.Join(all, ","), providerOf(account))
+}
+
+const reset5h, resetWeekly = 4000000000, 4000500000 // in the year 2096
+
+// planLimitOf reads "codex 5h=40 weekly=10".
+func planLimitOf(said string) (id string, windows []string) {
+	said, _, _ = strings.Cut(said, ";")
+	words := strings.Fields(said)
+	for _, w := range words[1:] {
+		name, used, _ := strings.Cut(w, "=")
+		n, _ := strconv.ParseInt(used, 10, 64)
+		if name == "5h" {
+			windows = append(windows, aWindow(n, 300, reset5h))
+		} else {
+			windows = append(windows, aWindow(n, 10080, resetWeekly))
+		}
+	}
+	return words[0], windows
 }
 
 // rig is a package with a stand-in in it and a state directory.
@@ -435,7 +500,8 @@ func quick() limits {
 		retry: 5 * time.Millisecond, logout: 5 * time.Second, stop: 5 * time.Second,
 		gate: 20 * time.Second, relink: 20 * time.Millisecond,
 		models: 5 * time.Second, answer: 2 * time.Second, confirm: time.Second, commands: 3 * time.Second,
-		again: []time.Duration{20 * time.Millisecond, 100 * time.Millisecond, 300 * time.Millisecond}, steady: 200 * time.Millisecond}
+		again: []time.Duration{20 * time.Millisecond, 100 * time.Millisecond, 300 * time.Millisecond}, steady: 200 * time.Millisecond,
+		askGap: 50 * time.Millisecond, resetGrace: 2 * time.Minute}
 }
 
 func (r *rig) config(l limits) Config {

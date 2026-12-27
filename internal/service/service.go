@@ -209,6 +209,9 @@ type Service struct {
 	// events is the service-wide event plane: §7.3's cursor and epoch live
 	// here because they are per service instance, not per driver.
 	events *hub
+	// quotaFeed is held while a machine.quota event is completed and published
+	// (publishQuota).
+	quotaFeed sync.Mutex
 
 	// principalTable is the live principal table the mux was built over, if any
 	// (muster #347); long-lived handlers bind their streams to it.

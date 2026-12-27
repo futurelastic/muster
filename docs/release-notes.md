@@ -14,6 +14,16 @@ every entry sits under the release that actually carries it.
   `allow` is refused, and so is `ask` unless `createPolicy` gives the agent a sandbox. `agent` stays refused.
   **What to do:** nothing; to use it, send `agentSpec` with `sandbox`, or with `access` `sandboxed`.
 
+- **A `codex` session reports its usage, its plan's limits and a refusal by one** (muster #905, ADR 901 § 9).
+  `usage`, with `lastTurn` and `context`, follows each turn, sub-agents included, and is kept when the session
+  closes. Each account of the runtime has `planLimits`, with the windows and their reset times, on the accounts list
+  and in the runtime's `credentials`. A session whose last request a usage limit refused reads `quota_blocked`, with
+  `quota.resetsAt` where Codex names a time; it read `idle` with a failed turn before. The account then reads `limited`,
+  and `machine.quota` tells of it. **`quotas` on `machine.quota` now has the blocked credentials of every local
+  runtime**, where it had only those of the runtime the event came from. **What to do:** a scheduler that reads `idle`
+  as "may be sent work" already has to look at `quota`; it now has to on this runtime too. A session that is open over
+  this update counts from the total Codex names next.
+
 - **Sessions on an `acp` runtime take messages** (muster #893, ADR 805): state, one turn at a time
   with later messages held, `interrupt`, the messaging tool, the context's size, and resume after a
   restart of the service or the end of an agent. The runtime's capabilities now read `supportsResume`,

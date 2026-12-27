@@ -578,6 +578,8 @@ the session that read it last, not the one that redrew last. A session adds no f
 first answer after a start, a cleared conversation or a login switch (up to the second answer after
 a switch). A window whose reset time has passed is left out until the engine reports it again, and
 `fetchedAt` is the newest read time used, so compare it against now to tell which rows are current.
+**The Codex runtime has one row per account too** (#905; `provider: "openai"`): its sessions are told the
+figures as they work, so they need no opt-in and move only while one works.
 See `docs/spec/api-http.md`.
 
 **`packageCachePolicy` says which default package-cache seeds reach the runtime** (#499): a list of

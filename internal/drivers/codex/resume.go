@@ -151,6 +151,7 @@ func (d *Driver) bringBack(s *session, how string) bool {
 			s.changed = make(chan struct{})
 			s.mu.Unlock()
 			d.announceState(s)
+			d.wantLimits(s.account)
 			return true
 		}
 		if back.on == aWhile {
