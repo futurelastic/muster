@@ -7,6 +7,10 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **A new session no longer lists its own id in `previousNames`** (muster #928). On a runtime whose session ids never
+  change, the first name of a new session was recorded as a rename from its id. A session created by an earlier build
+  keeps that extra entry until its run ends. **What to do:** nothing.
+
 - **A record page reads its sub-task files through an index** (muster #898, ADR 898). A newest or `before=` page
   of a session with many delegated sub-tasks no longer rescans each of their files. On a record whose times go back,
   or that holds a row twice, such a page could differ from a full read; it now matches it. The record indexes on
