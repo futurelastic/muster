@@ -84,6 +84,12 @@ var tmuxKey = map[fleet.KeyName]string{
 
 // Keys delivers one raw key event to a session's screen (driver.KeySender).
 func (d *Driver) Keys(ctx context.Context, req fleet.Request, ref fleet.SessionRef, key fleet.KeyName, expectDigest string) (fleet.DeliveryReceipt, error) {
+	// muster #828: a change the multiplexer did not answer is `unknown`.
+	return unansweredAsReceipt(d.deliverKey(ctx, req, ref, key, expectDigest))
+}
+
+// deliverKey is Keys' body.
+func (d *Driver) deliverKey(ctx context.Context, req fleet.Request, ref fleet.SessionRef, key fleet.KeyName, expectDigest string) (fleet.DeliveryReceipt, error) {
 	// Terminal path v2 / D4 — see Send's identical acquisition. Ahead of the
 	// key-name validation below on purpose, the same way Send's own lock
 	// runs ahead of its #53 guard: an unrecognised key name refuses without

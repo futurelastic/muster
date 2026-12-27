@@ -7,6 +7,36 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **A create on an `acp` runtime takes an `effort`** (muster #956, ADR 805 § 1). It was refused `unsupported`.
+  It needs a `model` beside it (`invalid` without one); a level the model does not take is `unsupported` before
+  anything starts. The session starts at that level, reports it, and is set to it again whenever its agent is
+  started again. `capabilities.supportsPin.effort` is `true` once the runtime has read a level on any model.
+  **What to do:** nothing; a caller that set the level with a second call may name it on the create.
+
+- **A service whose state directory lost its owner permissions now starts** (muster #920). It failed with
+  `permission denied` before it could take the lock. A start now gives the owner back read, write and search on the
+  directory, and read and write on `muster.lock`, when this user owns them and neither is a link, and logs one line
+  with both modes. Group and other bits are left as they are. So a directory made read-only for its owner on purpose
+  is made writable again. `muster doctor` reports such a directory as a warning, not a failure.
+  **What to do:** nothing.
+
+- **A change asked of a stopped session server answers by its deadline** (muster #828, terminal runtime). A
+  send, close, rename, key or create sent to a server that was stopped or wedged held its caller until the
+  server ran again, past the deadline, and then could read as refused. It now returns about half a second
+  after the deadline as not known: the `unknown` receipt for a send, `respond` and `keys`, `504`
+  `outcome-unknown` for the others, `create-outcome-unknown` for a create as before. The change may still
+  take effect when the server runs again. A read of the service's own server is unchanged.
+  **What to do:** read the session before repeating a call answered `outcome-unknown`.
+
+- **A prompt's words can come from the runtime's own report** (muster #663, ADR 663). A terminal session started
+  by this build runs hooks that say what the agent is about to ask. While the dialog on screen shows that, an
+  `AskUserQuestion`, a `Bash` permission and a cut-off new file are reported whole and as written, and the prompt
+  carries `contentSource: "hook"` and `contentAt`. The screen still decides that a dialog is open, and its `nonce`
+  is what it was. Sandboxed sessions, and sessions started before the upgrade, read from the screen as before.
+  So does a dialog that two waiting requests fit with different words.
+  **What to do:** nothing to keep working. A client that shows `question` as one line may now be given more of it.
+  Run `muster compat` on a new runtime build as usual: F-PROMPTHOOK warns when the report's field names change.
+
 - **A new session no longer lists its own id in `previousNames`** (muster #928). On a runtime whose session ids never
   change, the first name of a new session was recorded as a rename from its id. A session created by an earlier build
   keeps that extra entry until its run ends. **What to do:** nothing.

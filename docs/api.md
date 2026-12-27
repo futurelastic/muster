@@ -477,7 +477,13 @@ form can offer a picker instead of a free-text box. Every row has one:
   It has no `default`. Its `efforts` (#936) are read by choosing each model once on that
   scratch session, since the agent lists a model's levels only while it is chosen; the field
   is absent where no model has one. The kept list is dropped when the runtime's
-  profile or binary changes, and emptied by a read that offers no model.
+  profile or binary changes, and emptied by a read that offers no model. A create
+  may name an `effort` (#956), and it needs a `model` beside it (`invalid` without
+  one). It is judged by this `efforts` entry before anything starts, so a level
+  that only a working folder's own configuration adds is refused; where the model
+  has no entry, the new session's own answer judges it. The level is set again at
+  every start of the session's agent, and `capabilities.supportsPin.effort` is
+  `true` once the read found a level on any model.
 - `"stored": true` — on a `source: "runtime"` list, the read is one an earlier run of
   the service made and this run has not replaced yet (#496); `readAt` is that read's
   time, not the restart's. Offer `ids` exactly as you would a fresh list. Absent
@@ -2748,6 +2754,19 @@ It fails to absent — check for it, and fall back to `options`. It is not part 
 `nonce`, and while the question is open it is the only place the descriptions
 exist: the transcript does not carry the question until it is answered.
 
+- **`contentSource: "hook"`** and **`contentAt`** (#663) say the prompt's words
+  were taken from the runtime's own report of the call, not from the screen
+  alone. A runtime started by this service tells it, through a hook, what it is
+  about to ask; while the dialog on screen shows that very thing, the words come
+  from the report. The screen still decides that a dialog is open, its highlight
+  and its `nonce`. What it covers: an `AskUserQuestion` call (`question`,
+  `questionLines`, `options`, their descriptions), a `Bash` permission (the
+  command as written, whole even where the dialog cuts it off), and a new file
+  whose dialog is cut off (the whole file). Every other dialog is read from the
+  screen. So is a sandboxed session's, a session this service did not start, any
+  dialog the report does not match, and a dialog that two waiting requests fit
+  with different words. Absent means the screen.
+
 **Multi-select questions** report `prompt.multiSelect: true`; their leading
 options are checkboxes, painted `[ ] Label` / `[✔] Label`. Answer them with a set
 instead of `choice`:
@@ -3704,6 +3723,11 @@ caller can only show "the machine is unreachable", which reads as the whole host
 being down while only one session's runtime is stuck. Show the session's runtime
 as silent, not the machine. The reason is absent when you hung up (that says
 nothing about the runtime) and on an answer relayed from a peer.
+
+`"outcome-unknown"` (#828, terminal runtime) means a change was asked of the
+session server and got no answer by the deadline. It may have happened, and may
+still happen once the server answers again: read the session before repeating
+the call. A send, `respond` or `keys` answers the `unknown` receipt instead.
 
 ---
 

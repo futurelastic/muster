@@ -12,12 +12,25 @@ import (
 	fleet "github.com/futurelastic/muster"
 )
 
-// scanLeftoverEngines returns the pids of stand-in engines of this test binary
-// still running: processes whose command line names this test binary and is a
-// server's (`serve --port N --hostname 127.0.0.1`). Requiring this binary's own
-// path keeps an unrelated opencode on the machine from being mistaken for a leak.
-// It is empty when the process table cannot be read.
+// scanLeftoverEngines returns the pids of this run's engines still running: the
+// stand-ins of this test binary, and every engine the run recorded as it started,
+// which is how one of a real runtime binary is seen (muster #941). It is empty
+// when the process table cannot be read.
 func scanLeftoverEngines() []int {
+	pids := scanStandIns()
+	for _, pid := range liveStartedEngines() {
+		if !containsPid(pids, pid) {
+			pids = append(pids, pid)
+		}
+	}
+	return pids
+}
+
+// scanStandIns returns the pids of processes whose command line names this test
+// binary and is a server's (`serve --port N --hostname 127.0.0.1`). Requiring
+// this binary's own path keeps an unrelated opencode on the machine from being
+// mistaken for a leak.
+func scanStandIns() []int {
 	exe, err := os.Executable()
 	if err != nil {
 		return nil

@@ -107,6 +107,12 @@ var catalogue = []Spec{
 		ReliedOn: []string{"internal/drivers/tmux/respond_freetext.go#textCursorOnHighlight", "internal/drivers/tmux/respond_freetext.go#drawsCursor"},
 	},
 	{
+		ID:       "F-PROMPTHOOK",
+		Gate:     GateWarn,
+		Asserts:  "A `PermissionRequest` hook is handed a question, a new file and a sub-agent's command under the field names this driver reads, each matching the dialog the candidate draws for it, and `PostToolUse` and `UserPromptSubmit` run as read: how a prompt's words are taken from the runtime while the screen wraps or cuts them off (#663). A renamed or dropped field leaves the prompt read from the screen alone, which is why this warns and does not gate. The candidate is run against a stand-in model endpoint on loopback, with a home directory of its own, so no account is used and nothing is spent.",
+		ReliedOn: []string{"internal/promptevent/spool.go#HookInput", "internal/promptevent/match.go#Apply", "internal/drivers/tmux/promptfacts.go#promptHooks"},
+	},
+	{
 		ID:       "F-MODE",
 		Gate:     GateWarn,
 		Asserts:  "The driver reads the permission mode a live session shows: a session created with the permission mode `default` reads as default and one started in bypass-permissions mode reads as bypass, and the candidate still contains the wording of the accept-edits, plan and auto indicator rows. What a session created without a mode comes up in is reported as an observation and never judged: it is the runtime's own default. The other three modes cannot be entered without pressing keys in a session other checks share, so their wording is checked statically.",

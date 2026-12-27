@@ -87,6 +87,18 @@ unless a case documents one. Among them:
 
 - `idempotency-key-reused` on a `conflict` — a create whose `Idempotency-Key`
   was first used with another body (§3.3, muster #758).
+- `outcome-unknown` on an `unreachable` (muster #828, terminal runtime) — a
+  `close`, `rename`, `interrupt`, `discard` or other change was asked of the
+  multiplexer and got no answer by the deadline: a stopped or wedged session
+  server. **It may have happened, and may still happen** once the server answers
+  again, so read the session before repeating it. It never means the change was
+  refused, and never that there is no such session. `retryable: true`. A send,
+  `respond` or `keys` answers `200` with the `unknown` receipt instead, a create
+  its own `create-outcome-unknown`, and a model or effort switch the `unknown`
+  receipt with what was typed. A send whose text got as far as the multiplexer
+  is remembered, so `resumeIfStranded` submits it if it turns up in the
+  composer. A change the multiplexer refused keeps its usual answer. A read is
+  not covered by this reason.
 - `replay-of-ended-session` on a `conflict` — `create`'s own (§3.3). It also
   carries `session` (the ended session's own ref) and `closedAt` (when this
   machine observed the absence, an upper bound on the true end — the same rule
@@ -4931,6 +4943,18 @@ not change must not be refused. The question's own prose is not in `turns` until
 it is answered, so while a question is open this is the only source of what its
 options mean.
 
+`state.prompt.contentSource` (muster issue #663) is `"hook"` when the words of
+the prompt were taken from the runtime's own report of the call it was asking
+about, and `contentAt` is when the runtime reported it. Absent means the prompt
+was read from the screen alone, which is every peer and runtime that predates it.
+Nothing that decides an answer moves: the screen still says that a dialog is
+open, which row is highlighted and what its `nonce` is, so a `respond` needs no
+change. Two reads of one dialog may differ in this: the report arrives beside the
+dialog, not before it, so the first look can be the screen's. They may differ the
+other way too: once a second request that fits the same dialog is reported, and
+the two would not say the same words, the prompt is read from the screen again,
+with `questionPartial` where it had it.
+
 A question whose options carry a preview is drawn with the option list and a
 box side by side, and `state.prompt` reads the LIST only (muster issue
 #204): `options` are the labels — a label that wraps across rows is one string —
@@ -5717,7 +5741,7 @@ from silence is the failure mode this whole specification is organised against.
 
 **`session.state` fires on any material change**, which is every structured
 field a caller branches on: `status`, `confidence`, `waitingOn`, `ambiguity` (muster #582),
-`composerDigest`, `strandedDelivery`, the prompt (its options, highlight and **nonce**), `quota`,
+`composerDigest`, `strandedDelivery`, the prompt (its options, highlight, **nonce** and `contentSource`, muster #663), `quota`,
 `lastTurn`, `stalled` (muster #391; by `since`, so a stall that continues is silent), `turns`, `usage` (muster #285; once per completed request, and its `asOf` alone is not a change), `credentialGeneration`. It began firing on `status` alone, and
 everything else then moved underneath a silent feed — including the nonce,
 whose entire job is to make an answer submitted against a replaced question

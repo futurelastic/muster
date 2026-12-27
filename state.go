@@ -1142,11 +1142,17 @@ func sameTurns(a, b *int) bool {
 // make a stale answer detectable, and a driver that recycles a nonce would
 // silently disable the comparison. Question is left out: it is best-effort
 // prose above the options, and the options are the load-bearing part.
+//
+// ContentSource is compared (#663): a runtime's report of a prompt can land just
+// after the first look at its dialog, and the words it fills in move none of the
+// above. It can change back too, when a second report that fits the same dialog
+// makes neither usable. Each follows a request being raised or dropped, not a
+// poll, so it cannot flap between two reads of an unchanged session.
 func samePrompt(a, b *SessionPrompt) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
-	if a.Nonce != b.Nonce || a.Kind != b.Kind || a.Selected != b.Selected {
+	if a.Nonce != b.Nonce || a.Kind != b.Kind || a.Selected != b.Selected || a.ContentSource != b.ContentSource {
 		return false
 	}
 	if len(a.Options) != len(b.Options) {

@@ -10,7 +10,11 @@ import (
 // muster #607: a test that starts or adopts an engine must leave none behind.
 // These are the two pieces that make that true for the whole package: a cleanup
 // every driver helper registers, and a check that fails the run if one slipped
-// through anyway.
+// through anyway. Neither runs when the test process is killed; that case is the
+// watcher's (muster #941, enginewatch_unix_test.go).
+
+// engineWatchArg is the invocation of this test binary that runs the watcher.
+const engineWatchArg = "__enginewatch"
 
 // stopEnginesUnder registers a cleanup that stops every stand-in engine still
 // running under root, whatever the test did with its driver — shut it down
@@ -48,8 +52,8 @@ func stopEnginesIn(root string) []int {
 	return stopGroups(pids)
 }
 
-// guardAgainstLeakedEngines fails the package's run when any stand-in engine of
-// this test binary is still alive after every test has finished — the check
+// guardAgainstLeakedEngines fails the package's run when any engine this run
+// started is still alive after every test has finished — the check
 // muster #607 asks for. It is the backstop for an engine started some other way
 // than the driver helpers, which stop their own.
 //
@@ -64,7 +68,7 @@ func guardAgainstLeakedEngines() {
 			return
 		}
 		if !time.Now().Before(deadline) {
-			fmt.Fprintf(os.Stderr, "opencode: %d stand-in engine(s) started by this package's tests are still running: %v\n", len(pids), pids)
+			fmt.Fprintf(os.Stderr, "opencode: %d engine(s) started by this package's tests are still running: %v\n", len(pids), pids)
 			stopGroups(pids)
 			os.Exit(1)
 		}

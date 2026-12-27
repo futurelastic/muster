@@ -78,6 +78,11 @@ func TestMain(m *testing.M) {
 			}
 			fmt.Println("fake-opencode " + version)
 			os.Exit(0)
+		case engineWatchArg:
+			// muster #941: the process that ends this run's engines once the test
+			// process is gone (enginewatch_unix_test.go).
+			runEngineWatch(os.Stdin)
+			os.Exit(0)
 		case sandbox.LauncherArg:
 			// muster #439: this test binary is the sandbox launcher on Linux, as the
 			// service's own binary is in production.
@@ -166,8 +171,14 @@ func TestMain(m *testing.M) {
 	// test process and after the stand-in branches above, travels with every
 	// probe it execs without changing the environment a session sees.
 	os.Setenv("GORACE", withoutRaceExitSleep(os.Getenv("GORACE")))
+	// muster #941: before any engine is started. A run that could not watch its
+	// engines could leave them behind, so it does not go on.
+	if err := startEngineWatch(); err != nil {
+		fmt.Fprintf(os.Stderr, "opencode: starting the engine watcher: %v\n", err)
+		os.Exit(1)
+	}
 	code := m.Run()
-	// muster #607: fail the run if any stand-in engine outlived its test. The
+	// muster #607: fail the run if any engine outlived its test. The
 	// driver helpers stop their own; this is the backstop for one that did not.
 	guardAgainstLeakedEngines()
 	os.Exit(code)

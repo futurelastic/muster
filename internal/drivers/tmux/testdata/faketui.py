@@ -42,6 +42,12 @@ model a runtime that has broken that: FAKE_PERMISSION=no-cursor paints no cursor
 the highlighted row, and FAKE_PERMISSION=wrong-row paints one on a row that is NOT
 highlighted. Absent or any other value paints the healthy dialog.
 
+For the three marked prompts of the F-PROMPTHOOK check (#663) it paints a
+question, a new-file and a sub-agent's command dialog and runs the hooks its
+--settings name: UserPromptSubmit and PermissionRequest as the dialog opens, and
+PostToolUse once the question is answered. FAKE_HOOK_RENAME=<field> spells that field of
+every payload differently, the way a runtime that renamed it would.
+
 The dialog only exists in the runtime's default mode, and only for a home that has
 approved its API key (#846). So this runtime insists on both, the way the real one
 does: with ANTHROPIC_API_KEY set but not listed in the home's
@@ -49,7 +55,7 @@ customApiKeyResponses.approved, it stops on a Yes/No API-key question and never
 reaches a composer; and it paints the permission dialog only for a launch that
 carries --permission-mode default. Other tests set neither, so nothing changes for
 them."""
-import os, sys, tty, termios, codecs, shutil, json
+import os, sys, tty, termios, codecs, shutil, json, subprocess
 SWALLOW = int(os.environ.get("FAKE_SWALLOW", "0"))
 LOG = os.environ.get("FAKE_LOG", "")
 GLYPH = os.environ.get("FAKE_GLYPH", "❯")
@@ -220,7 +226,88 @@ def render_permission():
     frame = head + [""] * max(0, room) + body
     os.write(1, ("\x1b[H\x1b[2J" + "\r\n".join(frame[-lines:])).encode())
 
+def settings_hooks():
+    """The hooks of --settings, given as a file or as the document itself."""
+    args = sys.argv[1:]
+    for i, a in enumerate(args[:-1]):
+        if a == "--settings":
+            doc = args[i + 1]
+            try:
+                if not doc.lstrip().startswith("{"):
+                    with open(doc) as f:
+                        doc = f.read()
+                return json.loads(doc).get("hooks", {})
+            except (OSError, ValueError):
+                return {}
+    return {}
+
+HOOKS = settings_hooks()
+RENAME = os.environ.get("FAKE_HOOK_RENAME", "")
+
+def renamed(v):
+    if isinstance(v, dict):
+        return {(k + "_renamed" if k == RENAME else k): renamed(x) for k, x in v.items()}
+    if isinstance(v, list):
+        return [renamed(x) for x in v]
+    return v
+
+def run_hooks(event, **fields):
+    payload = json.dumps(renamed(dict(fields, hook_event_name=event)))
+    for group in HOOKS.get(event, []):
+        for h in group.get("hooks", []):
+            subprocess.run(["/bin/sh", "-c", h["command"]], input=payload.encode(),
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+# The tool call behind each marked prompt of the prompt-hook check.
+def hook_call(text):
+    cwd = os.getcwd()
+    if "CFCHOOKASK-" in text:
+        return {"tool_name": "AskUserQuestion", "tool_input": {"questions": [{
+            "question": "Which way should the check go?", "header": "Way", "multiSelect": False,
+            "options": [{"label": "The first way", "description": "Takes the first way"},
+                        {"label": "The second way", "description": "Takes the second way"}]}]}}
+    if "CFCHOOKWRITE-" in text:
+        return {"tool_name": "Write", "tool_input": {
+            "file_path": os.path.join(cwd, "cfc-hook-written.txt"), "content": "written by the check\n"}}
+    if "CFCHOOKSUB-" in text:
+        return {"tool_name": "Bash", "agent_id": "cfc-sub-agent", "tool_input": {
+            "command": "touch cfc-hook-probe", "description": "Create the probe file"}}
+    return None
+
+# The open dialog of the prompt-hook check, or None.
+dialog = None
+
+def render_dialog():
+    cols, lines = shutil.get_terminal_size((80, 24))
+    rule = "\u2500" * cols
+    yes_no = [" \u276f 1. Yes", "   2. Yes, and allow it here", "   3. No", "", " esc to cancel \u00b7 tab to amend"]
+    if dialog["tool_name"] == "AskUserQuestion":
+        body = [rule, "  Ask \u00b7 Way", "  Which way should the check go?",
+                "  \u276f 1. The first way", "       Takes the first way",
+                "    2. The second way", "       Takes the second way", "    3. Type something else",
+                "  \u2191/\u2193 to navigate \u00b7 enter to select \u00b7 esc to cancel"]
+    elif dialog["tool_name"] == "Write":
+        body = [rule, " Create file", " cfc-hook-written.txt", "\u254c" * cols, " 1 written by the check",
+                "\u254c" * cols, " Do you want to create cfc-hook-written.txt?"] + yes_no
+    else:
+        body = [rule, " Bash command \u00b7 from the general-purpose agent", "", "   touch cfc-hook-probe",
+                "   Create the probe file", "", " Do you want to proceed?"] + yes_no
+    head = ["  fake tui ready (synthetic, not the real runtime)"]
+    frame = head + [""] * max(0, lines - len(head) - len(body)) + body
+    os.write(1, ("\x1b[H\x1b[2J" + "\r\n".join(frame[-lines:])).encode())
+
+def answer_dialog(accepted):
+    global dialog
+    # A refusal or Escape is followed by no hook at all, as measured.
+    if accepted and dialog["tool_name"] == "AskUserQuestion":
+        done = dict(dialog["tool_input"], answers={"Which way should the check go?": "The first way"})
+        run_hooks("PostToolUse", tool_name=dialog["tool_name"], tool_input=done)
+    dialog = None
+
 def render():
+    if dialog:
+        render_dialog()
+        return
     if perm != "none":
         render_permission()
         return
@@ -247,9 +334,19 @@ def render():
     os.write(1, ("\x1b[H\x1b[2J" + "\r\n".join(frame[-lines:])).encode())
 
 def submit():
-    global buf, SWALLOW, perm
+    global buf, SWALLOW, perm, dialog
+    if dialog:
+        answer_dialog(True)
+        return
     if SWALLOW > 0:
         SWALLOW -= 1
+        return
+    call = hook_call(buf) if BASE_URL and PERM_MODE == "default" else None
+    if call:
+        run_hooks("UserPromptSubmit")
+        dialog = call
+        buf = ""
+        run_hooks("PermissionRequest", **call)
         return
     # The marked prompt a real session answers with a tool call: paint the
     # permission dialog it makes the runtime ask, instead of taking a turn. Only
@@ -326,6 +423,9 @@ def main():
                 if s.startswith("\x1b[200~", i):
                     in_paste = True; i += 6; continue
                 c = s[i]
+                if dialog and s[i:] == "\x1b":
+                    answer_dialog(False)
+                    break
                 if MODES and s.startswith("\x1b[Z", i):
                     mode = (mode + 1) % len(RING)
                     i += 3; continue

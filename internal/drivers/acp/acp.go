@@ -273,17 +273,19 @@ func (d *Driver) RuntimeRefusal(ctx context.Context) (fleet.UnavailableCause, st
 // into a create, which is refused until muster #896. A model is checked against
 // the list its own new session gives, before the create is answered.
 func (d *Driver) Capabilities() fleet.DriverCapabilities {
+	sw := switches(d.Models())
 	return fleet.DriverCapabilities{
 		ObservesState:          true,
 		ObservesPermissionMode: true,
 		CreatePermissionModes: []string{string(fleet.PermissionModeDefault), string(fleet.PermissionModeAuto),
 			string(fleet.PermissionModeBypass)},
-		SupportsResume:       true,
-		ReportsContext:       true, // the size of the newest request, and no sums
-		IsolatesEnvironment:  true,
-		SandboxUnavailable:   "the service's sandbox is not yet around a session of this runtime (muster #896)",
-		SupportsPin:          fleet.PinSupport{Model: true},
-		Switch:               switches(d.Models()),
+		SupportsResume:      true,
+		ReportsContext:      true, // the size of the newest request, and no sums
+		IsolatesEnvironment: true,
+		SandboxUnavailable:  "the service's sandbox is not yet around a session of this runtime (muster #896)",
+		// A level is pinned once the read of the models found one (muster #956).
+		SupportsPin:          fleet.PinSupport{Model: true, Effort: sw != nil && sw.Effort != nil},
+		Switch:               sw,
 		ValidatesModel:       true,
 		Relaunches:           fleet.Declared(false),
 		Renames:              fleet.Declared(true), // the service holds the name (#872)

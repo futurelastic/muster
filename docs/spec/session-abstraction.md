@@ -1565,6 +1565,9 @@ SessionPrompt {
   autoDenyAt?  : timestamp // when the runtime denies this request by itself (an unattended-session countdown); fails to absent; not in nonce
   optionDetails? : PromptOptionDetail[]  // parallel to options; description under each option and the
                                          // highlighted option's preview; fails to absent; not in nonce
+  contentSource? : "hook"  // the words were taken from the runtime's own report of what it was
+                           // asking, not from the screen alone; absent means the screen; not in nonce
+  contentAt?     : timestamp // when the runtime reported it; present with contentSource
 }
 
 PromptOptionDetail {
@@ -1595,6 +1598,19 @@ PromptKind =
                           // changed ("Exit Claude Code" / "Change login" / "Copy to <new> and continue" /
                           // "Continue, and don't ask again for <old> → <new>"); classified from option text, never consentable
 ```
+
+**The screen decides that a dialog is open; a runtime may say what it says**
+(muster #663, [ADR 663](../adr/663-prompt-facts-come-from-the-runtimes-hooks.md)).
+Where a driver has the runtime's own report of the call being asked about, and
+that report is what the dialog on screen shows, `question`, `questionLines`,
+`options` and `optionDetails[].description` may be filled from it: whole where
+the screen cut them off, and with the line breaks the agent wrote. It never
+raises a prompt, and never changes `kind`, `selected`, `nonce`, or the number and
+order of `options`, so a `Response` means the same with it and without it. A
+report that the screen does not show MUST NOT be used, and one whose dialog has
+been answered or dismissed MUST NOT be used again. Where the dialog on screen
+fits more than one open report and they would not fill the prompt in the same
+way, a driver MUST NOT use any of them.
 
 `sign-in-required` is the screen a new session stops on, before its first turn,
 when the credential it was started with is refused. It is not a question for a
@@ -3524,8 +3540,12 @@ produce is not a guarantee — it is a hope. Hence:
 ### 4.5 The Agent Client Protocol runtime (turns, permission requests and record built; sandbox not)
 
 **A session can be created, written to, interrupted and closed** (muster #892, #893, the `opencode`
-profile). `respond` and a create that names an `effort`, a `contextRef` or a `sandbox` are refused
-`unsupported`. The driver declares what this build does, from the profile's measured facts (`source:
+profile). `respond` and a create that names a `contextRef` or a `sandbox` are refused
+`unsupported`. **A create may name an `effort`** (muster #956) as §2.1 has it for a level that is a
+model's own: with no `model` it is `invalid`; a level that the read of the models says the model does
+not take is `unsupported`, both before anything starts; and where that read has no entry for the model
+the level is carried, and a new session that does not offer it refuses the create, leaving nothing.
+The driver declares what this build does, from the profile's measured facts (`source:
 observed`, also before its start-up probe has answered): a model is checked against the list the new
 session gives, before the create is answered. The decision is ADR 805 (muster #805); this section says
 what the runtime is and what it may declare, so that nothing built toward it promises more.
@@ -3537,9 +3557,10 @@ guarded as any session is, with a folder of its own, no tool and no prompt, and 
 announced. No agent is started for it where the guard or the binary cannot be used. A probe that fails
 is tried again, at last every 10 minutes; a create or a resume that works tries it at once, and also
 reads a list that is more than an hour old anew. The list is kept across a restart and served as
-`stored` until a probe replaces it, for the same profile and binary only. It names no default and no
-efforts, since a working folder's configuration can choose another model, and it is a hint: the create
-is checked against its own session's list.
+`stored` until a probe replaces it, for the same profile and binary only. It names no default, since
+a working folder's configuration can choose another model, and its models are a hint: the create
+is checked against its own session's list. Its `efforts` are each model's levels, read by choosing
+each model once on the scratch session (muster #936).
 
 **Permission requests** (muster #894). A request of the agent's is the session's prompt, of kind
 `tool-permission`, and is answered with `respond`.

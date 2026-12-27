@@ -712,6 +712,12 @@ func spawnServer(bin, workdir, username string, env []string, launch launchFunc,
 	return s, wrap, err
 }
 
+// engineStarted, when set, is told of every runtime this process starts, with
+// the port it was given. Only this package's tests set it (muster #941), before
+// any test runs: it is how the process that ends a run's engines, once the test
+// process is gone, learns which ones there are.
+var engineStarted func(pid, port int)
+
 // spawnServerWire is spawnServer for a server on w (muster #696): the argv is
 // built for that line and the wire is put on the server it returns. placed reports
 // that the process was started through the session slice (muster #706), which is
@@ -762,6 +768,9 @@ func spawnServerWire(slice *sessionslice.Launcher, wire wireProtocol, bin, workd
 	group, err := procgroup.Attach(cmd)
 	if err != nil {
 		return nil, nil, false, spawnFailed(spawnStepAttach, fmt.Errorf("opencode: starting server: %w", err))
+	}
+	if engineStarted != nil {
+		engineStarted(cmd.Process.Pid, port)
 	}
 	p := &process{cmd: cmd, group: group, done: make(chan struct{}), started: time.Now()}
 	go func() {
