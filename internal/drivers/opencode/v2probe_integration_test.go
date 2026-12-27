@@ -392,6 +392,7 @@ func startV2(t *testing.T, stub *v2Stub, o v2Opts) *v2Runtime {
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
+	noteEngine(cmd.Process.Pid, port) // muster #941: it goes with the test process
 	go func() { _ = cmd.Wait(); _ = lf.Close(); close(r.done) }()
 	t.Cleanup(r.stop)
 	return r
