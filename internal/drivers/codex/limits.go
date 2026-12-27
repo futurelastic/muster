@@ -434,6 +434,7 @@ func (d *Driver) withQuota(s *session, st fleet.SessionState) fleet.SessionState
 		if block.Lifted {
 			st.Evidence += "; its account is served again, so a message goes on with it"
 		}
+		st.Evidence += s.view.mayHaveLost()
 	}
 	return st
 }

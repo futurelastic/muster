@@ -144,8 +144,11 @@ const (
 	// lateItemFile: while it is there, the item of a file change is held back and its
 	// request is not.
 	lateItemFile = "late-item"
-	planFile     = "plan"        // what account/rateLimits/read answers (planAnswer)
-	limitReads   = "limits.read" // the parameters of each of those
+	// patchFile holds the changes of a notice that the open file change is another one now.
+	// Release 0.180.0 sends it only before the item (source), so this order is made up.
+	patchFile  = "patch"
+	planFile   = "plan"        // what account/rateLimits/read answers (planAnswer)
+	limitReads = "limits.read" // the parameters of each of those
 	// lastUseFile has it say, when its input closes, the count of so many requests.
 	lastUseFile = "last-use"
 	// busyFile: while it is there, the running turn takes no message, as in a compaction.
@@ -390,10 +393,12 @@ func (s *standInThreads) read(t *standInTurn, m standInMessage) bool {
 		client = fmt.Sprintf("%q", m.id)
 	}
 	text, _ := json.Marshal(m.text)
-	s.say(t.id, fmt.Sprintf(`{"type":"userMessage","id":"item-u-%s","clientId":%s,"content":[{"type":"text","text":%s,"text_elements":[]}]}`, m.id, client, text))
+	// Kept and written down before it is said: a send answers as soon as it sees the
+	// message's id, and a test may look at the line right after that answer (#939). A
+	// test that sees the line first has to wait for whatever it needs the service to know.
 	s.keep("user", m.text)
-	// Written down once it was said, so that a test that sees it there can go on.
 	appendTo(modelFile, t.id+" "+m.text)
+	s.say(t.id, fmt.Sprintf(`{"type":"userMessage","id":"item-u-%s","clientId":%s,"content":[{"type":"text","text":%s,"text_elements":[]}]}`, m.id, client, text))
 	return true
 }
 
@@ -667,6 +672,21 @@ func (s *standInThreads) edit(turn, name string) string {
 	} else {
 		say("item/started", "inProgress")
 	}
+	asked := make(chan bool)
+	defer close(asked)
+	go func() {
+		for {
+			select {
+			case <-asked:
+				return
+			case <-time.After(time.Millisecond):
+			}
+			if changes, err := os.ReadFile(patchFile); err == nil {
+				_ = os.Remove(patchFile)
+				s.out(`{"method":"item/fileChange/patchUpdated","params":{"threadId":%q,"turnId":%q,"itemId":"patch_1","changes":%s},"emittedAtMs":1}`, s.id, turn, changes)
+			}
+		}
+	}()
 	word := decided(s.ask(s.id, turn, `"method":"item/fileChange/requestApproval","params":{"threadId":%q,"turnId":%q,"itemId":"patch_1","startedAtMs":1,"reason":null,"grantRoot":null}`, s.id, turn))
 	if word == "accept" {
 		appendTo(name, "a new line")

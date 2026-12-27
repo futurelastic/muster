@@ -41,10 +41,11 @@ func (d *Driver) Interrupt(ctx context.Context, _ fleet.Request, ref fleet.Sessi
 	s.mu.Lock()
 	turn, thread, asking := s.view.Turn, s.rec.ID, s.view.asking() != nil
 	s.mu.Unlock()
-	if turn == "" && asking {
-		return fleet.Ack{Accepted: true, Note: "no turn of the session itself runs; " + subAgentAsks}, nil
-	}
 	if turn == "" {
+		s.interruptAnswered()
+		if asking {
+			return fleet.Ack{Accepted: true, Note: "no turn of the session itself runs; " + subAgentAsks}, nil
+		}
 		return fleet.Ack{Accepted: true, Note: "no turn runs"}, nil
 	}
 	its := commands(turn)
@@ -55,7 +56,9 @@ func (d *Driver) Interrupt(ctx context.Context, _ fleet.Request, ref fleet.Sessi
 	var refused *rpcError
 	switch {
 	case err == nil:
+		s.interruptAnswered()
 	case errors.As(err, &refused) && (refused.Message == "no active turn to interrupt" || strings.HasPrefix(refused.Message, "expected active turn id ")):
+		s.interruptAnswered()
 		return fleet.Ack{Accepted: true, Note: "the turn had already ended"}, nil
 	default:
 		return fleet.Ack{}, d.fail(fleet.ErrorUnreachable, true, "interrupt: the session's server did not confirm that the turn was stopped; ask again")
@@ -72,6 +75,15 @@ func (d *Driver) Interrupt(ctx context.Context, _ fleet.Request, ref fleet.Sessi
 	}
 	s.mu.Unlock()
 	return fleet.Ack{Accepted: true, Note: note}, nil
+}
+
+// interruptAnswered: the state no longer says that a request may have been lost in a gap,
+// unless there was another gap meanwhile. The session's watcher saves that.
+func (s *session) interruptAnswered() {
+	s.mu.Lock()
+	s.view.Torn = s.view.Torn && s.view.Blind
+	s.mu.Unlock()
+	s.wake()
 }
 
 // subAgentAsks: an interrupt is of the session's own turn, so this one stays.

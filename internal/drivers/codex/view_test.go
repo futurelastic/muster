@@ -330,6 +330,39 @@ func TestView_AGapAndAnEnd(t *testing.T) {
 		t.Errorf("an answer older than a record was taken: %+v", v)
 	}
 
+	// What was lost can be a sub-agent's request, which no end of the session's own turn ends.
+	lost := func(v *view) bool { return strings.Contains(v.state().Evidence, "may have been lost") }
+	if v.state().Status != fleet.StatusIdle || !lost(v) {
+		t.Errorf("after the turn's end the state is %+v", v.state())
+	}
+	idle := func() *view {
+		v := probed().view(nil)
+		v.apply(keeper.Frame{K: frameDrop, Through: v.Seq + 1}, nil)
+		v.found("", time.Now())
+		return v
+	}
+	if v := idle(); v.state().Status != fleet.StatusIdle || !lost(v) || !v.quiet() || !lost(v.atRest()) {
+		t.Errorf("after a gap with no turn: %+v", v.state())
+	}
+	next := func(v *view, k string, body string, args ...any) {
+		v.apply(keeper.Frame{S: v.Seq + 1, K: k}, fmt.Appendf(nil, body, args...))
+	}
+	v = idle()
+	next(v, frameOut, `{"method":"turn/started","params":{"threadId":%q,"turn":{"id":"sub"}}}`, otherThread)
+	if !lost(v) {
+		t.Error("a sub-agent's turn ended the notice")
+	}
+	next(v, frameOut, `{"method":"turn/started","params":{"threadId":%q,"turn":{"id":"t2"}}}`, mainThread)
+	if v.Turn != "t2" || lost(v) {
+		t.Errorf("after the next turn's start: %+v", v.state())
+	}
+	v = idle() // the answer can come before the notice
+	next(v, frameIn, `{"id":5,"method":"turn/start","params":{"threadId":%q,"clientUserMessageId":%q,"input":[{"type":"text","text":"more"}]}}`, mainThread, messageID(2, "more"))
+	next(v, frameOut, `{"id":5,"result":{"turn":{"id":"t2"}}}`)
+	if v.Turn != "t2" || lost(v) {
+		t.Errorf("after the answer to the next turn's start: %+v", v.state())
+	}
+
 	v = j.view(nil)
 	v.apply(keeper.Frame{S: v.Seq + 1, K: frameExit}, nil)
 	if !v.Exited || v.Turn != "" || v.Last.Outcome != "interrupted" || len(v.Asks) != 0 || !v.message(id).unsure {
