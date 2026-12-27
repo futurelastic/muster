@@ -178,8 +178,9 @@ concern from #199 is answered:
 - **Exposure.** A branch push has already published the branch, so the trigger
   adds none. The scan step scopes a branch push as `origin/<trunk>..HEAD`.
 - **A misleading class.** The scan-only run that read `green` with no test behind
-  it cannot occur: the whole workflow runs, so the `go` job (`scripts/gate.sh`,
-  `-race`) runs on the same head and `green` means the suite passed.
+  it cannot occur: the whole workflow runs, so the `go` jobs (`scripts/gate.sh`,
+  one job for each of its parts, `-race`) run on the same head and `green` means
+  the suite passed.
 - **Flakes.** A flake now blocks that branch's ship. That is the accepted cost of
   `gate.authoritative: ci`; the quick local check is `scripts/smoke.sh`.
 

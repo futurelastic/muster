@@ -26,7 +26,8 @@ confirmation before merging. The fix branch for #231 needed a throwaway PR
 Declare the gate exactly once, as a file both the human/agent workflow and CI
 call — never as a list of steps duplicated in prose or in two workflow files.
 This repo's fix: `scripts/gate.sh` runs gofmt → build → vet → test -race in
-CI's own order; `ci.yml`'s `go` job's only step is `./scripts/gate.sh`;
+CI's own order; `ci.yml`'s `go` job runs no test step but `./scripts/gate.sh`
+(since #880 once for each of its parts, side by side);
 `.github/project.yml` carries `gate: scripts/gate.sh` so a wrap session finds
 it without reading the workflow file.
 

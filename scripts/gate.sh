@@ -1,5 +1,5 @@
 #!/bin/sh
-# The single declared quality gate for this repo. CI's `go` job runs this exact
+# The single declared quality gate for this repo. CI's `go` jobs run this exact
 # file — not a hand-copied list of the same steps — so a local pass and a CI
 # pass answer the same question by construction.
 #
@@ -22,70 +22,141 @@
 # Windows cross-compile (#303), then the -race test suite (slowest, so it
 # fails last, and the same order every session's own gate run trains muscle
 # memory for).
+# PARTS (#880)
+#
+# The race run of one package, the terminal driver, takes longer than that of
+# all the others, and in one job it set the length of every CI run. So the gate
+# can be run a part at a time, and CI runs the parts side by side:
+#
+#   gate.sh             the whole gate, as a person runs it
+#   gate.sh checks      gofmt, build, vet and the cross-compiles
+#   gate.sh race-tmux   the race tests of the terminal driver's package
+#   gate.sh race-rest   the race tests of every other package
+#
+# `gate.sh parts` names the parts and `gate.sh packages <part>` what a race part
+# tests; both run nothing. ci_gate_parts_test.go holds the parts to the whole:
+# every package in exactly one race part, and ci.yml running every part.
 set -eu
 
 cd "$(dirname "$0")/.."
 
-echo "== gofmt =="
-unformatted="$(gofmt -l .)"
-if [ -n "$unformatted" ]; then
-	echo "These files are not gofmt-clean:"
-	echo "$unformatted"
-	exit 1
-fi
+# The package with a part of its own.
+slow=./internal/drivers/tmux
+parts="checks race-tmux race-rest"
 
-echo "== go build =="
-go build ./...
+# The import paths a race part tests. A list that could not be made, or is
+# empty, fails: `go test` with no package tests the current directory alone,
+# which would read as a green run of almost nothing.
+race_packages() {
+	every="$(go list ./...)" || return 1
+	alone="$(go list "$slow")" || return 1
+	case "$1" in
+	race-tmux) printf '%s\n' "$alone" ;;
+	race-rest) printf '%s\n' "$every" | grep -vxF "$alone" ;;
+	*) return 1 ;;
+	esac
+}
 
-echo "== go vet =="
-go vet ./...
+checks() {
+	echo "== gofmt =="
+	unformatted="$(gofmt -l .)"
+	if [ -n "$unformatted" ]; then
+		echo "These files are not gofmt-clean:"
+		echo "$unformatted"
+		exit 1
+	fi
 
-# The live suite (e2e/live) sits behind the `live` build tag so it never runs in
-# the ordinary suite; `go vet ./...` therefore never type-checks it. Vet it here,
-# on the host only, so a broken suite fails in seconds on any machine rather
-# than on the first real live run (#642). Only the entry/host needs this: the
-# suite's own code is stdlib-only and run from one machine.
-echo "== go vet -tags live (e2e/live) =="
-go vet -tags live ./e2e/live/...
+	echo "== go build =="
+	go build ./...
 
-# Windows must keep compiling (#303). The port is staged, and a Windows runner
-# is not in this job: cross-compiling is. `go vet` type-checks the test files
-# too, so a new `syscall.Kill` in a test fails here, in seconds, on any machine,
-# rather than on the first Windows run. amd64 vets; arm64 builds, because the
-# platform-specific code does not differ by architecture.
-echo "== go vet (windows/amd64) =="
-GOOS=windows GOARCH=amd64 go vet ./...
+	echo "== go vet =="
+	go vet ./...
 
-echo "== go build (windows/arm64) =="
-GOOS=windows GOARCH=arm64 go build ./...
+	# The live suite (e2e/live) sits behind the `live` build tag so it never runs in
+	# the ordinary suite; `go vet ./...` therefore never type-checks it. Vet it here,
+	# on the host only, so a broken suite fails in seconds on any machine rather
+	# than on the first real live run (#642). Only the entry/host needs this: the
+	# suite's own code is stdlib-only and run from one machine.
+	echo "== go vet -tags live (e2e/live) =="
+	go vet -tags live ./e2e/live/...
 
-# The sandbox mechanism is split by build tag (internal/sandbox: one file per
-# platform, #439), so a file the host does not compile is a file no local run
-# and no single-OS job type-checks. Vet the two platforms the host layer has an
-# implementation for, on the architecture the host job does not run: the Linux
-# job vets linux/amd64 above and the macOS job's platform is darwin, so without
-# these two lines a break in the linux/arm64 table or a darwin-only file would
-# reach trunk green.
-echo "== go vet (darwin/arm64) =="
-GOOS=darwin GOARCH=arm64 go vet ./...
+	# Windows must keep compiling (#303). The port is staged, and a Windows runner
+	# is not in this job: cross-compiling is. `go vet` type-checks the test files
+	# too, so a new `syscall.Kill` in a test fails here, in seconds, on any machine,
+	# rather than on the first Windows run. amd64 vets; arm64 builds, because the
+	# platform-specific code does not differ by architecture.
+	echo "== go vet (windows/amd64) =="
+	GOOS=windows GOARCH=amd64 go vet ./...
 
-# The label of a macOS session is asked for through one assembly file per
-# architecture (internal/sandbox, #906), and no job has an Intel Mac.
-echo "== go vet (darwin/amd64) =="
-GOOS=darwin GOARCH=amd64 go vet ./...
+	echo "== go build (windows/arm64) =="
+	GOOS=windows GOARCH=arm64 go build ./...
 
-echo "== go vet (linux/arm64) =="
-GOOS=linux GOARCH=arm64 go vet ./...
+	# The sandbox mechanism is split by build tag (internal/sandbox: one file per
+	# platform, #439), so a file the host does not compile is a file no local run
+	# and no single-OS job type-checks. Vet the two platforms the host layer has an
+	# implementation for, on the architecture the host job does not run: the Linux
+	# job vets linux/amd64 above and the macOS job's platform is darwin, so without
+	# these two lines a break in the linux/arm64 table or a darwin-only file would
+	# reach trunk green.
+	echo "== go vet (darwin/arm64) =="
+	GOOS=darwin GOARCH=arm64 go vet ./...
+
+	# The label of a macOS session is asked for through one assembly file per
+	# architecture (internal/sandbox, #906), and no job has an Intel Mac.
+	echo "== go vet (darwin/amd64) =="
+	GOOS=darwin GOARCH=amd64 go vet ./...
+
+	echo "== go vet (linux/arm64) =="
+	GOOS=linux GOARCH=arm64 go vet ./...
+}
 
 # -race because this codebase runs control-mode clients, pumps and an event
 # engine concurrently; a data race there would surface as an event stream
 # that is subtly wrong rather than one that crashes.
 #
+# -count=1 because CI restores a Go build cache (#880), and that cache holds
+# test results as well as compiled packages: without it a run could repeat an
+# old "ok" for a test it never ran.
+#
 # The driver integration tests are opt-in via FLEET_TMUX_INTEGRATION and skip
-# here: this gate (and CI, which calls it) has no multiplexer and no sessions
-# to look at. That is deliberate — a green run means the unit suite passed,
-# not that the substrate behaved.
-echo "== go test -race =="
-go test -race ./...
+# here: this gate has no multiplexer and no sessions to look at. That is
+# deliberate — a green run means the unit suite passed, not that the substrate
+# behaved. Other jobs in ci.yml run them.
+race() {
+	echo "== go test -race ($1) =="
+	shift
+	go test -race -count=1 "$@"
+}
 
-echo "PASS: gofmt clean, build/vet/windows-cross/darwin+linux-vet/test -race all green."
+case "${1:-all}" in
+all)
+	checks
+	race "every package" ./...
+	echo "PASS: gofmt clean, build/vet/windows-cross/darwin+linux-vet/test -race all green."
+	;;
+checks)
+	checks
+	echo "PASS: gofmt clean, build/vet/windows-cross/darwin+linux-vet green (no tests: see the race parts)."
+	;;
+race-tmux | race-rest)
+	pkgs="$(race_packages "$1")"
+	if [ -z "$pkgs" ]; then
+		echo "gate.sh: no package for part $1" >&2
+		exit 1
+	fi
+	# Import paths hold no spaces; one argument each is what is wanted.
+	# shellcheck disable=SC2086
+	race "$1" $pkgs
+	echo "PASS: test -race green for part $1 (not the whole gate)."
+	;;
+parts)
+	echo "$parts"
+	;;
+packages)
+	race_packages "${2:-}"
+	;;
+*)
+	echo "gate.sh: unknown part '$1' (parts: $parts)" >&2
+	exit 2
+	;;
+esac

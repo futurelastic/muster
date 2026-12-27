@@ -19,7 +19,7 @@ import (
 // outcome the driver reads as unknown.
 func TestCreateMarkLiveRealMultiplexer(t *testing.T) {
 	r := newServerRig(t)
-	d := New("testbox", func(d *Driver) { d.bin = r.wrapper }, WithServer(r.name))
+	d := New("testbox", WithBinary(r.wrapper), WithServer(r.name))
 	dir := t.TempDir()
 	ctx := context.Background()
 
@@ -53,7 +53,7 @@ func TestCreateMarkLiveRealMultiplexer(t *testing.T) {
 	}
 	// The service reads over persistent control clients by default, so the
 	// start commands have to come back whole over one of those too.
-	ch := New("testbox", func(d *Driver) { d.bin = r.wrapper }, WithServer(r.name), WithCommandChannel())
+	ch := New("testbox", WithBinary(r.wrapper), WithServer(r.name), WithCommandChannel())
 	t.Cleanup(ch.CloseCommandChannel)
 	if !cmdWaitFor(10*time.Second, func() bool {
 		before := ch.counters.Snapshot()[counterCmdRequest]
