@@ -325,7 +325,8 @@ start.
   an `exit 0` that a tool wrote there let a denied call run: with zsh always, with bash and sh as a login
   shell, and with bash also when its input is a socket. With the guard's folder none of the twelve cases
   does, whichever shell Codex picks. **The tools get the seat's home** through the thread's settings,
-  `shell_environment_policy.set.HOME`.
+  `shell_environment_policy.set.HOME`. The real server gives that to the tools' shell and not to the hook's
+  (measured in #907, and checked by `CX-HOOKENV`, §10).
 
 Rejected: running the originals in place, which would break every running session when the operator
 replaces one. Rejected: `ZDOTDIR` for the shell's start-up files (zsh only), and refusing a machine by its
@@ -662,8 +663,10 @@ Rejected: `…/clean`, which ends the earlier ones too.
 A message sent before the interrupt and not yet read is delivered after it, as above.
 
 **What a resume takes from the conversation's file.** `thread/resume` takes each setting it is not given from
-that file, and the session's tools can write there (0.180.0, from the source). So a start and a resume name
-the same ones, and the answer must say them back:
+that file, and the session's tools can write there. So a start and a resume name the same ones, and the answer
+must say them back. Release 0.180.0 reads them from the last line of the type `thread_settings_applied`. The file
+says them in `turn_context` lines too, and a change there alone has no effect (both measured in #907, for the
+policy, the reviewer, the sandbox and the provider; the other rows are from the source):
 
 | Setting | From the file when it is not named | Here |
 |---|---|---|
@@ -679,7 +682,8 @@ the same ones, and the answer must say them back:
 
 An answer with another policy, reviewer, sandbox or provider is refused like a guard that does not prove itself.
 Shown by `TestResume_TheConversationChoosesNoSetting` and `TestCreate_RefusedAndNothingIsLeft`; that the real
-server says all four back on a start, by `TestPinnedServer_StartsAThreadUnderTheProfile`.
+server says all four back on a start, by `TestPinnedServer_StartsAThreadUnderTheProfile`; and that it follows the
+request and not a changed file, by the check `CX-RESUMEFILE` (§10).
 
 Rejected: **always `turn/start`**, which steers too when a turn runs. The driver could then not
 tell a new turn from a joined one, and a model switch would change a running turn. Rejected:
@@ -881,8 +885,8 @@ not named is in § 5.
   and `TMPDIR` in the seat, and so is the tools' `HOME`; the server's own is the guard's folder
   (§2a). Those names, `CODEX_*` and the provider's key names are reserved.
 - **The package** is the operator's own download, named in the configuration. One version is
-  pinned, in the driver. A new one is taken only after `muster compat` has passed on it
-  (#907).
+  pinned, in the driver. A new one is taken only after `muster compat --codex` has passed on it
+  (§10).
 - **Parking** follows ADR 421. Starting again costs little (measured), but the seat stays
   held, so parking frees memory and not seats.
 
@@ -921,11 +925,33 @@ not named is in § 5.
 
 ## 10. Proof
 
-`muster compat` for a candidate version (#907) fails when: a hook passed per thread is
-skipped; a crashed hook lets a call run; the probe's receipt does not come back; typed
-terminal input passes the hook; a client id does not come back; an interrupted turn's command
-cannot be ended; a home with only the rollout file does not resume; the developer instructions a resume
-was given are not there after a compaction; a hosted tool is offered with the settings of §2.
+**`muster compat --codex`** (#907, [compat.md](../compat.md#isolation--the-codex-runtime---codex)) runs this
+driver on a candidate version, with the real keeper and sandbox, a sign-in that is made up and a model that the check
+serves on this machine. It needs no account. It fails when:
+
+- a hook passed per thread is skipped, or its receipt does not come back (`CX-PROOF`);
+- a denied command, patch, tool-server call or a sub-agent's command runs, or a sub-agent is started without the
+  guard being asked (`CX-DENY`), or a call runs whose hook crashed (`CX-CRASH`);
+- text typed into a terminal is run (`CX-TYPED`);
+- the guard is started with what is meant for the tools: their home's start-up files, or the environment of
+  `shell_environment_policy` (`CX-HOOKENV`);
+- a hosted tool is offered with the settings of §2, or the server asks for the provider's tool server or for another
+  host (`CX-HOSTED`). With its default settings the pinned release offers web and image tools and asks for that server;
+  with those of §2 it does neither;
+- a home with only the rollout file does not resume, also when the probe was its only turn, or it comes back without
+  its guard, its conversation or its tool server (`CX-RESUME`);
+- a resume follows the conversation's file and not the request (`CX-RESUMEFILE`, § 5);
+- a thread nobody has is refused in words the driver does not know (`CX-UNKNOWN`, § 7).
+
+CI runs it on the pinned release, on Linux and macOS. Still to be built (#907): a client id that does not come back,
+an interrupted turn's command that cannot be ended, the developer instructions after a resume and a compaction, the
+forms of the approval requests, and usage.
+
+What the check changes in the driver is one value that nothing but it can set: the version a package may be of, lines
+added to the settings file, and the server's proxy. The checks of the account, the provider, the policy, the sandbox and
+the proof stay as they are. Rejected: **another provider in the settings** for the scripted model. The driver would then
+have to accept one, and that is what it is there to refuse. Rejected: **only a stand-in server**: it shows the driver's
+side and nothing of a new release. Shown by `TestCandidate_OnlyTheCheck` and the `TestCompat_*` tests.
 
 **Live-suite cells that must pass:** the ones ADR 805 §9 lists, with these differences:
 
@@ -1044,10 +1070,9 @@ file edits, which the server makes itself, and it does nothing on macOS.
   interrupt ends the turn.
 - **A lost message is written again on the word of the journal**: its steer was answered, its turn ended, and its
   id did not come. If the server ever wrote that id after the turn's end, the message would arrive twice.
-- **What the real server does with `shell_environment_policy` was not run** (#907). If it ignores it, tools
-  have a home they cannot write, and the guard holds. **If it applied it to the hook's shell as well, the
-  shell would have the seat's home again and a tool could turn the guard off**; the fix is then to drop
-  that setting.
+- **`modelProvider: "openai"` proves the provider's name and not its address** (measured in #907). A machine-wide Codex
+  configuration can give that provider another address, and the answer says `openai` all the same. Only an administrator
+  can write one.
 
 ## Build issues
 
@@ -1091,26 +1116,16 @@ next turn, resuming after a limit, images in the record, a plan mode, questions 
   sends them in that form. Open are that the id of a hook's run ends with the id of the call; that every item that
   begins is also completed, but for a call that was cut; and that a resumed thread does not say its old items again.
 - What #929 built, with the real server (#907), for the same reason. Open are:
-  - that a resume keeps the real guard, with the tool servers in the same settings;
-  - that a session whose server ends before its first real message can be resumed: only the probe's empty turn is
-    in it, and its rollout file may not be there yet. If so it reads `dead`;
-  - that the rollout file lies below `codex/sessions/`, carries the thread's id in its name, has one name and no
-    link in its path;
-  - the words for a thread the server does not know (`no rollout found for …`, from the source). Other words are
-    taken as a refusal that may pass, and the session is tried again;
   - a model and an effort on `turn/start` after a resume;
-  - what a resume takes from the conversation's file (§ 5), and that it says back who decides approvals and the
-    provider: read in the source;
+  - what a resume takes from the conversation's file beside the four settings that were measured (§ 5);
   - a sign-in that is really lost, and a move between two real seats.
-- That the pinned release passes the gate as built in #902. It was built against the messages
-  measured above and the release's source, and run with a stand-in server and guard only. With
-  them, and the real sandbox on Linux and macOS, a session could not read another seat, the register or
-  the journal, and could not write its guard; cell 9 of §10 checks it with the real server. On macOS
-  the real server was seen to start a thread and run commands under a session's sandbox, with nobody
-  signed in.
+- That a session on the real server cannot read another seat, the register or the journal, and cannot write its
+  guard. With a stand-in server and the real sandbox it could not, on Linux and macOS; cell 9 of §10 checks it
+  with the real one. That the pinned release passes the gate is measured on both (#907), with a made-up sign-in.
 - A Mac with System Integrity Protection on: every hosted one has it off. macOS 14.
 - Which shell the real server runs the hook with, whether as a login shell, and with a pipe or a
-  socket for its input: read in the source as the account's shell, `-c` and a pipe (#907).
+  socket for its input: read in the source as the account's shell, `-c` and a pipe. That start-up files in the
+  seat's home do not reach it was measured (#907).
 - More than two sign-ins of one account, and what the provider thinks of many.
 - Paid plans: every run with an account was on a free one.
 - Natural expiry over days. Renewal was forced or answered by a stand-in.
@@ -1119,11 +1134,8 @@ next turn, resuming after a limit, images in the record, a plan mode, questions 
   thread's creator matches the account is off by default and does not apply to this kind of
   client.
 - Everything marked #901 above, on macOS and with a real model.
-- That `web_search = "disabled"` and the image setting remove those tools for a signed-in
-  account: the scripted provider was offered neither. The switch for the hosted tool server
-  was seen to work.
-- Whether the tools that only wait, list the models or talk to a running sub-agent reach the
-  hook. They were offered and not tried.
+- Whether the tools that sleep, list the models or talk to a running sub-agent reach the hook. They were offered and
+  not tried. The start of a sub-agent and the wait for it do reach it (#907).
 - An approval request for a tool-server call, and one from a sub-agent: read in the source.
 - What the agent does after its question to the user is answered with an error.
 - What a machine-wide Codex configuration, which the system folders may hold, adds to a

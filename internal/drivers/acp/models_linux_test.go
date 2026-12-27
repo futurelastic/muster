@@ -1,0 +1,314 @@
+package acp
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	fleet "github.com/futurelastic/muster"
+	"github.com/futurelastic/muster/internal/guardfiles"
+	"github.com/futurelastic/muster/internal/sessionenv"
+)
+
+// probeRig is a rig whose driver reads the models, again after each of waits.
+func probeRig(t *testing.T, waits ...time.Duration) (*rig, Config) {
+	t.Helper()
+	r, cfg := sessionRig(t)
+	cfg.limits.probe, cfg.limits.probeAge = waits, time.Hour
+	return r, cfg
+}
+
+func waitModels(t *testing.T, d *Driver) fleet.RuntimeModels {
+	t.Helper()
+	eventually(t, "the models are read", func() bool {
+		m := d.Models()
+		return m.Source == fleet.ModelsFromRuntime && !m.Stored
+	})
+	return d.Models()
+}
+
+func (r *rig) waitLog(text string) {
+	r.t.Helper()
+	eventually(r.t, "the log says "+text, func() bool { return strings.Contains(r.logged(), text) })
+}
+
+// noModels fails unless the driver has no list to give.
+func noModels(t *testing.T, d *Driver) {
+	t.Helper()
+	if m := d.Models(); m.Source != fleet.ModelsNone || len(m.IDs) != 0 || m.IDs == nil {
+		t.Errorf("the models are %+v, want none", m)
+	}
+}
+
+// muster #919: a start reads the models from a scratch session, and nothing of
+// that session stays or is shown.
+func TestProbe_ListsTheModels(t *testing.T) {
+	r, cfg := probeRig(t, time.Hour)
+	before := time.Now().Add(-time.Second)
+	d := open(t, cfg)
+	m := waitModels(t, d)
+	if !slices.Equal(m.IDs, standInModels) || m.ReadAt == nil || m.ReadAt.Before(before) || m.Default != nil || m.Efforts != nil {
+		t.Errorf("the models are %+v", m)
+	}
+	r.nothingLeft(d, "the probe")
+	if got := r.methods(); !slices.Equal(got[:min(2, len(got))], []string{"initialize", "session/new"}) ||
+		slices.Contains(got, "session/prompt") || slices.Contains(got, "session/set_config_option") {
+		t.Errorf("the agent was asked %v", got)
+	}
+	starts := r.starts()
+	if len(starts) != 1 {
+		t.Fatalf("the agent started %d times", len(starts))
+	}
+	// Its folder is its own, and the session is as one that asks a person.
+	if !strings.HasPrefix(starts[0].Cwd, r.state) || filepath.Base(starts[0].Cwd) != workName || starts[0].Config["permission"] != nil {
+		t.Errorf("started in %s with %v", starts[0].Cwd, starts[0].Config)
+	}
+	// The caller's own copy cannot change the list.
+	m.IDs[0] = "changed"
+	if got := d.Models().IDs; !slices.Equal(got, standInModels) {
+		t.Errorf("the list became %v", got)
+	}
+}
+
+// While the probe runs no session is listed, the list is answered at once and a
+// create goes on beside it.
+func TestProbe_NeverListed(t *testing.T) {
+	r, cfg := probeRig(t, time.Hour)
+	r.script(script{MuteAt: "session/new"})
+	d := open(t, cfg)
+	eventually(t, "the probe asks for a session", func() bool { return slices.Contains(r.methods(), "session/new") })
+	noModels(t, d)
+	if got := sessions(t, d); len(got) != 0 {
+		t.Errorf("the list has %+v", got)
+	}
+	// What a killed service would leave has no id, so the next start removes it.
+	entries, err := filepath.Glob(filepath.Join(d.records.Dir(), "*.json"))
+	must(t, err)
+	if len(entries) != 1 {
+		t.Fatalf("there are %d records", len(entries))
+	}
+	var rec record
+	raw, err := os.ReadFile(entries[0])
+	must(t, err)
+	must(t, json.Unmarshal(raw, &rec))
+	if rec.ID != "" || filepath.Base(rec.Cwd) != workName {
+		t.Errorf("the record is %+v", rec)
+	}
+	r.script(script{})
+	s := mustCreate(t, d, in(t.TempDir()))
+	if got := sessions(t, d); len(got) != 1 || got[0].ID != s.ID {
+		t.Errorf("the list has %+v", got)
+	}
+	mustClose(t, d, s)
+}
+
+func TestProbe_CutShort(t *testing.T) {
+	for _, at := range []string{"initialize", "session/new"} {
+		t.Run(at, func(t *testing.T) {
+			r, cfg := probeRig(t, time.Hour)
+			r.script(script{MuteAt: at, Stubborn: true})
+			d := open(t, cfg)
+			eventually(t, "the probe asks "+at, func() bool { return slices.Contains(r.methods(), at) })
+			must(t, d.Shutdown())
+			r.nothingLeft(d, "the shutdown")
+			noModels(t, d)
+		})
+	}
+}
+
+// A service that is killed during a probe leaves a keeper and its agent; the next
+// start ends them.
+func TestProbe_LeftByAKilledService(t *testing.T) {
+	r, cfg := probeRig(t, time.Hour)
+	r.script(script{MuteAt: "session/new", Stubborn: true})
+	open(t, cfg)
+	eventually(t, "the probe asks for a session", func() bool { return slices.Contains(r.methods(), "session/new") })
+
+	next := r.config() // no probe of its own
+	d := open(t, next)
+	eventually(t, "the record is gone", func() bool {
+		e, _ := os.ReadDir(d.records.Dir())
+		return len(e) == 0
+	})
+	r.nothingLeft(d, "the next start")
+}
+
+// With no guard or another version no agent is started at all.
+func TestProbe_RefusedStartsNoAgent(t *testing.T) {
+	for name, c := range map[string]struct {
+		change func(*rig, *Config)
+		says   string
+	}{
+		"no guard":        {func(_ *rig, c *Config) { c.Guard = guardfiles.Set{} }, "no guard is configured"},
+		"another version": {func(r *rig, _ *Config) { r.script(script{Version: "1.19.5"}) }, "version 1.19.5"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, cfg := probeRig(t, 5*time.Millisecond)
+			c.change(r, &cfg)
+			d := open(t, cfg)
+			r.waitLog(c.says)
+			time.Sleep(100 * time.Millisecond) // several tries
+			noModels(t, d)
+			if n := len(r.starts()); n != 0 {
+				t.Errorf("the agent was started %d times", n)
+			}
+			if n := strings.Count(r.logged(), "could not be read"); n != 1 {
+				t.Errorf("the same failure was logged %d times:\n%s", n, r.logged())
+			}
+			r.nothingLeft(d, "the refusals")
+		})
+	}
+}
+
+// The probe is under the guard's rule: without the proof there is no list.
+func TestProbe_GuardNotProved(t *testing.T) {
+	for name, c := range map[string]struct {
+		plugin string
+		sc     script
+		says   string
+	}{
+		"it does not load":  {plugin: brokenPlugin, says: "did not load"},
+		"it has no hook":    {plugin: watcherPlugin, says: "would check no tool call"},
+		"an old receipt":    {plugin: guardPlugin, sc: script{StaleReceipt: true}, says: "not the one of this start"},
+		"the agent refuses": {plugin: guardPlugin, sc: script{RefuseAt: "session/new"}, says: "refused while a session was opened"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, cfg := probeRig(t, time.Hour)
+			r.plugin(c.plugin)
+			r.script(c.sc)
+			d := open(t, cfg)
+			r.waitLog(c.says)
+			noModels(t, d)
+			r.nothingLeft(d, "the failed probe")
+			if strings.Contains(r.logged(), "/some/private/path") {
+				t.Errorf("the log repeats the agent:\n%s", r.logged())
+			}
+		})
+	}
+}
+
+// A runtime that is repaired while the service runs gets its list.
+func TestProbe_TriesAgain(t *testing.T) {
+	r, cfg := probeRig(t, 20*time.Millisecond)
+	r.plugin(brokenPlugin)
+	d := open(t, cfg)
+	r.waitLog("did not load")
+	r.plugin(guardPlugin)
+	waitModels(t, d)
+	r.nothingLeft(d, "the probe")
+}
+
+// The list is there right after a restart, marked as an earlier run's.
+func TestProbe_Stored(t *testing.T) {
+	r, cfg := probeRig(t, time.Hour)
+	d := open(t, cfg)
+	first := waitModels(t, d)
+	must(t, d.Shutdown())
+
+	r.script(script{RefuseAt: "session/new"})
+	d = open(t, cfg)
+	stored := func() {
+		t.Helper()
+		m := d.Models()
+		if !m.Stored || m.Source != fleet.ModelsFromRuntime || !slices.Equal(m.IDs, first.IDs) || !m.ReadAt.Equal(*first.ReadAt) {
+			t.Errorf("the models are %+v, were %+v", m, first)
+		}
+	}
+	stored()
+	r.waitLog("refused while a session was opened")
+	stored() // a probe that fails keeps it
+	must(t, d.Shutdown())
+
+	// Another binary's list is not this one's.
+	other := r.config()
+	link := filepath.Join(r.own, standInName)
+	self, err := os.Executable()
+	must(t, err)
+	must(t, os.Symlink(self, link))
+	other.Binary = link
+	d = open(t, other)
+	noModels(t, d)
+}
+
+// A session that offers no model empties an earlier list, also for the next run.
+func TestProbe_NoModelOption(t *testing.T) {
+	r, cfg := probeRig(t, time.Hour)
+	d := open(t, cfg)
+	waitModels(t, d)
+	must(t, d.Shutdown())
+
+	r.script(script{Offers: []any{}})
+	d = open(t, cfg)
+	eventually(t, "the list is emptied", func() bool { return d.Models().Source == fleet.ModelsNone })
+	noModels(t, d)
+	must(t, d.Shutdown())
+	d = open(t, r.config())
+	noModels(t, d)
+}
+
+// Groups are read, a model is listed once, and an id that holds a value of the
+// session's environment is left out.
+func TestProbe_GroupsAndMaskedIds(t *testing.T) {
+	r, cfg := probeRig(t, time.Hour)
+	value := func(id string) map[string]any { return map[string]any{"value": id, "name": id} }
+	r.script(script{Offers: []any{map[string]any{"id": "model", "category": "model", "type": "select", "options": []any{
+		map[string]any{"group": "a", "name": "A", "options": []any{value("a/one"), value("a/two")}},
+		value("a/two"), value("hidden-provider/x"),
+	}}}})
+	cfg.SessionEnv = []sessionenv.Entry{{Name: "PROVIDER_NAME", FromFile: write(t, "hidden-provider")}}
+	d := open(t, cfg)
+	if m := waitModels(t, d); !slices.Equal(m.IDs, []string{"a/one", "a/two"}) {
+		t.Errorf("the models are %v", m.IDs)
+	}
+	r.waitLog("1 model ids")
+}
+
+// A create that works has a list that could not be read read at once, and leaves
+// a fresh one alone.
+func TestProbe_AfterACreate(t *testing.T) {
+	r, cfg := probeRig(t, time.Hour)
+	r.script(script{RefuseAt: "session/new"})
+	d := open(t, cfg)
+	r.waitLog("refused while a session was opened")
+	r.script(script{})
+	s := mustCreate(t, d, in(t.TempDir()))
+	waitModels(t, d)
+	mustClose(t, d, s)
+	if n := len(r.starts()); n != 3 {
+		t.Fatalf("the agent started %d times, want the two probes and the create", n)
+	}
+	s = mustCreate(t, d, in(t.TempDir()))
+	time.Sleep(200 * time.Millisecond)
+	if n := len(r.starts()); n != 4 {
+		t.Errorf("the agent started %d times: a fresh list was read again", n)
+	}
+	mustClose(t, d, s)
+}
+
+// A create and a resume have an old list read again.
+func TestProbe_AnOldList(t *testing.T) {
+	_, cfg := probeRig(t, time.Hour)
+	cfg.limits.probeAge = time.Nanosecond
+	d := open(t, cfg)
+	first := waitModels(t, d)
+	newer := func(than fleet.RuntimeModels) fleet.RuntimeModels {
+		t.Helper()
+		eventually(t, "the models are read again", func() bool { return d.Models().ReadAt.After(*than.ReadAt) })
+		return d.Models()
+	}
+	s := mustCreate(t, d, in(t.TempDir()))
+	second := newer(first)
+	kill(t, d, s)
+	newer(second)
+	mustClose(t, d, s)
+}
+
+func TestProbe_ProductionReads(t *testing.T) {
+	if l := defaultLimits(); len(l.probe) == 0 || l.probeAge <= 0 || slices.Min(l.probe) < time.Second {
+		t.Errorf("the bounds are %v and %v", l.probe, l.probeAge)
+	}
+}

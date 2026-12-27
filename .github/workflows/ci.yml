@@ -389,7 +389,13 @@ jobs:
         # The guard's hook and the create wrapper are each run under it too (muster #917, #836).
         run: sudo apt-get install -y zsh
       - name: the codex driver starts, confines, writes to, starts again and closes a session under the mechanism
-        run: go test ./internal/drivers/codex -run 'TestSession|TestCreate|TestClose|TestRestart|TestRoutes|TestSend|TestRespond|TestInterrupt|TestView|TestResume|TestSeat|TestRevive|TestSwitch|TestRollout' -count=1 -v
+        run: go test ./internal/drivers/codex -run 'TestSession|TestCreate|TestClose|TestRestart|TestRoutes|TestSend|TestRespond|TestInterrupt|TestView|TestResume|TestSeat|TestRevive|TestSwitch|TestRollout|TestCompat|TestCandidate' -count=1 -v
+      # muster #907: what the driver relies on, on the pinned server itself. No account and no
+      # model is involved. The macOS half is in scripts/ci-macos-codex.sh.
+      - name: muster compat --codex passes on the pinned server
+        run: |
+          ./scripts/codex-package.sh "$RUNNER_TEMP/codex"
+          ./scripts/ci-codex-compat.sh "$RUNNER_TEMP/codex"
       - name: the multiplexer driver, on a real multiplexer
         run: |
           sudo apt-get install -y tmux

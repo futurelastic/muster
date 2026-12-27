@@ -211,13 +211,7 @@ func (d *Driver) restart(ctx context.Context, s *session, rec record, env map[st
 		if err == nil {
 			return
 		}
-		s.mu.Lock()
-		l := s.link
-		s.link = nil
-		s.mu.Unlock()
-		if l != nil {
-			l.close()
-		}
+		s.unlink()
 		if eerr := d.endAgent(s.key); eerr != nil {
 			d.logf("%s: what a failed start left could not be confirmed stopped: %s", d.runtime, logtext.Text(bareCause(eerr), logMax))
 		}
@@ -268,6 +262,7 @@ func (d *Driver) restart(ctx context.Context, s *session, rec record, env map[st
 	s.mu.Lock()
 	d.cameUp(s)
 	s.mu.Unlock()
+	d.probeSoon()
 	return nil
 }
 

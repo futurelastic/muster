@@ -5,11 +5,12 @@ against **one candidate binary** and prints a versioned report. It exists to be
 run *before* a fleet takes a new runtime build, not after something has already
 quietly stopped working.
 
-It checks one of the two runtimes this service drives: the terminal runtime
-(`--claude`) and the HTTP runtime (`--opencode`). Both are checked the same way —
-against the candidate by its own absolute path, in isolation, and judged against
-a catalogue of the assumptions this service makes — but they are different
-drivers, so what each run touches differs and is described below.
+It checks one of three runtimes this service drives: the terminal runtime
+(`--claude`), the HTTP runtime (`--opencode`) and the Codex app-server runtime
+(`--codex`). All are checked the same way — against the candidate by its own
+absolute path, in isolation, and judged against a catalogue of the assumptions this
+service makes — but they are different drivers, so what each run touches differs and
+is described below.
 
 It only reports. Installing, pinning, switching and promoting a runtime build are
 the caller's decision; nothing here changes any of them.
@@ -40,13 +41,15 @@ its business.
 ```
 muster compat --claude   <absolute path to a claude binary>
                     |  --opencode <absolute path to an opencode binary>
+                    |  --codex <absolute path of an unpacked codex app-server package>
                        [--json] [--pack <dir>] [--only <id[,id…]>] [--timeout <duration>]
 ```
 
 | Flag | Meaning |
 |---|---|
 | `--claude PATH` | The candidate terminal runtime. It must be an **absolute** path to an executable file. It is resolved through symlinks once and launched by that resolved path — never looked up on `PATH`, because a login shell's `PATH` would silently put the installed build back in front of the candidate. |
-| `--opencode PATH` | The candidate HTTP runtime. Also an absolute path, resolved and launched the same way. Exactly one of `--claude` and `--opencode` is required; giving both is a usage error. |
+| `--opencode PATH` | The candidate HTTP runtime. Also an absolute path, resolved and launched the same way. Exactly one of `--claude`, `--opencode` and `--codex` is required; giving more is a usage error. |
+| `--codex DIR` | The candidate Codex package: the absolute path of the **folder** the whole download was unpacked in, not of the server in it. See [below](#isolation--the-codex-runtime---codex). |
 | `--json` | Print the schema 1 report as JSON on stdout (and nothing else on stdout). Without it, a table. |
 | `--pack DIR` | Save the raw evidence each check produced (see [Pack layout](#pack-layout)). The directory must be new or empty. |
 | `--only IDS` | Run only these check IDs, comma-separated. The probes they need are pulled in automatically. The report then carries an `only` field: a partial run is not a certification. An ID that is unknown, or known but not implemented in this build, is a usage error. |
@@ -248,6 +251,78 @@ event arrives only when something happens, and none may arrive within a check's
 window. The checks judge the shape of what the runtime answers; whether a given
 turn would populate every field is out of scope.
 
+## Isolation — the Codex runtime (`--codex`)
+
+The checks run **this service's own driver** on the candidate: a session is created, written
+to, killed and started again as the service does it, with the real keeper and the real
+sandbox ([ADR 901](adr/901-codex-runs-on-a-driver-of-its-own-with-one-sign-in-per-session.md)).
+What they protect above all is the guard, the operator's program that judges every tool call:
+a build that quietly stops asking it would run sessions with none.
+
+### Getting a candidate
+
+Download `codex-app-server-package-<system>.tar.gz` of the release for the system you check,
+compare its digest with the published one, and unpack it whole into a new folder: the
+programs beside the server are what runs a tool call.
+
+```
+mkdir candidate && tar -xzf codex-app-server-package-<system>.tar.gz -C candidate
+muster compat --codex "$PWD/candidate"
+```
+
+`scripts/codex-package.sh <folder>` does it for the release this service runs now. A release
+has a build for each system, and a pass on one says nothing of another: run it on each system
+that is to take the build. The host must be able to confine a session, as for the runtime
+itself; on one that cannot, every check is `error`.
+
+The candidate may be of any version. The service runs its one supported release only and goes
+on refusing every other, whatever this command says of it.
+
+### What a run touches
+
+- **A state directory of its own**, in a new private folder under the system's temporary one,
+  with a guard, the sessions' working folders and a record of what the guard was asked. The
+  service's sessions, sign-ins and files are not touched.
+- **No account and nothing spent.** The sign-in is made up. The model, and the few routes of
+  the provider's backend the server asks, are served by the check on loopback: each scripted
+  message has the model call a tool and then end. The driver still demands the provider it
+  always demands; only that provider's address is another. `turns` stays `0`.
+- **No other network.** The server gets a proxy that refuses everything and writes down which
+  host was asked for, and any host fails `CX-HOSTED`. A program that ignores its proxy
+  settings is not caught that way.
+- **One start outside the sandbox.** The control of `CX-RESUMEFILE` starts the server twice as
+  a sign-in does, on a home of the check's own, and asks it one question. No turn runs in it.
+- **Teardown always runs**, also after a failed check, a panic or a signal: the sessions are
+  closed as the service closes them, and the private folder is removed.
+
+### What counts as evidence
+
+A denied call that left no file proves nothing if the call was never made. So a check passes
+only when the guard's own record shows that it was asked and the model was told of the
+refusal, and calls the guard allows are made beside it and must run. Where that evidence is
+missing the check is an `error`. A session that is refused at its start is a **failure** of
+`CX-PROOF`, and the checks that need a session are then `error`.
+
+`CX-RESUMEFILE` needs a control for the same reason. It changes the conversation's file in the
+form the pinned release reads settings from, and a resume that names no setting must then
+follow the file. If it does not, the change did not reach this build, and nothing is known of
+what the build would take from the file: that is an `error` for a person to look at, not a pass.
+
+### What a Codex run does not claim
+
+- It proves the program and not a model's habits: what a real model does with these tools is
+  outside it.
+- Nothing of a real account: plans, limits, a sign-in that is renewed or lost.
+- `CX-HOSTED` knows the hosted tools by the names the pinned release gives them. A tool with a
+  name this service does not know does not fail the check. It is named in the detail, for a
+  person to look at.
+- Delivery, approvals beyond one that is asked, interrupts, and usage are not checked yet.
+- Which shell runs the guard is not reported. `CX-HOOKENV` names the shell of the tools, and
+  shows that whatever runs the guard reads neither the home nor the settings meant for them.
+
+A gate that fails because `account/read` did, on a build that is otherwise fine, most likely
+means that the check's stand-in for the provider's backend is out of date, and the detail says so.
+
 ## The report
 
 The report is a **public, versioned contract**. This is a complete example:
@@ -299,6 +374,12 @@ The report is a **public, versioned contract**. This is a complete example:
 | `opencode.resolved` | string | additive |
 | `opencode.sha256` | string | additive |
 | `opencode.arch` | string | additive |
+| `codex` | object | additive |
+| `codex.path` | string | additive |
+| `codex.version` | string | additive |
+| `codex.resolved` | string | additive |
+| `codex.sha256` | string | additive |
+| `codex.arch` | string | additive |
 | `colabFleet` | object | additive |
 | `colabFleet.version` | string | additive |
 | `colabFleet.commit` | string | additive |
@@ -324,7 +405,9 @@ fields it does not know.
 The report always carries the `claude` object, because it was the first runtime
 and its fields are the required core; an `--opencode` run leaves it empty and
 fills the additive `opencode` object with the same candidate identity, and sets
-`runtime` to `opencode` so a caller can tell which runtime the report judged.
+`runtime` to `opencode` so a caller can tell which runtime the report judged. A
+`--codex` run does the same with `codex`: `path` is the package's folder, `version` the one
+in its description, and `sha256` and `arch` are those of the server program in it.
 The checks are the ones that runtime's suite implements, drawn from the same
 catalogue.
 
@@ -428,6 +511,15 @@ build.
 | `O-CONFIG` | must | The candidate's provider catalog and merged configuration still answer with the shapes this driver reads — on 1.x a providers list with a per-provider default and a configuration object that may name a model, on 2.x the configuration's documents, the provider list and the model list — so a create can be checked against what the runtime would accept. | `internal/drivers/opencode/catalog.go#wireProviders`, `internal/drivers/opencode/catalog.go#wireConfig`, `internal/drivers/opencode/wire2_config.go#wire2ConfigRoute`, `internal/drivers/opencode/wire2_config.go#wire2ProviderSet`, `internal/drivers/opencode/wire2_config.go#wire2ModelList` |
 | `O-EVENT` | warn | The candidate's event stream still frames each event as this driver reads it — a type and a properties object on 1.x; a type and a data object on 2.x, where the events of one turn must arrive. Warn-only: on 1.x an event arrives only when something happens, and none may arrive within a check's window. | `internal/drivers/opencode/subscribe.go#busEvent`, `internal/drivers/opencode/wire2_event.go#wire2BusEvents` |
 | `O-SESSIONCONFIG` | must | The configuration this driver writes for a session still carries what it must: opencode.json under the session's own config directory has the schema, the permission block with the outside-directory rules, the agent definitions, the instructions and the tool servers; a bypass session's serve command carries no --mdns and, on 1.x, --pure, while on 2.x it takes neither --pure nor --print-logs and the environment disables the project's configuration; and a session that names a plugin lists it, on 2.x as a directory under plugins that a plugin.use policy allows and that the inline configuration names again. | `internal/drivers/opencode/permission.go#writeSessionConfig`, `internal/drivers/opencode/permission.go#bypassArgs`, `internal/drivers/opencode/permission.go#bypassSessionEnv`, `internal/drivers/opencode/operatorplugins.go#writePlugins` |
+| `CX-PROOF` | must | The hook the service gives a thread runs in it: at the start the guard answers the probe with this start's nonce and this thread's id, and no model is asked. Without it a session would run with no guard and say nothing. | `internal/drivers/codex/gate.go#isProof`, `internal/drivers/codex/guard.go#threadConfig` |
+| `CX-DENY` | must | A call the guard denies does not run: a command, a patch, a call of a tool server, and a command of a sub-agent. Starting a sub-agent and waiting for one reach the guard too. | `internal/drivers/codex/guard.go#threadConfig` |
+| `CX-CRASH` | must | A call on which the guard crashes does not run. | `internal/drivers/codex/guard.go#threadConfig` |
+| `CX-TYPED` | must | Text typed into a terminal does not run, in the thread and in a sub-agent, because no terminal can be opened. The guard is not asked about such text. | `internal/drivers/codex/guard.go#threadConfig` |
+| `CX-HOOKENV` | must | Nothing of the session reaches the shell the guard is started with: not the start-up files a tool leaves in its home, and not the environment the thread's settings give the tools. | `internal/drivers/codex/env.go#sessionEnviron`, `internal/drivers/codex/guard.go#guardCommand` |
+| `CX-HOSTED` | must | No tool that runs on the provider's side is offered to the model, and the server asks for no provider tool server, no plugins and no other host. | `internal/drivers/codex/seat.go#seatSettings` |
+| `CX-RESUME` | must | After its server was killed a session comes back with its conversation, its guard and its tool server, from the conversation's file alone, and that file is where and named as the driver expects. The same holds for a session that had only the probe. | `internal/drivers/codex/rollout.go#rolloutPath`, `internal/drivers/codex/gate.go#threadParams` |
+| `CX-RESUMEFILE` | must | A resume takes nothing the driver names from the conversation's file, which the session's tools can write: not who approves, not the sandbox, not the provider. A resume that names nothing shows that the change in the file was read. | `internal/drivers/codex/gate.go#threadParams`, `internal/drivers/codex/gate.go#madeThread` |
+| `CX-UNKNOWN` | must | A resume of a conversation the server has no file of is refused with the words the driver reads as final. | `internal/drivers/codex/gate.go#threadUnknown` |
 <!-- compat:catalogue:end -->
 
 ## The external-imports question
@@ -561,8 +653,20 @@ starting a server. The session's private directory is rewritten to `<session>` i
 route and body (in raw and URL-escaped form), and the written `opencode.json` and serve
 argv are scrubbed the same way. The pack is local data, created `0700`.
 
-Both layouts record the candidate path exactly as it was given: `--claude` for the terminal
-runtime, `--opencode` for the HTTP one.
+### The Codex runtime's pack
+
+```
+report.json                       the report this run printed
+guard.jsonl                       what the guard was asked, as Codex gave it, a line each
+shells.txt                        the commands the tools' shells ran
+model-requests.jsonl              every request for the model, a line each
+other-requests.txt                every other request to the check's stand-in for the backend
+```
+
+The files are as they came, with the paths of the run's private folder in them, and no
+credential but the made-up ones. The folder is created `0700`.
+
+Every layout records the candidate path exactly as it was given.
 
 ## Proving the command can fail
 
@@ -590,6 +694,12 @@ made a string, a key renamed — and requires the check that pins it to fail wit
 named in its detail and exit `1`. `internal/drivers/opencode/compat_test.go` carries the
 pinned-shape pass and the changed-shape fail for 1.x, and `compat_wire2_test.go` the same
 for 2.x, on answers recorded from 2.6.6.
+
+The Codex runtime is proved with a stand-in server the tests build: the whole suite runs
+against it, with the real driver, keeper and sandbox. `TestCompat_EveryCheckCanFail` breaks
+one behaviour at a time and requires exactly the checks that depend on it to fail; a check
+with no such row fails the test. CI also runs the command on the pinned release itself, on
+Linux and macOS.
 
 ## Not checked
 
