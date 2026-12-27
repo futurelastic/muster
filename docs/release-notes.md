@@ -20,6 +20,11 @@ every entry sits under the release that actually carries it.
   that should switch, as on any runtime. To read a model's levels, the service's scratch session now chooses each
   model once after a start.
 
+- **A session on an added account no longer stops at the browser-tools question** (muster #887). The answer was
+  not among those kept in step between account folders, so every new session on an added account asked it again.
+  It is now added to a state file that lacks it, taking the machine's own answer, yes or no; a folder that has an
+  answer keeps it. **What to do:** nothing. A session already waiting at the question stays there until answered.
+
 - **The record and the turns of an `acp` session can be read** (muster #895, ADR 805 § 3). `GET …/record` and
   `GET …/turns` answered `501` on these runtimes; their rows now declare `readsTurns`, `readsRecord`, `recordFormat`
   and `reportsConversation`, a session carries `conversation`, and `session.record` says that a record grew. It reads

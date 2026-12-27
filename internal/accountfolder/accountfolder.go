@@ -50,6 +50,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"unicode"
@@ -995,6 +996,13 @@ func answerKey(key string) bool {
 // question back.
 var fillKeys = []string{"theme", "lastOnboardingVersion", "remoteControlAtStartup"}
 
+// browserToolsKey holds the yes or no to whether sessions use the person's
+// browser, asked at start. "No" is stored as false and is often the only thing
+// stored, so the value is carried as it is (muster #887). The default file's
+// answer is the one carried; where it holds none, the account folders' answer is
+// carried only while they agree.
+const browserToolsKey = "claudeInChromeDefaultEnabled"
+
 // apiKeysKey records, for each API key met in the environment, whether the
 // person said to use it: two lists of key endings.
 const (
@@ -1058,7 +1066,16 @@ func collect(docs []*stateDoc, defaultPath string) *answerSet {
 	// The projects in which some file approved the external imports, and those
 	// in which some file declined them.
 	approvedImports, declinedImports := map[string]bool{}, map[string]bool{}
+	// The default file's answer about the browser tools, and every one given.
+	var defaultBrowser json.RawMessage
+	browser := map[bool]bool{}
 	for _, d := range docs {
+		if yes, ok := boolean(d.top[browserToolsKey]); ok {
+			browser[yes] = true
+			if d.path == defaultPath {
+				defaultBrowser = d.top[browserToolsKey]
+			}
+		}
 		for key, val := range d.top {
 			if answerKey(key) && isTrue(val) {
 				a.flags[key] = true
@@ -1112,6 +1129,14 @@ func collect(docs []*stateDoc, defaultPath string) *answerSet {
 			if found {
 				a.projects[dir] = p
 			}
+		}
+	}
+	switch {
+	case defaultBrowser != nil:
+		a.fill[browserToolsKey] = defaultBrowser
+	case len(browser) == 1:
+		for yes := range browser {
+			a.fill[browserToolsKey] = json.RawMessage(strconv.FormatBool(yes))
 		}
 	}
 	a.dropConflicts(approvedImports, declinedImports)
@@ -1245,8 +1270,17 @@ func orEmpty(raw json.RawMessage) []byte {
 }
 
 func isTrue(raw json.RawMessage) bool {
-	var b bool
-	return len(raw) > 0 && json.Unmarshal(raw, &b) == nil && b
+	b, _ := boolean(raw)
+	return b
+}
+
+// boolean reads a true or a false; ok is false for anything else, null included.
+func boolean(raw json.RawMessage) (value, ok bool) {
+	var b *bool
+	if len(raw) == 0 || json.Unmarshal(raw, &b) != nil || b == nil {
+		return false, false
+	}
+	return *b, true
 }
 
 func names(raw json.RawMessage) []string {

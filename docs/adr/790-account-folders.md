@@ -21,7 +21,10 @@ a session starts on it.
   overwritten, because the runtime writes it.
 - **Answers are carried afterwards, adding only,** in both directions, at each create and on an
   interval. Only values a person gives once are carried; identity, caches and counters stay put. Two
-  folders that answered one question differently pass on neither answer.
+  folders that answered one question differently pass on neither answer. The browser-tools question
+  is the exception (muster #887): the default folder's answer is carried to the folders that have
+  none, whatever another folder answered, because the person answered it on the machine's own
+  sign-in. Where the default folder has none, the folders must agree.
 - **Tool servers come from the default state file only.**
 - **A confined session is kept out.** What a folder holds decides what the next session on it may do,
   and through the answers what every account may. So a sandbox may read its own folder and the shared
