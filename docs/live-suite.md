@@ -429,6 +429,10 @@ MUSTER_E2E_LIVE=1 go test -tags live -count=1 -v -timeout 20m ./e2e/live/
 `disruptive` also needs its opt-in and `-timeout 60m`; see
 [Opting in](#opting-in).
 
+Where a machine serves the Codex runtime, give `full` more, for example
+`-timeout 150m`: its own cells run one at a time and several wait for minutes.
+No run has measured this yet.
+
 Both flags are load-bearing:
 
 - **`-count=1`** disables the test cache. A cached `ok` would claim a live run
