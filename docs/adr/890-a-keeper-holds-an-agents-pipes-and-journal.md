@@ -148,7 +148,7 @@ protocol, and the driver resumes the session. `first` is the oldest sequence kep
 | `live {last}` | everything kept has been sent; what follows is new |
 | `result {id, error}` | a `send` is **refused**: nothing is recorded and nothing ever will be. `bad-line` (the line or its form holds a LF), `too-large` (either is over the line limit), `busy`, `journal`, `mask`, `closed` (the agent has ended or is being stopped), `unknown` |
 | `trimmed {through, error}` | the trim is done, or `journal` |
-| `status {blocked}` | the journal cannot be written, or can again. A connection that attaches while it cannot is told so right after `attached` |
+| `status {blocked}` | the journal cannot be written, or can again. A connection that attaches while it cannot is told so right after `attached`. Its place among the records is not promised: a line recorded once the disk is back can come before `blocked: false` (muster #962) |
 | `stderr {n}` | the masked tail of standard error, at most 4 KiB, right after the `exit` record; never on disk |
 | `bye {reason}` | `replaced`, `bad-cursor`, `bad-message`, `stopping`. After `stopping` everything in the journal has been sent, unless the service did not read it within 2 s |
 
@@ -397,11 +397,15 @@ protocol change.
 ## 8. What the drivers get
 
 `Start`, `Attach` (`Send`, `Next`, `Trim`, `Stop`), `Stop(dir)`, `Inspect(dir)`
-(alive, ended with its exit, or gone; an error when it cannot be told) and
+(alive, ended with its exit, or gone; an error when it cannot be told; alive only while the process runs **and** holds
+the lock, because a killed keeper's lock is free a moment before its process is gone, muster #961) and
 `OpenJournal(dir)`, which reads without a keeper, applies the floor the same way and
 returns what a `drop` would say with the records it kept. `ReadJournal(dir, from, to, each)` (muster #931) reads the
 records between two numbers one at a time, also while the keeper writes, and returns the number up to which records are
 gone; a record that is not finished is left out. `internal/keeper` imports no driver.
+A `Send` has a limit on its write (5 s, or what the driver names): a line longer than the socket's buffer is written
+only as fast as the keeper reads it. A `Send` that fails ends the connection, because part of the line may be on it,
+and a keeper takes no line it has only part of (muster #942).
 Linux and macOS; on Windows it compiles and `Start` answers unsupported.
 
 ## Decisions the plan review asked to settle in this record

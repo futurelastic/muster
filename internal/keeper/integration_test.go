@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -730,6 +731,42 @@ func TestStopDoesNotSignalAStranger(t *testing.T) {
 	}
 }
 
+// TestInspectAKeeperThatHasLetItsLockGo: the kernel frees a killed keeper's lock a
+// moment before the process is gone, and a keeper in that moment is no keeper.
+// Here the moment is made to last: run.json names a process that runs, this one,
+// and the lock is held and then let go (muster #961).
+func TestInspectAKeeperThatHasLetItsLockGo(t *testing.T) {
+	if !supported {
+		t.Skip("no keeper runs on this platform")
+	}
+	boot, err := bootID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	started, err := processStart(os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	if err := writeRun(dir, Run{Boot: boot, Run: "r", Keeper: KeeperInfo{Pid: os.Getpid(), Started: started}}); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := filelock.Acquire(filepath.Join(dir, LockName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = lock.Release() })
+	if s, _, err := Inspect(dir); err != nil || s != Alive {
+		t.Fatalf("Inspect of a keeper that holds its lock = %v, %v, want alive", s, err)
+	}
+	if err := lock.Release(); err != nil {
+		t.Fatal(err)
+	}
+	if s, _, err := Inspect(dir); err != nil || s != Gone {
+		t.Fatalf("Inspect of a keeper that has let its lock go = %v, %v, want gone", s, err)
+	}
+}
+
 // ---- Oracle 9: the disk, and an agent that does not read.
 
 // TestIntegrationJournalCannotBeWritten takes the right to create files away from
@@ -779,21 +816,23 @@ func TestIntegrationJournalCannotBeWritten(t *testing.T) {
 	}
 	until(t, cl, "blocked", isStatus(true))
 	cl2 := attach(t, dir, cl.Attached.Last+1)
-	time.Sleep(300 * time.Millisecond)
+	// While the journal takes nothing, neither held line is sent: what was recorded
+	// before is, with the news that it is blocked, and the connection then stays quiet.
+	told, live := false, false
+	all = until(t, cl2, "what a service is told while blocked", func(g got) bool {
+		if g.K == kOut && string(g.body) != "before" {
+			t.Fatalf("a line was forwarded while it could not be recorded: %v", g)
+		}
+		told = told || isStatus(true)(g)
+		live = live || g.K == kLive
+		return told && live
+	})
+	silent(t, cl2, 300*time.Millisecond)
 	block(false)
-	all = until(t, cl2, "the second held line", outLine("held two"))
-	blocked := false
-	for _, g := range all {
-		if isStatus(true)(g) {
-			blocked = true
-		}
-		if isStatus(false)(g) {
-			blocked = false
-		}
-		if g.K == kOut && strings.HasPrefix(string(g.body), "held") && blocked {
-			t.Fatalf("a line was forwarded while it could not be recorded: %v", all)
-		}
-	}
+	// Which comes first now, the news that the journal can be written or the first
+	// line recorded in it, is not promised (ADR 890 § 3, muster #962).
+	all = append(all, until(t, cl2, "the second held line", outLine("held two"))...)
+	forwarded := slices.DeleteFunc(slices.Clone(all), func(g got) bool { return g.K != kOut })
 	send(t, cl2, "after", "after")
 	all = append(all, until(t, cl2, "the echo", outLine("after"))...)
 	if want := "before\nheld one\nheld two\nafter\n"; string(bodies(all, kOut)) != want {
@@ -812,11 +851,32 @@ func TestIntegrationJournalCannotBeWritten(t *testing.T) {
 			t.Fatalf("record %d has number %d", i+1, r.Seq)
 		}
 	}
+	// And every line the second connection was sent is the record of its number.
+	for _, g := range forwarded {
+		i := int(g.S) - 1
+		if i < 0 || i >= len(kept.Records) || kept.Records[i].Kind != kOut || !bytes.Equal(kept.Records[i].Body, g.body) {
+			t.Fatalf("a line was forwarded that is not recorded: %v", g)
+		}
+	}
 
 	// And stop works on a disk that takes nothing.
 	block(true)
 	if err := Stop(dir); err != nil {
 		t.Fatalf("Stop with the journal blocked: %v", err)
+	}
+}
+
+// silent fails the test when the keeper sends anything within d.
+func silent(t *testing.T, cl *Client, d time.Duration) {
+	t.Helper()
+	_ = cl.c.SetReadDeadline(time.Now().Add(d))
+	defer func() { _ = cl.c.SetReadDeadline(time.Time{}) }()
+	f, body, err := cl.Next()
+	if err == nil {
+		t.Fatalf("sent while nothing was to be: %v", got{f, body})
+	}
+	if !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("waiting for nothing: %v", err)
 	}
 }
 
