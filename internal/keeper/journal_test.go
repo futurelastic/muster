@@ -625,6 +625,19 @@ func TestReadJournal(t *testing.T) {
 	want(t, "after a trim", seqs, upTo(11, 15))
 	want(t, "through", through, uint64(10))
 
+	// The floor moves before the files do, so a read can meet records that are gone.
+	fl := j.floorNow()
+	fl.Trimmed, fl.Through = 13, 13
+	j.mu.Lock()
+	err := j.setFloorLocked(fl)
+	j.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	seqs, through = numbers(t, dir, 1, 15, nil)
+	want(t, "between the floor and the files", seqs, upTo(14, 15))
+	want(t, "through", through, uint64(13))
+
 	stop := errors.New("stop")
 	if _, err := ReadJournal(dir, 1, 40, func(Record) error { return stop }); !errors.Is(err, stop) {
 		t.Errorf("an error of the caller's is answered %v", err)
