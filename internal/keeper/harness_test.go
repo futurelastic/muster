@@ -106,7 +106,7 @@ func agentMain() int {
 	case "stubborn":
 		signal.Ignore(syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
 		if p := os.Getenv("PIDFILE"); p != "" {
-			_ = os.WriteFile(p, []byte(strconv.Itoa(os.Getpid())), 0o600)
+			writePid(p)
 		}
 		stay()
 		return 0
@@ -136,7 +136,7 @@ func agentMain() int {
 		}
 		if mode == "detached" {
 			waitFor(func() bool { b, _ := os.ReadFile(first + ".child"); return len(b) > 0 })
-			_ = os.WriteFile(first, []byte(strconv.Itoa(os.Getpid())), 0o600)
+			writePid(first)
 			stay()
 		}
 		waitFor(func() bool { return exists(os.Getenv("GATE")) })
@@ -194,6 +194,15 @@ func agentMain() int {
 			continue
 		}
 		say(line)
+	}
+}
+
+// writePid puts this process's pid at path whole: it is written beside the path and
+// renamed, so a test that sees the file never reads it empty (#975).
+func writePid(path string) {
+	tmp := path + ".tmp"
+	if os.WriteFile(tmp, []byte(strconv.Itoa(os.Getpid())), 0o600) == nil {
+		_ = os.Rename(tmp, path)
 	}
 }
 
