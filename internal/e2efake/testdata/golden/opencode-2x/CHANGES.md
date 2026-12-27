@@ -5,8 +5,8 @@ new reason, or `TestGoldenReasons` fails. Each of these was first recorded equal
 for byte, to its `opencode-1x` golden: both lines read the same through the service.
 
 echo_once.json abc5b0234128f0bef6ad79bd19c707c0527a757a28f97c9c96765fa813361455 first recording: one user entry and one assistant entry; each delivered user entry names its sender, here `unknown` because the caller has no configured kind (#738)
-echo_none.json db7d687253f9001a35c57c6aaf3ca3f5a05dc41c58e964e40e04cdbe0e45494a first recording: the engine never wrote the sent message, so the record has no user entry (expected failure)
-echo_late.json 65db9f1b1f204be043d5c835841e415510cbfdeda19ab3127050d2374e6fe534 first recording: the engine wrote the sent message after its answer, and the record keeps that order (expected failure); each delivered user entry names its sender, here `unknown` because the caller has no configured kind (#738)
+echo_none.json db7d687253f9001a35c57c6aaf3ca3f5a05dc41c58e964e40e04cdbe0e45494a muster #811: the record mirrors the engine, which never wrote the sent message, so there is no user entry
+echo_late.json 65db9f1b1f204be043d5c835841e415510cbfdeda19ab3127050d2374e6fe534 muster #811: the record mirrors the engine, which wrote the sent message after its answer; each delivered user entry names its sender, here `unknown` because the caller has no configured kind (#738)
 echo_twice.json abc5b0234128f0bef6ad79bd19c707c0527a757a28f97c9c96765fa813361455 first recording: the engine listed one message id twice and the record holds it once (#800); each delivered user entry names its sender, here `unknown` because the caller has no configured kind (#738)
 send_idle.json abc5b0234128f0bef6ad79bd19c707c0527a757a28f97c9c96765fa813361455 first recording: a send to an idle session; each delivered user entry names its sender, here `unknown` because the caller has no configured kind (#738)
 second_send.json 911ac8f1571d4fdde3b4a76ff8b41ac21078826fce75ee079a13ce0e99ae3ba1 first recording: two exchanges in order; each delivered user entry names its sender, here `unknown` because the caller has no configured kind (#738)
