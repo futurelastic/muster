@@ -749,8 +749,9 @@ The terminal runtime, with its record root configured, declares all four yes
 `["tool-permission"]` with `unclassified: false` (its own structured question is
 never offered as a prompt), `permissionModeChange: {"live": false}`, and `revives` yes when it has a state directory. An `acp` runtime
 declares `readsTurns`, `readsRecord` and `reportsConversation` no, `respond` none,
-`permissionModeChange: {"live": false}` and `revives` yes. Both runtimes that
-read a record declare `recordFormat: 1`; the test runtime declares `readsRecord: false` and no
+`permissionModeChange: {"live": false}` and `revives` yes. `codex` declares `readsTurns`,
+`readsRecord` and `reportsConversation` yes (muster #931). Every runtime that
+reads a record declares `recordFormat: 1`; the test runtime declares `readsRecord: false` and no
 format.
 
 These are per **runtime**, not per session: nothing differs between the sessions of one runtime
@@ -1343,9 +1344,10 @@ which is not the same as an agent that has said nothing (`200`, `turns: []`).
 A turn over 64 KiB is cut and marked `"truncated": true`.
 
 **Which runtimes answer, and what a turn is on each (muster #369).** The terminal
-runtime and `opencode` do; any other is `501`. A turn is one assistant entry of
+runtime, `opencode` and `codex` do; any other is `501`. A turn is one assistant entry of
 the runtime's own record: a line holding the agent's text on the terminal runtime,
-one assistant *message* on `opencode`. On `opencode` a prompt that uses a tool is
+one assistant *message* on `opencode`, one finished agent message on `codex` (muster #931;
+its plan is in the record and is no turn). On `opencode` a prompt that uses a tool is
 answered by two messages (one per model round), so it yields two turns — the same
 two the terminal runtime returns — and the last one is the final report. A message
 the runtime is still writing is not in the page: it appears, whole, on a later
@@ -1529,6 +1531,16 @@ classify. A delegated sub-task is a session of its own in this runtime; its entr
 are read from that session and arrive **nested under the `task` call that started it**,
 each with `parent` set to that call's id (muster #531, see **Sub-tasks** below).
 
+**`codex`** (muster #931; ADR 901 § 7) answers the route, declares `readsRecord: true`, and reads the session's own
+journal: `text` in both directions, where a plan is an assistant's `text` too; `reasoning`, its summary only; `tool` for a
+command (`Bash`), a file change (`apply_patch`), a call of a tool server (`mcp__<server>__<tool>`) and what was asked
+of a sub-agent; and `summary` for a compaction, with a fixed sentence and not the summary itself. **A call the guard refused** is a `tool` entry
+with `status: "error"`, the guard's reason as the `result` and the name `unknown`: Codex does not say which
+tool it was. A call that never ended reads `error` once its turn is over, a command once its server has ended. Left out:
+images, raw reasoning, everything a sub-agent did itself, and any item that is not named here. An entry comes
+when it is whole, not while it is written. The journal keeps its newest 128 MiB: older entries are gone, and a cursor
+that lies before what was dropped is `409`. The media route is `501`.
+
 It is read **while a message is still being written**: the settled parts of the message
 in flight are returned as they settle, and nothing past an unsettled part (a text still
 streaming, a call whose input is still arriving). A running call goes out once with
@@ -1623,7 +1635,7 @@ cursor}` and **nothing else**: no entry, no text, no count.
   you are up to date.
 - **Bursts are coalesced.** At most one event per session per window. The window is
   the runtime's own (one pass of the terminal runtime's stream; about 250 ms for
-  `opencode`), so two events for one session are never closer than that, and you
+  `opencode` and `codex`), so two events for one session are never closer than that, and you
   must not rely on a number.
 - **It is a hint.** The record can grow by something the reader leaves out, or by
   something not yet settled (`opencode` holds an unsettled part), and the pull is then

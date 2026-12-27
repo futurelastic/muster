@@ -227,7 +227,9 @@ type compatEvidence struct {
 	g, gc  compatConfigSeen
 	drafts map[string]*compatDraft
 	sends  map[string]*compatSend
-	// bang is the session used to enter shell mode; it is never reused.
+	// bang is the session used to enter shell mode; it is never reused. It is
+	// also the one booted naming no permission mode, so F-MODE reports what such
+	// a session comes up in, from a look taken before anything is typed (#867).
 	bang compatBoot
 	// dirty is set when a draft could not be cleared. Every later draft would be
 	// made into a composer that is not empty, so none is attempted: evidence from
@@ -309,14 +311,19 @@ var (
 	compatModeWait = 10 * time.Second
 )
 
-// addBoot registers the probes that launch the five kinds of session.
+// addBoot registers the probes that launch the six kinds of session.
 func (h *compatHarness) addBoot(s *compat.Suite) {
 	up := []string{"world.up"}
 	s.Probes = append(s.Probes,
-		// A: trusted directory, default permission mode.
+		// A: trusted directory, the permission mode `default` — named, because a
+		// create that names none starts in the runtime's own default, which is not
+		// always that mode (#867). boot.bang below observes what it is.
 		compat.Probe{ID: "boot.a", Stage: 2, Needs: up, Budget: 90 * time.Second, Run: func(ctx context.Context) error {
 			// Session A carries a system-prompt file, so B7a can check it is honoured.
-			withContext := func(sp *fleet.SessionSpec) { sp.ContextRef = fleet.AbsolutePath(h.world.ctxFile) }
+			withContext := func(sp *fleet.SessionSpec) {
+				sp.ContextRef = fleet.AbsolutePath(h.world.ctxFile)
+				sp.PermissionMode = string(fleet.PermissionModeDefault)
+			}
 			if err := h.boot(ctx, &h.ev.a, "a", "a", withContext, compatReady, compatBootWait); err != nil {
 				return err
 			}
@@ -364,6 +371,15 @@ func (h *compatHarness) addBoot(s *compat.Suite) {
 			h.world.extraArgs[h.world.label+"-c"] = []string{"--dangerously-skip-permissions", "--settings", `{"skipDangerousModePermissionPrompt":false}`}
 			return h.boot(ctx, &h.ev.c, "c", "b", nil,
 				func(s compatShot) bool { p, _ := s.prompt(); return p != nil }, compatDialogWait)
+		}},
+		// The session that names no permission mode. F-MODE reads what it came up
+		// in here; draft.bang types into it afterwards.
+		compat.Probe{ID: "boot.bang", Stage: 2, Needs: up, Budget: 60 * time.Second, Run: func(ctx context.Context) error {
+			if err := h.boot(ctx, &h.ev.bang, "bang", "a", nil, compatReady, compatBootWait); err != nil {
+				return err
+			}
+			h.awaitMode(ctx, &h.ev.bang)
+			return nil
 		}},
 	)
 }
@@ -447,11 +463,8 @@ func (h *compatHarness) addDrafts(s *compat.Suite) {
 		// is waiting on unsent input — but the mode is the one thing a draft
 		// cannot be cleared out of by the ordinary draft probes, so it gets a
 		// session of its own and is never reused.
-		compat.Probe{ID: "draft.bang", Stage: 3, Needs: []string{"world.up"}, Budget: 60 * time.Second, Run: func(ctx context.Context) error {
+		compat.Probe{ID: "draft.bang", Stage: 3, Needs: []string{"boot.bang"}, Budget: 60 * time.Second, Run: func(ctx context.Context) error {
 			w := h.world
-			if err := h.boot(ctx, &h.ev.bang, "bang", "a", nil, compatReady, compatBootWait); err != nil {
-				return err
-			}
 			if !h.ev.bang.ready {
 				return nil // recorded: the check says the session never came up
 			}

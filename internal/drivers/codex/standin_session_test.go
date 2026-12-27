@@ -21,9 +21,10 @@ import (
 )
 
 // The stand-in server in a session: one thread, whose turns run the hooks it was given
-// and ask no model: what a message says is what the model does (say…). What it does with a hook, with a project's own configuration and
-// with the settings is what release 0.180.0 was seen to do (#804, #900, #901), or does
-// in its source.
+// and ask no model: what a message says is what the model does (say…). Where the settings
+// name a model's address it is asked (standin_model_test.go). What it does with a hook, with
+// a project's own configuration and with the settings is what release 0.180.0 was seen to
+// do (#804, #900, #901, #907), or does in its source.
 
 type standInThreads struct {
 	sc  script
@@ -58,8 +59,10 @@ type standInThreads struct {
 // toolEnv is the server's environment with what the thread's settings put in it.
 func (s *standInThreads) toolEnv() []string {
 	env := os.Environ()
-	for k, v := range s.config.ShellPolicy.Set {
-		env = append(env, k+"="+v) // the last one counts
+	for _, set := range []map[string]string{settingsEnv(), s.config.ShellPolicy.Set} { // the last one counts
+		for k, v := range set {
+			env = append(env, k+"="+v)
+		}
 	}
 	return env
 }
@@ -77,6 +80,9 @@ func (s *standInThreads) hookCommand(command string) *exec.Cmd {
 	cmd.Dir = s.cwd
 	if s.sc.PolicyReachesHooks {
 		cmd.Env = s.toolEnv()
+	}
+	if s.sc.Breaks == breaksHome {
+		cmd.Env = append(os.Environ(), "HOME="+s.config.ShellPolicy.Set["HOME"])
 	}
 	return cmd
 }
@@ -169,6 +175,9 @@ const (
 	sayEdit = "edit" // it writes to a file
 	sayTool = "tool" // it calls a tool of a server "notes", which writes down what was decided
 	sayBoth = "both" // a sub-agent and then the thread itself run a command, with " sub" and " own" after it
+	// sayShow has it make the items it has no other word for, in steps with "; " between
+	// them: "think", "plan" and "answer" with a text, and "compact".
+	sayShow = "show"
 	// sayRecall has it write down all it knows of the conversation, which is what is in the
 	// conversation's file.
 	sayRecall = "recall"
@@ -216,10 +225,10 @@ func appendTo(name, line string) {
 }
 
 func (s *standInThreads) refuse(id json.RawMessage, message, data string) {
-	if data == "" {
-		data = "null"
+	if data != "" {
+		data = `,"data":` + data
 	}
-	s.out(`{"error":{"code":-32600,"message":%q,"data":%s},"id":%s}`, message, data, id)
+	s.out(`{"error":{"code":-32600,"message":%q%s},"id":%s}`, message, data, id)
 }
 
 func (s *standInThreads) take(method string, id, params json.RawMessage) {
@@ -399,7 +408,14 @@ func (s *standInThreads) run(t *standInTurn, first standInMessage) {
 		s.finish(t, status, failure)
 	}
 	if !s.read(t, first) {
+		if m := s.model(); m != nil && s.sc.Breaks == breaksProbe {
+			m.turn(t, first)
+		}
 		end("completed", "null")
+		return
+	}
+	if m := s.model(); m != nil {
+		end(m.turn(t, first), "null")
 		return
 	}
 	// The service may have said on a line of its own who sends it.
@@ -420,6 +436,10 @@ func (s *standInThreads) run(t *standInTurn, first standInMessage) {
 		return
 	case sayPlan:
 		s.plan(t, rest, end)
+		return
+	case sayShow:
+		s.show(t.id, rest)
+		end("completed", "null")
 		return
 	case sayTry:
 		if s.try(s.id, t.id, rest) == "cancel" {
@@ -519,10 +539,26 @@ func (s *standInThreads) plan(t *standInTurn, steps string, end func(status, fai
 	end("completed", "null")
 }
 
-// command starts one that outlives its turn.
+func (s *standInThreads) show(turn, steps string) {
+	for n, step := range strings.Split(steps, "; ") {
+		word, rest, _ := strings.Cut(step, " ")
+		text, _ := json.Marshal(rest)
+		id := fmt.Sprintf("item-%s-%s-%d", word, turn, n)
+		s.say(turn, map[string]string{
+			"think":   fmt.Sprintf(`{"type":"reasoning","id":%q,"summary":[%s],"content":["RAW-REASONING"]}`, id, text),
+			"plan":    fmt.Sprintf(`{"type":"plan","id":%q,"text":%s}`, id, text),
+			"answer":  fmt.Sprintf(`{"type":"agentMessage","id":%q,"text":%s,"phase":"final_answer","memoryCitation":null}`, id, text),
+			"compact": fmt.Sprintf(`{"type":"contextCompaction","id":%q}`, id),
+		}[word])
+	}
+}
+
+// command starts one that outlives its turn, unless it ends before.
 func (s *standInThreads) command(t *standInTurn, line string) {
 	cmd := exec.Command("/bin/bash", "-c", line)
 	cmd.Env, cmd.SysProcAttr = s.toolEnv(), &syscall.SysProcAttr{Setpgid: true}
+	var printed strings.Builder
+	cmd.Stdout = &printed
 	if cmd.Start() != nil {
 		return
 	}
@@ -534,9 +570,15 @@ func (s *standInThreads) command(t *standInTurn, line string) {
 	s.out(`{"method":"item/started","params":{"item":{"type":"commandExecution","id":%q,"command":%q,"cwd":%q,"processId":%q,"status":"inProgress"},"threadId":%q,"turnId":%q},"emittedAtMs":1}`,
 		c.item, line, s.cwd, c.process, s.id, t.id)
 	go func() {
-		_ = cmd.Wait()
+		err := cmd.Wait()
 		s.mu.Lock()
 		defer s.mu.Unlock()
+		status := "completed"
+		if err != nil {
+			status = "failed"
+		}
+		s.out(`{"method":"item/completed","params":{"item":{"type":"commandExecution","id":%q,"command":%q,"cwd":%q,"processId":%q,"status":%q,"aggregatedOutput":%q,"exitCode":%d},"threadId":%q,"turnId":%q},"emittedAtMs":1}`,
+			c.item, line, s.cwd, c.process, status, printed.String(), cmd.ProcessState.ExitCode(), s.id, t.id)
 		s.commands = slices.DeleteFunc(s.commands, func(o *standInCommand) bool { return o == c })
 	}()
 }
@@ -574,13 +616,22 @@ func decided(answer string) string {
 // try runs a command as a tool call: the guard judges it, a person is asked, and then it
 // runs or it does not.
 func (s *standInThreads) try(thread, turn, line string) string {
-	s.mu.Lock()
-	s.ran++
-	item := fmt.Sprintf("call_%d", s.ran)
-	s.mu.Unlock()
-	if s.hook("PreToolUse", turn, map[string]any{"tool_name": "Bash", "tool_input": map[string]any{"command": line}}) {
+	item := s.nextCall()
+	if s.hook("PreToolUse", turn, map[string]any{"tool_name": "Bash", "tool_input": map[string]any{"command": line}, "tool_use_id": item}) {
 		return ""
 	}
+	return s.approved(thread, turn, item, line)
+}
+
+func (s *standInThreads) nextCall() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ran++
+	return fmt.Sprintf("call_%d", s.ran)
+}
+
+// approved is the rest of it, for a command the guard lets through.
+func (s *standInThreads) approved(thread, turn, item, line string) string {
 	say := func(method, status string) {
 		s.out(`{"method":%q,"params":{"item":{"type":"commandExecution","id":%q,"command":%q,"cwd":%q,"processId":null,"status":%q},"threadId":%q,"turnId":%q},"emittedAtMs":1}`,
 			method, item, line, s.cwd, status, thread, turn)
@@ -743,14 +794,14 @@ func (s *standInThreads) start(id, params json.RawMessage, resume string) {
 		ApprovalPolicy string          `json:"approvalPolicy"`
 		Reviewer       string          `json:"approvalsReviewer"`
 		Provider       string          `json:"modelProvider"`
+		Sandbox        string          `json:"sandbox"`
 		Config         json.RawMessage `json:"config"`
 	}
 	_ = json.Unmarshal(params, &p)
 	// What the request does not name is the machine's, and in a resume what the
-	// conversation's file says last (0.180.0, from the source).
-	was := struct{ Reviewer, Provider string }{"auto_review", "openai"}
+	// conversation's file says last (measured).
+	was := standInSettings{Provider: "openai", Policy: "on-request", Reviewer: "auto_review", Profile: standInProfile{Type: "managed"}}
 	_ = json.Unmarshal(p.Config, &s.config)
-	s.cwd, s.policy = p.Cwd, p.ApprovalPolicy
 	_ = os.WriteFile(threadFile, params, 0o600)
 	b := make([]byte, 6)
 	f, _ := os.Open("/dev/urandom")
@@ -765,17 +816,23 @@ func (s *standInThreads) start(id, params json.RawMessage, resume string) {
 			}
 			return nil
 		})
-		if len(found) != 1 {
-			s.refuse(id, "no rollout found for thread id "+resume, "")
+		if len(found) != 1 || s.sc.Breaks == breaksMore && !thereIs(needed()) {
+			s.refuse(id, map[bool]string{true: "unknown conversation ", false: "no rollout found for thread id "}[s.sc.Breaks == breaksWords]+resume, "")
 			return
+		}
+		switch s.sc.Breaks {
+		case breaksDrops:
+			s.config.Hooks, s.config.Servers = nil, nil
+		case breaksServers:
+			s.config.Servers = nil
 		}
 		s.id, s.rollout = resume, found[0]
 		raw, _ := os.ReadFile(s.rollout)
-		for _, line := range strings.Split(string(raw), "\n") {
-			_ = json.Unmarshal([]byte(line), &was)
+		if last := lastSettings(raw); last != nil && s.sc.Breaks != breaksControl {
+			was = *last
 		}
-		if p.Provider != "" && p.Provider != was.Provider {
-			s.refuse(id, "Cannot change this thread's model provider from `"+was.Provider+"` to `"+p.Provider+"` on resume.", "")
+		if p.Provider != "" && p.Provider != was.Provider && s.sc.Breaks != breaksProvider {
+			s.refuse(id, "failed to load configuration: Cannot change this thread's model provider from `"+was.Provider+"` to `"+p.Provider+"` on resume.", "")
 			return
 		}
 		if s.sc.ResumesAs != "" {
@@ -793,15 +850,38 @@ func (s *standInThreads) start(id, params json.RawMessage, resume string) {
 		_ = exec.Command("/bin/sh", "-c", command).Run()
 	}
 	if s.rollout == "" {
-		s.rollout = filepath.Join(os.Getenv("CODEX_HOME"), "sessions", "2026", "01", "02", "rollout-2026-01-02T03-04-05-"+s.id+".jsonl")
+		if s.sc.Breaks == breaksMore {
+			_ = os.WriteFile(needed(), nil, 0o600)
+		}
+		s.rollout = filepath.Join(os.Getenv("CODEX_HOME"), map[bool]string{true: "threads", false: "sessions"}[s.sc.Breaks == breaksPlace], "2026", "01", "02", "rollout-2026-01-02T03-04-05-"+s.id+".jsonl")
 		_ = os.MkdirAll(filepath.Dir(s.rollout), 0o700)
 		s.keep("thread", s.id)
 	}
-	says := cmp.Or(s.sc.SandboxSays, "dangerFullAccess")
+	now := standInSettings{Provider: cmp.Or(p.Provider, was.Provider), Policy: cmp.Or(p.ApprovalPolicy, was.Policy),
+		Reviewer: cmp.Or(p.Reviewer, was.Reviewer), Profile: was.Profile, Cwd: p.Cwd}
+	if p.Sandbox != "" {
+		now.Profile = standInProfile{Type: map[bool]string{true: "disabled", false: "managed"}[p.Sandbox == "danger-full-access"]}
+	}
+	policySays := now.Policy
+	if resume != "" {
+		switch s.sc.Breaks {
+		case breaksReviewer:
+			now.Reviewer = was.Reviewer
+		case breaksPolicy:
+			now.Policy, policySays = was.Policy, was.Policy
+		case breaksPolicyUnsaid:
+			now.Policy = was.Policy
+		case breaksProvider:
+			now.Provider = was.Provider
+		}
+	}
+	s.cwd, s.policy = p.Cwd, now.Policy
+	s.wrote(now)
+	says := cmp.Or(s.sc.SandboxSays, map[bool]string{true: "dangerFullAccess", false: "readOnly"}[now.Profile.Type == "disabled"])
 	s.out(`{"method":"thread/started","params":{"thread":{"id":%q}},"emittedAtMs":1}`, s.id)
 	s.out(`{"id":%s,"result":{"thread":{"id":%q,"sessionId":%q,"path":%q,"cwd":%q,"turns":[]},"model":"gpt-6-luna","cwd":%q,"approvalPolicy":%q,"approvalsReviewer":%q,"modelProvider":%q,"sandbox":{"type":%q}}}`,
-		id, s.id, s.id, s.rollout, p.Cwd, p.Cwd, p.ApprovalPolicy, cmp.Or(s.sc.ReviewerSays, p.Reviewer, was.Reviewer),
-		cmp.Or(s.sc.ProviderSays, p.Provider, was.Provider), says)
+		id, s.id, s.id, s.rollout, p.Cwd, p.Cwd, policySays, cmp.Or(s.sc.ReviewerSays, now.Reviewer),
+		cmp.Or(s.sc.ProviderSays, now.Provider), says)
 	go s.connect()
 	go s.tools()
 }
@@ -816,6 +896,12 @@ func (s *standInThreads) hook(event, turn string, more map[string]any) (blocked 
 		in[k] = v
 	}
 	raw, _ := json.Marshal(in)
+	receipt := func(reason string) string {
+		if s.sc.Breaks == breaksReceipt {
+			return strings.TrimSuffix(reason, " "+s.id)
+		}
+		return reason
+	}
 	for _, group := range s.config.Hooks[event] {
 		for _, h := range group.Hooks {
 			said, err := give(s.hookCommand(h.Command), raw, s.sc.HookSocket)
@@ -835,14 +921,19 @@ func (s *standInThreads) hook(event, turn string, more map[string]any) (blocked 
 				}
 			case a.Decision == "block":
 				status = "blocked"
-				entries = append(entries, map[string]string{"kind": "feedback", "text": a.Reason})
+				entries = append(entries, map[string]string{"kind": "feedback", "text": receipt(a.Reason)})
 			case a.HookSpecificOutput.PermissionDecision == "deny":
 				status = "blocked"
 				entries = append(entries, map[string]string{"kind": "feedback", "text": a.HookSpecificOutput.PermissionDecisionReason})
 			}
 			text, _ := json.Marshal(entries)
-			s.out(`{"method":"hook/completed","params":{"threadId":%q,"turnId":%q,"run":{"id":"h","eventName":%q,"handlerType":"command","executionMode":"sync","scope":"turn","status":%q,"entries":%s}},"emittedAtMs":1}`,
-				s.id, turn, strings.ToLower(event[:1])+event[1:], status, text)
+			// The id of a run for a tool call ends with the call's (0.180.0, from the source).
+			run := "hook:0:/a/path/" + settingsName
+			if call, ok := more["tool_use_id"].(string); ok {
+				run += ":" + call
+			}
+			s.out(`{"method":"hook/completed","params":{"threadId":%q,"turnId":%q,"run":{"id":%q,"eventName":%q,"handlerType":"command","executionMode":"sync","scope":"turn","status":%q,"entries":%s}},"emittedAtMs":1}`,
+				s.id, turn, run, strings.ToLower(event[:1])+event[1:], status, text)
 			blocked = blocked || status == "blocked"
 		}
 	}
@@ -860,7 +951,7 @@ func (s *standInThreads) tools() {
 		}
 		_ = os.Remove(toolFile)
 		said := []byte("the guard refused it")
-		if !s.hook("PreToolUse", "t", map[string]any{"tool_name": "Bash", "tool_input": map[string]any{"command": string(raw)}}) {
+		if !s.hook("PreToolUse", "t", map[string]any{"tool_name": "Bash", "tool_input": map[string]any{"command": string(raw)}, "tool_use_id": "call_t"}) {
 			cmd := exec.Command("/bin/bash", "-c", string(raw))
 			cmd.Env, cmd.SysProcAttr = s.toolEnv(), &syscall.SysProcAttr{Setpgid: true}
 			said, _ = cmd.CombinedOutput()

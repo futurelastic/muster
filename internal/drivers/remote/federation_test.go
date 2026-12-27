@@ -6,6 +6,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -174,23 +176,63 @@ func TestFederatedUnreachablePeerDegradesRatherThanFails(t *testing.T) {
 	}
 }
 
+// privateMux is a multiplexer of this test's own, made as the terminal driver's
+// tests make one (newServerRig there): a socket directory nobody else uses,
+// reached through a wrapper that clears the environment, so that not even $TMUX
+// leads back to the machine's own server (muster #861). The wrapper is the
+// binary the driver is given, and server is the name its sessions run on.
+func privateMux(t *testing.T) (wrapper, server string) {
+	t.Helper()
+	if os.Getenv("FLEET_TMUX_INTEGRATION") != "1" {
+		t.Skip("set FLEET_TMUX_INTEGRATION=1 to run against a real multiplexer")
+	}
+	bin := os.Getenv("FLEET_TMUX_BIN")
+	if bin == "" {
+		var err error
+		if bin, err = exec.LookPath("tmux"); err != nil {
+			t.Skip("no multiplexer on PATH")
+		}
+	}
+	// Under /tmp, not the test's directory: a unix socket path has a short cap.
+	dir, err := os.MkdirTemp("/tmp", "fl-srv-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	quote := func(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
+	wrapper = filepath.Join(t.TempDir(), "mux")
+	script := "#!/bin/sh\nexec env -i HOME=" + quote(os.Getenv("HOME")) + " PATH=" + quote(os.Getenv("PATH")) +
+		" LANG=C.UTF-8 TMUX_TMPDIR=" + quote(dir) + " " + quote(bin) + " \"$@\"\n"
+	if err := os.WriteFile(wrapper, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	server = "muster-t" + strings.TrimPrefix(filepath.Base(dir), "fl-srv-")
+	// Registered after the directory's removal, so it runs before it.
+	t.Cleanup(func() { _ = exec.Command(wrapper, "-L", server, "kill-server").Run() })
+	return wrapper, server
+}
+
 // The one that matters: a real driver, over a real HTTP surface, seen
 // through the remote driver, carrying real sessions.
 //
-// Read-only. It lists; it never creates, sends, interrupts or closes.
+// Read-only through the service. The sessions are this test's own.
 func TestFederatedListOfRealSessionsThroughARemoteDriver(t *testing.T) {
-	if os.Getenv("FLEET_TMUX_INTEGRATION") != "1" {
-		t.Skip("set FLEET_TMUX_INTEGRATION=1 to run against the live multiplexer")
-	}
-	if _, err := exec.LookPath("tmux"); err != nil {
-		t.Skip("no multiplexer on PATH")
-	}
-	if err := exec.Command("tmux", "has-session").Run(); err != nil {
-		t.Skip("no multiplexer server running")
+	wrapper, server := privateMux(t)
+	cwd := map[string]string{}
+	for _, name := range []string{"fed-a", "fed-b"} {
+		dir, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if out, err := exec.Command(wrapper, "-L", server, "new-session", "-d", "-x", "80", "-y", "24",
+			"-s", name, "-c", dir, "exec cat").CombinedOutput(); err != nil {
+			t.Fatalf("starting session %q on the private server: %v %s", name, err, out)
+		}
+		cwd[name] = dir
 	}
 
 	const token = "federation-token"
-	local := tmuxdrv.New("peerbox")
+	local := tmuxdrv.New("peerbox", tmuxdrv.WithBinary(wrapper), tmuxdrv.WithServer(server))
 	base := peerService(t, "peerbox", tmuxdrv.DefaultRuntime, local, token, false) // read-only
 
 	rd := New("peerbox", base, WithDeadline(10*time.Second))
@@ -201,8 +243,8 @@ func TestFederatedListOfRealSessionsThroughARemoteDriver(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(direct.Items()) == 0 {
-		t.Skip("no sessions to look at")
+	if len(direct.Items()) != len(cwd) {
+		t.Fatalf("the driver lists %d sessions, want the %d this test made", len(direct.Items()), len(cwd))
 	}
 
 	// What a caller sees through service -> remote driver -> HTTP -> service.
@@ -212,17 +254,9 @@ func TestFederatedListOfRealSessionsThroughARemoteDriver(t *testing.T) {
 		t.Fatalf("federated list failed: %v", err)
 	}
 
-	// Deliberately NOT an equality assertion. These are two reads of a live
-	// machine taken moments apart, and sessions are created and destroyed
-	// while the test runs — an exact match would make this test fail at
-	// random, which teaches people to ignore failures. What must hold is
-	// that federation carries sessions faithfully, not that the fleet
-	// stands still.
-	if drift := len(viaFleet.Items()) - len(direct.Items()); drift != 0 {
-		t.Logf("count drift %+d between the two reads (live churn, not a fault)", drift)
-	}
-	if len(viaFleet.Items()) == 0 {
-		t.Fatal("federated view is empty while the direct view is not")
+	// Nothing but this test touches these sessions, so the two reads agree.
+	if len(viaFleet.Items()) != len(cwd) {
+		t.Fatalf("the federated view holds %d sessions, want %d: %+v", len(viaFleet.Items()), len(cwd), viaFleet.Items())
 	}
 
 	// Statuses must survive the round trip intact — including the
@@ -233,21 +267,22 @@ func TestFederatedListOfRealSessionsThroughARemoteDriver(t *testing.T) {
 	for _, s := range direct.Items() {
 		byID[s.ID] = s
 	}
-	var checked int
 	for _, s := range viaFleet.Items() {
 		want, ok := byID[s.ID]
 		if !ok {
-			// Appeared between the two reads. Not an invention — the
-			// direct read is simply older.
+			t.Errorf("federation returned session %q, which the peer does not list, or returned it twice", s.ID)
 			continue
 		}
-		checked++
+		delete(byID, s.ID)
 		if s.State.Confidence != fleet.ConfidenceInferred {
 			t.Errorf("session %q came back as %q through federation; the peer "+
 				"reported inferred (§5.6)", s.ID, s.State.Confidence)
 		}
-		if s.Cwd != want.Cwd {
-			t.Errorf("session %q: cwd %q through federation, %q directly", s.ID, s.Cwd, want.Cwd)
+		if s.State.Status != want.State.Status {
+			t.Errorf("session %q: status %q through federation, %q directly", s.ID, s.State.Status, want.State.Status)
+		}
+		if string(s.Cwd) != cwd[s.ID] || s.Cwd != want.Cwd {
+			t.Errorf("session %q: cwd %q through federation, %q directly, started in %q", s.ID, s.Cwd, want.Cwd, cwd[s.ID])
 		}
 		if s.State.Evidence == "" {
 			t.Errorf("session %q lost its evidence in transit (§2.3)", s.ID)
@@ -258,9 +293,6 @@ func TestFederatedListOfRealSessionsThroughARemoteDriver(t *testing.T) {
 	}
 
 	// And the peer's own SourceStatus was adopted, not manufactured.
-	if len(viaFleet.Sources()) == 0 {
-		t.Fatal("no sources in the federated envelope")
-	}
 	var peerSrc *fleet.SourceStatus
 	for i := range viaFleet.Sources() {
 		if viaFleet.Sources()[i].Machine == "peerbox" {
@@ -270,14 +302,9 @@ func TestFederatedListOfRealSessionsThroughARemoteDriver(t *testing.T) {
 	if peerSrc == nil {
 		t.Fatalf("peer contributed no source; got %+v", viaFleet.Sources())
 	}
-	if peerSrc.Count == nil {
-		t.Error("the peer's own count was dropped rather than adopted (§13.2)")
+	if peerSrc.Count == nil || *peerSrc.Count != len(cwd) {
+		t.Errorf("the peer's own count was not adopted (§13.2): %+v", *peerSrc)
 	}
-	if checked == 0 {
-		t.Error("no session appeared in both reads; nothing was actually compared")
-	}
-	t.Logf("federated fleet view: %d sessions from %q, source=%q (%d cross-checked)",
-		len(viaFleet.Items()), peerSrc.Machine, peerSrc.Status, checked)
 }
 
 // muster #174, end to end: on a fleet read the budget that fires is the

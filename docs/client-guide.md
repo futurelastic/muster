@@ -1158,7 +1158,7 @@ Idempotency-Key: 4f1c9e2a-…          ← REQUIRED
   "account": "<account id>",         ← optional: which of the machine's accounts it runs on; omitted means the default (see below)
   "resume": "<conversation id>",     ← optional, continue a prior conversation
   "conversationId": "<caller uuid>", ← optional, START a new one under this id; mutually exclusive with resume
-  "permissionMode": "plan",          ← optional: default|acceptEdits|plan|auto|bypass|dontAsk (see createPermissionModes); acceptEdits/auto/bypass need the send grant
+  "permissionMode": "plan",          ← optional: default|acceptEdits|plan|auto|bypass|dontAsk (see createPermissionModes); acceptEdits/auto/bypass need the send grant; omitted means the runtime's own default
   "contextRef": "/abs/path" }        ← optional, a PATH — never inline content
 ```
 
@@ -1597,6 +1597,10 @@ answers `unsupported` rather than silently starting a conversation under an id
 of its own. If a later read ever disagrees with the id you asked for, that
 shows up as a fresh, named mismatch on `conversation` — never a quiet
 overwrite.
+
+**A create without `permissionMode` starts in the runtime's own default**, which on current
+builds can be `auto`, not `default` (#867). Send `default` when you need the ordinary mode, and
+read `state.permissionMode` for what the session is in.
 
 **`permissionMode`** takes `default`, `acceptEdits`, `plan`, `auto`, `bypass` or `dontAsk`;
 read `createPermissionModes` from `/v1/runtimes` to see which a runtime accepts

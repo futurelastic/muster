@@ -5,6 +5,9 @@ package compat
 // shipped with.
 const RuntimeOpencode = "opencode"
 
+// RuntimeCodex names the checks that exercise the codex app-server driver.
+const RuntimeCodex = "codex"
+
 // Spec describes one check: what it asserts and which driver code depends on
 // it. It is the single source for three things that must not drift apart —
 // the "relied on by" suffix in every report detail, the additive reliedOn
@@ -15,8 +18,8 @@ type Spec struct {
 	ID   string
 	Gate Gate
 	// Runtime names the driver runtime this check exercises: empty for the
-	// claude (terminal) runtime, RuntimeOpencode for the HTTP driver. It
-	// decides which suite must implement the check and which candidate the
+	// claude (terminal) runtime, RuntimeOpencode for the HTTP driver,
+	// RuntimeCodex for the codex one. It decides which suite must implement the check and which candidate the
 	// report describes.
 	Runtime string
 	// Asserts says, in one sentence, what the check asserts about the
@@ -106,7 +109,7 @@ var catalogue = []Spec{
 	{
 		ID:       "F-MODE",
 		Gate:     GateWarn,
-		Asserts:  "The driver reads the permission mode a live session shows: a session started in the default mode reads as default and one started in bypass-permissions mode reads as bypass, and the candidate still contains the wording of the accept-edits, plan and auto indicator rows. The other three modes cannot be entered without pressing keys in a session other checks share, so their wording is checked statically.",
+		Asserts:  "The driver reads the permission mode a live session shows: a session created with the permission mode `default` reads as default and one started in bypass-permissions mode reads as bypass, and the candidate still contains the wording of the accept-edits, plan and auto indicator rows. What a session created without a mode comes up in is reported as an observation and never judged: it is the runtime's own default. The other three modes cannot be entered without pressing keys in a session other checks share, so their wording is checked statically.",
 		ReliedOn: []string{"internal/drivers/tmux/permissionmode.go#permissionModeOf"},
 	},
 	{
@@ -320,6 +323,71 @@ var catalogue = []Spec{
 		Gate:     GateMust,
 		Asserts:  "The configuration this driver writes for a session still carries what it must: opencode.json under the session's own config directory has the schema, the permission block with the outside-directory rules, the agent definitions, the instructions and the tool servers; a bypass session's serve command carries no --mdns and, on 1.x, --pure, while on 2.x it takes neither --pure nor --print-logs and the environment disables the project's configuration; and a session that names a plugin lists it, on 2.x as a directory under plugins that a plugin.use policy allows and that the inline configuration names again.",
 		ReliedOn: []string{"internal/drivers/opencode/permission.go#writeSessionConfig", "internal/drivers/opencode/permission.go#bypassArgs", "internal/drivers/opencode/permission.go#bypassSessionEnv", "internal/drivers/opencode/operatorplugins.go#writePlugins"},
+	},
+	// The codex app-server runtime (muster #907): the driver itself is run on the
+	// candidate, against a scripted model (internal/drivers/codex/compat.go).
+	{
+		ID:       "CX-PROOF",
+		Runtime:  RuntimeCodex,
+		Gate:     GateMust,
+		Asserts:  "The hook the service gives a thread runs in it: at the start the guard answers the probe with this start's nonce and this thread's id, and no model is asked. Without it a session would run with no guard and say nothing.",
+		ReliedOn: []string{"internal/drivers/codex/gate.go#isProof", "internal/drivers/codex/guard.go#threadConfig"},
+	},
+	{
+		ID:       "CX-DENY",
+		Runtime:  RuntimeCodex,
+		Gate:     GateMust,
+		Asserts:  "A call the guard denies does not run: a command, a patch, a call of a tool server, and a command of a sub-agent. Starting a sub-agent and waiting for one reach the guard too.",
+		ReliedOn: []string{"internal/drivers/codex/guard.go#threadConfig"},
+	},
+	{
+		ID:       "CX-CRASH",
+		Runtime:  RuntimeCodex,
+		Gate:     GateMust,
+		Asserts:  "A call on which the guard crashes does not run.",
+		ReliedOn: []string{"internal/drivers/codex/guard.go#threadConfig"},
+	},
+	{
+		ID:       "CX-TYPED",
+		Runtime:  RuntimeCodex,
+		Gate:     GateMust,
+		Asserts:  "Text typed into a terminal does not run, in the thread and in a sub-agent, because no terminal can be opened. The guard is not asked about such text.",
+		ReliedOn: []string{"internal/drivers/codex/guard.go#threadConfig"},
+	},
+	{
+		ID:       "CX-HOOKENV",
+		Runtime:  RuntimeCodex,
+		Gate:     GateMust,
+		Asserts:  "Nothing of the session reaches the shell the guard is started with: not the start-up files a tool leaves in its home, and not the environment the thread's settings give the tools.",
+		ReliedOn: []string{"internal/drivers/codex/env.go#sessionEnviron", "internal/drivers/codex/guard.go#guardCommand"},
+	},
+	{
+		ID:       "CX-HOSTED",
+		Runtime:  RuntimeCodex,
+		Gate:     GateMust,
+		Asserts:  "No tool that runs on the provider's side is offered to the model, and the server asks for no provider tool server, no plugins and no other host.",
+		ReliedOn: []string{"internal/drivers/codex/seat.go#seatSettings"},
+	},
+	{
+		ID:       "CX-RESUME",
+		Runtime:  RuntimeCodex,
+		Gate:     GateMust,
+		Asserts:  "After its server was killed a session comes back with its conversation, its guard and its tool server, from the conversation's file alone, and that file is where and named as the driver expects. The same holds for a session that had only the probe.",
+		ReliedOn: []string{"internal/drivers/codex/rollout.go#rolloutPath", "internal/drivers/codex/gate.go#threadParams"},
+	},
+	{
+		ID:       "CX-RESUMEFILE",
+		Runtime:  RuntimeCodex,
+		Gate:     GateMust,
+		Asserts:  "A resume takes nothing the driver names from the conversation's file, which the session's tools can write: not who approves, not the sandbox, not the provider. A resume that names nothing shows that the change in the file was read.",
+		ReliedOn: []string{"internal/drivers/codex/gate.go#threadParams", "internal/drivers/codex/gate.go#madeThread"},
+	},
+	{
+		ID:       "CX-UNKNOWN",
+		Runtime:  RuntimeCodex,
+		Gate:     GateMust,
+		Asserts:  "A resume of a conversation the server has no file of is refused with the words the driver reads as final.",
+		ReliedOn: []string{"internal/drivers/codex/gate.go#threadUnknown"},
 	},
 }
 

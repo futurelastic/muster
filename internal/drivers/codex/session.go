@@ -137,6 +137,14 @@ type session struct {
 	// openedBy is the call that carried the create's prompt.
 	openedBy string
 
+	// Reading the record (record.go). index is nil until somebody has read, and indexing
+	// is held while it is made. newest is the last mark of all, unsaid while no event has
+	// said it, and saying while one is about to.
+	indexing       sync.Mutex
+	index          *index
+	newest         mark
+	unsaid, saying bool
+
 	// What starting the session again needs (resume.go).
 
 	// switching is held while a model or an effort is switched (switch.go).
@@ -244,7 +252,8 @@ func (d *Driver) describe(s *session) fleet.Session {
 	defer s.mu.Unlock()
 	started := s.rec.StartedAt
 	out := fleet.Session{SessionRef: d.refTo(s.rec), Runtime: DefaultRuntime, Cwd: fleet.AbsolutePath(s.rec.Cwd), StartedAt: &started,
-		State: d.current(s), Pins: pins(s.rec, &s.view), PromptDelivery: s.rec.Prompt}
+		State: d.current(s), Pins: pins(s.rec, &s.view), PromptDelivery: s.rec.Prompt,
+		Conversation: fleet.ResolvedConversation(s.rec.ID, fleet.ConversationCaptured, "the id of the session's thread, from the server that started it")}
 	if s.rec.Start != nil { // a build that recorded no start took no definition
 		out.Agent = fleet.AgentId(s.rec.Start.Agent)
 	}
@@ -284,6 +293,10 @@ func (d *Driver) fold(s *session, l *link, f keeper.Frame, body []byte) {
 	if f.K == frameLive {
 		s.live, open = true, slices.DeleteFunc(slices.Clone(s.view.Asks), func(a *ask) bool { return a.Shown })
 	}
+	if f.K == frameDrop && s.index != nil {
+		s.index.drop(f.Through)
+	}
+	d.grew(s, said.marks)
 	if s.view.Exited && s.live {
 		s.live, s.told = false, false // the watcher says what it means
 		s.state = fleet.UnknownState(fleet.ConfidenceObserved, "the session's Codex server has ended")
@@ -321,6 +334,7 @@ func (d *Driver) connect(s *session, cl *keeper.Client, notice func(message)) *l
 		a.given = nil // the journal says whether the last link's answer got through
 	}
 	s.link = newLink(cl, func(l *link, f keeper.Frame, body []byte) { d.fold(s, l, f, body) }, notice)
+	s.link.version = d.candidate.runs()
 	return s.link
 }
 
@@ -431,7 +445,7 @@ func (d *Driver) admit(spec fleet.SessionSpec) (admission, error) {
 	if policies[a.mode] == "" {
 		return a, d.refuse(fleet.ErrorUnsupported, "permissionMode %q is not one the codex runtime has", a.mode)
 	}
-	if f := CheckPackage(d.pkg); f != nil {
+	if f := d.candidate.checkPackage(d.pkg); f != nil {
 		return a, d.unusable(f.Problem)
 	}
 	if why := CheckGuard(d.guard); why != "" {
@@ -604,7 +618,7 @@ func (d *Driver) create(ctx context.Context, spec fleet.SessionSpec, call string
 // openWith gives the session the prompt of its create, and tells what became of it. The
 // create does not wait for that.
 func (d *Driver) openWith(s *session, prompt string, release func()) {
-	receipt, err := d.deliver(d.ctx, s, prompt, release, nil)
+	receipt, err := d.deliver(d.ctx, s, outgoing{text: prompt}, release)
 	switch {
 	case err != nil:
 		receipt = refusal("%s", err.Error())
@@ -665,7 +679,7 @@ func (d *Driver) folders(ctx context.Context, s *session, seat string, a admissi
 	if err := emptySeat(ctx, seatDir, d.seats.remove); err != nil {
 		return "", err
 	}
-	if err := writeSettings(seatDir, a.grants.cwd); err != nil {
+	if err := writeSettings(seatDir, a.grants.cwd, d.candidate); err != nil {
 		return "", err
 	}
 	if o.again {
@@ -725,6 +739,7 @@ func (d *Driver) start(ctx context.Context, s *session, seat seatRecord, a admis
 		env[k] = v
 	}
 	exemptLoopback(env)
+	d.candidate.addEnv(env)
 	if o.token != "" {
 		env[sessioncred.EnvName] = o.token
 	}

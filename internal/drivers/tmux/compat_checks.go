@@ -224,13 +224,18 @@ func (h *compatHarness) addBootChecks(s *compat.Suite) {
 		// so their wording is checked statically instead, the way H-RC does. The
 		// sixth, dontAsk, is neither: see compat_static.go.
 		//
+		// Session A names `default`. What a session that names no mode comes up in
+		// (the shell-mode session, read before it is typed into) is the runtime's
+		// own default and can change with a build, so it is reported and never
+		// judged (#867).
+		//
 		// Warn, not must: a candidate whose indicator wording changed still
 		// delivers, confirms and classifies dialogs exactly as before — only the
 		// mode read goes to `unknown`. That is loud enough to be seen in the report
 		// before a fleet takes the build, and it is not a reason to reject one.
 		// The gate is data, not shape (docs/compat.md, Schema): a maintainer who
 		// decides a mode control is load-bearing can make it must without a bump.
-		compat.Check{ID: "F-MODE", Probes: []string{"boot.a", "boot.b", "static.markers"}, Eval: func() compat.Verdict {
+		compat.Check{ID: "F-MODE", Probes: []string{"boot.a", "boot.b", "boot.bang", "static.markers"}, Eval: func() compat.Verdict {
 			var bad, seen []string
 			live := func(name string, b compatBoot, want fleet.PermissionModeState) {
 				switch {
@@ -262,9 +267,11 @@ func (h *compatHarness) addBootChecks(s *compat.Suite) {
 			}
 			if len(bad) > 0 {
 				return compat.Failed(strings.Join(bad, "; ") +
-					": the mode reader may report `unknown` for sessions in a mode the candidate now words differently")
+					": the mode reader may report `unknown` for sessions in a mode the candidate now words differently" +
+					"; " + unnamedModeSeen(h.ev.bang))
 			}
-			return compat.Passed(strings.Join(seen, "; ") + fmt.Sprintf("; the wording of the other %d indicator rows is still in the candidate", len(compatStaticMarkers["F-MODE"])))
+			return compat.Passed(strings.Join(seen, "; ") + fmt.Sprintf("; the wording of the other %d indicator rows is still in the candidate", len(compatStaticMarkers["F-MODE"])) +
+				"; " + unnamedModeSeen(h.ev.bang))
 		}},
 
 		compat.Check{ID: "D1", Probes: []string{"boot.a"}, Eval: func() compat.Verdict {
@@ -514,6 +521,19 @@ func collapseFindings(d40, d900 *compatDraft) []string {
 		bad = append(bad, fmt.Sprintf("a 900-byte single line should show one bare marker, found %v (holds a collapsed paste: %v)", d900.markers, d900.holds))
 	}
 	return bad
+}
+
+// unnamedModeSeen says what a session that named no permission mode came up in.
+// It is an observation for the person reading the report, not a verdict.
+func unnamedModeSeen(b compatBoot) string {
+	const what = "observed, not judged: a session created without a permission mode "
+	switch {
+	case !b.ready:
+		return what + "never showed a composer, so its mode could not be read"
+	case b.mode.state.PermissionMode == "":
+		return what + fmt.Sprintf("showed no readable indicator within %s", compatModeWait)
+	}
+	return what + "comes up in " + string(b.mode.state.PermissionMode) + " (the runtime's own default)"
 }
 
 // permDialogStanding reads a screen that stands on a tool-permission dialog: a

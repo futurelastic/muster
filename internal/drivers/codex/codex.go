@@ -102,11 +102,13 @@ func defaultLimits() limits {
 type Driver struct {
 	machine fleet.MachineId
 	pkg     string
-	guard   Guard
-	logf    func(string, ...any)
-	now     func() time.Time
-	limits  limits
-	seats   *register
+	// candidate is nil in the service.
+	candidate *candidate
+	guard     Guard
+	logf      func(string, ...any)
+	now       func() time.Time
+	limits    limits
+	seats     *register
 	// stateDir is the service's state directory, resolved; records are the sessions'.
 	stateDir   string
 	records    *state.Store
@@ -127,6 +129,7 @@ type Driver struct {
 	credentials  *sessioncred.Store
 	messagingURL string
 	prompts      driver.PromptOutcomes
+	links        driver.DeliveryLinks
 	// unasked is told of a write no Send asked for (muster #605).
 	unasked func(sessionID string)
 	// removeAll removes a session's folder. A test looks at what is on disk before it.
@@ -134,7 +137,8 @@ type Driver struct {
 	// openRollout opens a conversation's file in a seat (rollout_unix.go). A test looks at
 	// what runs before it.
 	openRollout func(seatDir, rel string) (*os.File, error)
-	// fault, in a test, stops the work at a step, as the end of the service there would.
+	// fault is told of each step. In a test it stops the work there, as the end of the service
+	// would, and `muster compat` learns from it that a server was started.
 	fault func(step string) error
 	// starting bounds how many sessions a start of the service brings back at once.
 	starting chan struct{}
@@ -204,6 +208,8 @@ type Config struct {
 	// Logf receives the driver's notices; nil drops them.
 	Logf func(format string, args ...any)
 
+	// candidate is set by `muster compat` alone (compat.go).
+	candidate   *candidate
 	goos        string
 	limits      *limits
 	host        func() (*fleet.SandboxSupport, string)
@@ -234,10 +240,10 @@ func New(cfg Config) (*Driver, error) {
 	if cfg.StateDir == "" {
 		return nil, unavailable(fleet.CauseStartFailed, "the codex runtime keeps its signed-in homes in the state directory, and this service has none (FLEET_STATE_DIR)")
 	}
-	if f := CheckPackage(cfg.Package); f != nil {
+	if f := cfg.candidate.checkPackage(cfg.Package); f != nil {
 		return nil, unavailable(f.Cause, "the codex runtime is enabled, but "+f.Problem)
 	}
-	d := &Driver{machine: cfg.Machine, pkg: cfg.Package, guard: cfg.Guard, logf: cfg.Logf, now: time.Now, limits: defaultLimits(),
+	d := &Driver{machine: cfg.Machine, pkg: cfg.Package, candidate: cfg.candidate, guard: cfg.Guard, logf: cfg.Logf, now: time.Now, limits: defaultLimits(),
 		sessionEnv: cfg.SessionEnv, service: cfg.ServiceFiles, slice: cfg.Slice, host: cfg.host, sessions: map[string]*session{},
 		credentials: cfg.Credentials, messagingURL: cfg.MessagingURL,
 		removeAll: privfs.RemoveAll, openRollout: openRollout, starting: make(chan struct{}, 2),
@@ -318,7 +324,7 @@ func (d *Driver) Shutdown() error {
 // RuntimeRefusal implements driver.RuntimeRefusalReporter. The package is judged
 // again each time, so one removed or replaced under the service is seen.
 func (d *Driver) RuntimeRefusal(context.Context) (fleet.UnavailableCause, string, bool) {
-	if f := CheckPackage(d.pkg); f != nil {
+	if f := d.candidate.checkPackage(d.pkg); f != nil {
 		return f.Cause, "the codex runtime is registered, but " + f.Problem, true
 	}
 	if why := CheckGuard(d.guard); why != "" {
@@ -359,9 +365,10 @@ func (d *Driver) Capabilities() fleet.DriverCapabilities {
 		Relaunches:           fleet.Declared(false),
 		Renames:              fleet.Declared(true), // the service holds the name (#872)
 		Revives:              fleet.Declared(true),
-		ReadsTurns:           fleet.Declared(false),
-		ReadsRecord:          fleet.Declared(false),
-		ReportsConversation:  fleet.Declared(false),
+		ReadsTurns:           fleet.Declared(true),
+		ReadsRecord:          fleet.Declared(true),
+		RecordFormat:         fleet.DeclaredInt(fleet.RecordFormat),
+		ReportsConversation:  fleet.Declared(true),
 		ReportsUsage:         true,
 		ReportsContext:       true,
 		SupportsAgentSpec:    fleet.Declared(true),
@@ -422,6 +429,7 @@ func (d *Driver) Rename(_ context.Context, _ fleet.Request, ref fleet.SessionRef
 var (
 	_ driver.Driver                 = (*Driver)(nil)
 	_ driver.CredentialReporter     = (*Driver)(nil)
+	_ driver.DeliveryLinker         = (*Driver)(nil)
 	_ driver.FinalUsageReporter     = (*Driver)(nil)
 	_ driver.FixedIDHolder          = (*Driver)(nil)
 	_ driver.ModelsReporter         = (*Driver)(nil)
@@ -429,8 +437,10 @@ var (
 	_ driver.QuotaReporter          = (*Driver)(nil)
 	_ driver.UnaskedWriter          = (*Driver)(nil)
 	_ driver.RecordHolder           = (*Driver)(nil)
+	_ driver.RecordReader           = (*Driver)(nil)
 	_ driver.RecreationReporter     = (*Driver)(nil)
 	_ driver.Reviver                = (*Driver)(nil)
 	_ driver.RuntimeRefusalReporter = (*Driver)(nil)
 	_ driver.Switcher               = (*Driver)(nil)
+	_ driver.TurnReader             = (*Driver)(nil)
 )

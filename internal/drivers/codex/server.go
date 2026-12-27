@@ -35,11 +35,13 @@ type loginCompleted struct {
 }
 
 // startServer starts the package's server on the seat at dir and shakes hands. A
-// server that does not name the pinned version is stopped.
-func startServer(ctx context.Context, pkg, dir string, stop time.Duration) (*server, error) {
+// server that does not name the pinned version is stopped. c is nil but in `muster compat`.
+func startServer(ctx context.Context, pkg, dir string, stop time.Duration, c *candidate) (*server, error) {
 	cmd := exec.Command(filepath.Join(pkg, filepath.FromSlash(serverProgram)), "--listen", "stdio://")
 	cmd.Dir = filepath.Join(dir, homeName)
-	cmd.Env = envList(seatEnv(dir))
+	env := seatEnv(dir)
+	c.addEnv(env)
+	cmd.Env = envList(env)
 	procgroup.Prepare(cmd)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -60,6 +62,7 @@ func startServer(ctx context.Context, pkg, dir string, stop time.Duration) (*ser
 		_, err := stdin.Write(append(l.raw, '\n'))
 		return err
 	}, s.heard)
+	s.version = c.runs()
 	if s.group, err = procgroup.Attach(cmd); err != nil {
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()

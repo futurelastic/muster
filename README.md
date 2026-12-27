@@ -169,7 +169,7 @@ survey behind "rare" is [`docs/positioning.md`](docs/positioning.md).
 |---|---|---|
 | Claude Code | Terminal (`tmux`) | supported |
 | opencode 1.19.6 and 2.6.6 | Subprocess | supported |
-| Codex | A driver of its own ([ADR 901](docs/adr/901-codex-runs-on-a-driver-of-its-own-with-one-sign-in-per-session.md)) | **WIP**: on Linux and macOS accounts can be signed in, and a session is created, takes messages, asks for approvals, is stopped, comes back when its server ended and is closed, and its usage and the plan's limits are reported; the record is not built yet ([#899](https://github.com/futurelastic/muster/issues/899)) |
+| Codex | A driver of its own ([ADR 901](docs/adr/901-codex-runs-on-a-driver-of-its-own-with-one-sign-in-per-session.md)) | **WIP**: on Linux and macOS accounts can be signed in, and a session is created, takes messages, asks for approvals, is stopped, comes back when its server ended and is closed, its usage and the plan's limits are reported, and its record and turns can be read; the proof against a real server is still open ([#899](https://github.com/futurelastic/muster/issues/899)) |
 | DeepSeek Harness | A general Agent Client Protocol driver ([ADR 805](docs/adr/805-one-runtime-for-agents-that-speak-the-agent-client-protocol.md)) | **WIP**: the driver creates sessions, sends them messages, interrupts, closes and resumes them, with the opencode runtime's ACP mode as its first profile; approvals, the record and a sandbox are not built, and there is no DeepSeek Harness profile yet ([#817](https://github.com/futurelastic/muster/issues/817)) |
 
 You install each engine yourself, and its vendor's terms apply to the account or
@@ -268,7 +268,7 @@ across the hop) is [`docs/driving-a-machine.md`](docs/driving-a-machine.md).
 | `muster key init \| show \| rotate` | This machine's key for signed requests to peers |
 | `muster machine-list …` | The owner-signed list of machines, peers and grants |
 | `muster grant login \| import \| status \| logout` | One provider sign-in per machine, for the subprocess runtime |
-| `muster compat --claude PATH \| --opencode PATH` | Checks a candidate runtime build in isolation and prints a versioned report |
+| `muster compat --claude PATH \| --opencode PATH \| --codex DIR` | Checks a candidate runtime build in isolation and prints a versioned report |
 
 ## Who it serves
 

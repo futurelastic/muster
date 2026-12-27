@@ -65,6 +65,8 @@ type conn struct {
 	waiting map[int64]chan message
 	// hidden go with the next line that is written (hide).
 	hidden []keeper.Mask
+	// version is the one the server has to name itself.
+	version string
 }
 
 // line is one message as it is written. recorded, when not nil, is what a journal is
@@ -80,7 +82,7 @@ type line struct {
 func newConn(put func(int64, line) error, notice func(message)) *conn {
 	var b [8]byte
 	_, _ = rand.Read(b[:]) // never fails (crypto/rand)
-	return &conn{put: put, notice: notice, done: make(chan struct{}), waiting: map[int64]chan message{},
+	return &conn{put: put, notice: notice, version: PinnedVersion, done: make(chan struct{}), waiting: map[int64]chan message{},
 		last: int64(binary.BigEndian.Uint64(b[:]) >> 12)} // below 2^52: every reader of JSON keeps it exact
 }
 
@@ -225,7 +227,7 @@ func (c *conn) handshake(ctx context.Context, capabilities map[string]any) error
 		return err
 	}
 	// "muster/0.180.0 (Ubuntu …) …"
-	if first, _, _ := strings.Cut(hello.UserAgent, " "); first != clientName+"/"+PinnedVersion {
+	if first, _, _ := strings.Cut(hello.UserAgent, " "); first != clientName+"/"+c.version {
 		return errServerVersion
 	}
 	return c.write(0, message{Method: "initialized"})

@@ -22,7 +22,9 @@ must (and can only) read as typed text.
 
 The footer always paints the permission-mode row the real runtime paints (#194): the
 default mode says "manual mode on", and a launch with --dangerously-skip-permissions
-starts in bypass, as a real session does.
+starts in bypass, as a real session does. FAKE_UNNAMED_MODE=auto (#867) models
+a build whose own default is another mode: a launch that names no mode starts in
+it, while --permission-mode default still starts in "manual mode on".
 
 FAKE_MODES=1 (#188) makes Shift+Tab (ESC[Z) cycle the mode and repaint that row, the
 way the real runtime rewrites its indicator: manual -> accept edits -> plan -> auto
@@ -166,6 +168,9 @@ RING = ["bypass", "auto", "manual", "accept", "plan"]
 if not BYPASS:
     RING = RING[1:]
 mode = 0 if BYPASS else RING.index("manual")
+UNNAMED_MODE = os.environ.get("FAKE_UNNAMED_MODE", "")
+if UNNAMED_MODE and not BYPASS and not PERM_MODE:
+    mode = RING.index(UNNAMED_MODE)
 transcript = ["fake tui ready (synthetic, not the real runtime)"]
 buf = ""
 pastes = {}
