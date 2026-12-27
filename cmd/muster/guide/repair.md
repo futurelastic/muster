@@ -39,6 +39,21 @@ muster principal list
 muster principal grant <name> <grant>
 ```
 
+## A create runs out of time in a project with plugins
+
+An opencode session loads the plugins of the project it is started in, and the
+runtime installs the packages they need before it answers. On a slow or
+unreachable package registry that can use up the time a create is given.
+
+- Check that this machine reaches the package registry the project uses.
+- On opencode 1.x the service turns the npm audit request off, because it could
+  hang that install. A `sessionEnv` entry or a create's `env` that sets
+  `npm_config_audit` to `true` turns it on again: remove it.
+- A `Fleet-Deadline-Ms` header on the create can only shorten the time it gets.
+  Leave it out.
+- To start without the plugin, start the session in a project that does not have
+  it. The error names the plugins it found.
+
 ## Doctor rows
 
 ### config.load
