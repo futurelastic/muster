@@ -8,8 +8,9 @@
 // takes messages one turn at a time, can be interrupted, and is taken up again
 // when its agent ends or the service restarts (muster #893). The models a create
 // may name are read from a scratch session after a start (models.go, muster #919).
-// This build shows no dialog (muster #894), has no record routes (muster #895)
-// and no sandbox (muster #896).
+// An agent's request for permission is the session's prompt, answered with
+// Respond (approval.go, muster #894).
+// This build has no record routes (muster #895) and no sandbox (muster #896).
 package acp
 
 import (
@@ -32,9 +33,6 @@ import (
 // DefaultDeadlineMs is the bound this driver declares on a call. A create starts
 // a process, shakes hands and proves a guard inside it.
 const DefaultDeadlineMs = 60000
-
-// noDialogsYet is why a session of this build takes no response.
-const noDialogsYet = "this build shows no dialog of this runtime and answers none (muster #894)"
 
 // folderName is the driver's own folder in the state directory; each runtime row
 // has a folder of its id under it.
@@ -286,7 +284,7 @@ func (d *Driver) Capabilities() fleet.DriverCapabilities {
 		ReportsConversation:  fleet.Declared(false),
 		SupportsAgentSpec:    fleet.Declared(false),
 		AgentSpecParts:       &fleet.AgentSpecParts{},
-		Respond:              &fleet.RespondSupport{},
+		Respond:              &fleet.RespondSupport{Kinds: []fleet.PromptKind{fleet.PromptToolPermission}},
 		PermissionModeChange: &fleet.PermissionModeChangeSupport{},
 		DeadlineMs:           DefaultDeadlineMs,
 		Source:               fleet.CapabilitiesObserved,
@@ -303,14 +301,6 @@ func (d *Driver) noSession(ref fleet.SessionRef) error {
 // SetPromptOutcomes implements driver.PromptOutcomeReporter. It is called before
 // the driver serves a request.
 func (d *Driver) SetPromptOutcomes(p driver.PromptOutcomes) { d.prompts = p }
-
-// Respond implements driver.Driver: the agent's requests are not shown yet.
-func (d *Driver) Respond(_ context.Context, _ fleet.Request, ref fleet.SessionRef, _ fleet.Response) (fleet.DeliveryReceipt, error) {
-	if d.find(ref.ID) == nil {
-		return fleet.DeliveryReceipt{}, d.noSession(ref)
-	}
-	return fleet.DeliveryReceipt{}, &fleet.Error{Kind: fleet.ErrorUnsupported, Machine: d.machine, Session: &ref, Message: noDialogsYet}
-}
 
 // Discard: there is no composer.
 func (d *Driver) Discard(_ context.Context, _ fleet.Request, ref fleet.SessionRef, _ string, _ driver.DiscardOptions) (fleet.Ack, error) {

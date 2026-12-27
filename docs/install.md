@@ -1161,15 +1161,15 @@ folders right again by itself, with one exception: if it does not start because 
 ### Agent Client Protocol runtimes
 
 Agents that speak the Agent Client Protocol run through one driver (ADR 805). Sessions on it are
-created, take messages one turn at a time, are interrupted, closed, and taken up again after a
-restart. It has no sandbox (muster #896), shows no permission request (#894) and keeps no record to
-read (#895). It needs `FLEET_STATE_DIR` and runs on Linux and macOS; it has been measured on Linux
-only.
+created, take messages one turn at a time, ask before a call, are interrupted, closed, and taken up
+again after a restart. It has no sandbox (muster #896) and keeps no record to read (#895). It needs
+`FLEET_STATE_DIR` and runs on Linux and macOS; it has been measured on Linux only.
 
-**Create sessions with `permissionMode` `auto` or `bypass` for now.** A permission request cannot be
-answered yet (muster #894): where the agent's own configuration asks before a call, a session in
-`default` waits (`waiting_input`) until it is interrupted. In all three modes the guard judges every
-tool call.
+**Which calls a person is asked about is the agent's own configuration** (muster #894), and only in
+`permissionMode` `default`, which is also what a create without a mode gets: `auto` and `bypass` ask
+nobody. A request is the session's prompt, `waiting_input`, and is answered with `respond`
+([api.md](api.md), *A permission request on an `acp` session*). Unanswered, it holds the turn until
+it is interrupted. In all three modes the guard judges every tool call.
 
 Each entry of the `acp` object in the file `FLEET_CONFIG` names is one runtime, under an id you
 choose (a lower-case letter, then letters, digits or hyphens; not one of the service's own). Restart
