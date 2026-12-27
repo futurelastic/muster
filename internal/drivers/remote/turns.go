@@ -18,7 +18,8 @@ import (
 // here, for the reason Close and Keys forward theirs: the session, its record
 // and the cursor's meaning all live on the peer, so corroboration and the
 // boundary on what may be returned are applied there, by the machine that owns
-// the data, against the caller's asserted identity (§13). This driver never
+// the data. It authorizes the relayed call by what it grants the relaying
+// machine, not the caller named beside it (§13, ADR 860). This driver never
 // reads, filters or rewrites a turn; it carries the peer's page back as it came.
 func (d *Driver) Turns(ctx context.Context, req fleet.Request, ref fleet.SessionRef, q fleet.TurnsQuery) (fleet.TurnsPage, error) {
 	ctx, cancel := d.bounded(ctx)

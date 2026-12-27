@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 
@@ -62,6 +63,8 @@ type conn struct {
 	mu      sync.Mutex
 	last    int64
 	waiting map[int64]chan message
+	// hidden go with the next line that is written (hide).
+	hidden []keeper.Mask
 }
 
 // line is one message as it is written. recorded, when not nil, is what a journal is
@@ -79,6 +82,14 @@ func newConn(put func(int64, line) error, notice func(message)) *conn {
 	_, _ = rand.Read(b[:]) // never fails (crypto/rand)
 	return &conn{put: put, notice: notice, done: make(chan struct{}), waiting: map[int64]chan message{},
 		last: int64(binary.BigEndian.Uint64(b[:]) >> 12)} // below 2^52: every reader of JSON keeps it exact
+}
+
+// hide has the journal leave these values out from the next line on. Until then it cannot
+// be told: a keeper takes a secret with a line.
+func (c *conn) hide(values []keeper.Mask) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.hidden = append(c.hidden, values...)
 }
 
 func (c *conn) write(id int64, m message) error {
@@ -169,7 +180,10 @@ func (c *conn) callAs(ctx context.Context, method string, params, recorded any, 
 		}
 		return json.Marshal(message{ID: json.RawMessage(fmt.Sprint(id)), Method: method, Params: raw})
 	}
-	l := line{mask: mask}
+	c.mu.Lock()
+	l := line{mask: append(slices.Clone(mask), c.hidden...)}
+	c.hidden = nil
+	c.mu.Unlock()
 	var err error
 	if l.raw, err = encode(params); err == nil && recorded != nil {
 		l.recorded, err = encode(recorded)
@@ -218,7 +232,11 @@ func (c *conn) handshake(ctx context.Context, capabilities map[string]any) error
 }
 
 // who is the account a server is signed in to.
-type who struct{ Email, Plan, UserID string }
+type who struct {
+	Email, Plan, UserID string
+	// ProviderID is the provider's id of the account the sign-in is for, "" for not said.
+	ProviderID string
+}
 
 // readAccount asks the server whose sign-in it has. named is false when it answers
 // that there is none, or one of another kind; other says which. An error means "not
@@ -230,7 +248,10 @@ func (c *conn) readAccount(ctx context.Context) (a who, named, other bool, err e
 			Email    *string `json:"email"`
 			PlanType string  `json:"planType"`
 		} `json:"account"`
-		UserID *string `json:"userId"`
+		UserID  *string `json:"userId"`
+		Routing *struct {
+			AccountID string `json:"chatgptAccountId"`
+		} `json:"workspaceRouting"`
 	}
 	if err := c.call(ctx, "account/read", map[string]bool{"refreshToken": false}, &answer); err != nil {
 		return who{}, false, false, err
@@ -246,6 +267,9 @@ func (c *conn) readAccount(ctx context.Context) (a who, named, other bool, err e
 	}
 	if answer.UserID != nil {
 		a.UserID = *answer.UserID
+	}
+	if answer.Routing != nil {
+		a.ProviderID = answer.Routing.AccountID
 	}
 	if a.Plan = clip(answer.Account.PlanType, 40); a.Plan == "unknown" {
 		a.Plan = ""

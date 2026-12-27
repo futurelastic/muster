@@ -25,10 +25,10 @@ import (
 // and `respond` already require, so no new grant exists to configure: whoever
 // may speak to a session may read what it said back. It deliberately does NOT
 // also require `relay` for a peer target, the same ruling #81 made for reads
-// (reaching is not changing); the peer applies its own table to the asserted
-// caller (§13). Without a principal table the legacy model has no read/mutate
-// split to consult and a valid token is the credential, exactly as for every
-// other read.
+// (reaching is not changing); the peer applies its own table to the machine
+// that relays, not to the caller it names (§13, ADR 860). Without a principal
+// table the legacy model has no read/mutate split to consult and a valid token
+// is the credential, exactly as for every other read.
 func revealing(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if p, ok := principalOf(r); ok && !p.Allows(GrantSend) {
@@ -168,7 +168,8 @@ func handleTurns(svc *Service) http.HandlerFunc {
 // read whatever an operator left typed and unsent, so the only lever for hiding
 // it is withholding `read` (docs/api.md, the grant table). It deliberately does
 // not also require `relay` for a peer target, the same ruling #81 made for
-// reads; the peer applies its own table to the asserted caller (§13).
+// reads; the peer applies its own table to the machine that relays (§13,
+// ADR 860).
 //
 // Every read leaves an audit line — the caller, the session, how many
 // characters left — whatever the outcome. Never the text.

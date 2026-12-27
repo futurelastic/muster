@@ -8,9 +8,16 @@ import (
 )
 
 // Subscribe implements driver.Driver: a session's creation, its change of state and
-// its close.
+// its close, and an account that begins or ends to refuse work.
 func (d *Driver) Subscribe(_ context.Context, _ fleet.Request, f driver.SubscribeFilter) (driver.EventStream, error) {
-	return d.watchers.Subscribe(f), nil
+	d.quotaMu.Lock()
+	defer d.quotaMu.Unlock()
+	// A stream that opens while an account refuses work hears of it first.
+	var first []fleet.Event
+	for _, q := range d.plans.blocks() {
+		first = append(first, d.quotaEvent(q.Credential, &q))
+	}
+	return d.watchers.Subscribe(f, first...), nil
 }
 
 func (d *Driver) announce(rec record, kind fleet.EventKind, payload any) {

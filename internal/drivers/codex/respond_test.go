@@ -287,7 +287,7 @@ func TestRespond_TwoAnswersOfOneNumber(t *testing.T) {
 	a := turnRig(t)
 	s := a.d.find(a.s.ID)
 	id := json.RawMessage(`0`)
-	request, first, second := &ask{ID: id, Shown: true}, &given{line: 5}, &given{line: 5}
+	request, first, second := &ask{ID: id, Shown: true, Rows: []string{"run a command"}}, &given{line: 5}, &given{line: 5}
 	s.mu.Lock()
 	s.view.Asks = []*ask{request}
 	request.given = first

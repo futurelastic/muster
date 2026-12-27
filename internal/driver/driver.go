@@ -805,10 +805,17 @@ type EventStream interface {
 // # Every operation carries the caller's authority
 //
 // Each method takes a fleet.Caller as its second argument, and that position
-// is not cosmetic. §13 requires a proxying service to present the ORIGINAL
-// caller's authority to a peer, never its own; §6 requires every
-// remote-originated mutation to be logged with its actor. Neither is
-// satisfiable if the operations have nowhere to carry a principal.
+// is not cosmetic. §13 requires a proxying service to carry the caller to the
+// peer, and §6 requires every remote-originated mutation to be logged with its
+// actor. Neither is satisfiable if the operations have nowhere to carry a
+// principal.
+//
+// What the peer is shown is ADR 860: a relaying machine with a credential of
+// its own there authenticates as itself, the peer judges the call by what it
+// grants that machine, and the caller's principal travels as an assertion that
+// grants nothing. With one shared token the caller's credential is forwarded
+// and the peer judges that. Where a method below says a relaying driver
+// forwards a call, this is how the owning machine authorizes it.
 //
 // An earlier revision passed this out of band in a context value, which a
 // service could silently forget to attach — whereupon a remote driver's
@@ -818,8 +825,9 @@ type EventStream interface {
 // the entire point of the position it occupies.
 //
 // A local driver may legitimately ignore Credential; it must still not
-// invent a Principal it was not given. A remote driver must refuse rather
-// than substitute — see internal/drivers/remote.
+// invent a Principal it was not given. A remote driver with no credential of
+// its own for its peer must refuse rather than substitute — see
+// internal/drivers/remote.
 //
 // Driver implements the §3 operations for one runtime on one machine (§4).
 // A driver whose implementation is an HTTP client to a peer muster
@@ -1016,7 +1024,7 @@ type EnvironmentReporter interface {
 //
 // A relaying driver forwards the query and the corroboration to the machine that
 // owns the session; that machine's service applies its own authorization to the
-// asserted caller (§13).
+// relayed call (§13, ADR 860).
 //
 // Implementing this does not say a runtime can be read: a relaying driver always
 // implements it, and a terminal driver implements it even where no record store
@@ -1066,7 +1074,8 @@ type TurnReader interface {
 //
 // A relaying driver forwards the call to the machine that owns the session and
 // never reads, filters or rewrites a message; that machine's service applies its
-// own authorization (the `record` grant included) to the asserted caller (§13).
+// own authorization (the `record` grant included) to the relayed call (§13,
+// ADR 860).
 type RecordReader interface {
 	Record(ctx context.Context, req fleet.Request, ref fleet.SessionRef, q fleet.RecordQuery) (fleet.RecordPage, error)
 }
@@ -1092,7 +1101,8 @@ type RecordReader interface {
 //     fleet.MaxRecordMediaBytes, checked to be the content type returned.
 //
 // A relaying driver forwards the call and never reads or rewrites the bytes; the
-// owning machine applies its own authorization to the asserted caller (§13).
+// owning machine applies its own authorization to the relayed call (§13,
+// ADR 860).
 type RecordMediaReader interface {
 	RecordMedia(ctx context.Context, req fleet.Request, ref fleet.SessionRef, media string) (fleet.RecordMedia, error)
 }
@@ -1116,7 +1126,8 @@ type RecordMediaReader interface {
 //     has been replaced under the same id.
 //
 // A relaying driver forwards the call to the machine that owns the session; that
-// machine's service applies its own authorization to the asserted caller (§13).
+// machine's service applies its own authorization to the relayed call (§13,
+// ADR 860).
 type ComposerReader interface {
 	Composer(ctx context.Context, req fleet.Request, ref fleet.SessionRef) (fleet.ComposerRead, error)
 }
@@ -1127,8 +1138,9 @@ type ComposerReader interface {
 // sends of its own machine's sessions itself, and a peer's holds live on the peer.
 //
 // A relaying driver forwards the call; the owning machine's service applies its
-// own authorization to the asserted caller (§13), and "own holds only" is judged
-// there, against the principal it was told.
+// own authorization to the relayed call (§13, ADR 860). "Own holds only" is
+// judged there too, against the principal it recorded: the asserted name
+// together with the relaying machine's.
 type HoldRelayer interface {
 	Holds(ctx context.Context, req fleet.Request, ref fleet.SessionRef) (fleet.HoldList, error)
 	CancelHold(ctx context.Context, req fleet.Request, ref fleet.SessionRef, holdID string) (fleet.Hold, error)
@@ -1595,6 +1607,16 @@ type ReservedEnvPrefixReporter interface {
 	ReservedEnvPrefixes() []string
 }
 
+// QuotaReporter is an OPTIONAL capability: a driver that knows which credentials
+// refuse work now says so from memory (muster #905). A machine.quota event names
+// every blocked credential of the machine, so the service adds to one runtime's
+// event what the others answer here. It is asked while such an event waits to be
+// sent: it must not block, and must have a change before it announces it.
+type QuotaReporter interface {
+	// QuotaBlocks lists every credential's block as it stands.
+	QuotaBlocks() []fleet.QuotaBlock
+}
+
 // QuotaResumer is an OPTIONAL capability: a driver that remembers which sessions
 // a usage limit cut off, and can keep the durable mark that stops any of them
 // being resumed twice (muster #623). The service runs the resume; the driver
@@ -1605,8 +1627,7 @@ type QuotaResumer interface {
 	// that no later send or answer has ended, oldest refusal first, then id.
 	// From memory: it reads no screen and no record.
 	CutOffs() []CutOff
-	// QuotaBlocks lists every credential's block as it stands.
-	QuotaBlocks() []fleet.QuotaBlock
+	QuotaReporter
 	// ClaimResume marks one refusal of one session's conversation as spent on a
 	// resume, so the mark holds for a later process of that conversation too. It
 	// returns only once that mark is on disk. It fails, leaving nothing

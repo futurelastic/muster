@@ -426,11 +426,13 @@ func TestSend_AfterAGapNothingIsSentAgain(t *testing.T) {
 	}
 }
 
-func TestSend_AMessageTheGuardBlocks(t *testing.T) {
-	block := strings.Replace(theGuard, `case "$in" in`, `case "$in" in
+// aBlockingGuard also blocks a message that opens with FORBIDDEN.
+var aBlockingGuard = strings.Replace(theGuard, `case "$in" in`, `case "$in" in
 *'"prompt":"FORBIDDEN'*) printf '{"decision":"block","reason":"no"}' ;;`, 1)
+
+func TestSend_AMessageTheGuardBlocks(t *testing.T) {
 	r, cfg := sessionRig(t)
-	cfg.Guard = r.guard(block)
+	cfg.Guard = r.guard(aBlockingGuard)
 	a := &aTurn{t: t, r: r, cfg: cfg, cwd: t.TempDir(), d: open(t, cfg)}
 	addAccount(t, r, a.d, "one@example.test")
 	a.s = mustCreate(t, a.d, in(a.cwd))

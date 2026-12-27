@@ -663,7 +663,12 @@ PlanWindow {
   nobody has opted in, says nothing was reported yet when somebody has, and says so when only
   sessions on credentials of their own did. The listing reads files the relay left in the
   service's own state directory and makes no request to the engine or a provider.
-- `source: "engine-store"` would be the runtime's own credential store, and it is
+- **The Codex runtime's rows are its accounts** (muster #905): `provider: "openai"`, `kind: "subscription"`,
+  `source: "engine-store"`, with `account: {email, plan}`. The windows are the newest any session of that account
+  was told, so a figure moves only while one works, and `fetchedAt` is the time of the newest one shown. They
+  stay when no session is open. A limit of one model is a window of its own, `<limit>-5h`. An account at its limit is
+  still `usable` here; the account list says `limited`, with `resetsAt`.
+- `source: "engine-store"` is the runtime's own credential store, and it is
   **listed only where sessions actually read it** under this service's isolation. The
   opencode runtime's sessions each run with a data directory of their own, so the store
   a person signed in to on this machine is under none of them and is never listed; a
@@ -5709,7 +5714,9 @@ only the credential it names. A subscriber that joins mid-outage is told once
 per credential already blocked. `quotas` on each event lists every credential
 that is blocked once that event's change is applied, whichever credential the
 event is about, so an event is correct without the ones before it. The same
-blocks are listed as `sources[].quotas` on every listing. A session started with
+blocks are listed as `sources[].quotas` on every listing. They are the blocks of **every local runtime**: until
+muster #905 an event named only those of the runtime it came from. On the codex runtime `credential` is the
+account's `id` from the accounts list. A session started with
 a blocked credential carries that block as `state.quota`; since #622 it reads
 `quota_blocked` only when its OWN record shows the runtime refused it — the
 account block and the session refusal are different facts, and 97 sessions on one

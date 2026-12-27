@@ -103,6 +103,8 @@ type startRecord struct {
 // session is one session this driver holds.
 type session struct {
 	key string // names its record and its folder, and is the seat's holder
+	// account is the register's id of the account it runs on, the same for its life.
+	account string
 
 	// ending is held by the close that is under way, and by a try to start the session
 	// again. A close ends the try first (closes, cancel).
@@ -227,7 +229,8 @@ func (d *Driver) current(s *session) fleet.SessionState {
 	}
 	st.Sandbox, st.PermissionMode = s.rec.Sandbox, s.rec.Mode
 	st.MessagingTool = d.messagingTool(s.rec, s.view.Tool)
-	return st
+	st.Usage = s.view.usage()
+	return d.withQuota(s, st)
 }
 
 func (d *Driver) describe(s *session) fleet.Session {
@@ -263,7 +266,9 @@ func (s *session) interested(id string, yes bool) {
 func (d *Driver) fold(s *session, l *link, f keeper.Frame, body []byte) {
 	s.mu.Lock()
 	before := d.current(s)
-	s.view.apply(f, body)
+	said := s.view.apply(f, body)
+	// The account knows it before anybody is told.
+	blocked := d.plans.take(s.account, said)
 	s.view.notPassedOn(notPassedOn(f))
 	var open []*ask
 	if f.K == frameLive {
@@ -278,6 +283,12 @@ func (d *Driver) fold(s *session, l *link, f keeper.Frame, body []byte) {
 	close(s.changed)
 	s.changed = make(chan struct{})
 	s.mu.Unlock()
+	if blocked {
+		d.quotaChanged(s.account, s)
+	}
+	if said.ask {
+		d.wantLimits(s.account)
+	}
 	// What the server asked while nobody was there holds its turn until it is answered. What
 	// a person is asked is in the state by now.
 	for _, a := range open {
@@ -522,7 +533,7 @@ func (d *Driver) create(ctx context.Context, spec fleet.SessionSpec, call string
 		}
 		return nil, err
 	}
-	s.rec.Seat = seat.ID
+	s.rec.Seat, s.account = seat.ID, seat.Account
 	credential, err := d.credentials.Mint(DefaultRuntime)
 	if err != nil {
 		d.logf("codex: a session's credential could not be made: %s", logtext.Text(bareCause(err), logMax))
@@ -557,6 +568,7 @@ func (d *Driver) create(ctx context.Context, spec fleet.SessionSpec, call string
 	d.wg.Add(1)
 	d.mu.Unlock()
 	d.announce(s.record(), fleet.EventSessionCreated, d.describe(s))
+	d.wantLimits(s.account)
 	go d.watchServer(s)
 	if spec.Prompt == "" {
 		release()
@@ -714,7 +726,7 @@ func (d *Driver) start(ctx context.Context, s *session, seat seatRecord, a admis
 		return err
 	}
 	opt := d.keeperOptions(keeperDir)
-	opt.Argv, opt.Env, opt.WorkDir, opt.Mask = argv, envList(env), a.grants.cwd, append(masks(a.env, *account), tool.masks()...)
+	opt.Argv, opt.Env, opt.WorkDir, opt.Mask = argv, envList(env), a.grants.cwd, append(masks(a.env, *account, seat), tool.masks()...)
 	h, err := keeper.Start(opt)
 	if o.again && errors.Is(err, keeper.ErrHeld) {
 		return err // one that was started before came first
@@ -743,7 +755,7 @@ func (d *Driver) start(ctx context.Context, s *session, seat seatRecord, a admis
 		return gateRefusal("the codex server's keeper did not answer")
 	}
 	box := newInbox()
-	thread, err := d.pass(ctx, d.connect(s, cl, box.put), box, gateRequest{account: seat.Account, thread: was.ID, cwd: a.grants.cwd, policy: policies[a.mode],
+	thread, err := d.pass(ctx, d.connect(s, cl, box.put), box, gateRequest{seat: seat.ID, account: seat.Account, thread: was.ID, cwd: a.grants.cwd, policy: policies[a.mode],
 		developer: a.developer, program: program, home: filepath.Join(seatDir, homeName),
 		model: was.Start.Model, effort: was.Start.Effort, messaging: tool})
 	if err != nil {
@@ -765,6 +777,7 @@ func (d *Driver) start(ctx context.Context, s *session, seat seatRecord, a admis
 	}
 	if err := d.change(s, false, func(r *record) {
 		s.view.Thread, s.told = thread.id, true
+		d.plans.save() // before what it was read from is passed over
 		r.ID, r.Unproved = thread.id, false
 		if r.Cursor = 0; s.view.quiet() { // else the one of the last run stays, and the journal is read whole
 			r.Cursor, r.View = s.view.Seq, s.view.atRest()
@@ -930,13 +943,17 @@ func (d *Driver) lookAfter(s *session, l *link) whyLeft {
 // tend does what the view asks for, and says when to look again if nothing changes.
 func (d *Driver) tend(s *session, l *link) (again time.Duration) {
 	s.mu.Lock()
-	ready, blind := s.live && s.link == l && !s.gone, s.view.Blind
-	if ready { // a keeper stays for a while after its server, so an answer of it is not enough
+	ready, blind, first := s.live && s.link == l && !s.gone, s.view.Blind, false
+	if ready {
+		first = s.restored // a keeper stays for a while after its server, so an answer of it is not enough
 		s.restored = false
 	}
 	s.mu.Unlock()
 	if !ready {
 		return 0
+	}
+	if first {
+		d.wantLimits(s.account)
 	}
 	if blind && !d.lookAgain(s, l) {
 		again = d.limits.retry
@@ -1029,6 +1046,7 @@ func (d *Driver) saveAtRest(s *session, l *link) {
 	}
 	save := func(r *record) {
 		if s.view.quiet() { // else the next turn's end is time enough
+			d.plans.save() // first: what the view has read is not read again
 			r.Run, r.Cursor, r.View = s.view.Run, s.view.Seq, s.view.atRest()
 		}
 		if file != "" {
@@ -1083,7 +1101,13 @@ func (d *Driver) Close(_ context.Context, req fleet.Request, ref fleet.SessionRe
 	defer d.wg.Done()
 
 	end := d.enderOf(s.key, rec)
-	if err := end.try(func() error { return d.change(s, true, func(r *record) { r.Ending = true }) }); err != nil {
+	if err := end.try(func() error {
+		return d.change(s, true, func(r *record) {
+			// What it spent goes along, for a start of the service that has to finish this.
+			d.plans.save()
+			r.Ending, r.View = true, s.view.atRest()
+		})
+	}); err != nil {
 		said := "nothing was stopped"
 		if end.killed() {
 			said = "its server was stopped, because something closes this service's folders; close it again"
@@ -1099,6 +1123,14 @@ func (d *Driver) Close(_ context.Context, req fleet.Request, ref fleet.SessionRe
 	if l != nil {
 		l.close()
 	}
+	var spent *fleet.ClosedUsage
+	end.stopped = func() {
+		s.mu.Lock()
+		v := s.view.atRest()
+		s.mu.Unlock()
+		d.readRest(v, s.key, rec.Run, s.account)
+		spent = v.lastUsage()
+	}
 	note, err := d.tearDownBy(end, lost)
 	if err != nil {
 		s.setState(fleet.UnknownState(fleet.ConfidenceObserved, "a close did not finish, and the session's server may still run; close it again"))
@@ -1108,8 +1140,9 @@ func (d *Driver) Close(_ context.Context, req fleet.Request, ref fleet.SessionRe
 	d.mu.Lock()
 	delete(d.sessions, rec.ID)
 	d.mu.Unlock()
+	d.keepFinal(rec.ID, spent)
 	d.announce(rec, fleet.EventSessionClosed, fleet.SessionStatePayload{Ref: d.ref(s),
-		State: fleet.ObservedState(fleet.StatusDead, "the session was closed", nil)})
+		State: fleet.ObservedState(fleet.StatusDead, "the session was closed", nil), FinalUsage: spent})
 	return fleet.Ack{Accepted: true, Note: note}, nil
 }
 
@@ -1158,6 +1191,9 @@ func (d *Driver) tearDownBy(end *ender, lost bool) (note string, err error) {
 	defer held.Release()
 	// Nothing of the session closes these again, unless its keeper died before it.
 	repairModes(d.stateDir, key)
+	if end.stopped != nil {
+		end.stopped()
+	}
 	if seat != "" {
 		// On disk before the folder goes, which is what said it: a pass that finds no
 		// folder must not have to guess.
@@ -1262,6 +1298,13 @@ func (d *Driver) takeOver() error {
 	if err != nil {
 		return err
 	}
+	doc := d.seats.view()
+	accountOf := func(rec record) string {
+		if seat := doc.seat(rec.Seat); seat != nil {
+			return seat.Account
+		}
+		return ""
+	}
 	known := map[string]bool{}
 	unfinished := map[string]record{}
 	for _, e := range entries {
@@ -1277,13 +1320,23 @@ func (d *Driver) takeOver() error {
 		}
 		if rec.ID == "" || rec.Ending {
 			unfinished[key] = rec
+			if rec.ID != "" {
+				// Before this returns, and not where the rest of the close is done: the closed
+				// session is written down by the first listing, with the figure or without.
+				s := newSession(key, rec)
+				d.readRest(&s.view, key, rec.Run, accountOf(rec))
+				d.keepFinal(rec.ID, s.view.lastUsage())
+			}
 			continue
 		}
 		if rec.Prompt != nil && rec.Prompt.Outcome == nil {
 			rec.Prompt = fleet.PromptDelivered(fleet.OutcomeUnknown, "the service was restarted before it was known what became of the prompt")
 		}
 		s := newSession(key, rec)
-		s.restored = true
+		s.restored, s.account = true, accountOf(rec)
+		if r := s.view.Refused; r != nil && r.Limit == "" {
+			d.plans.take(s.account, learned{at: r.At, refused: r}) // where the file was lost
+		}
 		s.setState(fleet.UnknownState(fleet.ConfidenceObserved, "the service has started and has not reached the session's server yet"))
 		if rec.Start != nil && len(rec.Start.EnvNames) > 0 {
 			// A keeper stays for a while after its server, to tell how that ended.
@@ -1292,11 +1345,15 @@ func (d *Driver) takeOver() error {
 				d.left++
 			}
 		}
+		d.mu.Lock()
 		d.sessions[rec.ID] = s
+		d.mu.Unlock()
 		d.wg.Add(1)
 		go d.watchServer(s)
 	}
-	doc := d.seats.view()
+	for _, b := range d.plans.blocks() {
+		d.quotaChanged(b.Credential, nil) // its reset time can pass from now on
+	}
 	settle, err := d.seats.settleAtStart(known)
 	if err != nil {
 		return err
@@ -1365,5 +1422,6 @@ func (d *Driver) List(_ context.Context, _ fleet.Request, f driver.ListFilter) (
 	}
 	slices.SortFunc(out, func(a, b fleet.Session) int { return a.StartedAt.Compare(*b.StartedAt) })
 	n := len(out)
-	return fleet.NewCollection(out, []fleet.SourceStatus{{Machine: d.machine, Status: fleet.SourceOK, Count: &n, ObservedAt: d.now().UTC()}})
+	return fleet.NewCollection(out, []fleet.SourceStatus{{Machine: d.machine, Status: fleet.SourceOK, Count: &n, ObservedAt: d.now().UTC(),
+		Quotas: d.plans.blocks()}})
 }

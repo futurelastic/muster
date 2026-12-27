@@ -7,14 +7,16 @@
 // messages, is stopped, and goes on over a restart of the service (muster #903). One
 // whose server has ended is started again with its conversation, in the same way as a new
 // one (resume.go, muster #929). Its approval requests are questions a person answers
-// (approval.go, muster #904).
+// (approval.go, muster #904). It says what a session spent (usage.go), and how much of its
+// plan an account has used and whether it refuses work (limits.go, muster #905).
 //
 // # What the service knows of a sign-in
 //
 // Codex signs in and renews. The service never opens the sign-in file: it checks
 // that the file is there, is this user's and is closed to others, and asks Codex
 // for the rest. It keeps the account's address and plan in the register, because
-// the account list shows them; neither is ever logged.
+// the account list shows them, and the provider's ids of the person and the account, so
+// that a session's journal can leave them out. None is ever logged.
 package codex
 
 import (
@@ -79,6 +81,11 @@ type limits struct {
 	// as a try that failed.
 	again  []time.Duration
 	steady time.Duration
+	// askGap is the least time between two questions for one account's plan figures.
+	askGap time.Duration
+	// resetGrace is how long after its reset time a limit is said to be due, as on the
+	// terminal runtime.
+	resetGrace time.Duration
 }
 
 func defaultLimits() limits {
@@ -86,7 +93,8 @@ func defaultLimits() limits {
 		name: time.Minute, retry: 2 * time.Second, logout: 5 * time.Second, stop: 5 * time.Second,
 		gate: 25 * time.Second, relink: 2 * time.Second, rehost: 30 * time.Second,
 		models: 5 * time.Second, answer: 10 * time.Second, confirm: 5 * time.Second, commands: 3 * time.Second,
-		again: []time.Duration{5 * time.Second, 30 * time.Second, 2 * time.Minute, 10 * time.Minute}, steady: time.Minute}
+		again: []time.Duration{5 * time.Second, 30 * time.Second, 2 * time.Minute, 10 * time.Minute}, steady: time.Minute,
+		askGap: 2 * time.Minute, resetGrace: 2 * time.Minute}
 }
 
 // Driver is the codex runtime on one machine.
@@ -132,6 +140,21 @@ type Driver struct {
 	// left is how many sessions the start of this driver found waiting for their caller's
 	// environment.
 	left int
+
+	// plans are the accounts' plan figures and blocks (limits.go). quotaMu is held while a
+	// machine.quota event is made and sent; quotaSaid is what the last one of each account
+	// said, and quotaDue tells of a reset time that passes.
+	plans     *plans
+	quotaMu   sync.Mutex
+	quotaSaid map[string]*fleet.QuotaBlock
+	quotaDue  map[string]*time.Timer
+	// askings are the questions for those figures, by account.
+	askMu   sync.Mutex
+	askings map[string]*asking
+
+	// finals are the figures of closed sessions that nobody has fetched yet (usage.go).
+	finalMu sync.Mutex
+	finals  []driver.CapturedUsage
 
 	// ctx ends when the service stops; wg counts what still runs for it: a sign-in, a
 	// create, a close, and the watch of each session.
@@ -217,6 +240,7 @@ func New(cfg Config) (*Driver, error) {
 		sessionEnv: cfg.SessionEnv, service: cfg.ServiceFiles, slice: cfg.Slice, host: cfg.host, sessions: map[string]*session{},
 		credentials: cfg.Credentials, messagingURL: cfg.MessagingURL,
 		removeAll: privfs.RemoveAll, openRollout: openRollout, starting: make(chan struct{}, 2),
+		quotaSaid: map[string]*fleet.QuotaBlock{}, quotaDue: map[string]*time.Timer{}, askings: map[string]*asking{},
 		labels: goos == "darwin", endLabelled: cfg.endLabelled, problem: cfg.problem}
 	if d.host == nil {
 		d.host = sandbox.HostSupport
@@ -256,6 +280,7 @@ func New(cfg Config) (*Driver, error) {
 		d.records, err = openRecords(d.stateDir)
 	}
 	if err == nil {
+		d.plans = openPlans(d.seats.store, d.logf, d.now, d.limits.resetGrace)
 		d.loadModels()
 		d.lookAtHost()
 		err = d.takeOver()
@@ -280,6 +305,12 @@ func (d *Driver) Shutdown() error {
 	d.mu.Unlock()
 	d.stop()
 	d.wg.Wait()
+	d.quotaMu.Lock()
+	for _, t := range d.quotaDue {
+		t.Stop()
+	}
+	d.quotaMu.Unlock()
+	d.plans.save()
 	return nil
 }
 
@@ -330,6 +361,8 @@ func (d *Driver) Capabilities() fleet.DriverCapabilities {
 		ReadsTurns:           fleet.Declared(false),
 		ReadsRecord:          fleet.Declared(false),
 		ReportsConversation:  fleet.Declared(false),
+		ReportsUsage:         true,
+		ReportsContext:       true,
 		SupportsAgentSpec:    fleet.Declared(false),
 		AgentSpecParts:       &fleet.AgentSpecParts{},
 		Respond:              &fleet.RespondSupport{Kinds: []fleet.PromptKind{fleet.PromptToolPermission}},
@@ -386,9 +419,12 @@ func (d *Driver) Rename(_ context.Context, _ fleet.Request, ref fleet.SessionRef
 
 var (
 	_ driver.Driver                 = (*Driver)(nil)
+	_ driver.CredentialReporter     = (*Driver)(nil)
+	_ driver.FinalUsageReporter     = (*Driver)(nil)
 	_ driver.FixedIDHolder          = (*Driver)(nil)
 	_ driver.ModelsReporter         = (*Driver)(nil)
 	_ driver.PromptOutcomeReporter  = (*Driver)(nil)
+	_ driver.QuotaReporter          = (*Driver)(nil)
 	_ driver.UnaskedWriter          = (*Driver)(nil)
 	_ driver.RecordHolder           = (*Driver)(nil)
 	_ driver.RecreationReporter     = (*Driver)(nil)

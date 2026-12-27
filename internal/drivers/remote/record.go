@@ -17,9 +17,10 @@ import (
 // Forwarded exactly as Turns is, for the same reason: the session, its record
 // and the cursor's meaning all live on the peer, so corroboration, the boundary
 // on what may be returned and the `record` grant are all applied there, by the
-// machine that owns the data, against the caller's asserted identity (§13). This
-// driver never reads, filters or rewrites a message; it carries the peer's page
-// back as it came — Format included, which is the peer's to state.
+// machine that owns the data, to the relaying machine and not to the caller it
+// names (§13, ADR 860). This driver never reads, filters or rewrites a message;
+// it carries the peer's page back as it came — Format included, which is the
+// peer's to state.
 func (d *Driver) Record(ctx context.Context, req fleet.Request, ref fleet.SessionRef, q fleet.RecordQuery) (fleet.RecordPage, error) {
 	ctx, cancel := d.bounded(ctx)
 	defer cancel()

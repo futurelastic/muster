@@ -114,27 +114,39 @@ func (d *Driver) callerEnv(spec fleet.SessionSpec) (map[string]string, error) {
 	return env, nil
 }
 
-// What a journal shows in place of the account's address and the person's id. Neither
+// What a journal shows in place of the account's address, the person's id and the
+// provider's id of the account. None
 // can be the name of a variable, so no caller's value is ever shown as one.
 const (
-	accountMask = "account-address"
-	userMask    = "account-user"
+	accountMask  = "account-address"
+	userMask     = "account-user"
+	providerMask = "account-provider-id"
 )
 
-// masks are the values a session's journal may not hold: what was put into its
-// environment, and who its account is (ADR 901 § 7). A value that is spelled another
-// way inside JSON is given both ways.
-func masks(env map[string]string, a accountRecord) []keeper.Mask {
-	var out []keeper.Mask
-	add := func(name, value string) {
-		if value == "" {
-			return
-		}
-		out = append(out, keeper.Mask{Name: name, Value: value})
-		if raw, err := json.Marshal(value); err == nil && string(raw[1:len(raw)-1]) != value {
-			out = append(out, keeper.Mask{Name: name, Value: string(raw[1 : len(raw)-1])})
-		}
+// masked is how a journal shows a value of that name.
+func masked(name string) string { return fmt.Sprintf("[secret:%s]", name) }
+
+// providerMasks hide the provider's id of an account, "" for one that is not known.
+func providerMasks(id string) []keeper.Mask { return appendMask(nil, providerMask, id) }
+
+// appendMask adds a value, and also how JSON spells it when that is another way.
+func appendMask(out []keeper.Mask, name, value string) []keeper.Mask {
+	if value == "" {
+		return out
 	}
+	out = append(out, keeper.Mask{Name: name, Value: value})
+	if raw, err := json.Marshal(value); err == nil && string(raw[1:len(raw)-1]) != value {
+		out = append(out, keeper.Mask{Name: name, Value: string(raw[1 : len(raw)-1])})
+	}
+	return out
+}
+
+// masks are the values a session's journal may not hold: what was put into its
+// environment, and who its account is (ADR 901 § 7). seat is the one it runs on: each
+// has a sign-in of its own.
+func masks(env map[string]string, a accountRecord, seat seatRecord) []keeper.Mask {
+	out := providerMasks(seat.ProviderID)
+	add := func(name, value string) { out = appendMask(out, name, value) }
 	add(accountMask, a.Address)
 	add(userMask, a.UserID)
 	names := make([]string, 0, len(env))
@@ -151,5 +163,5 @@ func masks(env map[string]string, a accountRecord) []keeper.Mask {
 // isAccount reports whether the address a session's server gave is a's. It is read
 // from the journal, where the registered address itself is masked.
 func isAccount(doc *registerDoc, id, address string) bool {
-	return address == fmt.Sprintf("[secret:%s]", accountMask) || (address != "" && doc.digest(address) == id)
+	return address == masked(accountMask) || (address != "" && doc.digest(address) == id)
 }

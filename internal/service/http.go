@@ -551,10 +551,10 @@ func reading(next http.HandlerFunc) http.HandlerFunc {
 // callerFrom derives the authority a request is made on behalf of (§6, §13).
 //
 // Credential is the bearer token the req actually presented — not this
-// service's own. That is the whole of §13's "proxying does not launder
-// authorization": when this service forwards to a peer, the peer sees the
-// token of whoever started the request, and authorizes them rather than the
-// machine that relayed it.
+// service's own. A remote driver forwards it only when this machine holds no
+// credential of its own on the peer (one shared token). Otherwise it
+// authenticates there as this machine, the peer judges the call by what it
+// grants this machine, and Principal travels as an assertion (ADR 860).
 //
 // Principal is provenance, not identity, and the difference is worth being
 // honest about. While the fleet authenticates with one shared token (§7.2),
@@ -1745,10 +1745,10 @@ func handleCreateSession(svc *Service) http.HandlerFunc {
 		// reviewing a grants table would see it.
 		//
 		// Only checked when this machine is the one serving the create. A
-		// relayed create is authorized by the PEER, against the same
-		// credential, under its own table — §13's "proxying does not launder
-		// authorization" — and a second opinion here could only disagree with
-		// the host that actually holds the session.
+		// relayed create is authorized by the PEER, by what it grants this
+		// machine (with one shared token, by the caller's forwarded
+		// credential). Here the caller needs `relay` and no other grant: asking
+		// for `send` on the entry machine too was rejected (ADR 860).
 		if elevated := createNeedsSend(body); elevated != "" && (machine == "" || machine == svc.Self()) {
 			if p, ok := principalOf(r); ok && !p.Allows(GrantSend) {
 				writeError(w, sendRefusal(p, elevated, machine))

@@ -95,13 +95,16 @@ type Service struct {
 	// cannot change while the binary runs.
 	build fleet.Build
 
-	// peerCredential authorizes this service's OWN long-lived reads from
-	// peers — specifically the event subscriptions the hub multiplexes.
+	// peerCredential is what this service's OWN long-lived reads from peers
+	// carry — specifically the event subscriptions the hub multiplexes. It
+	// reaches a peer only where this machine holds no credential of its own
+	// there (one shared token); otherwise the driver presents that one, as it
+	// does for a relayed call (ADR 860).
 	//
 	// This is deliberately not the confused deputy D1 removed, and the
-	// difference is worth being precise about. A unary proxied call has
-	// exactly one caller, so it must present that caller's authority, and a
-	// proxy holding its own credential could silently substitute it. A
+	// difference is worth being precise about. With one shared token a unary
+	// proxied call has exactly one caller, so it forwards that caller's
+	// credential, and a proxy holding its own could silently substitute it. A
 	// multiplexed subscription has MANY callers at once and outlives any of
 	// them: there is no single original caller whose authority it could
 	// carry, so pretending otherwise would mean picking one subscriber's
@@ -211,6 +214,9 @@ type Service struct {
 	// events is the service-wide event plane: §7.3's cursor and epoch live
 	// here because they are per service instance, not per driver.
 	events *hub
+	// quotaFeed is held while a machine.quota event is completed and published
+	// (publishQuota).
+	quotaFeed sync.Mutex
 
 	// principalTable is the live principal table the mux was built over, if any
 	// (muster #347); long-lived handlers bind their streams to it.
@@ -553,8 +559,9 @@ func (s *Service) Events(ctx context.Context, scope Scope, filter driver.Subscri
 }
 
 // SetPeerCredential supplies the authority for this service's own peer
-// subscriptions. See the field comment; without it, peer streams are refused
-// and the fleet's event plane is silently local-only.
+// subscriptions. See the field comment; without it, a peer this machine holds
+// no credential of its own on refuses the stream, and the event plane is
+// silently local-only for that peer.
 func (s *Service) SetPeerCredential(tok string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

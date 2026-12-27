@@ -259,7 +259,7 @@ func parseUsage(raw []byte, now time.Time) ([]UsageWindow, bool) {
 	}
 	add("", w.RateLimit)
 	for _, a := range w.Additional {
-		add(slug(a.LimitName), a.RateLimit)
+		add(Slug(a.LimitName), a.RateLimit)
 	}
 	return out, len(out) > 0
 }
@@ -281,16 +281,16 @@ func (x *usageWindowWire) window(prefix string, now time.Time) (UsageWindow, boo
 	default:
 		return UsageWindow{}, false
 	}
-	name := windowName(x.LimitWindowSeconds)
+	name := WindowName(x.LimitWindowSeconds)
 	if prefix != "" {
 		name = prefix + "-" + name
 	}
 	return UsageWindow{Window: name, UsedPercent: pct, ResetsAt: resets.Truncate(time.Second)}, true
 }
 
-// windowName is the wire name of a window of the given length: "5h" and "weekly"
+// WindowName is the wire name of a window of the given length: "5h" and "weekly"
 // are the two a plan has today; any other length reads as its hours or seconds.
-func windowName(seconds int64) string {
+func WindowName(seconds int64) string {
 	switch {
 	case seconds == 5*3600:
 		return "5h"
@@ -304,8 +304,8 @@ func windowName(seconds int64) string {
 	return fmt.Sprintf("%ds", seconds)
 }
 
-// slug lower-cases a limit's name into the characters a window name may hold.
-func slug(s string) string {
+// Slug lower-cases a limit's name into the characters a window name may hold.
+func Slug(s string) string {
 	var b strings.Builder
 	dash := false
 	for _, r := range strings.ToLower(strings.TrimSpace(s)) {
