@@ -10,6 +10,20 @@ first final that carried it; a final that carried no entry has no heading.
 
 ## Next version (unreleased)
 
+- **A session's environment record is read only when it is finished** (muster #965, terminal runtime). A read
+  that landed while the record was being written answered `known: true` with the session's `PATH` and no names,
+  and stayed so. The record is now written beside its path and renamed into place. **What to do:** nothing.
+
+- **A rename onto a name in use answers `409 conflict`** (muster #927, terminal runtime). It answered
+  `400 invalid`, on its own machine and through a relay, while the API reference says `409` and a fixed-id
+  session already answered it. **What to do:** a client that matched `invalid` for this refusal matches
+  `conflict`.
+
+- **A refused turn under a prompt is seen, and a prompt with an empty line is not one** (muster #883, terminal
+  runtime). The echo of a prompt is left out of the failed-turn check. It took in an error notice drawn directly
+  under the prompt, so that turn had no `lastTurn`, and it stopped at an empty line in the prompt, so the words
+  `API Error` below that line gave `failed` with no turn answered. **What to do:** nothing.
+
 - **A session read lists the background work it is still waiting for** (muster #963, terminal runtime).
   `GET /v1/machines/{machine}/sessions/{id}` carries `state.openTasks`: `[{id, kind, tool, since}]`, with `kind`
   `mcp`, `shell` or `agent`. An `idle` session with open tasks stays `idle`. `[]` means none and an absent field

@@ -5898,7 +5898,10 @@ func (d *Driver) Rename(ctx context.Context, req fleet.Request, ref fleet.Sessio
 		// sessions cannot share a name, and the failure mode of finding out
 		// afterwards is an operator who believes a rename happened.
 		if rows[i].session == to {
-			return fleet.RenameAck{}, fmt.Errorf("rename: %q is already in use on this machine", to)
+			// muster #927: typed, because an untyped refusal is answered
+			// `400 invalid` and the request is well formed.
+			return fleet.RenameAck{}, &fleet.Error{Kind: fleet.ErrorConflict, Machine: d.machine,
+				Message: fmt.Sprintf("rename: %q is already in use on this machine", to)}
 		}
 	}
 	if live == nil {
