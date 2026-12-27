@@ -96,11 +96,15 @@ func newestPicks(marks []mark, end int, floor uint64, limit int) (picks []mark, 
 	ended := map[uint64]map[string]mark{} // by the frame a call was announced in
 	for i, m := range slices.Backward(marks) {
 		switch {
-		case m.kind == markResult && m.begin > floor:
+		case (m.kind == markResult || m.kind == markCall) && m.begin > floor:
+			// The result of a call, or the call made an entry again. It is listed
+			// where the call first was, and the newest of them says the most.
 			if ended[m.begin] == nil {
 				ended[m.begin] = map[string]mark{}
 			}
-			ended[m.begin][m.key] = m
+			if _, newer := ended[m.begin][m.key]; !newer {
+				ended[m.begin][m.key] = m
+			}
 			continue
 		case i >= end:
 			continue
