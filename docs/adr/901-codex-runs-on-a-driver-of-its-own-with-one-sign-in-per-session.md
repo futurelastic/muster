@@ -57,6 +57,10 @@ sign-in rows used made-up tokens and a local stand-in for the renewal server).
 | Interrupt with an approval pending | the turn ends, the command does not run, the next send works | #901 |
 | **Interrupt with a command running** | the turn ends and **the command goes on**, also through the next turn. `thread/backgroundTerminals/list` names it with its item id, and `…/terminate` ends that one and leaves an earlier turn's alone | #901 |
 | Server killed with an approval pending | the turn reads `interrupted`; it is not asked again | #901 |
+| A sub-agent's thread | no `thread/started` for it: its parent gets the item `subAgentActivity`, and its `turn/started`, `turn/completed` and command items come on the same connection. `thread/list` with `ancestorThreadId` names every one below a thread, with its status | #945 |
+| **Interrupt of a turn with sub-agents** | it stops one thread's turn and **nothing else**: not its sub-agents, not its commands. Each is stopped with `turn/interrupt` of its own thread; a waiting approval request of it then falls away (`serverRequest/resolved`) | #945 |
+| A running command, in `thread/turns/list` with all items | **not named**, before or after its turn was interrupted. Only the item notices name it | #945 |
+| A sub-agent's turn that ends | starts no turn of its idle parent (watched for 20 seconds) | #945 |
 | A call the guard refused | there is **no item** for it in the turn, only `hook/completed` | #901 |
 | Conversation in another home | copying its one rollout file is enough: a server on another home resumed it with its history, instructions and approval policy | #901 |
 | Home emptied except that file | the thread resumes | #901 |
@@ -470,7 +474,7 @@ held seats after every refusal, `TestCreate_CutShort`, `TestRestart_FinishesACre
 | `Send` | served | starts a turn, or steers the running one (§5); `submit:false` unsupported |
 | `State` | served | from the driver's own view of the journal (§4), no round trip |
 | `Respond` | served with a stated limit | commands, file changes and tool calls (§6) |
-| `Interrupt` | served | `turn/interrupt`, then the turn's commands are ended (§5); no turn, nothing to do |
+| `Interrupt` | served | `turn/interrupt` of every turn that runs, the sub-agents' included, then those turns' commands are ended (§5); none, nothing to do |
 | `Close` | served | the thread needs no goodbye; the keeper is stopped, then §1 *Giving it back*. It closes when the server does not answer (ADR 473) |
 | `Discard` | unsupported | no composer |
 | `Rename` | unsupported | no substrate handle; the service holds the name (ADR 870) |
@@ -594,16 +598,17 @@ session that cannot have the tool starts without it, and `messagingTool` says wh
 | Status | Observed as |
 |---|---|
 | `starting` | from taking the seat until the gate has passed |
-| `working` | a turn has started and not completed, and nothing is waiting for an answer |
+| `working` | a turn has started and not completed, the session's own or a sub-agent's, and nothing is waiting for an answer |
 | `waiting_input` | an approval request is unanswered |
 | `quota_blocked` | a usage limit refused the last request of the session, and none was answered since (§9). A message the guard blocks changes nothing |
-| `idle` | the thread is loaded and no turn runs; also a parked session |
+| `idle` | the thread is loaded and no turn runs, a sub-agent's neither; also a parked session |
 | `dead` | the server is gone and cannot be resumed |
-| `unknown` | after a restart before the journal is read, waiting to be revived, a failed gate on resume, or a server that does not answer within the deadline |
+| `unknown` | after a restart before the journal is read, waiting to be revived, a failed gate on resume, or a server that does not answer within the deadline; after a gap in the journal, until the server has said what runs |
 
 Where two hold at once: a gap in the journal (`unknown`), then `waiting_input`, then `working`, then the
 last turn's refusal, then `idle`. A sub-agent's request makes the session `waiting_input` also when no turn
-of its own runs.
+of its own runs, and so does a sub-agent's turn make it `working` (#945): the evidence says that only a sub-agent works.
+A message sent then starts a turn of the session's own.
 
 All are `confidence: observed`: they come from `turn/started`, `turn/completed` and the
 server's requests. The thread's own status is a cross-check. Its `systemError` is not a
@@ -655,10 +660,21 @@ it to the model only after the answer, and an interrupt in between would lose it
 
 **Interrupt is two steps**, because Codex ends the turn and leaves its command running:
 `turn/interrupt`, then `thread/backgroundTerminals/list`, and `…/terminate` for each entry
-whose item belongs to that turn. A command an earlier turn left running on purpose, such as a
-development server, is not touched. The receipt says when a command could not be confirmed
+whose item belongs to that turn. A command an earlier turn of the session's own thread left running on purpose, such
+as a development server, is not touched. The receipt says when a command could not be confirmed
 ended. These methods are marked experimental in the release, so `muster compat` checks them.
 Rejected: `…/clean`, which ends the earlier ones too.
+
+**An interrupt means that the session stops working** (ruled on #945). So it stops the running turn of every
+sub-agent too, a sub-agent's sub-agent included, and ends the commands of those turns, also when the session's own
+turn is over. It goes in passes: each stops what the journal shows running, then asks `thread/list` for the
+sub-agents below the thread, until neither shows one. One that started meanwhile is stopped by the next pass.
+A sub-agent's turn that could not be confirmed stopped, or a list that was not answered, makes the call fail
+`unreachable` and retryable, saying whether the session's own turn was stopped and how many sub-agents may still
+work. It is an error because a caller never reads the note of an answer, so a partial stop must not look like a
+success. A sub-agent's commands are known by its item notices; where the start of its turn was in a gap, every command
+of its thread is ended.
+Rejected: stopping parents before their children in one pass, since any agent can wake another.
 
 A message sent before the interrupt and not yet read is delivered after it, as above.
 
@@ -738,8 +754,8 @@ change it is of, for every open one. Release 0.180.0 sends it only while the mod
 before the item, and only with a feature that is off (in the source). It can then hold a part of the patch, so
 one for a change that has no item and no open request is passed over, and the item brings the whole.
 
-**An interrupt** ends the session's own turn and what it asked. A sub-agent's request stays, the interrupt's
-note says so, and it can still be answered.
+**An interrupt** ends every turn of the session, the sub-agents' too (§ 5), and what each asked. A request of a
+sub-agent ends with its turn, and its nonce is refused like any other that is over.
 
 **Not offered:** the answer that also changes Codex's own rules for similar commands. It
 writes to the home, which is rebuilt at the next start, so the "always" would be forgotten
@@ -765,10 +781,12 @@ not, on Linux: that the keeper be the reaper of what its agent starts (§ 2a, AD
 - The journal is the record, so the driver never calls `trim`. The keeper itself drops the oldest part
   when the journal reaches its bound. **After such a gap** what the thread does is not known, so the state
   is `unknown` until the server has said it (`thread/read`, and `thread/turns/list` for a running turn),
-  and no message from before it is sent again.
+  and no message from before it is sent again. Which sub-agents work is asked too (`thread/list`), and until
+  that is answered a session with no turn of its own reads `unknown`, not `idle`. So is it once for a record
+  that a build from before #945 saved, which says nothing of them.
 - **One view of the journal** answers for the state, a delivery and an interrupt. It takes each frame once,
-  by its number, and says the same whether it is read as it grows or whole after a restart. When a turn
-  has ended and nothing is open, it is saved in the session's record, so that a restart reads on from there.
+  by its number, and says the same whether it is read as it grows or whole after a restart. When no turn
+  runs, a sub-agent's neither, and nothing is open, it is saved in the session's record, so that a restart reads on from there.
 - A request of the server that nobody answered, because the service was down, is asked when the journal
   has been read, or refused if it is not one that is shown (§6). Without that its turn would wait for ever.
 - **The record says what the session was started with**, and it is started again with that: the
@@ -988,7 +1006,7 @@ side and nothing of a new release. Shown by `TestCandidate_OnlyTheCheck` and the
    still denied.
 6. A resume that fails the gate writes no prompt.
 7. An interrupt with a command running: the command is gone, and one left by an earlier turn
-   still runs.
+   still runs. The same with a sub-agent's command running: it is gone too.
 8. A create with no sandbox is refused `unsupported`, takes no seat and leaves no process.
 9. A session's tool cannot read the sign-in of another seat.
 
@@ -1070,8 +1088,13 @@ file edits, which the server makes itself, and it does nothing on macOS.
   and not in its sandbox, so nothing here ends it.
 - **A session's tools can change the definition in the conversation's file**, like the rest of its history. The
   text the service keeps is out of their reach, and is what the model gets after the next compaction.
-- **An interrupt ends the commands of the session's own thread.** What it does to a sub-agent that works, and to
-  that one's commands, is not known (#907).
+- **An interrupt ends the commands of the turns it stops.** One that a sub-agent's turn left running and that turn
+  is over goes on, like one of an earlier turn of the session's own. Where the start of a sub-agent's turn was lost
+  with a part of the journal, all commands of its thread are ended, one of an earlier turn included.
+- **A command that the session's own turn started inside a gap of the journal** cannot be named, so an interrupt
+  leaves it running.
+- **A second interrupt after one that timed out** finds no turn of what the first one stopped, so a command the first
+  did not get to end goes on.
 - **A session that is open over the update to #905** has no count of what it spent before. Its sums begin with the
   total Codex names next, and if the first request after the update is refused, the reset time is missing once.
 - **The name of the account's workspace**, which `account/read` can carry, is not masked in the journal.
@@ -1082,9 +1105,10 @@ file edits, which the server makes itself, and it does nothing on macOS.
 - **A request that was open when a part of the journal was dropped is not shown again.** The server does
   not repeat it, and the state says that a request may have been lost. While a turn of the session runs it reads
   `working`, and an interrupt ends the turn. With none it reads `idle`, or `quota_blocked` after a refusal
-  by a usage limit, and the request can be a sub-agent's.
+  by a usage limit, and the request can be a sub-agent's; that sub-agent's turn then still runs, so the session
+  reads `working` until an interrupt ends it.
   The state says so until a turn starts or an interrupt is answered (ruled on #937), also after a restart of the
-  service. Neither is known to end a sub-agent's request (#907).
+  service.
 - **A lost message is written again on the word of the journal**: its steer was answered, its turn ended, and its
   id did not come. If the server ever wrote that id after the turn's end, the message would arrive twice.
 - **`modelProvider: "openai"` proves the provider's name and not its address** (measured in #907). A machine-wide Codex
@@ -1121,9 +1145,12 @@ next turn, resuming after a limit, images in the record, a plan mode, questions 
   - the exact words of a refused steer and interrupt. Other words are taken as "not known", so nothing
     is sent twice, but a steer into a turn that has just ended is then `unknown` instead of a new turn;
   - `model/list`, and a model and effort on `turn/start`, with a signed-in account;
-  - an interrupt while a sub-agent works;
   - `unauthorized` followed by an `account/read` that names nobody, with a sign-in that is really lost;
   - that `decline` on the approval of a tool-server call lets the turn go on, and so does `cancel`.
+- What #945 built was run on the pinned server with a scripted model, on Linux: an interrupt with the session's own
+  turn, a sub-agent and its sub-agent running, one with only those two working, and one with a sub-agent's
+  approval request open. Each left no command and no turn, and the next message was read. Not run there: a gap in
+  the journal, a sub-agent that does not stop, one that starts while the others are stopped, and macOS.
 - The rest of what #904 built, with the real server (#907). The fields of the three requests were read in the
   release's source, and the stand-in server sends them in that form. Open are the request for a tool-server
   call and one from a sub-agent; whether a tool server can mark a form of its own as the call of a tool;

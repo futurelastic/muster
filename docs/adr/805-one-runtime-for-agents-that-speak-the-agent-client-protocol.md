@@ -2,8 +2,9 @@
 
 Status: **accepted, partly built** (muster #805, first child of #817). The driver creates and
 closes sessions with the `opencode` profile (muster #892), runs their turns, with resume
-after a restart (muster #893), lists their models (muster #919) and shows and answers their
-permission requests (muster #894); the record and the sandbox are not built.
+after a restart (muster #893), lists their models (muster #919), shows and answers their
+permission requests (muster #894) and serves their record and turns (muster #895); the sandbox
+is not built.
 Every other statement about what the runtime does is a decision to be built. Statements under
 *What was measured* are things an agent did.
 
@@ -307,6 +308,28 @@ already leave what it started running when it stops, so a keeper survives.
   begins, so the **driver** skips to the next whole turn after a `drop`.
 - **Lifetime:** removed when the session is closed, after the closed-session figures are
   taken.
+
+**What the record holds, and what had to be decided to read it** (muster #895, opencode 1.19.6).
+
+- The agent's messages and thoughts come in pieces with a `messageId` and **nothing says that a
+  message has ended**. An entry is there once something else begins: a new tool call, a plan, the
+  end of the turn or of the agent, the next prompt. Not another message's piece, since two ids may
+  interleave. So a message still being written is not in the record yet, and a poll never sees a
+  half of one. An agent that gives no `messageId` has its pieces joined by their kind: two messages
+  of such an agent with nothing between them read as one.
+- A tool call is an entry at its first notice that does not say `pending`, at its next one, or when
+  a permission is asked for it: the measured agent says what a call was given only after it
+  announced it. Its name is the first title, since the agent later puts a description there.
+  It may say a part of it only after the request too: while such a call waits, its entry can lack
+  that part. The question has it, and so does the entry of the call's result.
+- A `plan` is an assistant `text` entry and not a turn. A turn that did not end `end_turn` adds a
+  `system` entry with the service's own words for why, never the agent's error text.
+- After a `drop` the record starts at the first prompt that is whole, with a `system` entry before
+  it that says earlier entries are gone. No new entry kind: a reader that skips unknown kinds would
+  skip exactly the notice it needs. The turns say nothing of it, and a cursor behind what was
+  dropped is refused `conflict`.
+- The service keeps marks that say where each entry is, and no text. A page reads the journal's
+  files. So a restart cannot change what is served.
 
 **Reconciliation after a restart of the service**, per session record:
 

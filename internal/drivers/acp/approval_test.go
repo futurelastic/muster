@@ -242,17 +242,17 @@ func TestPermissionView_WhatIsKeptOfCalls(t *testing.T) {
 	j := turnIn()
 	j.add(frameOut, toldOf("s1", "tool_call", `"toolCallId":"done","title":"t"`))
 	j.add(frameOut, toldOf("s1", "tool_call_update", `"toolCallId":"done","status":"completed"`))
-	if len(j.v.calls) != 0 {
-		t.Errorf("an ended call is kept: %+v", j.v.calls)
+	if len(j.v.described) != 0 {
+		t.Errorf("an ended call is kept: %+v", j.v.described)
 	}
 	for n := range callsMax + 5 {
 		j.add(frameOut, toldOf("s1", "tool_call", fmt.Sprintf(`"toolCallId":"c%d","title":"t"`, n)))
 	}
-	if len(j.v.calls) != callsMax || j.v.calls[0].id != "c5" {
-		t.Errorf("%d calls are kept, the oldest %q", len(j.v.calls), j.v.calls[0].id)
+	if len(j.v.described) != callsMax || j.v.described[0].id != "c5" {
+		t.Errorf("%d calls are kept, the oldest %q", len(j.v.described), j.v.described[0].id)
 	}
 	j.add(frameOut, answer("end_turn"))
-	if len(j.v.calls) != 0 {
-		t.Errorf("after the turn %d calls are kept", len(j.v.calls))
+	if len(j.v.described) != 0 {
+		t.Errorf("after the turn %d calls are kept", len(j.v.described))
 	}
 }

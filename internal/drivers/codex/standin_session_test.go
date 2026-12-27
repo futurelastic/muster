@@ -20,7 +20,8 @@ import (
 	"time"
 )
 
-// The stand-in server in a session: one thread, whose turns run the hooks it was given
+// The stand-in server in a session: one thread, and the threads of its sub-agents, whose
+// turns a message asks for (saySub…). The thread's own turns run the hooks it was given
 // and ask no model: what a message says is what the model does (say…). Where the settings
 // name a model's address it is asked (standin_model_test.go). What it does with a hook, with
 // a project's own configuration and with the settings is what release 0.180.0 was seen to
@@ -37,6 +38,7 @@ type standInThreads struct {
 	turn     *standInTurn // the running one
 	ran      int
 	commands []*standInCommand
+	subs     []*standInSub
 	asked    int // the server counts its requests from 0, in each process
 	answers  map[string]*standInAsk
 
@@ -161,6 +163,14 @@ const (
 	lastUseFile = "last-use"
 	// busyFile: while it is there, the running turn takes no message, as in a compaction.
 	busyFile = "busy"
+	// stubbornFile: while it is there, a sub-agent's turn is not stopped, and the refusal
+	// is not in words this service knows.
+	stubbornFile = "stubborn"
+	// meanwhileFile holds a command: the next sub-agent that is stopped leaves one more
+	// behind, which started while it was asked and runs that command.
+	meanwhileFile = "meanwhile"
+	// subFinishFile ends the turn of a sub-agent that asks, without an answer.
+	subFinishFile = "sub-finish"
 )
 
 // What a message asks of the stand-in's model, by its first word. Any other is read, and
@@ -183,6 +193,14 @@ const (
 	sayEdit = "edit" // it writes to a file
 	sayTool = "tool" // it calls a tool of a server "notes", which writes down what was decided
 	sayBoth = "both" // a sub-agent and then the thread itself run a command, with " sub" and " own" after it
+	// A sub-agent starts a command and works on, and the session's own turn ends (saySub)
+	// or is held (sayWith). With sayNest it starts one of its own that does the same, and
+	// their commands have " sub" and " nested" after them. With saySubAsk it asks for an
+	// approval of the command instead.
+	saySub    = "spawn"
+	sayWith   = "spawnheld"
+	sayNest   = "spawnnested"
+	saySubAsk = "spawnask"
 	// sayShow has it make the items it has no other word for, in steps with "; " between
 	// them: "think", "plan" and "answer" with a text, and "compact".
 	sayShow = "show"
@@ -212,13 +230,21 @@ type standInTurn struct {
 // standInAsk is a request to the service that is open. Its answer is the raw line, or ""
 // when its turn ended first.
 type standInAsk struct {
-	turn   string
-	answer chan string
+	thread, turn string
+	answer       chan string
+}
+
+// standInSub is a sub-agent's thread; turn is "" once it has ended.
+type standInSub struct {
+	id, parent, turn string
+	// over is closed when its turn ends, for a sub-agent that asks a model.
+	over chan struct{}
 }
 
 type standInMessage struct{ id, text string }
 
 type standInCommand struct {
+	thread              string
 	item, process, line string
 	cmd                 *exec.Cmd
 }
@@ -268,6 +294,7 @@ func (s *standInThreads) take(method string, id, params json.RawMessage) {
 	}
 	var p struct {
 		ThreadID, ClientUserMessageID, ExpectedTurnID, TurnID, Cursor, ProcessID, Model, Effort string
+		AncestorThreadID                                                                        string
 
 		Input []struct {
 			Text string `json:"text"`
@@ -350,6 +377,10 @@ func (s *standInThreads) take(method string, id, params json.RawMessage) {
 			answer(fmt.Sprintf(`{"turnId":%q}`, t.id))
 		}
 	case "turn/interrupt":
+		if p.ThreadID != s.id {
+			s.interruptSub(id, p.ThreadID, p.TurnID)
+			return
+		}
 		switch {
 		case t == nil:
 			s.refuse(id, "no active turn to interrupt", "")
@@ -366,26 +397,47 @@ func (s *standInThreads) take(method string, id, params json.RawMessage) {
 		}
 		s.out(`{"id":%s,"result":{"thread":{"id":%q,"path":%q,"status":%s,"turns":[]}}}`, id, s.id, s.rollout, status)
 	case "thread/turns/list":
+		turn := ""
+		if a := s.subOf(p.ThreadID); a != nil {
+			turn = a.turn
+		} else if t != nil {
+			turn = t.id
+		}
 		data := ""
-		if t != nil {
-			data = fmt.Sprintf(`{"id":%q,"items":[],"status":"inProgress","error":null}`, t.id)
+		if turn != "" { // no item of it is named: a running command never is (measured)
+			data = fmt.Sprintf(`{"id":%q,"items":[],"status":"inProgress","error":null}`, turn)
 		}
 		s.out(`{"id":%s,"result":{"data":[%s],"nextCursor":null}}`, id, data)
+	case "thread/list": // the sub-agents of the thread, one on each page
+		n, data, next := 0, "", "null"
+		_, _ = fmt.Sscan(p.Cursor, &n)
+		if n < len(s.subs) && p.AncestorThreadID == s.id {
+			a, status := s.subs[n], "idle"
+			if a.turn != "" {
+				status = "active"
+			}
+			data = fmt.Sprintf(`{"id":%q,"parentThreadId":%q,"status":{"type":%q}}`, a.id, a.parent, status)
+		}
+		if n+1 < len(s.subs) {
+			next = fmt.Sprintf(`"%d"`, n+1)
+		}
+		s.out(`{"id":%s,"result":{"data":[%s],"nextCursor":%s}}`, id, data, next)
 	case "thread/backgroundTerminals/list": // one on each page
 		n, data, next := 0, "", "null"
 		_, _ = fmt.Sscan(p.Cursor, &n)
-		if n < len(s.commands) {
-			c := s.commands[n]
+		of := slices.DeleteFunc(slices.Clone(s.commands), func(c *standInCommand) bool { return c.thread != p.ThreadID })
+		if n < len(of) {
+			c := of[n]
 			data = fmt.Sprintf(`{"itemId":%q,"processId":%q,"command":%q,"cwd":%q,"osPid":%d}`, c.item, c.process, c.line, s.cwd, c.cmd.Process.Pid)
 		}
-		if n+1 < len(s.commands) {
+		if n+1 < len(of) {
 			next = fmt.Sprintf(`"%d"`, n+1)
 		}
 		s.out(`{"id":%s,"result":{"data":[%s],"nextCursor":%s}}`, id, data, next)
 	case "thread/backgroundTerminals/terminate", "thread/backgroundTerminals/clean":
 		ended := false
 		for _, c := range s.commands {
-			if (c.process == p.ProcessID || strings.HasSuffix(method, "clean")) && s.sc.Breaks != breaksKeeps {
+			if c.thread == p.ThreadID && (c.process == p.ProcessID || strings.HasSuffix(method, "clean")) && s.sc.Breaks != breaksKeeps {
 				_ = syscall.Kill(-c.cmd.Process.Pid, syscall.SIGKILL)
 				ended = true
 			}
@@ -411,13 +463,81 @@ func (s *standInThreads) finish(t *standInTurn, status, failure string) {
 	for _, say := range t.late {
 		say()
 	}
-	// What the turn asked falls away with it, and that is said after its end.
+	s.fallAway(t.id)
+}
+
+// fallAway: what a turn asked falls away with it, and that is said after its end. The
+// caller has the lock.
+func (s *standInThreads) fallAway(turn string) {
 	for id, a := range s.answers {
-		if a.turn == t.id {
+		if a.turn == turn {
 			delete(s.answers, id)
-			s.out(`{"method":"serverRequest/resolved","params":{"threadId":%q,"requestId":%s},"emittedAtMs":1}`, s.id, id)
+			s.out(`{"method":"serverRequest/resolved","params":{"threadId":%q,"requestId":%s},"emittedAtMs":1}`, a.thread, id)
 			a.answer <- ""
 		}
+	}
+}
+
+func (s *standInThreads) subOf(thread string) *standInSub {
+	for _, a := range s.subs {
+		if a.id == thread {
+			return a
+		}
+	}
+	return nil
+}
+
+// spawnSub starts a sub-agent of the thread parent, in the order release 0.180.0 says it:
+// an item of the parent, and then the sub-agent's turn. No notice announces the thread.
+// The caller has the lock.
+func (s *standInThreads) spawnSub(parent, parentTurn string) *standInSub {
+	n := len(s.subs) + 1
+	a := &standInSub{id: fmt.Sprintf("01a2b1db-5000-7000-8000-%012d", n), parent: parent,
+		turn: fmt.Sprintf("01a2b1e1-5000-7000-%04x-%012d", os.Getpid()&0xffff, n)}
+	s.subs = append(s.subs, a)
+	for _, method := range []string{"item/started", "item/completed"} {
+		s.out(`{"method":%q,"params":{"item":{"type":"subAgentActivity","id":"spawn-%d","kind":"started","agentThreadId":%q},"threadId":%q,"turnId":%q},"emittedAtMs":1}`, method, n, a.id, parent, parentTurn)
+	}
+	s.out(`{"method":"turn/started","params":{"threadId":%q,"turn":{"id":%q,"items":[],"status":"inProgress"}},"emittedAtMs":1}`, a.id, a.turn)
+	return a
+}
+
+// endSub ends a sub-agent's turn, if it has not ended. Its commands go on. The caller has
+// the lock.
+func (s *standInThreads) endSub(a *standInSub, status string) {
+	turn := a.turn
+	if turn == "" {
+		return
+	}
+	a.turn = ""
+	if a.over != nil {
+		close(a.over)
+	}
+	s.out(`{"method":"turn/completed","params":{"threadId":%q,"turn":{"id":%q,"items":[],"status":%q,"error":null}},"emittedAtMs":1}`, a.id, turn, status)
+	s.fallAway(turn)
+}
+
+// interruptSub stops a sub-agent's turn, and nothing else of it (measured). The caller has
+// the lock.
+func (s *standInThreads) interruptSub(id json.RawMessage, thread, turn string) {
+	a := s.subOf(thread)
+	switch {
+	case a == nil:
+		s.refuse(id, "thread not found: "+thread, "")
+	case a.turn == "":
+		s.refuse(id, "no active turn to interrupt", "")
+	case a.turn != turn:
+		s.refuse(id, fmt.Sprintf("expected active turn id %s but found %s", turn, a.turn), "")
+	case thereIs(stubbornFile):
+		s.refuse(id, "the stand-in does not stop it", "")
+	default:
+		if line, err := os.ReadFile(meanwhileFile); err == nil {
+			_ = os.Remove(meanwhileFile)
+			late := s.spawnSub(a.id, a.turn)
+			s.startCommand(late.id, late.turn, string(line))
+		}
+		s.endSub(a, "interrupted")
+		s.out(`{"id":%s,"result":{}}`, id)
 	}
 }
 
@@ -469,7 +589,7 @@ func (s *standInThreads) run(t *standInTurn, first standInMessage) {
 	word, rest, _ := strings.Cut(first.text[strings.LastIndex(first.text, "\n")+1:], " ")
 	switch word {
 	case sayRun, sayLeave:
-		s.command(t, rest)
+		s.command(s.id, t.id, rest)
 		if word == sayLeave {
 			end("completed", "null")
 			return
@@ -506,16 +626,18 @@ func (s *standInThreads) run(t *standInTurn, first standInMessage) {
 		end("completed", "null")
 		return
 	case sayBoth:
-		const thread, turn = "01a2b1db-0000-7000-8000-00000000050b", "01a2b1e1-0000-7000-8000-00000000050b"
 		done := make(chan bool)
 		s.mu.Lock()
 		next := s.asked + 1
+		a := s.spawnSub(s.id, t.id)
+		turn := a.turn
 		s.mu.Unlock()
 		go func() {
 			defer close(done)
-			s.out(`{"method":"turn/started","params":{"threadId":%q,"turn":{"id":%q,"items":[],"status":"inProgress"}},"emittedAtMs":1}`, thread, turn)
-			s.try(thread, turn, rest+" sub")
-			s.out(`{"method":"turn/completed","params":{"threadId":%q,"turn":{"id":%q,"items":[],"status":"completed","error":null}},"emittedAtMs":1}`, thread, turn)
+			s.try(a.id, turn, rest+" sub")
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			s.endSub(a, "completed")
 		}()
 		for asked := 0; asked < next; time.Sleep(time.Millisecond) {
 			s.mu.Lock()
@@ -524,6 +646,42 @@ func (s *standInThreads) run(t *standInTurn, first standInMessage) {
 		}
 		s.try(s.id, t.id, rest+" own")
 		<-done
+		end("completed", "null")
+		return
+	case saySub, sayWith, sayNest:
+		s.mu.Lock()
+		a := s.spawnSub(s.id, t.id)
+		if word == sayNest {
+			nested := s.spawnSub(a.id, a.turn)
+			s.startCommand(nested.id, nested.turn, rest+" nested")
+			s.startCommand(a.id, a.turn, rest+" sub")
+		} else {
+			s.startCommand(a.id, a.turn, rest)
+		}
+		s.mu.Unlock()
+		if word != sayWith {
+			end("completed", "null")
+			return
+		}
+	case saySubAsk:
+		s.mu.Lock()
+		a := s.spawnSub(s.id, t.id)
+		turn := a.turn
+		s.mu.Unlock()
+		go func() { // it gives up, and its turn ends, once it is told to
+			for os.Remove(subFinishFile) != nil {
+				time.Sleep(5 * time.Millisecond)
+			}
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			s.endSub(a, "completed")
+		}()
+		go func() {
+			s.try(a.id, turn, rest)
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			s.endSub(a, "completed")
+		}()
 		end("completed", "null")
 		return
 	case sayRecall:
@@ -601,20 +759,31 @@ func (s *standInThreads) show(turn, steps string) {
 }
 
 // command starts one that outlives its turn, unless it ends before.
-func (s *standInThreads) command(t *standInTurn, line string) {
+func (s *standInThreads) command(thread, turn, line string) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.startCommand(thread, turn, line)
+}
+
+// startCommand is command for a caller that has the lock.
+func (s *standInThreads) startCommand(thread, turn, line string) {
 	s.ran++
-	n := s.ran
-	s.mu.Unlock()
-	item, process := fmt.Sprintf("call_%d", n), fmt.Sprint(1000+n)
+	item, process := fmt.Sprintf("call_%d", s.ran), fmt.Sprint(1000+s.ran)
 	s.out(`{"method":"item/started","params":{"item":{"type":"commandExecution","id":%q,"command":%q,"cwd":%q,"processId":%q,"status":"inProgress"},"threadId":%q,"turnId":%q},"emittedAtMs":1}`,
-		item, line, s.cwd, process, s.id, t.id)
-	s.launch(s.id, t.id, item, process, line)
+		item, line, s.cwd, process, thread, turn)
+	s.startProcess(thread, turn, item, process, line)
 }
 
 // launch runs the command of an item, which is listed until it ends. done is closed once it
 // has ended and that is said.
 func (s *standInThreads) launch(thread, turn, item, process, line string) (done chan struct{}) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.startProcess(thread, turn, item, process, line)
+}
+
+// startProcess is launch for a caller that has the lock.
+func (s *standInThreads) startProcess(thread, turn, item, process, line string) (done chan struct{}) {
 	done = make(chan struct{})
 	cmd := exec.Command("/bin/bash", "-c", line)
 	cmd.Env, cmd.SysProcAttr = s.toolEnv(), &syscall.SysProcAttr{Setpgid: true}
@@ -624,9 +793,7 @@ func (s *standInThreads) launch(thread, turn, item, process, line string) (done 
 		close(done)
 		return done
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	c := &standInCommand{item: item, process: process, line: line, cmd: cmd}
+	c := &standInCommand{thread: thread, item: item, process: process, line: line, cmd: cmd}
 	s.commands = append(s.commands, c)
 	go func() {
 		defer close(done)
@@ -653,7 +820,7 @@ func (s *standInThreads) ask(thread, turn, format string, args ...any) string {
 		time.Sleep(time.Millisecond)
 	}
 	s.mu.Lock()
-	id, a := fmt.Sprint(s.asked), &standInAsk{turn: turn, answer: make(chan string, 1)}
+	id, a := fmt.Sprint(s.asked), &standInAsk{thread: thread, turn: turn, answer: make(chan string, 1)}
 	s.asked++
 	if s.answers == nil {
 		s.answers = map[string]*standInAsk{}

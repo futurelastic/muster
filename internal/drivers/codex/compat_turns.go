@@ -475,7 +475,13 @@ func (r *compatRun) refusalWords(ctx context.Context) error {
 		return err
 	}
 	m, p = interrupt(noSuchTurn)
-	if err := judge("an interrupt while no turn runs", noTurnToInterrupt, m, p); err != nil {
+	if err := judge("an interrupt while no turn runs", turnIsOver, m, p); err != nil {
+		return err
+	}
+	// The id of a sub-agent that is gone, as the driver's interrupt may still name it.
+	m, p = interrupt(noSuchTurn)
+	p["threadId"] = noSuchTurn
+	if err := judge("an interrupt of a thread nobody has", threadIsGone, m, p); err != nil {
 		return err
 	}
 
@@ -489,7 +495,7 @@ func (r *compatRun) refusalWords(ctx context.Context) error {
 		return err
 	}
 	m, p = interrupt(noSuchTurn)
-	if err := judge("an interrupt of another turn than the running one", noTurnToInterrupt, m, p); err != nil {
+	if err := judge("an interrupt of another turn than the running one", turnIsOver, m, p); err != nil {
 		return err
 	}
 	r.model.release("words")
@@ -539,9 +545,10 @@ type compatCommand struct {
 	Command string `json:"command"`
 }
 
-// commandsOf is the list of the commands that run for the session's thread.
-func (r *compatRun) commandsOf(ctx context.Context, s *compatSession) (all []compatCommand, err error) {
-	params := map[string]any{}
+// commandsOf is the list of the commands that run for a thread of the session: its own,
+// or a sub-agent's.
+func (r *compatRun) commandsOf(ctx context.Context, s *compatSession, thread string) (all []compatCommand, err error) {
+	params := map[string]any{"threadId": thread}
 	for range 100 {
 		var page struct {
 			Data []compatCommand `json:"data"`
@@ -583,7 +590,10 @@ func (r *compatRun) commandEnds(ctx context.Context) error {
 		return err
 	}
 	var listed []compatCommand
-	waitFor(ctx, settle, func() bool { listed, err = r.commandsOf(ctx, s); return err != nil || len(listed) == 1 })
+	waitFor(ctx, settle, func() bool {
+		listed, err = r.commandsOf(ctx, s, string(s.ref.ID))
+		return err != nil || len(listed) == 1
+	})
 	if err != nil {
 		return err
 	}
@@ -597,7 +607,10 @@ func (r *compatRun) commandEnds(ctx context.Context) error {
 	if _, err := r.message(ctx, s, playWord+"stopped"); err != nil {
 		return err
 	}
-	all := waitFor(ctx, settle, func() bool { listed, err = r.commandsOf(ctx, s); return err != nil || len(listed) == 3 })
+	all := waitFor(ctx, settle, func() bool {
+		listed, err = r.commandsOf(ctx, s, string(s.ref.ID))
+		return err != nil || len(listed) == 3
+	})
 	if err != nil {
 		return err
 	}
@@ -631,7 +644,7 @@ func (r *compatRun) commandEnds(ctx context.Context) error {
 		return nil
 	}
 	gone := waitFor(ctx, settle, func() bool {
-		listed, err = r.commandsOf(ctx, s)
+		listed, err = r.commandsOf(ctx, s, string(s.ref.ID))
 		return err != nil || slices.Equal(ids(listed), []string{earlier})
 	})
 	switch {
@@ -643,6 +656,63 @@ func (r *compatRun) commandEnds(ctx context.Context) error {
 		r.failed(id, "%d commands of the interrupted turn still run; the driver says %s", len(listed)-1, itsWords(ack.Note))
 	default:
 		r.passed(id, "an interrupted turn's commands were listed under their items and ended, and an earlier turn's goes on")
+	}
+	return r.subEnds(ctx, s)
+}
+
+// subEnds: an interrupt also stops a sub-agent that works, with its command.
+func (r *compatRun) subEnds(ctx context.Context, s *compatSession) error {
+	const id = "CX-COMMANDS"
+	l, err := r.link(s)
+	if err != nil {
+		return err
+	}
+	r.model.teach("lingerer", step{Do: doCommand, Command: "exec sleep 124"})
+	if err := r.begin(ctx, s, "lingering", step{Do: doSpawn, Play: "lingerer"}, step{Do: doWait}); err != nil {
+		return err
+	}
+	var working []turnRef
+	var listed []compatCommand
+	there := waitFor(ctx, turnTime, func() bool {
+		if working, _, err = workingSubs(ctx, l, string(s.ref.ID)); err != nil || len(working) != 1 {
+			return err != nil
+		}
+		listed, err = r.commandsOf(ctx, s, working[0].thread)
+		return err != nil || len(listed) == 1
+	})
+	if err != nil {
+		return err
+	}
+	if !there {
+		r.failed(id, "a sub-agent that runs a command is not named as working with it: %d work, %d commands of it are listed", len(working), len(listed))
+		return nil
+	}
+	thread := working[0].thread
+	ack, err := r.d.Interrupt(ctx, fleet.Request{}, s.ref)
+	if err != nil {
+		r.failed(id, "an interrupt while a sub-agent works did not stop it all: %s", itsWords(err.Error()))
+		return nil
+	}
+	if !r.idle(ctx, s) {
+		r.failed(id, "after an interrupt while a sub-agent worked the session reads %s", r.state(ctx, s).Status)
+		return nil
+	}
+	gone := waitFor(ctx, settle, func() bool {
+		listed, err = r.commandsOf(ctx, s, thread)
+		return err != nil || len(listed) == 0
+	})
+	if err != nil {
+		return err
+	}
+	switch working, complete, err := workingSubs(ctx, l, string(s.ref.ID)); {
+	case err != nil:
+		return err
+	case len(working) != 0 || !complete:
+		r.failed(id, "a sub-agent still works after an interrupt; the driver says %s", itsWords(ack.Note))
+	case !gone:
+		r.failed(id, "a command of a stopped sub-agent still runs; the driver says %s", itsWords(ack.Note))
+	default:
+		r.passed(id, "an interrupt stopped a sub-agent's turn and ended its command")
 	}
 	return nil
 }
@@ -912,8 +982,8 @@ func (r *compatRun) askInterrupted(ctx context.Context, a *answerer) error {
 	return nil
 }
 
-// askSub: a sub-agent's request is a person's too. What an interrupt of the session's turn
-// does to it is written down.
+// askSub: a sub-agent's request is a person's too, and an interrupt takes it back with the
+// sub-agent's turn.
 func (r *compatRun) askSub(ctx context.Context, a *answerer) error {
 	const id = "CX-ASK"
 	parent := func(name, child string) error {
@@ -944,18 +1014,16 @@ func (r *compatRun) askSub(ctx context.Context, a *answerer) error {
 	if _, err := r.d.Interrupt(ctx, fleet.Request{}, a.s.ref); err != nil {
 		return fmt.Errorf("the turn could not be stopped: %w", err)
 	}
-	// The server gets a moment to take the request back, if it does.
-	if waitFor(ctx, 2*time.Second, func() bool { return r.state(ctx, a.s).Status == fleet.StatusIdle }) {
-		r.passed(id, "an interrupt of the session's turn takes a sub-agent's request back")
+	if !waitFor(ctx, settle, func() bool { return r.state(ctx, a.s).Status == fleet.StatusIdle }) {
+		r.failed(id, "after an interrupt while a sub-agent's request was open the session reads %s", r.state(ctx, a.s).Status)
 		return nil
 	}
-	state = r.state(ctx, a.s)
-	if state.Status != fleet.StatusWaitingInput || state.Prompt == nil {
-		r.errored(id, "after an interrupt while a sub-agent's request was open the session reads %s", state.Status)
+	if a.s.has("ask-askertwo") {
+		r.failed(id, "a sub-agent's command ran although its request was never answered")
 		return nil
 	}
-	r.passed(id, "an interrupt of the session's turn leaves a sub-agent's request open")
-	return a.answer(ctx, state, fleet.Response{Choice: choiceRefuse})
+	r.passed(id, "an interrupt stopped the sub-agent and took its request back")
+	return nil
 }
 
 // ---- CX-MESSAGING ---------------------------------------------------------------

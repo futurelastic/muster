@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -243,15 +244,35 @@ func TestRealAgent_TurnsAndAResume(t *testing.T) {
 	if !strings.Contains(last, "first-message") || !strings.Contains(last, "third-message") {
 		t.Errorf("after the resume the model was given %q", last)
 	}
+	// The record has both sides, and each message of the agent once.
+	record := all(t, d, s)
+	for _, want := range []string{"user text WAIT first-message", "assistant text ok", "user text third-message"} {
+		if !slices.Contains(record, want) {
+			t.Errorf("the record has no %q: %q", want, record)
+		}
+	}
+	if !slices.ContainsFunc(record, func(e string) bool {
+		return strings.HasPrefix(e, "assistant tool "+messagingName) && strings.Contains(e, " completed ") && strings.HasSuffix(e, " -> none")
+	}) {
+		t.Errorf("the record has no call of the messaging tool: %q", record)
+	}
 	// And over a restart of the service.
 	mustQueue(t, d, s, "WAIT fourth-message")
 	eventually(t, "the model is asked", func() bool { return len(model.requests()) == 5 })
+	eventually(t, "the message is in the record", func() bool { return slices.Contains(all(t, d, s), "user text WAIT fourth-message") })
+	before := all(t, d, s)
 	must(t, d.Shutdown())
 	d = open(t, cfg)
 	waitStatus(t, d, s, fleet.StatusWorking)
+	if got := all(t, d, s); !slices.Equal(got, before) {
+		t.Errorf("after a restart the record is %q, was %q", got, before)
+	}
 	model.release <- struct{}{}
 	if st := answered(t, d, s, model, 5); st.LastTurn != nil {
 		t.Errorf("the turn over the restart ended %+v", st.LastTurn)
+	}
+	if got := all(t, d, s); !slices.Equal(got, append(before, "assistant text ok")) {
+		t.Errorf("after the turn the record is %q", got)
 	}
 	mustClose(t, d, s)
 	r.nothingLeft(d, "the close")
@@ -364,16 +385,27 @@ func TestRealAgent_PermissionRequests(t *testing.T) {
 	}
 
 	p = ask("RUN echo D > restarted.txt", "restarted.txt", `"cwd"`)
+	pending := all(t, d, s)
+	t.Logf("the record with the request open:\n%s", strings.Join(pending, "\n"))
 	must(t, d.Shutdown())
 	d = open(t, cfg)
 	after := asked(t, d, s, "restarted.txt", `"cwd"`)
 	if after.Nonce != p.Nonce {
 		t.Errorf("over a restart the question was %q and is %q", p.QuestionLines, after.QuestionLines)
 	}
+	equal(t, "the record with the request open, after a restart", all(t, d, s), pending)
 	answer(fleet.Response{Choice: 1, Nonce: p.Nonce})
 	if !ran("restarted.txt") {
 		t.Error("the command allowed after the restart did not run")
 	}
+	// The record of the turns asked, allowed, rejected and cancelled so far is
+	// the same after another restart.
+	answeredRecord := all(t, d, s)
+	t.Logf("the record once answered:\n%s", strings.Join(answeredRecord, "\n"))
+	must(t, d.Shutdown())
+	d = open(t, cfg)
+	waitStatus(t, d, s, fleet.StatusIdle)
+	equal(t, "the record after a restart", all(t, d, s), answeredRecord)
 
 	ask("RUN echo E > interrupted.txt", "interrupted.txt")
 	ack, err := d.Interrupt(t.Context(), fleet.Request{}, s.SessionRef)

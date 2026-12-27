@@ -981,6 +981,27 @@ func TestSeat_ALostSignInMovesToTheSameAccount(t *testing.T) {
 	}
 }
 
+// Another server would end a sub-agent that works, so the session is not moved until it
+// has ended.
+func TestSeat_ALostSignInWaitsForASubAgent(t *testing.T) {
+	a := turnRig(t)
+	a.sent("spawn "+sleeper("sub"), fleet.OutcomeSubmitted)
+	a.running("sub", 1)
+	eventually(t, "the session's own turn is over", func() bool { return a.lastTurn() == "completed" })
+	old, server := a.seat(), a.server()
+	next := a.addSeat("one@example.test")
+	a.loses()
+	time.Sleep(200 * time.Millisecond)
+	if a.server() != server || a.seat() != old {
+		t.Fatal("it moved while a sub-agent worked")
+	}
+	a.interrupt()
+	a.runs(server)
+	if a.seat() != next {
+		t.Errorf("it is on seat %s, want %s", a.seat(), next)
+	}
+}
+
 // A question that fails says nothing of the sign-in.
 func TestSeat_AnUnansweredQuestionMovesNothing(t *testing.T) {
 	a := turnRig(t, func(c *Config, _ *fleet.SessionSpec) { c.limits.answer = 100 * time.Millisecond })

@@ -157,19 +157,19 @@ func (v *view) told(session string, c toolCall) {
 			a.text = a.text.with(news)
 		}
 	}
-	at := slices.IndexFunc(v.calls, func(k call) bool { return k.session == session && k.id == c.ID })
+	at := slices.IndexFunc(v.described, func(k call) bool { return k.session == session && k.id == c.ID })
 	switch {
 	case c.Status == "completed" || c.Status == "failed": // it is not asked about any more
 		if at >= 0 {
-			v.calls = slices.Delete(v.calls, at, at+1)
+			v.described = slices.Delete(v.described, at, at+1)
 		}
 	case at >= 0:
-		v.calls[at].text = v.calls[at].text.with(news)
+		v.described[at].text = v.described[at].text.with(news)
 	default:
-		if len(v.calls) >= callsMax {
-			v.calls = slices.Delete(v.calls, 0, len(v.calls)-callsMax+1)
+		if len(v.described) >= callsMax {
+			v.described = slices.Delete(v.described, 0, len(v.described)-callsMax+1)
 		}
-		v.calls = append(v.calls, call{session: session, id: c.ID, text: news})
+		v.described = append(v.described, call{session: session, id: c.ID, text: news})
 	}
 }
 
@@ -193,7 +193,7 @@ func (v *view) requested(a *ask, params json.RawMessage) {
 	// A part of another type than the protocol's is left out; the rest is read.
 	_ = json.Unmarshal(params, &p)
 	a.session, a.call = p.SessionID, p.Call.ID
-	for _, k := range v.calls {
+	for _, k := range v.described {
 		if k.session == a.session && k.id == a.call {
 			a.text = k.text
 		}
@@ -403,7 +403,8 @@ func (d *Driver) answer(ctx context.Context, s *session, l *link, id json.RawMes
 		defer forget()
 		sent := fleet.DeliveryReceipt{Outcome: fleet.OutcomeQueued,
 			Reason: did + "; the answer was written to the agent's input, and the protocol says nothing more of it"}
-		receipt, err := d.await(s, l, seq, func(v *view) written { return v.replied }, notTaken, release, "answer", sent)
+		// An answer has no delivery link to give up where it was not written.
+		receipt, err := d.await(s, l, seq, func(v *view) written { return v.replied }, notTaken, func() {}, release, "answer", sent)
 		done <- outcome{receipt, err}
 	}()
 	select {

@@ -185,8 +185,10 @@ type standInAgent struct {
 	*standInModel
 	thread, turn string
 	// t is the session's turn it runs in, also for a sub-agent's, which goes on after it.
-	t       *standInTurn
-	sub     bool
+	t   *standInTurn
+	sub bool
+	// mine is closed when a sub-agent's own turn ends; nil for the session's.
+	mine    chan struct{}
 	history []json.RawMessage
 	// call is the id of the newest call.
 	call string
@@ -260,11 +262,19 @@ func (a *standInAgent) end(status, failure string) {
 	}
 }
 
-// over reports that the session's turn has ended, which ends this thread's if it is its own.
+// ended is closed when this thread's turn ends: the session's, or a sub-agent's own.
+func (a *standInAgent) ended() chan struct{} {
+	if a.sub {
+		return a.mine
+	}
+	return a.t.over
+}
+
+// over reports that this thread's turn has ended.
 func (a *standInAgent) over() bool {
 	select {
-	case <-a.t.over:
-		return !a.sub
+	case <-a.ended():
+		return true
 	default:
 		return false
 	}
@@ -404,18 +414,16 @@ func (a *standInAgent) ask() (item json.RawMessage, failure string) {
 	}
 	raw, _ := json.Marshal(body)
 
-	// An interrupt of the session's own turn ends its request.
+	// An interrupt of the thread's turn ends its request.
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	if !a.sub {
-		go func() {
-			select {
-			case <-a.t.over:
-				cancel()
-			case <-ctx.Done():
-			}
-		}()
-	}
+	go func() {
+		select {
+		case <-a.ended():
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
 	for refusals := 0; ; {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.base+"/responses", bytes.NewReader(raw))
 		if err != nil {
@@ -683,10 +691,7 @@ func (a *standInAgent) shell(st step) any {
 	if st.Leave {
 		yield = 200 * time.Millisecond
 	}
-	var over chan struct{}
-	if !a.sub {
-		over = a.t.over
-	}
+	over := a.ended()
 	select {
 	case <-done:
 		return map[string]any{"exit_code": 0, "output": ""}
@@ -806,9 +811,12 @@ func (a *standInAgent) agents(name string, arguments json.RawMessage) any {
 	a.s.mu.Lock()
 	a.s.spawned++
 	n := a.s.spawned
+	listed := &standInSub{id: fmt.Sprintf("01a2b1db-0000-7000-8000-%012d", n), parent: a.thread,
+		turn: fmt.Sprintf("01a2b1e1-0000-7000-8000-%012d", n), over: make(chan struct{})}
+	a.s.subs = append(a.s.subs, listed)
 	a.s.mu.Unlock()
-	sub := &standInAgent{standInModel: a.standInModel, thread: fmt.Sprintf("01a2b1db-0000-7000-8000-%012d", n),
-		turn: fmt.Sprintf("01a2b1e1-0000-7000-8000-%012d", n), t: a.t, sub: true, history: slices.Clone(a.history)}
+	sub := &standInAgent{standInModel: a.standInModel, thread: listed.id, turn: listed.turn, mine: listed.over,
+		t: a.t, sub: true, history: slices.Clone(a.history)}
 	task, _ := input["task_name"].(string)
 	sub.add(map[string]any{"type": "agent_message", "author": "/root", "recipient": "/root/" + task,
 		"content": []any{map[string]any{"type": "encrypted_content", "encrypted_content": input["message"]}}})
@@ -822,7 +830,9 @@ func (a *standInAgent) agents(name string, arguments json.RawMessage) any {
 		defer close(a.helper)
 		a.s.out(`{"method":"turn/started","params":{"threadId":%q,"turn":{"id":%q,"items":[],"status":"inProgress"}},"emittedAtMs":1}`, sub.thread, sub.turn)
 		status, _ := sub.run()
-		a.s.out(`{"method":"turn/completed","params":{"threadId":%q,"turn":{"id":%q,"items":[],"status":%q,"error":null}},"emittedAtMs":1}`, sub.thread, sub.turn, status)
+		a.s.mu.Lock()
+		defer a.s.mu.Unlock()
+		a.s.endSub(listed, status)
 	}()
 	return map[string]any{"task_name": "/root/" + task}
 }

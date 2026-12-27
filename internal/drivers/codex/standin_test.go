@@ -282,7 +282,7 @@ func standIn() {
 			continue
 		}
 		switch m.Method {
-		case "thread/start", "thread/resume", "thread/compact/start", "turn/start", "turn/steer", "turn/interrupt", "thread/read", "thread/turns/list",
+		case "thread/start", "thread/resume", "thread/compact/start", "turn/start", "turn/steer", "turn/interrupt", "thread/read", "thread/turns/list", "thread/list",
 			"thread/backgroundTerminals/list", "thread/backgroundTerminals/terminate", "thread/backgroundTerminals/clean":
 			threads.take(m.Method, m.ID, m.Params)
 		case "":

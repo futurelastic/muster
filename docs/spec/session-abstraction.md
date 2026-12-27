@@ -3519,7 +3519,7 @@ produce is not a guarantee — it is a hope. Hence:
 - Exceeding it produces `unreachable` with the elapsed time as evidence.
 - A caller may supply a shorter deadline; never a longer one.
 
-### 4.5 The Agent Client Protocol runtime (turns built; dialogs, record and sandbox not)
+### 4.5 The Agent Client Protocol runtime (turns, permission requests and record built; sandbox not)
 
 **A session can be created, written to, interrupted and closed** (muster #892, #893, the `opencode`
 profile). `respond` and a create that names an `effort`, a `contextRef` or a `sandbox` are refused
@@ -3586,6 +3586,18 @@ is checked against its own session's list.
   so `messagingTool` is `{"available": false}` with a reason saying so until the agent has called one
   of its tools.
 
+**The record and the turns are read from the session's own journal** (muster #895, ADR 805 § 3),
+what this service and the agent said to each other. So they read the same before and after a restart
+of the service, and after a resume in which the agent sends the whole conversation again, which is
+not served a second time. The record holds what the service sent (an agent's echo of it is ignored),
+the agent's messages and thoughts, its plans as text, its tool calls with their last state, and a
+`system` entry for a turn that reached a limit, was refused, failed or was cut. `turns` is the
+agent's messages only. It has no images, summaries or sub-tasks. **A message of the agent's appears
+once it is whole**: the protocol does not say when one ends, so it is there when a tool call, a plan
+or the end of the turn follows. The journal is bounded: what it has dropped is gone, the record then
+starts with a `system` entry that says so, and a cursor with dropped records after it is refused
+`conflict`. `conversation` is the agent's own session id.
+
 **After a restart, or when an agent ends.** A live agent is taken over, and a turn it was running
 finishes and is reported. An agent that has ended, or cannot be spoken to as it is, is replaced: a new
 one takes the session up (`session/resume`, else `session/load`) and proves its guard again, under the
@@ -3631,8 +3643,7 @@ agent's own `initialize` answer can only lower that:
   the wire (#891).
 - `sandbox` as for any runtime: only where the agent was measured to start under the policy.
 
-`readsTurns`, `readsRecord`, `reportsConversation` and `sandbox` are what a later build adds (muster
-#895, #896): this one declares none of them.
+`sandbox` is what a later build adds (muster #896): this one does not declare it.
 
 ### 4.6 The Codex runtime (create, agent definitions, turns, approvals, usage, record, resume and close built)
 
@@ -3659,7 +3670,7 @@ time, the oldest first, also a sub-agent's, and one stays open over a restart of
 its server: a session that comes back asks nothing until its agent does. One that was lost with a part of the
 session's journal is not shown again; the state's `evidence` then says that this may have happened, on `working`,
 on `idle` and on `quota_blocked`, until a turn starts or an interrupt is answered. A send
-meanwhile is `deferred`, and an interrupt withdraws what the turn asked. Whatever would allow more than the
+while a request waits is `deferred`, and an interrupt withdraws what was asked, a sub-agent's too. Whatever would allow more than the
 one call shown is refused at once by the driver, and so is a question of the agent to its user.
 
 **Usage and the plan's limits are reported** (muster #905). `usage` grows with each request, sub-agents included,
@@ -3725,8 +3736,12 @@ sets it, and so is `ask` unless the machine's policy gives the session a sandbox
   not a second time either when the journal does not prove that the first was lost: that is `unknown`.
   One that starts a turn the guard ends is `refused`. One while an approval is pending is `deferred`
   (§2.4).
-- `interrupt` ends the turn and then the commands that turn started, and says of any it could not confirm
-  ended. A command an earlier turn left running is not touched.
+- `interrupt` means that the session stops working (muster #945). It ends the turn that runs and the turn of every
+  sub-agent, at any depth, also when only sub-agents work, and then the commands those turns started. It says of any
+  command it could not confirm ended. A command an earlier turn of the session's own thread left running is not
+  touched. **A sub-agent that could not be confirmed stopped is not a success:** the call fails `unreachable`,
+  retryable, and says whether the session's own turn was stopped.
+- While only a sub-agent works, the session reads `working`, and a send starts a turn of its own.
 - `deliversRawKeys`, `observesControlChannel`, `reportsRuntimeSurface`, `isolatesConfiguration`,
   `deliversNextTurn`, `relaunches` false. `composerDigest`, `discard`, `keys` and
   `rename` do not exist on it.
