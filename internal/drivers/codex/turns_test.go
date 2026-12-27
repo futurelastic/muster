@@ -156,6 +156,20 @@ func (a *aTurn) journal() string {
 	return b.String()
 }
 
+// replies are the answers to requests of the server that were written to it. The journal
+// as a whole does not stand still: the service asks for the plan's figures by itself.
+func (a *aTurn) replies() (out []string) {
+	a.t.Helper()
+	for _, l := range strings.Split(a.journal(), "\n") {
+		kind, body, _ := strings.Cut(l, " ")
+		var m struct{ Method string }
+		if kind == "in" && json.Unmarshal([]byte(body), &m) == nil && m.Method == "" {
+			out = append(out, body)
+		}
+	}
+	return out
+}
+
 // trim drops all that the journal holds, while the service is down.
 func (a *aTurn) trim() {
 	a.t.Helper()

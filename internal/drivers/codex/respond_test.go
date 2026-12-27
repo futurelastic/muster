@@ -136,7 +136,7 @@ func TestRespond_AnAnswerThatIsNoneIsRefused(t *testing.T) {
 	first := a.asks("touch made").Nonce
 	refused := func(nonce string) {
 		t.Helper()
-		before := a.journal()
+		before := a.replies()
 		for name, r := range map[string]fleet.Response{
 			"another nonce":         {Choice: 2, Nonce: "stale"},
 			"a cancel with one":     {Cancel: true, Nonce: "stale"},
@@ -153,13 +153,17 @@ func TestRespond_AnAnswerThatIsNoneIsRefused(t *testing.T) {
 				t.Errorf("%s was answered %+v", name, got)
 			}
 		}
-		if a.journal() != before || a.has("made") {
-			t.Error("a refused answer reached the server")
+		if got := a.replies(); !slices.Equal(got, before) || a.has("made") {
+			t.Errorf("a refused answer reached the server: it had %q and has %q", before, got)
 		}
 	}
 	refused(first)
+	had := len(a.replies())
 	a.answers(fleet.Response{Choice: 1, Nonce: first}, fleet.OutcomeSubmitted)
 	a.reads(fleet.StatusIdle)
+	if got := a.replies(); len(got) != had+1 {
+		t.Errorf("one answer was sent and the journal has %q after %d", got, had)
+	}
 	a.answers(fleet.Response{Choice: 2, Nonce: first}, fleet.OutcomeRefused)
 
 	// The very same command, asked again, is another question.
@@ -289,9 +293,9 @@ func TestRespond_APartialTextIsOnlyRefused(t *testing.T) {
 	if !slices.Equal(p.Options, []string{"Refuse"}) || !strings.HasSuffix(p.Question, "It can only be refused here: the command is not shown in full.") {
 		t.Fatalf("it offers %v and ends %q", p.Options, p.Question[len(p.Question)-80:])
 	}
-	before := a.journal()
+	before := a.replies()
 	a.answers(fleet.Response{Choice: 2, Nonce: p.Nonce}, fleet.OutcomeRefused)
-	if a.journal() != before || a.lines(answersFile) != nil {
+	if !slices.Equal(a.replies(), before) || a.lines(answersFile) != nil {
 		t.Error("the choice that allows a whole text was sent for a partial one")
 	}
 	got := a.answers(fleet.Response{Choice: 1, Nonce: p.Nonce}, fleet.OutcomeSubmitted)
