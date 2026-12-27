@@ -2728,7 +2728,10 @@ runtime accepts the subset it lists in `createPermissionModes` (`/v1/runtimes`; 
 runtime did not say, never "none") and refuses the rest `unsupported`; a value outside the set is a
 `400` whatever the runtime, rather than being passed through. `default` named explicitly starts the
 runtime in its ordinary mode even where its own configuration names another; omitting the field
-asks for nothing.
+asks for nothing. A create without `permissionMode` therefore starts in the runtime's own default,
+which is not always `default`: current builds of the terminal runtime can start in `auto`, and
+another build may choose differently (muster #867). A caller that needs a mode names it, and reads
+`state.permissionMode` for what the session is in.
 
 The **`send` grant** is required, on top of `create`, for the modes that let the agent do more
 unattended than a plain create does: `acceptEdits`, `auto` and `bypass`. `default`, `plan` and `dontAsk` (#528: it denies whatever no

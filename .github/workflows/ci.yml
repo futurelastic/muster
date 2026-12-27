@@ -233,18 +233,35 @@ jobs:
 
           gitleaks detect --source . --no-banner --log-opts="$scope"
 
+  # The gate, in parts side by side (#880): the terminal driver's package takes
+  # longer under the race detector than all the others, and in one job it set the
+  # length of every run. scripts/gate.sh stays the one file that says what the
+  # gate is; ci_gate_parts_test.go holds the parts listed here to the whole of it.
   go:
-    name: Build, vet and test
+    name: Build, vet and test (${{ matrix.part }})
     needs: dedupe
     if: ${{ !cancelled() && needs.dedupe.outputs.tested != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository) }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [checks, race-tmux, race-rest]
     steps:
       - uses: actions/checkout@v4
+      # setup-go names its cache after the files it is given. This module has no
+      # go.sum, so given none it cached nothing (#880). The part's name goes in
+      # too: the parts compile different things, and a cache is written once, by
+      # whichever job finishes first under its name.
+      - name: Name this part's Go cache
+        run: echo "${{ matrix.part }}" > .gocache-part
       - uses: actions/setup-go@v5
         with:
           # Tracks go.mod rather than pinning a duplicate version here, so
           # the toolchain floor is stated in exactly one place.
           go-version-file: go.mod
+          cache-dependency-path: |
+            go.mod
+            .gocache-part
 
       # gofmt, build, vet, test -race — the same script a session runs locally
       # before it ships (#233). One file, not a hand-copied list of steps: a
@@ -254,10 +271,10 @@ jobs:
       # MUSTER_KEEPER_INTEGRATION: the keeper's tests (#890) run real processes on
       # a unix socket and skip where a sandbox refuses one. Here a refusal is a
       # failure, so a green run cannot be one in which they did not run.
-      - name: gate (scripts/gate.sh)
+      - name: gate (scripts/gate.sh ${{ matrix.part }})
         env:
           MUSTER_KEEPER_INTEGRATION: "1"
-        run: ./scripts/gate.sh
+        run: ./scripts/gate.sh ${{ matrix.part }}
 
   # The platform layer on Windows (#303, #306). The Linux job above already
   # cross-compiles and cross-vets for Windows on every push; this one RUNS the
@@ -509,6 +526,45 @@ jobs:
           go test -race ./internal/e2efake -run '^(TestQuotaResumeTerminal|TestRefusalAfterAnAnswerTerminal)$' -count=1 -v -timeout 4m | tee "$RUNNER_TEMP/quota.log"
           grep -F -- '--- PASS: TestQuotaResumeTerminal (' "$RUNNER_TEMP/quota.log"
           grep -F -- '--- PASS: TestRefusalAfterAnAnswerTerminal (' "$RUNNER_TEMP/quota.log"
+
+  # Tests that need a multiplexer and have no place in the jobs above: the
+  # driver's live tests and the federation path (#861), and the compat check of
+  # the permission mode against the scripted runtime (#867). Each starts a server
+  # of its own. A skip is not a pass.
+  private-mux:
+    name: Live tests on private multiplexer servers
+    needs: dedupe
+    if: ${{ !cancelled() && needs.dedupe.outputs.tested != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      FLEET_TMUX_INTEGRATION: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: sudo apt-get update && sudo apt-get install -y tmux
+      - name: the driver and the federation path, on servers the tests start
+        run: |
+          set -o pipefail
+          names='TestLiveListParsesRealSessions TestLiveListFilterNarrows TestLiveStateAgreesWithList TestLiveCloseRefusesUnobservedTargetWithoutKilling TestLiveSubscribeSeesASessionAppearAndDisappear TestFederatedListOfRealSessionsThroughARemoteDriver'
+          go test ./internal/drivers/tmux ./internal/drivers/remote -run "^($(echo "$names" | tr ' ' '|'))\$" -count=1 -v -timeout 5m | tee "$RUNNER_TEMP/live.log"
+          if grep -F -- '--- SKIP' "$RUNNER_TEMP/live.log"; then
+            echo "a live test was skipped; it must run against a private server" >&2
+            exit 1
+          fi
+          for name in $names; do grep -F -- "--- PASS: $name (" "$RUNNER_TEMP/live.log"; done
+      - name: the mode check against the scripted runtime
+        run: |
+          set -o pipefail
+          go test ./internal/drivers/tmux -run '^(TestCompatBrokenSyntheticCandidates|TestCompatWorldIsolationAndTeardown)$/^F-MODE' -count=1 -v -timeout 5m | tee "$RUNNER_TEMP/mode.log"
+          if grep -F -- '--- SKIP' "$RUNNER_TEMP/mode.log"; then
+            echo "a compat test was skipped; it must run against a private server" >&2
+            exit 1
+          fi
+          grep -F -- '--- PASS: TestCompatWorldIsolationAndTeardown (' "$RUNNER_TEMP/mode.log"
+          grep -F -- '--- PASS: TestCompatBrokenSyntheticCandidates/F-MODE_passes_when_a_session_that_names_no_mode_comes_up_in_auto (' "$RUNNER_TEMP/mode.log"
 
   # The macOS half lives in ci-macos.yml (#568): a hosted macOS runner that never
   # comes ends a job `cancelled`, and that alone turned this whole run red and refused
