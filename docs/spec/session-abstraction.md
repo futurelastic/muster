@@ -3524,9 +3524,20 @@ produce is not a guarantee — it is a hope. Hence:
 **A session can be created, written to, interrupted and closed** (muster #892, #893, the `opencode`
 profile). `respond` and a create that names an `effort`, a `contextRef` or a `sandbox` are refused
 `unsupported`. The driver declares what this build does, from the profile's measured facts (`source:
-observed`, with no start-up probe): a model is checked against the list the new session gives, before
-the create is answered. The decision is ADR 805 (muster #805); this section says what the runtime is
-and what it may declare, so that nothing built toward it promises more.
+observed`, also before its start-up probe has answered): a model is checked against the list the new
+session gives, before the create is answered. The decision is ADR 805 (muster #805); this section says
+what the runtime is and what it may declare, so that nothing built toward it promises more.
+
+**Models** (muster #919). The protocol lists models only in what a new session gives, so after a start
+of the service the driver opens one scratch session, keeps the list of its `model` option for
+`GET /v1/runtimes`, and removes the session: its process, its folder and its record. It is started and
+guarded as any session is, with a folder of its own, no tool and no prompt, and it is never listed or
+announced. No agent is started for it where the guard or the binary cannot be used. A probe that fails
+is tried again, at last every 10 minutes; a create or a resume that works tries it at once, and also
+reads a list that is more than an hour old anew. The list is kept across a restart and served as
+`stored` until a probe replaces it, for the same profile and binary only. It names no default and no
+efforts, since a working folder's configuration can choose another model, and it is a hint: the create
+is checked against its own session's list.
 
 **Turns.**
 

@@ -155,6 +155,18 @@ func (s *session) wake() {
 	}
 }
 
+// unlink takes the session's link, if it has one, and ends it. The keeper and the
+// agent are not touched.
+func (s *session) unlink() {
+	s.mu.Lock()
+	l := s.link
+	s.link = nil
+	s.mu.Unlock()
+	if l != nil {
+		l.close()
+	}
+}
+
 // moved tells whoever waits that the session is not what it was. The caller has
 // its lock.
 func (s *session) moved() {

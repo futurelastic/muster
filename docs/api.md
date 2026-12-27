@@ -469,6 +469,13 @@ form can offer a picker instead of a free-text box. Every row has one:
   reports `source: "none"` only when nothing has ever been read there. The list can
   lag a change of credentials until the next read. `readAt` says how old it is. It is
   a hint for a picker: **the create is the authority**.
+  An Agent Client Protocol runtime (#919) reports it too: the `model` option of a
+  scratch session, opened after a start of the service, again until that works, and
+  anew after a create or a resume once the read is over an hour old. It is what a
+  create that brings no `env` of its own, in a folder with no configuration of the
+  agent's, is offered; either can change that, so a value outside the list may work.
+  It has no `default` and no `efforts`. The kept list is dropped when the runtime's
+  profile or binary changes, and emptied by a read that offers no model.
 - `"stored": true` — on a `source: "runtime"` list, the read is one an earlier run of
   the service made and this run has not replaced yet (#496); `readAt` is that read's
   time, not the restart's. Offer `ids` exactly as you would a fresh list. Absent

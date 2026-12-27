@@ -1,8 +1,9 @@
 # 805 — one runtime for agents that speak the Agent Client Protocol
 
 Status: **accepted, partly built** (muster #805, first child of #817). The driver creates and
-closes sessions with the `opencode` profile (muster #892) and runs their turns, with resume
-after a restart (muster #893); permission requests, the record and the sandbox are not built.
+closes sessions with the `opencode` profile (muster #892), runs their turns, with resume
+after a restart (muster #893), and lists their models (muster #919); permission requests, the
+record and the sandbox are not built.
 Every other statement about what the runtime does is a decision to be built. Statements under
 *What was measured* are things an agent did.
 
@@ -11,6 +12,10 @@ folder read-only the runtime installs no packages into the home, and a first `se
 takes about a second without a network, where it took over two minutes installing them; the
 guard still loads and writes its receipt. A guard plugin therefore cannot rely on a package
 being installed for it.
+
+Measured while building the model probe (opencode 1.19.6, Linux x64, no credential): `session/new`
+answered in about 1.6 s with a `model` option listing provider/model ids, the runtime's own free ones
+where no provider was configured, and its `currentValue` the one a session gets when none is chosen.
 
 Measured while building turns (opencode 1.19.6, Linux x64, against a model that was a stub on
 loopback):
@@ -112,7 +117,7 @@ the ruling leaves to a driver of its own.
 
 | Method | Answer | Limit |
 |---|---|---|
-| `Capabilities` | served | from the profile and the last probe; see below |
+| `Capabilities` | served | from the profile; see below |
 | `Create` | served | the refusals below; the guard check of §6 before any prompt |
 | `Send` | served | one turn at a time (§5); `submit:false` unsupported, as there is no composer |
 | `State` | served | from the driver's own view of the protocol (§2), no round trip |
@@ -215,8 +220,19 @@ The profile states the most an agent may be declared to do, from measurement.
 | `authMethods`, prompt capabilities, `fork`, `list` | unused |
 
 The model catalog, pins and switches come from the config options `session/new`
-returns, so the start-up probe opens one scratch session and records them. Until a probe
-has answered, the capabilities are `source: assumed`.
+returns, so the start-up probe opens one scratch session and records the models.
+
+**The probe** (muster #919). After a start of the service, one scratch session is opened with the same
+launch and guard check as any other, given no tool and no prompt, never listed, and removed whole. Its
+record never gets a session id, so a start of the service removes what a killed one left. A probe that
+fails is tried again, and a create or a resume has an old list read anew. The list is kept for a
+restart. A create or a resume records nothing from its own options: the caller's environment and the
+working folder's configuration can change them.
+
+**The capabilities are `source: observed` also before a probe has answered.** An earlier form of this
+record said `assumed` until then. `assumed` lets a `default` sandbox rule put a sandbox into a create,
+which this driver refuses until muster #896, so every create in that first moment would fail. What is
+declared comes from the profile's measurement, not from the probe.
 
 ## 2. State
 

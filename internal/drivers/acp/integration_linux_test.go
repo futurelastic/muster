@@ -21,7 +21,10 @@ func realRig(t *testing.T) (*rig, Config) {
 	binary, err := exec.LookPath("opencode")
 	must(t, err)
 	r, cfg := sessionRig(t)
-	cfg.Binary, cfg.limits = binary, nil // the service's own bounds
+	// The service's own bounds, with no probe beside what a test counts.
+	bounds := defaultLimits()
+	bounds.probe = nil
+	cfg.Binary, cfg.limits = binary, &bounds
 	return r, cfg
 }
 
@@ -83,4 +86,18 @@ func TestRealAgent_AModel(t *testing.T) {
 		t.Errorf("an unknown model answered %v", err)
 	}
 	r.nothingLeft(d, "the refused model")
+}
+
+// The agent names its models to a probe (muster #919), a create takes one of
+// them, and nothing of the probe stays.
+func TestRealAgent_ListsItsModels(t *testing.T) {
+	r, cfg := realRig(t)
+	cfg.limits.probe = defaultLimits().probe
+	d := open(t, cfg)
+	got := waitModels(t, d)
+	r.nothingLeft(d, "the probe")
+	spec := in(t.TempDir())
+	spec.Model = got.IDs[len(got.IDs)-1]
+	s := mustCreate(t, d, spec)
+	mustClose(t, d, s)
 }

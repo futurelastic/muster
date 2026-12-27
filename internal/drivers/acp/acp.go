@@ -6,9 +6,10 @@
 //
 // A session starts only once its guard has proved that it loaded (muster #892). It
 // takes messages one turn at a time, can be interrupted, and is taken up again
-// when its agent ends or the service restarts (muster #893). This build shows no
-// dialog (muster #894), has no record routes (muster #895) and no sandbox
-// (muster #896).
+// when its agent ends or the service restarts (muster #893). The models a create
+// may name are read from a scratch session after a start (models.go, muster #919).
+// This build shows no dialog (muster #894), has no record routes (muster #895)
+// and no sandbox (muster #896).
 package acp
 
 import (
@@ -67,12 +68,18 @@ type limits struct {
 	// as one of them.
 	retry  []time.Duration
 	steady time.Duration
+	// probe are the waits after a read of the models that failed, the last one
+	// repeated; with none there is no read. probeAge is how old a read is before a
+	// create or a resume has it made again.
+	probe    []time.Duration
+	probeAge time.Duration
 }
 
 func defaultLimits() limits {
 	return limits{version: 20 * time.Second, start: 50 * time.Second, receipt: 3 * time.Second,
 		closeAsk: 3 * time.Second, relink: 2 * time.Second, confirm: 5 * time.Second, settle: 10 * time.Second,
-		retry: []time.Duration{0, 5 * time.Second, 30 * time.Second}, steady: time.Minute}
+		retry: []time.Duration{0, 5 * time.Second, 30 * time.Second}, steady: time.Minute,
+		probe: []time.Duration{30 * time.Second, 2 * time.Minute, 10 * time.Minute}, probeAge: time.Hour}
 }
 
 // Config is what New needs.
@@ -109,15 +116,16 @@ type Config struct {
 
 // Driver is one runtime row of the Agent Client Protocol on one machine.
 type Driver struct {
-	machine fleet.MachineId
-	runtime fleet.RuntimeId
-	profile profile
-	binary  string
-	path    []string
-	guard   guardfiles.Set
-	logf    func(string, ...any)
-	now     func() time.Time
-	limits  limits
+	machine     fleet.MachineId
+	runtime     fleet.RuntimeId
+	profile     profile
+	profileName string
+	binary      string
+	path        []string
+	guard       guardfiles.Set
+	logf        func(string, ...any)
+	now         func() time.Time
+	limits      limits
 	// stateDir is the service's state directory, resolved; records are the
 	// sessions' and their folders are beside them.
 	stateDir   string
@@ -132,6 +140,10 @@ type Driver struct {
 	messagingURL string
 	// prompts hears what became of a create's prompt (ADR 588).
 	prompts driver.PromptOutcomes
+	// modelStore keeps the list of models, probed hears of a start that worked
+	// (models.go).
+	modelStore *state.Store
+	probed     chan struct{}
 	// left counts the sessions the start found waiting for their callers'
 	// environment.
 	left int
@@ -150,6 +162,8 @@ type Driver struct {
 	closed bool
 	// sessions are those whose create has finished, by id.
 	sessions map[string]*session
+	// models is the newest list a probe read, the zero value before one.
+	models fleet.RuntimeModels
 }
 
 // New builds the driver, or says why the runtime is unavailable
@@ -176,9 +190,9 @@ func New(cfg Config) (*Driver, error) {
 	if !ok {
 		return nil, unavailable(fleet.CauseStartFailed, "the "+string(cfg.Runtime)+" runtime names a profile this build does not have")
 	}
-	d := &Driver{machine: cfg.Machine, runtime: cfg.Runtime, profile: p, binary: cfg.Binary, path: cfg.Path,
+	d := &Driver{machine: cfg.Machine, runtime: cfg.Runtime, profile: p, profileName: cfg.Profile, binary: cfg.Binary, path: cfg.Path,
 		guard: cfg.Guard, logf: cfg.Logf, now: time.Now, limits: defaultLimits(),
-		sessionEnv: cfg.SessionEnv, slice: cfg.Slice, sessions: map[string]*session{},
+		sessionEnv: cfg.SessionEnv, slice: cfg.Slice, sessions: map[string]*session{}, probed: make(chan struct{}, 1),
 		credentials: cfg.Credentials, messagingURL: cfg.MessagingURL}
 	if cfg.limits != nil {
 		d.limits = *cfg.limits
@@ -194,6 +208,9 @@ func New(cfg Config) (*Driver, error) {
 		d.stateDir = sandbox.ResolvePath(stateDir)
 		d.records, err = state.Open(filepath.Join(d.stateDir, folderName, string(d.runtime), sessionsName))
 	}
+	if err == nil {
+		d.modelStore, err = state.Open(filepath.Join(d.stateDir, folderName, string(d.runtime)))
+	}
 	d.ctx, d.stop = context.WithCancel(context.Background())
 	if err == nil {
 		err = d.takeOver()
@@ -203,6 +220,11 @@ func New(cfg Config) (*Driver, error) {
 		return nil, &driver.UnavailableError{Cause: fleet.CauseStartFailed, Err: err,
 			Reason: "the " + string(d.runtime) + " runtime's record of its sessions cannot be used; `muster doctor` and the service log say why"}
 	}
+	d.loadModels()
+	if len(d.limits.probe) > 0 {
+		d.wg.Add(1)
+		go d.probeModels()
+	}
 	return d, nil
 }
 
@@ -210,8 +232,8 @@ func unavailable(cause fleet.UnavailableCause, reason string) error {
 	return &driver.UnavailableError{Cause: cause, Reason: reason}
 }
 
-// Shutdown ends a create that has not finished. The sessions go on: their keepers
-// hold them until the next start.
+// Shutdown ends a create that has not finished, and a probe. The sessions go on:
+// their keepers hold them until the next start.
 func (d *Driver) Shutdown() error {
 	d.mu.Lock()
 	d.closed = true
@@ -240,9 +262,10 @@ func (d *Driver) RuntimeRefusal(ctx context.Context) (fleet.UnavailableCause, st
 }
 
 // Capabilities declares what this build does. ADR 805 § 1 lists what the finished
-// driver declares. They are the profile's measured facts, so they are observed:
-// the model list is the one a new session gives, and a model is checked against
-// it before the create is answered.
+// driver declares. They are the profile's measured facts, so they are observed,
+// also before a probe has answered: `assumed` would let a `default` sandbox rule
+// into a create, which is refused until muster #896. A model is checked against
+// the list its own new session gives, before the create is answered.
 func (d *Driver) Capabilities() fleet.DriverCapabilities {
 	return fleet.DriverCapabilities{
 		ObservesState:          true,
@@ -324,4 +347,5 @@ var (
 	_ driver.PromptOutcomeReporter  = (*Driver)(nil)
 	_ driver.Reviver                = (*Driver)(nil)
 	_ driver.RecreationReporter     = (*Driver)(nil)
+	_ driver.ModelsReporter         = (*Driver)(nil)
 )
