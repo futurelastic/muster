@@ -1028,7 +1028,7 @@ func (d *Driver) killSignInSession(ctx context.Context, name string) {
 	if name == "" {
 		return
 	}
-	_, _ = d.run(ctx, d.bin, "kill-session", "-t", name)
+	_, _ = d.run(ctx, d.bin, "kill-session", "-t", exactSession(name))
 }
 
 // sweepSignInSessions kills any reserved-prefix session a previous instance

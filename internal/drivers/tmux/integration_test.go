@@ -178,6 +178,40 @@ func TestLiveCloseRefusesUnobservedTargetWithoutKilling(t *testing.T) {
 	}
 }
 
+// What the fakes of the close tests take from the multiplexer, asked of a real
+// one: a session carries an id no later session has, a kill of a gone id or of a
+// gone exact name ends nothing, and each says so in the words the driver reads.
+func TestLiveCloseEndsOnlyTheSessionItChecked(t *testing.T) {
+	r := newOwnRig(t)
+	dir := resolvedTempDir(t)
+	r.start("probe", dir)
+	first := listedRow(t, r.d, "probe")
+	if first.sessionID == "" {
+		t.Fatal("a listed session carries no id")
+	}
+	r.start("probe-2", dir)
+	if o, err := r.mux("-L", r.name, "kill-session", "-t", exactSession("probe")); err != nil {
+		t.Fatalf("ending the session: %v %s", err, o)
+	}
+	for _, target := range []string{first.sessionID, exactSession("probe")} {
+		if o, err := r.mux("-L", r.name, "kill-session", "-t", target); err == nil || !strings.Contains(o, "can't find session") {
+			t.Errorf("a kill of %q, which is gone: %v %q", target, err, o)
+		}
+	}
+	listedRow(t, r.d, "probe-2")
+	r.start("probe", dir)
+	second := listedRow(t, r.d, "probe")
+	if second.sessionID == first.sessionID {
+		t.Errorf("the new session has the ended one's id %q", second.sessionID)
+	}
+	req := testCaller
+	req.Expect.StartedAt = &second.created
+	if _, err := r.d.Close(context.Background(), req, fleet.SessionRef{Machine: "local", ID: "probe", Name: "probe"}); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	listedRow(t, r.d, "probe-2")
+}
+
 // Live subscription against a real control-mode client.
 //
 // This asserts the architecture's central claim: that ONE control client,

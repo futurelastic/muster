@@ -2223,8 +2223,17 @@ earlier session or an unanswered create left, whatever name it takes. A working
 directory inside another session's private directory does not make a session one
 of its kind. Where two sessions started by an earlier build share a directory,
 the one that started before the report in it was written is listed without
-`sandbox`. Where the start commands cannot be read, `sandbox` is left out of that answer and read
-again for the next one.
+`sandbox`. A directory made for one session alone is not judged by those times,
+so a clock set back during the create does not hide it (muster #856). Where the
+start commands cannot be read, `sandbox` is left out of that answer and read
+again for the next one. A listed `sandbox` is a report of what the session was
+started under, not a permission: nothing is to be allowed because of it.
+
+**A `close` on the terminal runtime ends the session it checked, or nothing
+(muster #856, #863).** Where that session ends before the kill, the answer is
+`404 not_found`, and no session whose name merely begins with the id is touched.
+Where another session takes the name while the close is reading, the answer is
+`409 conflict` or `404 not_found`, and the new session runs on.
 
 **A `prompt` may carry a signed human proof (`Fleet-Human-Proof`, muster
 #743).** The header is read and judged exactly as it is on `input` — the same

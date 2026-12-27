@@ -869,7 +869,7 @@ func (s *scratchServer) exec(ctx context.Context, name string, args ...string) (
 			return nil, err
 		}
 		s.liveMu.Lock()
-		delete(s.live, args[2])
+		delete(s.live, strings.TrimPrefix(args[2], "="))
 		s.liveMu.Unlock()
 		return nil, nil
 	}

@@ -1564,7 +1564,10 @@ type paneRow struct {
 	cwd     string
 	pid     int
 	created time.Time
-	dead    bool
+	// sessionID is the multiplexer's own id for the session ("$3"), or "" when
+	// the listing gave none. No other session has it while its server runs.
+	sessionID string
+	dead      bool
 	// deadStatus is the pane's own process exit status (muster #235).
 	// Meaningful only when dead is true — the runtime reports an empty/zero
 	// value for a live pane, which parses indistinguishably from a real
@@ -1836,7 +1839,13 @@ const activePaneOnly = "#{&&:#{pane_active},#{window_active}}"
 func (d *Driver) rowFormat(sep, end string) string {
 	fields := []string{
 		"#{session_name}", "#{pane_id}", "#{pane_current_path}",
-		"#{pane_pid}", "#{session_created}", "#{pane_dead}",
+		"#{pane_pid}",
+		// muster #856, #863: the multiplexer's own id for the session, written
+		// straight after the start time in one field. It begins with "$", which
+		// no number holds, so parseRows parts them there. A kill names it
+		// (killTarget).
+		"#{session_created}#{session_id}",
+		"#{pane_dead}",
 		// muster #235: carried alongside pane_dead, in the SAME
 		// invocation, rather than a second listing once a dead pane is
 		// found — driver.Driver.List's constant-spawn contract holds
@@ -2607,7 +2616,12 @@ func parseRows(out, sep, end string) ([]paneRow, error) {
 			activity, sig = reuseFingerprint(f[base:])
 		}
 		pid, _ := strconv.Atoi(f[3])
-		createdUnix, _ := strconv.ParseInt(f[4], 10, 64)
+		createdText, idDigits, _ := strings.Cut(f[4], "$")
+		createdUnix, _ := strconv.ParseInt(createdText, 10, 64)
+		sessionID := ""
+		if idDigits != "" && allDigits(idDigits) {
+			sessionID = "$" + idDigits
+		}
 		deadStatus, _ := strconv.Atoi(strings.TrimSpace(f[6]))
 		rows = append(rows, paneRow{
 			session:    f[0],
@@ -2615,6 +2629,7 @@ func parseRows(out, sep, end string) ([]paneRow, error) {
 			cwd:        f[2],
 			pid:        pid,
 			created:    time.Unix(createdUnix, 0),
+			sessionID:  sessionID,
 			dead:       f[5] == "1",
 			deadStatus: deadStatus,
 			title:      f[7],
@@ -4892,7 +4907,7 @@ func (d *Driver) Close(ctx context.Context, req fleet.Request, ref fleet.Session
 				"%w: id %q now holds a session started at %s; the caller meant the one started at %s",
 				ErrAmbiguousTarget, ref.ID, live.created.Format(time.RFC3339), want.Format(time.RFC3339))
 		}
-		return d.killCorroborated(ctx, ref)
+		return d.killCorroborated(ctx, *live)
 	}
 
 	// The weak guarantee, applied only when the caller supplied nothing to
@@ -4920,7 +4935,7 @@ func (d *Driver) Close(ctx context.Context, req fleet.Request, ref fleet.Session
 			"%w: id %q now has working directory %q, not %q (weak check)",
 			ErrAmbiguousTarget, ref.ID, live.cwd, prior.cwd)
 	}
-	return d.killCorroborated(ctx, ref)
+	return d.killCorroborated(ctx, *live)
 }
 
 // Discard clears unsent composer text without submitting it (§3).
@@ -5924,11 +5939,51 @@ func (d *Driver) Rename(ctx context.Context, req fleet.Request, ref fleet.Sessio
 	return fleet.RenameAck{Accepted: true}, nil
 }
 
-func (d *Driver) killCorroborated(ctx context.Context, ref fleet.SessionRef) (fleet.Ack, error) {
+// exactSession is the target that names a session by its whole name. A bare
+// name is resolved as a prefix too once no session has it exactly, so a kill
+// naming a session that is gone would end one whose name merely starts with it
+// (muster #863).
+func exactSession(name string) string { return "=" + name }
+
+// killTarget is how a kill names the session of row: by the multiplexer's own
+// id, which a session that takes the name afterwards does not have (muster
+// #856). A row listed without one is named by its exact name.
+func killTarget(row paneRow) string {
+	if row.sessionID != "" {
+		return row.sessionID
+	}
+	return exactSession(row.session)
+}
+
+// killCorroborated ends the session row was listed as: that one, or nothing.
+//
+// The listing checked one session, and a name can mean another by the time the
+// kill runs, so the kill names the session by its id (killTarget) and goes to
+// the row's own server only. The fallback that asks the default server for a
+// name the service's own lacks (installServerRoute) would otherwise run a
+// kill of an id, or of a name, on a server the row was never on.
+//
+// An id is not used again while its server runs. A server that exits and is
+// started again counts from the start, which the read in closingDirs sees as
+// another name or start time. Where there is no such read (no session has a
+// directory, or it failed) the kill rests on the id alone.
+func (d *Driver) killCorroborated(ctx context.Context, row paneRow) (fleet.Ack, error) {
+	ref := fleet.SessionRef{Machine: d.machine, ID: row.session, Name: row.session}
 	// muster #755: which directories are this session's is read before it goes.
-	dirs := d.closingDirs(ctx, ref.ID)
+	dirs, err := d.closingDirs(ctx, row)
+	if err != nil {
+		return fleet.Ack{}, err
+	}
 	defer d.releaseDirs(dirs) // held until they are removed, or the kill fails
-	if _, err := d.run(ctx, d.bin, "kill-session", "-t", ref.ID); err != nil {
+	killCtx := ctx
+	if tag := d.rowServer(row); tag != 0 {
+		killCtx = pinnedToServer(ctx, tag)
+	}
+	if _, err := d.run(killCtx, d.bin, "kill-session", "-t", killTarget(row)); err != nil {
+		// It ended on its own, or another close got there first.
+		if namesNoSuchSession(err) || noSessionsListed(err) {
+			return fleet.Ack{}, fmt.Errorf("%w: %q", fleet.ErrNoSuchSession, row.session)
+		}
 		return fleet.Ack{}, fmt.Errorf("close: %w", err)
 	}
 	d.mu.Lock()
@@ -6017,7 +6072,7 @@ func (d *Driver) reapDeadRows(ctx context.Context, rows []paneRow, captures map[
 		if c, ok := captures[r.paneID]; ok {
 			screenPath = d.saveExitScreen(r.session, c)
 		}
-		if _, err := d.killCorroborated(ctx, fleet.SessionRef{Machine: d.machine, ID: r.session, Name: r.session}); err != nil {
+		if _, err := d.killCorroborated(ctx, r); err != nil {
 			// Still there for the next List to find and try again.
 			kept = append(kept, r)
 			continue

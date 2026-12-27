@@ -2,6 +2,7 @@ package tmux
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/futurelastic/muster/internal/driver"
@@ -49,7 +50,7 @@ func TestReapActsOnlyOnSessionsThisDriverMarkedAsItsOwn(t *testing.T) {
 		t.Error("the unmanaged dead pane must still be reported by List, not dropped")
 	}
 	for _, call := range f.callsSnapshot() {
-		if len(call) >= 2 && call[0] == "kill-session" && call[1] == "-t" && len(call) >= 3 && call[2] == "outsider" {
+		if len(call) >= 3 && call[0] == "kill-session" && strings.TrimPrefix(call[2], "=") == "outsider" {
 			t.Fatalf("the unmanaged session must never be killed, got %v", call)
 		}
 	}
@@ -61,7 +62,7 @@ func TestReapActsOnlyOnSessionsThisDriverMarkedAsItsOwn(t *testing.T) {
 	}
 	killedOurs := false
 	for _, call := range f.callsSnapshot() {
-		if len(call) >= 3 && call[0] == "kill-session" && call[1] == "-t" && call[2] == "ours" {
+		if len(call) >= 3 && call[0] == "kill-session" && call[1] == "-t" && call[2] == "=ours" {
 			killedOurs = true
 		}
 	}

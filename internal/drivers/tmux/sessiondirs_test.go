@@ -722,10 +722,25 @@ func TestAReportWrittenAfterASessionStartedIsNotItsOwn(t *testing.T) {
 	cmd := e.start(e.f, "k1", "%10", e.spec("gamma"))
 	e.f.addSession(fakeSession{name: "delta", paneID: "%11", cwd: e.cwd, pid: 901, created: sessionCreatedAt - 3600,
 		title: "2_1_220", startCmd: cmd}, idleFixtureFor("gamma"))
-	if st := sandboxOf(t, e.d, "delta"); st != nil {
+	// What that build writes carries no mark of a directory of its own, and this
+	// service reads it from disk, started again since.
+	report := sandboxLayoutAt(e.root, nameDirID("gamma")).report
+	b, err := os.ReadFile(report)
+	if err != nil {
+		t.Fatal(err)
+	}
+	older := strings.Replace(string(b), `,"ownDirectory":true`, "", 1)
+	if older == string(b) {
+		t.Fatalf("setup: the report carries no mark: %s", b)
+	}
+	if err := os.WriteFile(report, []byte(older), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	d := e.restarted()
+	if st := sandboxOf(t, d, "delta"); st != nil {
 		t.Errorf("the older session is listed with the later create's report: %+v", st)
 	}
-	if sandboxOf(t, e.d, "gamma") == nil {
+	if sandboxOf(t, d, "gamma") == nil {
 		t.Error("the session the report is for is listed as not confined")
 	}
 }
