@@ -363,10 +363,25 @@ func TestSession_CreatedAndClosed(t *testing.T) {
 	if _, err := d.Close(t.Context(), fleet.Request{}, s.SessionRef); err == nil {
 		t.Error("a closed session was closed again")
 	}
-	for _, kind := range []fleet.EventKind{fleet.EventSessionCreated, fleet.EventSessionClosed} {
-		if e, err := events.Next(t.Context()); err != nil || e.Kind != kind {
-			t.Errorf("the stream says %s (%v), want %s", e.Kind, err, kind)
+	// Create and Close publish before they answer, so all of it is queued: a cancelled
+	// context reads what is there and never waits. A session.record may come between.
+	queued, cancel := context.WithCancel(t.Context())
+	cancel()
+	var said []fleet.EventKind
+	for {
+		e, err := events.Next(queued)
+		if err != nil {
+			if !errors.Is(err, context.Canceled) {
+				t.Errorf("the stream ended: %v", err)
+			}
+			break
 		}
+		if e.Kind != fleet.EventSessionRecord {
+			said = append(said, e.Kind)
+		}
+	}
+	if want := []fleet.EventKind{fleet.EventSessionCreated, fleet.EventSessionClosed}; !slices.Equal(said, want) {
+		t.Errorf("the stream says %v, want %v", said, want)
 	}
 
 	// The next session on the seat finds nothing of the first but the sign-in.
