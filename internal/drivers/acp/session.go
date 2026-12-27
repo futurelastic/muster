@@ -305,6 +305,9 @@ var errOtherRun = errors.New("the agent was started by a run that did not finish
 // connect makes cl the session's link and folds what the journal holds. The view
 // goes on where it is, unless the keeper is another one than it was made from.
 func (d *Driver) connect(ctx context.Context, s *session, cl *keeper.Client) (*link, error) {
+	// A line the keeper does not read is given up in the time it has to be written
+	// down in (muster #942).
+	cl.SendWait = d.limits.confirm
 	s.mu.Lock()
 	if s.view.Run != cl.Hello.Run {
 		s.view = view{Run: cl.Hello.Run, Session: s.view.Session, Tool: s.view.Tool}
