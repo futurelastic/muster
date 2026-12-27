@@ -50,11 +50,13 @@
 // # RESOLVED: the caller's authority is now a parameter
 //
 // This driver previously took the original caller's credentials from a
-// context value, because no operation in §3 had anywhere to put them. §13
-// requires a proxying service to present the ORIGINAL caller's authority to
-// a peer, never its own — "otherwise every machine becomes a confused deputy
-// for every other" — and an out-of-band value is exactly the kind a service
-// can forget to attach.
+// context value, because no operation in §3 had anywhere to put them. The
+// fleet shared one token then, so §13's proxy forwarded the caller's
+// credential and had no business using another — "otherwise every machine
+// becomes a confused deputy for every other" — and an out-of-band value is
+// exactly the kind a service can forget to attach. What a relayed call
+// presents now is ADR 860
+// (docs/adr/860-a-relayed-call-is-judged-by-what-the-peer-grants-the-relaying-machine.md).
 //
 // The failure mode was the reason this was the most serious defect in the
 // design: a remote driver with no req credentials would reach for the one
@@ -1591,9 +1593,7 @@ func withRuntimeHint(req fleet.Request, path string) string {
 	return path + sep + url.Values{"runtime": {string(req.RuntimeHint)}}.Encode()
 }
 
-// do performs one request. token, when non-empty, replaces this driver's own
-// credential — that is how a proxied call presents the original caller's
-// authority (§13).
+// do performs one request, authenticated as bearerFor decides (§13, ADR 860).
 func (d *Driver) do(ctx context.Context, req fleet.Request, method, path string, body any, out any) error {
 	return d.doWithHeaders(ctx, req, method, path, nil, body, out)
 }
@@ -1622,11 +1622,13 @@ func (d *Driver) doWithHeaders(ctx context.Context, req fleet.Request, method, p
 	if err != nil {
 		return fmt.Errorf("remote: building request: %w", err)
 	}
-	// The caller's authority, never this driver's — it has none (§13).
+	// bearerFor's choice: this machine's own credential on the peer or, with
+	// none, the caller's (ADR 860). With WithSigner, roundTrip signs the
+	// request instead.
 	httpReq.Header.Set("Authorization", "Bearer "+token)
 	if behalf != "" {
 		// Who asked, for the peer's audit trail (§6 requirement 4). Never
-		// a substitute for the credential above.
+		// a substitute for the credential above, and it grants nothing.
 		httpReq.Header.Set("Fleet-On-Behalf-Of", behalf)
 	}
 	if person := req.Caller.Person; person != nil {
@@ -1682,7 +1684,7 @@ func (d *Driver) doWithHeaders(ctx context.Context, req fleet.Request, method, p
 		return nil
 	}
 	// A route whose answer is not JSON (a record image, muster #442) reads its own
-	// body; the request, the caller's authority and the error handling above are the
+	// body; the request, its authentication and the error handling above are the
 	// same as for every other route.
 	if rb, ok := out.(bodyReader); ok {
 		return rb.readBody(resp, d.machine)
@@ -2907,10 +2909,11 @@ var _ driver.Switcher = (*Driver)(nil)
 // Composer asks the peer what is sitting unsent in a session's composer
 // (GET …/composer, muster #276).
 //
-// The peer applies its own grant to the asserted caller. A peer that predates the
-// route answers with its router's 404, which decodeError alone would read as
-// "no such session"; it is reported as unsupported instead, because the session
-// may be perfectly alive and the peer simply has no such read.
+// The peer applies its own grant to the relayed call (ADR 860). A peer that
+// predates the route answers with its router's 404, which decodeError alone
+// would read as "no such session"; it is reported as unsupported instead,
+// because the session may be perfectly alive and the peer simply has no such
+// read.
 func (d *Driver) Composer(ctx context.Context, req fleet.Request, ref fleet.SessionRef) (fleet.ComposerRead, error) {
 	ctx, cancel := d.bounded(ctx)
 	defer cancel()

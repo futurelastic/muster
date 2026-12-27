@@ -58,14 +58,15 @@ import (
 //
 // # Why scope=fleet with a peer is not cached
 //
-// A peer's rows are fetched with the CALLER's own credential — proxying does
-// not launder authority (§13) — so one snapshot cannot be shared between
-// callers without showing one of them rows it was not entitled to, or
-// reporting an unauthorized source it never asked. And the local hub only hears
-// a peer's changes while a fleet-scoped watcher exists, on a lane that can be
-// narrowed, so no validator this side holds could promise to move when a peer's
-// row does. A fleet read with no peers configured is the local read, and is
-// keyed as one.
+// A peer's rows are the peer's answer to one read, judged there as ADR 860
+// says: by the grants of the relaying machine, or, with one shared token, by
+// the CALLER's own forwarded credential, so that in that mode one snapshot
+// cannot be shared between callers without showing one of them rows it was not
+// entitled to, or reporting an unauthorized source it never asked. In either
+// mode the local hub only hears a peer's changes while a fleet-scoped watcher
+// exists, on a lane that can be narrowed, so no validator this side holds could
+// promise to move when a peer's row does. A fleet read with no peers
+// configured is the local read, and is keyed as one.
 const (
 	// listSnapshotMaxAge bounds how stale a served snapshot can be in the fields
 	// no event reports. Five seconds is the figure the single-session read (#339)

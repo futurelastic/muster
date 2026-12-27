@@ -98,8 +98,14 @@ func (a machineListAPI) Accept(raw []byte, by string) (fleet.MachineListReceipt,
 
 // scrubber makes a message safe to send to a peer: where this machine keeps its
 // list and its state is not the peer's business, and a file error names both.
+//
+// It takes the reloader's lock: Accept asks for it after acceptPushed has let
+// go, while another push or the poll may be inside swapIn writing what is read
+// here (muster #859). The caller must not hold rl.mu.
 func (a machineListAPI) scrubber() func(string) string {
 	rl := a.rl
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
 	var pairs []string
 	if rl.applied != nil && rl.applied.MachineList != nil && rl.applied.MachineList.Path != "" {
 		path := rl.applied.MachineList.Path
