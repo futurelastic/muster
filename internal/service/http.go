@@ -1952,9 +1952,17 @@ func handleCreateSession(svc *Service) http.HandlerFunc {
 			req.Sender = &fleet.Opener{Kind: caller.sender.Kind, ID: caller.sender.Name, Machine: caller.sender.Machine}
 		}
 		made := createOrigin{at: svc.history.now(), openedBy: caller.openedBy, parent: caller.parent}
-		sess, err := d.Create(ctx, req, key, spec)
+		// muster #926: the machine that serves the create numbers its name.
+		createCtx, endName := ctx, func(error) {}
+		if via != resolvedPeer {
+			createCtx, endName = svc.beginCreateName(ctx, req, d, resolvedRuntime,
+				"create/"+string(resolvedRuntime)+"/"+key, spec)
+		}
+		defer endName(nil)
+		sess, err := d.Create(createCtx, req, key, spec)
 		driver.NotePhase(r.Context(), "create", createStart)
 		if err != nil {
+			endName(err)
 			// The prompt may have been handed over before the failure (a runtime
 			// whose opening message "may still arrive"): record that, exactly as
 			// an input would. The entry machine of a relay records it too; what
@@ -1984,6 +1992,8 @@ func handleCreateSession(svc *Service) http.HandlerFunc {
 		}
 
 		svc.completeCreate(ctx, r, d, &sess, spec, resolvedRuntime, via != resolvedPeer, launch, made)
+		// The record holds the name now.
+		endName(nil)
 		// muster #743: settle what the claim reserved with what the driver did. A
 		// replay handed nothing over, so its pending record is dropped. Both
 		// machines of a relayed create write their own log, as with an input.
@@ -3514,6 +3524,7 @@ func handleRename(svc *Service) http.HandlerFunc {
 		ctx, cancel := context.WithTimeout(a.Ctx, deadline)
 		defer cancel()
 
+		releaseName := func() {}
 		if via != resolvedPeer {
 			// muster #872: a fixed id stays; only the name the service holds
 			// changes. A peer decides this for its own sessions.
@@ -3522,10 +3533,16 @@ func handleRename(svc *Service) http.HandlerFunc {
 				return
 			}
 			// The rename below moves the id, and its runtime cannot see a name
-			// the service holds for another runtime's session.
-			if name != id && svc.heldNameInUse(ctx, req, resolvedRuntime, id, name) {
-				writeError(w, nameInUse(machine, name))
-				return
+			// the service holds for another runtime's session, or one that is
+			// being created (muster #926).
+			if name != id {
+				release, ok := svc.claimMovingName(ctx, req, resolvedRuntime, id, name)
+				if !ok {
+					writeError(w, nameInUse(machine, name))
+					return
+				}
+				releaseName = release
+				defer releaseName()
 			}
 		}
 
@@ -3558,6 +3575,8 @@ func handleRename(svc *Service) http.HandlerFunc {
 				svc.history.renamedUnseen(resolvedRuntime, id, name, req.Expect.StartedAt)
 			}
 		}
+		// The record holds the name now.
+		releaseName()
 
 		// Announce it. A subscriber filtering by id would otherwise see the old
 		// id go quiet and a stranger appear — indistinguishable from a session

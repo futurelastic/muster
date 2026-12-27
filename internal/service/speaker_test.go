@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -300,14 +302,76 @@ func TestSpeaker_TheDoneWhen(t *testing.T) {
 	}
 }
 
-func TestSpeaker_ReplyAndStagedTextNameNobody(t *testing.T) {
+// Another session's answer, and text only staged, are nobody's turn. The reply
+// carries a proof that would be valid for an input, so this fails once a reply's
+// proof is read and believed.
+func TestSpeaker_DirectReplyHeldReplyAndStagedTextNameNobody(t *testing.T) {
 	r := newSpeakRig(t, "", nil, nil)
-	sess, _ := r.create("", "")
-	r.mustInput(sess.ID, "typed", "alice")
-	if code, raw := r.input(sess.ID, "staged", "alice", map[string]any{"submit": false}); code != http.StatusOK {
+	asker, askerToken := r.create("", "")
+	answerer, answererToken := r.create("", "")
+
+	// ask sends as the asker, so that the answerer has a request to reply to.
+	ask := func(text string) string {
+		t.Helper()
+		code, raw := labelCall(t, http.MethodPost, r.srv.URL+"/v1/machines/owner/sessions/"+answerer.ID+"/input",
+			askerToken, map[string]any{"text": text}, nil)
+		var got fleet.DeliveryReceipt
+		if code != http.StatusOK || json.Unmarshal(raw, &got) != nil || got.Reply == nil || got.Reply.Request == "" {
+			t.Fatalf("ask = %d %s", code, raw)
+		}
+		return got.Reply.Request
+	}
+	reply := func(request, text string, want fleet.Outcome) {
+		t.Helper()
+		r.seq++
+		header := proofHeader(r.iss.mint(t, proofFor{aud: "owner", target: asker.ID, text: text,
+			id: fmt.Sprintf("p-%d", r.seq), person: "bob"}))
+		code, raw := labelCall(t, http.MethodPost, r.srv.URL+"/v1/machines/owner/requests/"+request+"/input",
+			answererToken, map[string]any{"text": text}, header)
+		var got fleet.DeliveryReceipt
+		if code != http.StatusOK || json.Unmarshal(raw, &got) != nil || got.Outcome != want {
+			t.Fatalf("reply %q = %d %s, want %s", text, code, raw, want)
+		}
+	}
+
+	request := ask("first question")
+	r.mustInput(asker.ID, "typed", "alice")
+	r.want(asker.ID, "alice", "before the reply")
+	reply(request, "the answer", fleet.OutcomeQueued)
+	r.want(asker.ID, "", "after a reply")
+
+	// The same for a reply that waits first: nothing is written while it is
+	// held, and its release names nobody.
+	request = ask("second question")
+	r.mustInput(asker.ID, "typed again", "alice")
+	var ready atomic.Bool
+	released := make(chan struct{})
+	r.d.answer(func(_ string, opts driver.SendOptions) (fleet.DeliveryReceipt, error) {
+		if !ready.Load() {
+			return fleet.DeliveryReceipt{}, driver.ErrSessionNotReady
+		}
+		defer close(released)
+		return queued(opts)
+	})
+	reply(request, "the later answer", fleet.OutcomeDeferred)
+	r.want(asker.ID, "alice", "while the reply is held")
+	ready.Store(true)
+	r.svc.StartHolds()
+	r.svc.kickHolds()
+	select {
+	case <-released:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the held reply was never released")
+	}
+	waitFor(t, func() bool { return !r.svc.holds.openFor(asker.ID) }, "the released hold ends")
+	r.want(asker.ID, "", "after the release of a held reply")
+
+	r.d.answer(nil)
+	r.mustInput(asker.ID, "typed once more", "alice")
+	if code, raw := r.input(asker.ID, "staged", "alice", map[string]any{"submit": false}); code != http.StatusOK {
 		t.Fatalf("staged = %d %s", code, raw)
 	}
-	r.want(sess.ID, "", "after submit:false")
+	r.want(asker.ID, "", "after submit:false")
 }
 
 func TestSpeaker_WhoElseMayRead(t *testing.T) {

@@ -7,11 +7,10 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
-	"unicode"
 
 	fleet "github.com/futurelastic/muster"
+	"github.com/futurelastic/muster/internal/driver"
 )
 
 // Session naming, owned by this driver.
@@ -39,43 +38,6 @@ import (
 // from birth. Those three drifting apart is what makes a session unreachable
 // from a remote client while still looking healthy locally, and it is not
 // something a caller can repair afterwards.
-
-// isNameBody reports whether r belongs to the body of a name, as opposed to
-// the decoration trailing it: a letter or a number in ANY script, or one of the
-// separators '.', '_' and '-'.
-//
-// Not an ASCII set. A name is typed by a person, in the language they work in,
-// so its last character is as likely to be 'ý', 'ь' or '章' as 'h'. Treating
-// every non-ASCII rune as decoration read such a name as already marked: the
-// caller's marker was silently dropped, and a counter was inserted inside the
-// last word (#360). Markers are symbols and emoji, which are neither letters
-// nor numbers, so they stay decoration.
-//
-// This classifies a single rune. A combining mark (accent, variation selector)
-// has no class of its own; see bodyAt.
-func isNameBody(r rune) bool {
-	return unicode.IsLetter(r) || unicode.IsNumber(r) || r == '.' || r == '_' || r == '-'
-}
-
-// bodyAt reports whether runes[i] belongs to the name body, with a combining
-// mark taking the class of the rune it follows.
-//
-// A mark is neither a letter nor a number, so isNameBody alone would split the
-// two halves of a character that is one unit to the eye. Both ways of getting
-// it wrong are real: an accent written as base letter plus U+0301 (the form
-// text copied from a file path often arrives in) must stay with its letter, and
-// the emoji variation selector U+FE0F must stay with the symbol it selects the
-// presentation of, so that a marker like "⚙️" is carried whole and not split
-// with its selector left behind in the body.
-//
-// A mark with no base in front of it (the start of the string) has nothing to
-// follow and counts as decoration.
-func bodyAt(runes []rune, i int) bool {
-	for i > 0 && unicode.IsMark(runes[i]) {
-		i--
-	}
-	return !unicode.IsMark(runes[i]) && isNameBody(runes[i])
-}
 
 // sanitizeName removes what the multiplexer cannot hold, and nothing else.
 //
@@ -112,29 +74,9 @@ func sanitizeName(raw string) string {
 	return strings.TrimLeft(b.String(), "-")
 }
 
-// decoration returns the trailing run of characters that are not part of a
-// name's body (isNameBody, bodyAt) — the session-type marker, or a suffix some
-// other tool wrote.
-//
-// Stated structurally, WITHOUT naming any particular marker. Hardcoding a set
-// of glyphs here would move the coupling rather than remove it, and a new
-// session type would break a driver that has no business knowing the
-// vocabulary. What this driver enforces is the SHAPE of the rule: a marker is
-// carried, never stacked.
-func decoration(name string) string {
-	runes := []rune(name)
-	i := len(runes)
-	for i > 0 && !bodyAt(runes, i-1) {
-		i--
-	}
-	// A name that is ENTIRELY decoration is not a decorated
-	// name, it is just a name. Requiring at least one body rune in front is
-	// what keeps "everything is decoration" from being the answer.
-	if i == 0 {
-		return ""
-	}
-	return string(runes[i:])
-}
+// decoration is driver.NameDecoration: the trailing run of characters that are
+// not part of a name's body.
+func decoration(name string) string { return driver.NameDecoration(name) }
 
 // markerState is muster #96's answer to "does name already carry
 // marker" — exact when a session record is available to answer from,
@@ -197,27 +139,9 @@ func applyMarker(name, marker string, known markerState) string {
 	}
 }
 
-// numberedName produces the n-th candidate for a colliding name, inserting the
-// counter BEFORE any trailing decoration.
-//
-// Before, not after, because the decoration is what tooling keys on: a marker
-// that has a number after it is no longer a trailing marker, and the session
-// stops being recognisable as its own type at exactly the moment there are two
-// of them.
-//
-// This function relies only on decoration() to decide where a trailing marker
-// sits, and never on strings.HasSuffix(name, marker). A suffix check cannot
-// distinguish an applied ascii-alphabet marker from a name that coincidentally
-// ends in the same characters; guessing wrong here doesn't merely skip a
-// marker — it actively cuts the name apart and misplaces the counter. See issue #90.
-func numberedName(name string, n int) string {
-	if n < 2 {
-		return name
-	}
-	deco := decoration(name)
-	base := strings.TrimSuffix(name, deco)
-	return base + "-" + strconv.Itoa(n) + deco
-}
+// numberedName is driver.NumberedName: the n-th candidate for a colliding name,
+// with the counter BEFORE any trailing decoration.
+func numberedName(name string, n int) string { return driver.NumberedName(name, n) }
 
 // liveNames lists the multiplexer's current session names.
 //
@@ -281,10 +205,8 @@ func (d *Driver) addDefaultNamesLastSeen(names map[string]bool) {
 	}
 }
 
-// maxNameAttempts bounds the collision search. A machine with this many
-// same-named sessions has a problem numbering cannot fix, and an unbounded
-// loop here would spin instead of saying so.
-const maxNameAttempts = 64
+// maxNameAttempts bounds the collision search (driver.MaxNameAttempts).
+const maxNameAttempts = driver.MaxNameAttempts
 
 // reservedSignInName reports whether a name is one of the service's own
 // scratch sign-in sessions (credlogin.go, muster #617). Caller-supplied names
@@ -320,13 +242,16 @@ func dropReservedRows(rows []paneRow) []paneRow {
 // markerStateFor exactly instead of guessing again.
 func (d *Driver) resolveName(ctx context.Context, requested, marker string) (name string, applied bool, ok bool) {
 	live, _ := d.liveNames(ctx)
-	return d.pickName(requested, marker, live, nil)
+	return d.pickName(requested, marker, live, nil, nil)
 }
 
 // pickName is resolveName's decision over names already read: live is what the
 // multiplexer holds, as far as it could be read, and held is what creates have
-// claimed. Either makes a name taken.
-func (d *Driver) pickName(requested, marker string, live, held map[string]bool) (name string, applied bool, ok bool) {
+// claimed. Either makes a name taken. claim, when not nil, is asked about each
+// name that is free by those two, and a name it refuses is taken too: it is one
+// another session on the machine answers to (muster #926). A name it grants is
+// held for the caller, so it is asked last.
+func (d *Driver) pickName(requested, marker string, live, held map[string]bool, claim func(string) bool) (name string, applied bool, ok bool) {
 	marker = sanitizeName(marker)
 	sanitized := sanitizeName(requested)
 	known := d.markerStateFor(sanitized, marker)
@@ -337,7 +262,7 @@ func (d *Driver) pickName(requested, marker string, live, held map[string]bool) 
 	}
 	for n := 1; n <= maxNameAttempts; n++ {
 		candidate := numberedName(name, n)
-		if !live[candidate] && !held[candidate] {
+		if !live[candidate] && !held[candidate] && (claim == nil || claim(candidate)) {
 			return candidate, applied, true
 		}
 	}
@@ -385,7 +310,8 @@ func (d *Driver) claimName(ctx context.Context, requested, marker string) (claim
 	for held := range d.heldNames {
 		taken[held] = true
 	}
-	name, applied, ok := d.pickName(requested, marker, live, taken)
+	name, applied, ok := d.pickName(requested, marker, live, taken,
+		func(n string) bool { return driver.ClaimName(ctx, n) })
 	if !ok {
 		return nameClaim{}, nil, false
 	}

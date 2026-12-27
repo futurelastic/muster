@@ -15,9 +15,20 @@ every entry sits under the release that actually carries it.
   **What to do:** nothing to keep working. A client that shows `question` as one line may now be given more of it.
   Run `muster compat` on a new runtime build as usual: F-PROMPTHOOK warns when the report's field names change.
 
+- **A new session no longer lists its own id in `previousNames`** (muster #928). On a runtime whose session ids never
+  change, the first name of a new session was recorded as a rename from its id. A session created by an earlier build
+  keeps that extra entry until its run ends. **What to do:** nothing.
+
 - **A message to a `codex` session that compacts is held** (muster #907, ADR 901 § 5). One that met a compaction as
   a new turn read `unknown`, although nothing was taken. It is now refused as one that clears by itself, so the
   service holds it and sends it later. **What to do:** nothing.
+
+- **A create no longer takes a name another session answers to** (muster #926). The terminal runtime
+  numbered a new session's name against its own sessions only, and runtimes with ids of their own numbered nothing,
+  so a create could share a name with another session, one whose name the service holds included. A call by that name then answered `409 ambiguous-name`, or on the
+  terminal runtime reached the new session. The create is now numbered (`web-2`), and two runtimes with ids of
+  their own no longer give two sessions one name. A rename onto a name that is still being created answers
+  `409`. **What to do:** read the returned `name`, as the contract already says.
 
 - **A record page reads its sub-task files through an index** (muster #898, ADR 898). A newest or `before=` page
   of a session with many delegated sub-tasks no longer rescans each of their files. On a record whose times go back,

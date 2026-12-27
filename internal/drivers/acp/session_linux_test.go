@@ -622,3 +622,19 @@ func statusOf(t *testing.T, d *Driver, s fleet.Session) fleet.Status {
 	must(t, err)
 	return got.Status
 }
+
+// muster #926: a create whose name the service holds for another session is
+// numbered before the marker.
+func TestCreate_NumbersAHeldName(t *testing.T) {
+	_, cfg := sessionRig(t)
+	d := open(t, cfg)
+	ctx := driver.WithNameClaim(t.Context(), func(name string) bool { return name != "build-w" })
+	spec := in(t.TempDir())
+	spec.Name, spec.Marker = "build", "-w"
+	s, err := d.Create(ctx, fleet.Request{}, "held", spec)
+	must(t, err)
+	if s.Name != "build-w-2" {
+		t.Errorf("the create answered the name %q, want build-w-2", s.Name)
+	}
+	mustClose(t, d, s)
+}
