@@ -126,19 +126,29 @@ func (d *Driver) Turns(ctx context.Context, req fleet.Request, ref fleet.Session
 // and the record must be identifiable (ErrNoTurnRecord). Turns and Record share
 // it so the two routes cannot drift on what "this session's record" means.
 func (d *Driver) sessionRecordSource(ctx context.Context, req fleet.Request, ref fleet.SessionRef) (transcriptSource, *paneRow, error) {
-	rows, err := d.enumerateRowsOf(ctx, driver.PassRecord, ref.ID)
-	if err != nil {
-		return transcriptSource{}, nil, err
-	}
+	// muster #688: ask for the one session first. Only a listing of everything
+	// can say there is no such session, or which session holds that
+	// conversation, so a read that did not find it lists.
 	var target *paneRow
-	for i := range rows {
-		if rows[i].session == ref.ID {
-			target = &rows[i]
-			break
+	if row, ok, defaultUnread := d.sessionRow(ctx, driver.PassRecord, ref.ID); ok {
+		target = &row
+	} else {
+		if defaultUnread {
+			ctx = withoutDefaultRead(ctx)
 		}
-	}
-	if target == nil {
-		return transcriptSource{}, nil, d.noSuchSession(ctx, rows, ref.ID)
+		rows, err := d.enumerateRowsOf(ctx, driver.PassRecord, ref.ID)
+		if err != nil {
+			return transcriptSource{}, nil, err
+		}
+		for i := range rows {
+			if rows[i].session == ref.ID {
+				target = &rows[i]
+				break
+			}
+		}
+		if target == nil {
+			return transcriptSource{}, nil, d.noSuchSession(ctx, rows, ref.ID)
+		}
 	}
 	// §5.4, before anything is read: a recycled id must not hand one session's
 	// words to a caller who meant another's.
@@ -148,7 +158,14 @@ func (d *Driver) sessionRecordSource(ctx context.Context, req fleet.Request, ref
 			fleet.ErrAmbiguousTarget, ref.ID, target.created.Format(time.RFC3339), want.Format(time.RFC3339))
 	}
 
-	src, ok := d.resolveTranscriptSource(ctx, ref, target)
+	// The row was listed just now, so its pid is the pane's: nothing below
+	// lists again, and a conversation already verified for that process costs
+	// no `ps`.
+	src, ok := d.rememberedSource(ctx, ref, target)
+	if !ok {
+		live, liveOK := d.liveProcessSessionOfRow(ctx, target)
+		src, ok = d.transcriptSourceFrom(ref, target, live, liveOK)
+	}
 	if !ok {
 		return transcriptSource{}, nil, fmt.Errorf("%w: %q", fleet.ErrNoTurnRecord, ref.ID)
 	}

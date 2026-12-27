@@ -263,6 +263,21 @@ func TestValidSwitchValue(t *testing.T) {
 	}
 }
 
+// The bound of a value that is sent as data admits what the typed rule refuses,
+// and still no space and no control character (muster #936).
+func TestValidListedSwitchValue(t *testing.T) {
+	for _, v := range []string{"opus", "x/y", "openrouter/meta-llama/llama-3:free", "model@20240620", "/clear", strings.Repeat("a", MaxSwitchValueLen)} {
+		if !ValidListedSwitchValue(v) {
+			t.Errorf("%q refused", v)
+		}
+	}
+	for _, v := range []string{"", " ", "a b", "a\nb", "a\x00b", "a\u00a0b", "a\u200bb", "a\xffb", strings.Repeat("a", MaxSwitchValueLen+1)} {
+		if ValidListedSwitchValue(v) {
+			t.Errorf("%q accepted, want refused", v)
+		}
+	}
+}
+
 func TestDriverCapabilities_SwitchIsOmittedWhenUndeclaredAndNeverNull(t *testing.T) {
 	b, err := json.Marshal(DriverCapabilities{Source: CapabilitiesObserved})
 	if err != nil {

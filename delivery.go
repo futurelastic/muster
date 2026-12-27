@@ -197,6 +197,12 @@ type DeliveryReceipt struct {
 	// serialised, for the same reason as SwitchedRun.
 	TypedSwitch *TypedSwitch `json:"-"`
 
+	// EffortDropped is set by a driver on a model switch it CONFIRMED that left
+	// the run with no effort level of its own: the new model does not take the
+	// one the run was switched to (muster #936). The service stops reporting that
+	// level. Never serialised, for the same reason as SwitchedRun.
+	EffortDropped bool `json:"-"`
+
 	// Delivery names the path that made this receipt (#184). Nil means the
 	// receipt names no path — an early refusal that never reached one, a
 	// respond, a driver with a single path, or a peer built before the field

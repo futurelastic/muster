@@ -7,6 +7,15 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **A running session of an `acp` runtime can be switched to another model** (muster #936, ADR 805 § 1).
+  `POST …/model` and `…/effort` answered `501`; the runtime's row now declares `capabilities.switch`, the models
+  it lists and, where a model has any, their effort levels, which its `models` block now carries too. A
+  `provider/model` id is accepted on these runtimes; the other runtimes take the same values as before. The switch
+  is kept over a restart of the service and of the session's agent. The same runtimes now answer
+  `GET …/environment` (names only) and list `credentials`. **What to do:** grant `model` or `effort` to a client
+  that should switch, as on any runtime. To read a model's levels, the service's scratch session now chooses each
+  model once after a start.
+
 - **A session on an added account no longer stops at the browser-tools question** (muster #887). The answer was
   not among those kept in step between account folders, so every new session on an added account asked it again.
   It is now added to a state file that lacks it, taking the machine's own answer, yes or no; a folder that has an

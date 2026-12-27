@@ -3,8 +3,9 @@
 Status: **accepted, partly built** (muster #805, first child of #817). The driver creates and
 closes sessions with the `opencode` profile (muster #892), runs their turns, with resume
 after a restart (muster #893), lists their models (muster #919), shows and answers their
-permission requests (muster #894) and serves their record and turns (muster #895); the sandbox
-is not built.
+permission requests (muster #894), serves their record and turns (muster #895), switches a
+running session's model and effort, and reports its environment and credentials (muster #936); the
+sandbox is not built.
 Every other statement about what the runtime does is a decision to be built. Statements under
 *What was measured* are things an agent did.
 
@@ -17,6 +18,17 @@ being installed for it.
 Measured while building the model probe (opencode 1.19.6, Linux x64, no credential): `session/new`
 answered in about 1.6 s with a `model` option listing provider/model ids, the runtime's own free ones
 where no provider was configured, and its `currentValue` the one a session gets when none is chosen.
+
+Measured while building the switch (opencode 1.19.6, Linux x64, the same stub):
+
+- `session/set_config_option` answers with the whole list of config options. A model that has effort
+  levels brings an `effort` option of category `thought_level`, at its first level; one without has
+  none. So a model's levels are listed only while it is chosen.
+- A model the agent does not know is answered `-32602`.
+- `session/resume` in a new process answers with the configured default model, not the one the session
+  was switched to.
+- After the model and the level are set, the model server is asked with both, and is again after the
+  agent was killed, resumed and given them again.
 
 Measured while building turns (opencode 1.19.6, Linux x64, against a model that was a stub on
 loopback):
@@ -184,6 +196,29 @@ like any other.
 | `SessionProber`, `ExitReporter`, `CounterReporter`, `AgentProgramReporter`, `MarkerEnvironment`, `ReservedEnvPrefixReporter` | not implemented: `RecordHolder`, the kept `dead` session and the start-up probe cover them |
 | `ClosedLister`, `LabelRelayer`, `HoldRelayer`, `BuildReporter`, `PeerDownReporter`, `MaxInputBytesReporter`, `PeerStandingReporter`, `AddressReporter`, `PeerRuntimesReporter`, `CapabilityRefresher` | a peer driver's; not applicable |
 
+**As built** (muster #936), over the rows above for `Switcher`, `EnvironmentReporter` and
+`CredentialReporter`:
+
+- A switch is `session/set_config_option`, and the agent's answer confirms it (`submitted`). It is kept
+  in the session's record and set again at every start of the agent, after the guard is proved.
+- It is **not made under a turn or an open permission request**: `refused`, clearing by itself. What
+  the agent does with a setting during a turn was not measured, and a second request beside a prompt
+  has wedged one measured agent. Rejected: queuing it in the driver, which holds nothing (§5).
+- A value is data, never typed, so these runtimes are not held to the plain-token rule of a typed
+  switch: a `provider/model` id passes. Rejected: loosening that rule for every runtime, since the
+  terminal runtime types the value into a session.
+- A model's effort levels are read by the start-up probe, which chooses each listed model once (at
+  most 256, inside the start's bound). The row declares the levels of all models together and the
+  session's own model is judged at the switch. Rejected: declaring the default model's levels alone,
+  which hides every other model's; and learning them from sessions, whose environment and working
+  folder can change them.
+- A model switch keeps the session's level where the new model takes it, setting it again, and drops
+  it where not: the receipt says so and `effort` is no longer reported. Rejected: refusing the model
+  switch, which would leave a session with no way to a model without levels.
+- A create still refuses `effort`; `supportsPin.effort` is false.
+- The environment is the names and `PATH` of what the newest start gave the agent; the credential rows
+  are the `operator-env` keys the profile's agent reads by name.
+
 ### What is declared
 
 | Capability | Value |
@@ -197,7 +232,7 @@ like any other.
 | `confirmsDelivery` | false (§5) |
 | `supportsResume` | true where the agent declares `loadSession` or `sessionCapabilities.resume` and the driver has a state directory |
 | `revives`, `relaunches` | `revives` as `supportsResume`; `relaunches` false: a close removes the home the conversation is in |
-| `supportsPin` | `model` and `effort` where the agent lists the option; `agent` false |
+| `supportsPin` | `model` and `effort` where the agent lists the option; `agent` false. A create takes no `effort` yet (muster #936) |
 | `validatesModel` | true where the agent lists models; checked against the list before the first prompt |
 | `switch` | from the same list; absent where there is none |
 | `supportsAgentSpec` | false; `agentSpecParts` not declared |

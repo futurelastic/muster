@@ -432,6 +432,36 @@ func (s *conversationStore) lookup(key conversationKey, cwd, name string, starte
 	return ref
 }
 
+// remembered returns the conversation held for key and the start time of the
+// process it was established against, when that process is pid and its start
+// time was measured (muster #688). Anything less is not remembered: the caller
+// asks again. It reads nothing and changes nothing.
+func (s *conversationStore) remembered(key conversationKey, pid int) (*fleet.ConversationRef, time.Time, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	memo := s.memo[key]
+	if memo.ref == nil || memo.process.pid != pid || memo.process.startedAt.IsZero() {
+		return nil, time.Time{}, false
+	}
+	return memo.ref, memo.process.startedAt, true
+}
+
+// noteStart records the start time of the process a held answer belongs to,
+// measured by a caller that found the live process naming that same
+// conversation (muster #688). An answer derived before the runtime had written
+// its per-process record holds none, and a lookup that hits never adds one, so
+// without this every later read would pay a `ps` to learn it again.
+func (s *conversationStore) noteStart(key conversationKey, ref *fleet.ConversationRef, process processGeneration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	memo := s.memo[key]
+	if memo.ref != ref || memo.process.pid != process.pid || !memo.process.startedAt.IsZero() {
+		return
+	}
+	memo.process.startedAt = process.startedAt
+	s.memo[key] = memo
+}
+
 // regeneratedUnderSameProcess reports whether the runtime has started a new
 // conversation inside the process a remembered answer was established against
 // (#203) — `/clear` is the ordinary way. The process does not move when that
