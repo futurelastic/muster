@@ -21,6 +21,17 @@ func kill(t *testing.T, d *Driver, s fleet.Session) {
 	must(t, syscall.Kill(d.find(s.ID).record().Server.Pid, syscall.SIGKILL))
 }
 
+// refusalRead waits until the agent has read the driver's refusal of the request it
+// makes as it opens a session, which the driver does not serve. An agent killed while
+// that line is on its way leaves it unwritten, and the driver names that instead of
+// the agent's end (#955).
+func (r *rig) refusalRead() {
+	r.t.Helper()
+	eventually(r.t, "the agent has read the refusal of its request", func() bool {
+		return slices.ContainsFunc(r.got(), func(m map[string]any) bool { return m["id"] == 7.0 && m["error"] != nil })
+	})
+}
+
 // restarted waits for the session's next agent to be up.
 func (r *rig) restarted(d *Driver, s fleet.Session, starts int) fleet.SessionState {
 	r.t.Helper()
@@ -169,6 +180,7 @@ func TestAgentKilled_DeadWithEvidence(t *testing.T) {
 			d := open(t, cfg)
 			s := mustCreate(t, d, in(t.TempDir()))
 			c.breakIt(r)
+			r.refusalRead()
 			kill(t, d, s)
 			st := waitStatus(t, d, s, fleet.StatusDead)
 			if !strings.Contains(st.Evidence, c.says) || !strings.Contains(st.Evidence, "signal") ||
