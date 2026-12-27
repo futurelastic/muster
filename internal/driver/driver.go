@@ -905,6 +905,13 @@ type Driver interface {
 	// List already returns per session, not a second, poorer shape: a
 	// caller reading the 201 body and the first 200 body of the same
 	// session should never be able to tell they came from different code.
+	//
+	// # Names (muster #926)
+	//
+	// A driver that names the session it starts asks ClaimName about the
+	// final string before it uses it, and numbers on when the answer is no
+	// (ClaimNumbered): the name is one a session this driver cannot see
+	// answers to.
 	Create(ctx context.Context, req fleet.Request, key string, spec fleet.SessionSpec) (fleet.Session, error)
 
 	// Send delivers input (§3). Unlike Create, Send is not idempotent and

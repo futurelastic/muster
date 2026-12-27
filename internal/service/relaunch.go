@@ -15,6 +15,7 @@ import (
 	"os"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -1313,17 +1314,25 @@ func (s *Service) createRow(ctx context.Context, run *relaunchRun, d driver.Driv
 		}
 	}
 	spec := driverSpec(s.self, row, body)
+	endName := func(error) {}
+	defer func() { endName(nil) }()
 	if ferr != nil {
 		err = ferr
 	} else {
 		made = createOrigin{at: s.history.now(), openedBy: row.OpenedBy, parent: row.Parent, route: "relaunch/" + run.ID}
-		sess, err = d.Create(cctx, s.relaunchCaller(run), row.CreateKey, spec)
+		// muster #926: numbered around a held name. The row, not CreateKey,
+		// names the create: each try has a new key.
+		var createCtx context.Context
+		createCtx, endName = s.beginCreateName(cctx, s.relaunchCaller(run), d, run.Runtime,
+			"relaunch/"+run.ID+"/"+strconv.Itoa(i), spec)
+		sess, err = d.Create(createCtx, s.relaunchCaller(run), row.CreateKey, spec)
 		s.lists.invalidate()
 		s.auditRelaunch(run, GrantCreate, row.ID, err)
 		// The gap to the next batch is measured from the last launch.
 		rr.update(func() { run.LastLaunch = rr.now() })
 	}
 	if err != nil {
+		endName(err)
 		rr.update(func() { row.Error, row.RetryAt = err.Error(), rr.now().Add(relaunchCreateRetryGap) })
 		if row.Tries >= relaunchCreateTries {
 			// The last attempt may still have started it; the next pass looks
@@ -1334,6 +1343,7 @@ func (s *Service) createRow(ctx context.Context, run *relaunchRun, d driver.Driv
 		return
 	}
 	s.completeCreate(cctx, r, d, &sess, spec, run.Runtime, true, launch, made)
+	endName(nil)
 	rr.update(func() { row.NewID, row.Progress, row.Error = sess.ID, rr.now(), "" })
 	if sess.ID != row.ID {
 		s.endRow(run, i, fleet.RelaunchRowFailed, fleet.RelaunchNameTaken,

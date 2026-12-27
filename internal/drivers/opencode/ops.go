@@ -221,7 +221,16 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 
 	body := map[string]any{}
 	if spec.Name != "" {
-		body["title"] = spec.Name
+		// muster #926: numbered around a name another session answers to.
+		title, free := driver.ClaimNumbered(ctx, spec.Name)
+		if !free {
+			return fleet.Session{}, &fleet.Error{
+				Kind:    fleet.ErrorConflict,
+				Message: fmt.Sprintf("create: too many sessions already answer to %q", spec.Name),
+				Machine: d.machine,
+			}
+		}
+		body["title"] = title
 	}
 	if spec.Agent != "" {
 		body["agent"] = string(spec.Agent)
