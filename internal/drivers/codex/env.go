@@ -52,6 +52,9 @@ func seatEnv(dir string) map[string]string {
 func sessionEnviron(dir, guardDir string) map[string]string {
 	env := seatEnv(dir)
 	env["HOME"] = guardDir
+	if certificates != "" {
+		env["CODEX_CA_CERTIFICATE"] = certificates
+	}
 	return env
 }
 

@@ -22,6 +22,11 @@ import (
 func (d *Driver) lookAtHost() (*fleet.SandboxSupport, string) {
 	sup, why := d.host()
 	if sup != nil {
+		if problem := d.problem(); problem != "" {
+			sup, why = nil, problem
+		}
+	}
+	if sup != nil {
 		mine := *sup
 		mine.Network = []fleet.SandboxNetwork{fleet.SandboxNetworkOpen}
 		mine.PackageCache, mine.PackageManagers = []fleet.PackageCacheMode{}, []fleet.PackageManager{}
@@ -146,16 +151,24 @@ func overlaps(a, b string) bool {
 	return sandbox.CoversAny([]string{a}, []string{b}) || sandbox.CoversAny([]string{b}, []string{a})
 }
 
+// preferences is the application whose macOS preferences the server reads: an
+// administrator's settings for Codex. It does not start a thread without them.
+const preferences = "com.openai.codex"
+
 // plan is the sandbox of a session on the seat at seatDir, with its guard's copy in
 // guardDir. tokenFile is the session's own credential, "" for none: the one file of the
 // state directory besides, and it can only be read. The session's own folder, which holds
-// the journal, is not in it.
-func (g grants) plan(mechanism, seatDir, guardDir, tokenFile string) *sandbox.Plan {
+// the journal, is not in it. label is the session's on macOS, and "" elsewhere.
+func (g grants) plan(mechanism, seatDir, guardDir, tokenFile, label string) *sandbox.Plan {
 	write := sandbox.Dedupe(append([]string{sandbox.ResolvePath(seatDir)}, g.write...))
 	read := append([]string{sandbox.ResolvePath(guardDir)}, g.read...)
 	if tokenFile != "" {
-		read = append(read, tokenFile)
+		read = append(read, sandbox.ResolvePath(tokenFile))
 	}
-	return &sandbox.Plan{Mechanism: mechanism, Network: fleet.SandboxNetworkOpen,
+	plan := &sandbox.Plan{Mechanism: mechanism, Network: fleet.SandboxNetworkOpen,
 		Read: sandbox.Dedupe(append(read, write...)), Write: write}
+	if label != "" {
+		plan.Session = &sandbox.SessionRules{Label: label, PreferenceDomain: preferences}
+	}
+	return plan
 }

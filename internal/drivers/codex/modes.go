@@ -87,6 +87,7 @@ type ender struct {
 	d      *Driver
 	key    string
 	server *keeper.AgentInfo
+	label  string // the session's, on macOS
 	// until is when it gives up; zero while the server was not killed for it.
 	until time.Time
 }
@@ -101,7 +102,7 @@ func (e *ender) try(step func() error) error {
 		if !e.killed() {
 			e.until = time.Now().Add(modesRepaired)
 			e.d.logf("codex: a session's folders were closed from inside it, so its server is stopped at once")
-			killServer(*e.server)
+			killServer(*e.server, e.label)
 		} else if !time.Now().Before(e.until) {
 			return err
 		}

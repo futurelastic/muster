@@ -22,6 +22,7 @@ import (
 	"github.com/futurelastic/muster/internal/createpolicy"
 	"github.com/futurelastic/muster/internal/credrule"
 	"github.com/futurelastic/muster/internal/driver"
+	"github.com/futurelastic/muster/internal/drivers/codex"
 	"github.com/futurelastic/muster/internal/drivers/opencode"
 	tmuxdriver "github.com/futurelastic/muster/internal/drivers/tmux"
 	"github.com/futurelastic/muster/internal/grant"
@@ -510,7 +511,7 @@ func runChecks(ctx context.Context, env doctorEnv) []doctorRow {
 	if c.skipped("runtime.codex.sandbox") {
 		c.add(doctorRow{ID: "runtime.codex.sandbox"})
 	} else {
-		c.add(checkCodexSandbox(cfg, hostOS(), measureHost))
+		c.add(checkCodexSandbox(cfg, hostOS(), measureHost, codex.SystemProblem))
 	}
 	// The operator's sandbox policy (#438), judged against the same host report. Only
 	// decidable once the file loads; a machine with no sandbox rule measures nothing.

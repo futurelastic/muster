@@ -198,6 +198,45 @@ type Plan struct {
 	// port of the runtime server a driver connects into). Only the Linux
 	// mechanism reads it: the macOS profile allows loopback as a whole.
 	BindTCP []int
+	// Session adds the macOS rules of a session whose end has to be shown (label.go).
+	// Without it the profile is the one every other caller gets. The Linux mechanism
+	// does not read it.
+	Session *SessionRules
+}
+
+// SessionRules are what a macOS session gets on top of the profile (muster #906).
+// Without them a tool of the session reads and writes other applications'
+// preferences, signals any process of this user, and reads the environment of any.
+type SessionRules struct {
+	// Label is NewLabel's, and no other session's.
+	Label string
+	// PreferenceDomain is the one application whose preferences the session may read.
+	// It may write none.
+	PreferenceDomain string
+}
+
+// rules writes the rules. They come last, so they win over the ones before.
+func (r *SessionRules) rules(b *strings.Builder) error {
+	if !isLabel(r.Label) {
+		return errBadLabel
+	}
+	label, _ := sbplString(r.Label)
+	domain, err := sbplString(r.PreferenceDomain)
+	if err != nil {
+		return err
+	}
+	b.WriteString("\n;; the session's label: no other profile allows this name (label.go).\n")
+	b.WriteString("(allow mach-lookup (global-name " + label + "))\n")
+	b.WriteString("\n;; preferences: the service that answers for them, and one application's to read.\n")
+	b.WriteString("(allow mach-lookup (global-name \"com.apple.cfprefsd.agent\"))\n")
+	b.WriteString("(deny user-preference-read user-preference-write)\n")
+	b.WriteString("(allow user-preference-read (preference-domain " + domain + "))\n")
+	b.WriteString("\n;; other processes: no signal, and nothing of their arguments and environment. It\n")
+	b.WriteString(";; takes both the last two rules to close the environment (measured).\n")
+	b.WriteString("(deny signal)\n(allow signal (target same-sandbox))\n")
+	b.WriteString("(deny process-info*)\n(allow process-info* (target same-sandbox))\n")
+	b.WriteString("(deny sysctl-read (sysctl-name-prefix \"kern.procargs\"))\n")
+	return nil
 }
 
 // State renders the plan as the report a session carries. A driver that has
@@ -291,5 +330,10 @@ func (p *Plan) Profile() (string, error) {
 		b.WriteString("\n  (global-name " + q + ")")
 	}
 	b.WriteString(")\n")
+	if p.Session != nil {
+		if err := p.Session.rules(&b); err != nil {
+			return "", err
+		}
+	}
 	return b.String(), nil
 }

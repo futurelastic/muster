@@ -61,8 +61,11 @@ type seatRecord struct {
 	// Tree is what is known of the processes the holder started, and Boot the boot it
 	// is about. A later pass believes this and not the session's folder, which goes
 	// before the seat does.
-	Tree    seatTree  `json:"tree,omitempty"`
-	Boot    string    `json:"boot,omitempty"`
+	Tree seatTree `json:"tree,omitempty"`
+	Boot string   `json:"boot,omitempty"`
+	// Label is on every process of the holder, where the system has that (macOS). It is
+	// written with Tree, before anything is started, and goes with it.
+	Label   string    `json:"label,omitempty"`
 	AddedAt time.Time `json:"addedAt"`
 }
 
@@ -76,7 +79,8 @@ const (
 	// treeClear: nothing that was started still runs.
 	treeClear seatTree = "clear"
 	// treeKept: that could not be shown, and the folder that could have is gone or
-	// going. In this boot the question is not asked again.
+	// going. In this boot the question is not asked again, unless the seat has a label:
+	// what it is asked of is then the system, and not the folder.
 	treeKept seatTree = "kept"
 	// A held or not-settled seat with none of them is one an older build left.
 )
@@ -388,7 +392,7 @@ func (r *register) take(holder string) (seatRecord, error) {
 					unread++
 				case signInThere:
 					if got == nil {
-						s.State, s.Holder, s.Tree, s.Boot = seatHeld, holder, treeNone, ""
+						s.State, s.Holder, s.Tree, s.Boot, s.Label = seatHeld, holder, treeNone, "", ""
 						got = s
 					}
 				}
@@ -484,7 +488,7 @@ func (r *register) giveBackAs(id, holder string, lost bool) error {
 	}
 	return r.updateLocked(func(doc *registerDoc) error {
 		s := doc.seat(id)
-		s.Holder, s.State, s.Tree, s.Boot = "", seatFree, "", ""
+		s.Holder, s.State, s.Tree, s.Boot, s.Label = "", seatFree, "", "", ""
 		if found == signInGone || lost {
 			s.State = seatSignInRequired
 		}
@@ -506,6 +510,16 @@ func (r *register) unsettle(id, holder string) error {
 // mark records what is known of the processes of holder's seat. treeKept ends the
 // holder's use of it, and treeStarted does not replace it in the same boot.
 func (r *register) mark(id, holder string, tree seatTree) error {
+	return r.markAs(id, holder, tree, "")
+}
+
+// markStarted is mark(treeStarted) for processes that carry the label, "" for none. A
+// seat that still has another label is refused: what carries that one would be forgotten.
+func (r *register) markStarted(id, holder, label string) error {
+	return r.markAs(id, holder, treeStarted, label)
+}
+
+func (r *register) markAs(id, holder string, tree seatTree, label string) error {
 	boot, err := keeper.BootID()
 	if err != nil {
 		return err
@@ -515,12 +529,18 @@ func (r *register) mark(id, holder string, tree seatTree) error {
 		if s == nil || holder == "" || s.Holder != holder {
 			return &fleet.Error{Kind: fleet.ErrorConflict, Message: "this session does not hold that signed-in home"}
 		}
-		if tree == treeStarted && s.Tree == treeKept && s.Boot == boot {
-			return nil
+		if tree == treeStarted {
+			if s.Label != "" && s.Label != label {
+				return &fleet.Error{Kind: fleet.ErrorConflict, Message: "something this session started may still run in that signed-in home"}
+			}
+			if s.Tree == treeKept && s.Boot == boot {
+				return nil
+			}
+			s.Label = label
 		}
 		s.Tree, s.Boot = tree, boot
 		if tree == treeClear {
-			s.Boot = ""
+			s.Boot, s.Label = "", ""
 		}
 		if tree == treeKept {
 			s.State = seatNotSettled

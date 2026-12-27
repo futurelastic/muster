@@ -33,9 +33,12 @@ type StartOptions struct {
 	Slice *sessionslice.Launcher
 	// Reap makes the keeper the reaper of everything its agent starts (ADR 890 § 5):
 	// it ends all of it with the agent, and Cleared then says whether it could. Linux
-	// only; elsewhere Start answers ErrUnsupported. Dir must exist: such a keeper does
-	// not make it, so one that starts late finds that it was removed (Held).
+	// only; elsewhere Start answers ErrUnsupported. Dir is then the caller's, as with
+	// CallersDir.
 	Reap bool
+	// CallersDir says that Dir is the caller's to make. The keeper does not make it, so
+	// one that starts late finds that it was removed (Held), and starts nothing.
+	CallersDir bool
 	// Exe is the service binary. Empty means the running executable.
 	Exe string
 
@@ -104,6 +107,7 @@ func Start(opt StartOptions) (*Handle, error) {
 		Dir: dir, Socket: socket,
 		Agent: execSpec{Argv: opt.Argv, Env: opt.Env, Dir: opt.WorkDir},
 		Mask:  opt.Mask, Config: opt.Config, Reap: opt.Reap, Settles: opt.settles,
+		CallersDir: opt.CallersDir,
 	})
 	if err != nil {
 		return nil, err

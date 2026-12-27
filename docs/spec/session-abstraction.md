@@ -3566,15 +3566,16 @@ agent's own `initialize` answer can only lower that:
 A send while a turn is in flight or a permission is pending is held and released by the service
 (`deferred`, §2.4): the driver never writes a second prompt into an unanswered one.
 
-### 4.6 The Codex runtime (create, turns and close built, on Linux)
+### 4.6 The Codex runtime (create, turns and close built)
 
-**A session can be created, written to, interrupted and closed** (muster #902, #903, on Linux). After a
+**A session can be created, written to, interrupted and closed** (muster #902, #903, on Linux and macOS). After a
 restart of the service a session whose server still runs goes on, and so does its turn; one whose
 server has ended reads `dead` and can only be closed (muster #929). **Nobody is asked for an approval
 yet** (muster #904): `respond` is `unsupported`, and the driver declines each request itself at once, so
 in permission mode `default`, also what a create without a mode gets, no command and no file change is
 allowed. The driver declares what this build does and nothing of the list below that is still to come. Where the package, the guard or the sandbox
-is missing the runtime's row reads `unavailable` with that reason, and so it does on macOS (#906).
+is missing the runtime's row reads `unavailable` with that reason, and so it does on a macOS that cannot
+show the end of a session (#906).
 The decision is ADR 901 (muster #901); this section says what the runtime is and what it may
 declare, so that nothing built toward it promises more.
 

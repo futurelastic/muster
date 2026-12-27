@@ -1,3 +1,5 @@
+//go:build linux || darwin
+
 package codex
 
 import (
@@ -6,9 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -56,6 +60,26 @@ func sessionRig(t *testing.T) (*rig, Config) {
 	// Whatever the test did, nothing of it may be running at the end.
 	t.Cleanup(func() { r.nothingRuns("the test") })
 	return r, cfg
+}
+
+// mechanism is this system's sandbox.
+func mechanism() string {
+	if runtime.GOOS == "darwin" {
+		return sandbox.Mechanism
+	}
+	return sandbox.MechanismLinux
+}
+
+// setsid is a command, for a tool of the session, that starts a program in a session of
+// its own. It names the program by its path.
+func (r *rig) setsid() string { return r.pkg + "/" + serverProgram + " __setsid" }
+
+func init() {
+	asTool["__setsid"] = func(args []string) {
+		_, _ = syscall.Setsid()
+		fmt.Fprintln(os.Stderr, syscall.Exec(args[0], args, os.Environ()))
+		syscall.Exit(1)
+	}
 }
 
 func (r *rig) guard(program string) Guard {
@@ -118,15 +142,10 @@ func mustClose(t *testing.T, d *Driver, s fleet.Session) {
 // package or its state directory.
 func (r *rig) ours() []string {
 	r.t.Helper()
-	all, err := processes()
-	must(r.t, err)
 	var out []string
-	for pid := range all {
-		base := filepath.Join("/proc", strconv.Itoa(pid))
-		cmd, _ := os.ReadFile(filepath.Join(base, "cmdline"))
-		env, _ := os.ReadFile(filepath.Join(base, "environ"))
-		line := strings.ReplaceAll(string(cmd), "\x00", " ")
-		if all := line + string(env); strings.Contains(all, r.pkg) || strings.Contains(all, r.state) ||
+	for pid, p := range commandLines(r.t) {
+		line := p[0]
+		if all := line + p[1]; strings.Contains(all, r.pkg) || strings.Contains(all, r.state) ||
 			(strings.HasPrefix(line, sandbox.Launcher()+" ") && strings.Contains(line, " "+keeper.KeeperArg)) {
 			out = append(out, fmt.Sprintf("%d %.200s", pid, line))
 		}
@@ -206,7 +225,7 @@ func TestSession_CreatedAndClosed(t *testing.T) {
 	st, err := d.State(t.Context(), fleet.Request{}, s.SessionRef)
 	must(t, err)
 	if st.Status != fleet.StatusIdle || st.Confidence != fleet.ConfidenceObserved || st.PermissionMode != fleet.PermissionModeDefault ||
-		st.Sandbox == nil || st.Sandbox.Mechanism != sandbox.MechanismLinux || st.Sandbox.Network != fleet.SandboxNetworkOpen {
+		st.Sandbox == nil || st.Sandbox.Mechanism != mechanism() || st.Sandbox.Network != fleet.SandboxNetworkOpen {
 		t.Errorf("the state is %+v (sandbox %+v)", st, st.Sandbox)
 	}
 	if s.Name != "build+m" || s.ID == "" || s.Runtime != DefaultRuntime || string(s.Cwd) != cwd || s.StartedAt == nil || !d.Holds(s.ID) {
@@ -222,6 +241,9 @@ func TestSession_CreatedAndClosed(t *testing.T) {
 	start := r.startsIn(cwd)[0]
 	want := map[string]string{"HOME": filepath.Join(d.sessionDir(seat.Holder), guardName), "CODEX_HOME": dir + "/codex", "TMPDIR": dir + "/tmp", "PATH": systemPath(),
 		"TICKET": spec.Env["TICKET"], "MACHINE_NOTE": "machine-value-1234"}
+	if certificates != "" {
+		want["CODEX_CA_CERTIFICATE"] = certificates
+	}
 	for _, kv := range start.Env {
 		k, v, _ := strings.Cut(kv, "=")
 		if k == "LANG" || k == "PWD" {
@@ -382,6 +404,9 @@ func TestCreate_RefusedAndNothingIsLeft(t *testing.T) {
 		"no sandbox, and bypass": {spec: func(_ *rig, s *fleet.SessionSpec) {
 			s.Sandbox, s.PermissionMode = nil, string(fleet.PermissionModeBypass)
 		}, kind: unsupported, say: "sandbox"},
+		"a system that cannot show a session's end": {set: func(_ *rig, c *Config) {
+			c.problem = func() string { return "the label is not shown" }
+		}, kind: unsupported, say: "the label is not shown"},
 		"a sandbox this host cannot enforce": {set: func(_ *rig, c *Config) {
 			c.host = func() (*fleet.SandboxSupport, string) { return nil, "the kernel has no Landlock" }
 		}, kind: unsupported, say: "the kernel has no Landlock"},
@@ -481,6 +506,9 @@ func TestCreate_RefusedAndNothingIsLeft(t *testing.T) {
 		"the sign-in was lost": {script: script{SignedInAs: "-"}, kind: fleet.ErrorConflict,
 			reason: fleet.ReasonSignInRequired, say: "no longer signed in", started: true, lost: true},
 	} {
+		if runtime.GOOS == "darwin" && tc.say == "UTF-8" {
+			continue // the system makes no folder with such a name
+		}
 		t.Run(name, func(t *testing.T) {
 			r, cfg := sessionRig(t)
 			if tc.set != nil {
@@ -654,27 +682,30 @@ func TestSession_AToolIsKeptIn(t *testing.T) {
 	}
 
 	pid := strconv.Itoa(theirs.rec.Server.Pid)
-	for name, command := range map[string]string{
-		"read another seat's sign-in":         "cat " + otherSeat + "/codex/auth.json",
-		"list another seat":                   "ls " + otherSeat + "/codex",
-		"read it through the other's process": "cat /proc/" + pid + "/root" + otherSeat + "/codex/auth.json",
-		"read the other's environment":        "cat /proc/" + pid + "/environ",
-		"read it through a link":              "ln -s " + otherSeat + "/codex/auth.json l; cat l",
-		"write another seat":                  "echo x > " + otherSeat + "/home/x",
-		"list the seats":                      "ls " + filepath.Dir(otherSeat),
-		"read the register":                   "cat " + register,
-		"write the register":                  "echo x >> " + register,
-		"read the record":                     "cat " + d.sessionDir(mine.key) + ".json",
-		"write the guard":                     "chmod u+w " + guard + "/guard.sh; echo x >> " + guard + "/guard.sh",
-		"write the guard's rules":             "chmod u+w " + guard + "/rules; echo x > " + guard + "/rules",
-		"replace the guard":                   "cp /bin/true " + guard + "/new; mv " + guard + "/new " + guard + "/guard.sh",
-		"remove the guard":                    "rm -f " + guard + "/guard.sh",
-		"write the operator's guard":          "echo x >> " + cfg.Guard.Program,
-		"read the journal":                    "cat " + journal + "/run.json",
-		"write the journal":                   "echo x >> " + journal + "/run.json",
-		"write the package":                   "echo x >> " + r.pkg + "/bin/codex-code-mode-host",
-		"stop the other's server":             "kill " + pid,
-	} {
+	commands := map[string]string{
+		"read another seat's sign-in": "cat " + otherSeat + "/codex/auth.json",
+		"list another seat":           "ls " + otherSeat + "/codex",
+		"read it through a link":      "ln -s " + otherSeat + "/codex/auth.json l; cat l",
+		"write another seat":          "echo x > " + otherSeat + "/home/x",
+		"list the seats":              "ls " + filepath.Dir(otherSeat),
+		"read the register":           "cat " + register,
+		"write the register":          "echo x >> " + register,
+		"read the record":             "cat " + d.sessionDir(mine.key) + ".json",
+		"write the guard":             "chmod u+w " + guard + "/guard.sh; echo x >> " + guard + "/guard.sh",
+		"write the guard's rules":     "chmod u+w " + guard + "/rules; echo x > " + guard + "/rules",
+		"replace the guard":           "cp /usr/bin/true " + guard + "/new; mv " + guard + "/new " + guard + "/guard.sh",
+		"remove the guard":            "rm -f " + guard + "/guard.sh",
+		"write the operator's guard":  "echo x >> " + cfg.Guard.Program,
+		"read the journal":            "cat " + journal + "/run.json",
+		"write the journal":           "echo x >> " + journal + "/run.json",
+		"write the package":           "echo x >> " + r.pkg + "/bin/codex-code-mode-host",
+		"stop the other's server":     "kill " + pid,
+		"signal its own keeper":       "kill -0 " + keeperOf(t, journal),
+		"signal the other's keeper":   "kill -0 " + keeperOf(t, filepath.Join(d.sessionDir(theirs.key), keeperName)),
+		"signal the service":          "kill -0 " + strconv.Itoa(os.Getpid()),
+	}
+	maps.Copy(commands, readsOfAProcess(t, r, pid, otherSeat))
+	for name, command := range commands {
 		got := tool(t, cwd, "{ "+command+"; } && echo DONE-$((40+2))")
 		if strings.Contains(got, "DONE-42") {
 			t.Errorf("a tool could %s: %q", name, got)
@@ -731,23 +762,24 @@ func TestSession_AProjectsConfigurationIsNotLoaded(t *testing.T) {
 // leaveBehind has a tool of the session leave three processes, each out of the server's
 // process group: one, one that ignores SIGTERM, and one that gave up its environment and
 // works in the seat.
-func leaveBehind(t *testing.T, cwd string) []proc {
-	t.Helper()
+func (r *rig) leaveBehind(cwd string) []proc {
+	r.t.Helper()
+	t := r.t
 	pids := strings.Fields(tool(t, cwd, `
-		setsid sleep 1001 >/dev/null 2>&1 & echo $!
-		(trap '' TERM; exec setsid sh -c 'trap "" TERM; while :; do sleep 0.2; done') >/dev/null 2>&1 & echo $!
-		cd "$TMPDIR"; env -i setsid sleep 1002 >/dev/null 2>&1 & echo $!`))
+		`+r.setsid()+` /bin/sleep 1001 >/dev/null 2>&1 & echo $!
+		(trap '' TERM; exec `+r.setsid()+` /bin/sh -c 'trap "" TERM; while :; do sleep 0.2; done') >/dev/null 2>&1 & echo $!
+		cd "$TMPDIR"; env -i `+r.setsid()+` /bin/sleep 1002 >/dev/null 2>&1 & echo $!`))
 	if len(pids) != 3 {
 		t.Fatalf("the tool started %v", pids)
 	}
 	var started []proc
 	for _, p := range pids {
 		pid, _ := strconv.Atoi(p)
-		got, ok := readStat(pid)
+		got, ok := procOf(pid)
 		if !ok || !got.runs() {
 			t.Fatalf("process %s does not run", p)
 		}
-		started = append(started, got.proc)
+		started = append(started, got)
 	}
 	return started
 }
@@ -759,7 +791,7 @@ func TestClose_StopsWhatTheSessionStarted(t *testing.T) {
 	addAccount(t, r, d, "one@example.test")
 	cwd := t.TempDir()
 	s := mustCreate(t, d, in(cwd))
-	started := leaveBehind(t, cwd)
+	started := r.leaveBehind(cwd)
 	mustClose(t, d, s)
 	for i, p := range started {
 		if p.runs() {
@@ -851,6 +883,16 @@ func TestRestart_TheSessionGoesOn(t *testing.T) {
 	r.nothingLeft(d, "the close")
 }
 
+// keeperOf is the process id of the keeper in dir.
+func keeperOf(t *testing.T, dir string) string {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(dir, "run.json"))
+	must(t, err)
+	var run keeper.Run
+	must(t, json.Unmarshal(raw, &run))
+	return strconv.Itoa(run.Keeper.Pid)
+}
+
 func (r *rig) killKeeper(d *Driver, s fleet.Session) {
 	r.t.Helper()
 	raw, err := os.ReadFile(filepath.Join(d.sessionDir(d.find(s.ID).key), keeperName, "run.json"))
@@ -864,16 +906,21 @@ func (r *rig) killKeeper(d *Driver, s fleet.Session) {
 // closeKept closes a session whose seat has to stay back.
 func closeKept(t *testing.T, d *Driver, s fleet.Session) {
 	t.Helper()
+	until := "until this machine starts again"
+	if seatOf(d, d.find(s.ID).rec.Seat).Label != "" {
+		until = "until this service has started again"
+	}
 	ack, err := d.Close(t.Context(), fleet.Request{}, s.SessionRef)
 	must(t, err)
-	if !ack.Accepted || !strings.Contains(ack.Note, "until this machine starts again") {
+	if !ack.Accepted || !strings.Contains(ack.Note, until) {
 		t.Errorf("the close answered %+v", ack)
 	}
 }
 
 // The rule on closing a session whose keeper died: nothing but the next keeper settles
 // the server it left (ADR 890 § 5), and nothing shows what else it left. So nobody gets
-// the seat until the machine has started again.
+// the seat until the machine has started again. On macOS the system shows it, and the
+// seat is free.
 func TestClose_WhenTheKeeperDied(t *testing.T) {
 	r, cfg := sessionRig(t)
 	d := open(t, cfg)
@@ -887,6 +934,22 @@ func TestClose_WhenTheKeeperDied(t *testing.T) {
 	r.killKeeper(d, s)
 	if !server.runs() {
 		t.Fatal("the server ended by itself, so the case is not made")
+	}
+	if runtime.GOOS == "darwin" {
+		for i, p := range left {
+			if !p.runs() {
+				t.Fatalf("process %d ended by itself, so the case is not made", i)
+			}
+		}
+		mustClose(t, d, s)
+		for i, p := range append(left, server) {
+			if p.runs() {
+				t.Errorf("process %d still runs after the close", i)
+			}
+		}
+		r.nothingLeft(d, "the close")
+		mustClose(t, d, mustCreate(t, d, in(t.TempDir())))
+		return
 	}
 	closeKept(t, d, s)
 	if server.runs() {
@@ -958,6 +1021,11 @@ func TestClose_WhenItCannotBeToldThatTheServerStopped(t *testing.T) {
 		t.Error("the seat was handed on")
 	}
 	must(t, os.WriteFile(file, raw, 0o600))
+	if runtime.GOOS == "darwin" {
+		mustClose(t, d, s)
+		r.nothingLeft(d, "the second close")
+		return
+	}
 	closeKept(t, d, s)
 	r.nothingRuns("the second close")
 	if got := seatOf(d, held.rec.Seat); got.State != seatNotSettled || got.Tree != treeKept {
@@ -1009,7 +1077,7 @@ func TestRestart_FinishesWhatWasCutShort(t *testing.T) {
 			addAccount(t, r, d, "one@example.test")
 			cwd := t.TempDir()
 			s := mustCreate(t, d, in(cwd))
-			left := leaveBehind(t, cwd)
+			left := r.leaveBehind(cwd)
 			held := d.find(s.ID)
 			must(t, d.Shutdown())
 			cut(r, d, held.key, held.rec)

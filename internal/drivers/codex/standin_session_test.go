@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -78,8 +79,12 @@ func (s *standInThreads) hookCommand(command string) *exec.Cmd {
 	return cmd
 }
 
-// accountShell is the shell the system has for this account.
+// accountShell is the shell the system has for this account. macOS keeps it where a
+// confined process does not reach, and gives every new account zsh.
 func accountShell() string {
+	if runtime.GOOS == "darwin" {
+		return "/bin/zsh"
+	}
 	raw, _ := os.ReadFile("/etc/passwd")
 	for _, line := range strings.Split(string(raw), "\n") {
 		if f := strings.Split(line, ":"); len(f) == 7 && f[2] == fmt.Sprint(os.Getuid()) && f[6] != "" {
