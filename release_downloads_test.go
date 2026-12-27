@@ -1724,3 +1724,30 @@ func TestReleaseAutoDispatchesThePublishWorkflowAtTheTagNeverCallsIt(t *testing.
 		}
 	}
 }
+
+// The steps the release host posts are read by a computer that has not signed in yet, and the host answers an unsigned
+// read with 401 (#932). So no posted line may pipe a download into a shell unless it carries the read token.
+func TestPostedInstallStepsDoNotPipeAnUnsignedDownloadIntoAShell(t *testing.T) {
+	var manifest struct {
+		Install map[string]struct {
+			Steps   []string `json:"steps"`
+			Prompts []string `json:"prompts"`
+		} `json:"install"`
+	}
+	if err := json.Unmarshal(mustRead(t, ".github/downloads/manifest.json"), &manifest); err != nil {
+		t.Fatalf("manifest.json: %v", err)
+	}
+	for _, system := range []string{"macos", "linux"} {
+		if len(manifest.Install[system].Steps) == 0 {
+			t.Errorf("install.%s has no steps", system)
+		}
+	}
+	piped := regexp.MustCompile(`\b(curl|wget)\b[^|]*\|\s*(sudo\s+)?(sh|bash|zsh)\b`)
+	for system, posted := range manifest.Install {
+		for _, line := range append(posted.Steps, posted.Prompts...) {
+			if piped.MatchString(line) && !strings.Contains(line, "DL_TOKEN") {
+				t.Errorf("install.%s posts an unsigned download piped into a shell, which a computer that is not signed in cannot run: %q", system, line)
+			}
+		}
+	}
+}

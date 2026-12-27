@@ -20,6 +20,9 @@ import (
 // keeps closing a folder, once its server was killed.
 const modesRepaired = 10 * time.Second
 
+// repairEvery is how often the modes are put back while a step of an end runs.
+const repairEvery = 50 * time.Millisecond
+
 // repairModes gives this driver's folders and files their modes back, and those of the
 // named sessions, parents first. It creates nothing and reports nothing: what still
 // cannot be used fails at its use, with its own reason.
@@ -82,7 +85,7 @@ func setMode(path string, want fs.FileMode) {
 // what stops the tool is the end of its session. So when a step may still not be taken
 // after the repair, the server is killed by the process id this service holds; its
 // keeper then ends everything the server started, the tool with it, and the step is
-// tried until it works.
+// tried until it works. The repair goes on while a step runs (repairingDuring).
 type ender struct {
 	d      *Driver
 	key    string
@@ -98,7 +101,7 @@ type ender struct {
 func (e *ender) try(step func() error) error {
 	for {
 		repairModes(e.d.stateDir, e.key)
-		err := step()
+		err := e.repairingDuring(step)
 		if err == nil || !errors.Is(err, fs.ErrPermission) || e.server == nil {
 			return err
 		}
@@ -111,6 +114,31 @@ func (e *ender) try(step func() error) error {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
+}
+
+// repairingDuring runs step and puts the modes back again and again under it. A step
+// waits for the keeper, and the keeper writes how its run ended into its own folder, which
+// the tool may have closed once more after the last repair and before the keeper ended it.
+// Without a repair in that wait the keeper gives the record up and the seat is kept back
+// (muster #930).
+func (e *ender) repairingDuring(step func() error) error {
+	done, stopped := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(stopped)
+		tick := time.NewTicker(repairEvery)
+		defer tick.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-tick.C:
+				repairModes(e.d.stateDir, e.key)
+			}
+		}
+	}()
+	// No repair goes on once the step is over.
+	defer func() { close(done); <-stopped }()
+	return step()
 }
 
 func (e *ender) killed() bool { return !e.until.IsZero() }

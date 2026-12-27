@@ -8,7 +8,8 @@
     "macos": {
       "steps": [
         "Make sure tmux is installed (brew install tmux).",
-        "In Terminal, run the installer from the host: curl -fsSL <site>/muster/install.sh | sh",
+        "Set up this computer from the download site: open <site>, choose Set up a computer and follow it. A computer that is not signed in cannot download the installer.",
+        "Install Muster with the client that set-up puts on the computer. The app is named muster.",
         "Check it: muster service status"
       ],
       "prompts": [
@@ -18,7 +19,8 @@
     "linux": {
       "steps": [
         "Make sure tmux is installed.",
-        "Run the installer from the host: curl -fsSL <site>/muster/install.sh | sh",
+        "Set up this computer from the download site: open <site>, choose Set up a computer and follow it. A computer that is not signed in cannot download the installer.",
+        "Install Muster with the client that set-up puts on the computer. The app is named muster.",
         "Check it: muster service status"
       ],
       "prompts": [
