@@ -172,7 +172,7 @@ func TestEnvScriptUnsetsTheMultiplexerAddress(t *testing.T) {
 	if i < 0 {
 		t.Fatal("the wrapper must unset TMUX and TMUX_PANE")
 	}
-	if rec := strings.Index(envRecordScript, `> "$1"`); rec < i {
+	if rec := strings.Index(envRecordScript, `> "$1.part"`); rec < i {
 		t.Fatal("the record of what the agent gets must be written after the unset")
 	}
 	if ex := strings.Index(envRecordScript, `exec "$@"`); ex < i {

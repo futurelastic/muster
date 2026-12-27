@@ -109,6 +109,13 @@ func (d *Driver) loginShell() string {
 //     regardless. Recording the environment is worth nothing if it can cost a
 //     session.
 //
+// The record is written beside its path (envRecordPartSuffix) and renamed onto
+// it, so a reader finds a finished record or none (muster #965): written in
+// place, the PATH line alone was read as the whole record, with no names. The
+// rename does not depend on how the pipeline ended: a shell whose PATH lost
+// `sort` still leaves a record, which is how a sign-in knows its CLI was
+// started. `mv` and `rm` are called as `rm` is below, and for the same reason.
+//
 // The agent argv is bound as POSITIONAL PARAMETERS, never spliced into this
 // string — `$1` is the record path, and `shift; exec "$@"` runs the caller's
 // command. Nothing the caller supplies is ever parsed as shell syntax, so the
@@ -221,12 +228,29 @@ fi
 # nothing the agent runs can follow them to the server that holds every
 # session. The record below is then what the agent really gets.
 unset TMUX TMUX_PANE
-{ printf '%s\n' "$PATH"; env -0 | tr -d '\n' | tr '\0' '\n' | sed 's/=.*//' | sort; } > "$1" 2>/dev/null || true
+if [ -n "$1" ]; then
+  { printf '%s\n' "$PATH"; env -0 | tr -d '\n' | tr '\0' '\n' | sed 's/=.*//' | sort; } > "$1.part" 2>/dev/null || :
+  \command -p \mv -f -- "$1.part" "$1" </dev/null 2>/dev/null ||
+    \command -p \rm -f -- "$1.part" </dev/null 2>/dev/null || :
+fi
 if [ -n "$3" ]; then
   cd -- "$3" || { printf 'muster: cannot enter the working directory %s\n' "$3" >&2; exec /bin/sh -c 'exit 1'; exit 1; }
 fi
 shift 3
 exec "$@"`
+
+// envRecordPartSuffix is what envRecordScript adds to the record's path for the
+// file it is still writing (muster #965).
+const envRecordPartSuffix = ".part"
+
+// removeEnvRecord drops a session's environment record, and the unfinished one a
+// wrapper that never got to its rename left beside it. Removing that one while
+// the wrapper still writes it makes the rename fail, so no record appears after
+// its reader has gone.
+func removeEnvRecord(recordPath string) {
+	_ = os.Remove(recordPath + envRecordPartSuffix)
+	_ = os.Remove(recordPath)
+}
 
 // envRefusedStatus is the exit status envRecordScript ends with when the staged
 // environment it was named is not there, or one of its variables cannot be set
@@ -453,7 +477,7 @@ func (d *Driver) envRecordPath() string {
 func (d *Driver) captureEnvironment(recordPath string) {
 	ctx, cancel := context.WithTimeout(context.Background(), d.envWindow)
 	defer cancel()
-	defer os.Remove(recordPath)
+	defer removeEnvRecord(recordPath)
 
 	env := fleet.SessionEnvironment{
 		Shell:       d.loginShell(),

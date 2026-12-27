@@ -440,6 +440,142 @@ func TestSessionStartsEvenWhenTheRecordCannotBeWritten(t *testing.T) {
 	}
 }
 
+// muster #965: the wrapper writes the PATH line and then the names, and the
+// capture took the first non-empty read for the whole record: the session's
+// PATH and no names, reported as known. The real script runs here with its
+// `env` held at a gate, so the record stays half written while the capture
+// polls.
+func TestAHalfWrittenEnvironmentRecordIsNotAccepted(t *testing.T) {
+	sh := shellForTest(t)
+	dir := t.TempDir()
+	record := filepath.Join(dir, "rec")
+	gate := filepath.Join(dir, "gate")
+	held := `env() { while [ ! -e "` + gate + `" ]; do sleep 0.01; done; command env "$@"; }` + "\n" + envRecordScript
+	cmd := exec.Command(sh, "-c", held, "muster", record, "", "", "/bin/echo", "ran")
+	cmd.Env = append(os.Environ(), "FLEET_TEST_HELD=1")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	open := func() { _ = os.WriteFile(gate, nil, 0o600) }
+	t.Cleanup(func() { open(); _ = cmd.Wait() })
+	written := func() bool {
+		found, _ := filepath.Glob(record + "*")
+		for _, p := range found {
+			if info, err := os.Stat(p); err == nil && info.Size() > 0 {
+				return true
+			}
+		}
+		return false
+	}
+	if !cmdWaitFor(10*time.Second, written) {
+		t.Fatal("setup: the wrapper wrote nothing")
+	}
+
+	d := New("testbox", withEnvWindow(30*time.Second))
+	d.beginEnvironment("s", "", record)
+	done := make(chan struct{})
+	go func() { d.captureEnvironment(record); close(done) }()
+	read := func() fleet.SessionEnvironment {
+		env, err := d.Environment(context.Background(), testCaller, fleet.SessionRef{ID: "s"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return env
+	}
+	select {
+	case <-done:
+		t.Fatalf("a half-written record was accepted: %+v", read())
+	case <-time.After(3 * envCaptureInterval):
+	}
+
+	open()
+	select {
+	case <-done:
+	case <-time.After(20 * time.Second):
+		t.Fatal("the finished record was never read")
+	}
+	if env := read(); !env.Known || !contains(env.Names, "FLEET_TEST_HELD") {
+		t.Errorf("environment = %+v, want the whole record", env)
+	}
+	if left, _ := filepath.Glob(record + "*"); len(left) != 0 {
+		t.Errorf("files left behind: %v", left)
+	}
+}
+
+// A wrapper that never reached its rename leaves the unfinished file, and every
+// place that discards a record discards that one with it (muster #965).
+func TestAnUnfinishedEnvironmentRecordIsRemovedWithTheRecord(t *testing.T) {
+	half := func(t *testing.T) string {
+		t.Helper()
+		record := filepath.Join(t.TempDir(), "rec")
+		if err := os.WriteFile(record+envRecordPartSuffix, []byte("/usr/bin\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return record
+	}
+	gone := func(t *testing.T, record string) {
+		t.Helper()
+		if left, _ := filepath.Glob(record + "*"); len(left) != 0 {
+			t.Errorf("files left behind: %v", left)
+		}
+	}
+
+	t.Run("the capture window ends", func(t *testing.T) {
+		record := half(t)
+		d := New("testbox", withEnvWindow(shortWindow))
+		d.beginEnvironment("s", "", record)
+		d.captureEnvironment(record)
+		env, err := d.Environment(context.Background(), testCaller, fleet.SessionRef{ID: "s"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if env.Known {
+			t.Errorf("an unfinished record was accepted: %+v", env)
+		}
+		gone(t, record)
+	})
+
+	t.Run("the attempt is replaced", func(t *testing.T) {
+		record := half(t)
+		New("testbox").removeAttemptFiles(idemAttempt{RecordPath: record})
+		gone(t, record)
+	})
+}
+
+// A sign-in runs the wrapper with no record to write in one of its steps, and an
+// empty path must not become a file in the working directory.
+func TestWrapperWritesNothingWhenItIsGivenNoRecordPath(t *testing.T) {
+	sh := shellForTest(t)
+	dir := t.TempDir()
+	cmd := exec.Command(sh, "-c", envRecordScript, "muster", "", "", "", "/bin/echo", "ran")
+	cmd.Dir = dir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("wrapper failed: %v (%s)", err, out)
+	}
+	left, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(left) != 0 {
+		t.Errorf("the wrapper wrote %v into its working directory", left)
+	}
+}
+
+// The record still appears when the pipeline that lists the names cannot run: a
+// sign-in reads its presence as "the CLI was started" (muster #965).
+func TestEnvironmentRecordAppearsWhenItsNamesCannotBeListed(t *testing.T) {
+	sh := shellForTest(t)
+	record := filepath.Join(t.TempDir(), "rec")
+	cmd := exec.Command(sh, "-c", envRecordScript, "muster", record, "", "", "/bin/echo", "ran")
+	cmd.Env = append(os.Environ(), "PATH="+t.TempDir())
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("wrapper failed: %v (%s)", err, out)
+	}
+	if _, err := os.Stat(record); err != nil {
+		t.Errorf("no record: %v", err)
+	}
+}
+
 // #151: the pane must end up in the requested directory even when the process
 // that starts it has a working directory that no longer exists.
 //

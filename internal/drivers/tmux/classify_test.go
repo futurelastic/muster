@@ -1541,6 +1541,58 @@ func TestAPromptEchoIsNotARefusedTurn(t *testing.T) {
 	})
 }
 
+// muster#883: the two shapes the echo of a prompt takes around its own end. A
+// notice drawn under the result gutter directly below the prompt is the
+// runtime's (testdata/corpus/usage-limit-under-earlier-answer has that shape),
+// although it is indented like a continuation row. A prompt with an empty line
+// in it is drawn with a blank row and goes on below it.
+func TestAPromptEchoEndsAtTheGutterAndCrossesAnEmptyLine(t *testing.T) {
+	const rule = "────────────────────"
+	const foot = rule + "\n❯ \n" + rule + "\n"
+	const notice = "  ⎿  Please run /login · API Error: 401 OAuth access token is invalid.\n"
+
+	// Both readings of an empty composer with no spinner line.
+	read := func(screen string) map[string]fleet.SessionState {
+		now := time.Unix(1785760000, 0)
+		prior := paneMemory{known: true, digest: screenDigest(screen), at: now.Add(-38 * time.Second)}
+		settled, _ := classifyPaneRemembering(screen, true, true, false, prior, now)
+		return map[string]fleet.SessionState{"young": classifyAged(screen, true, true), "settled": settled}
+	}
+
+	refused := map[string]string{
+		"gutter under a one-row prompt": "❯ say hello\n" + notice + foot,
+		"gutter under a wrapped prompt": "❯ please look at the log of the last deploy and tell me what you\n" +
+			"  can see in it\n" + notice + foot,
+		"gutter under a prompt with an empty line": "❯ look at this\n\n  and tell me why\n" + notice + foot,
+		"refusal below a prompt with an empty line": "❯ look at this log\n\n  API Error: 500 here\n  and tell me why\n\n" +
+			"∷ Please run /login · API Error: 401 OAuth access token is invalid.\n" + foot,
+	}
+	for name, screen := range refused {
+		t.Run(name, func(t *testing.T) {
+			for reading, st := range read(screen) {
+				t.Run(reading, func(t *testing.T) { assertRefusedTurn(t, st) })
+			}
+		})
+	}
+
+	echoes := map[string]string{
+		"one empty line":  "❯ look at this\n\n  API Error: 500 here\n" + foot,
+		"two empty lines": "❯ look at this\n\n\n  API Error: 500 here\n" + foot,
+		// A gutter row the user pasted keeps its own two spaces, so it is
+		// drawn deeper than the runtime's gutter and stays part of the echo.
+		"a pasted gutter row": "❯ why does it print\n    ⎿  API Error: 500 here\n" + foot,
+	}
+	for name, screen := range echoes {
+		t.Run(name, func(t *testing.T) {
+			for reading, st := range read(screen) {
+				if st.LastTurn != nil {
+					t.Errorf("%s: a prompt echo was read as a failed turn: %+v", reading, st.LastTurn)
+				}
+			}
+		})
+	}
+}
+
 // A session that finished cleanly must NOT carry the footnote, or every idle
 // session grows one and it stops meaning anything.
 func TestCleanTurnHasNoFootnote(t *testing.T) {

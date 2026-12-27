@@ -601,6 +601,7 @@ func fakeMuster(version, mode string) string {
 	return `#!/bin/sh
 V=` + version + `
 MODE=` + mode + `
+GUIDE=yes
 case "$1" in
 --version) echo "muster v$V (abc1234, go1.23.0)"; exit 0 ;;
 service)
@@ -625,6 +626,8 @@ service)
     [ "$MODE" = status-fails ] && exit 1
     exit 0 ;;
   esac ;;
+guide)
+  [ "$GUIDE" = yes ] && [ "$2" = repair ] && exit 0 ;;
 esac
 exit 2
 `
@@ -976,6 +979,42 @@ func TestInstallReportsADoctorRefusalAndThePutBacksOwnReason(t *testing.T) {
 		if code != 1 || !strings.Contains(out, "[failed doctor check: peer.self-credential]") || strings.Contains(out, "did not come up healthy") {
 			t.Errorf("first install refused at doctor (%d):\n%s", code, out)
 		}
+	})
+}
+
+// muster #971: a put-back that fails sends the operator to the guide when the binary now installed has it, and to
+// commands every release has when it does not. Neither names a file of the repository.
+func TestInstallPointsAFailedPutBackAtHelpTheInstalledBinaryHas(t *testing.T) {
+	noGuide := func(script string) string { return strings.Replace(script, "GUIDE=yes", "GUIDE=no", 1) }
+	const withGuide = "run 'muster service status', then 'muster guide repair'"
+	const without = "run 'muster service status' and 'muster doctor'"
+
+	// The previous version is a release older than the guide, and its own put-back fails.
+	run := func(t *testing.T, next, want, not string) {
+		t.Helper()
+		d := newDLInstall(t)
+		d.previousMode(t, "0.3.0", "install-fails")
+		p := filepath.Join(d.home, ".local", "bin", "muster")
+		if err := os.WriteFile(p, []byte(noGuide(fakeMuster("0.3.0", "install-fails"))), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		site := serveRelease(t, "0.4.0", next, "", "")
+		out, code := d.run(t, map[string]string{"DL_URL": site.srv.URL}, "0.4.0")
+		if code != 1 || !strings.Contains(out, "could not put the previous version back:") {
+			t.Fatalf("exit %d, want a failed put-back:\n%s", code, out)
+		}
+		if !strings.Contains(out, want) || strings.Contains(out, not) || strings.Contains(out, "docs/") {
+			t.Errorf("want %q, not %q and no repository file:\n%s", want, not, out)
+		}
+	}
+
+	// The new version replaced the old one and then was not healthy: the installed binary is the new one.
+	t.Run("the installed binary has the guide", func(t *testing.T) {
+		run(t, fakeMuster("0.4.0", "status-fails"), withGuide, without)
+	})
+	// The new version never got as far as replacing it: the installed binary is still the old one.
+	t.Run("the installed binary is older than the guide", func(t *testing.T) {
+		run(t, fakeMuster("0.4.0", "install-fails"), without, "muster guide")
 	})
 }
 
