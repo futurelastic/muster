@@ -294,9 +294,11 @@ func fileURL(path string) string {
 	return (&url.URL{Scheme: "file", Path: filepath.ToSlash(path)}).String()
 }
 
-// prepared is what of a session's folders its start needs.
+// prepared is what of a session's folders its start needs, and what its agent was
+// started with.
 type prepared struct {
 	receipt, nonce string
+	env            *envRecord
 }
 
 // prepare writes the session's folders: the home, the guard written fresh with
@@ -425,6 +427,7 @@ func (d *Driver) launch(key string, a admission, tool toolStart, credential stri
 	hidden := masks(secrets)
 
 	keeperDir := filepath.Join(dir, keeperName)
+	p.env = d.startedWith(env)
 	h, err := keeper.Start(keeper.StartOptions{Dir: keeperDir, Socket: keeper.SocketPath(d.stateDir, keeperDir),
 		Argv: append([]string{d.binary}, d.profile.args...), Env: envList(env), WorkDir: a.cwd,
 		Mask: hidden, Slice: d.slice, Exe: sandbox.Launcher(), Config: d.limits.journal})
@@ -450,6 +453,17 @@ type configOption struct {
 	ID       string         `json:"id"`
 	Category string         `json:"category"`
 	Options  []configChoice `json:"options"`
+	// Current is the value the session has. It is not a string for every kind of
+	// option.
+	Current json.RawMessage `json:"currentValue"`
+}
+
+// current is the value the session has, "" where the agent does not say or it is
+// not a word.
+func (o configOption) current() string {
+	var s string
+	_ = json.Unmarshal(o.Current, &s)
+	return s
 }
 
 type configChoice struct {
@@ -541,20 +555,49 @@ func stepError(outer context.Context, l *link, err error, what string) error {
 	return refusal("the agent refused while %s", what)
 }
 
-// chooseModel sets the session's model, one of those the session offers.
-func chooseModel(ctx context.Context, l *link, sessionID string, options []configOption, model string, hidden []keeper.Mask) error {
+// chooseModel sets the session's model, one of those the session offers, and
+// returns what the session offers then.
+func chooseModel(ctx context.Context, l *link, sessionID string, options []configOption, model string, hidden []keeper.Mask) ([]configOption, error) {
 	if model == "" {
-		return nil
+		return options, nil
 	}
 	o, found := modelSetting(options)
 	if !found {
-		return refusal("the agent offers no choice of model")
+		return options, refusal("the agent offers no choice of model")
 	}
 	if !offers(o.Options, model, hidden) {
-		return &startError{kind: fleet.ErrorInvalid, text: fmt.Sprintf("model %q is not one the agent lists", plain(model, 120))}
+		return options, &startError{kind: fleet.ErrorInvalid, text: fmt.Sprintf("model %q is not one the agent lists", plain(model, 120))}
 	}
-	return l.call(ctx, "session/set_config_option",
-		map[string]any{"sessionId": sessionID, "configId": o.ID, "value": model}, nil)
+	return setOption(ctx, l, sessionID, options, o.ID, model)
+}
+
+// chooseEffort sets the session's effort level, one of those its model takes, and
+// returns what the session offers then.
+func chooseEffort(ctx context.Context, l *link, sessionID string, options []configOption, effort string, hidden []keeper.Mask) ([]configOption, error) {
+	if effort == "" {
+		return options, nil
+	}
+	o, found := effortSetting(options)
+	if !found || !offers(o.Options, effort, hidden) {
+		return options, refusal("the session's model does not take the effort level %q", plain(effort, 120))
+	}
+	return setOption(ctx, l, sessionID, options, o.ID, effort)
+}
+
+// setOption sets one setting of a session. The answer is the whole of what the
+// session offers then; an agent that sends none leaves what was known.
+func setOption(ctx context.Context, l *link, sessionID string, before []configOption, id, value string) ([]configOption, error) {
+	var got struct {
+		ConfigOptions []configOption `json:"configOptions"`
+	}
+	if err := l.call(ctx, "session/set_config_option",
+		map[string]any{"sessionId": sessionID, "configId": id, "value": value}, &got); err != nil {
+		return before, err
+	}
+	if len(got.ConfigOptions) == 0 {
+		return before, nil
+	}
+	return got.ConfigOptions, nil
 }
 
 // opened is a started agent's new session whose guard is proved.
@@ -579,7 +622,7 @@ func (d *Driver) openSession(outer context.Context, s *session, a admission, too
 	if err != nil {
 		return o, err
 	}
-	if err := d.change(s, false, func(r *record) { r.Server, r.Run = h.Run.Agent, h.Run.Run }); err != nil {
+	if err := d.change(s, false, func(r *record) { r.Server, r.Run, r.Env = h.Run.Agent, h.Run.Run, p.env }); err != nil {
 		return o, d.storeFailed(err)
 	}
 
@@ -631,7 +674,8 @@ func (d *Driver) start(outer context.Context, s *session, a admission, credentia
 		return err
 	}
 	defer o.done()
-	if err := chooseModel(o.ctx, o.link, o.id, o.options, a.model, o.hidden); err != nil {
+	options, err := chooseModel(o.ctx, o.link, o.id, o.options, a.model, o.hidden)
+	if err != nil {
 		return stepError(outer, o.link, err, "the model was chosen")
 	}
 
@@ -646,6 +690,7 @@ func (d *Driver) start(outer context.Context, s *session, a admission, credentia
 	s.mu.Unlock()
 	if err := d.change(s, false, func(r *record) {
 		r.ID, r.Closes, r.Resume, r.Tool = o.id, o.says.closes, o.says.resume, &o.tool.record
+		r.Offers = offeredBy(options)
 		r.Run, r.Cursor, r.View = seen.Run, seen.Seq, seen
 	}); err != nil {
 		return d.storeFailed(err)

@@ -4,6 +4,7 @@ package live
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
@@ -625,6 +626,12 @@ func (st *cellState) switchTo(ctx context.Context, id, kind, value string) (stri
 	}
 	switch resp.Status {
 	case 200:
+		// A runtime's effort levels are of its models together, so a session
+		// whose model takes none refuses one (muster #936): that half did not run.
+		var rec kit.Receipt
+		if kind == "effort" && json.Unmarshal(resp.Body, &rec) == nil && rec.Outcome == "refused" {
+			return fmt.Sprintf("%s switch refused: %s", kind, firstNonEmpty(rec.Reason, "no reason")), nil
+		}
 	default:
 		if err := kit.GrantRefusal(resp.Status, resp.Body, st.relayed()); err != nil {
 			return "", err

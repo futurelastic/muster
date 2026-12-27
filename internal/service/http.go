@@ -3841,9 +3841,16 @@ func handleSwitch(svc *Service, kind switchKind) http.HandlerFunc {
 				value = ""
 			}
 		}
-		if !fleet.ValidSwitchValue(value) {
+		// A value that is typed into a session is a plain token (muster #526). One
+		// that is not is judged again once the session's driver is known: a
+		// runtime that takes it as data may list such a value (muster #936).
+		plain := fleet.ValidSwitchValue(value)
+		notAValue := func() {
 			writeError(w, &fleet.Error{Kind: fleet.ErrorInvalid, Reason: fleet.ReasonSwitchValueNotOffered, Machine: machine,
 				Message: fmt.Sprintf(`%s needs {"%s": "<one of capabilities.switch.%s.values>"}; the value must be a plain token`, kind, kind, kind)})
+		}
+		if !plain && !fleet.ValidListedSwitchValue(value) {
+			notAValue()
 			return
 		}
 
@@ -3855,6 +3862,15 @@ func handleSwitch(svc *Service, kind switchKind) http.HandlerFunc {
 		defer a.Release()
 		d, resolvedRuntime, via := a.Target.Driver, a.Target.Runtime, a.Target.Via
 		id := a.Target.Ref.ID
+
+		// A peer's session is the peer's to judge: it applies the same rule with
+		// its own driver.
+		if !plain && via != resolvedPeer {
+			if _, byData := d.(driver.DataSwitcher); !byData {
+				notAValue()
+				return
+			}
+		}
 
 		unsupported := func(msg string) {
 			writeError(w, &fleet.Error{Kind: fleet.ErrorUnsupported, Reason: fleet.ReasonSwitchUnsupported, Machine: machine, Message: msg})
@@ -3914,6 +3930,11 @@ func handleSwitch(svc *Service, kind switchKind) http.HandlerFunc {
 					typedAt = typed.TypedAt
 				}
 				svc.restoreLabels(svc.history.switchedAt(resolvedRuntime, id, receipt.SwitchedRun, kind, value, typedAt, began))
+				// muster #936: the model taken has not the effort level the run
+				// was switched to, so none is reported any more.
+				if kind == switchModel && receipt.EffortDropped {
+					svc.restoreLabels(svc.history.switchedAt(resolvedRuntime, id, receipt.SwitchedRun, switchEffort, "", typedAt, began))
+				}
 			case typed != nil:
 				svc.restoreLabels(svc.history.awaitSwitch(resolvedRuntime, id, *typed, began))
 			}

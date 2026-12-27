@@ -2,7 +2,6 @@ package opencode
 
 import (
 	"sort"
-	"strings"
 	"time"
 
 	fleet "github.com/futurelastic/muster"
@@ -44,33 +43,11 @@ import (
 //     session; listing it would promise a credential no session has. Shared mode
 //     (one runtime this driver does not own) cannot say either, and reports none.
 
-// keyEnvProviders is the runtime's own convention for which variable carries which
-// provider's API key — the names the runtime reads. It is deliberately SHORT: the
-// runtime's provider catalogue moves weekly and many providers share a variable
-// (one name serves four providers, another two) or need several; a name this
-// table does not list is not reported, because naming a provider the runtime may
-// not read it for is the guess this view replaces.
-//
-// Measured 2026-11-17 against the runtime's own catalogue (its `env` field per
-// provider): each name below is listed by exactly one provider, and that is the
-// one given. A name added here needs the same check.
-var keyEnvProviders = map[string]string{
-	"OPENAI_API_KEY":               grant.ProviderOpenAI,
-	"ANTHROPIC_API_KEY":            "anthropic",
-	"DEEPSEEK_API_KEY":             "deepseek",
-	"OPENROUTER_API_KEY":           "openrouter",
-	"GROQ_API_KEY":                 "groq",
-	"MISTRAL_API_KEY":              "mistral",
-	"XAI_API_KEY":                  "xai",
-	"CEREBRAS_API_KEY":             "cerebras",
-	"COHERE_API_KEY":               "cohere",
-	"TOGETHER_API_KEY":             "togetherai",
-	"FIREWORKS_API_KEY":            "fireworks-ai",
-	"DEEPINFRA_API_KEY":            "deepinfra",
-	"GOOGLE_GENERATIVE_AI_API_KEY": "google",
-	"GEMINI_API_KEY":               "google",
-	"GOOGLE_API_KEY":               "google",
-}
+// keyEnvProviders and keyFileReason are shared with the other runtime that
+// drives this agent (internal/sessionenv).
+var keyEnvProviders = sessionenv.OpencodeKeyProviders
+
+var keyFileReason = sessionenv.KeyFileReason
 
 // Credentials implements driver.CredentialReporter: the provider credentials a
 // session of this driver can be given, in provider order, the API keys before the
@@ -107,16 +84,10 @@ var _ driver.CredentialReporter = (*Driver)(nil)
 // Reasons a credential row carries no plan figures (muster #532). Each is a
 // sentence for a person and names no token, path or provider body.
 const (
-	planReasonAPIKey   = "an API key is billed by use and has no subscription plan window"
 	planReasonNotRead  = "this service does not read the plan's usage on this machine"
 	planReasonPolicy   = "the provider policy does not permit openai, so the plan's usage is not read"
 	planReasonSignedIn = "the sign-in is not usable, so the plan's usage cannot be read"
 )
-
-// apiKeyPlanLimits is the plan figures of an API key: none, said plainly.
-func apiKeyPlanLimits() *fleet.PlanLimits {
-	return &fleet.PlanLimits{Reason: planReasonAPIKey}
-}
 
 // subscriptionPlanLimits is the plan figures of the sign-in's row: the last reading
 // the service made on its own interval, never a request made for this call. A
@@ -167,105 +138,9 @@ func credentialStateOfGrant(s fleet.GrantState) fleet.CredentialState {
 }
 
 // envCredentials is one row per provider whose API key a sessionEnv entry
-// supplies to this runtime. An entry scoped to particular agents or markers still
-// counts: the view is of the runtime, and a session in that scope gets it.
-//
-// Where two entries serve one provider (the names the runtime accepts for it),
-// the row says the better of the two: a provider is usable when any of them is.
+// supplies to this runtime (sessionenv.KeyRows).
 func (d *Driver) envCredentials() []fleet.RuntimeCredential {
-	byProvider := map[string]fleet.RuntimeCredential{}
 	entries, linked := d.effectiveSessionEnv()
-	for _, e := range entries {
-		provider, known := keyEnvProviders[envKey(e.Name)]
-		if !known || e.FromFile == "" || !e.AppliesTo.ReachesRuntime(d.runtime) || !d.providers.permits(provider) {
-			continue
-		}
-		row := fleet.RuntimeCredential{
-			Provider:   provider,
-			Kind:       fleet.CredentialAPIKey,
-			Source:     fleet.SourceOperatorEnv,
-			State:      fleet.CredentialUsable,
-			PlanLimits: apiKeyPlanLimits(),
-		}
-		if linked[e.Name] {
-			row.Source = fleet.SourceLinked
-		}
-		if sessionenv.TemplatedFromFile(e.FromFile) {
-			// A templated entry names one file per agent (muster #647), so
-			// reading the raw fromFile would find no file at all and report a
-			// key that is present for some agent as missing. The provider is
-			// usable when ANY agent's file is: the row is of the runtime, and a
-			// session in the entry's scope gets that agent's key.
-			if why, usable := templatedKeyReason(e); !usable {
-				row.State = fleet.CredentialDegraded
-				row.Reason = why
-			}
-		} else if st, why := sessionenv.CheckFile(e.FromFile); st != sessionenv.FileUsable {
-			row.State = fleet.CredentialDegraded
-			row.Reason = keyFileReason(e, st, why, linked[e.Name])
-		}
-		if have, dup := byProvider[provider]; dup && have.State == fleet.CredentialUsable {
-			continue
-		}
-		byProvider[provider] = row
-	}
-	out := make([]fleet.RuntimeCredential, 0, len(byProvider))
-	for _, row := range byProvider {
-		out = append(out, row)
-	}
-	return out
-}
-
-// keyFileReason says, in a sentence with no path and none of the value, why a
-// key file gives a session nothing. The variable's own name is safe and is what the
-// operator needs to find the entry. A linked key is not the operator's to repair:
-// it was put there through the credentials routes, so the sentence says to link it
-// again.
-func keyFileReason(e sessionenv.Entry, st sessionenv.FileState, why string, linked bool) string {
-	if linked {
-		if st == sessionenv.FileAbsent {
-			return "the key linked for " + e.Name + " is no longer stored; link it again"
-		}
-		return "the key linked for " + e.Name + " cannot be used: " + why + "; link it again"
-	}
-	var reason string
-	if st == sessionenv.FileAbsent {
-		reason = "the key file declared for " + e.Name + " does not exist"
-	} else {
-		reason = "the key file declared for " + e.Name + " cannot be used: " + why
-	}
-	if e.Required {
-		return reason + "; a create is refused until an operator repairs it"
-	}
-	return reason + "; sessions start without it"
-}
-
-// templatedKeyReason is keyFileReason for an entry whose fromFile carries the
-// {agent} placeholder (muster #647): the provider is usable when any agent's
-// file is, and when none is, the sentence names no path and none of the value.
-// It is the entry's own variable name and, at most, the agent names the
-// placeholder took.
-func templatedKeyReason(e sessionenv.Entry) (reason string, usable bool) {
-	suffix := ""
-	if e.Required {
-		suffix = "; a create is refused until an operator repairs it"
-	}
-	findings := sessionenv.AgentFiles(e.FromFile)
-	if findings == nil {
-		return "the key files templated for " + e.Name + " cannot be listed on this machine" + suffix, false
-	}
-	var unusable []string
-	for _, f := range findings {
-		if f.State == sessionenv.FileUsable {
-			return "", true
-		}
-		if f.State == sessionenv.FileUnusable {
-			unusable = append(unusable, f.Agent)
-		}
-	}
-	if len(unusable) > 0 {
-		return "every key file templated for " + e.Name + " is unusable (" +
-			strings.Join(unusable, ", ") + ")" + suffix, false
-	}
-	return "no key file templated for " + e.Name + " is present on this machine yet" + suffix, false
+	return sessionenv.KeyRows{Runtime: d.runtime, Providers: keyEnvProviders, Name: envKey, Linked: linked,
+		Permits: d.providers.permits}.Credentials(entries)
 }

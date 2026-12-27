@@ -474,7 +474,9 @@ form can offer a picker instead of a free-text box. Every row has one:
   anew after a create or a resume once the read is over an hour old. It is what a
   create that brings no `env` of its own, in a folder with no configuration of the
   agent's, is offered; either can change that, so a value outside the list may work.
-  It has no `default` and no `efforts`. The kept list is dropped when the runtime's
+  It has no `default`. Its `efforts` (#936) are read by choosing each model once on that
+  scratch session, since the agent lists a model's levels only while it is chosen; the field
+  is absent where no model has one. The kept list is dropped when the runtime's
   profile or binary changes, and emptied by a read that offers no model.
 - `"stored": true` — on a `source: "runtime"` list, the read is one an earlier run of
   the service made and this run has not replaced yet (#496); `readAt` is that read's
@@ -541,7 +543,7 @@ thing as a warning on `runtime.opencode.grant`.
 **`credentials` says which provider credentials this machine can give a session of
 the runtime** (#497): a list of `{provider, kind, source, state, reason?, account?}`. `kind` is
 `api-key` or `subscription`, `source` is `operator-env` (a `sessionEnv` entry supplies the
-key) or `grant` (the stored sign-in), and `state` is `usable`, `signed-out`, `revoked` or
+key) or `grant` (the stored sign-in; an `acp` runtime has `operator-env` rows only, #936), and `state` is `usable`, `signed-out`, `revoked` or
 `degraded`, with a `reason` sentence for anything but `usable`. It is **names and states
 only**: no key, token or file path, and the reason never names a path. (An engine-store row
 also carries `account`, below: the email and plan of the machine's own sign-in, which is what
@@ -874,7 +876,9 @@ One session, in full. See *The session object*.
 ### `GET /v1/machines/{machine}/sessions/{id}/environment`
 
 What environment variables and `PATH` the session's process actually received —
-names only, never values. `{known: false}` is an ordinary `200`, not an error.
+names only, never values. `{known: false}` is an ordinary `200`, not an error. An
+`acp` session (#936) answers from what the newest start of its agent was given; one
+started by an earlier build reads `known: false` until its agent is started again.
 This exists because a session that inherits the wrong `PATH` fails in a way
 nothing else in the API can explain.
 
@@ -3158,8 +3162,14 @@ are the narrow alternative: each is its own grant (`model`, `effort`), neither i
   the service cannot read the CLI's own set. Only values that are plain tokens
   (letters, digits and `. _ : [ ] -`, starting with a letter or digit, up to 128
   characters) are offered, because the value is typed into the session.
+- **An `acp` runtime** (#936) declares the switch once its models have been read after a
+  start of the service (`501` until then). It sends the value to its agent as data, so it takes what it
+  lists, a `provider/model` id too (up to 128 bytes, no space). The agent's answer
+  confirms the switch (`submitted`), it is refused while a turn runs, and it is set
+  again whenever the session's agent is started again. A model that does not take the
+  effort level the session was switched to leaves it with none.
 - **`400` `invalid`, `reason: "switch-value-not-offered"`** for a missing value, a
-  value that is not a plain token, or one outside the advertised set. Nothing was
+  value that is not a plain token (but for `acp`), or one outside the advertised set. Nothing was
   typed into the session.
 - **`501` `unsupported`, `reason: "switch-unsupported"`** from a runtime that
   declares no such switch, or a peer built before the route (never `404`).
