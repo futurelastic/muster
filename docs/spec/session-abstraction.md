@@ -1565,6 +1565,9 @@ SessionPrompt {
   autoDenyAt?  : timestamp // when the runtime denies this request by itself (an unattended-session countdown); fails to absent; not in nonce
   optionDetails? : PromptOptionDetail[]  // parallel to options; description under each option and the
                                          // highlighted option's preview; fails to absent; not in nonce
+  contentSource? : "hook"  // the words were taken from the runtime's own report of what it was
+                           // asking, not from the screen alone; absent means the screen; not in nonce
+  contentAt?     : timestamp // when the runtime reported it; present with contentSource
 }
 
 PromptOptionDetail {
@@ -1595,6 +1598,19 @@ PromptKind =
                           // changed ("Exit Claude Code" / "Change login" / "Copy to <new> and continue" /
                           // "Continue, and don't ask again for <old> → <new>"); classified from option text, never consentable
 ```
+
+**The screen decides that a dialog is open; a runtime may say what it says**
+(muster #663, [ADR 663](../adr/663-prompt-facts-come-from-the-runtimes-hooks.md)).
+Where a driver has the runtime's own report of the call being asked about, and
+that report is what the dialog on screen shows, `question`, `questionLines`,
+`options` and `optionDetails[].description` may be filled from it: whole where
+the screen cut them off, and with the line breaks the agent wrote. It never
+raises a prompt, and never changes `kind`, `selected`, `nonce`, or the number and
+order of `options`, so a `Response` means the same with it and without it. A
+report that the screen does not show MUST NOT be used, and one whose dialog has
+been answered or dismissed MUST NOT be used again. Where the dialog on screen
+fits more than one open report and they would not fill the prompt in the same
+way, a driver MUST NOT use any of them.
 
 `sign-in-required` is the screen a new session stops on, before its first turn,
 when the credential it was started with is refused. It is not a question for a

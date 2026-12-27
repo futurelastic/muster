@@ -243,6 +243,8 @@ type compatEvidence struct {
 	muxSend compatMuxSend
 	// perm is what the permission-dialog probe recorded (#846).
 	perm compatPerm
+	// promptHook is what the prompt-hook probe recorded (#663).
+	promptHook compatPromptHook
 }
 
 func (h *compatHarness) draftOf(name string) *compatDraft {
@@ -639,6 +641,44 @@ func (h *compatHarness) addPermission(s *compat.Suite) {
 	s.Checks = append(s.Checks, compat.Check{ID: "F-PERM", Probes: []string{probe}, Eval: h.evalPermission})
 }
 
+// standInHome makes a scratch home signed in to the stand-in model at addr, and
+// is the environment a session with a working directory of role dirRole starts
+// with to use it. No account is touched: the home is written the way a real one
+// is after onboarding (accounts_test.go) — complete, trusting the working
+// directory, and with an API key that skips the sign-in screen.
+func (w *compatWorld) standInHome(name, dirRole, addr string) ([]string, error) {
+	home := filepath.Join(w.scratch, name)
+	if err := os.MkdirAll(home, 0o700); err != nil {
+		return nil, fmt.Errorf("scratch home: %w", err)
+	}
+	seed, err := json.Marshal(map[string]any{
+		"hasCompletedOnboarding": true,
+		"projects":               map[string]any{w.dirs[dirRole]: map[string]any{"hasTrustDialogAccepted": true}},
+		// The stand-in key is already approved, the way a real home that has
+		// signed in once is: without this the runtime stops on the key question
+		// and never reaches a composer, which is what the synthetic runtime
+		// checks for (#846).
+		"customApiKeyResponses": map[string]any{"approved": []string{compatPermKey}},
+	})
+	if err != nil {
+		return nil, err
+	}
+	if err := os.WriteFile(filepath.Join(home, ".claude.json"), append(seed, '\n'), 0o600); err != nil {
+		return nil, fmt.Errorf("seeding the scratch home: %w", err)
+	}
+	return []string{
+		"HOME=" + home,
+		"CLAUDE_CONFIG_DIR=" + home,
+		"ANTHROPIC_BASE_URL=http://" + addr,
+		"ANTHROPIC_API_KEY=" + compatPermKey,
+		"NO_PROXY=127.0.0.1",
+		"DISABLE_TELEMETRY=1",
+		"DISABLE_ERROR_REPORTING=1",
+		"CLAUDE_CODE_MAX_RETRIES=0",
+		"SHELL=/bin/sh",
+	}, nil
+}
+
 func (h *compatHarness) probePermission(ctx context.Context) error {
 	r := &h.ev.perm
 	w := h.world
@@ -653,41 +693,9 @@ func (h *compatHarness) probePermission(ctx context.Context) error {
 	go func() { _ = srv.Serve(l) }()
 	defer srv.Close()
 
-	// A scratch home of its own, so the loopback model can be signed in to
-	// without touching the operator's account. It is written the way a real home
-	// is after onboarding (accounts_test.go): complete, and trusting the working
-	// directory, and with an API key the sign-in screen is skipped entirely.
-	home := filepath.Join(w.scratch, "permhome")
-	if err := os.MkdirAll(home, 0o700); err != nil {
-		return fmt.Errorf("scratch home: %w", err)
-	}
-	cwd := w.dirs["p"]
-	seed, err := json.Marshal(map[string]any{
-		"hasCompletedOnboarding": true,
-		"projects":               map[string]any{cwd: map[string]any{"hasTrustDialogAccepted": true}},
-		// The stand-in key is already approved, the way a real home that has
-		// signed in once is: without this the runtime stops on the key question
-		// and never reaches a composer, which is what the synthetic runtime
-		// checks for (#846).
-		"customApiKeyResponses": map[string]any{"approved": []string{compatPermKey}},
-	})
+	env, err := w.standInHome("permhome", "p", l.Addr().String())
 	if err != nil {
 		return err
-	}
-	if err := os.WriteFile(filepath.Join(home, ".claude.json"), append(seed, '\n'), 0o600); err != nil {
-		return fmt.Errorf("seeding the scratch home: %w", err)
-	}
-
-	env := []string{
-		"HOME=" + home,
-		"CLAUDE_CONFIG_DIR=" + home,
-		"ANTHROPIC_BASE_URL=http://" + l.Addr().String(),
-		"ANTHROPIC_API_KEY=" + compatPermKey,
-		"NO_PROXY=127.0.0.1",
-		"DISABLE_TELEMETRY=1",
-		"DISABLE_ERROR_REPORTING=1",
-		"CLAUDE_CODE_MAX_RETRIES=0",
-		"SHELL=/bin/sh",
 	}
 	ref, err := w.createEnv(ctx, "perm", "p", env, func(sp *fleet.SessionSpec) {
 		// The dialog only exists in the default mode: a session left to its own

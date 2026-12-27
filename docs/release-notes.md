@@ -28,6 +28,15 @@ every entry sits under the release that actually carries it.
   take effect when the server runs again. A read of the service's own server is unchanged.
   **What to do:** read the session before repeating a call answered `outcome-unknown`.
 
+- **A prompt's words can come from the runtime's own report** (muster #663, ADR 663). A terminal session started
+  by this build runs hooks that say what the agent is about to ask. While the dialog on screen shows that, an
+  `AskUserQuestion`, a `Bash` permission and a cut-off new file are reported whole and as written, and the prompt
+  carries `contentSource: "hook"` and `contentAt`. The screen still decides that a dialog is open, and its `nonce`
+  is what it was. Sandboxed sessions, and sessions started before the upgrade, read from the screen as before.
+  So does a dialog that two waiting requests fit with different words.
+  **What to do:** nothing to keep working. A client that shows `question` as one line may now be given more of it.
+  Run `muster compat` on a new runtime build as usual: F-PROMPTHOOK warns when the report's field names change.
+
 - **A new session no longer lists its own id in `previousNames`** (muster #928). On a runtime whose session ids never
   change, the first name of a new session was recorded as a rename from its id. A session created by an earlier build
   keeps that extra entry until its run ends. **What to do:** nothing.

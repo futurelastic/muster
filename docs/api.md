@@ -2754,6 +2754,19 @@ It fails to absent — check for it, and fall back to `options`. It is not part 
 `nonce`, and while the question is open it is the only place the descriptions
 exist: the transcript does not carry the question until it is answered.
 
+- **`contentSource: "hook"`** and **`contentAt`** (#663) say the prompt's words
+  were taken from the runtime's own report of the call, not from the screen
+  alone. A runtime started by this service tells it, through a hook, what it is
+  about to ask; while the dialog on screen shows that very thing, the words come
+  from the report. The screen still decides that a dialog is open, its highlight
+  and its `nonce`. What it covers: an `AskUserQuestion` call (`question`,
+  `questionLines`, `options`, their descriptions), a `Bash` permission (the
+  command as written, whole even where the dialog cuts it off), and a new file
+  whose dialog is cut off (the whole file). Every other dialog is read from the
+  screen. So is a sandboxed session's, a session this service did not start, any
+  dialog the report does not match, and a dialog that two waiting requests fit
+  with different words. Absent means the screen.
+
 **Multi-select questions** report `prompt.multiSelect: true`; their leading
 options are checkboxes, painted `[ ] Label` / `[✔] Label`. Answer them with a set
 instead of `choice`:
