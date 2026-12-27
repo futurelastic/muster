@@ -4,7 +4,11 @@ package driver
 // string, fixed for the session's life and never given to another one. A caller
 // must never parse it.
 
-import "crypto/rand"
+import (
+	"context"
+	"crypto/rand"
+	"time"
+)
 
 // SessionIDLength is how long a made id is.
 const SessionIDLength = 10
@@ -58,4 +62,10 @@ type HandleNamer interface {
 	// HandleName is the name the runtime holds the session with fixed id under.
 	// ok is false for a session whose id is its name.
 	HandleName(id string) (name string, ok bool)
+
+	// SessionOfHandle is the other direction: the session with a fixed id the
+	// runtime now holds under name, and when it started. A session nothing has
+	// listed yet is listed first, so that it can be addressed by its name from
+	// the start. ok is false for a name no such session holds.
+	SessionOfHandle(ctx context.Context, name string) (id string, startedAt time.Time, ok bool)
 }

@@ -101,6 +101,9 @@ type idStore struct {
 	// never written over, and no id is made.
 	broken bool
 	seq    uint64
+	// listed is what the last listing of every session served each multiplexer
+	// name under.
+	listed map[string]string
 }
 
 // loadIDs reads the document once, when the driver is built.
@@ -159,6 +162,49 @@ func (d *Driver) HandleName(id string) (string, bool) {
 	defer d.ids.mu.Unlock()
 	e, ok := d.ids.entries[id]
 	return e.Name, ok
+}
+
+// SessionOfHandle is driver.HandleNamer's other direction. What is already
+// known is answered from memory; a listing is made only for a name the
+// multiplexer holds and no listing has served yet.
+func (d *Driver) SessionOfHandle(ctx context.Context, name string) (string, time.Time, bool) {
+	if name == "" || strings.ContainsAny(name, ":\r\n") || reservedSignInName(name) {
+		return "", time.Time{}, false
+	}
+	find := func() (idEntry, bool) {
+		var best idEntry
+		for _, e := range d.ids.entries {
+			if e.bound() && e.Name == name && e.Created.After(best.Created) {
+				best = e
+			}
+		}
+		return best, best.ID != ""
+	}
+	d.ids.mu.Lock()
+	e, found := find()
+	_, isID := d.ids.entries[name]
+	plain := d.ids.listed[name] == name
+	unused := !d.mintsIDs() && len(d.ids.entries) == 0
+	d.ids.mu.Unlock()
+	switch {
+	case found:
+		return e.ID, e.Created, true
+	case isID || plain || unused:
+		return "", time.Time{}, false
+	}
+	ctx, cancel := d.bounded(ctx)
+	defer cancel()
+	if names, _ := d.liveNames(ctx); !names[name] {
+		return "", time.Time{}, false
+	}
+	// The listing is what gives a session not seen before its id.
+	if _, err := d.enumerateRows(ctx, driver.PassProbe); err != nil && !isDefaultUnread(err) {
+		return "", time.Time{}, false
+	}
+	d.ids.mu.Lock()
+	defer d.ids.mu.Unlock()
+	e, found = find()
+	return e.ID, e.Created, found
 }
 
 // muxNameFor is the name to hand the multiplexer for the session addressed by
@@ -391,6 +437,10 @@ func (d *Driver) resolveIDs(ctx context.Context, rows []paneRow, pass idPass) (w
 	}
 
 	if pass.complete {
+		d.ids.listed = make(map[string]string, len(rows))
+		for _, r := range rows {
+			d.ids.listed[r.muxName()] = r.session
+		}
 		listed := func(e idEntry) bool { return slices.ContainsFunc(rows, e.sameRun) }
 		for id, e := range d.ids.entries {
 			switch {

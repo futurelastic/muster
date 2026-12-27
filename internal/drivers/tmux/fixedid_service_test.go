@@ -576,3 +576,52 @@ func TestFixedID_OnOffOn_EverySessionListedAndAddressableByName(t *testing.T) {
 	r.restart()
 	check("on again")
 }
+
+// A session is addressed by its name whether or not anything has listed it yet:
+// one started by someone else, and one renamed by someone else.
+func TestFixedID_AddressedByNameBeforeAnyListing(t *testing.T) {
+	outside := func(r *fixedIDRig, name, pane string) {
+		r.f.addSession(fakeSession{name: name, paneID: pane, id: "$" + pane[1:], cwd: "/work/o", pid: 900, created: 1785700000},
+			idleFixtureFor(name))
+	}
+	byName := func(t *testing.T, r *fixedIDRig, base, name string) string {
+		t.Helper()
+		code, raw := r.call(base, http.MethodGet, sessionPath(name, ""), nil)
+		var s fleet.Session
+		if code != http.StatusOK || json.Unmarshal(raw, &s) != nil || !driver.ValidSessionID(s.ID) || s.Name != name {
+			t.Fatalf("read by %q = %d %s", name, code, raw)
+		}
+		return s.ID
+	}
+	for _, via := range []string{"on its own machine", "through a peer"} {
+		t.Run(via, func(t *testing.T) {
+			r := newFixedIDRig(t, twoSessions())
+			base := r.owner.URL
+			if via == "through a peer" {
+				base = r.relay.URL
+			}
+			outside(r, "outside", "%9")
+			id := byName(t, r, base, "outside")
+			r.f.renameSession("outside", "moved")
+			if got := byName(t, r, base, "moved"); got != id {
+				t.Errorf("after an outside rename the id is %q, want %q", got, id)
+			}
+		})
+	}
+	t.Run("a message first", func(t *testing.T) {
+		r := newFixedIDRig(t, twoSessions())
+		outside(r, "outside", "%9")
+		code, raw := r.call(r.owner.URL, http.MethodPost, sessionPath("outside", "/input"), map[string]any{"text": "hello"})
+		var receipt fleet.DeliveryReceipt
+		if code >= 300 || json.Unmarshal(raw, &receipt) != nil || receipt.Outcome == fleet.OutcomeRefused {
+			t.Errorf("send by name = %d %s", code, raw)
+		}
+	})
+	t.Run("a name no session holds", func(t *testing.T) {
+		r := newFixedIDRig(t, twoSessions())
+		code, raw := r.call(r.owner.URL, http.MethodGet, sessionPath("nobody", ""), nil)
+		if code != http.StatusNotFound {
+			t.Errorf("read = %d %s, want 404", code, raw)
+		}
+	})
+}

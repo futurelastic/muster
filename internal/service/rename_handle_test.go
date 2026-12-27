@@ -26,6 +26,10 @@ func (d *handleDriver) HandleName(id string) (string, bool) {
 	return s.Name, ok
 }
 
+func (d *handleDriver) SessionOfHandle(context.Context, string) (string, time.Time, bool) {
+	return "", time.Time{}, false
+}
+
 func (d *handleDriver) Rename(_ context.Context, _ fleet.Request, ref fleet.SessionRef, to string) (fleet.RenameAck, error) {
 	d.labelDriver.mu.Lock()
 	defer d.labelDriver.mu.Unlock()

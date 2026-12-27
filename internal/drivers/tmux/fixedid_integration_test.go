@@ -117,7 +117,12 @@ func TestFixedIDSurvivesARenameAndARestartLiveLinux(t *testing.T) {
 	if out, err := r.mux("-L", r.name, "new-session", "-d", "-s", "outside", "sleep", "600"); err != nil {
 		t.Fatalf("starting a session by hand: %v %s", err, out)
 	}
+	// Asked for by name before anything has listed it.
+	found, _, ok := d.SessionOfHandle(ctx, "outside")
 	adopted := named(d, "outside")
+	if !ok || found != adopted.ID {
+		t.Errorf("by name before a listing = %q %v, listed under %q", found, ok, adopted.ID)
+	}
 	if !driver.ValidSessionID(adopted.ID) || option("outside") != adopted.ID {
 		t.Errorf("adopted id %q, the session's copy %q", adopted.ID, option("outside"))
 	}
