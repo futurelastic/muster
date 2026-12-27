@@ -7888,6 +7888,9 @@ func (d *Driver) deliverInitialPrompt(ctx context.Context, req fleet.Request, re
 	// first attempt" above). LiveLaneOnly stays false on purpose (#257): a lane
 	// that declines before it wrote anything hands the prompt to the terminal
 	// rather than refusing a creator's launch instruction.
+	// muster #938: a create names no earlier run, so whatever its request says
+	// about one does not bind the prompt's write.
+	req.Expect = fleet.Expectation{}
 	receipt, err := d.Send(ctx, req, ref, prompt, driver.SendOptions{Submit: true, Route: fleet.RouteAuto})
 	if err != nil {
 		// A transport-level error Send itself already wraps and named. #86:
