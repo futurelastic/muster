@@ -1927,7 +1927,8 @@ session may do unattended in its `access`: `ask`, `allow` (unconfined) or `sandb
 - **It does not skip the grant.** A session that acts without asking (`allow` or `sandboxed`) needs
   `send` on top of `create` whoever chose that value. A rule is keyed on an agent name the *client*
   picks, so it must not hand a principal that may only start sessions a session that needs no permission.
-- **`allow` is the `send`-gated bypass on both runtimes.** A create that asks for `allow`, or one a rule
+- **`allow` is the `send`-gated bypass on the terminal and `opencode` runtimes.** `codex` refuses it, because it
+  starts no session without a sandbox (muster #910). A create that asks for `allow`, or one a rule
   grants it, becomes a session that pre-approves every tool: the terminal runtime's bypass, and on the
   opencode runtime the same posture, with no sandbox when the create names none. The grant requirement
   above is the whole of the restriction — whoever chose the value, the principal needs `send` — and the
@@ -2178,8 +2179,9 @@ file, and a tool shell that prints `env` prints a path. A request presenting the
 token authenticates as `session:<machine>/<id>` and may reach only these:
 `GET /v1/sessions`, `POST …/sessions/{id}/input`, `GET /v1/whoami`,
 `POST /v1/mcp` (the list, send, reply and read-answer tools, on loopback),
-`POST …/requests/{request}/input` for a message it received and
-`GET …/requests/{request}/final-message` for one it sent.
+`POST …/requests/{request}/input` for a message it received,
+`GET …/requests/{request}/final-message` for one it sent, and
+`GET …/sessions/{id}/speaker` for its own session (who typed its current turn).
 Everything else answers `401 unauthorized`, reason `session-credential`. A send
 to a session on a peer is relayed under this machine's own identity, with the
 session asserted on the wire, so no session token ever reaches the peer.

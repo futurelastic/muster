@@ -238,6 +238,12 @@ type DeliveryReceipt struct {
 	// hop reads as an ordinary refusal here, because the machine that owns the
 	// session is the one that holds.
 	ClearsByItself bool `json:"-"`
+
+	// NothingWritten is a DRIVER's statement to its own service, never to a
+	// caller: this call wrote nothing into the session, although its outcome
+	// reads as if the text is there — it was answered from an earlier send of
+	// the same text (muster #605). Not on the wire, like ClearsByItself.
+	NothingWritten bool `json:"-"`
 }
 
 // ReplyReceipt is what a send's receipt says about being answered (muster

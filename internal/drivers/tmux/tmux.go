@@ -4041,6 +4041,7 @@ func (d *Driver) deliverViaPane(ctx context.Context, ref fleet.SessionRef, text 
 							"driver's own transcript record (resolved when the delivery first " +
 							"stranded) shows the runtime already accepted this exact text as a " +
 							"turn; not re-pasting a duplicate",
+						NothingWritten: true,
 					}, nil
 				}
 			}
@@ -4062,7 +4063,8 @@ func (d *Driver) deliverViaPane(ctx context.Context, ref fleet.SessionRef, text 
 				// hazard this check exists to prevent. The record is kept.
 				d.counters.incr(counterResumeRefusedEmptyComposerUnconfirmed)
 				return fleet.DeliveryReceipt{
-					Outcome: fleet.OutcomeUnknown,
+					Outcome:        fleet.OutcomeUnknown,
+					NothingWritten: true,
 					Reason: d.withRestartNoteReason(ref.ID, target.created, "resumeIfStranded was set for a delivery "+
 						"this driver stranded earlier, and the composer no longer holds it, but this "+
 						"driver could not confirm from its own transcript record that the runtime "+
@@ -4252,6 +4254,7 @@ func (d *Driver) deliverViaPane(ctx context.Context, ref fleet.SessionRef, text 
 			d.settleLink(link.link.ID)
 			link := d.resumeLink(ctx, ref, target, resumeRecord.LinkID, opts.DeliveryID)
 			defer d.settleLink(link.link.ID)
+			opts.Writing() // muster #605
 			if _, err := d.run(ctx, d.bin, "send-keys", "-t", target.paneID, "Space", "C-m"); err != nil {
 				return fleet.DeliveryReceipt{}, fmt.Errorf("send: submitting stranded text: %w", err)
 			}
@@ -4486,6 +4489,7 @@ func (d *Driver) deliverViaPane(ctx context.Context, ref fleet.SessionRef, text 
 	// refusal, not a silent fallback to the old call, is what happens when
 	// bracketed paste cannot be confirmed available.
 	pasted = true
+	opts.Writing() // muster #605
 	if err := d.pasteBracketed(ctx, target.paneID, text); err != nil {
 		if errors.Is(err, errBracketPasteUnavailable) {
 			d.dropLink(link.link.ID)

@@ -68,7 +68,10 @@ driver)
 		TestSession_TheSandboxProbe \
 		TestSession_AToolIsKeptIn \
 		TestSession_CreatedAndClosed \
+		TestSession_AnAgentDefinition \
 		TestCreate_RefusedAndNothingIsLeft \
+		TestCreate_TheIndexOfADefinition \
+		TestRoutes_AnAgentDefinition \
 		TestClose_StopsWhatLeftTheSeat \
 		TestClose_NotShownKeepsTheSeat \
 		TestClose_WhenTheKeeperDied \
@@ -99,6 +102,7 @@ driver)
 		TestResume_AToolRewroteTheHome \
 		TestResume_AGrantThatLeadsElsewhere \
 		TestResume_WhatIsGoneForGood \
+		TestResume_ADefinitionThatIsGone \
 		TestResume_AnotherConversation \
 		TestResume_TheConversationChoosesNoSetting \
 		TestResume_TheKeeperWasKilled \

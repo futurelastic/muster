@@ -8,7 +8,8 @@
 // whose server has ended is started again with its conversation, in the same way as a new
 // one (resume.go, muster #929). Its approval requests are questions a person answers
 // (approval.go, muster #904). It says what a session spent (usage.go), and how much of its
-// plan an account has used and whether it refuses work (limits.go, muster #905).
+// plan an account has used and whether it refuses work (limits.go, muster #905). A create
+// can carry an agent definition (agentspec.go, muster #910).
 //
 // # What the service knows of a sign-in
 //
@@ -126,6 +127,8 @@ type Driver struct {
 	credentials  *sessioncred.Store
 	messagingURL string
 	prompts      driver.PromptOutcomes
+	// unasked is told of a write no Send asked for (muster #605).
+	unasked func(sessionID string)
 	// removeAll removes a session's folder. A test looks at what is on disk before it.
 	removeAll func(string) error
 	// openRollout opens a conversation's file in a seat (rollout_unix.go). A test looks at
@@ -361,8 +364,9 @@ func (d *Driver) Capabilities() fleet.DriverCapabilities {
 		ReportsConversation:  fleet.Declared(false),
 		ReportsUsage:         true,
 		ReportsContext:       true,
-		SupportsAgentSpec:    fleet.Declared(false),
-		AgentSpecParts:       &fleet.AgentSpecParts{},
+		SupportsAgentSpec:    fleet.Declared(true),
+		AgentSpecParts:       definitionParts(),
+		ReportsAgent:         true, // a session without a definition runs as no agent
 		Respond:              &fleet.RespondSupport{Kinds: []fleet.PromptKind{fleet.PromptToolPermission}},
 		PermissionModeChange: &fleet.PermissionModeChangeSupport{},
 		DeadlineMs:           DefaultDeadlineMs,
@@ -380,6 +384,10 @@ func (d *Driver) noSession(ref fleet.SessionRef) error {
 // SetPromptOutcomes implements driver.PromptOutcomeReporter. It is called before the
 // driver takes a call.
 func (d *Driver) SetPromptOutcomes(p driver.PromptOutcomes) { d.prompts = p }
+
+// SetUnaskedWrites implements driver.UnaskedWriter (muster #605). It is called
+// before the driver takes a call.
+func (d *Driver) SetUnaskedWrites(f func(sessionID string)) { d.unasked = f }
 
 // enter counts one more thing that Shutdown waits for, unless the service is stopping.
 func (d *Driver) enter() bool {
@@ -419,6 +427,7 @@ var (
 	_ driver.ModelsReporter         = (*Driver)(nil)
 	_ driver.PromptOutcomeReporter  = (*Driver)(nil)
 	_ driver.QuotaReporter          = (*Driver)(nil)
+	_ driver.UnaskedWriter          = (*Driver)(nil)
 	_ driver.RecordHolder           = (*Driver)(nil)
 	_ driver.RecreationReporter     = (*Driver)(nil)
 	_ driver.Reviver                = (*Driver)(nil)

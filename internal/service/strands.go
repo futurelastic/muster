@@ -206,7 +206,37 @@ func (s *Service) finishOne(d driver.Driver, f driver.StrandFinisher, k strandKe
 	ctx, cancel := context.WithTimeout(context.Background(), effectiveDeadline(d.Capabilities().DeadlineMs, 0))
 	defer cancel()
 	ref := fleet.SessionRef{Machine: s.self, ID: k.session}
-	receipt, handled, err := f.FinishStranded(ctx, fleet.Request{}, ref)
+	// muster #605: what it submits is text an earlier send left, so from its
+	// write on the session's turn is nobody's. A look that writes nothing
+	// touches nothing.
+	var (
+		spokenMu sync.Mutex
+		spoken   *speakerTicket
+	)
+	unnamed := func() *speakerTicket {
+		spokenMu.Lock()
+		defer spokenMu.Unlock()
+		if spoken == nil {
+			spoken = s.beginSpeaker(k.rt, k.session, "", "", "")
+		}
+		return spoken
+	}
+	receipt, handled, err := f.FinishStranded(ctx, fleet.Request{}, ref, func() {
+		s.speakers.announce(unnamed(), s.history.now())
+	})
+	spokenMu.Lock()
+	wrote := spoken != nil
+	spokenMu.Unlock()
+	switch {
+	case (handled || wrote) && receipt.Outcome != fleet.OutcomeRefused && receipt.Outcome != fleet.OutcomeStalled:
+		// Also when it wrote nothing itself: a composer that emptied under it
+		// means something else has just submitted that text.
+		t := unnamed()
+		s.speakers.announce(t, s.history.now())
+		s.speakers.finish(t, speakerAccepted, s.history.now())
+	case wrote:
+		s.speakers.finish(unnamed(), speakerNothingWritten, s.history.now())
+	}
 
 	st.mu.Lock()
 	tr := st.tracks[k]
