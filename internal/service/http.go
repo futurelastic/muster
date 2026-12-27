@@ -172,6 +172,10 @@ func buildMux(svc *Service, cfg Config) *timedMux {
 	// message kept for a request (muster #718). The read checks its own grant.
 	mux.HandleFunc(stopPattern, withAuth(svc, cfg, mutating(svc, cfg, handleStop(svc))))
 	mux.HandleFunc(finalMessagePattern, withAuth(svc, cfg, handleFinalMessage(svc)))
+	// What one session sent, read under the record grant and switch, and a
+	// peer's report of how a message it held ended (muster #739).
+	mux.HandleFunc(sentPattern, withAuth(svc, cfg, recordGate(handleSent(svc, cfg.RefuseRecord))))
+	mux.HandleFunc(sentOutcomePattern, withAuth(svc, cfg, mutating(svc, cfg, handleSentOutcome(svc))))
 	mux.HandleFunc("GET /v1/machines/{machine}/sessions/{id}/holds", withAuth(svc, cfg, reading(handleListHolds(svc))))
 	mux.HandleFunc("DELETE /v1/machines/{machine}/sessions/{id}/holds/{holdId}", withAuth(svc, cfg, mutating(svc, cfg, handleCancelHold(svc))))
 	mux.HandleFunc("GET /v1/machines/{machine}/input-audit", withAuth(svc, cfg, reading(handleInputAudit(svc))))
@@ -2771,6 +2775,11 @@ func (svc *Service) serveSend(w http.ResponseWriter, r *http.Request, cfg Config
 	// or expired by then, and still says whose retry it is.
 	repeatPerson := proof.repeatPerson()
 
+	// muster #739: a peer's session sent this, and said what it calls the
+	// message. It is kept on the audit record, which a hold carries, and the
+	// receipt tells the peer which session it reached.
+	messageOrigin, messageID, relayedMessage := svc.relayedMessage(r, from)
+
 	req := requestFrom(r)
 	// muster #938: only a reply binds its write to one run, the one its sender
 	// was verified as. A plain send goes by the name its caller addressed.
@@ -2854,15 +2863,25 @@ func (svc *Service) serveSend(w http.ResponseWriter, r *http.Request, cfg Config
 			svc.clearDoneOnAcceptedInput(machine, resolvedRuntime, id, nil)
 		}
 	}
+	// messageFor is the receipt's note to the sending machine. A session this
+	// machine owns is the only one it can speak for.
+	var peerMessage *fleet.MessageReceipt
+	if relayedMessage && via != resolvedPeer {
+		peerMessage = svc.messageReceipt(cfg, messageOrigin, resolvedRuntime, id)
+		// A peer this machine lets send and not read is not told the name.
+		if !namesVisible(r) {
+			peerMessage.Name = ""
+		}
+	}
 	if deferrable {
 		// A repeat while its hold is open is the same send: it gets that hold's
 		// receipt and nothing is queued twice.
 		current, _ := svc.sessionCredentialStore().HandleOf(resolvedRuntime, id)
 		if dup, ok := svc.holds.duplicate(id, holdPrincipal, textSHA256(body.Text), holdKey, repeatPerson, proof.repeatLapsed(), replyTo, current); ok {
 			clearDone()
-			svc.replyAccepted(r, machine, replyTo, fleet.OutcomeDeferred, via)
+			svc.replyAccepted(r, machine, replyTo, fleet.OutcomeDeferred, via, "")
 			noteAuditOutcome(w, string(fleet.OutcomeDeferred))
-			writeJSON(w, http.StatusOK, fleet.DeliveryReceipt{Outcome: fleet.OutcomeDeferred, Reason: dup.Reason, HoldID: dup.ID, Reply: dup.Reply})
+			writeJSON(w, http.StatusOK, fleet.DeliveryReceipt{Outcome: fleet.OutcomeDeferred, Reason: dup.Reason, HoldID: dup.ID, Reply: dup.Reply, Message: peerMessage})
 			return
 		}
 	}
@@ -2909,10 +2928,33 @@ func (svc *Service) serveSend(w http.ResponseWriter, r *http.Request, cfg Config
 	byPerson := humanRelay && !fromSession
 	counted := fromSession && submit && !waits && via != resolvedPeer
 	auditRec.Sender = svc.recordSender(caller, proof, from)
+	// muster #739: what links the record entry this text becomes to the lists of
+	// what each side sent.
+	if peerMessage != nil {
+		auditRec.RelayedID = string(messageOrigin) + "/" + messageID
+	}
+	if sr.watched != (stopKey{}) {
+		auditRec.Opens = &fleet.RequestRef{Machine: sr.watched.origin, Request: sr.watched.request}
+	}
+	if replyTo != "" {
+		auditRec.Answers = &fleet.RequestRef{Machine: machine, Request: replyTo}
+	}
 	auditID := svc.inputAudit.begin(auditRec)
 	// begin takes the record by value, and a hold keeps this copy: its release
 	// writes into the session under the id of the call that was answered.
 	auditRec.ID = auditID
+	// muster #739: a session's own send is listed for it from before the driver
+	// is asked. Its text is kept only where this machine serves records.
+	sentID := ""
+	if p := principalOrZero(r); p.isSession() && submit {
+		sentID = auditID
+		entry := sentRecord{ID: auditID, Handle: p.session.Handle, Machine: machine, Session: id,
+			Name: svc.sentTargetName(via, resolvedRuntime, id), Request: sr.outbound, Answers: auditRec.Answers}
+		if sr.outbound != "" && via != resolvedPeer && sr.number == 0 {
+			entry.Request = "" // no number was given, so no answer can come by it
+		}
+		svc.sent.begin(entry, body.Text, !svc.refuseRecord.Load())
+	}
 	forwardProof := ""
 	if proof.Forward {
 		forwardProof = proof.Header
@@ -2934,6 +2976,7 @@ func (svc *Service) serveSend(w http.ResponseWriter, r *http.Request, cfg Config
 		svc.publishHold(h, fleet.EventDeliveryDeferred, fleet.HoldOpen, "", reason)
 		svc.kickHolds()
 		noteAuditOutcome(w, string(fleet.OutcomeDeferred))
+		svc.sent.settle(sentID, sentUpdate{outcome: fleet.SentHeld, receipt: fleet.OutcomeDeferred, reason: reason, holdID: h.ID})
 		return fleet.DeliveryReceipt{Outcome: fleet.OutcomeDeferred, Reason: reason, HoldID: h.ID, Limited: h.Limited}
 	}
 	hold := func(reason string) fleet.DeliveryReceipt {
@@ -2959,9 +3002,10 @@ func (svc *Service) serveSend(w http.ResponseWriter, r *http.Request, cfg Config
 		if dup, ok := svc.waiting.duplicate(id, holdPrincipal, textSHA256(body.Text), holdKey, repeatPerson,
 			proof.repeatLapsed(), replyTo, current,
 			func(h holdRecord) bool { return h.Limited }); ok {
-			svc.replyAccepted(r, machine, replyTo, fleet.OutcomeDeferred, via)
+			svc.sent.drop(sentID)
+			svc.replyAccepted(r, machine, replyTo, fleet.OutcomeDeferred, via, "")
 			noteAuditOutcome(w, string(fleet.OutcomeDeferred))
-			writeJSON(w, http.StatusOK, fleet.DeliveryReceipt{Outcome: fleet.OutcomeDeferred, Reason: dup.Reason, HoldID: dup.ID, Limited: true, Reply: dup.Reply})
+			writeJSON(w, http.StatusOK, fleet.DeliveryReceipt{Outcome: fleet.OutcomeDeferred, Reason: dup.Reason, HoldID: dup.ID, Limited: true, Reply: dup.Reply, Message: peerMessage})
 			return
 		}
 	}
@@ -2998,9 +3042,10 @@ func (svc *Service) serveSend(w http.ResponseWriter, r *http.Request, cfg Config
 			if dup, ok := svc.waiting.duplicate(id, holdPrincipal, textSHA256(body.Text), holdKey, repeatPerson,
 				proof.repeatLapsed(), replyTo, current,
 				func(h holdRecord) bool { return h.Carrying || h.Instance == instance }); ok {
-				svc.replyAccepted(r, machine, replyTo, fleet.OutcomeDeferred, via)
+				svc.sent.drop(sentID)
+				svc.replyAccepted(r, machine, replyTo, fleet.OutcomeDeferred, via, "")
 				noteAuditOutcome(w, string(fleet.OutcomeDeferred))
-				writeJSON(w, http.StatusOK, fleet.DeliveryReceipt{Outcome: fleet.OutcomeDeferred, Reason: dup.Reason, HoldID: dup.ID, Reply: dup.Reply})
+				writeJSON(w, http.StatusOK, fleet.DeliveryReceipt{Outcome: fleet.OutcomeDeferred, Reason: dup.Reason, HoldID: dup.ID, Reply: dup.Reply, Message: peerMessage})
 				return
 			}
 		}
@@ -3098,7 +3143,7 @@ func (svc *Service) serveSend(w http.ResponseWriter, r *http.Request, cfg Config
 			}
 			spoken = svc.beginSpeaker(resolvedRuntime, id, auditID, proven, auditRec.Issuer)
 		}
-		receipt, err = d.Send(ctx, req, fleet.SessionRef{Machine: machine, ID: id}, body.Text, driver.SendOptions{OnWrite: svc.onWrite(spoken), DeliveryID: auditID, Sender: &caller, PersonID: repeatPerson, PersonLapsed: proof.repeatLapsed(), ReplyNumber: sr.number, ReplyRequest: sr.forward, ReplyTo: replyTo, HumanProof: forwardProof, Submit: submit, ResumeIfStranded: body.ResumeIfStranded, ReplaceIfStranded: body.ReplaceIfStranded, ExpectComposerDigest: body.Expect, From: from, Person: person, Route: route, HumanRelay: humanRelay, HumanRelayPerson: humanRelay && humanRelayByPerson, RemoteControl: svc.remoteControl(r), LiveLaneOnly: true, NextTurn: nextTurn})
+		receipt, err = d.Send(ctx, req, fleet.SessionRef{Machine: machine, ID: id}, body.Text, driver.SendOptions{OnWrite: svc.onWrite(spoken), DeliveryID: auditID, MessageID: sentID, Sender: &caller, PersonID: repeatPerson, PersonLapsed: proof.repeatLapsed(), ReplyNumber: sr.number, ReplyRequest: sr.forward, ReplyTo: replyTo, HumanProof: forwardProof, Submit: submit, ResumeIfStranded: body.ResumeIfStranded, ReplaceIfStranded: body.ReplaceIfStranded, ExpectComposerDigest: body.Expect, From: from, Person: person, Route: route, HumanRelay: humanRelay, HumanRelayPerson: humanRelay && humanRelayByPerson, RemoteControl: svc.remoteControl(r), LiveLaneOnly: true, NextTurn: nextTurn})
 		// Before any turning into a hold below: this is what the driver did.
 		svc.finishSpeaker(spoken, receipt, err)
 		// muster #938: another run took the sender's name between its check and
@@ -3132,6 +3177,9 @@ func (svc *Service) serveSend(w http.ResponseWriter, r *http.Request, cfg Config
 	}
 	if err != nil {
 		svc.inputAudit.finish(auditID, inputOutcomeError)
+		// The driver was never asked when the call was refused before it.
+		svc.sent.settle(sentID, sentUpdate{outcome: sentOutcomeOfError(err, closed == nil && !(waits && cerr != nil)),
+			reason: err.Error()})
 		// A call that ran out of time may have written the message (muster #718).
 		svc.settleStop(sr, isDeadlineExceeded(err) || isCancelled(err))
 		// A refusal from the driver is not this branch — Send returns
@@ -3156,7 +3204,17 @@ func (svc *Service) serveSend(w http.ResponseWriter, r *http.Request, cfg Config
 	}
 	svc.settleStop(sr, receipt.Outcome.Accepted() || receipt.Outcome == fleet.OutcomeUnknown)
 	svc.settle(sr, &receipt)
-	svc.replyAccepted(r, machine, replyTo, receipt.Outcome, via)
+	// muster #739: what the list says, before the reply is marked and before the
+	// note meant for this machine is taken off the receipt.
+	if sentID != "" {
+		svc.sent.settle(sentID, svc.sentUpdateOf(cfg, via, machine, sr, receipt))
+	}
+	if via == resolvedPeer {
+		receipt.Message = nil
+	} else {
+		receipt.Message = peerMessage
+	}
+	svc.replyAccepted(r, machine, replyTo, receipt.Outcome, via, auditID)
 	if receipt.Outcome != fleet.OutcomeDeferred || receipt.HoldID == "" || via == resolvedPeer {
 		svc.inputAudit.finish(auditID, string(receipt.Outcome))
 	}
@@ -3172,11 +3230,52 @@ func (svc *Service) serveSend(w http.ResponseWriter, r *http.Request, cfg Config
 	writeJSON(w, http.StatusOK, receipt)
 }
 
+// sentTargetName is what a session this machine owns is called; a peer's says
+// so itself in the receipt, and until then the address stands.
+func (svc *Service) sentTargetName(via runtimeResolution, runtime fleet.RuntimeId, id string) string {
+	if via == resolvedPeer || id == "" {
+		return ""
+	}
+	if name := svc.history.nameOf(runtime, id); name != "" {
+		return name
+	}
+	return id
+}
+
+// sentUpdateOf reads a send's receipt for the sender's list (muster #739).
+func (svc *Service) sentUpdateOf(cfg Config, via runtimeResolution, machine fleet.MachineId, sr sendRequest,
+	receipt fleet.DeliveryReceipt) sentUpdate {
+	u := sentUpdate{outcome: sentOutcomeOf(receipt.Outcome), receipt: receipt.Outcome, reason: receipt.Reason,
+		holdID: receipt.HoldID,
+		// A request no number was given for is one nothing can answer.
+		noRequest: sr.outbound != "" && (receipt.Reply == nil || receipt.Reply.Number == 0)}
+	if via != resolvedPeer {
+		return u
+	}
+	got := receipt.Message
+	if got != nil && got.Session != "" && len(got.Session) <= maxSessionIDBytes && len(got.Name) <= maxSessionIDBytes {
+		u.session, u.name = got.Session, got.Name
+	}
+	if u.outcome != fleet.SentHeld {
+		return u
+	}
+	switch {
+	case got == nil:
+		u.noUpdate = "that machine does not report how a held message ends: it runs a version that does not"
+	case !got.OutcomeFollows:
+		u.noUpdate = "that machine cannot send back to this one, so it cannot report how the held message ends"
+	case !peerMayReply(cfg, machine):
+		u.noUpdate = fmt.Sprintf("this machine does not let %q send to it, so no report of how the held message ends can arrive", machine)
+	}
+	return u
+}
+
 // replyAccepted records a reply that was accepted (muster #638). On the replying
 // machine a held one counts: the replier was told not to send again. On the
 // machine of the sending session only text handed to it counts; a held reply is
 // marked when its hold is released (finishHold).
-func (svc *Service) replyAccepted(r *http.Request, machine fleet.MachineId, request string, outcome fleet.Outcome, via runtimeResolution) {
+func (svc *Service) replyAccepted(r *http.Request, machine fleet.MachineId, request string, outcome fleet.Outcome,
+	via runtimeResolution, auditID string) {
 	if request == "" || !outcome.Accepted() {
 		return
 	}
@@ -3187,6 +3286,9 @@ func (svc *Service) replyAccepted(r *http.Request, machine fleet.MachineId, requ
 		svc.stops.end(stopKey{machine, request}, stopReplied)
 	}
 	if via != resolvedPeer && outcome != fleet.OutcomeDeferred {
+		if rec, ok := svc.inputAudit.record(auditID); ok {
+			svc.sent.answered(request, svc.answerOf(rec))
+		}
 		svc.requests.answeredOutbound(request)
 	}
 }

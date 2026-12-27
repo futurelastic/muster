@@ -141,6 +141,22 @@ type StopRelayer interface {
 	FinalMessage(ctx context.Context, req fleet.Request, origin fleet.MachineId, request string) (fleet.FinalMessage, error)
 }
 
+// OutcomeRelayer is an OPTIONAL capability of a relaying driver (muster #739):
+// it tells a peer how a message one of its sessions sent ended, after this
+// machine held it.
+type OutcomeRelayer interface {
+	// RelayOutcome reports how the message the peer knows as message ended. Nil
+	// means the peer has it.
+	RelayOutcome(ctx context.Context, req fleet.Request, message string, report fleet.SentReport) error
+}
+
+// SentReader is an OPTIONAL capability of a relaying driver (muster #739): it
+// reads what a session of the peer sent, from the peer, which applies its own
+// authorization to the relayed call.
+type SentReader interface {
+	Sent(ctx context.Context, req fleet.Request, ref fleet.SessionRef, limit int) (fleet.SentPage, error)
+}
+
 // StopAnswerCap is the most bytes of a final message a driver keeps.
 const StopAnswerCap = 16 << 10
 

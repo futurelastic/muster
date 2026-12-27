@@ -1282,6 +1282,13 @@ DeliveryReceipt {
   sessionIds? : string[]     // refused only: the address was a conversation id, and these are the live sessions holding it (api-http.md §2)
   limited? : boolean         // deferred only: the receiver's hourly bound kept it, not a busy session or a `turn: "next"` wait (muster #750)
   reply?  : ReplyReceipt     // only on a session's own send that expects an answer (muster #638)
+  message? : MessageReceipt  // between two machines only (muster #739): what the owner of the session tells the machine a session's message came from, which takes it off before answering its caller
+}
+
+MessageReceipt {
+  session? : string          // the session the address turned out to be
+  name?    : string          // what it is called there
+  outcomeFollows? : boolean  // this machine reports how the message ends if it holds it (api-http.md §3.3)
 }
 
 ReplyReceipt {               // either request and number, or reason
@@ -2580,6 +2587,8 @@ RecordMessage {
   truncated? : boolean         // a field was cut at 64 KiB (for a tool: its input or its result)
   sender?    : RecordSender    // who sent the message behind a user entry this service delivered (muster #738)
   labelLine? : string          // the label line this service put into `text`, as the line itself; comes and goes with `sender`
+  opensRequest?   : RequestRef // the request this delivered entry opened: the one its receiver answers by number (muster #739, §2.18)
+  answersRequest? : RequestRef // the request this delivered entry is the reply to
 }
 
 RecordSender {
@@ -2693,6 +2702,10 @@ last read, and the event's cursor is opaque and not comparable with one it holds
 noticed in the driver's own stream (§5.5: edge-triggered, no timer of the service's own) and
 coalesced there: at most one event per session per window, the window being the driver's.
 
+A delivered entry also says which request it opened or answers (`opensRequest`,
+`answersRequest`, muster #739), so a client can link it to the sender's list
+(§2.18). Both come from the input audit and end with its retention.
+
 ### 2.17 RecordMedia
 
 One image of a session's record (muster #442,
@@ -2731,6 +2744,81 @@ that type's signature, within the size cap. A relay passes the owning machine's 
 only after checking it is such an image.
 
 ---
+
+### 2.18 SentPage
+
+What one session sent with its own credential (muster #739, `GET …/{id}/sent`,
+api-http.md §3.2;
+`docs/adr/739-what-a-session-sent-is-read-under-the-record-grant.md`). It is kept
+by the machine of the **sending** session and answered from there without asking a
+peer about any message. It carries message text, so it is read under the `record`
+grant and the record switch, never `read`.
+
+```
+SentPage {
+  messages   : SentMessage[]   // the newest `limit`, oldest first; [] when the session sent nothing
+  truncated? : boolean         // older messages were left out by the limit
+}
+
+SentMessage {
+  id          : string          // names the send on the sending machine
+  at          : Timestamp
+  target      : SentTarget
+  text?       : string          // what the session wrote, at most 16 KiB
+  truncated?  : boolean         // `text` is only the beginning
+  textDropped?: boolean         // the text is not kept
+  bytes       : integer         // the size of the whole text
+  outcome     : "sending" | "delivered" | "held" | "refused" | "undelivered" | "unconfirmed"
+  receipt?    : string          // the DeliveryReceipt outcome behind `outcome`, when there was one
+  reason?     : string
+  holdId?     : string          // the hold of a message that was held
+  settledAt?  : Timestamp       // when `outcome` was last set
+  noUpdate?   : string          // why a held message will not change here when it ends
+  request?    : string          // the request this send opened; its machine is this one
+  answersRequest? : RequestRef  // the request this send is the reply to
+  reply?      : SentReply       // only on a send that expects an answer
+}
+
+SentTarget {
+  machine : MachineId
+  id?     : string              // absent only for a reply to a peer whose answer did not say which session got it
+  name?   : string
+}
+
+SentReply {
+  state       : "waiting" | "answered" | "stopped"
+  stopReason? : string          // the word of the stop notice, for "stopped"
+  answer?     : SentAnswer      // for "answered"
+}
+
+SentAnswer {
+  machine? : MachineId          // the answering session's machine
+  id?      : string             // the answer's own `id` in that session's SentPage there; absent when that machine did not say
+  session? : string
+  name?    : string
+  at       : Timestamp          // when it reached the sending session, by this machine's clock
+}
+
+RequestRef {
+  machine : MachineId           // the machine of the session that sent the request
+  request : string              // its id there
+}
+
+SentReport {                    // one machine to another: how a held message ended
+  state    : "released" | "expired" | "cancelled" | "refused" | "ended"
+  outcome? : string             // the delivery outcome, for "released", "refused" and "ended"
+  reason?  : string
+  holdId?  : string
+}
+```
+
+`outcome` is its own set, not DeliveryReceipt's: a receipt answers one call, and
+this also says what became of a held message afterwards. `delivered` is text the
+session has or has queued. `refused` means nothing was written and the call or the
+release said no. `undelivered` is a held message that expired, was cancelled or
+whose session ended. `unconfirmed` means nothing says whether the text was
+written: a peer that did not answer is this, never `refused` and never `held`. A
+client treats an outcome it does not know as unconfirmed.
 
 ## 3. Operations
 

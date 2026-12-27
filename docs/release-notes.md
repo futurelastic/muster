@@ -7,6 +7,14 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **A client can read what a session sent, with each send's outcome and answer** (muster #739).
+  `GET /v1/machines/{machine}/sessions/{id}/sent`, under the `record` grant, lists the sends a session made with its
+  own credential: the target, the text, `delivered`/`held`/`refused`/`undelivered`/`unconfirmed`, and whether and by
+  which message it was answered. A record entry now says which request it opened or answers. The service therefore
+  keeps the text of messages between sessions on disk (16 KiB each, 1 MiB in all, 30 days); the input audit still
+  keeps none. **What to do:** grant `record` to a client that should read it. Set `"refuseRecordReads": true` to keep
+  no text. A held message on a peer reports its ending only when both machines run this version.
+
 - **A session read lists the background work it is still waiting for** (muster #963, terminal runtime).
   `GET /v1/machines/{machine}/sessions/{id}` carries `state.openTasks`: `[{id, kind, tool, since}]`, with `kind`
   `mcp`, `shell` or `agent`. An `idle` session with open tasks stays `idle`. `[]` means none and an absent field

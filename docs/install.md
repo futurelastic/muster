@@ -2185,7 +2185,10 @@ the **`record`** grant, which nothing implies and nobody holds by default
 install` enrols). To refuse the route outright on this machine, whatever grants are
 held, add `"refuseRecordReads": true` to the config file and **restart** the service
 (it is read at start; an edit made while the service runs is refused whole, naming
-it). The start logs a line saying the route is refused. Every call then answers
+it). The same switch refuses the read of what a session sent (`GET …/{id}/sent`,
+muster #739), and while it is on the service keeps no text of new sends; with it
+off, the service keeps the text of what sessions send to each other on disk in the
+state directory, for up to 30 days. The start logs a line saying the route is refused. Every call then answers
 `501 unsupported` with the reason `record-off`, for a local session, a peer target
 and a call relayed in alike; the grant is checked first, so a caller without it
 learns nothing about how the machine is set up.

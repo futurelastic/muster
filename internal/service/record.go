@@ -210,6 +210,8 @@ func (svc *Service) nameSenders(page *fleet.RecordPage) {
 		} else {
 			m.LabelLine = ""
 		}
+		// muster #739: and which request the entry opened or answers.
+		m.OpensRequest, m.AnswersRequest = svc.inputAudit.requestsOf(id)
 	}
 }
 

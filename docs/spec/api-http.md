@@ -3289,6 +3289,68 @@ only) and `took=` — never the content, a cursor or a model; a refused caller l
 `DENIED` line, and a read relayed to a peer is audited on each machine. The response
 is `Cache-Control: no-store`.
 
+**What a session sent** (muster #739;
+`docs/adr/739-what-a-session-sent-is-read-under-the-record-grant.md`; shapes in
+session-abstraction.md §2.18).
+
+```
+GET /v1/machines/{machine}/sessions/{id}/sent?limit=&startedAt=&runtime=
+→ 200 { "messages": [SentMessage], "truncated"?: true }
+→ 400 invalid        limit outside 1–200, or a startedAt that is not a time
+→ 401 unauthorized   the caller lacks `record`, or is a session
+→ 404 not_found      there is no such session
+→ 409 conflict       the session under that id is not the one that started at `startedAt`
+→ 501 unsupported    reason `record-off`: the operator's switch
+→ 504 unreachable    retryable: which session is under that id could not be verified
+```
+
+Every send the session made with **its own credential**, replies included: a send
+through a shared token cannot be tied to a session and is not listed. The newest
+`limit` (default 50), oldest first. A machine keeps at most 200 per session and
+2000 in all, for 30 days, at most 16 KiB of text per message and 1 MiB of text in
+all; past that the oldest texts are dropped first (`textDropped`) and the entries
+stay. A session started again under the same name, or resumed with a new
+credential, starts with an empty list. A send answered with an existing hold on the
+same machine is the same send and is listed once.
+
+The entry is written before the driver is asked, so a send under way reads
+`sending`, and one that was under way when the service stopped reads `unconfirmed`,
+or `held` where a queue has it. A held message changes when its hold ends. An
+answered request names the answering message; `stopped` is the receiving session
+having stopped for good without replying (§3.4), and a late reply still reads
+`answered`.
+
+It is served by the machine that owns the **sending** session, from its own store.
+A peer's session is relayed to the machine that owns it, which applies its own
+table to the relaying machine, as for the record. **Authority, switch and audit are
+the record route's:** the `record` grant and nothing else; `refuseRecordReads`
+refuses it, and while it is on a machine keeps no text of new sends; every read
+writes one `audit: content-read` line with `from=sent`, never the text. The
+response is `Cache-Control: no-store`.
+
+**A held message on a peer.** The machine of the sending session sends
+`Fleet-Delivery-Id` (§5) on the relayed send or reply, carrying the id of its
+entry. The machine that owns the target keeps it with the message, adds `message`
+(§2.4 of session-abstraction.md) to the receipt, and, if it held the message, says
+how it ended when it does:
+
+```
+POST /v1/machines/{machine}/sent/{message}/outcome
+{ "state": "released"|"expired"|"cancelled"|"refused"|"ended", "outcome"?, "reason"?, "holdId"? }
+→ 200 Ack
+→ 400 invalid        a state or outcome outside the sets
+→ 404 not_found      no such message was sent to the caller's machine
+```
+
+`machine` is the sending session's machine and `message` the id it gave. The route
+takes the `send` grant and, with a principal table, only the peer the message went
+to; a session never reaches it. A report names one entry and also any other entry
+to that peer answered with the same hold. Reports are kept on disk and repeated
+until answered, the message is unknown, the route is missing, or 30 days pass, so
+neither a restart nor a lost connection loses one. Where no report can come (a peer
+built before this, one that cannot send back, or one this machine does not let
+send), the entry stays `held` and says why in `noUpdate`.
+
 ```
 GET /v1/machines/{machine}/sessions/{id}?runtime=
 → 200 { "machine": "...", "id": "...", "name": "...", "runtime": "...",
@@ -6252,7 +6314,8 @@ the only one, which is why the list has no `since=`.
   and not body fields because they are facts about the call. A peer built before
   them ignores the request headers it does not know and sends none back.
 - **A header that signs itself** (muster #638: `Fleet-Reply-Request`,
-  `Fleet-Delivery-Id`, and the two on a create above) is **not**
+  `Fleet-Delivery-Id`, and the two on a create above; a relayed send or reply a
+  session made carries `Fleet-Delivery-Id` too, muster #739, §3.2) is **not**
   in that signed text, so that a peer built before it still verifies the request
   and serves it. Its value reads `v=<base64url>; sig=<base64url>`,
   the signature being over `muster-ext-v1`, then one per line: the header's name,
