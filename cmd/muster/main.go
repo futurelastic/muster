@@ -976,7 +976,7 @@ func main() {
 	// The messaging tool's address, empty when a session is not given it.
 	messagingURL := ""
 	codexCfg, codexOn := codexDriverConfig(cfgFile, os.Getenv)
-	if sessionCreds != nil && (getenv("FLEET_RUNTIME_OPENCODE", "") == "1" || codexOn) {
+	if sessionCreds != nil && (getenv("FLEET_RUNTIME_OPENCODE", "") == "1" || codexOn || len(cfgFile.acpRuntimes()) > 0) {
 		first, rest := splitLoopback(addrs)
 		serving.use(svc.StartupHandler())
 		if err := listeners.start(first); err != nil {
@@ -1196,7 +1196,8 @@ func main() {
 	for _, id := range cfgFile.acpRuntimes() {
 		c := cfgFile.ACP[string(id)]
 		stopACP = append(stopACP, startACP(svc, acp.Config{Machine: self, Runtime: id, Profile: c.Profile, Binary: c.Binary,
-			Path: c.Path, Guard: c.guard(), StateDir: os.Getenv("FLEET_STATE_DIR"), SessionEnv: sessionEnvEntries, Slice: sessionSlice}))
+			Path: c.Path, Guard: c.guard(), StateDir: os.Getenv("FLEET_STATE_DIR"), SessionEnv: sessionEnvEntries, Slice: sessionSlice,
+			Credentials: sessionCreds, MessagingURL: messagingURL}))
 	}
 
 	// The bare-id tiebreak once a second local driver is registered

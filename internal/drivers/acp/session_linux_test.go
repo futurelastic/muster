@@ -349,7 +349,7 @@ func TestCreate_RefusedAndNothingIsLeft(t *testing.T) {
 			sc: script{MuteAt: "initialize"}, kind: fleet.ErrorUnsupported, says: "did not answer in time", ran: true},
 		"the binary is not there": with("not found", func(r *rig, c *Config) { c.Binary = filepath.Join(r.agent, "gone") }),
 
-		"a prompt": spec(fleet.ErrorUnsupported, "#893", func(_ *rig, s *fleet.SessionSpec) { s.Prompt = "hello" }),
+		"a prompt that is a command": spec(fleet.ErrorInvalid, "command", func(_ *rig, s *fleet.SessionSpec) { s.Prompt = " /init" }),
 		"a sandbox": spec(fleet.ErrorUnsupported, "#896", func(_ *rig, s *fleet.SessionSpec) {
 			s.Sandbox = &fleet.SandboxSpec{}
 		}),
@@ -455,12 +455,20 @@ func TestRestart_FinishesWhatWasCutShort(t *testing.T) {
 	}
 }
 
+// An agent that cannot take a session up again leaves it dead, with the reason,
+// and closable.
 func TestAgentEnds_TheSessionIsDeadAndClosable(t *testing.T) {
 	r, cfg := sessionRig(t)
+	r.script(script{NoResume: true, NoLoad: true})
 	d := open(t, cfg)
 	s := mustCreate(t, d, in(t.TempDir()))
-	must(t, syscall.Kill(d.find(s.ID).rec.Server.Pid, syscall.SIGKILL))
+	must(t, syscall.Kill(d.find(s.ID).record().Server.Pid, syscall.SIGKILL))
 	eventually(t, "the session is dead", func() bool { return statusOf(t, d, s) == fleet.StatusDead })
+	st, err := d.State(t.Context(), fleet.Request{}, s.SessionRef)
+	must(t, err)
+	if !strings.Contains(st.Evidence, "cannot take a session up again") || !strings.Contains(st.Evidence, "signal") {
+		t.Errorf("the dead session says %q", st.Evidence)
+	}
 	must(t, d.Shutdown())
 	d = open(t, cfg)
 	eventually(t, "it is dead after a restart too", func() bool { return statusOf(t, d, s) == fleet.StatusDead })
@@ -468,24 +476,24 @@ func TestAgentEnds_TheSessionIsDeadAndClosable(t *testing.T) {
 	r.nothingLeft(d, "the close")
 }
 
-// An agent that outlives its keeper is stopped by the close (muster #890).
+// An agent that outlives its keeper is stopped (muster #890), and the session is
+// taken up by a new one.
 func TestClose_WhenTheKeeperDied(t *testing.T) {
 	r, cfg := sessionRig(t)
 	r.script(script{Stubborn: true}) // it stays when its pipe closes
 	d := open(t, cfg)
 	s := mustCreate(t, d, in(t.TempDir()))
-	agent := d.find(s.ID).rec.Server.Pid
+	agent := d.find(s.ID).record().Server.Pid
 	raw, err := os.ReadFile(filepath.Join(d.sessionDir(d.find(s.ID).key), keeperName, "run.json"))
 	must(t, err)
 	var run keeper.Run
 	must(t, json.Unmarshal(raw, &run))
 	must(t, syscall.Kill(run.Keeper.Pid, syscall.SIGKILL))
-	eventually(t, "the session is dead", func() bool { return statusOf(t, d, s) == fleet.StatusDead })
-	if !alive(agent) {
-		t.Fatal("the agent ended by itself, so the case is not made")
-	}
+	eventually(t, "the session has a new agent", func() bool {
+		return statusOf(t, d, s) == fleet.StatusIdle && d.find(s.ID).record().Server.Pid != agent
+	})
+	eventually(t, "the agent of before is stopped", func() bool { return !alive(agent) })
 	mustClose(t, d, s)
-	eventually(t, "the agent is stopped", func() bool { return !alive(agent) })
 	r.nothingLeft(d, "the close")
 }
 
