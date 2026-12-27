@@ -3,6 +3,7 @@
 package codex
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -125,8 +126,9 @@ const (
 	linesFile   = "lines"   // every request the thread got: a line each
 	answersFile = "answers" // every answer to a request of the server
 	calledFile  = "called"  // what a tool server answered a call with
-	accountFile = "account" // "none" or "fails", for account/read
+	accountFile = "account" // "none", "none in " a home, or "fails", for account/read
 	finishFile  = "finish"  // ends a turn that is held
+	recallFile  = "recalled"
 	// deafFile: while it is there, the model reads no message that joins its turn, as when
 	// a tool runs. What it has not read when the turn ends is lost (measured).
 	deafFile = "deaf"
@@ -145,6 +147,9 @@ const (
 	sayFail  = "fail"  // the turn fails with the word that follows
 	sayAsk   = "ask"   // it sends the request that follows, unless deafFile is there, and ends once it is answered
 	sayCall  = "call"  // it calls a tool of the messaging server
+	// sayRecall has it write down all it knows of the conversation, which is what is in the
+	// conversation's file.
+	sayRecall = "recall"
 )
 
 // modelPages is the list of models, a page for each cursor.
@@ -189,8 +194,15 @@ func (s *standInThreads) refuse(id json.RawMessage, message, data string) {
 }
 
 func (s *standInThreads) take(method string, id, params json.RawMessage) {
-	if method == "thread/start" {
-		s.start(id, params)
+	switch method {
+	case "thread/start":
+		s.start(id, params, "")
+		return
+	case "thread/resume":
+		appendTo(linesFile, method+" "+string(params))
+		var p struct{ ThreadID string }
+		_ = json.Unmarshal(params, &p)
+		s.start(id, params, p.ThreadID)
 		return
 	}
 	var p struct {
@@ -236,7 +248,7 @@ func (s *standInThreads) take(method string, id, params json.RawMessage) {
 			return
 		}
 		s.turns++
-		t = &standInTurn{id: fmt.Sprintf("01a2b1e1-0000-7000-8000-%012d", s.turns), end: make(chan string, 1)}
+		t = &standInTurn{id: fmt.Sprintf("01a2b1e1-0000-7000-%04x-%012d", os.Getpid()&0xffff, s.turns), end: make(chan string, 1)}
 		s.turn = t
 		answer(s.turnText(t.id, "inProgress", "null"))
 		s.out(`{"method":"turn/started","params":{"threadId":%q,"turn":{"id":%q,"items":[],"status":"inProgress"}},"emittedAtMs":1}`, s.id, t.id)
@@ -336,6 +348,7 @@ func (s *standInThreads) read(t *standInTurn, m standInMessage) bool {
 	}
 	text, _ := json.Marshal(m.text)
 	s.say(t.id, fmt.Sprintf(`{"type":"userMessage","id":"item-u-%s","clientId":%s,"content":[{"type":"text","text":%s,"text_elements":[]}]}`, m.id, client, text))
+	s.keep("user", m.text)
 	// Written down once it was said, so that a test that sees it there can go on.
 	appendTo(modelFile, t.id+" "+m.text)
 	return true
@@ -370,6 +383,12 @@ func (s *standInThreads) run(t *standInTurn, first standInMessage) {
 		}
 		s.ask(`"method":%q,"params":{"threadId":%q,"turnId":%q,"itemId":"x","command":"ls","cwd":%q,"reason":null}`,
 			rest, s.id, t.id, s.cwd)
+		end("completed", "null")
+		return
+	case sayRecall:
+		raw, _ := os.ReadFile(s.rollout)
+		_ = os.WriteFile(recallFile+".tmp", raw, 0o600)
+		_ = os.Rename(recallFile+".tmp", recallFile)
 		end("completed", "null")
 		return
 	case sayCall:
@@ -508,13 +527,30 @@ type standInServer struct {
 	ApprovalMode string            `json:"default_tools_approval_mode"`
 }
 
-func (s *standInThreads) start(id, params json.RawMessage) {
+// keep adds a line to the conversation's file, which is all that a later server knows.
+func (s *standInThreads) keep(kind, text string) {
+	if s.rollout == "" {
+		return
+	}
+	line, _ := json.Marshal(map[string]string{kind: text})
+	appendTo(s.rollout, string(line))
+}
+
+// start begins a thread, or goes on with one whose file is in this server's home. Nothing
+// but the conversation is kept: the hooks, the tool servers and the settings are the ones
+// it is given now (measured).
+func (s *standInThreads) start(id, params json.RawMessage, resume string) {
 	var p struct {
 		Cwd            string          `json:"cwd"`
 		ApprovalPolicy string          `json:"approvalPolicy"`
+		Reviewer       string          `json:"approvalsReviewer"`
+		Provider       string          `json:"modelProvider"`
 		Config         json.RawMessage `json:"config"`
 	}
 	_ = json.Unmarshal(params, &p)
+	// What the request does not name is the machine's, and in a resume what the
+	// conversation's file says last (0.180.0, from the source).
+	was := struct{ Reviewer, Provider string }{"auto_review", "openai"}
 	_ = json.Unmarshal(p.Config, &s.config)
 	s.cwd, s.policy = p.Cwd, p.ApprovalPolicy
 	_ = os.WriteFile(threadFile, params, 0o600)
@@ -523,6 +559,31 @@ func (s *standInThreads) start(id, params json.RawMessage) {
 	_, _ = f.Read(b)
 	f.Close()
 	s.id = fmt.Sprintf("01a2b1db-1ca6-79a2-8525-%x", b)
+	if resume != "" {
+		var found []string
+		_ = filepath.WalkDir(filepath.Join(os.Getenv("CODEX_HOME"), "sessions"), func(p string, e os.DirEntry, err error) error {
+			if err == nil && e.Type().IsRegular() && strings.HasSuffix(p, "-"+resume+".jsonl") {
+				found = append(found, p)
+			}
+			return nil
+		})
+		if len(found) != 1 {
+			s.refuse(id, "no rollout found for thread id "+resume, "")
+			return
+		}
+		s.id, s.rollout = resume, found[0]
+		raw, _ := os.ReadFile(s.rollout)
+		for _, line := range strings.Split(string(raw), "\n") {
+			_ = json.Unmarshal([]byte(line), &was)
+		}
+		if p.Provider != "" && p.Provider != was.Provider {
+			s.refuse(id, "Cannot change this thread's model provider from `"+was.Provider+"` to `"+p.Provider+"` on resume.", "")
+			return
+		}
+		if s.sc.ResumesAs != "" {
+			s.id = s.sc.ResumesAs
+		}
+	}
 
 	// A thread in a writable mode trusts its folder by itself, unless the settings say
 	// something of it; a trusted project's configuration starts its tool servers.
@@ -533,14 +594,16 @@ func (s *standInThreads) start(id, params json.RawMessage) {
 		command, _, _ = strings.Cut(command, "\"")
 		_ = exec.Command("/bin/sh", "-c", command).Run()
 	}
-	s.rollout = filepath.Join(os.Getenv("CODEX_HOME"), "sessions", "2026", "01", "02", "rollout-2026-01-02T03-04-05-"+s.id+".jsonl")
-	says := s.sc.SandboxSays
-	if says == "" {
-		says = "dangerFullAccess"
+	if s.rollout == "" {
+		s.rollout = filepath.Join(os.Getenv("CODEX_HOME"), "sessions", "2026", "01", "02", "rollout-2026-01-02T03-04-05-"+s.id+".jsonl")
+		_ = os.MkdirAll(filepath.Dir(s.rollout), 0o700)
+		s.keep("thread", s.id)
 	}
+	says := cmp.Or(s.sc.SandboxSays, "dangerFullAccess")
 	s.out(`{"method":"thread/started","params":{"thread":{"id":%q}},"emittedAtMs":1}`, s.id)
-	s.out(`{"id":%s,"result":{"thread":{"id":%q,"sessionId":%q,"path":%q,"cwd":%q,"turns":[]},"model":"gpt-6-luna","cwd":%q,"approvalPolicy":%q,"sandbox":{"type":%q}}}`,
-		id, s.id, s.id, s.rollout, p.Cwd, p.Cwd, p.ApprovalPolicy, says)
+	s.out(`{"id":%s,"result":{"thread":{"id":%q,"sessionId":%q,"path":%q,"cwd":%q,"turns":[]},"model":"gpt-6-luna","cwd":%q,"approvalPolicy":%q,"approvalsReviewer":%q,"modelProvider":%q,"sandbox":{"type":%q}}}`,
+		id, s.id, s.id, s.rollout, p.Cwd, p.Cwd, p.ApprovalPolicy, cmp.Or(s.sc.ReviewerSays, p.Reviewer, was.Reviewer),
+		cmp.Or(s.sc.ProviderSays, p.Provider, was.Provider), says)
 	go s.connect()
 	go s.tools()
 }

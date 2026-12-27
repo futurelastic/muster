@@ -280,6 +280,32 @@ func TestEndLabelled_TheListLosesNoProcess(t *testing.T) {
 	}
 }
 
+// A process outside every session never reads as labelled, also not while it ends.
+func TestLabel_AnUnrelatedProcessThatEnds(t *testing.T) {
+	needLabel(t)
+	label, table := NewLabel(), &darwinTable{} // nothing carries it
+	asked := 0
+	for range 300 {
+		cmd := exec.Command("/usr/bin/true")
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		ended := make(chan struct{})
+		go func() { _ = cmd.Wait(); close(ended) }()
+		for over := false; !over; asked++ {
+			select {
+			case <-ended:
+				over = true
+			default:
+			}
+			if table.ask(cmd.Process.Pid, label) == labelled {
+				t.Fatalf("after %d questions one reads as labelled", asked)
+			}
+		}
+	}
+	t.Logf("asked %d times", asked)
+}
+
 // chain forks and leaves without a pause: each process starts the next one and ends.
 const chain = `use POSIX; my $end = time + 6; POSIX::setsid(); while (time < $end) { my $p = fork; POSIX::_exit(0) if $p; }`
 

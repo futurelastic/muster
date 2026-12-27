@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"strings"
 	"sync"
 	"time"
 
@@ -57,6 +58,7 @@ func (b *inbox) take() []message {
 // gateRequest is what the gate starts the thread with.
 type gateRequest struct {
 	account   string // the register's id of the seat's account
+	thread    string // the thread to go on with, "" for a new one
 	cwd       string
 	policy    string
 	developer string
@@ -67,7 +69,7 @@ type gateRequest struct {
 	messaging messagingStart
 }
 
-// startedThread is the thread the gate made. file is its conversation's, as the server names it.
+// startedThread is the thread the gate made, or went on with. file is its conversation's, as the server names it.
 type startedThread struct{ id, file string }
 
 // gateError is why a start was refused. lost says that the seat's sign-in is not the
@@ -86,8 +88,58 @@ func gateRefusal(text string) *gateError {
 	return &gateError{kind: fleet.ErrorUnsupported, text: text}
 }
 
-// pass takes a started server through the gate and returns the thread it made. An
-// error that is not a *gateError is ctx's own.
+const (
+	// askAPerson has a person decide about what Codex wants approved. The other choice has a
+	// model decide, and the service would never be asked.
+	askAPerson = "user"
+	// seatProvider is the one a seat's sign-in is for.
+	seatProvider = "openai"
+)
+
+// threadParams is what a thread is started and taken up again with. A resume takes from
+// the conversation's file, where the session's tools can write, whatever is not named
+// here (ADR 901 § 5): so each setting that decides who judges, what is confined or where
+// requests go is named.
+func threadParams(g gateRequest, shown bool) map[string]any {
+	p := map[string]any{"cwd": g.cwd, "approvalPolicy": g.policy, "approvalsReviewer": askAPerson, "sandbox": "danger-full-access",
+		"modelProvider": seatProvider, "config": threadConfig(g.program, g.home, g.messaging.servers(shown))}
+	if g.developer != "" {
+		p["developerInstructions"] = g.developer
+	}
+	if g.thread != "" {
+		p["threadId"], p["excludeTurns"] = g.thread, true
+	}
+	return p
+}
+
+// madeThread is the server's answer about a thread it started or took up again.
+type madeThread struct {
+	Thread struct {
+		ID   string `json:"id"`
+		Path string `json:"path"`
+	} `json:"thread"`
+	ApprovalPolicy    json.RawMessage `json:"approvalPolicy"`
+	ApprovalsReviewer string          `json:"approvalsReviewer"`
+	ModelProvider     string          `json:"modelProvider"`
+	Sandbox           struct {
+		Type string `json:"type"`
+	} `json:"sandbox"`
+}
+
+func (m madeThread) asGiven(policy string) bool {
+	var got string
+	_ = json.Unmarshal(m.ApprovalPolicy, &got)
+	return got == policy && m.ApprovalsReviewer == askAPerson && m.ModelProvider == seatProvider && m.Sandbox.Type == "dangerFullAccess"
+}
+
+// threadUnknown opens the server's refusal to go on with a thread it has no file of, as
+// its source words it (0.180.0; not seen on the real server, muster #907).
+const threadUnknown = "no rollout found for "
+
+// pass takes a started server through the gate and returns its thread. It is the one way
+// to a thread: a new one and one that goes on are given the same, because Codex keeps
+// nothing of it (measured), and prove the same. An error that is neither a *gateError
+// nor final is ctx's own.
 func (d *Driver) pass(ctx context.Context, l *link, box *inbox, g gateRequest) (thread startedThread, err error) {
 	defer box.close()
 	outer := ctx
@@ -108,6 +160,14 @@ func (d *Driver) pass(ctx context.Context, l *link, box *inbox, g gateRequest) (
 		return gateRefusal("the codex server refused while " + what)
 	}
 
+	// The journal of a session that was started before can be long.
+	select {
+	case <-l.live:
+	case <-l.done:
+		return thread, step(errServerGone, "it was started")
+	case <-ctx.Done():
+		return thread, step(ctx.Err(), "its journal was read")
+	}
 	if err := l.handshake(ctx, map[string]any{"experimentalApi": true}); err != nil {
 		return thread, step(err, "it was started")
 	}
@@ -127,35 +187,28 @@ func (d *Driver) pass(ctx context.Context, l *link, box *inbox, g gateRequest) (
 		return thread, step(err, "it was asked for its models")
 	}
 
-	params := func(shown bool) map[string]any {
-		p := map[string]any{"cwd": g.cwd, "approvalPolicy": g.policy, "sandbox": "danger-full-access",
-			"config": threadConfig(g.program, g.home, g.messaging.servers(shown))}
-		if g.developer != "" {
-			p["developerInstructions"] = g.developer
+	params := func(shown bool) map[string]any { return threadParams(g, shown) }
+	method, doing := "thread/start", "a thread was started"
+	if g.thread != "" {
+		method, doing = "thread/resume", "its conversation was taken up again"
+	}
+	var made madeThread
+	if err := l.callAs(ctx, method, params(false), params(true), g.messaging.masks(), &made); err != nil {
+		var refused *rpcError
+		if g.thread != "" && errors.As(err, &refused) && strings.HasPrefix(refused.Message, threadUnknown) {
+			return thread, final("Codex no longer knows its conversation")
 		}
-		return p
+		return thread, step(err, doing)
 	}
-	var made struct {
-		Thread struct {
-			ID   string `json:"id"`
-			Path string `json:"path"`
-		} `json:"thread"`
-		ApprovalPolicy json.RawMessage `json:"approvalPolicy"`
-		Sandbox        struct {
-			Type string `json:"type"`
-		} `json:"sandbox"`
-	}
-	if err := l.callAs(ctx, "thread/start", params(false), params(true), g.messaging.masks(), &made); err != nil {
-		return thread, step(err, "a thread was started")
-	}
-	var policy string
-	_ = json.Unmarshal(made.ApprovalPolicy, &policy)
 	switch {
 	case !isThreadID(made.Thread.ID):
 		return thread, gateRefusal("the codex server named no usable thread")
-	case policy != g.policy || made.Sandbox.Type != "dangerFullAccess":
-		// A machine-wide Codex configuration can change both.
-		return thread, gateRefusal("the codex server started the thread with other approval or sandbox settings than it was given")
+	case g.thread != "" && made.Thread.ID != g.thread:
+		return thread, gateRefusal("the codex server took up another conversation than the session's")
+	case !made.asGiven(g.policy):
+		// A machine-wide Codex configuration can change them, and so can what the
+		// conversation's file says.
+		return thread, gateRefusal("the codex server started the thread with other approval or sandbox settings, or another provider, than it was given")
 	}
 	if err := d.probe(ctx, l, box, made.Thread.ID); err != nil {
 		var refused *gateError

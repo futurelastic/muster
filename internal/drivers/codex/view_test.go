@@ -188,8 +188,57 @@ func TestView_TheSameFramesTwice(t *testing.T) {
 		t.Errorf("from the saved view\n%+v\nfrom the beginning\n%+v", got, whole)
 	}
 	back.startRun("another")
-	if back.Seq != 0 || back.Last != nil || back.Thread != mainThread {
+	if back.Seq != 0 || back.Turn != "" || back.Thread != mainThread {
 		t.Errorf("another keeper run goes on from %+v", back)
+	}
+	if back.Last == nil || back.Last.ID != "t1" {
+		t.Errorf("another keeper run forgot the last turn: %+v", back.Last)
+	}
+}
+
+// The journal goes on over a server that is started again, also after one whose keeper
+// was killed and wrote no exit.
+func TestView_TheNextServerOfTheJournal(t *testing.T) {
+	for _, exit := range []bool{true, false} {
+		j := probed()
+		j.start(2, messageID(1, "one"), "one")
+		j.out(`{"id":2,"result":{"turn":{"id":"t1"}}}`)
+		j.out(`{"id":"ask","method":"item/tool/call","params":{}}`)
+		if exit {
+			j.add(frameExit, `{"code":0}`)
+			if v := j.view(nil); !v.Exited || v.Turn != "" {
+				t.Errorf("after the exit: %+v", v)
+			}
+		}
+		j.add(frameStart, `{"run":"next"}`)
+		v := j.view(nil)
+		if v.Exited || v.Turn != "" || len(v.Asks) != 0 || v.Probe != "" || v.Last == nil || v.Last.ID != "t1" || v.Last.Outcome != "interrupted" {
+			t.Errorf("exit written %v: the next server starts from %+v", exit, v)
+		}
+		if m := v.message(messageID(1, "one")); m == nil || !m.over || m.seen {
+			t.Errorf("exit written %v: the message reads %+v", exit, m)
+		}
+		// The next server is proved like the first one, and its probe is no turn either.
+		j.in(`{"id":5,"method":"turn/start","params":{"threadId":%q,"input":[{"type":"text","text":"GUARD-PROBE 2"}]}}`, mainThread)
+		j.out(`{"id":5,"result":{"turn":{"id":"probe-2","status":"inProgress"}}}`)
+		j.turn("turn/completed", mainThread, "probe-2", "completed")
+		if v := j.view(nil); !v.quiet() || v.Last.ID != "t1" || v.state().LastTurn == nil {
+			t.Errorf("exit written %v: after the next probe %+v", exit, v)
+		}
+	}
+}
+
+// What a saved view says of the session outlives the keeper run it was saved in: a service
+// that ends while the next server is started finds it again.
+func TestView_TheSavedOneOfAnEarlierRun(t *testing.T) {
+	last := &turnEnd{ID: "t1", Outcome: "failed", Cause: "usageLimitExceeded"}
+	s := newSession("key", record{ID: mainThread, Run: "next", View: &view{Run: "first", Seq: 9, Last: last, Model: "old"}})
+	if s.view.Last == nil || s.view.Last.ID != "t1" || s.view.Run != "first" {
+		t.Errorf("the session starts from %+v", s.view)
+	}
+	s.view.startRun("next")
+	if v := s.view; v.Run != "next" || v.Seq != 0 || v.Model != "" || v.Thread != mainThread || v.Last == nil || v.Last.ID != "t1" {
+		t.Errorf("in the next run it is %+v", v)
 	}
 }
 

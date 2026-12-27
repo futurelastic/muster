@@ -111,10 +111,22 @@ every entry sits under the release that actually carries it.
   messaging tool, which needs no approval. **Nobody is asked for an approval yet (#904),
   so in permission mode `default`, which is also what a create without one gets, every
   command and every file change is refused.** Create with `auto` or `bypass` until then: the guard and the
-  sandbox still hold. A session whose server has ended is not started again yet (#929) and
-  can only be closed. **What to do:** close the open `codex` sessions before the update.
-  One left open takes messages, but it has no messaging tool, and a later build cannot
-  start it again.
+  sandbox still hold. **What to do:** close the open `codex` sessions before the update.
+  One left open takes messages, but it has no messaging tool, and once its server has ended
+  it cannot be started again.
+
+- **A `codex` session whose server ended comes back by itself** (muster #929, ADR 901), on
+  Linux and macOS, with its conversation and never without its guard: after a crash, a restart of the
+  service or a restart of the machine. The turn that was cut reads `interrupted` and is not
+  sent again. While it cannot be started the session reads `unknown` with the reason, and it
+  is tried again. A session created with `env` waits for a revive after a restart of the
+  service, as on `opencode`. A session whose sign-in is lost, or whose keeper was killed,
+  goes on in another free sign-in of the **same** account. After a lost sign-in it does so once, and
+  again only after a person has signed the account in once more; a killed keeper costs at most one
+  more per session until the machine starts again (Linux; on macOS as a rule none). `model` and `effort` can be switched and go
+  with the next turn. **What to do:** nothing. Sign the account in once more than you open
+  sessions, so that there is a free one to go to
+  ([install.md](install.md#codex-signing-accounts-in)).
 
 - **Nothing a session's own server started outlives the session** (muster #763,
   opencode): an engine's process group is stopped first, as before, and now every

@@ -284,7 +284,8 @@ func TestRestart_ASeatNotShownClearStaysKept(t *testing.T) {
 		addAccount(t, r, d, "one@example.test")
 		s := mustCreate(t, d, in(t.TempDir()))
 		seat := d.find(s.ID).rec.Seat
-		r.killKeeper(d, s)
+		must(t, d.Shutdown())
+		r.kill(d, s)
 		must(t, d.records.Save(d.find(s.ID).key, record{Version: recordVersion, Ending: true, Server: d.find(s.ID).rec.Server}))
 		must(t, d.seats.update(func(doc *registerDoc) error {
 			doc.seat(seat).Tree, doc.seat(seat).Boot, doc.seat(seat).Label = "", "", ""

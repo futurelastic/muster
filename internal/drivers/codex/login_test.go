@@ -178,7 +178,7 @@ func TestSignIn_EveryOtherEndLeavesNothing(t *testing.T) {
 
 func TestSignIn_OneThatCannotStartLeavesNothing(t *testing.T) {
 	hurry := quick()
-	hurry.start = 300 * time.Millisecond
+	hurry.start = 2 * time.Second // the sign-in after it has the same bound
 	for name, tc := range map[string]struct {
 		script script
 		limits limits

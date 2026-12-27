@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -64,14 +65,19 @@ type record struct {
 	// View is what the journal said up to the cursor, saved when no turn ran. Without it
 	// the journal is read from its beginning.
 	View *view `json:"view,omitempty"`
+	// Unproved is set before the server is started again and until its guard has proved
+	// itself. A server found running with it is stopped, and never spoken to.
+	Unproved bool `json:"unproved,omitempty"`
+	// LostMove is the session's newest move after a lost sign-in (moveseat.go).
+	LostMove *lostMove `json:"lostMove,omitempty"`
 
 	Start     *startRecord          `json:"start,omitempty"`
 	Messaging *messagingRecord      `json:"messaging,omitempty"`
 	Prompt    *fleet.PromptDelivery `json:"prompt,omitempty"`
 }
 
-// startRecord is what the session was started with, for a build that starts it again
-// (muster #929). A record without it is an older build's and says nothing of it, so every
+// startRecord is what the session was started with, and is started again with
+// (resume.go). A record without it is an older build's and says nothing of it, so every
 // field is written, also an empty one: absent and empty are different.
 type startRecord struct {
 	// Cwd, Read and Write are the folders the create named, resolved. What every start
@@ -87,6 +93,9 @@ type startRecord struct {
 	ContextDigest string `json:"contextDigest"`
 	Model         string `json:"model"`
 	Effort        string `json:"effort"`
+	// SwitchedAt is set while no turn has started since the model or the effort was
+	// switched: the turn that was the newest then (view.newest).
+	SwitchedAt string `json:"switchedAt,omitempty"`
 	// Rollout is the conversation's file, relative to the seat, "" until it is known.
 	Rollout string `json:"rollout"`
 }
@@ -95,7 +104,8 @@ type startRecord struct {
 type session struct {
 	key string // names its record and its folder, and is the seat's holder
 
-	// ending is held by the close that is under way.
+	// ending is held by the close that is under way, and by a try to start the session
+	// again. A close ends the try first (closes, cancel).
 	ending sync.Mutex
 	// writing holds one value while somebody writes to the thread (hold).
 	writing chan struct{}
@@ -118,12 +128,46 @@ type session struct {
 	followed map[string]bool
 	// openedBy is the call that carried the create's prompt.
 	openedBy string
+
+	// What starting the session again needs (resume.go).
+
+	// switching is held while a model or an effort is switched (switch.go).
+	switching sync.Mutex
+	// env is the caller's environment, in memory only: nil after a restart of the service.
+	env map[string]string
+	// wanted is set when the start of the service found the session in need of it.
+	wanted bool
+	// restored is set until a session of an earlier run of the service has a server.
+	restored bool
+	// down: the session has no server, and is started again or waits for that.
+	down bool
+	// proving: a server is there and the start gate has not passed. Nothing is written to
+	// it but by the gate.
+	proving bool
+	// lost: the seat was said to have lost its sign-in. askedFor is the turn after which
+	// the server was asked for it.
+	lost     bool
+	askedFor string
+	// closes is how many closes are under way or waiting, and cancel ends the try that is.
+	closes int
+	cancel context.CancelFunc
+	// hurry makes the next try come at once; tries counts them, and tried is how the
+	// newest one ended, nil for well. All three change while ending is held.
+	hurry bool
+	tries int
+	tried *setback
+	// upAt is when the server was last started again, and failed how often in a row that did
+	// not last.
+	upAt   time.Time
+	failed int
+	// searched is the seat whose leftovers were looked for.
+	searched string
 }
 
 func newSession(key string, rec record) *session {
 	s := &session{key: key, rec: rec, writing: make(chan struct{}, 1), kick: make(chan struct{}, 1),
 		changed: make(chan struct{}), followed: map[string]bool{}}
-	if rec.View != nil && rec.View.Run == rec.Run {
+	if rec.View != nil { // also one of an earlier keeper run: startRun says what of it goes on
 		s.view = *rec.View.atRest()
 	}
 	s.view.Thread = rec.ID
@@ -172,12 +216,12 @@ func (d *Driver) ref(s *session) fleet.SessionRef { return d.refTo(s.record()) }
 // current is the session's state. The caller has its lock.
 func (d *Driver) current(s *session) fleet.SessionState {
 	st := s.state
-	if s.live {
+	if s.live && !s.proving {
 		st = s.view.state()
 	} else if s.view.Last != nil {
 		st.LastTurn = s.view.Last.report()
 	}
-	if st.Since == nil && s.live && st.Status == fleet.StatusIdle {
+	if st.Since == nil && s.live && !s.proving && st.Status == fleet.StatusIdle {
 		at := s.rec.StartedAt
 		st.Since = &at
 	}
@@ -225,7 +269,7 @@ func (d *Driver) fold(s *session, l *link, f keeper.Frame, body []byte) {
 		s.live, open = true, slices.Clone(s.view.Asks)
 	}
 	if s.view.Exited && s.live {
-		s.live = false // the watcher says what it means
+		s.live, s.told = false, false // the watcher says what it means
 		s.state = fleet.UnknownState(fleet.ConfidenceObserved, "the session's Codex server has ended")
 	} else if s.live && s.told && !s.gone && d.current(s).MateriallyDiffers(before) {
 		d.announceNow(s)
@@ -456,6 +500,7 @@ func (d *Driver) create(ctx context.Context, spec fleet.SessionSpec, call string
 	}
 	s := newSession(newSeatID(), record{Version: recordVersion, Cwd: string(spec.Cwd), Name: name,
 		StartedAt: d.now().UTC().Truncate(time.Millisecond), Mode: fleet.PermissionModeState(a.mode), Start: a.startRecord(spec)})
+	s.env = maps.Clone(spec.Env)
 	if spec.Prompt != "" {
 		s.openedBy = call
 		s.rec.Prompt = fleet.PromptPending("", "the prompt is written as the session's first message")
@@ -478,7 +523,7 @@ func (d *Driver) create(ctx context.Context, spec fleet.SessionSpec, call string
 		d.logf("codex: a session's credential could not be made: %s", logtext.Text(bareCause(err), logMax))
 		err = d.fail(fleet.ErrorUnreachable, true, "create: the session's credential could not be made")
 	} else {
-		err = d.start(ctx, s, seat, a, credential)
+		err = d.start(ctx, s, seat, a, opening{token: credential.Path(), bind: credential.Bind})
 	}
 	if err != nil {
 		credential.Drop()
@@ -557,39 +602,79 @@ func (d *Driver) storeFailed(err error) error {
 	return d.fail(fleet.ErrorUnreachable, true, "create: the session's record could not be written")
 }
 
-// start rebuilds the seat, starts the server in the sandbox under a keeper and takes
-// it through the gate. The caller tears down after an error.
-func (d *Driver) start(ctx context.Context, s *session, seat seatRecord, a admission, credential *sessioncred.Pending) error {
-	seatDir, dir := d.seats.seatDir(seat.ID), d.sessionDir(s.key)
-	if err := d.records.Save(s.key, s.rec); err != nil {
-		return d.storeFailed(err)
+// opening is what a start of a new session and one of a session that is started again
+// differ in.
+type opening struct {
+	// token is the file of the session's own credential, "" for none, and bind gives the
+	// credential to the thread.
+	token string
+	bind  func(id string) error
+	// again is set for a session that has been. held is then the lock of its keeper's
+	// folder, which is given up at the last moment before the next keeper takes it.
+	again bool
+	held  *keeper.Held
+}
+
+// folders makes the session's folder, or what of it is made anew for every start, and
+// the seat: nothing in one is trusted but its sign-in, because a tool of a session wrote
+// there. It returns the guard's program in the session's copy.
+func (d *Driver) folders(ctx context.Context, s *session, seat string, a admission, o opening) (program string, err error) {
+	seatDir, dir := d.seats.seatDir(seat), d.sessionDir(s.key)
+	guardDir, keeperDir := filepath.Join(dir, guardName), filepath.Join(dir, keeperName)
+	if err := emptySeat(ctx, seatDir, d.seats.remove); err != nil {
+		return "", err
 	}
-	// Nothing in a seat is trusted but its sign-in: a tool of the last session wrote there.
-	err := emptySeat(seatDir)
-	if err == nil {
-		err = writeSettings(seatDir, a.grants.cwd)
+	if err := writeSettings(seatDir, a.grants.cwd); err != nil {
+		return "", err
 	}
-	if err == nil {
-		err = os.Mkdir(dir, 0o700)
+	if o.again {
+		if err := privfs.RemoveAll(guardDir); err != nil {
+			return "", err
+		}
+	} else if err := os.Mkdir(dir, 0o700); err != nil {
+		return "", err
 	}
-	var program string
-	if err == nil {
-		program, err = d.guard.CopyTo(filepath.Join(dir, guardName), 0o500)
+	if program, err = d.guard.CopyTo(guardDir, 0o500); err != nil {
+		return "", err
 	}
-	if err == nil {
-		err = os.Mkdir(filepath.Join(dir, keeperName), 0o700)
+	if o.again {
+		if err := privfs.MkdirAll(keeperDir); err != nil {
+			return "", err
+		}
+		return program, d.putRollout(ctx, s, seat)
 	}
-	if err == nil && s.rec.Start.ContextRef != "" {
+	if err := os.Mkdir(keeperDir, 0o700); err != nil {
+		return "", err
+	}
+	if s.rec.Start.ContextRef != "" {
 		err = privfs.WriteFile(filepath.Join(dir, contextName), []byte(a.developer))
 	}
+	return program, err
+}
+
+// start rebuilds the seat, starts the server in the sandbox under a keeper and takes
+// it through the gate. It is the only way a server of a session starts, the first time
+// and every other. The caller tears down after an error.
+func (d *Driver) start(ctx context.Context, s *session, seat seatRecord, a admission, o opening) error {
+	was := s.record()
+	seatDir, dir := d.seats.seatDir(seat.ID), d.sessionDir(s.key)
+	if err := d.change(s, false, func(r *record) { r.Seat, r.Unproved = seat.ID, o.again }); err != nil {
+		return d.storeFailed(err)
+	}
+	program, err := d.folders(ctx, s, seat.ID, a, o)
 	if err != nil {
 		return d.storeFailed(err)
 	}
-	label := ""
-	if d.labels {
+	if err := d.at("seat filled"); err != nil {
+		return err
+	}
+	// Always the same one on this seat: what a keeper started that comes late carries it too.
+	label := seat.Label
+	if d.labels && label == "" {
 		label = sandbox.NewLabel()
 	}
-	plan := a.grants.plan(a.mechanism, seatDir, filepath.Dir(program), credential.Path(), label)
+	// From what the session has now, and never from what the last server was given.
+	plan := a.grants.plan(a.mechanism, seatDir, filepath.Dir(program), o.token, label)
 	argv, err := plan.WrapInline([]string{filepath.Join(d.pkg, filepath.FromSlash(serverProgram)), "--listen", "stdio://"})
 	if err != nil {
 		return d.refuse(fleet.ErrorUnsupported, "the sandbox could not be prepared: %s", err.Error())
@@ -599,10 +684,10 @@ func (d *Driver) start(ctx context.Context, s *session, seat seatRecord, a admis
 		env[k] = v
 	}
 	exemptLoopback(env)
-	if path := credential.Path(); path != "" {
-		env[sessioncred.EnvName] = path
+	if o.token != "" {
+		env[sessioncred.EnvName] = o.token
 	}
-	tool := d.messagingFor(credential.Path())
+	tool := d.messagingFor(o.token)
 	doc := d.seats.view()
 	account := doc.account(seat.Account)
 	if account == nil { // cannot happen: the register is checked when it is read
@@ -615,9 +700,20 @@ func (d *Driver) start(ctx context.Context, s *session, seat seatRecord, a admis
 	if err := d.seats.markStarted(seat.ID, s.key, label); err != nil {
 		return d.storeFailed(err)
 	}
+	if o.held != nil {
+		if err := o.held.Release(); err != nil {
+			return d.storeFailed(err)
+		}
+	}
+	if err := d.at("folder given up"); err != nil {
+		return err
+	}
 	opt := d.keeperOptions(keeperDir)
 	opt.Argv, opt.Env, opt.WorkDir, opt.Mask = argv, envList(env), a.grants.cwd, append(masks(a.env, *account), tool.masks()...)
 	h, err := keeper.Start(opt)
+	if o.again && errors.Is(err, keeper.ErrHeld) {
+		return err // one that was started before came first
+	}
 	if err != nil {
 		d.logf("codex: a session's server could not be started: %s", logtext.Text(err.Error(), logMax))
 		return gateRefusal("the codex server could not be started in the sandbox")
@@ -627,32 +723,52 @@ func (d *Driver) start(ctx context.Context, s *session, seat seatRecord, a admis
 	}); err != nil {
 		return d.storeFailed(err)
 	}
+	if err := d.at("keeper started"); err != nil {
+		return err
+	}
+	if o.again {
+		// The keeper's folder is locked now: none that was started earlier gets to run.
+		d.seats.settleLeft(ctx, s.key)
+		if err := d.at("old seat settled"); err != nil {
+			return err
+		}
+	}
 	cl, err := attach(keeperDir, "", 0)
 	if err != nil {
 		return gateRefusal("the codex server's keeper did not answer")
 	}
 	box := newInbox()
-	thread, err := d.pass(ctx, d.connect(s, cl, box.put), box, gateRequest{account: seat.Account, cwd: a.grants.cwd, policy: policies[a.mode],
+	thread, err := d.pass(ctx, d.connect(s, cl, box.put), box, gateRequest{account: seat.Account, thread: was.ID, cwd: a.grants.cwd, policy: policies[a.mode],
 		developer: a.developer, program: program, home: filepath.Join(seatDir, homeName),
-		model: s.rec.Start.Model, effort: s.rec.Start.Effort, messaging: tool})
+		model: was.Start.Model, effort: was.Start.Effort, messaging: tool})
 	if err != nil {
 		return err
 	}
-	d.mu.Lock()
-	_, taken := d.sessions[thread.id]
-	d.mu.Unlock()
-	if taken {
-		return gateRefusal("the codex server gave the thread the id of another session")
+	if err := d.at("guard proved"); err != nil {
+		return err
 	}
-	if err := credential.Bind(thread.id); err != nil {
-		return d.storeFailed(err)
+	if !o.again {
+		d.mu.Lock()
+		_, taken := d.sessions[thread.id]
+		d.mu.Unlock()
+		if taken {
+			return gateRefusal("the codex server gave the thread the id of another session")
+		}
+		if err := o.bind(thread.id); err != nil {
+			return d.storeFailed(err)
+		}
 	}
 	if err := d.change(s, false, func(r *record) {
 		s.view.Thread, s.told = thread.id, true
-		r.ID, r.Cursor, r.View = thread.id, s.view.Seq, s.view.atRest()
-		start := *r.Start
-		start.Rollout = d.inSeat(seat.ID, thread.file)
-		r.Start = &start
+		r.ID, r.Unproved = thread.id, false
+		if r.Cursor = 0; s.view.quiet() { // else the one of the last run stays, and the journal is read whole
+			r.Cursor, r.View = s.view.Seq, s.view.atRest()
+		}
+		if file := d.inSeat(seat.ID, thread.file); file != "" || !o.again {
+			start := *r.Start
+			start.Rollout = file
+			r.Start = &start
+		}
 	}); err != nil {
 		return d.storeFailed(err)
 	}
@@ -677,33 +793,50 @@ func (d *Driver) inSeat(seat, file string) string {
 	return rel
 }
 
-// watchServer watches a session's server until it ends, the session is closed or the
-// service stops. A connection to the keeper that breaks is made again.
+// watchServer looks after a session until it is closed, cannot go on or the service
+// stops: it watches the server, and starts it again when it has ended.
 func (d *Driver) watchServer(s *session) {
 	defer d.wg.Done()
+	for {
+		how, goOn := d.watch(s)
+		if !goOn || !d.bringBack(s, how) {
+			return
+		}
+	}
+}
+
+// watch watches a session's server until it ends or has to be ended, and says how that
+// came about. It answers false when the session is closed or the service stops. A
+// connection to the keeper that breaks is made again.
+func (d *Driver) watch(s *session) (how string, ended bool) {
 	dir := filepath.Join(d.sessionDir(s.key), keeperName)
 	var said string
 	for {
 		s.mu.Lock()
-		l, gone := s.link, s.gone
+		l, gone, unproved := s.link, s.gone, s.rec.Unproved
 		s.mu.Unlock()
 		if gone {
-			return
+			return "", false
+		}
+		if unproved {
+			return "the service ended while its Codex server was started again", true
 		}
 		if l != nil {
-			if !d.lookAfter(s, l) {
+			switch d.lookAfter(s, l) {
+			case serviceStops:
 				l.close() // the keeper and its server go on without this service
-				return
+				return "", false
+			case seatIsLost:
+				return "its signed-in home has lost its sign-in", true
 			}
 			if e := l.ended(); e != nil {
-				d.serverEnded(s, "its Codex server ended ("+exitText(e)+")")
-				return
+				return "its Codex server ended (" + exitText(e) + ")", true
 			}
 			s.mu.Lock()
 			gone = s.gone
 			s.mu.Unlock()
 			if gone {
-				return // a close ended the link, and must be the only one to speak to the keeper
+				return "", false // a close ended the link, and must be the only one to speak to the keeper
 			}
 		}
 		state, exit, err := keeper.Inspect(dir)
@@ -712,11 +845,9 @@ func (d *Driver) watchServer(s *session) {
 		case err != nil:
 		case state != keeper.Alive:
 			if exit != nil {
-				d.serverEnded(s, "its Codex server ended ("+exitText(exit)+")")
-			} else {
-				d.serverEnded(s, "the process that kept its Codex server is gone, and the server with it")
+				return "its Codex server ended (" + exitText(exit) + ")", true
 			}
-			return
+			return "the process that kept its Codex server is gone, and the server with it", true
 		default:
 			s.mu.Lock()
 			run, seq := s.view.Run, s.view.Seq
@@ -737,52 +868,54 @@ func (d *Driver) watchServer(s *session) {
 			if err == nil {
 				_ = next.Close()
 			}
-			return
+			return "", false
 		}
 		if err == nil {
 			said = ""
 			d.connect(s, next, func(message) {})
+			// Its keeper runs, so no earlier one can start there. This can take long.
+			d.wg.Add(1)
+			go func() {
+				defer d.wg.Done()
+				d.seats.settleLeft(d.ctx, s.key)
+			}()
 			continue
 		}
 		s.setState(fleet.UnknownState(fleet.ConfidenceObserved, "the session's server cannot be reached; it is tried again"))
 		select {
 		case <-time.After(d.limits.relink):
 		case <-d.ctx.Done():
-			return
+			return "", false
 		}
 	}
 }
 
-func (d *Driver) serverEnded(s *session, how string) {
-	s.mu.Lock()
-	gone := s.gone
-	s.link = nil
-	s.mu.Unlock()
-	if gone {
-		return
-	}
-	at := d.now().UTC()
-	why := how + "; this build cannot start it again (muster #929), so close the session"
-	if s.record().Start == nil {
-		why = how + "; the session was made by an earlier build that did not record what it was started with, so it cannot be started again: close it"
-	}
-	s.setState(fleet.ObservedState(fleet.StatusDead, why, &at))
-	d.announceState(s)
-}
+// whyLeft is why lookAfter is done with a link.
+type whyLeft int
+
+const (
+	linkEnded whyLeft = iota
+	serviceStops
+	// seatIsLost: the seat has lost its sign-in, and the session can go to another one.
+	seatIsLost
+)
 
 // lookAfter looks after a session while its link lasts: what was left open is settled, what
-// was learned is saved. It answers false when the service stops.
-func (d *Driver) lookAfter(s *session, l *link) bool {
+// was learned is saved.
+func (d *Driver) lookAfter(s *session, l *link) whyLeft {
 	for {
 		var again <-chan time.Time
 		if wait := d.tend(s, l); wait > 0 {
 			again = time.After(wait)
 		}
+		if d.canLeave(s) {
+			return seatIsLost
+		}
 		select {
 		case <-l.done:
-			return true
+			return linkEnded
 		case <-d.ctx.Done():
-			return false
+			return serviceStops
 		case <-s.kick:
 		case <-again:
 		}
@@ -793,12 +926,18 @@ func (d *Driver) lookAfter(s *session, l *link) bool {
 func (d *Driver) tend(s *session, l *link) (again time.Duration) {
 	s.mu.Lock()
 	ready, blind := s.live && s.link == l && !s.gone, s.view.Blind
+	if ready { // a keeper stays for a while after its server, so an answer of it is not enough
+		s.restored = false
+	}
 	s.mu.Unlock()
 	if !ready {
 		return 0
 	}
 	if blind && !d.lookAgain(s, l) {
 		again = d.limits.retry
+	}
+	if !d.lookForSignIn(s, l) {
+		again = d.limits.answer
 	}
 	rewrite, later := d.judge(s)
 	if rewrite {
@@ -864,7 +1003,7 @@ func (d *Driver) saveAtRest(s *session, l *link) {
 	s.mu.Lock()
 	s.view.sent = slices.DeleteFunc(s.view.sent, func(m *sent) bool { return m.settled() && !s.followed[m.id] })
 	last, saved, start := s.view.Last, s.rec.View, s.rec.Start
-	due := s.view.quiet() && last != nil && (saved == nil || saved.Last == nil || saved.Last.ID != last.ID)
+	due := s.view.quiet() && last != nil && (saved == nil || saved.Run != s.view.Run || saved.Last == nil || saved.Last.ID != last.ID)
 	seat, thread := s.rec.Seat, s.rec.ID
 	s.mu.Unlock()
 	if !due {
@@ -918,6 +1057,7 @@ func (d *Driver) Close(_ context.Context, req fleet.Request, ref fleet.SessionRe
 	if s == nil {
 		return fleet.Ack{}, d.noSession(ref)
 	}
+	defer s.closing()()
 	s.ending.Lock()
 	defer s.ending.Unlock()
 	if d.find(ref.ID) != s {
@@ -947,13 +1087,14 @@ func (d *Driver) Close(_ context.Context, req fleet.Request, ref fleet.SessionRe
 	}
 	s.mu.Lock()
 	s.gone = true
-	l := s.link
+	l, lost := s.link, s.lost
 	s.link = nil
 	s.mu.Unlock()
+	s.wake() // whoever waits to start it again
 	if l != nil {
 		l.close()
 	}
-	note, err := d.tearDownBy(end, false)
+	note, err := d.tearDownBy(end, lost)
 	if err != nil {
 		s.setState(fleet.UnknownState(fleet.ConfidenceObserved, "a close did not finish, and the session's server may still run; close it again"))
 		d.announceState(s)
@@ -1013,17 +1154,10 @@ func (d *Driver) tearDownBy(end *ender, lost bool) (note string, err error) {
 	// Nothing of the session closes these again, unless its keeper died before it.
 	repairModes(d.stateDir, key)
 	if seat != "" {
-		clear, err := d.treeEnded(*doc.seat(seat), keeperDir)
-		if err != nil {
-			return fail(err)
-		}
 		// On disk before the folder goes, which is what said it: a pass that finds no
 		// folder must not have to guess.
-		tree := treeClear
-		if !clear {
-			tree = treeKept
-		}
-		if err := d.seats.mark(seat, key, tree); err != nil {
+		clear, err := d.judgeSeat(key, *doc.seat(seat), keeperDir)
+		if err != nil {
 			return fail(err)
 		}
 		if !clear {
@@ -1042,8 +1176,28 @@ func (d *Driver) tearDownBy(end *ender, lost bool) (note string, err error) {
 			note = "the session is closed; its signed-in home could not be emptied and is kept back"
 		}
 	}
+	d.seats.settleLeft(d.seats.ctx, key)
 	d.forgetRecord(key)
 	return note, nil
+}
+
+// judgeSeat writes in the register whether nothing that was started on the session's seat
+// still runs, and returns it. Its keeper has ended, and none can start.
+func (d *Driver) judgeSeat(key string, seat seatRecord, keeperDir string) (clear bool, err error) {
+	if clear, err = d.treeEnded(seat, keeperDir); err != nil {
+		return false, err
+	}
+	if err := d.seats.askLeft(key); err != nil {
+		return false, err
+	}
+	tree := treeClear
+	if !clear {
+		tree = treeKept
+		if err := d.seats.keepLeft(key); err != nil {
+			return false, err
+		}
+	}
+	return clear, d.seats.mark(seat.ID, key, tree)
 }
 
 // keptUntil is when a seat that is kept back, with this label, is looked at again.
@@ -1057,18 +1211,12 @@ func keptUntil(label string) string {
 // treeEnded reports whether nothing that was started on the seat still runs. Its keeper
 // has ended. false is "not shown", and in this boot that answer is final.
 //
-// Where the session has a label, what carries it is stopped, and the system is asked
-// whatever the seat's mark says: a seat that was kept back is asked again at each start.
+// Where the seat has a label, what carries it is stopped, and the system is asked whatever
+// the seat's mark says: one that was kept back is asked about again each time.
 func (d *Driver) treeEnded(seat seatRecord, keeperDir string) (bool, error) {
-	clear, err := seat.clear()
-	if err != nil || clear {
+	clear, err := d.seats.shownClear(seat)
+	if err != nil || clear || d.labels {
 		return clear, err
-	}
-	if d.labels {
-		if seat.Label == "" {
-			return false, nil
-		}
-		return d.endLabelled(seat.Label)
 	}
 	if seat.Tree == treeKept {
 		return false, nil
@@ -1130,12 +1278,29 @@ func (d *Driver) takeOver() error {
 			rec.Prompt = fleet.PromptDelivered(fleet.OutcomeUnknown, "the service was restarted before it was known what became of the prompt")
 		}
 		s := newSession(key, rec)
+		s.restored = true
 		s.setState(fleet.UnknownState(fleet.ConfidenceObserved, "the service has started and has not reached the session's server yet"))
+		if rec.Start != nil && len(rec.Start.EnvNames) > 0 {
+			// A keeper stays for a while after its server, to tell how that ended.
+			state, exit, err := keeper.Inspect(filepath.Join(d.sessionDir(key), keeperName))
+			if s.wanted = rec.Unproved || (err == nil && (state != keeper.Alive || exit != nil)); s.wanted {
+				d.left++
+			}
+		}
 		d.sessions[rec.ID] = s
 		d.wg.Add(1)
 		go d.watchServer(s)
 	}
 	doc := d.seats.view()
+	settle, err := d.seats.settleAtStart(known)
+	if err != nil {
+		return err
+	}
+	d.wg.Add(1)
+	go func() { // it empties seats, which can take long
+		defer d.wg.Done()
+		settle(d.ctx)
+	}()
 	for _, seat := range doc.Seats {
 		// isSeatID: a holder this driver did not name is not its to end.
 		if isSeatID(seat.Holder) && !known[seat.Holder] {

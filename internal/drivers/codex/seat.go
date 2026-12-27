@@ -1,6 +1,7 @@
 package codex
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
@@ -104,19 +105,20 @@ func tomlString(s string) string {
 
 // emptySeat removes everything in the seat except its sign-in file, and makes its
 // folders again. Nothing in a seat is trusted: a session's tools can write there,
-// so no link is followed. The caller has made sure that no process uses the seat.
-func emptySeat(dir string) error {
-	if err := emptyFolder(dir, func(e string) error {
+// so no link is followed. The caller has made sure that no process uses the seat. It
+// stops between two things when ctx ends: a session can fill a seat with a great many.
+func emptySeat(ctx context.Context, dir string, remove func(string) error) error {
+	if err := emptyFolder(ctx, dir, func(e string) error {
 		path := filepath.Join(dir, e)
 		if e != codexName || !isFolder(path) {
-			return privfs.RemoveAll(path)
+			return removeTree(ctx, path, remove)
 		}
-		return emptyFolder(path, func(e string) error {
+		return emptyFolder(ctx, path, func(e string) error {
 			path := filepath.Join(path, e)
 			if fi, err := os.Lstat(path); e == signInName && err == nil && fi.Mode().IsRegular() {
 				return nil
 			}
-			return privfs.RemoveAll(path)
+			return removeTree(ctx, path, remove)
 		})
 	}); err != nil {
 		return err
@@ -124,9 +126,26 @@ func emptySeat(dir string) error {
 	return seatFolders(dir)
 }
 
+// treeMaxPath is where removeTree no longer goes down by path. What is deeper goes in one
+// step, which the system does without a path.
+const treeMaxPath = 900
+
+// removeTree removes path and all below it, and follows no link. remove removes one thing.
+func removeTree(ctx context.Context, path string, remove func(string) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if isFolder(path) && len(path) < treeMaxPath {
+		if err := emptyFolder(ctx, path, func(e string) error { return removeTree(ctx, filepath.Join(path, e), remove) }); err != nil {
+			return err
+		}
+	}
+	return remove(path)
+}
+
 // emptyFolder calls remove for each entry of a real folder, and goes on past one
-// that fails.
-func emptyFolder(dir string, remove func(name string) error) error {
+// that fails, until ctx ends.
+func emptyFolder(ctx context.Context, dir string, remove func(name string) error) error {
 	if !isFolder(dir) {
 		return fmt.Errorf("codex: a seat's folder is missing or is not a folder")
 	}
@@ -140,7 +159,12 @@ func emptyFolder(dir string, remove func(name string) error) error {
 	}
 	var errs []error
 	for _, e := range entries {
-		errs = append(errs, remove(e.Name()))
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := remove(e.Name()); err != nil {
+			errs = append(errs, err)
+		}
 	}
 	return errors.Join(errs...)
 }

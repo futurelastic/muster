@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -67,6 +68,10 @@ type script struct {
 	SignedInAs string
 	// NoModels refuses the list of models.
 	NoModels bool
+	// ResumesAs is the id it gives a thread that is resumed, "" for the thread's own.
+	ResumesAs string
+	// ReviewerSays and ProviderSays replace what it reports for the thread.
+	ReviewerSays, ProviderSays string
 }
 
 // What the person does on the provider's page, written to a file named act.
@@ -258,7 +263,7 @@ func standIn() {
 			continue
 		}
 		switch m.Method {
-		case "thread/start", "turn/start", "turn/steer", "turn/interrupt", "thread/read", "thread/turns/list",
+		case "thread/start", "thread/resume", "turn/start", "turn/steer", "turn/interrupt", "thread/read", "thread/turns/list",
 			"thread/backgroundTerminals/list", "thread/backgroundTerminals/terminate", "thread/backgroundTerminals/clean":
 			threads.take(m.Method, m.ID, m.Params)
 		case "":
@@ -294,7 +299,7 @@ func standIn() {
 			a := account
 			mu.Unlock()
 			switch raw, _ := os.ReadFile(accountFile); string(raw) { // in a session's folder
-			case "none":
+			case "none", "none in " + home:
 				a = "null"
 			case "fails":
 				out(`{"error":{"code":-32603,"message":"could not read https://auth.example.test/me"},"id":%s}`, m.ID)
@@ -307,6 +312,7 @@ func standIn() {
 			out(`{"id":%s,"result":{}}`, m.ID)
 		}
 	}
+	threads.keep("last", "written when its input closed")
 	for sc.Stubborn {
 		time.Sleep(time.Hour)
 	}
@@ -347,8 +353,12 @@ type rig struct {
 	// service are the service's own files, where a test names them.
 	service []string
 
-	mu   sync.Mutex
-	logs []string
+	// cannotTell: it is not shown of any label that nothing carries it (endLabelled).
+	cannotTell atomic.Bool
+
+	mu         sync.Mutex
+	logs       []string
+	askedAbout []string // the labels
 }
 
 func newRig(t *testing.T) *rig {
@@ -423,7 +433,8 @@ func quick() limits {
 	return limits{lifetime: time.Minute, grace: time.Second, start: 20 * time.Second, name: 5 * time.Second,
 		retry: 5 * time.Millisecond, logout: 5 * time.Second, stop: 5 * time.Second,
 		gate: 20 * time.Second, relink: 20 * time.Millisecond,
-		models: 5 * time.Second, answer: 2 * time.Second, confirm: time.Second, commands: 3 * time.Second}
+		models: 5 * time.Second, answer: 2 * time.Second, confirm: time.Second, commands: 3 * time.Second,
+		again: []time.Duration{20 * time.Millisecond, 100 * time.Millisecond, 300 * time.Millisecond}, steady: 200 * time.Millisecond}
 }
 
 func (r *rig) config(l limits) Config {

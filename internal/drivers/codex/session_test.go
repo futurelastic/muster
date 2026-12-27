@@ -57,9 +57,32 @@ func sessionRig(t *testing.T) (*rig, Config) {
 	r := newRig(t)
 	cfg := r.config(quick())
 	cfg.Guard = r.guard(theGuard)
+	cfg.endLabelled = r.endLabelled
 	// Whatever the test did, nothing of it may be running at the end.
 	t.Cleanup(func() { r.nothingRuns("the test") })
 	return r, cfg
+}
+
+// endLabelled is the system's own answer about a label, or, once cannotTell is set, that it
+// is not shown that nothing carries it. A Linux test that says it is on macOS has no
+// labelled processes, and gets "nothing".
+func (r *rig) endLabelled(label string) (bool, error) {
+	r.mu.Lock()
+	r.askedAbout = append(r.askedAbout, label)
+	r.mu.Unlock()
+	switch {
+	case r.cannotTell.Load():
+		return false, nil
+	case runtime.GOOS == "darwin":
+		return sandbox.EndLabelled(label)
+	}
+	return true, nil
+}
+
+func (r *rig) asked() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.askedAbout)
 }
 
 // mechanism is this system's sandbox.
@@ -500,6 +523,8 @@ func TestCreate_RefusedAndNothingIsLeft(t *testing.T) {
 		"the server does not greet":      {set: hurry, script: quiet("initialize"), kind: unsupported, say: "in time", started: true},
 		"the server ends":                {script: script{ExitAt: "thread/start"}, kind: unsupported, say: "stopped", started: true},
 		"another sandbox than asked for": {script: script{SandboxSays: "workspaceWrite"}, kind: unsupported, say: "other approval or sandbox", started: true},
+		"another decides approvals":      {script: script{ReviewerSays: "auto_review"}, kind: unsupported, say: "other approval or sandbox", started: true},
+		"another provider is asked":      {script: script{ProviderSays: "another"}, kind: unsupported, say: "another provider", started: true},
 		"the account cannot be read":     {set: hurry, script: script{AccountFails: 1 << 20}, kind: fleet.ErrorUnreachable, say: "which account", started: true},
 		"the sign-in was swapped": {script: script{SignedInAs: "thief@example.test"}, kind: fleet.ErrorConflict,
 			reason: fleet.ReasonSignInRequired, say: "another account", started: true, lost: true},
@@ -864,6 +889,8 @@ func TestRestart_TheSessionGoesOn(t *testing.T) {
 		if damaged { // a cursor of another keeper run
 			rec := d.find(s.ID).rec
 			rec.Run, rec.Cursor = "another", 1<<40
+			rec.View = rec.View.atRest()
+			rec.View.Run, rec.View.Seq = "another", 1<<40
 			must(t, d.records.Save(key, rec))
 		}
 		d = open(t, cfg)
@@ -893,14 +920,22 @@ func keeperOf(t *testing.T, dir string) string {
 	return strconv.Itoa(run.Keeper.Pid)
 }
 
+// killKeeper kills the keeper of a session on the only signed-in home of its account, where
+// that costs the seat, and waits until the service has found that it cannot go on.
 func (r *rig) killKeeper(d *Driver, s fleet.Session) {
 	r.t.Helper()
-	raw, err := os.ReadFile(filepath.Join(d.sessionDir(d.find(s.ID).key), keeperName, "run.json"))
+	r.kill(d, s)
+	eventually(r.t, "the session waits for another boot or another seat", func() bool {
+		st, err := d.State(r.t.Context(), fleet.Request{}, s.SessionRef)
+		return err == nil && st.Status == fleet.StatusUnknown && (strings.Contains(st.Evidence, noSeatKept) || strings.Contains(st.Evidence, noSeatYet))
+	})
+}
+
+func (r *rig) kill(d *Driver, s fleet.Session) {
+	r.t.Helper()
+	pid, err := strconv.Atoi(keeperOf(r.t, filepath.Join(d.sessionDir(d.find(s.ID).key), keeperName)))
 	must(r.t, err)
-	var run keeper.Run
-	must(r.t, json.Unmarshal(raw, &run))
-	must(r.t, syscall.Kill(run.Keeper.Pid, syscall.SIGKILL))
-	eventually(r.t, "the session is dead", func() bool { return statusOf(r.t, d, s) == fleet.StatusDead })
+	must(r.t, syscall.Kill(pid, syscall.SIGKILL))
 }
 
 // closeKept closes a session whose seat has to stay back.
@@ -917,10 +952,9 @@ func closeKept(t *testing.T, d *Driver, s fleet.Session) {
 	}
 }
 
-// The rule on closing a session whose keeper died: nothing but the next keeper settles
-// the server it left (ADR 890 § 5), and nothing shows what else it left. So nobody gets
-// the seat until the machine has started again. On macOS the system shows it, and the
-// seat is free.
+// The rule on closing a session whose keeper died: its server is stopped by the service
+// (ADR 890 § 5), and nothing shows what else it left. So nobody gets the seat until the
+// machine has started again. On macOS the system shows it, and the seat is free.
 func TestClose_WhenTheKeeperDied(t *testing.T) {
 	r, cfg := sessionRig(t)
 	d := open(t, cfg)
@@ -931,30 +965,37 @@ func TestClose_WhenTheKeeperDied(t *testing.T) {
 	held := d.find(s.ID)
 	left := r.scatter(d, s, cwd)
 	server := proc{held.rec.Server.Pid, held.rec.Server.Started}
-	r.killKeeper(d, s)
-	if !server.runs() {
-		t.Fatal("the server ended by itself, so the case is not made")
-	}
 	if runtime.GOOS == "darwin" {
+		// The system shows it, so the session goes on in the same seat, and what was left
+		// has ended before.
 		for i, p := range left {
 			if !p.runs() {
 				t.Fatalf("process %d ended by itself, so the case is not made", i)
 			}
 		}
-		mustClose(t, d, s)
+		r.kill(d, s)
+		eventually(t, "the session is started again", func() bool {
+			return statusOf(t, d, s) == fleet.StatusIdle && held.record().Server.Pid != server.pid
+		})
 		for i, p := range append(left, server) {
 			if p.runs() {
-				t.Errorf("process %d still runs after the close", i)
+				t.Errorf("process %d still runs beside the next server", i)
 			}
 		}
+		if got := held.record().Seat; got != seatOf(d, got).ID || len(d.seats.view().Seats) != 1 {
+			t.Errorf("it is on seat %s", got)
+		}
+		mustClose(t, d, s)
 		r.nothingLeft(d, "the close")
 		mustClose(t, d, mustCreate(t, d, in(t.TempDir())))
 		return
 	}
-	closeKept(t, d, s)
+	r.killKeeper(d, s)
 	if server.runs() {
-		t.Error("the server still runs after the close")
+		t.Error("the server still runs after its keeper died")
 	}
+	closeKept(t, d, s)
+	looked := strings.Count(r.logged(), "is not used again until this machine")
 	if !left[0].runs() {
 		t.Fatal("what was left ended by itself, so the case is not made")
 	}
@@ -970,10 +1011,12 @@ func TestClose_WhenTheKeeperDied(t *testing.T) {
 		}
 	}
 	kept("after the close")
-	for n := 2; n <= 3; n++ {
+	for n := 1; n <= 2; n++ {
 		must(t, d.Shutdown())
 		d = open(t, cfg)
-		eventually(t, "the start looked at the seat", func() bool { return strings.Count(r.logged(), "is not used again until this machine") == n })
+		eventually(t, "the start looked at the seat", func() bool {
+			return strings.Count(r.logged(), "is not used again until this machine") == looked+n
+		})
 		kept("after a restart")
 	}
 	if rep, err := InspectSeats(r.state); err != nil || !slices.Equal(rep.KeptBack, []string{held.rec.Seat}) || len(rep.NotSettled) != 0 {
@@ -1000,9 +1043,9 @@ func TestClose_WhenItCannotBeToldThatTheServerStopped(t *testing.T) {
 	must(t, err)
 	var run keeper.Run
 	must(t, json.Unmarshal(raw, &run))
+	must(t, os.WriteFile(file, []byte("{"), 0o600)) // nothing says any more which process it is
 	must(t, syscall.Kill(run.Keeper.Pid, syscall.SIGKILL))
-	eventually(t, "the session is dead", func() bool { return statusOf(t, d, s) == fleet.StatusDead })
-	must(t, os.WriteFile(file, []byte("{"), 0o600)) // nothing says any more which process it was
+	eventually(t, "the session is out of reach", func() bool { return statusOf(t, d, s) == fleet.StatusUnknown })
 
 	_, err = d.Close(t.Context(), fleet.Request{}, s.SessionRef)
 	if kind, _, retry := kindOf(err); kind != fleet.ErrorUnreachable || !retry {
@@ -1031,23 +1074,6 @@ func TestClose_WhenItCannotBeToldThatTheServerStopped(t *testing.T) {
 	if got := seatOf(d, held.rec.Seat); got.State != seatNotSettled || got.Tree != treeKept {
 		t.Errorf("after the second close the seat is %+v", got)
 	}
-}
-
-func TestServerEnds_TheSessionIsDeadAndClosable(t *testing.T) {
-	r, cfg := sessionRig(t)
-	d := open(t, cfg)
-	addAccount(t, r, d, "one@example.test")
-	s := mustCreate(t, d, in(t.TempDir()))
-	must(t, syscall.Kill(d.find(s.ID).rec.Server.Pid, syscall.SIGKILL))
-	eventually(t, "the session is dead", func() bool { return statusOf(t, d, s) == fleet.StatusDead })
-	if s := seatOf(d, d.seats.view().Seats[0].ID); s.State != seatHeld {
-		t.Errorf("the seat of an open session is %s", s.State)
-	}
-	must(t, d.Shutdown())
-	d = open(t, cfg)
-	eventually(t, "it is dead after a restart too", func() bool { return statusOf(t, d, s) == fleet.StatusDead })
-	mustClose(t, d, s)
-	r.nothingLeft(d, "the close")
 }
 
 // Whatever moment the service is killed at, the next start finishes it.

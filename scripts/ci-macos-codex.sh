@@ -24,7 +24,7 @@ passed() {
 	pattern="$2"
 	shift 2
 	code=0
-	go test "$package" -run "$pattern" -count=1 -v -timeout 10m >"$work/log" 2>&1 || code=$?
+	go test "$package" -run "$pattern" -count=1 -v -timeout 15m >"$work/log" 2>&1 || code=$?
 	grep -v '^=== \| audit: ' "$work/log" || true
 	[ "$code" = 0 ] || exit "$code"
 	if grep -F -- '--- SKIP' "$work/log"; then
@@ -53,10 +53,11 @@ label)
 		TestEndLabelled_AProcessWhoseMainThreadEnded \
 		TestEndLabelled_TouchesNoOther \
 		TestLabel_CannotBeLeft \
+		TestLabel_AnUnrelatedProcessThatEnds \
 		TestProfile_WithoutASessionIsUnchanged
 	;;
 driver)
-	passed ./internal/drivers/codex '^Test(SignIn_|Session_[^O]|Create_|Close_|Restart_|ServerEnds_|Routes_|Send_|Interrupt_|View_|Take_|GiveBack_|Start_|SystemProblem)' \
+	passed ./internal/drivers/codex '^Test(SignIn_|Session_[^O]|Create_|Close_|Restart_|Resume_|Seat_|Revive_|Rollout_|Switch_|Routes_|Send_|Interrupt_|View_|Take_|GiveBack_|Start_|SystemProblem)' \
 		TestSignIn_SeatIsEmptyClosedAndServerIsGone \
 		TestSignIn_ServerGetsABuiltEnvironment \
 		TestSignIn_EveryOtherEndLeavesNothing \
@@ -77,6 +78,44 @@ driver)
 		TestSession_TheTokenIsInNoFile \
 		TestRestart_AKeeperThatStartsLate \
 		TestRestart_ASeatNotShownClearStaysKept \
+		TestResume_AfterTheServerIsKilled \
+		TestResume_AGateThatFailsWritesNoPrompt \
+		TestResume_NothingIsSentBeforeTheGateHasPassed \
+		TestResume_AServerWhoseGuardWasNotProvedIsNotUsed \
+		TestResume_AToolRewroteTheHome \
+		TestResume_AGrantThatLeadsElsewhere \
+		TestResume_WhatIsGoneForGood \
+		TestResume_AnotherConversation \
+		TestResume_TheConversationChoosesNoSetting \
+		TestResume_TheKeeperWasKilled \
+		TestResume_OneMoreSeatInABoot \
+		TestResume_AKeeperThatStartsLate \
+		TestResume_ACrashDoesNotLoop \
+		TestResume_ARecordThatDoesNotSay \
+		TestResume_ALongCopyStopsWithItsSession \
+		TestResume_TheLabelIsAskedAboutBeforeEachStart \
+		TestResume_ASeatThatIsShownClearLater \
+		TestClose_DuringAResume \
+		TestClose_StopsTheEmptyingOfAResume \
+		TestClose_ALongEmptyingEndsWithTheService \
+		TestClose_SettlesASeatThatWasLeft \
+		TestRestart_ASeatThatWasLeftIsEmptiedInTheBackground \
+		TestRevive_NeedsTheSameNames \
+		TestSeat_ALostSignInMovesToTheSameAccount \
+		TestSeat_OneMoveAfterALostSignIn \
+		TestSeat_AGateThatFindsNoAccountWaits \
+		TestSeat_ASignInEndsTheWait \
+		TestSeat_TheLimitsOfAMove \
+		TestSeat_AnUnansweredQuestionMovesNothing \
+		TestSeat_TheRolloutIsALink \
+		TestSeat_NothingRunsWhenTheFileIsTaken \
+		TestSeat_TheOldSeatIsNotGranted \
+		TestSeat_TheOldSeatGoesWhenItIsClear \
+		TestSeat_TheOldSeatIsKeptWithTheNewOne \
+		TestRollout_Take \
+		TestRollout_ACopyForItsOwnSeatComesFirst \
+		TestRollout_CutShort \
+		TestSwitch_GoesWithTheNextTurn \
 		TestSystemProblem
 	passed ./cmd/muster '^TestCheckCodex' TestCheckCodexRuntime TestCheckCodexGuardAndSandbox TestCheckCodexSeats
 	;;

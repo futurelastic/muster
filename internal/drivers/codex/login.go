@@ -97,14 +97,14 @@ func (d *Driver) startAttempt(a *attempt) (*server, fleet.CredentialLogin, error
 	}
 	if err != nil {
 		d.logf("codex: a new signed-in home could not be made: %s", logtext.Text(bareCause(err), logMax))
-		d.seats.removeSeat(a.seat)
+		d.seats.removeSeat(context.WithoutCancel(d.ctx), a.seat)
 		return nil, none, d.fail(fleet.ErrorUnreachable, false, "a home for the new sign-in could not be made")
 	}
 	ctx, cancel := context.WithTimeout(d.ctx, d.limits.start)
 	defer cancel()
 	srv, err := startServer(ctx, d.pkg, dir, d.limits.stop)
 	if err != nil {
-		d.seats.removeSeat(a.seat)
+		d.seats.removeSeat(context.WithoutCancel(d.ctx), a.seat)
 		return nil, none, d.startRefusal(err)
 	}
 	var code struct {
@@ -198,7 +198,10 @@ func (d *Driver) outcome(a *attempt, srv *server, expires time.Time) (fleet.Cred
 	srv.stop(d.limits.stop)
 	dir := d.seats.seatDir(a.seat)
 	reason = "the sign-in was completed and its home could not be prepared, so no account was added"
-	err := emptySeat(dir)
+	// The end of the service does not stop this: no session has filled the seat, and the
+	// person's sign-in would be lost.
+	ctx := context.WithoutCancel(d.ctx)
+	err := emptySeat(ctx, dir, d.seats.remove)
 	if err == nil && lookAtSignIn(dir) != signInThere {
 		err = errors.New("the server left no sign-in file that is this user's alone")
 		reason = "the sign-in was completed and was not stored in its home, so no account was added"
@@ -209,7 +212,7 @@ func (d *Driver) outcome(a *attempt, srv *server, expires time.Time) (fleet.Cred
 	}
 	if err != nil {
 		d.logf("codex: a completed sign-in was dropped: %s", logtext.Text(bareCause(err), logMax))
-		d.seats.removeSeat(a.seat)
+		d.seats.removeSeat(context.WithoutCancel(d.ctx), a.seat)
 		return fleet.CredentialLogin{State: fleet.LoginFailed, Reason: reason}, ""
 	}
 	return fleet.CredentialLogin{State: fleet.LoginApproved, AccountID: account, Account: credentialAccount(who.Email, who.Plan)}, account
@@ -274,7 +277,7 @@ func (d *Driver) discard(a *attempt, srv *server) {
 	// This also cancels a code nobody has entered yet.
 	_ = srv.call(ctx, "account/logout", nil, nil)
 	srv.stop(d.limits.stop)
-	d.seats.removeSeat(a.seat)
+	d.seats.removeSeat(context.WithoutCancel(d.ctx), a.seat)
 }
 
 // AccountLoginStatus implements driver.AccountAdder.

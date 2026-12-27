@@ -15,6 +15,7 @@ import (
 // The kinds of a keeper's frames this driver acts on. They are part of the keeper's
 // frozen protocol (ADR 890 § 3).
 const (
+	frameStart  = "start"
 	frameIn     = "in"
 	frameOut    = "out"
 	frameDrop   = "drop"
@@ -34,6 +35,9 @@ type link struct {
 	tag string
 
 	sending sync.Mutex
+	// live is closed once all the journal held has been read. An answer that comes before
+	// it is taken for an old one, so nothing is asked until then.
+	live chan struct{}
 
 	mu   sync.Mutex
 	exit *keeper.Exit
@@ -63,7 +67,7 @@ func attach(dir, run string, seq uint64) (*keeper.Client, error) {
 func newLink(cl *keeper.Client, fold func(*link, keeper.Frame, []byte), notice func(message)) *link {
 	var tag [8]byte
 	_, _ = rand.Read(tag[:]) // never fails (crypto/rand)
-	l := &link{cl: cl, tag: hex.EncodeToString(tag[:])}
+	l := &link{cl: cl, tag: hex.EncodeToString(tag[:]), live: make(chan struct{})}
 	l.conn = newConn(l.send, notice)
 	go l.read(fold)
 	return l
@@ -102,6 +106,9 @@ func (l *link) read(fold func(*link, keeper.Frame, []byte)) {
 		fold(l, f, body)
 		switch f.K {
 		case frameLive:
+			if !live {
+				close(l.live)
+			}
 			live = true
 		case frameOut:
 			if live {
