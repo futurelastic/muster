@@ -667,6 +667,9 @@ func main() {
 		// #679: the roots that pass seeds, carried out of the tmux case so the
 		// interval loop can follow it after the listeners bind.
 		trustSeedRoots []string
+		// muster #640: the listeners, once they are made. The tmux driver is
+		// built before them and asks where the messaging tool is at each start.
+		boundListeners atomic.Pointer[listenerSet]
 	)
 	runtimeName := getenv("FLEET_RUNTIME", defaultRuntime())
 	// Refused before anything is built, so a build that cannot run a driver never
@@ -696,6 +699,13 @@ func main() {
 		opts := []tmux.Option{tmux.WithState(store), tmux.WithSessionSlice(sessionSlice)}
 		// #637: the credential a session acts as itself with, minted at create.
 		opts = append(opts, tmux.WithSessionCredentials(sessionCreds))
+		// muster #640: and the messaging tool that credential authenticates.
+		opts = append(opts, tmux.WithMessagingTool(func() string {
+			if set := boundListeners.Load(); set != nil {
+				return loopbackURL(set.status(), service.MCPPath)
+			}
+			return ""
+		}))
 		// #272/#275: the remote-control (or human-relay) grant for /rc and
 		// /remote-control typed through `input`; see remoteControlInputGateOptions.
 		opts = append(opts, remoteControlInputGateOptions(cfgFile)...)
@@ -985,6 +995,7 @@ func main() {
 		}
 		announceListening(ln.Addr().String())
 	})
+	boundListeners.Store(listeners)
 	// The messaging tool's address, empty when a session is not given it.
 	messagingURL := ""
 	codexCfg, codexOn := codexDriverConfig(cfgFile, os.Getenv)

@@ -245,6 +245,9 @@ func (m *mcpServer) serve(w http.ResponseWriter, r *http.Request) {
 			ProtocolVersion string `json:"protocolVersion"`
 		}
 		_ = json.Unmarshal(msg.Params, &params)
+		// muster #640: the handshake is the one proof that a session's runtime
+		// reached the tool, and its state says so from then on.
+		m.svc.sessionCredentialStore().ToolConnected(bearerOf(r))
 		version := mcpVersionDefault
 		if mcpSupported(params.ProtocolVersion) {
 			version = params.ProtocolVersion
