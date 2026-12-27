@@ -338,7 +338,7 @@ func (rr *relaunchRunner) admit(id string, hint fleet.RuntimeId) (release func()
 }
 
 // mark takes the session for a run, unless a changing call is already in
-// progress on it.
+// progress on it. A run goes through Service.markRelaunch.
 func (rr *relaunchRunner) mark(rt fleet.RuntimeId, id string) bool {
 	rr.mu.Lock()
 	defer rr.mu.Unlock()
@@ -347,6 +347,16 @@ func (rr *relaunchRunner) mark(rt fleet.RuntimeId, id string) bool {
 	}
 	rr.marks[labelKey{rt, id}] = true
 	return true
+}
+
+// markRelaunch marks a session for a paced relaunch, under waitMu. A pass over
+// the waiting messages holds that lock from its look at the mark to its staging,
+// so the mark lands before the pass or after it, never between (muster #922).
+// waitMu is taken before rr.mu, as in the pass.
+func (s *Service) markRelaunch(rt fleet.RuntimeId, id string) bool {
+	s.waitMu.Lock()
+	defer s.waitMu.Unlock()
+	return s.relaunch.mark(rt, id)
 }
 
 func (rr *relaunchRunner) unmark(rt fleet.RuntimeId, id string) {
@@ -901,7 +911,7 @@ func (s *Service) armRow(ctx context.Context, run *relaunchRun, d driver.Driver,
 		s.skipRow(run, i, reason, errText)
 		return false
 	}
-	if !rr.mark(run.Runtime, row.ID) {
+	if !s.markRelaunch(run.Runtime, row.ID) {
 		s.busy(run, i, fleet.RelaunchInputPending, "a call that changes the session is in progress")
 		return false
 	}
