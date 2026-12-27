@@ -7,8 +7,10 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -35,6 +37,12 @@ import (
 // (the state directory, never beside the runtime's file, which the runtime
 // rewrites).
 //
+// A conversation's delegated sub-tasks are each read from a file of their own,
+// and each of those has the same index (muster #898), keyed by the session and
+// the sub-task's id. A page draws from all of them at once, so where each one is
+// read from is decided together (pageStarts): only an entry at or after the
+// time of the page's oldest can be on it.
+//
 // The index is a HINT and never an authority. It chooses only the offset a scan
 // begins at; the scan itself (scanRecordSource) and the filters that follow it
 // (selectTail, filterBefore, dropAhead) still decide what a page holds. An index
@@ -59,8 +67,10 @@ const (
 
 	// recIndexVersion lets a later on-disk shape be told from this one. v2 added
 	// HeadLen, so a head fingerprint records how many bytes it covers (muster
-	// #690). v3 added IDs, each row uuid's first line offset (muster #851).
-	recIndexVersion = 3
+	// #690). v3 added IDs, each row uuid's first line offset (muster #851). v4
+	// added Dup, which marks the entries of a repeated row, and made Pair the
+	// place of the result, Res (muster #898).
+	recIndexVersion = 4
 
 	// recIndexHeadBytes is how much of the head of the file is fingerprinted.
 	// Enough to tell a replaced file from an appended one without reading it
@@ -88,10 +98,15 @@ type recIndexEntry struct {
 	Kind int `json:"kind"`
 	// At is keyAt of the entry's sort time: the place the merge order puts it.
 	At int64 `json:"at"`
-	// Pair is true for a tool call whose result was recorded later, so the pair
-	// takes one page slot at the result's place and the call's own place takes
-	// none.
-	Pair bool `json:"pair,omitempty"`
+	// Res is, for a tool call whose result was recorded later, the index of that
+	// result's entry, and zero otherwise (an entry never precedes its own call).
+	// The pair takes one page slot at the result's place and the call's own
+	// place takes none.
+	Res int `json:"res,omitempty"`
+	// Dup is true for an entry of a row whose uuid an earlier line carries: the
+	// reader merges it into that copy or drops it, so it has no place of its own
+	// (muster #851, #898).
+	Dup bool `json:"dup,omitempty"`
 }
 
 // recOpenCall is a tool call still without a result as of the indexed size.
@@ -106,9 +121,12 @@ type recOpenCall struct {
 type recIndex struct {
 	Version int    `json:"v"`
 	Session string `json:"session"`
-	Path    string `json:"path"`
-	Size    int64  `json:"size"`
-	Head    string `json:"head,omitempty"`
+	// Sub is the sub-task id of a sub-task file's index, empty for the
+	// conversation file's (muster #898).
+	Sub  string `json:"sub,omitempty"`
+	Path string `json:"path"`
+	Size int64  `json:"size"`
+	Head string `json:"head,omitempty"`
 	// HeadLen is how many bytes Head covers (capped at recIndexHeadBytes). It is
 	// stored so an append is told from a replacement by the same prefix: an append
 	// leaves the first HeadLen bytes alone, and a record under the window would
@@ -136,9 +154,10 @@ type recIndex struct {
 	mu sync.Mutex
 }
 
-// recIndexStore holds the indexes of the sessions this driver has read, and the
-// directory their on-disk copies live in. A nil *recIndexStore is a driver with
-// no state directory: every lookup reports unavailable and the reader falls back.
+// recIndexStore holds the indexes of the sessions this driver has read, one per
+// file (the conversation's and each sub-task's), and the directory their on-disk
+// copies live in. A nil *recIndexStore is a driver with no state directory:
+// every lookup reports unavailable and the reader falls back.
 type recIndexStore struct {
 	dir string
 	mu  sync.Mutex
@@ -162,42 +181,69 @@ func recordIndexPathFor(root, session string) string {
 	return filepath.Join(root, "s-"+hex.EncodeToString(sum[:])[:24]+".json")
 }
 
-// get returns the (possibly empty) in-memory index of a session, creating it if
-// this is the first time the session is read.
-func (s *recIndexStore) get(session string) *recIndex {
+// recSubIndexSep is what follows the session's part of a sub-task index's file
+// name.
+const recSubIndexSep = ".a-"
+
+// recordSubIndexPathFor is the on-disk index of one file of a session: the
+// conversation's when sub is empty, else that sub-task's, named after the
+// session's so both go when the session does (muster #898).
+func recordSubIndexPathFor(root, session, sub string) string {
+	p := recordIndexPathFor(root, session)
+	if sub == "" {
+		return p
+	}
+	return strings.TrimSuffix(p, ".json") + recSubIndexSep + sub + ".json"
+}
+
+// get returns the (possibly empty) in-memory index of one file of a session,
+// creating it if this is the first time the file is read.
+func (s *recIndexStore) get(session, sub string) *recIndex {
+	key := session
+	if sub != "" {
+		key += "\x00" + sub
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	ix := s.mem[session]
+	ix := s.mem[key]
 	if ix == nil {
-		ix = &recIndex{Session: session}
-		s.mem[session] = ix
+		ix = &recIndex{Session: session, Sub: sub}
+		s.mem[key] = ix
 	}
 	return ix
 }
 
-// tailStart returns where a newest-page scan of `limit` visible entries should
-// begin, or false when the index cannot answer.
-func (s *recIndexStore) tailStart(session, path string, f *os.File, size int64, limit int) (int64, bool) {
-	ix := s.get(session)
-	ix.mu.Lock()
-	defer ix.mu.Unlock()
-	if err := s.refreshLocked(ix, path, f, size); err != nil {
-		return 0, false
-	}
-	return tailStartOf(ix.Entries, size, limit)
+// recReach is what one file's index says a page could take from it.
+type recReach struct {
+	// window holds the file's entries in the part of it the plain reader would
+	// scan (indexWindow), in file order.
+	window []recIndexEntry
+	// start is the offset the plain reader's scan would begin at, 0 when it
+	// reaches the start of the file.
+	start int64
+	// behind: an entry before the window takes a page slot.
+	behind bool
+	// covered is the offset just past the last complete line the index holds.
+	covered int64
 }
 
-// beforeStart returns where a `before=` scan of `limit` visible entries should
-// begin: entries before `end`, before the cursor key `cut`, or false when the
-// index cannot answer.
-func (s *recIndexStore) beforeStart(session, path string, f *os.File, size, end int64, cut recKey, limit int) (int64, bool) {
-	ix := s.get(session)
+// reach brings one file's index up to `size` and returns its part of a page of
+// `limit`: the entries before `end`, and before the cursor `cut` when it is not
+// nil. ok is false when the index cannot answer.
+func (s *recIndexStore) reach(session, sub, path string, f *os.File, size, end int64, cut *recKey, limit int) (recReach, bool) {
+	ix := s.get(session, sub)
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
 	if err := s.refreshLocked(ix, path, f, size); err != nil {
-		return 0, false
+		return recReach{}, false
 	}
-	return beforeStartOf(ix.Entries, end, cut, limit)
+	r := indexWindow(ix.Entries, sub, end, cut, limit)
+	r.covered = ix.Size
+	var err error
+	if r.start, err = alignToLine(f, r.start); err != nil {
+		return recReach{}, false
+	}
+	return r, true
 }
 
 // refresh brings one index up to at least `size` and reports whether it could.
@@ -205,21 +251,21 @@ func (s *recIndexStore) refresh(session, path string, f *os.File, size int64) bo
 	if s == nil || session == "" {
 		return false
 	}
-	ix := s.get(session)
+	ix := s.get(session, "")
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
 	return s.refreshLocked(ix, path, f, size) == nil
 }
 
 // idsBefore reports which of ids first occur on a line before `before` in a
-// conversation's index, and whether the index can answer for that place: it must
-// be loaded, current for this path, and cover at least `before` (muster #851).
+// file's index, and whether the index can answer for that place: it must be
+// loaded, current for this path, and cover at least `before` (muster #851).
 // A false answer costs the caller the bounded plain lookback.
-func (s *recIndexStore) idsBefore(session, path string, before int64, ids []string) (map[string]bool, bool) {
+func (s *recIndexStore) idsBefore(session, sub, path string, before int64, ids []string) (map[string]bool, bool) {
 	if s == nil || session == "" {
 		return nil, false
 	}
-	ix := s.get(session)
+	ix := s.get(session, sub)
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
 	if !ix.loaded || ix.Version != recIndexVersion || ix.Path != path || ix.Size < before {
@@ -255,8 +301,8 @@ func (s *recIndexStore) refreshLocked(ix *recIndex, path string, f *os.File, siz
 	}
 	if !ix.loaded {
 		ix.loaded = true
-		if d, ok := s.readDisk(ix.Session); ok {
-			if d.Version == recIndexVersion && d.Session == ix.Session && d.Path == path &&
+		if d, ok := s.readDisk(ix.Session, ix.Sub); ok {
+			if d.Version == recIndexVersion && d.Session == ix.Session && d.Sub == ix.Sub && d.Path == path &&
 				d.Size <= fileSize && headMatches(f, d.Head, d.HeadLen) {
 				ix.adopt(d)
 			}
@@ -367,7 +413,13 @@ func extendRecIndex(f *os.File, ix *recIndex, to int64) error {
 		return nil
 	}
 	base := len(ix.Entries)
-	sc := recScope{conv: strings.TrimSuffix(filepath.Base(ix.Path), ".jsonl")}
+	// The scope the reader classifies this file's lines in (recSource.scope): a
+	// sub-task file sits in its conversation's subagents directory.
+	conv := strings.TrimSuffix(filepath.Base(ix.Path), ".jsonl")
+	if ix.Sub != "" {
+		conv = filepath.Base(filepath.Dir(filepath.Dir(ix.Path)))
+	}
+	sc := recSource{id: ix.Sub}.scope(conv)
 	r := bufio.NewReaderSize(io.NewSectionReader(f, ix.Size, to-ix.Size), 64<<10)
 
 	open := map[string]int{}
@@ -379,7 +431,7 @@ func extendRecIndex(f *os.File, ix *recIndex, to int64) error {
 		prior = time.Unix(0, ix.PriorAt).UTC()
 	}
 	var added []recIndexEntry
-	var paired []int
+	var paired [][2]int // a call's entry and its result's
 	newIDs := map[string]int64{}
 	pos := ix.Size
 	priorAt, priorOK := ix.PriorAt, ix.PriorOK
@@ -397,11 +449,14 @@ func extendRecIndex(f *os.File, ix *recIndex, to int64) error {
 			continue // over the line limit: drained and skipped, never half-parsed
 		}
 		entries, ts, queued := classifyRecordLineQ(line, sc)
+		dup := false
 		if len(entries) > 0 && entries[0].id != "" {
-			if _, seen := ix.IDs[entries[0].id]; !seen {
-				if _, staged := newIDs[entries[0].id]; !staged {
-					newIDs[entries[0].id] = lineStart
-				}
+			_, seen := ix.IDs[entries[0].id]
+			if !seen {
+				_, seen = newIDs[entries[0].id]
+			}
+			if dup = seen; !dup {
+				newIDs[entries[0].id] = lineStart
 			}
 		}
 		if queued {
@@ -417,7 +472,7 @@ func extendRecIndex(f *os.File, ix *recIndex, to int64) error {
 			priorAt, priorOK = ts.UnixNano(), true
 		}
 		for i, ent := range entries {
-			e := recIndexEntry{Off: lineStart, K: i, Kind: int(ent.kind), At: keyAt(ts)}
+			e := recIndexEntry{Off: lineStart, K: i, Kind: int(ent.kind), At: keyAt(ts), Dup: dup}
 			switch ent.kind {
 			case recCall:
 				if _, dup := open[ent.msg.Tool.ID]; !dup {
@@ -425,7 +480,7 @@ func extendRecIndex(f *os.File, ix *recIndex, to int64) error {
 				}
 			case recResult:
 				if ci, ok := open[ent.res.id]; ok {
-					paired = append(paired, ci)
+					paired = append(paired, [2]int{ci, base + len(added)})
 					delete(open, ent.res.id)
 				}
 			}
@@ -441,9 +496,9 @@ func extendRecIndex(f *os.File, ix *recIndex, to int64) error {
 			ix.IDs[id] = off
 		}
 	}
-	for _, ci := range paired {
-		if ci >= 0 && ci < len(ix.Entries) {
-			ix.Entries[ci].Pair = true
+	for _, p := range paired {
+		if p[0] >= 0 && p[0] < len(ix.Entries) {
+			ix.Entries[p[0]].Res = p[1]
 		}
 	}
 	ix.Size = pos
@@ -463,10 +518,10 @@ func openCalls(open map[string]int) []recOpenCall {
 	return out
 }
 
-// readDisk loads one session's on-disk index. A missing or corrupt file is not
-// an error: the index is rebuilt.
-func (s *recIndexStore) readDisk(session string) (*recIndex, bool) {
-	raw, err := os.ReadFile(recordIndexPathFor(s.dir, session))
+// readDisk loads the on-disk index of one file of a session. A missing or
+// corrupt file is not an error: the index is rebuilt.
+func (s *recIndexStore) readDisk(session, sub string) (*recIndex, bool) {
+	raw, err := os.ReadFile(recordSubIndexPathFor(s.dir, session, sub))
 	if err != nil {
 		return nil, false
 	}
@@ -477,7 +532,7 @@ func (s *recIndexStore) readDisk(session string) (*recIndex, bool) {
 	return &d, true
 }
 
-// writeDisk writes one session's index atomically. A failure is not worth
+// writeDisk writes one file's index atomically. A failure is not worth
 // reporting: the in-memory index is the live one and the disk copy is only a
 // warmer start next time.
 func (s *recIndexStore) writeDisk(ix *recIndex) {
@@ -506,20 +561,37 @@ func (s *recIndexStore) writeDisk(ix *recIndex) {
 	if err := tmp.Close(); err != nil {
 		return
 	}
-	_ = os.Rename(tmpName, recordIndexPathFor(s.dir, ix.Session))
+	_ = os.Rename(tmpName, recordSubIndexPathFor(s.dir, ix.Session, ix.Sub))
 }
 
-// drop forgets one session's index, in memory and on disk: its reader is gone
-// (killCorroborated, muster #651).
+// drop forgets one session's indexes, the conversation's and its sub-tasks', in
+// memory and on disk: their reader is gone (killCorroborated, muster #651, #898).
 func (s *recIndexStore) drop(session string) {
 	s.mu.Lock()
-	delete(s.mem, session)
+	for key, ix := range s.mem {
+		if ix.Session == session {
+			delete(s.mem, key)
+		}
+	}
 	s.mu.Unlock()
-	_ = os.Remove(recordIndexPathFor(s.dir, session))
+	main := recordIndexPathFor(s.dir, session)
+	_ = os.Remove(main)
+	prefix := strings.TrimSuffix(filepath.Base(main), ".json") + recSubIndexSep
+	entries, err := os.ReadDir(s.dir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasPrefix(e.Name(), prefix) {
+			_ = os.Remove(filepath.Join(s.dir, e.Name()))
+		}
+	}
 }
 
 // sweep removes the on-disk indexes no live session owns and forgets the
-// in-memory ones, as sweepSessionDirs does for its own directories.
+// in-memory ones, as sweepSessionDirs does for its own directories. live holds
+// the conversation index path of each live session; a sub-task's index is owned
+// by the session whose name it starts with.
 func (s *recIndexStore) sweep(live map[string]bool, now time.Time) {
 	entries, err := os.ReadDir(s.dir)
 	if err == nil {
@@ -528,83 +600,201 @@ func (s *recIndexStore) sweep(live map[string]bool, now time.Time) {
 			if e.IsDir() || !strings.HasPrefix(name, "s-") || !strings.HasSuffix(name, ".json") {
 				continue
 			}
-			path := filepath.Join(s.dir, name)
-			if live[path] {
+			owner := name
+			if session, _, isSub := strings.Cut(name, recSubIndexSep); isSub {
+				owner = session + ".json"
+			}
+			if live[filepath.Join(s.dir, owner)] {
 				continue
 			}
 			info, err := e.Info()
 			if err != nil || now.Sub(info.ModTime()) < recordIndexGrace {
 				continue
 			}
-			_ = os.Remove(path)
+			_ = os.Remove(filepath.Join(s.dir, name))
 		}
 	}
 	s.mu.Lock()
-	for session := range s.mem {
-		if !live[recordIndexPathFor(s.dir, session)] {
-			delete(s.mem, session)
+	for key, ix := range s.mem {
+		if !live[recordIndexPathFor(s.dir, ix.Session)] {
+			delete(s.mem, key)
 		}
 	}
 	s.mu.Unlock()
 }
 
-// tailStartOf is where a newest-page scan of `limit` visible entries begins: the
-// offset of the oldest entry that fits. It walks the entries backward, counting
-// a finished message or a result as one slot and a call with a result as none
-// (the result that follows it is the slot, as selectTail counts them). An entry
-// at or past the caller's `size` is skipped: the index may cover a longer file
-// than this read saw, and the caller wants the page as of its own size (muster
-// #690). Reaching the start returns false, and the caller widens as before.
-func tailStartOf(entries []recIndexEntry, size int64, limit int) (int64, bool) {
-	v := 0
-	for i := len(entries) - 1; i >= 0; i-- {
-		e := entries[i]
-		if e.Off >= size {
-			continue
-		}
-		if recEntryKind(e.Kind) == recCall {
-			if !e.Pair {
-				v++
-			}
-		} else {
-			v++
-		}
-		if v >= limit {
-			return e.Off, true
-		}
-	}
-	return 0, false
+// takesSlot reports whether an indexed entry takes a place on a page: a finished
+// message or a result takes one, and a call with a result takes none (the result
+// that follows it is the place, as selectTail counts them).
+func (e recIndexEntry) takesSlot() bool {
+	return recEntryKind(e.Kind) != recCall || e.Res == 0
 }
 
-// beforeStartOf is where a `before=` scan of `limit` visible entries begins. It
-// walks backward over the entries that lie before the scan end `end` and before
-// the cursor key `cut` (the ones filterBefore keeps), counting as tailStartOf
-// does. An entry at or after the end or at or after the cursor is skipped, as
-// filterBefore drops it; a call at or after the cursor is dropped with its
-// result, and one whose result is only ahead of the end is dropped by dropAhead,
-// so a paired call takes no slot here either way.
-func beforeStartOf(entries []recIndexEntry, end int64, cut recKey, limit int) (int64, bool) {
-	v := 0
-	for i := len(entries) - 1; i >= 0; i-- {
-		e := entries[i]
-		if e.Off >= end {
-			continue
+// plainWindowStart is where the plain reader's scan of a file that ends at `end`
+// begins (tailScan, backScan): the narrowest of its windows that reaches `nth`,
+// the offset of the limit-th newest slot, or its widest when there is none.
+func plainWindowStart(end, nth int64, found bool) int64 {
+	window := turnsTailStart
+	for window < end && window < turnsTailMax && !(found && nth >= end-window) {
+		window = min(window*4, turnsTailMax)
+	}
+	return max(end-window, 0)
+}
+
+// indexWindow is one file's part of a page of `limit`: the entries of the window
+// the plain reader would scan, as its page sees them. An entry at or past `end`
+// is skipped: the index may cover a longer file than this read saw, and the
+// caller wants the page as of its own end (muster #690). With a cursor `cut`, so
+// is an entry at or after it, and a call whose result is (filterBefore); rank is
+// the file's place in the cursor's order. A repeated row's entries are skipped
+// too (Dup).
+//
+// The window matters because a merge takes each file in file order, so an
+// entry's place in a page follows the latest time of the entries the scan holds
+// ahead of it, and a record's times do go back. The plain reader sizes its
+// window before it drops a call whose result lies past `end` (dropAhead), so
+// such a call counts towards the window and is then left out. The conversation
+// file (rank "") has no ceiling on its window (muster #651).
+//
+// The result is a copy: a later refresh writes Res into the index.
+func indexWindow(entries []recIndexEntry, rank string, end int64, cut *recKey, limit int) recReach {
+	// Entries are in file order: nothing from `last` on lies before the end.
+	last := sort.Search(len(entries), func(i int) bool { return entries[i].Off >= end })
+	before := func(e recIndexEntry) bool {
+		return cut == nil || recKey{at: e.At, rank: rank, off: e.Off, k: e.K}.less(*cut)
+	}
+	// scanned is entry i as the scan holds it: a call whose result lies past the
+	// end is one without a result there.
+	scanned := func(i int) (e recIndexEntry, ahead, ok bool) {
+		e = entries[i]
+		if e.Dup || !before(e) {
+			return e, false, false
 		}
-		if !(recKey{at: e.At, off: e.Off, k: e.K}.less(cut)) {
-			continue
+		if recEntryKind(e.Kind) != recCall || e.Res == 0 {
+			return e, false, true
 		}
-		if recEntryKind(e.Kind) == recCall {
-			if !e.Pair {
-				v++
-			}
-		} else {
-			v++
+		if e.Res >= last {
+			e.Res = 0
+			return e, true, true
 		}
-		if v >= limit {
-			return e.Off, true
+		return e, false, before(entries[e.Res])
+	}
+	var nth int64
+	slots := 0
+	for i := last - 1; i >= 0 && slots < limit; i-- {
+		if e, _, ok := scanned(i); ok && e.takesSlot() {
+			nth = e.Off
+			slots++
 		}
 	}
-	return 0, false
+	found := slots >= limit
+	r := recReach{start: plainWindowStart(end, nth, found)}
+	if rank == "" && found {
+		r.start = min(r.start, nth)
+	}
+	first := sort.Search(last, func(i int) bool { return entries[i].Off >= r.start })
+	// onPage is scanned without the calls a backward read drops as served.
+	onPage := func(i int) (recIndexEntry, bool) {
+		e, ahead, ok := scanned(i)
+		return e, ok && !(ahead && cut != nil)
+	}
+	for i := first; i < last; i++ {
+		if e, ok := onPage(i); ok {
+			r.window = append(r.window, e)
+		}
+	}
+	for i := first - 1; i >= 0 && !r.behind; i-- {
+		e, ok := onPage(i)
+		r.behind = ok && e.takesSlot()
+	}
+	return r
+}
+
+// recStart is where one file's scan begins.
+type recStart struct {
+	// from is the offset of the line the scan begins at.
+	from int64
+	// need is how many slots the scan must hold for the index to have been
+	// right about it.
+	need int
+	// none: the file holds nothing this page or an older one could take.
+	none bool
+	// older: it holds entries, and every one is older than the page.
+	older bool
+}
+
+// pageStarts says where each file's scan begins so that together they hold the
+// newest `limit` slots (muster #898). A nil reach is a file with no index, which
+// is read the plain way and takes no part.
+//
+// The merge takes each file in file order, so an entry's place is the latest
+// time up to it in its file's scan. The page's floor is that time of the
+// limit-th newest slot among all the files. A page takes the last `limit`, so
+// nothing placed before the floor is on it: each file is read from its first
+// entry at or after the floor, which places every later entry where the plain
+// scan places it. With fewer than `limit` slots in all, every entry is.
+//
+// A file with no slot behind that entry is scanned from the plain window's start
+// instead: what is there (a call served with a result past the cursor) must not
+// be read as an older entry.
+func pageStarts(reaches []*recReach, limit int) []recStart {
+	var places []int64
+	for _, r := range reaches {
+		if r == nil {
+			continue
+		}
+		var own []int64
+		place := int64(math.MinInt64)
+		for _, e := range r.window {
+			place = max(place, e.At)
+			if e.takesSlot() {
+				own = append(own, place)
+			}
+		}
+		places = append(places, own[max(len(own)-limit, 0):]...)
+	}
+	floor := int64(math.MinInt64)
+	if limit > 0 && len(places) >= limit {
+		slices.Sort(places)
+		floor = places[len(places)-limit]
+	}
+	starts := make([]recStart, len(reaches))
+	for i, r := range reaches {
+		if r == nil {
+			continue
+		}
+		first := slices.IndexFunc(r.window, func(e recIndexEntry) bool { return e.At >= floor })
+		ahead := first // the entries of the window the scan leaves behind it
+		if first < 0 {
+			ahead = len(r.window)
+		}
+		behind := r.behind || slices.ContainsFunc(r.window[:ahead], recIndexEntry.takesSlot)
+		switch {
+		case len(r.window) == 0 && !behind:
+			starts[i] = recStart{none: true}
+			continue
+		case len(r.window) == 0:
+			// Every entry of the window is off the page. Where the scan began is
+			// still what a page with nothing on it hands on (pageEdge), so it is
+			// the plain window's start: a later read begins further back.
+			starts[i] = recStart{from: r.start}
+			continue
+		case first < 0 && behind:
+			starts[i] = recStart{older: true}
+			continue
+		}
+		if behind {
+			starts[i] = recStart{from: r.window[first].Off}
+		} else {
+			starts[i], first = recStart{from: r.start}, 0
+		}
+		for _, e := range r.window[first:] {
+			if e.takesSlot() {
+				starts[i].need++
+			}
+		}
+	}
+	return starts
 }
 
 // dropRecordIndex forgets a session's index when its reader is gone.

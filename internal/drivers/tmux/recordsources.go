@@ -10,9 +10,12 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	fleet "github.com/futurelastic/muster"
@@ -52,6 +55,9 @@ const (
 
 	// recordMetaMax bounds the sidecar file that names a sub-task's parent call.
 	recordMetaMax = 64 << 10
+
+	// recordScanWorkers bounds how many of a page's sources are scanned at once.
+	recordScanWorkers = 8
 )
 
 var errInvalidRecordCursor = errors.New("since is not a cursor this API issued")
@@ -515,9 +521,9 @@ func recItemIDKey(id string, idx int) string {
 }
 
 // recordIDLookback bounds how far before a scan's start the plain reader looks
-// for an earlier copy of a row's uuid (muster #851). The conversation's index
-// answers the question for its file without reading it back; a sub-task file,
-// or a read with no index, uses this fixed 64 KiB window. That holds many
+// for an earlier copy of a row's uuid (muster #851). A file's index answers the
+// question without reading it back; a `since` read of a sub-task file, or a read
+// with no index, uses this fixed 64 KiB window. That holds many
 // ordinary transcript rows — enough for a row the runtime wrote twice close
 // together — and keeps the lookback a constant cost instead of widening up to
 // turnsTailMax (32 MiB) for every new uuid. A first copy further apart than this
@@ -528,13 +534,13 @@ const recordIDLookback = 64 << 10
 // #851). nil means the bounded plain lookback.
 type idLookback func(f *os.File, before int64, ids []string) (map[string]bool, error)
 
-// indexedLookback prefers the conversation index's remembered ids and falls back
-// to lineIDsBefore's fixed window when the index does not cover this file or
-// place (muster #851).
-func indexedLookback(ix *recIndexStore, session, path string, lineID func([]byte) string) idLookback {
+// indexedLookback prefers the ids the file's index remembers and falls back to
+// lineIDsBefore's fixed window when the index does not cover this file or place
+// (muster #851). sub is the sub-task's id, empty for the conversation file.
+func indexedLookback(ix *recIndexStore, session, sub, path string, lineID func([]byte) string) idLookback {
 	return func(f *os.File, before int64, ids []string) (map[string]bool, error) {
 		if ix != nil && session != "" {
-			if prior, ok := ix.idsBefore(session, path, before, ids); ok {
+			if prior, ok := ix.idsBefore(session, sub, path, before, ids); ok {
 				return prior, nil
 			}
 		}
@@ -737,27 +743,110 @@ func tailScan(f *os.File, size int64, sc recScope, limit int, lookup idLookback)
 	}
 }
 
-// scanTail reads a newest page of one source, using the conversation's index
-// when it can (muster #651). It asks the index where the `limit` newest visible
-// entries begin and scans once from there; if the index has no answer, or the
-// scan it chose holds fewer than `limit` (the index is a hint, never an
-// authority), it widens the plain way. Over-inclusion is harmless: selectTail
-// keeps only the last `limit`.
-func scanTail(rd *recRead, limit int, session string, ix *recIndexStore) (recScan, error) {
-	lookup := indexedLookback(ix, session, rd.src.path, envelopeID)
-	if ix != nil && rd.src.id == "" && session != "" {
-		if start, ok := ix.tailStart(session, rd.src.path, rd.f, rd.size, limit); ok {
-			out, err := scanRecordSource(rd.f, rd.sc, start, 0, rd.size, 0)
-			if err != nil {
-				return recScan{}, err
+// indexReach is one source's part of a page of `limit` as its index says it
+// (muster #651, #898): the entries before `end` and before the cursor `cut`. nil
+// means the index cannot answer and the source is read the plain way.
+func indexReach(ix *recIndexStore, session string, rd *recRead, end int64, cut *recKey, limit int) *recReach {
+	if ix == nil || session == "" {
+		return nil
+	}
+	r, ok := ix.reach(session, rd.src.id, rd.src.path, rd.f, rd.size, end, cut, limit)
+	if !ok {
+		return nil
+	}
+	return &r
+}
+
+// eachSource runs scan for each of a page's n sources, a few at a time (muster
+// #898): they are separate files, and a page taken from many of them decodes many
+// lines. It returns the first error in source order. A panic in a worker is
+// raised again here, on the caller's goroutine, where it is handled as one in a
+// scan run inline would be.
+func eachSource(n int, scan func(i int) error) error {
+	errs := make([]error, n)
+	var (
+		next     atomic.Int64
+		panicked atomic.Pointer[any]
+		wg       sync.WaitGroup
+	)
+	for range min(n, recordScanWorkers, runtime.GOMAXPROCS(0)) {
+		wg.Go(func() {
+			defer func() {
+				if p := recover(); p != nil {
+					panicked.CompareAndSwap(nil, &p)
+				}
+			}()
+			for i := int(next.Add(1)) - 1; i < n; i = int(next.Add(1)) - 1 {
+				errs[i] = scan(i)
 			}
-			if out, err = dropPriorIDs(rd.f, out, lookup); err != nil {
-				return recScan{}, err
-			}
-			if out.visible() >= limit || start == 0 {
-				return out, nil
-			}
+		})
+	}
+	wg.Wait()
+	if p := panicked.Load(); p != nil {
+		panic(*p)
+	}
+	for _, err := range errs {
+		if err != nil {
+			return err
 		}
+	}
+	return nil
+}
+
+// scanTail reads the newest page's part of every source. With the indexes each
+// is read from the offset the page as a whole needs of it (pageStarts), in one
+// scan; a source with no index is read the plain way. Over-inclusion is
+// harmless: selectTail keeps only the last `limit`.
+func scanTail(reads []*recRead, limit int, session string, ix *recIndexStore) ([]recScan, error) {
+	reaches := make([]*recReach, len(reads))
+	for i, rd := range reads {
+		reaches[i] = indexReach(ix, session, rd, rd.size, nil, limit)
+	}
+	starts := pageStarts(reaches, limit)
+	scans := make([]recScan, len(reads))
+	err := eachSource(len(reads), func(i int) (err error) {
+		rd := reads[i]
+		lookup := indexedLookback(ix, session, rd.src.id, rd.src.path, envelopeID)
+		scans[i], err = scanTailFrom(rd, reaches[i], starts[i], limit, lookup)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return scans, nil
+}
+
+// scanTailFrom is one source of scanTail. The index is a hint, never an
+// authority: a scan that holds fewer slots than the index said widens the plain
+// way (tailScan).
+func scanTailFrom(rd *recRead, reach *recReach, st recStart, limit int, lookup idLookback) (recScan, error) {
+	if reach == nil {
+		return tailScan(rd.f, rd.size, rd.sc, limit, lookup)
+	}
+	// A concurrent read may have carried the index past this read's size; its
+	// covered offset then says nothing about where this read ends.
+	current := reach.covered <= rd.size
+	switch {
+	case st.none && current:
+		return recScan{consumed: reach.covered}, nil
+	case st.none:
+		return tailScan(rd.f, rd.size, rd.sc, limit, lookup)
+	case st.older && current:
+		// Every entry is older than the page: nothing is read, and `from` says
+		// there is something behind it.
+		return recScan{from: reach.covered, consumed: reach.covered}, nil
+	case st.older:
+		return tailScan(rd.f, rd.size, rd.sc, limit, lookup)
+	}
+	out, err := scanRecordSource(rd.f, rd.sc, st.from, 0, rd.size, 0)
+	if err != nil {
+		return recScan{}, err
+	}
+	if out, err = dropPriorIDs(rd.f, out, lookup); err != nil {
+		return recScan{}, err
+	}
+	if out.visible() >= st.need || st.from == 0 {
+		return out, nil
 	}
 	return tailScan(rd.f, rd.size, rd.sc, limit, lookup)
 }
@@ -909,7 +998,6 @@ type recRead struct {
 	f    *os.File
 	size int64
 	sc   recScope
-	scan recScan
 }
 
 // itemRef names one item of one source's scan.
@@ -926,10 +1014,10 @@ func readRecordAt(path, since string, limit int, now time.Time) (fleet.RecordPag
 	return readRecordAtIdx(path, since, limit, now, "", nil)
 }
 
-// readRecordAtIdx is readRecordAt with the conversation's index (muster #651):
-// session names it and ix, when non-nil, lets a newest page start where the
-// index says the entries it will take begin instead of widening a tail window
-// from the end of the file. A nil session or index is the plain read.
+// readRecordAtIdx is readRecordAt with the session's indexes (muster #651,
+// #898): session names them and ix, when non-nil, lets a newest page read each
+// file from where the index says the entries the page will take begin instead of
+// widening a tail window from its end. A nil session or index is the plain read.
 //
 // links, when given, names the entries this service delivered (muster #738).
 func readRecordAtIdx(path, since string, limit int, now time.Time, session string, ix *recIndexStore, links ...*recLinks) (fleet.RecordPage, error) {
@@ -978,7 +1066,7 @@ func readRecordAtIdx(path, since string, limit int, now time.Time, session strin
 		// #851).
 		ix.refresh(session, path, f, end)
 	}
-	mainLookup := indexedLookback(ix, session, path, envelopeID)
+	mainLookup := indexedLookback(ix, session, "", path, envelopeID)
 
 	reads := []*recRead{{src: recSource{path: path}, f: f, size: end}}
 	reads[0].sc = reads[0].src.scope(conv)
@@ -1040,35 +1128,29 @@ func readRecordAtIdx(path, since string, limit int, now time.Time, session strin
 	}
 
 	// Scan.
-	for ri, rd := range reads {
-		var scan recScan
-		var err error
-		switch {
-		case since == "":
-			if ri == 0 {
-				// The conversation file, which is the one that grows large: start
-				// where the index says its newest page begins, or widen as before
-				// (muster #651).
-				scan, err = scanTail(rd, limit, session, ix)
-			} else {
-				scan, err = tailScan(rd.f, rd.size, rd.sc, limit, nil)
-			}
-		case ri == 0:
-			scan, err = forwardScan(rd, cur.main, limit, mainLookup)
-		default:
-			scan, err = forwardScan(rd, startPos[rd.src.id], limit, nil)
-		}
-		if err != nil {
+	var scans []recScan
+	if since == "" {
+		// Each file is read from where the indexes say the page begins in it
+		// (muster #651, #898).
+		if scans, err = scanTail(reads, limit, session, ix); err != nil {
 			return fleet.RecordPage{}, err
 		}
-		rd.scan = scan
+	} else {
+		for ri, rd := range reads {
+			var scan recScan
+			if ri == 0 {
+				scan, err = forwardScan(rd, cur.main, limit, mainLookup)
+			} else {
+				scan, err = forwardScan(rd, startPos[rd.src.id], limit, nil)
+			}
+			if err != nil {
+				return fleet.RecordPage{}, err
+			}
+			scans = append(scans, scan)
+		}
 	}
 
 	// Select what the page holds.
-	scans := make([]recScan, len(reads))
-	for i, rd := range reads {
-		scans[i] = rd.scan
-	}
 	var order []itemRef
 	if since == "" {
 		order = selectTail(scans, limit)
