@@ -7,7 +7,8 @@
 // messages, is stopped, and goes on over a restart of the service (muster #903). One
 // whose server has ended is started again with its conversation, in the same way as a new
 // one (resume.go, muster #929). Its approval requests are questions a person answers
-// (approval.go, muster #904).
+// (approval.go, muster #904). A create can carry an agent definition (agentspec.go,
+// muster #910).
 //
 // # What the service knows of a sign-in
 //
@@ -328,8 +329,9 @@ func (d *Driver) Capabilities() fleet.DriverCapabilities {
 		ReadsTurns:           fleet.Declared(false),
 		ReadsRecord:          fleet.Declared(false),
 		ReportsConversation:  fleet.Declared(false),
-		SupportsAgentSpec:    fleet.Declared(false),
-		AgentSpecParts:       &fleet.AgentSpecParts{},
+		SupportsAgentSpec:    fleet.Declared(true),
+		AgentSpecParts:       definitionParts(),
+		ReportsAgent:         true, // a session without a definition runs as no agent
 		Respond:              &fleet.RespondSupport{Kinds: []fleet.PromptKind{fleet.PromptToolPermission}},
 		PermissionModeChange: &fleet.PermissionModeChangeSupport{},
 		DeadlineMs:           DefaultDeadlineMs,

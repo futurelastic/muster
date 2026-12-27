@@ -768,7 +768,7 @@ func TestCreate_TheRecordSaysWhatItWasStartedWith(t *testing.T) {
 	s = mustCreate(t, d, in(t.TempDir()))
 	raw, err = os.ReadFile(d.sessionDir(d.find(s.ID).key) + ".json")
 	must(t, err)
-	for _, field := range []string{`"read": []`, `"write": []`, `"envNames": []`, `"marker": ""`, `"contextRef": ""`, `"contextDigest": ""`, `"model": ""`, `"effort": ""`} {
+	for _, field := range []string{`"read": []`, `"write": []`, `"envNames": []`, `"marker": ""`, `"agent": ""`, `"contextRef": ""`, `"contextDigest": ""`, `"model": ""`, `"effort": ""`} {
 		if !strings.Contains(string(raw), field) && !strings.Contains(string(raw), strings.ReplaceAll(field, ": ", ":")) {
 			t.Errorf("with nothing asked for the record lacks %s: %s", field, raw)
 		}

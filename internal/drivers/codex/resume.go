@@ -455,7 +455,11 @@ func (d *Driver) admitAgain(key string, rec record, env map[string]string) (admi
 	if policies[a.mode] == "" {
 		return a, final("its permission mode is not one this build has")
 	}
-	if a.env, err = d.callerEnv(fleet.SessionSpec{Cwd: fleet.AbsolutePath(rec.Cwd), Marker: rec.Start.Marker, PermissionMode: a.mode, Env: env}); err != nil {
+	spec := fleet.SessionSpec{Cwd: fleet.AbsolutePath(rec.Cwd), Marker: rec.Start.Marker, PermissionMode: a.mode, Env: env}
+	if rec.Start.Agent != "" { // what the machine adds can be for this agent only
+		spec.AgentSpec = &fleet.AgentSpec{Name: rec.Start.Agent}
+	}
+	if a.env, err = d.callerEnv(spec); err != nil {
 		return a, err
 	}
 	if a.developer, err = d.keptContext(key, rec.Start); err != nil {
@@ -465,12 +469,13 @@ func (d *Driver) admitAgain(key string, rec record, env map[string]string) (admi
 	return a, err
 }
 
-// keptContext is the text the session was created with, from the copy in its folder.
+// keptContext is the developer instructions the session was created with, from the copy in
+// its folder.
 func (d *Driver) keptContext(key string, start *startRecord) (string, error) {
 	if start.ContextRef == "" {
 		return "", nil
 	}
-	const gone = final("the text it was created with (contextRef) is gone or has been changed")
+	const gone = final("the text it was created with (contextRef, agentSpec) is gone or has been changed")
 	f, err := os.Open(filepath.Join(d.sessionDir(key), contextName))
 	if errors.Is(err, fs.ErrNotExist) {
 		return "", gone
@@ -479,7 +484,7 @@ func (d *Driver) keptContext(key string, start *startRecord) (string, error) {
 		return "", err
 	}
 	defer f.Close()
-	raw, err := io.ReadAll(io.LimitReader(f, contextMaxBytes+1))
+	raw, err := io.ReadAll(io.LimitReader(f, keptMaxBytes+1))
 	if err != nil {
 		return "", err
 	}

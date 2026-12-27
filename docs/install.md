@@ -1922,7 +1922,8 @@ session may do unattended in its `access`: `ask`, `allow` (unconfined) or `sandb
 - **It does not skip the grant.** A session that acts without asking (`allow` or `sandboxed`) needs
   `send` on top of `create` whoever chose that value. A rule is keyed on an agent name the *client*
   picks, so it must not hand a principal that may only start sessions a session that needs no permission.
-- **`allow` is the `send`-gated bypass on both runtimes.** A create that asks for `allow`, or one a rule
+- **`allow` is the `send`-gated bypass on the terminal and `opencode` runtimes.** `codex` refuses it, because it
+  starts no session without a sandbox (muster #910). A create that asks for `allow`, or one a rule
   grants it, becomes a session that pre-approves every tool: the terminal runtime's bypass, and on the
   opencode runtime the same posture, with no sandbox when the create names none. The grant requirement
   above is the whole of the restriction — whoever chose the value, the principal needs `send` — and the

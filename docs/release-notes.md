@@ -7,6 +7,13 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **A `codex` session can be started from an agent definition** (muster #910, ADR 901 § 3). A create takes
+  `agentSpec`: the model gets its prompt, instructions, commands and knowledge index, also after the session is
+  started again, and the session reports its name. Capabilities read `supportsAgentSpec` and `reportsAgent` true,
+  and `agentSpecParts` has `commands` only. The guard and the sandbox are those of any other create: `access`
+  `allow` is refused, and so is `ask` unless `createPolicy` gives the agent a sandbox. `agent` stays refused.
+  **What to do:** nothing; to use it, send `agentSpec` with `sandbox`, or with `access` `sandboxed`.
+
 - **Sessions on an `acp` runtime take messages** (muster #893, ADR 805): state, one turn at a time
   with later messages held, `interrupt`, the messaging tool, the context's size, and resume after a
   restart of the service or the end of an agent. The runtime's capabilities now read `supportsResume`,

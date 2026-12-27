@@ -37,10 +37,13 @@ import (
 const (
 	sessionsName  = "sessions"
 	keeperName    = "keeper"
-	contextName   = "context" // the text of a create's contextRef
+	contextName   = "context" // the developer instructions of a create (developerText)
 	recordVersion = 1
 	// contextMaxBytes bounds a create's contextRef, as on the other runtimes.
 	contextMaxBytes = 1 << 20
+	// keptMaxBytes bounds what is kept of it with a definition: a little more than all of
+	// its parts, for what is written around them.
+	keptMaxBytes = contextMaxBytes + fleet.AgentSpecMaxTotalBytes + fleet.AgentKnowledgeMaxIndexBytes + 64<<10
 )
 
 // record is what is kept of a session on disk. It holds no environment value and no
@@ -88,7 +91,10 @@ type startRecord struct {
 	// EnvNames are the caller's variables, by name only.
 	EnvNames []string `json:"envNames"`
 	Marker   string   `json:"marker"`
-	// ContextDigest is of the text of ContextRef, which is kept in the session's folder.
+	// Agent is the name of the create's definition, "" for none (agentspec.go).
+	Agent string `json:"agent"`
+	// ContextRef is the create's, or definitionOnly. ContextDigest is of the developer
+	// instructions, which are kept in the session's folder; both are "" when there are none.
 	ContextRef    string `json:"contextRef"`
 	ContextDigest string `json:"contextDigest"`
 	Model         string `json:"model"`
@@ -234,8 +240,12 @@ func (d *Driver) describe(s *session) fleet.Session {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	started := s.rec.StartedAt
-	return fleet.Session{SessionRef: d.refTo(s.rec), Runtime: DefaultRuntime, Cwd: fleet.AbsolutePath(s.rec.Cwd), StartedAt: &started,
+	out := fleet.Session{SessionRef: d.refTo(s.rec), Runtime: DefaultRuntime, Cwd: fleet.AbsolutePath(s.rec.Cwd), StartedAt: &started,
 		State: d.current(s), Pins: pins(s.rec, &s.view), PromptDelivery: s.rec.Prompt}
+	if s.rec.Start != nil { // a build that recorded no start took no definition
+		out.Agent = fleet.AgentId(s.rec.Start.Agent)
+	}
+	return out
 }
 
 // deliveredBy is the call whose prompt the session was handed, "" for none.
@@ -377,16 +387,20 @@ type admission struct {
 // is not looked at here: taking one is the last of these steps.
 func (d *Driver) admit(spec fleet.SessionSpec) (admission, error) {
 	var a admission
+	if err := d.checkDefinition(spec); err != nil {
+		return a, err
+	}
 	sup, err := d.checkSandbox(spec.Sandbox)
 	if err != nil {
 		return a, err
 	}
+	spec.Sandbox = withHome(*spec.Sandbox, spec.AgentSpec)
 	for _, f := range []struct {
 		field string
 		set   bool
 	}{
 		{"account", spec.Account != ""},
-		{"agent", spec.Agent != ""}, {"agentSpec", spec.AgentSpec != nil}, {"resume", spec.Resume != ""},
+		{"agent", spec.Agent != ""}, {"resume", spec.Resume != ""},
 		{"conversationId", spec.ConversationId != ""}, {"mcpConfig", len(spec.McpConfig) > 0}, {"settings", len(spec.Settings) > 0},
 		{"isolateConfiguration", spec.IsolateConfiguration},
 		{"remoteControl", spec.RemoteControl != nil && *spec.RemoteControl},
@@ -416,10 +430,10 @@ func (d *Driver) admit(spec fleet.SessionSpec) (admission, error) {
 	if a.env, err = d.callerEnv(spec); err != nil {
 		return a, err
 	}
-	if a.developer, err = d.readContext(spec.ContextRef); err != nil {
+	if a.grants, err = d.checkGrants(spec, sup); err != nil {
 		return a, err
 	}
-	a.grants, err = d.checkGrants(spec, sup)
+	a.developer, err = d.developerText(spec, a.grants)
 	return a, err
 }
 
@@ -428,14 +442,15 @@ func (d *Driver) unusable(problem string) error {
 		Message: "create: the codex runtime starts no session: " + problem}
 }
 
-// readContext is the text of a create's contextRef, which the thread gets as developer
-// instructions and never as a person's words.
-func (d *Driver) readContext(ref fleet.AbsolutePath) (string, error) {
+// readText is the text of a file the create names in field, "" for none. The thread gets
+// it as developer instructions and never as a person's words. within are the folders it
+// must lie in, nil for any.
+func (d *Driver) readText(field string, ref fleet.AbsolutePath, limit int, within []string) (string, error) {
 	if ref == "" {
 		return "", nil
 	}
 	if !filepath.IsAbs(string(ref)) {
-		return "", d.refuse(fleet.ErrorInvalid, "contextRef must be absolute, got %q", string(ref))
+		return "", d.refuse(fleet.ErrorInvalid, "%s must be absolute, got %q", field, string(ref))
 	}
 	// Opened without waiting, and judged by what was opened: the name can lead to a pipe
 	// or to another file a moment later.
@@ -446,30 +461,31 @@ func (d *Driver) readContext(ref fleet.AbsolutePath) (string, error) {
 		var fi os.FileInfo
 		if fi, err = f.Stat(); err == nil {
 			if !fi.Mode().IsRegular() {
-				return "", d.refuse(fleet.ErrorInvalid, "contextRef %q is not a regular file", string(ref))
+				return "", d.refuse(fleet.ErrorInvalid, "%s %q is not a regular file", field, string(ref))
 			}
-			if why := d.notForContext(fi, string(ref)); why != "" {
-				return "", d.refuse(fleet.ErrorInvalid, "contextRef %q %s", string(ref), why)
+			if why := d.notForContext(fi, string(ref), within); why != "" {
+				return "", d.refuse(fleet.ErrorInvalid, "%s %q %s", field, string(ref), why)
 			}
-			raw, err = io.ReadAll(io.LimitReader(f, contextMaxBytes+1))
+			raw, err = io.ReadAll(io.LimitReader(f, int64(limit)+1))
 		}
 	}
 	switch {
 	case err != nil:
-		return "", d.refuse(fleet.ErrorInvalid, "contextRef %q cannot be read: %s", string(ref), bareCause(err))
-	case len(raw) > contextMaxBytes:
-		return "", d.refuse(fleet.ErrorInvalid, "contextRef %q is larger than the %d bytes a context may be", string(ref), contextMaxBytes)
+		return "", d.refuse(fleet.ErrorInvalid, "%s %q cannot be read: %s", field, string(ref), bareCause(err))
+	case len(raw) > limit:
+		return "", d.refuse(fleet.ErrorInvalid, "%s %q is larger than the %d bytes it may be", field, string(ref), limit)
 	case !utf8.Valid(raw):
-		return "", d.refuse(fleet.ErrorInvalid, "contextRef %q is not UTF-8 text", string(ref))
+		return "", d.refuse(fleet.ErrorInvalid, "%s %q is not UTF-8 text", field, string(ref))
 	}
 	return string(raw), nil
 }
 
 // notForContext says why the open file, reached by name, may not be read for a session:
-// it cannot be shown to lie outside the state directory and to be none of the service's
-// own files. It is about the file that was opened: a name that leads to another one by
-// now, through a link that was changed, is no answer about this one.
-func (d *Driver) notForContext(opened os.FileInfo, name string) string {
+// it cannot be shown to lie outside the state directory, to be none of the service's own
+// files and, with within, to lie in one of these folders. It is about the file that was
+// opened: a name that leads to another one by now, through a link that was changed, is no
+// answer about this one.
+func (d *Driver) notForContext(opened os.FileInfo, name string, within []string) string {
 	const inState = "is in this service's state directory, or was moved while it was read"
 	real, err := filepath.EvalSymlinks(name)
 	if err != nil {
@@ -489,6 +505,9 @@ func (d *Driver) notForContext(opened os.FileInfo, name string) string {
 		if (err == nil && os.SameFile(opened, own)) || slices.Contains(sandbox.PathsThrough(file), real) {
 			return "is this service's own configuration or binary"
 		}
+	}
+	if within != nil && !sandbox.CoversAny(within, []string{real}) {
+		return "leads to a file outside what the session may read"
 	}
 	return ""
 }
@@ -595,7 +614,12 @@ func (a admission) startRecord(spec fleet.SessionSpec) *startRecord {
 		r.EnvNames = append(r.EnvNames, name)
 	}
 	slices.Sort(r.EnvNames)
-	if spec.ContextRef != "" {
+	if spec.AgentSpec != nil {
+		if r.Agent = spec.AgentSpec.Name; r.ContextRef == "" {
+			r.ContextRef = definitionOnly
+		}
+	}
+	if r.ContextRef != "" {
 		sum := sha256.Sum256([]byte(a.developer))
 		r.ContextDigest = hex.EncodeToString(sum[:])
 	}
@@ -1357,7 +1381,7 @@ func (d *Driver) List(_ context.Context, _ fleet.Request, f driver.ListFilter) (
 	out := []fleet.Session{}
 	for _, s := range all {
 		got := d.describe(s)
-		if (f.ID != "" && f.ID != got.ID) || (f.Status != "" && f.Status != got.State.Status) || f.Agent != "" ||
+		if (f.ID != "" && f.ID != got.ID) || (f.Status != "" && f.Status != got.State.Status) || (f.Agent != "" && f.Agent != got.Agent) ||
 			!strings.HasPrefix(string(got.Cwd), f.CwdPrefix) {
 			continue
 		}
