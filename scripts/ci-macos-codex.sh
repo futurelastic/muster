@@ -56,7 +56,7 @@ label)
 		TestProfile_WithoutASessionIsUnchanged
 	;;
 driver)
-	passed ./internal/drivers/codex '^Test(SignIn_|Session_[^O]|Create_|Close_|Restart_|ServerEnds_|Routes_|Send_|Interrupt_|View_|Take_|GiveBack_|Start_|SystemProblem)' \
+	passed ./internal/drivers/codex '^Test(SignIn_|Session_[^O]|Create_|Close_|Restart_|ServerEnds_|Routes_|Send_|Respond_|Interrupt_|View_|Take_|GiveBack_|Start_|SystemProblem)' \
 		TestSignIn_SeatIsEmptyClosedAndServerIsGone \
 		TestSignIn_ServerGetsABuiltEnvironment \
 		TestSignIn_EveryOtherEndLeavesNothing \
@@ -72,7 +72,14 @@ driver)
 		TestClose_NotShownKeepsTheSeat \
 		TestClose_WhenTheKeeperDied \
 		TestSend_ARunningTurnIsSteered \
+		TestSend_WhileAPersonIsAskedNothingIsWritten \
+		TestRespond_EachKindAndEachAnswer \
+		TestRespond_AnAnswerThatIsNoneIsRefused \
+		TestRespond_TheOldestFirstAndASubAgents \
+		TestRespond_AnyOtherRequestIsRefusedAtOnce \
 		TestInterrupt_EndsItsCommandAndNoOther \
+		TestInterrupt_WithARequestPending \
+		TestRestart_ARequestIsStillAsked \
 		TestRestart_ARunningTurnFinishes \
 		TestSession_TheTokenIsInNoFile \
 		TestRestart_AKeeperThatStartsLate \

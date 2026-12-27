@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/futurelastic/muster/internal/keeper"
 )
@@ -65,6 +66,9 @@ func newLink(cl *keeper.Client, fold func(*link, keeper.Frame, []byte), notice f
 	_, _ = rand.Read(tag[:]) // never fails (crypto/rand)
 	l := &link{cl: cl, tag: hex.EncodeToString(tag[:])}
 	l.conn = newConn(l.send, notice)
+	l.person = func(m message) bool {
+		return newAsk(taken{ID: m.ID, Method: m.Method, Params: m.Params}, time.Time{}).Shown
+	}
 	go l.read(fold)
 	return l
 }

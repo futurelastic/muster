@@ -3566,14 +3566,23 @@ agent's own `initialize` answer can only lower that:
 A send while a turn is in flight or a permission is pending is held and released by the service
 (`deferred`, §2.4): the driver never writes a second prompt into an unanswered one.
 
-### 4.6 The Codex runtime (create, turns and close built)
+### 4.6 The Codex runtime (create, turns, approvals and close built)
 
 **A session can be created, written to, interrupted and closed** (muster #902, #903, on Linux and macOS). After a
 restart of the service a session whose server still runs goes on, and so does its turn; one whose
-server has ended reads `dead` and can only be closed (muster #929). **Nobody is asked for an approval
-yet** (muster #904): `respond` is `unsupported`, and the driver declines each request itself at once, so
-in permission mode `default`, also what a create without a mode gets, no command and no file change is
-allowed. The driver declares what this build does and nothing of the list below that is still to come. Where the package, the guard or the sandbox
+server has ended reads `dead` and can only be closed (muster #929).
+
+**In permission mode `default`, also what a create without a mode gets, a person is asked** (muster #904)
+before a command, a file change and the call of a tool server; only the service's own messaging tool needs
+no answer. The session reads `waiting_input` with a prompt of kind `tool-permission`, and
+the options are allow and refuse, in that order. Nothing is highlighted, so `respond` needs a `choice` or `cancel`.
+`cancel` refuses, and ends the turn if a command or a file change was asked about. An answer to another request than
+the one shown now, by its `nonce`, is refused and nothing is sent. Several requests are shown one at a
+time, the oldest first, also a sub-agent's, and one stays open over a restart of the service. A send
+meanwhile is `deferred`, and an interrupt withdraws what the turn asked. Whatever would allow more than the
+one call shown is refused at once by the driver, and so is a question of the agent to its user.
+
+The driver declares what this build does and nothing of the list below that is still to come. Where the package, the guard or the sandbox
 is missing the runtime's row reads `unavailable` with that reason, and so it does on a macOS that cannot
 show the end of a session (#906).
 The decision is ADR 901 (muster #901); this section says what the runtime is and what it may

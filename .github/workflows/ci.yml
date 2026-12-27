@@ -372,7 +372,7 @@ jobs:
         # The guard's hook and the create wrapper are each run under it too (muster #917, #836).
         run: sudo apt-get install -y zsh
       - name: the codex driver starts, confines, writes to and closes a session under the mechanism
-        run: go test ./internal/drivers/codex -run 'TestSession|TestCreate|TestClose|TestRestart|TestServerEnds|TestRoutes|TestSend|TestInterrupt|TestView' -count=1 -v
+        run: go test ./internal/drivers/codex -run 'TestSession|TestCreate|TestClose|TestRestart|TestServerEnds|TestRoutes|TestSend|TestRespond|TestInterrupt|TestView' -count=1 -v
       - name: the multiplexer driver, on a real multiplexer
         run: |
           sudo apt-get install -y tmux

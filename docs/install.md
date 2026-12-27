@@ -1041,9 +1041,10 @@ inside the configuration folder.
 This build signs accounts in to the Codex runtime and runs sessions on it, on Linux and macOS
 (ADR 901). It needs `FLEET_STATE_DIR`.
 
-**Create sessions with `permissionMode` `auto` or `bypass` for now.** Nobody is asked for an approval
-yet (muster #904), so in `default`, which is also what a create without one gets, every command and
-every file change is refused. In all three modes the guard judges every tool call and the sandbox holds.
+**With `permissionMode` `default`, which is also what a create without one gets, a person is asked**
+before every command, every file change and every call of a tool server you added. The session waits in
+`waiting_input` until somebody answers, so use `auto` or `bypass` for one that nobody watches. In all three
+modes the guard judges every tool call and the sandbox holds.
 
 A session whose server has ended is not started again yet (muster #929): it reads `dead`, and closing
 it frees its sign-in. Close the open `codex` sessions before an update from a build that sent them no

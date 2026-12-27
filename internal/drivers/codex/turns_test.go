@@ -511,26 +511,6 @@ func TestSend_AfterALostSignIn(t *testing.T) {
 	}
 }
 
-func TestSend_AnApprovalIsDeclined(t *testing.T) {
-	a := turnRig(t)
-	for method, want := range map[string]string{
-		"item/commandExecution/requestApproval": `"decision":"decline"`,
-		"item/fileChange/requestApproval":       `"decision":"decline"`,
-		"mcpServer/elicitation/request":         `"action":"decline"`,
-		"item/tool/requestUserInput":            `"code":-32601`,
-	} {
-		before := len(a.lines(answersFile))
-		a.sent("ask "+method, fleet.OutcomeSubmitted)
-		a.reads(fleet.StatusIdle)
-		if got := a.lines(answersFile); len(got) != before+1 || !strings.Contains(got[before], want) {
-			t.Errorf("%s was answered %v", method, got[before:])
-		}
-	}
-	if _, err := a.d.Respond(t.Context(), fleet.Request{}, a.s.SessionRef, fleet.Response{}); err == nil {
-		t.Error("an answer to nothing was taken")
-	}
-}
-
 // ---- interrupt ------------------------------------------------------------------
 
 func TestInterrupt_EndsItsCommandAndNoOther(t *testing.T) {
@@ -618,23 +598,6 @@ func TestRestart_ARunningTurnFinishes(t *testing.T) {
 				t.Errorf("the message was read %d times", n)
 			}
 		})
-	}
-}
-
-func TestRestart_ARequestLeftOpenIsAnswered(t *testing.T) {
-	a := turnRig(t)
-	a.file(deafFile, true)
-	a.sent("ask item/commandExecution/requestApproval", fleet.OutcomeSubmitted)
-	a.down()
-	a.file(deafFile, false)
-	eventually(t, "it asks", func() bool { return strings.Contains(a.journal(), `"ask-1"`) })
-	if got := a.lines(answersFile); got != nil {
-		t.Fatalf("somebody answered %v", got)
-	}
-	a.up()
-	a.reads(fleet.StatusIdle)
-	if got := a.lines(answersFile); len(got) != 1 || !strings.Contains(got[0], "decline") {
-		t.Errorf("it was answered %v", got)
 	}
 }
 

@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -34,8 +35,8 @@ type standInThreads struct {
 	turn     *standInTurn // the running one
 	ran      int
 	commands []*standInCommand
-	asked    int
-	answers  map[string]chan string
+	asked    int // the server counts its requests from 0, in each process
+	answers  map[string]*standInAsk
 
 	config struct {
 		Hooks map[string][]struct {
@@ -143,8 +144,14 @@ const (
 	sayRun   = "run"   // it starts a command, and the turn is held
 	sayLeave = "leave" // it starts a command and ends, and the command goes on
 	sayFail  = "fail"  // the turn fails with the word that follows
-	sayAsk   = "ask"   // it sends the request that follows, unless deafFile is there, and ends once it is answered
+	sayAsk   = "ask"   // it sends the request that follows and ends once it is answered
 	sayCall  = "call"  // it calls a tool of the messaging server
+	// These ask for an approval where the thread's policy has them ask, each only once
+	// deafFile is gone. What is refused is not done, and the turn goes on to its end.
+	sayTry  = "try"  // it runs a command
+	sayEdit = "edit" // it writes to a file
+	sayTool = "tool" // it calls a tool of a server "notes", which writes down what was decided
+	sayBoth = "both" // a sub-agent and then the thread itself run a command, with " sub" and " own" after it
 )
 
 // modelPages is the list of models, a page for each cursor.
@@ -160,6 +167,13 @@ type standInTurn struct {
 	late    []func()         // the answers that are held back
 	command string           // the item of the command it runs
 	end     chan string      // how it is told to end
+}
+
+// standInAsk is a request to the service that is open. Its answer is the raw line, or ""
+// when its turn ended first.
+type standInAsk struct {
+	turn   string
+	answer chan string
 }
 
 type standInMessage struct{ id, text string }
@@ -316,6 +330,14 @@ func (s *standInThreads) finish(t *standInTurn, status, failure string) {
 	for _, say := range t.late {
 		say()
 	}
+	// What the turn asked falls away with it, and that is said after its end.
+	for id, a := range s.answers {
+		if a.turn == t.id {
+			delete(s.answers, id)
+			s.out(`{"method":"serverRequest/resolved","params":{"threadId":%q,"requestId":%s},"emittedAtMs":1}`, s.id, id)
+			a.answer <- ""
+		}
+	}
 }
 
 func (s *standInThreads) say(turn string, item string) {
@@ -365,11 +387,45 @@ func (s *standInThreads) run(t *standInTurn, first standInMessage) {
 		end("failed", fmt.Sprintf(`{"message":"see https://api.example.test/with/a/path","codexErrorInfo":%s,"additionalDetails":null}`, rest))
 		return
 	case sayAsk:
-		for thereIs(deafFile) {
-			time.Sleep(time.Millisecond)
+		s.ask(s.id, t.id, `"method":%q,"params":{"threadId":%q,"turnId":%q,"itemId":"x"}`, rest, s.id, t.id)
+		end("completed", "null")
+		return
+	case sayTry:
+		if s.try(s.id, t.id, rest) == "cancel" {
+			end("interrupted", "null")
 		}
-		s.ask(`"method":%q,"params":{"threadId":%q,"turnId":%q,"itemId":"x","command":"ls","cwd":%q,"reason":null}`,
-			rest, s.id, t.id, s.cwd)
+		end("completed", "null")
+		return
+	case sayEdit:
+		if s.edit(t.id, rest) == "cancel" {
+			end("interrupted", "null")
+		}
+		end("completed", "null")
+		return
+	case sayTool:
+		// Also a cancel drops the call only, and the turn goes on (source).
+		appendTo(calledFile, s.askTool(t, "notes", rest))
+		end("completed", "null")
+		return
+	case sayBoth:
+		const thread, turn = "01a2b1db-0000-7000-8000-00000000050b", "01a2b1e1-0000-7000-8000-00000000050b"
+		done := make(chan bool)
+		s.mu.Lock()
+		next := s.asked + 1
+		s.mu.Unlock()
+		go func() {
+			defer close(done)
+			s.out(`{"method":"turn/started","params":{"threadId":%q,"turn":{"id":%q,"items":[],"status":"inProgress"}},"emittedAtMs":1}`, thread, turn)
+			s.try(thread, turn, rest+" sub")
+			s.out(`{"method":"turn/completed","params":{"threadId":%q,"turn":{"id":%q,"items":[],"status":"completed","error":null}},"emittedAtMs":1}`, thread, turn)
+		}()
+		for asked := 0; asked < next; time.Sleep(time.Millisecond) {
+			s.mu.Lock()
+			asked = s.asked
+			s.mu.Unlock()
+		}
+		s.try(s.id, t.id, rest+" own")
+		<-done
 		end("completed", "null")
 		return
 	case sayCall:
@@ -425,29 +481,95 @@ func (s *standInThreads) command(t *standInTurn, line string) {
 }
 
 // ask sends a request to the service and waits for its answer, which holds the turn.
-func (s *standInThreads) ask(format string, args ...any) string {
-	s.mu.Lock()
-	s.asked++
-	id, answer := fmt.Sprintf(`"ask-%d"`, s.asked), make(chan string, 1)
-	if s.answers == nil {
-		s.answers = map[string]chan string{}
+func (s *standInThreads) ask(thread, turn, format string, args ...any) string {
+	for thereIs(deafFile) {
+		time.Sleep(time.Millisecond)
 	}
-	s.answers[id] = answer
-	s.mu.Unlock()
+	s.mu.Lock()
+	id, a := fmt.Sprint(s.asked), &standInAsk{turn: turn, answer: make(chan string, 1)}
+	s.asked++
+	if s.answers == nil {
+		s.answers = map[string]*standInAsk{}
+	}
+	s.answers[id] = a
 	s.out(`{"id":`+id+`,`+format+`}`, args...)
-	got := <-answer
-	s.out(`{"method":"serverRequest/resolved","params":{"threadId":%q,"requestId":%s},"emittedAtMs":1}`, s.id, id)
+	s.mu.Unlock()
+	got := <-a.answer
+	if got != "" {
+		s.out(`{"method":"serverRequest/resolved","params":{"threadId":%q,"requestId":%s},"emittedAtMs":1}`, thread, id)
+	}
 	return got
+}
+
+// decided is what an answer says, in either of its forms.
+func decided(answer string) string {
+	var a struct {
+		Result struct{ Decision, Action string }
+	}
+	_ = json.Unmarshal([]byte(answer), &a)
+	return a.Result.Decision + a.Result.Action
+}
+
+// try runs a command as a tool call: the guard judges it, a person is asked, and then it
+// runs or it does not.
+func (s *standInThreads) try(thread, turn, line string) string {
+	s.mu.Lock()
+	s.ran++
+	item := fmt.Sprintf("call_%d", s.ran)
+	s.mu.Unlock()
+	if s.hook("PreToolUse", turn, map[string]any{"tool_name": "Bash", "tool_input": map[string]any{"command": line}}) {
+		return ""
+	}
+	say := func(method, status string) {
+		s.out(`{"method":%q,"params":{"item":{"type":"commandExecution","id":%q,"command":%q,"cwd":%q,"processId":null,"status":%q},"threadId":%q,"turnId":%q},"emittedAtMs":1}`,
+			method, item, line, s.cwd, status, thread, turn)
+	}
+	say("item/started", "inProgress")
+	word := "accept"
+	if s.policy != "never" {
+		word = decided(s.ask(thread, turn, `"method":"item/commandExecution/requestApproval","params":{"threadId":%q,"turnId":%q,"itemId":%q,"startedAtMs":1,"environmentId":null,"reason":"it is outside the folder","command":%q,"cwd":%q,"commandActions":[],"proposedExecpolicyAmendment":["x"],"availableDecisions":["accept",{"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["x"]}},"cancel"]}`,
+			thread, turn, item, line, s.cwd))
+	}
+	if word == "accept" {
+		cmd := exec.Command("/bin/bash", "-c", line)
+		cmd.Env = s.toolEnv()
+		_ = cmd.Run()
+		say("item/completed", "completed")
+	} else {
+		say("item/completed", "declined")
+	}
+	return word
+}
+
+// edit writes to a file as the model's patch does: the item names the files, and the
+// request does not.
+func (s *standInThreads) edit(turn, name string) string {
+	say := func(method, status string) {
+		s.out(`{"method":%q,"params":{"item":{"type":"fileChange","id":"patch_1","changes":[{"path":%q,"kind":{"type":"add"},"diff":"a new line\n"}],"status":%q},"threadId":%q,"turnId":%q},"emittedAtMs":1}`,
+			method, filepath.Join(s.cwd, name), status, s.id, turn)
+	}
+	say("item/started", "inProgress")
+	word := decided(s.ask(s.id, turn, `"method":"item/fileChange/requestApproval","params":{"threadId":%q,"turnId":%q,"itemId":"patch_1","startedAtMs":1,"reason":null,"grantRoot":null}`, s.id, turn))
+	if word == "accept" {
+		appendTo(name, "a new line")
+		say("item/completed", "completed")
+	} else {
+		say("item/completed", "declined")
+	}
+	return word
 }
 
 func (s *standInThreads) answered(id json.RawMessage, line string) {
 	s.mu.Lock()
 	waiting := s.answers[string(id)]
 	delete(s.answers, string(id))
+	n, err := strconv.Atoi(string(id))
+	if err == nil && n < s.asked { // also one that comes too late
+		appendTo(answersFile, line)
+	}
 	s.mu.Unlock()
 	if waiting != nil {
-		appendTo(answersFile, line)
-		waiting <- line
+		waiting.answer <- line
 	}
 }
 
@@ -490,16 +612,26 @@ func (s *standInThreads) connect() {
 func (s *standInThreads) call(t *standInTurn, params string) {
 	said := "there is no tool server"
 	for name, server := range s.config.Servers {
-		if server.ApprovalMode != "approve" {
+		if server.ApprovalMode != "approve" && s.askTool(t, name, params) != "accept" {
 			said = "refused: it needs an approval"
-			if s.policy != "never" {
-				said = s.ask(`"method":"mcpServer/elicitation/request","params":{"threadId":%q,"turnId":%q,"serverName":%q,"mode":"form","message":"Allow?","_meta":{"codex_approval_kind":"mcp_tool_call"}}`, s.id, t.id, name)
-			}
 			break
 		}
 		said = s.post(server, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":`+params+`}`)
 	}
 	appendTo(calledFile, said)
+}
+
+func (s *standInThreads) askTool(t *standInTurn, server, params string) string {
+	if s.policy == "never" {
+		return ""
+	}
+	var p struct {
+		Name      string
+		Arguments json.RawMessage
+	}
+	_ = json.Unmarshal([]byte(params), &p)
+	return decided(s.ask(s.id, t.id, `"method":"mcpServer/elicitation/request","params":{"threadId":%q,"turnId":%q,"serverName":%q,"environmentId":null,"mode":"form","_meta":{"codex_approval_kind":"mcp_tool_call","persist":["session","always"],"tool_name":%q,"tool_params":%s},"message":"Allow it?","requestedSchema":{"type":"object","properties":{}}}`,
+		s.id, t.id, server, p.Name, p.Arguments))
 }
 
 type standInServer struct {

@@ -4,9 +4,9 @@
 // This build signs seats in (muster #911) and creates and closes sessions on them
 // (muster #902), on Linux and macOS (muster #906). A session starts only in this
 // service's sandbox and only once its guard has proved itself (gate.go). It takes
-// messages, is stopped, and goes on over a restart of the service (muster #903). One
-// whose server has ended is not started again yet (muster #929), and nobody is asked for
-// an approval yet (muster #904).
+// messages, is stopped, and goes on over a restart of the service (muster #903), and its
+// approval requests are questions a person answers (muster #904). One whose server has
+// ended is not started again yet (muster #929).
 //
 // # What the service knows of a sign-in
 //
@@ -292,7 +292,7 @@ func (d *Driver) Capabilities() fleet.DriverCapabilities {
 		ReportsConversation:  fleet.Declared(false),
 		SupportsAgentSpec:    fleet.Declared(false),
 		AgentSpecParts:       &fleet.AgentSpecParts{},
-		Respond:              &fleet.RespondSupport{},
+		Respond:              &fleet.RespondSupport{Kinds: []fleet.PromptKind{fleet.PromptToolPermission}},
 		PermissionModeChange: &fleet.PermissionModeChangeSupport{},
 		DeadlineMs:           DefaultDeadlineMs,
 		Source:               fleet.CapabilitiesObserved,
@@ -304,15 +304,6 @@ func (d *Driver) Capabilities() fleet.DriverCapabilities {
 func (d *Driver) noSession(ref fleet.SessionRef) error {
 	return &fleet.Error{Kind: fleet.ErrorNotFound, Machine: d.machine, Session: &ref,
 		Message: "the codex runtime has no session with this id"}
-}
-
-// Respond: nothing is ever asked. The driver declines each approval itself (rpc.go).
-func (d *Driver) Respond(_ context.Context, _ fleet.Request, ref fleet.SessionRef, _ fleet.Response) (fleet.DeliveryReceipt, error) {
-	if d.find(ref.ID) == nil {
-		return fleet.DeliveryReceipt{}, d.noSession(ref)
-	}
-	return fleet.DeliveryReceipt{}, &fleet.Error{Kind: fleet.ErrorUnsupported, Machine: d.machine, Session: &ref,
-		Message: "this build asks nobody for an approval on the codex runtime: it declines each one itself (muster #904)"}
 }
 
 // SetPromptOutcomes implements driver.PromptOutcomeReporter. It is called before the

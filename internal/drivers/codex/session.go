@@ -220,9 +220,9 @@ func (d *Driver) fold(s *session, l *link, f keeper.Frame, body []byte) {
 	s.mu.Lock()
 	before := d.current(s)
 	s.view.apply(f, body)
-	var open []ask
+	var open []*ask
 	if f.K == frameLive {
-		s.live, open = true, slices.Clone(s.view.Asks)
+		s.live, open = true, slices.DeleteFunc(slices.Clone(s.view.Asks), func(a *ask) bool { return a.Shown })
 	}
 	if s.view.Exited && s.live {
 		s.live = false // the watcher says what it means
@@ -233,7 +233,8 @@ func (d *Driver) fold(s *session, l *link, f keeper.Frame, body []byte) {
 	close(s.changed)
 	s.changed = make(chan struct{})
 	s.mu.Unlock()
-	// What the server asked while nobody was there holds its turn until it is answered.
+	// What the server asked while nobody was there holds its turn until it is answered. What
+	// a person is asked is in the state by now.
 	for _, a := range open {
 		l.refuse(a.ID, a.Method)
 	}
@@ -250,6 +251,9 @@ func (d *Driver) connect(s *session, cl *keeper.Client, notice func(message)) *l
 	defer s.mu.Unlock()
 	s.view.startRun(cl.Hello.Run)
 	s.live, s.told = false, false
+	for _, a := range s.view.Asks {
+		a.given = false // the journal says whether the last link's answer got through
+	}
 	s.link = newLink(cl, func(l *link, f keeper.Frame, body []byte) { d.fold(s, l, f, body) }, notice)
 	return s.link
 }

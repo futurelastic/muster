@@ -49,7 +49,7 @@ type view struct {
 	Exited bool `json:"exited,omitempty"`
 
 	// Asks are the server's requests that have no answer yet, by their raw id.
-	Asks []ask `json:"asks,omitempty"`
+	Asks []*ask `json:"asks,omitempty"`
 
 	// Tool is what the server last said of the messaging tool.
 	Tool string `json:"tool,omitempty"`
@@ -60,6 +60,9 @@ type view struct {
 	// sent are the messages this driver wrote whose fate is still of interest. The view
 	// is saved only when none is, so they are never on disk but in the journal.
 	sent []*sent
+	// patches are the file changes under way, of any thread. Like the messages, they are
+	// never saved: the view is saved only when there are none.
+	patches []*patch
 }
 
 type turnEnd struct {
@@ -68,11 +71,6 @@ type turnEnd struct {
 	Outcome string `json:"outcome"`
 	// Cause is why it failed, one of the server's own words for it (turnFailures).
 	Cause string `json:"cause,omitempty"`
-}
-
-type ask struct {
-	ID     json.RawMessage `json:"id"`
-	Method string          `json:"method"`
 }
 
 // sent is one message of a caller: a turn/start or turn/steer with an id of its own.
@@ -171,14 +169,16 @@ func (v *view) apply(f keeper.Frame, body []byte) {
 		if v.Turn != "" {
 			v.end(turnEnd{ID: v.Turn, Outcome: "interrupted"}, at)
 		}
-		v.Asks, v.Exited, v.Blind = nil, true, false
+		v.endAllAsks(askTurnOver)
+		v.Exited, v.Blind = true, false
 	}
 }
 
 // gap: records are gone. What they said of a message or a turn cannot be told.
 func (v *view) gap() {
 	v.unsureAll()
-	v.Turn, v.Asks, v.ProbeCall, v.Blind = "", nil, 0, true
+	v.endAllAsks(askLost)
+	v.Turn, v.ProbeCall, v.Blind = "", 0, true
 }
 
 func (v *view) unsureAll() {
@@ -244,10 +244,6 @@ func (v *view) message(id string) *sent {
 	return nil
 }
 
-func (v *view) answeredAsk(id json.RawMessage) {
-	v.Asks = slices.DeleteFunc(v.Asks, func(a ask) bool { return bytes.Equal(a.ID, id) })
-}
-
 // heard takes a line of the server.
 func (v *view) heard(body []byte, at time.Time) {
 	var m taken
@@ -256,7 +252,7 @@ func (v *view) heard(body []byte, at time.Time) {
 	}
 	switch {
 	case m.Method != "" && m.ID != nil:
-		v.Asks = append(v.Asks, ask{ID: slices.Clone(m.ID), Method: m.Method})
+		v.opened(m, at)
 	case m.Method != "":
 		v.told(m.Method, m.Params, at)
 		for _, s := range v.sent {
@@ -332,6 +328,8 @@ func (v *view) told(method string, params json.RawMessage, at time.Time) {
 			ID       string `json:"id"`
 			Type     string `json:"type"`
 			ClientID string `json:"clientId"`
+			// Changes are read of a file change only: another item can have a field of this name.
+			Changes json.RawMessage `json:"changes"`
 		} `json:"item"`
 		RequestID json.RawMessage `json:"requestId"`
 		Name      string          `json:"name"`
@@ -351,7 +349,7 @@ func (v *view) told(method string, params json.RawMessage, at time.Time) {
 		return
 	}
 	if method == "serverRequest/resolved" { // of any thread: the requests of all are kept
-		v.answeredAsk(p.RequestID)
+		v.resolvedAsk(p.RequestID)
 		return
 	}
 	if method == "mcpServer/startupStatus/updated" {
@@ -359,6 +357,14 @@ func (v *view) told(method string, params json.RawMessage, at time.Time) {
 			_ = json.Unmarshal(p.Status, &v.Tool)
 		}
 		return
+	}
+	switch {
+	case method == "turn/completed":
+		v.turnOver(p.ThreadID, p.Turn.ID)
+	case p.Item.Type == "fileChange":
+		change := &patch{thread: p.ThreadID, turn: p.TurnID, item: p.Item.ID}
+		_ = json.Unmarshal(p.Item.Changes, &change.files) // else it is not known which files
+		v.announced(change, method == "item/completed")
 	}
 	if p.ThreadID != v.Thread {
 		return
@@ -436,14 +442,18 @@ func (v *view) found(turn string, at time.Time) {
 // quiet: no turn runs and nothing is outstanding, so the frames up to here need not be
 // read again.
 func (v *view) quiet() bool {
-	return v.Turn == "" && !v.Blind && !v.Exited && v.ProbeCall == 0 && len(v.Asks) == 0 &&
+	return v.Turn == "" && !v.Blind && !v.Exited && v.ProbeCall == 0 && len(v.Asks) == 0 && len(v.patches) == 0 &&
 		!slices.ContainsFunc(v.sent, func(m *sent) bool { return !m.settled() })
 }
 
 // atRest is a copy for the record.
 func (v *view) atRest() *view {
 	c := *v
-	c.sent, c.Commands, c.Asks = nil, slices.Clone(v.Commands), slices.Clone(v.Asks)
+	c.sent, c.patches, c.Commands, c.Asks = nil, nil, slices.Clone(v.Commands), nil
+	for _, a := range v.Asks {
+		kept := *a
+		c.Asks = append(c.Asks, &kept)
+	}
 	return &c
 }
 
@@ -462,6 +472,8 @@ func (v *view) state() fleet.SessionState {
 	switch {
 	case v.Blind:
 		return fleet.UnknownState(fleet.ConfidenceObserved, "a part of the session's journal is gone, and its server has not said yet what it does")
+	case v.asking() != nil:
+		return v.waitingFor(v.asking())
 	case v.Turn != "":
 		return fleet.ObservedState(fleet.StatusWorking, "a turn has started and has not ended", since())
 	}
