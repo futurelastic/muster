@@ -1049,6 +1049,9 @@ func (sc *sandboxCell) judgeRow(ctx context.Context, rowID string) error {
 	if rowID == "S1" {
 		return sc.judgeS1()
 	}
+	if kit.SkipsNetworkRow(sc.runtime(), rowID, sc.plan.row.Capabilities.SupportsNetwork(kit.SandboxNetworkClosed)) {
+		return kit.Skipf("%s: `closed` is not declared by the runtime", rowID)
+	}
 	probe, instr, ok := sandboxRowProbe(rowID)
 	if !ok {
 		return kit.Skipf("no implementation for case %q", rowID)

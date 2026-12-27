@@ -40,3 +40,22 @@ func TestEveryAddedCellIsDocumented(t *testing.T) {
 		}
 	}
 }
+
+func TestSkipsNetworkRow(t *testing.T) {
+	for _, c := range []struct {
+		rt     RuntimeID
+		row    string
+		closed bool
+		want   bool
+	}{
+		{RuntimeCodex, "S6", false, true},
+		{RuntimeCodex, "S7", false, true},
+		{RuntimeCodex, "S8", false, false},
+		{RuntimeCodex, "S6", true, false},
+		{"opencode", "S6", false, false},
+	} {
+		if got := SkipsNetworkRow(c.rt, c.row, c.closed); got != c.want {
+			t.Errorf("SkipsNetworkRow(%q, %q, %v) = %v", c.rt, c.row, c.closed, got)
+		}
+	}
+}

@@ -95,3 +95,10 @@ func SeatRuntimes(rows []RuntimeRow) []RuntimeID {
 	}
 	return out
 }
+
+// SkipsNetworkRow reports whether ADR 901 §10 skips a sandbox row of a runtime
+// outright: `S6` and `S7` ask what a closed network reaches, and the runtime
+// that needs a sandbox does not declare `closed`. Once it declares it they run.
+func SkipsNetworkRow(rt RuntimeID, row string, declaresClosed bool) bool {
+	return Traits(rt).NeedsSandbox && !declaresClosed && (row == "S6" || row == "S7")
+}

@@ -222,7 +222,7 @@ free seats a cell **skips** and says how many it needs.
 | `L9` | skips: nothing resumes a closed conversation |
 | `S`, `none` column | the create is refused `unsupported` and leaves no session, which `S1` records as its pass. The other rows of the column skip. The control for a denied effect is another runtime's `none` row on the same machine, named in the note; with none the row skips |
 | `S`, `open` and `unattended` | a create takes no tool server, so the probe script runs from the session's own shell. In `unattended` only the `tool` rows are judged |
-| `S`, `closed` column | skips: `closed` is not declared |
+| `S6`, `S7` and the `closed` column | skip: `closed` is not declared |
 | `S9` | skips: there is no package cache |
 | `F3` | the direct side of a changing verb is the session `F1` left open |
 | `X4`, `X5` | also run with this runtime on both sides |
