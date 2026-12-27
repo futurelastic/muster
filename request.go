@@ -7,17 +7,19 @@ package fleet
 // # Why this exists as one type
 //
 // Two defects in this design turned out to be the same defect. §13 required a
-// proxying service to present the original caller's authority, and §5.4
+// proxying service to carry the caller's authority to the peer, and §5.4
 // required a destructive operation to corroborate against the caller's own
 // observation. Neither was expressible, for the same reason: the operations in
 // §3 took domain arguments only, and had nowhere to carry anything the
-// *caller* knew.
+// *caller* knew. (What a relayed call presents today is ADR 860,
+// docs/adr/860-a-relayed-call-is-judged-by-what-the-peer-grants-the-relaying-machine.md.)
 //
 // Both failed in the way that shape of gap always fails — the missing value
 // was moved out of band, where it could be forgotten. For authority that
-// produced a silent security defect (a proxy substituting its own credential,
-// succeeding, and never reporting it). For corroboration it produced a rule
-// stated in the specification and enforceable by nobody.
+// produced a silent security defect (in a fleet sharing one token, a proxy
+// substituting its own credential, succeeding, and never reporting it). For
+// corroboration it produced a rule stated in the specification and enforceable
+// by nobody.
 //
 // Fixing them one at a time would fix two instances of a recurring problem.
 // This type fixes the class: caller-side context is a single parameter with
@@ -37,8 +39,8 @@ package fleet
 type Request struct {
 	// Caller is the authority this operation is performed on behalf of
 	// (§6, §13). Required for any operation that crosses a machine
-	// boundary; a driver that cannot present it refuses rather than
-	// substituting.
+	// boundary; what a remote driver presents to the peer from it is
+	// ADR 860, and a driver with nothing to present refuses.
 	Caller Caller
 
 	// Expect is what the caller believes about the target, for operations
