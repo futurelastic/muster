@@ -13,6 +13,7 @@ import (
 
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/driver"
+	"github.com/futurelastic/muster/internal/state"
 )
 
 // muster #628: the revoking sign-out. The oracles here are what each answer of
@@ -311,6 +312,56 @@ func TestSignOutReadsALongLivedTokenFromTheStoredSignIn(t *testing.T) {
 		if got := e.d.storedLoginKind(a); got != want {
 			t.Errorf("%s: kind = %q, want %q", body, got, want)
 		}
+	}
+}
+
+// Outside the Background context on macOS a sign-out could act on a stored
+// sign-in that is not the account folder's, so it is refused with nothing run.
+// The operator's override for starting sessions does not lift it.
+func TestSignOutOfAnAccountFolderIsRefusedOutsideBackground(t *testing.T) {
+	for _, c := range []struct {
+		name, server, service string
+		up                    bool
+		kind                  fleet.ErrorKind
+	}{
+		{"a desktop server", "Aqua", "Background", true, fleet.ErrorUnsupported},
+		{"a desktop service", "", "Aqua", false, fleet.ErrorUnsupported},
+		{"a context that cannot be read", "", "", false, fleet.ErrorUnreachable},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			m := &ctxMux{fakeMux: twoSessions(), serverUp: c.up, serverCtx: c.server, serverPID: "41"}
+			base := t.TempDir()
+			st, err := state.Open(base)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// The clock steps, so a guard that let this through would fail
+			// instead of waiting for a run that never answers.
+			var mu sync.Mutex
+			now := time.Unix(1785760000, 0)
+			clock := withClock(func() time.Time {
+				mu.Lock()
+				defer mu.Unlock()
+				now = now.Add(time.Second)
+				return now
+			})
+			d := ctxDriver(m, "darwin", c.service, clock, WithState(st),
+				WithRecordRoot(filepath.Join(base, ".claude", agentProjectsDir)),
+				WithAccountFolders(AccountFolderOptions{}), WithAllowDesktopServer(true))
+			mkdirs(t, filepath.Join(st.Dir(), accountsDirName, "work"))
+
+			_, _, err = revoke(d, "work")
+			var fe *fleet.Error
+			if !errors.As(err, &fe) || fe.Kind != c.kind {
+				t.Fatalf("sign-out = %v, want %s", err, c.kind)
+			}
+			if c.kind == fleet.ErrorUnsupported && fe.Reason != fleet.ReasonUnsafeServerContext {
+				t.Errorf("reason = %q", fe.Reason)
+			}
+			if m.newSessions != 0 {
+				t.Errorf("a refused sign-out started %d session(s)", m.newSessions)
+			}
+		})
 	}
 }
 
