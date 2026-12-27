@@ -3530,8 +3530,11 @@ and what it may declare, so that nothing built toward it promises more.
 - A session holds one prompt. A send while a turn runs, or while the agent asks for permission, is
   `refused` as one that clears by itself, so the service holds it (`deferred`, §2.4) and writes it
   after the turn. A send that was wholly written to the agent is `queued`: the protocol confirms
-  nothing before the turn's answer (`confirmsDelivery` false). While the agent is being started the
-  send is not ready and is held too; to a session that reads `dead` it is `refused`.
+  nothing before the turn's answer (`confirmsDelivery` false). While the agent is being started or
+  reached the send is not ready and is held too; to a session that reads `dead` it is `refused`.
+- A message the session's journal does not show within 5 seconds, or one written while the connection
+  to the agent's keeper broke, is `unknown`. The connection is given up and made again before any
+  other message is taken, so the line is then in the journal or never will be (ADR 890 § 7).
 - A message that opens as one of the agent's commands (for `opencode`, `/`) is `refused` unless the
   caller holds `human-relay`, and a create's `prompt` that does so is `invalid`.
 - `state` is read from the protocol: `working` while a prompt is unanswered, `waiting_input` while a
@@ -3542,7 +3545,10 @@ and what it may declare, so that nothing built toward it promises more.
   is never repeated.
 - `interrupt` cancels the turn, answers its open permission requests `cancelled`, and waits for the
   turn to end. One that has not ended within 10 seconds gets its agent stopped and started again, and
-  the answer's `note` says so.
+  the answer's `note` says so. A connection that breaks meanwhile is made again and the turn is
+  cancelled again on it; where that has not happened within the time, the `note` says that it is not
+  known whether the turn ended. An interrupt while the agent is not reached writes nothing and is a
+  retryable `unreachable`.
 - `usage` carries `context`, the size of the newest request, and no sums.
 - The service's messaging tool (muster #639) is given at every start of an agent that takes a tool
   server over HTTP, and approved in every permission mode. The protocol never says that it connected,

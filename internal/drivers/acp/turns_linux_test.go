@@ -2,6 +2,7 @@ package acp
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io/fs"
 	"os"
@@ -14,6 +15,7 @@ import (
 
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/driver"
+	"github.com/futurelastic/muster/internal/keeper"
 	"github.com/futurelastic/muster/internal/sessioncred"
 	"github.com/futurelastic/muster/internal/state"
 )
@@ -381,5 +383,233 @@ func TestMessagingTool(t *testing.T) {
 				t.Errorf("the session was given %v", servers)
 			}
 		})
+	}
+}
+
+// freeze stops the session's keeper where it is, so that nothing it is sent is
+// journaled until thaw. It stands for a keeper whose disk or machine stalls.
+func (r *rig) freeze(d *Driver, s fleet.Session) (thaw func()) {
+	r.t.Helper()
+	raw, err := os.ReadFile(filepath.Join(d.sessionDir(d.find(s.ID).key), keeperName, "run.json"))
+	must(r.t, err)
+	var run keeper.Run
+	must(r.t, json.Unmarshal(raw, &run))
+	must(r.t, syscall.Kill(run.Keeper.Pid, syscall.SIGSTOP))
+	thaw = func() { _ = syscall.Kill(run.Keeper.Pid, syscall.SIGCONT) }
+	r.t.Cleanup(thaw) // a test that fails must not leave it stopped
+	return thaw
+}
+
+// cut breaks the session's connection to its keeper. The keeper and the agent go
+// on.
+func cut(d *Driver, s fleet.Session) {
+	held := d.find(s.ID)
+	held.mu.Lock()
+	l := held.link
+	held.mu.Unlock()
+	if l != nil {
+		_ = l.cl.Close()
+	}
+}
+
+// reached waits until the session's agent is reached again.
+func reached(t *testing.T, d *Driver, s fleet.Session) {
+	t.Helper()
+	eventually(t, "the session is reached again", func() bool { return statusOf(t, d, s) != fleet.StatusUnknown })
+}
+
+// A keeper that does not journal a prompt in time: the line is still on its way,
+// so the connection is given up before anybody else may write.
+func TestSend_AStalledKeeperNeverGivesTheAgentTwoPrompts(t *testing.T) {
+	r, cfg := sessionRig(t)
+	cfg.limits.confirm = 300 * time.Millisecond
+	d := open(t, cfg)
+	s := mustCreate(t, d, in(t.TempDir()))
+	thaw := r.freeze(d, s)
+
+	if receipt := send(t, d, s, "WAIT one"); receipt.Outcome != fleet.OutcomeUnknown {
+		t.Errorf("a send to a stalled keeper answered %+v", receipt)
+	}
+	receipt, err := d.Send(t.Context(), fleet.Request{}, s.SessionRef, "two", driver.SendOptions{Submit: true})
+	if !errors.Is(err, driver.ErrSessionNotReady) {
+		t.Errorf("the next send answered %+v, %v; want not ready, which the service holds", receipt, err)
+	}
+	thaw()
+	reached(t, d, s)
+	r.release("one")
+	waitStatus(t, d, s, fleet.StatusIdle)
+	mustQueue(t, d, s, "three")
+	eventually(t, "the agent has the last message", func() bool { return slices.Contains(r.prompts(), "three") })
+	waitStatus(t, d, s, fleet.StatusIdle)
+	// The first line was in the journal by the time the connection was made again,
+	// or it never will be. The second was never written.
+	if got := r.prompts(); slices.Contains(got, "two") || len(got) > 2 {
+		t.Errorf("the agent was given %q", got)
+	}
+	r.onePromptAtATime()
+}
+
+func TestSend_LinkCutWhileWriting(t *testing.T) {
+	r, cfg := sessionRig(t)
+	d := open(t, cfg)
+	s := mustCreate(t, d, in(t.TempDir()))
+	thaw := r.freeze(d, s)
+
+	held := d.find(s.ID)
+	held.mu.Lock()
+	before := held.view.MaxID
+	l := held.link
+	held.mu.Unlock()
+	answered := make(chan fleet.DeliveryReceipt, 1)
+	go func() {
+		receipt, _ := d.Send(context.Background(), fleet.Request{}, s.SessionRef, "WAIT one", driver.SendOptions{Submit: true})
+		answered <- receipt
+	}()
+	eventually(t, "the prompt is on the connection", func() bool {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		return len(l.refusals) == 1 && before < l.last
+	})
+	l.sending.Lock() // the write is over once nothing holds this
+	l.sending.Unlock()
+	cut(d, s)
+	if receipt := <-answered; receipt.Outcome != fleet.OutcomeUnknown {
+		t.Errorf("a send over a connection that broke answered %+v", receipt)
+	}
+	receipt, err := d.Send(t.Context(), fleet.Request{}, s.SessionRef, "two", driver.SendOptions{Submit: true})
+	if !errors.Is(err, driver.ErrSessionNotReady) {
+		t.Errorf("the next send answered %+v, %v; want not ready", receipt, err)
+	}
+	thaw()
+	reached(t, d, s)
+	r.release("one")
+	waitStatus(t, d, s, fleet.StatusIdle)
+	mustQueue(t, d, s, "three")
+	waitStatus(t, d, s, fleet.StatusIdle)
+	eventually(t, "the agent has the last message", func() bool { return slices.Contains(r.prompts(), "three") })
+	if got := r.prompts(); slices.Contains(got, "two") || len(got) > 2 {
+		t.Errorf("the agent was given %q", got)
+	}
+	r.onePromptAtATime()
+}
+
+func TestSend_ManyAtOnce(t *testing.T) {
+	r, cfg := sessionRig(t)
+	d := open(t, cfg)
+	s := mustCreate(t, d, in(t.TempDir()))
+	const senders = 20
+	answers := make(chan fleet.DeliveryReceipt, senders)
+	for range senders {
+		go func() {
+			receipt, err := d.Send(context.Background(), fleet.Request{}, s.SessionRef, "WAIT one", driver.SendOptions{Submit: true})
+			if err != nil {
+				receipt.Reason = err.Error()
+			}
+			answers <- receipt
+		}()
+	}
+	queued := 0
+	for range senders {
+		switch receipt := <-answers; {
+		case receipt.Outcome == fleet.OutcomeQueued:
+			queued++
+		case receipt.Outcome != fleet.OutcomeRefused || !receipt.ClearsByItself:
+			t.Errorf("a sender was answered %+v", receipt)
+		}
+	}
+	if queued != 1 {
+		t.Errorf("%d senders were queued, want one", queued)
+	}
+	r.release("one")
+	waitStatus(t, d, s, fleet.StatusIdle)
+	if got := r.prompts(); len(got) != 1 {
+		t.Errorf("the agent was given %q", got)
+	}
+	r.onePromptAtATime()
+}
+
+type interrupted struct {
+	ack fleet.Ack
+	err error
+}
+
+// interrupting starts an interrupt and returns once the agent has its cancel.
+func (r *rig) interrupting(d *Driver, s fleet.Session) <-chan interrupted {
+	r.t.Helper()
+	done := make(chan interrupted, 1)
+	go func() {
+		ack, err := d.Interrupt(context.Background(), fleet.Request{}, s.SessionRef)
+		done <- interrupted{ack, err}
+	}()
+	eventually(r.t, "the agent has its cancel", func() bool { return slices.Contains(r.methods(), "session/cancel") })
+	return done
+}
+
+func (r *rig) cancels() (n int) {
+	for _, m := range r.methods() {
+		if m == "session/cancel" {
+			n++
+		}
+	}
+	return n
+}
+
+// The connection breaks while an interrupt waits: the turn is cancelled again on
+// the next one, and one that still does not settle gets a new agent.
+func TestInterrupt_TheConnectionBreaks(t *testing.T) {
+	r, cfg := sessionRig(t)
+	d := open(t, cfg)
+	s := mustCreate(t, d, in(t.TempDir()))
+	mustQueue(t, d, s, "DEAF")
+	r.waitPrompts(1)
+	done := r.interrupting(d, s)
+	cut(d, s)
+	got := <-done
+	must(t, got.err)
+	if !got.ack.Accepted || got.ack.Note != unsettled {
+		t.Errorf("the interrupt answered %+v", got.ack)
+	}
+	eventually(t, "a new agent is up", func() bool { return len(r.starts()) == 2 && statusOf(t, d, s) == fleet.StatusIdle })
+	if n := r.cancels(); n != 2 {
+		t.Errorf("the agent was sent %d cancels, want one on each connection", n)
+	}
+}
+
+// And when it cannot be made again in time, the answer says that nobody knows.
+func TestInterrupt_TheAgentIsNotReached(t *testing.T) {
+	r, cfg := sessionRig(t)
+	d := open(t, cfg)
+	s := mustCreate(t, d, in(t.TempDir()))
+	mustQueue(t, d, s, "DEAF")
+	r.waitPrompts(1)
+	done := r.interrupting(d, s)
+	thaw := r.freeze(d, s)
+	cut(d, s)
+	got := <-done
+	must(t, got.err)
+	if !got.ack.Accepted || got.ack.Note != unreached {
+		t.Errorf("the interrupt answered %+v", got.ack)
+	}
+	_, err := d.Interrupt(t.Context(), fleet.Request{}, s.SessionRef)
+	if kind, retryable := kindOf(err); kind != fleet.ErrorUnreachable || !retryable {
+		t.Errorf("an interrupt while the agent is not reached answered %v", err)
+	}
+	thaw()
+	if st := waitStatus(t, d, s, fleet.StatusWorking); st.LastTurn != nil {
+		t.Errorf("the turn still runs and the state is %+v", st)
+	}
+	if len(r.starts()) != 1 {
+		t.Errorf("the agent started %d times; nothing said it would be replaced", len(r.starts()))
+	}
+}
+
+// A link that has ended is not written to, also in the moment before the watcher
+// has given it up.
+func TestSend_ALinkThatHasEnded(t *testing.T) {
+	l := &link{done: make(chan struct{})}
+	close(l.done)
+	receipt, err := (&Driver{}).ready(&session{up: true, link: l})
+	if receipt != nil || !errors.Is(err, driver.ErrSessionNotReady) {
+		t.Errorf("ready answered %+v, %v", receipt, err)
 	}
 }

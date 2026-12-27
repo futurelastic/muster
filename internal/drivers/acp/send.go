@@ -114,7 +114,7 @@ func (d *Driver) ready(s *session) (*fleet.DeliveryReceipt, error) {
 	case !s.up && s.state.Status == fleet.StatusDead:
 		r := refused("the session's agent has ended and is not started again, and nothing was written; close the session")
 		return &r, nil
-	case !s.up || s.link == nil || s.stuck != "" || s.view.Exited || s.view.Blind || s.view.Broken:
+	case !s.up || s.link == nil || s.link.over() || s.stuck != "" || s.view.Exited || s.view.Blind || s.view.Broken:
 		return nil, notReady("the session's agent is being started or reached")
 	case s.view.Prompt != 0 || len(s.view.permissions()) > 0:
 		r := refused("a turn is running, and the agent takes one prompt at a time; nothing was written").Clearing()
@@ -167,7 +167,11 @@ func (d *Driver) enter() bool {
 	return true
 }
 
-// put writes the prompt and reads from the journal what became of the line.
+// put writes the prompt and reads from the journal what became of the line. It
+// returns while the caller still holds the session: where it cannot say that the
+// journal holds the prompt, the link is given up first, so that nobody writes a
+// second one over it. Attaching again is the keeper's cut-off (ADR 890 § 7): the
+// line is in the journal by then, or never will be.
 func (d *Driver) put(s *session, text string, release func()) (fleet.DeliveryReceipt, error) {
 	s.mu.Lock()
 	l, sessionID := s.link, s.rec.ID
@@ -180,18 +184,19 @@ func (d *Driver) put(s *session, text string, release func()) (fleet.DeliveryRec
 		"prompt": []any{map[string]string{"type": "text", "text": text}}})
 	if err != nil {
 		// The connection to the keeper broke while the line was on it.
-		l.close()
+		d.giveUp(s, l, "the connection to the session's agent broke while a message was written, and is made again")
 		return unknown("the connection to the session's agent broke while the message was written"), nil
 	}
 	defer forget()
 	deadline := time.NewTimer(d.limits.confirm)
 	defer deadline.Stop()
-	lost := false
+	lost, journaled := false, false
 	for {
 		s.mu.Lock()
 		w, exited, changed, current := s.view.write, s.view.Exited, s.changed, s.link == l
 		s.mu.Unlock()
 		if w.id == id {
+			journaled = true
 			release() // the journal holds the prompt: whoever looks now sees a turn
 			switch {
 			case w.failed:
@@ -205,6 +210,7 @@ func (d *Driver) put(s *session, text string, release func()) (fleet.DeliveryRec
 				Reason: "the session's agent ended (" + exitText(l.ended()) + ") while the message was written to it"}, nil
 		}
 		if lost || !current {
+			d.giveUp(s, l, "the connection to the session's agent broke while a message was written, and is made again")
 			return unknown("the connection to the session's agent broke before it was known whether the message was written"), nil
 		}
 		select {
@@ -220,6 +226,12 @@ func (d *Driver) put(s *session, text string, release func()) (fleet.DeliveryRec
 		case <-l.done:
 			lost = true // what was read before the link ended is looked at once more
 		case <-deadline.C:
+			s.mu.Lock()
+			journaled = journaled || s.view.write.id == id
+			s.mu.Unlock()
+			if !journaled {
+				d.giveUp(s, l, "the session's agent has not taken a message in time, and the connection to it is made again")
+			}
 			return unknown("it is not known whether the message was written: the agent has not taken it yet"), nil
 		case <-d.ctx.Done():
 			return unknown("the service stopped before it was known whether the message was written"), nil

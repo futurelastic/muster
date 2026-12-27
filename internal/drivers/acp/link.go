@@ -332,6 +332,17 @@ func (l *link) ended() *keeper.Exit {
 	return l.exit
 }
 
+// over reports whether the connection has ended, so that nothing written to it
+// would arrive.
+func (l *link) over() bool {
+	select {
+	case <-l.done:
+		return true
+	default:
+		return false
+	}
+}
+
 func (l *link) close() {
 	_ = l.cl.Close()
 	<-l.done

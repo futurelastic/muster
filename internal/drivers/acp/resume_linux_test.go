@@ -2,6 +2,7 @@ package acp
 
 import (
 	"errors"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/driver"
 	"github.com/futurelastic/muster/internal/keeper"
+	"github.com/futurelastic/muster/internal/privfs"
 )
 
 func kill(t *testing.T, d *Driver, s fleet.Session) {
@@ -305,4 +307,57 @@ func TestClose_WhileTheAgentIsStartedAgain(t *testing.T) {
 		t.Errorf("the close answered %+v", ack)
 	}
 	r.nothingLeft(d, "the close")
+}
+
+// A keeper of another run than the one the guard was proved in, as a service that
+// stopped in the middle of a start leaves, is stopped and not spoken to.
+func TestRestart_AnUnprovedRunIsNotAdopted(t *testing.T) {
+	r, cfg := sessionRig(t)
+	d := open(t, cfg)
+	s := mustCreate(t, d, in(t.TempDir()))
+	held := d.find(s.ID)
+	must(t, d.Shutdown())
+	rec := held.record()
+	unproved, agent := rec.Run, rec.Server.Pid
+	rec.Run, rec.View, rec.Cursor = "the-run-before", nil, 0
+	must(t, d.records.Save(held.key, rec))
+	asked := len(r.methods())
+
+	d = open(t, cfg)
+	r.restarted(d, s, 2)
+	eventually(t, "the unproved agent is stopped", func() bool { return !alive(agent) })
+	if after := d.find(s.ID).record(); after.Run == unproved || after.Server.Pid == agent {
+		t.Errorf("the record is %+v", after)
+	}
+	if got := r.methods()[asked:]; len(got) < 2 || got[0] != "initialize" || got[1] != "session/resume" {
+		t.Errorf("after the restart the agents were asked %v; the first is the new one's start", got)
+	}
+}
+
+// The home is the session's to write. A link it left where the service writes is
+// removed, and nothing is written through it.
+func TestResume_AHomeWithLinks(t *testing.T) {
+	for _, name := range []string{homeName, filepath.Join(homeName, "config"), filepath.Join(homeName, "config", "opencode")} {
+		t.Run(filepath.ToSlash(name), func(t *testing.T) {
+			r, cfg := sessionRig(t)
+			d := open(t, cfg)
+			s := mustCreate(t, d, in(t.TempDir()))
+			outside := t.TempDir()
+			must(t, os.WriteFile(filepath.Join(outside, "keep"), []byte("as it was"), 0o600))
+			at := filepath.Join(d.sessionDir(d.find(s.ID).key), name)
+			must(t, privfs.RemoveAll(at))
+			must(t, os.Symlink(outside, at))
+
+			kill(t, d, s)
+			r.restarted(d, s, 2)
+			entries, err := os.ReadDir(outside)
+			must(t, err)
+			if len(entries) != 1 || entries[0].Name() != "keep" {
+				t.Errorf("outside the home there is now %v", entries)
+			}
+			if fi, err := os.Lstat(at); err != nil || !fi.IsDir() {
+				t.Errorf("in the link's place there is %v, %v", fi, err)
+			}
+		})
+	}
 }

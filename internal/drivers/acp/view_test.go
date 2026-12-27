@@ -1,6 +1,7 @@
 package acp
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -148,5 +149,77 @@ func TestView_AFrameIsTakenOnce(t *testing.T) {
 	j.v.apply(keeper.Frame{K: frameIn, S: 1}, []byte(prompt))
 	if j.v.Prompt != 0 || j.v.Turns != turns || !j.v.quiet() {
 		t.Errorf("the view is %+v", j.v)
+	}
+}
+
+// A view is saved with no prompt open. Folded on from there, it says what one
+// fold of the whole journal says.
+func TestView_SavedAndFoldedOnSaysTheSame(t *testing.T) {
+	line := func(id, method string) string {
+		return `{"id":` + id + `,"method":"` + method + `","params":{"sessionId":"s1"}}`
+	}
+	update := func(body string) string {
+		return `{"method":"session/update","params":{"sessionId":"s1","update":` + body + `}}`
+	}
+	frames := []keeper.Frame{}
+	bodies := []string{}
+	add := func(f keeper.Frame, body string) {
+		f.S, f.T = uint64(len(frames)+1), "2026-01-02T03:04:05Z"
+		frames, bodies = append(frames, f), append(bodies, body)
+	}
+	of := func(kind string) keeper.Frame { return keeper.Frame{K: kind, Of: uint64(len(frames))} }
+	add(keeper.Frame{K: frameStart}, "")
+	add(keeper.Frame{K: frameIn}, line("9", "session/new"))
+	add(keeper.Frame{K: frameOut}, `{"id":9,"result":{"sessionId":"s1"}}`)
+	add(keeper.Frame{K: frameIn}, line("10", "session/prompt"))
+	add(of(frameSent), "")
+	add(keeper.Frame{K: frameOut}, update(`{"sessionUpdate":"usage_update","used":7,"size":100}`))
+	add(keeper.Frame{K: frameOut}, update(`{"sessionUpdate":"tool_call","title":"tool_send"}`))
+	add(keeper.Frame{K: frameOut}, `{"id":0,"method":"session/request_permission","params":{}}`)
+	add(keeper.Frame{K: frameIn}, `{"method":"session/cancel","params":{"sessionId":"s1"}}`)
+	add(keeper.Frame{K: frameIn}, `{"id":0,"result":{"outcome":{"outcome":"cancelled"}}}`)
+	add(keeper.Frame{K: frameOut}, `{"id":10,"result":{"stopReason":"cancelled"}}`)
+	add(keeper.Frame{K: frameIn}, line("11", "session/prompt"))
+	add(of(frameFail), "")
+	add(keeper.Frame{K: frameExit}, "")
+	add(keeper.Frame{K: frameStart}, "")
+	add(keeper.Frame{K: frameIn}, line("12", "session/load"))
+	add(keeper.Frame{K: frameOut}, update(`{"sessionUpdate":"usage_update","used":99,"size":100}`))
+	add(keeper.Frame{K: frameOut}, `{"id":12,"result":{}}`)
+	add(keeper.Frame{K: frameIn}, line("13", "session/prompt"))
+	add(keeper.Frame{K: frameOut}, `{"id":13,"result":{"stopReason":"end_turn"}}`)
+
+	fold := func(v *view, from, to int) {
+		v.Session, v.Tool = "s1", "tool"
+		for i := from; i < to; i++ {
+			v.apply(frames[i], []byte(bodies[i]))
+		}
+	}
+	said := func(v *view) string {
+		raw, err := json.Marshal([]any{v.atRest(), v.state()})
+		must(t, err)
+		return string(raw)
+	}
+	var whole view
+	fold(&whole, 0, len(frames))
+	saved := 0
+	for cut := range len(frames) + 1 {
+		var first view
+		fold(&first, 0, cut)
+		if first.Prompt != 0 {
+			continue
+		}
+		saved++
+		raw, err := json.Marshal(first.atRest())
+		must(t, err)
+		var again view
+		must(t, json.Unmarshal(raw, &again))
+		fold(&again, cut, len(frames))
+		if said(&again) != said(&whole) {
+			t.Errorf("saved after %d frames it says %s, want %s", cut, said(&again), said(&whole))
+		}
+	}
+	if saved < 10 || whole.Turns != 3 || !whole.ToolSeen {
+		t.Fatalf("the frames do not say enough: saved %d times, %s", saved, said(&whole))
 	}
 }

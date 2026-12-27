@@ -336,13 +336,13 @@ func (d *Driver) reach(s *session) error {
 	return nil
 }
 
-// drop gives up a link that broke or whose agent is being replaced. The keeper
-// and the agent are not touched.
-func (d *Driver) drop(s *session, l *link, evidence string) {
+// drop gives up a link that broke or whose agent is being replaced, and reports
+// whether it was still the session's. The keeper and the agent are not touched.
+func (d *Driver) drop(s *session, l *link, evidence string) bool {
 	s.mu.Lock()
 	if s.link != l || s.gone {
 		s.mu.Unlock()
-		return
+		return false
 	}
 	before := d.current(s)
 	s.link, s.up = nil, false
@@ -352,6 +352,16 @@ func (d *Driver) drop(s *session, l *link, evidence string) {
 	}
 	s.moved()
 	s.mu.Unlock()
+	return true
+}
+
+// giveUp drops a link and closes it, so that the watcher makes another. A link
+// that is no longer the session's is left alone: a close that took it still has
+// to speak over it.
+func (d *Driver) giveUp(s *session, l *link, evidence string) {
+	if d.drop(s, l, evidence) {
+		l.close()
+	}
 }
 
 // watch watches a session's agent until it cannot be started again, the session

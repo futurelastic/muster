@@ -15,7 +15,11 @@ import (
 // cancelledOutcome is the answer to a request for permission of a cancelled turn.
 var cancelledOutcome = map[string]any{"outcome": map[string]string{"outcome": "cancelled"}}
 
-const unsettled = "the turn did not settle, so its agent is being stopped and started again"
+const (
+	unsettled = "the turn did not settle, so its agent is being stopped and started again"
+	unreached = "the connection to the session's agent broke while its turn was being cancelled, and it is not known " +
+		"whether the turn ended; read the session's state, and interrupt again if it still runs"
+)
 
 // Interrupt implements driver.Driver.
 func (d *Driver) Interrupt(ctx context.Context, _ fleet.Request, ref fleet.SessionRef) (fleet.Ack, error) {
@@ -29,6 +33,9 @@ func (d *Driver) Interrupt(ctx context.Context, _ fleet.Request, ref fleet.Sessi
 	}
 	s.mu.Lock()
 	gone, up, dead := s.gone, s.up, !s.up && s.state.Status == fleet.StatusDead
+	// With no agent up, none runs a turn while one is being started or waits to be.
+	// One that is only out of reach may well run on.
+	noAgent := !s.up && (s.parked || s.state.Status == fleet.StatusStarting)
 	ending := s.rec.Ending
 	l, id := s.link, s.rec.ID
 	open := s.view.Prompt != 0 || len(s.view.permissions()) > 0
@@ -49,8 +56,12 @@ func (d *Driver) Interrupt(ctx context.Context, _ fleet.Request, ref fleet.Sessi
 		release()
 		return fleet.Ack{}, &fleet.Error{Kind: fleet.ErrorConflict, Machine: d.machine, Session: &ref,
 			Message: "the session's agent has ended and is not started again; close the session"}
+	case noAgent:
+		return accepted("no turn runs: the session's agent is being started, or waits to be")
 	case !up || l == nil:
-		return accepted("no turn runs: the session's agent is being started or reached")
+		release()
+		return fleet.Ack{}, d.fail(fleet.ErrorUnreachable, true,
+			"the session's agent is not reached, so whether a turn runs is not known; nothing was written, interrupt again in a moment")
 	case !open:
 		return accepted("no turn runs")
 	case !d.enter():
@@ -77,20 +88,28 @@ func (d *Driver) Interrupt(ctx context.Context, _ fleet.Request, ref fleet.Sessi
 }
 
 // stopTurn cancels the turn and waits for it to end. The caller holds the session.
+// A connection that breaks meanwhile may have lost the cancel, so it is written
+// again on the next one.
 func (d *Driver) stopTurn(s *session, l *link, id string) (fleet.Ack, error) {
+	const broke = "the connection to the session's agent broke while a turn was cancelled, and is made again"
 	// Written first: with a request for permission answered before it, the agent
 	// could go on with the turn once more.
-	if err := l.notify("session/cancel", map[string]string{"sessionId": id}); err != nil {
-		l.close()
+	cancel := func() error { return l.notify("session/cancel", map[string]string{"sessionId": id}) }
+	if err := cancel(); err != nil {
+		d.giveUp(s, l, broke)
 		return fleet.Ack{}, d.fail(fleet.ErrorUnreachable, true, "the interrupt could not be written to the session's agent")
 	}
 	answered := map[string]bool{}
 	settle := time.NewTimer(d.limits.settle)
 	defer settle.Stop()
-	stuck := false
+	stuck, moved := false, false
 	for {
 		s.mu.Lock()
-		current, changed, gone := s.link == l, s.changed, s.gone
+		var now *link // the one to the agent, nil while it is not reached
+		if s.up {
+			now = s.link
+		}
+		changed, gone := s.changed, s.gone
 		running := s.view.Prompt != 0
 		asks := s.view.permissions()
 		s.mu.Unlock()
@@ -101,10 +120,23 @@ func (d *Driver) stopTurn(s *session, l *link, id string) (fleet.Ack, error) {
 			}
 			return ack, nil
 		}
-		for _, a := range asks {
-			if current && !answered[string(a.ID)] {
-				answered[string(a.ID)] = true
-				_ = l.reply(a.ID, cancelledOutcome)
+		if now != nil && now != l && !stuck {
+			l, answered = now, map[string]bool{}
+			if err := cancel(); err != nil {
+				d.giveUp(s, l, broke)
+				continue
+			}
+			if !moved { // once: connections that keep breaking do not put off the end
+				moved = true
+				settle.Reset(d.limits.settle)
+			}
+		}
+		if now == l {
+			for _, a := range asks {
+				if !answered[string(a.ID)] {
+					answered[string(a.ID)] = true
+					_ = l.reply(a.ID, cancelledOutcome)
+				}
 			}
 		}
 		select {
@@ -113,12 +145,14 @@ func (d *Driver) stopTurn(s *session, l *link, id string) (fleet.Ack, error) {
 			if stuck {
 				return fleet.Ack{Accepted: true, Note: unsettled}, nil
 			}
-			stuck = true
 			s.mu.Lock()
-			if s.link == l && s.up {
-				s.stuck = "an interrupted turn did not settle"
+			if s.up && s.link != nil {
+				stuck, s.stuck = true, "an interrupted turn did not settle"
 			}
 			s.mu.Unlock()
+			if !stuck {
+				return fleet.Ack{Accepted: true, Note: unreached}, nil
+			}
 			s.wake()
 			settle.Reset(d.limits.settle)
 		case <-d.ctx.Done():
