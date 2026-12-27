@@ -5315,7 +5315,13 @@ POST /v1/machines/{machine}/requests/{request}/input
 
 `{machine}` is the machine the request came from. The reply goes to the session
 that sent it, under the name it has **now**, and reaches no other: a session that
-closed stays closed even if a new one takes its name. It is delivered as
+closed stays closed even if a new one takes its name. That holds up to the write
+itself (muster #938): the write is bound to the start time of the session that was
+checked, so a name taken between the check and the write is written nothing.
+A session found closed then answers `sender-closed`; otherwise the reply is
+`deferred` and released as any held reply. A held message that carries a reply
+number is bound the same way to the session it was addressed to. A runtime that
+reports no start time for a session is written by name. It is delivered as
 `…/input` would deliver it — held, refused and audited the same way, always
 submitted, always labelled with its sender — and needs the `send` grant (`relay`
 for a peer, as §5 says). `route`, `submit`, the resume and replace flags,

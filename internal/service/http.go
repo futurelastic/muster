@@ -2772,6 +2772,12 @@ func (svc *Service) serveSend(w http.ResponseWriter, r *http.Request, cfg Config
 	repeatPerson := proof.repeatPerson()
 
 	req := requestFrom(r)
+	// muster #938: only a reply binds its write to one run, the one its sender
+	// was verified as. A plain send goes by the name its caller addressed.
+	req.Expect = fleet.Expectation{}
+	if reply != nil {
+		req.Expect.StartedAt = reply.startedAt
+	}
 	callCtx := r.Context()
 	var (
 		d               driver.Driver
@@ -2940,6 +2946,9 @@ func (svc *Service) serveSend(w http.ResponseWriter, r *http.Request, cfg Config
 	var (
 		instance, cannot string
 		cerr             error
+		// closed is the refusal of a reply whose session was found closed
+		// while this call was under way (muster #938).
+		closed *fleet.Error
 	)
 	// 1. A repeat of a limited message already waiting is the same send.
 	// Answered before a place is taken, or a retry after the window moved
@@ -2971,6 +2980,18 @@ func (svc *Service) serveSend(w http.ResponseWriter, r *http.Request, cfg Config
 	if (waits || limited) && !(limited && composerBound) {
 		ref := fleet.SessionRef{Machine: machine, ID: id}
 		instance, cannot, cerr = svc.nextTurnCheck(ctx, d, ref, driver.LabelledBlock(body.Text, from, person, sr.number))
+		// muster #938: that run was read by name. It is the sender's only if the
+		// sender is still under the name afterwards.
+		if senderHandle != "" && cerr == nil && cannot == "" {
+			switch now, ferr := svc.resolveSender(r.Context(), req, senderHandle, parseDeadline(r)); {
+			case ferr != nil && ferr.Reason == fleet.ReasonSenderClosed:
+				closed = ferr
+			case ferr != nil:
+				cerr = ferr
+			case now.ID != id:
+				cerr = errors.New("the session being answered changed its name meanwhile: send the reply again")
+			}
+		}
 		if cerr == nil && waits {
 			// One kept for an earlier run of the name is not this send.
 			current, _ := svc.sessionCredentialStore().HandleOf(resolvedRuntime, id)
@@ -2996,6 +3017,8 @@ func (svc *Service) serveSend(w http.ResponseWriter, r *http.Request, cfg Config
 	// stops in between still tells the sender what becomes of it.
 	svc.prepareStop(ctx, d, resolvedRuntime, id, auditID, sr)
 	switch {
+	case closed != nil:
+		err = closed
 	case limited:
 		switch {
 		case composerBound:
@@ -3078,6 +3101,23 @@ func (svc *Service) serveSend(w http.ResponseWriter, r *http.Request, cfg Config
 		receipt, err = d.Send(ctx, req, fleet.SessionRef{Machine: machine, ID: id}, body.Text, driver.SendOptions{OnWrite: svc.onWrite(spoken), DeliveryID: auditID, Sender: &caller, PersonID: repeatPerson, PersonLapsed: proof.repeatLapsed(), ReplyNumber: sr.number, ReplyRequest: sr.forward, ReplyTo: replyTo, HumanProof: forwardProof, Submit: submit, ResumeIfStranded: body.ResumeIfStranded, ReplaceIfStranded: body.ReplaceIfStranded, ExpectComposerDigest: body.Expect, From: from, Person: person, Route: route, HumanRelay: humanRelay, HumanRelayPerson: humanRelay && humanRelayByPerson, RemoteControl: svc.remoteControl(r), LiveLaneOnly: true, NextTurn: nextTurn})
 		// Before any turning into a hold below: this is what the driver did.
 		svc.finishSpeaker(spoken, receipt, err)
+		// muster #938: another run took the sender's name between its check and
+		// the write, and nothing was written. The handle says what became of the
+		// sender. Closed is the answer. Otherwise the reply is kept, under the
+		// name the sender has now where that is known, and the release looks again.
+		if reply != nil && errors.Is(err, driver.ErrAnotherSession) {
+			now, ferr := svc.resolveSender(r.Context(), req, senderHandle, parseDeadline(r))
+			if ferr != nil && ferr.Reason == fleet.ReasonSenderClosed {
+				err = ferr
+			} else {
+				if ferr == nil {
+					id = now.ID
+				}
+				receipt, err = fleet.DeliveryReceipt{Outcome: fleet.OutcomeRefused,
+					Reason: "the name of the session being answered held another session when the reply was to be " +
+						"written; nothing was written"}.Clearing(), nil
+			}
+		}
 		switch {
 		case deferrable && err == nil && receipt.Outcome == fleet.OutcomeRefused && receipt.ClearsByItself:
 			receipt = hold(receipt.Reason)

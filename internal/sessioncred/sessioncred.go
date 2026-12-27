@@ -173,6 +173,10 @@ type Identity struct {
 	// how one exact session is remembered, where an id is only a name a later
 	// session may take.
 	Handle string
+	// StartedAt is when the run this record is of started (muster #938), nil
+	// while no listing has said. Resolve alone fills it in, in the same look that
+	// answers the id, so the two are of one record.
+	StartedAt *fleet.Timestamp
 }
 
 // Open prepares the store under st's directory: it loads the state document and
@@ -570,7 +574,12 @@ func (s *Store) Resolve(handle string) (Identity, bool) {
 	defer s.mu.Unlock()
 	for _, r := range s.recs {
 		if r.File == handle {
-			return Identity{Runtime: r.Runtime, ID: r.ID, Handle: r.File}, true
+			out := Identity{Runtime: r.Runtime, ID: r.ID, Handle: r.File}
+			if r.StartedAt != nil {
+				started := *r.StartedAt
+				out.StartedAt = &started
+			}
+			return out, true
 		}
 	}
 	return Identity{}, false

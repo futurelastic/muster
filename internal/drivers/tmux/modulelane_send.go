@@ -150,12 +150,23 @@ func (m extModule) Deliver(ctx context.Context, in delivery.Delivery) (delivery.
 // A nil receipt means the screen is one a send may write into, or could not be
 // read at all — an unreadable pane is not evidence of a missing composer, and
 // the write path answers a gone session itself.
-func (d *Driver) laneWriteRefusal(ctx context.Context, ref fleet.SessionRef) *fleet.DeliveryReceipt {
+//
+// want is the run the send is bound to (muster #938), nil for none. The caller
+// has taken the lane key it writes by, so a run that still holds the name here
+// is the one that key is of, or an older one, and never a later one. A bound
+// send writes only after that was seen: a name that holds another run, or none,
+// is driver.ErrAnotherSession, and a listing that failed is a refusal.
+func (d *Driver) laneWriteRefusal(ctx context.Context, ref fleet.SessionRef, want *fleet.Timestamp) (*fleet.DeliveryReceipt, error) {
 	callCtx, cancel := d.bounded(ctx)
 	defer cancel()
 	rows, captures, err := d.enumerateScreenOf(callCtx, driver.PassSend, ref.ID)
 	if err != nil {
-		return nil
+		if want == nil {
+			return nil, nil
+		}
+		unread := fleet.DeliveryReceipt{Outcome: fleet.OutcomeRefused,
+			Reason: "the session could not be read to confirm it is still the one this is for; nothing was written"}.Clearing()
+		return &unread, nil
 	}
 	var target *paneRow
 	for i := range rows {
@@ -164,8 +175,11 @@ func (d *Driver) laneWriteRefusal(ctx context.Context, ref fleet.SessionRef) *fl
 			break
 		}
 	}
+	if want != nil && (target == nil || !target.created.Equal(*want)) {
+		return nil, driver.ErrAnotherSession
+	}
 	if target == nil || target.dead {
-		return nil
+		return nil, nil
 	}
 	// The terminal path re-reads the pane through captureForClassify after its
 	// readiness gate, so this gate reads the SAME shape: that call owns the
@@ -178,8 +192,8 @@ func (d *Driver) laneWriteRefusal(ctx context.Context, ref fleet.SessionRef) *fl
 	if fresh, ok := d.captureForClassify(callCtx, target.paneID); ok {
 		sc = fresh
 	}
-	refusal := func(reason string) *fleet.DeliveryReceipt {
-		return &fleet.DeliveryReceipt{Outcome: fleet.OutcomeRefused, Reason: reason}
+	refusal := func(reason string) (*fleet.DeliveryReceipt, error) {
+		return &fleet.DeliveryReceipt{Outcome: fleet.OutcomeRefused, Reason: reason}, nil
 	}
 	if reason, ok := feedbackNoticeRefusal(sc); ok {
 		return refusal(reason)
@@ -195,7 +209,7 @@ func (d *Driver) laneWriteRefusal(ctx context.Context, ref fleet.SessionRef) *fl
 	case composerAbsent:
 		return refusal(noComposerReason(d.now().Sub(target.created) < startingWindow))
 	}
-	return nil
+	return nil, nil
 }
 
 // deliver runs one send against the session's lane. It returns a Result with
@@ -212,7 +226,11 @@ func (m extModule) deliver(ctx context.Context, in delivery.Delivery, tr *module
 	// path has always required — rather than let the module answer `queued` for
 	// text the runtime never took. A refusal here writes nothing and is never
 	// handed back for a second attempt on another path.
-	if refusal := m.d.laneWriteRefusal(ctx, in.Ref); refusal != nil {
+	refusal, err := m.d.laneWriteRefusal(ctx, in.Ref, in.Req.Expect.StartedAt)
+	if err != nil {
+		return delivery.Result{}, err
+	}
+	if refusal != nil {
 		m.h.count(m.name, "send_refused_no_composer")
 		return delivery.Result{Receipt: *refusal, Class: delivery.Refused}, nil
 	}
@@ -468,7 +486,7 @@ func (d *Driver) moduleSkipReason(route fleet.Route, opts driver.SendOptions) st
 // person's reduced display name (#604, already empty when the text gets no
 // person line), folded into the ledger key so two people's identical text is
 // not held as one.
-func (d *Driver) sendViaModule(ctx context.Context, req fleet.Request, ref fleet.SessionRef, text, labelled, person string, opts driver.SendOptions, forced, pinned string, note *routeNote) (fleet.DeliveryReceipt, bool) {
+func (d *Driver) sendViaModule(ctx context.Context, req fleet.Request, ref fleet.SessionRef, text, labelled, person string, opts driver.SendOptions, forced, pinned string, note *routeNote) (fleet.DeliveryReceipt, bool, error) {
 	h := d.mods
 	refuse := func(module, why string) fleet.DeliveryReceipt {
 		return fleet.DeliveryReceipt{
@@ -485,7 +503,7 @@ func (d *Driver) sendViaModule(ctx context.Context, req fleet.Request, ref fleet
 	if d.terminalUnconfirmed(ref.ID, labelled) {
 		d.counters.incr(counterRouteGuardTerminalUnconfirm)
 		if forced != "" {
-			return refuse(forced, "an earlier terminal delivery of this same text is unconfirmed and still in the session's composer, so it was not also sent through the module"), true
+			return refuse(forced, "an earlier terminal delivery of this same text is unconfirmed and still in the session's composer, so it was not also sent through the module"), true, nil
 		}
 		if pinned != "" {
 			// #257: the lane is live, so the terminal is not a path for this send
@@ -498,10 +516,10 @@ func (d *Driver) sendViaModule(ctx context.Context, req fleet.Request, ref fleet
 				Reason: fmt.Sprintf("this session's delivery lane (module %q) is live, but an earlier terminal delivery "+
 					"of this same text is unconfirmed and still in the session's composer, so it was not also sent "+
 					"through the lane. Clear the composer with discard (expect) and send again. Nothing was written", pinned),
-			}, true
+			}, true, nil
 		}
 		note.fellBack("an earlier terminal delivery of this same text is unconfirmed and still in the session's composer, so the lane was not also used")
-		return fleet.DeliveryReceipt{}, false
+		return fleet.DeliveryReceipt{}, false, nil
 	}
 
 	name := forced
@@ -511,7 +529,7 @@ func (d *Driver) sendViaModule(ctx context.Context, req fleet.Request, ref fleet
 			// No lane was ever offered to this session: the built-in path is
 			// its only path, and that is not a fallback.
 			note.path("this session was never offered a delivery lane")
-			return fleet.DeliveryReceipt{}, false
+			return fleet.DeliveryReceipt{}, false, nil
 		}
 	}
 	mod := extModule{d: d, h: h, name: name}
@@ -532,29 +550,34 @@ func (d *Driver) sendViaModule(ctx context.Context, req fleet.Request, ref fleet
 		// An unknown verdict too: the transcript decides.
 		d.proveLink(ctx, ref, link, labelled)
 	}
+	// muster #938: the run the send is bound to is gone from the name. Neither
+	// a lost lane nor a reason to try the terminal.
+	if errors.Is(err, driver.ErrAnotherSession) {
+		return fleet.DeliveryReceipt{}, true, err
+	}
 	if err != nil {
 		d.counters.incr(delivery.CounterPrefix + name + ".error")
 		if pinned != "" {
-			return laneLost(d, pinned, "the lane returned an error"), true
+			return laneLost(d, pinned, "the lane returned an error"), true, nil
 		}
 		note.fellBack(fmt.Sprintf("module %q returned an error before it wrote anything: %s", name, sanitizeModuleText(err.Error(), 120)))
-		return fleet.DeliveryReceipt{}, false
+		return fleet.DeliveryReceipt{}, false, nil
 	}
 	if res.Declined != "" {
 		if forced != "" {
 			h.count(name, "send_refused_no_live_lane")
-			return refuse(forced, "the session's lane cannot take it: "+sanitizeModuleText(res.Declined, 240)), true
+			return refuse(forced, "the session's lane cannot take it: "+sanitizeModuleText(res.Declined, 240)), true, nil
 		}
 		if pinned != "" {
 			h.count(name, "send_refused_lane_lost")
-			return laneLost(d, pinned, sanitizeModuleText(res.Declined, 240)), true
+			return laneLost(d, pinned, sanitizeModuleText(res.Declined, 240)), true, nil
 		}
 		h.count(name, "fallback_to_builtin")
 		// #368: the counter above says THAT a send fell back; the note is how the
 		// per-send log says which session's, and why. The decline reason is the
 		// module's own (module not live, lane degraded, a version it cannot take).
 		note.fellBack(fmt.Sprintf("module %q declined and wrote nothing: %s", name, sanitizeModuleText(res.Declined, 160)))
-		return fleet.DeliveryReceipt{}, false
+		return fleet.DeliveryReceipt{}, false, nil
 	}
 	delivery.Observe(d.counters.incr, name, res)
 	if res.Receipt.Outcome == fleet.OutcomeUnknown {
@@ -572,7 +595,7 @@ func (d *Driver) sendViaModule(ctx context.Context, req fleet.Request, ref fleet
 		}
 		d.noteUnconfirmed(ref.ID, entry)
 	}
-	return res.Receipt.WithModule(name), true
+	return res.Receipt.WithModule(name), true, nil
 }
 
 // laneLost is the refusal for a send that read a live lane at the gate (#257)

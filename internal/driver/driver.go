@@ -11,6 +11,7 @@ package driver
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -41,6 +42,12 @@ var ErrUnsupported = errors.New("driver: capability not supported")
 // minutes later reported it to nobody. The substrate was never incapable; it
 // was empty, which is a different fact and now has a different error.
 var ErrNotReady = errors.New("driver: capability not available yet")
+
+// ErrAnotherSession is Send's answer to a req.Expect.StartedAt that the session
+// now under the id did not start at, or to one that names an id no longer held
+// (muster #938). Nothing was written, which is what tells it apart from any other
+// fleet.ErrAmbiguousTarget: a caller may safely find the session again and retry.
+var ErrAnotherSession = fmt.Errorf("%w: the id does not hold the session the caller meant, and nothing was written", fleet.ErrAmbiguousTarget)
 
 // ErrSessionNotReady is returned by Send for a session that exists and will
 // take the message, but whose delivery lane is still coming up: the service is
@@ -917,6 +924,13 @@ type Driver interface {
 	// Send delivers input (§3). Unlike Create, Send is not idempotent and
 	// must not pretend to be (§10) — repeat delivery is a legitimate
 	// req intent.
+	//
+	// req.Expect.StartedAt, when set, binds the write to the run that started
+	// then (muster #938): a check made before the call cannot do that, because a
+	// new session can take the id between the two. A local driver corroborates it
+	// against the very thing it is about to write to, and otherwise writes
+	// nothing and answers ErrAnotherSession. A driver whose runtime reports no
+	// start time for a session has nothing to compare and writes by id.
 	Send(ctx context.Context, req fleet.Request, ref fleet.SessionRef, text string, opts SendOptions) (fleet.DeliveryReceipt, error)
 
 	// State reads current state (§3). May return fleet.StatusUnknown as an

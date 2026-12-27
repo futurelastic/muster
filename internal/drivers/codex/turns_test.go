@@ -1088,3 +1088,24 @@ func TestSession_TheTokenIsInNoFile(t *testing.T) {
 		t.Error(err)
 	}
 }
+
+// muster #938: a send bound to one run is written to that run or not at all.
+func TestSend_BoundToARunOfTheName(t *testing.T) {
+	a := turnRig(t)
+	other := a.s.StartedAt.Add(-time.Hour)
+	for name, ref := range map[string]fleet.SessionRef{"another run holds the name": a.s.SessionRef, "nothing holds the name": {ID: "nobody"}} {
+		req := fleet.Request{Expect: fleet.Expectation{StartedAt: &other}}
+		if _, err := a.d.Send(t.Context(), req, ref, "not for you", driver.SendOptions{Submit: true}); !errors.Is(err, driver.ErrAnotherSession) {
+			t.Errorf("%s: err = %v, want ErrAnotherSession", name, err)
+		}
+	}
+	if lines := a.lines(linesFile); slices.ContainsFunc(lines, func(s string) bool { return strings.Contains(s, "not for you") }) {
+		t.Errorf("a refused send was written: %v", lines)
+	}
+	req := fleet.Request{Expect: fleet.Expectation{StartedAt: a.s.StartedAt}}
+	got, err := a.d.Send(t.Context(), req, a.s.SessionRef, "for you", driver.SendOptions{Submit: true})
+	must(t, err)
+	if got.Outcome != fleet.OutcomeSubmitted {
+		t.Errorf("a send to the run that was meant = %+v", got)
+	}
+}

@@ -17,6 +17,12 @@ every entry sits under the release that actually carries it.
   `machine-list keygen|create|sign`, and a flag on a `key` or `grant` command that does not take it.
   `muster principal add --help` prints help; it enrolled a principal of that name before.
 
+- **A reply cannot reach a new session that took its sender's name** (muster #938). A session that ended
+  outside this service, with another started under its name while a reply to it was being written, could
+  receive that reply. The write is now bound to the session that was checked, for a reply, a held reply, a
+  stop notice and a held numbered message. Such a reply answers `sender-closed`, and a held one ends
+  `ended`. **What to do:** nothing.
+
 - **Every terminal-runtime session starts with the messaging tool** (muster #640, ADR 640). With
   `sessionCredentials` on, a create, a resume and a relaunch give the agent the service's tool server
   `muster-sessions`, beside any `mcpConfig` the create names, and its calls are not asked about, so a

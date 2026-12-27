@@ -728,6 +728,10 @@ func (s *Service) attemptRelease(h holdRecord) bool {
 	if !s.hasLocalDriver(h.Runtime) {
 		return false
 	}
+	// pin is when the session this hold is for started (muster #938). The checks
+	// below find it by name, and the write is made later: it lands on that run or
+	// on nothing.
+	var pin *fleet.Timestamp
 	// muster #638: a held reply goes to one exact session. Find it again before
 	// anything is read by id, so a rename made outside this service is followed
 	// and a session that closed never hands its name, and this text, to another.
@@ -747,6 +751,7 @@ func (s *Service) attemptRelease(h holdRecord) bool {
 			hs.move(h.ID, sender.ID)
 			return true
 		}
+		pin = sender.StartedAt
 	}
 	// The same for a message that carries a number: it was addressed to one
 	// session, and its reply number is that session's.
@@ -766,6 +771,7 @@ func (s *Service) attemptRelease(h holdRecord) bool {
 				hs.move(h.ID, target.ID)
 				return true
 			}
+			pin = target.StartedAt
 			// The name must still lead back to the same session. Mid-rename it
 			// may not yet; a later pass will see where it went.
 			if now, ok := creds.HandleOf(target.Runtime, target.ID); !ok || now != h.TargetHandle {
@@ -798,7 +804,9 @@ func (s *Service) attemptRelease(h holdRecord) bool {
 		person = h.Audit.provenPerson()
 	}
 	spoken := s.beginSpeaker(runtime, h.Session, h.Audit.ID, person, h.Audit.Issuer)
-	receipt, err := d.Send(callCtx, req, ref, h.Text, driver.SendOptions{
+	bound := req
+	bound.Expect.StartedAt = pin
+	receipt, err := d.Send(callCtx, bound, ref, h.Text, driver.SendOptions{
 		OnWrite:          s.onWrite(spoken),
 		Submit:           true,
 		From:             h.From,
@@ -819,7 +827,10 @@ func (s *Service) attemptRelease(h holdRecord) bool {
 	})
 	s.finishSpeaker(spoken, receipt, err)
 	switch {
-	case errors.Is(err, driver.ErrSessionNotReady):
+	// Another run holds the name, and nothing was written (muster #938). The next
+	// pass looks the session up by its handle and says whether it closed or was
+	// renamed.
+	case errors.Is(err, driver.ErrSessionNotReady), errors.Is(err, driver.ErrAnotherSession):
 		hs.endAttempt(h.ID, "")
 		return false
 	case errors.Is(err, fleet.ErrNoSuchSession):
