@@ -470,7 +470,13 @@ func (ss *speakerStore) saveLocked() {
 // is the id a valid human proof established for it, "" for anything else.
 func (s *Service) speakerEntryFor(runtime fleet.RuntimeId, id, inputID, person, issuer string) speakerEntry {
 	e := speakerEntry{Person: person, Issuer: issuer, InputID: inputID, At: s.history.now()}
-	e.Handle, _ = s.sessionCredentialStore().HandleOf(runtime, id)
+	// Only an entry that names somebody is compared with the credential at a
+	// read. The lookup waits for the credential store, and a send sits between
+	// its check of who it goes to and its write here: an unproven one, a held
+	// reply above all, must not be delayed in that gap.
+	if person != "" {
+		e.Handle, _ = s.sessionCredentialStore().HandleOf(runtime, id)
+	}
 	return e
 }
 
