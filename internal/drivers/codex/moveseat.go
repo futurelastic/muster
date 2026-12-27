@@ -164,29 +164,45 @@ func (r *register) settleLeft(ctx context.Context, key string) {
 	r.settle(ctx, func(s seatRecord) bool { return s.Left == key })
 }
 
-// settle is settleLeft for the seats that were left and that which names.
+// settle is settleLeft for the seats that were left and that which names. The seats before
+// one can take long, so which is asked about its row as it is when its turn comes. It is
+// asked under the register's lock.
 func (r *register) settle(ctx context.Context, which func(seatRecord) bool) {
-	for _, s := range r.view().Seats {
-		if s.Left == "" || !which(s) {
-			continue
-		}
+	for _, listed := range r.view().Seats {
 		if ctx.Err() != nil {
 			return
 		}
-		r.mu.Lock()
-		now := r.doc.seat(s.ID)
-		busy := r.emptying[s.ID] || now == nil || now.Left != s.Left
-		if !busy {
-			r.emptying[s.ID] = true
-		}
-		r.mu.Unlock()
-		if !busy {
+		if s, ok := r.startSettling(listed.ID, which); ok {
 			r.settleOne(ctx, s)
 		}
 	}
 }
 
-// settleOne is settle for one seat, which the caller has put into emptying.
+// startSettling puts the seat into emptying and returns its row, if it is one to settle.
+func (r *register) startSettling(id string, which func(seatRecord) bool) (seatRecord, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	s := r.doc.seat(id)
+	if s == nil || s.Left == "" || r.emptying[id] || !which(*s) {
+		return seatRecord{}, false
+	}
+	r.emptying[id] = true
+	return *s, true
+}
+
+// stillLeftAs reports whether a seat that was left can be given on, now that it is
+// emptied: its row is the one that was judged, and nothing has been found out since that
+// keeps the seat back. If not, the row stays, and a later pass judges it again.
+func (r *registerDoc) stillLeftAs(was seatRecord) (bool, error) {
+	s := r.seat(was.ID)
+	if s == nil || s.Left != was.Left || s.State != was.State || s.Boot != was.Boot || s.Label != was.Label {
+		return false, nil
+	}
+	return s.clear()
+}
+
+// settleOne is settle for one seat, which the caller has put into emptying. s is its row
+// as it was then.
 func (r *register) settleOne(ctx context.Context, s seatRecord) {
 	done := func() {
 		r.mu.Lock()
@@ -202,7 +218,7 @@ func (r *register) settleOne(ctx context.Context, s seatRecord) {
 		return
 	}
 	if s.State != seatSignInRequired {
-		_ = r.emptyAndFree(ctx, s.ID, false) // it logs, and the next start tries again
+		_ = r.emptyAndFree(ctx, s, false) // it logs, and the next start tries again
 		return
 	}
 	defer done()
@@ -210,8 +226,11 @@ func (r *register) settleOne(ctx context.Context, s seatRecord) {
 	r.removeSeat(ctx, s.ID)
 	if _, err = os.Lstat(r.seatDir(s.ID)); errors.Is(err, os.ErrNotExist) {
 		err = r.update(func(doc *registerDoc) error {
-			doc.Seats = slices.DeleteFunc(doc.Seats, func(o seatRecord) bool { return o.ID == s.ID })
-			return nil
+			same, err := doc.stillLeftAs(s)
+			if same {
+				doc.Seats = slices.DeleteFunc(doc.Seats, func(o seatRecord) bool { return o.ID == s.ID })
+			}
+			return err
 		})
 	}
 	if err != nil {
@@ -222,9 +241,16 @@ func (r *register) settleOne(ctx context.Context, s seatRecord) {
 // settleAtStart returns what settles the seats an earlier run of the service left, which
 // can take long. sessions are the ones there are, by key: while one of them has no keeper,
 // an old one of it can still be on its way to a seat it has left. In another boot none can.
+// It is called before there can be a new session: a seat that one leaves is its own to settle.
 func (r *register) settleAtStart(sessions map[string]bool) (settle func(context.Context), err error) {
 	boot, err := keeper.BootID()
+	gone := map[string]bool{} // the sessions that left a seat and are no more
+	for _, s := range r.view().Seats {
+		if s.Left != "" && !sessions[s.Left] {
+			gone[s.Left] = true
+		}
+	}
 	return func(ctx context.Context) {
-		r.settle(ctx, func(s seatRecord) bool { return s.Boot != boot || !sessions[s.Left] })
+		r.settle(ctx, func(s seatRecord) bool { return s.Boot != boot || gone[s.Left] })
 	}, err
 }

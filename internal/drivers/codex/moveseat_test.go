@@ -410,6 +410,205 @@ func TestRestart_ASeatThatWasLeftIsEmptiedInTheBackground(t *testing.T) {
 	mustClose(t, a.d, mustCreate(t, a.d, in(t.TempDir())))
 }
 
+// leftRig is a driver with n seats, and a hook that is called once, when something in the
+// seat it is set for is removed.
+func leftRig(t *testing.T, n int) (d *Driver, ids []string, during func(id string, f func())) {
+	t.Helper()
+	r := newRig(t)
+	cfg := r.config(quick())
+	var hook atomic.Pointer[func(string)]
+	cfg.remove = func(path string) error {
+		if f := hook.Load(); f != nil {
+			(*f)(path)
+		}
+		return os.RemoveAll(path)
+	}
+	d = open(t, cfg)
+	for range n {
+		addAccount(t, r, d, "one@example.test")
+	}
+	for _, s := range d.seats.view().Seats {
+		ids = append(ids, s.ID)
+	}
+	return d, ids, func(id string, f func()) {
+		t.Helper()
+		fill(t, filepath.Join(d.seats.seatDir(id), homeName, "some"), 3)
+		var once atomic.Bool
+		g := func(path string) {
+			if strings.HasPrefix(path, d.seats.seatDir(id)) && once.CompareAndSwap(false, true) {
+				f()
+			}
+		}
+		hook.Store(&g)
+		t.Cleanup(func() {
+			if !once.Load() {
+				t.Error("nothing of the seat was removed, so the case is not made")
+			}
+		})
+	}
+}
+
+// setSeat writes a seat's row: change gets the one there is.
+func setSeat(t *testing.T, d *Driver, id string, change func(*seatRecord)) {
+	t.Helper()
+	must(t, d.seats.update(func(doc *registerDoc) error { change(doc.seat(id)); return nil }))
+}
+
+// The start of the service lists the seats that were left, and empties one after the other.
+// What becomes of a later one meanwhile counts, and not what the list says.
+func TestRestart_ASeatThatIsLeftAgainIsNotFreed(t *testing.T) {
+	for name, tc := range map[string]struct {
+		holder string // who uses the seat meanwhile, and leaves it
+		tree   seatTree
+	}{
+		"by the same session, kept":  {"s", treeKept},
+		"by the same session, clear": {"s", treeClear},
+		"by a new session, kept":     {"new", treeKept},
+		"by a new session, clear":    {"new", treeClear},
+	} {
+		t.Run(name, func(t *testing.T) {
+			d, ids, during := leftRig(t, 3)
+			first, second, spare := ids[0], ids[1], ids[2]
+			for id, key := range map[string]string{first: "gone", second: "s"} {
+				setSeat(t, d, id, func(s *seatRecord) {
+					s.State, s.Left, s.Tree, s.Boot = seatNotSettled, key, treeKept, "another"
+				})
+			}
+			settle, err := d.seats.settleAtStart(map[string]bool{"s": true})
+			must(t, err)
+			var left seatRecord
+			during(first, func() {
+				d.seats.settleLeft(t.Context(), "s")
+				got, err := d.seats.take(tc.holder)
+				if err != nil || got.ID != second {
+					t.Errorf("it took %+v, %v; the case needs seat %s", got, err, second)
+					return
+				}
+				for _, err := range []error{
+					d.seats.markStarted(second, tc.holder, ""),
+					d.seats.mark(second, tc.holder, tc.tree),
+					d.seats.move(tc.holder, second, spare, false),
+				} {
+					if err != nil {
+						t.Error(err)
+					}
+				}
+				left = seatOf(d, second)
+			})
+			settle(t.Context())
+			if got := seatOf(d, first); got.State != seatFree {
+				t.Errorf("the seat that was emptied is %+v", got)
+			}
+			if got := seatOf(d, second); got != left || got.Left != tc.holder {
+				t.Errorf("the seat that was left again is %+v, and was %+v", got, left)
+			}
+		})
+	}
+}
+
+// What is found out about a seat while it is emptied counts. The row stays then, and a later
+// pass judges it again.
+func TestSettle_ASeatWhoseRowChangesMeanwhileIsNotFreed(t *testing.T) {
+	boot, err := keeper.BootID()
+	must(t, err)
+	for name, change := range map[string]func(*testing.T, *Driver, string){
+		"kept": func(t *testing.T, d *Driver, _ string) {
+			if err := d.seats.keepLeft("s"); err != nil {
+				t.Error(err)
+			}
+		},
+		"left by another": func(t *testing.T, d *Driver, id string) {
+			setSeat(t, d, id, func(s *seatRecord) { s.Left = "another" })
+		},
+		"another state": func(t *testing.T, d *Driver, id string) {
+			setSeat(t, d, id, func(s *seatRecord) { s.State = seatHeld })
+		},
+		"another boot": func(t *testing.T, d *Driver, id string) {
+			setSeat(t, d, id, func(s *seatRecord) { s.Boot = "another" })
+		},
+		"another label": func(t *testing.T, d *Driver, id string) {
+			setSeat(t, d, id, func(s *seatRecord) { s.Label = "label" })
+		},
+	} {
+		for _, state := range []seatState{seatNotSettled, seatSignInRequired} {
+			t.Run(name+", "+string(state), func(t *testing.T) {
+				d, ids, during := leftRig(t, 1)
+				id := ids[0]
+				was := func(s *seatRecord) {
+					s.State, s.Left, s.Tree, s.Boot, s.Label = state, "s", treeClear, boot, ""
+				}
+				setSeat(t, d, id, was)
+				var changed seatRecord
+				during(id, func() {
+					change(t, d, id)
+					changed = seatOf(d, id)
+				})
+				d.seats.settleLeft(t.Context(), "s")
+				doc := d.seats.view()
+				if got := doc.seat(id); got == nil || *got != changed {
+					t.Fatalf("the seat is %+v, and was %+v", got, changed)
+				}
+
+				// The seat is not stuck: it is judged again.
+				setSeat(t, d, id, was)
+				d.seats.settleLeft(t.Context(), "s")
+				settled(t, d, id, state)
+			})
+		}
+	}
+}
+
+// settled fails unless a seat that was left in state is done with.
+func settled(t *testing.T, d *Driver, id string, state seatState) {
+	t.Helper()
+	doc := d.seats.view()
+	got := doc.seat(id)
+	if state == seatSignInRequired {
+		if _, err := os.Lstat(d.seats.seatDir(id)); got != nil || !os.IsNotExist(err) {
+			t.Errorf("a seat without its sign-in is %+v, and its folder: %v", got, err)
+		}
+		return
+	}
+	if got == nil || got.State != seatFree || got.Left != "" || got.Tree != "" || got.Boot != "" {
+		t.Errorf("the seat is %+v", got)
+		return
+	}
+	if _, err := os.Lstat(filepath.Join(d.seats.seatDir(id), homeName, "some")); !os.IsNotExist(err) {
+		t.Errorf("the free seat is not empty: %v", err)
+	}
+}
+
+func TestSettle_ASeatThatWasLeft(t *testing.T) {
+	boot, err := keeper.BootID()
+	must(t, err)
+	for name, tc := range map[string]struct {
+		tree seatTree
+		boot string
+	}{
+		"clear":                   {treeClear, boot},
+		"kept in an earlier boot": {treeKept, "another"},
+	} {
+		for _, state := range []seatState{seatNotSettled, seatSignInRequired} {
+			t.Run(name+", "+string(state), func(t *testing.T) {
+				d, ids, during := leftRig(t, 1)
+				setSeat(t, d, ids[0], func(s *seatRecord) {
+					s.State, s.Left, s.Tree, s.Boot = state, "s", tc.tree, tc.boot
+				})
+				// What is found out about this boot says nothing of an earlier one.
+				during(ids[0], func() {
+					if tc.boot != boot {
+						if err := d.seats.keepLeft("s"); err != nil {
+							t.Error(err)
+						}
+					}
+				})
+				d.seats.settleLeft(t.Context(), "s")
+				settled(t, d, ids[0], state)
+			})
+		}
+	}
+}
+
 // ---- labels --------------------------------------------------------------------------
 
 // Before a new server starts, the system is asked that nothing carries the label of the

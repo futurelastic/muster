@@ -10,8 +10,9 @@ import (
 )
 
 // The real agent, when this machine has it and the run asks for it
-// (FLEET_OPENCODE_INTEGRATION=1). No prompt is sent, so it needs no credential and
-// costs nothing. It is what keeps the stand-in honest.
+// (FLEET_OPENCODE_INTEGRATION=1). It needs no credential and costs nothing: the
+// tests of a turn use a model that is a server of the test. It is what keeps the
+// stand-in honest.
 func realRig(t *testing.T) (*rig, Config) {
 	t.Helper()
 	if os.Getenv("FLEET_OPENCODE_INTEGRATION") != "1" {

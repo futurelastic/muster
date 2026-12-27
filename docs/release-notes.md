@@ -14,6 +14,14 @@ every entry sits under the release that actually carries it.
   it, turn on human proofs and `sessionCredentials`, and read the limits in
   [api.md](api.md#get-v1machinesmachinesessionsidspeaker).
 
+- **Sessions on an `acp` runtime take messages** (muster #893, ADR 805): state, one turn at a time
+  with later messages held, `interrupt`, the messaging tool, the context's size, and resume after a
+  restart of the service or the end of an agent. The runtime's capabilities now read `supportsResume`,
+  `revives` and `reportsContext` true. A session whose agent ends is started again where it used to
+  read `dead`. A permission request cannot be answered yet (#894). **What to do:** nothing to
+  configure; create with `permissionMode` `auto` or `bypass` until #894. A session the build before
+  this one created is taken over while its agent runs, and reads `dead` once that ends: close it.
+
 - **A `codex` session asks before it acts** (muster #904, ADR 901 § 6). In permission mode `default`,
   which is also what a create without one gets, a command, a file change and the call of a tool server
   you added become the session's prompt, `waiting_input` with the kind `tool-permission`, and

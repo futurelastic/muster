@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"unicode"
 
 	"github.com/futurelastic/muster/internal/pluginloader"
 )
@@ -33,17 +34,33 @@ type profile struct {
 	// min is the lowest version the profile was measured on and below the first
 	// one it was not.
 	min, below version
+	// commandPrefix opens a prompt that the agent runs as a command of its own,
+	// with the white space before it left out; "" where the agent has none.
+	commandPrefix string
+}
+
+// readsAsCommand reports whether the agent would run text instead of taking it as
+// a message. The byte order mark counts as white space, as the agent counts it.
+func (p profile) readsAsCommand(text string) bool {
+	text = strings.TrimLeftFunc(text, func(r rune) bool { return unicode.IsSpace(r) || r == 0xfeff })
+	return p.commandPrefix != "" && strings.HasPrefix(text, p.commandPrefix)
 }
 
 // The opencode profile. Measured on 1.19.6 (ADR 805 and this build): the range is
 // that release's line. The listener its ACP mode opens is bound to loopback and
 // given a password.
+//
+// Measured on the same: a prompt opening with "/", also after white space, is one
+// of the agent's commands, and a name it does not know ends the turn with nothing
+// done. A "!" is text.
 var profiles = map[string]profile{
 	ProfileOpencode: {
 		agentName: "OpenCode",
 		args:      []string{"acp", "--hostname", "127.0.0.1", "--port", "0"},
 		min:       version{1, 19, 6},
 		below:     version{1, 20, 0},
+
+		commandPrefix: "/",
 	},
 }
 
@@ -153,17 +170,26 @@ func inlineConfig(given string) (string, error) {
 
 // sessionConfig is the configuration file of a session. loader is the file URL of
 // the guard's loader. A pre-approved session asks a person nothing; the guard
-// judges every call in all three modes.
-func sessionConfig(loader string, preApproved bool) ([]byte, error) {
+// judges every call in all three modes. tool is the name of the messaging tool,
+// which is approved in every mode: it is the service's own and can only list
+// sessions and write to them (ADR 639).
+func sessionConfig(loader string, preApproved bool, tool string) ([]byte, error) {
 	cfg := map[string]any{
 		"$schema":    "https://opencode.ai/config.json",
 		"autoupdate": false,
 		"share":      "disabled",
 		"plugin":     []string{loader},
 	}
+	permission := map[string]any{}
 	if preApproved {
-		cfg["permission"] = map[string]any{"edit": "allow", "bash": "allow", "webfetch": "allow",
+		permission = map[string]any{"edit": "allow", "bash": "allow", "webfetch": "allow",
 			"external_directory": map[string]string{"*": "allow"}}
+	}
+	if tool != "" {
+		permission[tool+"_*"] = "allow"
+	}
+	if len(permission) > 0 {
+		cfg["permission"] = permission
 	}
 	raw, err := json.MarshalIndent(cfg, "", "  ")
 	return append(raw, '\n'), err

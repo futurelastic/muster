@@ -1,15 +1,33 @@
 # 805 — one runtime for agents that speak the Agent Client Protocol
 
 Status: **accepted, partly built** (muster #805, first child of #817). The driver creates and
-closes sessions with the `opencode` profile (muster #892); turns, permission requests, the
-record and the sandbox are not built. Every other statement about what the runtime does is a
-decision to be built. Statements under *What was measured* are things an agent did.
+closes sessions with the `opencode` profile (muster #892) and runs their turns, with resume
+after a restart (muster #893); permission requests, the record and the sandbox are not built.
+Every other statement about what the runtime does is a decision to be built. Statements under
+*What was measured* are things an agent did.
 
 Measured while building the first part (opencode 1.19.6, Linux x64): with the configuration
 folder read-only the runtime installs no packages into the home, and a first `session/new`
 takes about a second without a network, where it took over two minutes installing them; the
 guard still loads and writes its receipt. A guard plugin therefore cannot rely on a package
 being installed for it.
+
+Measured while building turns (opencode 1.19.6, Linux x64, against a model that was a stub on
+loopback):
+
+- A prompt opening with `/`, also after white space or a line end, runs one of the agent's commands;
+  a name it does not know ends the turn with `end_turn` and no request to the model. `!` is text.
+- `session/resume` and `session/load` answer with the config options and no session id. A load
+  replays the conversation as updates before its answer; resume replays nothing. The guard is loaded
+  and writes its receipt after a resume.
+- A permission request left unanswered keeps a cancelled turn open; `session/cancel` followed by the
+  answer `cancelled` ends it, and the next prompt is answered.
+- With a guard hook that never returns, the call does not run; `session/cancel` ends the turn
+  `cancelled` within seconds, and the next prompt is answered without a new process.
+- A tool server given over HTTP in `session/new` is connected before the answer, and the protocol
+  says nothing of whether it was. Its tools are named `<server>_<tool>`, and are run without asking
+  where the session's configuration allows that pattern.
+- A failed turn answers with a JSON-RPC error whose message holds the provider's own text.
 
 ## Context
 
