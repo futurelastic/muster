@@ -70,7 +70,7 @@ func TestRuntimeProcsFindsAChildByDirectory(t *testing.T) {
 	if p.PPID != os.Getpid() || p.PGID != p.PID {
 		t.Errorf("proc = %+v, want child of %d leading its group", p, os.Getpid())
 	}
-	if !HasServeWord(p.Command) {
+	if !IsServer(p.Command, "") {
 		t.Errorf("command = %q", p.Command)
 	}
 	if d := time.Since(p.Start); d < -48*time.Hour || d > 48*time.Hour {
@@ -136,7 +136,7 @@ func TestStopOwnEngineRefusesWhatIsNotOurs(t *testing.T) {
 
 	refused := func(name, dir, run string, target RuntimeProc) {
 		t.Helper()
-		if err := h.StopOwnEngine(dir, run, target); err == nil {
+		if err := h.StopOwnEngine(dir, run, "", target); err == nil {
 			t.Errorf("%s: not refused", name)
 		}
 		if !alive(engine.PID) || !alive(notLeader.PID) {
@@ -159,8 +159,11 @@ func TestStopOwnEngineRefusesWhatIsNotOurs(t *testing.T) {
 	}
 	defer func() { _ = other.Process.Kill(); _ = other.Wait() }()
 	refused("not a server", dir, runID, awaitProc(t, h, dir, other.Process.Pid))
+	if err := h.StopOwnEngine(dir, runID, "codex-app-server", engine); err == nil || !alive(engine.PID) {
+		t.Fatalf("a server of another program: %v", err)
+	}
 
-	if err := h.StopOwnEngine(dir, runID, engine); err != nil {
+	if err := h.StopOwnEngine(dir, runID, "", engine); err != nil {
 		t.Fatalf("our own engine: %v", err)
 	}
 	deadline := time.Now().Add(5 * time.Second)
@@ -215,5 +218,53 @@ func TestRunRestartIgnoresTheInterrupt(t *testing.T) {
 	}
 	if _, err := h.RunRestart(context.Background(), "exit 3"); err == nil {
 		t.Errorf("a failing command passed")
+	}
+}
+
+func TestIsServer(t *testing.T) {
+	for _, c := range []struct {
+		command, program string
+		want             bool
+	}{
+		{"agent serve --port 1", "", true},
+		{"agent server", "", false},
+		{"/opt/pkg/bin/codex-app-server --listen stdio://", "codex-app-server", true},
+		{"/opt/pkg/bin/codex-app-server --listen stdio://", "", false},
+		{"agent serve", "codex-app-server", false},
+		{"grep codex-app-server-notes", "codex-app-server", false},
+	} {
+		if got := IsServer(c.command, c.program); got != c.want {
+			t.Errorf("IsServer(%q, %q) = %v", c.command, c.program, got)
+		}
+	}
+}
+
+func TestReplaceWithLinkAndRestore(t *testing.T) {
+	const runID = "20261222T000000Z-abcdef"
+	dir := filepath.Join(t.TempDir(), runID, "1", "granted")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "kept"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h := NewHost("alpha", "")
+	if err := h.ReplaceWithLink(dir, "another-run"); err == nil {
+		t.Fatal("a folder of another run was moved")
+	}
+	if err := h.RestoreDir(dir, runID); err == nil {
+		t.Fatal("a folder that is no link was restored")
+	}
+	if err := h.ReplaceWithLink(dir, runID); err != nil {
+		t.Fatal(err)
+	}
+	if fi, err := os.Lstat(dir); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("not a link: %v %v", fi, err)
+	}
+	if err := h.RestoreDir(dir, runID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "kept")); err != nil {
+		t.Fatalf("the folder's content did not come back: %v", err)
 	}
 }
