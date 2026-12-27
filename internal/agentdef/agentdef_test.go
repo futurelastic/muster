@@ -76,3 +76,10 @@ func TestNote_NamesTheHomeAndWhatTheSessionMayDoThere(t *testing.T) {
 		t.Errorf("writable note:\n%s", rw)
 	}
 }
+
+func TestCommandsNote_HasEveryCommandUnderItsName(t *testing.T) {
+	got := CommandsNote([]fleet.AgentCommand{{Name: "one", Prompt: "Do one."}, {Name: "two", Prompt: "Do two.\n"}})
+	if !strings.HasSuffix(got, "\n\n## /one\n\nDo one.\n\n## /two\n\nDo two.\n") {
+		t.Errorf("CommandsNote = %q", got)
+	}
+}

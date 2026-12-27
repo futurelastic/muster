@@ -8,7 +8,8 @@
 // whose server has ended is started again with its conversation, in the same way as a new
 // one (resume.go, muster #929). Its approval requests are questions a person answers
 // (approval.go, muster #904). It says what a session spent (usage.go), and how much of its
-// plan an account has used and whether it refuses work (limits.go, muster #905).
+// plan an account has used and whether it refuses work (limits.go, muster #905). A create
+// can carry an agent definition (agentspec.go, muster #910).
 //
 // # What the service knows of a sign-in
 //
@@ -363,8 +364,9 @@ func (d *Driver) Capabilities() fleet.DriverCapabilities {
 		ReportsConversation:  fleet.Declared(false),
 		ReportsUsage:         true,
 		ReportsContext:       true,
-		SupportsAgentSpec:    fleet.Declared(false),
-		AgentSpecParts:       &fleet.AgentSpecParts{},
+		SupportsAgentSpec:    fleet.Declared(true),
+		AgentSpecParts:       definitionParts(),
+		ReportsAgent:         true, // a session without a definition runs as no agent
 		Respond:              &fleet.RespondSupport{Kinds: []fleet.PromptKind{fleet.PromptToolPermission}},
 		PermissionModeChange: &fleet.PermissionModeChangeSupport{},
 		DeadlineMs:           DefaultDeadlineMs,

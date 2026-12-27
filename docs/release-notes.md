@@ -12,6 +12,13 @@ every entry sits under the release that actually carries it.
   nothing for two minutes; it now does after two seconds, so a machine reads far fewer screens between turns.
   `FLEET_CAPTURE_IDLE_AFTER` still sets the bound. **What to do:** nothing. Set it to `2m` for the earlier behaviour.
 
+- **A `codex` session can be started from an agent definition** (muster #910, ADR 901 § 3). A create takes
+  `agentSpec`: the model gets its prompt, instructions, commands and knowledge index, also after the session is
+  started again, and the session reports its name. Capabilities read `supportsAgentSpec` and `reportsAgent` true,
+  and `agentSpecParts` has `commands` only. The guard and the sandbox are those of any other create: `access`
+  `allow` is refused, and so is `ask` unless `createPolicy` gives the agent a sandbox. `agent` stays refused.
+  **What to do:** nothing; to use it, send `agentSpec` with `sandbox`, or with `access` `sandboxed`.
+
 - **A `codex` session reports its usage, its plan's limits and a refusal by one** (muster #905, ADR 901 § 9).
   `usage`, with `lastTurn` and `context`, follows each turn, sub-agents included, and is kept when the session
   closes. Each account of the runtime has `planLimits`, with the windows and their reset times, on the accounts list

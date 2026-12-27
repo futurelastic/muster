@@ -2274,7 +2274,8 @@ request is still on file and the process shows a value, `pins.agent` resolves:
 `applied` is what the process shows, `honoured` says whether it equals the
 request, `source` is `observed`. A driver that cannot read it declares
 `reportsAgent: false` (§4.3), and an `agent` list filter then matches nothing
-there.
+there. The `codex` driver reads it from its own record of the session: the name of
+the definition it gave the thread.
 
 ### 2.12a What a session was asked, and who asked
 
@@ -3604,7 +3605,7 @@ agent's own `initialize` answer can only lower that:
 `readsTurns`, `readsRecord`, `reportsConversation`, `respond` and `sandbox` are what a later build
 adds (muster #894, #895, #896): this one declares none of them.
 
-### 4.6 The Codex runtime (create, turns, approvals, usage, resume and close built)
+### 4.6 The Codex runtime (create, agent definitions, turns, approvals, usage, resume and close built)
 
 **A session can be created, written to, interrupted and closed** (muster #902, #903, on Linux and macOS). After a
 restart of the service a session whose server still runs goes on, and so does its turn. **One whose
@@ -3667,6 +3668,14 @@ its guard or the server package, is refused `invalid`.
 A create that cannot prove it is refused `unsupported`, never retried without it; a resume that cannot
 leaves the session `unknown`.
 
+**A create may carry an agent definition** (`agentSpec`, §2.1, muster #910). It is given to the model as
+developer instructions, in front of the text of a `contextRef`, and the session reports its name. The text is
+kept with the session and sent again unchanged on every start, so the knowledge index is read at the create and
+not on a resume. The index must be, once its links are followed, a file the session itself may read. A definition
+changes neither the guard nor the sandbox: `access` `allow` is refused `unsupported`, also when the machine's policy
+sets it, and so is `ask` unless the machine's policy gives the session a sandbox. `agent` is refused
+`unsupported`: the runtime has no agents a name could point to.
+
 **What the runtime may declare:**
 
 - `observesState` true, `quota_blocked` included; `observesStall` false.
@@ -3680,8 +3689,9 @@ leaves the session `unknown`.
 - `interrupt` ends the turn and then the commands that turn started, and says of any it could not confirm
   ended. A command an earlier turn left running is not touched.
 - `deliversRawKeys`, `observesControlChannel`, `reportsRuntimeSurface`, `isolatesConfiguration`,
-  `deliversNextTurn`, `relaunches`, `supportsAgentSpec` false. `composerDigest`, `discard`, `keys` and
+  `deliversNextTurn`, `relaunches` false. `composerDigest`, `discard`, `keys` and
   `rename` do not exist on it.
+- `supportsAgentSpec` and `reportsAgent` true; `agentSpecParts` `commands` true, `mcpServers` and `plugins` false.
 - `isolatesEnvironment` true. `HOME`, `CODEX_*`, `TMPDIR`, `OPENAI_*` and the variables a shell or the
   loader reads before a program runs are reserved: a create that sets one is refused `invalid`.
 - `createPermissionModes` `default`, `auto`, `bypass`, of which the last two start the same session.
