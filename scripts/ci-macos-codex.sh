@@ -76,10 +76,15 @@ driver)
 		TestRespond_EachKindAndEachAnswer \
 		TestRespond_AnAnswerThatIsNoneIsRefused \
 		TestRespond_TheOldestFirstAndASubAgents \
+		TestRespond_AChoiceNeedsTheNonce \
+		TestRespond_TheTextChanges \
+		TestRespond_APartialTextIsOnlyRefused \
+		TestRespond_AnAnswerThatWasNotPassedOn \
 		TestRespond_AnyOtherRequestIsRefusedAtOnce \
 		TestInterrupt_EndsItsCommandAndNoOther \
 		TestInterrupt_WithARequestPending \
 		TestRestart_ARequestIsStillAsked \
+		TestRestart_ARequestLostInAGap \
 		TestRestart_ARunningTurnFinishes \
 		TestSession_TheTokenIsInNoFile \
 		TestRestart_AKeeperThatStartsLate \

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	fleet "github.com/futurelastic/muster"
+	"github.com/futurelastic/muster/internal/keeper"
 )
 
 // Approvals, with the real keeper and the real sandbox. What was done is read from the
@@ -100,9 +101,7 @@ func TestRespond_EachKindAndEachAnswer(t *testing.T) {
 					t.Fatal("it was done before the answer")
 				}
 				r.Nonce = p.Nonce
-				if got := a.answers(r, fleet.OutcomeSubmitted); strings.Contains(got.Reason, "without a nonce") {
-					t.Errorf("the receipt says %q", got.Reason)
-				}
+				a.answers(r, fleet.OutcomeSubmitted)
 				a.reads(fleet.StatusIdle)
 				if tc.done(a) != (how == "allow") {
 					t.Errorf("after %q done is %v", how, tc.done(a))
@@ -129,7 +128,7 @@ func TestRespond_EachKindAndEachAnswer(t *testing.T) {
 func TestRespond_AnAnswerThatIsNoneIsRefused(t *testing.T) {
 	a := turnRig(t)
 	text := "yes"
-	if got := a.answers(fleet.Response{Choice: 1}, fleet.OutcomeRefused); !strings.Contains(got.Reason, "waits for no approval") {
+	if got := a.answers(fleet.Response{Cancel: true}, fleet.OutcomeRefused); !strings.Contains(got.Reason, "waits for no approval") {
 		t.Errorf("with nothing asked it says %q", got.Reason)
 	}
 	a.sent("try touch made", fleet.OutcomeSubmitted)
@@ -138,14 +137,16 @@ func TestRespond_AnAnswerThatIsNoneIsRefused(t *testing.T) {
 		t.Helper()
 		before := a.journal()
 		for name, r := range map[string]fleet.Response{
-			"another nonce":        {Choice: 1, Nonce: "stale"},
-			"a cancel with one":    {Cancel: true, Nonce: "stale"},
-			"text":                 {Text: &text, Nonce: nonce},
-			"choices":              {Choices: []int{1}, Nonce: nonce},
-			"nothing":              {Nonce: nonce},
-			"no such choice":       {Choice: 3, Nonce: nonce},
-			"a choice below one":   {Choice: -1, Nonce: nonce},
-			"a choice and choices": {Choice: 1, Choices: []int{1}, Nonce: nonce},
+			"another nonce":         {Choice: 1, Nonce: "stale"},
+			"a cancel with one":     {Cancel: true, Nonce: "stale"},
+			"a choice and no nonce": {Choice: 1},
+			"a refusal and none":    {Choice: 2},
+			"text":                  {Text: &text, Nonce: nonce},
+			"choices":               {Choices: []int{1}, Nonce: nonce},
+			"nothing":               {Nonce: nonce},
+			"no such choice":        {Choice: 3, Nonce: nonce},
+			"a choice below one":    {Choice: -1, Nonce: nonce},
+			"a choice and choices":  {Choice: 1, Choices: []int{1}, Nonce: nonce},
 		} {
 			if got := a.respond(r); got.Outcome != fleet.OutcomeRefused || got.Reason == "" {
 				t.Errorf("%s was answered %+v", name, got)
@@ -168,9 +169,7 @@ func TestRespond_AnAnswerThatIsNoneIsRefused(t *testing.T) {
 	}
 	a.answers(fleet.Response{Choice: 1, Nonce: first}, fleet.OutcomeRefused)
 	refused(second)
-	if got := a.answers(fleet.Response{Choice: 1}, fleet.OutcomeSubmitted); !strings.Contains(got.Reason, "without a nonce") {
-		t.Errorf("the receipt says %q", got.Reason)
-	}
+	a.answers(fleet.Response{Choice: 1, Nonce: second}, fleet.OutcomeSubmitted)
 	a.reads(fleet.StatusIdle)
 	if !a.has("made") {
 		t.Error("it was allowed and not done")
@@ -193,6 +192,112 @@ func TestRespond_TheOldestFirstAndASubAgents(t *testing.T) {
 	a.reads(fleet.StatusIdle)
 	if !a.has("sub") || a.has("own") {
 		t.Error("an answer went to the other request")
+	}
+}
+
+// The same choice sent twice must not allow a request that nobody read.
+func TestRespond_AChoiceNeedsTheNonce(t *testing.T) {
+	a := turnRig(t)
+	a.sent("both touch", fleet.OutcomeSubmitted)
+	first := a.asks("touch sub").Nonce
+	eventually(t, "both ask", func() bool { return strings.Count(a.journal(), "requestApproval") == 2 })
+	for range 2 {
+		if got := a.answers(fleet.Response{Choice: 1}, fleet.OutcomeRefused); !strings.Contains(got.Reason, "nonce") {
+			t.Errorf("it was refused with %q", got.Reason)
+		}
+	}
+	for range 2 {
+		a.respond(fleet.Response{Choice: 1, Nonce: first})
+	}
+	a.answers(fleet.Response{Cancel: true}, fleet.OutcomeSubmitted) // it needs none: it allows nothing
+	a.reads(fleet.StatusIdle)
+	if !a.has("sub") || a.has("own") {
+		t.Error("a request was allowed that nobody read")
+	}
+}
+
+// The files of a change can become known after its request. An answer to the text without
+// them is to another question, and the new one is announced.
+func TestRespond_TheTextChanges(t *testing.T) {
+	a := turnRig(t)
+	events := a.states()
+	a.file(lateItemFile, true)
+	a.sent("edit made", fleet.OutcomeSubmitted)
+	a.reads(fleet.StatusWaitingInput)
+	before := a.now().Prompt
+	if !slices.Equal(before.Options, []string{"Refuse"}) || !strings.Contains(before.Question, "did not say which") {
+		t.Fatalf("without its files it asks %+v", before)
+	}
+	a.file(lateItemFile, false)
+	eventually(t, "the files are said", func() bool { return strings.Contains(a.now().Prompt.Question, "/made") })
+	p := a.asks("add ", "/made")
+	a.answers(fleet.Response{Choice: 1, Nonce: before.Nonce}, fleet.OutcomeRefused)
+	eventually(t, "the new text is announced", func() bool {
+		return slices.ContainsFunc(events(), func(s fleet.SessionState) bool { return s.Prompt != nil && s.Prompt.Nonce == p.Nonce })
+	})
+	a.answers(fleet.Response{Choice: 1, Nonce: p.Nonce}, fleet.OutcomeSubmitted)
+	a.reads(fleet.StatusIdle)
+	if !a.has("made") {
+		t.Error("it was allowed and not done")
+	}
+}
+
+// What is not shown in full cannot be allowed, whatever is chosen.
+func TestRespond_APartialTextIsOnlyRefused(t *testing.T) {
+	a := turnRig(t)
+	a.sent("try touch made # "+strings.Repeat("x", askTextMax), fleet.OutcomeSubmitted)
+	a.reads(fleet.StatusWaitingInput)
+	p := a.now().Prompt
+	if !slices.Equal(p.Options, []string{"Refuse"}) || !strings.HasSuffix(p.Question, "It can only be refused here: the command is not shown in full.") {
+		t.Fatalf("it offers %v and ends %q", p.Options, p.Question[len(p.Question)-80:])
+	}
+	a.answers(fleet.Response{Choice: 2, Nonce: p.Nonce}, fleet.OutcomeRefused)
+	got := a.answers(fleet.Response{Choice: 1, Nonce: p.Nonce}, fleet.OutcomeSubmitted)
+	a.reads(fleet.StatusIdle)
+	if said := a.lines(answersFile); len(said) != 1 || !strings.Contains(said[0], "decline") || !strings.Contains(got.Reason, "Refuse") || a.has("made") {
+		t.Errorf("choice 1 was answered %q and sent as %v", got.Reason, said)
+	}
+}
+
+// The caller of an answer has left when the keeper says that it did not pass it on.
+func TestRespond_AnAnswerThatWasNotPassedOn(t *testing.T) {
+	a := turnRig(t)
+	a.sent("try touch made", fleet.OutcomeSubmitted)
+	p := a.asks()
+	s := a.d.find(a.s.ID)
+	s.mu.Lock()
+	l := s.link
+	s.view.asking().given = 77
+	s.mu.Unlock()
+	a.answers(fleet.Response{Choice: 1, Nonce: p.Nonce}, fleet.OutcomeRefused)
+	a.d.fold(s, l, keeper.Frame{K: frameResult, ID: "another-r-78", Error: "blocked"}, nil)
+	a.answers(fleet.Response{Choice: 1, Nonce: p.Nonce}, fleet.OutcomeRefused)
+	a.d.fold(s, l, keeper.Frame{K: frameResult, ID: "tag-r-77", Error: "blocked"}, nil)
+	a.answers(fleet.Response{Choice: 1, Nonce: p.Nonce}, fleet.OutcomeSubmitted)
+	a.reads(fleet.StatusIdle)
+	if !a.has("made") {
+		t.Error("it was allowed and not done")
+	}
+}
+
+// A request in the part of the journal that is gone cannot be answered. The state says so,
+// and an interrupt gets the session back.
+func TestRestart_ARequestLostInAGap(t *testing.T) {
+	a := turnRig(t)
+	a.sent("try touch made", fleet.OutcomeSubmitted)
+	a.asks()
+	a.down()
+	a.trim()
+	a.up()
+	a.reads(fleet.StatusWorking)
+	if st := a.now(); !strings.Contains(st.Evidence, "may have been lost") || !strings.Contains(st.Evidence, "interrupt") {
+		t.Errorf("the state says %q", st.Evidence)
+	}
+	a.interrupt()
+	a.reads(fleet.StatusIdle)
+	a.sent("hold on", fleet.OutcomeSubmitted)
+	if st := a.now(); st.Status != fleet.StatusWorking || strings.Contains(st.Evidence, "lost") {
+		t.Errorf("the next turn reads %s: %q", st.Status, st.Evidence)
 	}
 }
 
@@ -342,7 +447,7 @@ func TestRestart_AnAnsweredRequest(t *testing.T) {
 	a.down()
 	a.up()
 	a.reads(fleet.StatusWorking)
-	a.answers(fleet.Response{Choice: 2}, fleet.OutcomeRefused)
+	a.answers(fleet.Response{Cancel: true}, fleet.OutcomeRefused)
 	a.file("go", true)
 	a.reads(fleet.StatusIdle)
 	if got := a.lines(answersFile); len(got) != 1 {

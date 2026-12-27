@@ -54,7 +54,7 @@ type conn struct {
 	// notice receives what the server says unasked. It must not block.
 	notice func(message)
 	// person reports whether a request of the server waits for a person, who answers it
-	// with reply. nil: nobody is asked, and each is refused.
+	// with Respond. nil: nobody is asked, and each is refused.
 	person func(message) bool
 	// done is closed when nothing more can come from the server.
 	done chan struct{}
@@ -124,20 +124,12 @@ func (c *conn) refuse(id json.RawMessage, method string) {
 	_ = c.write(0, answer)
 }
 
-// reply answers a request of the server. unsent gets a message if the line was not passed on
-// to it; forget ends the wait for that.
-func (c *conn) reply(m message) (unsent <-chan message, forget func(), err error) {
-	refused := make(chan message, 1)
+// number is a new one for a line.
+func (c *conn) number() int64 {
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.last++
-	id := c.last
-	c.waiting[id] = refused
-	c.mu.Unlock()
-	return refused, func() {
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		delete(c.waiting, id)
-	}, c.write(id, m)
+	return c.last
 }
 
 // answer hands m to whoever waits for the request id.

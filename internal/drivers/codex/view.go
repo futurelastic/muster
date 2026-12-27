@@ -48,6 +48,9 @@ type view struct {
 	// Exited is set when the server has ended.
 	Exited bool `json:"exited,omitempty"`
 
+	// Torn: the gap was in the turn that runs, or may have been.
+	Torn bool `json:"torn,omitempty"`
+
 	// Asks are the server's requests that have no answer yet, by their raw id.
 	Asks []*ask `json:"asks,omitempty"`
 
@@ -178,7 +181,7 @@ func (v *view) apply(f keeper.Frame, body []byte) {
 func (v *view) gap() {
 	v.unsureAll()
 	v.endAllAsks(askLost)
-	v.Turn, v.ProbeCall, v.Blind = "", 0, true
+	v.Turn, v.ProbeCall, v.Blind, v.Torn = "", 0, true, true
 }
 
 func (v *view) unsureAll() {
@@ -363,7 +366,9 @@ func (v *view) told(method string, params json.RawMessage, at time.Time) {
 		v.turnOver(p.ThreadID, p.Turn.ID)
 	case p.Item.Type == "fileChange":
 		change := &patch{thread: p.ThreadID, turn: p.TurnID, item: p.Item.ID}
-		_ = json.Unmarshal(p.Item.Changes, &change.files) // else it is not known which files
+		if json.Unmarshal(p.Item.Changes, &change.files) != nil {
+			change.files = nil // what was read of it is not all of it
+		}
 		v.announced(change, method == "item/completed")
 	}
 	if p.ThreadID != v.Thread {
@@ -375,6 +380,7 @@ func (v *view) told(method string, params json.RawMessage, at time.Time) {
 			v.Probe = p.Turn.ID
 		}
 		if p.Turn.ID != v.Probe && p.Turn.ID != "" {
+			v.Torn = v.Torn && v.Turn == p.Turn.ID
 			v.begin(p.Turn.ID, at)
 		}
 	case "turn/completed":
@@ -414,7 +420,7 @@ func (v *view) begin(turn string, at time.Time) {
 }
 
 func (v *view) end(e turnEnd, at time.Time) {
-	v.Blind = false
+	v.Blind, v.Torn = false, false
 	v.Last = &e
 	if v.Turn == e.ID || v.Turn == "" {
 		v.Turn, v.Since = "", at
@@ -435,7 +441,7 @@ func (v *view) overBut(turn string) {
 // newer record has said it.
 func (v *view) found(turn string, at time.Time) {
 	if v.Blind {
-		v.Turn, v.Since, v.Blind = turn, at, false
+		v.Turn, v.Since, v.Blind, v.Torn = turn, at, false, turn != ""
 	}
 }
 
@@ -474,6 +480,9 @@ func (v *view) state() fleet.SessionState {
 		return fleet.UnknownState(fleet.ConfidenceObserved, "a part of the session's journal is gone, and its server has not said yet what it does")
 	case v.asking() != nil:
 		return v.waitingFor(v.asking())
+	case v.Turn != "" && v.Torn:
+		return fleet.ObservedState(fleet.StatusWorking, "a turn runs, and a part of the session's journal is gone: a request that waits for an answer may have been lost with it. "+
+			"If the turn does not go on, an interrupt ends it", since())
 	case v.Turn != "":
 		return fleet.ObservedState(fleet.StatusWorking, "a turn has started and has not ended", since())
 	}

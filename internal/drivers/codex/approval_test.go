@@ -2,6 +2,7 @@ package codex
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -28,30 +29,36 @@ func question(v *view) string {
 
 // What a request says is what is asked, or it is not shown at all.
 func TestView_WhatIsAsked(t *testing.T) {
+	const refuseOnly = "\nIt can only be refused here: "
 	const tool = `,"serverName":"notes","mode":"form","requestedSchema":{"type":"object","properties":{}},"_meta":{"codex_approval_kind":"mcp_tool_call",`
 	for name, tc := range map[string]struct{ method, more, want string }{
 		"a command": {askCommand, `,"command":"make","cwd":"/work","reason":null`,
 			"Codex asks to run a command, in /work:\n    make"},
 		"a command and why": {askCommand, `,"kind":"command","command":"a\nb","cwd":"/work","reason":"it needs the net"`,
 			"Codex asks to run a command, in /work:\n    a\n    b\nThe reason it gives:\n    it needs the net"},
-		"a command and no folder": {askCommand, `,"command":"make","cwd":null`,
-			"Codex asks to run a command, and Codex did not say in which folder:\n    make"},
 		"a command that hides its end": {askCommand, `,"command":"ls \u001b[8m; rm x\u202e\r","cwd":"/work"`,
 			"Codex asks to run a command, in /work:\n    ls \\u{1b}[8m; rm x\\u{202e}\\u{d}"},
-		"other letters": {askCommand, `,"command":"echo こんにちは　世界","cwd":"/work"`,
-			"Codex asks to run a command, in /work:\n    echo こんにちは　世界"},
-		"no command":              {askCommand, `,"cwd":"/work"`, ""},
-		"a host to reach":         {askCommand, `,"command":"x","networkApprovalContext":{"host":"example.test","protocol":"https"}`, ""},
-		"more than the sandbox":   {askCommand, `,"command":"x","additionalPermissions":{"network":{"enabled":true}}`, ""},
-		"input for a command":     {askCommand, `,"kind":"writeStdin","command":"x"`, ""},
-		"a person's own command":  {askCommand, `,"kind":"humanCommand","command":"x"`, ""},
-		"a shape not known":       {askCommand, `,"command":["x"]`, ""},
-		"files that are not said": {askChange, `,"reason":"r"`, "Codex asks to change files, and Codex did not say which (its call item-1)\nThe reason it gives:\n    r"},
-		"a folder for good":       {askChange, `,"grantRoot":"/work"`, ""},
+		"other letters": {askCommand, `,"command":"echo\tこんにちは　世界","cwd":"/work"`,
+			"Codex asks to run a command, in /work:\n    echo\tこんにちは　世界"},
+		"letters that show nothing": {askCommand, `,"command":"a\u3164b\u115fc\u1160d\uffa0e\u2800f\u034fg\ufe0fh\udb40\udd00i\u180bj\u200bk\u00a0l","cwd":"/work"`,
+			`Codex asks to run a command, in /work:` + "\n" + `    a\u{3164}b\u{115f}c\u{1160}d\u{ffa0}e\u{2800}f\u{34f}g\u{fe0f}h\u{e0100}i\u{180b}j\u{200b}k\u{a0}l`},
+		"no command":             {askCommand, `,"cwd":"/work"`, ""},
+		"a host to reach":        {askCommand, `,"command":"x","networkApprovalContext":{"host":"example.test","protocol":"https"}`, ""},
+		"more than the sandbox":  {askCommand, `,"command":"x","additionalPermissions":{"network":{"enabled":true}}`, ""},
+		"input for a command":    {askCommand, `,"kind":"writeStdin","command":"x"`, ""},
+		"a person's own command": {askCommand, `,"kind":"humanCommand","command":"x"`, ""},
+		"a shape not known":      {askCommand, `,"command":["x"]`, ""},
+		"a command and no folder said": {askCommand, `,"command":"make"`,
+			"Codex asks to run a command, and Codex did not say in which folder:\n    make" + refuseOnly + "Codex did not say in which folder it would run."},
+		"files that are not said": {askChange, `,"reason":"r"`, "Codex asks to change files, and Codex did not say which (its call item-1)\nThe reason it gives:\n    r" +
+			refuseOnly + "Codex did not say which files it would change."},
+		"a folder for good": {askChange, `,"grantRoot":"/work"`, ""},
 		"a tool call": {askTool, tool + `"tool_name":"write","tool_params":{"a":[1]}}`,
 			"Codex asks to call the tool write of the tool server notes with:\n    {\n      \"a\": [\n        1\n      ]\n    }"},
 		"a tool call that says nothing": {askTool, tool + `"tool_name":"write"}`,
-			"Codex asks to call the tool write of the tool server notes, and Codex did not say with what"},
+			"Codex asks to call the tool write of the tool server notes, and Codex did not say with what" + refuseOnly + "Codex did not say with what it would be called."},
+		"a tool call with a message": {askTool, tool + `"tool_name":"write","tool_params":{}},"message":"Allow it\nnow?"`,
+			"Codex asks to call the tool write of the tool server notes with:\n    {}\nThe message that came with it:\n    Allow it\n    now?"},
 		"a tool call without a tool":  {askTool, tool + `"x":1}`, ""},
 		"all calls of a conversation": {askTool, tool + `"tool_name":"write","codex_conversation_grant":true}`, ""},
 		"a tool server's question":    {askTool, `,"serverName":"notes","mode":"form","message":"Your key?","_meta":null`, ""},
@@ -72,6 +79,9 @@ func TestView_WhatIsAsked(t *testing.T) {
 			if tc.want == "" {
 				want = fleet.StatusWorking
 			}
+			if p := v.state().Prompt; p != nil && slices.Contains(p.Options, "Allow") == strings.Contains(tc.want, refuseOnly) {
+				t.Errorf("it offers %v", p.Options)
+			}
 			if got := v.state().Status; got != want || len(v.Asks) != 1 || v.Asks[0].Shown != (tc.want != "") {
 				t.Errorf("the session is %s with %+v", got, v.Asks)
 			}
@@ -82,10 +92,16 @@ func TestView_WhatIsAsked(t *testing.T) {
 // What is left out of a long text is said, and its end is shown.
 func TestView_ALongQuestion(t *testing.T) {
 	j := probed()
-	j.command("1", mainThread, "one", "start"+strings.Repeat("x", 20000)+"; the end")
+	j.command("1", mainThread, "one", "start"+strings.Repeat("x", askTextMax)+"; the end")
 	got := question(j.view(nil))
-	if len(got) > askTextMax+500 || !strings.Contains(got, "    start") || !strings.HasSuffix(got, "; the end") || !strings.Contains(got, "(12014 characters are not shown here)") {
+	if len(got) > askTextMax+500 || !strings.Contains(got, "    start") || !strings.Contains(got, "; the end\n") || !strings.Contains(got, "(14 characters are not shown here)") {
 		t.Errorf("%d characters: %.60s … %s", len(got), got, got[max(0, len(got)-120):])
+	}
+	// The reason is not what is allowed.
+	j = probed()
+	j.ask("1", askCommand, mainThread, "one", fmt.Sprintf(`,"command":"make","cwd":"/work","reason":%q`, strings.Repeat("x", askTextMax)))
+	if p := j.view(nil).state().Prompt; !strings.Contains(p.Question, "are not shown here") || !slices.Equal(p.Options, []string{"Allow", "Refuse"}) {
+		t.Errorf("with a long reason it offers %v", p.Options)
 	}
 }
 
@@ -102,13 +118,13 @@ func TestView_AFileChange(t *testing.T) {
 		if got := question(j.view(nil)); got != name+says {
 			t.Errorf("it asks\n%s", got)
 		}
-		// The item can also come after the request, and the nonce is the same.
+		// The item can also come after the request, and that is another question.
 		late := probed()
 		late.ask("1", askChange, thread, "one", "")
 		v := late.view(nil)
 		before := v.state().Prompt.Nonce
 		item(late, "item/started", thread, two)
-		if got := question(late.view(v)); got != name+says || v.state().Prompt.Nonce != before {
+		if got := question(late.view(v)); got != name+says || v.state().Prompt.Nonce == before {
 			t.Errorf("after the item it asks\n%s", got)
 		}
 		late.out(`{"method":"serverRequest/resolved","params":{"threadId":%q,"requestId":1}}`, thread)
@@ -117,12 +133,30 @@ func TestView_AFileChange(t *testing.T) {
 			t.Error("the change is over and is kept")
 		}
 	}
-	j := probed()
-	many := strings.Repeat(`{"path":"/w/a","kind":{"type":"add"},"diff":"x"},`, askFilesMax+2)
-	item(j, "item/started", mainThread, "["+strings.TrimSuffix(many, ",")+"]")
-	j.ask("1", askChange, mainThread, "one", "")
-	if got := question(j.view(nil)); !strings.Contains(got, "(2 more files are not shown)") {
-		t.Errorf("it asks\n%s", got)
+	// Whatever is left out can only be refused.
+	file := func(kind, diff string) string { return fmt.Sprintf(`{"path":"/w/a","kind":%s,"diff":%q}`, kind, diff) }
+	const add, update = `{"type":"add"}`, `{"type":"update","move_path":null}`
+	for name, tc := range map[string]struct {
+		changes string
+		says    string // "" when it is all there
+	}{
+		"many files":           {strings.TrimSuffix(strings.Repeat(file(add, "x")+",", askFilesMax+2), ","), "(2 more files are not shown)"},
+		"a long file":          {file(add, "x") + "," + file(add, strings.Repeat("x", askTextMax)), "characters are not shown here"},
+		"one that just fits":   {file(add, "x") + "," + file(add, strings.Repeat("x", askTextMax-1)), ""},
+		"an empty file":        {file(add, ""), ""},
+		"a change of nothing":  {file(update, ""), `did not say all that it would change in "/w/a"`},
+		"a kind not known":     {file(`{"type":"link"}`, "x"), `did not say all that it would change in "/w/a"`},
+		"a file with no name":  {`{"kind":{"type":"add"},"diff":"x"}`, `did not say all that it would change in ""`},
+		"one that is not read": {file(add, "x") + `,{"path":7}`, "did not say which"},
+		"no file":              {"", "did not say which"},
+	} {
+		j := probed()
+		item(j, "item/started", mainThread, "["+tc.changes+"]")
+		j.ask("1", askChange, mainThread, "one", "")
+		p := j.view(nil).state().Prompt
+		if all := tc.says == ""; slices.Contains(p.Options, "Allow") != all || strings.Contains(p.Question, "It can only be refused here") == all || !strings.Contains(p.Question, tc.says) {
+			t.Errorf("%s: it offers %v and ends %q", name, p.Options, p.Question[max(0, len(p.Question)-200):])
+		}
 	}
 }
 

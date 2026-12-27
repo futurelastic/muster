@@ -133,6 +133,9 @@ const (
 	deafFile = "deaf"
 	// lateFile: while it is there, a message is taken and its call is not answered.
 	lateFile = "late"
+	// lateItemFile: while it is there, the item of a file change is held back and its
+	// request is not.
+	lateItemFile = "late-item"
 	// busyFile: while it is there, the running turn takes no message, as in a compaction.
 	busyFile = "busy"
 )
@@ -548,7 +551,16 @@ func (s *standInThreads) edit(turn, name string) string {
 		s.out(`{"method":%q,"params":{"item":{"type":"fileChange","id":"patch_1","changes":[{"path":%q,"kind":{"type":"add"},"diff":"a new line\n"}],"status":%q},"threadId":%q,"turnId":%q},"emittedAtMs":1}`,
 			method, filepath.Join(s.cwd, name), status, s.id, turn)
 	}
-	say("item/started", "inProgress")
+	if thereIs(lateItemFile) {
+		go func() {
+			for thereIs(lateItemFile) {
+				time.Sleep(time.Millisecond)
+			}
+			say("item/started", "inProgress")
+		}()
+	} else {
+		say("item/started", "inProgress")
+	}
 	word := decided(s.ask(s.id, turn, `"method":"item/fileChange/requestApproval","params":{"threadId":%q,"turnId":%q,"itemId":"patch_1","startedAtMs":1,"reason":null,"grantRoot":null}`, s.id, turn))
 	if word == "accept" {
 		appendTo(name, "a new line")

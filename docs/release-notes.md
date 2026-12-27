@@ -10,7 +10,8 @@ every entry sits under the release that actually carries it.
 - **A `codex` session asks before it acts** (muster #904, ADR 901 § 6). In permission mode `default`,
   which is also what a create without one gets, a command, a file change and the call of a tool server
   you added become the session's prompt, `waiting_input` with the kind `tool-permission`, and
-  `respond` allows or refuses the one call shown. A message sent meanwhile is `deferred`, and a prompt
+  `respond` allows or refuses the one call shown. A choice must carry the prompt's `nonce`. A call that is
+  too long to show in full, or that Codex does not describe in full, can only be refused. A message sent meanwhile is `deferred`, and a prompt
   stays open over a restart of the service. A request that would allow more than one call is refused, and
   so is a question from the agent to its user. **What to do:** answer the prompts, or create with `auto` or
   `bypass` where nobody watches. An open session in `default` starts to ask with this update.

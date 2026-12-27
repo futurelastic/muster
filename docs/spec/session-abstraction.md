@@ -1739,7 +1739,7 @@ option is highlighted, so there is no default to accept. The keys that answer
 them are the card's, not the options' positions: `choice` 3 is delivered as the
 key `0`. `respond` refuses `cancel` (Escape on an empty composer dismisses the card
 and is sometimes followed by a question about turning drafts off), a missing
-`choice`, `choices` and `text`, and — for this kind alone — a missing `nonce`,
+`choice`, `choices` and `text`, and — as for a choice on a Codex approval (§4.6) — a missing `nonce`,
 because the options are identical on every draft and only the nonce ties an
 answer to this one. The key goes once, alone, and the receipt reads what came of
 it. Choosing `send` does not send: the runtime asks to confirm first, in a state
@@ -1854,7 +1854,8 @@ needs a way to say so other than picking one anyway.
 caller reads a prompt, shows it to a human, and answers seconds or minutes
 later; by then the session may be showing a *different* question in the same
 place, and an answer submitted by index alone would be applied to it
-silently. Quoting the nonce back turns that into a refusal. It is optional
+silently. Quoting the nonce back turns that into a refusal. Where the options are
+the same on every prompt it is required (§2.7, §4.6). Elsewhere it is optional
 only for a human answering something they are looking at right now; an
 automated caller that omits it is choosing to answer whatever happens to be
 on screen, and a driver that answers unchecked must say so in the receipt.
@@ -3575,9 +3576,12 @@ server has ended reads `dead` and can only be closed (muster #929).
 **In permission mode `default`, also what a create without a mode gets, a person is asked** (muster #904)
 before a command, a file change and the call of a tool server; only the service's own messaging tool needs
 no answer. The session reads `waiting_input` with a prompt of kind `tool-permission`, and
-the options are allow and refuse, in that order. Nothing is highlighted, so `respond` needs a `choice` or `cancel`.
-`cancel` refuses, and ends the turn if a command or a file change was asked about. An answer to another request than
-the one shown now, by its `nonce`, is refused and nothing is sent. Several requests are shown one at a
+the options are `Allow` and `Refuse`, in that order. Nothing is highlighted, so `respond` needs a `choice` or `cancel`.
+**A `choice` needs the `nonce`**, which covers the whole text: the options are the same on every request. An answer to
+another request or another text than the one shown now is refused and nothing is sent. **What is not shown in full
+cannot be allowed**: the only option is then `Refuse`, and the question says why. So read the options, and do not
+take choice 1 for an allow. `cancel` needs no nonce; it refuses, and ends the turn if a command or a file
+change was asked about. Several requests are shown one at a
 time, the oldest first, also a sub-agent's, and one stays open over a restart of the service. A send
 meanwhile is `deferred`, and an interrupt withdraws what the turn asked. Whatever would allow more than the
 one call shown is refused at once by the driver, and so is a question of the agent to its user.

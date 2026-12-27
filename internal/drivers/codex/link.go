@@ -112,13 +112,21 @@ func (l *link) read(fold func(*link, keeper.Frame, []byte)) {
 				l.take(body)
 			}
 		case frameResult:
-			if i := strings.LastIndexByte(f.ID, '-'); f.Error != "" && i >= 0 {
-				if id, err := strconv.ParseInt(f.ID[i+1:], 10, 64); err == nil {
-					l.answer(id, message{Error: &rpcError{Message: "the line was not passed on", unsent: true}})
-				}
+			if id := notPassedOn(f); id != 0 {
+				l.answer(id, message{Error: &rpcError{Message: "the line was not passed on", unsent: true}})
 			}
 		}
 	}
+}
+
+// notPassedOn is the number of the line that the keeper refused, 0 when f says no such thing.
+func notPassedOn(f keeper.Frame) int64 {
+	i := strings.LastIndexByte(f.ID, '-')
+	if f.K != frameResult || f.Error == "" || i < 0 {
+		return 0
+	}
+	id, _ := strconv.ParseInt(f.ID[i+1:], 10, 64)
+	return id
 }
 
 // ended is how the server ended, nil while it runs.

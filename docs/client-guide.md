@@ -519,7 +519,7 @@ POST /v1/machines/{machine}/sessions/{id}/respond
   differ. If the screen changed since you read it, your answer is refused rather
   than applied to a different question.
   **Always send it** — it is optional only for a human answering something they
-  are looking at this second.
+  are looking at this second, and required for a `choice` on a `codex` approval.
 - `question` is what the screen asks, joined onto one line. Show it to a person;
   do not parse it. On a tabbed dialog the tmux driver reports the whole question,
   however many rows it wraps over, up to 32 — and the rows nearest the options

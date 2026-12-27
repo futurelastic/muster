@@ -559,22 +559,32 @@ adds. Rejected: **reading the answer to a steer as the receipt** (measured wrong
 |---|---|---|
 | a command | the command, its folder and Codex's reason | allow (`accept`), refuse (`decline`) |
 | a file change | the files and the change, joined by item id, as the request names none | the same |
-| a tool-server call (it comes as an elicitation marked as a tool approval) | the server, the tool and its arguments | the same |
+| a tool-server call (it comes as an elicitation marked as a tool approval) | the server, the tool, its arguments and the message that came with it | the same |
 
 `kind` is `tool-permission`. `nonce` is a digest of the process run, the request's record in the
-journal, the request id and the options: the server counts its ids from 0 in each process. `cancel` sends
-`cancel`, which also ends the turn; of a tool-server call it drops only the call (in the source).
+journal, the request id, the options and the whole text: the server counts its ids from 0 in each process,
+and the files of a change can become known after its request. **A choice needs the nonce**, because the
+options are the same on every request and the same choice sent twice would allow one that nobody
+read. `cancel` allows nothing and needs none. It sends `cancel`, which also ends the turn; of a tool-server
+call it drops only the call (in the source).
+
 Several requests are shown one at a time, oldest first, also those of a sub-agent.
-`serverRequest/resolved` clears one that was answered or fell away. A stale nonce, `text`, `choices`, or neither `choice` nor `cancel` is
-refused, as in ADR 805. A request also ends with its turn. One that is open over a restart of the
+`serverRequest/resolved` clears one that was answered or fell away. A stale nonce, `text`, `choices`, or
+neither `choice` nor `cancel` is refused, as in ADR 805. A request also ends with its turn. One that is open over a restart of the
 service is asked again with the same nonce.
 
 **What is asked is all that is allowed.** A request is shown only when its text can say everything an
 answer would allow. A command request for a host to reach, for more than the sandbox or for input to a running
 command, a file change that would open a folder for the session, and a tool call that would allow all
 of a conversation's calls are refused at once. A character that cannot be seen, or that
-changes how the rest reads, is shown as its number. Of a long text the middle is left out, and the
-question says so. Where Codex names no file or no argument, the question says that too.
+changes how the rest reads, is shown as its number.
+
+**What is not shown in full cannot be allowed** (ruled on #904). Of a text of more than 32,000 characters the
+middle is left out, and of a change of more than 200 files the rest. Then only refuse and `cancel` are
+offered, and the question says why. So it is where Codex does not say which files it would change, what it
+would change in one, in which folder a command would run, or with what a tool would be called. When the
+missing files become known, the question is another one, with another nonce, and allow is offered. A reason
+that is cut does not count: it is not what is allowed.
 
 **An interrupt** ends the session's own turn and what it asked. A sub-agent's request stays, the interrupt's
 note says so, and it can still be answered.
@@ -795,7 +805,8 @@ file edits, which the server makes itself, and it does nothing on macOS.
 - **An interrupt ends the commands of the session's own thread.** What it does to a sub-agent that works, and to
   that one's commands, is not known (#907).
 - **A request that was open when a part of the journal was dropped is not shown again.** The server does
-  not repeat it. The session reads `working`, and an interrupt ends the turn.
+  not repeat it. The session reads `working`, the state says that a request may have been lost, and an
+  interrupt ends the turn.
 - **A lost message is written again on the word of the journal**: its steer was answered, its turn ended, and its
   id did not come. If the server ever wrote that id after the turn's end, the message would arrive twice.
 - **What the real server does with `shell_environment_policy` was not run** (#907). If it ignores it, tools
@@ -836,7 +847,8 @@ next turn, resuming after a limit, images in the record, a plan mode, questions 
   - that `decline` on the approval of a tool-server call lets the turn go on, and so does `cancel`.
 - The rest of what #904 built, with the real server (#907). The fields of the three requests were read in the
   release's source, and the stand-in server sends them in that form. Open are the request for a tool-server
-  call and one from a sub-agent; that the item of a file change comes before its request; and that an
+  call and one from a sub-agent; whether a tool server can mark a form of its own as the call of a tool;
+  whether Codex always sends the arguments of a call, also of one that has none; that the item of a file change comes before its request; and that an
   interrupt takes back what its turn asked.
 - That the pinned release passes the gate as built in #902. It was built against the messages
   measured above and the release's source, and run with a stand-in server and guard only. With

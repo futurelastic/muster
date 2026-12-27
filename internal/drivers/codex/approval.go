@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/driver"
@@ -31,14 +33,19 @@ const (
 	askTool    = "mcpServer/elicitation/request" // also how the call of a tool server is asked about
 )
 
-// askOptions are the answers of every approval, in the order a choice counts them.
-var askOptions = []string{"Allow", "Refuse"}
-
 const (
 	verdictAllow  = "accept"
 	verdictRefuse = "decline"
 	verdictCancel = "cancel"
 )
+
+// The answers a person is offered.
+const (
+	optionAllow  = "Allow"
+	optionRefuse = "Refuse"
+)
+
+var verdicts = map[string]string{optionAllow: verdictAllow, optionRefuse: verdictRefuse}
 
 // ask is a request of the server that is still open.
 type ask struct {
@@ -56,14 +63,18 @@ type ask struct {
 	Item   string   `json:"item,omitempty"`
 	Reason string   `json:"reason,omitempty"`
 	Rows   []string `json:"rows,omitempty"`
+	// Partial is what the rows do not show of what an allow would allow, "" when they show
+	// all of it. Such a request can only be refused.
+	Partial string `json:"partial,omitempty"`
 	// Answered: the journal has an answer to it, and the server has not said yet that it
 	// took one.
 	Answered bool `json:"answered,omitempty"`
 
-	// Not of the journal: an answer was written to the link there is now, and how the
-	// request ended.
-	given bool
-	ended askEnd
+	// Not of the journal. given is the line of the answer that was written to the link
+	// there is now, 0 for none, and unsent the last one that the keeper did not pass on
+	// (notPassedOn). ended is how the request ended.
+	given, unsent int64
+	ended         askEnd
 }
 
 type askEnd int
@@ -110,7 +121,9 @@ func newAsk(m taken, at time.Time) *ask {
 
 		Server string `json:"serverName"`
 		Mode   string `json:"mode"`
-		Schema struct {
+		// Message is Codex's own, or a tool server's if it can mark its request as a call.
+		Message string `json:"message"`
+		Schema  struct {
 			Properties map[string]json.RawMessage `json:"properties"`
 		} `json:"requestedSchema"`
 		Meta struct {
@@ -128,12 +141,15 @@ func newAsk(m taken, at time.Time) *ask {
 	switch m.Method {
 	case askCommand:
 		if a.Shown = (p.Kind == "" || p.Kind == "command") && p.Command != "" && p.Network == nil && p.More == nil; a.Shown {
-			where := "and Codex did not say in which folder"
-			if p.Cwd != "" {
-				where = "in " + visible(p.Cwd)
+			where := "in " + visible(p.Cwd)
+			if p.Cwd == "" {
+				where, a.Partial = "and Codex did not say in which folder", "Codex did not say in which folder it would run"
 			}
-			a.Rows = append([]string{"run a command, " + where + ":"}, block(p.Command, askTextMax)...)
-			a.Rows = append(a.Rows, reasonRows(p.Reason)...)
+			a.Rows = []string{"run a command, " + where + ":"}
+			if !a.show(p.Command, askTextMax) {
+				a.Partial = "the command is not shown in full"
+			}
+			a.reason(p.Reason)
 		}
 	case askChange:
 		if a.Shown = p.GrantRoot == nil; a.Shown {
@@ -142,12 +158,23 @@ func newAsk(m taken, at time.Time) *ask {
 	case askTool:
 		// A tool server's own request for data is not this, whatever it is marked as.
 		if a.Shown = p.Mode == "form" && p.Meta.Kind == "mcp_tool_call" && !p.Meta.Grant && p.Meta.Tool != "" && len(p.Schema.Properties) == 0; a.Shown {
-			a.Rows = []string{"call the tool " + visible(p.Meta.Tool) + " of the tool server " + visible(p.Server) + ", and Codex did not say with what"}
-			if p.Meta.Params != nil {
-				a.Rows[0] = "call the tool " + visible(p.Meta.Tool) + " of the tool server " + visible(p.Server) + " with:"
+			a.Rows = []string{"call the tool " + visible(p.Meta.Tool) + " of the tool server " + visible(p.Server)}
+			if p.Meta.Params == nil {
+				a.Rows[0] += ", and Codex did not say with what"
+				a.Partial = "Codex did not say with what it would be called"
+			} else {
+				a.Rows[0] += " with:"
 				var b bytes.Buffer
 				_ = json.Indent(&b, *p.Meta.Params, "", "  ") // it was read as JSON just now
-				a.Rows = append(a.Rows, block(b.String(), askTextMax)...)
+				if !a.show(b.String(), askTextMax) {
+					a.Partial = "what it would be called with is not shown in full"
+				}
+			}
+			if p.Message != "" {
+				a.Rows = append(a.Rows, "The message that came with it:")
+				if !a.show(p.Message, askTextMax/8) {
+					a.Partial = "the message that came with it is not shown in full"
+				}
 			}
 		}
 	}
@@ -159,26 +186,60 @@ func (a *ask) describe(p *patch) {
 	if a.Method != askChange || !a.Shown {
 		return
 	}
-	switch {
-	case p == nil || len(p.files) == 0:
+	a.Partial = ""
+	if p == nil || len(p.files) == 0 {
 		a.Rows = []string{"change files, and Codex did not say which (its call " + visible(a.Item) + ")"}
-	default:
-		a.Rows = []string{fmt.Sprintf("change %d file(s):", len(p.files))}
-		files := p.files[:min(len(p.files), askFilesMax)]
-		for _, f := range files {
-			a.Rows = append(a.Rows, indent+f.says())
-		}
-		if more := len(p.files) - len(files); more > 0 {
-			a.Rows = append(a.Rows, fmt.Sprintf("(%d more files are not shown)", more))
-		}
-		for _, f := range files {
-			if f.Diff != "" {
-				a.Rows = append(a.Rows, f.says()+":")
-				a.Rows = append(a.Rows, block(f.Diff, askTextMax/len(files))...)
+		a.Partial = "Codex did not say which files it would change"
+		a.reason(a.Reason)
+		return
+	}
+	a.Rows = []string{fmt.Sprintf("change %d file(s):", len(p.files))}
+	files, all := p.files[:min(len(p.files), askFilesMax)], 0
+	for _, f := range files {
+		a.Rows = append(a.Rows, indent+f.says())
+		all += utf8.RuneCountInString(f.Diff)
+	}
+	if more := len(p.files) - len(files); more > 0 {
+		a.Rows = append(a.Rows, fmt.Sprintf("(%d more files are not shown)", more))
+		a.Partial = "not all of its files are shown"
+	}
+	each := askTextMax
+	if all > askTextMax {
+		each /= len(files)
+	}
+	for _, f := range files {
+		if f.Diff != "" {
+			a.Rows = append(a.Rows, f.says()+":")
+			if !a.show(f.Diff, each) {
+				a.Partial = "the change is not shown in full"
 			}
 		}
+		if !f.saysAll() {
+			a.Rows = append(a.Rows, "Codex did not say all that it would change in "+strconv.Quote(visible(f.Path)))
+			a.Partial = "Codex did not say what it would change in every file"
+		}
 	}
-	a.Rows = append(a.Rows, reasonRows(a.Reason)...)
+	a.reason(a.Reason)
+}
+
+// saysAll reports whether a change says all it does. One with no text does for an empty
+// file, or one that is only moved.
+func (f changedFile) saysAll() bool {
+	switch f.Kind.Type {
+	case "add", "delete":
+		return f.Path != ""
+	case "update":
+		return f.Path != "" && (f.Diff != "" || f.Kind.Move != "")
+	}
+	return false
+}
+
+// options are the answers to a request, in the order a choice counts them.
+func (a *ask) options() []string {
+	if a.Partial != "" {
+		return []string{optionRefuse}
+	}
+	return []string{optionAllow, optionRefuse}
 }
 
 func (f changedFile) says() string {
@@ -196,45 +257,51 @@ func (f changedFile) says() string {
 
 const (
 	// askTextMax bounds what is shown of a command, of a call's arguments, and of all the
-	// files of a change together, in characters.
-	askTextMax  = 8000
-	askFilesMax = 40
+	// files of a change together, in characters. What is longer can only be refused.
+	askTextMax  = 32000
+	askFilesMax = 200
 	// indent sets the agent's text apart from this service's own.
 	indent = "    "
 )
 
-// block is a text of the agent as rows. Of one that is too long the middle is left out, and
-// that is said: its end can matter as much as its start.
-func block(text string, limit int) (rows []string) {
+// show adds a text of the agent, and reports whether it is all there. Of one that is too
+// long the middle is left out, and that is said: its end can matter as much as its start.
+func (a *ask) show(text string, limit int) (whole bool) {
 	add := func(part string) {
 		for _, line := range strings.Split(part, "\n") {
-			rows = append(rows, indent+visible(line))
+			a.Rows = append(a.Rows, indent+visible(line))
 		}
 	}
 	all := []rune(text)
 	if len(all) <= limit {
 		add(text)
-		return rows
+		return true
 	}
 	add(string(all[:limit/2]))
-	rows = append(rows, fmt.Sprintf("(%d characters are not shown here)", len(all)-limit/2*2))
+	a.Rows = append(a.Rows, fmt.Sprintf("(%d characters are not shown here)", len(all)-limit/2*2))
 	add(string(all[len(all)-limit/2:]))
-	return rows
+	return false
 }
 
-func reasonRows(reason string) []string {
-	if reason == "" {
-		return nil
+// reason adds why the agent asks. It is not what is allowed, so it can be cut.
+func (a *ask) reason(text string) {
+	if text != "" {
+		a.Rows = append(a.Rows, "The reason it gives:")
+		a.show(text, askTextMax/32)
 	}
-	return append([]string{"The reason it gives:"}, block(reason, askTextMax/8)...)
 }
+
+// blank are characters that count as printable and show nothing, or only change how the one
+// before them looks.
+var blank = []*unicode.RangeTable{unicode.Other_Default_Ignorable_Code_Point, unicode.Variation_Selector,
+	{R16: []unicode.Range16{{Lo: 0x2800, Hi: 0x2800, Stride: 1}}}} // the empty Braille pattern
 
 // visible shows a character that would not be seen, or would change how the rest is read,
-// as its number.
+// as its number. A tab stays: it is only a wide space.
 func visible(s string) string {
 	var b strings.Builder
 	for _, r := range s {
-		if strconv.IsPrint(r) || r == '\u3000' { // the space of Japanese and Chinese text
+		if strconv.IsPrint(r) && !unicode.In(r, blank...) || r == '\t' || r == '\u3000' { // the space of Japanese and Chinese text
 			b.WriteRune(r)
 		} else {
 			fmt.Fprintf(&b, `\u{%x}`, r)
@@ -327,23 +394,32 @@ func (v *view) asking() *ask {
 	return nil
 }
 
-// nonce names the request. The server counts its requests from 0 at each start, so the run
-// and the record are part of it.
+// nonce names the request and all that is said of it, so an answer is to the text that was
+// read. The server counts its requests from 0 at each start, so the run and the record are
+// part of it.
 func (v *view) nonce(a *ask) string {
-	raw, _ := json.Marshal([]any{v.Run, a.Seq, a.ID, askOptions})
+	raw, _ := json.Marshal([]any{v.Run, a.Seq, a.ID, a.options(), v.rows(a)})
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:16])
 }
 
-// waitingFor is the state of a session whose request a waits for a person.
-func (v *view) waitingFor(a *ask) fleet.SessionState {
+// rows are the question.
+func (v *view) rows(a *ask) []string {
 	who := "Codex asks to "
 	if a.Thread != v.Thread {
 		who = "A sub-agent of the session asks to "
 	}
 	rows := slices.Clone(a.Rows)
 	rows[0] = who + rows[0]
-	at := a.At.UTC()
+	if a.Partial != "" {
+		rows = append(rows, "It can only be refused here: "+a.Partial+".")
+	}
+	return rows
+}
+
+// waitingFor is the state of a session whose request a waits for a person.
+func (v *view) waitingFor(a *ask) fleet.SessionState {
+	rows, at := v.rows(a), a.At.UTC()
 	st := fleet.ObservedState(fleet.StatusWaitingInput, "Codex holds the call until its approval request is answered", &at)
 	if a.At.IsZero() {
 		st.Since = nil
@@ -351,8 +427,18 @@ func (v *view) waitingFor(a *ask) fleet.SessionState {
 	st.WaitingOn = fleet.WaitingPrompt
 	// No Selected: nothing is highlighted, so there is no answer to fall back on.
 	st.Prompt = &fleet.SessionPrompt{Question: strings.Join(rows, " "), QuestionLines: rows,
-		Options: slices.Clone(askOptions), Kind: fleet.PromptToolPermission, Nonce: v.nonce(a)}
+		Options: a.options(), Kind: fleet.PromptToolPermission, Nonce: v.nonce(a)}
 	return st
+}
+
+// notPassedOn: the keeper wrote the line nowhere, so the request can be answered again,
+// whether or not somebody still waits for the first answer.
+func (v *view) notPassedOn(line int64) {
+	for _, a := range v.Asks {
+		if line != 0 && a.given == line {
+			a.given, a.unsent = 0, line
+		}
+	}
 }
 
 // ---- the answer -----------------------------------------------------------------
@@ -366,21 +452,14 @@ func (d *Driver) Respond(ctx context.Context, _ fleet.Request, ref fleet.Session
 	if err := resp.Validate(); err != nil {
 		return refusal("%s", err.Error()), nil
 	}
-	word, said := verdictCancel, "cancelled the request"
 	switch {
 	case resp.Text != nil || len(resp.Choices) > 0:
-		return refusal("an approval request takes one choice and no text: answer with choice 1 (Allow) or 2 (Refuse), or cancel. Nothing was sent"), nil
+		return refusal("an approval request takes one choice and no text: answer with one of its options and its nonce, or cancel. Nothing was sent"), nil
 	case resp.Cancel:
 	case resp.Choice == 0:
-		return refusal("an approval request highlights nothing, so there is no answer to accept: answer with choice 1 (Allow) or 2 (Refuse), or cancel. Nothing was sent"), nil
-	case resp.Choice < 0 || resp.Choice > len(askOptions):
-		return refusal("an approval request has the choices 1 (Allow) and 2 (Refuse). Nothing was sent"), nil
-	default:
-		word = []string{verdictAllow, verdictRefuse}[resp.Choice-1]
-		said = fmt.Sprintf("chose option %d (%s)", resp.Choice, askOptions[resp.Choice-1])
-	}
-	if resp.Nonce == "" {
-		said += "; answered without a nonce, so nothing verified that the request had not changed since it was read"
+		return refusal("an approval request highlights nothing, so there is no answer to accept: answer with one of its options and its nonce, or cancel. Nothing was sent"), nil
+	case resp.Nonce == "":
+		return refusal("the options are the same on every approval request, so a choice needs the nonce of the one it is for. Nothing was sent"), nil
 	}
 
 	release, err := s.hold(ctx)
@@ -392,57 +471,62 @@ func (d *Driver) Respond(ctx context.Context, _ fleet.Request, ref fleet.Session
 	if err != nil {
 		return fleet.DeliveryReceipt{}, err
 	}
+	line := l.number()
+	word, said, why := verdictCancel, "cancelled the request", ""
 	s.mu.Lock()
 	a := s.view.asking()
-	why := ""
 	switch {
 	case a == nil:
 		why = "the session waits for no approval. Nothing was sent"
 	case resp.Nonce != "" && resp.Nonce != s.view.nonce(a):
 		why = "the request changed since it was read, and this answer was meant for another one. Nothing was sent"
-	case a.given:
+	case a.given != 0:
 		why = "another answer to this request is on its way. Nothing was sent"
-	default:
-		a.given = true
+	case !resp.Cancel:
+		options := a.options()
+		if resp.Choice < 1 || resp.Choice > len(options) {
+			why = fmt.Sprintf("the request has %d option(s): %s. Nothing was sent", len(options), strings.Join(options, ", "))
+			break
+		}
+		word, said = verdicts[options[resp.Choice-1]], fmt.Sprintf("chose option %d (%s)", resp.Choice, options[resp.Choice-1])
+	}
+	if why == "" {
+		a.given = line
 	}
 	s.mu.Unlock()
 	if why != "" {
 		return refusal("%s", why), nil
 	}
-	unsent, forget, err := l.reply(message{ID: a.ID, Result: a.verdict(word)})
-	defer forget()
+	err = l.write(line, message{ID: a.ID, Result: a.verdict(word)})
 	release()
 	release = func() {}
 	if err != nil {
 		// It is asked again once the server is reached and its journal has no answer.
 		return unknown(said + "; the connection to the session's server broke, and it cannot be told whether the answer reached it"), nil
 	}
-	return d.settledAs(ctx, s, a, unsent, said), nil
+	return d.settledAs(ctx, s, a, line, said), nil
 }
 
 // settledAs waits a moment for the server to say that it took the answer.
-func (d *Driver) settledAs(ctx context.Context, s *session, a *ask, unsent <-chan message, said string) fleet.DeliveryReceipt {
+func (d *Driver) settledAs(ctx context.Context, s *session, a *ask, line int64, said string) fleet.DeliveryReceipt {
 	bound := time.NewTimer(d.limits.confirm)
 	defer bound.Stop()
 	for late := false; ; {
 		s.mu.Lock()
-		more, answered, ended := s.changed, a.Answered, a.ended
+		more, answered, ended, unsent := s.changed, a.Answered, a.ended, a.unsent == line
 		s.mu.Unlock()
 		switch {
 		case answered && ended == askResolved:
 			return fleet.DeliveryReceipt{Outcome: fleet.OutcomeSubmitted, Reason: said}
 		case !answered && (ended == askResolved || ended == askTurnOver):
 			return refusal("the request fell away before the answer reached the session's server, and nothing was applied")
+		case unsent:
+			return refusal("the session's server takes no more input now, and nothing was sent; answer again")
 		case ended != askOpen, late:
 			return unknown(said + "; the session's server has not said that it took the answer")
 		}
 		select {
 		case <-more:
-		case <-unsent:
-			s.mu.Lock()
-			a.given = false
-			s.mu.Unlock()
-			return refusal("the session's server takes no more input now, and nothing was sent; answer again")
 		case <-bound.C:
 			late = true
 		case <-ctx.Done():
