@@ -31,6 +31,7 @@ import (
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/driver"
 	"github.com/futurelastic/muster/internal/nextturn"
+	"github.com/futurelastic/muster/internal/promptevent"
 )
 
 const (
@@ -211,6 +212,17 @@ func (d *Driver) prepareNextTurn(name, id string, built *fleet.SessionSpec, rela
 			path = filepath.Join(dir, "settings.json")
 			doc = built.Settings
 		}
+		// muster #663: the hooks that keep the prompts the agent raises, in the
+		// same file. A sandboxed session gets none (promptfacts.go).
+		if built.Sandbox == nil {
+			prompts := filepath.Join(dir, promptevent.DirName)
+			if err := os.Mkdir(prompts, 0o700); err != nil {
+				return nil, err
+			}
+			if doc, err = withHooks(doc, promptHooks(d.nextTurnExe, prompts)); err != nil {
+				return nil, err
+			}
+		}
 		merged, err := withNextTurnHooks(doc, nextTurnCommand(d.nextTurnExe, dir))
 		if err != nil {
 			return nil, err
@@ -257,9 +269,22 @@ func withNextTurnGrant(sb *fleet.SandboxSpec, exe, dir string) *fleet.SandboxSpe
 	return &out
 }
 
-// withNextTurnHooks adds the hooks to a launch settings document, after any
-// the document already names for the same event.
+// sessionHook is one command the engine runs on one of its events.
+type sessionHook struct{ event, command string }
+
+// withNextTurnHooks adds the hooks that deliver a waiting message to a launch
+// settings document.
 func withNextTurnHooks(doc []byte, command string) ([]byte, error) {
+	var hooks []sessionHook
+	for _, event := range nextTurnHookEvents {
+		hooks = append(hooks, sessionHook{event: event, command: command})
+	}
+	return withHooks(doc, hooks)
+}
+
+// withHooks adds hooks to a launch settings document, after any the document
+// already names for the same event.
+func withHooks(doc []byte, add []sessionHook) ([]byte, error) {
 	out := map[string]json.RawMessage{}
 	if len(strings.TrimSpace(string(doc))) > 0 {
 		if err := json.Unmarshal(doc, &out); err != nil {
@@ -275,24 +300,24 @@ func withNextTurnHooks(doc []byte, command string) ([]byte, error) {
 			return nil, fmt.Errorf("the settings' own hooks are not an object")
 		}
 	}
-	entry, err := json.Marshal(map[string]any{"matcher": "", "hooks": []any{map[string]any{
-		"type": "command", "command": command, "timeout": nextTurnHookTimeout,
-	}}})
-	if err != nil {
-		return nil, err
-	}
-	for _, event := range nextTurnHookEvents {
+	for _, h := range add {
+		entry, err := json.Marshal(map[string]any{"matcher": "", "hooks": []any{map[string]any{
+			"type": "command", "command": h.command, "timeout": nextTurnHookTimeout,
+		}}})
+		if err != nil {
+			return nil, err
+		}
 		var list []json.RawMessage
-		if raw, has := hooks[event]; has {
+		if raw, has := hooks[h.event]; has {
 			if err := json.Unmarshal(raw, &list); err != nil {
-				return nil, fmt.Errorf("the settings' own %s hooks are not a list", event)
+				return nil, fmt.Errorf("the settings' own %s hooks are not a list", h.event)
 			}
 		}
 		merged, err := json.Marshal(append(slices.Clone(list), entry))
 		if err != nil {
 			return nil, err
 		}
-		hooks[event] = merged
+		hooks[h.event] = merged
 	}
 	raw, err := json.Marshal(hooks)
 	if err != nil {

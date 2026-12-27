@@ -410,6 +410,10 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == nextTurnHookArg {
 		os.Exit(runNextTurnHook(os.Args[2:], os.Stdin, os.Stderr))
 	}
+	// And the hook that keeps the prompts a session's agent raises (muster #663).
+	if len(os.Args) > 1 && os.Args[1] == promptHookArg {
+		os.Exit(runPromptHook(os.Args[2:], os.Stdin))
+	}
 	// The keeper (muster #890) is this same binary, started once per agent
 	// server. `__keeper` reads its start spec from standard input and holds the
 	// agent's pipes and journal for the life of the turn; `__keeper-exec` waits

@@ -447,6 +447,10 @@ type Driver struct {
 	// waiting message reaches it (muster #749, WithNextTurnHook). Empty
 	// refuses such a message.
 	nextTurnExe string
+	// promptUsed is the hook events that filled in a prompt, by run, so that
+	// each is removed once its dialog is gone (muster #663, promptfacts.go).
+	promptMu   sync.Mutex
+	promptUsed map[string][]string
 	// recIndex is the append-only offset index of each conversation's record
 	// (muster #651); recIndexSwept is the last sweep of its directory, under
 	// sandboxMu. Nil when there is no state directory to keep an index in.
@@ -3157,6 +3161,7 @@ func (d *Driver) finishListing(ctx context.Context, filter driver.ListFilter, wa
 		if r, ok := rowByName[sessions[i].ID]; ok && !r.dead {
 			sessions[i].State.ControlChannel = d.resolveControlChannel(sessions[i].State.ControlChannel, sessions[i].Conversation, r)
 			d.latchSurfaceFromChannel(&sessions[i], r)
+			d.foldPromptFacts(ctx, rows, r, &sessions[i].State) // muster #663
 		}
 	}
 
@@ -3447,6 +3452,7 @@ func (d *Driver) State(ctx context.Context, req fleet.Request, ref fleet.Session
 		st = d.upgradeTurnsFromRecord(ctx, st, r.cwd, r.session, r.created, r.paneID, r.pid)
 		st = d.upgradeUsageFromRecord(ctx, st, r.cwd, r.session, r.created, r.paneID, r.pid) // muster #285
 		st.Sandbox = d.sandboxStatesFor(ctx, rows, onlySession(r.session))[r.paneID]         // muster #345, #838
+		d.foldPromptFacts(ctx, rows, r, &st)                                                 // muster #663
 		// Same rewrite List applies, generalised to a one-session read (#10)
 		// — see quotaBlockedState's own comment for why a session's own
 		// state must not be reported as an unqualified "starting"/"idle"/

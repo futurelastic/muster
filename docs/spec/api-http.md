@@ -4919,6 +4919,15 @@ not change must not be refused. The question's own prose is not in `turns` until
 it is answered, so while a question is open this is the only source of what its
 options mean.
 
+`state.prompt.contentSource` (muster issue #663) is `"hook"` when the words of
+the prompt were taken from the runtime's own report of the call it was asking
+about, and `contentAt` is when the runtime reported it. Absent means the prompt
+was read from the screen alone, which is every peer and runtime that predates it.
+Nothing that decides an answer moves: the screen still says that a dialog is
+open, which row is highlighted and what its `nonce` is, so a `respond` needs no
+change. Two reads of one dialog may differ in this: the report arrives beside the
+dialog, not before it, so the first look can be the screen's.
+
 A question whose options carry a preview is drawn with the option list and a
 box side by side, and `state.prompt` reads the LIST only (muster issue
 #204): `options` are the labels — a label that wraps across rows is one string —
@@ -5705,7 +5714,7 @@ from silence is the failure mode this whole specification is organised against.
 
 **`session.state` fires on any material change**, which is every structured
 field a caller branches on: `status`, `confidence`, `waitingOn`, `ambiguity` (muster #582),
-`composerDigest`, `strandedDelivery`, the prompt (its options, highlight and **nonce**), `quota`,
+`composerDigest`, `strandedDelivery`, the prompt (its options, highlight, **nonce** and `contentSource`, muster #663), `quota`,
 `lastTurn`, `stalled` (muster #391; by `since`, so a stall that continues is silent), `turns`, `usage` (muster #285; once per completed request, and its `asOf` alone is not a change), `credentialGeneration`. It began firing on `status` alone, and
 everything else then moved underneath a silent feed — including the nonce,
 whose entire job is to make an answer submitted against a replaced question

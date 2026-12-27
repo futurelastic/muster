@@ -7,6 +7,14 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **A prompt's words can come from the runtime's own report** (muster #663, ADR 663). A terminal session started
+  by this build runs hooks that say what the agent is about to ask. While the dialog on screen shows that, an
+  `AskUserQuestion`, a `Bash` permission and a cut-off new file are reported whole and as written, and the prompt
+  carries `contentSource: "hook"` and `contentAt`. The screen still decides that a dialog is open, and its `nonce`
+  is what it was. Sandboxed sessions, and sessions started before the upgrade, read from the screen as before.
+  **What to do:** nothing to keep working. A client that shows `question` as one line may now be given more of it.
+  Run `muster compat` on a new runtime build as usual: F-PROMPTHOOK warns when the report's field names change.
+
 - **A message to a `codex` session that compacts is held** (muster #907, ADR 901 § 5). One that met a compaction as
   a new turn read `unknown`, although nothing was taken. It is now refused as one that clears by itself, so the
   service holds it and sends it later. **What to do:** nothing.
