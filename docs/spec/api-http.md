@@ -2816,8 +2816,14 @@ a worktree. A tool server's tools are offered to the model directly. The project
 is not read, as in a 2.x `bypass` session; its `AGENTS.md` is. The create is answered only once
 the runtime shows that every agent it lists denies those tools and that automations are off, and is
 refused `unsupported`, naming the first agent and tool, where one does not: an operator agent that
-allows everything refuses every `auto` start on that machine. The runtime's own default still asks
-before it reads a `*.env` file (muster #882).
+allows everything refuses every `auto` start on that machine.
+
+**A read of an env file is not asked about** (muster #882). The runtime's own default asks before
+it reads a file named `*.env` or `*.env.*`, one in the working directory included. A `bypass` or
+`auto` session's own configuration allows both patterns, on both lines, so such a session does not
+park on the read. A `deny` for such a file that the project or an agent writes still wins. Which
+paths outside the working directory a session may read is unchanged (below). An ordinary session
+still asks.
 
 **A path outside the working directory is decided by the boundary, not asked** (muster #298). A
 `bypass` session inside an enforced sandbox is configured so that a tool naming a path the sandbox

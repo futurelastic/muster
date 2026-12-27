@@ -1609,7 +1609,9 @@ and a guard plugin checks every tool call: send it with an `agentSpec` whose `pl
 the machine's operator configured, and no `access`. It is refused without one, and where none of
 the named plugins checks tool calls. On the 2.x line the session also runs without the script
 tool, automations, the worktree-creating tool and the project's own configuration (its `AGENTS.md`
-is still read), so that the guard sees everything that runs (#798).
+is still read), so that the guard sees everything that runs (#798). In `bypass` and `auto` alike, a
+file named `*.env` or `*.env.*` is read without a question (#882), although the runtime asks about it
+by default; a `deny` for it that the project or an agent writes still wins.
 Show a refusal to
 the person; do not retry it as `bypass`, which would run the session without the guard. `acceptEdits`, `auto` and `bypass` need the `send` grant
 like a consent does: a session in those modes acts with less asking than a plain

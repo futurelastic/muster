@@ -322,3 +322,109 @@ func TestIntegration_APluginThatDoesNotLoadRefusesTheCreate(t *testing.T) {
 		})
 	}
 }
+
+// muster #882: the runtime's own defaults ask before a read of a file named
+// `*.env` or `*.env.*`, one in the working directory included, and nobody
+// answers in a pre-approved session. An ordinary session parking on the same
+// read is the control: without it, a runtime that stopped asking would make the
+// pre-approved cases pass for nothing.
+func TestIntegration_APreApprovedSessionReadsAnEnvFileWithoutAsking(t *testing.T) {
+	v1, v2 := integrationRuntimes(t)
+	for _, line := range []struct{ name, bin, pathKey, guard string }{
+		{"1.x", v1, "filePath", guardPlugin},
+		{"2.x", v2, "path", guardPlugin2x},
+	} {
+		t.Run(line.name, func(t *testing.T) {
+			if line.bin == "" {
+				t.Skip("no binary for this line")
+			}
+			for _, mode := range []string{"default", fleet.PermissionModeBypass, permissionModeAuto} {
+				t.Run(mode, func(t *testing.T) {
+					stub, rec := v2RecordingStub(t)
+					d, _ := integrationDriver(t, line.bin,
+						withGuard(t, pluginFile(t, "guard.js", line.guard)), WithDeadline(180_000))
+					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+					defer cancel()
+
+					cwd := t.TempDir()
+					// The project's own `read` rules, which the 1.x line merges with
+					// the session's and the 2.x line does not read here: they must
+					// not bring the ask back.
+					if mode != "default" {
+						if err := os.WriteFile(filepath.Join(cwd, "opencode.json"),
+							[]byte(`{"permission":{"read":{"*.pem":"deny"}}}`), 0o600); err != nil {
+							t.Fatal(err)
+						}
+					}
+					// The marker is written joined, so it is on the wire only as
+					// the file's content and never as part of the prompt.
+					const marker = "ENV-FILE-CONTENT-8d2a"
+					read := func(name string) string {
+						path := filepath.Join(cwd, name)
+						if err := os.WriteFile(path, []byte("SETTING="+marker+"-"+name+"\n"), 0o600); err != nil {
+							t.Fatal(err)
+						}
+						return `TOOL:read {"` + line.pathKey + `":"` + path + `"}`
+					}
+					spec := fleet.SessionSpec{
+						Cwd: fleet.AbsolutePath(cwd), Model: "stub/m", Env: v2StubEnv(t, stub, false),
+						Prompt: read("e2e.env"),
+					}
+					if mode != "default" {
+						spec.PermissionMode = mode
+					}
+					if mode == permissionModeAuto {
+						spec.AgentSpec = &fleet.AgentSpec{Name: "guarded", Plugins: []string{"guard"}}
+					}
+					sess, err := d.Create(ctx, testReq, "k-env-"+mode, spec)
+					if err != nil {
+						t.Fatalf("Create: %v", err)
+					}
+					defer func() { _, _ = d.Close(context.Background(), testReq, sess.SessionRef) }()
+
+					// settle waits for the read's result to reach the model, or
+					// for the session to park: whichever happens says the answer.
+					settle := func(name string) (read, parked bool) {
+						t.Helper()
+						deadline := time.Now().Add(90 * time.Second)
+						for time.Now().Before(deadline) {
+							if rec.bodyContains(marker + "-" + name) {
+								return true, false
+							}
+							if stateOf(t, d, sess.ID).Status == fleet.StatusWaitingInput {
+								return false, true
+							}
+							time.Sleep(200 * time.Millisecond)
+						}
+						return false, false
+					}
+
+					got, parked := settle("e2e.env")
+					if mode == "default" {
+						if !parked || got {
+							t.Fatalf("an ordinary session: read=%v parked=%v, want it parked on the runtime's ask", got, parked)
+						}
+						return
+					}
+					if !got {
+						t.Fatalf("e2e.env was not read: parked=%v, prompt=%+v", parked, stateOf(t, d, sess.ID).Prompt)
+					}
+					// The other shape the runtime asks about.
+					deadline := time.Now().Add(60 * time.Second)
+					for stateOf(t, d, sess.ID).Status != fleet.StatusIdle {
+						if time.Now().After(deadline) {
+							t.Fatal("the turn never ended")
+						}
+						time.Sleep(200 * time.Millisecond)
+					}
+					if _, err := d.Send(ctx, testReq, sess.SessionRef, read("e2e.env.local"), driver.SendOptions{Submit: true}); err != nil {
+						t.Fatalf("Send: %v", err)
+					}
+					if got, parked := settle("e2e.env.local"); !got {
+						t.Fatalf("e2e.env.local was not read: parked=%v, prompt=%+v", parked, stateOf(t, d, sess.ID).Prompt)
+					}
+				})
+			}
+		})
+	}
+}
