@@ -57,7 +57,7 @@ label)
 		TestProfile_WithoutASessionIsUnchanged
 	;;
 driver)
-	passed ./internal/drivers/codex '^Test(SignIn_|Session_[^O]|Create_|Close_|Restart_|Resume_|Seat_|Revive_|Rollout_|Switch_|Routes_|Send_|Interrupt_|View_|Take_|GiveBack_|Start_|SystemProblem)' \
+	passed ./internal/drivers/codex '^Test(SignIn_|Session_[^O]|Create_|Close_|Restart_|Resume_|Seat_|Revive_|Rollout_|Switch_|Routes_|Send_|Respond_|Interrupt_|View_|Take_|GiveBack_|Start_|SystemProblem)' \
 		TestSignIn_SeatIsEmptyClosedAndServerIsGone \
 		TestSignIn_ServerGetsABuiltEnvironment \
 		TestSignIn_EveryOtherEndLeavesNothing \
@@ -73,7 +73,21 @@ driver)
 		TestClose_NotShownKeepsTheSeat \
 		TestClose_WhenTheKeeperDied \
 		TestSend_ARunningTurnIsSteered \
+		TestSend_WhileAPersonIsAskedNothingIsWritten \
+		TestRespond_EachKindAndEachAnswer \
+		TestRespond_AnAnswerThatIsNoneIsRefused \
+		TestRespond_TheOldestFirstAndASubAgents \
+		TestRespond_AChoiceNeedsTheNonce \
+		TestRespond_TheTextChanges \
+		TestRespond_APartialTextIsOnlyRefused \
+		TestRespond_AnAnswerThatWasNotPassedOn \
+		TestRespond_TwoAnswersOfOneNumber \
+		TestResume_ARequestEndsWithItsServer \
+		TestRespond_AnyOtherRequestIsRefusedAtOnce \
 		TestInterrupt_EndsItsCommandAndNoOther \
+		TestInterrupt_WithARequestPending \
+		TestRestart_ARequestIsStillAsked \
+		TestRestart_ARequestLostInAGap \
 		TestRestart_ARunningTurnFinishes \
 		TestSession_TheTokenIsInNoFile \
 		TestRestart_AKeeperThatStartsLate \
