@@ -745,7 +745,9 @@ The terminal runtime, with its record root configured, declares all four yes
 (`respond` lists every kind and `unclassified: true`; `permissionModeChange` is
 `keys`). `opencode` declares `readsTurns`, `readsRecord` and `reportsConversation` yes, `respond`
 `["tool-permission"]` with `unclassified: false` (its own structured question is
-never offered as a prompt), `permissionModeChange: {"live": false}`, and `revives` yes when it has a state directory. Both runtimes that
+never offered as a prompt), `permissionModeChange: {"live": false}`, and `revives` yes when it has a state directory. An `acp` runtime
+declares `readsTurns`, `readsRecord` and `reportsConversation` no, `respond` none,
+`permissionModeChange: {"live": false}` and `revives` yes. Both runtimes that
 read a record declare `recordFormat: 1`; the test runtime declares `readsRecord: false` and no
 format.
 
@@ -3084,7 +3086,8 @@ are the narrow alternative: each is its own grant (`model`, `effort`), neither i
 ```
 
 Brings a session a restart left `unknown` — **"needs re-creation"** — back, given the
-environment its create carried. That is what a restart does to every opencode session created
+environment its create carried (`opencode`, and an `acp` runtime, whose agent takes the session up
+again under the same id). That is what a restart does to every opencode session created
 with caller-supplied `env`: the values were never kept (no secret is ever persisted), and a
 session relaunched with less would be a different session wearing the same id. Its conversation
 is intact in the runtime's own store; until this verb a caller could only close it. The caller

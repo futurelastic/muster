@@ -4,10 +4,11 @@
 // guard. The driver knows the protocol; what it knows of an agent is in the
 // agent's profile.
 //
-// This build creates and closes sessions (muster #892). A session starts only
-// once its guard has proved that it loaded. It takes no message yet (turns are
-// muster #893), has no dialogs (muster #894), no record routes (muster #895) and
-// no sandbox (muster #896).
+// A session starts only once its guard has proved that it loaded (muster #892). It
+// takes messages one turn at a time, can be interrupted, and is taken up again
+// when its agent ends or the service restarts (muster #893). This build shows no
+// dialog (muster #894), has no record routes (muster #895) and no sandbox
+// (muster #896).
 package acp
 
 import (
@@ -21,6 +22,7 @@ import (
 	"github.com/futurelastic/muster/internal/driver"
 	"github.com/futurelastic/muster/internal/guardfiles"
 	"github.com/futurelastic/muster/internal/sandbox"
+	"github.com/futurelastic/muster/internal/sessioncred"
 	"github.com/futurelastic/muster/internal/sessionenv"
 	"github.com/futurelastic/muster/internal/sessionslice"
 	"github.com/futurelastic/muster/internal/state"
@@ -30,8 +32,8 @@ import (
 // a process, shakes hands and proves a guard inside it.
 const DefaultDeadlineMs = 60000
 
-// noTurnsYet is why a session of this build takes no message.
-const noTurnsYet = "this build creates and closes sessions on this runtime and sends them nothing yet (muster #893)"
+// noDialogsYet is why a session of this build takes no response.
+const noDialogsYet = "this build shows no dialog of this runtime and answers none (muster #894)"
 
 // folderName is the driver's own folder in the state directory; each runtime row
 // has a folder of its id under it.
@@ -57,11 +59,20 @@ type limits struct {
 	closeAsk time.Duration
 	// relink is the wait between two tries to reach a session's keeper.
 	relink time.Duration
+	// confirm bounds hearing that a prompt was written, and settle that a
+	// cancelled turn ended before its agent is replaced.
+	confirm, settle time.Duration
+	// retry are the waits before each start of an agent again, and so how many are
+	// tried in a row. An agent that ends before steady and finished no turn counts
+	// as one of them.
+	retry  []time.Duration
+	steady time.Duration
 }
 
 func defaultLimits() limits {
 	return limits{version: 20 * time.Second, start: 50 * time.Second, receipt: 3 * time.Second,
-		closeAsk: 3 * time.Second, relink: 2 * time.Second}
+		closeAsk: 3 * time.Second, relink: 2 * time.Second, confirm: 5 * time.Second, settle: 10 * time.Second,
+		retry: []time.Duration{0, 5 * time.Second, 30 * time.Second}, steady: time.Minute}
 }
 
 // Config is what New needs.
@@ -82,6 +93,11 @@ type Config struct {
 	StateDir string
 	// SessionEnv is what this machine gives its sessions (muster #94).
 	SessionEnv []sessionenv.Entry
+	// Credentials mints each session's own credential (muster #639); nil mints none.
+	Credentials *sessioncred.Store
+	// MessagingURL is where a session reaches the service's messaging tool, "" when
+	// it has no loopback address.
+	MessagingURL string
 	// Slice places a session outside the service's own control group; nil does not.
 	Slice *sessionslice.Launcher
 	// Logf receives the driver's notices; nil drops them.
@@ -111,9 +127,18 @@ type Driver struct {
 	// this runtime, "" when it can.
 	envProblem string
 	slice      *sessionslice.Launcher
-	versions   versionGate
-	creates    driver.CreateLog
-	watchers   driver.Fanout
+
+	credentials  *sessioncred.Store
+	messagingURL string
+	// prompts hears what became of a create's prompt (ADR 588).
+	prompts driver.PromptOutcomes
+	// left counts the sessions the start found waiting for their callers'
+	// environment.
+	left int
+
+	versions versionGate
+	creates  driver.CreateLog
+	watchers driver.Fanout
 
 	// ctx ends when the service stops; wg counts what still runs for it: a create,
 	// a close, and the watch of each session.
@@ -153,7 +178,8 @@ func New(cfg Config) (*Driver, error) {
 	}
 	d := &Driver{machine: cfg.Machine, runtime: cfg.Runtime, profile: p, binary: cfg.Binary, path: cfg.Path,
 		guard: cfg.Guard, logf: cfg.Logf, now: time.Now, limits: defaultLimits(),
-		sessionEnv: cfg.SessionEnv, slice: cfg.Slice, sessions: map[string]*session{}}
+		sessionEnv: cfg.SessionEnv, slice: cfg.Slice, sessions: map[string]*session{},
+		credentials: cfg.Credentials, messagingURL: cfg.MessagingURL}
 	if cfg.limits != nil {
 		d.limits = *cfg.limits
 	}
@@ -223,13 +249,15 @@ func (d *Driver) Capabilities() fleet.DriverCapabilities {
 		ObservesPermissionMode: true,
 		CreatePermissionModes: []string{string(fleet.PermissionModeDefault), string(fleet.PermissionModeAuto),
 			string(fleet.PermissionModeBypass)},
+		SupportsResume:       true,
+		ReportsContext:       true, // the size of the newest request, and no sums
 		IsolatesEnvironment:  true,
 		SandboxUnavailable:   "the service's sandbox is not yet around a session of this runtime (muster #896)",
 		SupportsPin:          fleet.PinSupport{Model: true},
 		ValidatesModel:       true,
 		Relaunches:           fleet.Declared(false),
 		Renames:              fleet.Declared(true), // the service holds the name (#872)
-		Revives:              fleet.Declared(false),
+		Revives:              fleet.Declared(true),
 		ReadsTurns:           fleet.Declared(false),
 		ReadsRecord:          fleet.Declared(false),
 		ReportsConversation:  fleet.Declared(false),
@@ -249,24 +277,16 @@ func (d *Driver) noSession(ref fleet.SessionRef) error {
 		Message: "the " + string(d.runtime) + " runtime has no session with this id"}
 }
 
-// notYet answers a call this build cannot serve on a session it holds.
-func (d *Driver) notYet(ref fleet.SessionRef) error {
-	if d.find(ref.ID) == nil {
-		return d.noSession(ref)
-	}
-	return &fleet.Error{Kind: fleet.ErrorUnsupported, Machine: d.machine, Session: &ref, Message: noTurnsYet}
-}
+// SetPromptOutcomes implements driver.PromptOutcomeReporter. It is called before
+// the driver serves a request.
+func (d *Driver) SetPromptOutcomes(p driver.PromptOutcomes) { d.prompts = p }
 
-func (d *Driver) Send(_ context.Context, _ fleet.Request, ref fleet.SessionRef, _ string, _ driver.SendOptions) (fleet.DeliveryReceipt, error) {
-	return fleet.DeliveryReceipt{}, d.notYet(ref)
-}
-
+// Respond implements driver.Driver: the agent's requests are not shown yet.
 func (d *Driver) Respond(_ context.Context, _ fleet.Request, ref fleet.SessionRef, _ fleet.Response) (fleet.DeliveryReceipt, error) {
-	return fleet.DeliveryReceipt{}, d.notYet(ref)
-}
-
-func (d *Driver) Interrupt(_ context.Context, _ fleet.Request, ref fleet.SessionRef) (fleet.Ack, error) {
-	return fleet.Ack{}, d.notYet(ref)
+	if d.find(ref.ID) == nil {
+		return fleet.DeliveryReceipt{}, d.noSession(ref)
+	}
+	return fleet.DeliveryReceipt{}, &fleet.Error{Kind: fleet.ErrorUnsupported, Machine: d.machine, Session: &ref, Message: noDialogsYet}
 }
 
 // Discard: there is no composer.
@@ -301,4 +321,7 @@ var (
 	_ driver.RecordHolder           = (*Driver)(nil)
 	_ driver.RuntimeRefusalReporter = (*Driver)(nil)
 	_ driver.ReservedEnvReporter    = (*Driver)(nil)
+	_ driver.PromptOutcomeReporter  = (*Driver)(nil)
+	_ driver.Reviver                = (*Driver)(nil)
+	_ driver.RecreationReporter     = (*Driver)(nil)
 )

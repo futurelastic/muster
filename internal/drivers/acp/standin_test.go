@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -57,7 +58,26 @@ type script struct {
 	StaleReceipt bool
 	// NoClose does not declare session/close; Stubborn stays when its input closes.
 	NoClose, Stubborn bool
+	// NoResume does not declare session/resume, NoLoad no session/load, and NoHTTP
+	// no tool server over HTTP.
+	NoResume, NoLoad, NoHTTP bool
 }
+
+// The words of a prompt that say what the stand-in does with its turn. "WAIT x"
+// answers once the file release-x is beside it.
+const (
+	sayWait   = "WAIT"   // answer once released
+	sayAsk    = "ASK"    // ask for permission first
+	sayHang   = "HANG"   // never answer, until cancelled
+	sayDeaf   = "DEAF"   // never answer, cancelled or not
+	sayRecall = "RECALL" // answer with every prompt of the conversation
+	sayFail   = "FAIL"   // answer with an error
+	sayDie    = "DIE"    // end during the turn
+	sayTool   = "TOOL"   // call the messaging tool
+	sayBig    = "BIG"    // report a context of bigContext tokens
+)
+
+const bigContext = 4321
 
 // started is one start of the agent, as it saw itself.
 type started struct {
@@ -138,85 +158,269 @@ func standIn() {
 	_ = json.Unmarshal(cfg, &start.Config)
 	appendLine(filepath.Join(dir, "starts"), start)
 
-	out := json.NewEncoder(os.Stdout)
-	reply := func(id json.RawMessage, result any) {
-		_ = out.Encode(map[string]any{"jsonrpc": "2.0", "id": id, "result": result})
-	}
-	refuse := func(id json.RawMessage, text string) {
-		_ = out.Encode(map[string]any{"jsonrpc": "2.0", "id": id, "error": map[string]any{"code": -32602, "message": text}})
-	}
-	id := make([]byte, 12)
-	_, _ = rand.Read(id)
-	sessionID := "ses_" + hex.EncodeToString(id)
-	models := []string{"a/one", "a/two"}
-	option := func(current string) []any {
-		choices := []any{}
-		for _, m := range models {
-			choices = append(choices, map[string]any{"value": m, "name": m})
-		}
-		return []any{map[string]any{"id": "model", "name": "Model", "category": "model", "type": "select",
-			"currentValue": current, "options": choices}}
-	}
-
+	a := &agentStandIn{dir: dir, sc: sc, config: start.Config, out: json.NewEncoder(os.Stdout)}
 	in := bufio.NewScanner(os.Stdin)
 	in.Buffer(nil, 1<<20)
 	for in.Scan() {
-		var m struct {
-			ID     json.RawMessage `json:"id"`
-			Method string          `json:"method"`
-			Params map[string]any  `json:"params"`
-			Error  *rpcError       `json:"error"`
-		}
-		if json.Unmarshal(in.Bytes(), &m) != nil {
-			continue
-		}
 		appendLine(filepath.Join(dir, "messages"), json.RawMessage(in.Bytes()))
-		switch m.Method {
-		case sc.ExitAt:
-			if m.Method != "" {
-				leave()
-			}
-		case sc.MuteAt:
-			if m.Method != "" {
-				continue
-			}
-		case sc.RefuseAt:
-			if m.Method != "" {
-				refuse(m.ID, "refused: /some/private/path")
-				continue
-			}
-		}
-		switch m.Method {
-		case "initialize":
-			caps := map[string]any{}
-			if !sc.NoClose {
-				caps["close"] = map[string]any{}
-			}
-			reply(m.ID, map[string]any{"protocolVersion": sc.Protocol,
-				"agentCapabilities": map[string]any{"loadSession": true, "sessionCapabilities": caps},
-				"agentInfo":         map[string]any{"name": sc.Name, "version": sc.Says}})
-		case "session/new":
-			loadGuard(start.Config, sc.StaleReceipt)
-			// A request of its own, which the driver offers nothing for.
-			_ = out.Encode(map[string]any{"jsonrpc": "2.0", "id": 7, "method": "fs/read_text_file",
-				"params": map[string]any{"sessionId": sessionID, "path": "x"}})
-			reply(m.ID, map[string]any{"sessionId": sessionID, "configOptions": option(models[0])})
-			_ = out.Encode(map[string]any{"jsonrpc": "2.0", "method": "session/update",
-				"params": map[string]any{"sessionId": sessionID, "update": map[string]any{"sessionUpdate": "available_commands_update"}}})
-		case "session/set_config_option":
-			value, _ := m.Params["value"].(string)
-			if !slices.Contains(models, value) {
-				refuse(m.ID, "Invalid params: model not found: "+value)
-				continue
-			}
-			reply(m.ID, map[string]any{"configOptions": option(value)})
-		case "session/close":
-			reply(m.ID, map[string]any{})
+		var m standInMessage
+		if json.Unmarshal(in.Bytes(), &m) == nil {
+			a.take(m)
 		}
 	}
 	if sc.Stubborn {
 		time.Sleep(time.Hour)
 	}
+}
+
+type standInMessage struct {
+	ID     json.RawMessage `json:"id"`
+	Method string          `json:"method"`
+	Params map[string]any  `json:"params"`
+	Result map[string]any  `json:"result"`
+	Error  *rpcError       `json:"error"`
+}
+
+type agentStandIn struct {
+	dir    string
+	sc     script
+	config map[string]any
+
+	mu  sync.Mutex
+	out *json.Encoder
+	// turn is the prompt in flight, tools the tool servers of the session.
+	turn  *standInTurn
+	tools []string
+}
+
+type standInTurn struct {
+	cancelled chan struct{} // closed by session/cancel
+	answered  chan string   // hears the answer to a request for permission
+}
+
+var standInModels = []string{"a/one", "a/two"}
+
+func modelOption(current string) []any {
+	choices := []any{}
+	for _, m := range standInModels {
+		choices = append(choices, map[string]any{"value": m, "name": m})
+	}
+	return []any{map[string]any{"id": "model", "name": "Model", "category": "model", "type": "select",
+		"currentValue": current, "options": choices}}
+}
+
+func (a *agentStandIn) send(m map[string]any) {
+	m["jsonrpc"] = "2.0"
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	_ = a.out.Encode(m)
+}
+
+func (a *agentStandIn) reply(id json.RawMessage, result any) {
+	a.send(map[string]any{"id": id, "result": result})
+}
+
+func (a *agentStandIn) refuse(id json.RawMessage, code int, text string) {
+	a.send(map[string]any{"id": id, "error": map[string]any{"code": code, "message": text}})
+}
+
+func (a *agentStandIn) update(sessionID string, update map[string]any) {
+	a.send(map[string]any{"method": "session/update", "params": map[string]any{"sessionId": sessionID, "update": update}})
+}
+
+func (a *agentStandIn) chunk(sessionID, kind, text string) {
+	a.update(sessionID, map[string]any{"sessionUpdate": kind, "content": map[string]any{"type": "text", "text": text}})
+}
+
+// conversation is the file of a session's prompts, which outlives the process as
+// the agent's own store does.
+func (a *agentStandIn) conversation(sessionID string) string {
+	return filepath.Join(a.dir, "conversation-"+filepath.Base(sessionID))
+}
+
+// open takes the session's tool servers and loads its guard.
+func (a *agentStandIn) open(m standInMessage) {
+	loadGuard(a.config, a.sc.StaleReceipt)
+	servers, _ := m.Params["mcpServers"].([]any)
+	a.tools = nil
+	for _, server := range servers {
+		if s, ok := server.(map[string]any); ok {
+			name, _ := s["name"].(string)
+			a.tools = append(a.tools, name)
+		}
+	}
+}
+
+func (a *agentStandIn) take(m standInMessage) {
+	sc := a.sc
+	if m.Method != "" {
+		switch m.Method {
+		case sc.ExitAt:
+			leave()
+		case sc.MuteAt:
+			return
+		case sc.RefuseAt:
+			a.refuse(m.ID, -32602, "refused: /some/private/path")
+			return
+		}
+	}
+	sessionID, _ := m.Params["sessionId"].(string)
+	switch m.Method {
+	case "": // an answer to a request of the stand-in's
+		outcome, _ := m.Result["outcome"].(map[string]any)
+		word, _ := outcome["outcome"].(string)
+		a.mu.Lock()
+		turn := a.turn
+		a.mu.Unlock()
+		if turn != nil && word != "" {
+			turn.answered <- word
+		}
+	case "initialize":
+		caps := map[string]any{}
+		if !sc.NoClose {
+			caps["close"] = map[string]any{}
+		}
+		if !sc.NoResume {
+			caps["resume"] = map[string]any{}
+		}
+		a.reply(m.ID, map[string]any{"protocolVersion": sc.Protocol,
+			"agentCapabilities": map[string]any{"loadSession": !sc.NoLoad, "sessionCapabilities": caps,
+				"mcpCapabilities": map[string]any{"http": !sc.NoHTTP, "sse": true}},
+			"agentInfo": map[string]any{"name": sc.Name, "version": sc.Says}})
+	case "session/new":
+		id := make([]byte, 12)
+		_, _ = rand.Read(id)
+		sessionID = "ses_" + hex.EncodeToString(id)
+		a.open(m)
+		_ = os.WriteFile(a.conversation(sessionID), nil, 0o600)
+		// A request of its own, which the driver offers nothing for.
+		a.send(map[string]any{"id": 7, "method": "fs/read_text_file",
+			"params": map[string]any{"sessionId": sessionID, "path": "x"}})
+		a.reply(m.ID, map[string]any{"sessionId": sessionID, "configOptions": modelOption(standInModels[0])})
+		a.update(sessionID, map[string]any{"sessionUpdate": "available_commands_update"})
+	case "session/resume", "session/load":
+		said, err := os.ReadFile(a.conversation(sessionID))
+		if err != nil {
+			a.refuse(m.ID, -32603, "Internal error: no such session")
+			return
+		}
+		a.open(m)
+		if m.Method == "session/load" {
+			for _, line := range strings.Split(strings.TrimSpace(string(said)), "\n") {
+				a.chunk(sessionID, "user_message_chunk", line)
+				a.chunk(sessionID, "agent_message_chunk", "done")
+			}
+			// Of the conversation replayed, so it says nothing of the context now.
+			a.update(sessionID, map[string]any{"sessionUpdate": "usage_update", "used": 999999, "size": 100000})
+		}
+		a.reply(m.ID, map[string]any{"configOptions": modelOption(standInModels[0])})
+	case "session/set_config_option":
+		value, _ := m.Params["value"].(string)
+		if !slices.Contains(standInModels, value) {
+			a.refuse(m.ID, -32602, "Invalid params: model not found: "+value)
+			return
+		}
+		a.reply(m.ID, map[string]any{"configOptions": modelOption(value)})
+	case "session/prompt":
+		var text string
+		if blocks, ok := m.Params["prompt"].([]any); ok && len(blocks) == 1 {
+			block, _ := blocks[0].(map[string]any)
+			text, _ = block["text"].(string)
+		}
+		a.mu.Lock()
+		if a.turn != nil {
+			a.mu.Unlock()
+			appendLine(filepath.Join(a.dir, "violations"), text)
+			a.refuse(m.ID, -32603, "a prompt is in flight")
+			return
+		}
+		turn := &standInTurn{cancelled: make(chan struct{}), answered: make(chan string, 8)}
+		a.turn = turn
+		a.mu.Unlock()
+		go a.run(turn, m.ID, sessionID, text)
+	case "session/cancel":
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		if a.turn != nil {
+			select {
+			case <-a.turn.cancelled:
+			default:
+				close(a.turn.cancelled)
+			}
+		}
+	case "session/close":
+		a.reply(m.ID, map[string]any{})
+	}
+}
+
+// run is one turn.
+func (a *agentStandIn) run(turn *standInTurn, id json.RawMessage, sessionID, text string) {
+	// The turn is over before its answer is written, so that the prompt which
+	// follows the answer finds none in flight.
+	end := func(stop string) {
+		a.mu.Lock()
+		a.turn = nil
+		a.mu.Unlock()
+		a.reply(id, map[string]any{"stopReason": stop})
+	}
+	if f, err := os.OpenFile(a.conversation(sessionID), os.O_APPEND|os.O_WRONLY, 0o600); err == nil {
+		_, _ = f.WriteString(strings.ReplaceAll(text, "\n", " ") + "\n")
+		_ = f.Close()
+	}
+	words := strings.Fields(text)
+	says := func(word string) bool { return slices.Contains(words, word) }
+	answer := "done"
+	switch {
+	case says(sayDie):
+		leave()
+	case says(sayFail):
+		a.mu.Lock()
+		a.turn = nil
+		a.mu.Unlock()
+		a.refuse(id, -32603, "Internal error: the provider said no /some/private/path")
+		return
+	case says(sayHang):
+		<-turn.cancelled
+		end("cancelled")
+		return
+	case says(sayDeaf):
+		return
+	case says(sayAsk):
+		a.send(map[string]any{"id": 0, "method": requestPermission, "params": map[string]any{"sessionId": sessionID,
+			"toolCall": map[string]any{"toolCallId": "t1", "title": "bash"},
+			"options":  []any{map[string]any{"optionId": "once", "kind": "allow_once"}}}})
+		// A cancel alone leaves the agent waiting for this answer.
+		if <-turn.answered == "cancelled" {
+			end("cancelled")
+			return
+		}
+	case says(sayWait):
+		release := filepath.Join(a.dir, "release-"+words[slices.Index(words, sayWait)+1])
+		for {
+			if _, err := os.Stat(release); err == nil {
+				break
+			}
+			select {
+			case <-turn.cancelled:
+				end("cancelled")
+				return
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+	case says(sayRecall):
+		said, _ := os.ReadFile(a.conversation(sessionID))
+		answer = string(said)
+	}
+	if says(sayTool) && len(a.tools) > 0 {
+		a.update(sessionID, map[string]any{"sessionUpdate": "tool_call", "toolCallId": "t2", "title": a.tools[0] + "_list_sessions"})
+	}
+	a.chunk(sessionID, "agent_message_chunk", answer)
+	used := 1000
+	if says(sayBig) {
+		used = bigContext
+	}
+	a.update(sessionID, map[string]any{"sessionUpdate": "usage_update", "used": used, "size": 100000})
+	end("end_turn")
 }
 
 var (
@@ -334,6 +538,35 @@ func (r *rig) got() []map[string]any {
 	return lines[map[string]any](r.t, filepath.Join(r.agent, "messages"))
 }
 
+// prompts are the texts the agent was given, in order.
+func (r *rig) prompts() (out []string) {
+	for _, m := range r.got() {
+		if m["method"] == "session/prompt" {
+			params, _ := m["params"].(map[string]any)
+			blocks, _ := params["prompt"].([]any)
+			block, _ := blocks[0].(map[string]any)
+			text, _ := block["text"].(string)
+			out = append(out, text)
+		}
+	}
+	return out
+}
+
+// release lets the turn waiting for name be answered.
+func (r *rig) release(name string) {
+	r.t.Helper()
+	must(r.t, os.WriteFile(filepath.Join(r.agent, "release-"+name), nil, 0o600))
+}
+
+// onePromptAtATime fails the test if the agent was given a second prompt while
+// one was in flight.
+func (r *rig) onePromptAtATime() {
+	r.t.Helper()
+	if got := lines[string](r.t, filepath.Join(r.agent, "violations")); len(got) != 0 {
+		r.t.Errorf("the agent held two prompts at once: %q came while another was in flight", got)
+	}
+}
+
 func (r *rig) methods() (out []string) {
 	for _, m := range r.got() {
 		if method, ok := m["method"].(string); ok {
@@ -345,7 +578,8 @@ func (r *rig) methods() (out []string) {
 
 func quick() limits {
 	return limits{version: 20 * time.Second, start: 10 * time.Second, receipt: 300 * time.Millisecond,
-		closeAsk: 2 * time.Second, relink: 50 * time.Millisecond}
+		closeAsk: 2 * time.Second, relink: 50 * time.Millisecond, confirm: 5 * time.Second, settle: time.Second,
+		retry: []time.Duration{0, 20 * time.Millisecond, 40 * time.Millisecond}, steady: 30 * time.Second}
 }
 
 func (r *rig) config() Config {

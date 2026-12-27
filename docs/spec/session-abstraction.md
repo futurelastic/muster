@@ -3517,16 +3517,53 @@ produce is not a guarantee — it is a hope. Hence:
 - Exceeding it produces `unreachable` with the elapsed time as evidence.
 - A caller may supply a shorter deadline; never a longer one.
 
-### 4.5 The Agent Client Protocol runtime (create and close built, turns not)
+### 4.5 The Agent Client Protocol runtime (turns built; dialogs, record and sandbox not)
 
-**A session can be created and closed, and takes no message yet** (muster #892, the `opencode`
-profile). `send`, `respond`, `interrupt` and a create that names a `prompt`, an `effort`, a
-`contextRef` or a `sandbox` are refused `unsupported`. After a restart of the service a session whose
-agent still runs goes on; one whose agent has ended reads `dead` and can only be closed. The driver
-declares what this build does, from the profile's measured facts (`source: observed`, with no
-start-up probe): a model is checked against the list the new session gives, before the create is
-answered. The decision is ADR 805 (muster #805); this section says what the runtime is and what it may
-declare, so that nothing built toward it promises more.
+**A session can be created, written to, interrupted and closed** (muster #892, #893, the `opencode`
+profile). `respond` and a create that names an `effort`, a `contextRef` or a `sandbox` are refused
+`unsupported`. The driver declares what this build does, from the profile's measured facts (`source:
+observed`, with no start-up probe): a model is checked against the list the new session gives, before
+the create is answered. The decision is ADR 805 (muster #805); this section says what the runtime is
+and what it may declare, so that nothing built toward it promises more.
+
+**Turns.**
+
+- A session holds one prompt. A send while a turn runs, or while the agent asks for permission, is
+  `refused` as one that clears by itself, so the service holds it (`deferred`, §2.4) and writes it
+  after the turn. A send that was wholly written to the agent is `queued`: the protocol confirms
+  nothing before the turn's answer (`confirmsDelivery` false). While the agent is being started or
+  reached the send is not ready and is held too; to a session that reads `dead` it is `refused`.
+- A message the session's journal does not show within 5 seconds, or one written while the connection
+  to the agent's keeper broke, is `unknown`. The connection is given up and made again before any
+  other message is taken, so the line is then in the journal or never will be (ADR 890 § 7).
+- A message that opens as one of the agent's commands (for `opencode`, `/`) is `refused` unless the
+  caller holds `human-relay`, and a create's `prompt` that does so is `invalid`.
+- `state` is read from the protocol: `working` while a prompt is unanswered, `waiting_input` while a
+  permission request is, else `idle`. A permission request is not shown or answered yet (muster #894):
+  no `prompt` is on the state, and only an interrupt or a close ends the wait.
+- `lastTurn` is `failed` for a turn that reached a limit, was refused by the model or ended in an
+  error, `interrupted` for one that was cancelled or whose agent stopped. The agent's own error text
+  is never repeated.
+- `interrupt` cancels the turn, answers its open permission requests `cancelled`, and waits for the
+  turn to end. One that has not ended within 10 seconds gets its agent stopped and started again, and
+  the answer's `note` says so. A connection that breaks meanwhile is made again and the turn is
+  cancelled again on it; where that has not happened within the time, the `note` says that it is not
+  known whether the turn ended. An interrupt while the agent is not reached writes nothing and is a
+  retryable `unreachable`.
+- `usage` carries `context`, the size of the newest request, and no sums.
+- The service's messaging tool (muster #639) is given at every start of an agent that takes a tool
+  server over HTTP, and approved in every permission mode. The protocol never says that it connected,
+  so `messagingTool` is `{"available": false}` with a reason saying so until the agent has called one
+  of its tools.
+
+**After a restart, or when an agent ends.** A live agent is taken over, and a turn it was running
+finishes and is reported. An agent that has ended, or cannot be spoken to as it is, is replaced: a new
+one takes the session up (`session/resume`, else `session/load`) and proves its guard again, under the
+same id. No prompt is ever sent a second time; the turn that was open is `interrupted`. After three
+starts in a row that did not serve, or where the agent can do neither, the session reads `dead` and
+says why. A session created with caller-supplied `env` reads `unknown` once the service has lost the
+values, until its caller revives it (`POST …/revive`) or closes it. A session made by the build that
+could not send (#892) is taken over while its agent runs, and cannot be started again.
 
 One driver, `acp`, drives an agent that speaks the Agent Client Protocol over its standard input and
 output. Further agents come in through it rather than through a driver each, except where an agent's
@@ -3564,8 +3601,8 @@ agent's own `initialize` answer can only lower that:
   the wire (#891).
 - `sandbox` as for any runtime: only where the agent was measured to start under the policy.
 
-A send while a turn is in flight or a permission is pending is held and released by the service
-(`deferred`, §2.4): the driver never writes a second prompt into an unanswered one.
+`readsTurns`, `readsRecord`, `reportsConversation`, `respond` and `sandbox` are what a later build
+adds (muster #894, #895, #896): this one declares none of them.
 
 ### 4.6 The Codex runtime (create, turns, approvals, usage, resume and close built)
 

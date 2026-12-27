@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -21,6 +22,7 @@ import (
 	"github.com/futurelastic/muster/internal/pluginloader"
 	"github.com/futurelastic/muster/internal/privfs"
 	"github.com/futurelastic/muster/internal/sandbox"
+	"github.com/futurelastic/muster/internal/sessioncred"
 	"github.com/futurelastic/muster/internal/sessionenv"
 )
 
@@ -76,7 +78,7 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	defer cancel()
 	defer context.AfterFunc(d.ctx, cancel)()
 
-	s, err := d.create(ctx, spec)
+	s, err := d.create(ctx, spec, req.DeliveryID)
 	if err != nil {
 		if d.ctx.Err() != nil {
 			err = d.fail(fleet.ErrorUnreachable, true, "the service is stopping")
@@ -110,6 +112,8 @@ type admission struct {
 	model string
 }
 
+func (a admission) preApproved() bool { return a.mode != string(fleet.PermissionModeDefault) }
+
 // admit refuses what can be refused before anything of the session exists.
 func (d *Driver) admit(ctx context.Context, spec fleet.SessionSpec) (admission, error) {
 	var a admission
@@ -131,8 +135,8 @@ func (d *Driver) admit(ctx context.Context, spec fleet.SessionSpec) (admission, 
 	if spec.Sandbox != nil {
 		return a, d.refuse(fleet.ErrorUnsupported, "sandbox: %s", d.Capabilities().SandboxUnavailable)
 	}
-	if spec.Prompt != "" {
-		return a, d.refuse(fleet.ErrorUnsupported, `"prompt": %s`, noTurnsYet)
+	if d.profile.readsAsCommand(spec.Prompt) {
+		return a, d.refuse(fleet.ErrorInvalid, `"prompt": this agent reads a message beginning with %q as a command of its own`, d.profile.commandPrefix)
 	}
 	a.mode = spec.PermissionMode
 	if a.mode == "" {
@@ -203,7 +207,7 @@ func randomHex(n int) string {
 	return hex.EncodeToString(b)
 }
 
-func (d *Driver) create(ctx context.Context, spec fleet.SessionSpec) (*session, error) {
+func (d *Driver) create(ctx context.Context, spec fleet.SessionSpec, call string) (*session, error) {
 	a, err := d.admit(ctx, spec)
 	if err != nil {
 		return nil, err
@@ -212,22 +216,46 @@ func (d *Driver) create(ctx context.Context, spec fleet.SessionSpec) (*session, 
 	if !strings.HasSuffix(name, spec.Marker) {
 		name += spec.Marker
 	}
-	s := &session{key: randomHex(16), rec: record{Version: recordVersion, Cwd: string(spec.Cwd), Name: name,
-		StartedAt: d.now().UTC().Truncate(time.Millisecond), Mode: fleet.PermissionModeState(a.mode)}}
+	rec := record{Version: recordVersion, Cwd: string(spec.Cwd), Name: name,
+		StartedAt: d.now().UTC().Truncate(time.Millisecond), Mode: fleet.PermissionModeState(a.mode),
+		Start: &startRecord{Cwd: a.cwd, Marker: spec.Marker, Model: spec.Model, EnvNames: slices.Sorted(maps.Keys(spec.Env))}}
+	if rec.Start.EnvNames == nil {
+		rec.Start.EnvNames = []string{}
+	}
+	if spec.Prompt != "" {
+		rec.Prompt = fleet.PromptPending("", "the prompt is written as the session's first message")
+	}
+	s := newSession(randomHex(16), rec)
+	s.env = maps.Clone(spec.Env)
+	if spec.Prompt != "" {
+		s.opening, s.openedBy = true, call
+	}
 	// The record is written first: whatever is made after it, the next start of
 	// the service can find and remove.
 	if err := d.records.Save(s.key, s.rec); err != nil {
 		return nil, d.storeFailed(err)
 	}
-	if err := d.start(ctx, s, a); err != nil {
+	credential, err := d.credentials.Mint(d.runtime)
+	if err != nil {
+		d.logf("%s: a session's credential could not be made: %s", d.runtime, logtext.Text(bareCause(err), logMax))
+		err = d.fail(fleet.ErrorUnreachable, true, "create: the session's credential could not be made")
+	} else {
+		err = d.start(ctx, s, a, credential)
+	}
+	if err != nil {
+		credential.Drop()
 		var refused *startError
 		if errors.As(err, &refused) {
 			err = &fleet.Error{Kind: refused.kind, Machine: d.machine, Message: "create: " + refused.text}
 		} else if ctx.Err() != nil {
 			err = &driver.StepTimeout{Step: "starting the agent and proving its guard", Err: ctx.Err()}
 		}
-		if s.link != nil {
-			s.link.close()
+		s.mu.Lock()
+		l := s.link
+		s.link = nil
+		s.mu.Unlock()
+		if l != nil {
+			l.close()
 		}
 		if terr := d.tearDown(s.key); terr != nil {
 			d.logf("%s: what a refused create started could not be confirmed stopped; the next start of the service tries again: %s",
@@ -235,12 +263,29 @@ func (d *Driver) create(ctx context.Context, spec fleet.SessionSpec) (*session, 
 		}
 		return nil, err
 	}
+	credential.Keep()
+	// The prompt is the first message: nobody can find the session before this call
+	// holds its turn at writing.
+	var release func()
+	if spec.Prompt != "" {
+		release, _ = s.hold(context.Background())
+	}
 	d.mu.Lock()
-	d.sessions[s.rec.ID] = s
+	d.sessions[s.record().ID] = s
 	d.wg.Add(1)
 	d.mu.Unlock()
+	s.mu.Lock()
+	s.told = true // the creation says the state
+	s.mu.Unlock()
+	d.announce(s.record(), fleet.EventSessionCreated, d.describe(s))
 	go d.watch(s)
-	d.announce(s, fleet.EventSessionCreated, d.describe(s))
+	if release != nil {
+		d.wg.Add(1) // the create itself is counted until it returns
+		go func() {
+			defer d.wg.Done()
+			d.openWith(s, spec.Prompt, release)
+		}()
+	}
 	return s, nil
 }
 
@@ -260,11 +305,27 @@ type prepared struct {
 }
 
 // prepare writes the session's folders: the home, the guard written fresh with
-// this start's nonce, and the configuration that names it.
-func (d *Driver) prepare(dir string, preApproved bool) (prepared, error) {
+// this start's nonce, and the configuration that names it. It is done for every
+// start of the session's agent, so what the start before wrote, and whatever the
+// session's tools did to it, goes first.
+func (d *Driver) prepare(dir string, preApproved bool, tool string) (prepared, error) {
 	var p prepared
 	home := filepath.Join(dir, homeName)
 	configDir := filepath.Join(home, "config", "opencode")
+	// The home is the session's to write: a link it put in the place of a folder
+	// is removed, so that nothing is written through it.
+	for _, f := range []string{home, filepath.Join(home, "config")} {
+		if fi, err := os.Lstat(f); err == nil && !fi.IsDir() {
+			if err := os.Remove(f); err != nil {
+				return p, err
+			}
+		}
+	}
+	for _, f := range []string{filepath.Join(dir, guardName), filepath.Join(dir, receiptName), configDir} {
+		if err := privfs.RemoveAll(f); err != nil {
+			return p, err
+		}
+	}
 	folders := []string{dir, home, configDir, filepath.Join(dir, guardName), filepath.Join(dir, receiptName), filepath.Join(dir, keeperName)}
 	for _, name := range homeFolders {
 		folders = append(folders, filepath.Join(home, name))
@@ -283,7 +344,7 @@ func (d *Driver) prepare(dir string, preApproved bool) (prepared, error) {
 	if err := privfs.WriteFile(loader, []byte(pluginloader.Source(fileURL(plugin), p.receipt, p.nonce))); err != nil {
 		return p, err
 	}
-	cfg, err := sessionConfig(fileURL(loader), preApproved)
+	cfg, err := sessionConfig(fileURL(loader), preApproved, tool)
 	if err != nil {
 		return p, err
 	}
@@ -341,13 +402,14 @@ func envList(env map[string]string) []string {
 	return out
 }
 
-// start writes the session's folders, starts the agent under a keeper and takes
-// it to a session whose guard is proved. The caller tears down after an error.
-func (d *Driver) start(ctx context.Context, s *session, a admission) error {
-	dir := d.sessionDir(s.key)
-	p, err := d.prepare(dir, a.mode != string(fleet.PermissionModeDefault))
+// launch writes the session's folders and starts its agent under a keeper, with
+// the environment a session gets. It returns the run, what of the folders proves
+// the guard, and the values the journal may not hold.
+func (d *Driver) launch(key string, a admission, tool toolStart, credential string) (*keeper.Handle, prepared, []keeper.Mask, error) {
+	dir := d.sessionDir(key)
+	p, err := d.prepare(dir, a.preApproved(), tool.record.Name)
 	if err != nil {
-		return d.storeFailed(err)
+		return nil, p, nil, d.storeFailed(err)
 	}
 	env := d.profile.baseEnv(filepath.Join(dir, homeName), d.path)
 	secrets := map[string]string{passwordEnv: randomHex(24)}
@@ -356,7 +418,14 @@ func (d *Driver) start(ctx context.Context, s *session, a admission) error {
 	}
 	env[passwordEnv] = secrets[passwordEnv]
 	if env[inlineEnv], err = inlineConfig(env[inlineEnv]); err != nil {
-		return refusal("%s", err.Error())
+		return nil, p, nil, refusal("%s", err.Error())
+	}
+	exemptLoopback(env)
+	if credential != "" {
+		env[sessioncred.EnvName] = credential
+	}
+	if tool.token != "" {
+		secrets[tokenMask] = tool.token
 	}
 	hidden := masks(secrets)
 
@@ -366,13 +435,18 @@ func (d *Driver) start(ctx context.Context, s *session, a admission) error {
 		Mask: hidden, Slice: d.slice, Exe: sandbox.Launcher()})
 	if err != nil {
 		d.logf("%s: a session's agent could not be started: %s", d.runtime, logtext.Text(err.Error(), logMax))
-		return refusal("the agent could not be started")
+		return nil, p, nil, refusal("the agent could not be started")
 	}
-	s.rec.Server, s.rec.Run = h.Run.Agent, h.Run.Run
-	if err := d.records.Save(s.key, s.rec); err != nil {
-		return d.storeFailed(err)
+	return h, p, hidden, nil
+}
+
+// join connects to the keeper that was just started and folds what it has.
+func (d *Driver) join(ctx context.Context, s *session) (*link, error) {
+	cl, err := attach(filepath.Join(d.sessionDir(s.key), keeperName), "", 0)
+	if err != nil {
+		return nil, err
 	}
-	return d.handshake(ctx, s, a, p, keeperDir, hidden)
+	return d.connect(ctx, s, cl)
 }
 
 // configOption is one setting a new session offers, as the protocol describes it:
@@ -394,39 +468,29 @@ func offers(choices []configChoice, value string, hidden []keeper.Mask) bool {
 	})
 }
 
-// handshake is the protocol's part of a start (ADR 805 § 6): the version, the new
-// session, the proof that the guard loaded, and the model. No prompt is written.
-func (d *Driver) handshake(ctx context.Context, s *session, a admission, p prepared, keeperDir string, hidden []keeper.Mask) error {
-	outer := ctx
-	ctx, cancel := context.WithTimeout(ctx, d.limits.start)
-	defer cancel()
-	var l *link
-	// step turns a failed step into a refusal: what the agent said is not repeated.
-	step := func(err error, what string) error {
-		switch {
-		case outer.Err() != nil:
-			return outer.Err()
-		case errors.Is(err, errAgentGone):
-			var exit *keeper.Exit
-			if l != nil {
-				exit = l.ended()
-			}
-			return refusal("the agent stopped while %s (%s)", what, exitText(exit))
-		case errors.Is(err, context.DeadlineExceeded):
-			return refusal("the agent did not answer in time while %s", what)
-		}
-		return refusal("the agent refused while %s", what)
-	}
+// agentSays is what of its answer to `initialize` a start needs.
+type agentSays struct {
+	// closes: it takes a close of its session.
+	closes bool
+	// resume is how it takes a session up again: "resume", "load" or "".
+	resume string
+	// http: it takes a tool server over HTTP.
+	http bool
+}
 
-	l, err := openLink(ctx, keeperDir, 0)
-	if err != nil {
-		return step(err, "it was started")
-	}
-	s.link = l
+// method is the request that takes a session up again, as resume names it.
+var resumeMethods = map[string]string{"resume": "session/resume", "load": "session/load"}
 
+// greet opens the protocol on a new link and judges the agent.
+func (d *Driver) greet(ctx context.Context, l *link, hidden []keeper.Mask) (agentSays, error) {
+	var says agentSays
 	var hello struct {
 		ProtocolVersion   int `json:"protocolVersion"`
 		AgentCapabilities struct {
+			LoadSession     bool `json:"loadSession"`
+			McpCapabilities struct {
+				HTTP bool `json:"http"`
+			} `json:"mcpCapabilities"`
 			SessionCapabilities map[string]json.RawMessage `json:"sessionCapabilities"`
 		} `json:"agentCapabilities"`
 		AgentInfo struct {
@@ -440,59 +504,131 @@ func (d *Driver) handshake(ctx context.Context, s *session, a admission, p prepa
 		"clientCapabilities": map[string]any{"fs": map[string]bool{"readTextFile": false, "writeTextFile": false}, "terminal": false},
 		"clientInfo":         map[string]string{"name": "muster", "title": "Muster", "version": fleet.SelfBuild().Short()},
 	}, &hello); err != nil {
-		return step(err, "it was started")
+		return says, err
 	}
 	switch {
 	case hello.ProtocolVersion != protocolVersion:
-		return refusal("the agent does not speak version %d of the protocol", protocolVersion)
+		return says, refusal("the agent does not speak version %d of the protocol", protocolVersion)
 	case !said(hello.AgentInfo.Name, d.profile.agentName, hidden):
-		return refusal("the binary is not the agent this profile is for")
+		return says, refusal("the binary is not the agent this profile is for")
 	case !d.profile.supports(hello.AgentInfo.Version):
-		return refusal("%s", d.profile.unsupported(hello.AgentInfo.Version).Problem)
+		return says, refusal("%s", d.profile.unsupported(hello.AgentInfo.Version).Problem)
 	}
-	_, s.rec.Closes = hello.AgentCapabilities.SessionCapabilities["close"]
+	caps := hello.AgentCapabilities
+	_, says.closes = caps.SessionCapabilities["close"]
+	says.http = caps.McpCapabilities.HTTP
+	if _, ok := caps.SessionCapabilities["resume"]; ok {
+		says.resume = "resume"
+	} else if caps.LoadSession {
+		says.resume = "load"
+	}
+	return says, nil
+}
+
+// stepError turns a failed step of a start into the service's own words: what the
+// agent said is not repeated. outer is the context the step's bound is inside.
+func stepError(outer context.Context, l *link, err error, what string) error {
+	var refused *startError
+	switch {
+	case outer.Err() != nil:
+		return outer.Err()
+	case errors.As(err, &refused):
+		return refused
+	case errors.Is(err, errAgentGone):
+		var exit *keeper.Exit
+		if l != nil {
+			exit = l.ended()
+		}
+		return refusal("the agent stopped while %s (%s)", what, exitText(exit))
+	case errors.Is(err, context.DeadlineExceeded):
+		return refusal("the agent did not answer in time while %s", what)
+	}
+	return refusal("the agent refused while %s", what)
+}
+
+// chooseModel sets the session's model, one of those the session offers.
+func chooseModel(ctx context.Context, l *link, sessionID string, options []configOption, model string, hidden []keeper.Mask) error {
+	if model == "" {
+		return nil
+	}
+	i := slices.IndexFunc(options, func(o configOption) bool { return o.Category == "model" || o.ID == "model" })
+	if i < 0 {
+		return refusal("the agent offers no choice of model")
+	}
+	if !offers(options[i].Options, model, hidden) {
+		return &startError{kind: fleet.ErrorInvalid, text: fmt.Sprintf("model %q is not one the agent lists", plain(model, 120))}
+	}
+	return l.call(ctx, "session/set_config_option",
+		map[string]any{"sessionId": sessionID, "configId": options[i].ID, "value": model}, nil)
+}
+
+// start starts a new session's agent and takes it to a session whose guard is
+// proved (ADR 805 § 6). No prompt is written. The caller tears down after an
+// error.
+func (d *Driver) start(ctx context.Context, s *session, a admission, credential *sessioncred.Pending) error {
+	tool := d.toolFor(credential.Path())
+	h, p, hidden, err := d.launch(s.key, a, tool, credential.Path())
+	if err != nil {
+		return err
+	}
+	if err := d.change(s, false, func(r *record) { r.Server, r.Run = h.Run.Agent, h.Run.Run }); err != nil {
+		return d.storeFailed(err)
+	}
+
+	outer := ctx
+	ctx, cancel := context.WithTimeout(ctx, d.limits.start)
+	defer cancel()
+	l, err := d.join(ctx, s)
+	if err != nil {
+		return stepError(outer, nil, err, "it was started")
+	}
+	says, err := d.greet(ctx, l, hidden)
+	if err != nil {
+		return stepError(outer, l, err, "it was started")
+	}
+	if !says.http {
+		tool = tool.without(messagingNoHTTP)
+	}
 
 	var made struct {
 		SessionID     string         `json:"sessionId"`
 		ConfigOptions []configOption `json:"configOptions"`
 	}
-	if err := l.call(ctx, "session/new", map[string]any{"cwd": a.cwd, "mcpServers": []any{}}, &made); err != nil {
-		return step(err, "a session was opened")
+	if err := l.call(ctx, "session/new", map[string]any{"cwd": a.cwd, "mcpServers": tool.servers()}, &made); err != nil {
+		return stepError(outer, l, err, "a session was opened")
 	}
 	if !isSessionID(made.SessionID) {
 		return refusal("the agent named no usable session")
 	}
+	s.mu.Lock()
+	s.view.Session, s.view.Tool = made.SessionID, tool.record.Name
+	s.mu.Unlock()
 
 	if err := d.proveGuard(ctx, p); err != nil {
-		var refused *startError
-		if errors.As(err, &refused) {
-			return refused
-		}
-		return step(err, "its guard was looked for")
+		return stepError(outer, l, err, "its guard was looked for")
+	}
+	if err := chooseModel(ctx, l, made.SessionID, made.ConfigOptions, a.model, hidden); err != nil {
+		return stepError(outer, l, err, "the model was chosen")
 	}
 
-	if a.model != "" {
-		i := slices.IndexFunc(made.ConfigOptions, func(o configOption) bool { return o.Category == "model" || o.ID == "model" })
-		if i < 0 {
-			return refusal("the agent offers no choice of model")
-		}
-		if !offers(made.ConfigOptions[i].Options, a.model, hidden) {
-			return &startError{kind: fleet.ErrorInvalid, text: fmt.Sprintf("model %q is not one the agent lists", plain(a.model, 120))}
-		}
-		if err := l.call(ctx, "session/set_config_option",
-			map[string]any{"sessionId": made.SessionID, "configId": made.ConfigOptions[i].ID, "value": a.model}, nil); err != nil {
-			return step(err, "the model was chosen")
-		}
-	}
-
-	s.rec.ID, s.rec.Cursor = made.SessionID, l.at()
 	if d.find(made.SessionID) != nil {
 		return refusal("the agent gave the session the id of another one")
 	}
-	if err := d.records.Save(s.key, s.rec); err != nil {
+	if err := credential.Bind(made.SessionID); err != nil {
 		return d.storeFailed(err)
 	}
-	s.setState(idle(d.now()))
+	s.mu.Lock()
+	seen := s.view.atRest()
+	s.mu.Unlock()
+	if err := d.change(s, false, func(r *record) {
+		r.ID, r.Closes, r.Resume, r.Tool = made.SessionID, says.closes, says.resume, &tool.record
+		r.Run, r.Cursor, r.View = seen.Run, seen.Seq, seen
+	}); err != nil {
+		return d.storeFailed(err)
+	}
+	s.mu.Lock()
+	d.cameUp(s)
+	s.mu.Unlock()
 	return nil
 }
 
