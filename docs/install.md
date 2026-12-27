@@ -2221,6 +2221,37 @@ other authority here is denied until written down — and once on, any session c
 type into any session this machine or its peers allow. The full reasoning is in
 [ADR 637](adr/637-a-session-holds-its-own-credential.md).
 
+#### The messaging tool every terminal session starts with
+
+With `sessionCredentials` on, every session the terminal runtime starts is given
+the service's own tool that lists sessions, sends to one and answers one. There is
+nothing else to set: it applies to every permission mode, sandboxed or not, and to
+a create, a resume and a relaunch alike. It is added to the agent's command line
+as `--mcp-config` naming a server `muster-sessions`, after the create's own
+`mcpConfig`, with `--allowedTools mcp__muster-sessions` so that a call is not
+asked about. Plan mode still asks before a send, and a deny rule of the user's or
+the project's still wins. The credential is read from its file by the server
+entry's `headersHelper`, so it is on no command line. A tool server of the user's
+or the project's with another name is untouched; one named `muster-sessions` is
+replaced. An `isolateConfiguration` session has the tool too.
+
+Where the session has a proxy (`HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY`, from
+the create, the machine or a startup file), `127.0.0.1`, `localhost` and `::1`
+are added to its `NO_PROXY`: the agent would otherwise send the tool's calls, and
+the credential, to the proxy.
+
+A start never fails for want of the tool; `messagingTool` says why a session is
+without it: `sessionCredentials` is off; sessions are started with no shell, or
+with a command of the operator's own; the service has no loopback address; the
+sandbox closes the network on Linux, which takes loopback with it; the session is
+older than the tool, or was not started by this service; the service's address
+changed since it was started; or it has not connected yet (it connects as it
+starts, after any question about trusting its folder). Sessions already running
+when the service is updated get the tool when they are next started. Give
+`FLEET_ADDR` a **fixed port**: with port `0` every restart moves the address. The
+full reasoning is in
+[ADR 640](adr/640-every-terminal-session-starts-with-the-messaging-tool.md).
+
 #### The messaging tool every opencode session starts with
 
 With `sessionCredentials` on, every session the `opencode` runtime starts in
