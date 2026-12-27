@@ -195,7 +195,8 @@ func (d *Driver) restart(ctx context.Context, s *session, rec record, env map[st
 	if err != nil {
 		return inOurWords(err)
 	}
-	full, err := d.callerEnv(fleet.SessionSpec{Env: env, Name: rec.Name, Marker: rec.Start.Marker})
+	// The folder too: a sessionEnv entry can leave a session out by it (#885).
+	full, err := d.callerEnv(fleet.SessionSpec{Env: env, Name: rec.Name, Marker: rec.Start.Marker, Cwd: fleet.AbsolutePath(cwd)})
 	if err != nil {
 		return inOurWords(err)
 	}
