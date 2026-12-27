@@ -213,7 +213,9 @@ func (d *Driver) askSignIn(s *session, l *link) (lost, answered bool) {
 	}
 	doc := d.seats.view()
 	row := doc.seat(seat)
-	lost = !named || (row != nil && !isAccount(&doc, row.Account, a.Email))
+	if lost = !named || (row != nil && !isAccount(&doc, row.Account, a.Email)); !lost {
+		d.learnProvider(l, seat, a.ProviderID)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.link == l && s.view.unauthorized() {
