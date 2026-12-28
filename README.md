@@ -326,7 +326,7 @@ Which of these you are building decides where to start in
 | Release it | [`docs/release-host.md`](docs/release-host.md) — how a final reaches the release host as well as npm, and the one-time setup |
 | Measure it | [`docs/metrics.md`](docs/metrics.md) — what `GET /v1/metrics` reports, per route, stream and loop |
 | Run the live end-to-end suite | [`docs/live-suite.md`](docs/live-suite.md) — prerequisites, tiers, environment, reading the report |
-| Read what changed between releases | [`docs/release-notes.md`](docs/release-notes.md) — deprecations and behaviour changes, by version |
+| Read what changed between releases | [`docs/release-notes.md`](docs/release-notes.md) — deprecations and behaviour changes, by version; not yet filed: [`docs/release-notes.d/`](docs/release-notes.d/) |
 | Declare a machine-wide session identity | [`docs/session-identity.md`](docs/session-identity.md) — `sessionEnv`, precedence against a caller, verification |
 | See what this is positioned against | [`docs/positioning.md`](docs/positioning.md) — a survey of comparable projects: category, what turned out rare, trajectory |
 

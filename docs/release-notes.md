@@ -1,12 +1,14 @@
 # Release notes
 
 Deprecations and behaviour changes adopters need to know about, newest version
-first. A new entry goes under "Next version (unreleased)". Whoever tags a final
-renames that heading right after, in a commit on trunk: the entries the final
-carries go under a `## vX.Y.Z` heading, and "Next version (unreleased)" stays
-above it for what came later. Until that is done the release workflow cuts no
-further candidate (`scripts/release-notes-guard.sh`). An entry sits under the
-first final that carried it; a final that carried no entry has no heading.
+first. A new entry is a file of its own in [`release-notes.d/`](release-notes.d/),
+not a line here. What is there, and what is under "Next version (unreleased)",
+is not released yet. Whoever tags a final files them right after, in a commit on
+trunk: `scripts/release-notes-guard.sh --file` moves the entries the final
+carries under a `## vX.Y.Z` heading, and "Next version (unreleased)" stays above
+it for what came later. Until that is done the release workflow cuts no further
+candidate (`scripts/release-notes-guard.sh`). An entry sits under the first
+final that carried it; a final that carried no entry has no heading.
 
 ## Next version (unreleased)
 
