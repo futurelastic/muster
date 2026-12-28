@@ -122,10 +122,13 @@ type registerDoc struct {
 	Version int `json:"version"`
 	// Salt keeps a digest, which the audit log shows, from being checked against
 	// a guessed address.
-	Salt     string          `json:"salt"`
-	Default  string          `json:"default,omitempty"`
-	Accounts []accountRecord `json:"accounts"`
-	Seats    []seatRecord    `json:"seats"`
+	Salt    string `json:"salt"`
+	Default string `json:"default,omitempty"`
+	// NoDefault says a person removed the default account and chose to have none
+	// (muster #796).
+	NoDefault bool            `json:"noDefault,omitempty"`
+	Accounts  []accountRecord `json:"accounts"`
+	Seats     []seatRecord    `json:"seats"`
 }
 
 func (r registerDoc) clone() registerDoc {
@@ -163,6 +166,9 @@ func (r *registerDoc) account(id string) *accountRecord {
 // where a single account is left: choosing between several is a person's call,
 // since it decides which one pays.
 func (r *registerDoc) defaultAccount() string {
+	if r.NoDefault {
+		return ""
+	}
 	if r.account(r.Default) != nil {
 		return r.Default
 	}
@@ -387,7 +393,7 @@ func (r *register) add(id string, a who, at time.Time) (string, error) {
 			known.Address, known.Plan, known.UserID = a.Email, a.Plan, a.UserID
 		} else {
 			if len(doc.Accounts) == 0 {
-				doc.Default = account
+				doc.Default, doc.NoDefault = account, false
 			} else if d := doc.defaultAccount(); d != "" {
 				// Written down before a second account appears, so the default does
 				// not go away because of it.
@@ -622,7 +628,7 @@ func (r *register) setDefault(id string) error {
 		if doc.account(id) == nil {
 			return &fleet.Error{Kind: fleet.ErrorNotFound, Message: "this machine holds no account with that id"}
 		}
-		doc.Default = id
+		doc.Default, doc.NoDefault = id, false
 		return nil
 	})
 }

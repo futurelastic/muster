@@ -17,6 +17,7 @@ import (
 //
 //	GET  /v1/runtimes/{runtime}/accounts             (read)
 //	PUT  /v1/runtimes/{runtime}/accounts/default     (credentials)
+//	DELETE /v1/runtimes/{runtime}/accounts/{id}      (credentials)
 //	POST /v1/runtimes/{runtime}/accounts/login       (credentials)
 //	GET  /v1/runtimes/{runtime}/accounts/login/{id}  (credentials)
 //	PUT  /v1/runtimes/{runtime}/accounts/login/{id}  (credentials)
@@ -306,6 +307,77 @@ func handleDefaultAccount(svc *Service) http.HandlerFunc {
 		}
 		writeJSON(w, http.StatusOK, fleet.AccountDefault{ID: id})
 	}
+}
+
+// handleRemoveAccount answers DELETE …/accounts/{id} (muster #796).
+func handleRemoveAccount(svc *Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if refusedOtherMachine(svc, w, r) {
+			return
+		}
+		rt := fleet.RuntimeId(r.PathValue("runtime"))
+		d, derr := svc.localDriverFor(rt)
+		if derr != nil {
+			writeError(w, derr)
+			return
+		}
+		m, ok := d.(driver.AccountRemover)
+		if !ok {
+			writeError(w, &fleet.Error{Kind: fleet.ErrorUnsupported, Machine: svc.Self(),
+				Message: "the \"" + clipID(r.PathValue("runtime")) + "\" runtime removes no account through this service"})
+			return
+		}
+		req, ok := removeRequest(svc, w, r)
+		if !ok {
+			return
+		}
+		id := r.PathValue("id")
+		// A paced relaunch closes a session and then creates it again. Its pass
+		// is held off until the remove has answered, so no session is between the
+		// two without being seen here.
+		svc.relaunch.stepMu.Lock()
+		defer svc.relaunch.stepMu.Unlock()
+		if between := svc.relaunch.between(svc.Self(), rt, id); len(between) > 0 {
+			writeError(w, &fleet.Error{Kind: fleet.ErrorConflict, Reason: fleet.ReasonAccountInUse, Machine: svc.Self(),
+				Retryable: true, Sessions: between,
+				Message: "a relaunch is closing and starting again sessions on this account; nothing was removed"})
+			return
+		}
+		out, digest, err := m.RemoveAccount(r.Context(), id, req)
+		if aw, ok := w.(*auditWriter); ok {
+			aw.account = digest
+		}
+		if err != nil {
+			writeCredentialError(svc, w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, out)
+	}
+}
+
+// removeRequest reads the query of a remove. A parameter it cannot read is a
+// refusal: a remove is not guessed at.
+func removeRequest(svc *Service, w http.ResponseWriter, r *http.Request) (driver.AccountRemoveRequest, bool) {
+	var req driver.AccountRemoveRequest
+	q := r.URL.Query()
+	bad := func() (driver.AccountRemoveRequest, bool) {
+		writeError(w, &fleet.Error{Kind: fleet.ErrorInvalid, Machine: svc.Self(),
+			Message: "a remove takes newDefault=<an id the account list gave> or noDefault=true, each at most once"})
+		return driver.AccountRemoveRequest{}, false
+	}
+	if v, ok := q["newDefault"]; ok {
+		if len(v) != 1 || v[0] == "" {
+			return bad()
+		}
+		req.NewDefault = v[0]
+	}
+	if v, ok := q["noDefault"]; ok {
+		if len(v) != 1 || v[0] != "true" {
+			return bad()
+		}
+		req.NoDefault = true
+	}
+	return req, true
 }
 
 // defaultAccountBody is PUT …/accounts/default's body.

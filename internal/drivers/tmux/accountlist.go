@@ -38,6 +38,11 @@ const (
 // accountsState is what the driver keeps about accounts.
 type accountsState struct {
 	Default string `json:"default,omitempty"`
+	// NoDefault says a person removed the default account and chose to have
+	// none (muster #796).
+	NoDefault bool `json:"noDefault,omitempty"`
+	// OwnRemoved says the machine's own sign-in was removed (muster #796).
+	OwnRemoved bool `json:"ownRemoved,omitempty"`
 }
 
 // heldAccount is one account this machine holds.
@@ -50,14 +55,22 @@ type heldAccount struct {
 	digest string
 }
 
-// heldAccounts lists the machine's own sign-in first, then the folders by name.
+// heldAccounts lists the machine's own sign-in first, unless it was removed,
+// then the folders by name.
 func (d *Driver) heldAccounts() ([]heldAccount, error) {
 	folders, err := d.accounts.Existing()
 	if err != nil {
 		return nil, &fleet.Error{Kind: fleet.ErrorUnreachable, Retryable: true, Machine: d.machine,
 			Message: "the account folders could not be read"}
 	}
-	out := []heldAccount{{id: primaryAccountID, digest: credentialDefault}}
+	st, err := d.accountsRecord()
+	if err != nil {
+		return nil, err
+	}
+	var out []heldAccount
+	if !d.ownSignInRemoved(st) {
+		out = append(out, heldAccount{id: primaryAccountID, digest: credentialDefault})
+	}
 	for _, f := range folders {
 		out = append(out, heldAccount{id: filepath.Base(f), folder: f,
 			digest: credentialIdentity(map[string]string{configDirVar: f})})
@@ -65,27 +78,40 @@ func (d *Driver) heldAccounts() ([]heldAccount, error) {
 	return out, nil
 }
 
-// chosenDefault is the recorded default account, "" when none was chosen.
-func (d *Driver) chosenDefault() (string, error) {
+// accountsRecord is what is recorded about accounts.
+func (d *Driver) accountsRecord() (accountsState, error) {
 	var st accountsState
 	if _, err := d.store.Load(accountsDocument, &st); err != nil {
-		return "", &fleet.Error{Kind: fleet.ErrorUnreachable, Retryable: true, Machine: d.machine,
+		return accountsState{}, &fleet.Error{Kind: fleet.ErrorUnreachable, Retryable: true, Machine: d.machine,
 			Message: "the record of the default account could not be read"}
 	}
-	return st.Default, nil
+	return st, nil
+}
+
+// saveAccounts records st.
+func (d *Driver) saveAccounts(st accountsState) error {
+	if err := d.store.Save(accountsDocument, st); err != nil {
+		return &fleet.Error{Kind: fleet.ErrorUnreachable, Retryable: true, Machine: d.machine,
+			Message: "the default account could not be recorded"}
+	}
+	return nil
 }
 
 // defaultAccount is the account the list marks as the default: the chosen one,
 // or the machine's own sign-in when none was chosen. It is "" when the chosen
-// one is no longer held: no account stands in for it, and a create that names
-// none is refused (muster #795).
+// one is no longer held, or none is to be had: no account stands in for it, and
+// a create that names none is refused (muster #795, #796).
 func (d *Driver) defaultAccount(held []heldAccount) (string, error) {
-	chosen, err := d.chosenDefault()
-	if err != nil || chosen == "" {
-		return primaryAccountID, err
+	st, err := d.accountsRecord()
+	if err != nil || st.NoDefault {
+		return "", err
+	}
+	want := st.Default
+	if want == "" {
+		want = primaryAccountID
 	}
 	for _, a := range held {
-		if a.id == chosen {
+		if a.id == want {
 			return a.id, nil
 		}
 	}
@@ -134,6 +160,14 @@ func (d *Driver) SetDefaultAccount(_ context.Context, id string) (string, error)
 		return "", &fleet.Error{Kind: fleet.ErrorUnsupported, Machine: d.machine,
 			Message: "this machine keeps no state, so it has nowhere to record a default account"}
 	}
+	// Held to here, so that a remove cannot take the account between the look
+	// and the record, nor be writing the record at the same time.
+	d.accountUse.mu.Lock()
+	defer d.accountUse.mu.Unlock()
+	if len(d.accountUse.removing) > 0 {
+		return "", &fleet.Error{Kind: fleet.ErrorConflict, Retryable: true, Machine: d.machine,
+			Message: "an account is being removed; try again when the remove has answered"}
+	}
 	held, err := d.heldAccounts()
 	if err != nil {
 		return "", err
@@ -142,14 +176,25 @@ func (d *Driver) SetDefaultAccount(_ context.Context, id string) (string, error)
 		if a.id != id {
 			continue
 		}
-		if err := d.store.Save(accountsDocument, accountsState{Default: id}); err != nil {
-			return "", &fleet.Error{Kind: fleet.ErrorUnreachable, Retryable: true, Machine: d.machine,
-				Message: "the default account could not be recorded"}
+		if err := d.recordDefault(id); err != nil {
+			return "", err
 		}
 		return a.digest, nil
 	}
 	return "", &fleet.Error{Kind: fleet.ErrorNotFound, Machine: d.machine,
 		Message: "this machine holds no account with that id"}
+}
+
+// recordDefault names id as the default account.
+func (d *Driver) recordDefault(id string) error {
+	d.accountUse.record.Lock()
+	defer d.accountUse.record.Unlock()
+	st, err := d.accountsRecord()
+	if err != nil {
+		return err
+	}
+	st.Default, st.NoDefault = id, false
+	return d.saveAccounts(st)
 }
 
 func (d *Driver) errAccountsUnsupported() error {
@@ -158,9 +203,23 @@ func (d *Driver) errAccountsUnsupported() error {
 }
 
 // sessionsPerAccount counts the live sessions this driver started on each
-// account. A session handed a token and no account folder is bound to the token,
-// so it counts on none; a session this driver did not start is never guessed at.
+// account.
 func (d *Driver) sessionsPerAccount(ctx context.Context, held []heldAccount) (map[string]int, error) {
+	rows, err := d.sessionRowsByAccount(ctx, held)
+	if err != nil {
+		return nil, err
+	}
+	counts := map[string]int{}
+	for id, on := range rows {
+		counts[id] = len(on)
+	}
+	return counts, nil
+}
+
+// sessionRowsByAccount is the live sessions this driver started, by account. A
+// session handed a token and no account folder is bound to the token, so it is
+// on none; a session this driver did not start is never guessed at.
+func (d *Driver) sessionRowsByAccount(ctx context.Context, held []heldAccount) (map[string][]paneRow, error) {
 	rows, err := d.enumerateRows(ctx, driver.PassOther)
 	if err != nil {
 		return nil, &fleet.Error{Kind: fleet.ErrorUnreachable, Retryable: true, Machine: d.machine,
@@ -170,18 +229,20 @@ func (d *Driver) sessionsPerAccount(ctx context.Context, held []heldAccount) (ma
 	for _, a := range held {
 		byDigest[a.digest] = a.id
 	}
-	counts := map[string]int{}
+	out := map[string][]paneRow{}
+	seen := map[string]bool{}
 	for _, r := range rows {
-		if r.dead || !r.managed {
+		if r.dead || !r.managed || seen[r.session] {
 			continue
 		}
+		seen[r.session] = true
 		id := r.account
 		if id == "" {
 			id = byDigest[rowCredential(r)]
 		}
-		counts[id]++
+		out[id] = append(out[id], r)
 	}
-	return counts, nil
+	return out, nil
 }
 
 // describeAccount is one account without its default mark or session count.

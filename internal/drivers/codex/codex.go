@@ -170,6 +170,8 @@ type Driver struct {
 	mu      sync.Mutex
 	closed  bool
 	attempt *attempt
+	// removing is true while an account is removed (muster #796): no sign-in starts.
+	removing bool
 	// sessions are those whose start gate has passed, by id.
 	sessions map[string]*session
 	// sandbox is what the host could enforce when it was last looked at, nil with why.

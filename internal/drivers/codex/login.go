@@ -55,6 +55,10 @@ func (d *Driver) StartAccountLogin(added func(digest string)) (fleet.CredentialL
 		d.mu.Unlock()
 		return none, d.fail(fleet.ErrorUnreachable, true, "the service is stopping")
 	}
+	if d.removing {
+		d.mu.Unlock()
+		return none, d.fail(fleet.ErrorConflict, true, "an account is being removed; try again when the remove has answered")
+	}
 	if a := d.attempt; a != nil && !a.settled {
 		d.mu.Unlock()
 		<-a.started

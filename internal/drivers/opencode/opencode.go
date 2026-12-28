@@ -43,9 +43,13 @@
 // credential and cannot protect the model key itself, so give each lane its
 // own spend-capped key. The filesystem is not confined unless the create asks
 // for a sandbox (sandbox.go, #281): without one a session can read what the
-// service user can. The working directory's AGENTS.md and CLAUDE.md reach the
-// runtime (up to 64 KB; @path imports are not followed by one of the harnesses
-// measured). The
+// service user can. A project's AGENTS.md files reach the model, from the
+// working directory up to the git root, and its CLAUDE.md does not, on 1.19.6
+// and 2.6.6 alike: the switch env.go sets for the user's Claude Code files
+// keeps the project's out too. 1.19.6 also reads AGENTS.md above the working
+// directory outside git, and a CONTEXT.md where it finds no AGENTS.md; 2.6.6
+// reads neither. Neither follows an @path import (the spec, "What a session
+// reads of its project's instructions"). The
 // session's own server credential lets its holder add a tool server at runtime
 // through opencode's API (`POST /mcp`), which starts a child process: measured
 // on 1.18.3, reaching that authenticated route still needs the tool shell (its

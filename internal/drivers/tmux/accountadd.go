@@ -188,6 +188,10 @@ func (d *Driver) SubmitAccountLoginCode(id string, code []byte) (fleet.Credentia
 // Meant to be called at start and on an interval. With none it asks the
 // multiplexer nothing.
 func (d *Driver) SweepAccountLogins() {
+	// What a remove of an account could not delete (muster #796).
+	if err := d.accounts.SweepRemoved(); err != nil {
+		log.Printf("tmux: remove account: part of a removed folder is left and is tried again")
+	}
 	if !d.canAddAccounts() {
 		return
 	}
@@ -445,6 +449,17 @@ func folderAddress(stateFile string, follow bool) (string, error) {
 
 // ownAddress is the address of the machine's own sign-in.
 func (d *Driver) ownAddress() (string, error) {
+	// A removed sign-in leaves its address in the state file, which the runtime
+	// owns: the machine no longer holds that account (muster #796).
+	if d.store != nil {
+		st, err := d.accountsRecord()
+		if err != nil {
+			return "", err
+		}
+		if d.ownSignInRemoved(st) {
+			return "", nil
+		}
+	}
 	path := d.credentialPath
 	if path == "" {
 		path = d.accounts.StateFile()

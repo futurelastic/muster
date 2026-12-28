@@ -228,7 +228,11 @@ func logCredentials(p Principal, target fleet.MachineId, r *http.Request, aw *au
 			account = "-"
 		}
 		action := accountLoginAction(r)
-		if action == "" {
+		switch {
+		case action != "":
+		case r.Method == http.MethodDelete:
+			action = "remove-account"
+		default:
 			action = "default-account"
 		}
 		what = " account=" + account + " action=" + action

@@ -44,6 +44,10 @@ served, and the federated ones have been exercised peer to peer.
 }
 ```
 
+A refusal may carry more fields beside these. `reason` narrows `kind` (below),
+and `sessions` lists the sessions that stand in the way of a remove of an account
+(`reason: "account-in-use"`, muster #796): each a `SessionRef`.
+
 | `kind` | HTTP | Meaning |
 |---|---|---|
 | `invalid` | 400 | Malformed request; or a request the runtime itself refused (a 4xx of its own, with its words in `message`). Never a failure that is not a refusal: see `unreachable` |
@@ -144,6 +148,9 @@ unless a case documents one. Among them:
   `unsupported` is a runtime that cannot enforce the required profile, the `invalid` a
   create whose own `sandbox` (or confining `posture`) grants more than the profile does.
   `retryable: false`; `message` names the grant and what would be accepted. See §3.2.
+- `account-in-use` on a `conflict` and `new-default-required` on an `invalid` (muster #796) —
+  a remove of an account: sessions are bound to it (`sessions` in the error lists them), or it is
+  the default and the call did not say what takes its place. See *The accounts of a runtime*.
 - `account-unknown` on an `invalid`, and `default-account-gone` and `account-bound` on a
   `conflict` (muster #795) — a `create` naming an account the machine does not hold, naming none
   while the chosen default is no longer held, or resuming a conversation on another account than
@@ -1356,7 +1363,7 @@ DELETE …/anthropic/subscription?confirmRevoke=true&account=_primary  →  200
   many live sessions were on the account just before; they run until the provider refuses
   them. It is absent when they could not be counted.
 - **One at a time, and not beside a sign-in.** While a sign-in or an account add is pending,
-  and while another sign-out runs, the call is `409 conflict`, and so is starting a sign-in
+  and while another sign-out or a remove of an account runs, the call is `409 conflict`, and so is starting a sign-in
   while a sign-out runs.
 - On macOS a sign-out of an account other than the machine's own is `501 unsupported`,
   `reason: "unsafe_server_context"`, outside the Background context.
@@ -1419,7 +1426,7 @@ path.
 
 A machine can hold more than one account of one person for a runtime (muster #792). The
 routes below list them, name the default one and add one. The shape is the same for every
-runtime and names nothing of any one.
+runtime and names nothing of any one. A fourth removes one (muster #796).
 
 | Method | Path | Grant | Does |
 |---|---|---|---|
@@ -1428,6 +1435,7 @@ runtime and names nothing of any one.
 | `POST` | `/v1/runtimes/{runtime}/accounts/login` | `credentials` | Start adding an account, or answer the add already waiting (muster #794) |
 | `GET` | `/v1/runtimes/{runtime}/accounts/login/{id}` | `credentials` | Where an add stands |
 | `PUT` | `/v1/runtimes/{runtime}/accounts/login/{id}` | `credentials` | Hand the sign-in page's code to an add |
+| `DELETE` | `/v1/runtimes/{runtime}/accounts/{id}` | `credentials` | Remove an account from this machine (muster #796) |
 
 ```
 RuntimeAccounts {
@@ -1453,6 +1461,14 @@ RuntimeAccount {
 
 AccountDefault {
   id : string                     // the request body of the PUT, and its answer
+}
+
+AccountRemoval {                  // the answer of the DELETE (muster #796)
+  id       : string
+  removed  : bool
+  default? : string               // the default account afterwards; absent when there is none
+  stillSignedInBy? : string[]     // machine environment variables that still sign a session in
+  reason?  : string               // what the remove could not take away
 }
 ```
 
@@ -1490,7 +1506,7 @@ AccountDefault {
   whole request fails (`unreachable`); it never answers with counts of zero.
 - **At most one account is the default.** A client does not assume that one is, or that the
   machine's own sign-in (`_primary`) is listed: removing accounts (muster #796) may leave a
-  machine with neither. The terminal runtime marks the machine's own sign-in until another is
+  machine with neither, and a machine with no default refuses a create that names no account. The terminal runtime marks the machine's own sign-in until another is
   named, and marks none when the named one is no longer held. Naming the default writes one record
   and touches no running session. **A create that names no account starts on it** (§3.3,
   muster #795), and is refused when it is no longer held.
@@ -1514,6 +1530,49 @@ AccountDefault {
 
 The `credentials` rows of `GET /v1/runtimes` keep their shape; on the terminal runtime they
 now include the account folders' accounts (muster #793).
+
+**Removing an account** (muster #796) deletes what this machine stores of it: the stored
+sign-in and the account's folder. **Nothing is revoked at the provider** and no sign-out is run,
+so the same account keeps working on other machines. Revoking is the sign-out of §3.1.3, a
+separate action with its own confirmation.
+
+```
+DELETE …/accounts/{id}[?newDefault=<id> | ?noDefault=true]  →  200  AccountRemoval
+```
+
+| the call | the answer |
+|---|---|
+| no session is bound to the account | `200`; it is gone from the list, and a create naming it is `400 invalid`, `account-unknown` |
+| a session is bound to it | `409 conflict`, `reason: "account-in-use"`; `error.sessions` lists them. Nothing is removed and no session is moved or closed |
+| a create or another remove is under way on it, or a sign-in, add or sign-out that could touch it | `409 conflict`, `retryable: true` |
+| it is the default, and neither parameter is given | `400 invalid`, `reason: "new-default-required"` |
+| `newDefault` is not another account the machine holds | `400 invalid`, `reason: "account-unknown"` |
+| it is not the default, and a parameter is given; or both are | `400 invalid` |
+| the machine holds no account with that id | `404 not_found`, `reason: "account-unknown"` |
+
+- **The default is decided by the caller.** Removing the default account takes `newDefault` or
+  `noDefault=true`. With `noDefault` the machine has no default until one is named: a create that
+  names no account is `409 conflict`, `default-account-gone`, and nothing picks one for it.
+- **Bound** means a live session the list counts on the account, a create on it whose outcome is
+  not known, and, on a running paced relaunch (§3.5), a session closed, or with a close nobody has
+  answered, and not yet started again. A
+  closed conversation that could be resumed does not block: resuming it on a removed account is
+  refused. A session this service did not start is not seen.
+- **No other account's sign-in is read or written.** Links in an account folder are removed, never
+  followed: the history and settings it shares with other accounts stay.
+- **The terminal runtime's `_primary`** is removable only on Linux, where its sign-in is a file:
+  that file alone is deleted, and the runtime's configuration folder and state file stay.
+  `_primary` is then not listed until a sign-in file is there again. Where the system can keep the
+  sign-in in its own store (macOS) the call is `501 unsupported`. `stillSignedInBy` names the
+  variables of the machine's `sessionEnv` that still sign in a session naming no account.
+- **An account folder on macOS:** the system's own store is not read or changed. A folder that
+  held no sign-in file says so in `reason`.
+- **The Codex runtime** removes every seat of the account. A seat held by a session refuses the
+  remove, and so does a sign-in in progress; a seat kept back after its session
+  (`409`, `retryable: true`) is waited for.
+- **The audit line**, one for each call:
+  `audit: actor=… verb=credentials route=DELETE /v1/runtimes/{runtime}/accounts/{id} target=<machine>/<runtime> account=<digest> action=remove-account outcome=…`.
+  `account` is `-` when no account was found, never the address.
 
 **Adding an account** (muster #794) is the runtime's own sign-in, run for a new account in the
 sessions' context. Nothing of the machine's own sign-in is read or written by it.
@@ -2264,6 +2323,7 @@ changes it.
 | names an id the machine does not hold | `400 invalid`, `reason: "account-unknown"`; nothing is started |
 | names none, and a default account was chosen | runs on the default |
 | names none, and the chosen default is no longer held | `409 conflict`, `reason: "default-account-gone"`, `retryable: false`; nothing is started |
+| names none, and the machine was left with no default (muster #796) | the same `409` |
 | names none, and no default was chosen | starts as it did before this field |
 | names none, and hands the session a token or a configuration folder of its own (`env`, `settings.env`, `settings.apiKeyHelper`) | runs on what it was handed; no default is applied |
 | names one, and also hands it a token or another configuration folder | `400 invalid`; nothing is started |
@@ -6282,7 +6342,8 @@ the only one, which is why the list has no `since=`.
   `…/runtimes/{runtime}/credentials/…`, §3.1.3). A holder can link an API key (which
   travels in a request body, so reach the service only over a channel you trust: loopback
   or a TLS-terminating front, as for every bearer token), start or read a subscription
-  sign-in attempt, and remove either — and name the default account
+  sign-in attempt, and remove either — remove an account from the machine
+  (`DELETE …/runtimes/{runtime}/accounts/{id}`, muster #796), and name the default account
   (`PUT …/runtimes/{runtime}/accounts/default`, muster #792) — and so decides which provider
   account this machine's sessions bill. It changes no session and never returns a credential. Its own
   grant, not a rider on `create` or `keys`: who may change this machine's engine

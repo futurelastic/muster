@@ -122,6 +122,11 @@ type Error struct {
 	// first, then by id.
 	Candidates []SessionRef `json:"candidates,omitempty"`
 
+	// Sessions is set together with Reason == ReasonAccountInUse (muster #796):
+	// the sessions bound to the account, which the caller closes before asking
+	// again.
+	Sessions []SessionRef `json:"sessions,omitempty"`
+
 	// RetryAfter is how long a retryable refusal asks the caller to leave before
 	// asking again. It travels as the Retry-After header, never in the body, so
 	// the service that writes the answer sets it and a relaying driver reads it
@@ -301,6 +306,16 @@ const ReasonDefaultAccountGone = "default-account-gone"
 // it names another account than the one the conversation's session ran on (muster
 // #795). Nothing was started: a session keeps its account.
 const ReasonAccountBound = "account-bound"
+
+// ReasonAccountInUse marks the conflict (409) a remove of an account gets while
+// sessions are bound to it (muster #796). Error.Sessions names them. Nothing was
+// removed and no session was moved or closed.
+const ReasonAccountInUse = "account-in-use"
+
+// ReasonNewDefaultRequired marks the invalid (400) a remove of the default
+// account gets when it says neither which account is the default afterwards nor
+// that there is none (muster #796). Nothing was removed.
+const ReasonNewDefaultRequired = "new-default-required"
 
 // ReasonStaleName marks the conflict (409) a CHANGING verb answers when the
 // caller addressed a session by a name it no longer holds (muster #871). The

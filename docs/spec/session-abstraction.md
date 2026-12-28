@@ -3334,7 +3334,8 @@ service's. A create that carries `isolateEnvironment: true` against a `false` dr
   owned on macOS whether or not the driver sets it; an unconfined session is given none of it
   (muster #505);
 - `OPENCODE_DISABLE_CLAUDE_CODE=1`, because by default opencode loads the user's Claude Code
-  instructions and skills;
+  instructions and skills. The same switch keeps a project's `CLAUDE.md` from the model (*What a
+  session reads of its project's instructions*, below);
 - `OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER=1` on a 1.x runtime, `OPENCODE_DISABLE_FILEWATCHER=1` on a
   2.x one, because the runtime's own file watcher hangs about half of a session's first turns (the
   runtime accepts the message, opens an empty assistant message and stops answering), and the driver
@@ -3506,11 +3507,10 @@ a cause fixed since clears the row after the next start and not before, and the 
 its environment*, and the runtime exposes that environment to its tool shell (`env` lists it).
 Isolation scopes every *other* credential; it cannot protect the model key itself, so give each lane
 its own spend-capped key. (2) It does not confine the filesystem: a session can still read what the
-service user can. (3) A repository's own instruction files reach the runtime: it loads the working
-directory's `AGENTS.md` and `CLAUDE.md` (up to 64 KB each; `@path` imports are not followed by one of
-the two harnesses measured). (4) The interpreters a session's tools use must be on a system or
-allow-listed directory — an interpreter under the user's home stops being readable once a sandbox
-confines the home. (5) It does not remove a session's power over its own server credential: a
+service user can. (3) A repository's own instruction files reach the model: its `AGENTS.md`, and
+**not** its `CLAUDE.md`. The rest differs by line (the table below this paragraph). (4) The
+interpreters a session's tools use must be on a system or allow-listed directory — an interpreter
+under the user's home stops being readable once a sandbox confines the home. (5) It does not remove a session's power over its own server credential: a
 holder of that credential can add a tool server at runtime through the runtime's own API
 (`POST /mcp`), which starts a child process. On the runtime measured (1.18.3) every route to
 that authenticated request is a shell — the fetch tool sends a fixed GET, with no method, body or
@@ -3520,6 +3520,34 @@ supported runtime, which has moved past that measurement, because a fetch tool a
 method or body would make the route reachable without a shell; and an operator tool server that
 can make arbitrary HTTP requests is equivalent to granting a shell (`install.md`, "Tool servers
 the operator gives opencode sessions"; muster #514).
+
+**What a session reads of its project's instructions** (muster #824). Measured on 1.19.6 and 2.6.6,
+Linux x64, through the driver, by what the model provider was sent
+(`TestIntegration_WhichProjectInstructionFilesASessionReads`, gated). "Read" means read by a session
+that asks about its tools and by a pre-approved (`bypass`) one, unless the cell says otherwise.
+
+| What the project holds | 1.19.6 | 2.6.6 |
+|---|---|---|
+| `AGENTS.md` in the working directory and in each folder above it, up to the root of the git worktree | read | read |
+| `AGENTS.md` above that root | not read | not read |
+| outside git: `AGENTS.md` above the working directory | read | not read |
+| `AGENTS.md` in a folder below the working directory | read once the session reads a file there | the same |
+| `CONTEXT.md`, and no `AGENTS.md` on that walk | read | not read |
+| `CONTEXT.md`, and an `AGENTS.md` on that walk | not read | not read |
+| `CLAUDE.md`, alone or beside the others | **not read** | **not read** |
+| a file named as `@path` inside an `AGENTS.md` | not read | not read |
+| an `AGENTS.md` that links to a file outside the project | read | read; not given to a pre-approved session |
+
+So a project that keeps its rules in `CLAUDE.md` alone gives a session on either line no rules. The
+cause is the switch the driver sets (above). Its name is not one the driver owns: in a session that
+asks about its tools, on both lines, a create whose `env` set `OPENCODE_DISABLE_CLAUDE_CODE=0` was
+given that project's `CLAUDE.md` files.
+
+No 64 KB limit was seen: an `AGENTS.md` of 90 KB reached the model whole on both lines. A
+pre-approved 2.6.6 session is the one exception to the runtime doing the reading: the service copies
+the `AGENTS.md` files into the session itself (muster #778; `install.md`, "What a pre-approved
+session reads of its project"), which is where the refusal of a link out of the project comes from,
+and it takes no file over 1 MiB.
 
 **`readsTurns`, `readsRecord`, `recordFormat`, `reportsConversation`, `respond` and `permissionModeChange` are what a person-facing
 client — one that shows a session and lets a person type into it — needs before it draws a control**

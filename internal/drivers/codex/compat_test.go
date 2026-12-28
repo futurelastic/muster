@@ -228,6 +228,7 @@ func TestCompat_EveryCheckCanFail(t *testing.T) {
 		// A command that is not ended has no completion either.
 		{sc: breaks(breaksKeeps), fails: []string{commands, items}, alone: true},
 		{sc: breaks(breaksStubborn), fails: []string{commands}, alone: true},
+		{sc: breaks(breaksNoItem), fails: []string{commands}, alone: true},
 		{sc: breaks(breaksNoParams), fails: []string{ask}, alone: true},
 		{sc: breaks(breaksAskKind), fails: []string{ask}, alone: true},
 		{sc: breaks(breaksItemAfter), fails: []string{ask}, alone: true},
@@ -290,6 +291,16 @@ func TestCompat_EveryCheckCanFail(t *testing.T) {
 				t.Errorf("exit %d, failed %v and could not judge %v; want exit %d, %v and %v", rep.ExitCode(), failed, errored, exit, row.fails, row.errored)
 			}
 		})
+	}
+}
+
+// The list of the commands that run is answered from the server's store, and the item of a
+// command goes out through its event loop, so the list can be first (muster #968). The
+// check waits for the item; one that never comes is a row of TestCompat_EveryCheckCanFail.
+func TestCompat_AnItemSaidAfterItsCommandIsListedPasses(t *testing.T) {
+	_, rep := checked(t, PinnedVersion, script{Breaks: saysLate}, "CX-COMMANDS")
+	if failed, errored := failedAndErrored(rep); len(failed) != 0 || len(errored) != 0 || len(rep.Checks) != 1 {
+		t.Errorf("failed %v and could not judge %v of %d checks; want one check that passes", failed, errored, len(rep.Checks))
 	}
 }
 
