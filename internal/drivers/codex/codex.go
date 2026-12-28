@@ -178,8 +178,15 @@ type Driver struct {
 	sandbox    *fleet.SandboxSupport
 	sandboxWhy string
 	sandboxAt  time.Time
-	// models is the newest list a session's server gave.
+	// models is the newest list a server gave.
 	models fleet.RuntimeModels
+	// reading is the read of the list that has a seat, nil for none, and keeping how many
+	// let none begin. listFailed is set once a read has failed (models.go).
+	reading    *borrowed
+	keeping    int
+	listFailed bool
+	// readEnded says that a read was ended for its seat and is to be run again.
+	readEnded bool
 }
 
 // emptyingGrace is how long the end of the service waits for a seat that is given back to
@@ -299,6 +306,7 @@ func New(cfg Config) (*Driver, error) {
 		return nil, &driver.UnavailableError{Cause: fleet.CauseStartFailed, Err: err,
 			Reason: "the codex runtime's record of its signed-in homes cannot be used; `muster doctor` and the service log say why"}
 	}
+	d.readListSoon()
 	return d, nil
 }
 

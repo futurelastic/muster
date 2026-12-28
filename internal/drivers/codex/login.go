@@ -198,6 +198,16 @@ func (d *Driver) outcome(a *attempt, srv *server, expires time.Time) (fleet.Cred
 	if reason != "" {
 		return end(fleet.LoginFailed, reason)
 	}
+	// Without a sign-in there was nothing to ask on, so the first one's server is asked
+	// for the models before it stops (muster #998).
+	d.mu.Lock()
+	owed := !d.fromThisRun()
+	d.mu.Unlock()
+	if owed {
+		if err := d.readList(d.ctx, srv.conn); err != nil && d.ctx.Err() == nil {
+			d.listNotRead(err)
+		}
+	}
 	// From here the server is gone: it writes nothing more into the seat.
 	srv.stop(d.limits.stop)
 	dir := d.seats.seatDir(a.seat)

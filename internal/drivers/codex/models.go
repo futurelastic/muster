@@ -2,6 +2,7 @@ package codex
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"strings"
 
@@ -12,6 +13,13 @@ import (
 // The models (ADR 901 § 3). Codex takes a model it does not have without a word, so a
 // create's is checked against the list of the session's own server. The newest list is
 // kept beside the register, for a client that asks before any session runs.
+//
+// Before a first create no session has a server to ask, and a picker would have nothing
+// to offer for the very create that fills the list. So after a start of the service one
+// server is asked on a free seat (muster #998): the seat is borrowed from the register as
+// a create takes one, there is no thread and no prompt, and the server is stopped and the
+// seat emptied afterwards. Whoever needs the seats ends the read first (keepSeats). Where
+// no account is signed in, the server of a sign-in is asked before it stops (login.go).
 
 // modelsName is the state document (models.json).
 const modelsName = "models"
@@ -58,6 +66,145 @@ func (c *conn) readModels(ctx context.Context) ([]model, error) {
 			return out, nil
 		}
 		params["cursor"] = *page.Next
+	}
+}
+
+// reader holds the seat such a read borrows. It has the shape of a session's key, which is
+// random, so that an older build takes a seat it finds held by it for a create that never
+// finished, and frees it.
+const reader = "00000000000000000000000000000998"
+
+// borrowed is a read of the list that is under way on a seat.
+type borrowed struct {
+	stop context.CancelFunc
+	back chan struct{} // closed once the seat is the register's again
+}
+
+var errNoModels = errors.New("the server listed no model")
+
+// fromThisRun reports whether this run of the service has had a list from a server. One
+// that only an earlier run kept is read again. The caller has d.mu.
+func (d *Driver) fromThisRun() bool { return d.models.Source != "" && !d.models.Stored }
+
+// readListSoon starts the read in the background, where this run has no list, no read of
+// it has failed and nobody keeps the seats. It waits for nothing.
+func (d *Driver) readListSoon() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	// `muster compat` counts the servers its own checks start.
+	if d.closed || d.candidate != nil || d.keeping > 0 || d.reading != nil || d.listFailed || d.fromThisRun() {
+		return
+	}
+	ctx, stop := context.WithCancel(d.ctx)
+	r := &borrowed{stop: stop, back: make(chan struct{})}
+	d.reading = r
+	d.wg.Add(1)
+	go func() {
+		defer d.wg.Done()
+		defer stop()
+		err := d.readOnSeat(ctx)
+		// A read that was ended, by the end of the service or for its seat, did not fail.
+		if err != nil && !errors.Is(err, errNoSpareSeat) && ctx.Err() == nil {
+			d.listNotRead(err)
+		}
+		d.mu.Lock()
+		d.reading = nil
+		d.mu.Unlock()
+		close(r.back)
+	}()
+}
+
+// keepSeats ends a read that has a seat and lets none take one until done is called, so
+// that nobody finds a seat gone, or an account held, for the read's sake.
+func (d *Driver) keepSeats() (done func()) {
+	d.mu.Lock()
+	d.keeping++
+	r := d.reading
+	d.readEnded = d.readEnded || r != nil
+	d.mu.Unlock()
+	if r != nil {
+		r.stop()
+		<-r.back
+	}
+	return func() {
+		d.mu.Lock()
+		d.keeping--
+		again := d.keeping == 0 && d.readEnded
+		if again {
+			d.readEnded = false
+		}
+		d.mu.Unlock()
+		if again {
+			d.readListSoon() // the one that was ended is still owed
+		}
+	}
+}
+
+// readOnSeat asks a server of its own, on a free seat of the default account or else of
+// another. errNoSpareSeat: there is none to ask on.
+func (d *Driver) readOnSeat(ctx context.Context) (err error) {
+	doc := d.seats.view()
+	accounts := []string{doc.defaultAccount()}
+	for _, a := range doc.Accounts {
+		accounts = append(accounts, a.ID)
+	}
+	i := slices.IndexFunc(accounts, func(id string) bool { return id != "" && d.seats.spare(id) != "" })
+	if i < 0 {
+		return errNoSpareSeat
+	}
+	seat, err := d.seats.take(reader, accounts[i])
+	if err != nil {
+		return err
+	}
+	// The seat stays marked as one nothing was started on: the server has no thread, so
+	// it runs no tool, and it ends with its pipes.
+	defer func() {
+		if back := d.seats.giveBack(seat.ID, reader); err == nil {
+			err = back
+		}
+	}()
+	ctx, cancel := context.WithTimeout(ctx, d.limits.start)
+	defer cancel()
+	dir := d.seats.seatDir(seat.ID)
+	if err := emptySeat(ctx, dir, d.seats.remove); err != nil {
+		return err
+	}
+	if err := writeSettings(dir, "", d.candidate); err != nil {
+		return err
+	}
+	srv, err := startServer(ctx, d.pkg, dir, d.limits.stop, d.candidate)
+	if err != nil {
+		return err
+	}
+	defer srv.stop(d.limits.stop)
+	return d.readList(ctx, srv.conn)
+}
+
+// readList asks a server that has no session for its models and keeps them. A list with
+// nothing in it replaces none.
+func (d *Driver) readList(ctx context.Context, c *conn) error {
+	ctx, cancel := context.WithTimeout(ctx, d.limits.models)
+	defer cancel()
+	all, err := c.readModels(ctx)
+	if err == nil && len(all) == 0 {
+		err = errNoModels
+	}
+	if err != nil {
+		return err
+	}
+	d.keepModels(all)
+	return nil
+}
+
+// listNotRead leaves the list as it is, until a sign-in or a create reads it. It is said once.
+func (d *Driver) listNotRead(err error) {
+	d.mu.Lock()
+	first := !d.listFailed
+	d.listFailed = true
+	d.mu.Unlock()
+	if first {
+		d.logf("codex: the list of models could not be read, and stays as it is until a sign-in or a create reads it: %s",
+			logtext.Text(bareCause(err), logMax))
 	}
 }
 
@@ -142,7 +289,7 @@ func (d *Driver) loadModels() {
 	}
 }
 
-// Models implements driver.ModelsReporter, from what a session's server last said.
+// Models implements driver.ModelsReporter, from what a server last said.
 func (d *Driver) Models() fleet.RuntimeModels {
 	d.mu.Lock()
 	defer d.mu.Unlock()

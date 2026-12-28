@@ -34,7 +34,11 @@ func (d *Driver) Accounts(context.Context) ([]fleet.RuntimeAccount, error) {
 					unread++
 				}
 			case seatHeld:
-				held++
+				if s.Holder == reader { // borrowed to read the models, for a moment
+					free++
+				} else {
+					held++
+				}
 			case seatSignInRequired:
 				signInNeeded++
 			}

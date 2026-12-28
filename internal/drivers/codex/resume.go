@@ -528,6 +528,7 @@ func (d *Driver) another(s *session, old seatRecord, lost bool) (to string, none
 // returns it (moveseat.go). A session on a seat that is clear and has lost its sign-in,
 // and that gets no other one, stays there: its server is asked again.
 func (d *Driver) moveSeat(ctx context.Context, s *session, old seatRecord, lost, clear bool) (seat seatRecord, moved bool, err error) {
+	defer d.keepSeats()()
 	to, none, err := d.another(s, old, lost)
 	if err != nil {
 		return old, false, err
