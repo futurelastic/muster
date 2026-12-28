@@ -1345,7 +1345,9 @@ func closeStreamBesideAStoppedServer(t *testing.T, r *serverRig, sessions, stopA
 			got := strings.Fields(o)
 			return !slices.ContainsFunc(started, func(p int) bool { return !slices.Contains(got, strconv.Itoa(p)) })
 		}
-		if !cmdWaitFor(10*time.Second, attached) {
+		// The server lists a client before the driver has read its reply, and
+		// while one is unread no other is closed: wait for both ends.
+		if !cmdWaitFor(10*time.Second, func() bool { return attached() && len(d.ctlDialing) == 0 }) {
 			t.Fatal("the control clients did not attach")
 		}
 		stop()

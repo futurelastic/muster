@@ -19,16 +19,18 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { leg: plain, n: 1, sessions: "5", serverlog: "0" }
-          - { leg: plain, n: 2, sessions: "5", serverlog: "0" }
-          - { leg: plain, n: 3, sessions: "5", serverlog: "0" }
-          - { leg: plain, n: 4, sessions: "5", serverlog: "0" }
-          - { leg: plain, n: 5, sessions: "5", serverlog: "0" }
-          - { leg: plain, n: 6, sessions: "5", serverlog: "0" }
-          - { leg: wide, n: 1, sessions: "16", serverlog: "0" }
-          - { leg: wide, n: 2, sessions: "16", serverlog: "0" }
-          - { leg: logged, n: 1, sessions: "5", serverlog: "1" }
-          - { leg: logged, n: 2, sessions: "16", serverlog: "1" }
+          - { leg: part, n: 1, sessions: "5", serverlog: "0", run: "TestStoppedServerSurvivesAStreamClose/stopped_part", per: 10 }
+          - { leg: part, n: 2, sessions: "5", serverlog: "0", run: "TestStoppedServerSurvivesAStreamClose/stopped_part", per: 10 }
+          - { leg: part, n: 3, sessions: "5", serverlog: "0", run: "TestStoppedServerSurvivesAStreamClose/stopped_part", per: 10 }
+          - { leg: part, n: 4, sessions: "5", serverlog: "0", run: "TestStoppedServerSurvivesAStreamClose/stopped_part", per: 10 }
+          - { leg: part, n: 5, sessions: "5", serverlog: "0", run: "TestStoppedServerSurvivesAStreamClose/stopped_part", per: 10 }
+          - { leg: part, n: 6, sessions: "5", serverlog: "0", run: "TestStoppedServerSurvivesAStreamClose/stopped_part", per: 10 }
+          - { leg: part, n: 7, sessions: "5", serverlog: "0", run: "TestStoppedServerSurvivesAStreamClose/stopped_part", per: 10 }
+          - { leg: part, n: 8, sessions: "5", serverlog: "0", run: "TestStoppedServerSurvivesAStreamClose/stopped_part", per: 10 }
+          - { leg: part, n: 9, sessions: "5", serverlog: "0", run: "TestStoppedServerSurvivesAStreamClose/stopped_part", per: 10 }
+          - { leg: part, n: 10, sessions: "5", serverlog: "0", run: "TestStoppedServerSurvivesAStreamClose/stopped_part", per: 10 }
+          - { leg: all, n: 1, sessions: "5", serverlog: "0", run: "TestStoppedServerSurvivesAStreamClose", per: 30 }
+          - { leg: all, n: 2, sessions: "16", serverlog: "0", run: "TestStoppedServerSurvivesAStreamClose", per: 30 }
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -61,7 +63,7 @@ jobs:
           ls -l "$RUNNER_TEMP/cores"
           ls "$RUNNER_TEMP/cores"/core."$pid".*
           find "$RUNNER_TEMP/cores" -name 'core.*' -delete
-      - name: Run every order until the time is used
+      - name: Run the orders until the time is used
         env:
           FLEET_TMUX_INTEGRATION: "1"
           CAPTURE_SESSIONS: ${{ matrix.sessions }}
@@ -76,12 +78,12 @@ jobs:
           while [ "$SECONDS" -lt "$end" ]; do
             rounds=$((rounds + 1))
             log="$RUNNER_TEMP/out/round-$rounds.log"
-            "$RUNNER_TEMP/capture.test" -test.run 'TestStoppedServerSurvivesAStreamClose' \
+            "$RUNNER_TEMP/capture.test" -test.run '${{ matrix.run }}' \
               -test.v -test.parallel 10 -test.timeout 8m > "$log" 2>&1 || true
             p="$(grep -c -- '--- PASS: TestStoppedServerSurvivesAStreamClose/' "$log" || true)"
             f="$(grep -c -- '--- FAIL: TestStoppedServerSurvivesAStreamClose/' "$log" || true)"
             pass=$((pass + p)) fail=$((fail + f))
-            if [ "$f" -eq 0 ] && [ "$p" -eq 30 ]; then rm -f -- "${log:?}"; continue; fi
+            if [ "$f" -eq 0 ] && [ "$p" -eq ${{ matrix.per }} ]; then rm -f -- "${log:?}"; continue; fi
             echo "::group::round $rounds: $p passed, $f failed"
             grep -E -- '--- FAIL|server_integration_test.go|^panic' "$log" | head -80
             echo "::endgroup::"
