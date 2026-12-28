@@ -751,7 +751,9 @@ type Driver struct {
 	// accounts are the per-account configuration folders (muster #790). Nil
 	// means none, and every method is then a no-op. See accounts.go.
 	accountsCfg *AccountFolderOptions
-	accounts    *accountfolder.Folders
+	// accountUse keeps a create and a remove of an account apart (muster #796).
+	accountUse accountUse
+	accounts   *accountfolder.Folders
 	// signInInFile says the runtime keeps a configuration folder's sign-in in a
 	// file there, so the file's absence means signed out (muster #792).
 	signInInFile bool
@@ -6538,11 +6540,14 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 		return fleet.Session{}, fmt.Errorf("create: %w", err)
 	}
 	// muster #795: which account the session is bound to, decided before any
-	// side effect so a create that cannot have it starts nothing.
-	bound, err := d.bindAccount(spec)
+	// side effect so a create that cannot have it starts nothing. The account is
+	// reserved until this call returns, so a remove cannot take it from under
+	// the start (muster #796).
+	bound, releaseAccount, err := d.bindAndReserve(spec)
 	if err != nil {
 		return fleet.Session{}, err
 	}
+	defer releaseAccount()
 	mergedEnv, err := d.provisionSessionEnv(spec, name, bound.id != "")
 	if err != nil {
 		return fleet.Session{}, err
@@ -6585,6 +6590,13 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 		env := maps.Clone(spec.Env)
 		env[configDirVar] = account
 		spec.Env = env
+	}
+	if bound.id == "" {
+		release, err := d.reserveUnbound(account, spec.Env)
+		if err != nil {
+			return fleet.Session{}, err
+		}
+		defer release()
 	}
 	// muster #329: every mode the runtime's CLI understands is accepted; the
 	// set is the one Capabilities advertises, so a caller that read it never

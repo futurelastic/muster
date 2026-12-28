@@ -51,11 +51,18 @@ func (d *Driver) bindAccount(spec fleet.SessionSpec) (accountBinding, error) {
 		if token || configDir != "" {
 			return none, nil
 		}
-		chosen, err := d.chosenDefault()
-		if err != nil || chosen == "" {
+		st, err := d.accountsRecord()
+		if err != nil {
 			return none, err
 		}
-		want = chosen
+		if st.NoDefault {
+			return none, &fleet.Error{Kind: fleet.ErrorConflict, Reason: fleet.ReasonDefaultAccountGone, Machine: d.machine,
+				Message: "create: this machine has no default account; name an account, or choose a default"}
+		}
+		if st.Default == "" {
+			return none, nil
+		}
+		want = st.Default
 	}
 	held, err := d.heldAccounts()
 	if err != nil {

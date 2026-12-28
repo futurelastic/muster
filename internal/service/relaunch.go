@@ -188,6 +188,30 @@ func (r *relaunchRow) inFlight() bool {
 
 func (r *relaunchRun) active() bool { return r.Status == fleet.RelaunchRunning }
 
+// between lists the sessions of rt that a run has closed and has yet to start
+// again on account id (muster #796). A row bound to no account is taken to run
+// on the machine's own sign-in. The caller holds stepMu.
+func (rr *relaunchRunner) between(machine fleet.MachineId, rt fleet.RuntimeId, id string) []fleet.SessionRef {
+	rr.mu.Lock()
+	defer rr.mu.Unlock()
+	var out []fleet.SessionRef
+	for _, run := range rr.runs {
+		if !run.active() || run.Runtime != rt {
+			continue
+		}
+		for _, row := range run.Rows {
+			on := row.Account
+			if on == "" {
+				on = "_primary"
+			}
+			if row.Closed && on == id && (row.State == fleet.RelaunchRowClosing || row.State == fleet.RelaunchRowCreating) {
+				out = append(out, fleet.SessionRef{Machine: machine, ID: row.ID, Name: row.Name})
+			}
+		}
+	}
+	return out
+}
+
 // relaunchRowRef names one row of one run.
 type relaunchRowRef struct {
 	run string
