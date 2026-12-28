@@ -19,7 +19,7 @@ as deliberate.
 `muster service status` says which part is wrong: the unit, loaded, running,
 listening or healthy. After a restart the service first takes back the sessions
 it had, which can take minutes; it then reports that it is still starting. If it
-is not running, read the service's log (macOS: `~/.local/state/muster/muster.log`;
+is not running, read the service's log (macOS: `~/Library/Logs/muster.log`;
 Linux: `journalctl --user -u muster`), fix what it says, then:
 
 ```sh

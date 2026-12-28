@@ -31,6 +31,8 @@ table in `~/.config/muster/config.json`, writes the unit, runs `muster doctor`
 under the unit's own environment and prints it, then copies the running binary
 to `~/.local/bin/muster` (so an npm upgrade never changes what the unit
 executes), loads the unit and checks `/v1/health`.
+On macOS the service logs to `~/Library/Logs/muster.log`; on Linux to the journal
+(`journalctl --user -u muster`).
 The unit is a launchd job in the user's **Background** domain on macOS and a
 `systemd --user` service on Linux; it sets `FLEET_MACHINE` (the short
 hostname), `FLEET_ADDR` (`127.0.0.1:9470`), `FLEET_STATE_DIR`, `FLEET_CONFIG`
@@ -255,7 +257,7 @@ and restarts the service when it exits.
 ```sh
 muster service status        # unit present, loaded, running, healthy, which binary, and the health build matches it; exit 1 unless all hold
 muster service restore       # load it into the Background domain (macOS: moving a gui/<uid> copy out), start it, check health
-muster service uninstall     # unload and remove the unit; configuration, tokens, state and binary stay
+muster service uninstall     # unload and remove the unit; configuration, tokens, state, binary and the macOS log stay
 muster service uninstall --purge   # ...and delete them (the tokens go too)
 ```
 
@@ -460,10 +462,13 @@ this page that the installed binary carries (muster #745).
    log line names each path with its old and new mode. Group and other bits stay
    as they are. Nothing is changed through a link, on a directory another user
    owns, or on any other file in the directory. `muster doctor` says when a start
-   would repair it. An installed macOS unit writes its log into this directory,
-   and the service manager opens that file before the service runs; whether it
-   still starts the service then has not been measured, so if nothing starts, run
-   `chmod u+rwx` on the directory yourself.
+   would repair it. That holds for an installed service too: its macOS log is
+   outside this directory, in `~/Library/Logs/muster.log` (muster #964). launchd
+   opens a job's log before the job runs and starts no job whose log it cannot
+   open (`last exit code = 78: EX_CONFIG`, measured on macOS 26), so a unit
+   written by an earlier release, which logs into this directory, stays down
+   until `muster service install` rewrites it or you run `chmod u+rwx` on the
+   directory.
 
    **One service owns a state directory at a time.** The service takes it before
    it reads or changes anything in it, by holding a lock on `muster.lock` there
@@ -718,11 +723,16 @@ this page that the installed binary carries (muster #745).
        still carry it out once it runs again. That holds however long such a server is stopped: one
        that stays stopped is never read as empty, and its sessions stay unknown,
        not given up, until it answers again (muster #868). A default server is
-       given up only once it is really gone — a missing socket file, or an empty
-       listing — or, on macOS, a refusal that the kernel's socket table agrees
-       the path has gone. At most eight reads of the default server wait at once,
-       and a service that stops kills the clients still waiting, so a stopped
-       server accumulates no orphaned client. The service's own server is read
+       given up only once it is really gone: a missing socket file, an empty
+       listing, or a refused connection. Linux and every other system except
+       macOS believe a refusal outright, because there a stopped server with a
+       full queue makes a client wait and only a server that is gone refuses.
+       macOS refuses on a full queue too, so there a refusal counts only when
+       the kernel's socket table agrees the path has gone. At most eight reads
+       of the default server wait at once, and a service that stops normally
+       kills the clients still waiting, so it leaves no orphaned client. After a
+       crash or a `SIGKILL` of the service, up to eight clients can stay until
+       the server answers. The service's own server is read
        under the same rules (muster #960): a call returns by its deadline, a
        stopped server leaves this machine's source `unreachable` and never
        empty, and a send, close or rename asked of it is refused as not read,
@@ -1317,6 +1327,17 @@ engine and its adoption are untouched. The one place the set lives is the driver
 `supportedRuntime`; a binary that reports no version this service can read is not
 refused on that account, so a stand-in that does not answer `--version` cleanly is
 never mistaken for an unsupported build.
+
+**Admitting another version** means running the gated suite with it on Linux and
+on macOS. On Linux, set the variables under *Reproducing* in
+[ADR 575](adr/575-opencode-2x-wire.md) and run `go test ./internal/drivers/opencode`.
+The macOS half is the workflow `.github/workflows/opencode-macos.yml`, started by
+hand: record the digest of the new macOS archive in
+`scripts/opencode-releases.sha256`, name the version in the workflow, then run
+`gh workflow run opencode-macos.yml --ref <branch>`. It refuses an archive whose
+digest differs before anything is unpacked, never sets a variable that spends
+money, and puts the pass, fail and skip counts, with the reason of each skip, in
+the job summary. A run that never got a Mac says `Not run`, which is not a result.
 
 **Moving a session from the 1.x line to 2.x is one way** (muster #704): a session
 recorded on the 1.x line is relaunched on 2.x the first time the machine's runtime
