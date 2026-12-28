@@ -82,6 +82,12 @@ is not `/` or the whole home directory, in the config file's `trustRoots`.
 A `sessionEnv` entry reads a file that is missing, unreadable or readable by
 others. Fix the path or its access.
 
+### config.markers
+
+A rule's `appliesTo` names a marker, which is deprecated. Scope it by `agents`
+or `runtimes` instead. Where the row is `unknown`, correct the `opencode.mcp`
+setting and run the doctor again.
+
 ### machine.id
 
 `FLEET_MACHINE` is unset while peers are configured. Set it to the name the peers

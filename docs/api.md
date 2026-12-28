@@ -615,9 +615,10 @@ operator's declaration, so restart-only. See `docs/install.md`, *What a create m
 `createPolicy` that sets a `sandbox` and whose scope names this runtime or none, **in the order they
 are tried** (the first that matches a create decides). `mode` is `default` (given to a create that names
 no `sandbox`, which may keep its own) or `required` (every create runs under this profile or a narrower one);
-treat a mode you do not know as `required`. `appliesTo` is `{agents?, markers?}` and is absent for a rule
+treat a mode you do not know as `required`. `appliesTo` is `{agents?, markers?}` (`markers` is deprecated,
+[ADR 934](adr/934-the-icon-is-part-of-the-name.md)) and is absent for a rule
 that applies to every create on the runtime; whether one applies to a given create is that create's agent
-(by `agent`, or an `agentSpec`'s name) and marker. `readPaths` and `writePaths` are the grants in
+(by `agent`, or an `agentSpec`'s name) and `marker`. `readPaths` and `writePaths` are the grants in
 addition to the working directory and the session's own directory, `network` is `open` or `closed`, and
 `enforceable` says whether **this runtime can enforce the profile now**: a `required` rule that is not is
 a create refused `501` `unsupported` (`reason: "sandbox-required"`), and a `default` that is not is not
@@ -1853,6 +1854,9 @@ carries `Cache-Control: no-store`.
 }
 ```
 
+**`marker` is deprecated** (muster #934, [ADR 934](adr/934-the-icon-is-part-of-the-name.md)): put the
+session's icon at the end of `name`. It still works, and leaves in a later version.
+
 `account` is the id of one of the runtime's accounts (muster #795). Omitted, the session starts
 on the default account once one has been chosen. The session keeps it through a resume and a
 relaunch, and it is on the session and its closed record. Refusals: `account-unknown` (400),
@@ -2397,7 +2401,9 @@ session configuration, so there the helper model is the runtime's own.
 configuration file's `sessionEnv`, not a field of the create. An entry's `appliesTo.runtimes` lists
 runtime ids (the `runtime` values of `GET /v1/runtimes`); the entry is provisioned only for sessions
 created on one of them. It combines with the other selectors as `runtimes` AND (`agents` OR
-`markers`), and an empty selector means "any". `appliesTo.exceptUnder` (#885) lists absolute folders:
+`markers`), and an empty selector means "any". **`markers` is deprecated** (muster #934): name
+`agents` or `runtimes` instead. It matches only the `marker` a create sends, never an icon in
+`name`. `appliesTo.exceptUnder` (#885) lists absolute folders:
 a session whose `cwd` is one of them or below it is outside the entry's reach whatever the other
 selectors say, on create, resume and relaunch. **An entry with no `appliesTo.runtimes` reaches
 every runtime the machine registers, including one registered later** — scope a credential that
@@ -3576,6 +3582,10 @@ whose own record holds it, even when that runtime cannot be read.
   }
 }
 ```
+
+**`marker` is deprecated** (muster #934, [ADR 934](adr/934-the-icon-is-part-of-the-name.md)): the icon is at
+the end of `name`, so read it there. The field still reports what a create's `marker` applied, and
+leaves in a later version.
 
 **`openTasks`** (#963) — the background work the session started and has not
 heard back from. **A session can be `idle` and still be waiting**: the runtime
