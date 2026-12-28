@@ -4439,9 +4439,9 @@ no other turn before the message expires, never reads it.
   messages or 512 KiB from one sender across sessions. A send past a bound is
   `refused`, the bound named, and nothing is kept.
 - **It is kept for one run of the session.** A later session under the same name
-  is not given it. A paced relaunch (§3.5) carries it to the run it starts,
-  with a new reply number where it has one; if the session does not come back it
-  ends `ended`.
+  is not given it. A paced relaunch (§3.5) carries it to the run it starts. Its
+  reply number stays where the relaunch moved the session's records, and is a new
+  one where it did not; if the session does not come back it ends `ended`.
 - **It does not keep a session open**: auto-close does not wait for it, and it
   ends `ended`.
 - **The rules of a hold apply**: persisted across a restart, listed and
@@ -5373,7 +5373,12 @@ message goes anywhere, under a random id. The machine that owns the receiving
 session gives it a number: one counter for the whole machine, kept across
 restarts and never given twice, and the same for the same request however often
 it is sent. A conversation that is resumed still shows its old numbers under a
-new credential; answering one is `no-such-request`. The message's first line reads `[from #<number>: <sender>]`. Only that
+new credential; answering one is `no-such-request`. **One exception:** when the
+service's own paced relaunch (§3.5) closes a session and has shown that the new
+one holds the same conversation, it moves the old session's records, sent and
+received, to the new credential, and the numbers answer as before (muster #766).
+No caller can ask for that move, and a close and resume by hand does not make it.
+The message's first line reads `[from #<number>: <sender>]`. Only that
 first line is the service's: a similar line further down is text the sender
 wrote. The receipt's `reply` field carries `request` and `number`, or a `reason`
 why there is none (the receiving session has no credential of its own; no reply
@@ -5415,6 +5420,7 @@ POST /v1/machines/{machine}/requests/{request}/input
 → 200 a DeliveryReceipt, as for …/input, with no "reply"
 → 404 not_found  reason "no-such-request"   nothing recorded under that id for this caller
 → 404 not_found  reason "sender-closed"     the session that sent it has closed
+→ 409 conflict, retryable, reason "relaunching"   a paced relaunch is replacing it (§3.5)
 → 504 unreachable, retryable                whether it is still open could not be checked
 ```
 
@@ -5696,10 +5702,31 @@ naming the new one. If the conversation is already running as another session wh
 the create is due, none is made: the row ends `failed` `conversation-live`, with
 that id in `newSession`.
 
-The new session has a **new credential**. A numbered message (§3.4) the old one
-sent cannot be replied to afterwards (`sender-closed`), and one it received
-cannot be answered by the new one (`no-such-request`). While a row holds a
-session, a reply to it is refused `relaunching` like any other send.
+The new session has a **new credential**, and the run moves the old one's request
+records (§3.4) to it: a reply to a numbered message the old session sent reaches
+the new one, the new one answers by number what the old one received, and it
+reads with `read_answer` what was asked by number. The numbers do not change.
+Only the records on this machine name a credential, so nothing changes on a peer.
+
+- **Proof first (muster #766).** The records move only once a listing shows the
+  new session, started after the close, holding the conversation the old one held
+  as it was closed. A session that reads ready before the listing names its
+  conversation is waited for, up to 60 s from its launch, and its row stays
+  `settling`. After that the row ends `resumed` with **nothing moved**, and its
+  `error` says so. A row with no records to move does not wait.
+- **Every other end of a row moves nothing:** `failed` and `skipped`, and `held`
+  unless the conversation is already shown when the prompt is seen (a held row is
+  not waited for: a person has to answer it).
+- **One write, both sides.** A restart between the proof and the move ends with
+  the records moved once, or not at all; a write that fails moves nothing and is
+  tried again while the row is waited for.
+- **Until the move**, what would otherwise end `sender-closed` or
+  `no-such-request` is refused `409` `relaunching`, to be tried again: a reply to
+  the session, from this machine or a peer, and the new session's own `reply` and
+  `read_answer`. A stop notice for it is tried again too.
+
+While a row holds a session, a reply to it is refused `relaunching` like any
+other send.
 
 **The new session is watched** until it reads `idle`, `working` or
 `quota_blocked` with no prompt (`resumed`); a resume the runtime did not honour
