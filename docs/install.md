@@ -1165,8 +1165,9 @@ A session starts only when two things are true, and `muster doctor` has a row fo
 - **`runtime.codex.sandbox`: this machine can enforce the sandbox** (Linux 6.12 or newer, or macOS; the
   row `sandbox.host` has the details). On macOS the row also says whether the end of a session can be
   shown and whether `/etc/ssl/cert.pem` can be read; without either no session starts. Measured on macOS
-  26.7 (arm64) and 15.8 (x86_64). Every change is checked on arm64; x86_64 was checked when
-  this was built and is not on every change (`scripts/ci-macos-codex.sh` does it by hand). A create must ask for it, itself or through `createPolicy`; an empty
+  26.7 (arm64) and 15.8 (x86_64). Every change to what the runtime is built from is checked on
+  arm64; x86_64 was checked when this was built and is not on every change
+  (`scripts/ci-macos-codex.sh` does it by hand). A create must ask for it, itself or through `createPolicy`; an empty
   `"sandbox": {}` is enough, and `network: "closed"` is refused.
 
 **What the guard has to answer.** Codex runs it with no argument, with one event as JSON on standard

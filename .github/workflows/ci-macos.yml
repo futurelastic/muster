@@ -70,7 +70,10 @@ jobs:
     # A job that gets a runner finishes well inside this; the queue is not counted.
     timeout-minutes: 30
     steps:
+      # The history, for the step that asks what this change touches (#984).
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
@@ -263,13 +266,29 @@ jobs:
               echo "hidden environment: not measured on this runner"
             } >> "$GITHUB_STEP_SUMMARY"
           fi
+      # muster #984: the three Codex steps below are about half of this job, so a
+      # session branch or a fork's pull request runs them only when it changes what
+      # they are built or run from. The script has the rule and its tests
+      # (ci_macos_codex_test.go). An answer that is not `skip`, an empty one too, runs
+      # them. A run that skipped them is no macOS result for a release
+      # (scripts/release-macos-guard.sh, which knows these steps by the start of
+      # their names).
+      - name: does this change need the Codex steps
+        id: codex
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: echo "answer=$(./scripts/ci-macos-codex-needed.sh)" >>"$GITHUB_OUTPUT"
       # muster #906: a Codex session's end is shown on macOS by a label its processes
       # carry, asked of the kernel through calls nothing documents, so real processes on
       # a real macOS are the only proof. The script fails on a skipped or missing test.
       # This runner is arm64; the same three commands are run by hand on an Intel Mac.
       - name: the codex runtime, the label of a session
+        if: steps.codex.outputs.answer != 'skip'
         run: ./scripts/ci-macos-codex.sh label
       - name: the codex runtime, sign-in, sessions and turns
+        if: steps.codex.outputs.answer != 'skip'
         run: ./scripts/ci-macos-codex.sh driver
       - name: the codex runtime, the pinned server (0.180.0)
+        if: steps.codex.outputs.answer != 'skip'
         run: ./scripts/ci-macos-codex.sh pinned

@@ -650,6 +650,18 @@ func (r *rig) script(sc script) {
 	must(r.t, os.WriteFile(filepath.Join(r.agent, "script.json"), raw, 0o600))
 }
 
+// The stand-in is another process, so a file it appends to can be read between
+// its creation and its first line, or part-way through a line.
+func TestLines_ReadWhileBeingWritten(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "messages")
+	for written, want := range map[string]int{"": 0, `"one`: 0, "\"one\"\n": 1, "\"one\"\n\"tw": 1} {
+		must(t, os.WriteFile(path, []byte(written), 0o600))
+		if got := lines[string](t, path); len(got) != want {
+			t.Errorf("%q reads as %d lines, want %d", written, len(got), want)
+		}
+	}
+}
+
 func lines[T any](t *testing.T, path string) []T {
 	t.Helper()
 	raw, err := os.ReadFile(path)
@@ -658,7 +670,9 @@ func lines[T any](t *testing.T, path string) []T {
 	}
 	must(t, err)
 	var out []T
-	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+	// What follows the last newline is a line still being written.
+	whole := strings.Split(string(raw), "\n")
+	for _, line := range whole[:len(whole)-1] {
 		var v T
 		must(t, json.Unmarshal([]byte(line), &v))
 		out = append(out, v)

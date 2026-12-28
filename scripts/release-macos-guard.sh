@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Whether release-auto.yml may cut or finalize a release from a commit: a
-# `CI macOS` run at that commit whose job really ran and succeeded (#865).
+# `CI macOS` run at that commit whose job really ran, in full, and succeeded
+# (#865, #984).
 #
 # The `CI` verdict job (scripts/ci-macos-verdict.sh) no longer goes red on trunk
 # for a hosted Mac that never came — a red `main` would stop every landing, and
@@ -11,15 +12,16 @@
 #   release-macos-guard.sh <sha>
 #       Prints EXACTLY ONE WORD to stdout — everything else goes to stderr, so
 #       the caller can read the word straight into a step output:
-#         pass     a job at <sha> ran and succeeded — the release may proceed
+#         pass     a job at <sha> ran every step and succeeded — the release may
+#                  proceed
 #         missing  no result YET: a job that has not finished (in_progress or
 #                  still queued), a job that never got a runner, or no run at
 #                  all. The release is NOT cut this time. Nothing is started
 #                  again while a job is still running — its own completion wakes
 #                  release-auto.yml (`workflow_run` on `CI macOS`, #865). A run
 #                  that is already finished and never got a runner, or no run at
-#                  all, IS started again (the daily run or a run by hand picks
-#                  it up).
+#                  all, or only runs that left steps out (#984), IS started
+#                  again (the daily run or a run by hand picks it up).
 #       Exits 1 (loud) when a job at <sha> ran and failed: that is a real defect,
 #       not a queue, and a release must not go out either — the caller fails.
 #
@@ -40,14 +42,19 @@ WORKFLOW="${WORKFLOW:-ci-macos.yml}"
 TRUNK="${TRUNK:-main}"
 
 # The definition of "really ran and succeeded" — the verdict script's classify()
-# with one addition: a job that has not finished is `running` (a missing result),
-# not `bad` (#865).
+# with two additions: a job that has not finished is `running` (a missing result),
+# not `bad` (#865); and a job that was skipped, or left a Codex step out, is
+# `partial` — a session branch's run that did not need them (#984,
+# scripts/ci-macos-codex-needed.sh), which must not count here.
 classify() {
 	jq -r '
 	  def unacquired: (.steps | length) == 0 and ((.runner_name // "") == "");
+	  def left_out: any(.steps[]?; (.name | startswith("the codex runtime")) and .conclusion == "skipped");
 	  def kind:
 	    if .status == "completed" then
-	      if .conclusion == "success" or .conclusion == "skipped" or .conclusion == "neutral" then "ok"
+	      if .conclusion == "skipped" then "partial"
+	      elif .conclusion == "success" or .conclusion == "neutral" then
+	        if left_out then "partial" else "ok" end
 	      elif .conclusion == "cancelled" and unacquired then "unacquired"
 	      else "bad" end
 	    else "running" end;
@@ -56,7 +63,8 @@ classify() {
 	  elif ([.jobs[] | select(kind == "bad")] | length) > 0 then "fail\tdid not succeed: \(names("bad"))"
 	  elif ([.jobs[] | select(kind == "running")] | length) > 0 then "running\thas not finished: \(names("running"))"
 	  elif ([.jobs[] | select(kind == "unacquired")] | length) > 0 then "unacquired\tnever got a macOS runner: \(names("unacquired"))"
-	  else "pass\tevery macOS job succeeded or was skipped" end'
+	  elif ([.jobs[] | select(kind == "partial")] | length) > 0 then "partial\tleft steps out: \(names("partial"))"
+	  else "pass\tevery macOS job ran in full and succeeded" end'
 }
 
 if ! runs="$(gh api "repos/$REPO/actions/workflows/$WORKFLOW/runs?head_sha=$sha&per_page=50" 2>/dev/null)"; then
@@ -89,6 +97,8 @@ for id in $ids; do
 		# Only a run that is already finished and never got a runner is started
 		# again — and only when nothing newer is still running (#865).
 		[ "$result" = fail ] || [ "$result" = running ] || { result=unacquired; result_run="$id"; result_why="$w"; }
+	elif [ "$k" = partial ]; then
+		[ -n "$result" ] || { result=partial; result_run="$id"; result_why="$w"; }
 	fi
 done
 
@@ -102,6 +112,10 @@ if [ "$result" = running ]; then
 elif [ "$result" = unacquired ]; then
 	gh run rerun "$result_run" >/dev/null 2>&1 || true
 	echo "::warning title=macOS plist not run::the $WORKFLOW job at $sha never got a runner ($result_why); started run $result_run again. Not cutting a release without a macOS result (#865); the daily run or a run by hand picks it up." >&2
+elif [ "$result" = partial ]; then
+	# Starting that run again would leave the same steps out; a dispatched run has all.
+	gh workflow run "$WORKFLOW" --ref "$TRUNK" >/dev/null 2>&1 || true
+	echo "::warning title=macOS checks left out::run $result_run at $sha $result_why; dispatched a full one at $TRUNK. Not cutting a release without a full macOS result (#984)." >&2
 else
 	gh workflow run "$WORKFLOW" --ref "$TRUNK" >/dev/null 2>&1 || true
 	echo "::warning title=macOS plist not run::no $WORKFLOW run at $sha; dispatched one at $TRUNK. Not cutting a release without a macOS result (#865); the daily run or a run by hand picks it up." >&2
