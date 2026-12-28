@@ -1162,6 +1162,19 @@ func (s *Service) drainStream(ctx context.Context, stream driver.EventStream, rt
 		// muster #694: what the closer follows, and the reason it closed a session.
 		s.closerObserve(ev)
 		ev = s.annotateClosed(ev)
+		// muster #993: what is known of this machine's own session, to the
+		// state it was last in and to how it ended.
+		if rt != "" && (ev.Machine == "" || ev.Machine == s.self) {
+			if p, ok := ev.Payload.(fleet.SessionStatePayload); ok {
+				switch ev.Kind {
+				case fleet.EventSessionState:
+					s.history.noteState(rt, p.Ref.ID, p.State.Status)
+				case fleet.EventSessionClosed:
+					s.history.stampEnd(rt, &p)
+					ev.Payload = p
+				}
+			}
+		}
 		// A LOCAL driver's session.created carries no labels — the driver
 		// never sees them (muster #153). Attach whatever this service
 		// already holds. A create's own labels may land a moment after this

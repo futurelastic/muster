@@ -441,3 +441,37 @@ func TestFilteredClosedReadFromAPeerThatPredatesLabelsIsDegraded(t *testing.T) {
 	}
 	t.Fatalf("the peer contributed no SourceStatus; sources=%+v", got.Sources())
 }
+
+// A relayed close carries the reason to the machine that owns the session, which
+// records it (muster #993), and a peer's three fields reach a fleet read.
+func TestRemoteClose_ForwardsTheReasonAndTheFactsComeBack(t *testing.T) {
+	const token = "federation-token"
+	started := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	d := &closableDriver{Driver: stub.Driver{DeadlineMs: 2000}, sessions: map[string]fleet.Session{
+		"work": {SessionRef: fleet.SessionRef{Machine: "peerbox", ID: "work"}, Cwd: "/w", StartedAt: &started,
+			State: fleet.ObservedState(fleet.StatusWorking, "fixture", nil)},
+	}}
+	rd := New("peerbox", peerService(t, "peerbox", "fake", d, token, true), WithDeadline(2*time.Second))
+	svcA := homeService(t, "homebox", "peerbox", rd)
+
+	req := fleetCaller(token)
+	// Listed first, so the owner holds a record with a state.
+	if _, err := rd.List(context.Background(), req, driver.ListFilter{}); err != nil {
+		t.Fatal(err)
+	}
+	req.CloseReason = "done & dusted?"
+	if _, err := rd.Close(context.Background(), req, fleet.SessionRef{Machine: "peerbox", ID: "work"}); err != nil {
+		t.Fatalf("closing on the peer: %v", err)
+	}
+	got, err := svcA.ListClosedSessions(context.Background(), fleetCaller(token), service.ScopeFleet, driver.ClosedQuery{}, 0)
+	if err != nil || len(got.Items()) != 1 {
+		t.Fatalf("closed = %+v, %v", got.Items(), err)
+	}
+	c := got.Items()[0]
+	if c.ClosedFor == nil || c.ClosedFor.Reason != "done & dusted?" || c.ClosedFor.Kind != fleet.OpenerUnknown {
+		t.Errorf("closedFor = %+v", c.ClosedFor)
+	}
+	if c.LastState == nil || c.LastState.Status != fleet.StatusWorking || c.FoundAtStart == nil || *c.FoundAtStart {
+		t.Errorf("lastState = %+v, foundAtStart = %v", c.LastState, c.FoundAtStart)
+	}
+}

@@ -100,9 +100,15 @@ type Request struct {
 	// about its caller, for a remote driver to forward beside Caller.Person
 	// (muster #612): the session the caller acts for, and the caller itself,
 	// with Sender.ID its name. The machine that owns the new session judges both
-	// again. Nil on every other operation.
+	// again. A relayed close carries them too, for who asked for it (muster
+	// #993). Nil on every other operation.
 	ActingSession *ParentSession
 	Sender        *Opener
+
+	// CloseReason is the reason a caller gave on a close, already validated,
+	// for a remote driver to carry to the machine that owns the session (muster
+	// #993). Empty on every other operation.
+	CloseReason string
 
 	// BodyDigest identifies the body of the create this call serves, as the
 	// caller sent it — before this machine's policies rewrote anything (muster

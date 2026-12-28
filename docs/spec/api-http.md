@@ -847,7 +847,8 @@ that as "unknown", not as "none".
 each to a document in its state directory; a restart reads the documents. A save that fails
 (a full disk, a permission change, a value that will not encode) does not fail the request
 that caused it, so what the document lacks is in force until the process ends and then lost.
-The key is a map from document name, `labels` or `session-history`, to:
+The key is a map from document name — `labels`, `session-history`, or `session-states` (the
+last state read of each live session, muster #993) — to:
 
 - `since` — when the first save of the current run of failures happened. It does not move
   while saves keep failing.
@@ -855,7 +856,7 @@ The key is a map from document name, `labels` or `session-history`, to:
 An entry goes away with the next save of that document that succeeds. The service retries
 nothing by itself for this: a document is saved again when what it holds changes (the
 history also at a listing, five minutes after the last try), so an entry can outlast the
-fault. **The key is absent while neither document is behind**, and on a service with no
+fault. **The key is absent while no document is behind**, and on a service with no
 state directory, which saves nothing. It carries no error text; the service log has that,
 one line when a document's saves start failing and one when they succeed again. A build that
 predates #776 has no key, and a reader treats that as "unknown", not as "up to date".
@@ -1915,6 +1916,43 @@ any (#485, below), and — only for `closedBy: "exit"` — `exit` (#235, below).
   runtime printed, and putting it on the API is a data-exposure surface this
   route deliberately does not open). `exit` is absent for every other
   `closedBy`.
+
+**What it was doing, and how it came to end (muster #993).** A record also
+carries, each **absent when not known** and from a service that predates it —
+absent never means idle, false or "a person":
+
+```
+LastState {
+  status : SessionStatus   // as last read; never `unknown` or `dead`
+  at     : Timestamp       // when it was read
+}
+
+ClosedFor {
+  kind     : "person" | "session" | "service" | "channel" | "unknown"
+  id?      : string        // the person, the session, or the principal
+  issuer?  : string        // a person only
+  machine? : MachineId     // where that session is, or where the call entered
+  reason?  : string        // the close's own label
+}
+```
+
+- `lastState` (`LastState`) is the last status the service read of the run: from
+  a listing, a state frame of a driver's stream, or its own closer's read.
+  `unknown` and `dead` replace nothing. A service **must** read each local
+  runtime often enough that the state it keeps across a restart is at most about
+  a minute old, whether or not anyone is listing or subscribed, and **must not**
+  write once per state change. A runtime that cannot be read keeps its states,
+  and `at` says how old they are.
+- `foundAtStart` (boolean) is `true` when the service learned the end of a
+  session it held from before it started and never saw alive since. A record
+  this build writes otherwise carries `false`. While a service is stopping it
+  **must not** end a session by its absence or take a new state: what is gone by
+  then is the next start's finding.
+- `closedFor` (`ClosedFor`) is on a `closedBy: "close"` record only. `kind`,
+  `id`, `issuer` and `machine` are decided by the close request with the rule
+  `openedBy` has for a create (session-abstraction.md §2.12a). The service's own
+  closer records `service` `muster` with `reason` `done` or `idle-lease`; a paced
+  relaunch records whoever started the run, with `reason` `relaunch`.
 
 `usage` (muster #485) is what the session had spent when it ended, as its runtime
 reported it — the figures `state.usage` carries while it lives, read once more at the
@@ -5462,8 +5500,17 @@ second bug, the other half of the same requirement.
 
 ```
 POST   /v1/machines/{machine}/sessions/{id}/interrupt?runtime=   → 202
-DELETE /v1/machines/{machine}/sessions/{id}?runtime=              → 202
+DELETE /v1/machines/{machine}/sessions/{id}?runtime=&reason=      → 202
 ```
+
+`reason` (muster #993) is an optional label for why the session is closed, kept
+on the closed record as `closedFor.reason` (§3.2) and on the audit line. It is
+one line of at most 200 bytes of UTF-8 without control characters or line
+separators; anything else, or the parameter given twice, is `400 invalid` and
+**nothing is closed**. Empty is none. A relayed close forwards it, with what the
+entering machine verified about its caller, and the machine that owns the
+session records both; the relaying machine records nothing. A peer that predates
+the parameter closes the session and keeps no reason.
 
 Both are `202 Accepted`: they express intent, and confirmation arrives as a
 state change on the event stream. A driver may not be able to promise
@@ -6098,7 +6145,7 @@ resumption needs no client code. The server honours that header when no
 |---|---|
 | `session.created` | full session |
 | `session.state` | ref + `SessionState` — fired on any **material** change, not only a change of `status`. It is also fired when a session's `agent` is first observed or changes (muster #573) even though nothing in `state` moved: the runtime shows its `--agent` only once it is running, some moments after the session appears. That frame (and a state frame sent at the same moment) adds `agent` and `pins`, the same values as the session's own fields; they are **absent, never empty, on every other frame** — absent means "not stated here", not "none" |
-| `session.closed` | ref + final state, plus `reason` (`done` or `idle-lease`) and `principal` (`muster`) when this service's own closer ended the session (muster #694; absent on any other close), plus `finalUsage` (muster #485) when the driver read a figure: the same object as a closed record's `usage`, so a consumer summing spend off the feed does not wait for a listing. It is a separate key from `state.usage` on purpose — that block is a live sample, this is the last word — and is absent, never zero, when nothing was read |
+| `session.closed` | ref + final state, plus `reason` (`done` or `idle-lease`) and `principal` (`muster`) when this service's own closer ended the session (muster #694; absent on any other close), plus `finalUsage` (muster #485) when the driver read a figure: the same object as a closed record's `usage`, so a consumer summing spend off the feed does not wait for a listing. It is a separate key from `state.usage` on purpose — that block is a live sample, this is the last word — and is absent, never zero, when nothing was read. Plus `lastState`, `foundAtStart` and `closedFor` (muster #993, the closed record's own, §3.2), from the machine that owns the session, each absent when not known; `closedFor.reason` is the caller's and not the `reason` above. They describe the session of this frame — a runtime can announce a close for one that turns out to live, or a close that then returns an error — and the closed record is the authority. A session found gone at start is announced too, by the service: no driver would |
 | `session.renamed` | two forms, by how the session was made (session-abstraction.md §3's `rename`, muster #870). A **fixed-id** session (made while the setting was on): `{ "machine", "id", "name", "previousName"?, "startedAt"?, "corroboration" }` — its **name** changed; `id` is unchanged and `previousName` is the name it held before (absent if none); a subscriber filtering by id needs no re-key, one filtering by name updates from `previousName` to `name`. An **old-shape** session (created with the setting off): `{ "machine", "from", "to", "startedAt"?, "corroboration" }` — its **id** changed, as today; a subscriber filtering by id must re-key on `to`. A subscriber tells them apart by the keys present. The fixed-id form does **not** carry `from`/`to` — a subscriber built before this contract would read a name in `to` as a new id and mistake the frame for a birth. A session on the subprocess runtime — whose id is its runtime's own and already fixed — is always fixed-shape, whatever the setting. The fixed-id form is served since **#872** for a runtime whose id is already fixed; and since **#873** for the terminal runtime while the setting is on; a session whose id is not fixed keeps `from`/`to`. A machine that relays a rename of a fixed-id session announces nothing of its own: the owner's frame is the one |
 | `session.labels` | `{ "ref", "startedAt"?, "labels" }` — a session's labels changed, or a create carried some; `labels` is the **whole** map after the change, never the patch (muster #153). A driver's own `session.created` can be observed before a create's labels are stored and carry `{}`; this event is the guarantee |
 | `session.record` | `{ "ref", "startedAt"?, "cursor" }` — a session's **record** grew (muster #444). A reference and the cursor `GET …/record` would answer as `next` at that moment; **never content**, and these are the only keys |

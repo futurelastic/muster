@@ -68,7 +68,7 @@ The set of reasons is closed:
 | `stream` | the event stream: attaching, and every listing it diffs |
 | `hold` | the loop that delivers held messages |
 | `closer` | the auto-closer |
-| `sweep` | the service's own listing for sessions that ended unobserved: once at start-up, and when an event stream reports a session gone. It was counted under `list` before #769 |
+| `sweep` | the service's own listing for sessions that ended unobserved: once at start-up, when an event stream reports a session gone, and about once a minute to keep each session's last state (#993), for a runtime nothing else has just listed. It was counted under `list` before #769 |
 | `probe` | finding which driver, or which process, is a session's. A holder probe that finds the session asks about that one session and reads no screen, so it is no pane pass: this row counts only the probes that missed (answered by a state read) and the process identity checks |
 | `record` | reading a session's conversation record (turns, record, media) |
 | `send` | delivering input, and every read made for that delivery |

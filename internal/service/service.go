@@ -213,6 +213,10 @@ type Service struct {
 	sweeping   bool
 	sweepAgain bool
 
+	// keeperMu guards keeperCancel, which stops the state keeper (muster #993).
+	keeperMu     sync.Mutex
+	keeperCancel context.CancelFunc
+
 	// reconcilingSince is the unix-nano time SetReconciling(true) was called, and
 	// zero when no startup reconcile is pending (startup.go, muster #508).
 	reconcilingSince atomic.Int64
@@ -548,6 +552,9 @@ func (s *Service) Close() error {
 	s.stopStops()
 	s.stopHolds()
 	s.stopStrands()
+	// muster #993: the states read since the keeper last wrote.
+	s.stopStateKeeper()
+	s.history.flushStates()
 	var err error
 	if s.state != nil {
 		err = s.events.seal()
@@ -1072,6 +1079,9 @@ func (s *Service) listNarrowed(ctx context.Context, req fleet.Request, only flee
 		// after the window closes prunes as usual.
 		complete := filter.IsZero() && allSourcesOK(srcs)
 		reconciling, _ := s.Reconciling()
+		// muster #993: nor while the service is stopping, when a session can
+		// be gone only because the machine is going down.
+		complete = complete && !s.history.stopping()
 		if complete && !reconciling {
 			s.labels.retain(rt, its, listedAt)
 		}
@@ -1143,6 +1153,11 @@ func (s *Service) listNarrowed(ctx context.Context, req fleet.Request, only flee
 		// muster #611: a row can show that a session recorded as ended is
 		// alive, and then its labels go back.
 		revived, moved := s.history.observe(rt, its, complete, listedAt, exits)
+		// muster #993: not before the reconcile is over, when a session found
+		// gone may only not have been re-observed yet.
+		if !reconciling {
+			s.publishFoundAtStart()
+		}
 		for _, back := range revived {
 			labels := s.restoreLabels(&back)
 			for i := range its {

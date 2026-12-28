@@ -2028,7 +2028,7 @@ This is the part to get right before you build a UI on it.
 | happens | event? |
 |---|---|
 | a session appears | `session.created` |
-| a session ends | `session.closed` |
+| a session ends | `session.closed`, with `lastState`, `foundAtStart` and `closedFor` where known (#993), the same as on its record in [`GET /v1/sessions/closed`](api.md#get-v1sessionsclosed) |
 | a session's **status** changes (idle → working, → waiting_input) | `session.state` |
 | a session's prompt, nonce, `waitingOn`, composer digest, quota or `lastTurn` changes | `session.state` |
 | a session's **record** grows (a line is written to what `GET …/record` reads) | `session.record`: a reference and a cursor, never content, at most one per window; pull from the cursor of your own last read ([`api.md`](api.md)) |
