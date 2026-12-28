@@ -164,6 +164,50 @@ func TestRoutes_SignInAndList(t *testing.T) {
 	}
 }
 
+// muster #921: the account a create names is on its answer, the listing and the
+// closed record, and the bind has its audit line.
+func TestRoutes_ASessionSaysItsAccount(t *testing.T) {
+	var mu sync.Mutex
+	var logged bytes.Buffer
+	old := log.Writer()
+	log.SetOutput(writer(func(p []byte) (int, error) { mu.Lock(); defer mu.Unlock(); return logged.Write(p) }))
+	t.Cleanup(func() { log.SetOutput(old) })
+
+	r, cfg := sessionRig(t)
+	c := serve(t, cfg)
+	c.signIn(r, "one@example.test")
+	two := c.signIn(r, "two@example.test").AccountID
+	body := func(account string) string {
+		return `{"cwd":"` + t.TempDir() + `","runtime":"codex","sandbox":{},"account":"` + account + `"}`
+	}
+	before := len(r.starts())
+	var refused fleet.Error
+	c.call("POST", "/v1/machines/testbox/sessions", body("nobody"), 400, &refused)
+	if refused.Kind != fleet.ErrorInvalid || refused.Reason != fleet.ReasonAccountUnknown || len(r.starts()) != before {
+		t.Errorf("an unknown account was answered %+v", refused)
+	}
+
+	var s fleet.Session
+	c.call("POST", "/v1/machines/testbox/sessions", body(two), 201, &s)
+	var list fleet.Collection[fleet.Session]
+	c.call("GET", "/v1/sessions", "", 200, &list)
+	if s.Account != two || len(list.Items()) != 1 || list.Items()[0].Account != two {
+		t.Errorf("the create said %q and the list %+v", s.Account, list.Items())
+	}
+	c.call("DELETE", "/v1/machines/testbox/sessions/"+s.ID, "", 202, nil)
+	var closed fleet.Collection[fleet.ClosedSession]
+	c.call("GET", "/v1/sessions/closed", "", 200, &closed)
+	if len(closed.Items()) != 1 || closed.Items()[0].Account != two {
+		t.Errorf("the closed record reads %+v", closed.Items())
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if all := logged.String(); strings.Count(all, "action=bind-account outcome=performed") != 1 ||
+		!strings.Contains(all, "account="+two+" action=bind-account") {
+		t.Errorf("the bind is not on record:\n%s", all)
+	}
+}
+
 type writer func([]byte) (int, error)
 
 func (w writer) Write(p []byte) (int, error) { return w(p) }

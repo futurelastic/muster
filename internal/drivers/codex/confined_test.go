@@ -184,7 +184,7 @@ func TestTake_ALabelIsNotReplaced(t *testing.T) {
 	r := newRig(t)
 	d := r.driver(quick())
 	addAccount(t, r, d, "one@example.test")
-	seat, err := d.seats.take("s")
+	seat, err := d.seats.take("s", "")
 	must(t, err)
 	one, two := sandbox.NewLabel(), sandbox.NewLabel()
 	must(t, d.seats.markStarted(seat.ID, "s", one))
@@ -200,7 +200,7 @@ func TestTake_ALabelIsNotReplaced(t *testing.T) {
 		}
 	}
 	must(t, d.seats.giveBack(seat.ID, "s"))
-	if seat, err = d.seats.take("s"); err != nil || seat.Label != "" {
+	if seat, err = d.seats.take("s", ""); err != nil || seat.Label != "" {
 		t.Fatalf("the next holder got %+v, %v", seat, err)
 	}
 	must(t, d.seats.markStarted(seat.ID, "s", two))

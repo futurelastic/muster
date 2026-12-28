@@ -77,7 +77,7 @@ func TestRemoveAccount_RefusedWhileASeatIsHeldOrKept(t *testing.T) {
 	r := newRig(t)
 	d := r.driver(quick())
 	one := addAccount(t, r, d, "one@example.test")
-	seat, err := d.seats.take("a-session-key")
+	seat, err := d.seats.take("a-session-key", "")
 	must(t, err)
 
 	_, digest, err := removeAccountOf(d, one, driver.AccountRemoveRequest{NoDefault: true})
@@ -118,7 +118,7 @@ func TestRemoveAccount_NoDefaultStaysUntilOneIsNamed(t *testing.T) {
 	if got := doc.defaultAccount(); got != "" {
 		t.Errorf("default = %q", got)
 	}
-	_, err = d.seats.take("k")
+	_, err = d.seats.take("k", "")
 	if _, reason, _ := kindOf(err); reason != fleet.ReasonSignInRequired {
 		t.Errorf("a create with no default: %v", err)
 	}

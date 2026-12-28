@@ -448,7 +448,8 @@ func TestCreate_RefusedAndNothingIsLeft(t *testing.T) {
 		"a sandbox this host cannot enforce": {set: func(_ *rig, c *Config) {
 			c.host = func() (*fleet.SandboxSupport, string) { return nil, "the kernel has no Landlock" }
 		}, kind: unsupported, say: "the kernel has no Landlock"},
-		"an account":       {spec: func(_ *rig, s *fleet.SessionSpec) { s.Account = "work" }, kind: unsupported, say: `"account"`},
+		"an account this machine does not hold": {spec: func(_ *rig, s *fleet.SessionSpec) { s.Account = "work" }, kind: fleet.ErrorInvalid,
+			reason: fleet.ReasonAccountUnknown, say: "no account with that id"},
 		"a closed network": {spec: func(_ *rig, s *fleet.SessionSpec) { s.Sandbox.Network = fleet.SandboxNetworkClosed }, kind: unsupported, say: "open"},
 		"no guard configured": {set: func(_ *rig, c *Config) { c.Guard = Guard{} }, kind: unsupported,
 			reason: fleet.ReasonRuntimeUnavailable, say: "no guard is configured"},
@@ -1192,6 +1193,9 @@ func TestRestart_AfterTheServiceWasKilledInACreate(t *testing.T) {
 			if len(r.ours()) == 0 {
 				t.Fatal("nothing was left running, so the case is not made")
 			}
+			// muster #989: what a kill in the middle of a save leaves.
+			records := filepath.Join(r.state, folderName, sessionsName)
+			must(t, os.WriteFile(filepath.Join(records, ".planted.tmp123"), []byte("{"), 0o600))
 			d = open(t, cfg)
 			eventually(t, "the seat is free", func() bool { return d.seats.view().Seats[0].State == seatFree })
 			eventually(t, "the record is gone", func() bool {
@@ -1205,6 +1209,77 @@ func TestRestart_AfterTheServiceWasKilledInACreate(t *testing.T) {
 	}
 }
 
+// muster #921: a create takes a home of the account it names, and no other one
+// stands in. The session says which account it runs on, named or not.
+func TestCreate_OnTheAccountItNames(t *testing.T) {
+	r, cfg := sessionRig(t)
+	d := open(t, cfg)
+	one := addAccount(t, r, d, "one@example.test")
+	addAccount(t, r, d, "one@example.test") // the default has a home to spare
+	two := addAccount(t, r, d, "two@example.test")
+	named := in(t.TempDir())
+	named.Account = two
+	s := mustCreate(t, d, named)
+	if s.Account != two || s.AccountDigest != two {
+		t.Errorf("the named session says %q, digest %q", s.Account, s.AccountDigest)
+	}
+
+	_, err := create(d, named)
+	if kind, reason, retry := kindOf(err); kind != fleet.ErrorConflict || reason != fleet.ReasonNoFreeSeat || !retry || !strings.Contains(err.Error(), "named account") {
+		t.Errorf("with the account's one home taken: %v", err)
+	}
+	for _, seat := range d.seats.view().Seats {
+		if seat.Account == one && seat.State != seatFree {
+			t.Errorf("a home of another account was taken: %+v", seat)
+		}
+	}
+
+	unnamed := mustCreate(t, d, in(t.TempDir()))
+	if unnamed.Account != one || unnamed.AccountDigest != one {
+		t.Errorf("the session on the default says %q, digest %q", unnamed.Account, unnamed.AccountDigest)
+	}
+
+	want := map[string]string{s.ID: two, unnamed.ID: one}
+	says := func(when string) {
+		t.Helper()
+		got := map[string]string{}
+		for _, one := range sessions(t, d) {
+			got[one.ID] = one.Account
+		}
+		if !maps.Equal(got, want) {
+			t.Errorf("%s the list says %v, want %v", when, got, want)
+		}
+	}
+	says("after the creates")
+	must(t, d.Shutdown())
+	d = open(t, cfg)
+	says("after a restart")
+}
+
+// muster #989: a start removes what a save that was cut short left in the record
+// folder, and nothing else.
+func TestRestart_RemovesAHalfSavedRecord(t *testing.T) {
+	r := newRig(t)
+	records := filepath.Join(r.state, folderName, sessionsName)
+	d := r.driver(quick())
+	must(t, d.Shutdown())
+	must(t, os.WriteFile(filepath.Join(records, "."+newSeatID()+".tmp123"), []byte("{"), 0o600))
+	must(t, os.Mkdir(filepath.Join(records, ".folder.tmp1"), 0o700))
+	for _, other := range []string{"notes.txt", ".hidden", "kept.tmp123"} {
+		must(t, os.WriteFile(filepath.Join(records, other), nil, 0o600))
+	}
+	r.driver(quick())
+	entries, err := os.ReadDir(records)
+	must(t, err)
+	var left []string
+	for _, e := range entries {
+		left = append(left, e.Name())
+	}
+	if want := []string{".folder.tmp1", ".hidden", "kept.tmp123", "notes.txt"}; !slices.Equal(left, want) {
+		t.Errorf("the start left %v, want %v", left, want)
+	}
+}
+
 // The steps of a create before anything runs, each as a crash leaves it.
 func TestRestart_FinishesACreateCutBeforeItsServer(t *testing.T) {
 	for step, name := range []string{"the record", "the seat", "the folder"} {
@@ -1215,7 +1290,7 @@ func TestRestart_FinishesACreateCutBeforeItsServer(t *testing.T) {
 			key := newSeatID()
 			must(t, d.records.Save(key, record{Version: recordVersion, Cwd: "/"}))
 			if step >= 1 {
-				_, err := d.seats.take(key)
+				_, err := d.seats.take(key, "")
 				must(t, err)
 			}
 			if step >= 2 {

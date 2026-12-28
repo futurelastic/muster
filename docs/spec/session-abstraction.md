@@ -3923,13 +3923,15 @@ The decision is ADR 901 (muster #901); this section says what the runtime is and
 declare, so that nothing built toward it promises more.
 
 One driver, `codex`, drives Codex over its app-server on standard input and output. **Each session has
-its own server and its own signed-in home, a seat**, held from create to close. A person signs a seat
-in with a device code and Codex renews it; the service never reads the sign-in. A create with no free
-seat of the runtime's default account is refused `conflict` with reason `no-free-seat`; with none
-signed in, `sign-in-required`. A send is refused `sign-in-required` too, and nothing is written, when
-the last turn failed for the sign-in and Codex then names no account, or another one. A session never
-moves to another account. It moves to another free seat **of its own account** for two reasons only: its seat
-has lost its sign-in, or it was not shown that all it started there has ended, which on Linux takes a killed
+its own server and its own signed-in home, a seat**, held from create to close. A person signs a seat in with a
+device code and Codex renews it; the service never reads the sign-in. A create takes a seat of the account it
+names with `account`, or of the runtime's default account (muster #921), and the session and its closed record
+report that account. With no free seat of it the create is refused `conflict` with reason `no-free-seat`; with
+no working sign-in of it, `sign-in-required`; no other account's seat is taken. An id the machine does not hold
+is refused `invalid`, `account-unknown`. A send is refused `sign-in-required` too, and nothing is written, when
+the last turn failed for the sign-in and Codex then names no account, or another one. A session never moves to
+another account. It moves to another free seat **of its own account** for two reasons only: its seat has lost
+its sign-in, or it was not shown that all it started there has ended, which on Linux takes a killed
 keeper. For the first it moves once, and again only after a person has signed in a seat of the account. For the
 second it moves at most once until the machine starts again (ADR 901 §1).
 

@@ -159,8 +159,11 @@ is still the manual steps of `docs/install.md`.
 
 ### Taking one
 
-- A create takes a free seat of the runtime's **default account**. It never takes one from
-  another account, whatever the reason: that would be rotation.
+- A create takes a free seat of one account: the one it names with `account` (muster #921,
+  ADR 795), or the runtime's **default account**. It never takes one from another account,
+  whatever the reason: that would be rotation. A caller naming an account is not that. An id
+  the machine does not hold is refused `invalid`, reason `account-unknown`, and the session and
+  its closed record report the account of the seat.
 - **None free:** `conflict`, retryable, reason `no-free-seat`, with how many seats there are.
   Nothing is started. No queue: a create that waits for a person to close a session has no
   bound.

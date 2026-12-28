@@ -667,3 +667,47 @@ func TestSendLedger_AReplacementWhileAPostIsOnTheWireLeavesItUnresolved(t *testi
 		t.Errorf("prompt posts = %d, want the first one only", n)
 	}
 }
+
+// muster #987: a send a close interrupts while it waits for the session's lock is
+// answered with no reason: the close stopped it, not a silent runtime. That holds
+// whether the lock comes to it, or its caller's deadline ends first.
+func TestSendLedger_ACloseInLockWaitDoesNotNameASilentRuntime(t *testing.T) {
+	for name, deadlineFirst := range map[string]bool{"the lock is granted": false, "the deadline ends first": true} {
+		t.Run(name, func(t *testing.T) {
+			f := newFakeServer(t)
+			d := newLockingLedgerDriver(t, f)
+			d.sendBound = 5 * time.Second
+			ref := createOne(t, d, "/work/x", "k-987")
+
+			unlock := sync.OnceFunc(d.lockSession(ref.ID))
+			defer unlock()
+			ctx, end := context.WithCancelCause(context.Background())
+			defer end(nil)
+			sent := sendAsync(d, ctx, ref, "hello")
+			waitFor(t, "the send to wait for the session lock", func() bool {
+				st, ok := ledgerStageOf(d, ref.ID)
+				return ok && st == sendLockWait
+			})
+			d.sends.interrupt(ref.ID)
+			if deadlineFirst {
+				end(context.DeadlineExceeded)
+			} else {
+				unlock()
+			}
+
+			got := <-sent
+			var fe *fleet.Error
+			if !errors.As(got.err, &fe) || fe.Kind != fleet.ErrorUnreachable || !fe.Retryable {
+				t.Fatalf("the send answered %+v / %v, want a retryable unreachable", got.rec, got.err)
+			}
+			if fe.Reason != "" {
+				t.Errorf("Reason = %q, want empty: the close stopped the send", fe.Reason)
+			}
+			unlock()
+			d.sends.wg.Wait()
+			if n := len(f.promptsFor(ref.ID)); n != 0 {
+				t.Errorf("the runtime received %d prompts, want 0", n)
+			}
+		})
+	}
+}

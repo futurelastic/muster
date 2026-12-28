@@ -256,7 +256,7 @@ func (d *Driver) describe(s *session) fleet.Session {
 	defer s.mu.Unlock()
 	started := s.rec.StartedAt
 	out := fleet.Session{SessionRef: d.refTo(s.rec), Runtime: DefaultRuntime, Cwd: fleet.AbsolutePath(s.rec.Cwd), StartedAt: &started,
-		State: d.current(s), Pins: pins(s.rec, &s.view), PromptDelivery: s.rec.Prompt,
+		State: d.current(s), Pins: pins(s.rec, &s.view), PromptDelivery: s.rec.Prompt, Account: s.account,
 		Conversation: fleet.ResolvedConversation(s.rec.ID, fleet.ConversationCaptured, "the id of the session's thread, from the server that started it")}
 	if s.rec.Start != nil { // a build that recorded no start took no definition
 		out.Agent = fleet.AgentId(s.rec.Start.Agent)
@@ -399,6 +399,7 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 		return fleet.Session{}, err
 	}
 	out := d.describe(s)
+	out.AccountDigest = out.Account // an account's id is its digest; for the audit line of the bind
 	d.creates.Done(key, driver.Created{ID: out.ID, Digest: req.BodyDigest, At: d.now()})
 	return out, nil
 }
@@ -428,7 +429,6 @@ func (d *Driver) admit(spec fleet.SessionSpec) (admission, error) {
 		field string
 		set   bool
 	}{
-		{"account", spec.Account != ""},
 		{"agent", spec.Agent != ""}, {"resume", spec.Resume != ""},
 		{"conversationId", spec.ConversationId != ""}, {"mcpConfig", len(spec.McpConfig) > 0}, {"settings", len(spec.Settings) > 0},
 		{"isolateConfiguration", spec.IsolateConfiguration},
@@ -568,7 +568,7 @@ func (d *Driver) create(ctx context.Context, spec fleet.SessionSpec, call string
 	if err := d.records.Save(s.key, s.rec); err != nil {
 		return nil, d.storeFailed(err)
 	}
-	seat, err := d.seats.take(s.key)
+	seat, err := d.seats.take(s.key, spec.Account)
 	if err != nil {
 		d.forgetRecord(s.key)
 		var fe *fleet.Error
@@ -1448,6 +1448,15 @@ func (d *Driver) takeOver() error {
 	known := map[string]bool{}
 	unfinished := map[string]record{}
 	for _, e := range entries {
+		// muster #989: a save that a kill cut short. The entries were listed before
+		// this run saved any record, so none of them is a save under way.
+		if e.Type().IsRegular() && state.IsTemp(e.Name()) {
+			if err := os.Remove(filepath.Join(d.records.Dir(), e.Name())); err != nil {
+				d.logf("codex: a half-saved session record could not be removed; the next start tries again: %s",
+					logtext.Text(bareCause(err), logMax))
+			}
+			continue
+		}
 		key, isRecord := strings.CutSuffix(e.Name(), ".json")
 		if !isRecord || !isSeatID(key) {
 			continue
