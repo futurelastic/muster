@@ -374,7 +374,8 @@ var errCtlUnanswered = fmt.Errorf("an earlier control client has not been answer
 
 // dialStream starts a control client for an event stream, once the one before it
 // has been answered or is gone (muster #1001, ADR 982). One such client at a time
-// is unanswered, across every stream of this driver.
+// is unanswered, across every stream of this driver, and while it is, no other is
+// closed (closeStreamClient).
 //
 // Multiplexer 3.6a writes "%client-detached" to every control client, one it has
 // not finished identifying included, and dies doing so, with every session. A
@@ -393,18 +394,59 @@ func (d *Driver) dialStream(ctx context.Context, session string) (ctlConn, error
 		d.counters.incr(counterStreamAttachHeld)
 		return nil, errCtlUnanswered
 	}
+	d.ctlMu.Lock()
+	d.ctlUnanswered = true
+	d.ctlMu.Unlock()
 	conn, err := d.dial(d.dialCtx(ctx, session), d.bin, session)
 	if err != nil {
-		<-d.ctlDialing
+		d.releaseStreamDial()
 		return nil, err
 	}
-	// Outlives the stream: a client left waiting by a closed stream still holds
-	// the place until it is answered or gone.
-	go func() {
-		<-conn.Answered()
-		<-d.ctlDialing
-	}()
+	d.ctlMu.Lock()
+	d.ctlPending = conn
+	d.ctlMu.Unlock()
+	select {
+	case <-conn.Answered():
+		d.releaseStreamDial()
+	default:
+		// Outlives the stream: a client left waiting by a closed stream still
+		// holds the place until it is answered or gone.
+		go func() {
+			<-conn.Answered()
+			d.releaseStreamDial()
+		}()
+	}
 	return conn, nil
+}
+
+// releaseStreamDial closes the clients held while one was unanswered, then
+// frees the place for the next.
+func (d *Driver) releaseStreamDial() {
+	d.ctlMu.Lock()
+	held := d.ctlHeld
+	d.ctlUnanswered, d.ctlPending, d.ctlHeld = false, nil, nil
+	d.ctlMu.Unlock()
+	for _, c := range held {
+		_ = c.Close()
+	}
+	<-d.ctlDialing
+}
+
+// closeStreamClient closes an event stream's control client, unless another one
+// is unanswered: then it is closed once that one has been answered or is gone.
+// Closed sooner, it is the same defect (dialStream): on resume the server reads
+// it as gone while the other is still half identified.
+//
+// The held ones cannot pile up: no stream client is started meanwhile.
+func (d *Driver) closeStreamClient(conn ctlConn) {
+	d.ctlMu.Lock()
+	if d.ctlUnanswered && conn != d.ctlPending {
+		d.ctlHeld = append(d.ctlHeld, conn)
+		d.ctlMu.Unlock()
+		return
+	}
+	d.ctlMu.Unlock()
+	_ = conn.Close()
 }
 
 // Close detaches the client, and kills it if it has attached and not left two
@@ -846,7 +888,7 @@ func (s *eventStream) superviseLifecycle(ctx context.Context, trigger chan<- str
 		// harmless. It comes after the announcement because Close may wait
 		// briefly for a client that has not fully exited, and a subscriber
 		// should not learn it is degraded late because of that.
-		_ = conn.Close()
+		s.d.closeStreamClient(conn)
 
 		next, err := s.reattachLifecycle(ctx)
 		if err != nil {
@@ -856,7 +898,7 @@ func (s *eventStream) superviseLifecycle(ctx context.Context, trigger chan<- str
 		s.mu.Lock()
 		if s.closed {
 			s.mu.Unlock()
-			_ = conn.Close()
+			s.d.closeStreamClient(conn)
 			return
 		}
 		s.conns[lifecycleKey] = conn
@@ -1532,7 +1574,7 @@ func (s *eventStream) attachContent(ctx context.Context, sess fleet.Session) {
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
-		_ = conn.Close()
+		s.d.closeStreamClient(conn)
 		return
 	}
 	s.conns[sess.ID] = conn
@@ -1650,7 +1692,7 @@ func (s *eventStream) pumpContent(ctx context.Context, session string, conn ctlC
 		s.reattach[session] = st
 	}
 	s.mu.Unlock()
-	_ = conn.Close()
+	s.d.closeStreamClient(conn)
 
 	// A trigger too: the session this client was attached to has demonstrably
 	// changed. The lifecycle client normally reports the same exit, but it may
@@ -1667,7 +1709,7 @@ func (s *eventStream) detachContent(id string) {
 	delete(s.conns, id)
 	s.mu.Unlock()
 	if ok {
-		_ = conn.Close()
+		s.d.closeStreamClient(conn)
 	}
 }
 
@@ -1694,9 +1736,10 @@ func (s *eventStream) Next(ctx context.Context) (fleet.Event, error) {
 	}
 }
 
-// Close reaps every control client this subscription opened. A subscription
-// that leaked clients would accumulate one attached process per subscribe
-// call, which is the failure mode the demand-driven design exists to avoid.
+// Close reaps every control client this subscription opened, at once or, while
+// one is unanswered, as soon as it is (closeStreamClient). A subscription that
+// leaked clients would accumulate one attached process per subscribe call,
+// which is the failure mode the demand-driven design exists to avoid.
 func (s *eventStream) Close() error {
 	s.mu.Lock()
 	if s.closed {
@@ -1714,7 +1757,7 @@ func (s *eventStream) Close() error {
 
 	s.cancel()
 	for _, c := range conns {
-		_ = c.Close()
+		s.d.closeStreamClient(c)
 	}
 	return nil
 }

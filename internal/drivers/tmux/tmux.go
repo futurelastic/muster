@@ -471,6 +471,12 @@ type Driver struct {
 	// ctlDialing holds the place of the one event-stream control client the
 	// server has not answered yet (dialStream).
 	ctlDialing chan struct{}
+	// ctlMu guards the three below: whether such a client is out, which one it
+	// is, and the clients whose close waits for it (closeStreamClient).
+	ctlMu         sync.Mutex
+	ctlUnanswered bool
+	ctlPending    ctlConn
+	ctlHeld       []ctlConn
 	// newWatch builds the file-change watch backend the event stream uses to
 	// notice a record growing apart from the listing pass (#650). Nil means the
 	// platform's own; tests inject one (withWatchBackend).

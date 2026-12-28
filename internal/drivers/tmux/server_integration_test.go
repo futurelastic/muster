@@ -1209,10 +1209,11 @@ func TestFullQueueChangeIsNotNoSuchSession(t *testing.T) {
 
 // muster #990, #1001: an event stream closed while its server is stopped leaves
 // the server holding its sessions once it runs again. It ends no control client
-// that has not attached (#990), and it has at most one such client (#1001): with
-// two or more, the first to attach and leave on resume made 3.6a write to one it
-// had not finished identifying, and die. Three orders reach the close with the
-// server stopped, and each is run ten times, on a server of its own.
+// that has not attached (#990). It has at most one such client, and ends none
+// while it has one (#1001): a client the server reads as gone on resume, beside
+// one it has not finished identifying, made 3.6a write to that one and die.
+// Three orders reach the close with the server stopped, and each is run ten
+// times, on a server of its own.
 func TestStoppedServerSurvivesAStreamClose(t *testing.T) {
 	const runs = 10
 	sessions := 5 // one content client each, and the lifecycle client
@@ -1364,9 +1365,12 @@ func closeStreamBesideAStoppedServer(t *testing.T, r *serverRig, sessions, stopA
 		waiting = 1
 	}
 	t.Logf("%d control clients at the stop, %d of them waiting, %d ended before the resume", atStop, waiting, ended)
-	if wantEnded := atStop - waiting; ended != wantEnded {
-		t.Errorf("%d clients were ended before the resume, want the %d attached and not the %d waiting",
-			ended, wantEnded, waiting)
+	wantEnded := atStop // every attached client
+	if waiting > 0 {
+		wantEnded = 0 // and none while one is waiting
+	}
+	if ended != wantEnded {
+		t.Errorf("%d clients were ended before the resume, want %d", ended, wantEnded)
 	}
 
 	if !watchdog.Stop() {
