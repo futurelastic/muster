@@ -17,6 +17,12 @@ first final that carried it; a final that carried no entry has no heading.
   `relaunching`, to be sent again. A close and resume by hand is unchanged. **What to do:** send again on
   `relaunching`, as for any send. A row that ends `resumed` with an `error` kept its numbers unmoved.
 
+- **An `opencode` session stopped on the agent's question now reads `waiting_input`, and `respond` answers it**
+  (muster #812, both runtime lines). It read `working` with no prompt, and `respond` answered `501`. The runtime's
+  `respond` capability now declares `unclassified: true`. An ask of several questions is answered one at a time
+  and reaches the runtime only with the last answer. **What to do:** a client that lists or auto-handles
+  `waiting_input` sessions will now see these; send the prompt's `nonce` with every answer.
+
 - **A waiting message is no longer lost track of when the service stops while taking it back** (muster #864).
   A message sent with `turn: next` could be left marked as queued and held nowhere: it stayed `open`, a cancel
   answered `409`, and it ended `unknown` at its expiry although it was never delivered. It is now withdrawn, or
