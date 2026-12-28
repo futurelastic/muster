@@ -61,7 +61,7 @@ jobs:
           ls -l "$RUNNER_TEMP/cores"
           ls "$RUNNER_TEMP/cores"/core."$pid".*
           find "$RUNNER_TEMP/cores" -name 'core.*' -delete
-      - name: Run the lost order until the time is used
+      - name: Run the two waiting orders until the time is used
         env:
           FLEET_TMUX_INTEGRATION: "1"
           CAPTURE_SESSIONS: ${{ matrix.sessions }}
@@ -76,12 +76,12 @@ jobs:
           while [ "$SECONDS" -lt "$end" ]; do
             rounds=$((rounds + 1))
             log="$RUNNER_TEMP/out/round-$rounds.log"
-            "$RUNNER_TEMP/capture.test" -test.run 'TestStoppedServerSurvivesAStreamClose/stopped_between' \
+            "$RUNNER_TEMP/capture.test" -test.run 'TestStoppedServerSurvivesAStreamClose/stopped_(between|part)' \
               -test.v -test.parallel 10 -test.timeout 8m > "$log" 2>&1 || true
             p="$(grep -c -- '--- PASS: TestStoppedServerSurvivesAStreamClose/' "$log" || true)"
             f="$(grep -c -- '--- FAIL: TestStoppedServerSurvivesAStreamClose/' "$log" || true)"
             pass=$((pass + p)) fail=$((fail + f))
-            if [ "$f" -eq 0 ] && [ "$p" -eq 10 ]; then rm -f -- "${log:?}"; continue; fi
+            if [ "$f" -eq 0 ] && [ "$p" -eq 20 ]; then rm -f -- "${log:?}"; continue; fi
             echo "::group::round $rounds: $p passed, $f failed"
             grep -E -- '--- FAIL|server_integration_test.go|^panic' "$log" | head -80
             echo "::endgroup::"

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -228,6 +229,9 @@ type ctlNote struct {
 
 // ctlConn is one live control-mode client.
 type ctlConn interface {
+	// Answered is closed when the server has answered this client, which is
+	// then fully identified to it, or when the client is gone.
+	Answered() <-chan struct{}
 	Notes() <-chan ctlNote
 	Close() error
 }
@@ -286,6 +290,8 @@ type realCtlConn struct {
 	// attached is set when the server answers this client for the first time
 	// (the reply to its own attach). See Close.
 	attached atomic.Bool
+	// answered is closed at that first reply, or when the client's output ends.
+	answered chan struct{}
 }
 
 // ctlAttachArgs is the argv of a content-mode client attached to session.
@@ -318,9 +324,11 @@ func dialReal(ctx context.Context, bin, session string) (ctlConn, error) {
 		return nil, err
 	}
 
-	c := &realCtlConn{cmd: cmd, stdin: stdin, notes: make(chan ctlNote, 64)}
+	c := &realCtlConn{cmd: cmd, stdin: stdin, notes: make(chan ctlNote, 64), answered: make(chan struct{})}
 	go func() {
 		defer close(c.notes)
+		answer := sync.OnceFunc(func() { close(c.answered) })
+		defer answer()
 		sc := bufio.NewScanner(stdout)
 		// Control-mode lines can be long: %output carries a pane's entire
 		// output chunk octal-escaped on one line.
@@ -332,6 +340,7 @@ func dialReal(ctx context.Context, bin, session string) (ctlConn, error) {
 			}
 			if note.Name == "begin" {
 				c.attached.Store(true)
+				answer()
 			}
 			select {
 			case c.notes <- note:
@@ -349,6 +358,54 @@ func dialReal(ctx context.Context, bin, session string) (ctlConn, error) {
 }
 
 func (c *realCtlConn) Notes() <-chan ctlNote { return c.notes }
+
+func (c *realCtlConn) Answered() <-chan struct{} { return c.answered }
+
+// ctlAnswerWait is how long an event stream waits for the client before this one
+// to be answered before it goes without the next. An attach answers in
+// milliseconds; a stopped server never does.
+const ctlAnswerWait = 5 * time.Second
+
+// counterStreamAttachHeld counts a stream client that was not started, because
+// the one before it had still not been answered.
+const counterStreamAttachHeld = "stream.attach_held"
+
+var errCtlUnanswered = fmt.Errorf("an earlier control client has not been answered yet (%w)", driver.ErrNotReady)
+
+// dialStream starts a control client for an event stream, once the one before it
+// has been answered or is gone (muster #1001, ADR 982). One such client at a time
+// is unanswered, across every stream of this driver.
+//
+// Multiplexer 3.6a writes "%client-detached" to every control client, one it has
+// not finished identifying included, and dies doing so, with every session. A
+// server that was stopped takes the clients it was sent one by one, so while the
+// first of several attaches, reads the end of its closed input and leaves, the
+// last is still half identified. With one unanswered client there is no other to
+// write to.
+func (d *Driver) dialStream(ctx context.Context, session string) (ctlConn, error) {
+	wait := time.NewTimer(min(d.deadline, ctlAnswerWait))
+	defer wait.Stop()
+	select {
+	case d.ctlDialing <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-wait.C:
+		d.counters.incr(counterStreamAttachHeld)
+		return nil, errCtlUnanswered
+	}
+	conn, err := d.dial(d.dialCtx(ctx, session), d.bin, session)
+	if err != nil {
+		<-d.ctlDialing
+		return nil, err
+	}
+	// Outlives the stream: a client left waiting by a closed stream still holds
+	// the place until it is answered or gone.
+	go func() {
+		<-conn.Answered()
+		<-d.ctlDialing
+	}()
+	return conn, nil
+}
 
 // Close detaches the client, and kills it if it has attached and not left two
 // seconds later.
@@ -619,7 +676,7 @@ func (d *Driver) Subscribe(ctx context.Context, req fleet.Request, filter driver
 
 	// The lifecycle client: attached to an arbitrary session, listened to
 	// for fleet-wide session appearance and disappearance.
-	life, err := d.dial(d.dialCtx(streamCtx, rows[0].muxName()), d.bin, rows[0].muxName())
+	life, err := d.dialStream(ctx, rows[0].muxName())
 	if err != nil {
 		cancel()
 		return nil, fmt.Errorf("subscribe: opening lifecycle client: %w", err)
@@ -654,7 +711,10 @@ func (d *Driver) Subscribe(ctx context.Context, req fleet.Request, filter driver
 	//
 	// A caller that names sessions gets exactly those, up to the cap, because
 	// naming is a statement about what matters.
-	opened := 0
+	//
+	// One after the other (dialStream). A client that is not answered ends the
+	// opening: the sessions left are marked, and a later pass attaches them.
+	opened, held := 0, false
 	for _, r := range rows {
 		if !filter.Matches(r.session, r.cwd) {
 			continue
@@ -671,7 +731,16 @@ func (d *Driver) Subscribe(ctx context.Context, req fleet.Request, filter driver
 				len(rows), maxContentClients)
 			break
 		}
-		conn, err := d.dial(d.dialCtx(streamCtx, r.muxName()), d.bin, r.muxName())
+		var conn ctlConn
+		if !held {
+			conn, err = d.dialStream(ctx, r.muxName())
+			held = errors.Is(err, errCtlUnanswered) || ctx.Err() != nil
+		}
+		if held {
+			s.markUnattached(r.session)
+			opened++
+			continue
+		}
 		if err != nil {
 			continue // a session that vanished between enumerate and dial
 		}
@@ -808,8 +877,12 @@ func (s *eventStream) reattachLifecycle(ctx context.Context) (ctlConn, error) {
 		cancel()
 		if err == nil || isDefaultUnread(err) {
 			for _, r := range rows {
-				if conn, derr := s.d.dial(s.d.dialCtx(ctx, r.muxName()), s.d.bin, r.muxName()); derr == nil {
+				conn, derr := s.d.dialStream(ctx, r.muxName())
+				if derr == nil {
 					return conn, nil
+				}
+				if errors.Is(derr, errCtlUnanswered) || ctx.Err() != nil {
+					break
 				}
 			}
 		}
@@ -1442,16 +1515,47 @@ func (s *eventStream) clearReattach(id string) {
 // the subscription started. Best effort: without it, the session's
 // lifecycle is still tracked, only its state changes are not pushed.
 func (s *eventStream) attachContent(ctx context.Context, sess fleet.Session) {
+	if !s.wantsContent(sess) {
+		return
+	}
+	// muster #873: the client attaches by the multiplexer's name. Dialled with
+	// the lock not held: it can wait for the client before it (dialStream).
+	mux := cmp.Or(sess.Name, sess.ID)
+	conn, err := s.d.dialStream(ctx, mux)
+	if errors.Is(err, errCtlUnanswered) {
+		s.markUnattached(sess.ID)
+		return
+	}
+	if err != nil {
+		return
+	}
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		_ = conn.Close()
+		return
+	}
+	s.conns[sess.ID] = conn
+	s.mu.Unlock()
+	// Content notifications share the same trigger path; this stream's
+	// engine is already draining it.
+	go s.pumpContent(ctx, sess.ID, conn)
+}
+
+// wantsContent reports whether this stream should open a content client for sess.
+// Only the engine goroutine opens them once the stream runs, so the answer holds
+// across the dial, a Close apart.
+func (s *eventStream) wantsContent(sess fleet.Session) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
-		return
+		return false
 	}
 	if _, ok := s.conns[sess.ID]; ok {
-		return
+		return false
 	}
 	if !s.filter.Matches(sess.ID, string(sess.Cwd)) {
-		return
+		return false
 	}
 	// The same bound as Subscribe's initial pass, and this is the path that
 	// actually matters over time: a subscription held for hours meets every
@@ -1468,19 +1572,17 @@ func (s *eventStream) attachContent(ctx context.Context, sess fleet.Session) {
 	// budget behind the number actually cares about. It does not open the cap to
 	// new competition: only a marked id re-attaches, never every matching
 	// session on every pass.
-	if len(s.conns) >= maxContentClients+1 {
-		return
-	}
-	// muster #873: the client attaches by the multiplexer's name.
-	mux := cmp.Or(sess.Name, sess.ID)
-	conn, err := s.d.dial(s.d.dialCtx(ctx, mux), s.d.bin, mux)
-	if err != nil {
-		return
-	}
-	s.conns[sess.ID] = conn
-	// Content notifications share the same trigger path; this stream's
-	// engine is already draining it.
-	go s.pumpContent(ctx, sess.ID, conn)
+	return len(s.conns) < maxContentClients+1
+}
+
+// markUnattached leaves a content client for the next pass to open
+// (takeReattach), without spending any of the session's re-attach budget.
+func (s *eventStream) markUnattached(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st := s.reattach[id]
+	st.pending = true
+	s.reattach[id] = st
 }
 
 // pumpContent drains one content client and, when it dies on its own, reaps
