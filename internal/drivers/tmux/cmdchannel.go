@@ -22,6 +22,13 @@ package tmux
 // comes from exec, and a client that is down, not yet attached, or died in
 // the middle of a request is answered by exec once.
 //
+// Multiplexer 3.6a crashes, and takes every session with it, when a stopped
+// server resumes and finds several control clients in its queue that were
+// closed while it was stopped (muster #982). So a client is started only after
+// the server has answered a read; each slot has at most one client, attached or
+// waiting; and a client that has not attached yet is left waiting, however long
+// that takes. Only a service stop ends it.
+//
 // Reply framing. A control client prints each command's output between
 //
 //	%begin <time> <number> <flags>
@@ -63,7 +70,7 @@ const (
 	cmdDialBackoffMin = time.Second
 	cmdDialBackoffMax = 30 * time.Second
 	// cmdReadyWait is how long a freshly started client has to print the
-	// reply to its own attach before it is given up on.
+	// reply to its own attach before it is counted as late. It is not closed.
 	cmdReadyWait = 5 * time.Second
 )
 
@@ -72,6 +79,7 @@ const (
 	counterCmdRequest      = "cmdchannel.request"
 	counterCmdDial         = "cmdchannel.dial"
 	counterCmdDialFailed   = "cmdchannel.dial_failed"
+	counterCmdAttachLate   = "cmdchannel.attach_late"
 	counterCmdPoisoned     = "cmdchannel.poisoned"
 	counterCmdLateReply    = "cmdchannel.late_reply"
 	counterCmdWedged       = "cmdchannel.wedged_killed"
@@ -141,6 +149,7 @@ func dialCmdReal(bin, server string, legacy bool) (cmdConn, error) {
 			case <-done:
 			case <-time.After(2 * time.Second):
 				_ = cmd.Process.Kill()
+				<-done
 			}
 		})
 	}}, nil
@@ -194,12 +203,13 @@ type cmdClient struct {
 	abandoned    int
 	wedgedSince  time.Time
 	readyClosed  bool
-	deadObserver func() // called once, with no lock held, when the client dies
+	deadObserver func()          // called once, with no lock held, when the client dies
+	closing      *sync.WaitGroup // counts conn.close calls still running
 }
 
-func newCmdClient(d *Driver, conn cmdConn) *cmdClient {
+func newCmdClient(d *Driver, conn cmdConn, closing *sync.WaitGroup) *cmdClient {
 	c := &cmdClient{
-		d: d, conn: conn,
+		d: d, conn: conn, closing: closing,
 		ready: make(chan struct{}), dead: make(chan struct{}),
 		// The first block belongs to the attach command itself.
 		fifo: []*cmdEntry{{}},
@@ -315,6 +325,9 @@ func (c *cmdClient) poison(reason error, desync bool) {
 	c.down = true
 	pending := c.fifo
 	c.fifo = nil
+	// Counted before anything can see the client as dead, so that a close of the
+	// pool which finds it gone also waits for it to be gone.
+	c.closing.Add(1)
 	close(c.dead)
 	obs := c.deadObserver
 	c.mu.Unlock()
@@ -326,7 +339,10 @@ func (c *cmdClient) poison(reason error, desync bool) {
 			e.req.finish(reason)
 		}
 	}
-	go c.conn.close()
+	go func() {
+		defer c.closing.Done()
+		c.conn.close()
+	}()
 	if obs != nil {
 		obs()
 	}
@@ -508,10 +524,11 @@ func assembleCmdReply(r *cmdReq, n int) []byte {
 	return []byte(b.String())
 }
 
-// cmdSlot is one place in the pool: a client, or the schedule for the next
-// attempt to start one.
+// cmdSlot is one place in the pool: a client, one still waiting to attach, or
+// the schedule for the next attempt to start one.
 type cmdSlot struct {
 	client  *cmdClient
+	waiting *cmdClient // started, not attached yet
 	dialing bool
 	next    time.Time
 	backoff time.Duration
@@ -526,10 +543,14 @@ type cmdPool struct {
 	mu     sync.Mutex
 	slots  []*cmdSlot
 	closed bool
+	// readyWait is cmdReadyWait; a field so that a test need not sit it out.
+	readyWait time.Duration
+	dials     sync.WaitGroup // dials whose client close() cannot see yet
+	closing   sync.WaitGroup // clients being closed
 }
 
 func newCmdPool(d *Driver, dial cmdDialFunc, size int) *cmdPool {
-	p := &cmdPool{d: d, dial: dial}
+	p := &cmdPool{d: d, dial: dial, readyWait: cmdReadyWait}
 	for i := 0; i < size; i++ {
 		p.slots = append(p.slots, &cmdSlot{})
 	}
@@ -537,7 +558,7 @@ func newCmdPool(d *Driver, dial cmdDialFunc, size int) *cmdPool {
 }
 
 // ensure starts a client in every empty slot whose backoff has run out. It
-// never waits: a call arriving while no client is ready is answered by exec.
+// never waits. Its caller has just had an answer from the server.
 func (p *cmdPool) ensure() {
 	now := time.Now()
 	p.mu.Lock()
@@ -550,6 +571,7 @@ func (p *cmdPool) ensure() {
 			continue
 		}
 		s.dialing = true
+		p.dials.Add(1)
 		go p.start(s)
 	}
 }
@@ -559,18 +581,20 @@ func (p *cmdPool) start(s *cmdSlot) {
 	conn, err := p.dial(p.d.bin, s.legacy)
 	var c *cmdClient
 	if err == nil {
-		c = newCmdClient(p.d, conn)
-		select {
-		case <-c.ready:
-		case <-c.dead:
-			err = errChannelDown
-		case <-time.After(cmdReadyWait):
-			err = errors.New("tmux: control client did not attach")
-		}
+		c = newCmdClient(p.d, conn, &p.closing)
+	}
+	p.mu.Lock()
+	s.waiting = c
+	closed := p.closed
+	p.mu.Unlock()
+	p.dials.Done()
+	if c != nil && !closed {
+		err = p.awaitAttach(c)
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	s.dialing = false
+	s.waiting = nil
 	if err != nil || p.closed {
 		if c != nil {
 			c.poison(errChannelDown, false)
@@ -608,6 +632,24 @@ func (p *cmdPool) start(s *cmdSlot) {
 	if gone {
 		s.client = nil
 		s.next = time.Now().Add(cmdDialBackoffMin)
+	}
+}
+
+// awaitAttach waits until c has attached or is gone, with no limit: a server
+// that is stopped answers once it runs again, and closing the client before
+// then is what 3.6a does not survive.
+func (p *cmdPool) awaitAttach(c *cmdClient) error {
+	late := time.NewTimer(p.readyWait)
+	defer late.Stop()
+	for {
+		select {
+		case <-c.ready:
+			return nil
+		case <-c.dead:
+			return errChannelDown
+		case <-late.C:
+			p.d.counters.incr(counterCmdAttachLate)
+		}
 	}
 }
 
@@ -655,19 +697,28 @@ func (p *cmdPool) pick() *cmdClient {
 	return bestWedged
 }
 
+// close ends every client the pool started, attached or still waiting to
+// attach, and returns once they are gone: a client waiting on a stopped server
+// does not leave on its own when the service exits.
 func (p *cmdPool) close() {
 	p.mu.Lock()
 	p.closed = true
+	p.mu.Unlock()
+	p.dials.Wait()
+	p.mu.Lock()
 	var clients []*cmdClient
-	for _, s := range p.slots {
-		if s.client != nil {
-			clients = append(clients, s.client)
+	for _, slot := range p.slots {
+		for _, c := range []*cmdClient{slot.client, slot.waiting} {
+			if c != nil {
+				clients = append(clients, c)
+			}
 		}
 	}
 	p.mu.Unlock()
 	for _, c := range clients {
 		c.poison(errChannelDown, false)
 	}
+	p.closing.Wait()
 }
 
 // WithCommandChannel routes the multiplexer's read commands over persistent
@@ -697,8 +748,8 @@ func (d *Driver) installCommandChannel() {
 	d.run = d.routeRun
 }
 
-// CloseCommandChannel detaches the control clients. Safe to call on a driver
-// that never enabled the channel.
+// CloseCommandChannel ends the control clients, and returns once they are
+// gone. Safe to call on a driver that never enabled the channel.
 func (d *Driver) CloseCommandChannel() {
 	if d.cmdPool != nil {
 		d.cmdPool.close()
@@ -715,7 +766,18 @@ func (d *Driver) routeRun(ctx context.Context, name string, args ...string) ([]b
 		d.counters.incr(counterCmdFallbackKind)
 		return d.execMux(ctx, name, args)
 	}
-	d.cmdPool.ensure()
+	out, err := d.routeRead(ctx, name, args, lines)
+	// Only an answered read starts a client: one started against a stopped
+	// server waits in its queue, and so do its replacements after each restart
+	// of the service (muster #982).
+	if err == nil {
+		d.cmdPool.ensure()
+	}
+	return out, err
+}
+
+// routeRead answers one read on a control client where there is one.
+func (d *Driver) routeRead(ctx context.Context, name string, args, lines []string) ([]byte, error) {
 	c := d.cmdPool.pick()
 	if c == nil {
 		d.counters.incr(counterCmdFallbackNone)
