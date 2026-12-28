@@ -197,7 +197,9 @@ const (
 	// above: nothing is waiting on a human's answer and no text is sitting
 	// unsent, because there is simply nothing painted yet to hold either.
 	// Used on PromptDelivery.WaitingOn only — see that type's own doc for
-	// why SessionState.WaitingOn does not need it.
+	// why SessionState.WaitingOn does not need it. Also the class of a prompt
+	// held for a delivery lane that is still waiting for the agent process
+	// (muster #979); Evidence says which of the two it is.
 	WaitingStarting WaitingReason = "starting"
 )
 

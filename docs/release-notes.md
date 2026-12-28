@@ -10,6 +10,13 @@ first final that carried it; a final that carried no entry has no heading.
 
 ## Next version (unreleased)
 
+- **A sandboxed create no longer loses its first prompt on a machine with a delivery module** (muster #979,
+  terminal runtime). Where the session's lane never came up, the create answered `201`, `promptDelivery.outcome`
+  read `unknown` and nothing was ever written. The prompt now stays pending (`waitingOn: "starting"`, the
+  `evidence` naming the lane) and is delivered once: by the lane if it comes up, otherwise typed into the session
+  after the service stops waiting for the lane, two minutes by default. **What to do:** allow for that delay
+  before you treat a pending prompt as lost.
+
 - **A person's own create now delivers a first prompt that is a slash command** (muster #951). `create` with
   `prompt: "/…"` answered `201` and the session then never received it, even with a valid human proof, on the
   terminal runtime. It is now delivered as typed where the machine that runs the session finds the create to be

@@ -2251,7 +2251,9 @@ branch on any of them without parsing English a driver is free to reword.
 `waitingOn` carries `WaitingReason`'s same closed vocabulary — `prompt` for a
 dialog (`prompt` itself, §2.7, still names the specific question, exactly as
 it already does for an ordinary `waiting_input` session), `unsent-input` for
-an occupied composer, or `starting` for no composer painted at all yet — set
+an occupied composer, or `starting` for no composer painted at all yet, or for
+a delivery lane still waiting for the agent process to come up (muster #979; the
+`evidence` says which) — set
 from the SAME observation that produced `evidence` in the same write, so the
 two can never disagree about one wait. Absent means unclassified (§5.7): a
 driver that has not resolved the initial "which of these" question, or a
