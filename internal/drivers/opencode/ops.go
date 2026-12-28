@@ -448,6 +448,7 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 			rec.CacheCopy = srv.sandbox.PackageCache.Copy
 		}
 		d.stampProcess(rec, srv)
+		judgeRestart(rec, nil) // muster #992: no turn yet, so nothing has ended
 		if err := d.store.write(rec); err != nil {
 			d.discardServer(srv)
 			return fleet.Session{}, err
@@ -1013,6 +1014,7 @@ func (d *Driver) Interrupt(ctx context.Context, req fleet.Request, ref fleet.Ses
 	defer cancel()
 	defer d.invalidateStatus(known.srv) // muster #419: an aborted turn changes the status
 	path := "/session/" + url.PathEscape(ref.ID) + "/abort"
+	d.recordAbort(ctx, known.srv, ref.ID) // muster #992: before the abort is sent
 	if err := d.do(ctx, known.srv, "POST", path, nil, nil); err != nil {
 		if isNotFound(err) {
 			return fleet.Ack{}, fmt.Errorf("%w: %q", fleet.ErrNoSuchSession, ref.ID)

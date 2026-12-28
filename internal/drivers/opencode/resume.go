@@ -342,6 +342,16 @@ func (d *Driver) relaunchWith(ctx context.Context, rec *sessionRecord, env map[s
 		}
 	}
 	d.stampProcess(rec, srv)
+	// muster #992: the newest message is read before the write that drops what was
+	// recorded of the earlier runtime, and judged by it. A failed read keeps what was
+	// recorded, for the next start to judge.
+	newest, err := d.newestMessage(rctx, srv, rec.ID)
+	if err != nil {
+		d.say("opencode: session %s: how its last turn ended could not be read at this start: %v", rec.ID, err)
+	} else {
+		judgeRestart(rec, newest)
+	}
+	srv.cutReply = rec.CutReply
 	// muster #423: a process serves the session now, so the record no longer says
 	// parked, in the same write that names the process.
 	rec.Parked = nil
@@ -352,7 +362,7 @@ func (d *Driver) relaunchWith(ctx context.Context, rec *sessionRecord, env map[s
 		return nil, nil, err
 	}
 	d.startTrail(rec.ID, srv) // muster #913
-	return srv, d.interruptedTurn(rctx, srv, rec.ID), nil
+	return srv, turnCut(newest, rec.CutReply), nil
 }
 
 // errRuntimeLostSession is relaunch's answer when the runtime it started does not
@@ -555,30 +565,21 @@ func (d *Driver) serverShellFor(rec *sessionRecord) *server {
 		srv.sandbox = plan.state()
 	}
 	d.restoreMessaging(srv, rec)
+	srv.cutReply = rec.CutReply // muster #992
 	srv.persisted.Store(true)
 	return srv
 }
 
-// interruptedTurn reports a turn the previous process was in the middle of: the
-// newest message is the caller's with no answer, or an answer the runtime never
-// finished. Nothing is running in a freshly started server, so either is a turn
+// interruptedTurn reports a turn the previous process was in the middle of
+// (turnCut). Nothing is running for it in a freshly started server, so it is a turn
 // that stopped with the service rather than one still going. Nil when the history
 // shows none, or cannot be read — absence of evidence, not a claim of a clean end.
 func (d *Driver) interruptedTurn(ctx context.Context, srv *server, id string) *fleet.TurnEnd {
-	var msgs []wireMessage
-	if err := d.do(ctx, srv, "GET", "/session/"+url.PathEscape(id)+"/message?limit=1", nil, &msgs); err != nil || len(msgs) == 0 {
+	newest, err := d.newestMessage(ctx, srv, id)
+	if err != nil {
 		return nil
 	}
-	info := msgs[0].Info
-	cut := (info.Role == "user") || (info.Role == "assistant" && info.Error == nil && info.Time.Completed == 0)
-	if !cut {
-		return nil
-	}
-	return &fleet.TurnEnd{
-		Outcome:   "interrupted",
-		Reason:    "the service stopped while a turn was running; that turn did not finish",
-		Retryable: true,
-	}
+	return turnCut(newest, srv.cutReply)
 }
 
 // stampProcess records which process serves rec's session now: its binary, its

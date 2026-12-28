@@ -261,6 +261,7 @@ var (
 	shapeMessageInfo = objectShape(
 		field("id", strShape),
 		field("role", strShape),
+		optField("parentID", strShape),
 		field("time", objectShape(
 			field("created", intShape),
 			optField("completed", intShape),

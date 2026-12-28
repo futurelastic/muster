@@ -18,7 +18,9 @@ import (
 // muster #840 against the REAL runtime (opt-in, FLEET_OPENCODE_INTEGRATION=1): a
 // turn waiting on a 1.x runtime's tool servers, cut by a clean stop with adoption
 // on, reads interrupted after the restart and after the next one; a turn the caller
-// aborted still reads failed. One tool server accepts the connection and never
+// aborted still reads failed. muster #992 is the same when the service ends without
+// a clean stop, where the question is cut under a runtime that is still running.
+// One tool server accepts the connection and never
 // answers, which is what keeps the runtime's GET /mcp open. No model is reached,
 // so nothing is spent.
 func TestIntegration_ATurnCutByARestartWhileStillAskedReadsInterrupted(t *testing.T) {
@@ -39,14 +41,19 @@ func TestIntegration_ATurnCutByARestartWhileStillAskedReadsInterrupted(t *testin
 	cases := []struct {
 		name string
 		// wait is how long after the send the turn is left before anything happens.
-		wait      time.Duration
-		abort     bool
+		wait  time.Duration
+		abort bool
+		// unclean ends the first service as a crash does: the runtime is left
+		// running and its open question is cut.
+		unclean   bool
 		outcome   string
 		retryable bool
 	}{
 		{name: "the restart cuts it", wait: 3 * time.Second, outcome: "interrupted", retryable: true},
 		{name: "the restart cuts it at once", outcome: "interrupted", retryable: true},
 		{name: "the caller aborts it first", wait: 3 * time.Second, abort: true, outcome: "failed"},
+		{name: "the service dies under it", wait: 3 * time.Second, unclean: true, outcome: "interrupted", retryable: true},
+		{name: "the caller aborts it, then the service dies", wait: 3 * time.Second, abort: true, unclean: true, outcome: "failed"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -85,7 +92,15 @@ func TestIntegration_ATurnCutByARestartWhileStillAskedReadsInterrupted(t *testin
 				}
 				time.Sleep(2 * time.Second)
 			}
-			for _, when := range []string{"after the restart", "after a second restart"} {
+			for i, when := range []string{"after the restart", "after a second restart"} {
+				if tc.unclean && i == 0 {
+					known, ok := d.wasSeen(sess.ID)
+					if !ok {
+						t.Fatal("the session is not held")
+					}
+					leakGuard(t, known.srv.proc.pid())
+					known.srv.detach()
+				}
 				if err := d.Shutdown(); err != nil {
 					t.Fatal(err)
 				}
