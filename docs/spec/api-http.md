@@ -3256,7 +3256,11 @@ entry, and never past the send itself; a `session.record` says when it ends (§2
 is read and nowhere downstream. The terminal runtime emits (muster #442, ADR 442):
 `text` in both directions (the assistant's prose by the same predicate as `turns`,
 with `model`; what a person typed, a top-level user entry of human origin that is not
-the runtime's own markup, with or without images); `reasoning` when the runtime wrote
+the runtime's own markup, with or without images); a slash command a person sent, as a
+`text` of role `user` reading `/name args` (muster #881: the runtime's tags are removed
+and never served; a command the runtime runs itself is served once, from its
+`local_command` echo, never its output; a name without a slash is the model invoking a
+skill and is left out); `reasoning` when the runtime wrote
 it out; `tool` for any tool's call, paired by exact id with its result; `summary` for
 a compaction; `image` carrying a `media` reference (the person's attachments and the
 images a tool returned); and `parent`, the id of the call that started a delegated
