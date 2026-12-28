@@ -2387,9 +2387,10 @@ func (d *Driver) doWithKey(ctx context.Context, req fleet.Request, method, path 
 	if req.HumanProof != "" {
 		httpReq.Header.Set("Fleet-Human-Proof", req.HumanProof)
 	}
-	// muster #751: the same human-relay assertion a send carries, for the
-	// owner's audit record, and this machine's record id, which the owner hands
-	// back on a replay. The id is an extension header: an older peer ignores it.
+	// muster #751: the same human-relay assertion a send carries, which the owner
+	// judges for its audit record and, since #951, for delivery of the prompt,
+	// and this machine's record id, which the owner hands back on a replay. The
+	// id is an extension header: an older peer ignores it.
 	if req.HumanRelay {
 		v := "1"
 		if req.HumanRelayPerson {

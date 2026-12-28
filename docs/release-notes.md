@@ -10,6 +10,13 @@ first final that carried it; a final that carried no entry has no heading.
 
 ## Next version (unreleased)
 
+- **A person's own create now delivers a first prompt that is a slash command** (muster #951). `create` with
+  `prompt: "/…"` answered `201` and the session then never received it, even with a valid human proof, on the
+  terminal runtime. It is now delivered as typed where the machine that runs the session finds the create to be
+  a person's own turn, by the same rules as `input`: the `human-relay` grant, a listed acting person, a relay's
+  assertion of either, or a proof. Without one it is refused as before. **What to do:** note that a client
+  holding `human-relay` now has its create's `/` prompt run as a command, as its `input` already does.
+
 - **Request numbers stay answerable across a paced relaunch** (muster #766). After a relaunch, a reply to a
   numbered message the old session had sent was refused `sender-closed`, and the resumed session got
   `no-such-request` for numbers it still showed. The run now moves those records to the session that replaces

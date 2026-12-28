@@ -1223,8 +1223,9 @@ service, and not once the header has expired.
   (the bare id it signed) and `issuer` the fingerprint of the key that signed it.
   `proofRefused` is the first check a proof that was sent failed (see *Signed human
   proof*); the call was delivered labelled. A create's prompt record carries the
-  same fields (muster #743), save that a refused proof there changes only the
-  record: a create's prompt is never labelled, so it is delivered exactly as sent.
+  same fields (muster #743). A create's prompt is never labelled, so a refused
+  proof there labels nothing; it can only leave a prompt that begins with `/`
+  refused, as with no proof at all (muster #951).
 - **`humanRelay`** is the fact the service itself computed: the caller holds the
   `human-relay` grant, its honoured person is in its `humanRelayFor`, a configured
   peer asserted it, or a signed human proof verified here. `via` says which.
@@ -1853,10 +1854,14 @@ initial prompt exactly as for an `input`, with two values of the create's own:
 has no id yet), and the `bodyHash` covers the exact `prompt` bytes. A valid proof
 makes the prompt the user's own turn, recorded in the input-audit
 (`GET …/input-audit`, above) under the new session's id with `via: "proof"`,
-`person` and `issuer`. A missing or invalid proof **never fails the create**: the
-prompt is delivered exactly as it is without one, and only the record changes
-(`proofRefused: <code>`). The record is written before the prompt is handed to the
-driver and completed with the new session's id once it answers, so a create that
+`person` and `issuer`. A valid proof also decides delivery (muster #951): the
+prompt is delivered as that person's own turn, so on the terminal runtime one
+that begins with `/` is typed exactly as sent. A missing or invalid proof
+**never fails the create**: the prompt is delivered exactly as it is without one,
+and the record says why (`proofRefused: <code>`). So a prompt that begins with
+`/` is then refused, and the session starts without it, unless a grant or a list
+already makes the turn the person's (below). The record is written before the
+prompt is handed to the driver and completed with the new session's id once it answers, so a create that
 fails after the handover still leaves an `error` record. A proof for `input` is
 refused on a create and the
 reverse — the two verbs never stand in for each other. Across a relay the header
@@ -1868,8 +1873,19 @@ before the driver is asked, so a replay does not undo that: an exact retry with
 the same header spends nothing new, while a different valid proof sent with a
 replay is spent. A relayed create carries the `Fleet-Human-Relay` assertion as a
 send does (muster #751), so a caller whose turn is human by its `human-relay`
-grant, or as a listed acting person, is recorded so on the owning machine. It
-changes the record only: a create's prompt is delivered the same either way.
+grant, or as a listed acting person, is recorded so on the owning machine.
+
+**Which prompt may begin with `/`** (muster #951). The machine that runs the
+session decides, by the same rules as for `input`: the `human-relay` grant, a
+listed acting person, a trusted relay's assertion of either, or a valid proof
+(under `humanRelay: "proof-only"`, the proof alone). Nothing in the body sets
+it. The finding stays with the prompt while it waits for the session to be
+ready, and covers the retry. On the terminal runtime a `/` prompt without it is
+refused (`promptDelivery.outcome: "refused"`), except the session commands
+`/rename`, `/rc` and `/remote-control` under their own rules; a leading `!` is
+refused for everyone. An `Idempotency-Key` replay delivers nothing a second
+time. The agent-protocol runtimes still refuse such a prompt at the create,
+whoever sends it.
 
 **`settings`** (#247) is a JSON object passed to the agent CLI at launch as
 `--settings '<json>'`, for settings the CLI reads only at boot and from no

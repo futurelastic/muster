@@ -8037,7 +8037,13 @@ func (d *Driver) deliverInitialPrompt(ctx context.Context, req fleet.Request, re
 	// muster #938: a create names no earlier run, so whatever its request says
 	// about one does not bind the prompt's write.
 	req.Expect = fleet.Expectation{}
-	receipt, err := d.Send(ctx, req, ref, prompt, driver.SendOptions{Submit: true, Route: fleet.RouteAuto})
+	// muster #951: what the service found about the create's caller travels with
+	// the prompt, however long it waited, so a prompt that begins with "/" is
+	// delivered for a person's own turn and refused for anyone else (#180).
+	own := driver.SendOptions{Submit: true, HumanRelay: req.HumanRelay, HumanRelayPerson: req.HumanRelayPerson}
+	first := own
+	first.Route = fleet.RouteAuto
+	receipt, err := d.Send(ctx, req, ref, prompt, first)
 	if err != nil {
 		// A transport-level error Send itself already wraps and named. #86:
 		// resolved as unknown, not refused — nothing declined this delivery,
@@ -8098,7 +8104,9 @@ func (d *Driver) deliverInitialPrompt(ctx context.Context, req fleet.Request, re
 	// The retry is pinned to the terminal, and is a resume: composer-shaped, so
 	// no lane is ever offered it, and it can only finish what the terminal's own
 	// stranded record holds (#184's reason for the pin, kept here).
-	retry, err := d.Send(ctx, req, ref, prompt, driver.SendOptions{Submit: true, ResumeIfStranded: true, Route: fleet.RouteTerminal})
+	resume := own
+	resume.ResumeIfStranded, resume.Route = true, fleet.RouteTerminal
+	retry, err := d.Send(ctx, req, ref, prompt, resume)
 	// #101: the resume path used to report `submitted` unconditionally, which
 	// is why this compared against it. It now confirms the submit the same
 	// way the first attempt does and reports `queued` on the same evidence

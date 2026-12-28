@@ -82,12 +82,17 @@ type Request struct {
 	// which only hands it back. It selects nothing and grants nothing.
 	DeliveryID string
 
-	// HumanRelay is what the entering machine found about a create's caller,
-	// for a remote driver to assert to the owning machine as a send does (muster
-	// #751): the prompt is a person's own message. HumanRelayPerson says the
-	// finding rests on the acting person being listed for the caller, not on a
-	// grant. It affects the owner's audit record only, never delivery, and is
-	// false on every other operation.
+	// HumanRelay says a create's prompt is a person's own message, as the
+	// service established it: on the machine that serves the create, from the
+	// caller's grant or list, a trusted relay's assertion, or a valid human
+	// proof; on the way to a peer, what the entering machine found, which a
+	// remote driver asserts to the owner as a send does (muster #751) and the
+	// owner judges again. A driver delivers the prompt by it as a send's is
+	// (driver.SendOptions.HumanRelay), so a prompt that begins with "/" is
+	// typed only for such a turn (muster #951), and the owner records it.
+	// HumanRelayPerson says the finding rests on the acting person being listed
+	// for the caller, not on a grant. Nothing in the request body sets either,
+	// and both are false on every other operation.
 	HumanRelay       bool
 	HumanRelayPerson bool
 
