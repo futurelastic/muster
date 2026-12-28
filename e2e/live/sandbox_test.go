@@ -60,11 +60,6 @@ const (
 	sandboxMaxSessions = 6
 )
 
-// sandboxOpencodeRuntime is the runtime whose tool servers are declared in a
-// project `opencode.json` (`mcp`) rather than a terminal `--mcp-config` file
-// (`mcpServers`). The instrument setup branches on it.
-var sandboxOpencodeRuntime kit.RuntimeID = "opencode"
-
 // sandboxRefusalIDs is the refusal pass's case order, matching the kit's
 // chooser so a report reads S11 … S14.
 var sandboxRefusalIDs = []kit.RefusalID{kit.RefusalS11, kit.RefusalS12, kit.RefusalS13, kit.RefusalS14}
@@ -701,8 +696,9 @@ func (sc *sandboxCell) refuseBare(ctx context.Context) error {
 
 // applyInstrument writes the runtime's project-local tool-server config so the
 // confined session starts the probe script as a local tool server. The shape is
-// per runtime: a terminal runtime takes a `--mcp-config` file (`mcpServers`),
-// opencode reads its own project `opencode.json` (`mcp`).
+// per runtime: a terminal runtime takes a `--mcp-config` file (`mcpServers`);
+// opencode, native or in its protocol mode, reads the working folder's
+// `opencode.json` (`mcp`).
 func (sc *sandboxCell) applyInstrument() error {
 	if kit.Traits(sc.runtime()).NoToolConfig {
 		// The probe script is run from the session's own shell instead.
@@ -710,7 +706,7 @@ func (sc *sandboxCell) applyInstrument() error {
 		return nil
 	}
 	script := sc.layout(kit.InstrumentStart).ScriptPath()
-	if sc.plan.row.Runtime == sandboxOpencodeRuntime {
+	if kit.Traits(sc.runtime()).ProjectToolConfig {
 		cfg := map[string]any{
 			"mcp": map[string]any{
 				"e2eprobe": map[string]any{
