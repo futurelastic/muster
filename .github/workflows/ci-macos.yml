@@ -79,6 +79,8 @@ jobs:
           go-version-file: go.mod
       - name: Build
         run: go build -o "$RUNNER_TEMP/muster" ./cmd/muster
+      - name: launchd and an unreadable log directory (964)
+        run: ./scripts/measure-launchd-log-mode.sh
       # The keeper (#890) starts a real agent, holds its pipes over a unix socket
       # in an owner-only directory, and journals both ways. Its process-identity
       # branch (kern.bootsessionuuid, ps -o lstart=) and its shorter socket-path

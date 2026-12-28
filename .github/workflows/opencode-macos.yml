@@ -16,6 +16,8 @@ name: opencode suite macOS
 # holds no secret. The counts, and each skip with its reason, are in the job
 # summary. A run that never got a Mac says "Not run".
 on:
+  push:
+    branches: ["fix/capture-cause-macos-checks-753-884-964"]
   workflow_dispatch:
     inputs:
       ref:
