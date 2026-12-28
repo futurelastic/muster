@@ -321,7 +321,7 @@ func (d *Driver) allStartCommands(ctx context.Context) (map[serverTag][]startedP
 // one, and the listing shows that one.
 func (d *Driver) rememberRun(r paneRow, panes []startedPane) (m dirMentions, found bool) {
 	for _, p := range panes {
-		if p.session != r.session || !p.created.Equal(r.created) {
+		if p.session != r.muxName() || !p.created.Equal(r.created) {
 			continue
 		}
 		found = true
@@ -565,7 +565,7 @@ func (d *Driver) closingDirs(ctx context.Context, row paneRow) ([]string, error)
 			// Another session naming the same directory (a grouped view of
 			// this one, or a session of the same name on the other server)
 			// keeps it.
-			if tag != target || p.session != row.session {
+			if tag != target || p.session != row.muxName() {
 				others.add(p.command)
 				continue
 			}

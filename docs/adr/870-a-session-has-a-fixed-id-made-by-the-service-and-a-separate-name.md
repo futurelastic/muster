@@ -1,14 +1,13 @@
 # 870 — a session has a fixed id made by the service, and a separate name
 
-Status: **accepted, partly built** (muster #870, the contract of the epic whose
+Status: **accepted, built** (muster #870, the contract of the epic whose
 build issues are #871–#873). Muster **#871 has landed**: resolving an address
 through an earlier name, `previousNames` on a session, the `Fleet-Name-Moved`
 header, and the five verbs refused through an old name. Muster **#872 has landed**:
 `rename` is served on every runtime, and a runtime with ids of its own keeps the id
 and gets the fixed-id event form (its `202` carries that `id`, and capabilities say
-`renames`). The minted id on the terminal runtime (#873) is still to build;
-every other statement below about what the service does is a decision to be built,
-with the build issues named where the contract stops and their work begins.
+`renames`). Muster **#873 has landed**: the minted id on the terminal runtime,
+behind `FLEET_TMUX_FIXED_IDS=on`, off by default.
 
 ## Context
 
@@ -241,6 +240,15 @@ carries `from`/`to` — and a caller sees today's behaviour.
   terminal runtime.
 - **Ids already fixed stay fixed.** A session created while the setting was on
   keeps its fixed id; turning the setting off does not un-fix it.
+
+The setting is `FLEET_TMUX_FIXED_IDS=on` (install.md). Three points it settles:
+
+- A create that asks for a live id as its name is not given it: the name is
+  numbered, like a name a live session holds. A rename onto one is `409 conflict`.
+- A session this service had recorded before the setting was turned on keeps its
+  name as its id. One it has never recorded is adopted and gets an id.
+- A session whose two copies of the id disagree is listed and addressed by its
+  name, and reads `unknown`.
 
 ### A session made before the setting, and a rolled-back build
 

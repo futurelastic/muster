@@ -2662,7 +2662,8 @@ of acting.
 `{"text": "…"}`, with the same delivery receipt as a send. `{machine}` is the
 machine the request came from, `{request}` its id. The text reaches the session
 that sent the request, even if it has been renamed; `404` `sender-closed` if it
-has closed, `404` `no-such-request` if this caller has no such request. A session
+has closed, `404` `no-such-request` if this caller has no such request, and `409`
+`relaunching` (retryable) while a paced relaunch is replacing that session. A session
 credential may only answer a request it received.
 
 ### `GET /v1/machines/{machine}/requests/{request}/final-message` — what the receiver last wrote (#718)
@@ -3161,17 +3162,18 @@ that is not UTF-8, holds a control character or is longer than 512 bytes is refu
 `400`; names are never cleaned or numbered. A name a session only used to have is
 free to take.
 
-> **Accepted, partly built.** A contract that makes the id service-minted, opaque,
+> **The id and the name.** A contract that makes the id service-minted, opaque,
 > fixed for the session's life, and separate from the name — so a rename changes
 > only the name and a subscriber that filters by id never re-keys — is recorded
 > in [ADR 870](adr/870-a-session-has-a-fixed-id-made-by-the-service-and-a-separate-name.md)
-> and built in stages by #871–#873. **#871 has landed**: a call addressed through
+> and built in stages by #871–#873. **#871**: a call addressed through
 > a name the session used to hold is resolved to the session — an old name is an
 > address — and the five verbs `close`, `discard`, `keys`, `rename` and
 > `interrupt` are refused `409 stale-name` through one (the other verbs act); a
 > read carries `previousNames` and a receipt carries the `Fleet-Name-Moved` header.
-> **#872 has landed**: the service holds the name of a session whose id is fixed.
-> Still to come: a service-minted fixed id on the terminal runtime (#873).
+> **#872**: the service holds the name of a session whose id is fixed. **#873**:
+> with `FLEET_TMUX_FIXED_IDS=on` a new terminal session has a service-minted fixed
+> id; with it off, its id is its name, as before.
 
 `202`, with the name half and the title half reported separately:
 
@@ -3430,6 +3432,10 @@ with its own environment needs `env` for it in the request; the values are held 
 memory only. The request fields, the run, the row states and reasons, the pacing
 and the restart rules are in [`docs/spec/api-http.md`](spec/api-http.md),
 *The paced relaunch*.
+
+A session the run resumes has a new credential. The run moves its open request
+numbers to it, so questions between sessions can still be answered by number; a
+row whose `error` says they were not moved is the case where they cannot.
 
 ### `POST /v1/runtimes/{runtime}/quota/resume` (#623)
 

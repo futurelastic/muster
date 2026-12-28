@@ -535,16 +535,16 @@ func (d *Driver) turnsFor(id, cwd string, conv *fleet.ConversationRef) *int {
 // for this to report, so it costs one map read and nothing more — the same
 // "only a flagged/marked session ever opens a record" discipline List's own
 // turns loop and #56's LastTurn upgrade both already follow.
-func (d *Driver) upgradeTurnsFromRecord(ctx context.Context, st fleet.SessionState, cwd, name string, created time.Time, paneID string, pid int) fleet.SessionState {
+func (d *Driver) upgradeTurnsFromRecord(ctx context.Context, st fleet.SessionState, r paneRow) fleet.SessionState {
 	if d.conversations == nil {
 		return st
 	}
-	if _, ok := d.deliveryMarkFor(name, cwd); !ok {
+	if _, ok := d.deliveryMarkFor(r.session, r.cwd); !ok {
 		return st
 	}
-	ref := d.conversations.lookup(conversationKey{pane: paneID, created: created}, cwd, name, created,
-		processGeneration{pid: pid}, d.liveConversationSource(ctx, pid, cwd))
-	st.Turns = d.turnsFor(name, cwd, ref)
+	ref := d.conversations.lookup(conversationKey{pane: r.paneID, created: r.created}, r.cwd, r.muxName(), r.created,
+		processGeneration{pid: r.pid}, d.liveConversationSource(ctx, r.pid, r.cwd))
+	st.Turns = d.turnsFor(r.session, r.cwd, ref)
 	return st
 }
 
@@ -580,7 +580,7 @@ func (d *Driver) quotaRecordPathFor(ctx context.Context, r paneRow) (string, boo
 	if d.conversations == nil {
 		return "", false
 	}
-	ref := d.conversations.lookup(conversationKey{pane: r.paneID, created: r.created}, r.cwd, r.session, r.created,
+	ref := d.conversations.lookup(conversationKey{pane: r.paneID, created: r.created}, r.cwd, r.muxName(), r.created,
 		processGeneration{pid: r.pid}, d.liveConversationSource(ctx, r.pid, r.cwd))
 	if ref == nil || !ref.Known {
 		return "", false

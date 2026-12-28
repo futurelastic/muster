@@ -34,11 +34,14 @@ import (
 // than the driver, but one that would have made every subscription test
 // quietly untrustworthy.
 type fakeMux struct {
-	mu       sync.Mutex
-	calls    [][]string
-	sessions []fakeSession
-	captures map[string]string
-	failList bool
+	// createAdds makes new-session add the session it was asked for, for a test
+	// that goes on to list what it created.
+	createAdds bool
+	mu         sync.Mutex
+	calls      [][]string
+	sessions   []fakeSession
+	captures   map[string]string
+	failList   bool
 	// startReads counts the listings that asked for start commands, and
 	// startReadErr, when set, is what they fail with (muster #838).
 	startReads   int
@@ -471,6 +474,9 @@ type fakeSession struct {
 	// account models accountOption (muster #792): the account folder the session
 	// was started on, "" when none was recorded. Emitted as the twelfth field.
 	account string
+	// fixedID models sessionIDOption (muster #873): the session's own copy of
+	// its fixed id. Emitted as the thirteenth field, when asked for.
+	fixedID string
 	// startCmd is #{pane_start_command} of the session's active pane, and
 	// otherCmds that of its other panes: what says which private directory a
 	// session was started under (muster #838).
@@ -624,9 +630,17 @@ func (f *fakeMux) exec(ctx context.Context, name string, args ...string) ([]byte
 			if j < 0 {
 				return nil, errors.New("can't find session: " + only)
 			}
-			if !strings.Contains(args[len(args)-1], "#{pane_id}") {
+			if format := args[len(args)-1]; !strings.Contains(format, "#{pane_id}") {
 				s := f.sessions[j]
-				return []byte(s.name + sep + itoa64(s.created) + sep + s.cwd + "\n"), nil
+				created := itoa64(s.created)
+				if strings.Contains(format, "#{session_id}") {
+					created += s.id
+				}
+				fields := []string{s.name, created}
+				if strings.Contains(format, "#{"+sessionIDOption+"}") {
+					fields = append(fields, s.fixedID)
+				}
+				return []byte(strings.Join(append(fields, s.cwd), sep) + "\n"), nil
 			}
 		}
 		// What follows the last expansion in the format is printed after every
@@ -660,6 +674,9 @@ func (f *fakeMux) exec(ctx context.Context, name string, args ...string) ([]byte
 			if strings.Contains(strings.Join(args, " "), "#{"+accountOption+"}") {
 				fields = append(fields, s.account)
 			}
+			if strings.Contains(strings.Join(args, " "), "#{"+sessionIDOption+"}") {
+				fields = append(fields, s.fixedID)
+			}
 			// The fingerprint comes only when the listing asked for it, as the
 			// real multiplexer answers a format it was given (#449).
 			if strings.Contains(strings.Join(args, " "), "#{window_activity}") {
@@ -691,6 +708,31 @@ func (f *fakeMux) exec(ctx context.Context, name string, args ...string) ([]byte
 	case "new-session":
 		if f.failCreate {
 			return nil, errors.New("cannot create session")
+		}
+		if f.createAdds {
+			s := fakeSession{paneID: fmt.Sprintf("%%%d", 100+len(f.calls)), pid: 1000 + len(f.calls), created: 1785760000}
+			for i := 1; i+1 < len(args); i++ {
+				switch args[i] {
+				case "-s":
+					s.name = args[i+1]
+				case "-c":
+					s.cwd = args[i+1]
+				}
+			}
+			s.id = "$" + strings.TrimPrefix(s.paneID, "%")
+			f.sessions = append(f.sessions, s)
+			f.captures[s.paneID] = idleFixtureFor(s.name)
+		}
+		return nil, nil
+	case "set-option":
+		// The one option a later listing reads back (muster #873).
+		if i := slices.Index(args, sessionIDOption); i >= 2 && i+1 < len(args) {
+			target := strings.TrimPrefix(args[i-1], "=")
+			for j := range f.sessions {
+				if f.sessions[j].id == target || f.sessions[j].name == target {
+					f.sessions[j].fixedID = args[i+1]
+				}
+			}
 		}
 		return nil, nil
 	case "rename-session":

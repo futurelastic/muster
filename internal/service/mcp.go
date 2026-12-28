@@ -546,6 +546,13 @@ func (m *mcpServer) call(w http.ResponseWriter, r *http.Request, msg rpcRequest)
 		}
 		request, ok := m.svc.requests.byNumber(p.session.Handle, args.Number)
 		if !ok {
+			if m.refuseRelaunching(w, msg.ID, p) {
+				return
+			}
+			// The row may have ended, and moved the record, since the look above.
+			request, ok = m.svc.requests.byNumber(p.session.Handle, args.Number)
+		}
+		if !ok {
 			writeRPCResult(w, msg.ID, toolResult(toolError{Kind: fleet.ErrorNotFound, Reason: fleet.ReasonNoSuchRequest,
 				Message: "this session holds no message numbered " + strconv.Itoa(args.Number)}, true))
 			return
@@ -562,6 +569,12 @@ func (m *mcpServer) call(w http.ResponseWriter, r *http.Request, msg rpcRequest)
 			return
 		}
 		sent := m.svc.requests.sentAs(p.session.Handle, args.Number, args.Machine)
+		if len(sent) == 0 {
+			if m.refuseRelaunching(w, msg.ID, p) {
+				return
+			}
+			sent = m.svc.requests.sentAs(p.session.Handle, args.Number, args.Machine)
+		}
 		if len(sent) == 0 {
 			writeRPCResult(w, msg.ID, toolResult(toolError{Kind: fleet.ErrorNotFound, Reason: fleet.ReasonNoSuchRequest,
 				Message: "this session sent no request numbered " + strconv.Itoa(args.Number)}, true))
@@ -589,6 +602,18 @@ func (m *mcpServer) call(w http.ResponseWriter, r *http.Request, msg rpcRequest)
 	default:
 		writeRPCError(w, http.StatusOK, msg.ID, rpcInvalidParams, "unknown tool "+strconv.Quote(params.Name))
 	}
+}
+
+// refuseRelaunching answers a number the caller does not hold yet: a paced
+// relaunch is still bringing the caller up, and the records of the session it
+// replaces have not moved to it (muster #766).
+func (m *mcpServer) refuseRelaunching(w http.ResponseWriter, id json.RawMessage, p Principal) bool {
+	if !m.svc.relaunch.replacingSession(p.session.Runtime, p.session.ID, p.session.Handle) {
+		return false
+	}
+	refusal := relaunchingRefusal(m.svc.Self(), p.session.ID)
+	writeRPCResult(w, id, toolResult(toolError{Kind: refusal.Kind, Reason: refusal.Reason, Message: refusal.Message}, true))
+	return true
 }
 
 // deliver replays one send and reports its receipt. A receipt of any outcome is
