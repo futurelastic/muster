@@ -177,6 +177,9 @@ type Identity struct {
 	// while no listing has said. Resolve alone fills it in, in the same look that
 	// answers the id, so the two are of one record.
 	StartedAt *fleet.Timestamp
+	// Open is set by Resolve alone: the create that minted this credential has
+	// not finished, so nothing recorded under its id is known to be this run.
+	Open bool
 }
 
 // Open prepares the store under st's directory: it loads the state document and
@@ -574,7 +577,7 @@ func (s *Store) Resolve(handle string) (Identity, bool) {
 	defer s.mu.Unlock()
 	for _, r := range s.recs {
 		if r.File == handle {
-			out := Identity{Runtime: r.Runtime, ID: r.ID, Handle: r.File}
+			out := Identity{Runtime: r.Runtime, ID: r.ID, Handle: r.File, Open: r.open}
 			if r.StartedAt != nil {
 				started := *r.StartedAt
 				out.StartedAt = &started

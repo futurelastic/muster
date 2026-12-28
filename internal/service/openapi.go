@@ -132,6 +132,9 @@ var (
 	pVerifyOne  = inQuery("machine", "Only this machine's own id is accepted; another is refused.")
 	pIdemKey    = inHeader("Idempotency-Key", "Makes a repeat of this call answer as the first one did.")
 	pHumanProof = inHeader(humanProofHeader, "Proof that a person wrote this text, where the machine asks for one.")
+	// pSessionProof is the create's alone (muster #914).
+	pSessionProof = inHeader(sessionProofHeader, "The calling session's own credential, beside the bearer: proof "+
+		"of which session opens this one, recorded as `parent`. It grants nothing. Send it only to that session's own machine.")
 
 	// onSession is what every route on one session reads.
 	onSession     = []apiParam{pRuntime, pStartedAt, pDeadline}
@@ -276,7 +279,7 @@ func apiRoutes() []apiRoute {
 			description: "Takes the `create` grant. A body with `env`, `trustCwd`, `consents`, `mcpConfig` or " +
 				"`settings`, or one whose `permissionMode`, `posture` or `agentSpec` lets the session act without " +
 				"asking, takes `send` as well; the refusal names the field. An empty `env` takes nothing more.",
-			params: []apiParam{pIdemKey.must(), pHumanProof, pDeadline, pActingPerson, pActingIssuer},
+			params: []apiParam{pIdemKey.must(), pHumanProof, pSessionProof, pDeadline, pActingPerson, pActingIssuer},
 			body:   jsonBody[createSessionBody]("cwd"), answers: []apiAnswer{answers[fleet.Session](http.StatusCreated, "Created")}},
 		{pattern: "GET " + sessionPath, summary: "One session", params: onSession, answers: okJSON[fleet.Session]()},
 		{pattern: "GET " + sessionPath + "/environment", summary: "The environment a session was given",
