@@ -40,7 +40,7 @@ such session.
   would leave the machine unreadable until a restart. Before, each was killed at its deadline.
 - Captures and changes that are killed still take places in a stopped server's queue. That no longer changes an
   answer.
-- Not covered: on multiplexer 3.6a a stopped server dies on resume when the command channel has closed a client
-  that dialled it while stopped (muster #982). The reads decided here do not cause it and do not prevent it.
+- The reads decided here neither cause nor prevent the death of a stopped 3.6a server on resume, which the
+  command channel caused; see ADR 982.
 - Not covered: the service's doctor probe of a server still believes the refusal. What a create does on macOS
   when a full queue refuses its `new-session` was not measured.
