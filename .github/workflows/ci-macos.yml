@@ -154,6 +154,8 @@ jobs:
         run: |
           go test ./internal/accountfolder ./internal/trustseed -count=1 -v
           go test ./internal/drivers/tmux -run '^(TestCreateOnAnAccountFolder|TestProcessRecordWrittenThroughAnAccountFolder|TestCreateRefusesAnUnusableAccountFolder|TestCreateGivesOneAccountOnePath|TestCreateCarriesTheAnswers|TestSandbox(GrantCannotReachAnotherAccount|DefaultAccountOwnsNoAccountFolder|NarrowsItsOwnGrant|NarrowedGrant|GrantsLessWhere|ChecksTheFinishedPlan|GrantsNoAccountFolder|DoesNotFollowALink)|TestAConfigurationFolderOutsideTheAccountFolders|TestAccount|TestSetDefaultAccount|TestARefusedAccountFolder|TestAFolderRefused|TestTheMachinesOwnSignIn|TestTwoAccountsFigures|TestAFoldersFigures|TestABlockBelongs)' -count=1 -v
+          # muster #985: the command itself, which replaces its process here too.
+          go test ./cmd/muster -run '^TestRunDefault' -count=1 -v
       # muster #639: a session sends a message to another through the service's
       # messaging tool, with a real runtime, unsandboxed and sandboxed. The
       # sandbox differs per platform (a closed network keeps loopback here and

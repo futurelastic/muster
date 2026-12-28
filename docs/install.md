@@ -1064,6 +1064,13 @@ from what its login shell would hand it. What the shared `settings.json` sets ap
 account, so keep tokens and `apiKeyHelper` out of it on a machine with several accounts
 ([client-guide.md](client-guide.md#creating-a-session)).
 
+**A program outside the service** (a scheduled job, a terminal, a chat bridge) starts no session, so
+it starts the runtime on the machine's original sign-in whatever the default is. Start it through
+`muster run-default -- <command>` to put it on the default account (muster #985,
+[client-guide.md](client-guide.md#running-a-command-on-the-default-account-without-a-session)). The
+service records where its accounts are each time it starts, so after an upgrade start it once before
+the first such run.
+
 **Where the sign-in is kept.** On Linux the agent CLI writes it to `.credentials.json` (mode 0600)
 inside the configuration folder.
 
@@ -2276,6 +2283,25 @@ token authenticates as `session:<machine>/<id>` and may reach only these:
 Everything else answers `401 unauthorized`, reason `session-credential`. A send
 to a session on a peer is relayed under this machine's own identity, with the
 session asserted on the wire, so no session token ever reaches the peer.
+
+**A session that opens another session** can have the new one record it as
+`parent` (muster #914). It sends its token in `Fleet-Session-Proof`, beside the
+bearer it creates with, to the service on **its own** machine, also when the path
+names a peer. Keep the value off every command line, where other processes can
+read it: let the shell read the file and hand the header to `curl` on standard
+input (`printf` is part of the shell, so it starts no process).
+
+```sh
+printf 'Fleet-Session-Proof: %s\n' "$(cat "$MUSTER_SESSION_TOKEN_FILE")" |
+  curl -H @- -H @"$CLIENT_AUTH_HEADER" -H 'Content-Type: application/json' \
+       -H "Idempotency-Key: $KEY" -d '{"cwd":"/work/repo"}' \
+       http://127.0.0.1:9470/v1/machines/<machine>/sessions
+```
+
+`CLIENT_AUTH_HEADER` is an owner-only file holding the `Authorization: Bearer …`
+line of the principal that creates; the proof replaces none of it and grants
+nothing. An answer without `parent` means the proof was not recorded, and the
+service log says why. See [ADR 914](adr/914-a-create-may-carry-the-calling-sessions-credential-as-proof.md).
 
 `MUSTER_SESSION_TOKEN_FILE` is reserved, whether or not the setting is on: no
 create, revive or `sessionEnv` entry may name it. Off by default, because every

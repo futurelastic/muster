@@ -187,7 +187,8 @@ type keeper struct {
 	writing  *uint64
 	ending   bool // no more lines are taken: the agent ended or is being stopped
 	blocked  bool
-	watching bool // a goroutine looks for the disk to come back
+	refusals uint64 // times the journal did not take a record
+	watching bool   // a goroutine looks for the disk to come back
 	closed   bool
 	opened   map[*conn]struct{} // connected, not attached
 	exitSeq  uint64             // the agent's exit record, 0 before

@@ -10,6 +10,13 @@ first final that carried it; a final that carried no entry has no heading.
 
 ## Next version (unreleased)
 
+- **A session that opens another session can prove it, and the new one records its `parent`** (muster #914).
+  A create may carry `Fleet-Session-Proof`, the calling session's own credential, beside its normal bearer. It
+  needs `sessionCredentials`, grants nothing, and changes no call that does not send it. **What to do:** a tool
+  that creates sessions from inside a session sends the header to its own machine's service
+  (`docs/install.md`). For a create on a peer to record the parent, that peer must grant the relaying machine
+  `acting-person`.
+
 - **A stopped tmux 3.6a server no longer dies when it is resumed** (muster #982, terminal runtime). The command
   channel closed control clients that a stopped server had not answered, and 3.6a could then crash on resume,
   losing every session. A client is now started only after the server has answered a read, is left waiting until
@@ -20,6 +27,12 @@ first final that carried it; a final that carried no entry has no heading.
   `write` call carries `tool.fileExisted`: `true` it replaced a file, `false` it created one, absent not
   reported. Until now both read alike. **What to do:** to label such a row, read the field and say neither
   word when it is absent. The terminal runtime does not set it; its result text already says which.
+
+- **`muster run-default -- <command>` starts a command on the machine's default account** (muster #985,
+  terminal runtime, macOS and Linux), for a program that starts the runtime itself rather than through a
+  create. **What to do:** after upgrading, let the service start once, which records where the accounts
+  are; until then the command refuses. Then start such programs through it
+  ([client-guide.md](client-guide.md#running-a-command-on-the-default-account-without-a-session)).
 
 - **A sandboxed create no longer loses its first prompt on a machine with a delivery module** (muster #979,
   terminal runtime). Where the session's lane never came up, the create answered `201`, `promptDelivery.outcome`

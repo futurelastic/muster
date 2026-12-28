@@ -123,11 +123,22 @@ func (d *Driver) ownSignInRemoved(st accountsState) bool {
 	if !st.OwnRemoved || d.accounts == nil {
 		return false
 	}
-	_, err := os.Lstat(accountfolder.SignInFileIn(d.accounts.ConfigDir()))
-	if err == nil {
+	gone, back := ownSignInState(st, d.accounts.ConfigDir())
+	if back {
 		d.forgetOwnRemoved()
 	}
-	return errors.Is(err, fs.ErrNotExist)
+	return gone
+}
+
+// ownSignInState is what the record and the sign-in file of the default folder
+// cfg say together: gone while the removed sign-in has not come back, back when
+// the record says removed and a sign-in file is there again. It only reads.
+func ownSignInState(st accountsState, cfg string) (gone, back bool) {
+	if !st.OwnRemoved {
+		return false, false
+	}
+	_, err := os.Lstat(accountfolder.SignInFileIn(cfg))
+	return errors.Is(err, fs.ErrNotExist), err == nil
 }
 
 // forgetOwnRemoved takes the mark out once a sign-in file is there again, so that

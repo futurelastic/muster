@@ -794,6 +794,11 @@ of them, and a missing key means *nobody said* — offer nothing on it, and do n
 read it as "cannot". A `false` is the runtime saying it cannot. `kinds` and `via`
 are open sets: compare strings, and ignore a value you do not know.
 
+**Outside the API, `muster run-default -- <command>`** (muster #985) starts a command of the caller's
+own on the terminal runtime's default account, on the machine it runs on. It is a subcommand, not a
+route: it reads the state directory and calls nothing. See
+[client-guide.md](client-guide.md#running-a-command-on-the-default-account-without-a-session).
+
 ### `GET /v1/sessions`
 
 Filters: `status`, `agent`, `cwdPrefix`, `label`, `machine`, and `scope`.
@@ -972,6 +977,27 @@ To say which session it acts from, a host holding `acting-person` sends
 principal's kind in the config, `"kind": "service"` or `"channel"`; see
 `docs/install.md`. A session's own credential reads only the `kind` of a person, or of a kind it
 does not know.
+
+**A session that opens another one can prove it** (muster #914). With
+`sessionCredentials` on, a create may carry `Fleet-Session-Proof: <token>`, the
+calling session's own credential (the content of the file
+`MUSTER_SESSION_TOKEN_FILE` names), **beside** the normal bearer. The new session
+then records `parent` (this machine, that session's id, and its `startedAt` once
+the service knows it) and, unless a person was honoured, `openedBy.kind:
+"session"`. No grant is needed and none is given: the bearer alone decides whether
+the create is allowed.
+
+A proof is dropped, with an `audit:` line saying why, when it is unknown here, its
+session has ended, it is malformed or repeated, or the call was relayed. A proof
+and an `acting-session` claim that name different sessions record neither. The
+create goes on either way, and **an answer with no `parent` means none was
+recorded**. For a create on a peer (`…/machines/{peer}/sessions`), send the proof
+to your own machine's service: it checks it and forwards only the session. The
+peer records that session when it grants your machine `acting-person`; a peer that
+does not, or that is older than `parent`, creates the session without one. Never
+send the token to another machine. With `sessionCredentials` off the header is not
+read. `docs/install.md` shows how to send it without putting the value on a
+command line.
 
 `model` and `effort` on the same records are what was asked through this service
 (the create, then each confirmed switch); `modelObserved` is what the runtime

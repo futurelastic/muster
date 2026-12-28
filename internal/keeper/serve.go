@@ -508,9 +508,14 @@ func (k *keeper) retry(record func() error) bool {
 	k.retrying.Add(1)
 	defer k.retrying.Add(-1)
 	for {
+		since := k.refusalsSoFar()
 		err := record()
 		k.mu.Lock()
-		k.setBlockedLocked(err != nil)
+		if err != nil {
+			k.setBlockedLocked(true)
+		} else {
+			k.unblockLocked(since)
+		}
 		k.mu.Unlock()
 		if err == nil {
 			return true
@@ -527,6 +532,9 @@ func (k *keeper) retry(record func() error) bool {
 }
 
 func (k *keeper) setBlockedLocked(v bool) {
+	if v {
+		k.refusals++ // counted while blocked too: see unblockLocked
+	}
 	if k.blocked == v {
 		return
 	}
@@ -537,6 +545,24 @@ func (k *keeper) setBlockedLocked(v bool) {
 	if v && !k.watching {
 		k.watching = true
 		go k.watchDisk()
+	}
+}
+
+// refusalsSoFar is read before the disk is tried, and handed to unblockLocked
+// when the try succeeded.
+func (k *keeper) refusalsSoFar() uint64 {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return k.refusals
+}
+
+// unblockLocked takes a success as news that the journal can be written, unless
+// something was refused since `since` was read: the lock is not held while the
+// disk is tried, so the success may be the older of the two. The keeper then stays
+// blocked and watchDisk looks again.
+func (k *keeper) unblockLocked(since uint64) {
+	if k.refusals == since {
+		k.setBlockedLocked(false)
 	}
 }
 
@@ -569,13 +595,20 @@ func (k *keeper) watchDisk() {
 			return
 		}
 		k.mu.Unlock()
-		if k.retrying.Load() > 0 || k.j.probe() != nil {
-			continue
-		}
-		k.mu.Lock()
-		k.setBlockedLocked(false)
-		k.mu.Unlock()
+		k.lookAgain(k.j.probe)
 	}
+}
+
+// lookAgain tries the disk once, unless a record is waiting for it: that one
+// tries by itself.
+func (k *keeper) lookAgain(probe func() error) {
+	since := k.refusalsSoFar()
+	if k.retrying.Load() > 0 || probe() != nil {
+		return
+	}
+	k.mu.Lock()
+	k.unblockLocked(since)
+	k.mu.Unlock()
 }
 
 // ---- Lines from the agent.
