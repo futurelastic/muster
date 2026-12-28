@@ -287,9 +287,10 @@ func TestSession_TheAccountIsInNoFile(t *testing.T) {
 	// A seat of an older build: its first session learns the id, and shows it once.
 	mustClose(t, a.d, a.s)
 	must(t, a.d.seats.knowProvider(a.d.seats.view().Seats[0].ID, ""))
+	a.figures("5h:3 weekly:2") // read before the next session asks, whose answer takes its place
 	b := a.another()
-	b.figures("5h:3 weekly:2")
 	eventually(t, "the figures were asked for", func() bool { return len(b.lines(limitReads)) > 0 })
+	b.figures("5h:1 weekly:2")
 	b.sent("hello", fleet.OutcomeSubmitted)
 	b.reads(fleet.StatusIdle)
 	if n := strings.Count(b.journal(), provider); n != 1 {

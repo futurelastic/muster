@@ -101,7 +101,7 @@ func checkCodexRuntime(cfg *fileConfig, goos string) doctorRow {
 	if f := codex.CheckPackage(pkg); f != nil {
 		row.Status = statusFail
 		row.Summary = "codex runtime enabled, but " + f.Problem + " (" + string(f.Cause) + ")"
-		row.Detail = "docs/install.md, \"Codex: signing accounts in\", has the download and its checksum"
+		row.Detail = "`muster guide setup`, \"Codex\", has the download and its checksum"
 		return row
 	}
 	row.Status = statusPass
@@ -126,7 +126,7 @@ func checkCodexGuard(cfg *fileConfig, goos string) doctorRow {
 	if why := codex.CheckGuard(cfg.codexGuard()); why != "" {
 		row.Status = statusFail
 		row.Summary = "codex runtime enabled, and it starts no session: " + why
-		row.Detail = "docs/install.md, \"Codex: the guard and the first session\", says what the program has to answer"
+		row.Detail = "`muster guide setup`, \"Codex\", says what the program has to answer"
 		return row
 	}
 	row.Status = statusPass
@@ -193,7 +193,7 @@ func checkCodexSeats(cfg *fileConfig, stateDir string) doctorRow {
 	case rep.RegisterLost:
 		row.Status = statusFail
 		row.Summary = fmt.Sprintf("%d signed-in home(s) of the codex runtime and no register, so it does not start", rep.Unknown)
-		row.Detail = "put codex/register.json back in the state directory, or sign the homes out and remove their folders (docs/install.md)"
+		row.Detail = "put codex/register.json back in the state directory, or sign the homes out and remove their folders (`muster guide repair`)"
 		return row
 	}
 	row.Status = statusPass
@@ -206,7 +206,7 @@ func checkCodexSeats(cfg *fileConfig, stateDir string) doctorRow {
 		detail = append(detail, fmt.Sprintf("%d is kept back after its session, because it could not be emptied or its session could not be ended; the service tries again when it starts: %s", n, strings.Join(rep.NotSettled, ", ")))
 	}
 	if n := len(rep.KeptBack); n > 0 {
-		detail = append(detail, fmt.Sprintf("%d is kept back until this machine starts again, because something its session started may still run there (docs/install.md says how to give one up sooner): %s", n, strings.Join(rep.KeptBack, ", ")))
+		detail = append(detail, fmt.Sprintf("%d is kept back until this machine starts again, because something its session started may still run there (`muster guide repair`, \"runtime.codex.seats\", says how to give one up sooner): %s", n, strings.Join(rep.KeptBack, ", ")))
 	}
 	if len(detail) > 0 {
 		row.Status = statusWarn

@@ -2,9 +2,10 @@
 
 Status: **accepted, partly built** (muster #805, first child of #817). The driver creates and
 closes sessions with the `opencode` profile (muster #892), runs their turns, with resume
-after a restart (muster #893), lists their models (muster #919) and puts the service's sandbox
-around a session that asks for one (muster #896); permission requests and the record are not
-built.
+after a restart (muster #893), lists their models (muster #919), shows and answers their
+permission requests (muster #894), serves their record and turns (muster #895), switches a
+running session's model and effort, reports its environment and credentials (muster #936), and
+puts the service's sandbox around a session that asks for one (muster #896).
 Every other statement about what the runtime does is a decision to be built. Statements under
 *What was measured* are things an agent did.
 
@@ -17,6 +18,17 @@ being installed for it.
 Measured while building the model probe (opencode 1.19.6, Linux x64, no credential): `session/new`
 answered in about 1.6 s with a `model` option listing provider/model ids, the runtime's own free ones
 where no provider was configured, and its `currentValue` the one a session gets when none is chosen.
+
+Measured while building the switch (opencode 1.19.6, Linux x64, the same stub):
+
+- `session/set_config_option` answers with the whole list of config options. A model that has effort
+  levels brings an `effort` option of category `thought_level`, at its first level; one without has
+  none. So a model's levels are listed only while it is chosen.
+- A model the agent does not know is answered `-32602`.
+- `session/resume` in a new process answers with the configured default model, not the one the session
+  was switched to.
+- After the model and the level are set, the model server is asked with both, and is again after the
+  agent was killed, resumed and given them again.
 
 Measured while building turns (opencode 1.19.6, Linux x64, against a model that was a stub on
 loopback):
@@ -34,6 +46,16 @@ loopback):
   says nothing of whether it was. Its tools are named `<server>_<tool>`, and are run without asking
   where the session's configuration allows that pattern.
 - A failed turn answers with a JSON-RPC error whose message holds the provider's own text.
+
+Measured while building permission requests (opencode 1.19.6, Linux x64, the same stub):
+
+- A request for a shell call and one for a file write each carry the call id, a title, a kind, raw
+  input and `Allow once`, `Always allow`, `Reject`. Request ids start at 0 in every process.
+- The request's raw input repeats only a part of the call's: a shell call's has `command`, and
+  `description` and `cwd` come in a `tool_call_update` that is written sometimes before the request
+  and sometimes after it.
+- `Allow once` runs the call. `Reject` and `cancelled` leave it unrun and end the turn `end_turn`
+  with no further request to the model.
 
 ## Context
 
@@ -174,6 +196,36 @@ like any other.
 | `SessionProber`, `ExitReporter`, `CounterReporter`, `AgentProgramReporter`, `MarkerEnvironment`, `ReservedEnvPrefixReporter` | not implemented: `RecordHolder`, the kept `dead` session and the start-up probe cover them |
 | `ClosedLister`, `LabelRelayer`, `HoldRelayer`, `BuildReporter`, `PeerDownReporter`, `MaxInputBytesReporter`, `PeerStandingReporter`, `AddressReporter`, `PeerRuntimesReporter`, `CapabilityRefresher` | a peer driver's; not applicable |
 
+**As built** (muster #936), over the rows above for `Switcher`, `EnvironmentReporter` and
+`CredentialReporter`:
+
+- A switch is `session/set_config_option`, and the agent's answer confirms it (`submitted`). It is kept
+  in the session's record and set again at every start of the agent, after the guard is proved.
+- It is **not made under a turn or an open permission request**: `refused`, clearing by itself. What
+  the agent does with a setting during a turn was not measured, and a second request beside a prompt
+  has wedged one measured agent. Rejected: queuing it in the driver, which holds nothing (§5).
+- A value is data, never typed, so these runtimes are not held to the plain-token rule of a typed
+  switch: a `provider/model` id passes. Rejected: loosening that rule for every runtime, since the
+  terminal runtime types the value into a session.
+- A model's effort levels are read by the start-up probe, which chooses each listed model once (at
+  most 256, inside the start's bound). The row declares the levels of all models together and the
+  session's own model is judged at the switch. Rejected: declaring the default model's levels alone,
+  which hides every other model's; and learning them from sessions, whose environment and working
+  folder can change them.
+- A model switch keeps the session's level where the new model takes it, setting it again, and drops
+  it where not: the receipt says so and `effort` is no longer reported. Rejected: refusing the model
+  switch, which would leave a session with no way to a model without levels.
+- A create takes `effort` (muster #956), as §2.1 of the session spec has it for a level that is a
+  model's own: it needs a `model`, and it is judged against the probe's levels for that model before
+  anything starts. Where the probe has none for the model it is carried, and the new session's own
+  answer judges it. It is set after the model, kept in the session's record and set again at every
+  start. An agent that answers and names another level refuses the create. `supportsPin.effort` is
+  true once the probe has read a level on any model. Rejected: judging only after the agent has
+  started, which makes and removes a session for a level already known to be wrong; and letting an
+  `effort` apply to the agent's default model, which a working folder's configuration can change.
+- The environment is the names and `PATH` of what the newest start gave the agent; the credential rows
+  are the `operator-env` keys the profile's agent reads by name.
+
 ### What is declared
 
 | Capability | Value |
@@ -187,7 +239,7 @@ like any other.
 | `confirmsDelivery` | false (§5) |
 | `supportsResume` | true where the agent declares `loadSession` or `sessionCapabilities.resume` and the driver has a state directory |
 | `revives`, `relaunches` | `revives` as `supportsResume`; `relaunches` false: a close removes the home the conversation is in |
-| `supportsPin` | `model` and `effort` where the agent lists the option; `agent` false |
+| `supportsPin` | `model` and `effort` where the agent lists the option (`effort` once the probe has read a level); `agent` false |
 | `validatesModel` | true where the agent lists models; checked against the list before the first prompt |
 | `switch` | from the same list; absent where there is none |
 | `supportsAgentSpec` | false; `agentSpecParts` not declared |
@@ -300,6 +352,35 @@ already leave what it started running when it stops, so a keeper survives.
 - **Lifetime:** removed when the session is closed, after the closed-session figures are
   taken.
 
+**What the record holds, and what had to be decided to read it** (muster #895, opencode 1.19.6).
+
+- The agent's messages and thoughts come in pieces with a `messageId` and **nothing says that a
+  message has ended**. An entry is there once something else begins: a new tool call, a plan, the
+  end of the turn or of the agent, the next prompt. Not another message's piece, since two ids may
+  interleave. So a message still being written is not in the record yet, and a poll never sees a
+  half of one. An agent that gives no `messageId` has its pieces joined by their kind: two messages
+  of such an agent with nothing between them read as one.
+- A tool call is an entry at its first notice that does not say `pending`, at its next one, or when
+  a permission is asked for it: the measured agent says what a call was given only after it
+  announced it. Its name is the first title, since the agent later puts a description there.
+- **A request says of its call too** (muster #954). The measured request holds the command, which
+  the notices before it often do not, so the entry of a call that was asked about joins the input of
+  the request and of every notice, field by field, as the question does (§ 4). A call nobody asked
+  about holds the input of its newest notice. A request for a call that is an entry already makes it
+  one again, up to the request: a page lists the call once, and a poll is given it again.
+- **A limit:** what the agent says of a call only in a notice after its request (measured:
+  `description`) is not in the entry while the call waits. The question has it, and so does the
+  entry of the call's result. Kept: an entry at each later notice would give a running call to a
+  poll again and again, for a part the question already shows.
+- A `plan` is an assistant `text` entry and not a turn. A turn that did not end `end_turn` adds a
+  `system` entry with the service's own words for why, never the agent's error text.
+- After a `drop` the record starts at the first prompt that is whole, with a `system` entry before
+  it that says earlier entries are gone. No new entry kind: a reader that skips unknown kinds would
+  skip exactly the notice it needs. The turns say nothing of it, and a cursor behind what was
+  dropped is refused `conflict`.
+- The service keeps marks that say where each entry is, and no text. A page reads the journal's
+  files. So a restart cannot change what is served.
+
 **Reconciliation after a restart of the service**, per session record:
 
 1. The keeper is alive (process id and start time both match) and answers: attach, read
@@ -344,6 +425,18 @@ A `session/request_permission` becomes `state.prompt`:
 refused. A response with neither `choice` nor `cancel` is refused, as there is no
 highlighted option to accept. `allow_always` is offered as the agent offers it: it
 widens what the agent asks about, never what the guard judges.
+
+**As built** (muster #894), over the rules above:
+
+- The input's fields are joined, the later word over the earlier, from the `tool_call`, its updates
+  and the request, also where the request has an input of its own: the measured agent repeats only
+  a part there, and sends the rest before or after it (measured). Title and kind: the later word.
+- Of a title or an input longer than its bound the middle is left out and the question says so.
+  The options stay: they are the agent's, and the permission request is not a boundary (§6).
+- The `nonce` also covers the whole question, which can change while a request is open, and the
+  request's place in the journal, since an agent counts its requests anew at each start.
+- A `choice` without a nonce is refused, as the options are the same from one request to the next.
+- The receipt of a written answer is `queued`, as a send's: the protocol confirms nothing.
 
 A request is never answered by the service on its own, except the `cancelled` of an
 interrupt or a close. An unanswered one blocks the call, which is the safe side. Any

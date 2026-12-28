@@ -481,6 +481,44 @@ func TestSyncCarriesNeitherOfTwoContraryAnswers(t *testing.T) {
 	}
 }
 
+func TestSyncCarriesTheBrowserToolsAnswer(t *testing.T) {
+	const key = "claudeInChromeDefaultEnabled"
+	answer := map[string]string{"yes": `{"` + key + `":true}`, "no": `{"` + key + `":false}`, "unasked": `{}`,
+		"null": `{"` + key + `":null}`}
+	for _, c := range []struct {
+		name string
+		// The default file and the account folders a, b, c, before the sync.
+		def, a, b, c string
+		// What each holds afterwards; nil is no answer.
+		wantDef, wantA, wantB, wantC any
+	}{
+		{"the machine's own yes", "yes", "unasked", "no", "unasked", true, true, false, true},
+		{"the machine's own no", "no", "unasked", "yes", "unasked", false, false, true, false},
+		{"only folders, agreeing", "unasked", "no", "unasked", "no", false, false, false, false},
+		{"only folders, differing", "unasked", "yes", "no", "unasked", nil, true, false, nil},
+		{"a null is no answer", "unasked", "null", "yes", "unasked", true, nil, true, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			e := newEnv(t)
+			paths := []string{e.state}
+			for _, name := range []string{"a", "b", "c"} {
+				paths = append(paths, filepath.Join(e.prepare(name), ".claude.json"))
+			}
+			for i, state := range []string{c.def, c.a, c.b, c.c} {
+				e.write(paths[i], answer[state])
+			}
+			if _, err := e.f.Sync(); err != nil {
+				t.Fatal(err)
+			}
+			for i, want := range []any{c.wantDef, c.wantA, c.wantB, c.wantC} {
+				if got := e.stateOf(paths[i])[key]; got != want {
+					t.Errorf("%s holds %v, want %v", []string{"default", "a", "b", "c"}[i], got, want)
+				}
+			}
+		})
+	}
+}
+
 func TestPrepareKeepsALinkOfThePersonsOwn(t *testing.T) {
 	e := newEnv(t)
 	own := filepath.Join(e.base, "own-agents")

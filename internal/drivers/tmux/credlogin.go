@@ -42,9 +42,10 @@ import (
 //
 // # What this file never does
 //
-// It never runs the CLI's `logout`. Signing out is a separate route and a
-// separate change (#628). No argv here, and no string literal in this file,
-// spells that subcommand — a static test in this package enforces both.
+// It never runs the CLI's `logout`. Signing out revokes the login at the
+// provider, so it is a separate route that must be confirmed (credsignout.go,
+// muster #628). No argv here, and no string literal in this file, spells that
+// subcommand — a static test in this package enforces both.
 //
 // The code the sign-in page shows a person is the thing that steers the
 // approval, so it is never put on an argv, never logged, and never kept in the
@@ -123,6 +124,9 @@ type signInManager struct {
 	// attempt is the one live attempt, if any (one at a time; a second POST
 	// returns it).
 	attempt *signInAttempt
+	// signingOut is true while a revoking sign-out runs (muster #628): no
+	// sign-in, add or sign-in proof starts beside it.
+	signingOut bool
 	// current is the id-less GET's cached answer and when it was reached, and
 	// refreshing is true while a shared refresh runs (muster #617 §7: a proof
 	// costs quota, so concurrent reads share one).
@@ -276,6 +280,10 @@ func (d *Driver) StartLogin(provider string) (fleet.CredentialLogin, error) {
 	}
 
 	m.mu.Lock()
+	if m.signingOut {
+		m.mu.Unlock()
+		return fleet.CredentialLogin{}, d.errSigningOut()
+	}
 	if a := m.attempt; a != nil && !a.settled && d.now().Before(a.deadline) {
 		out := a.login
 		m.mu.Unlock()
@@ -388,7 +396,13 @@ func (d *Driver) submitCode(id string, code []byte, slot func(*signInManager) *s
 		return fleet.CredentialLogin{}, &fleet.Error{Kind: fleet.ErrorUnreachable, Machine: d.machine, Retryable: true,
 			Message: "the sign-in session is not ready for a code yet"}
 	}
-	if err := d.deliverCode(context.Background(), pane, code); err != nil {
+	ctx, cancel := context.WithTimeout(context.Background(), d.deadline)
+	defer cancel()
+	if err := d.deliverCode(ctx, pane, code); err != nil {
+		if isUnanswered(err) {
+			// muster #828: it may have reached the sign-in session, or still may.
+			return fleet.CredentialLogin{}, err
+		}
 		return fleet.CredentialLogin{}, &fleet.Error{Kind: fleet.ErrorUnreachable, Machine: d.machine, Retryable: true,
 			Message: "the code could not be delivered to the sign-in session"}
 	}
@@ -424,7 +438,8 @@ func (d *Driver) CurrentLogin(provider string) (fleet.CredentialLogin, error) {
 		m.mu.Unlock()
 		return out, nil
 	}
-	if m.refreshing {
+	if m.refreshing || m.signingOut {
+		// A proof run beside a sign-out could write the sign-in back.
 		m.mu.Unlock()
 		return fleet.CredentialLogin{State: fleet.LoginProving}, nil
 	}
@@ -526,7 +541,12 @@ func accountFromStatus(status signInStatus) *fleet.RuntimeCredentialAccount {
 // it. It reads stdout whatever the exit code: a signed-out run exits 1 with a
 // parseable body, and that is a valid answer, not an error.
 func (d *Driver) readAuthStatus(ctx context.Context, env map[string]string) (signInStatus, int, error) {
-	out, rc, err := d.runInContext(ctx, d.statusArgv(), env, statusTimeout)
+	return d.readAuthStatusFrom(ctx, d.statusArgv(), env)
+}
+
+// readAuthStatusFrom is readAuthStatus through the command argv.
+func (d *Driver) readAuthStatusFrom(ctx context.Context, argv []string, env map[string]string) (signInStatus, int, error) {
+	out, rc, err := d.runInContext(ctx, argv, env, statusTimeout)
 	if err != nil {
 		return signInStatus{}, rc, err
 	}
@@ -584,11 +604,15 @@ func (d *Driver) startSignInSession(ctx context.Context, att *signInAttempt, env
 	argv := loginWrap(d.loginShell(), att.record, envPath, cwd, command)
 	args := append([]string{"new-session", "-d", "-x", "1000", "-s", att.name, "-c", cwd, "--"}, argv...)
 	args = append(args, ";", "set-option", "-t", att.name, "remain-on-exit", "on")
-	if _, err := d.newSession(ctx, att.name, args); err != nil {
+	// muster #828: the sign-in flow has no deadline of its own.
+	startCtx, cancelStart := context.WithTimeout(ctx, d.deadline)
+	defer cancelStart()
+	if _, err := d.newSession(startCtx, att.name, args); err != nil {
 		// The multiplexer may have made the session and still answered an
 		// error, and the sweep of leftover sessions runs once per process
 		// (muster #844). ctx may be what ended, so the kill gets its own.
 		d.killSignInSession(context.Background(), att.name)
+		removeEnvRecord(att.record)
 		if envPath != "" {
 			_ = os.Remove(envPath)
 		}
@@ -642,7 +666,7 @@ func (d *Driver) watchSignIn(att *signInAttempt) {
 	ctx := context.Background()
 	// The wrapper's record goes before the attempt is reported settled, and
 	// only once: nothing done for this attempt afterwards can touch the next.
-	dropRecord := sync.OnceFunc(func() { _ = os.Remove(att.record) })
+	dropRecord := sync.OnceFunc(func() { removeEnvRecord(att.record) })
 	defer dropRecord()
 	for {
 		m := d.signIn()
@@ -831,7 +855,9 @@ func (d *Driver) runInContext(ctx context.Context, argv []string, env map[string
 	// Registered before the start: a call that answers an error can still have
 	// made the session (muster #844).
 	defer d.killSignInSession(context.Background(), name)
-	if _, err := d.newSession(ctx, name, args); err != nil {
+	startCtx, cancelStart := context.WithTimeout(ctx, d.deadline) // muster #828
+	defer cancelStart()
+	if _, err := d.newSession(startCtx, name, args); err != nil {
 		return nil, 0, err
 	}
 
@@ -1028,7 +1054,10 @@ func (d *Driver) killSignInSession(ctx context.Context, name string) {
 	if name == "" {
 		return
 	}
-	_, _ = d.run(ctx, d.bin, "kill-session", "-t", name)
+	// muster #828: its callers have no deadline of their own.
+	ctx, cancel := context.WithTimeout(ctx, d.deadline)
+	defer cancel()
+	_, _ = d.run(ctx, d.bin, "kill-session", "-t", exactSession(name))
 }
 
 // sweepSignInSessions kills any reserved-prefix session a previous instance
@@ -1052,6 +1081,10 @@ func (d *Driver) sweepSignInSessions(ctx context.Context, m *signInManager) {
 		}
 	}
 }
+
+// deleteBufferTimeout bounds dropping the sign-in code's paste buffer after a
+// failed paste.
+const deleteBufferTimeout = 2 * time.Second
 
 // deliverCode writes the code to a 0600 file, pastes it unbracketed into the
 // pane through the multiplexer buffer, presses Enter, and drops the buffer and
@@ -1083,7 +1116,10 @@ func (d *Driver) deliverCode(ctx context.Context, pane string, code []byte) erro
 	if _, err := d.run(ctx, d.bin, "load-buffer", "-b", nonce, path, ";",
 		"paste-buffer", "-d", "-b", nonce, "-t", pane); err != nil {
 		// The paste may not have run; drop the buffer explicitly.
-		_, _ = d.run(ctx, d.bin, "delete-buffer", "-b", nonce)
+		// Its own time: ctx may be what ended, and the buffer holds the code.
+		dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deleteBufferTimeout)
+		defer cancel()
+		_, _ = d.run(dctx, d.bin, "delete-buffer", "-b", nonce)
 		return err
 	}
 	if _, err := d.run(ctx, d.bin, "send-keys", "-t", pane, "C-m"); err != nil {
@@ -1105,10 +1141,13 @@ func (d *Driver) signInDir() string {
 
 // --- validation and small helpers ------------------------------------------
 
+// tokenVars are the variables that hand the runtime a key or a token.
+var tokenVars = []string{"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"}
+
 // shadowingEnv names the first environment variable that would shadow a
 // subscription sign-in, if the environment carries one.
 func shadowingEnv(env map[string]string) (string, bool) {
-	for _, name := range []string{"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"} {
+	for _, name := range tokenVars {
 		if _, ok := env[name]; ok {
 			return name, true
 		}

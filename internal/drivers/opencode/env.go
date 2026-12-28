@@ -42,7 +42,8 @@ import (
 //     default is the per-user temporary directory, which the profile refuses.
 //   - OPENCODE_DISABLE_CLAUDE_CODE=1: by default opencode loads the user's
 //     Claude Code instructions and skills, which a session that asked for a
-//     clean environment did not ask for.
+//     clean environment did not ask for. It keeps a project's CLAUDE.md from
+//     the model too (muster #824).
 //   - the file watcher is disabled (muster #682), and the variable differs by
 //     line: 1.x takes OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER, 2.x takes
 //     OPENCODE_DISABLE_FILEWATCHER (the older EXPERIMENTAL_ name has no effect on

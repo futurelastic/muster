@@ -248,7 +248,9 @@ func TestNextTurn_APacedRelaunchsMarkStagesNothing(t *testing.T) {
 	one.join(t, "bob")
 	one.d.cannotSee(true)
 	one.waitFor(t, "op-token", one, "bob", "later")
-	one.svc.relaunch.mark("fake", "bob")
+	if !one.svc.markRelaunch("fake", "bob") {
+		t.Fatal("mark refused")
+	}
 	one.d.cannotSee(false)
 	time.Sleep(50 * time.Millisecond)
 	if n := one.d.spool("bob").Waiting(); n != 0 {
@@ -256,6 +258,61 @@ func TestNextTurn_APacedRelaunchsMarkStagesNothing(t *testing.T) {
 	}
 	one.svc.relaunch.unmark("fake", "bob")
 	holdWait(t, "staged once the mark is gone", staged(one.d, "bob", 1))
+}
+
+// muster #922: a pass looks at the mark once and stages later. The mark cannot
+// be set between the two.
+func TestNextTurn_ARelaunchsMarkCannotLandInsideAPass(t *testing.T) {
+	one, _ := waitingRig(t)
+	one.join(t, "bob")
+	one.d.cannotSee(true)
+	one.waitFor(t, "op-token", one, "bob", "later")
+
+	var (
+		once         sync.Once
+		stagedMarked atomic.Bool
+		marked       = make(chan bool, 1)
+	)
+	// The poll comes after the pass's look at the mark and before its staging.
+	// One set, so that no pass can stage before the hooks are in place.
+	one.d.turns.set(func() {
+		one.d.turns.pollErr = nil
+		one.d.turns.onPoll = func(string) {
+			once.Do(func() {
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					marked <- one.svc.markRelaunch("fake", "bob")
+				}()
+				// Time for a mark that need not wait for this pass.
+				select {
+				case <-done:
+				case <-time.After(200 * time.Millisecond):
+				}
+			})
+		}
+		one.d.turns.stageErr = func(string) error {
+			if one.svc.relaunch.markedID("bob") {
+				stagedMarked.Store(true)
+			}
+			return nil
+		}
+	})
+	one.svc.kickHolds()
+	select {
+	case ok := <-marked:
+		if !ok {
+			t.Fatal("mark refused")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no pass let the mark be set")
+	}
+	// Wait out a pass still under way.
+	one.svc.waitMu.Lock()
+	defer one.svc.waitMu.Unlock()
+	if stagedMarked.Load() {
+		t.Fatal("staged into a session after a relaunch had marked it")
+	}
 }
 
 // A numbered message stays with the session it was addressed to, also when that

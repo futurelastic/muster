@@ -11,7 +11,9 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/futurelastic/muster/internal/opencodeperm"
 	"github.com/futurelastic/muster/internal/pluginloader"
+	"github.com/futurelastic/muster/internal/sessionenv"
 )
 
 // A profile is what is known of one measured agent (ADR 805, *The shape*): how it
@@ -37,6 +39,9 @@ type profile struct {
 	// commandPrefix opens a prompt that the agent runs as a command of its own,
 	// with the white space before it left out; "" where the agent has none.
 	commandPrefix string
+	// keyProviders names the provider of each variable the agent reads an API key
+	// from.
+	keyProviders map[string]string
 }
 
 // readsAsCommand reports whether the agent would run text instead of taking it as
@@ -61,6 +66,7 @@ var profiles = map[string]profile{
 		below:     version{1, 20, 0},
 
 		commandPrefix: "/",
+		keyProviders:  sessionenv.OpencodeKeyProviders,
 	},
 }
 
@@ -183,8 +189,8 @@ func sessionConfig(loader string, preApproved bool, tool string) ([]byte, error)
 	}
 	permission := map[string]any{}
 	if preApproved {
-		permission = map[string]any{"edit": "allow", "bash": "allow", "webfetch": "allow",
-			"external_directory": map[string]string{"*": "allow"}}
+		permission = opencodeperm.PreApproved()
+		permission["external_directory"] = map[string]string{"*": "allow"}
 	}
 	if tool != "" {
 		permission[tool+"_*"] = "allow"

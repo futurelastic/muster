@@ -387,11 +387,11 @@ func tailPageAt(t *testing.T, p string, f *os.File, sc recScope, session string,
 	t.Helper()
 	rd := &recRead{src: recSource{path: p}, f: f, size: size}
 	rd.sc = sc
-	scan, err := scanTail(rd, limit, session, ix)
+	scans, err := scanTail([]*recRead{rd}, limit, session, ix)
 	if err != nil {
 		t.Fatal(err)
 	}
-	msgs, err := foldPage([]*recRead{rd}, []recScan{scan}, selectTail([]recScan{scan}, limit))
+	msgs, err := foldPage([]*recRead{rd}, scans, selectTail(scans, limit))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -433,10 +433,10 @@ func TestRecordIndex_OlderSizeKeepsIndex(t *testing.T) {
 	older := lastLineStart(t, f, size)
 
 	// The caller holds the older size: the index must be kept, not thrown away.
-	if _, ok := ix.tailStart("conv-1", p, f, older, limit); !ok {
+	if r, ok := ix.reach("conv-1", "", p, f, older, older, nil, limit); !ok || len(r.window) == 0 {
 		t.Fatal("the older-size lookup found no start")
 	}
-	if got := ix.get("conv-1").Size; got != size {
+	if got := ix.get("conv-1", "").Size; got != size {
 		t.Fatalf("an older-size read rebuilt the index: Size %d, want %d", got, size)
 	}
 
@@ -460,7 +460,7 @@ func TestRecordIndex_SmallAppendDoesNotRebuild(t *testing.T) {
 	if _, err := readRecordAtIdx(p, "", 10, now, "conv-1", ix); err != nil {
 		t.Fatal(err)
 	}
-	before, ok := ix.readDisk("conv-1")
+	before, ok := ix.readDisk("conv-1", "")
 	if !ok {
 		t.Fatal("the first read did not write the index")
 	}
@@ -483,7 +483,7 @@ func TestRecordIndex_SmallAppendDoesNotRebuild(t *testing.T) {
 	if !strings.Contains(recs(page), "three") {
 		t.Fatalf("the appended line is not in the page: %s", recs(page))
 	}
-	after, ok := ix.readDisk("conv-1")
+	after, ok := ix.readDisk("conv-1", "")
 	if !ok {
 		t.Fatal("the index disappeared from disk")
 	}
@@ -521,14 +521,14 @@ func TestRecordIndex_OlderSizeLookupIsFast(t *testing.T) {
 	older := lastLineStart(t, f, size)
 
 	start := time.Now()
-	if _, ok := ix.tailStart("conv-1", p, f, older, limit); !ok {
+	if r, ok := ix.reach("conv-1", "", p, f, older, older, nil, limit); !ok || len(r.window) == 0 {
 		t.Fatal("the older-size lookup found no start")
 	}
 	took := time.Since(start)
 	if took > 50*time.Millisecond {
 		t.Errorf("the older-size lookup took %v, want under 50ms", took)
 	}
-	if got := ix.get("conv-1").Size; got != size {
+	if got := ix.get("conv-1", "").Size; got != size {
 		t.Fatalf("the older-size read rebuilt the index: Size %d, want %d", got, size)
 	}
 

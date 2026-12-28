@@ -7,10 +7,12 @@
 // A session starts only once its guard has proved that it loaded (muster #892). It
 // takes messages one turn at a time, can be interrupted, and is taken up again
 // when its agent ends or the service restarts (muster #893). The models a create
-// may name are read from a scratch session after a start (models.go, muster #919).
-// A create may ask for the service's sandbox around the agent (confine.go, muster
-// #896). This build shows no dialog (muster #894) and has no record routes (muster
-// #895).
+// may name are read from a scratch session after a start (models.go, muster #919),
+// and a running session is switched to one of them (switch.go, muster #936).
+// An agent's request for permission is the session's prompt, answered with
+// Respond (approval.go, muster #894). Its record and its turns are read from its
+// keeper's journal (record.go, muster #895). A create may ask for the service's
+// sandbox around the agent (confine.go, muster #896).
 package acp
 
 import (
@@ -23,6 +25,7 @@ import (
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/driver"
 	"github.com/futurelastic/muster/internal/guardfiles"
+	"github.com/futurelastic/muster/internal/keeper"
 	"github.com/futurelastic/muster/internal/sandbox"
 	"github.com/futurelastic/muster/internal/sessioncred"
 	"github.com/futurelastic/muster/internal/sessionenv"
@@ -33,9 +36,6 @@ import (
 // DefaultDeadlineMs is the bound this driver declares on a call. A create starts
 // a process, shakes hands and proves a guard inside it.
 const DefaultDeadlineMs = 60000
-
-// noDialogsYet is why a session of this build takes no response.
-const noDialogsYet = "this build shows no dialog of this runtime and answers none (muster #894)"
 
 // folderName is the driver's own folder in the state directory; each runtime row
 // has a folder of its id under it.
@@ -74,6 +74,9 @@ type limits struct {
 	// create or a resume has it made again.
 	probe    []time.Duration
 	probeAge time.Duration
+	// journal sets the keeper's bounds. Its zero value is the keeper's own, which
+	// is what a service runs; a test makes them small.
+	journal keeper.Config
 }
 
 func defaultLimits() limits {
@@ -149,6 +152,8 @@ type Driver struct {
 	messagingURL string
 	// prompts hears what became of a create's prompt (ADR 588).
 	prompts driver.PromptOutcomes
+	// links ties a delivery to its entry of the record (muster #738).
+	links driver.DeliveryLinks
 	// modelStore keeps the list of models, probed hears of a start that worked
 	// (models.go).
 	modelStore *state.Store
@@ -296,27 +301,31 @@ func (d *Driver) RuntimeRefusal(ctx context.Context) (fleet.UnavailableCause, st
 // its own new session gives, before the create is answered.
 func (d *Driver) Capabilities() fleet.DriverCapabilities {
 	sup, why := d.sandboxSupport(d.ctx, false)
+	sw := switches(d.Models())
 	return fleet.DriverCapabilities{
 		ObservesState:          true,
 		ObservesPermissionMode: true,
 		CreatePermissionModes: []string{string(fleet.PermissionModeDefault), string(fleet.PermissionModeAuto),
 			string(fleet.PermissionModeBypass)},
-		SupportsResume:       true,
-		ReportsContext:       true, // the size of the newest request, and no sums
-		IsolatesEnvironment:  true,
-		Sandbox:              sup,
-		SandboxUnavailable:   why,
-		SupportsPin:          fleet.PinSupport{Model: true},
+		SupportsResume:      true,
+		ReportsContext:      true, // the size of the newest request, and no sums
+		IsolatesEnvironment: true,
+		Sandbox:             sup,
+		SandboxUnavailable:  why,
+		// A level is pinned once the read of the models found one (muster #956).
+		SupportsPin:          fleet.PinSupport{Model: true, Effort: sw != nil && sw.Effort != nil},
+		Switch:               sw,
 		ValidatesModel:       true,
 		Relaunches:           fleet.Declared(false),
 		Renames:              fleet.Declared(true), // the service holds the name (#872)
 		Revives:              fleet.Declared(true),
-		ReadsTurns:           fleet.Declared(false),
-		ReadsRecord:          fleet.Declared(false),
-		ReportsConversation:  fleet.Declared(false),
+		ReadsTurns:           fleet.Declared(true),
+		ReadsRecord:          fleet.Declared(true),
+		RecordFormat:         fleet.DeclaredInt(fleet.RecordFormat),
+		ReportsConversation:  fleet.Declared(true),
 		SupportsAgentSpec:    fleet.Declared(false),
 		AgentSpecParts:       &fleet.AgentSpecParts{},
-		Respond:              &fleet.RespondSupport{},
+		Respond:              &fleet.RespondSupport{Kinds: []fleet.PromptKind{fleet.PromptToolPermission}},
 		PermissionModeChange: &fleet.PermissionModeChangeSupport{},
 		DeadlineMs:           DefaultDeadlineMs,
 		Source:               fleet.CapabilitiesObserved,
@@ -333,14 +342,6 @@ func (d *Driver) noSession(ref fleet.SessionRef) error {
 // SetPromptOutcomes implements driver.PromptOutcomeReporter. It is called before
 // the driver serves a request.
 func (d *Driver) SetPromptOutcomes(p driver.PromptOutcomes) { d.prompts = p }
-
-// Respond implements driver.Driver: the agent's requests are not shown yet.
-func (d *Driver) Respond(_ context.Context, _ fleet.Request, ref fleet.SessionRef, _ fleet.Response) (fleet.DeliveryReceipt, error) {
-	if d.find(ref.ID) == nil {
-		return fleet.DeliveryReceipt{}, d.noSession(ref)
-	}
-	return fleet.DeliveryReceipt{}, &fleet.Error{Kind: fleet.ErrorUnsupported, Machine: d.machine, Session: &ref, Message: noDialogsYet}
-}
 
 // Discard: there is no composer.
 func (d *Driver) Discard(_ context.Context, _ fleet.Request, ref fleet.SessionRef, _ string, _ driver.DiscardOptions) (fleet.Ack, error) {
@@ -378,4 +379,11 @@ var (
 	_ driver.Reviver                = (*Driver)(nil)
 	_ driver.RecreationReporter     = (*Driver)(nil)
 	_ driver.ModelsReporter         = (*Driver)(nil)
+	_ driver.TurnReader             = (*Driver)(nil)
+	_ driver.RecordReader           = (*Driver)(nil)
+	_ driver.DeliveryLinker         = (*Driver)(nil)
+	_ driver.Switcher               = (*Driver)(nil)
+	_ driver.DataSwitcher           = (*Driver)(nil)
+	_ driver.EnvironmentReporter    = (*Driver)(nil)
+	_ driver.CredentialReporter     = (*Driver)(nil)
 )

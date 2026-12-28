@@ -109,7 +109,9 @@ var ExtensionHeaders = []string{ReplyRequestHeader, ActingSessionHeader, SenderH
 
 // DeliveryIDHeader carries, on a relayed create, the id of the input-audit
 // record the entering machine wrote for its prompt (muster #751). The owner only
-// keeps it, to hand it back to that peer on a replay.
+// keeps it, to hand it back to that peer on a replay. On a relayed send a
+// session made, it carries the id of that session's entry, which the owner names
+// when it reports how a held message ended (muster #739).
 const DeliveryIDHeader = "Fleet-Delivery-Id"
 
 // What the owner of a relayed create says about the call, on its answer (muster

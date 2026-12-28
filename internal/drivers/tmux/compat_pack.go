@@ -131,6 +131,10 @@ func (p *compatPack) writeEvidence(h *compatHarness) error {
 		"perm-arrival": h.ev.perm.arrival,
 		"perm-dialog":  h.ev.perm.before,
 		"perm-after":   h.ev.perm.after,
+		// The dialogs F-PROMPTHOOK matched hook input against (#663).
+		"hook-ask":   h.ev.promptHook.ask.shot,
+		"hook-write": h.ev.promptHook.write.shot,
+		"hook-sub":   h.ev.promptHook.sub.shot,
 	} {
 		rel, err := p.packState(name, s)
 		if e := add(rel, err); e != nil {

@@ -489,6 +489,63 @@ func TestDeliveryLink_BareMarkerIsNotLinked(t *testing.T) {
 	r.wantWho("- -")
 }
 
+// A slash command this service delivered keeps its sender, whichever line the
+// runtime writes for it (muster #881).
+func TestDeliveryLink_ASlashCommandKeepsItsSender(t *testing.T) {
+	relay := func(o *driver.SendOptions) { o.HumanRelay = true }
+	markup := func(text string) string {
+		name, args, _ := strings.Cut(text, " ")
+		return skillMarkup(name, args)
+	}
+	t.Run("submitted idle", func(t *testing.T) {
+		r := newLinkRig(t)
+		r.write(userLineAt("before", "before", time.Now().Add(-time.Minute)))
+		r.onSubmit = func(text string) { r.userLine(markup(text)) }
+		r.send("d1", "/some-skill one two", relay)
+		r.wantWho("- d1")
+	})
+	t.Run("queued mid-turn", func(t *testing.T) {
+		r := newLinkRig(t)
+		r.write(userLineAt("before", "before", time.Now().Add(-time.Minute)))
+		r.onSubmit = func(text string) {
+			sent := time.Now()
+			r.write(enqueueLine(text, sent), queuedLine("q-1", markup(text), sent))
+		}
+		r.send("d1", "/some-skill", relay)
+		r.wantWho("- d1")
+	})
+	t.Run("run by the runtime itself", func(t *testing.T) {
+		r := newLinkRig(t)
+		r.write(userLineAt("before", "before", time.Now().Add(-time.Minute)))
+		r.onSubmit = func(text string) {
+			at := stamp(time.Now())
+			r.write(
+				map[string]any{"type": "system", "subtype": "local_command", "uuid": "echo", "sessionId": linkConv, "timestamp": at,
+					"content": builtinMarkup("/rename", "new name")},
+				map[string]any{"type": "system", "subtype": "local_command", "uuid": "result", "sessionId": linkConv, "timestamp": at,
+					"content":    "<local-command-stdout>Session renamed</local-command-stdout>",
+					"commandRun": map[string]any{"command": "rename", "args": "new name"}})
+		}
+		r.send("d1", "/rename new name", relay)
+		r.wantWho("- d1")
+	})
+	t.Run("the first message, its line written after the screen confirmed", func(t *testing.T) {
+		r := newLinkRig(t)
+		var wg sync.WaitGroup
+		wg.Add(1)
+		r.onSubmit = func(text string) {
+			go func() {
+				defer wg.Done()
+				time.Sleep(400 * time.Millisecond)
+				r.userLine(markup(text))
+			}()
+		}
+		r.send("d1", "/some-skill", relay)
+		wg.Wait()
+		r.wantWho("d1")
+	})
+}
+
 // The poll for a first message's line waits for nothing that cannot be there.
 func TestDeliveryLink_ThePollNeverDelaysWhatCannotUseIt(t *testing.T) {
 	timed := func(r *linkRig, text string) time.Duration {

@@ -1003,7 +1003,12 @@ func (d *Driver) resolveLiveProcessSessionID(ctx context.Context, ref fleet.Sess
 // to the screen-based confirmSubmitted, per this file's own top comment.
 func (d *Driver) resolveTranscriptSource(ctx context.Context, ref fleet.SessionRef, target *paneRow) (transcriptSource, bool) {
 	live, liveOK := d.resolveLiveProcessSessionID(ctx, ref, target)
+	return d.transcriptSourceFrom(ref, target, live, liveOK)
+}
 
+// transcriptSourceFrom is resolveTranscriptSource once the live process has been
+// asked: the two steps of the identity chain, on an answer the caller measured.
+func (d *Driver) transcriptSourceFrom(ref fleet.SessionRef, target *paneRow, live liveProcessIdentity, liveOK bool) (transcriptSource, bool) {
 	if d.conversations != nil {
 		key := conversationKey{pane: target.paneID, created: target.created}
 		// The run this send is about: the one just measured when the live path
@@ -1012,9 +1017,12 @@ func (d *Driver) resolveTranscriptSource(ctx context.Context, ref fleet.SessionR
 		if liveOK {
 			process = live.process
 		}
-		if conv := d.conversations.lookup(key, target.cwd, ref.ID, target.created, process,
+		if conv := d.conversations.lookup(key, target.cwd, target.muxName(), target.created, process,
 			d.liveConversationFrom(live, liveOK)); conv != nil && conv.Known {
 			if !liveOK || live.sessionID == "" || live.sessionID == conv.ID {
+				if liveOK && live.sessionID == conv.ID {
+					d.conversations.noteStart(key, conv, live.process)
+				}
 				p := d.conversations.recordPath(target.cwd, conv.ID)
 				if info, err := os.Stat(p); err == nil {
 					return transcriptSource{

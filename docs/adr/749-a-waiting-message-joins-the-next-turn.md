@@ -24,6 +24,8 @@ delivers it inside a turn something else starts.
   withdrawal renames the file away before removing it, so that it and a take are decided by the same step.
   A listing can miss a file that is being renamed, so a queued message also has a mark that never moves:
   one that is marked and found nowhere is neither reported as never written nor queued a second time.
+  A withdrawal takes the mark off before that rename and puts it back if the rename fails, so a service
+  that stops in between leaves a message that is withdrawn or one it queues again (muster #864).
 - **A relaying machine sends the choice on only to a peer whose health says it carries it.** The same
   check covers a session's `GET …/holds` across a relay: an older peer would hand it every caller's list.
 - **A session's own credential may read `…/holds`** (this widens ADR 637's list by one read). A sender
@@ -42,7 +44,8 @@ delivers it inside a turn something else starts.
   place in anybody's queue.
 - **A close takes messages back before the runtime closes**, while it still knows which were already
   handed over: those end `unknown`, the rest `ended`. A paced relaunch (muster #714) carries what was not
-  handed over to the run it starts, with a new reply number there; if the session does not come back
+  handed over to the run it starts, keeping its reply number where the relaunch moved the session's
+  request records (muster #766) and with a new one where it did not; if the session does not come back
   they end `ended`.
 - **A waiting message does not keep a session open.** Auto-close (muster #607) does not ask about it: it
   starts nothing, so it is not work the session still has. It ends `ended`, which the sender can read.

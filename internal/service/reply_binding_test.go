@@ -13,6 +13,7 @@ import (
 	"github.com/futurelastic/muster/internal/drivers/remote"
 	"github.com/futurelastic/muster/internal/drivers/stub"
 	"github.com/futurelastic/muster/internal/peerkey"
+	"github.com/futurelastic/muster/internal/state"
 )
 
 // muster #638: what a held message, a relayed request, a reply number and a
@@ -379,4 +380,70 @@ func TestHolds_NothingIsListedBeforeTheStartupBaseline(t *testing.T) {
 	}
 	one.svc.SetReconciling(false)
 	eventually(t, "the stored hold to arrive", func() bool { return len(one.d.got("bob")) == 1 })
+}
+
+// muster #766: both sides of a session's records move in one write, and only
+// they do.
+func TestRequests_MoveTakesBothSidesInOneSave(t *testing.T) {
+	dir := t.TempDir()
+	st, err := state.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rs := newRequestStore()
+	if err := rs.load(st); err != nil {
+		t.Fatal(err)
+	}
+	sent, _, err := rs.open("old", "one", "bob", "sha", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, _, err := rs.open("bystander", "one", "bob", "sha", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ := rs.assign("old", "two", "", "from a peer")
+	gave, _ := rs.assign("bystander", "one", "old", sent.ID)
+	rs.noteNotified(sent.ID, "finished")
+	last := rs.last
+
+	if err := rs.move("old", "new"); err != nil {
+		t.Fatal(err)
+	}
+	if r, _ := rs.outbound(sent.ID); r.Handle != "new" || len(r.Notified) != 1 {
+		t.Fatalf("sent = %+v", r)
+	}
+	if r, _ := rs.outbound(other.ID); r.Handle != "bystander" {
+		t.Fatalf("another session's = %+v", r)
+	}
+	if r, ok := rs.byNumber("new", got); !ok || r.Sender != "" {
+		t.Fatalf("received = %+v %v", r, ok)
+	}
+	if r, ok := rs.byNumber("bystander", gave); !ok || r.Sender != "new" {
+		t.Fatalf("what it sent = %+v %v", r, ok)
+	}
+	if rs.names("old") || rs.last != last {
+		t.Fatalf("the old handle is still named, or the count changed from %d to %d", last, rs.last)
+	}
+	reread := newRequestStore()
+	if err := reread.load(st); err != nil {
+		t.Fatal(err)
+	}
+	if reread.names("old") || !reread.names("new") {
+		t.Fatal("the move is not on disk")
+	}
+
+	// A repeat finds nothing and writes nothing; an empty handle names nobody.
+	path := filepath.Join(dir, requestStateName+".json")
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	for _, from := range []string{"old", ""} {
+		if err := rs.move(from, "newer"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("a move of nothing wrote the document: %v", err)
+	}
 }

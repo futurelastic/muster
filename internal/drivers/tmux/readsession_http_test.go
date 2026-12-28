@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	fleet "github.com/futurelastic/muster"
+	"github.com/futurelastic/muster/internal/drivers/remote"
 	"github.com/futurelastic/muster/internal/drivers/stub"
 	"github.com/futurelastic/muster/internal/service"
 	"github.com/futurelastic/muster/internal/telemetry"
@@ -96,6 +97,9 @@ func readPasses(byReason map[string]passFigures) int64 {
 // runtime is the default, because the runtime that holds its record is a holder
 // (muster #871); only a NEVER-SEEN id with no default stays the ambiguous
 // refusal.
+//
+// A relayed row reads through a second service and the real peer driver: the one
+// pass is counted on the machine that owns the session (muster #912).
 func TestReadingAnAbsentSessionMakesOnePass(t *testing.T) {
 	const token = "t876"
 	cases := []struct {
@@ -104,18 +108,21 @@ func TestReadingAnAbsentSessionMakesOnePass(t *testing.T) {
 		runtimes  int
 		query     string
 		defaultRT string // the default runtime when two are registered; "" = none
+		relayed   bool   // read through a peer of the owning machine
 	}{
-		{"never had, two runtimes, no hint", false, 2, "", "tmux"},
-		{"never had, two runtimes, runtime hint", false, 2, "?runtime=tmux", "tmux"},
-		{"never had, one runtime", false, 1, "", ""},
-		{"ended, two runtimes, no hint", true, 2, "", "tmux"},
-		{"ended, two runtimes, runtime hint", true, 2, "?runtime=tmux", "tmux"},
-		{"ended, one runtime", true, 1, "", ""},
+		{"never had, two runtimes, no hint", false, 2, "", "tmux", false},
+		{"never had, two runtimes, runtime hint", false, 2, "?runtime=tmux", "tmux", false},
+		{"never had, one runtime", false, 1, "", "", false},
+		{"ended, two runtimes, no hint", true, 2, "", "tmux", false},
+		{"ended, two runtimes, runtime hint", true, 2, "?runtime=tmux", "tmux", false},
+		{"ended, one runtime", true, 1, "", "", false},
 		// The regression the fix closes: the terminal runtime holds beta's
 		// ended record, but it is not the default (or there is no default), so
 		// the bare id must still resolve to it and answer `dead`.
-		{"ended, two runtimes, no default", true, 2, "", ""},
-		{"ended, two runtimes, other is the default", true, 2, "", "other"},
+		{"ended, two runtimes, no default", true, 2, "", "", false},
+		{"ended, two runtimes, other is the default", true, 2, "", "other", false},
+		{"never had, relayed", false, 2, "", "tmux", true},
+		{"ended, relayed", true, 2, "", "", true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -136,8 +143,20 @@ func TestReadingAnAbsentSessionMakesOnePass(t *testing.T) {
 					}
 				}
 			}
-			srv := httptest.NewServer(service.NewMux(svc, service.Config{Token: token}))
-			t.Cleanup(srv.Close)
+			serve := func(svc *service.Service) *httptest.Server {
+				srv := httptest.NewServer(service.NewMux(svc, service.Config{Token: token, AllowPeerRelay: true}))
+				t.Cleanup(srv.Close)
+				return srv
+			}
+			srv := serve(svc)
+			if tc.relayed {
+				relay := service.New("relaybox")
+				if err := relay.RegisterPeerDriver("testbox", remote.New("testbox", srv.URL,
+					remote.WithSelf("relaybox"), remote.WithIdentity(token))); err != nil {
+					t.Fatal(err)
+				}
+				srv = serve(relay)
+			}
 
 			id := "nobody"
 			if tc.ended {
@@ -167,6 +186,9 @@ func TestReadingAnAbsentSessionMakesOnePass(t *testing.T) {
 				}
 				if s.State.Status != fleet.StatusDead {
 					t.Errorf("GET %q = %+v, want dead", id, s.State)
+				}
+				if tc.relayed && s.Runtime != "tmux" {
+					t.Errorf("a relayed dead answer named runtime %q, want the peer's %q", s.Runtime, "tmux")
 				}
 			} else {
 				if code != http.StatusNotFound {

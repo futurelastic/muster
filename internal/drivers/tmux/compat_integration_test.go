@@ -633,3 +633,27 @@ func TestCompatPermissionChecksCanFail(t *testing.T) {
 		}
 	})
 }
+
+// #663: F-PROMPTHOOK against the synthetic runtime, which runs the hooks its
+// settings name: the whole chain from a session to a verdict, both ways.
+func TestCompatPromptHookChecksCanFail(t *testing.T) {
+	_, python := compatIntegration(t)
+
+	t.Run("a healthy runtime passes", func(t *testing.T) {
+		rep, exit := runFake(t, python, nil, "F-PROMPTHOOK")
+		if !strings.HasPrefix(rep["F-PROMPTHOOK"], "pass") || exit != 0 {
+			t.Errorf("F-PROMPTHOOK = %s, exit %d", rep["F-PROMPTHOOK"], exit)
+		}
+	})
+
+	t.Run("a runtime that renamed tool_input fails", func(t *testing.T) {
+		rep, exit := runFake(t, python, map[string]string{"FAKE_HOOK_RENAME": "tool_input"}, "F-PROMPTHOOK")
+		if !strings.HasPrefix(rep["F-PROMPTHOOK"], "fail") {
+			t.Errorf("F-PROMPTHOOK = %s, want a failure", rep["F-PROMPTHOOK"])
+		}
+		// A warn check: the prompt is read from the screen, so nothing is gated.
+		if exit != 0 {
+			t.Errorf("exit %d, want 0", exit)
+		}
+	})
+}

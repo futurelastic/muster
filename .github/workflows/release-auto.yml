@@ -60,12 +60,18 @@ name: Release (auto)
 # hosted Mac never came — a red `main` would stop every landing, and #865 exists
 # to make landings faster — so the refusal to release without one is here.
 # scripts/release-macos-guard.sh, run before the cut and before the final, passes
-# only when a ci-macos.yml job at the commit really ran and succeeded. No result —
-# the run never started, or its job never got a runner — cuts nothing this time and
-# starts the job again only when that run is already finished; a job that ran and
+# only when a ci-macos.yml job at the commit really ran, every step, and succeeded.
+# No result — the run never started, its job never got a runner, or a session
+# branch's run left the Codex steps out (#984) — cuts nothing this time and starts
+# a job again only when that run is already finished; a job that ran and
 # failed makes the run red. The `release` job holds `actions: write` for that
 # start-again. A PR from a fork gets a read-only token whatever is written here, so
 # this is not a reason to widen it.
+#
+# RELEASE NOTES BEFORE A CANDIDATE (#879). A final is followed by one commit a person makes: its entries, from
+# docs/release-notes.d/ (#986) and "Next version", move under its own heading in docs/release-notes.md
+# (release-notes-guard.sh --file). scripts/release-notes-guard.sh runs before the cut and makes the run red while that is owed. It is here and not in scripts/gate.sh so that a final does not turn
+# unrelated branches red; publishing an existing tag (the catch-up jobs below) does not depend on it.
 #
 # BOTH `CI` AND `CI macOS` WAKE A RELEASE (#865), and the two wakes for one commit
 # must not cut two candidates: the `release-auto` concurrency group serialises them,
@@ -150,8 +156,8 @@ jobs:
       # A release needs a macOS result at the commit it tags (#865). Trunk's own
       # `CI` no longer fails when a hosted Mac never came (a red `main` would stop
       # every landing), so the refusal lives here, where a release is made: this
-      # step is `pass` only when a ci-macos.yml job at this commit really ran and
-      # succeeded. `missing` starts the job again and cuts nothing this time; a
+      # step is `pass` only when a ci-macos.yml job at this commit ran every step
+      # and succeeded (#984). `missing` starts a job again and cuts nothing this time; a
       # job that ran and failed makes this step — and the run — red.
       - name: Require a macOS result for this commit (#865)
         id: macos
@@ -164,6 +170,12 @@ jobs:
           result="$(scripts/release-macos-guard.sh "$SHA")" || rc=$?
           echo "result=$result" >> "$GITHUB_OUTPUT"
           exit "$rc"
+
+      # The release notes are filed by version by a person, right after a final
+      # (#879): this job writes no commit. Until that is done no further
+      # candidate is cut, so the file is never more than one final behind.
+      - name: Require the last final's release notes to be filed (#879)
+        run: scripts/release-notes-guard.sh
 
       - name: Cut a candidate (colab release cut --auto)
         id: cut

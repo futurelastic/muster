@@ -2,6 +2,7 @@ package tmux
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"encoding/json"
 	"io"
@@ -63,7 +64,9 @@ func (d *Driver) SyncTitle(ctx context.Context, req fleet.Request, ref fleet.Ses
 	defer cancel()
 	ctx = driver.WithPassReason(ctx, driver.PassVerb) // #730: its send is the title sync's
 
-	name := ref.ID
+	// muster #873: a fixed id did not move, so the title wanted is the name
+	// carried beside it.
+	name := cmp.Or(ref.Name, ref.ID)
 	if name == "" || strings.ContainsFunc(name, unicode.IsControl) {
 		d.counters.incr(counterTitleSyncFailed)
 		return fleet.TitleSyncFailed(
@@ -71,14 +74,14 @@ func (d *Driver) SyncTitle(ctx context.Context, req fleet.Request, ref fleet.Ses
 	}
 	text := "/rename " + name
 
-	rows, err := d.enumerateRowsOf(ctx, driver.PassVerb, name)
+	rows, err := d.enumerateRowsOf(ctx, driver.PassVerb, ref.ID)
 	if err != nil {
 		d.counters.incr(counterTitleSyncFailed)
 		return fleet.TitleSyncFailed("could not enumerate sessions to sync the title on: "+err.Error(), nil)
 	}
 	var target *paneRow
 	for i := range rows {
-		if rows[i].session == name {
+		if rows[i].session == ref.ID {
 			target = &rows[i]
 			break
 		}

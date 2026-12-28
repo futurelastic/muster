@@ -1,6 +1,7 @@
 package tmux
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -229,7 +230,7 @@ func (d *Driver) lookByName(ctx context.Context, rec idemRecord) (*startedSessio
 		return nil, fmt.Errorf("looking for the session: %w", err)
 	}
 	for _, r := range rows {
-		if r.session != rec.Name {
+		if r.muxName() != rec.Name {
 			continue
 		}
 		// Corroborate on more than the name (§5.4): a recycled name with a
@@ -238,7 +239,7 @@ func (d *Driver) lookByName(ctx context.Context, rec idemRecord) (*startedSessio
 		if rec.Cwd != "" && r.cwd != rec.Cwd {
 			continue
 		}
-		hit := &startedSession{name: r.session, created: r.created, latest: true}
+		hit := &startedSession{name: r.muxName(), created: r.created, latest: true}
 		if n := len(rec.Attempts); n > 0 {
 			hit.attempt = rec.Attempts[n-1]
 		}
@@ -254,6 +255,13 @@ func (d *Driver) lookByName(ctx context.Context, rec idemRecord) (*startedSessio
 func (d *Driver) finishStarted(ctx context.Context, name string, a idemAttempt) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), createFinishTimeout)
 	defer cancel()
+	// muster #873: the session's own copy of its id. The copy in this service's
+	// state is written before the session is asked for.
+	if a.SessionID != "" {
+		if _, err := d.run(ctx, d.bin, "set-option", "-t", name, sessionIDOption, a.SessionID); err != nil {
+			log.Printf("tmux: create %q: could not record its id on it: %s", name, logtext.Text(err.Error(), logErrorMax))
+		}
+	}
 	// muster #235: keep this session's pane around after its own process
 	// exits, so reapExited (below, called from List) can capture why before
 	// removing it. Without this, a pane and whatever it could have said about
@@ -312,16 +320,16 @@ func (d *Driver) finishStarted(ctx context.Context, name string, a idemAttempt) 
 // and empty for one whose delivery is about to start. A renamed session keeps
 // the name it has: asserting the recorded one would rename it back. run says
 // whether this call started the session or adopted it (muster #843).
-func (d *Driver) noteStartFacts(name, cwd string, a idemAttempt, promptCarried bool, delivery fleet.Outcome, renamed bool, run createRun) {
+func (d *Driver) noteStartFacts(id, name, cwd string, a idemAttempt, promptCarried bool, delivery fleet.Outcome, renamed bool, run createRun) {
 	if a.Resume != "" {
 		// #72: recorded now, before there is any way yet to tell whether
 		// the runtime actually honoured it — see resumeintent.go.
-		d.noteResumeIntent(name, cwd, a.Resume)
+		d.noteResumeIntent(id, cwd, a.Resume)
 	}
 	if a.ConversationId != "" {
 		// #224: recorded now, for the mirror reason resume is recorded above.
 		// See conversationintent.go.
-		d.noteConversationIntent(name, cwd, a.ConversationId)
+		d.noteConversationIntent(id, cwd, a.ConversationId)
 	}
 	// #84/#85/#86: recorded now, before there is any way yet to tell what
 	// became of the pin, the surface, or the prompt — see createrecord.go.
@@ -334,13 +342,16 @@ func (d *Driver) noteStartFacts(name, cwd string, a idemAttempt, promptCarried b
 	if promptCarried && delivery != "" {
 		rec.PromptOutcome, rec.PromptEvidence = string(delivery), adoptedPromptEvidence
 	}
-	d.putCreateRecord(name, rec)
+	if id != name {
+		rec.LaunchName = a.Name // muster #873
+	}
+	d.putCreateRecord(id, rec)
 	// muster #96/#97: the marker decision, and the identity List and
 	// reassertNames put back if the runtime ever disagrees with it.
 	// Cwd/Pane/Created are filled in by noteSessionSet on this session's
 	// first List.
 	if !renamed {
-		d.noteAssertedName(name, cwd, name, a.Marker, a.MarkerApplied, run)
+		d.noteAssertedName(id, cwd, name, a.Marker, a.MarkerApplied, run)
 	}
 }
 
@@ -386,7 +397,16 @@ func (d *Driver) replayOf(ref fleet.SessionRef, rec idemRecord, spec fleet.Sessi
 // attempt whose mark matched, never from the repeat's body.
 func (d *Driver) adoptStarted(ctx context.Context, req fleet.Request, key string, rec idemRecord, hit *startedSession, spec fleet.SessionSpec) (fleet.Session, error) {
 	a, name := hit.attempt, hit.name
-	ref := fleet.SessionRef{Machine: d.machine, ID: name, Name: name}
+	// muster #873: the id a listing already serves this run under, else the one
+	// the attempt was started to have, else its name.
+	id, fixed := d.idForRun(name, hit.created)
+	if !fixed {
+		id = cmp.Or(a.SessionID, name)
+	}
+	if id != name {
+		a.SessionID = id
+	}
+	ref := fleet.SessionRef{Machine: d.machine, ID: id, Name: name}
 	marked := a.Mark != ""
 	renamed := marked && name != a.Name
 	cwd := rec.Cwd
@@ -396,23 +416,29 @@ func (d *Driver) adoptStarted(ctx context.Context, req fleet.Request, key string
 	// Only a mark proves the session is this create's, so only then is anything
 	// written on it or about it.
 	if marked {
+		if a.SessionID != "" && !fixed {
+			if _, err := d.reserveID(ctx, a.SessionID, name); err != nil {
+				return fleet.Session{}, fmt.Errorf("create: recording the session's id: %w", err)
+			}
+		}
 		d.finishStarted(ctx, name, a)
 		if hit.latest {
-			d.mods.launched(name)
+			d.mods.launched(id)
 		}
 		// An earlier attempt's lane was replaced by the later one's, and a
 		// renamed session's may be left under the old name. Closed only when no
 		// other session holds that name now; the terminal then carries input.
-		if !hit.latest || renamed {
-			d.closeStaleLane(ctx, a.Name, name)
+		// A fixed id's lane is under its id, which no rename moves.
+		if !hit.latest || renamed && a.SessionID == "" {
+			d.closeStaleLane(ctx, cmp.Or(a.SessionID, a.Name), id)
 		}
-		d.beginEnvironment(name, a.EnvPath)
+		d.beginEnvironment(id, a.EnvPath, a.RecordPath)
 		d.adoptStagedFiles(rec, a)
 		if a.RecordPath != "" {
-			go d.captureEnvironment(name, a.RecordPath)
+			go d.captureEnvironment(a.RecordPath)
 		}
 		d.forgetServerContext()
-		d.noteStartFacts(name, cwd, a, rec.PromptCarried, fleet.OutcomeRefused, renamed,
+		d.noteStartFacts(id, name, cwd, a, rec.PromptCarried, fleet.OutcomeRefused, renamed,
 			createRun{adopted: true, started: hit.created})
 	}
 	// An adopted session's prompt is never typed, so no call delivered it.
@@ -514,7 +540,7 @@ func (d *Driver) removeAttemptFiles(a idemAttempt) {
 		_ = os.Remove(a.EnvPath)
 	}
 	if a.RecordPath != "" {
-		_ = os.Remove(a.RecordPath)
+		removeEnvRecord(a.RecordPath)
 	}
 }
 

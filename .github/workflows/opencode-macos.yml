@@ -1,0 +1,98 @@
+name: opencode suite macOS
+
+# The gated opencode suite against the real 1.19.6 and 2.6.6 runtimes on macOS
+# (muster #753). Ordinary CI skips it, and CI macOS runs only a few named tests
+# of it. The suite is the driver package, `internal/drivers/opencode`. The one
+# gated test of `cmd/muster` is not run here: CI macOS runs it on every push, on
+# both lines. Started by hand only, never on a push:
+#
+#   gh workflow run opencode-macos.yml --ref <branch>
+#   gh workflow run opencode-macos.yml -f ref=<commit, tag or branch>
+#
+# `--ref` picks the workflow, its scripts and its digest list as well as the code.
+# The `ref` input tests other code with the scripts and digests of the ref the
+# workflow was started on. The variables are the ones a Linux run sets (ADR 575,
+# "Reproducing"). The variables that spend money are never set here, and the job
+# holds no secret. The counts, and each skip with its reason, are in the job
+# summary. A run that never got a Mac says "Not run".
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Commit, tag or branch to test (empty: the ref the workflow runs on)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  suite:
+    name: gated opencode suite (macOS arm64)
+    runs-on: macos-latest
+    timeout-minutes: 120
+    steps:
+      # This workflow's own scripts and digest list.
+      - uses: actions/checkout@v4
+        with:
+          path: tools
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          path: under-test
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: under-test/go.mod
+          cache-dependency-path: under-test/go.mod
+      - name: what is under test
+        run: |
+          set -euo pipefail
+          [ "$(uname -m)" = arm64 ] || { echo "this runner is $(uname -m), not arm64" >&2; exit 1; }
+          echo "commit $(git -C under-test rev-parse HEAD)" | tee -a "$GITHUB_STEP_SUMMARY"
+          sw_vers
+      - name: the two supported runtimes, each checked before it is unpacked
+        run: |
+          set -euo pipefail
+          for version in v1.19.6 v2.6.6; do
+            ./tools/scripts/fetch-opencode.sh "$version" "$RUNNER_TEMP/opencode-$version"
+            "$RUNNER_TEMP/opencode-$version/opencode" --version
+          done
+      # One sandbox test drives a real multiplexer server, and skips without one.
+      - name: a multiplexer for the sandbox test
+        run: command -v tmux >/dev/null || brew install tmux
+      - name: gated suite
+        working-directory: under-test
+        env:
+          FLEET_OPENCODE_INTEGRATION: "1"
+        run: |
+          export FLEET_OPENCODE_V1_BIN="$RUNNER_TEMP/opencode-v1.19.6/opencode"
+          export FLEET_OPENCODE_V2_BIN="$RUNNER_TEMP/opencode-v2.6.6/opencode"
+          export PATH="$RUNNER_TEMP/opencode-v1.19.6:$PATH"
+          go test -json -count=1 -timeout 60m ./internal/drivers/opencode >"$RUNNER_TEMP/suite.json"
+      - name: counts, and each skip with its reason
+        if: ${{ !cancelled() }}
+        run: ./tools/scripts/opencode-suite-summary.sh counts "$RUNNER_TEMP/suite.json"
+
+  # A hosted Mac that never comes leaves the job above cancelled with no step.
+  # This says so, so that it is not read as a failure of the code.
+  not-run:
+    name: did the suite get a Mac
+    needs: suite
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: read this run's jobs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" |
+            ./scripts/opencode-suite-summary.sh acquired "gated opencode suite (macOS arm64)"

@@ -51,6 +51,10 @@
 //	                       server hands its security session to every
 //	                       session it runs, and a desktop one loses the
 //	                       login Keychain-held logins of agent runtimes.
+//	FLEET_TMUX_FIXED_IDS   set to "on" to give every new "tmux" session an id
+//	                       the service makes, fixed for its life and apart
+//	                       from its name, so a rename moves the name only
+//	                       (muster #873). Off by default.
 //	FLEET_TMUX_SANDBOX     set to "off" to stop the "tmux" runtime offering a
 //	                       sandbox (muster #345). Left on, the runtime declares
 //	                       one only on a host where its agent CLI was measured
@@ -410,6 +414,10 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == nextTurnHookArg {
 		os.Exit(runNextTurnHook(os.Args[2:], os.Stdin, os.Stderr))
 	}
+	// And the hook that keeps the prompts a session's agent raises (muster #663).
+	if len(os.Args) > 1 && os.Args[1] == promptHookArg {
+		os.Exit(runPromptHook(os.Args[2:], os.Stdin))
+	}
 	// The keeper (muster #890) is this same binary, started once per agent
 	// server. `__keeper` reads its start spec from standard input and holds the
 	// agent's pipes and journal for the life of the turn; `__keeper-exec` waits
@@ -460,6 +468,14 @@ func main() {
 	if handled, code := runGrant(args, os.Getenv, os.Stdout, os.Stderr); handled {
 		os.Exit(code)
 	}
+	// run-default (muster #985) becomes the command it is given, on the default account.
+	if handled, code := runRunDefault(args, os.Getenv, os.Stdout, os.Stderr); handled {
+		os.Exit(code)
+	}
+	// guide (muster #745) prints the text built into this binary.
+	if handled, code := runGuide(args, os.Stdout, os.Stderr); handled {
+		os.Exit(code)
+	}
 	if handled, err := runPrincipal(args); handled {
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
@@ -484,11 +500,17 @@ func main() {
 		os.Exit(code)
 	}
 
+	// muster #920: a state directory that lost its owner bits gets them back
+	// before anything opens a file in it — the log file may be one — and before
+	// the lock is taken. It is said below, once the log is wired.
+	repaired, repairErr := state.RepairAccess(os.Getenv("FLEET_STATE_DIR"))
+
 	// From here on this process is the service. FLEET_LOG_FILE is wired before
 	// anything can log or fail, so a refusal to start is in the file too.
 	if path := os.Getenv("FLEET_LOG_FILE"); path != "" {
 		f, err := openLogFile(path)
 		if err != nil {
+			logAccessRepair(repaired, repairErr)
 			log.Fatalf("muster: %v", err)
 		}
 		defer f.Close()
@@ -505,6 +527,7 @@ func main() {
 	selfBuild := fleet.SelfBuild()
 	log.Printf("muster: build %s (%s)", selfBuild.Short(), selfBuild.Go)
 	startedAt := time.Now()
+	logAccessRepair(repaired, repairErr)
 
 	// A principal table, when configured, decides everything about who may
 	// do what (§6). Without one the service runs in single-token mode,
@@ -537,7 +560,7 @@ func main() {
 	// to invoke main()'s os.Exit path.
 	token := os.Getenv("FLEET_TOKEN")
 	if requireToken(cfgFile) && token == "" {
-		log.Fatal("muster: FLEET_TOKEN must be set — there is no unauthenticated mode (api-http.md §5)")
+		log.Fatal("muster: FLEET_TOKEN must be set — there is no unauthenticated mode")
 	}
 
 	// Every start-up check that depends only on the file and the environment, in
@@ -656,6 +679,9 @@ func main() {
 		// #679: the roots that pass seeds, carried out of the tmux case so the
 		// interval loop can follow it after the listeners bind.
 		trustSeedRoots []string
+		// muster #640: the listeners, once they are made. The tmux driver is
+		// built before them and asks where the messaging tool is at each start.
+		boundListeners atomic.Pointer[listenerSet]
 	)
 	runtimeName := getenv("FLEET_RUNTIME", defaultRuntime())
 	// Refused before anything is built, so a build that cannot run a driver never
@@ -685,6 +711,13 @@ func main() {
 		opts := []tmux.Option{tmux.WithState(store), tmux.WithSessionSlice(sessionSlice)}
 		// #637: the credential a session acts as itself with, minted at create.
 		opts = append(opts, tmux.WithSessionCredentials(sessionCreds))
+		// muster #640: and the messaging tool that credential authenticates.
+		opts = append(opts, tmux.WithMessagingTool(func() string {
+			if set := boundListeners.Load(); set != nil {
+				return loopbackURL(set.status(), service.MCPPath)
+			}
+			return ""
+		}))
 		// #272/#275: the remote-control (or human-relay) grant for /rc and
 		// /remote-control typed through `input`; see remoteControlInputGateOptions.
 		opts = append(opts, remoteControlInputGateOptions(cfgFile)...)
@@ -739,6 +772,13 @@ func main() {
 		// keeps refusing with the reason. FLEET_TMUX_SANDBOX=off opts out.
 		if strings.ToLower(os.Getenv("FLEET_TMUX_SANDBOX")) != "off" {
 			opts = append(opts, tmux.WithSandbox(tmux.SandboxOptions{}))
+		}
+		// muster #873: give each new session a fixed id the service makes,
+		// apart from the name the multiplexer holds it under. Off by default;
+		// turning it off again keeps the ids already made.
+		if strings.ToLower(os.Getenv("FLEET_TMUX_FIXED_IDS")) == "on" {
+			opts = append(opts, tmux.WithFixedIDs())
+			log.Print("muster: FLEET_TMUX_FIXED_IDS=on — new terminal sessions get a fixed id of their own, apart from their name (#873)")
 		}
 		// Where the runtime keeps its own local credential material —
 		// stat'ed, never read, to answer #12 (SessionState.CredentialGeneration,
@@ -974,6 +1014,7 @@ func main() {
 		}
 		announceListening(ln.Addr().String())
 	})
+	boundListeners.Store(listeners)
 	// The messaging tool's address, empty when a session is not given it.
 	messagingURL := ""
 	codexCfg, codexOn := codexDriverConfig(cfgFile, os.Getenv)
@@ -1287,6 +1328,13 @@ func main() {
 		log.Printf("muster: sessions a usage limit cut off are resumed after the reset (quota.resumeAfterReset, #623)")
 	}
 
+	// muster #735: continuing past the account-changed dialog. Off by default.
+	if cfgFile.continuesAccountChanged() {
+		svc.SetAccountChangedContinue(true)
+		log.Printf("muster: the account-changed dialog is continued without asking (accountChanged, #735): " +
+			"the new account's organization may be able to read the conversation")
+	}
+
 	// muster #694: the closer. On by default; it acts only on a session that carries
 	// `done` or `idle-close`, so a fleet that never sets either sees no change.
 	closerCfg, closerNotes := parseCloser(os.Getenv("FLEET_AUTO_CLOSE"), os.Getenv("FLEET_DONE_IDLE"))
@@ -1494,12 +1542,17 @@ func main() {
 		}
 	}
 
+	// muster #993: before anything is taken down, so that a session that goes
+	// away from here on is left for the next start to find.
+	svc.StopSweeps()
 	stopStartup()
 	// muster #714: first of all, so a paced relaunch closes no further session
 	// while the rest is being taken down.
 	svc.StopRelaunches()
 	// muster #623: and sends nothing more to a session.
 	svc.StopQuotaResume()
+	// muster #735: and answers no more dialogs.
+	svc.StopAccountChanged()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	listeners.stop()
@@ -1543,9 +1596,9 @@ func main() {
 }
 
 // stopLocalDriver takes down a local driver's substitute readers and writers
-// before the process exits, in the order they must go: the reads of the default
-// server still waiting on a stopped one are refused and their clients killed
-// first (muster #868), then the clients kept for the multiplexer's command
+// before the process exits, in the order they must go: the reads still waiting on
+// a stopped multiplexer server are refused and their clients killed first (muster
+// #868, #960), then the clients kept for the multiplexer's command
 // channel are detached (#525), and last the delivery modules' stdin is closed
 // so they keep their on-disk state (#185). Anything that does not implement an
 // interface is left alone.
@@ -1787,17 +1840,21 @@ func runAccountAnswersLoop(d *tmux.Driver, interval time.Duration) {
 func usageTop() string {
 	return strings.Join([]string{
 		"usage: muster serve                    start the service (configured by FLEET_* environment only)",
+		"       muster guide [setup|repair|api]  how to set up, repair and call the service (works offline)",
+		"       muster run-default -- <command>  start a command on the default account (muster run-default -h)",
 		"       muster doctor [--json] ...      read-only installation check (muster doctor --help)",
 		"       muster compat --claude|--opencode|--codex PATH   check a candidate runtime build (muster compat --help)",
 		"       muster service " + strings.Join(svcSubcommands, "|") + "  set up this binary as a per-user service (muster service -h)",
-		"       muster principal add|list|grant|revoke   enrol, list or re-grant clients (muster principal)",
+		"       muster principal add|list|grant|revoke   enrol, list or re-grant clients (muster principal -h)",
 		"       muster human-proof trust|untrust|list    the key lists whose signed human proofs are believed (muster human-proof -h)",
 		"       muster key init|show|rotate     this machine's signing key for peers that authenticate by key (muster key -h)",
 		"       muster machine-list keygen|create|sign|verify|show|push|fetch   the owner-signed machine list (muster machine-list -h)",
 		"       muster grant login|import|status|logout   sign this machine in to a ChatGPT subscription once (muster grant -h)",
 		"       muster --version                print the build",
-		"       muster -h | --help              print this usage",
+		"       muster version                  the same",
+		"       muster help | -h | --help       print this usage",
 		"",
+		"`muster <command> --help` describes one command, with an example.",
 		"The service takes no arguments beyond `serve`. Anything else is refused before any startup work.",
 	}, "\n")
 }
@@ -1813,22 +1870,58 @@ func legacyBare(argv []string) bool {
 // main. A help flag prints usage and exits 0; --version prints the build and
 // exits 0. Anything else — a bare invocation, a typo, an unknown flag, a stray
 // word — is refused with exit 2, because the alternative is starting a full
-// instance nobody asked for (muster #177). Pure, so the gate has a test that
-// does not go through os.Exit.
+// instance nobody asked for (muster #177). A refusal is one line: what is wrong
+// and what to run next (muster #745). Pure, so the gate has a test that does
+// not go through os.Exit.
 func runUsage(args []string, stdout, stderr io.Writer) (handled bool, code int) {
 	if len(args) == 1 && args[0] == "serve" {
 		return false, 0
 	}
-	if len(args) == 0 {
-		fmt.Fprintf(stderr, "muster: no command given — nothing was started\n%s\n", usageTop())
+	refuse := func(format string, a ...any) (bool, int) {
+		fmt.Fprintf(stderr, "muster: "+format+"\n", a...)
 		return true, 2
 	}
+	if len(args) == 0 {
+		return refuse("no command given — nothing was started. Run: muster --help")
+	}
 	switch args[0] {
-	case "-h", "-help", "--help", "help":
+	case "-h", "-help", "--help":
 		fmt.Fprintln(stdout, usageTop())
 		return true, 0
+	case "serve":
+		p, done, err := parseVerb("serve", args[1:], stdout)
+		if done {
+			return true, 0
+		}
+		if err == nil {
+			// Even a bare `--`: only `serve` alone starts.
+			err = badUsage("serve", "it takes no argument, got %q", args[1])
+		}
+		if len(p.pos) > 0 {
+			err = noArgs("serve", p.pos)
+		}
+		return refuse("nothing was started — %s", strings.TrimPrefix(err.Error(), "muster serve: "))
+	case "help":
+		return true, runHelp(args[1:], stdout, stderr)
 	case "--version", "version":
+		p, done, err := parseVerb("version", args[1:], stdout)
+		if done {
+			return true, 0
+		}
+		if err == nil {
+			err = noArgs("version", p.pos)
+		}
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return true, 2
+		}
 		b := fleet.SelfBuild()
+		if p.JSON {
+			if err := writeJSON(stdout, b); err != nil {
+				return refuse("%v", err)
+			}
+			return true, 0
+		}
 		// The release tag leads when the build was stamped with one: it is
 		// the only part of this line a downloader can compare against the
 		// name a release binary was published under (#241).
@@ -1839,8 +1932,56 @@ func runUsage(args []string, stdout, stderr io.Writer) (handled bool, code int) 
 		}
 		return true, 0
 	}
-	fmt.Fprintf(stderr, "muster: unknown argument %q — nothing was started\n%s\n", args[0], usageTop())
-	return true, 2
+	what := "command"
+	if strings.HasPrefix(args[0], "-") {
+		what = "flag"
+	}
+	if near := nearest(args[0], topWords()); near != "" {
+		return refuse("unknown %s %q — nothing was started; did you mean %q? Run: muster --help", what, args[0], "muster "+near)
+	}
+	return refuse("unknown %s %q — nothing was started. Run: muster --help", what, args[0])
+}
+
+// runHelp is `muster help [<command>]`.
+func runHelp(args []string, stdout, stderr io.Writer) int {
+	p, done, err := parseVerb("help", args, stdout)
+	if done {
+		return 0
+	}
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 2
+	}
+	if len(p.pos) > 0 {
+		word := strings.Join(p.pos, " ")
+		if v, ok := findVerb(word); ok {
+			fmt.Fprintln(stdout, verbHelp(v))
+			return 0
+		}
+		if g, ok := findGroup(word); ok {
+			fmt.Fprintln(stdout, groupHelp(g))
+			return 0
+		}
+		fmt.Fprintln(stderr, unknownWord("", word, topWords()))
+		return 2
+	}
+	if !p.JSON {
+		fmt.Fprintln(stdout, usageTop())
+		return 0
+	}
+	type command struct {
+		Command string `json:"command"`
+		Summary string `json:"summary"`
+	}
+	var list []command
+	for _, v := range cliVerbs {
+		list = append(list, command{v.path, v.summary})
+	}
+	if err := writeJSON(stdout, map[string]any{"commands": list}); err != nil {
+		fmt.Fprintln(stderr, err)
+		return 2
+	}
+	return 0
 }
 
 // configureHumanProof wires the signed human proofs (muster #565) and the host's

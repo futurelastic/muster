@@ -12,6 +12,7 @@ the recorded wire is in `internal/drivers/opencode/testdata/v2`.
 |---|---|
 | 2.x | **2.6.6**, the newest 2.6 release on 2026-12-21, official `opencode-linux-x64.tar.gz`. Archive sha256 `66c939505a2f03124afbe472501be419ab12c41458563ae09932c8bc6aa5072e` (matches the release's published digest); the extracted binary is `5328c4344c275168580a3c44657079ecfa4edd5d63602cf98acd3aec76463134` |
 | 1.x | **1.19.6**, official `opencode-linux-x64.tar.gz`, archive sha256 `47734e08968b30cc22a0bffb6d9feeed76ad4aa743213a12122040392d09a057` (matches the published digest); extracted binary `aab0a58cd7fc5a1f17495b76c08e79989d331653d8b63156aca2f6e9e36d1173` |
+| macOS arm64 archives | `opencode-darwin-arm64.zip`: 2.6.6 sha256 `bb743972e90a818371c432e7076646b7fb2872b94c8b3ebd31717de4c636253d`, 1.19.6 sha256 `c0be3f34dde2fdcb31b25120f303c6ed5b69b828f16e5e0fbecff21a882adda1` (both match the release's published digest; recorded after the measurements below, which are Linux ones; `scripts/opencode-releases.sha256` is the list the workflows check) |
 | Machine | Linux x64, 16 cores, a shared machine under other load (load average 8 to 28 while measuring); both versions ran in turn on it, never apart |
 | Provider | an OpenAI-compatible stub in the test process: text, a tool call, a slow stream, a 400 |
 
@@ -225,12 +226,18 @@ unwrapped.
 | `POST /permission/{id}/reply {reply}` | `POST /api/session/{sid}/permission/{rid}/reply {decision, message}` → `204` | `once|always|reject`; the session id moves into the path. `save` carries the pattern an `always` would store (such as `echo *`); `GET /api/permission/saved` lists them (storing was not tried) |
 | `GET /question` | `GET /api/form`, `GET /api/session/{id}/form` | a question is a form with `metadata.kind:"question"` and fields `q0…` with `options` and `custom`. No other form kind was seen |
 | `POST /question/{id}/reply` | `POST /api/session/{sid}/form/{fid}/reply {answer:{q0:"A"}}` → `204` | |
-| reject a question | `DELETE /api/session/{sid}/form/{fid}?message=` → `204` | the tool ends `failed` with that message |
+| reject a question | `DELETE /api/session/{sid}/form/{fid}?message=` → `204` | the tool ends `failed` with that message; with no `message` it ends as dismissed and the turn is interrupted (muster #812) |
 | `GET /config/providers` | **none that lists a provider the configuration defines** | `GET /api/provider` entries carry `id` and no `models`; `GET /api/model` entries carry `id`, `modelID`, `providerID`. On a driver-started server neither route carries the configured provider from the first read: right after `/api/info` answers they answer from the model list built into the binary (the runtime's own `opencode` provider), and the configured provider's entries (`/api/provider` still with no `models`) appear a moment later — on an idle host within ~10 ms of readiness, but under load still the built-in list up to ~450 ms after readiness (measured on 2.6.6, muster #710), not once a turn loads the provider. `GET /api/config` returns the configured provider under `info.providers` from the first read, so a reader can tell the two apart; a reader of the two routes must settle until they name the configured provider before judging a model or an effort (muster #384, #710) — except a provider the configuration's own `policies` deny, which no route ever lists and so must not be waited for. The `policies` the configuration resolves (`disabled_providers`, `enabled_providers` and the driver's own provider policy) arrive as `{action:"provider.use", effect:"allow"|"deny", resource:"<pattern>"}` entries, `resource` being the configured text as written and read as a pattern over provider ids (measured on 2.6.6, muster #748: `*` is any run of characters, none and `/` included; `?` is exactly one; a `\` on either side reads as `/`; a pattern ending in ` *` also matches without that tail; every other character, brackets and braces included, is literal; case-sensitive; there is no escape), one list per document: the HIGHER-precedence document wins a provider's rule, and within one document the LAST matching rule wins, so `deny *` then `allow stub` allows stub (measured on 2.6.6, muster #710). The catalog needs its own source, not a route swap (muster #657). A model's reasoning-effort variants ARE carried, from two places (muster #710): `GET /api/config`'s `info.providers.<providerID>.models.<modelID>.variants` is an ARRAY of `{id, settings}` and names the DECLARED variants from the first read — the operator's object form is normalised to this array, and the key is absent when none are declared — while `GET /api/model` carries the full accepted set once the route has picked up the configuration, a moment after readiness and still before any session exists — measured on 2.6.6, not once a turn has loaded the provider (the declared set, or the runtime's own auto-generated `low|medium|high` when none were declared). Each variant's effect is whatever its `settings` say, not its id: a variant whose `settings` is empty applies nothing, so a variant id in the record is necessary but not sufficient proof the effort reached the provider |
 | `GET /config`, `GET /agent`, `GET /mcp` | `GET /api/config`, `GET /api/agent`, `GET /api/mcp` | directory is `?location[directory]=`; a bare `?location=<dir>` is `400 Expected object at ["location"]`. `/api/config` is a list of `{type:"directory"}` and several `{type:"document", info}` entries in precedence order (the service's own file, the project's `opencode.json`, the inline configuration); the document's `model` is an object `{providerID, model}`, and `/api/mcp` is an array of `{name, status:{status, error?}}`. Each `/api/agent` element is `{id, name, mode, hidden, description, system, model:{id, providerID}, request:{body, headers, settings}}`: the prompt is `system` and the temperature is `request.body.temperature`, not top-level `prompt`/`temperature` fields |
 | `GET /event` | `GET /api/event` (SSE, `: heartbeat` lines) | see below |
 | `auth.json` rewritten by the driver | **ignored after the first read** | see *Sign-in* |
 | start flags `--print-logs --log-level WARN --pure` | `--log-level warn` (lower case); `--pure` does not exist | server logs print only with `--standalone` on the CLI; `serve` writes `server listening on …` |
+
+*A question's reply* (muster #812, measured on 2.6.6 and on 1.19.6). Both lines take one reply for
+the whole ask, several questions and a multiple choice included (2.x `{answer:{q0:"…",q1:["…"]}}`,
+1.x `{answers:[["…"],["…"]]}`), and words that are no option's reach the model. **Both also accept a
+reply that leaves questions out**, and tell the model they are `Unanswered`. A second reply is `409
+FormAlreadySettledError` on 2.x and `404 QuestionNotFoundError` on 1.x.
 
 *Events.* A 2.x event is `{id, created, type, location?, data, durable?}`. Both
 lines name the session in the payload.
@@ -692,9 +699,14 @@ FLEET_OPENCODE_V2_BENCH=20 go test … -run 'TestV2Probe_(Speed|StartedTogether)
 The tests skip without the gate and a binary. They are Unix-only (`//go:build unix`; the
 sandbox one is Linux-only).
 
+On macOS the whole driver suite runs on a hosted runner, started by hand (muster #753):
+`gh workflow run opencode-macos.yml --ref <branch>`. It sets the first three variables
+above, puts 1.19.6 on `PATH`, and sets none that spends money.
+
 ## Consequences
 
-- The probe adds no code to the service and no dependency; CI never runs it.
+- The probe adds no code to the service and no dependency. No CI that runs on a push
+  runs it; only the hand-started macOS workflow above does (muster #753).
 - The `launch` part starts from this table: the flags, the readiness route, the file
   watcher variable, the credential route, and the rule that a create sends **no** rule list
   (the marker proof stands in for the load-order window the create body once carried).

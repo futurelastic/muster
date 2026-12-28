@@ -134,3 +134,26 @@ func TestRecordMedia_ServableTypesAreClosed(t *testing.T) {
 		t.Errorf("MaxRecordMediaBytes = %d", MaxRecordMediaBytes)
 	}
 }
+
+// A write's "did the file exist" has three readings on the wire (muster #530):
+// true, false and no key at all. False is written; only an unreported one is left
+// out.
+func TestRecordTool_FileExistedKeepsFalseAndOmitsUnreported(t *testing.T) {
+	yes, no := true, false
+	for _, tc := range []struct {
+		value *bool
+		want  string
+	}{
+		{&yes, `{"id":"t1","name":"write","fileExisted":true}`},
+		{&no, `{"id":"t1","name":"write","fileExisted":false}`},
+		{nil, `{"id":"t1","name":"write"}`},
+	} {
+		got, err := json.Marshal(RecordTool{ID: "t1", Name: "write", FileExisted: tc.value})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != tc.want {
+			t.Errorf("tool = %s, want %s", got, tc.want)
+		}
+	}
+}

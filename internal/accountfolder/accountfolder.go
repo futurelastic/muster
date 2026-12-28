@@ -50,6 +50,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"unicode"
@@ -779,6 +780,30 @@ func (f *Folders) Existing() ([]string, error) {
 	return out, nil
 }
 
+// Shares reports whether the account folder at path already shares what a
+// session must share, so that a runtime started on it leaves nothing of its own
+// there for Prepare to refuse later. Where Prepare makes those links, this only
+// reads (muster #985).
+func (f *Folders) Shares(path string) bool {
+	if f == nil {
+		return false
+	}
+	for _, name := range sharedRequired {
+		target := f.o.ProjectsDir
+		if name == "sessions" {
+			target = f.o.SessionsDir
+		}
+		if target == "" {
+			continue
+		}
+		info, err := os.Lstat(filepath.Join(path, name))
+		if err != nil || info.Mode()&fs.ModeSymlink == 0 || !leadsTo(filepath.Join(path, name), target) {
+			return false
+		}
+	}
+	return true
+}
+
 // ConfigDir is the default configuration folder, or "".
 func (f *Folders) ConfigDir() string {
 	if f == nil {
@@ -922,6 +947,16 @@ const maxStateBytes = 64 << 20
 // readPlain reads a state file. Only a plain file is read, opened so that a
 // pipe put in its place cannot block the read, or the lock held around it.
 func readPlain(path string, follow bool) ([]byte, os.FileInfo, error) {
+	return ReadBounded(path, follow, maxStateBytes)
+}
+
+// ErrTooLarge is what ReadBounded answers for a file past its bound.
+var ErrTooLarge = errors.New("the file is larger than the bound")
+
+// ReadBounded reads a plain file of at most max bytes, never waiting on a pipe,
+// and returns what the open file says of itself. follow says whether a link at
+// path may be followed. Its errors name the path.
+func ReadBounded(path string, follow bool, max int) ([]byte, os.FileInfo, error) {
 	file, err := openNonBlocking(path, follow)
 	if err != nil {
 		return nil, nil, err
@@ -934,12 +969,12 @@ func readPlain(path string, follow bool) ([]byte, os.FileInfo, error) {
 	if !info.Mode().IsRegular() {
 		return nil, nil, fmt.Errorf("%s is not a plain file", path)
 	}
-	raw, err := io.ReadAll(io.LimitReader(file, maxStateBytes+1))
+	raw, err := io.ReadAll(io.LimitReader(file, int64(max)+1))
 	if err != nil {
 		return nil, nil, err
 	}
-	if len(raw) > maxStateBytes {
-		return nil, nil, fmt.Errorf("%s is larger than %d bytes", path, maxStateBytes)
+	if len(raw) > max {
+		return nil, nil, fmt.Errorf("%s is larger than %d bytes: %w", path, max, ErrTooLarge)
 	}
 	return raw, info, nil
 }
@@ -994,6 +1029,13 @@ func answerKey(key string) bool {
 // fillKeys are top-level values that are not flags but whose absence brings a
 // question back.
 var fillKeys = []string{"theme", "lastOnboardingVersion", "remoteControlAtStartup"}
+
+// browserToolsKey holds the yes or no to whether sessions use the person's
+// browser, asked at start. "No" is stored as false and is often the only thing
+// stored, so the value is carried as it is (muster #887). The default file's
+// answer is the one carried; where it holds none, the account folders' answer is
+// carried only while they agree.
+const browserToolsKey = "claudeInChromeDefaultEnabled"
 
 // apiKeysKey records, for each API key met in the environment, whether the
 // person said to use it: two lists of key endings.
@@ -1058,7 +1100,16 @@ func collect(docs []*stateDoc, defaultPath string) *answerSet {
 	// The projects in which some file approved the external imports, and those
 	// in which some file declined them.
 	approvedImports, declinedImports := map[string]bool{}, map[string]bool{}
+	// The default file's answer about the browser tools, and every one given.
+	var defaultBrowser json.RawMessage
+	browser := map[bool]bool{}
 	for _, d := range docs {
+		if yes, ok := boolean(d.top[browserToolsKey]); ok {
+			browser[yes] = true
+			if d.path == defaultPath {
+				defaultBrowser = d.top[browserToolsKey]
+			}
+		}
 		for key, val := range d.top {
 			if answerKey(key) && isTrue(val) {
 				a.flags[key] = true
@@ -1112,6 +1163,14 @@ func collect(docs []*stateDoc, defaultPath string) *answerSet {
 			if found {
 				a.projects[dir] = p
 			}
+		}
+	}
+	switch {
+	case defaultBrowser != nil:
+		a.fill[browserToolsKey] = defaultBrowser
+	case len(browser) == 1:
+		for yes := range browser {
+			a.fill[browserToolsKey] = json.RawMessage(strconv.FormatBool(yes))
 		}
 	}
 	a.dropConflicts(approvedImports, declinedImports)
@@ -1245,8 +1304,17 @@ func orEmpty(raw json.RawMessage) []byte {
 }
 
 func isTrue(raw json.RawMessage) bool {
-	var b bool
-	return len(raw) > 0 && json.Unmarshal(raw, &b) == nil && b
+	b, _ := boolean(raw)
+	return b
+}
+
+// boolean reads a true or a false; ok is false for anything else, null included.
+func boolean(raw json.RawMessage) (value, ok bool) {
+	var b *bool
+	if len(raw) == 0 || json.Unmarshal(raw, &b) != nil || b == nil {
+		return false, false
+	}
+	return *b, true
 }
 
 func names(raw json.RawMessage) []string {

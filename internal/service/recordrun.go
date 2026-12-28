@@ -48,6 +48,8 @@ type endedRecord struct {
 	// ClosedAt and By name the closed record written for this run.
 	ClosedAt time.Time         `json:"closedAt"`
 	By       fleet.ClosureKind `json:"closedBy"`
+	// announced says a session.closed already carried this end (muster #993).
+	announced bool
 }
 
 // revivedRun is a run that turned out to live after its end was recorded. The
@@ -274,6 +276,7 @@ func (h *historyStore) afterEndLocked(k labelKey, start *fleet.Timestamp, at, be
 		}
 		h.dropKeptLocked(k, e)
 		r := e.seenRecord
+		r.restored = false
 		h.seen[k] = &r
 		return endRevived, revivedOf(&r)
 	}
@@ -299,6 +302,7 @@ func (h *historyStore) afterEndLocked(k labelKey, start *fleet.Timestamp, at, be
 		LastSeen: c.LastSeenAt,
 		SetModel: c.Model, SetEffort: c.Effort, ObservedModel: c.ModelObserved,
 		OpenedBy: c.OpenedBy, Parent: c.Parent,
+		State: copyOf(c.LastState),
 	}
 	h.seen[k] = r
 	return endRevived, revivedOf(r)

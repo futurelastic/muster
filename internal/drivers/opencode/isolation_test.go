@@ -724,3 +724,58 @@ func TestIsolation_APreApproved2xSessionGetsBothProjectConfigSwitches(t *testing
 		})
 	}
 }
+
+// ---- Oracle: appliesTo.exceptUnder keeps a folder's sessions out (#885) -------
+
+// A session under an excluded folder is started without the variable, on the
+// create and again when a restart of the service relaunches it; so is one that
+// reaches the folder through a link. The agent's other sessions, a sibling folder
+// sharing the prefix among them, keep it.
+func TestIsolation_SessionEnvLeavesOutAnExceptedFolder(t *testing.T) {
+	root := t.TempDir()
+	chat := filepath.Join(root, "chat")
+	room := filepath.Join(chat, "room")
+	sibling := filepath.Join(root, "chat-archive")
+	work := filepath.Join(root, "work")
+	for _, p := range []string{room, sibling, work} {
+		if err := os.MkdirAll(p, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	secret := filepath.Join(root, "secret")
+	if err := os.WriteFile(secret, []byte("v1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cwds := map[string]string{"ordinary": work, "sibling": sibling, "under": room}
+	link := filepath.Join(root, "into-chat")
+	if os.Symlink(room, link) == nil {
+		cwds["linked"] = link
+	}
+	want := map[string]bool{"ordinary": true, "sibling": true, "under": false, "linked": false}
+
+	env := WithSessionEnv([]sessionenv.Entry{{Name: "MACHINE_IDENTITY", FromFile: secret, Required: true,
+		AppliesTo: sessionenv.Scope{Agents: []string{"build"}, ExceptUnder: []string{chat}}}})
+	state := t.TempDir()
+	d1 := newStateDriver(t, state, env)
+	ids := map[string]string{}
+	check := func(d *Driver, when string) {
+		t.Helper()
+		for name, id := range ids {
+			if got := inside(t, d, id).vars()["MACHINE_IDENTITY"] == "v1"; got != want[name] {
+				t.Errorf("%s: the %s session was given the variable: %v, want %v", when, name, got, want[name])
+			}
+		}
+	}
+	for name, cwd := range cwds {
+		ids[name] = mustCreate(t, d1, "k-"+name, fleet.SessionSpec{Cwd: fleet.AbsolutePath(cwd), Agent: "build"}).ID
+	}
+	check(d1, "after the create")
+	if err := d1.Shutdown(); err != nil {
+		t.Fatal(err)
+	}
+
+	d2 := newStateDriver(t, state, env)
+	t.Cleanup(func() { _ = d2.Shutdown() })
+	listed(t, d2)
+	check(d2, "after a restart")
+}

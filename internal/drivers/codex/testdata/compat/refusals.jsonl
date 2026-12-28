@@ -2,3 +2,7 @@
 {"error":{"code":-32600,"message":"failed to load configuration: Cannot change this thread's model provider from `ollama` to `openai` on resume."},"id":2}
 {"error":{"code":-32600,"message":"no active turn to steer"},"id":3}
 {"error":{"code":-32600,"message":"no active turn to interrupt"},"id":4}
+{"error":{"code":-32600,"data":{"message":"cannot steer a compact turn","codexErrorInfo":{"activeTurnNotSteerable":{"turnKind":"compact"}},"additionalDetails":null,"misalignment":null},"message":"cannot steer a compact turn"},"id":5}
+{"error":{"code":-32603,"message":"failed to submit turn input: ActiveTurnNotSteerable { turn_kind: Compact }"},"id":6}
+{"error":{"code":-32600,"message":"expected active turn id `01a00000-0000-7000-8000-000000000003` but found `01a00000-0000-7000-8000-000000000002`"},"id":7}
+{"error":{"code":-32600,"message":"expected active turn id 01a00000-0000-7000-8000-000000000003 but found 01a00000-0000-7000-8000-000000000002"},"id":8}

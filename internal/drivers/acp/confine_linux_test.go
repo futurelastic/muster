@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/sandbox"
@@ -110,6 +111,42 @@ func TestSandbox_ASessionIsConfinedAndStaysSo(t *testing.T) {
 	}
 	mustClose(t, d, s)
 	r.nothingLeft(d, "the close")
+}
+
+// A switch of model and effort (muster #936) rewrites what the record starts the
+// agent with: the sandbox stays in it, and the next starts are confined.
+func TestSandbox_ASwitchedSessionStaysConfined(t *testing.T) {
+	r, cfg := sandboxRig(t)
+	cfg.limits.probe, cfg.limits.probeAge = []time.Duration{time.Hour}, time.Hour
+	r.script(script{Into: r.into, Probe: true, Levels: map[string][]string{"a/two": lowHigh}})
+	d := open(t, cfg)
+	waitModels(t, d)
+	s := mustCreate(t, d, r.confined(resolved(t, t.TempDir())))
+	confirmed(t, s, switchModel(t, d, s, "a/two"))
+	confirmed(t, s, switchEffort(t, d, s, "high"))
+	var rec record
+	if _, err := d.records.Load(d.find(s.ID).key, &rec); err != nil || rec.Version != confinedRecordVersion || rec.Start.Sandbox == nil {
+		t.Fatalf("after the switches the record is %+v (%v)", rec, err)
+	}
+
+	for _, again := range []string{"the agent ended", "the service restarted and the agent ended"} {
+		if again != "the agent ended" {
+			must(t, d.Shutdown())
+			d = open(t, cfg)
+			waitStatus(t, d, s, fleet.StatusIdle)
+			waitModels(t, d)
+		}
+		starts, before := len(r.starts()), len(r.got())
+		kill(t, d, s)
+		st := r.restarted(d, s, starts+1)
+		if got := r.starts()[starts].Reached; st.Sandbox == nil || len(got) != 0 {
+			t.Errorf("%s: state %+v, reached %v", again, st.Sandbox, got)
+		}
+		if got := r.set(before); !slices.Equal(got, []string{"model a/two", "effort high"}) {
+			t.Errorf("%s: it was asked %v", again, got)
+		}
+	}
+	mustClose(t, d, s)
 }
 
 // The create's folders are judged before anything of the session exists.

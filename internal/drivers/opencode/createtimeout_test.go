@@ -356,8 +356,13 @@ func TestCreate_PluginProjectTimeoutNamesThePlugins(t *testing.T) {
 	if !strings.Contains(st.Hint, "probe.js") {
 		t.Errorf("Hint = %q, want it to name the project's plugin probe.js", st.Hint)
 	}
-	if !strings.Contains(st.Hint, "docs/install.md") {
-		t.Errorf("Hint = %q, want it to point at docs/install.md", st.Hint)
+	// muster #971: it points at the guide inside the binary, never at a file of
+	// the source repository. cmd/muster holds the guide to the entry's name.
+	if want := "`muster guide repair`, entry \"" + ReadyTimeoutPluginEntry + "\""; !strings.Contains(st.Hint, want) {
+		t.Errorf("Hint = %q, want it to point at %s", st.Hint, want)
+	}
+	if strings.Contains(st.Hint, "docs/") || strings.Contains(st.Hint, ".md") {
+		t.Errorf("Hint = %q names a file of the repository", st.Hint)
 	}
 }
 

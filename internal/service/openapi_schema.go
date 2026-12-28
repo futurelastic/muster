@@ -4,6 +4,7 @@ import (
 	"encoding"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"reflect"
 	"slices"
 	"strings"
@@ -113,7 +114,10 @@ type schemaGen struct {
 	owners map[string]componentOwner
 	// overrides replaces the schema of one field.
 	overrides map[fieldKey]func(schemaUse) map[string]any
-	err       error
+	// deprecated marks one field as leaving, with what a caller uses instead.
+	// The mark is added to whatever schema the field has.
+	deprecated map[fieldKey]string
+	err        error
 }
 
 type componentOwner struct {
@@ -126,6 +130,7 @@ func newSchemaGen() *schemaGen {
 		components: map[string]map[string]any{},
 		owners:     map[string]componentOwner{},
 		overrides:  map[fieldKey]func(schemaUse) map[string]any{},
+		deprecated: map[fieldKey]string{},
 	}
 }
 
@@ -205,6 +210,15 @@ func (g *schemaGen) element(t reflect.Type, use schemaUse) map[string]any {
 		return nullable(s)
 	}
 	return s
+}
+
+// deprecatedSchema is s marked as deprecated, its description saying what to use
+// instead. s may be shared, so it is copied.
+func deprecatedSchema(s map[string]any, instead string) map[string]any {
+	out := maps.Clone(s)
+	out["deprecated"] = true
+	out["description"] = instead
+	return out
 }
 
 // nullable widens s to admit null. A schema that says nothing already does.
@@ -400,6 +414,9 @@ func (g *schemaGen) structSchema(t reflect.Type, use schemaUse) map[string]any {
 			}
 		case !f.optional && (k == reflect.Pointer || k == reflect.Slice || k == reflect.Map) && f.t != rawMessageType:
 			s = nullable(s)
+		}
+		if instead, leaving := g.deprecated[fieldKey{t, f.name}]; leaving {
+			s = deprecatedSchema(s, instead)
 		}
 		props[f.name] = s
 		if forced || (use != useInput && !f.optional) {

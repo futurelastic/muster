@@ -156,6 +156,16 @@ func (d *Driver) switchSetting(ctx context.Context, req fleet.Request, ref fleet
 	if receipt.Outcome == fleet.OutcomeRefused {
 		return receipt, err
 	}
+	if isUnanswered(err) {
+		// muster #828: nothing is read back from a multiplexer that does not
+		// answer. The command may still land, so it is kept as typed.
+		receipt = fleet.DeliveryReceipt{Outcome: fleet.OutcomeUnknown, Reason: err.Error()}
+		if known {
+			typed.StartedAt = started
+			receipt.TypedSwitch = &typed
+		}
+		return receipt, nil
+	}
 
 	// The runtime may answer with a picker rather than apply the value. It is not
 	// answered here, and what it shows is not echoed.

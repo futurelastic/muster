@@ -101,9 +101,8 @@ and merges branches, say — is that the dependency runs one way:
 - **Work vocabulary is layered above, never pushed down.** A consumer that needs
   repositories, issues, claims, worktrees, locks or leases keeps them itself. The
   only places its vocabulary can appear here are opaque, caller-supplied fields —
-  `marker` on session create, and a session's `labels`, set at create or changed
-  later — which the service bounds in size, carries and returns without
-  interpreting.
+  a session's `labels`, set at create or changed later — which the service bounds
+  in size, carries and returns without interpreting.
 - **Consumers feature-detect and degrade.** What a machine can do is read, not
   assumed: `GET /v1/runtimes` says which runtimes are wired, and `build` on
   `GET /v1/machines` says which version answers. A consumer that finds a
@@ -170,7 +169,7 @@ survey behind "rare" is [`docs/positioning.md`](docs/positioning.md).
 | Claude Code | Terminal (`tmux`) | supported |
 | opencode 1.19.6 and 2.6.6 | Subprocess | supported |
 | Codex | A driver of its own ([ADR 901](docs/adr/901-codex-runs-on-a-driver-of-its-own-with-one-sign-in-per-session.md)) | **WIP**: on Linux and macOS accounts can be signed in, and a session is created, takes messages, asks for approvals, is stopped, comes back when its server ended and is closed, its usage and the plan's limits are reported, and its record and turns can be read; the proof against a real server is still open ([#899](https://github.com/futurelastic/muster/issues/899)) |
-| DeepSeek Harness | A general Agent Client Protocol driver ([ADR 805](docs/adr/805-one-runtime-for-agents-that-speak-the-agent-client-protocol.md)) | **WIP**: the driver creates sessions, sends them messages, interrupts, closes and resumes them, with the opencode runtime's ACP mode as its first profile; approvals, the record and a sandbox are not built, and there is no DeepSeek Harness profile yet ([#817](https://github.com/futurelastic/muster/issues/817)) |
+| DeepSeek Harness | A general Agent Client Protocol driver ([ADR 805](docs/adr/805-one-runtime-for-agents-that-speak-the-agent-client-protocol.md)) | **WIP**: the driver creates sessions, sends them messages, asks for approvals, interrupts, closes and resumes them and serves their record, inside the service's sandbox when asked, with the opencode runtime's ACP mode as its first profile; there is no DeepSeek Harness profile yet ([#817](https://github.com/futurelastic/muster/issues/817)) |
 
 You install each engine yourself, and its vendor's terms apply to the account or
 API key you give it. Product names belong to their owners. This project is not
@@ -262,6 +261,8 @@ across the hop) is [`docs/driving-a-machine.md`](docs/driving-a-machine.md).
 |---|---|
 | `muster serve` | Starts the service. Configured by the `FLEET_*` environment and an optional config file |
 | `muster service install \| status \| restore \| uninstall` | A per-user service unit: launchd on macOS, `systemd --user` on Linux |
+| `muster guide [setup \| repair \| api]` | How to set up, repair and call the service, from the binary alone |
+| `muster run-default -- <command>` | Start a command on the machine's default account, for a program that is not a session (macOS and Linux) |
 | `muster doctor` | A read-only check of an installation; exits 1 on any failing row |
 | `muster principal add \| list \| grant \| revoke` | Enrol a client and change its grants; a running service picks the change up |
 | `muster human-proof trust \| untrust \| list` | The key lists whose signed proofs that a person asked are believed |
@@ -269,6 +270,8 @@ across the hop) is [`docs/driving-a-machine.md`](docs/driving-a-machine.md).
 | `muster machine-list …` | The owner-signed list of machines, peers and grants |
 | `muster grant login \| import \| status \| logout` | One provider sign-in per machine, for the subprocess runtime |
 | `muster compat --claude PATH \| --opencode PATH \| --codex DIR` | Checks a candidate runtime build in isolation and prints a versioned report |
+
+`muster <command> --help` describes one command, with an example.
 
 ## Who it serves
 
@@ -322,7 +325,7 @@ Which of these you are building decides where to start in
 | Release it | [`docs/release-host.md`](docs/release-host.md) — how a final reaches the release host as well as npm, and the one-time setup |
 | Measure it | [`docs/metrics.md`](docs/metrics.md) — what `GET /v1/metrics` reports, per route, stream and loop |
 | Run the live end-to-end suite | [`docs/live-suite.md`](docs/live-suite.md) — prerequisites, tiers, environment, reading the report |
-| Read what changed between releases | [`docs/release-notes.md`](docs/release-notes.md) — deprecations and behaviour changes, by version |
+| Read what changed between releases | [`docs/release-notes.md`](docs/release-notes.md) — deprecations and behaviour changes, by version; not yet filed: [`docs/release-notes.d/`](docs/release-notes.d/) |
 | Declare a machine-wide session identity | [`docs/session-identity.md`](docs/session-identity.md) — `sessionEnv`, precedence against a caller, verification |
 | See what this is positioned against | [`docs/positioning.md`](docs/positioning.md) — a survey of comparable projects: category, what turned out rare, trajectory |
 

@@ -164,11 +164,17 @@ type Service struct {
 	// when the receiving session stops without replying (muster #718) — see
 	// stops.go.
 	stops *stopStore
+	// sent keeps what each session of this machine sent with its own credential,
+	// and how that ended (muster #739) — see sent.go.
+	sent *sentStore
 	// strands finishes this service's own stranded deliveries (muster #589) — see strands.go.
 	strands *strandStore
 	// quotaResume sends the sessions a usage limit cut off back to work (muster
 	// #623) — see quotaresume.go.
 	quotaResume *quotaResumer
+	// accountChanged continues past the account-changed dialog where the
+	// machine is set to (muster #735) — see accountchanged.go.
+	accountChanged accountChangedWatch
 	// closer closes a session that is done or past its idle lease (muster #694)
 	// — see closer.go.
 	closer *closerState
@@ -206,6 +212,10 @@ type Service struct {
 	sweepMu    sync.Mutex
 	sweeping   bool
 	sweepAgain bool
+
+	// keeperMu guards keeperCancel, which stops the state keeper (muster #993).
+	keeperMu     sync.Mutex
+	keeperCancel context.CancelFunc
 
 	// reconcilingSince is the unix-nano time SetReconciling(true) was called, and
 	// zero when no startup reconcile is pending (startup.go, muster #508).
@@ -395,6 +405,13 @@ func NewWithState(self fleet.MachineId, st *state.Store) (*Service, error) {
 	if err := svc.stops.load(st); err != nil {
 		return nil, err
 	}
+	// muster #739: before the holds too, as ending an interrupted one settles
+	// its entry. The loop stays held back while they are loaded: a report they
+	// queue must not start it before the drivers are registered.
+	if err := svc.sent.load(st); err != nil {
+		return nil, err
+	}
+	svc.stops.restored = true
 	interrupted, err := svc.holds.load(st)
 	if err != nil {
 		return nil, err
@@ -410,6 +427,10 @@ func NewWithState(self fleet.MachineId, st *state.Store) (*Service, error) {
 	if _, err := svc.waiting.load(st); err != nil {
 		return nil, err
 	}
+	// muster #739: a send that was under way when the last process stopped is
+	// held if a queue has it, and unconfirmed otherwise.
+	svc.adoptSentHolds()
+	svc.stops.restored = svc.stops.workLocked()
 	// muster #750: the messages counted against each session's hour, and any
 	// occurrence of the bound that was open when the last process stopped. An
 	// open occurrence is loaded open, so a restart does not announce it again.
@@ -504,6 +525,8 @@ func newService(self fleet.MachineId) *Service {
 	}
 	svc.requests = newRequestStore()
 	svc.stops = newStopStore()
+	svc.sent = newSentStore()
+	svc.holds.onEnd, svc.waiting.onEnd = svc.holdEnded, svc.holdEnded
 	svc.quotaResume = newQuotaResumer()
 	return svc
 }
@@ -523,11 +546,15 @@ func newService(self fleet.MachineId) *Service {
 // reclaim.
 func (s *Service) Close() error {
 	s.StopQuotaResume()
+	s.StopAccountChanged()
 	s.StopRelaunches()
 	s.stopCloser()
 	s.stopStops()
 	s.stopHolds()
 	s.stopStrands()
+	// muster #993: the states read since the keeper last wrote.
+	s.stopStateKeeper()
+	s.history.flushStates()
 	var err error
 	if s.state != nil {
 		err = s.events.seal()
@@ -1052,6 +1079,9 @@ func (s *Service) listNarrowed(ctx context.Context, req fleet.Request, only flee
 		// after the window closes prunes as usual.
 		complete := filter.IsZero() && allSourcesOK(srcs)
 		reconciling, _ := s.Reconciling()
+		// muster #993: nor while the service is stopping, when a session can
+		// be gone only because the machine is going down.
+		complete = complete && !s.history.stopping()
 		if complete && !reconciling {
 			s.labels.retain(rt, its, listedAt)
 		}
@@ -1123,6 +1153,11 @@ func (s *Service) listNarrowed(ctx context.Context, req fleet.Request, only flee
 		// muster #611: a row can show that a session recorded as ended is
 		// alive, and then its labels go back.
 		revived, moved := s.history.observe(rt, its, complete, listedAt, exits)
+		// muster #993: not before the reconcile is over, when a session found
+		// gone may only not have been re-observed yet.
+		if !reconciling {
+			s.publishFoundAtStart()
+		}
 		for _, back := range revived {
 			labels := s.restoreLabels(&back)
 			for i := range its {

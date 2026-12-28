@@ -78,14 +78,17 @@ func (d *nameDriver) put(id string) {
 	}
 }
 
+// Send records only a message it takes. A held message is retried by the hold
+// loop whenever that runs, so a refused attempt must not count as a call of
+// whatever a test is checking (muster #957).
 func (d *nameDriver) Send(ctx context.Context, req fleet.Request, ref fleet.SessionRef, text string, opts driver.SendOptions) (fleet.DeliveryReceipt, error) {
-	d.record(ref.ID)
 	d.mu.Lock()
 	notReady := d.notReady
 	d.mu.Unlock()
 	if notReady {
 		return fleet.DeliveryReceipt{}, driver.ErrSessionNotReady
 	}
+	d.record(ref.ID)
 	return fleet.DeliveryReceipt{Outcome: fleet.OutcomeSubmitted}, nil
 }
 
@@ -568,6 +571,7 @@ func TestAddress_EveryRouteUsesTheResolvedId(t *testing.T) {
 		"GET " + sessionPath + "/turns":              actsOnOldName,
 		"GET " + sessionPath + "/record":             actsOnOldName,
 		"GET " + sessionPath + "/record/media/{ref}": actsOnOldName,
+		"GET " + sessionPath + "/sent":               actsOnOldName,
 		"GET " + sessionPath + "/composer":           actsOnOldName,
 		"POST " + sessionPath + "/input":             actsOnOldName,
 		"GET " + sessionPath + "/holds":              actsOnOldName,
@@ -616,7 +620,8 @@ func TestAddress_EveryRouteUsesTheResolvedId(t *testing.T) {
 				t.Fatalf("holding a send on a = %d %s", code, raw)
 			}
 			renameLocal(t, r.srv, "a", "b")
-			r.d.ready()
+			// The session stays not ready: a held message that could be
+			// delivered would be counted as the route's own call (muster #957).
 			r.d.forget()
 
 			method, path, _ := strings.Cut(pattern, " ")

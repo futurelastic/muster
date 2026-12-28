@@ -1,0 +1,6 @@
+# The official opencode archives this repository runs a real runtime from
+# (ADR 575), each with its published sha256. scripts/fetch-opencode.sh refuses
+# an archive that is not listed here or does not match. One line per archive:
+#   <sha256>  <release tag>/<asset name>
+c0be3f34dde2fdcb31b25120f303c6ed5b69b828f16e5e0fbecff21a882adda1  v1.19.6/opencode-darwin-arm64.zip
+bb743972e90a818371c432e7076646b7fb2872b94c8b3ebd31717de4c636253d  v2.6.6/opencode-darwin-arm64.zip

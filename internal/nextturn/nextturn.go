@@ -222,6 +222,10 @@ func (s Spool) Stage(m Message) error {
 // message while it is looked for.
 var lookedInWait = func() {}
 
+// withdrawing runs between the steps of a removal from wait/. Only a test sets
+// it, to stop a withdrawal there.
+var withdrawing = func() {}
+
 // Withdraw removes a message that has not been taken. True means it was never
 // written and now never will be; a spool that cannot be searched is false.
 //
@@ -235,6 +239,11 @@ var lookedInWait = func() {}
 // The file is renamed out of wait/ before it is removed, so that the same step
 // decides here and in Take. Removing it in place does not: on macOS an unlink
 // and a rename of one file can both succeed.
+//
+// The mark goes before the rename, and comes back when the rename fails, so a
+// service that stops in between leaves a message that is withdrawn or one that
+// Stage queues again: never one marked as queued and held nowhere. It relies on
+// no Stage of this message running meanwhile.
 func (s Spool) Withdraw(id string) bool {
 	r, err := s.open()
 	if err != nil {
@@ -254,11 +263,16 @@ func (s Spool) Withdraw(id string) bool {
 		lookedInWait()
 		if waiting != "" {
 			gone := boxName + "/" + NewID("withdrawn-")
+			_ = r.Remove(stagedName(id))
+			withdrawing()
 			if r.Rename(waiting, gone) == nil {
+				withdrawing()
 				_ = r.Remove(gone) // one left behind is read by nothing
-				_ = r.Remove(stagedName(id))
 				return true
 			}
+			// Still queued, somewhere else. A mark that cannot be put back is
+			// made again by the next Stage.
+			_ = markStaged(r, id)
 			known = true
 			continue
 		}

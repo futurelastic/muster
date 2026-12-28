@@ -234,6 +234,10 @@ type server struct {
 	// sandbox is the profile this server's process runs under, nil when it is
 	// not sandboxed (muster #281). Reported on every state read.
 	sandbox *fleet.SandboxState
+	// cutReply is the reply a start found cut by the end of the service (muster
+	// #992), empty when there is none. Written before the server is tracked, and
+	// read-only after.
+	cutReply string
 	// cwdGiven is the working directory exactly as this server's process was
 	// started in it, and cwdPlanned the real path its sandbox plan granted for it
 	// (muster #474). Both are empty when there is nothing to compare: the session
@@ -326,6 +330,10 @@ type server struct {
 	// straySweep is whether the teardown looks for them: set by the driver that
 	// tracks the server, so a server nobody tracks looks for none.
 	straySweep bool
+	// trail is the list of the engine's processes kept while it lives (muster #913;
+	// trail.go), nil where none is kept. Set once the server serves a session, after
+	// the server is tracked, so it is atomic.
+	trail atomic.Pointer[procTrail]
 	// deferRemoval is whether the teardown sets the directory aside and has it
 	// deleted in the background (privfs.Discard, muster #436) instead of deleting it
 	// before it returns. Set by the driver, and only where a state directory will
@@ -399,13 +407,27 @@ func (s *server) stop(keepPersisted bool) {
 		// the group and hide its environment, but while the engine lives its
 		// parent link is what names it. The group stop does not reach it; the
 		// list does.
+		//
+		// An engine that has already died has no descendants to read: the list kept
+		// while it lived stands in (muster #913), checked the same way. Its lock is
+		// held across the stop, so watchExit and this stop do not end it at the same
+		// time.
 		var listed []listedProc
+		var trail *procTrail
 		if s.straySweep {
 			listed = s.listOwnDescendants()
+			if trail = s.trail.Load(); trail != nil {
+				trail.mu.Lock()
+				defer trail.mu.Unlock()
+				listed = mergeListed(listed, trail.listedLocked())
+			}
 		}
 		s.proc.stop()
 		if s.straySweep {
 			descStopped, descLeft := stopListed(filepath.Base(s.dir), listed)
+			if trail != nil {
+				trail.settleLocked(descLeft)
+			}
 			// The group stop does not reach a process that left the group (muster #405);
 			// the scoped directory still names one, so this runs before it is removed.
 			envStopped, envLeft := stopStraysIn(s.dir)
@@ -712,6 +734,12 @@ func spawnServer(bin, workdir, username string, env []string, launch launchFunc,
 	return s, wrap, err
 }
 
+// engineStarted, when set, is told of every runtime this process starts, with
+// the port it was given. Only this package's tests set it (muster #941), before
+// any test runs: it is how the process that ends a run's engines, once the test
+// process is gone, learns which ones there are.
+var engineStarted func(pid, port int)
+
 // spawnServerWire is spawnServer for a server on w (muster #696): the argv is
 // built for that line and the wire is put on the server it returns. placed reports
 // that the process was started through the session slice (muster #706), which is
@@ -762,6 +790,9 @@ func spawnServerWire(slice *sessionslice.Launcher, wire wireProtocol, bin, workd
 	group, err := procgroup.Attach(cmd)
 	if err != nil {
 		return nil, nil, false, spawnFailed(spawnStepAttach, fmt.Errorf("opencode: starting server: %w", err))
+	}
+	if engineStarted != nil {
+		engineStarted(cmd.Process.Pid, port)
 	}
 	p := &process{cmd: cmd, group: group, done: make(chan struct{}), started: time.Now()}
 	go func() {

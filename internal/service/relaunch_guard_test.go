@@ -2,10 +2,12 @@ package service
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -478,5 +480,326 @@ func TestRelaunch_ItsPassesAreNamedAsItsOwn(t *testing.T) {
 	defer r.d.mu.Unlock()
 	if len(r.d.reasons) != 1 || r.d.reasons[driver.PassRelaunch] == 0 {
 		t.Fatalf("passes by reason = %v, want every one relaunch", r.d.reasons)
+	}
+}
+
+// The guards below are against closing a session over the background work it
+// still waits for (muster #973).
+
+func openTask(kind fleet.OpenTaskKind, id string) []fleet.OpenTask {
+	return []fleet.OpenTask{{ID: id, Kind: kind, Tool: "Tool-" + id}}
+}
+
+// wantRow checks one row's state and reason.
+func wantRow(t *testing.T, run fleet.RelaunchRun, id string, st fleet.RelaunchRowState, reason string) fleet.RelaunchRow {
+	t.Helper()
+	row := rowOf(t, run, id)
+	if row.State != st || row.Reason != reason {
+		t.Fatalf("row = %+v, want %s %q", row, st, reason)
+	}
+	return row
+}
+
+func TestRelaunch_ASessionWithOpenTasksIsLeftUnderNow(t *testing.T) {
+	r := newRlRig(t, tokenCfg())
+	r.sessions(5)
+	kinds := map[string]fleet.OpenTaskKind{
+		"s01": fleet.OpenTaskShell, "s02": fleet.OpenTaskMCP, "s03": fleet.OpenTaskAgent, "s04": "newer-kind",
+	}
+	for id, kind := range kinds {
+		r.d.setTasks(id, openTask(kind, "t-"+id))
+	}
+	run := r.finish(r.start(`{}`).ID)
+	for id, kind := range kinds {
+		row := wantRow(t, run, id, fleet.RelaunchRowSkipped, fleet.RelaunchOpenTasks)
+		if want := "open tasks: " + string(kind) + " t-" + id + " (Tool-t-" + id + ")"; row.Error != want {
+			t.Errorf("%s error = %q, want %q", id, row.Error, want)
+		}
+	}
+	wantRow(t, run, "s05", fleet.RelaunchRowResumed, "")
+	if got := r.d.closedNames(); !slices.Equal(got, []string{"s05"}) {
+		t.Fatalf("closed %v, want only the one with no open task", got)
+	}
+}
+
+func TestRelaunch_IgnoreOpenTasksGoesAhead(t *testing.T) {
+	r := newRlRig(t, tokenCfg())
+	r.sessions(3)
+	r.d.setTasks("s01", openTask(fleet.OpenTaskShell, "a"))
+	r.d.setTasks("s02", nil)
+	r.d.setState("s03", fleet.ObservedState(fleet.StatusWorking, "fake", nil))
+	run := r.finish(r.start(`{"ignoreOpenTasks":true}`).ID)
+	wantRow(t, run, "s01", fleet.RelaunchRowResumed, "")
+	wantRow(t, run, "s02", fleet.RelaunchRowResumed, "")
+	wantRow(t, run, "s03", fleet.RelaunchRowSkipped, fleet.RelaunchWorking)
+	if n := r.d.taskReadCount(); n != 0 {
+		t.Fatalf("tasks were read %d times", n)
+	}
+}
+
+func TestRelaunch_AtIdleWaitsForOpenTasksAndSaysSo(t *testing.T) {
+	r := newRlRig(t, tokenCfg())
+	r.sessions(1)
+	r.d.setTasks("s01", openTask(fleet.OpenTaskAgent, "a"))
+	id := r.start(`{"when":"at-idle"}`).ID
+	r.steps(120)
+	row := wantRow(t, r.get(id), "s01", fleet.RelaunchRowWaiting, fleet.RelaunchOpenTasks)
+	if !strings.Contains(row.Error, "agent a (Tool-a)") || len(r.d.closedNames()) != 0 {
+		t.Fatalf("row = %+v closed=%v", row, r.d.closedNames())
+	}
+	if r.svc.relaunch.marked(rlKind, "s01") {
+		t.Fatal("a session waiting on its tasks is held")
+	}
+	// A turn starts: the row no longer waits on tasks, and says nothing.
+	r.d.setState("s01", fleet.ObservedState(fleet.StatusWorking, "fake", nil))
+	r.steps(1)
+	if row := wantRow(t, r.get(id), "s01", fleet.RelaunchRowWaiting, ""); row.Error != "" {
+		t.Fatalf("row = %+v", row)
+	}
+	r.d.setState("s01", idleState())
+	r.d.setTasks("s01", []fleet.OpenTask{})
+	if row := wantRow(t, r.finish(id), "s01", fleet.RelaunchRowResumed, ""); row.Error != "" {
+		t.Fatalf("row = %+v", row)
+	}
+}
+
+func TestRelaunch_ANeverEndingShellEndsWithItsReason(t *testing.T) {
+	for _, end := range []struct {
+		reason string
+		status fleet.RelaunchStatus
+		cancel bool
+	}{
+		{fleet.RelaunchExpiredRow, fleet.RelaunchExpired, false},
+		{fleet.RelaunchCancelledRow, fleet.RelaunchCancelled, true},
+	} {
+		t.Run(end.reason, func(t *testing.T) {
+			r := newRlRig(t, tokenCfg())
+			r.sessions(2)
+			r.d.setTasks("s01", openTask(fleet.OpenTaskShell, "dev-server"))
+			id := r.start(`{"when":"at-idle","expiresInHours":1}`).ID
+			r.steps(120)
+			wantRow(t, r.get(id), "s02", fleet.RelaunchRowResumed, "")
+			if end.cancel {
+				if code, raw := r.call(http.MethodDelete, "/v1/runtimes/rl/relaunch/"+id, testToken, "", nil); code != http.StatusOK {
+					t.Fatalf("cancel = %d %s", code, raw)
+				}
+			} else {
+				r.clock.advance(time.Hour)
+			}
+			run := r.finish(id)
+			row := wantRow(t, run, "s01", fleet.RelaunchRowSkipped, end.reason)
+			if run.Status != end.status || !strings.Contains(row.Error, "dev-server") {
+				t.Fatalf("status=%s row=%+v", run.Status, row)
+			}
+			if got := r.d.closedNames(); !slices.Equal(got, []string{"s02"}) {
+				t.Fatalf("closed %v", got)
+			}
+		})
+	}
+}
+
+func TestRelaunch_WaitingForOpenTasksIsThrottledAndWritesNothing(t *testing.T) {
+	r := newRlRig(t, tokenCfg())
+	r.sessions(8)
+	for _, n := range r.d.names() {
+		r.d.setTasks(n, openTask(fleet.OpenTaskShell, "a"))
+	}
+	id := r.start(`{"when":"at-idle"}`).ID
+	r.steps(2)
+	states := 0
+	r.d.stateRead = func(string) { states++ }
+	tasks := r.d.taskReadCount()
+	doc := filepath.Join(r.dir, relaunchStateName+".json")
+	before, err := os.Stat(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.steps(25)
+	after, err := os.Stat(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if states != 0 || r.d.taskReadCount() != tasks || !os.SameFile(before, after) || !after.ModTime().Equal(before.ModTime()) {
+		t.Fatalf("states=%d tasks=%d->%d rewritten=%v", states, tasks, r.d.taskReadCount(), !os.SameFile(before, after))
+	}
+	// Past the gap each is read once more, and an unchanged row is not written.
+	r.steps(10)
+	after, err = os.Stat(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := r.d.taskReadCount() - tasks; got != 8 || !os.SameFile(before, after) {
+		t.Fatalf("task reads = %d, rewritten=%v", got, !os.SameFile(before, after))
+	}
+	if run := r.get(id); run.Counts.Waiting != 8 {
+		t.Fatalf("counts = %+v", run.Counts)
+	}
+}
+
+func TestRelaunch_UnknownOpenTasksAreLookedAtAgain(t *testing.T) {
+	for _, when := range []fleet.RelaunchWhen{fleet.RelaunchNow, fleet.RelaunchAtIdle} {
+		body := `{"when":"` + string(when) + `"}`
+		t.Run(string(when)+"/known in time", func(t *testing.T) {
+			r := newRlRig(t, tokenCfg())
+			r.sessions(1)
+			r.d.setTasks("s01", nil)
+			id := r.start(body).ID
+			r.steps(20)
+			wantRow(t, r.get(id), "s01", fleet.RelaunchRowWaiting, fleet.RelaunchOpenTasksUnknown)
+			r.d.setTasks("s01", []fleet.OpenTask{})
+			wantRow(t, r.finish(id), "s01", fleet.RelaunchRowResumed, "")
+		})
+		t.Run(string(when)+"/never known", func(t *testing.T) {
+			r := newRlRig(t, tokenCfg())
+			r.sessions(1)
+			r.d.setTasks("s01", nil)
+			id := r.start(body).ID
+			r.steps(58)
+			wantRow(t, r.get(id), "s01", fleet.RelaunchRowWaiting, fleet.RelaunchOpenTasksUnknown)
+			r.steps(5)
+			row := wantRow(t, r.get(id), "s01", fleet.RelaunchRowSkipped, fleet.RelaunchOpenTasksUnknown)
+			if row.Error == "" || len(r.d.closedNames()) != 0 {
+				t.Fatalf("row = %+v closed=%v", row, r.d.closedNames())
+			}
+		})
+	}
+	// The wait is for one stretch of not knowing: a turn in between starts it again.
+	t.Run("a turn starts the wait again", func(t *testing.T) {
+		r := newRlRig(t, tokenCfg())
+		r.sessions(1)
+		r.d.setTasks("s01", nil)
+		id := r.start(`{"when":"at-idle"}`).ID
+		r.steps(50)
+		r.d.setState("s01", fleet.ObservedState(fleet.StatusWorking, "fake", nil))
+		r.steps(3)
+		r.d.setState("s01", idleState())
+		r.steps(30)
+		wantRow(t, r.get(id), "s01", fleet.RelaunchRowWaiting, fleet.RelaunchOpenTasksUnknown)
+	})
+}
+
+func TestRelaunch_ARuntimeThatCannotTellOpenTasksRelaunchesAsBefore(t *testing.T) {
+	for _, c := range []struct {
+		body     string
+		warnings int
+	}{{`{}`, 1}, {`{"ignoreOpenTasks":true}`, 0}} {
+		r := newRlRig(t, tokenCfg())
+		r.d.cannotTellTasks = true
+		r.sessions(1)
+		run := r.finish(r.start(c.body).ID)
+		wantRow(t, run, "s01", fleet.RelaunchRowResumed, "")
+		if len(run.Warnings) != c.warnings || r.d.taskReadCount() != 0 {
+			t.Fatalf("%s: warnings=%v taskReads=%d", c.body, run.Warnings, r.d.taskReadCount())
+		}
+	}
+}
+
+func TestRelaunch_AFailedTaskReadIsNotNone(t *testing.T) {
+	t.Run("now", func(t *testing.T) {
+		r := newRlRig(t, tokenCfg())
+		r.sessions(1)
+		r.d.taskReadFails = errors.New("the record is gone")
+		run := r.finish(r.start(`{}`).ID)
+		row := wantRow(t, run, "s01", fleet.RelaunchRowSkipped, fleet.RelaunchStateUnread)
+		if row.Error != "the record is gone" || len(r.d.closedNames()) != 0 {
+			t.Fatalf("row = %+v closed=%v", row, r.d.closedNames())
+		}
+	})
+	t.Run("at-idle", func(t *testing.T) {
+		r := newRlRig(t, tokenCfg())
+		r.sessions(1)
+		r.d.taskReadFails = errors.New("the record is gone")
+		id := r.start(`{"when":"at-idle"}`).ID
+		r.steps(90)
+		row := wantRow(t, r.get(id), "s01", fleet.RelaunchRowWaiting, fleet.RelaunchStateUnread)
+		if row.Error != "the record is gone" || len(r.d.closedNames()) != 0 {
+			t.Fatalf("row = %+v closed=%v", row, r.d.closedNames())
+		}
+		r.d.mu.Lock()
+		r.d.taskReadFails = nil
+		r.d.mu.Unlock()
+		wantRow(t, r.finish(id), "s01", fleet.RelaunchRowResumed, "")
+	})
+}
+
+func TestRelaunch_AnUnknownConversationKeepsItsOwnReason(t *testing.T) {
+	r := newRlRig(t, tokenCfg())
+	r.sessions(2)
+	r.d.sessions["s01"].s.Conversation = &fleet.ConversationRef{}
+	r.d.records[r.d.sessions["s02"].s.Conversation.ID] = 0
+	r.d.setTasks("s01", nil)
+	r.d.setTasks("s02", nil)
+	run := r.finish(r.start(`{}`).ID)
+	wantRow(t, run, "s01", fleet.RelaunchRowSkipped, fleet.RelaunchConversationUnknown)
+	wantRow(t, run, "s02", fleet.RelaunchRowSkipped, fleet.RelaunchConversationEmpty)
+}
+
+func TestRelaunch_WhatChangesBetweenTheReadsStopsTheClose(t *testing.T) {
+	for _, c := range []struct {
+		name, reason string
+		arrange      func(r *rlRig)
+	}{
+		{"a task starts", fleet.RelaunchOpenTasks, func(r *rlRig) {
+			r.d.taskRead = func(name string) { r.d.setTasks(name, openTask(fleet.OpenTaskShell, "late")) }
+		}},
+		// The list reads empty and the turn that took the result in has begun:
+		// the state read after it is the one that sees it.
+		{"a turn starts after the last task read", fleet.RelaunchWorking, func(r *rlRig) {
+			reads := 0
+			r.d.taskRead = func(name string) {
+				if reads++; reads == 2 {
+					r.d.setState(name, fleet.ObservedState(fleet.StatusWorking, "fake", nil))
+				}
+			}
+		}},
+		{"another run takes the id", fleet.RelaunchSessionReplaced, func(r *rlRig) {
+			r.d.stateRead = func(name string) {
+				later := r.clock.now().Add(time.Hour)
+				r.d.mu.Lock()
+				r.d.sessions[name].s.StartedAt = &later
+				r.d.mu.Unlock()
+			}
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r := newRlRig(t, tokenCfg())
+			r.sessions(1)
+			id := r.start(`{}`).ID
+			c.arrange(r)
+			run := r.finish(id)
+			wantRow(t, run, "s01", fleet.RelaunchRowSkipped, c.reason)
+			if len(r.d.closedNames()) != 0 || r.svc.relaunch.marked(rlKind, "s01") {
+				t.Fatalf("closed=%v marked=%v", r.d.closedNames(), r.svc.relaunch.marked(rlKind, "s01"))
+			}
+		})
+	}
+}
+
+func TestRelaunch_TheOpenTasksChoiceSurvivesARestart(t *testing.T) {
+	for _, c := range []struct {
+		body, reason string
+		state        fleet.RelaunchRowState
+	}{
+		{`{"ignoreOpenTasks":true}`, "", fleet.RelaunchRowResumed},
+		{`{}`, fleet.RelaunchOpenTasks, fleet.RelaunchRowSkipped},
+	} {
+		r := newRlRig(t, tokenCfg())
+		r.sessions(1)
+		r.d.setTasks("s01", openTask(fleet.OpenTaskShell, "a"))
+		id := r.start(c.body).ID
+		dir, left := pictureOf(t, r)
+		r2 := bootRlRig(t, dir, left, r.clock, r.cwd, tokenCfg())
+		wantRow(t, r2.finish(id), "s01", c.state, c.reason)
+	}
+}
+
+func TestRelaunch_ARowQuotesABoundedPartOfItsTasks(t *testing.T) {
+	var tasks []fleet.OpenTask
+	for range relaunchTasksNamed + 3 {
+		tasks = append(tasks, fleet.OpenTask{ID: strings.Repeat("x", 10000), Kind: fleet.OpenTaskShell, Tool: "a\nb"})
+	}
+	got := openTasksText(tasks)
+	if !strings.HasSuffix(got, ", and 3 more") || strings.Contains(got, "\n") || len(got) > 1000 {
+		t.Fatalf("len=%d text=%q", len(got), got)
 	}
 }

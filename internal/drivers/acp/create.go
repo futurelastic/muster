@@ -78,14 +78,14 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	defer cancel()
 	defer context.AfterFunc(d.ctx, cancel)()
 
-	s, err := d.create(ctx, spec, req.DeliveryID)
+	s, err := d.create(ctx, spec, req.DeliveryID, req.HumanRelay)
 	if err != nil {
 		if d.ctx.Err() != nil {
 			err = d.fail(fleet.ErrorUnreachable, true, "the service is stopping")
 		}
 		return fleet.Session{}, err
 	}
-	d.creates.Done(key, driver.Created{ID: s.rec.ID, Digest: req.BodyDigest, At: d.now()})
+	d.creates.Done(key, driver.Created{ID: s.record().ID, Digest: req.BodyDigest, At: d.now()})
 	return d.describe(s), nil
 }
 
@@ -106,10 +106,11 @@ func (d *Driver) replay(key string, prior driver.Created, req fleet.Request) (fl
 
 // admission is what the checks before a process settled.
 type admission struct {
-	cwd   string
-	env   map[string]string
-	mode  string
-	model string
+	cwd    string
+	env    map[string]string
+	mode   string
+	model  string
+	effort string
 	// confine is the sandbox the session is started in, nil for none.
 	confine *confinement
 }
@@ -117,7 +118,9 @@ type admission struct {
 func (a admission) preApproved() bool { return a.mode != string(fleet.PermissionModeDefault) }
 
 // admit refuses what can be refused before anything of the session exists.
-func (d *Driver) admit(ctx context.Context, spec fleet.SessionSpec) (admission, error) {
+// humanRelay is the service's finding that the create is a person's own turn
+// (fleet.Request.HumanRelay).
+func (d *Driver) admit(ctx context.Context, spec fleet.SessionSpec, humanRelay bool) (admission, error) {
 	var a admission
 	for _, f := range []struct {
 		field string
@@ -126,7 +129,7 @@ func (d *Driver) admit(ctx context.Context, spec fleet.SessionSpec) (admission, 
 		{"account", spec.Account != ""},
 		{"agent", spec.Agent != ""}, {"agentSpec", spec.AgentSpec != nil}, {"resume", spec.Resume != ""},
 		{"conversationId", spec.ConversationId != ""}, {"mcpConfig", len(spec.McpConfig) > 0}, {"settings", len(spec.Settings) > 0},
-		{"isolateConfiguration", spec.IsolateConfiguration}, {"contextRef", spec.ContextRef != ""}, {"effort", spec.Effort != ""},
+		{"isolateConfiguration", spec.IsolateConfiguration}, {"contextRef", spec.ContextRef != ""},
 		{"remoteControl", spec.RemoteControl != nil && *spec.RemoteControl},
 		{"statusLinePlanLimits", spec.StatusLinePlanLimits != nil && *spec.StatusLinePlanLimits},
 	} {
@@ -137,8 +140,11 @@ func (d *Driver) admit(ctx context.Context, spec fleet.SessionSpec) (admission, 
 	if err := d.checkSandboxShape(spec); err != nil {
 		return a, err
 	}
-	if d.profile.readsAsCommand(spec.Prompt) {
-		return a, d.refuse(fleet.ErrorInvalid, `"prompt": this agent reads a message beginning with %q as a command of its own`, d.profile.commandPrefix)
+	// The same rule as Send's (muster #983): only a person's own turn sends a
+	// command.
+	if d.profile.readsAsCommand(spec.Prompt) && !humanRelay {
+		return a, d.refuse(fleet.ErrorInvalid, `"prompt": this agent reads a message beginning with %q as a command of its own; `+
+			`only a caller holding the human-relay grant sends one`, d.profile.commandPrefix)
 	}
 	a.mode = spec.PermissionMode
 	if a.mode == "" {
@@ -147,10 +153,13 @@ func (d *Driver) admit(ctx context.Context, spec fleet.SessionSpec) (admission, 
 	if !slices.Contains(d.Capabilities().CreatePermissionModes, a.mode) {
 		return a, d.refuse(fleet.ErrorUnsupported, "permissionMode %q is not one the %s runtime has", a.mode, d.runtime)
 	}
+	if err := d.judgeEffort(spec); err != nil {
+		return a, err
+	}
 	if _, why, refused := d.RuntimeRefusal(ctx); refused {
 		return a, &fleet.Error{Kind: fleet.ErrorUnsupported, Machine: d.machine, Reason: fleet.ReasonRuntimeUnavailable, Message: "create: " + why}
 	}
-	a.model = spec.Model
+	a.model, a.effort = spec.Model, spec.Effort
 	var err error
 	if a.env, err = d.callerEnv(spec); err != nil {
 		return a, err
@@ -160,6 +169,28 @@ func (d *Driver) admit(ctx context.Context, spec fleet.SessionSpec) (admission, 
 	}
 	a.confine, err = d.checkSandbox(ctx, spec, a.cwd)
 	return a, err
+}
+
+// judgeEffort refuses an effort level before anything starts, where that can be
+// told (§2.1, muster #956). A level is a model's own, so it needs one named; it is
+// judged against the levels the read of the models found for it. A model that
+// read did not reach is carried unchecked, and its own new session judges it.
+func (d *Driver) judgeEffort(spec fleet.SessionSpec) error {
+	if spec.Effort == "" {
+		return nil
+	}
+	if spec.Model == "" {
+		return d.refuse(fleet.ErrorInvalid, `"effort": a level is one of a model's own, so it needs a "model" beside it`)
+	}
+	levels, read := d.Models().Efforts[spec.Model]
+	switch {
+	case !read || slices.Contains(levels, spec.Effort):
+		return nil
+	case len(levels) == 0:
+		return d.refuse(fleet.ErrorUnsupported, "model %q takes no effort level", plain(spec.Model, 120))
+	}
+	return d.refuse(fleet.ErrorUnsupported, "the model %q does not take the effort level %q; it takes %s",
+		plain(spec.Model, 120), plain(spec.Effort, 120), plain(strings.Join(levels, ", "), 200))
 }
 
 // checkCwd resolves the working folder. One that holds the session's guard or
@@ -212,8 +243,8 @@ func randomHex(n int) string {
 	return hex.EncodeToString(b)
 }
 
-func (d *Driver) create(ctx context.Context, spec fleet.SessionSpec, call string) (*session, error) {
-	a, err := d.admit(ctx, spec)
+func (d *Driver) create(ctx context.Context, spec fleet.SessionSpec, call string, humanRelay bool) (*session, error) {
+	a, err := d.admit(ctx, spec, humanRelay)
 	if err != nil {
 		return nil, err
 	}
@@ -221,10 +252,17 @@ func (d *Driver) create(ctx context.Context, spec fleet.SessionSpec, call string
 	if !strings.HasSuffix(name, spec.Marker) {
 		name += spec.Marker
 	}
+	if spec.Name != "" {
+		// muster #926: numbered around a name another session answers to.
+		var free bool
+		if name, free = driver.ClaimNumbered(ctx, name); !free {
+			return nil, d.refuse(fleet.ErrorConflict, "create: too many sessions already answer to %q", spec.Name)
+		}
+	}
 	rec := record{Version: recordVersion, Cwd: string(spec.Cwd), Name: name,
 		StartedAt: d.now().UTC().Truncate(time.Millisecond), Mode: fleet.PermissionModeState(a.mode),
-		Start: &startRecord{Cwd: a.cwd, Marker: spec.Marker, Model: spec.Model, EnvNames: slices.Sorted(maps.Keys(spec.Env)),
-			Sandbox: a.confine.asked()}}
+		Start: &startRecord{Cwd: a.cwd, Marker: spec.Marker, Model: spec.Model, Effort: spec.Effort,
+			EnvNames: slices.Sorted(maps.Keys(spec.Env)), Sandbox: a.confine.asked()}}
 	if a.confine != nil {
 		rec.Version = confinedRecordVersion
 	}
@@ -303,11 +341,13 @@ func fileURL(path string) string {
 	return (&url.URL{Scheme: "file", Path: filepath.ToSlash(path)}).String()
 }
 
-// prepared is what of a session's folders its start needs.
+// prepared is what of a session's folders its start needs, and what its agent was
+// started with.
 type prepared struct {
 	receipt, nonce string
 	// sandbox is what the agent was started in, nil for none.
 	sandbox *fleet.SandboxState
+	env     *envRecord
 }
 
 // prepare writes the session's folders: the home, the guard written fresh with
@@ -446,9 +486,11 @@ func (d *Driver) launch(key string, a admission, tool toolStart, credential stri
 		p.sandbox = plan.State()
 	}
 	keeperDir := filepath.Join(dir, keeperName)
+	// After the sandbox's own variables, so the record names them too.
+	p.env = d.startedWith(env)
 	h, err := keeper.Start(keeper.StartOptions{Dir: keeperDir, Socket: keeper.SocketPath(d.stateDir, keeperDir),
 		Argv: argv, Env: envList(env), WorkDir: a.cwd,
-		Mask: hidden, Slice: d.slice, Exe: sandbox.Launcher()})
+		Mask: hidden, Slice: d.slice, Exe: sandbox.Launcher(), Config: d.limits.journal})
 	if err != nil {
 		d.logf("%s: a session's agent could not be started: %s", d.runtime, logtext.Text(err.Error(), logMax))
 		return nil, p, nil, refusal("the agent could not be started")
@@ -471,6 +513,17 @@ type configOption struct {
 	ID       string         `json:"id"`
 	Category string         `json:"category"`
 	Options  []configChoice `json:"options"`
+	// Current is the value the session has. It is not a string for every kind of
+	// option.
+	Current json.RawMessage `json:"currentValue"`
+}
+
+// current is the value the session has, "" where the agent does not say or it is
+// not a word.
+func (o configOption) current() string {
+	var s string
+	_ = json.Unmarshal(o.Current, &s)
+	return s
 }
 
 type configChoice struct {
@@ -562,20 +615,49 @@ func stepError(outer context.Context, l *link, err error, what string) error {
 	return refusal("the agent refused while %s", what)
 }
 
-// chooseModel sets the session's model, one of those the session offers.
-func chooseModel(ctx context.Context, l *link, sessionID string, options []configOption, model string, hidden []keeper.Mask) error {
+// chooseModel sets the session's model, one of those the session offers, and
+// returns what the session offers then.
+func chooseModel(ctx context.Context, l *link, sessionID string, options []configOption, model string, hidden []keeper.Mask) ([]configOption, error) {
 	if model == "" {
-		return nil
+		return options, nil
 	}
 	o, found := modelSetting(options)
 	if !found {
-		return refusal("the agent offers no choice of model")
+		return options, refusal("the agent offers no choice of model")
 	}
 	if !offers(o.Options, model, hidden) {
-		return &startError{kind: fleet.ErrorInvalid, text: fmt.Sprintf("model %q is not one the agent lists", plain(model, 120))}
+		return options, &startError{kind: fleet.ErrorInvalid, text: fmt.Sprintf("model %q is not one the agent lists", plain(model, 120))}
 	}
-	return l.call(ctx, "session/set_config_option",
-		map[string]any{"sessionId": sessionID, "configId": o.ID, "value": model}, nil)
+	return setOption(ctx, l, sessionID, options, o.ID, model)
+}
+
+// chooseEffort sets the session's effort level, one of those its model takes, and
+// returns what the session offers then.
+func chooseEffort(ctx context.Context, l *link, sessionID string, options []configOption, effort string, hidden []keeper.Mask) ([]configOption, error) {
+	if effort == "" {
+		return options, nil
+	}
+	o, found := effortSetting(options)
+	if !found || !offers(o.Options, effort, hidden) {
+		return options, refusal("the session's model does not take the effort level %q", plain(effort, 120))
+	}
+	return setOption(ctx, l, sessionID, options, o.ID, effort)
+}
+
+// setOption sets one setting of a session. The answer is the whole of what the
+// session offers then; an agent that sends none leaves what was known.
+func setOption(ctx context.Context, l *link, sessionID string, before []configOption, id, value string) ([]configOption, error) {
+	var got struct {
+		ConfigOptions []configOption `json:"configOptions"`
+	}
+	if err := l.call(ctx, "session/set_config_option",
+		map[string]any{"sessionId": sessionID, "configId": id, "value": value}, &got); err != nil {
+		return before, err
+	}
+	if len(got.ConfigOptions) == 0 {
+		return before, nil
+	}
+	return got.ConfigOptions, nil
 }
 
 // opened is a started agent's new session whose guard is proved.
@@ -600,7 +682,7 @@ func (d *Driver) openSession(outer context.Context, s *session, a admission, too
 	if err != nil {
 		return o, err
 	}
-	if err := d.change(s, false, func(r *record) { r.Server, r.Run, r.Sandbox = h.Run.Agent, h.Run.Run, p.sandbox }); err != nil {
+	if err := d.change(s, false, func(r *record) { r.Server, r.Run, r.Env, r.Sandbox = h.Run.Agent, h.Run.Run, p.env, p.sandbox }); err != nil {
 		return o, d.storeFailed(err)
 	}
 
@@ -652,8 +734,18 @@ func (d *Driver) start(outer context.Context, s *session, a admission, credentia
 		return err
 	}
 	defer o.done()
-	if err := chooseModel(o.ctx, o.link, o.id, o.options, a.model, o.hidden); err != nil {
+	options, err := chooseModel(o.ctx, o.link, o.id, o.options, a.model, o.hidden)
+	if err != nil {
 		return stepError(outer, o.link, err, "the model was chosen")
+	}
+	options, err = chooseEffort(o.ctx, o.link, o.id, options, a.effort, o.hidden)
+	if err != nil {
+		return stepError(outer, o.link, err, "the effort level was chosen")
+	}
+	// The session is reported at the level asked for, so an answer that names
+	// another one is a refusal.
+	if set, found := effortSetting(options); found && a.effort != "" && set.current() != "" && !said(set.current(), a.effort, o.hidden) {
+		return refusal("the agent says it has another effort level than the one that was asked for")
 	}
 
 	if d.find(o.id) != nil {
@@ -667,6 +759,7 @@ func (d *Driver) start(outer context.Context, s *session, a admission, credentia
 	s.mu.Unlock()
 	if err := d.change(s, false, func(r *record) {
 		r.ID, r.Closes, r.Resume, r.Tool = o.id, o.says.closes, o.says.resume, &o.tool.record
+		r.Offers = offeredBy(options)
 		r.Run, r.Cursor, r.View = seen.Run, seen.Seq, seen
 	}); err != nil {
 		return d.storeFailed(err)

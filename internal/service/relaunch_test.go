@@ -90,6 +90,8 @@ type rlDriver struct {
 	// envMarker is a marker this machine's environment is scoped to.
 	envMarker   string
 	createFails func(fleet.SessionSpec) error
+	// failClaimed fails a create after its name is chosen.
+	failClaimed func(name string) error
 	// checkAccount, when set, is what CheckAccount answers (muster #795).
 	checkAccount func(fleet.SessionSpec) error
 	// closeFails, when set, is what a close answers, with nothing closed.
@@ -107,6 +109,17 @@ type rlDriver struct {
 	// stateRead runs after each state read, so a test can change a session
 	// between two of them.
 	stateRead func(name string)
+	// tasks are the open background tasks of a session (muster #973): no entry
+	// is none, a nil one is not known. Only the single-session read carries
+	// them, as in the terminal driver.
+	tasks map[string][]fleet.OpenTask
+	// cannotTellTasks declares a runtime that never tells them.
+	cannotTellTasks bool
+	// taskReadFails, when set, is what a single-session read answers.
+	taskReadFails error
+	// taskRead runs after each single-session read, and taskReads counts them.
+	taskRead  func(name string)
+	taskReads int
 }
 
 func newRlDriver(c *rlClock) *rlDriver {
@@ -119,6 +132,7 @@ func (d *rlDriver) Capabilities() fleet.DriverCapabilities {
 	c.Source = fleet.CapabilitiesObserved
 	c.SupportsResume = true
 	c.Relaunches = fleet.Declared(!d.noRelaunch)
+	c.ReportsOpenTasks = !d.cannotTellTasks
 	c.IsolatesEnvironment = true
 	c.IsolatesConfiguration = true
 	c.CreatePermissionModes = []string{string(fleet.PermissionModeDefault), fleet.PermissionModeBypass}
@@ -184,8 +198,19 @@ func (d *rlDriver) Create(ctx context.Context, _ fleet.Request, key string, spec
 	if spec.Marker != "" && !strings.HasSuffix(name, spec.Marker) {
 		name += spec.Marker
 	}
-	if _, taken := d.sessions[name]; taken {
-		name += "-2"
+	// Numbered around its own sessions and around what the service holds
+	// (muster #926), as the terminal driver does.
+	for n, asked := 1, name; n <= driver.MaxNameAttempts; n++ {
+		name = driver.NumberedName(asked, n)
+		if _, taken := d.sessions[name]; !taken && driver.ClaimName(ctx, name) {
+			break
+		}
+	}
+	if d.failClaimed != nil {
+		if err := d.failClaimed(name); err != nil {
+			d.mu.Unlock()
+			return fleet.Session{}, err
+		}
 	}
 	conv := spec.Resume
 	if conv == "" {
@@ -260,6 +285,53 @@ func (d *rlDriver) State(ctx context.Context, _ fleet.Request, ref fleet.Session
 		d.stateRead(ref.ID)
 	}
 	return st, nil
+}
+
+func (d *rlDriver) ReadSession(ctx context.Context, _ fleet.Request, ref fleet.SessionRef, _ []string) (driver.SessionRead, error) {
+	d.saw(ctx)
+	d.mu.Lock()
+	d.taskReads++
+	failed := d.taskReadFails
+	var read driver.SessionRead
+	s, ok := d.sessions[ref.ID]
+	if ok {
+		row := s.s
+		row.State = s.state
+		if !d.cannotTellTasks {
+			tasks, set := d.tasks[ref.ID]
+			if !set {
+				tasks = []fleet.OpenTask{}
+			}
+			row.State.OpenTasks = tasks
+		}
+		read.Session = &row
+	}
+	d.mu.Unlock()
+	if failed != nil {
+		return driver.SessionRead{}, failed
+	}
+	if !ok {
+		return driver.SessionRead{}, fmt.Errorf("%w: %q", fleet.ErrNoSuchSession, ref.ID)
+	}
+	if d.taskRead != nil {
+		d.taskRead(ref.ID)
+	}
+	return read, nil
+}
+
+func (d *rlDriver) setTasks(name string, tasks []fleet.OpenTask) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.tasks == nil {
+		d.tasks = map[string][]fleet.OpenTask{}
+	}
+	d.tasks[name] = tasks
+}
+
+func (d *rlDriver) taskReadCount() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.taskReads
 }
 
 func (d *rlDriver) Close(ctx context.Context, req fleet.Request, ref fleet.SessionRef) (fleet.Ack, error) {
@@ -357,6 +429,7 @@ func (d *rlDriver) clone() *rlDriver {
 		out.sessions[k] = &cp
 	}
 	out.records = maps.Clone(d.records)
+	out.tasks = maps.Clone(d.tasks)
 	out.nextConv, out.nextName = d.nextConv, d.nextName
 	return out
 }
@@ -1437,7 +1510,7 @@ func TestRelaunch_KnobsFallBackAndAreReported(t *testing.T) {
 func TestRelaunch_TheWireRequestIsWhatTheRouteReads(t *testing.T) {
 	n := 2
 	req := fleet.RelaunchRequest{Sessions: []string{"s01"}, Exclude: []string{"s02"}, When: fleet.RelaunchAtIdle,
-		AssumeOrdinaryLaunch: true, Env: map[string]map[string]string{"s01": {"A": "b"}},
+		AssumeOrdinaryLaunch: true, IgnoreOpenTasks: true, Env: map[string]map[string]string{"s01": {"A": "b"}},
 		FirstBatch: &n, BatchStep: &n, MaxBatch: &n, GapSeconds: &n, MaxGapSeconds: &n,
 		RetryLimit: &n, RetryGapSeconds: &n, StopAfter: &n, ExpiresInHours: &n}
 	data, err := json.Marshal(req)
@@ -1636,5 +1709,49 @@ func TestRelaunch_ARepeatStillHasItsRecipe(t *testing.T) {
 	r.d.reset()
 	if run := r.finish(r.start(`{}`).ID); rowOf(t, run, "work").State != fleet.RelaunchRowResumed {
 		t.Fatalf("rows = %+v", run.Sessions)
+	}
+}
+
+// muster #926: a name taken after the close is not taken twice; the session is
+// started under the next one and the row says so.
+func TestRelaunch_ANameHeldMeanwhileEndsNameTaken(t *testing.T) {
+	r := newRlRig(t, tokenCfg())
+	other := newClaimingDriver(true)
+	if err := r.svc.RegisterLocalDriver("ids", other); err != nil {
+		t.Fatal(err)
+	}
+	r.sessions(1)
+	r.d.afterClose = func(name string) {
+		code, _ := postNamedCreate(t, r.srv.URL, "testbox", "ids", name, "taker")
+		if code != http.StatusCreated {
+			t.Errorf("create of %s on the other runtime = %d", name, code)
+		}
+	}
+	run := r.finish(r.start(`{}`).ID)
+
+	row := rowOf(t, run, "s01")
+	if row.State != fleet.RelaunchRowFailed || row.Reason != fleet.RelaunchNameTaken || row.NewSession != "s01-2" {
+		t.Fatalf("row = %+v", row)
+	}
+}
+
+// A try whose outcome was never learned keeps the name for the next one, though
+// each try has an idempotency key of its own.
+func TestRelaunch_ARetryAfterAnUnknownOutcomeKeepsItsName(t *testing.T) {
+	r := newRlRig(t, tokenCfg())
+	r.sessions(1)
+	failed := false
+	r.d.failClaimed = func(name string) error {
+		if failed {
+			return nil
+		}
+		failed = true
+		return unknownOutcome(name)
+	}
+	run := r.finish(r.start(`{}`).ID)
+
+	row := rowOf(t, run, "s01")
+	if !failed || row.State != fleet.RelaunchRowResumed || row.NewSession != "s01" {
+		t.Fatalf("failed=%v row = %+v", failed, row)
 	}
 }

@@ -109,6 +109,13 @@ func (d *Driver) loginShell() string {
 //     regardless. Recording the environment is worth nothing if it can cost a
 //     session.
 //
+// The record is written beside its path (envRecordPartSuffix) and renamed onto
+// it, so a reader finds a finished record or none (muster #965): written in
+// place, the PATH line alone was read as the whole record, with no names. The
+// rename does not depend on how the pipeline ended: a shell whose PATH lost
+// `sort` still leaves a record, which is how a sign-in knows its CLI was
+// started. `mv` and `rm` are called as `rm` is below, and for the same reason.
+//
 // The agent argv is bound as POSITIONAL PARAMETERS, never spliced into this
 // string — `$1` is the record path, and `shift; exec "$@"` runs the caller's
 // command. Nothing the caller supplies is ever parsed as shell syntax, so the
@@ -221,12 +228,29 @@ fi
 # nothing the agent runs can follow them to the server that holds every
 # session. The record below is then what the agent really gets.
 unset TMUX TMUX_PANE
-{ printf '%s\n' "$PATH"; env -0 | tr -d '\n' | tr '\0' '\n' | sed 's/=.*//' | sort; } > "$1" 2>/dev/null || true
+if [ -n "$1" ]; then
+  { printf '%s\n' "$PATH"; env -0 | tr -d '\n' | tr '\0' '\n' | sed 's/=.*//' | sort; } > "$1.part" 2>/dev/null || :
+  \command -p \mv -f -- "$1.part" "$1" </dev/null 2>/dev/null ||
+    \command -p \rm -f -- "$1.part" </dev/null 2>/dev/null || :
+fi
 if [ -n "$3" ]; then
   cd -- "$3" || { printf 'muster: cannot enter the working directory %s\n' "$3" >&2; exec /bin/sh -c 'exit 1'; exit 1; }
 fi
 shift 3
 exec "$@"`
+
+// envRecordPartSuffix is what envRecordScript adds to the record's path for the
+// file it is still writing (muster #965).
+const envRecordPartSuffix = ".part"
+
+// removeEnvRecord drops a session's environment record, and the unfinished one a
+// wrapper that never got to its rename left beside it. Removing that one while
+// the wrapper still writes it makes the rename fail, so no record appears after
+// its reader has gone.
+func removeEnvRecord(recordPath string) {
+	_ = os.Remove(recordPath + envRecordPartSuffix)
+	_ = os.Remove(recordPath)
+}
 
 // envRefusedStatus is the exit status envRecordScript ends with when the staged
 // environment it was named is not there, or one of its variables cannot be set
@@ -304,9 +328,13 @@ func (d *Driver) sweepStagedEnv(path string) bool {
 }
 
 // beginEnvironment starts a run of the session named id, whose variables are
-// staged at envPath (empty when it was given none). Nothing remembered of an
-// earlier session of the name describes this one (muster #771).
-func (d *Driver) beginEnvironment(id, envPath string) {
+// staged at envPath (empty when it was given none) and whose record a capture
+// will read at recordPath (empty when none will be started). Nothing remembered
+// of an earlier session of the name describes this one (muster #771).
+//
+// Both files are how the run is known from here on: a rename moves them, so what
+// is learned late is said of the session under the name it has then.
+func (d *Driver) beginEnvironment(id, envPath, recordPath string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	delete(d.environments, id)
@@ -315,17 +343,19 @@ func (d *Driver) beginEnvironment(id, envPath string) {
 			delete(d.envRuns, path)
 		}
 	}
-	if envPath == "" {
-		return
+	for _, path := range []string{envPath, recordPath} {
+		if path == "" {
+			continue
+		}
+		if d.envRuns == nil {
+			d.envRuns = map[string]string{}
+		}
+		d.envRuns[path] = id
 	}
-	if d.envRuns == nil {
-		d.envRuns = map[string]string{}
-	}
-	d.envRuns[envPath] = id
 }
 
 // moveEnvironmentLocked takes what is known of a session's environment to its
-// new name, a withdrawal still to come included. Caller holds d.mu.
+// new name, a withdrawal or a record still to come included. Caller holds d.mu.
 func (d *Driver) moveEnvironmentLocked(from, to string) {
 	if from == to {
 		return
@@ -436,17 +466,23 @@ func (d *Driver) envRecordPath() string {
 	return filepath.Join(dir, "env-"+d.nonce())
 }
 
+// envNamesUnlistedReason explains a record that holds the PATH line and no names
+// (muster #974).
+const envNamesUnlistedReason = "the session's variable names could not be listed, so what it " +
+	"received is unknown: its login shell has to find env, tr, sed and sort on its PATH"
+
 // captureEnvironment waits for a created session to write its record, parses
-// it, and remembers it against the session id.
+// it, and remembers it against the name the session has by then. The run is the
+// one beginEnvironment named for recordPath (muster #849).
 //
 // Runs in its own goroutine with its own deadline: the caller's Create has
 // already returned by the time an interactive shell finishes reading a startup
 // file, and blocking a create on a diagnostic would be the wrong trade in the
 // other direction.
-func (d *Driver) captureEnvironment(id, recordPath string) {
+func (d *Driver) captureEnvironment(recordPath string) {
 	ctx, cancel := context.WithTimeout(context.Background(), d.envWindow)
 	defer cancel()
-	defer os.Remove(recordPath)
+	defer removeEnvRecord(recordPath)
 
 	env := fleet.SessionEnvironment{
 		Shell:       d.loginShell(),
@@ -456,12 +492,19 @@ func (d *Driver) captureEnvironment(id, recordPath string) {
 	for {
 		raw, err := os.ReadFile(recordPath)
 		if err == nil && len(raw) > 0 {
-			at := d.now()
-			env.Known = true
-			env.CapturedAt = &at
 			env.Path, env.Names = parseEnvRecord(string(raw))
+			// muster #974: a shell that exports no name at all does not
+			// exist (PWD at the least), so a record with none is one whose
+			// listing failed. The PATH it did hold stays: it is the cause.
+			if len(env.Names) == 0 {
+				env.Reason = envNamesUnlistedReason
+			} else {
+				at := d.now()
+				env.Known = true
+				env.CapturedAt = &at
+			}
 			env.ServicePath, env.ServiceNames = serviceEnvironment()
-			d.rememberEnvironment(id, env)
+			d.rememberEnvironment(recordPath, env)
 			return
 		}
 		select {
@@ -470,7 +513,7 @@ func (d *Driver) captureEnvironment(id, recordPath string) {
 			// tell "the session had nothing" from "we never found out".
 			env.Reason = "the session did not write an environment record within the capture window"
 			env.ServicePath, env.ServiceNames = serviceEnvironment()
-			d.rememberUnknownEnvironment(id, env)
+			d.rememberUnknownEnvironment(recordPath, env)
 			return
 		case <-time.After(envCaptureInterval):
 		}
@@ -512,21 +555,35 @@ func serviceEnvironment() (path, names []string) {
 	return path, names
 }
 
-func (d *Driver) rememberEnvironment(id string, env fleet.SessionEnvironment) {
+// rememberEnvironment keeps what a run's record said.
+func (d *Driver) rememberEnvironment(recordPath string, env fleet.SessionEnvironment) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.environments == nil {
-		d.environments = map[string]fleet.SessionEnvironment{}
-	}
-	d.environments[id] = env
+	d.rememberRunLocked(recordPath, env)
 }
 
 // rememberUnknownEnvironment keeps "we never found out", unless more is already
 // known about this run: that its environment was withdrawn (muster #836).
-func (d *Driver) rememberUnknownEnvironment(id string, env fleet.SessionEnvironment) {
+func (d *Driver) rememberUnknownEnvironment(recordPath string, env fleet.SessionEnvironment) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if _, known := d.environments[id]; known {
+	if id, current := d.envRuns[recordPath]; current {
+		if _, known := d.environments[id]; known {
+			delete(d.envRuns, recordPath)
+			return
+		}
+	}
+	d.rememberRunLocked(recordPath, env)
+}
+
+// rememberRunLocked stores env under the name the run of recordPath has now, and
+// drops it when that run has none: a later session took the name, so what the
+// record says is not true of the one now called so (muster #849). Caller holds
+// d.mu.
+func (d *Driver) rememberRunLocked(recordPath string, env fleet.SessionEnvironment) {
+	id, current := d.envRuns[recordPath]
+	delete(d.envRuns, recordPath)
+	if !current {
 		return
 	}
 	if d.environments == nil {

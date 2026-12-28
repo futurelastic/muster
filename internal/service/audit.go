@@ -76,6 +76,21 @@ type auditWriter struct {
 	// account is the opaque digest of the account a request named (muster #792),
 	// for the credentials audit line: never an address or an id.
 	account string
+	// credential and credentialType are the opaque digest of a saved credential a
+	// request named and the kind of credential it reached (muster #628), for the
+	// same line: never a value or a path.
+	credential     string
+	credentialType string
+	// closeReason is the reason a close was given (muster #993), already
+	// validated.
+	closeReason string
+}
+
+// noteCloseReason puts a close's reason on its audit line.
+func noteCloseReason(w http.ResponseWriter, reason string) {
+	if aw, ok := w.(*auditWriter); ok {
+		aw.closeReason = reason
+	}
 }
 
 // noteOutcome is how a handler that answers 200 with a refusal receipt tells
@@ -381,6 +396,10 @@ func logMutation(p Principal, g Grant, target fleet.MachineId, r *http.Request, 
 		if f := t.phases.Fields(); f != "" {
 			line += " " + f
 		}
+	}
+	// Not `reason=`, which on this line is a refusal's message.
+	if aw.closeReason != "" {
+		line += fmt.Sprintf(" closeReason=%q", aw.closeReason)
 	}
 	log.Print(line + aw.refusal.fields())
 }

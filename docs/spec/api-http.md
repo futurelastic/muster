@@ -44,6 +44,10 @@ served, and the federated ones have been exercised peer to peer.
 }
 ```
 
+A refusal may carry more fields beside these. `reason` narrows `kind` (below),
+and `sessions` lists the sessions that stand in the way of a remove of an account
+(`reason: "account-in-use"`, muster #796): each a `SessionRef`.
+
 | `kind` | HTTP | Meaning |
 |---|---|---|
 | `invalid` | 400 | Malformed request; or a request the runtime itself refused (a 4xx of its own, with its words in `message`). Never a failure that is not a refusal: see `unreachable` |
@@ -87,6 +91,19 @@ unless a case documents one. Among them:
 
 - `idempotency-key-reused` on a `conflict` — a create whose `Idempotency-Key`
   was first used with another body (§3.3, muster #758).
+- `outcome-unknown` on an `unreachable` (muster #828, terminal runtime) — a
+  `close`, `rename`, `interrupt`, `discard` or other change was asked of the
+  multiplexer and got no answer by the deadline: a stopped or wedged session
+  server. **It may have happened, and may still happen** once the server answers
+  again, so read the session before repeating it. It never means the change was
+  refused, and never that there is no such session. `retryable: true`. A send,
+  `respond` or `keys` answers `200` with the `unknown` receipt instead, a create
+  its own `create-outcome-unknown`, and a model or effort switch the `unknown`
+  receipt with what was typed. A send whose text got as far as the multiplexer
+  is remembered, so `resumeIfStranded` submits it if it turns up in the
+  composer. A change the multiplexer refused keeps its usual answer, except a
+  `no server running` refusal from a server not shown to be gone, which is one
+  of these (muster #960). A read is not covered by this reason.
 - `replay-of-ended-session` on a `conflict` — `create`'s own (§3.3). It also
   carries `session` (the ended session's own ref) and `closedAt` (when this
   machine observed the absence, an upper bound on the true end — the same rule
@@ -118,9 +135,11 @@ unless a case documents one. Among them:
   The distinction is the point: a bare `unreachable` reads as "the machine did
   not answer", and a viewer then shows the whole host as down when only one
   session's runtime is stuck. `retryable: true`. Absent when the caller itself
-  hung up (that says nothing about the runtime) and on a relayed answer, whose
-  machine is the peer and whose silent part the relay cannot speak for
-  (`setResolutionHeaders`). See §3.3.
+  hung up (that says nothing about the runtime), on a send a close of the session
+  stopped before anything was written (muster #987), and on the answers the service
+  gives because it is stopping. On an answer relayed from a peer the reason is the peer's, passed on unchanged, and speaks
+  of the peer's runtime; a peer that does not answer at all has no reason. See
+  §3.3.
 - `unsafe_server_context` on an `unsupported` (muster #336) — a `create` that
   would start the terminal runtime's session server from a macOS context other
   than `Background`. `retryable: false`; see §3.1.
@@ -132,16 +151,19 @@ unless a case documents one. Among them:
   `unsupported` is a runtime that cannot enforce the required profile, the `invalid` a
   create whose own `sandbox` (or confining `posture`) grants more than the profile does.
   `retryable: false`; `message` names the grant and what would be accepted. See §3.2.
+- `account-in-use` on a `conflict` and `new-default-required` on an `invalid` (muster #796) —
+  a remove of an account: sessions are bound to it (`sessions` in the error lists them), or it is
+  the default and the call did not say what takes its place. See *The accounts of a runtime*.
 - `account-unknown` on an `invalid`, and `default-account-gone` and `account-bound` on a
   `conflict` (muster #795) — a `create` naming an account the machine does not hold, naming none
   while the chosen default is no longer held, or resuming a conversation on another account than
   its own. All `retryable: false`, and nothing is started. See §3.3.
 - `no-free-seat` and `sign-in-required` on a `conflict` (muster #911) — a `create`
   on a runtime where each open session needs a sign-in of its own (a seat): the
-  first (`retryable: true`) when every seat of the default account is in use,
-  with how many there are, the second (`retryable: false`) when no working
-  sign-in is there. No create answers either yet: the one runtime that has seats
-  starts no session in this build.
+  first (`retryable: true`) when every seat of the account is in use, with how
+  many there are, the second (`retryable: false`) when the account has no working
+  sign-in. The account is the one the create names, or the default one; another
+  one is never used instead (muster #921).
 - `not-revivable` on a `conflict` (muster #427) — a `revive` of a session that is
   not one a revive can bring back: it is running, or it is `unknown` for a cause
   the environment has nothing to do with, or the runtime no longer holds it.
@@ -276,7 +298,7 @@ GET /v1/runtimes
                                                                        restart left `unknown` (#427); absent =
                                                                        not declared
                                        "respond": { "kinds": ["tool-permission"],
-                                                    "unclassified": false },
+                                                    "unclassified": true },
                                        "permissionModeChange": { "live": false },
                                        "source": "observed",
                                        "observedAt": "..." },
@@ -305,8 +327,8 @@ GET /v1/runtimes
                                           "appliesTo": { "agents": ["…"] },   runtime, in the order tried (#438);
                                           "readPaths": ["/abs"],              absent when none; appliesTo
                                           "writePaths": ["/abs"],             absent for a rule on every create
-                                          "network": "closed",
-                                          "enforceable": true } ],
+                                          "network": "closed",                ← `appliesTo.markers` is DEPRECATED (#934),
+                                          "enforceable": true } ],            in this list and the next
                      "packageCachePolicy": [ { "seed": "/abs",  ← the operator's default package-cache seeds
                                                "managers": ["go"],   that reach this runtime, in the order
                                                "allowFullCopy": false,   tried (#499); absent when none
@@ -412,7 +434,10 @@ takes none; a key **absent** means the read did not carry effort names for that
 model, which a client must treat as **"not known"**, never as "takes none". The
 field is omitted entirely when the source is not `runtime`, or when the read
 carried no effort names at all, so a client that does not know the field reads
-the same row it always did. On 2.x the read does carry them (muster #710): a
+the same row it always did. An Agent Client Protocol runtime (muster #936) reads
+them too: its agent lists a model's levels only while that model is chosen, so
+the scratch session chooses each in turn (the first 256, inside the start's
+bound), and a model it did not reach has no key. On 2.x the read does carry them (muster #710): a
 model's declared variants from `GET /api/config`'s configuration document, and
 the full accepted set from `GET /api/model`, which on a driver-started 2.6.6
 server answers from the model list built into the binary right after readiness
@@ -593,7 +618,8 @@ PlanWindow {
   service does not know the provider of is **not listed**, never guessed, and one name
   that several providers read (two providers share one name) is not listed either. An
   entry whose `appliesTo` names other runtimes does not appear on this row; one that
-  narrows by agent or marker does, because the row is of the runtime and a session in
+  narrows by agent or marker (`markers`,
+  deprecated, muster #934) does, because the row is of the runtime and a session in
   that scope gets the key. A key file that is missing, unreadable, empty or malformed
   reads `degraded` with a reason, whether the entry is required or not — the reason says
   which of the two it is for a create — and a key file the service can read reads
@@ -604,6 +630,9 @@ PlanWindow {
   session itself, so a client may unlink it. A key the operator declared is
   `operator-env` and a client cannot remove it. A linked key whose file went missing or
   unusable reads `degraded`, and its reason says to link it again.
+- An Agent Client Protocol runtime (muster #936) reports `operator-env` rows only: the
+  entries its sessions are given, matched by the names its profile's agent reads. It
+  stores no sign-in and takes no linked key.
 - `source: "grant"` is the subscription sign-in this service stores and renews (muster
   #451), `kind: "subscription"`. Its `state` is the grant's own, with `ok` read as
   `usable`, and its `reason` is the grant's.
@@ -818,7 +847,8 @@ that as "unknown", not as "none".
 each to a document in its state directory; a restart reads the documents. A save that fails
 (a full disk, a permission change, a value that will not encode) does not fail the request
 that caused it, so what the document lacks is in force until the process ends and then lost.
-The key is a map from document name, `labels` or `session-history`, to:
+The key is a map from document name — `labels`, `session-history`, or `session-states` (the
+last state read of each live session, muster #993) — to:
 
 - `since` — when the first save of the current run of failures happened. It does not move
   while saves keep failing.
@@ -826,7 +856,7 @@ The key is a map from document name, `labels` or `session-history`, to:
 An entry goes away with the next save of that document that succeeds. The service retries
 nothing by itself for this: a document is saved again when what it holds changes (the
 history also at a listing, five minutes after the last try), so an entry can outlast the
-fault. **The key is absent while neither document is behind**, and on a service with no
+fault. **The key is absent while no document is behind**, and on a service with no
 state directory, which saves nothing. It carries no error text; the service log has that,
 one line when a document's saves start failing and one when they succeed again. A build that
 predates #776 has no key, and a reader treats that as "unknown", not as "up to date".
@@ -1158,7 +1188,8 @@ this is its write side. A client stores what people choose and asks here to make
 credential exist; it never runs the runtime's own programs or this service's command line
 on the machine.
 
-Every route is under `/v1/runtimes/{runtime}/credentials/{provider}/…`, needs the
+Every route is under `/v1/runtimes/{runtime}/credentials/{provider}/…`, or, for saved token
+files, `/v1/runtimes/{runtime}/saved-credentials` (below), needs the
 **`credentials`** grant (§5), and is **local**: the path names no machine, so it is never
 relayed to a peer — a peer's credentials are changed on that peer, by a principal that
 holds the grant there. `{runtime}` is a runtime id this machine has (`GET /v1/runtimes`),
@@ -1172,7 +1203,7 @@ holds the grant there. `{runtime}` is a runtime id this machine has (`GET /v1/ru
 | `GET` | `subscription/login` | The sign-in state with no attempt id: what this machine's sessions sign in as |
 | `GET` | `subscription/login/{id}` | Where one attempt stands |
 | `PUT` | `subscription/login/{id}` | Answer a pending attempt with the code the person was given |
-| `DELETE` | `subscription` | Forget the stored sign-in |
+| `DELETE` | `subscription` | Sign out: forget the stored sign-in, and on the terminal runtime revoke it |
 
 **`PUT …/api-key`** takes `{"value": "<the key>"}` and nothing else, at most 8 KiB, and
 answers the `RuntimeCredential` row the view now shows (`source: "linked"`). The value is
@@ -1196,10 +1227,9 @@ keep the key they started with; the change reaches the next create.
   A declaration added after a key was linked shadows it: the view shows the operator's
   credential, and `DELETE` still removes the linked file.
 - A machine with no state directory, or a runtime this service did not start (shared
-  mode), or one whose **API keys** the service cannot write — the terminal runtime, whose
-  keys and sign-out are a separate change (#628) — answers `501 unsupported`. The terminal
-  runtime's own subscription sign-in *is* served here and is the one credential write the
-  service does for it.
+  mode), or one whose **API keys** the service cannot write — the terminal runtime — answers
+  `501 unsupported`. The terminal runtime's own subscription sign-in and sign-out *are* served
+  here.
 
 **`DELETE …/api-key`** answers `{provider, kind, removed}` and is idempotent: nothing
 linked is `removed: false`, not an error. It removes a *linked* key only.
@@ -1290,11 +1320,100 @@ polling.
   on a machine that is signed in some other way, an operator-supplied token included: no
   proof run and no account — or `approved` with account and proof, or `failed`.
 
-`DELETE …/subscription` forgets the stored sign-in and answers `{provider, kind, removed}`.
-It is idempotent, and it is **`501 unsupported` for the terminal runtime**: forgetting the
-session's sign-in is a separate change (#628), and `PUT`/`DELETE …/api-key` are refused the
-same way there. For `openai` it is unchanged, and sessions already running keep the access
-token they hold until it lapses.
+**`DELETE …/subscription` signs out.** What that does is the runtime's.
+
+For `openai` it forgets the stored sign-in and answers `{provider, kind, removed}`. It is
+idempotent, sessions already running keep the access token they hold until it lapses, and it
+takes no `account` (`400 invalid`).
+
+**For the terminal runtime (`anthropic`, #628) it revokes the login at the provider.** The
+service runs the runtime's own sign-out for one account, in the context that account's
+sessions run in. If the provider issued the login to several machines, **they all lose it**,
+and nothing undoes that. Removing an account from a machine without revoking it is a
+different action and not this route.
+
+```
+DELETE …/anthropic/subscription?confirmRevoke=true&account=_primary  →  200
+{ "provider": "anthropic", "kind": "subscription", "removed": true, "state": "signed-out",
+  "accountId": "_primary", "account": {"email": "…", "plan"?: "…"},
+  "loginKind": "interactive", "revocation": "confirmed", "sessions": 2,
+  "stillSignedInBy"?: ["CLAUDE_CODE_OAUTH_TOKEN"], "reason"?: "…" }
+```
+
+- **`confirmRevoke=true` is required.** Without it, `400 invalid`, `reason:
+  "confirm-revoke-required"`, and nothing is run.
+- **`account`** is an id from `GET …/accounts`. It may be left out only where the machine
+  holds one account; otherwise `400 invalid`, `reason: "account-required"`. An id the machine
+  does not hold is `404 not_found`, `reason: "account-unknown"`. The call never picks one.
+- **`state` is the proof.** `signed-out` means the runtime then read nobody signed in **and**
+  a throwaway run in the same context was refused. `failed` means the sign-in is still there
+  (`removed: false`). `shadowed` means the subscription sign-in is gone and something else
+  still signs the runtime in (`removed: true`). Nobody signed in to begin with is
+  `removed: false`, `state: "signed-out"`, and nothing is run.
+- **A proof that could not be made is not "signed out"**: `502 unreachable`, `reason:
+  "outcome-unknown"`. The sign-out was run; read `GET …/accounts` before running it again.
+- **`revocation`** is `confirmed` only when the runtime said so and said nothing else.
+  `unconfirmed` means the machine may be signed out while the login still works until it is
+  revoked at the provider; `reason` says so.
+- **`loginKind`** is `interactive` (a sign-in a person approved) or `long-lived-token` (a
+  token kept as the stored sign-in). It is `long-lived-token` only when the stored sign-in can
+  be read and shows no way to renew itself; where it is kept somewhere the service does not
+  read, it is `interactive`.
+- **A token handed to sessions by their environment is not a stored sign-in.** The sign-out
+  runs without it and never revokes it; `stillSignedInBy` names the variables the operator's
+  `sessionEnv` hands a session that names no account, so such sessions are still signed in.
+- A runtime that reads signed in some other way, such as a key helper or a cloud provider,
+  is `409 conflict` and nothing is run.
+- **No session is moved or closed**, and the call is not refused for one. `sessions` is how
+  many live sessions were on the account just before; they run until the provider refuses
+  them. It is absent when they could not be counted.
+- **One at a time, and not beside a sign-in.** While a sign-in or an account add is pending,
+  and while another sign-out or a remove of an account runs, the call is `409 conflict`, and so is starting a sign-in
+  while a sign-out runs.
+- On macOS a sign-out of an account other than the machine's own is `501 unsupported`,
+  `reason: "unsafe_server_context"`, outside the Background context.
+- The call answers when the proof is done, which can take some minutes, and a caller that
+  goes away does not stop it.
+- The runtime's own sign-out may also clear other sign-ins it keeps beside this one, such as
+  those of connected tool servers.
+
+#### Saved token files
+
+Token files on the machine that belong to **no account**, listed and removed by digest. They
+are behind the `credentials` grant and local, like the rest of this section; a `machine` query
+naming another machine is `501 unsupported`. A runtime that keeps none answers `501`.
+
+```
+GET /v1/runtimes/{runtime}/saved-credentials  →  200
+{ "machine": "…", "runtime": "…", "complete": true, "reason"?: "…",
+  "credentials": [ { "digest": "c-0123456789ab", "kind": "long-lived-token", "copies": 1,
+                     "modifiedAt": "…", "referencedBy"?: [{"variable": "…", "required": true}] } ] }
+
+DELETE /v1/runtimes/{runtime}/saved-credentials/{digest}[?force=true]  →  200
+{ "digest": "c-0123456789ab", "kind": "long-lived-token", "removed": true,
+  "copiesRemoved": 1, "copiesLeft": 0, "revoked": false, "referencedBy"?: […], "reason"?: "…" }
+```
+
+- **Where the terminal runtime looks:** the files the operator's `sessionEnv` hands it
+  `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` or `CLAUDE_CODE_OAUTH_TOKEN` from, and the plain
+  files directly beside them. A file beside them counts only when its whole content is one
+  token of a shape the provider issues. A declared file is listed whatever its shape. The
+  account folders, the default folder's sign-in and the service's state directory are never
+  looked at, and the stores of other programs are not read.
+- **Never a value, never a path.** `digest` is the name a session handed that token has its
+  limits kept under. `kind` is `api-key`, `long-lived-token` or `auth-token`.
+- **`complete: false`** means a place could not be read whole, so the list may be short. The
+  bounds are 16 folders, 1000 names a folder and 4 KiB a file.
+- **`DELETE` removes the local copies and revokes nothing** (`revoked` is always `false`). Each
+  file is read and matched again just before it is removed; one that changed is kept and
+  counted in `copiesLeft`.
+- **A file `sessionEnv` points at** — for any variable and any runtime — is `409 conflict`,
+  `reason: "credential-referenced"`, naming the variables, unless `force=true`. Removing a
+  required one makes creates fail until a file is put there.
+- **A configured path that is a link** is `409 conflict` even with `force`: removing the link
+  would leave the token where it leads.
+- An unknown digest is `404 not_found`; where not every place could be read, `502
+  unreachable` instead, since the file may be in the part that was not.
 
 An attempt's code is what signs this machine in to whichever account approves it, so
 **reading an attempt needs the grant too**, not only starting one.
@@ -1303,13 +1422,16 @@ An attempt's code is what signs this machine in to whichever account approves it
 or refused by the driver — is
 `audit: actor=… verb=credentials route=… target=<machine>/<runtime> provider=… kind=… action=link|unlink|login-start|login-current|login-status|login-code|sign-out outcome=…`.
 It names what was done and to which provider and kind, and never a value, a code or an
-attempt id.
+attempt id. A revoking sign-out adds `account=<digest>` and, once known, `login=<loginKind>`
+after `action`. The saved-file routes write `kind=… digest=… action=saved-list|saved-remove`
+in place of the provider and kind, `-` where none was reached. None carries an address or a
+path.
 
 #### The accounts of a runtime
 
 A machine can hold more than one account of one person for a runtime (muster #792). The
 routes below list them, name the default one and add one. The shape is the same for every
-runtime and names nothing of any one.
+runtime and names nothing of any one. A fourth removes one (muster #796).
 
 | Method | Path | Grant | Does |
 |---|---|---|---|
@@ -1318,6 +1440,7 @@ runtime and names nothing of any one.
 | `POST` | `/v1/runtimes/{runtime}/accounts/login` | `credentials` | Start adding an account, or answer the add already waiting (muster #794) |
 | `GET` | `/v1/runtimes/{runtime}/accounts/login/{id}` | `credentials` | Where an add stands |
 | `PUT` | `/v1/runtimes/{runtime}/accounts/login/{id}` | `credentials` | Hand the sign-in page's code to an add |
+| `DELETE` | `/v1/runtimes/{runtime}/accounts/{id}` | `credentials` | Remove an account from this machine (muster #796) |
 
 ```
 RuntimeAccounts {
@@ -1343,6 +1466,14 @@ RuntimeAccount {
 
 AccountDefault {
   id : string                     // the request body of the PUT, and its answer
+}
+
+AccountRemoval {                  // the answer of the DELETE (muster #796)
+  id       : string
+  removed  : bool
+  default? : string               // the default account afterwards; absent when there is none
+  stillSignedInBy? : string[]     // machine environment variables that still sign a session in
+  reason?  : string               // what the remove could not take away
 }
 ```
 
@@ -1380,7 +1511,7 @@ AccountDefault {
   whole request fails (`unreachable`); it never answers with counts of zero.
 - **At most one account is the default.** A client does not assume that one is, or that the
   machine's own sign-in (`_primary`) is listed: removing accounts (muster #796) may leave a
-  machine with neither. The terminal runtime marks the machine's own sign-in until another is
+  machine with neither, and a machine with no default refuses a create that names no account. The terminal runtime marks the machine's own sign-in until another is
   named, and marks none when the named one is no longer held. Naming the default writes one record
   and touches no running session. **A create that names no account starts on it** (§3.3,
   muster #795), and is refused when it is no longer held.
@@ -1404,6 +1535,49 @@ AccountDefault {
 
 The `credentials` rows of `GET /v1/runtimes` keep their shape; on the terminal runtime they
 now include the account folders' accounts (muster #793).
+
+**Removing an account** (muster #796) deletes what this machine stores of it: the stored
+sign-in and the account's folder. **Nothing is revoked at the provider** and no sign-out is run,
+so the same account keeps working on other machines. Revoking is the sign-out of §3.1.3, a
+separate action with its own confirmation.
+
+```
+DELETE …/accounts/{id}[?newDefault=<id> | ?noDefault=true]  →  200  AccountRemoval
+```
+
+| the call | the answer |
+|---|---|
+| no session is bound to the account | `200`; it is gone from the list, and a create naming it is `400 invalid`, `account-unknown` |
+| a session is bound to it | `409 conflict`, `reason: "account-in-use"`; `error.sessions` lists them. Nothing is removed and no session is moved or closed |
+| a create or another remove is under way on it, or a sign-in, add or sign-out that could touch it | `409 conflict`, `retryable: true` |
+| it is the default, and neither parameter is given | `400 invalid`, `reason: "new-default-required"` |
+| `newDefault` is not another account the machine holds | `400 invalid`, `reason: "account-unknown"` |
+| it is not the default, and a parameter is given; or both are | `400 invalid` |
+| the machine holds no account with that id | `404 not_found`, `reason: "account-unknown"` |
+
+- **The default is decided by the caller.** Removing the default account takes `newDefault` or
+  `noDefault=true`. With `noDefault` the machine has no default until one is named: a create that
+  names no account is `409 conflict`, `default-account-gone`, and nothing picks one for it.
+- **Bound** means a live session the list counts on the account, a create on it whose outcome is
+  not known, and, on a running paced relaunch (§3.5), a session closed, or with a close nobody has
+  answered, and not yet started again. A
+  closed conversation that could be resumed does not block: resuming it on a removed account is
+  refused. A session this service did not start is not seen.
+- **No other account's sign-in is read or written.** Links in an account folder are removed, never
+  followed: the history and settings it shares with other accounts stay.
+- **The terminal runtime's `_primary`** is removable only on Linux, where its sign-in is a file:
+  that file alone is deleted, and the runtime's configuration folder and state file stay.
+  `_primary` is then not listed until a sign-in file is there again. Where the system can keep the
+  sign-in in its own store (macOS) the call is `501 unsupported`. `stillSignedInBy` names the
+  variables of the machine's `sessionEnv` that still sign in a session naming no account.
+- **An account folder on macOS:** the system's own store is not read or changed. A folder that
+  held no sign-in file says so in `reason`.
+- **The Codex runtime** removes every seat of the account. A seat held by a session refuses the
+  remove, and so does a sign-in in progress; a seat kept back after its session
+  (`409`, `retryable: true`) is waited for.
+- **The audit line**, one for each call:
+  `audit: actor=… verb=credentials route=DELETE /v1/runtimes/{runtime}/accounts/{id} target=<machine>/<runtime> account=<digest> action=remove-account outcome=…`.
+  `account` is `-` when no account was found, never the address.
 
 **Adding an account** (muster #794) is the runtime's own sign-in, run for a new account in the
 sessions' context. Nothing of the machine's own sign-in is read or written by it.
@@ -1743,6 +1917,43 @@ any (#485, below), and — only for `closedBy: "exit"` — `exit` (#235, below).
   route deliberately does not open). `exit` is absent for every other
   `closedBy`.
 
+**What it was doing, and how it came to end (muster #993).** A record also
+carries, each **absent when not known** and from a service that predates it —
+absent never means idle, false or "a person":
+
+```
+LastState {
+  status : SessionStatus   // as last read; never `unknown` or `dead`
+  at     : Timestamp       // when it was read
+}
+
+ClosedFor {
+  kind     : "person" | "session" | "service" | "channel" | "unknown"
+  id?      : string        // the person, the session, or the principal
+  issuer?  : string        // a person only
+  machine? : MachineId     // where that session is, or where the call entered
+  reason?  : string        // the close's own label
+}
+```
+
+- `lastState` (`LastState`) is the last status the service read of the run: from
+  a listing, a state frame of a driver's stream, or its own closer's read.
+  `unknown` and `dead` replace nothing. A service **must** read each local
+  runtime often enough that the state it keeps across a restart is at most about
+  a minute old, whether or not anyone is listing or subscribed, and **must not**
+  write once per state change. A runtime that cannot be read keeps its states,
+  and `at` says how old they are.
+- `foundAtStart` (boolean) is `true` when the service learned the end of a
+  session it held from before it started and never saw alive since. A record
+  this build writes otherwise carries `false`. While a service is stopping it
+  **must not** end a session by its absence or take a new state: what is gone by
+  then is the next start's finding.
+- `closedFor` (`ClosedFor`) is on a `closedBy: "close"` record only. `kind`,
+  `id`, `issuer` and `machine` are decided by the close request with the rule
+  `openedBy` has for a create (session-abstraction.md §2.12a). The service's own
+  closer records `service` `muster` with `reason` `done` or `idle-lease`; a paced
+  relaunch records whoever started the run, with `reason` `relaunch`.
+
 `usage` (muster #485) is what the session had spent when it ended, as its runtime
 reported it — the figures `state.usage` carries while it lives, read once more at the
 end and kept, because the runtime's own record of them goes with the session's
@@ -1768,7 +1979,7 @@ same runtime carries its `startedAt` is a **rename**, not an end; with more than
 one such candidate nothing is carried and the old id is recorded as ended —
 guessing would attribute one session's history to another. This inference is for
 an old-shape session whose id moved with its name, as every session does today.
-**Accepted, not built (#870 / #873).** An old-shape session is one made with the
+An old-shape session is one made with the
 fixed-id setting off (muster #870, #873); a fixed-id session keeps its id across a
 rename, so a missing id is an end and nothing is carried. It is also how a build
 that predates the setting is reconciled — the forward build re-attaches the fixed
@@ -2051,8 +2262,10 @@ one session's **own runtime** — it accepted the connection and never answered
 past the deadline — carries `reason: "runtime-silent"`: same `kind`, same 504,
 same `retryable: true`, but a caller can show "this session's runtime is not
 answering" rather than "the machine is unreachable". It is absent when the caller
-hung up (that says nothing about the runtime) and on a relayed answer (the relay
-cannot speak for the peer's runtime). A runtime the service could not reach at
+hung up (that says nothing about the runtime), and on a send that a close of the
+session stopped before anything was written (muster #987). A relaying service passes a peer's
+reason on unchanged, and it speaks of the peer's runtime; a peer that does not
+answer at all has no reason. A runtime the service could not reach at
 all — nothing was listening — is the same `runtime-silent`: the machine is up,
 the runtime is not taking the request.
 
@@ -2073,7 +2286,11 @@ connected to at all** — nothing was written — is still `unreachable` (504,
 `retryable: true`) here: nothing reached the runtime, so the caller's remedy
 really is to try again, and it carries the same `reason: "runtime-silent"` as
 above (the machine is up; that session's runtime is not taking the request),
-absent only when the caller hung up.
+absent when the caller hung up or a close of the session stopped the send
+(muster #987). That includes a caller whose **deadline** ran out
+before the message was written — a request the runtime needs first was never
+answered, or there was no free place among its requests: the deadline is not a
+hang-up.
 
 A create that fails before the runtime ever runs is answered the same way
 (muster #479): there was no port or credential to be had, the sandbox's command
@@ -2108,7 +2325,7 @@ Idempotency-Key: <caller-supplied, required>
                 "model": "...", "access": "ask",    ← instead of `agent` (#509)
                 "mcpServers": ["name"], "plugins": ["name"],        ← names the operator configured (#631)
                 "commands": [{"name": "...", "prompt": "..."}]},
-  "effort": "...", "name": "...", "marker": "...", "remoteControl": true,
+  "effort": "...", "name": "...", "marker": "...", "remoteControl": true,   ← `marker` is DEPRECATED (#934)
   "prompt": "...", "contextRef": "/abs/path", "trustCwd": false,
   "env": {"NAME": "value"}, "isolateEnvironment": true, "isolateConfiguration": true,
   "statusLinePlanLimits": false,                            ← opt in/out of the status line relay (#577)
@@ -2154,6 +2371,7 @@ changes it.
 | names an id the machine does not hold | `400 invalid`, `reason: "account-unknown"`; nothing is started |
 | names none, and a default account was chosen | runs on the default |
 | names none, and the chosen default is no longer held | `409 conflict`, `reason: "default-account-gone"`, `retryable: false`; nothing is started |
+| names none, and the machine was left with no default (muster #796) | the same `409` |
 | names none, and no default was chosen | starts as it did before this field |
 | names none, and hands the session a token or a configuration folder of its own (`env`, `settings.env`, `settings.apiKeyHelper`) | runs on what it was handed; no default is applied |
 | names one, and also hands it a token or another configuration folder | `400 invalid`; nothing is started |
@@ -2176,8 +2394,14 @@ changes it.
 - **An account at its usage limit is not skipped.** The create starts the session on it and the
   `201` carries `state.quota`, with `resetsAt` when the runtime gave one. It is never started on
   another account. An account that needs a new sign-in is not skipped either.
-- **Only the terminal runtime binds a session to a named account.** Every other runtime answers a
-  create that names one `501 unsupported`.
+- **The terminal runtime and `codex` bind a session to a named account** (muster #795, #921).
+  Every other runtime answers a create that names one `501 unsupported`.
+- **On `codex` the account is that of the session's seat** (session-abstraction.md §4.6), and every
+  session has one, so `account` is on every `codex` session, one that named none included. Such a
+  session is handed no sign-in of the caller's, so the two rows above about a token or a
+  configuration folder do not arise. A named account with no free seat is `409 no-free-seat`, one
+  with no working sign-in `409 sign-in-required`. A create that names none, on a machine with no
+  default, is `409 sign-in-required`, not `default-account-gone`.
 - **One audit line per bind**, with who asked, the session and the account's digest.
 - **Across a relay**, a create that names an account is sent only to a peer whose health says
   `supportsAccount`; otherwise it is refused `501 unsupported` before the peer sees it. A create
@@ -2217,8 +2441,30 @@ earlier session or an unanswered create left, whatever name it takes. A working
 directory inside another session's private directory does not make a session one
 of its kind. Where two sessions started by an earlier build share a directory,
 the one that started before the report in it was written is listed without
-`sandbox`. Where the start commands cannot be read, `sandbox` is left out of that answer and read
-again for the next one.
+`sandbox`. A directory made for one session alone is not judged by those times,
+so a clock set back during the create does not hide it (muster #856). Where the
+start commands cannot be read, `sandbox` is left out of that answer and read
+again for the next one. A listed `sandbox` is a report of what the session was
+started under, not a permission: nothing is to be allowed because of it.
+
+**A `close` on the terminal runtime ends the session it checked, or nothing
+(muster #856, #863).** Where that session ends before the kill, the answer is
+`404 not_found`, and no session whose name merely begins with the id is touched.
+Where another session takes the name while the close is reading, the answer is
+`409 conflict` or `404 not_found`, and the new session runs on.
+
+**A person's own `prompt` is delivered as one (muster #951).** Where the machine
+that runs the session finds the create to be a person's own turn — by the same
+rules as for an `input`: the `human-relay` grant, a listed acting person, a
+trusted relay's assertion of either, or a valid proof (below, and the `route`
+table further on) — a driver that refuses a message beginning with `/` from
+anyone else **must** deliver that `prompt` as typed. Without that finding it **must** refuse it as it
+refuses an `input`, and nothing in the request body may supply the finding. The
+finding stays with the prompt while it waits for the session to be ready and
+covers any retry; an `Idempotency-Key` replay delivers nothing a second time. A
+leading `!` is refused as on `input`. On the agent-protocol runtimes the
+refusal is of the create itself (`invalid`, no session is made), and with the
+finding the command-shaped `prompt` is delivered as typed (muster #983).
 
 **A `prompt` may carry a signed human proof (`Fleet-Human-Proof`, muster
 #743).** The header is read and judged exactly as it is on `input` — the same
@@ -2231,7 +2477,7 @@ is a session id never matches; `bodyHash` covers the exact `prompt` bytes. A
 valid proof makes the prompt the user's own turn and writes the input-audit
 record above (`via: "proof"`, `person`, `issuer`); a missing or invalid proof
 **never fails the create** — the prompt is delivered exactly as it is without
-one, and only the record differs (`proofRefused: <code>`). Across a relay the
+one, and the record says why (`proofRefused: <code>`). Across a relay the
 header is forwarded unchanged and the machine that will own the session judges
 it against its own trust list and its own id, as for `input`. The record is
 written before the prompt is handed to the driver and completed with the new
@@ -2254,8 +2500,10 @@ proof is judged before the driver answers, so a valid one is spent even when the
 call turns out to be a replay. One case takes an earlier decision instead of
 "the proof's id is spent": an **exact retry** of the key's first create (same
 text, same proof header) that **itself delivers**, while the key has not been
-seen to have a session and the service has not restarted. An expired header is
-still refused as expired. A peer that verifies signed relays but
+seen to have a session and the service has not restarted. Its prompt is
+delivered by that same decision (muster #951), so the record and the delivery
+agree. An expired header is still refused as expired. A peer that verifies
+signed relays but
 predates #565 refuses a relayed create that carries the header (401, the header
 read as an unauthenticated assertion); a peer that has #565 but not #743 accepts
 it and ignores the header. The owning machine is the caller's to know, and the
@@ -2403,7 +2651,8 @@ or nothing is forwarded.
 configuration the create names — its `settings`, `mcpConfig` and `contextRef` plus the working
 directory's own project settings (`.claude/settings.json`, not the per-machine
 `.claude/settings.local.json`) — and nothing from the account the service runs as: no user-level
-hooks, plugins, permission rules or enabled tools, and no tool server the create did not list. A
+hooks, plugins, permission rules or enabled tools, and no tool server the create did not list but the
+service's own messaging tool (muster #640). A
 runtime that can start a session so reports `isolatesConfiguration: true` in `/v1/runtimes`; against
 any other the create is refused before anything is started, and a relay to a peer whose `/v1/health`
 lacks `supportsIsolateConfiguration` is refused on this side, before the peer sees it. It needs only
@@ -2542,7 +2791,8 @@ itself (the opencode driver, session-abstraction.md §5.3) cannot use.
 
 **`name` is a request, not the id.** The driver owns the naming rules
 (session-abstraction.md §2.1) and may sanitize the name, number it against
-sessions already live, or append `marker`. A marker is carried, never
+sessions already live, or append `marker` (**deprecated**, muster #934: put the
+icon at the end of `name`; numbering goes in front of it). A marker is carried, never
 stacked, whatever alphabet it is drawn from — a name that already ends in
 the one sent keeps the one it has, so a caller resuming an already-marked
 name may send the same `marker` again without growing it (muster #88).
@@ -2550,7 +2800,18 @@ The resolved string is the session's **`name`**, its human-facing handle. **As
 built today it is also the id** — a caller reads the returned `id`, and a rename
 moves it, so it can be taken again by a later session.
 
-> **Accepted, not built (#869 / #870 / #873).** The contract separates the two:
+**A create numbers around every name on the machine** (muster #926), not only
+its own runtime's: a name another live session answers to, as its id or as its
+current name, is taken, as is one that a create or rename still in progress has
+claimed. The new session gets the next free number (`web-2`, the number before a
+marker); it is not refused for the name. A create whose outcome is unknown
+(`create-outcome-unknown`) keeps its name for ten minutes, so that the retry
+under the same `Idempotency-Key` gets it; another create numbers past it. The
+claim is in memory: it does not survive a restart of the service. A session the
+service has not yet listed is not counted, and a create with no `name` is not
+numbered against a runtime's own default title.
+
+> **With the fixed-id setting on** (muster #869 / #870 / #873) the two are separate:
 > the service mints the `id` itself — 10 characters, lower-case letters and
 > digits, URL-safe (muster #869) — opaque, fixed for the session's life, and
 > never given to another session (session-abstraction.md §2.2, muster #870).
@@ -2558,8 +2819,8 @@ moves it, so it can be taken again by a later session.
 > never changes; read the returned `name` for the handle an operator sees. A
 > caller that assumes the name it sent is the id it got will address the wrong
 > session the first time two carry the same name, and a caller that assumes a
-> rename changes the id is wrong for the same reason. This page keeps describing
-> the build today; the two diverge when #873 lands.
+> rename changes the id is wrong for the same reason. With the setting off, which is
+> the default, the resolved name is the `id`, as described above.
 
 **`remoteControl` omitted is not `false`.** Omitted means "whatever a
 first-class session on this substrate gets". Send `false` only to deliberately
@@ -2755,8 +3016,9 @@ service restart. A session that nevertheless stops on an ask the configuration d
 `waiting_input` with a `tool-permission` prompt, never `working`; the prompt's options are the three
 answers `respond` takes (allow once, allow always, reject) and its nonce is the ask's own id, so
 `respond` answers it through the runtime's permission-reply endpoint and refuses an answer meant
-for an ask that has since been resolved (muster #296; a runtime "question" is not mapped and stays
-`unsupported` with the reason); a list of asks that could not be read leaves the status as it was and says so in
+for an ask that has since been resolved (muster #296). A session stopped on the runtime's own
+question reads the same way, with no `kind`, and `respond` answers it (muster #812, *A question on a
+runtime with no screen*, below); a list of asks or questions that could not be read leaves the status as it was and says so in
 `evidence`, because an unasked question is not the answer "none".
 
 **A driver may offer `auto` as that posture with a guard attached** (muster #656). The local
@@ -2778,8 +3040,20 @@ a worktree. A tool server's tools are offered to the model directly. The project
 is not read, as in a 2.x `bypass` session; its `AGENTS.md` is. The create is answered only once
 the runtime shows that every agent it lists denies those tools and that automations are off, and is
 refused `unsupported`, naming the first agent and tool, where one does not: an operator agent that
-allows everything refuses every `auto` start on that machine. The runtime's own default still asks
-before it reads a `*.env` file (muster #882).
+allows everything refuses every `auto` start on that machine.
+
+**A read of an env file is not asked about** (muster #882). The runtime's own default asks before
+it reads a file named `*.env` or `*.env.*`, one in the working directory included. A `bypass` or
+`auto` session's own configuration allows both patterns, on both lines, so such a session does not
+park on the read. A `deny` for such a file that the project or an agent writes still wins. Which
+paths outside the working directory a session may read is unchanged (below). An ordinary session
+still asks.
+
+**A repeated call is not asked about** (muster #966). The 1.x runtime asks (`doom_loop`) when one
+model answer holds the same tool call three times over. A `bypass` or `auto` session's own
+configuration allows it, so such a session does not park on it. The runtime has no deny that the
+model reads: one ends the turn as failed. The question covered one answer only; the same call
+repeated answer after answer was never asked about. An ordinary session still asks.
 
 **A path outside the working directory is decided by the boundary, not asked** (muster #298). A
 `bypass` session inside an enforced sandbox is configured so that a tool naming a path the sandbox
@@ -2901,6 +3175,11 @@ holding credentials, and a read that returned them would be a worse defect than
 any it diagnoses. `path` is the one value present, because a search path is not
 a secret and is the drift this endpoint was added for.
 
+A runtime that builds a session's environment and inherits none (`acp`, muster
+#936) answers with what the newest start of the session's agent was given:
+`names`, `path` and `capturedAt`, with `login` and `interactive` false, since no
+shell read it, and no `serviceNames` or `servicePath`.
+
 `serviceNames`/`servicePath` are the same enumeration for the **service's own**
 process, so a reader can see what the session's startup contributed rather than
 only what it ended up with. An empty difference is the interesting case: it
@@ -2911,7 +3190,10 @@ will start normally and fail at its first tool call.
 "we never found out" are opposite answers, and a driver must not collapse them.
 A third is said the same way, with its own `reason`: the session's environment was
 withdrawn before its login shell read it, so the agent does not start (muster
-#836, under `env` on the create above).
+#836, under `env` on the create above). A fourth is a record that holds the
+session's `PATH` and whose variable names could not be listed, which happens when
+a startup file leaves a `PATH` without the tools that list them (muster #974):
+`known: false`, its `reason`, and that `path`, which is the cause.
 
 ```
 GET /v1/machines/{machine}/sessions/{id}/turns?since=&limit=&startedAt=&runtime=
@@ -3030,7 +3312,11 @@ entry, and never past the send itself; a `session.record` says when it ends (§2
 is read and nowhere downstream. The terminal runtime emits (muster #442, ADR 442):
 `text` in both directions (the assistant's prose by the same predicate as `turns`,
 with `model`; what a person typed, a top-level user entry of human origin that is not
-the runtime's own markup, with or without images); `reasoning` when the runtime wrote
+the runtime's own markup, with or without images); a slash command a person sent, as a
+`text` of role `user` reading `/name args` (muster #881: the runtime's tags are removed
+and never served; a command the runtime runs itself is served once, from its
+`local_command` echo, never its output; a name without a slash is the model invoking a
+skill and is left out); `reasoning` when the runtime wrote
 it out; `tool` for any tool's call, paired by exact id with its result; `summary` for
 a compaction; `image` carrying a `media` reference (the person's attachments and the
 images a tool returned); and `parent`, the id of the call that started a delegated
@@ -3050,6 +3336,15 @@ reason as its result and the name `unknown`, because Codex does not name it. It 
 `status: "error"` when its turn ends, a command when its server ends. The
 test stub declares `readsRecord: false` and answers `501`.
 
+An Agent Client Protocol runtime reads one as well (muster #895, ADR 805 § 3), from the same kind of journal: what
+the service sent as `text` of the user, the agent's messages as `text` and its thoughts as `reasoning`, a plan as
+`text` with a line per step, `tool` entries, and a `system` entry for a turn that did not end as it should, whose
+`error` is the protocol's stop reason or `error` and whose text is the service's own. There are no `image` or
+`summary` entries. A message of the agent's is there once it is whole, which is when a tool call, a plan or the end
+of the turn follows it. A call that is there already when the agent asks permission for it is given to a `since`
+read again, still `running`, with the input the request added (muster #954). After the journal's bound dropped records the oldest page starts with a `system` entry
+saying that earlier entries are gone, and a cursor behind them is `409`.
+
 **A `tool` message is updated by id.** A call goes out where it was recorded with
 `tool.status: "running"` and no result unless the same page reads the result too; a
 later page that reads the result carries the same message again, complete — the same
@@ -3059,6 +3354,14 @@ a page. `status` is `running`, `completed` or `error`. A result is attached only
 the call with exactly its id (the first result only); one that cannot be tied to its
 call is omitted. `input` is the raw JSON the runtime recorded; over 64 KiB it is a JSON
 string of its leading part and the message is `truncated`.
+
+**Whether a written file existed** (muster #530). A `tool` message may carry
+`tool.fileExisted`: `true` when the call replaced a file, `false` when it created one.
+The `opencode` runtime sets it on a completed `write` call it reports the fact for. It
+is absent while the call runs, on a failed call, on every other tool and from a runtime
+that does not set it — the terminal runtime does not; its `result` text already says
+which it was. **Absent is not `false`:** a client says neither "created" nor "updated"
+then. `result` is the runtime's own text either way.
 
 The cursor is opaque, bound to the conversation it was issued against, and its own:
 it is `400` on `turns`, and a `turns` cursor is `400` here. It holds a position in
@@ -3138,6 +3441,72 @@ only) and `took=` — never the content, a cursor or a model; a refused caller l
 `DENIED` line, and a read relayed to a peer is audited on each machine. The response
 is `Cache-Control: no-store`.
 
+**What a session sent** (muster #739;
+`docs/adr/739-what-a-session-sent-is-read-under-the-record-grant.md`; shapes in
+session-abstraction.md §2.18).
+
+```
+GET /v1/machines/{machine}/sessions/{id}/sent?limit=&startedAt=&runtime=
+→ 200 { "messages": [SentMessage], "truncated"?: true }
+→ 400 invalid        limit outside 1–200, or a startedAt that is not a time
+→ 401 unauthorized   the caller lacks `record`, or is a session
+→ 404 not_found      there is no such session
+→ 409 conflict       the session under that id is not the one that started at `startedAt`
+→ 501 unsupported    reason `record-off`: the operator's switch
+→ 504 unreachable    retryable: which session is under that id could not be verified
+```
+
+Every send the session made with **its own credential**, replies included: a send
+through a shared token cannot be tied to a session and is not listed. The newest
+`limit` (default 50), oldest first. A machine keeps at most 200 per session and
+2000 in all, for 30 days, at most 16 KiB of text per message and 1 MiB of text in
+all; past that the oldest texts are dropped first (`textDropped`) and the entries
+stay. A session started again under the same name, or resumed with a new
+credential, starts with an empty list. One resume keeps it: the service's own
+paced relaunch (§3.5) moves the list to the session that replaced the one it
+closed (muster #978). Entries that moved can be older than the session's
+`startedAt`, and the 200 count the moved and the new ones together. A send
+answered with an existing hold on the same machine is the same send and is listed
+once.
+
+The entry is written before the driver is asked, so a send under way reads
+`sending`, and one that was under way when the service stopped reads `unconfirmed`,
+or `held` where a queue has it. A held message changes when its hold ends. An
+answered request names the answering message; `stopped` is the receiving session
+having stopped for good without replying (§3.4), and a late reply still reads
+`answered`.
+
+It is served by the machine that owns the **sending** session, from its own store.
+A peer's session is relayed to the machine that owns it, which applies its own
+table to the relaying machine, as for the record. **Authority, switch and audit are
+the record route's:** the `record` grant and nothing else; `refuseRecordReads`
+refuses it, and while it is on a machine keeps no text of new sends; every read
+writes one `audit: content-read` line with `from=sent`, never the text. The
+response is `Cache-Control: no-store`.
+
+**A held message on a peer.** The machine of the sending session sends
+`Fleet-Delivery-Id` (§5) on the relayed send or reply, carrying the id of its
+entry. The machine that owns the target keeps it with the message, adds `message`
+(§2.4 of session-abstraction.md) to the receipt, and, if it held the message, says
+how it ended when it does:
+
+```
+POST /v1/machines/{machine}/sent/{message}/outcome
+{ "state": "released"|"expired"|"cancelled"|"refused"|"ended", "outcome"?, "reason"?, "holdId"? }
+→ 200 Ack
+→ 400 invalid        a state or outcome outside the sets
+→ 404 not_found      no such message was sent to the caller's machine
+```
+
+`machine` is the sending session's machine and `message` the id it gave. The route
+takes the `send` grant and, with a principal table, only the peer the message went
+to; a session never reaches it. A report names one entry and also any other entry
+to that peer answered with the same hold. Reports are kept on disk and repeated
+until answered, the message is unknown, the route is missing, or 30 days pass, so
+neither a restart nor a lost connection loses one. Where no report can come (a peer
+built before this, one that cannot send back, or one this machine does not let
+send), the entry stays `held` and says why in `noUpdate`.
+
 ```
 GET /v1/machines/{machine}/sessions/{id}?runtime=
 → 200 { "machine": "...", "id": "...", "name": "...", "runtime": "...",
@@ -3192,7 +3561,8 @@ means the runtime carries it as of this read; `drifted: true` carries
 attempts one, lands on the *next* read, not this one — a single
 `drifted: true` is not a permanent condition.
 
-`marker` (session-abstraction.md §2.1) is the marker the session's `create`
+`marker` (session-abstraction.md §2.1, **deprecated**, muster #934: the icon is
+at the end of `name`, read it there) is the marker the session's `create`
 applied — sent as `marker` and ending the resolved name — so a caller groups
 sessions by type without a suffix test on `name` (muster #165). It is
 read-only: no route writes it, and `POST …/labels` cannot touch it, because it
@@ -3610,7 +3980,7 @@ can be taken again by a later session. Send `?startedAt=` for the same reason
 `DELETE` wants it: acting on the wrong session here succeeds *silently* and leaves
 it wearing somebody else's name.
 
-> **Accepted, partly built (#870 / #872 / #873).** The contract separates the
+> **The id and the name (#870 / #872 / #873).** The contract separates the
 > `id` from the `name`: the id is minted by the service at create and fixed for
 > the session's life, so **renaming changes the `name`, not the `id`** — a caller
 > that holds the id keeps holding it across any number of renames, and a caller
@@ -3698,12 +4068,13 @@ the clean form the caller could retry with.
 **On a fixed id the service holds the name** (muster #872), and refuses rather than
 cleans it: `400` when it is not UTF-8, holds a control character or is longer than
 512 bytes; `409` when it is the current name or the id of another live session on the
-machine (a name a session only used to have, or that of an ended session, is free).
-Nothing is numbered. The same `409` answers a terminal rename onto a name held this
-way. The held name is the one every read, event and closed record carries, across a
+machine (a name a session only used to have, or that of an ended session, is free),
+or one a create or rename still in progress has claimed (muster #926).
+A rename numbers nothing. The same `409` answers a terminal rename onto a name held
+this way or claimed. The held name is the one every read, event and closed record carries, across a
 restart of the service, until that run of the session ends.
 
-**Accepted, not built (#873).** **A session created with the fixed-id setting on**
+**A session created with the fixed-id setting on** (muster #873)
 (off by default) gets the new form: subscribers receive `session.renamed` carrying
 the **unchanging `id`** and both names — `name` (the new one) and `previousName`
 (the old one, the key absent if the session had none). A client filtering by id
@@ -3718,11 +4089,10 @@ default, is what decides which form a session was made under — except on the
 subprocess runtime, whose sessions already carry a fixed id of their own and so
 are always fixed-shape, whatever the setting. The fixed form is served since
 **#872** for ids that are already fixed (the subprocess and protocol runtimes) and
-arrives with **#873** for the terminal runtime while the setting is on; **every other session keeps
-`from`/`to`**, and **#871 does not change the event**. Until then a session whose
-id is not already fixed keeps the old shape: its id is the resolved name and a
-rename moves it, so `session.renamed` carries `from`/`to` as it always did, and
-no `id`/`name`/`previousName`.
+with **#873** for the terminal runtime while the setting is on; **every other session keeps
+`from`/`to`**, and **#871 does not change the event**. A session whose id is not fixed keeps the old
+shape: its id is the resolved name and a rename moves it, so `session.renamed` carries `from`/`to`
+as it always did, and no `id`/`name`/`previousName`.
 
 **This event fires more than once per rename** — §4's event-plane section covers
 what the `corroboration` field on each one means, and why waiting for the second
@@ -3873,15 +4243,42 @@ POST /v1/machines/{machine}/sessions/{id}/effort?runtime=
 
 **Switch a RUNNING session's model or effort level** (muster #526). Each verb is
 its own grant (`model`, `effort`, §5), denied by default, and **neither is
-`human-relay`**: a holder of only `model` can change the model and nothing else,
-and `input` still refuses every other leading `/` as before. A client reads
+`human-relay`**: a holder of only `model` can type the model command and no
+other, and `input` still refuses every other leading `/` as before. A client reads
 `capabilities.switch` (§3.1) first and hides a picker whose field is absent.
+
+**On the terminal runtime the switch also moves the default** (muster #847,
+measured on CLI 2.1.358). The runtime's own command saves the value in the
+user-level `settings.json` of the configuration folder the session runs on, as
+the default for new sessions, those started outside this service included. An
+account folder's `settings.json` is a link to the default folder's (unless it
+already had its own), and the write goes through it, so a switch under one
+account moves the default of every account that shares it. A session with `isolateConfiguration` writes the file too, though it
+does not read it.
+
+- `/model` saves the value. A session started afterwards that names no `model`,
+  and reads user settings, starts on it. A session already running keeps its own.
+- `/effort` saves `low`, `medium`, `high` and `xhigh`, clears the saved level on
+  `auto`, and keeps `max` and `ultracode` to the session. In the measurement a
+  session started afterwards still began at the runtime's own level, so rely on a
+  saved level neither way.
+
+The runtime takes no typed form that switches one session only (`--session` is
+refused, as a model name and as an effort argument), and this service neither
+drives the runtime's picker nor rewrites its settings. So **a holder of `model`
+or `effort` can change what later sessions start with**: grant them on that
+understanding. A caller whose sessions must not be moved names `model` on each
+create.
 
 The advertised `values` are a **closed allow-list**, unlike `models`, whose
 declared list a create may go beyond: a value outside it is refused `400` before
 anything is typed into the session. A value must also be a plain token (1 to 128
 ASCII letters, digits and `. _ : [ ] -`, starting with a letter or digit), because
-it is typed into the session as part of a slash command. The set for `model` is
+it is typed into the session as part of a slash command. **A runtime that hands the
+value to its agent as data and types nothing is not held to that rule** (muster
+#936, the `acp` driver): it takes what it lists, up to 128 bytes of printable
+characters with no space, so a `provider/model` id is one. A relaying service
+forwards such a value, and the machine that owns the session judges it. The set for `model` is
 the runtime's declared models; the set for `effort` is whatever the operator
 declared for that machine and is absent when none was. A call to a peer
 additionally needs `relay`, and the peer applies its own grant and its own
@@ -3902,6 +4299,15 @@ event announces it, and a list can lag by up to 5 seconds. A command the runtime
 way (a person said no), or has not answered, changes neither, and nor does a command typed into a
 session that has since been replaced under the same id. Where the record holds no answer the command
 is waited on for as long as that run lives, so the same command later typed by hand is recorded too.
+
+**On an `acp` runtime** (muster #936, ADR 805 § 1) the row declares the switch once the models have
+been read after a start of the service, and the routes answer `501` until then. A switch is one request of the protocol, and the
+agent's answer confirms it: `submitted`. It is not made under a turn (`refused`, clears by itself), and
+`refused` also where the agent refuses it, or where the session's model does not take the effort level
+asked (the advertised levels are those of all its models together). `unknown` is an agent that did not
+answer, or a record that could not be written; switch again. The value is set again at every start of the
+session's agent. A model switch to a model without the level the session was switched to leaves the
+session with no level, and `effort` is no longer reported; the receipt's `reason` says so.
 
 ```
 POST /v1/machines/{machine}/sessions/{id}/revive?runtime=
@@ -4180,9 +4586,9 @@ no other turn before the message expires, never reads it.
   messages or 512 KiB from one sender across sessions. A send past a bound is
   `refused`, the bound named, and nothing is kept.
 - **It is kept for one run of the session.** A later session under the same name
-  is not given it. A paced relaunch (§3.5) carries it to the run it starts,
-  with a new reply number where it has one; if the session does not come back it
-  ends `ended`.
+  is not given it. A paced relaunch (§3.5) carries it to the run it starts. Its
+  reply number stays where the relaunch moved the session's records, and is a new
+  one where it did not; if the session does not come back it ends `ended`.
 - **It does not keep a session open**: auto-close does not wait for it, and it
   ends `ended`.
 - **The rules of a hold apply**: persisted across a restart, listed and
@@ -4622,6 +5028,15 @@ whether it can ever arrive, and is separate from `reportsUsage` (an unreached pe
 reports it `assumed`). No threshold or "full" judgement is made here. A change in
 `tokens`, `model` or `window` fires `session.state` (§4); `at` alone does not.
 
+`state.openTasks` (muster #963) is the background work the session started and
+has not heard back from: `[{id, kind, tool, since}]`, with `kind` one of `mcp`,
+`shell`, `agent` and open on read. It is carried by
+`GET /v1/machines/{machine}/sessions/{id}` alone — no listing and no event —
+and relayed from a peer untouched. **`[]` means none; an absent field means not
+known**, never none: `reportsOpenTasks` in `/v1/runtimes` says whether it can
+ever arrive. It never changes `status`. No arguments, results or message text
+are in it. See session-abstraction.md §2.3.
+
 `state.prompt.kind` — when present — names what is being asked
 (`resume-chooser`, `folder-trust`, `external-imports`, `settings-trust`,
 `tool-permission`, `feedback-review`, `sign-in-required`, `account-changed`). `bypass-permissions` is deliberately absent from what CLASSIFICATION can produce:
@@ -4641,9 +5056,11 @@ signed-in account changed (options `["Exit Claude Code", "Change login",
 "Copy to <new> and continue", "Continue, and don't ask again for <old> → <new>"]`,
 with the account names as the runtime prints them). It is classified from option
 text, not as a `tool-permission`, and it is never consentable: continuing shares
-the conversation history with the new account, so which option to pick stays a
-person's decision answered through `POST .../respond`. See
-session-abstraction.md §2.7.
+the conversation history with the new account, so which option to pick is a
+person's decision answered through `POST .../respond`, unless the machine's
+operator has set `accountChanged` to `continue`. The service then continues on
+its own in the one case session-abstraction.md §2.7 describes, and a client may
+see the session leave the dialog without having answered it.
 
 `feedback-review` is the runtime's feedback-draft card, and it is the one kind
 that is **never auto-answered by anything**: it is not consentable, and a
@@ -4814,6 +5231,23 @@ The receipt for a `choice`, or for accepting the highlighted row, is not
 `submitted` while the screen still shows the
 same question with only one row's words changed.
 
+**A question on a runtime with no screen** (muster #812, the `opencode` runtime) uses the same
+fields, built from the runtime's own record of the question. The prompt has no `kind` and no
+`selected`. `options` are the question's choices, then `Type something` when words of the caller's
+own are taken (`freeText: true`); on a multi-select question every row is painted `[ ] Label`.
+Differences a caller sees:
+
+- An ask of several questions is shown one question at a time, with `tabs` and `tab` for progress,
+  and the nonce is per question. `submitted` on any but the last means the answer is kept by the
+  service and **nothing has reached the runtime**; the last one hands every answer over in one
+  reply. There is no review screen. The runtime would take a partial reply and tell its model the
+  rest is unanswered, which is why nothing is sent early. Kept answers do not survive a service
+  restart.
+- The nonce is required when the ask holds more than one question.
+- `cancel` dismisses the whole ask.
+- A bare `choice` on a multi-select question, the free-text row named by number, or no answer at
+  all is `refused`: nothing is highlighted, so there is no default.
+
 `state.prompt.tabs` and `state.prompt.tab` report the tab bar of a tabbed dialog
 (muster issue #242). `tabs` is one `{header, state}` per question tab in the
 order the bar shows them — `state` is `answered` (painted ☒), `current` (the tab
@@ -4876,6 +5310,18 @@ predates it, so a client checks for it rather than assuming it. It is not part o
 not change must not be refused. The question's own prose is not in `turns` until
 it is answered, so while a question is open this is the only source of what its
 options mean.
+
+`state.prompt.contentSource` (muster issue #663) is `"hook"` when the words of
+the prompt were taken from the runtime's own report of the call it was asking
+about, and `contentAt` is when the runtime reported it. Absent means the prompt
+was read from the screen alone, which is every peer and runtime that predates it.
+Nothing that decides an answer moves: the screen still says that a dialog is
+open, which row is highlighted and what its `nonce` is, so a `respond` needs no
+change. Two reads of one dialog may differ in this: the report arrives beside the
+dialog, not before it, so the first look can be the screen's. They may differ the
+other way too: once a second request that fits the same dialog is reported, and
+the two would not say the same words, the prompt is read from the screen again,
+with `questionPartial` where it had it.
 
 A question whose options carry a preview is drawn with the option list and a
 box side by side, and `state.prompt` reads the LIST only (muster issue
@@ -5054,8 +5500,17 @@ second bug, the other half of the same requirement.
 
 ```
 POST   /v1/machines/{machine}/sessions/{id}/interrupt?runtime=   → 202
-DELETE /v1/machines/{machine}/sessions/{id}?runtime=              → 202
+DELETE /v1/machines/{machine}/sessions/{id}?runtime=&reason=      → 202
 ```
+
+`reason` (muster #993) is an optional label for why the session is closed, kept
+on the closed record as `closedFor.reason` (§3.2) and on the audit line. It is
+one line of at most 200 bytes of UTF-8 without control characters or line
+separators; anything else, or the parameter given twice, is `400 invalid` and
+**nothing is closed**. Empty is none. A relayed close forwards it, with what the
+entering machine verified about its caller, and the machine that owns the
+session records both; the relaying machine records nothing. A peer that predates
+the parameter closes the session and keeps no reason.
 
 Both are `202 Accepted`: they express intent, and confirmation arrives as a
 state change on the event stream. A driver may not be able to promise
@@ -5091,7 +5546,12 @@ message goes anywhere, under a random id. The machine that owns the receiving
 session gives it a number: one counter for the whole machine, kept across
 restarts and never given twice, and the same for the same request however often
 it is sent. A conversation that is resumed still shows its old numbers under a
-new credential; answering one is `no-such-request`. The message's first line reads `[from #<number>: <sender>]`. Only that
+new credential; answering one is `no-such-request`. **One exception:** when the
+service's own paced relaunch (§3.5) closes a session and has shown that the new
+one holds the same conversation, it moves the old session's records, sent and
+received, to the new credential, and the numbers answer as before (muster #766).
+No caller can ask for that move, and a close and resume by hand does not make it.
+The message's first line reads `[from #<number>: <sender>]`. Only that
 first line is the service's: a similar line further down is text the sender
 wrote. The receipt's `reply` field carries `request` and `number`, or a `reason`
 why there is none (the receiving session has no credential of its own; no reply
@@ -5133,12 +5593,19 @@ POST /v1/machines/{machine}/requests/{request}/input
 → 200 a DeliveryReceipt, as for …/input, with no "reply"
 → 404 not_found  reason "no-such-request"   nothing recorded under that id for this caller
 → 404 not_found  reason "sender-closed"     the session that sent it has closed
+→ 409 conflict, retryable, reason "relaunching"   a paced relaunch is replacing it (§3.5)
 → 504 unreachable, retryable                whether it is still open could not be checked
 ```
 
 `{machine}` is the machine the request came from. The reply goes to the session
 that sent it, under the name it has **now**, and reaches no other: a session that
-closed stays closed even if a new one takes its name. It is delivered as
+closed stays closed even if a new one takes its name. That holds up to the write
+itself (muster #938): the write is bound to the start time of the session that was
+checked, so a name taken between the check and the write is written nothing.
+A session found closed then answers `sender-closed`; otherwise the reply is
+`deferred` and released as any held reply. A held message that carries a reply
+number is bound the same way to the session it was addressed to. A runtime that
+reports no start time for a session is written by name. It is delivered as
 `…/input` would deliver it — held, refused and audited the same way, always
 submitted, always labelled with its sender — and needs the `send` grant (`relay`
 for a peer, as §5 says). `route`, `submit`, the resume and replace flags,
@@ -5292,6 +5759,7 @@ POST /v1/runtimes/{runtime}/relaunch            (Idempotency-Key required)
   "exclude": ["id", …]?,
   "when": "now" | "at-idle"?,      default "now"
   "assumeOrdinaryLaunch": bool?,
+  "ignoreOpenTasks": bool?,        default false
   "env": { "id": { "NAME": "value" } }?,
   "firstBatch": 4?, "batchStep": 4?, "maxBatch": 8?, "gapSeconds": 25?,
   "maxGapSeconds": 120?, "retryLimit": 3?, "retryGapSeconds": 20?,
@@ -5337,7 +5805,8 @@ RelaunchRun
 
 A row's `state` is `waiting` → `closing` → `creating` → `settling`, ending
 `resumed`, `held` (running again, at a prompt that needs a person), `failed` or
-`skipped`.
+`skipped`. A `waiting` row has a `reason` only while its background tasks keep it
+(below).
 
 **No session is closed unless the row that can bring it back is on disk.** If a
 write fails at that point the session is left, and the run ends `stopped` with a
@@ -5376,9 +5845,35 @@ before the close, or the row keeps its session and says why:
   least 2 s apart both find it `idle` or `quota_blocked` with no prompt, no unsent
   text and no held send (`working`, `unsent-input`, `prompt`, `input-pending`,
   `state-unread`). The close quotes the listed `startedAt`.
+- no background work it started is still open (muster #973; below).
 
-**What these checks cannot see.** Work the agent left running in the
-background under an idle screen is not visible in the session's state, and is
+**Open background tasks.** A session reads `idle` while work it left in the
+background still runs, and a close loses that work. The run reads
+`state.openTasks` (muster #963) with a single-session read of its own, twice, at
+least 2 s apart, each time before the state read, which stays the last one.
+
+| What the read says | `when: "now"` | `when: "at-idle"` |
+|---|---|---|
+| `[]` | goes on | goes on |
+| one or more tasks | `skipped`, `open-tasks` | `waiting`, `open-tasks` |
+| the list is absent (not known) | `waiting`, `open-tasks-unknown`, then `skipped` after 60 s | the same |
+| the read failed | `skipped`, `state-unread` | `waiting`, `state-unread` |
+
+The row's `error` names up to five tasks by kind, id and tool, or gives the
+read's own error. A session kept by open tasks is read again every 30 s. A task
+may never end (a shell running a development server does not): the run does not
+guess from the kind, so such a row waits until the run expires or is cancelled,
+and ends `skipped` with that reason (`expired`, `cancelled`) and the tasks still
+in `error`. To close it all the same, cancel the run and start one with
+`sessions` and `ignoreOpenTasks`.
+
+**`ignoreOpenTasks: true`** reads no tasks: the run closes whether work is open,
+not known or neither, and every other check still applies. A runtime that does
+not declare `reportsOpenTasks` is relaunched without this check, and the run says
+so in `warnings`.
+
+**What these checks do not look at.** Work that `state.openTasks` does not list,
+what an agent the session delegated to has itself left running among it, is
 **lost with the close**. So is what a person is typing into an attached terminal
 between the last read and the close: the mark holds back calls to this service,
 not a keyboard. Leave such a session out with `exclude`.
@@ -5407,10 +5902,41 @@ naming the new one. If the conversation is already running as another session wh
 the create is due, none is made: the row ends `failed` `conversation-live`, with
 that id in `newSession`.
 
-The new session has a **new credential**. A numbered message (§3.4) the old one
-sent cannot be replied to afterwards (`sender-closed`), and one it received
-cannot be answered by the new one (`no-such-request`). While a row holds a
-session, a reply to it is refused `relaunching` like any other send.
+The new session has a **new credential**, and the run moves to it what the old
+one's credential held: its request records (§3.4) and its list of sent messages
+(§3.2, muster #978). A reply to a numbered message the old session sent reaches
+the new one, the new one answers by number what the old one received, it reads
+with `read_answer` what was asked by number, and `GET …/{id}/sent` lists what
+was sent before the run ahead of what it sends itself. The numbers do not change.
+Only the records on this machine name a credential, so nothing changes on a peer.
+
+- **Proof first (muster #766).** Both move only once a listing shows the new
+  session, started after the close, holding the conversation the old one held as
+  it was closed. A session that reads ready before the listing names its
+  conversation is waited for, up to 60 s from its launch, and its row stays
+  `settling`. After that the row ends `resumed` with **nothing moved**, and its
+  `error` says so. A row with neither request records nor sent messages to move
+  does not wait.
+- **Every other end of a row moves nothing:** `failed` and `skipped`, and `held`
+  unless the conversation is already shown when the prompt is seen (a held row is
+  not waited for: a person has to answer it).
+- **One write for each.** The request records are one document, holding both
+  sides of each request, and the sent list is another; the records are written
+  first. A write that fails moves nothing of its document and is tried again
+  while the row is waited for, and the row's `error` names what stayed behind.
+- **A restart between the two writes** leaves the request records moved and the
+  sent list not: until the run goes on, `GET …/{id}/sent` lists only what the new
+  session sent itself. The row is still `settling`, so the next start asks for
+  the proof again and moves the list, once. If the proof cannot be made again,
+  or the new session has exited, the row ends with the list not moved; its
+  entries are read by nobody and expire. A row that has ended is not tried again.
+- **Until the move**, what would otherwise end `sender-closed` or
+  `no-such-request` is refused `409` `relaunching`, to be tried again: a reply to
+  the session, from this machine or a peer, and the new session's own `reply` and
+  `read_answer`. A stop notice for it is tried again too.
+
+While a row holds a session, a reply to it is refused `relaunching` like any
+other send.
 
 **The new session is watched** until it reads `idle`, `working` or
 `quota_blocked` with no prompt (`resumed`); a resume the runtime did not honour
@@ -5490,8 +6016,8 @@ QuotaResumeRun {
 
 `sessions[].state` is `sent` (written, nothing recorded since), `resumed` (its
 record shows an answer), `refused` (its record shows the limit again) or
-`account_changed_dialog` (it stands on the *account-changed* dialog; the service
-reports it and **never answers it**). `reason` is `completed`, `probe_refused`,
+`account_changed_dialog` (it stands on the *account-changed* dialog; the resume
+reports it and **never answers it**, whatever `accountChanged` is set to). `reason` is `completed`, `probe_refused`,
 `refused`, `probe_timeout`, `still_blocked`, `nothing_sent`, `nothing_eligible`,
 `credential_refused` or `setting_off`. Both sets, and the skip reasons (`prompt`, `working`,
 `unsent_input`, `not_waiting`, `hold`, `done`, `relaunching`, `state_unread`,
@@ -5619,8 +6145,8 @@ resumption needs no client code. The server honours that header when no
 |---|---|
 | `session.created` | full session |
 | `session.state` | ref + `SessionState` — fired on any **material** change, not only a change of `status`. It is also fired when a session's `agent` is first observed or changes (muster #573) even though nothing in `state` moved: the runtime shows its `--agent` only once it is running, some moments after the session appears. That frame (and a state frame sent at the same moment) adds `agent` and `pins`, the same values as the session's own fields; they are **absent, never empty, on every other frame** — absent means "not stated here", not "none" |
-| `session.closed` | ref + final state, plus `reason` (`done` or `idle-lease`) and `principal` (`muster`) when this service's own closer ended the session (muster #694; absent on any other close), plus `finalUsage` (muster #485) when the driver read a figure: the same object as a closed record's `usage`, so a consumer summing spend off the feed does not wait for a listing. It is a separate key from `state.usage` on purpose — that block is a live sample, this is the last word — and is absent, never zero, when nothing was read |
-| `session.renamed` | two forms, by how the session was made (session-abstraction.md §3's `rename`, muster #870). A **fixed-id** session (created with the setting on): `{ "machine", "id", "name", "previousName"?, "startedAt"?, "corroboration" }` — its **name** changed; `id` is unchanged and `previousName` is the name it held before (absent if none); a subscriber filtering by id needs no re-key, one filtering by name updates from `previousName` to `name`. An **old-shape** session (created with the setting off): `{ "machine", "from", "to", "startedAt"?, "corroboration" }` — its **id** changed, as today; a subscriber filtering by id must re-key on `to`. A subscriber tells them apart by the keys present. The fixed-id form does **not** carry `from`/`to` — a subscriber built before this contract would read a name in `to` as a new id and mistake the frame for a birth. A session on the subprocess runtime — whose id is its runtime's own and already fixed — is always fixed-shape, whatever the setting. The fixed-id form is served since **#872** for a runtime whose id is already fixed; **accepted, not built** for the terminal runtime while the setting is on (**#873**), and until then a session whose id is not already fixed keeps `from`/`to`. A machine that relays a rename of a fixed-id session announces nothing of its own: the owner's frame is the one |
+| `session.closed` | ref + final state, plus `reason` (`done` or `idle-lease`) and `principal` (`muster`) when this service's own closer ended the session (muster #694; absent on any other close), plus `finalUsage` (muster #485) when the driver read a figure: the same object as a closed record's `usage`, so a consumer summing spend off the feed does not wait for a listing. It is a separate key from `state.usage` on purpose — that block is a live sample, this is the last word — and is absent, never zero, when nothing was read. Plus `lastState`, `foundAtStart` and `closedFor` (muster #993, the closed record's own, §3.2), from the machine that owns the session, each absent when not known; `closedFor.reason` is the caller's and not the `reason` above. They describe the session of this frame — a runtime can announce a close for one that turns out to live, or a close that then returns an error — and the closed record is the authority. A session found gone at start is announced too, by the service: no driver would |
+| `session.renamed` | two forms, by how the session was made (session-abstraction.md §3's `rename`, muster #870). A **fixed-id** session (made while the setting was on): `{ "machine", "id", "name", "previousName"?, "startedAt"?, "corroboration" }` — its **name** changed; `id` is unchanged and `previousName` is the name it held before (absent if none); a subscriber filtering by id needs no re-key, one filtering by name updates from `previousName` to `name`. An **old-shape** session (created with the setting off): `{ "machine", "from", "to", "startedAt"?, "corroboration" }` — its **id** changed, as today; a subscriber filtering by id must re-key on `to`. A subscriber tells them apart by the keys present. The fixed-id form does **not** carry `from`/`to` — a subscriber built before this contract would read a name in `to` as a new id and mistake the frame for a birth. A session on the subprocess runtime — whose id is its runtime's own and already fixed — is always fixed-shape, whatever the setting. The fixed-id form is served since **#872** for a runtime whose id is already fixed; and since **#873** for the terminal runtime while the setting is on; a session whose id is not fixed keeps `from`/`to`. A machine that relays a rename of a fixed-id session announces nothing of its own: the owner's frame is the one |
 | `session.labels` | `{ "ref", "startedAt"?, "labels" }` — a session's labels changed, or a create carried some; `labels` is the **whole** map after the change, never the patch (muster #153). A driver's own `session.created` can be observed before a create's labels are stored and carry `{}`; this event is the guarantee |
 | `session.record` | `{ "ref", "startedAt"?, "cursor" }` — a session's **record** grew (muster #444). A reference and the cursor `GET …/record` would answer as `next` at that moment; **never content**, and these are the only keys |
 | `delivery.deferred`, `delivery.released`, `delivery.ended` | `{ "ref", "holdId", "state", "outcome"?, "reason"?, "sha256"?, "turn"? }` — a deferred send or a waiting message was held, delivered, or ended without delivery (muster #588, #749, §3.3). **Never the text** |
@@ -5663,7 +6189,7 @@ from silence is the failure mode this whole specification is organised against.
 
 **`session.state` fires on any material change**, which is every structured
 field a caller branches on: `status`, `confidence`, `waitingOn`, `ambiguity` (muster #582),
-`composerDigest`, `strandedDelivery`, the prompt (its options, highlight and **nonce**), `quota`,
+`composerDigest`, `strandedDelivery`, the prompt (its options, highlight, **nonce** and `contentSource`, muster #663), `quota`,
 `lastTurn`, `stalled` (muster #391; by `since`, so a stall that continues is silent), `turns`, `usage` (muster #285; once per completed request, and its `asOf` alone is not a change), `credentialGeneration`. It began firing on `status` alone, and
 everything else then moved underneath a silent feed — including the nonce,
 whose entire job is to make an answer submitted against a replaced question
@@ -5751,6 +6277,24 @@ the fact — every machine has some generation the moment a credential store
 exists, so there is no "already in force and worth repeating" case the way a
 block has; a joining subscriber instead reads `credentialGeneration` directly off
 each session (`SessionState.CredentialGeneration`).
+
+Which file is read decides what a change proves (muster #853). Where the
+runtime keeps its sign-in in a file (Linux), the machine's own `generation`, and
+`credentialGeneration` for a session on that sign-in, is the modification time
+of the sign-in file in the default configuration folder: an ordinary write of the
+runtime's state file does not move it, and with no sign-in file there the field
+is absent. A machine signed in only by a token in its environment therefore
+reports none. Whether the runtime also rewrites the sign-in file when it renews
+its own tokens was not measured, so a move may be a renewal.
+
+Everywhere else the value is the time of the state file, which the runtime also
+writes in ordinary use: it moves, and `machine.account` fires, with no new
+sign-in, and `startedAt < credentialGeneration` does not show that there was one.
+That is so on a platform where the sign-in may be kept in the system's own store,
+and on any platform where the service knows no default configuration folder (the
+record root is off, or is not a folder named `projects`). A credential file the
+operator names that is not that folder's state file (`FLEET_CREDENTIAL_PATH`) is
+read as it is.
 
 `generation` is an identity marker, not a health claim: it says which
 credential this machine now has, never that any particular session's binding
@@ -5949,7 +6493,8 @@ the only one, which is why the list has no `since=`.
   `…/runtimes/{runtime}/credentials/…`, §3.1.3). A holder can link an API key (which
   travels in a request body, so reach the service only over a channel you trust: loopback
   or a TLS-terminating front, as for every bearer token), start or read a subscription
-  sign-in attempt, and remove either — and name the default account
+  sign-in attempt, and remove either — remove an account from the machine
+  (`DELETE …/runtimes/{runtime}/accounts/{id}`, muster #796), and name the default account
   (`PUT …/runtimes/{runtime}/accounts/default`, muster #792) — and so decides which provider
   account this machine's sessions bill. It changes no session and never returns a credential. Its own
   grant, not a rider on `create` or `keys`: who may change this machine's engine
@@ -6045,6 +6590,16 @@ the only one, which is why the list has no `since=`.
   rather than refuse a send over it. A call is relayed when it carries `Fleet-On-Behalf-Of` **or** its
   principal is named after a configured peer. A peer built before these headers
   ignores them and accepts the create.
+- **A session proves it is the caller** (muster #914). A create MAY carry
+  `Fleet-Session-Proof: <session credential>` beside its bearer. It MUST NOT
+  widen what the bearer may do. A service that minted that credential for a live
+  session records it as `parent` (and as `openedBy` of kind `session` where no
+  person was honoured). It MUST drop, and log without the value, a proof that is
+  unknown, ended, malformed, repeated or on a relayed call, and MUST record no
+  `parent` when the proof and an honoured `Fleet-Acting-Session` name different
+  sessions. The request is served either way. The credential MUST NOT be sent to
+  a peer: the entering machine forwards the verified session as
+  `Fleet-Acting-Session`, which the peer judges as above.
 - **What a relayed create says about its prompt** (muster #751). Beside
   `Fleet-Human-Relay`, sent under the same rules as for a send, the entering
   machine sends `Fleet-Delivery-Id`, a header that signs itself: the id of its own
@@ -6059,7 +6614,8 @@ the only one, which is why the list has no `since=`.
   and not body fields because they are facts about the call. A peer built before
   them ignores the request headers it does not know and sends none back.
 - **A header that signs itself** (muster #638: `Fleet-Reply-Request`,
-  `Fleet-Delivery-Id`, and the two on a create above) is **not**
+  `Fleet-Delivery-Id`, and the two on a create above; a relayed send or reply a
+  session made carries `Fleet-Delivery-Id` too, muster #739, §3.2) is **not**
   in that signed text, so that a peer built before it still verifies the request
   and serves it. Its value reads `v=<base64url>; sig=<base64url>`,
   the signature being over `muster-ext-v1`, then one per line: the header's name,

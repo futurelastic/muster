@@ -93,7 +93,9 @@ type statusCache struct {
 
 	status readCell[statusMap]
 	asks   readCell[[]wirePermissionAsk]
-	idle   map[string]*idleMemo
+	// questions is GET /question, kept the same way (muster #812).
+	questions readCell[[]wireQuestionAsk]
+	idle      map[string]*idleMemo
 
 	// recGen counts the moments a record read may have gone out of date: every
 	// drop, and every bus event that says a record moved. record holds, per
@@ -223,6 +225,7 @@ func (c *statusCache) drop() {
 	c.record = nil
 	c.status.reset()
 	c.asks.reset()
+	c.questions.reset()
 	c.idle = nil
 }
 
@@ -278,7 +281,8 @@ func busEventDrops(typ string) bool {
 	switch typ {
 	case "session.status", "session.idle", "session.error", "session.deleted", "session.updated",
 		"message.updated", "message.removed",
-		"permission.asked", "permission.updated", "permission.replied":
+		"permission.asked", "permission.updated", "permission.replied",
+		"question.asked", "question.replied", "question.rejected":
 		return true
 	}
 	return false
@@ -346,9 +350,7 @@ func startReadLocked[T any](ctx context.Context, d *Driver, c *statusCache, cl *
 	cl.flight = f
 	g0 := c.gen
 	go func() {
-		fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), d.deadline)
-		defer cancel()
-		v, err := fetch(fctx)
+		v, err := fetchShared(ctx, d, fetch)
 		at := d.now()
 		c.mu.Lock()
 		if err == nil && c.gen == g0 && !at.Before(c.holdUntil) {
@@ -427,7 +429,16 @@ func (d *Driver) startStatusRefresh(ctx context.Context, srv *server) {
 // read that ran out of time (ctx ended) keeps the mark.
 func (d *Driver) fetchStatus(ctx context.Context, srv *server) (statusMap, error) {
 	var m statusMap
+	answered := false
+	defer func() {
+		// muster #816: a read that panicked concluded too. It is not a slow server, so
+		// no later listing may go on serving the last state in its place (§5.7).
+		if !answered {
+			srv.status.clearMissedBudget()
+		}
+	}()
 	err := d.do(ctx, srv, "GET", "/session/status", nil, &m)
+	answered = true
 	if err == nil {
 		// A read that raced a drop is still a true observation, so it is kept
 		// here regardless of gen.
@@ -455,6 +466,14 @@ func (d *Driver) asksOf(ctx context.Context, srv *server) ([]wirePermissionAsk, 
 			err := d.do(ctx, srv, "GET", "/permission", nil, &asks)
 			return asks, err
 		})
+}
+
+// questionsOf is GET /question for srv, shared the same way (muster #812): it is
+// read only for a busy session that holds no permission ask.
+func (d *Driver) questionsOf(ctx context.Context, srv *server) ([]wireQuestionAsk, error) {
+	return readThrough(ctx, d, srv,
+		func(c *statusCache) *readCell[[]wireQuestionAsk] { return &c.questions },
+		func(ctx context.Context) ([]wireQuestionAsk, error) { return d.fetchQuestions(ctx, srv) })
 }
 
 // generation is the count a read about to start must remember, so that what it

@@ -495,6 +495,9 @@ var receiptFieldNames = map[string]bool{
 	"holdId":     true,
 	"limited":    true,
 	"reply":      true,
+	// Between two machines only (muster #739): the owner's note to the
+	// sending machine, taken off before a caller is answered.
+	"message": true,
 }
 
 // TestWireReceiptFields holds receiptFieldNames to the fields a DeliveryReceipt
@@ -693,5 +696,63 @@ func TestWireDisruptive(t *testing.T) {
 	}), &status)
 	if status.SourceState() != kit.SourceUnreachable {
 		t.Errorf("source status = %q", status.SourceState())
+	}
+}
+
+// TestWireSeats holds the kit's copy of the accounts answer, the pins and the
+// refusal codes to the service's own types.
+func TestWireSeats(t *testing.T) {
+	raw := wireJSON(t, fleet.RuntimeAccounts{Machine: "self", Runtime: "codex", Accounts: []fleet.RuntimeAccount{{
+		ID: "a", Provider: "openai", State: "ok", Default: true,
+		Sessions: new(1), Seats: new(3), SeatsFree: new(0), SeatsSignInRequired: new(1),
+		PlanLimits: &fleet.PlanLimits{Available: true, Windows: []fleet.PlanWindow{{Window: "5h", UsedPercent: 12.5}}},
+	}}})
+	var got kit.Accounts
+	wireDecode(t, raw, &got)
+	acc, ok := got.Default()
+	if !ok || acc.SeatsFree == nil || *acc.SeatsFree != 0 || acc.Seats == nil || *acc.Seats != 3 ||
+		acc.SeatsSignInRequired == nil || *acc.SeatsSignInRequired != 1 {
+		t.Fatalf("account = %+v", acc)
+	}
+	if acc.PlanLimits == nil || !acc.PlanLimits.Available || len(acc.PlanLimits.Windows) != 1 ||
+		acc.PlanLimits.Windows[0].Window != "5h" || acc.PlanLimits.Windows[0].ResetsAt == "" {
+		t.Errorf("planLimits = %+v", acc.PlanLimits)
+	}
+	if kit.ReasonNoFreeSeat != fleet.ReasonNoFreeSeat || kit.ReasonSignInRequired != fleet.ReasonSignInRequired {
+		t.Error("a refusal code differs from the service's")
+	}
+
+	yes := true
+	var sess kit.Session
+	wireDecode(t, wireJSON(t, fleet.Session{State: fleet.SessionState{Status: fleet.StatusIdle, Confidence: fleet.ConfidenceObserved}, Pins: &fleet.PinOutcome{
+		Model: &fleet.PinResult{Requested: "m", Applied: "m", Honoured: &yes, Source: fleet.PinObserved, Evidence: "named"},
+	}}), &sess)
+	if err := kit.PinHonoured(&sess, "model", "m"); err != nil {
+		t.Errorf("pins: %v", err)
+	}
+}
+
+// TestWireRecordToolAndNonce holds the parts of the record and of a prompt the
+// added cells read.
+func TestWireRecordToolAndNonce(t *testing.T) {
+	var got struct {
+		Messages []kit.Entry `json:"messages"`
+	}
+	wireDecode(t, wireJSON(t, fleet.RecordPage{Messages: []fleet.RecordMessage{
+		{Kind: fleet.RecordKindText, Role: fleet.RecordRoleUser, Text: "say N1"},
+		{Kind: fleet.RecordKindTool, Role: fleet.RecordRoleAssistant,
+			Tool: &fleet.RecordTool{ID: "1", Name: "shell", Result: "m=v", Status: fleet.RecordToolCompleted}},
+	}}), &got)
+	if err := kit.ExactlyOnce(got.Messages, "N1"); err != nil {
+		t.Error(err)
+	}
+	if v, ok := kit.Marked(got.Messages, "m"); !ok || v != "v" {
+		t.Errorf("marked = %q %v", v, ok)
+	}
+
+	var state kit.State
+	wireDecode(t, wireJSON(t, fleet.SessionState{Status: fleet.StatusWaitingInput, Confidence: fleet.ConfidenceObserved, Prompt: &fleet.SessionPrompt{Options: []string{"Refuse", "Allow"}, Nonce: "n"}}), &state)
+	if state.Prompt == nil || state.Prompt.Nonce != "n" || len(state.Prompt.Options) != 2 {
+		t.Errorf("prompt = %+v", state.Prompt)
 	}
 }

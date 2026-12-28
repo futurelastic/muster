@@ -204,8 +204,8 @@ func TestRunCompatBadInvocations(t *testing.T) {
 			if stdout != "" {
 				t.Errorf("stdout = %q, want nothing: a bad invocation produces no report", stdout)
 			}
-			if !strings.Contains(stderr, "usage: muster compat") {
-				t.Errorf("stderr = %q, want the usage", stderr)
+			if !strings.Contains(stderr, "Run: muster compat --help") || strings.Count(stderr, "\n") != 1 {
+				t.Errorf("stderr = %q, want one line naming the next command", stderr)
 			}
 			if call.opts.Claude != "" {
 				t.Error("the checker ran on a bad invocation")

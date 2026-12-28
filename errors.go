@@ -122,6 +122,11 @@ type Error struct {
 	// first, then by id.
 	Candidates []SessionRef `json:"candidates,omitempty"`
 
+	// Sessions is set together with Reason == ReasonAccountInUse (muster #796):
+	// the sessions bound to the account, which the caller closes before asking
+	// again.
+	Sessions []SessionRef `json:"sessions,omitempty"`
+
 	// RetryAfter is how long a retryable refusal asks the caller to leave before
 	// asking again. It travels as the Retry-After header, never in the body, so
 	// the service that writes the answer sets it and a relaying driver reads it
@@ -141,6 +146,14 @@ type Error struct {
 // the caller's fix is to retry with the SAME key, after Retry-After when the
 // answer carries one.
 const ReasonCreateOutcomeUnknown = "create-outcome-unknown"
+
+// ReasonOutcomeUnknown marks the unreachable (504, retryable) a call answers
+// when it asked the runtime to change something and got no answer (muster
+// #828): the change may have happened, and may still happen once the runtime
+// answers again. The caller reads the session before repeating the call. A
+// delivery answers the `unknown` receipt instead, and a create its own
+// ReasonCreateOutcomeUnknown.
+const ReasonOutcomeUnknown = "outcome-unknown"
 
 // ReasonConversationId marks the ErrorNotFound a session-keyed read returns
 // when the id it was given is not a session id but IS the conversation id of a
@@ -239,9 +252,11 @@ const ReasonRuntimeUnavailable = "runtime-unavailable"
 // The Kind alone reads as "the machine did not answer. Nothing is known", which
 // is wrong: the machine answered for every other session, and only this session's
 // runtime is silent. A viewer shows "this session's runtime is not answering";
-// the Reason lets it do so without parsing Message. The same Reason is set on a
-// send whose request may already be on the runtime's wire (muster #670), where a
-// repeat is answered from the driver's own record rather than sent again.
+// the Reason lets it do so without parsing Message. A send carries it only when
+// nothing was written (muster #670): one that may already be on the runtime's
+// wire is answered `unknown`, which is a receipt and not an error. It is absent
+// when the caller hung up, and a relayed peer's Reason speaks of the peer's
+// runtime.
 const ReasonRuntimeSilent = "runtime-silent"
 
 // ReasonReconciling marks the unreachable (504, retryable) a mutating call on
@@ -269,13 +284,15 @@ const ReasonSessionNotReady = "session-not-ready"
 
 // ReasonNoFreeSeat marks the conflict (409, retryable) a create gets on a runtime
 // where each open session needs a signed-in home of its own, and every one of the
-// default account's is taken (session-abstraction.md §4.6, muster #911). Closing a
-// session on it frees one. Another account's is never used instead.
+// account's is taken: the account the create names, or the default one
+// (session-abstraction.md §4.6, muster #911, #921). Closing a session on it frees
+// one. Another account's is never used instead.
 const ReasonNoFreeSeat = "no-free-seat"
 
 // ReasonSignInRequired marks the conflict (409, not retryable) a create gets on such
-// a runtime when no working sign-in of its default account is there: a person has
-// to sign one in first (muster #911). A send gets it too when the session's own
+// a runtime when no working sign-in of the account it takes is there, the one it
+// names or the default one: a person has to sign one in first (muster #911, #921).
+// A send gets it too when the session's own
 // sign-in is lost, and nothing was written (muster #903).
 const ReasonSignInRequired = "sign-in-required"
 
@@ -293,6 +310,16 @@ const ReasonDefaultAccountGone = "default-account-gone"
 // it names another account than the one the conversation's session ran on (muster
 // #795). Nothing was started: a session keeps its account.
 const ReasonAccountBound = "account-bound"
+
+// ReasonAccountInUse marks the conflict (409) a remove of an account gets while
+// sessions are bound to it (muster #796). Error.Sessions names them. Nothing was
+// removed and no session was moved or closed.
+const ReasonAccountInUse = "account-in-use"
+
+// ReasonNewDefaultRequired marks the invalid (400) a remove of the default
+// account gets when it says neither which account is the default afterwards nor
+// that there is none (muster #796). Nothing was removed.
+const ReasonNewDefaultRequired = "new-default-required"
 
 // ReasonStaleName marks the conflict (409) a CHANGING verb answers when the
 // caller addressed a session by a name it no longer holds (muster #871). The
@@ -378,6 +405,20 @@ const ReasonSwitchValueNotOffered = "switch-value-not-offered"
 // that owns the session, declares no way to switch that setting on a live
 // session. A client that read capabilities.switch never reaches it.
 const ReasonSwitchUnsupported = "switch-unsupported"
+
+// ReasonConfirmRevokeRequired is the reason on the invalid (400) answer to a
+// sign-out that would revoke a login and was not asked for with confirmRevoke
+// (muster #628). Nothing was run.
+const ReasonConfirmRevokeRequired = "confirm-revoke-required"
+
+// ReasonAccountRequired is the reason on the invalid (400) answer to a revoking
+// sign-out that names no account on a machine holding several (muster #628).
+const ReasonAccountRequired = "account-required"
+
+// ReasonCredentialReferenced is the reason on the conflict (409) answer to
+// removing a saved credential file the machine's sessionEnv still points at,
+// without force (muster #628). Nothing was removed.
+const ReasonCredentialReferenced = "credential-referenced"
 
 // ReasonNoSuchRoute marks the not_found (404) this service answers a request for
 // a path it has no route for, and ReasonMethodNotAllowed the invalid (405) it

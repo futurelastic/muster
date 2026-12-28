@@ -1,9 +1,11 @@
 package acp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -168,7 +170,7 @@ func TestPermission_WaitsAndAnInterruptCancelsIt(t *testing.T) {
 	s := mustCreate(t, d, in(t.TempDir()))
 	mustQueue(t, d, s, "ASK")
 	st := waitStatus(t, d, s, fleet.StatusWaitingInput)
-	if st.Prompt != nil || !strings.Contains(st.Evidence, "#894") {
+	if st.Prompt == nil || st.WaitingOn != fleet.WaitingPrompt {
 		t.Errorf("the state is %+v", st)
 	}
 	if receipt := send(t, d, s, "more"); receipt.Outcome != fleet.OutcomeRefused || !receipt.ClearsByItself {
@@ -292,6 +294,35 @@ func TestCreate_WithAPrompt(t *testing.T) {
 	waitStatus(t, d, s, fleet.StatusIdle)
 }
 
+// muster #983: a create the service found to be a person's own turn delivers a
+// prompt that is a command, as `input` does; without the finding it is refused.
+func TestCreate_APromptThatIsACommand(t *testing.T) {
+	r, cfg := sessionRig(t)
+	d := open(t, cfg)
+	spec := in(t.TempDir())
+	spec.Prompt = "  /compact"
+
+	_, err := d.Create(t.Context(), fleet.Request{}, "nobodys-command", spec)
+	if kind, _ := kindOf(err); kind != fleet.ErrorInvalid || !strings.Contains(err.Error(), "human-relay") {
+		t.Fatalf("without the finding the create answered %v", err)
+	}
+	if got := r.prompts(); len(got) != 0 || len(sessions(t, d)) != 0 {
+		t.Fatalf("a refused create left %d session(s) and the prompts %q", len(sessions(t, d)), got)
+	}
+
+	s, err := d.Create(t.Context(), fleet.Request{HumanRelay: true}, "a-persons-command", spec)
+	must(t, err)
+	r.waitPrompts(1)
+	if got := r.prompts(); len(got) != 1 || got[0] != spec.Prompt {
+		t.Errorf("the agent was given %q, want the prompt as typed", got)
+	}
+	eventually(t, "the prompt reads queued", func() bool {
+		got := sessions(t, d)
+		return len(got) == 1 && got[0].ID == s.ID && got[0].PromptDelivery != nil &&
+			got[0].PromptDelivery.Outcome != nil && *got[0].PromptDelivery.Outcome == fleet.OutcomeQueued
+	})
+}
+
 // The agent's messaging tool: given with the session's own credential, which no
 // file the service wrote holds, and said to be there once the agent has used it.
 func TestMessagingTool(t *testing.T) {
@@ -397,7 +428,30 @@ func (r *rig) freeze(d *Driver, s fleet.Session) (thaw func()) {
 	must(r.t, syscall.Kill(run.Keeper.Pid, syscall.SIGSTOP))
 	thaw = func() { _ = syscall.Kill(run.Keeper.Pid, syscall.SIGCONT) }
 	r.t.Cleanup(thaw) // a test that fails must not leave it stopped
+	// The signal is only on its way. Until every thread has stopped, the keeper can
+	// still take a line.
+	eventually(r.t, "the keeper has stopped", func() bool { return stopped(r.t, run.Keeper.Pid) })
 	return thaw
+}
+
+// stopped reports whether every thread of the process is stopped by a signal.
+func stopped(t *testing.T, pid int) bool {
+	t.Helper()
+	threads, err := filepath.Glob(fmt.Sprintf("/proc/%d/task/*/stat", pid))
+	must(t, err)
+	for _, path := range threads {
+		raw, err := os.ReadFile(path)
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ESRCH) {
+			return false // a thread ended meanwhile: look again
+		}
+		must(t, err)
+		// "pid (name) state ...", and the name may hold anything.
+		_, rest, _ := strings.Cut(string(raw[bytes.LastIndexByte(raw, ')')+1:]), " ")
+		if !strings.HasPrefix(rest, "T") {
+			return false
+		}
+	}
+	return len(threads) > 0
 }
 
 // cut breaks the session's connection to its keeper. The keeper and the agent go
@@ -447,6 +501,107 @@ func TestSend_AStalledKeeperNeverGivesTheAgentTwoPrompts(t *testing.T) {
 		t.Errorf("the agent was given %q", got)
 	}
 	r.onePromptAtATime()
+}
+
+// A message over the socket's buffer cannot be handed to a keeper that does not
+// read. The write is given up within the confirm limit and the connection with it,
+// and a close that comes meanwhile does not wait for the keeper (muster #942).
+func TestSend_ALargeMessageToAStalledKeeper(t *testing.T) {
+	large := "WAIT " + strings.Repeat("x", 4<<20)
+	// stalled is a session whose keeper does not read, on a connection the test
+	// holds, so that it can tell when the message is on it.
+	stalled := func(t *testing.T, confirm time.Duration) (*rig, *Driver, fleet.Session, func(), *link) {
+		r, cfg := sessionRig(t)
+		cfg.limits.confirm = confirm
+		d := open(t, cfg)
+		s := mustCreate(t, d, in(t.TempDir()))
+		thaw := r.freeze(d, s)
+		held := d.find(s.ID)
+		held.mu.Lock()
+		defer held.mu.Unlock()
+		return r, d, s, thaw, held.link
+	}
+	sending := func(d *Driver, s fleet.Session) <-chan fleet.DeliveryReceipt {
+		answered := make(chan fleet.DeliveryReceipt, 1)
+		go func() {
+			receipt, err := d.Send(context.Background(), fleet.Request{}, s.SessionRef, large, driver.SendOptions{Submit: true})
+			if err != nil {
+				receipt.Reason = err.Error()
+			}
+			answered <- receipt
+		}()
+		return answered
+	}
+	const slack = 3 * time.Second
+
+	t.Run("send", func(t *testing.T) {
+		const confirm = 300 * time.Millisecond
+		r, d, s, thaw, l := stalled(t, confirm)
+		select {
+		case receipt := <-sending(d, s):
+			if receipt.Outcome != fleet.OutcomeUnknown {
+				t.Errorf("a large send to a stalled keeper answered %+v", receipt)
+			}
+		case <-time.After(confirm + slack):
+			t.Fatalf("a large send to a stalled keeper has no answer after %v", confirm+slack)
+		}
+		if !l.over() {
+			t.Error("the connection the message was left half on is not given up")
+		}
+		thaw()
+		reached(t, d, s)
+		mustQueue(t, d, s, "three")
+		waitStatus(t, d, s, fleet.StatusIdle)
+		if got := r.prompts(); len(got) != 1 || got[0] != "three" {
+			t.Errorf("the agent was given %d prompts, want only the last message", len(got))
+		}
+	})
+
+	t.Run("close", func(t *testing.T) {
+		const confirm = time.Second
+		_, d, s, thaw, l := stalled(t, confirm)
+		answered := sending(d, s)
+		eventually(t, "the prompt is on the connection", func() bool {
+			l.mu.Lock()
+			defer l.mu.Unlock()
+			return len(l.refusals) == 1
+		})
+		// The keeper stays stopped until the close has answered. It gives up, as it
+		// does after a small message: nothing of the keeper can be ended while it
+		// is stopped. That takes the keeper's own limit for a stop, about 30 s.
+		closed := make(chan error, 1)
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_, err := d.Close(ctx, fleet.Request{}, s.SessionRef)
+			closed <- err
+		}()
+		select {
+		case receipt := <-answered:
+			if receipt.Outcome != fleet.OutcomeUnknown {
+				t.Errorf("a large send to a stalled keeper answered %+v", receipt)
+			}
+		case <-time.After(confirm + slack):
+			t.Fatalf("a large send has no answer after %v while a close waits", confirm+slack)
+		}
+		select {
+		case <-l.done:
+		case <-time.After(slack):
+			t.Fatal("the close still waits for the connection")
+		}
+		select {
+		case err := <-closed:
+			if err == nil {
+				t.Error("a close over a stopped keeper says the session is closed")
+			}
+		case <-time.After(45 * time.Second):
+			t.Fatal("the close has no answer while the keeper is stopped")
+		}
+		thaw()
+		if _, err := d.Close(t.Context(), fleet.Request{}, s.SessionRef); err != nil {
+			t.Errorf("closing again once the keeper runs: %v", err)
+		}
+	})
 }
 
 func TestSend_LinkCutWhileWriting(t *testing.T) {
@@ -554,53 +709,100 @@ func (r *rig) cancels() (n int) {
 	return n
 }
 
+// inTime runs a test that must do something to a session before an interrupt of it has
+// waited limits.settle, and then sees that limit run out. No limit is long enough for
+// every machine, so try says whether it was in time, and one that was not is run again
+// with twice the limit.
+func inTime(t *testing.T, try func(t *testing.T, settle time.Duration) (made bool)) {
+	t.Helper()
+	settle := quick().settle
+	for range 5 {
+		made := false
+		t.Run(settle.String(), func(t *testing.T) { made = try(t, settle) })
+		if made || t.Failed() {
+			return
+		}
+		t.Logf("the case was not set up within %s", settle)
+		settle *= 2
+	}
+	t.Error("the case was never set up: the machine is far too slow, or what the test waits for does not come")
+}
+
+// within waits until ok, and reports whether that was so less than limit after began.
+func within(began time.Time, limit time.Duration, ok func() bool) bool {
+	for time.Since(began) < limit {
+		if ok() {
+			return time.Since(began) < limit // ok may have taken long
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	return false
+}
+
 // The connection breaks while an interrupt waits: the turn is cancelled again on
 // the next one, and one that still does not settle gets a new agent.
 func TestInterrupt_TheConnectionBreaks(t *testing.T) {
-	r, cfg := sessionRig(t)
-	d := open(t, cfg)
-	s := mustCreate(t, d, in(t.TempDir()))
-	mustQueue(t, d, s, "DEAF")
-	r.waitPrompts(1)
-	done := r.interrupting(d, s)
-	cut(d, s)
-	got := <-done
-	must(t, got.err)
-	if !got.ack.Accepted || got.ack.Note != unsettled {
-		t.Errorf("the interrupt answered %+v", got.ack)
-	}
-	eventually(t, "a new agent is up", func() bool { return len(r.starts()) == 2 && statusOf(t, d, s) == fleet.StatusIdle })
-	if n := r.cancels(); n != 2 {
-		t.Errorf("the agent was sent %d cancels, want one on each connection", n)
-	}
+	inTime(t, func(t *testing.T, settle time.Duration) bool {
+		r, cfg := sessionRig(t)
+		cfg.limits.settle = settle
+		d := open(t, cfg)
+		s := mustCreate(t, d, in(t.TempDir()))
+		mustQueue(t, d, s, "DEAF")
+		r.waitPrompts(1)
+		began := time.Now()
+		done := r.interrupting(d, s)
+		cut(d, s)
+		// With the second cancel the wait begins anew.
+		if !within(began, settle, func() bool { return r.cancels() == 2 }) {
+			return false
+		}
+		got := <-done
+		must(t, got.err)
+		if !got.ack.Accepted || got.ack.Note != unsettled {
+			t.Errorf("the interrupt answered %+v", got.ack)
+		}
+		eventually(t, "a new agent is up", func() bool { return len(r.starts()) == 2 && statusOf(t, d, s) == fleet.StatusIdle })
+		if n := r.cancels(); n != 2 {
+			t.Errorf("the agent was sent %d cancels, want one on each connection", n)
+		}
+		return true
+	})
 }
 
 // And when it cannot be made again in time, the answer says that nobody knows.
 func TestInterrupt_TheAgentIsNotReached(t *testing.T) {
-	r, cfg := sessionRig(t)
-	d := open(t, cfg)
-	s := mustCreate(t, d, in(t.TempDir()))
-	mustQueue(t, d, s, "DEAF")
-	r.waitPrompts(1)
-	done := r.interrupting(d, s)
-	thaw := r.freeze(d, s)
-	cut(d, s)
-	got := <-done
-	must(t, got.err)
-	if !got.ack.Accepted || got.ack.Note != unreached {
-		t.Errorf("the interrupt answered %+v", got.ack)
-	}
-	_, err := d.Interrupt(t.Context(), fleet.Request{}, s.SessionRef)
-	if kind, retryable := kindOf(err); kind != fleet.ErrorUnreachable || !retryable {
-		t.Errorf("an interrupt while the agent is not reached answered %v", err)
-	}
-	thaw()
-	if st := waitStatus(t, d, s, fleet.StatusWorking); st.LastTurn != nil {
-		t.Errorf("the turn still runs and the state is %+v", st)
-	}
-	if len(r.starts()) != 1 {
-		t.Errorf("the agent started %d times; nothing said it would be replaced", len(r.starts()))
-	}
+	inTime(t, func(t *testing.T, settle time.Duration) bool {
+		r, cfg := sessionRig(t)
+		cfg.limits.settle = settle
+		d := open(t, cfg)
+		s := mustCreate(t, d, in(t.TempDir()))
+		mustQueue(t, d, s, "DEAF")
+		r.waitPrompts(1)
+		began := time.Now()
+		done := r.interrupting(d, s)
+		thaw := r.freeze(d, s)
+		cut(d, s)
+		if !within(began, settle, func() bool { return statusOf(t, d, s) == fleet.StatusUnknown }) {
+			return false
+		}
+		got := <-done
+		must(t, got.err)
+		if !got.ack.Accepted || got.ack.Note != unreached {
+			t.Errorf("the interrupt answered %+v", got.ack)
+		}
+		_, err := d.Interrupt(t.Context(), fleet.Request{}, s.SessionRef)
+		if kind, retryable := kindOf(err); kind != fleet.ErrorUnreachable || !retryable {
+			t.Errorf("an interrupt while the agent is not reached answered %v", err)
+		}
+		thaw()
+		if st := waitStatus(t, d, s, fleet.StatusWorking); st.LastTurn != nil {
+			t.Errorf("the turn still runs and the state is %+v", st)
+		}
+		if len(r.starts()) != 1 {
+			t.Errorf("the agent started %d times; nothing said it would be replaced", len(r.starts()))
+		}
+		return true
+	})
 }
 
 // A link that has ended is not written to, also in the moment before the watcher

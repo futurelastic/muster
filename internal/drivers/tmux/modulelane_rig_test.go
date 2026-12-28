@@ -33,6 +33,13 @@ const (
 
 // rigOptions varies the rig. The zero value is one installed module named
 // modName, started, with the fake's default (happy) behaviour.
+// rigAttachWindow is how long the rig's attach poll looks for a fresh session.
+// It outlasts every wait for a lane in this package on purpose: a poll that has
+// ended is not started again here (LaneTick is an hour), so a window shorter
+// than a waiter's budget decides the test by how fast the host was (muster
+// #959, the flake class of #221). A test about the window itself tunes it.
+const rigAttachWindow = 4 * waitForTimeout
+
 type rigOptions struct {
 	behaviour modtest.Behaviour
 	// enabled overrides the enabled list (default: [modName]).
@@ -56,6 +63,9 @@ type rigOptions struct {
 	// realPath runs a REAL child process (a modtest.Install wrapper) through the
 	// real launcher instead of the in-process fake.
 	realPath string
+	// paneDelay holds back the pane create gives a session, as a loaded host
+	// does: the attach poll has started by then and finds nothing to attach to.
+	paneDelay time.Duration
 }
 
 type modRig struct {
@@ -66,6 +76,8 @@ type modRig struct {
 	store *state.Store
 	dir   string
 	pids  int
+
+	paneDelay time.Duration
 }
 
 // reserving is a behaviour whose hello reserves modPrefix.
@@ -79,7 +91,7 @@ func reserving(b modtest.Behaviour) modtest.Behaviour {
 
 func newModRig(t *testing.T, o rigOptions) *modRig {
 	t.Helper()
-	r := &modRig{t: t, mux: twoSessions(), fake: modtest.NewFake(o.behaviour), pids: 5000}
+	r := &modRig{t: t, mux: twoSessions(), fake: modtest.NewFake(o.behaviour), pids: 5000, paneDelay: o.paneDelay}
 	if o.mux != nil {
 		r.mux = o.mux
 	}
@@ -107,7 +119,7 @@ func newModRig(t *testing.T, o rigOptions) *modRig {
 	cfg := ModulesConfig{
 		Enabled:          enabled,
 		AttachWait:       200 * time.Millisecond,
-		AttachWindow:     2 * time.Second,
+		AttachWindow:     rigAttachWindow,
 		AttachRetryEvery: 20 * time.Millisecond,
 		LaneTick:         time.Hour, // the lane pass is driven by tests
 	}
@@ -171,6 +183,7 @@ func (r *modRig) create(name string, env map[string]string) fleet.Session {
 	if err != nil {
 		r.t.Fatalf("Create: %v", err)
 	}
+	time.Sleep(r.paneDelay)
 	r.addPane(sess.ID, "/work/"+name)
 	return sess
 }
@@ -191,10 +204,18 @@ func (r *modRig) view(id string) *fleet.DeliveryLane { return r.d.mods.laneView(
 // waitLive waits for the session's lane to read live through the public view.
 func (r *modRig) waitLive(id string) {
 	r.t.Helper()
-	waitFor(r.t, "the session's lane to read live", func() bool {
-		v := r.view(id)
-		return v != nil && v.ClientConnected
-	})
+	deadline := time.Now().Add(waitForTimeout)
+	for time.Now().Before(deadline) {
+		if v := r.view(id); v != nil && v.ClientConnected {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	// What the lane was says why: a poll still running and finding nothing, a
+	// module that answered "not live", or no lane at all.
+	rec, ok := r.record(id)
+	r.t.Fatalf("timed out waiting for the session's lane to read live: lane=%v state=%q reason=%q polling=%v, %d attach request(s)",
+		ok, rec.State, rec.Reason, rec.attaching, r.fake.CountOp("attach"))
 }
 
 // waitAllLive waits for every listed session's lane to read live, under one

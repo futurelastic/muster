@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/delivery/modclient/modtest"
@@ -220,4 +221,80 @@ func firstLineContaining(s, sub string) string {
 		}
 	}
 	return ""
+}
+
+// muster #979: a lane that never leaves `prepared` — the lane a sandbox that
+// denies the module's socket leaves behind — delays the create prompt, it does
+// not lose it. Send answers "not ready, nothing written" while the attach poll
+// runs; once the poll gives up, the terminal carries the prompt, once.
+func TestInitialPrompt_LaneThatNeverComesUpStillDeliversOnce(t *testing.T) {
+	stuck := modtest.JSON(map[string]any{"live": false, "state": "prepared", "reason": "socket-missing", "sinceMs": 1})
+	r := newModRig(t, rigOptions{
+		behaviour: modtest.Behaviour{Ops: map[string]modtest.OpScript{
+			"attach": {Results: []json.RawMessage{stuck}},
+		}},
+		tune: func(c *ModulesConfig) { c.AttachWindow, c.ReadyWait = 6*time.Second, 100*time.Millisecond },
+	})
+	const prompt = "start on the issue"
+	sess, err := r.d.Create(context.Background(), testCaller, "key-stuck",
+		fleet.SessionSpec{Name: "lane1", Cwd: "/work/lane1", Prompt: prompt})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	r.addPane(sess.ID, "/work/lane1")
+
+	// While the lane is coming up the prompt is pending, and says what it waits on.
+	var held createRecord
+	waitFor(t, "the prompt to be held for the lane, or resolved", func() bool {
+		rec, ok := r.d.createRecordFor(sess.ID, "/work/lane1")
+		held = rec
+		return ok && (rec.PromptOutcome != "" || strings.Contains(rec.PromptEvidence, "delivery lane"))
+	})
+	if held.PromptOutcome != "" || held.PromptWaitingOn != string(fleet.WaitingStarting) {
+		t.Fatalf("record = %+v, want pending on starting", held)
+	}
+
+	var rec createRecord
+	waitFor(t, "the prompt to be resolved", func() bool {
+		rec, _ = r.d.createRecordFor(sess.ID, "/work/lane1")
+		return rec.PromptOutcome != ""
+	})
+	if rec.PromptOutcome != string(fleet.OutcomeQueued) {
+		t.Errorf("record = %+v, want queued", rec)
+	}
+	if got := r.mux.pastedPayloads(); len(got) != 1 || got[0] != prompt || r.sends() != 0 {
+		t.Errorf("pasted %q, module sends = %d; want the prompt typed once and nothing on the lane", got, r.sends())
+	}
+}
+
+// muster #979: the other end of the same wait — the lane comes up while the
+// prompt is held, and carries it. The caller's proof (#951) goes with the later
+// attempt, so a person's "/" command is still allowed.
+func TestInitialPrompt_HeldForTheLaneThenCarriedByIt(t *testing.T) {
+	r := newModRig(t, rigOptions{tune: func(c *ModulesConfig) { c.ReadyWait = 100 * time.Millisecond }})
+	sess := r.create("lane1", nil)
+	r.waitLive(sess.ID)
+	r.seedPromptRecord(sess.ID, "/work/lane1", slashPrompt)
+	comingUp(r, sess.ID)
+	ref := fleet.SessionRef{Machine: "testbox", ID: sess.ID}
+
+	resolved, wait := r.d.deliverInitialPrompt(context.Background(), personCaller(), ref, slashPrompt)
+	if resolved || wait.reason == "" || r.sends() != 0 || r.pastes() != 0 {
+		t.Fatalf("resolved = %v, wait = %+v, module sends = %d, pastes = %d; want held with nothing written",
+			resolved, wait, r.sends(), r.pastes())
+	}
+
+	laneUp(r, sess.ID)
+	if resolved, _ := r.d.deliverInitialPrompt(context.Background(), personCaller(), ref, slashPrompt); !resolved {
+		t.Fatal("still pending with a live lane")
+	}
+	if r.sends() != 1 || r.pastes() != 0 {
+		t.Fatalf("module sends = %d, pastes = %d; want the lane to carry it (1 and 0)", r.sends(), r.pastes())
+	}
+	if a := r.lastSendArgs(); a.Text != slashPrompt || !a.AllowLeadingSlash {
+		t.Errorf("lane was given %+v, want the prompt with the leading slash allowed", a)
+	}
+	if rec := r.promptRecord(sess.ID, "/work/lane1"); rec.PromptOutcome != string(fleet.OutcomeQueued) {
+		t.Errorf("record = %+v, want queued", rec)
+	}
 }

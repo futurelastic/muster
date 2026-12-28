@@ -868,3 +868,70 @@ func TestWire2Fixture_SubagentFailureReadsAsAnError(t *testing.T) {
 		t.Errorf("the record's allow-list named child %q, want ses_child from the call's metadata", part.child)
 	}
 }
+
+// A 2.x write keeps "did the file exist" only in its result sentence (muster
+// #530). The items are as opencode 2.6.6 recorded them, captured from a real
+// server driven by a stub model, with the directory made generic; the reworded
+// sentence is made up, standing for a release that changed it.
+func TestWire2Message_AWriteSaysWhetherTheFileExisted(t *testing.T) {
+	write := func(status, text string) map[string]any {
+		st := map[string]any{"status": status, "input": map[string]any{"content": "a", "path": "/work/x/a.txt"}}
+		if status == "error" {
+			st["error"] = map[string]any{"type": "tool.execution", "message": text}
+		} else {
+			st["content"] = []any{map[string]any{"type": "text", "text": text}}
+			st["metadata"] = map[string]any{"truncated": false}
+		}
+		return map[string]any{"type": "tool", "id": "call_1", "name": "write", "executed": false, "state": st,
+			"time": map[string]any{"created": 3, "ran": 3, "completed": 4}}
+	}
+	cases := []struct {
+		name, status, text, want string
+	}{
+		{"a new file", "completed", "Created file successfully: a.txt", "false"},
+		{"a replaced file", "completed", "Wrote file successfully: a.txt", "true"},
+		{"a reworded sentence", "completed", "Saved a.txt", "absent"},
+		{"a failed write", "error", "Unable to write /work/x", "absent"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raws := wire2RawList(t, "/session/ses_1/message", []any{
+				wire2Assistant("msg_a", []any{write(tc.status, tc.text)}),
+				wire2User("msg_u", "write it"),
+			})
+			rec := classifyRecordMessage(raws[1], recordScope{session: "ses_1"})
+			if len(rec.parts) != 1 || rec.parts[0].kind != partTool {
+				t.Fatalf("parts = %+v", rec.parts)
+			}
+			m := rec.parts[0].group()[0]
+			if got := fileExisted(m); got != tc.want {
+				t.Errorf("fileExisted = %s, want %s", got, tc.want)
+			}
+			if m.Tool.Result != tc.text {
+				t.Errorf("result = %q, want %q unchanged", m.Tool.Result, tc.text)
+			}
+		})
+	}
+}
+
+// The translation copies the runtime's metadata map before adding to it, and adds
+// nothing for any other tool that answers with the same words (muster #530).
+func TestWire2Message_OnlyAWriteGainsExistsAndTheRuntimesMapIsUntouched(t *testing.T) {
+	item := func(name string, meta map[string]any) map[string]any {
+		return map[string]any{"type": "tool", "id": "call_1", "name": name, "state": map[string]any{
+			"status": "completed", "metadata": meta,
+			"content": []any{map[string]any{"type": "text", "text": "Created file successfully: a.txt"}}}}
+	}
+	meta := map[string]any{"truncated": false}
+	state := wire2ToolToWire1(item("write", meta), nil, 0)["state"].(map[string]any)
+	if got := state["metadata"].(map[string]any); got["exists"] != false || got["truncated"] != false {
+		t.Errorf("a write's translated metadata = %v", got)
+	}
+	if _, added := meta["exists"]; added {
+		t.Errorf("the runtime's own map was written into: %v", meta)
+	}
+	state = wire2ToolToWire1(item("shell", meta), nil, 0)["state"].(map[string]any)
+	if got := state["metadata"].(map[string]any); got["exists"] != nil {
+		t.Errorf("another tool gained exists: %v", got)
+	}
+}

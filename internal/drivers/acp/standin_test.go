@@ -69,6 +69,13 @@ type script struct {
 	Into string
 	// Probe has each start try what a session must not reach.
 	Probe bool
+	// Levels are the effort levels of a model, listed only while it is chosen, as
+	// the measured release does.
+	Levels map[string][]string
+	// SwitchFails answers session/set_config_option of this option with an error,
+	// SwitchMute never answers it, and SwitchIgnores answers it and changes
+	// nothing. Each is read anew at each request.
+	SwitchFails, SwitchMute, SwitchIgnores string
 }
 
 // The words of a prompt that say what the stand-in does with its turn. "WAIT x"
@@ -76,6 +83,7 @@ type script struct {
 const (
 	sayWait   = "WAIT"   // answer once released
 	sayAsk    = "ASK"    // ask for permission first
+	sayAskTwo = "ASK2"   // ask for permission of two calls at once
 	sayHang   = "HANG"   // never answer, until cancelled
 	sayDeaf   = "DEAF"   // never answer, cancelled or not
 	sayRecall = "RECALL" // answer with every prompt of the conversation
@@ -83,6 +91,12 @@ const (
 	sayDie    = "DIE"    // end during the turn
 	sayTool   = "TOOL"   // call the messaging tool
 	sayBig    = "BIG"    // report a context of bigContext tokens
+
+	// What a turn holds, for the record.
+	saySpeak = "SPEAK" // a thought, messages in pieces, a call, a plan
+	sayWhole = "WHOLE" // whole messages, as an agent with no deltas sends them
+	sayOpen  = "OPEN"  // a call that the turn ends before
+	sayLimit = "LIMIT" // end at the model's limit of output
 )
 
 const bigContext = 4321
@@ -175,7 +189,7 @@ func standIn() {
 	_ = json.Unmarshal(cfg, &start.Config)
 	appendLine(filepath.Join(into, "starts"), start)
 
-	a := &agentStandIn{dir: into, sc: sc, config: start.Config, out: json.NewEncoder(os.Stdout)}
+	a := &agentStandIn{dir: into, own: dir, sc: sc, config: start.Config, out: json.NewEncoder(os.Stdout)}
 	in := bufio.NewScanner(os.Stdin)
 	in.Buffer(nil, 1<<20)
 	for in.Scan() {
@@ -221,7 +235,10 @@ type standInMessage struct {
 }
 
 type agentStandIn struct {
-	dir    string
+	dir string
+	// own is the stand-in's own folder, where its script is. dir is another one
+	// for a sandboxed start.
+	own    string
 	sc     script
 	config map[string]any
 
@@ -230,14 +247,41 @@ type agentStandIn struct {
 	// turn is the prompt in flight, tools the tool servers of the session.
 	turn  *standInTurn
 	tools []string
+	// model and effort are what the session has now. Neither outlives the process:
+	// a resume answers with the default again (measured).
+	model, effort string
 }
 
 type standInTurn struct {
 	cancelled chan struct{} // closed by session/cancel
-	answered  chan string   // hears the answer to a request for permission
+	answered  chan string   // hears the answers to requests for permission
 }
 
 var standInModels = []string{"a/one", "a/two"}
+
+// options is what the session offers: the model, and the effort levels where the
+// chosen model has any.
+func (a *agentStandIn) options() []any {
+	out := modelOption(a.model)
+	levels := a.sc.Levels[a.model]
+	if len(levels) == 0 {
+		return out
+	}
+	choices := []any{}
+	for _, l := range levels {
+		choices = append(choices, map[string]any{"value": l, "name": l})
+	}
+	return append(out, map[string]any{"id": "effort", "name": "Effort", "category": "thought_level", "type": "select",
+		"currentValue": a.effort, "options": choices})
+}
+
+// choose sets the model, which starts at its first effort level.
+func (a *agentStandIn) choose(model string) {
+	a.model, a.effort = model, ""
+	if levels := a.sc.Levels[model]; len(levels) > 0 {
+		a.effort = levels[0]
+	}
+}
 
 func modelOption(current string) []any {
 	choices := []any{}
@@ -308,6 +352,9 @@ func (a *agentStandIn) take(m standInMessage) {
 	case "": // an answer to a request of the stand-in's
 		outcome, _ := m.Result["outcome"].(map[string]any)
 		word, _ := outcome["outcome"].(string)
+		if chosen, _ := outcome["optionId"].(string); chosen != "" {
+			word += " " + chosen
+		}
 		a.mu.Lock()
 		turn := a.turn
 		a.mu.Unlock()
@@ -335,7 +382,8 @@ func (a *agentStandIn) take(m standInMessage) {
 		// A request of its own, which the driver offers nothing for.
 		a.send(map[string]any{"id": 7, "method": "fs/read_text_file",
 			"params": map[string]any{"sessionId": sessionID, "path": "x"}})
-		offers := modelOption(standInModels[0])
+		a.choose(standInModels[0])
+		offers := a.options()
 		if sc.Offers != nil {
 			offers = sc.Offers
 		}
@@ -356,14 +404,29 @@ func (a *agentStandIn) take(m standInMessage) {
 			// Of the conversation replayed, so it says nothing of the context now.
 			a.update(sessionID, map[string]any{"sessionUpdate": "usage_update", "used": 999999, "size": 100000})
 		}
-		a.reply(m.ID, map[string]any{"configOptions": modelOption(standInModels[0])})
+		a.choose(standInModels[0])
+		a.reply(m.ID, map[string]any{"configOptions": a.options()})
 	case "session/set_config_option":
 		value, _ := m.Params["value"].(string)
-		if !slices.Contains(standInModels, value) {
-			a.refuse(m.ID, -32602, "Invalid params: model not found: "+value)
-			return
+		option, _ := m.Params["configId"].(string)
+		var now script
+		raw, _ := os.ReadFile(filepath.Join(a.own, "script.json"))
+		_ = json.Unmarshal(raw, &now)
+		switch {
+		case now.SwitchMute == option:
+		case now.SwitchIgnores == option:
+			a.reply(m.ID, map[string]any{"configOptions": a.options()})
+		case now.SwitchFails == option:
+			a.refuse(m.ID, -32603, "Internal error: not now /some/private/path")
+		case option == "model" && slices.Contains(standInModels, value):
+			a.choose(value)
+			a.reply(m.ID, map[string]any{"configOptions": a.options()})
+		case option == "effort" && slices.Contains(sc.Levels[a.model], value):
+			a.effort = value
+			a.reply(m.ID, map[string]any{"configOptions": a.options()})
+		default:
+			a.refuse(m.ID, -32602, "Invalid params: "+option+" not found: "+value)
 		}
-		a.reply(m.ID, map[string]any{"configOptions": modelOption(value)})
 	case "session/prompt":
 		var text string
 		if blocks, ok := m.Params["prompt"].([]any); ok && len(blocks) == 1 {
@@ -396,6 +459,32 @@ func (a *agentStandIn) take(m standInMessage) {
 	}
 }
 
+// piece is one piece of a message with an id.
+func (a *agentStandIn) piece(sessionID, kind, id, text string) {
+	a.update(sessionID, map[string]any{"sessionUpdate": kind, "messageId": id, "content": map[string]any{"type": "text", "text": text}})
+}
+
+// speak has the shape of a turn of the measured release: pieces with ids, a call
+// that says it waits before it says what it was given, and a plan.
+func (a *agentStandIn) speak(sessionID string) {
+	a.piece(sessionID, "agent_thought_chunk", "th1", "thinking ")
+	a.piece(sessionID, "agent_thought_chunk", "th1", "hard.")
+	a.piece(sessionID, "agent_message_chunk", "m1", "Hello ")
+	// A field the protocol does not have here must not cost the piece.
+	a.send(map[string]any{"method": "session/update", "params": map[string]any{"sessionId": sessionID, "prompt": "?",
+		"update": map[string]any{"sessionUpdate": "agent_message_chunk", "messageId": "m1", "content": map[string]any{"type": "text", "text": "there."}}}})
+	// A piece of the user's is the agent's echo, and not the record's.
+	a.piece(sessionID, "user_message_chunk", "u1", "echo")
+	a.update(sessionID, map[string]any{"sessionUpdate": "tool_call", "toolCallId": "t3", "title": "bash", "kind": "execute",
+		"status": "pending", "rawInput": map[string]any{"cwd": "/x"}})
+	a.update(sessionID, map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "t3", "title": "echo out",
+		"status": "in_progress", "rawInput": map[string]any{"command": "echo out"}})
+	a.update(sessionID, map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "t3", "title": "echo out", "status": "completed",
+		"content": []any{map[string]any{"type": "content", "content": map[string]any{"type": "text", "text": "out"}}}})
+	a.update(sessionID, map[string]any{"sessionUpdate": "plan", "entries": []any{
+		map[string]any{"content": "look", "status": "completed"}, map[string]any{"content": "tell", "status": "pending"}}})
+}
+
 // run is one turn.
 func (a *agentStandIn) run(turn *standInTurn, id json.RawMessage, sessionID, text string) {
 	// The turn is over before its answer is written, so that the prompt which
@@ -414,6 +503,21 @@ func (a *agentStandIn) run(turn *standInTurn, id json.RawMessage, sessionID, tex
 	says := func(word string) bool { return slices.Contains(words, word) }
 	answer := "done"
 	switch {
+	case says(saySpeak):
+		a.speak(sessionID)
+	case says(sayWhole):
+		a.piece(sessionID, "agent_message_chunk", "w1", "the first whole one")
+		a.piece(sessionID, "agent_message_chunk", "w2", "the second whole one")
+		a.update(sessionID, map[string]any{"sessionUpdate": "tool_call", "toolCallId": "t4", "title": "read", "status": "completed",
+			"rawInput": map[string]any{"filePath": "a"},
+			"content":  []any{map[string]any{"type": "content", "content": map[string]any{"type": "text", "text": "alpha"}}}})
+	case says(sayOpen):
+		a.update(sessionID, map[string]any{"sessionUpdate": "tool_call", "toolCallId": "t5", "title": "bash", "status": "in_progress",
+			"rawInput": map[string]any{"command": "sleep"}})
+	case says(sayLimit):
+		a.chunk(sessionID, "agent_message_chunk", "cut off")
+		end("max_tokens")
+		return
 	case says(sayDie):
 		leave()
 	case says(sayFail):
@@ -428,14 +532,42 @@ func (a *agentStandIn) run(turn *standInTurn, id json.RawMessage, sessionID, tex
 		return
 	case says(sayDeaf):
 		return
-	case says(sayAsk):
-		a.send(map[string]any{"id": 0, "method": requestPermission, "params": map[string]any{"sessionId": sessionID,
-			"toolCall": map[string]any{"toolCallId": "t1", "title": "bash"},
-			"options":  []any{map[string]any{"optionId": "once", "kind": "allow_once"}}}})
-		// A cancel alone leaves the agent waiting for this answer.
-		if <-turn.answered == "cancelled" {
+	case says(sayAsk), says(sayAskTwo):
+		calls := []string{"t1"}
+		if says(sayAskTwo) {
+			calls = []string{"t1", "t3"}
+		}
+		for n, call := range calls {
+			// The call is told of first, and the request names it only.
+			a.update(sessionID, map[string]any{"sessionUpdate": "tool_call", "toolCallId": call, "title": "bash",
+				"kind": "execute", "status": "pending", "rawInput": map[string]any{"command": "make " + call}})
+			a.send(map[string]any{"id": n, "method": requestPermission, "params": map[string]any{"sessionId": sessionID,
+				"toolCall": map[string]any{"toolCallId": call},
+				"options": []any{map[string]any{"optionId": "once", "name": "Allow once", "kind": "allow_once"},
+					map[string]any{"optionId": "reject", "name": "Reject", "kind": "reject_once"}}}})
+		}
+		// A cancel alone leaves the agent waiting for these answers.
+		cancelled := false
+		var outcomes []string
+		for range calls {
+			got := <-turn.answered
+			appendLine(filepath.Join(a.dir, "answers"), got)
+			cancelled = cancelled || got == "cancelled"
+			outcomes = append(outcomes, got)
+		}
+		if cancelled {
 			end("cancelled")
 			return
+		}
+		// What became of each call, in the order the answers came: the calls are
+		// asked about one at a time, the first of them first.
+		for n, got := range outcomes {
+			status := "completed"
+			if got != "selected once" {
+				status = "failed"
+			}
+			a.update(sessionID, map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": calls[n], "status": status,
+				"content": []any{map[string]any{"type": "content", "content": map[string]any{"type": "text", "text": status + " " + calls[n]}}}})
 		}
 	case says(sayWait):
 		release := filepath.Join(a.dir, "release-"+words[slices.Index(words, sayWait)+1])
@@ -561,6 +693,18 @@ func (r *rig) script(sc script) {
 	must(r.t, os.WriteFile(filepath.Join(r.agent, "script.json"), raw, 0o600))
 }
 
+// The stand-in is another process, so a file it appends to can be read between
+// its creation and its first line, or part-way through a line.
+func TestLines_ReadWhileBeingWritten(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "messages")
+	for written, want := range map[string]int{"": 0, `"one`: 0, "\"one\"\n": 1, "\"one\"\n\"tw": 1} {
+		must(t, os.WriteFile(path, []byte(written), 0o600))
+		if got := lines[string](t, path); len(got) != want {
+			t.Errorf("%q reads as %d lines, want %d", written, len(got), want)
+		}
+	}
+}
+
 func lines[T any](t *testing.T, path string) []T {
 	t.Helper()
 	raw, err := os.ReadFile(path)
@@ -569,7 +713,9 @@ func lines[T any](t *testing.T, path string) []T {
 	}
 	must(t, err)
 	var out []T
-	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+	// What follows the last newline is a line still being written.
+	whole := strings.Split(string(raw), "\n")
+	for _, line := range whole[:len(whole)-1] {
 		var v T
 		must(t, json.Unmarshal([]byte(line), &v))
 		out = append(out, v)
@@ -602,6 +748,11 @@ func (r *rig) prompts() (out []string) {
 func (r *rig) release(name string) {
 	r.t.Helper()
 	must(r.t, os.WriteFile(filepath.Join(r.into, "release-"+name), nil, 0o600))
+}
+
+// answers are the answers to the agent's requests for permission, in order.
+func (r *rig) answers() []string {
+	return lines[string](r.t, filepath.Join(r.into, "answers"))
 }
 
 // onePromptAtATime fails the test if the agent was given a second prompt while

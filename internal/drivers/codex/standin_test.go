@@ -4,6 +4,7 @@ package codex
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -201,7 +202,9 @@ func standIn() {
 		return fmt.Sprintf(`{"type":"chatgpt","email":%q,"planType":"pro","workspaceName":null}`, address)
 	}
 	// The sign-in file also says whose it is, for the servers started on it later.
+	claimed := "" // the provider's id of the account, where the file names one
 	if raw, err := os.ReadFile(auth); err == nil {
+		claimed = claimedProvider(raw)
 		_, address, _ := strings.Cut(string(raw), "\n")
 		if of := signedInAs(raw); of != "" {
 			address = of
@@ -212,7 +215,11 @@ func standIn() {
 			account = chatgpt(sc.SignedInAs)
 		}
 	}
-	threads := &standInThreads{sc: sc, out: out}
+	threads := &standInThreads{sc: sc, out: out, signOut: func() {
+		mu.Lock()
+		defer mu.Unlock()
+		account = "null"
+	}}
 	completed := func(login string, ok bool, why string) {
 		errText := "null"
 		if why != "" {
@@ -275,7 +282,7 @@ func standIn() {
 			continue
 		}
 		switch m.Method {
-		case "thread/start", "thread/resume", "turn/start", "turn/steer", "turn/interrupt", "thread/read", "thread/turns/list",
+		case "thread/start", "thread/resume", "thread/compact/start", "turn/start", "turn/steer", "turn/interrupt", "thread/read", "thread/turns/list", "thread/list",
 			"thread/backgroundTerminals/list", "thread/backgroundTerminals/terminate", "thread/backgroundTerminals/clean":
 			threads.take(m.Method, m.ID, m.Params)
 		case "":
@@ -287,7 +294,11 @@ func standIn() {
 			}
 			var p struct{ Cursor string }
 			_ = json.Unmarshal(m.Params, &p)
-			out(`{"id":%s,"result":%s}`, m.ID, modelPages[p.Cursor])
+			page := modelPages[p.Cursor]
+			if setting("openai_base_url") != "" { // the check changes between two that share an effort
+				page = strings.Replace(page, `{"reasoningEffort":"max"}`, `{"reasoningEffort":"high"},{"reasoningEffort":"max"}`, 1)
+			}
+			out(`{"id":%s,"result":%s}`, m.ID, page)
 		case "initialize":
 			out(`{"id":%s,"result":{"userAgent":"muster/%s (Ubuntu 26.4.0; x86_64) unknown (muster; dev)","codexHome":%q,"platformFamily":"unix","platformOs":"linux"}}`, m.ID, sc.Version, home)
 			out(`{"method":"remoteControl/status/changed","params":{"status":"disabled"},"emittedAtMs":1}`)
@@ -317,9 +328,13 @@ func standIn() {
 				out(`{"error":{"code":-32603,"message":"could not read https://auth.example.test/me"},"id":%s}`, m.ID)
 				continue
 			}
-			out(`{"id":%s,"result":{"account":%s,"userId":%s,"requiresOpenaiAuth":true,"workspaceRouting":%s}}`, m.ID, a, userID(a), routing(sc, a))
+			out(`{"id":%s,"result":{"account":%s,"userId":%s,"requiresOpenaiAuth":true,"workspaceRouting":%s}}`, m.ID, a, userID(a), routing(sc, a, claimed))
 		case "account/rateLimits/read":
 			appendTo(limitReads, string(m.Params))
+			if setting("openai_base_url") != "" { // the check's provider has no such route
+				out(`{"error":{"code":-32603,"message":"failed to fetch codex rate limits: 404 Not Found"},"id":%s}`, m.ID)
+				continue
+			}
 			mu.Lock()
 			a := account
 			mu.Unlock()
@@ -366,11 +381,11 @@ func userID(account string) string {
 }
 
 // routing is what it says of the provider's own account.
-func routing(sc script, account string) string {
+func routing(sc script, account, claimed string) string {
 	if account == "null" || sc.NoProviderID {
 		return "null"
 	}
-	return fmt.Sprintf(`{"chatgptAccountId":%q,"backendOrigin":"https://api.example.test","accountRoutingOverride":"NO_CONSTRAINT"}`, providerOf(account))
+	return fmt.Sprintf(`{"chatgptAccountId":%q,"backendOrigin":"https://api.example.test","accountRoutingOverride":"NO_CONSTRAINT"}`, cmp.Or(claimed, providerOf(account)))
 }
 
 // providerOf is one id for each address.

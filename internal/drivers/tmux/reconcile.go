@@ -287,6 +287,29 @@ func (d *Driver) Reconcile(ctx context.Context) (Reconciliation, error) {
 		out.Unread = live.Sources()[0].Error
 	}
 
+	// muster #873: a build that does not know a session's fixed id records it
+	// under its name. Run forward again, the same run is listed under the id,
+	// and that record is its own: adopted, not one vanished and one orphaned.
+	liveIDs := make(map[string]bool, len(live.Items()))
+	for _, s := range live.Items() {
+		liveIDs[s.ID] = true
+	}
+	for _, r := range rows {
+		if r.name == "" {
+			continue
+		}
+		if _, ok := prior[r.session]; ok {
+			continue
+		}
+		for key, rec := range prior {
+			if !liveIDs[key] && rec.Pane == r.paneID && rec.Created.Equal(r.created) {
+				delete(prior, key)
+				prior[r.session] = rec
+				break
+			}
+		}
+	}
+
 	for _, s := range live.Items() {
 		rec, had := prior[s.ID]
 		start, cwd := created[s.ID], cwds[s.ID]
@@ -618,7 +641,7 @@ func identityDrift(rows []paneRow, prior map[string]sessionRecord) []nameDrift {
 	var out []nameDrift
 	for _, r := range rows {
 		rec, ok := idx[paneCreatedOf(r.paneID, r.created)]
-		if !ok || rec.Name == "" || rec.Name == r.session {
+		if !ok || rec.Name == "" || rec.Name == r.muxName() {
 			continue
 		}
 		out = append(out, nameDrift{live: r, want: rec.Name, rec: rec})
@@ -666,14 +689,14 @@ func uncorroboratedSentence(asserted string) string {
 // must never be shadowed by the name-keyed fallback below it.
 func identityAssertionFor(r paneRow, prior map[string]sessionRecord, byRun map[paneCreated]sessionRecord) *fleet.IdentityAssertion {
 	if rec, ok := byRun[paneCreatedOf(r.paneID, r.created)]; ok && rec.Name != "" {
-		if rec.Name == r.session {
+		if rec.Name == r.muxName() {
 			return fleet.IdentityHeld(rec.Name, rec.NameAssertedAt, heldSentence(rec.Name))
 		}
-		evidence := driftSentence(rec.Name, r.session)
+		evidence := driftSentence(rec.Name, r.muxName())
 		if rec.Reasserts > 0 {
 			evidence += fmt.Sprintf("; this machine has already put that name back %d time(s)", rec.Reasserts)
 		}
-		return fleet.IdentityDrifted(rec.Name, r.session, rec.NameAssertedAt, evidence)
+		return fleet.IdentityDrifted(rec.Name, r.muxName(), rec.NameAssertedAt, evidence)
 	}
 	// No run match — either nothing was ever asserted for this session, or a
 	// Create just wrote a stub (Name set, Pane not yet corroborated by a
@@ -758,7 +781,17 @@ func (d *Driver) markerStateFor(name, marker string) markerState {
 	if d.store == nil || marker == "" {
 		return markerUnknown
 	}
-	rec, ok := d.loadRecords()[name]
+	recs := d.loadRecords()
+	rec, ok := recs[name]
+	if !ok {
+		// muster #873: a session with a fixed id is recorded under it.
+		for id, r := range recs {
+			if _, fixed := d.HandleName(id); fixed && r.Name == name {
+				rec, ok = r, true
+				break
+			}
+		}
+	}
 	if !ok || rec.Marker != marker {
 		return markerUnknown
 	}
@@ -847,7 +880,7 @@ func (d *Driver) noteAssertedName(key, cwd, name, marker string, applied bool, r
 	// A create starts its session on the service's own server, so it is not one
 	// of the default server's before any listing has said so (muster #857). One
 	// of that name seen there is left to the listing.
-	rec.OwnServer = d.server != "" && !d.def.hasName(key)
+	rec.OwnServer = d.server != "" && !d.def.hasName(name)
 	recs[key] = rec
 	d.saveRecords(recs)
 }
@@ -863,6 +896,12 @@ func (d *Driver) noteAssertedName(key, cwd, name, marker string, applied bool, r
 // name's marker is not a fact about this one. SessionMarker is carried: it
 // describes the run, not the string (muster #165).
 func (d *Driver) noteRenamed(from, to, cwd, pane string, created time.Time) {
+	d.noteRenamedAs(from, to, to, cwd, pane, created)
+}
+
+// noteRenamedAs is noteRenamed where the record's key and the multiplexer's new
+// name differ: a fixed id stays the key (muster #873).
+func (d *Driver) noteRenamedAs(from, to, name, cwd, pane string, created time.Time) {
 	if d.store == nil {
 		return
 	}
@@ -875,7 +914,7 @@ func (d *Driver) noteRenamed(from, to, cwd, pane string, created time.Time) {
 	rec.Cwd = cwd
 	rec.Pane = pane
 	rec.Created = created
-	rec.Name = to
+	rec.Name = name
 	rec.Marker = ""
 	rec.MarkerApplied = false
 	rec.Reasserts = 0
@@ -907,7 +946,8 @@ func (d *Driver) recordReassertAttempt(fromKey string, fallback sessionRecord, s
 	}
 	cur.Reasserts++
 	cur.LastSeen = d.now()
-	if succeeded {
+	// muster #873: a fixed id's record stays under it, whatever the name.
+	if _, fixed := d.HandleName(fromKey); succeeded && !fixed {
 		delete(recs, fromKey)
 		recs[cur.Name] = cur
 	} else {

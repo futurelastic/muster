@@ -57,6 +57,10 @@ import (
 // message that errored, an assistant message from no model, a file part that is not
 // an inline image of a type this API names (a link, a path, an SVG), a tool's
 // metadata and title, and any part this code cannot classify with certainty.
+//
+// One fact out of a tool's metadata is carried (muster #530, amending ADR 443):
+// on a completed `write` call, whether the file was there before it
+// (`metadata.exists`, emitted as tool.fileExisted). No other key is.
 
 // recordPartKind says what a part is to the walk in record.go.
 type recordPartKind int
@@ -87,6 +91,12 @@ type recordPart struct {
 	resultCut  bool
 	hasResult  bool
 	attachment []fleet.RecordMessage
+
+	// fileExisted is a completed `write` call's own report that the file was
+	// there before it (muster #530), nil when the runtime made none. Like result
+	// it goes out only with the finished call (group), never with a running or an
+	// interrupted one.
+	fileExisted *bool
 
 	// background is the translator's mark (muster #699) on a sub-task call it
 	// holds running because the child has not reported back yet. Such a call is
@@ -135,6 +145,7 @@ func (p *recordPart) group() []fleet.RecordMessage {
 		t.Result = p.result
 		m.Truncated = m.Truncated || p.resultCut
 	}
+	t.FileExisted = p.fileExisted
 	m.Tool = &t
 	return append([]fleet.RecordMessage{m}, p.attachment...)
 }
@@ -190,6 +201,22 @@ func (s *wireSummary) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
+// wireFlag is a flag a tool may or may not report, decoded leniently: the literal
+// `true` or `false` sets it and anything else leaves it unset. Like wireSummary it
+// never fails a decode — every tool's metadata has its own shape, and a key of
+// this name holding something else must not take the whole part, and with it the
+// call's entry, out of the record.
+type wireFlag struct{ value *bool }
+
+func (f *wireFlag) UnmarshalJSON(b []byte) error {
+	switch string(bytes.TrimSpace(b)) {
+	case "true", "false":
+		v := string(bytes.TrimSpace(b)) == "true"
+		f.value = &v
+	}
+	return nil
+}
+
 // wireRecordInfo is the part of a message's "info" the allow-list reads.
 type wireRecordInfo struct {
 	ID      string          `json:"id"`
@@ -237,11 +264,14 @@ type wireRecordState struct {
 	Error       string            `json:"error"`
 	Time        wireRecordTime    `json:"time"`
 	Attachments []json.RawMessage `json:"attachments"`
-	// Metadata is read for one thing and only on a `task` call: the id of the
-	// session it started. Nothing else of it is decoded, and none of it is emitted.
+	// Metadata is read for two things. On a `task` call, the id of the session it
+	// started, which is never emitted. On a completed `write` call, whether the
+	// file existed before it (muster #530), which is emitted as tool.fileExisted.
+	// Nothing else of it is decoded.
 	Metadata struct {
-		SessionID  string `json:"sessionId"`
-		SessionID2 string `json:"sessionID"`
+		SessionID  string   `json:"sessionId"`
+		SessionID2 string   `json:"sessionID"`
+		Exists     wireFlag `json:"exists"`
 	} `json:"metadata"`
 }
 
@@ -525,6 +555,9 @@ func classifyToolPart(wp wireRecordPart, info wireRecordInfo, sc recordScope, id
 	case "completed":
 		p.result, p.resultCut = cutTurnText(wp.State.Output)
 		p.hasResult = true
+		if wp.Tool == "write" {
+			p.fileExisted = wp.State.Metadata.Exists.value
+		}
 		end := wp.State.Time.End
 		if end <= 0 {
 			end = start

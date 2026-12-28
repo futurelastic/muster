@@ -136,7 +136,7 @@ func TestRespond_AnAnswerThatIsNoneIsRefused(t *testing.T) {
 	first := a.asks("touch made").Nonce
 	refused := func(nonce string) {
 		t.Helper()
-		before := a.journal()
+		before := a.replies()
 		for name, r := range map[string]fleet.Response{
 			"another nonce":         {Choice: 2, Nonce: "stale"},
 			"a cancel with one":     {Cancel: true, Nonce: "stale"},
@@ -153,13 +153,17 @@ func TestRespond_AnAnswerThatIsNoneIsRefused(t *testing.T) {
 				t.Errorf("%s was answered %+v", name, got)
 			}
 		}
-		if a.journal() != before || a.has("made") {
-			t.Error("a refused answer reached the server")
+		if got := a.replies(); !slices.Equal(got, before) || a.has("made") {
+			t.Errorf("a refused answer reached the server: it had %q and has %q", before, got)
 		}
 	}
 	refused(first)
+	had := len(a.replies())
 	a.answers(fleet.Response{Choice: 1, Nonce: first}, fleet.OutcomeSubmitted)
 	a.reads(fleet.StatusIdle)
+	if got := a.replies(); len(got) != had+1 {
+		t.Errorf("one answer was sent and the journal has %q after %d", got, had)
+	}
 	a.answers(fleet.Response{Choice: 2, Nonce: first}, fleet.OutcomeRefused)
 
 	// The very same command, asked again, is another question.
@@ -289,9 +293,9 @@ func TestRespond_APartialTextIsOnlyRefused(t *testing.T) {
 	if !slices.Equal(p.Options, []string{"Refuse"}) || !strings.HasSuffix(p.Question, "It can only be refused here: the command is not shown in full.") {
 		t.Fatalf("it offers %v and ends %q", p.Options, p.Question[len(p.Question)-80:])
 	}
-	before := a.journal()
+	before := a.replies()
 	a.answers(fleet.Response{Choice: 2, Nonce: p.Nonce}, fleet.OutcomeRefused)
-	if a.journal() != before || a.lines(answersFile) != nil {
+	if !slices.Equal(a.replies(), before) || a.lines(answersFile) != nil {
 		t.Error("the choice that allows a whole text was sent for a partial one")
 	}
 	got := a.answers(fleet.Response{Choice: 1, Nonce: p.Nonce}, fleet.OutcomeSubmitted)
@@ -404,53 +408,96 @@ func TestRestart_ARequestLostInAGap(t *testing.T) {
 }
 
 // A sub-agent's request can wait while no turn of the session runs. When it is lost, the
-// state says so until a turn starts or an interrupt is answered, also over a restart.
+// state says so until a turn starts or an interrupt is answered, also over a restart. A
+// sub-agent that still waits for it works, so the state says that too.
 func TestRestart_ASubAgentsRequestLostInAGap(t *testing.T) {
 	turn := func(a *aTurn) { a.sent("hold on", fleet.OutcomeSubmitted); a.finish() }
 	interrupt := func(a *aTurn) { a.interrupt() }
 	for name, tc := range map[string]struct {
-		status fleet.Status
-		end    func(a *aTurn)
+		refused, waits bool
+		status, after  fleet.Status
+		end            func(a *aTurn)
 	}{
-		"a turn":                           {fleet.StatusIdle, turn},
-		"an interrupt":                     {fleet.StatusIdle, interrupt},
-		"refused by a limit, a turn":       {fleet.StatusQuotaBlocked, turn}, // which nothing answers, so the refusal stays
-		"refused by a limit, an interrupt": {fleet.StatusQuotaBlocked, interrupt},
+		"a sub-agent waits, a turn":        {false, true, fleet.StatusWorking, fleet.StatusWorking, turn},
+		"a sub-agent waits, an interrupt":  {false, true, fleet.StatusWorking, fleet.StatusIdle, interrupt},
+		"it has ended, a turn":             {false, false, fleet.StatusIdle, fleet.StatusIdle, turn},
+		"refused by a limit, a turn":       {true, false, fleet.StatusQuotaBlocked, fleet.StatusQuotaBlocked, turn}, // which nothing answers, so the refusal stays
+		"refused by a limit, an interrupt": {true, false, fleet.StatusQuotaBlocked, fleet.StatusQuotaBlocked, interrupt},
 	} {
 		t.Run(name, func(t *testing.T) {
 			a := turnRig(t)
-			if tc.status == fleet.StatusQuotaBlocked {
+			if tc.refused {
 				a.sent("plan use 1; limit codex 5h=100; refused", fleet.OutcomeSubmitted)
 				a.reads(tc.status)
+				// The view is saved after the state says so, and not once the next turn
+				// has begun. The journal is dropped below, so only a save holds the refusal.
+				refused := a.d.find(a.s.ID)
+				eventually(t, "the refusal is written down", func() bool { v := refused.record().View; return v != nil && v.Refused != nil })
 			}
-			a.sent("both touch", fleet.OutcomeSubmitted)
-			a.asks("touch sub")
-			eventually(t, "both ask", func() bool { return strings.Count(a.journal(), "requestApproval") == 2 })
-			a.interrupt()
+			a.sent("spawnask touch sub", fleet.OutcomeSubmitted)
 			a.asks("touch sub")
 			a.down()
-			a.trim()
-			says := func(want bool) {
+			gone := a.trim()
+			if !tc.waits { // the sub-agent gives up while nobody reads
+				a.file(subFinishFile, true)
+				eventually(t, "it has given up", func() bool { return !thereIs(filepath.Join(a.cwd, subFinishFile)) })
+			}
+			says := func(status fleet.Status, want bool) {
 				t.Helper()
-				a.reads(tc.status)
-				if st := a.now(); strings.Contains(st.Evidence, "sub-agent's request that waits for an answer may have been lost") != want {
-					t.Errorf("the state says %q", st.Evidence)
-				}
+				var last fleet.SessionState
+				defer func() {
+					if t.Failed() {
+						t.Logf("the state was %s: %s", last.Status, last.Evidence)
+					}
+				}()
+				eventually(t, "the session is "+string(status)+", with the sentence or without", func() bool {
+					st := a.now()
+					last = st
+					return st.Status == status && strings.Contains(st.Evidence, "sub-agent's request that waits for an answer may have been lost") == want
+				})
 			}
 			a.up()
-			says(true)
+			says(tc.status, true)
 			a.down()
 			a.up()
-			says(true)
+			says(tc.status, true)
 			tc.end(a)
-			says(false)
+			says(tc.after, false)
+			if tc.after == fleet.StatusWorking {
+				return // a view is saved only when nothing works
+			}
 			saved := a.d.find(a.s.ID)
-			eventually(t, "it is written down", func() bool { r := saved.record(); return r.View != nil && !r.View.Torn })
+			// The view saved before the gap says none of it either, so wait for one past it.
+			eventually(t, "it is written down", func() bool { r := saved.record(); return r.Cursor >= gone && r.View != nil && !r.View.Torn })
 			a.down()
 			a.up()
-			says(false)
+			// A restart reads the journal from the last save, so a gap is not said again.
+			says(tc.after, false)
 		})
 	}
+}
+
+// A sub-agent's turn can end and an interrupt be answered before a save is due after a
+// gap. The view then says of the gap what the one saved before it said, no turn of the
+// session has ended since, and it is still to be written down.
+func TestRestart_AGapIsSavedAfterAnInterruptHasEndedWhatItSaid(t *testing.T) {
+	a := turnRig(t)
+	a.sent("good morning", fleet.OutcomeSubmitted)
+	a.reads(fleet.StatusIdle)
+	s := a.d.find(a.s.ID)
+	eventually(t, "the turn is written down", func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.rec.View != nil && s.rec.View.Last != nil && s.view.Last != nil && s.rec.View.Last.ID == s.view.Last.ID
+	})
+	// As the watcher finds it when all of that happened between two of its looks.
+	s.mu.Lock()
+	through := s.view.Seq + 1
+	s.view.apply(keeper.Frame{K: frameDrop, Through: through}, nil)
+	s.view.Torn, s.view.Blind, s.view.unlisted = false, false, false
+	s.mu.Unlock()
+	s.wake()
+	eventually(t, "it is written down", func() bool { return s.record().Cursor >= through })
 }
 
 // What nobody can be shown is answered at once, or it would hold its turn.
@@ -535,24 +582,29 @@ func TestInterrupt_WithARequestPending(t *testing.T) {
 	}
 }
 
-// An interrupt is of the session's own turn. A sub-agent's request stays, is said, and can
-// still be answered.
+// An interrupt ends a sub-agent's request with its turn: it is gone, and its nonce is
+// refused.
 func TestInterrupt_WithASubAgentsRequestPending(t *testing.T) {
-	a := turnRig(t)
-	a.sent("both touch", fleet.OutcomeSubmitted)
-	a.asks("touch sub")
-	eventually(t, "both ask", func() bool { return strings.Count(a.journal(), "requestApproval") == 2 })
-	if ack := a.interrupt(); !strings.Contains(ack.Note, "sub-agent") {
-		t.Errorf("the interrupt says %q", ack.Note)
-	}
-	if ack := a.interrupt(); !strings.Contains(ack.Note, "sub-agent") {
-		t.Errorf("the second interrupt says %q", ack.Note)
-	}
-	a.answers(fleet.Response{Choice: 1, Nonce: a.asks("touch sub").Nonce}, fleet.OutcomeSubmitted)
-	a.reads(fleet.StatusIdle)
-	a.sent("good morning", fleet.OutcomeSubmitted)
-	if a.has("sub") || a.has("own") {
-		t.Error("a command ran that nobody allowed")
+	for name, message := range map[string]string{"beside the session's own": "both touch", "when only the sub-agent works": "spawnask touch sub"} {
+		t.Run(name, func(t *testing.T) {
+			a := turnRig(t)
+			a.sent(message, fleet.OutcomeSubmitted)
+			p := a.asks("touch sub")
+			if name == "beside the session's own" {
+				eventually(t, "both ask", func() bool { return strings.Count(a.journal(), "requestApproval") == 2 })
+				p = a.asks("touch sub")
+			}
+			if ack := a.interrupt(); ack.Note != "" {
+				t.Errorf("the interrupt says %q", ack.Note)
+			}
+			a.reads(fleet.StatusIdle)
+			a.answers(fleet.Response{Choice: 2, Nonce: p.Nonce}, fleet.OutcomeRefused)
+			a.sent("good morning", fleet.OutcomeSubmitted)
+			a.reads(fleet.StatusIdle)
+			if a.has("sub") || a.has("own") || a.lines(answersFile) != nil {
+				t.Error("what was stopped was answered or done")
+			}
+		})
 	}
 }
 

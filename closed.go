@@ -103,7 +103,52 @@ type ClosedSession struct {
 	// before any request was recorded — which is "not known", never zero.
 	// The session's start and end are the record's own StartedAt and ClosedAt.
 	Usage *ClosedUsage `json:"usage,omitempty"`
+
+	// LastState is the state this service last read of the session before it
+	// ended, and when it read it (muster #993), so a session cut off in a turn
+	// or at a question can be told from an idle one. `unknown` and `dead` never
+	// replace a status that was read. Absent when no status was ever read, and
+	// from a service that predates it: not known, never idle.
+	LastState *LastState `json:"lastState,omitempty"`
+
+	// FoundAtStart is true when the end was learned from this service's own
+	// start-up read, as after a reboot: a session it held from before it started
+	// and never saw alive since (muster #993). False otherwise. Absent from a
+	// service that predates it, and on a record written by one: not known.
+	FoundAtStart *bool `json:"foundAtStart,omitempty"`
+
+	// ClosedFor is who asked for the close, for ClosedByClose (muster #993).
+	// Absent for every other ClosureKind, and from a service that predates it:
+	// not known, never "a person".
+	ClosedFor *ClosedFor `json:"closedFor,omitempty"`
 }
+
+// LastState is ClosedSession.LastState (muster #993).
+type LastState struct {
+	Status Status `json:"status"`
+	// At is when this status was read, which may be up to about a minute, or
+	// longer on a runtime that could not be read, before the end.
+	At Timestamp `json:"at"`
+}
+
+// ClosedFor says who asked for a session to be closed (muster #993): the fields
+// of Opener, with the same meaning, and the reason the caller gave.
+type ClosedFor struct {
+	Kind OpenerKind `json:"kind"`
+	// ID is the person's id, the session's id or the principal's name.
+	ID string `json:"id,omitempty"`
+	// Issuer minted a person's id, which means nothing without it.
+	Issuer string `json:"issuer,omitempty"`
+	// Machine is where a session or a principal named here is.
+	Machine MachineId `json:"machine,omitempty"`
+	// Reason is the caller's own label for the close: one line of at most
+	// MaxCloseReasonBytes. It is not content, and the service reads nothing
+	// into it.
+	Reason string `json:"reason,omitempty"`
+}
+
+// MaxCloseReasonBytes bounds a close's reason (muster #993).
+const MaxCloseReasonBytes = 200
 
 // MarshalJSON writes a ClosedSession with `labels` always present: `{}` when it
 // has none. See Labels for why absence has to stay reserved for a service that

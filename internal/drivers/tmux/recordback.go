@@ -2,12 +2,14 @@ package tmux
 
 import (
 	"bufio"
+	"cmp"
 	"encoding/base64"
 	"fmt"
 	"io"
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -292,23 +294,25 @@ func backScan(rd *recRead, rank string, end int64, cut recKey, limit int, lookup
 	}
 }
 
-// scanBack reads one source backward using the conversation's index when it can
-// (muster #651). For the conversation file (rank "") with an index it asks where
-// the `limit` items before the cursor begin and scans once; if the index has no
-// answer, or the scan it chose holds fewer than `limit` (the index is a hint,
-// never an authority), it widens the plain way as backScan does.
-func scanBack(rd *recRead, rank string, end int64, cut recKey, limit int, session string, ix *recIndexStore) (recScan, error) {
-	lookup := indexedLookback(ix, session, rd.src.path, envelopeID)
-	if ix != nil && rank == "" && rd.src.id == "" && session != "" {
-		if start, ok := ix.beforeStart(session, rd.src.path, rd.f, rd.size, end, cut, limit); ok {
-			kept, open, err := backKeep(rd, rank, start, end, cut, lookup)
-			if err != nil {
-				return recScan{}, err
-			}
-			if kept.visible() >= limit || start == 0 {
-				return dropAhead(rd, kept, open, end)
-			}
-		}
+// scanBackFrom reads one source backward from where its index says the page
+// begins in it (muster #651, #898). The index is a hint, never an authority: a
+// scan that holds fewer slots than the index said widens the plain way
+// (backScan).
+func scanBackFrom(rd *recRead, rank string, end int64, cut recKey, limit int, st recStart, lookup idLookback) (recScan, error) {
+	switch {
+	case st.none:
+		return recScan{}, nil
+	case st.older:
+		// Every entry is older than the page: nothing is read, and `from` says
+		// there is something behind it.
+		return recScan{from: end}, nil
+	}
+	kept, open, err := backKeep(rd, rank, st.from, end, cut, lookup)
+	if err != nil {
+		return recScan{}, err
+	}
+	if kept.visible() >= st.need || st.from == 0 {
+		return dropAhead(rd, kept, open, end)
 	}
 	return backScan(rd, rank, end, cut, limit, lookup)
 }
@@ -385,11 +389,10 @@ func readRecordBefore(path, before string, limit int) (fleet.RecordPage, error) 
 	return readRecordBeforeIdx(path, before, limit, "", nil)
 }
 
-// readRecordBeforeIdx is readRecordBefore with the conversation's index
-// (muster #651): session names it and ix, when non-nil, lets the main file's
-// page start where the index says the items before the cursor begin instead of
-// widening a window back from the cursor. A nil session or index is the plain
-// read.
+// readRecordBeforeIdx is readRecordBefore with the session's indexes (muster
+// #651, #898): session names them and ix, when non-nil, lets each file's part of
+// the page start where its index says the items before the cursor begin instead
+// of widening a window back. A nil session or index is the plain read.
 func readRecordBeforeIdx(path, before string, limit int, session string, ix *recIndexStore, links ...*recLinks) (fleet.RecordPage, error) {
 	conv := strings.TrimSuffix(filepath.Base(path), ".jsonl")
 
@@ -422,13 +425,45 @@ func readRecordBeforeIdx(path, before string, limit int, session string, ix *rec
 	main.sc = main.src.scope(conv)
 	ls.read()
 	main.sc.links = ls
-	mainScan, err := scanBack(main, "", min(cut.mainEnd, end), cut.key, limit, session, ix)
+
+	// Each source is asked where its part of the page begins before any is read,
+	// since that is decided by all of them together (muster #898); a source with
+	// no index is read the plain way at once. newest holds the times of the
+	// newest `limit` slots met so far.
+	type source struct {
+		rd    *recRead
+		end   int64
+		reach *recReach
+		scan  recScan
+	}
+	var newest []int64
+	open := func(rd *recRead, scanEnd int64) (source, error) {
+		s := source{rd: rd, end: scanEnd, reach: indexReach(ix, session, rd, scanEnd, &cut.key, limit)}
+		if s.reach != nil {
+			for _, e := range s.reach.window {
+				if e.takesSlot() {
+					newest = append(newest, e.At)
+				}
+			}
+		} else {
+			var err error
+			lookup := indexedLookback(ix, session, rd.src.id, rd.src.path, envelopeID)
+			if s.scan, err = backScan(rd, rd.src.id, scanEnd, cut.key, limit, lookup); err != nil {
+				return source{}, err
+			}
+			for _, it := range s.scan.items {
+				if !it.hidden {
+					newest = append(newest, keyAt(it.sortAt))
+				}
+			}
+		}
+		slices.SortFunc(newest, func(a, b int64) int { return cmp.Compare(b, a) })
+		newest = newest[:min(len(newest), limit)]
+		return s, nil
+	}
+	mainSource, err := open(main, min(cut.mainEnd, end))
 	if err != nil {
 		return fleet.RecordPage{}, err
-	}
-	type source struct {
-		rd   *recRead
-		scan recScan
 	}
 	subs := []source{}
 
@@ -447,8 +482,7 @@ func readRecordBeforeIdx(path, before string, limit int, session string, ix *rec
 			more = true
 			break
 		}
-		if kth, ok := kthNewest(mainScan, subs2scans(len(subs), func(i int) recScan { return subs[i].scan }), limit); ok &&
-			c.mtime.Add(recordWatermarkSlack).Before(kth) {
+		if len(newest) >= limit && limit > 0 && c.mtime.Add(recordWatermarkSlack).Before(time.Unix(0, newest[limit-1])) {
 			more = true // entries older than the page's oldest
 			break
 		}
@@ -471,19 +505,36 @@ func readRecordBeforeIdx(path, before string, limit int, session string, ix *rec
 		}
 		rd := &recRead{src: s, f: sf, size: sfi.Size()}
 		rd.sc = s.scope(conv)
-		scan, err := backScan(rd, s.id, rd.size, cut.key, limit, nil)
+		src, err := open(rd, rd.size)
 		if err != nil {
 			return fleet.RecordPage{}, err
 		}
-		subs = append(subs, source{rd: rd, scan: scan})
+		subs = append(subs, src)
 	}
 	// The order a page merges in: the conversation, then sub-tasks by id.
 	sort.SliceStable(subs, func(i, j int) bool { return subs[i].rd.src.id < subs[j].rd.src.id })
-	reads := []*recRead{main}
-	scans := []recScan{mainScan}
-	for _, s := range subs {
-		reads = append(reads, s.rd)
-		scans = append(scans, s.scan)
+	sources := append([]source{mainSource}, subs...)
+	reaches := make([]*recReach, len(sources))
+	for i, s := range sources {
+		reaches[i] = s.reach
+	}
+	starts := pageStarts(reaches, limit)
+	reads := make([]*recRead, len(sources))
+	scans := make([]recScan, len(sources))
+	for i, s := range sources {
+		reads[i], scans[i] = s.rd, s.scan
+	}
+	err = eachSource(len(sources), func(i int) (err error) {
+		s := sources[i]
+		if s.reach == nil {
+			return nil
+		}
+		lookup := indexedLookback(ix, session, s.rd.src.id, s.rd.src.path, envelopeID)
+		scans[i], err = scanBackFrom(s.rd, s.rd.src.id, s.end, cut.key, limit, starts[i], lookup)
+		return err
+	})
+	if err != nil {
+		return fleet.RecordPage{}, err
 	}
 
 	order := selectTail(scans, limit)
@@ -493,29 +544,4 @@ func readRecordBeforeIdx(path, before string, limit int, session string, ix *rec
 	}
 	prev, older := pageEdge(conv, reads, scans, order, cut.mainEnd, cut.key, more)
 	return fleet.RecordPage{Messages: msgs, Next: "", Prev: prev, HasOlder: &older, Format: fleet.RecordFormat}, nil
-}
-
-func subs2scans(n int, at func(int) recScan) []recScan {
-	out := make([]recScan, n)
-	for i := range out {
-		out[i] = at(i)
-	}
-	return out
-}
-
-// kthNewest is the time of the limit-th newest visible item across the scans.
-func kthNewest(main recScan, subs []recScan, limit int) (time.Time, bool) {
-	var ts []time.Time
-	for _, s := range append([]recScan{main}, subs...) {
-		for _, it := range s.items {
-			if !it.hidden {
-				ts = append(ts, it.sortAt)
-			}
-		}
-	}
-	if len(ts) < limit {
-		return time.Time{}, false
-	}
-	sort.Slice(ts, func(i, j int) bool { return ts[i].After(ts[j]) })
-	return ts[limit-1], true
 }

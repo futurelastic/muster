@@ -22,6 +22,15 @@ import (
 //	GET    /v1/runtimes/{runtime}/credentials/{provider}/subscription/login/{id}
 //	PUT    /v1/runtimes/{runtime}/credentials/{provider}/subscription/login/{id}
 //	DELETE /v1/runtimes/{runtime}/credentials/{provider}/subscription
+//	GET    /v1/runtimes/{runtime}/saved-credentials
+//	DELETE /v1/runtimes/{runtime}/saved-credentials/{digest}
+//
+// The DELETE of a subscription is a sign-out. On a runtime whose sign-out revokes
+// the login at the provider (driver.CredentialRevoker, muster #628) it takes
+// confirmRevoke=true and, on a machine holding several accounts, account=<id>.
+// The saved-credentials routes are in savedcredentials.go; their path is a
+// sibling of credentials/ because credentials/saved/{digest} would overlap the
+// {provider} routes above.
 //
 // The id-less GET reports the runtime's current sign-in without starting an
 // attempt; the PUT hands the sign-in page's code back to a pending attempt
@@ -71,9 +80,13 @@ func isCredentialsPath(path string) bool {
 	if !ok {
 		return false
 	}
-	// {runtime}/credentials/...
+	// {runtime}/credentials/... and {runtime}/saved-credentials/...
 	_, after, ok := strings.Cut(rest, "/")
-	return ok && (after == "credentials" || strings.HasPrefix(after, "credentials/"))
+	if !ok {
+		return false
+	}
+	first, _, _ := strings.Cut(after, "/")
+	return first == "credentials" || first == savedCredentialsSegment
 }
 
 // localDriverFor is the registered local driver for a runtime, and for a runtime
@@ -124,7 +137,7 @@ func credentialsGate(svc *Service, next http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 		if !p.Allows(GrantCredentials) {
-			logCredentials(p, svc.Self(), r, 0, "")
+			logCredentials(p, svc.Self(), r, &auditWriter{})
 			writeError(w, &fleet.Error{
 				Kind: fleet.ErrorUnauthorized, Machine: svc.Self(),
 				Message: "principal " + p.Name + " does not hold the credentials grant (§6). " +
@@ -136,7 +149,7 @@ func credentialsGate(svc *Service, next http.HandlerFunc) http.HandlerFunc {
 		}
 		aw := &auditWriter{ResponseWriter: w}
 		next(aw, r)
-		logCredentials(p, svc.Self(), r, aw.status, aw.account)
+		logCredentials(p, svc.Self(), r, aw)
 	}
 }
 
@@ -173,10 +186,12 @@ func credentialKind(r *http.Request) fleet.CredentialKind {
 
 // logCredentials writes the audit line of a credentials request: who, which verb,
 // where, which provider and kind, what it did and how it ended — never a value, a
-// code or a sign-in attempt's id. status 0 is a refusal for want of the grant.
-// The line of an accounts request (muster #792) names the account by account, its
-// digest, in place of a provider and kind, and "-" where none was reached.
-func logCredentials(p Principal, target fleet.MachineId, r *http.Request, status int, account string) {
+// code or a sign-in attempt's id. A status of 0 on aw is a refusal for want of the
+// grant. The line of an accounts request (muster #792) names the account by its
+// digest in place of a provider and kind, and "-" where none was reached. A
+// revoking sign-out and a saved credential (muster #628) add their digest too.
+func logCredentials(p Principal, target fleet.MachineId, r *http.Request, aw *auditWriter) {
+	status, account := aw.status, aw.account
 	outcome := "DENIED"
 	if status != 0 {
 		outcome = outcomeOf(status)
@@ -188,12 +203,36 @@ func logCredentials(p Principal, target fleet.MachineId, r *http.Request, status
 	}
 	what := " provider=" + clipID(r.PathValue("provider")) + " kind=" + string(credentialKind(r)) +
 		" action=" + credentialAction(r)
+	if account != "" && !isAccountsPath(r.URL.Path) {
+		what += " account=" + account
+		if aw.credentialType != "" {
+			what += " login=" + aw.credentialType
+		}
+	}
+	if isSavedCredentialsPath(r.URL.Path) {
+		kind, digest := aw.credentialType, aw.credential
+		if kind == "" {
+			kind = "-"
+		}
+		if digest == "" {
+			digest = "-"
+		}
+		action := "saved-list"
+		if r.Method == http.MethodDelete {
+			action = "saved-remove"
+		}
+		what = " kind=" + kind + " digest=" + digest + " action=" + action
+	}
 	if isAccountsPath(r.URL.Path) {
 		if account == "" {
 			account = "-"
 		}
 		action := accountLoginAction(r)
-		if action == "" {
+		switch {
+		case action != "":
+		case r.Method == http.MethodDelete:
+			action = "remove-account"
+		default:
 			action = "default-account"
 		}
 		what = " account=" + account + " action=" + action
@@ -347,11 +386,36 @@ func handleLoginStatus(svc *Service) http.HandlerFunc {
 	}
 }
 
-// handleSignOut answers DELETE …/subscription.
+// handleSignOut answers DELETE …/subscription. A driver whose sign-out revokes
+// the login is asked through CredentialRevoker, with the confirmation and the
+// account the request names; any other signs out as it always did, and is
+// refused a named account rather than left to ignore it.
 func handleSignOut(svc *Service) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		m, provider, ok := credentialManager(svc, w, r)
 		if !ok {
+			return
+		}
+		query := r.URL.Query()
+		if revoker, ok := m.(driver.CredentialRevoker); ok {
+			if refusedOtherMachine(svc, w, r) {
+				return
+			}
+			out, digest, err := revoker.RevokeLogin(r.Context(), provider, driver.RevokeRequest{
+				Account: query.Get("account"), Confirmed: query.Get("confirmRevoke") == "true"})
+			if aw, ok := w.(*auditWriter); ok {
+				aw.account, aw.credentialType = digest, string(out.LoginKind)
+			}
+			if err != nil {
+				writeCredentialError(svc, w, err)
+				return
+			}
+			writeJSON(w, http.StatusOK, out)
+			return
+		}
+		if query.Has("account") {
+			writeError(w, &fleet.Error{Kind: fleet.ErrorInvalid, Machine: svc.Self(),
+				Message: "this runtime has one sign-in and takes no account on a sign-out"})
 			return
 		}
 		out, err := m.SignOut(provider)

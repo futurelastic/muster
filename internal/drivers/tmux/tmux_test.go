@@ -34,11 +34,14 @@ import (
 // than the driver, but one that would have made every subscription test
 // quietly untrustworthy.
 type fakeMux struct {
-	mu       sync.Mutex
-	calls    [][]string
-	sessions []fakeSession
-	captures map[string]string
-	failList bool
+	// createAdds makes new-session add the session it was asked for, for a test
+	// that goes on to list what it created.
+	createAdds bool
+	mu         sync.Mutex
+	calls      [][]string
+	sessions   []fakeSession
+	captures   map[string]string
+	failList   bool
 	// startReads counts the listings that asked for start commands, and
 	// startReadErr, when set, is what they fail with (muster #838).
 	startReads   int
@@ -449,7 +452,10 @@ type fakeSession struct {
 	cwd     string
 	pid     int
 	created int64
-	dead    bool
+	// id is #{session_id} ("$3"). Empty models a listing that gives none, and
+	// a kill then names the session by its exact name (killTarget).
+	id   string
+	dead bool
 	// deadStatus is pane_dead_status (muster #235). Meaningful only
 	// alongside dead: true.
 	deadStatus int
@@ -468,6 +474,9 @@ type fakeSession struct {
 	// account models accountOption (muster #792): the account folder the session
 	// was started on, "" when none was recorded. Emitted as the twelfth field.
 	account string
+	// fixedID models sessionIDOption (muster #873): the session's own copy of
+	// its fixed id. Emitted as the thirteenth field, when asked for.
+	fixedID string
 	// startCmd is #{pane_start_command} of the session's active pane, and
 	// otherCmds that of its other panes: what says which private directory a
 	// session was started under (muster #838).
@@ -610,17 +619,29 @@ func (f *fakeMux) exec(ctx context.Context, name string, args ...string) ([]byte
 			}
 			return []byte(b.String()), nil
 		}
-		// The targeted listing of one session (ProbeSession, #728): only that
-		// session's row, in the fields it asks for, and the real multiplexer's
-		// refusal when there is none.
+		// The targeted listing of one session: only that session's row, in the
+		// fields it asks for, and the real multiplexer's refusal when there is
+		// none. ProbeSession (#728) asks for three fields; the targeted row
+		// read (#688) asks for a full listing's row, built below.
+		only := ""
 		if i := slices.Index(args, "-t"); i >= 0 && i+1 < len(args) && strings.HasPrefix(args[i+1], "=") {
-			name := strings.TrimSuffix(strings.TrimPrefix(args[i+1], "="), ":")
-			for _, s := range f.sessions {
-				if s.name == name {
-					return []byte(s.name + sep + itoa64(s.created) + sep + s.cwd + "\n"), nil
-				}
+			only = strings.TrimSuffix(strings.TrimPrefix(args[i+1], "="), ":")
+			j := slices.IndexFunc(f.sessions, func(s fakeSession) bool { return s.name == only })
+			if j < 0 {
+				return nil, errors.New("can't find session: " + only)
 			}
-			return nil, errors.New("can't find session: " + name)
+			if format := args[len(args)-1]; !strings.Contains(format, "#{pane_id}") {
+				s := f.sessions[j]
+				created := itoa64(s.created)
+				if strings.Contains(format, "#{session_id}") {
+					created += s.id
+				}
+				fields := []string{s.name, created}
+				if strings.Contains(format, "#{"+sessionIDOption+"}") {
+					fields = append(fields, s.fixedID)
+				}
+				return []byte(strings.Join(append(fields, s.cwd), sep) + "\n"), nil
+			}
 		}
 		// What follows the last expansion in the format is printed after every
 		// row, before the line break, as the real multiplexer does.
@@ -628,6 +649,9 @@ func (f *fakeMux) exec(ctx context.Context, name string, args ...string) ([]byte
 		end := format[strings.LastIndex(format, "}")+1:]
 		var b strings.Builder
 		for _, s := range f.sessions {
+			if only != "" && s.name != only {
+				continue
+			}
 			dead := "0"
 			if s.dead {
 				dead = "1"
@@ -636,14 +660,22 @@ func (f *fakeMux) exec(ctx context.Context, name string, args ...string) ([]byte
 			if s.managed {
 				managed = "1"
 			}
+			// The id shares the start time's field, and comes only when asked.
+			created := itoa64(s.created)
+			if strings.Contains(strings.Join(args, " "), "#{session_id}") {
+				created += s.id
+			}
 			fields := []string{
-				s.name, s.paneID, s.cwd, itoa(s.pid), itoa64(s.created), dead,
+				s.name, s.paneID, s.cwd, itoa(s.pid), created, dead,
 				itoa(s.deadStatus), s.title, managed, s.launchRC, s.credential,
 			}
 			// The account comes only when the listing asked for it (#792), so a
 			// format that stops asking is seen.
 			if strings.Contains(strings.Join(args, " "), "#{"+accountOption+"}") {
 				fields = append(fields, s.account)
+			}
+			if strings.Contains(strings.Join(args, " "), "#{"+sessionIDOption+"}") {
+				fields = append(fields, s.fixedID)
 			}
 			// The fingerprint comes only when the listing asked for it, as the
 			// real multiplexer answers a format it was given (#449).
@@ -676,6 +708,31 @@ func (f *fakeMux) exec(ctx context.Context, name string, args ...string) ([]byte
 	case "new-session":
 		if f.failCreate {
 			return nil, errors.New("cannot create session")
+		}
+		if f.createAdds {
+			s := fakeSession{paneID: fmt.Sprintf("%%%d", 100+len(f.calls)), pid: 1000 + len(f.calls), created: 1785760000}
+			for i := 1; i+1 < len(args); i++ {
+				switch args[i] {
+				case "-s":
+					s.name = args[i+1]
+				case "-c":
+					s.cwd = args[i+1]
+				}
+			}
+			s.id = "$" + strings.TrimPrefix(s.paneID, "%")
+			f.sessions = append(f.sessions, s)
+			f.captures[s.paneID] = idleFixtureFor(s.name)
+		}
+		return nil, nil
+	case "set-option":
+		// The one option a later listing reads back (muster #873).
+		if i := slices.Index(args, sessionIDOption); i >= 2 && i+1 < len(args) {
+			target := strings.TrimPrefix(args[i-1], "=")
+			for j := range f.sessions {
+				if f.sessions[j].id == target || f.sessions[j].name == target {
+					f.sessions[j].fixedID = args[i+1]
+				}
+			}
 		}
 		return nil, nil
 	case "rename-session":
@@ -2389,8 +2446,11 @@ func TestRenameCorroboratesLikeClose(t *testing.T) {
 		req.Expect.StartedAt = &started
 
 		_, err := d.Rename(ctx, req, fleet.SessionRef{Machine: "testbox", ID: "alpha💬"}, "beta")
-		if err == nil {
-			t.Error("renaming onto a live session's name must be refused, not left to the multiplexer")
+		// muster #927: the kind decides the status, and an untyped error
+		// reads as `400 invalid`.
+		var refused *fleet.Error
+		if !errors.As(err, &refused) || refused.Kind != fleet.ErrorConflict {
+			t.Errorf("renaming onto a live session's name = %v, want a conflict refusal", err)
 		}
 	})
 

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -232,9 +233,9 @@ func TestNextTurn_ARelaunchThatFailsEndsWhatWaited(t *testing.T) {
 	})
 }
 
-// A numbered message keeps a number that answers: the resumed session has
-// another credential, so it is given one there.
-func TestNextTurn_ANumberedOneIsNumberedAgainAfterARelaunch(t *testing.T) {
+// A numbered message keeps its number: the relaunch moves its record to the new
+// session's credential (muster #766), and the message and its stop watch follow.
+func TestNextTurn_ANumberedOneKeepsItsNumberAfterARelaunch(t *testing.T) {
 	r := newRlWaitingRig(t)
 	sender := r.withSender()
 
@@ -255,11 +256,63 @@ func TestNextTurn_ANumberedOneIsNumberedAgainAfterARelaunch(t *testing.T) {
 	for _, rec := range r.svc.waiting.queueOf("s01") {
 		h = rec
 	}
-	if h.TargetHandle != now || h.replyNumber() == 0 {
-		t.Fatalf("the message is bound to %q number %d, want the new handle %q", h.TargetHandle, h.replyNumber(), now)
+	if h.TargetHandle != now || h.replyNumber() != got.Reply.Number {
+		t.Fatalf("the message is bound to %q number %d, want %q number %d",
+			h.TargetHandle, h.replyNumber(), now, got.Reply.Number)
 	}
 	if _, ok := r.svc.requests.byNumber(now, h.replyNumber()); !ok {
 		t.Fatal("its number answers nothing")
+	}
+	if w := r.watch(); w.Handle != now || w.Number != got.Reply.Number || w.Carrying != "" {
+		t.Fatalf("the watch is on %q number %d carrying %q", w.Handle, w.Number, w.Carrying)
+	}
+	// A message that expires or is cancelled after the records moved and before
+	// it has followed them is still found, so its watch can be ended.
+	before := holdRecord{TargetHandle: handle, Reply: &fleet.ReplyReceipt{Number: got.Reply.Number}}
+	if key, ok := r.svc.watchOf(before); !ok || key.request != got.Reply.Request {
+		t.Fatalf("watchOf with the old handle = %+v %v", key, ok)
+	}
+}
+
+// A relaunch that could not show the resumed session holds the same conversation
+// moves nothing, and the message is numbered again there, as before.
+func TestNextTurn_AnUnprovenRelaunchNumbersItAgain(t *testing.T) {
+	r := newRlWaitingRig(t)
+	sender := r.withSender()
+	minted := r.d.afterCreate
+	r.d.afterCreate = func(name string) {
+		minted(name)
+		r.d.mu.Lock()
+		defer r.d.mu.Unlock()
+		r.d.sessions[name].s.Conversation = nil
+		r.d.sessions[name].s.ResumeOutcome = nil
+	}
+
+	got := r.sendWaiting(sender, "answer me")
+	if got.Reply == nil || got.Reply.Number == 0 {
+		t.Fatalf("send = %+v", got)
+	}
+	holdWait(t, "staged", func() bool { return r.waiting() == 1 })
+	handle, _ := r.creds.HandleOf(rlKind, "s01")
+
+	row := rowOf(t, r.finish(r.start(`{"sessions":["s01"]}`).ID), "s01")
+	if row.State != fleet.RelaunchRowResumed || !strings.Contains(row.Error, "not moved") {
+		t.Fatalf("row = %+v", row)
+	}
+	holdWait(t, "staged for the resumed session", func() bool { return r.waiting() == 1 })
+	now, _ := r.creds.HandleOf(rlKind, "s01")
+	var h holdRecord
+	for _, rec := range r.svc.waiting.queueOf("s01") {
+		h = rec
+	}
+	if h.TargetHandle != now || h.replyNumber() == 0 || h.replyNumber() == got.Reply.Number {
+		t.Fatalf("the message is bound to %q number %d, want a new number on %q", h.TargetHandle, h.replyNumber(), now)
+	}
+	if _, ok := r.svc.requests.byNumber(now, h.replyNumber()); !ok {
+		t.Fatal("its number answers nothing")
+	}
+	if _, ok := r.svc.requests.byNumber(handle, got.Reply.Number); !ok {
+		t.Fatal("the old record was moved")
 	}
 }
 
@@ -442,7 +495,7 @@ func TestTurnLimit_AKeptReplyFollowsARenameAndARelaunch(t *testing.T) {
 	}
 
 	// Then a paced relaunch: the resumed run has another credential, and the
-	// reply follows that too, given a number there.
+	// reply follows that too.
 	r.finish(r.start(`{"sessions":["s01x"]}`).ID)
 	holdWait(t, "staged for the resumed session", func() bool { return r.waitingFor("s01x") == 1 })
 	now, ok := r.creds.HandleOf(rlKind, "s01x")
@@ -452,11 +505,10 @@ func TestTurnLimit_AKeptReplyFollowsARenameAndARelaunch(t *testing.T) {
 	for _, rec := range r.svc.waiting.queueOf("s01x") {
 		h = rec
 	}
-	// The number is given again on the new run, so it need not equal the old
-	// one; what matters is that it answers a request on the new handle.
-	if !h.Limited || h.TargetHandle != now || h.replyNumber() == 0 {
-		t.Fatalf("the kept reply is bound to %q number %d, want the new handle %q",
-			h.TargetHandle, h.replyNumber(), now)
+	// The record moved with the relaunch, so the number is the same one.
+	if !h.Limited || h.TargetHandle != now || h.replyNumber() != number {
+		t.Fatalf("the kept reply is bound to %q number %d, want %q number %d",
+			h.TargetHandle, h.replyNumber(), now, number)
 	}
 	if _, ok := r.svc.requests.byNumber(now, h.replyNumber()); !ok {
 		t.Fatal("its number answers nothing after the relaunch")

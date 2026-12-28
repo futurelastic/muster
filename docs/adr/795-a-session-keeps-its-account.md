@@ -42,6 +42,8 @@ session, its resume, its relaunch and its closed record keep it. The rules are i
 - The shared `settings.json` is linked into every account folder, so a token or `apiKeyHelper`
   written there applies to all of them.
 - A variable that switches the runtime to another provider is not treated as a credential here.
-- Only the terminal runtime binds a named account. The others refuse the field.
+- The terminal runtime and `codex` bind a named account; the others refuse the field. `codex`
+  does it by the seat it takes, one of the account named or of the default (muster #921, ADR 901
+  § 1). Its sessions always run on an account, so each reports one.
 - What a conversation ran on is kept as long as closed records are; after that a resume is treated
   as a new create.

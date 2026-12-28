@@ -241,8 +241,9 @@ func isHookSettingsHint(line string) bool {
 //
 // The runtime draws it for a write a hook flagged (muster#544). It says how
 // much of the preview above the question is cut off and why the dialog was
-// raised; it is neither an option, nor a description, nor a question.
-var dialogOverflowRow = regexp.MustCompile(`^[↑↓] \d+ more lines?(?: · (.+))?$`)
+// raised; it is neither an option, nor a description, nor a question. The
+// second group is whatever follows "more lines", reason and all.
+var dialogOverflowRow = regexp.MustCompile(`^[↑↓] \d+ more lines?(.*)$`)
 
 // dialogNoticeSuffixes are the reasons the runtime appends to the overflow row.
 // They are fixed wording, listed because a row that ends in anything else is
@@ -251,8 +252,18 @@ var dialogOverflowRow = regexp.MustCompile(`^[↑↓] \d+ more lines?(?: · (.+)
 // rediscovered as a stuck session.
 var dialogNoticeSuffixes = []string{"flagged by a hook"}
 
+// dialogNoticeSeparator stands between the overflow row's count and its reason.
+const dialogNoticeSeparator = " · "
+
 // isDialogOverflowNotice reports whether a row is the dialog's overflow notice:
 // an arrow, a count and "more lines", then at most one known reason.
+//
+// A pane too narrow for the row does not wrap it: the runtime cuts it and ends
+// it in "…", at whatever character the width falls on — "· flagged…", "· fla…",
+// or "·…" with none of the reason left (muster#825). What stands before the
+// ellipsis must then be the beginning of a known reason's tail, and shorter
+// than all of it: a whole reason with more cut off behind it is a longer,
+// unknown one.
 func isDialogOverflowNotice(line string) bool {
 	m := dialogOverflowRow.FindStringSubmatch(line)
 	if m == nil {
@@ -261,8 +272,13 @@ func isDialogOverflowNotice(line string) bool {
 	if m[1] == "" {
 		return true
 	}
+	shown, cut := strings.CutSuffix(m[1], "…")
 	for _, suffix := range dialogNoticeSuffixes {
-		if strings.EqualFold(m[1], suffix) {
+		whole := dialogNoticeSeparator + suffix
+		if !cut && strings.EqualFold(shown, whole) {
+			return true
+		}
+		if cut && len(shown) < len(whole) && strings.EqualFold(shown, whole[:len(shown)]) {
 			return true
 		}
 	}
@@ -2657,17 +2673,24 @@ func trimToSentence(s string, max int) string {
 
 // promptEchoRows returns the rows of the runtime's echo of the user's own
 // prompt, above the composer: the ❯-prefixed first row and the rows that
-// continue it, up to the blank row or the runtime's own gutter row that ends
-// it. A prompt long enough to wrap (or one carrying a line break) is drawn as
-// continuation rows indented by two spaces — `testdata/corpus/
+// continue it, indented by two spaces. A prompt long enough to wrap (or one
+// carrying a line break) is drawn that way — `testdata/corpus/
 // numbered-list-echo-over-running-turn` shows it — so leaving out only the ❯
 // row is not enough.
 //
+// The echo ends at the runtime's own marks: a row that starts at the left
+// margin (its bullet, its spinner line, the next ❯), a rule, or its result
+// gutter at the continuation rows' own indent. The gutter is how it draws a
+// refusal directly under a prompt, with no blank row between (`testdata/corpus/
+// usage-limit-under-earlier-answer`). A blank row alone does not end the echo:
+// an empty line in a prompt is drawn as one, and the prompt goes on below it
+// (muster#883). A gutter the user pasted keeps its own leading spaces, so it
+// sits deeper than the runtime's and stays part of the echo.
+//
 // muster#821: a human asking "why do I get API Error: 500 here" puts the very
 // words lastTurnFailed reads as a runtime notice into that echo, and the
-// runtime's own refusal is never on an echo row — it is drawn under the result
-// or retry gutter at the left margin. So every echo row must be left out of the
-// window; the refusal below (or above) it is still found.
+// runtime's own refusal is never part of it. So every echo row must be left
+// out of the window; the refusal below (or above) it is still found.
 func promptEchoRows(s screen, end int) map[int]bool {
 	rows := map[int]bool{}
 	for i := 0; i < end; i++ {
@@ -2676,19 +2699,23 @@ func promptEchoRows(s screen, end int) map[int]bool {
 		}
 		rows[i] = true
 		for j := i + 1; j < end; j++ {
-			// A continuation row is indented by two spaces and carries text. A
-			// blank row, a rule, or a gutter row at the left margin
-			// (⏺/✻/✳) ends the echo.
-			if !strings.HasPrefix(s.lines[j], "  ") {
-				break
+			if blankRow(s.lines[j]) {
+				continue
 			}
-			if strings.TrimSpace(s.lines[j]) == "" || isRule(s.lines[j]) {
+			if !strings.HasPrefix(s.lines[j], "  ") || isRule(s.lines[j]) || isResultGutterRow(s.lines[j]) {
 				break
 			}
 			rows[j] = true
 		}
 	}
 	return rows
+}
+
+// isResultGutterRow reports whether a row opens with the runtime's result
+// gutter where the runtime draws it, two columns in.
+func isResultGutterRow(line string) bool {
+	return indentOf(line) == pendingContinuationIndent &&
+		strings.HasPrefix(line[pendingContinuationIndent:], toolResultMarker)
 }
 
 // lastTurnFailed reports whether the live region shows the most recent turn

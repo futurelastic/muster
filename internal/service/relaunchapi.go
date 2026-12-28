@@ -30,6 +30,7 @@ type relaunchStartBody struct {
 	Exclude              []string                     `json:"exclude"`
 	When                 fleet.RelaunchWhen           `json:"when"`
 	AssumeOrdinaryLaunch bool                         `json:"assumeOrdinaryLaunch"`
+	IgnoreOpenTasks      bool                         `json:"ignoreOpenTasks"`
 	Env                  map[string]map[string]string `json:"env"`
 
 	FirstBatch      json.RawMessage `json:"firstBatch"`
@@ -127,7 +128,7 @@ func handleRelaunchStart(svc *Service) http.HandlerFunc {
 			writeError(w, &fleet.Error{Kind: fleet.ErrorInvalid, Message: fmt.Sprintf("unknown when %q (accepted values: now, at-idle)", body.When), Machine: machine})
 			return
 		}
-		run, ferr := svc.startRelaunch(r.Context(), rt, key, principal, body)
+		run, ferr := svc.startRelaunch(r.Context(), rt, key, principal, svc.callerOf(r).openedBy, body)
 		if ferr != nil {
 			writeError(w, ferr)
 			return
@@ -162,7 +163,7 @@ func activeRunRefusal(machine fleet.MachineId, id string) *fleet.Error {
 }
 
 // startRelaunch records a new run over the sessions the runtime lists now.
-func (s *Service) startRelaunch(ctx context.Context, rt fleet.RuntimeId, key, principal string, body relaunchStartBody) (fleet.RelaunchRun, *fleet.Error) {
+func (s *Service) startRelaunch(ctx context.Context, rt fleet.RuntimeId, key, principal string, by *fleet.Opener, body relaunchStartBody) (fleet.RelaunchRun, *fleet.Error) {
 	ctx = driver.WithPassReason(ctx, driver.PassRelaunch) // #730
 	machine := s.Self()
 	rr := s.relaunch
@@ -210,10 +211,13 @@ func (s *Service) startRelaunch(ctx context.Context, rt fleet.RuntimeId, key, pr
 	}
 
 	knobs, warnings := body.knobs()
+	if !body.IgnoreOpenTasks && !d.Capabilities().ReportsOpenTasks {
+		warnings = append(warnings, "the "+string(rt)+" runtime cannot tell which background tasks a session has open: any such work is lost with the close")
+	}
 	now := rr.now()
 	run := &relaunchRun{
-		ID: "rl_" + randomHex(), Runtime: rt, Key: key, Principal: principal,
-		When: body.When, Assume: body.AssumeOrdinaryLaunch,
+		ID: "rl_" + randomHex(), Runtime: rt, Key: key, Principal: principal, StartedBy: by,
+		When: body.When, Assume: body.AssumeOrdinaryLaunch, IgnoreOpenTasks: body.IgnoreOpenTasks,
 		CreatedAt: now, ExpiresAt: now.Add(time.Duration(knobs.ExpiresInHours) * time.Hour),
 		Status: fleet.RelaunchRunning, Knobs: knobs,
 		Batch: knobs.FirstBatch, Gap: knobs.GapSeconds, Warnings: warnings,

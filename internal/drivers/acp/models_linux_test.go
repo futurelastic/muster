@@ -55,8 +55,8 @@ func TestProbe_ListsTheModels(t *testing.T) {
 		t.Errorf("the models are %+v", m)
 	}
 	r.nothingLeft(d, "the probe")
-	if got := r.methods(); !slices.Equal(got[:min(2, len(got))], []string{"initialize", "session/new"}) ||
-		slices.Contains(got, "session/prompt") || slices.Contains(got, "session/set_config_option") {
+	// Each model is chosen once, to read its effort levels (muster #936).
+	if got := r.methods(); !slices.Equal(got, []string{"initialize", "session/new", "session/set_config_option", "session/set_config_option"}) {
 		t.Errorf("the agent was asked %v", got)
 	}
 	starts := r.starts()

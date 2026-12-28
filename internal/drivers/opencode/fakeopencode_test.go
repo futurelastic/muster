@@ -78,6 +78,11 @@ func TestMain(m *testing.M) {
 			}
 			fmt.Println("fake-opencode " + version)
 			os.Exit(0)
+		case engineWatchArg:
+			// muster #941: the process that ends this run's engines once the test
+			// process is gone (enginewatch_unix_test.go).
+			runEngineWatch(os.Stdin)
+			os.Exit(0)
 		case sandbox.LauncherArg:
 			// muster #439: this test binary is the sandbox launcher on Linux, as the
 			// service's own binary is in production.
@@ -166,8 +171,14 @@ func TestMain(m *testing.M) {
 	// test process and after the stand-in branches above, travels with every
 	// probe it execs without changing the environment a session sees.
 	os.Setenv("GORACE", withoutRaceExitSleep(os.Getenv("GORACE")))
+	// muster #941: before any engine is started. A run that could not watch its
+	// engines could leave them behind, so it does not go on.
+	if err := startEngineWatch(); err != nil {
+		fmt.Fprintf(os.Stderr, "opencode: starting the engine watcher: %v\n", err)
+		os.Exit(1)
+	}
 	code := m.Run()
-	// muster #607: fail the run if any stand-in engine outlived its test. The
+	// muster #607: fail the run if any engine outlived its test. The
 	// driver helpers stop their own; this is the backstop for one that did not.
 	guardAgainstLeakedEngines()
 	os.Exit(code)
@@ -756,6 +767,9 @@ func runFakeOpencode(args []string) {
 				select {
 				case <-r.Context().Done():
 					broken.Store(true)
+					// muster #840: before the marker, so a test that sees the
+					// marker finds the error on disk.
+					fakeAbortTurn()
 					_ = os.WriteFile(".fake-mcp-aborted", nil, 0o600)
 					return
 				case <-time.After(10 * time.Millisecond):
@@ -934,8 +948,15 @@ func runFakeOpencode(args []string) {
 			}
 			w.WriteHeader(http.StatusNoContent)
 		case path == "/session/"+sessionID+"/abort":
+			fakeAbortTurn()
 			writeJSON(w, true)
 		case path == "/session/"+sessionID+"/message":
+			// muster #992: a read of the record that fails. Not a 5xx, which is
+			// the wedge check's business.
+			if fileExists(".fake-fail-messages") {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
 			// Passed through as the planted file holds them, parts and all, and cut to
 			// the TAIL by `limit` the way the real server answers (muster #506): a
 			// stand-in that decoded into wireMessage dropped every part's text, so
@@ -1106,5 +1127,35 @@ func runProbeMCP(report string) {
 			result = map[string]any{}
 		}
 		_ = out.Encode(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": result})
+	}
+}
+
+// fakeAbortTurn is what 1.x writes on a reply it has not finished when the turn is
+// aborted, by a caller or by its question about the tool servers being cut off
+// (muster #840; measured on 1.19.6, the two are the same bytes): the reply is
+// completed and carries MessageAbortedError. With no unfinished reply in the
+// planted record it does nothing.
+func fakeAbortTurn() {
+	path := os.Getenv("XDG_DATA_HOME") + "/fake-messages.json"
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	var msgs []map[string]any
+	if json.Unmarshal(raw, &msgs) != nil || len(msgs) == 0 {
+		return
+	}
+	info, _ := msgs[len(msgs)-1]["info"].(map[string]any)
+	at, _ := info["time"].(map[string]any)
+	if info["role"] != "assistant" || info["error"] != nil || at == nil {
+		return
+	}
+	if done, _ := at["completed"].(float64); done != 0 {
+		return
+	}
+	at["completed"] = time.Now().UnixMilli()
+	info["error"] = map[string]any{"name": "MessageAbortedError", "data": map[string]string{"message": "Aborted"}}
+	if raw, err = json.Marshal(msgs); err == nil {
+		_ = os.WriteFile(path, raw, 0o600)
 	}
 }

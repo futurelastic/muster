@@ -197,7 +197,9 @@ const (
 	// above: nothing is waiting on a human's answer and no text is sitting
 	// unsent, because there is simply nothing painted yet to hold either.
 	// Used on PromptDelivery.WaitingOn only — see that type's own doc for
-	// why SessionState.WaitingOn does not need it.
+	// why SessionState.WaitingOn does not need it. Also the class of a prompt
+	// held for a delivery lane that is still waiting for the agent process
+	// (muster #979); Evidence says which of the two it is.
 	WaitingStarting WaitingReason = "starting"
 )
 
@@ -845,6 +847,17 @@ type SessionState struct {
 	// thing: there is no separate turn-end event to miss (api-http.md §4).
 	Usage *Usage `json:"usage,omitempty"`
 
+	// OpenTasks is the background work this session started and has not yet
+	// heard back from (muster #963; see OpenTask): a session can be `idle` while
+	// it waits for one. An empty list says none. Absent says not known — another
+	// runtime, a conversation or record that cannot be read, or one not read to
+	// its end yet — and DriverCapabilities.ReportsOpenTasks says whether it can
+	// ever arrive. It never changes Status.
+	//
+	// Only the single-session read carries it: not a listing and not an event,
+	// so it is not a material change.
+	OpenTasks []OpenTask `json:"openTasks,omitzero"`
+
 	// Scratch is how much the session's scratch directory holds (muster #419; see
 	// ScratchUsage), so a session that waits for review on gigabytes of fixtures
 	// can be seen before the disk is full. Absent means no figure, never zero.
@@ -874,7 +887,10 @@ type SessionState struct {
 	// account folder it is that folder's own sign-in (muster #833): the
 	// sign-in file where the runtime keeps one, else the newer of the folder's
 	// state file and sign-in file. For every other session it is the store of
-	// the machine's own sign-in, the one machine.account reports.
+	// the machine's own sign-in, the one machine.account reports: the sign-in
+	// file where the runtime keeps one, else its state file, which the runtime
+	// also writes in ordinary use, so there the value can move with no sign-in
+	// (muster #853).
 	//
 	// # What it answers, and what it does not
 	//
@@ -1057,6 +1073,9 @@ func UnknownBecause(confidence Confidence, why Ambiguity, evidence string) Sessi
 //
 // The rule for adding a field to this comparison: if a caller may branch on
 // it, it is material; if the documentation says not to parse it, it is not.
+//
+// OpenTasks (#963) is not compared although a caller branches on it: events are
+// made from listings, and no listing carries it.
 func (s SessionState) MateriallyDiffers(other SessionState) bool {
 	switch {
 	case s.Status != other.Status,
@@ -1105,8 +1124,9 @@ func (s SessionState) MateriallyDiffers(other SessionState) bool {
 // not fail to start because the tool could not be given to it. This is where
 // that is said instead.
 type MessagingTool struct {
-	// Available is true when the session's runtime reported the tool connected
-	// when it started.
+	// Available is true when the tool connected: the session's runtime reported
+	// it, or, where the runtime says nothing, the service answered the
+	// session's own handshake (muster #640).
 	Available bool `json:"available"`
 	// Reason says why the tool is not available, in words for a person. Empty
 	// when it is.
@@ -1142,11 +1162,17 @@ func sameTurns(a, b *int) bool {
 // make a stale answer detectable, and a driver that recycles a nonce would
 // silently disable the comparison. Question is left out: it is best-effort
 // prose above the options, and the options are the load-bearing part.
+//
+// ContentSource is compared (#663): a runtime's report of a prompt can land just
+// after the first look at its dialog, and the words it fills in move none of the
+// above. It can change back too, when a second report that fits the same dialog
+// makes neither usable. Each follows a request being raised or dropped, not a
+// poll, so it cannot flap between two reads of an unchanged session.
 func samePrompt(a, b *SessionPrompt) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
-	if a.Nonce != b.Nonce || a.Kind != b.Kind || a.Selected != b.Selected {
+	if a.Nonce != b.Nonce || a.Kind != b.Kind || a.Selected != b.Selected || a.ContentSource != b.ContentSource {
 		return false
 	}
 	if len(a.Options) != len(b.Options) {

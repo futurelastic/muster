@@ -35,7 +35,7 @@ const (
 )
 
 // adr303 is what every refusal on Windows points at.
-const adr303 = "ADR 303 (docs/adr/303-windows-ships-without-an-interactive-terminal-driver.md)"
+const adr303 = "ADR 303"
 
 // defaultRuntimeFor is the FLEET_RUNTIME value when the variable is unset.
 func defaultRuntimeFor(goos string) string {

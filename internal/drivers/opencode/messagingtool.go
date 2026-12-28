@@ -326,13 +326,22 @@ func (d *Driver) askMessagingInBackground(ctx context.Context, srv *server, path
 	answered := make(chan struct{})
 	go func() {
 		defer d.asks.Done()
+		// muster #816: for the report below, which reads the session's state.
+		defer func() {
+			if p := recover(); p != nil {
+				d.sayPanic("reporting a late answer about the messaging tool", p)
+			}
+		}()
 		// Outside the per-runtime request cap and the wedge check: a request that
 		// is waiting for somebody else's tool server is neither a busy slot nor a
 		// stuck runtime.
-		available, reason := d.askMessaging(asking, srv, path,
-			func(ctx context.Context, srv *server, method, path string, body, out any) error {
-				return d.exchange(ctx, srv, method, path, body, out, false)
-			})
+		available, reason := false, messagingUnconfirmed
+		d.contained("asking a runtime about the messaging tool", func() {
+			available, reason = d.askMessaging(asking, srv, path,
+				func(ctx context.Context, srv *server, method, path string, body, out any) error {
+					return d.exchange(ctx, srv, method, path, body, out, false)
+				})
+		})
 		// A server this driver stopped said nothing about the tool.
 		if srv.stopping.Load() {
 			close(answered)
@@ -417,6 +426,8 @@ func (d *Driver) recordMessaging(id string, srv *server) (knownSession, bool) {
 	if d.store != nil && d.shared == nil {
 		if rec := d.store.load(id); rec != nil {
 			rec.MessagingTool = d.messagingRecord(srv)
+			// muster #992: the question is over, so no end of the service can cut it.
+			rec.Asked = nil
 			if err := d.store.write(rec); err != nil {
 				d.say("opencode: could not record whether session %s has the messaging tool: %v", id, err)
 			}

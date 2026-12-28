@@ -51,6 +51,7 @@ import (
 //	                                                             idle state it ends in
 //	session.deleted   gone on the runtime                     -> session.closed
 //	permission.*      an ask raised, answered or withdrawn    -> session.state (see below)
+//	question.*        a question raised, answered, dismissed  -> session.state (see below)
 //	Close, process exit                                       -> session.closed
 //
 //	message.updated, message.part.updated, message.part.delta,
@@ -58,8 +59,8 @@ import (
 //	                                                         (recordevent.go, muster #444)
 //
 // Everything else the bus publishes — file and LSP events, session.updated (a
-// title change; the service holds a renamed session's name, muster #872), question prompts (Respond does not
-// answer them), heartbeats — is DROPPED, and none of it is invented into an
+// title change; the service holds a renamed session's name, muster #872),
+// heartbeats — is DROPPED, and none of it is invented into an
 // existing kind. Events about a session this
 // driver did not create (a child session the runtime started for itself) are
 // dropped too: they are not in this driver's session universe.
@@ -427,6 +428,14 @@ func (s *subscription) retryAttach(srv *server) {
 		delete(s.retrying, srv)
 		s.mu.Unlock()
 	}()
+	// muster #816: a panic ends this follower's stream as a gap: it may have said
+	// only part of where the server's sessions stand.
+	defer func() {
+		if p := recover(); p != nil {
+			s.d.sayPanic("attaching late to the event bus of session "+s.d.runtimeName(srv), p)
+			s.fail(s.d.gapAfterPanic("attaching late to the runtime's event bus"))
+		}
+	}()
 	wait := busReopenMin
 	for {
 		t := time.NewTimer(wait)
@@ -719,7 +728,8 @@ func (s *subscription) handle(srv *server, ev busEvent) {
 		}
 	case "session.error":
 		s.failure(ref, srv, p.Error)
-	case "permission.asked", "permission.updated", "permission.replied":
+	case "permission.asked", "permission.updated", "permission.replied",
+		"question.asked", "question.replied", "question.rejected":
 		s.permissionChanged(ref, srv)
 	case "message.updated", "message.removed", "message.part.updated", "message.part.removed", "message.part.delta":
 		// The runtime's record changed (muster #444). A hint to look, never a
@@ -878,7 +888,7 @@ func (s *subscription) reportState(ref fleet.SessionRef, srv *server, announceId
 		// baseline rather than leave a consumer on a state that may be stale.
 		s.fail(&fleet.Error{
 			Kind:      fleet.ErrorUnreachable,
-			Message:   fmt.Sprintf("the runtime raised a permission event and its session state could not be read afterwards (%v); changes after this point were not seen", err),
+			Message:   fmt.Sprintf("the runtime raised a permission or question event and its session state could not be read afterwards (%v); changes after this point were not seen", err),
 			Machine:   s.d.machine,
 			Retryable: true,
 		})

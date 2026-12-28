@@ -189,6 +189,37 @@ func TestStaticMarkersAreTiedToTheClassifier(t *testing.T) {
 			return classifyPromptKind(&fleet.SessionPrompt{Options: opts}) == fleet.PromptAccountChanged &&
 				classifyPromptKind(&fleet.SessionPrompt{Options: []string{"Continue, and don't ask again for A → B", "Exit"}}) == ""
 		},
+		// The open-task reader (#963): each is read from a record holding that
+		// wording, so the reader cannot stop keying on it unnoticed.
+		"backgroundtaskid": func() bool {
+			return openAfter(callOf("Bash"), resultOf("ran", `{"backgroundTaskId":"t1"}`)) == 1
+		},
+		"async_launched": func() bool {
+			return openAfter(callOf("Agent"), resultOf("launched", `{"status":"async_launched","agentId":"t1"}`)) == 1
+		},
+		"resumedagentid": func() bool {
+			return openAfter(callOf("SendMessage"), resultOf("resumed", `{"resumedAgentId":"t1"}`)) == 1
+		},
+		"is still running after ": func() bool {
+			return openAfter(callOf("mcp__a__b"), resultOf(`MCP tool "a/b" is still running after 2m. It was moved to the background as task t1.`, `null`)) == 1
+		},
+		"moved to the background as task ": func() bool {
+			return openAfter(callOf("mcp__a__b"), resultOf(`MCP tool "a/b" was moved to the background as task t1.`, `null`)) == 1
+		},
+		"<task-notification>": func() bool {
+			started := resultOf("ran", `{"backgroundTaskId":"t1"}`)
+			return openAfter(callOf("Bash"), started,
+				`{"type":"queue-operation","operation":"enqueue","content":"<task-notification>\n<task-id>t1</task-id>\n<status>completed</status>"}`) == 0
+		},
+		"stopped with background work of its own still running": func() bool {
+			return openAfter(callOf("Agent"), resultOf("launched", `{"status":"async_launched","agentId":"t1"}`),
+				`{"type":"queue-operation","operation":"enqueue","content":"<task-notification>\n<task-id>t1</task-id>\n<status>completed</status>\n<note>This agent stopped with background work of its own still running.</note>"}`) == 1
+		},
+		"derived-from": func() bool {
+			m := newOpenTaskMemo()
+			m.feed([]byte(`{"type":"derived-from","sessions":[{"id":"before","via":"clear"}]}`))
+			return m.parent == "before"
+		},
 		// controlStateIn
 		"/rc active": func() bool {
 			st, ok := controlStateIn("/rc active")
@@ -1083,4 +1114,22 @@ func TestC1NamesTheImportsKeysWhenTheSeededDirectoryStillAsks(t *testing.T) {
 func feedbackWordingReads(text, marker string, want feedbackState) bool {
 	state, _, ok := parseFeedbackStatus(text)
 	return ok && state == want && strings.Contains(strings.ToLower(text), marker)
+}
+
+// openAfter is how many tasks the reader holds open after these record lines.
+func openAfter(lines ...string) int {
+	m := newOpenTaskMemo()
+	for _, line := range lines {
+		m.feed([]byte(line))
+	}
+	return len(m.open)
+}
+
+func callOf(tool string) string {
+	return `{"type":"assistant","message":{"content":[{"type":"tool_use","id":"c1","name":"` + tool + `"}]}}`
+}
+
+func resultOf(text, result string) string {
+	raw, _ := json.Marshal(text)
+	return `{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"c1","content":` + string(raw) + `}]},"toolUseResult":` + result + `}`
 }

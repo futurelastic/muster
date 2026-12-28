@@ -15,6 +15,7 @@ import (
 	"os"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -36,8 +37,9 @@ import (
 //
 // The one rule every check below serves: a session is closed only when the run
 // can bring it back, and only when closing it destroys nothing — no turn in
-// progress, no text nobody submitted, no send waiting. A row that fails that says
-// why and keeps its session.
+// progress, no text nobody submitted, no send waiting, no background task still
+// open (unless the run was asked to ignore those, muster #973). A row that fails
+// that says why and keeps its session.
 //
 // Caller environment values live in this process's memory only. The run's
 // document carries their names, so a restart can tell that a session needs them
@@ -56,6 +58,17 @@ const (
 	relaunchSettleWait     = 60 * time.Second
 	relaunchCreateTries    = 3
 	relaunchCreateRetryGap = 5 * time.Second
+	// relaunchTaskLookGap is how often a session kept by its open tasks is read
+	// again (muster #973): a task may never end, and the run may wait a day.
+	relaunchTaskLookGap = 30 * time.Second
+	// relaunchTasksUnknownWait is how long a list of tasks that is not known is
+	// waited for. A long record is read in the background, and the first answer
+	// for it is "not known".
+	relaunchTasksUnknownWait = 60 * time.Second
+	// relaunchTasksNamed and relaunchTaskFieldMax bound what a row quotes of the
+	// tasks: their ids and tool names come from outside the service.
+	relaunchTasksNamed   = 5
+	relaunchTaskFieldMax = 64
 )
 
 // relaunchDoc is the persisted form.
@@ -69,14 +82,20 @@ type relaunchRun struct {
 	Key     string          `json:"key"`
 	// Principal is who started the run; its grants were checked then. Empty on a
 	// machine with no principal table.
-	Principal  string               `json:"principal,omitempty"`
-	When       fleet.RelaunchWhen   `json:"when"`
-	Assume     bool                 `json:"assume,omitempty"`
-	CreatedAt  time.Time            `json:"createdAt"`
-	ExpiresAt  time.Time            `json:"expiresAt"`
-	FinishedAt *time.Time           `json:"finishedAt,omitempty"`
-	Status     fleet.RelaunchStatus `json:"status"`
-	Knobs      fleet.RelaunchKnobs  `json:"knobs"`
+	Principal string `json:"principal,omitempty"`
+	// StartedBy is that caller as a closed record names it (muster #993), for
+	// the closedFor of every session the run closes. A run saved before the
+	// field reads none, and its closes say `unknown`.
+	StartedBy *fleet.Opener      `json:"startedBy,omitempty"`
+	When      fleet.RelaunchWhen `json:"when"`
+	Assume    bool               `json:"assume,omitempty"`
+	// IgnoreOpenTasks is fleet.RelaunchRequest.IgnoreOpenTasks.
+	IgnoreOpenTasks bool                 `json:"ignoreOpenTasks,omitempty"`
+	CreatedAt       time.Time            `json:"createdAt"`
+	ExpiresAt       time.Time            `json:"expiresAt"`
+	FinishedAt      *time.Time           `json:"finishedAt,omitempty"`
+	Status          fleet.RelaunchStatus `json:"status"`
+	Knobs           fleet.RelaunchKnobs  `json:"knobs"`
 
 	Batch   int  `json:"batch"`
 	Gap     int  `json:"gap"`
@@ -125,6 +144,11 @@ type relaunchRow struct {
 	// (muster #612). Saved with the run: the close deletes the seen record.
 	OpenedBy *fleet.Opener        `json:"openedBy,omitempty"`
 	Parent   *fleet.ParentSession `json:"parent,omitempty"`
+	// Handle names the credential record of the session the run closed, whose
+	// request records (muster #766) and sent messages (muster #978) move to the one
+	// that replaces it. Saved before the close; empty moves nothing. Not on the
+	// wire.
+	Handle string `json:"handle,omitempty"`
 	// Recipe is how the session was launched; nil when nothing was recorded.
 	Recipe *launchRecipe `json:"recipe,omitempty"`
 	// EnvNames are the names of the caller environment given to the run.
@@ -183,6 +207,33 @@ func (r *relaunchRow) inFlight() bool {
 
 func (r *relaunchRun) active() bool { return r.Status == fleet.RelaunchRunning }
 
+// between lists the sessions of rt that a run is closing, or has closed and has
+// yet to start again, on account id (muster #796). A row still `closing` between
+// passes has a close nobody answered, so its session may be gone already. A row
+// bound to no account is taken to run on the machine's own sign-in. The caller
+// holds stepMu.
+func (rr *relaunchRunner) between(machine fleet.MachineId, rt fleet.RuntimeId, id string) []fleet.SessionRef {
+	rr.mu.Lock()
+	defer rr.mu.Unlock()
+	var out []fleet.SessionRef
+	for _, run := range rr.runs {
+		if !run.active() || run.Runtime != rt {
+			continue
+		}
+		for _, row := range run.Rows {
+			on := row.Account
+			if on == "" {
+				on = "_primary"
+			}
+			gap := row.State == fleet.RelaunchRowClosing || row.State == fleet.RelaunchRowCreating && row.Closed
+			if on == id && gap {
+				out = append(out, fleet.SessionRef{Machine: machine, ID: row.ID, Name: row.Name})
+			}
+		}
+	}
+	return out
+}
+
 // relaunchRowRef names one row of one run.
 type relaunchRowRef struct {
 	run string
@@ -203,6 +254,9 @@ type relaunchRunner struct {
 	env map[relaunchRowRef]map[string]string
 	// armed is when a row's first state read passed, for the second read.
 	armed map[relaunchRowRef]time.Time
+	// tasks is what is remembered of a waiting row its background tasks keep
+	// (muster #973). In memory only: a restart looks again at once.
+	tasks map[relaunchRowRef]taskWait
 	marks map[labelKey]bool
 	// inflight counts the changing calls in progress per session id.
 	inflight map[string]int
@@ -224,6 +278,7 @@ func newRelaunchRunner() *relaunchRunner {
 	return &relaunchRunner{
 		env:      map[relaunchRowRef]map[string]string{},
 		armed:    map[relaunchRowRef]time.Time{},
+		tasks:    map[relaunchRowRef]taskWait{},
 		marks:    map[labelKey]bool{},
 		inflight: map[string]int{},
 		now:      time.Now,
@@ -337,7 +392,7 @@ func (rr *relaunchRunner) admit(id string, hint fleet.RuntimeId) (release func()
 }
 
 // mark takes the session for a run, unless a changing call is already in
-// progress on it.
+// progress on it. A run goes through Service.markRelaunch.
 func (rr *relaunchRunner) mark(rt fleet.RuntimeId, id string) bool {
 	rr.mu.Lock()
 	defer rr.mu.Unlock()
@@ -346,6 +401,16 @@ func (rr *relaunchRunner) mark(rt fleet.RuntimeId, id string) bool {
 	}
 	rr.marks[labelKey{rt, id}] = true
 	return true
+}
+
+// markRelaunch marks a session for a paced relaunch, under waitMu. A pass over
+// the waiting messages holds that lock from its look at the mark to its staging,
+// so the mark lands before the pass or after it, never between (muster #922).
+// waitMu is taken before rr.mu, as in the pass.
+func (s *Service) markRelaunch(rt fleet.RuntimeId, id string) bool {
+	s.waitMu.Lock()
+	defer s.waitMu.Unlock()
+	return s.relaunch.mark(rt, id)
 }
 
 func (rr *relaunchRunner) unmark(rt fleet.RuntimeId, id string) {
@@ -555,7 +620,8 @@ func (s *Service) endWaiting(run *relaunchRun) {
 		if row.State != fleet.RelaunchRowWaiting {
 			continue
 		}
-		s.skipRow(run, i, reason, "")
+		// A row that was waiting on something it could name keeps the words.
+		s.skipRow(run, i, reason, row.Error)
 		if reason == fleet.RelaunchExpiredRow {
 			rr.update(func() { run.Expired = true })
 		}
@@ -570,6 +636,7 @@ func (s *Service) skipRow(run *relaunchRun, i int, reason, errText string) {
 	rr.update(func() {
 		row.State, row.Reason, row.Error = fleet.RelaunchRowSkipped, reason, errText
 		delete(rr.armed, relaunchRowRef{run.ID, i})
+		delete(rr.tasks, relaunchRowRef{run.ID, i})
 		delete(rr.env, relaunchRowRef{run.ID, i})
 	})
 }
@@ -887,6 +954,13 @@ func (s *Service) armRow(ctx context.Context, run *relaunchRun, d driver.Driver,
 			return false
 		}
 	}
+	// A session kept by its background tasks is not read again on every pass.
+	rr.mu.Lock()
+	early := rr.now().Before(rr.tasks[relaunchRowRef{run.ID, i}].lookAt)
+	rr.mu.Unlock()
+	if early {
+		return false
+	}
 	// A cheap read before the mark.
 	if reason, errText := s.readReady(ctx, d, run, row); reason != "" {
 		s.busy(run, i, reason, errText)
@@ -900,7 +974,11 @@ func (s *Service) armRow(ctx context.Context, run *relaunchRun, d driver.Driver,
 		s.skipRow(run, i, reason, errText)
 		return false
 	}
-	if !rr.mark(run.Runtime, row.ID) {
+	// Before the mark and the second state read, which stays the last one.
+	if !s.clearOfTasks(ctx, run, d, i) {
+		return false
+	}
+	if !s.markRelaunch(run.Runtime, row.ID) {
 		s.busy(run, i, fleet.RelaunchInputPending, "a call that changes the session is in progress")
 		return false
 	}
@@ -926,6 +1004,123 @@ func (s *Service) busy(run *relaunchRun, i int, reason, errText string) {
 	rr.mu.Lock()
 	delete(rr.armed, relaunchRowRef{run.ID, i})
 	rr.mu.Unlock()
+	s.forgetTasks(run, i)
+}
+
+// taskWait is what a run remembers of a row its background tasks keep.
+type taskWait struct {
+	// lookAt is when the session is read again.
+	lookAt time.Time
+	// unknownSince is when the list was first not known, zero once it was.
+	unknownSince time.Time
+}
+
+// forgetTasks drops what was remembered of a waiting row's tasks, and takes their
+// reason off the row. An unchanged row is not written.
+func (s *Service) forgetTasks(run *relaunchRun, i int) {
+	rr := s.relaunch
+	row := run.Rows[i]
+	rr.mu.Lock()
+	delete(rr.tasks, relaunchRowRef{run.ID, i})
+	rr.mu.Unlock()
+	if row.Reason != "" || row.Error != "" {
+		rr.update(func() { row.Reason, row.Error = "", "" })
+	}
+}
+
+// clearOfTasks reports whether no background task keeps the row's session from
+// being closed (muster #973). When one does, or that cannot be told, it ends the
+// row or leaves it waiting with the reason on it.
+func (s *Service) clearOfTasks(ctx context.Context, run *relaunchRun, d driver.Driver, i int) bool {
+	rr := s.relaunch
+	row := run.Rows[i]
+	reason, errText := s.openTasksReason(ctx, d, run, row)
+	switch {
+	case reason == "":
+		s.forgetTasks(run, i)
+		return true
+	case reason == fleet.RelaunchSessionReplaced,
+		// A list not known yet is waited for under `now` too.
+		run.When == fleet.RelaunchNow && reason != fleet.RelaunchOpenTasksUnknown:
+		s.skipRow(run, i, reason, errText)
+		return false
+	}
+	ref := relaunchRowRef{run.ID, i}
+	now := rr.now()
+	rr.mu.Lock()
+	wait := rr.tasks[ref]
+	gap := relaunchReadGap
+	switch reason {
+	case fleet.RelaunchOpenTasks:
+		gap, wait.unknownSince = relaunchTaskLookGap, time.Time{}
+	case fleet.RelaunchOpenTasksUnknown:
+		if wait.unknownSince.IsZero() {
+			wait.unknownSince = now
+		}
+	}
+	wait.lookAt = now.Add(gap)
+	rr.tasks[ref] = wait
+	rr.mu.Unlock()
+	if reason == fleet.RelaunchOpenTasksUnknown && now.Sub(wait.unknownSince) >= relaunchTasksUnknownWait {
+		s.skipRow(run, i, reason, errText)
+		return false
+	}
+	rr.unmark(run.Runtime, row.ID)
+	if row.Reason != reason || row.Error != errText {
+		rr.update(func() { row.Reason, row.Error = reason, errText })
+	}
+	return false
+}
+
+// openTasksReason is why background work keeps the row's session from being
+// closed, or "". It is a read of its own, next to readReady and never instead of
+// it: the single-session read may answer from an earlier capture of the screen.
+func (s *Service) openTasksReason(ctx context.Context, d driver.Driver, run *relaunchRun, row *relaunchRow) (reason, errText string) {
+	if run.IgnoreOpenTasks || !d.Capabilities().ReportsOpenTasks {
+		return "", ""
+	}
+	reader, ok := d.(driver.SessionReader)
+	if !ok {
+		return fleet.RelaunchOpenTasksUnknown, "this runtime has no single-session read"
+	}
+	cctx, cancel := s.driverCtx(ctx, d)
+	defer cancel()
+	req := s.relaunchCaller(run)
+	req.Expect.StartedAt = row.StartedAt
+	read, err := reader.ReadSession(cctx, req, fleet.SessionRef{Machine: s.self, ID: row.ID}, nil)
+	switch {
+	case err != nil:
+		return fleet.RelaunchStateUnread, err.Error()
+	case read.Session == nil:
+		return fleet.RelaunchStateUnread, "the session was not there to be read"
+	case row.StartedAt != nil && read.Session.StartedAt != nil && !row.StartedAt.Equal(*read.Session.StartedAt):
+		return fleet.RelaunchSessionReplaced, ""
+	}
+	tasks := read.Session.State.OpenTasks
+	switch {
+	case tasks == nil:
+		return fleet.RelaunchOpenTasksUnknown, "which background tasks are open is not known"
+	case len(tasks) == 0:
+		return "", ""
+	}
+	return fleet.RelaunchOpenTasks, openTasksText(tasks)
+}
+
+// openTasksText names the tasks a row is kept by. It carries no ages, so a row
+// whose tasks have not changed is not written again.
+func openTasksText(tasks []fleet.OpenTask) string {
+	named := make([]string, 0, relaunchTasksNamed)
+	for _, t := range tasks[:min(len(tasks), relaunchTasksNamed)] {
+		named = append(named, fmt.Sprintf("%s %s (%s)",
+			logtext.Text(string(t.Kind), relaunchTaskFieldMax),
+			logtext.Text(t.ID, relaunchTaskFieldMax),
+			logtext.Text(t.Tool, relaunchTaskFieldMax)))
+	}
+	out := "open tasks: " + strings.Join(named, ", ")
+	if more := len(tasks) - len(named); more > 0 {
+		out += fmt.Sprintf(", and %d more", more)
+	}
+	return out
 }
 
 // preflight asks, before anything is closed, whether a create of this session
@@ -1073,6 +1268,10 @@ func (s *Service) launchRow(ctx context.Context, run *relaunchRun, d driver.Driv
 		return // a rename moved it: the next pass arms it under its new id
 	}
 	s.refreshRow(run, i, sess)
+	// A task may have started since the row was armed. The state is read after it.
+	if !s.clearOfTasks(ctx, run, d, i) {
+		return
+	}
 	if reason, errText := s.readReady(ctx, d, run, row); reason != "" {
 		s.busy(run, i, reason, errText)
 		return
@@ -1080,6 +1279,13 @@ func (s *Service) launchRow(ctx context.Context, run *relaunchRun, d driver.Driv
 	if reason, errText := s.preflight(ctx, run, d, i, sess, items); reason != "" {
 		s.skipRow(run, i, reason, errText)
 		return
+	}
+	// muster #766: read while the old session is there, and only when this listing
+	// shows the conversation that is about to be resumed. Always assigned, so a row
+	// that went back to waiting keeps none from before.
+	var handle string
+	if conversationID(sess) == row.Conversation {
+		handle, _ = s.sessionHandle(run.Runtime, row.ID, sess.StartedAt)
 	}
 	stopped := false
 	saveErr := rr.update(func() {
@@ -1089,7 +1295,7 @@ func (s *Service) launchRow(ctx context.Context, run *relaunchRun, d driver.Driv
 			return
 		}
 		row.State, row.Reason, row.Error = fleet.RelaunchRowClosing, "", ""
-		row.ClosedAt = rr.now()
+		row.ClosedAt, row.Handle = rr.now(), handle
 	})
 	if !stopped && saveErr != nil {
 		// Without the row on disk a restart could not bring the session back.
@@ -1107,7 +1313,7 @@ func (s *Service) launchRow(ctx context.Context, run *relaunchRun, d driver.Driv
 
 	req := s.relaunchCaller(run)
 	req.Expect.StartedAt = row.StartedAt
-	err := s.closeForRelaunch(ctx, req, row.ID, run.Runtime)
+	err := s.closeForRelaunch(ctx, req, row.ID, run.Runtime, closedForOf(run.StartedBy, "relaunch"))
 	s.lists.invalidate()
 	s.auditRelaunch(run, GrantClose, row.ID, err)
 	rr.update(func() { run.Open, run.LastLaunch = true, rr.now() })
@@ -1123,6 +1329,12 @@ func (s *Service) launchRow(ctx context.Context, run *relaunchRun, d driver.Driv
 // by a close that reported closeErr: if the same run is still there nothing
 // happened, and if it is gone it is brought back.
 func (s *Service) recoverClosing(ctx context.Context, run *relaunchRun, d driver.Driver, i int, closeErr error) {
+	// muster #828: a close nobody answered may still take effect, so it is not
+	// "refused". The row stays `closing`, and a later pass reads what became of it.
+	var unanswered *fleet.Error
+	if errors.As(closeErr, &unanswered) && unanswered.Reason == fleet.ReasonOutcomeUnknown {
+		return
+	}
 	rr := s.relaunch
 	row := run.Rows[i]
 	items, complete := s.runtimeSessions(ctx, d, run.Runtime)
@@ -1313,17 +1525,25 @@ func (s *Service) createRow(ctx context.Context, run *relaunchRun, d driver.Driv
 		}
 	}
 	spec := driverSpec(s.self, row, body)
+	endName := func(error) {}
+	defer func() { endName(nil) }()
 	if ferr != nil {
 		err = ferr
 	} else {
 		made = createOrigin{at: s.history.now(), openedBy: row.OpenedBy, parent: row.Parent, route: "relaunch/" + run.ID}
-		sess, err = d.Create(cctx, s.relaunchCaller(run), row.CreateKey, spec)
+		// muster #926: numbered around a held name. The row, not CreateKey,
+		// names the create: each try has a new key.
+		var createCtx context.Context
+		createCtx, endName = s.beginCreateName(cctx, s.relaunchCaller(run), d, run.Runtime,
+			"relaunch/"+run.ID+"/"+strconv.Itoa(i), spec)
+		sess, err = d.Create(createCtx, s.relaunchCaller(run), row.CreateKey, spec)
 		s.lists.invalidate()
 		s.auditRelaunch(run, GrantCreate, row.ID, err)
 		// The gap to the next batch is measured from the last launch.
 		rr.update(func() { run.LastLaunch = rr.now() })
 	}
 	if err != nil {
+		endName(err)
 		rr.update(func() { row.Error, row.RetryAt = err.Error(), rr.now().Add(relaunchCreateRetryGap) })
 		if row.Tries >= relaunchCreateTries {
 			// The last attempt may still have started it; the next pass looks
@@ -1334,6 +1554,7 @@ func (s *Service) createRow(ctx context.Context, run *relaunchRun, d driver.Driv
 		return
 	}
 	s.completeCreate(cctx, r, d, &sess, spec, run.Runtime, true, launch, made)
+	endName(nil)
 	rr.update(func() { row.NewID, row.Progress, row.Error = sess.ID, rr.now(), "" })
 	if sess.ID != row.ID {
 		s.endRow(run, i, fleet.RelaunchRowFailed, fleet.RelaunchNameTaken,
@@ -1495,12 +1716,12 @@ func (s *Service) settleRow(ctx context.Context, run *relaunchRun, d driver.Driv
 				rr.latch(run)
 			}
 			rr.update(func() { row.PromptKind = p.Kind })
-			s.endRow(run, i, fleet.RelaunchRowHeld, reason, "seen first after a restart of this service, so not answered")
+			s.holdRow(ctx, run, d, i, reason, "seen first after a restart of this service, so not answered")
 			return
 		}
 		if choice == 0 {
 			rr.update(func() { row.PromptKind = p.Kind })
-			s.endRow(run, i, fleet.RelaunchRowHeld, fleet.RelaunchPrompt, "")
+			s.holdRow(ctx, run, d, i, fleet.RelaunchPrompt, "")
 			return
 		}
 		rr.latch(run)
@@ -1509,7 +1730,7 @@ func (s *Service) settleRow(ctx context.Context, run *relaunchRun, d driver.Driv
 		case !due:
 		case row.Answers >= run.Knobs.RetryLimit:
 			rr.update(func() { row.PromptKind = p.Kind })
-			s.endRow(run, i, fleet.RelaunchRowHeld, fleet.RelaunchStartupMenu, "")
+			s.holdRow(ctx, run, d, i, fleet.RelaunchStartupMenu, "")
 		default:
 			// Counted before it is sent: a restart must not answer more often.
 			rr.update(func() { row.Answers, row.AnsweredAt, row.Progress = row.Answers+1, now, now })
@@ -1533,12 +1754,136 @@ func (s *Service) settleRow(ctx context.Context, run *relaunchRun, d driver.Driv
 				return
 			}
 		}
-		s.endRow(run, i, fleet.RelaunchRowResumed, "", "")
+		// muster #766: a session can read idle before the listing names its
+		// conversation, so a move that is owed is waited for.
+		moved, why := s.moveRecords(run, i, items)
+		if !moved && now.Sub(row.Progress) < relaunchSettleWait {
+			return
+		}
+		s.endRow(run, i, fleet.RelaunchRowResumed, "", why)
 	case fleet.StatusDead:
 		s.endRow(run, i, fleet.RelaunchRowFailed, fleet.RelaunchExited, "")
 	default:
 		unanswered("")
 	}
+}
+
+// ---------------------------------------------------------------------------
+// What follows the conversation (muster #766, #978)
+// ---------------------------------------------------------------------------
+
+// holdRow ends a row held at a prompt. The request numbers and the sent messages
+// move if the new session is already shown to hold the conversation. A person must
+// be able to answer the prompt, so the row does not wait for that.
+func (s *Service) holdRow(ctx context.Context, run *relaunchRun, d driver.Driver, i int, reason, errText string) {
+	items, _ := s.runtimeSessions(ctx, d, run.Runtime)
+	if _, why := s.moveRecords(run, i, items); why != "" {
+		errText = strings.TrimPrefix(errText+"; "+why, "; ")
+	}
+	s.endRow(run, i, fleet.RelaunchRowHeld, reason, errText)
+}
+
+// moveRecords moves what is kept under the credential of the session a row closed
+// to the one that replaced it, once items shows that the new one holds the same
+// conversation: its request records (muster #766) and then what it sent (muster
+// #978). The two are separate documents, each written whole, and the row is on
+// disk as unfinished until it ends, so a restart between the two writes moves what
+// is left. done is false while the conversation is not shown or a write failed,
+// and either may still come right; why names what stayed behind. The caller still
+// holds the row's mark.
+func (s *Service) moveRecords(run *relaunchRun, i int, items []fleet.Session) (done bool, why string) {
+	row := run.Rows[i]
+	if row.Handle == "" {
+		return true, ""
+	}
+	requests, sent := s.requests.names(row.Handle), s.sent.names(row.Handle)
+	if !requests && !sent {
+		return true, ""
+	}
+	n := slices.IndexFunc(items, func(it fleet.Session) bool { return it.ID == row.NewID })
+	if n < 0 || !s.ownCreate(row, items[n]) || row.Conversation == "" || conversationID(items[n]) != row.Conversation {
+		return false, notMoved(requests, sent, "it was not shown to hold the same conversation")
+	}
+	handle, ok := s.sessionHandle(run.Runtime, row.NewID, items[n].StartedAt)
+	if !ok || handle == row.Handle {
+		return true, notMoved(requests, sent, "it has no credential of its own")
+	}
+	failed := func(what string, err error) bool {
+		if err == nil {
+			return false
+		}
+		log.Printf("muster: relaunch %s: %s of %q could not be moved: %s (#766, #978)",
+			run.ID, what, row.ID, logtext.Text(err.Error(), auditErrorMax))
+		return true
+	}
+	// Each is tried whether or not the other could be saved.
+	requests = requests && failed("request records", s.requests.move(row.Handle, handle))
+	sent = sent && failed("sent messages", s.sent.move(row.Handle, handle))
+	if requests || sent {
+		return false, notMoved(requests, sent, "they could not be saved")
+	}
+	return true, ""
+}
+
+// notMoved says which of a closed session's records stayed behind, and why.
+func notMoved(requests, sent bool, reason string) string {
+	what := "the sent messages"
+	switch {
+	case requests && sent:
+		what = "the request numbers and the sent messages"
+	case requests:
+		what = "the request numbers"
+	}
+	return what + " were not moved to the new session: " + reason
+}
+
+// sessionHandle is the credential handle of the session at (rt, id) that started
+// at startedAt.
+func (s *Service) sessionHandle(rt fleet.RuntimeId, id string, startedAt *fleet.Timestamp) (string, bool) {
+	creds := s.sessionCredentialStore()
+	handle, ok := creds.HandleOf(rt, id)
+	if !ok {
+		return "", false
+	}
+	rec, ok := creds.Resolve(handle)
+	if !ok || (rec.StartedAt != nil && startedAt != nil && !rec.StartedAt.Equal(*startedAt)) {
+		return "", false
+	}
+	return handle, true
+}
+
+// replacing reports whether a row in flight is closing and resuming the session
+// whose credential record is handle, and names that session. A row is on disk
+// before its handle can end, and its records move before it ends, so "no" after a
+// look that failed means any move is there to be read.
+func (rr *relaunchRunner) replacing(handle string) (id string, ok bool) {
+	rr.mu.Lock()
+	defer rr.mu.Unlock()
+	for _, run := range rr.runs {
+		for _, row := range run.Rows {
+			if handle != "" && row.Handle == handle && row.inFlight() {
+				return row.ID, true
+			}
+		}
+	}
+	return "", false
+}
+
+// replacingSession reports whether a row in flight is bringing up the session at
+// (rt, id), whose credential is handle, in place of one whose records have yet to
+// move.
+func (rr *relaunchRunner) replacingSession(rt fleet.RuntimeId, id, handle string) bool {
+	rr.mu.Lock()
+	defer rr.mu.Unlock()
+	for _, run := range rr.runs {
+		for _, row := range run.Rows {
+			if run.Runtime == rt && row.inFlight() && row.Handle != "" && row.Handle != handle &&
+				(row.ID == id || row.NewID == id) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // ---------------------------------------------------------------------------

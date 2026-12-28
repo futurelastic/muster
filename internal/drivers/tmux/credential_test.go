@@ -47,7 +47,7 @@ func TestParseRowsReadsTheCredentialAndAcceptsListingsWithoutIt(t *testing.T) {
 			t.Errorf("%s: account = %q, want %q", c.name, rows[0].account, want)
 		}
 	}
-	if _, err := parseRows(nine+sep+"1"+sep+"c"+sep+"work"+sep+"extra¶\n", sep, "¶"); err == nil {
+	if _, err := parseRows(nine+sep+"1"+sep+"c"+sep+"work"+sep+"k3x9q2m7ab"+sep+"extra¶\n", sep, "¶"); err == nil {
 		t.Error("a listing with an unexpected number of fields was accepted")
 	}
 }

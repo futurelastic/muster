@@ -91,14 +91,14 @@ func TestOutOfTimeMessageDoesNotCopyTheWrappedText(t *testing.T) {
 // fixed sentence says what to look at besides the budget named, and it is the
 // driver's words, so it does not open the door to the wrapped error's text.
 func TestOutOfTimeMessageCarriesTheStepHint(t *testing.T) {
-	hint := "this session's project has plugins the runtime loads before it answers (`probe.js`); see docs/install.md"
+	hint := "this session's project has plugins the runtime loads before it answers (`probe.js`); see `muster guide repair`"
 	own := &driver.StepTimeout{
 		Step: "the wait for the runtime to become ready", Budget: 10 * time.Second,
 		Err: context.DeadlineExceeded, Hint: hint,
 	}
 	err := fmt.Errorf("opencode: server at 127.0.0.1:41234 in /some/dir did not become ready: %w", own)
 	msg := outOfTimeMessage(err, 30*time.Second)
-	for _, want := range []string{"its own budget of 10s", "probe.js", "docs/install.md"} {
+	for _, want := range []string{"its own budget of 10s", "probe.js", "muster guide repair"} {
 		if !strings.Contains(msg, want) {
 			t.Errorf("message %q does not say %q", msg, want)
 		}

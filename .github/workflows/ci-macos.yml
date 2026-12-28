@@ -59,9 +59,9 @@ concurrency:
   cancel-in-progress: ${{ github.ref != format('refs/heads/{0}', github.event.repository.default_branch) }}
 
 jobs:
-  # The macOS half stops short of loading: a Background launchd job needs a login
-  # session a hosted runner does not give. It does run the real install path as
-  # far as the unit and lint what was written.
+  # The macOS half runs the real install path and lints what was written. It
+  # loads the unit once, for the start with a locked state directory (#964); the
+  # full lifecycle is exercised on Linux.
   service-macos:
     name: muster service plist (macOS)
     # A pull request from this repository is tested by its push run, as in ci.yml.
@@ -70,7 +70,10 @@ jobs:
     # A job that gets a runner finishes well inside this; the queue is not counted.
     timeout-minutes: 30
     steps:
+      # The history, for the step that asks what this change touches (#984).
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
@@ -121,15 +124,21 @@ jobs:
           command -v tmux >/dev/null || brew install tmux
           tmux -V
           echo "unix sockets in the kernel's table: $(/usr/sbin/netstat -an -f unix | grep -c / || true)"
-          FLEET_TMUX_INTEGRATION=1 go test ./internal/drivers/tmux -run 'TestStoppedDefaultServerStaysUnread|TestFullQueueReadsUnread|TestStaleSocketReadsEmpty|TestStopDefaultReadsEndsWaitingClients' -count=1 -v -timeout 8m | tee "$RUNNER_TEMP/unread-macos.log"
+          FLEET_TMUX_INTEGRATION=1 go test ./internal/drivers/tmux -run 'TestStoppedDefaultServerStaysUnread|TestFullQueueReadsUnread|TestStaleSocketReadsEmpty|TestStopDefaultReadsEndsWaitingClients|TestStoppedOwnServerStaysUnread|TestFullQueueOwnServerReadsUnread|TestFullQueueChangeIsNotNoSuchSession' -count=1 -v -timeout 8m | tee "$RUNNER_TEMP/unread-macos.log"
           # A skip is not a pass: every one of these must have actually run.
           if grep -F -- '--- SKIP' "$RUNNER_TEMP/unread-macos.log"; then
             echo "a #868 default-server test was skipped; it must run against a real multiplexer" >&2
             exit 1
           fi
-          for name in TestStoppedDefaultServerStaysUnread TestFullQueueReadsUnread TestStaleSocketReadsEmpty TestStopDefaultReadsEndsWaitingClients; do
+          for name in TestStoppedDefaultServerStaysUnread TestFullQueueReadsUnread TestStaleSocketReadsEmpty TestStopDefaultReadsEndsWaitingClients TestStoppedOwnServerStaysUnread TestFullQueueOwnServerReadsUnread TestFullQueueChangeIsNotNoSuchSession; do
             grep -F -- "--- PASS: $name" "$RUNNER_TEMP/unread-macos.log"
           done
+      # muster #964: launchd starts no job whose log it cannot open (exit 78),
+      # and the unit's log was in the state directory, so a directory that lost
+      # its owner access kept the service from the start that repairs it. No
+      # other job loads a launchd unit.
+      - name: a start with a locked state directory (launchd)
+        run: ./scripts/e2e-service.sh locked "$RUNNER_TEMP/muster"
       # muster #749: a withdrawn waiting message is never taken. An unlink and a
       # rename of one file can both succeed here and not on Linux, so only this
       # job can see a withdrawal that loses to a take. Repeated, because one run
@@ -145,35 +154,60 @@ jobs:
       # directory, ps -E for the environment. These tests start real children,
       # and the ordinary jobs run them on Linux only.
       - name: live suite kit (process table, engine stop, restart command)
-        run: go test ./e2e/live/internal/kit -run '^(TestRuntimeProcs|TestSameRoots|TestStopOwnEngine|TestEnvHolds|TestRunRestart|TestRestart|TestCheckRestartCommand)' -count=1 -v
+        run: go test ./e2e/live/internal/kit -run '^(TestRuntimeProcs|TestSameRoots|TestStopOwnEngine|TestEnvHolds|TestRunRestart|TestRestart|TestCheckRestartCommand|TestIsServer|TestReplaceWithLink)' -count=1 -v
 
       - name: account folders (links, state file, sandbox grant)
         run: |
           go test ./internal/accountfolder ./internal/trustseed -count=1 -v
           go test ./internal/drivers/tmux -run '^(TestCreateOnAnAccountFolder|TestProcessRecordWrittenThroughAnAccountFolder|TestCreateRefusesAnUnusableAccountFolder|TestCreateGivesOneAccountOnePath|TestCreateCarriesTheAnswers|TestSandbox(GrantCannotReachAnotherAccount|DefaultAccountOwnsNoAccountFolder|NarrowsItsOwnGrant|NarrowedGrant|GrantsLessWhere|ChecksTheFinishedPlan|GrantsNoAccountFolder|DoesNotFollowALink)|TestAConfigurationFolderOutsideTheAccountFolders|TestAccount|TestSetDefaultAccount|TestARefusedAccountFolder|TestAFolderRefused|TestTheMachinesOwnSignIn|TestTwoAccountsFigures|TestAFoldersFigures|TestABlockBelongs)' -count=1 -v
+          # muster #985: the command itself, which replaces its process here too.
+          go test ./cmd/muster -run '^TestRunDefault' -count=1 -v
       # muster #639: a session sends a message to another through the service's
       # messaging tool, with a real runtime, unsandboxed and sandboxed. The
       # sandbox differs per platform (a closed network keeps loopback here and
       # not on Linux), and nothing else runs a real runtime on macOS. Both
-      # supported lines, each release checked against its published digest. The
-      # model is a stand-in served by the test: no account or key is involved.
-      # Steps of this job rather than jobs of their own, so that they ask for no
-      # further macOS runner.
+      # supported lines, each release checked against its recorded digest
+      # (scripts/opencode-releases.sha256). The model is a stand-in served by
+      # the test: no account or key is involved. Steps of this job rather than
+      # jobs of their own, so that they ask for no further macOS runner.
       - name: the messaging tool with a real runtime
         run: |
           set -euo pipefail
-          for release in \
-            v1.19.6:c0be3f34dde2fdcb31b25120f303c6ed5b69b828f16e5e0fbecff21a882adda1 \
-            v2.6.6:bb743972e90a818371c432e7076646b7fb2872b94c8b3ebd31717de4c636253d; do
-            version="${release%%:*}"
+          for version in v1.19.6 v2.6.6; do
             dir="$RUNNER_TEMP/opencode-$version"
-            mkdir "$dir"
-            curl -fsSL -o "$dir.zip" "https://github.com/anomalyco/opencode/releases/download/$version/opencode-darwin-arm64.zip"
-            echo "${release#*:}  $dir.zip" | shasum -a 256 -c -
-            unzip -q "$dir.zip" -d "$dir"
+            ./scripts/fetch-opencode.sh "$version" "$dir"
             "$dir/opencode" --version
             FLEET_OPENCODE_INTEGRATION=1 FLEET_OPENCODE_BIN="$dir/opencode" \
               go test ./cmd/muster -run '^TestServeMessagingToolWithARealRuntime$' -count=1 -v
+          done
+      # muster #913: a tool server whose engine died first is named only by the
+      # list kept while the engine lived. Here that list is read from `ps` and
+      # tied to the boot's identity, not read from /proc, so no Linux job runs
+      # this branch. Reuses both binaries downloaded above. A skip is not a
+      # pass: every test and both runtime lines must have run.
+      - name: a dead engine's tool servers are stopped (1.19.6, 2.6.6)
+        run: |
+          set -eo pipefail
+          log="$RUNNER_TEMP/dead-engine-913.log"
+          FLEET_OPENCODE_INTEGRATION=1 \
+            FLEET_OPENCODE_V1_BIN="$RUNNER_TEMP/opencode-v1.19.6/opencode" \
+            FLEET_OPENCODE_V2_BIN="$RUNNER_TEMP/opencode-v2.6.6/opencode" \
+            go test ./internal/drivers/opencode \
+            -run '^(TestEngineDeath_.*|TestEndRecorded_SignalsOnlyWhatStillMatches|TestClose_StopsAListedProcessWhoseParentHasExited|TestV2Wire_ADeadEnginesToolServerIsStopped)$' \
+            -count=1 -v | tee "$log"
+          if grep -F -- '--- SKIP' "$log"; then
+            echo "a #913 test was skipped; every one must run on macOS" >&2
+            exit 1
+          fi
+          for name in \
+            TestEngineDeath_AHiddenToolServerAndItsChildAreStopped \
+            TestEngineDeath_WhileTheServiceIsDownTheNextStartStopsThem \
+            TestEngineDeath_AnAdoptedEnginesToolServersAreStopped \
+            TestEndRecorded_SignalsOnlyWhatStillMatches \
+            TestClose_StopsAListedProcessWhoseParentHasExited \
+            TestV2Wire_ADeadEnginesToolServerIsStopped/1.x \
+            TestV2Wire_ADeadEnginesToolServerIsStopped/2.x; do
+            grep -F -- "--- PASS: $name" "$log"
           done
       # muster #896: an Agent Client Protocol session inside the sandbox, with the real
       # agent and the live suite's probe, with the network open and closed. Reuses the
@@ -250,13 +284,29 @@ jobs:
               echo "hidden environment: not measured on this runner"
             } >> "$GITHUB_STEP_SUMMARY"
           fi
+      # muster #984: the three Codex steps below are about half of this job, so a
+      # session branch or a fork's pull request runs them only when it changes what
+      # they are built or run from. The script has the rule and its tests
+      # (ci_macos_codex_test.go). An answer that is not `skip`, an empty one too, runs
+      # them. A run that skipped them is no macOS result for a release
+      # (scripts/release-macos-guard.sh, which knows these steps by the start of
+      # their names).
+      - name: does this change need the Codex steps
+        id: codex
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: echo "answer=$(./scripts/ci-macos-codex-needed.sh)" >>"$GITHUB_OUTPUT"
       # muster #906: a Codex session's end is shown on macOS by a label its processes
       # carry, asked of the kernel through calls nothing documents, so real processes on
       # a real macOS are the only proof. The script fails on a skipped or missing test.
       # This runner is arm64; the same three commands are run by hand on an Intel Mac.
       - name: the codex runtime, the label of a session
+        if: steps.codex.outputs.answer != 'skip'
         run: ./scripts/ci-macos-codex.sh label
       - name: the codex runtime, sign-in, sessions and turns
+        if: steps.codex.outputs.answer != 'skip'
         run: ./scripts/ci-macos-codex.sh driver
       - name: the codex runtime, the pinned server (0.180.0)
+        if: steps.codex.outputs.answer != 'skip'
         run: ./scripts/ci-macos-codex.sh pinned

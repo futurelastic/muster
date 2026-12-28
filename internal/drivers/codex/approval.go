@@ -11,7 +11,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode"
 	"unicode/utf8"
 
 	fleet "github.com/futurelastic/muster"
@@ -148,7 +147,7 @@ func newAsk(m taken, at time.Time) *ask {
 	switch m.Method {
 	case askCommand:
 		if a.Shown = (p.Kind == "" || p.Kind == "command") && p.Command != "" && p.Network == nil && p.More == nil; a.Shown {
-			where := "in " + visible(p.Cwd)
+			where := "in " + driver.Visible(p.Cwd)
 			if p.Cwd == "" {
 				where, a.Partial = "and Codex did not say in which folder", "Codex did not say in which folder it would run"
 			}
@@ -165,11 +164,11 @@ func newAsk(m taken, at time.Time) *ask {
 	case askTool:
 		// A tool server's own request for data is not this, whatever it is marked as.
 		if a.Shown = p.Mode == "form" && p.Meta.Kind == "mcp_tool_call" && !p.Meta.Grant && p.Meta.Tool != "" && len(p.Schema.Properties) == 0; a.Shown {
-			server := "the tool server " + visible(p.Server)
+			server := "the tool server " + driver.Visible(p.Server)
 			if p.Server == "" {
 				server, a.Partial = "a tool server that Codex did not name", "Codex did not say of which tool server the tool is"
 			}
-			a.Rows = []string{"call the tool " + visible(p.Meta.Tool) + " of " + server}
+			a.Rows = []string{"call the tool " + driver.Visible(p.Meta.Tool) + " of " + server}
 			if p.Meta.Params == nil {
 				a.Rows[0] += ", and Codex did not say with what"
 				a.Partial = "Codex did not say with what it would be called"
@@ -199,7 +198,7 @@ func (a *ask) describe(p *patch) {
 	}
 	a.Partial = ""
 	if p == nil || len(p.files) == 0 {
-		a.Rows = []string{"change files, and Codex did not say which (its call " + visible(a.Item) + ")"}
+		a.Rows = []string{"change files, and Codex did not say which (its call " + driver.Visible(a.Item) + ")"}
 		a.Partial = "Codex did not say which files it would change"
 		a.reason(a.Reason)
 		return
@@ -226,7 +225,7 @@ func (a *ask) describe(p *patch) {
 			}
 		}
 		if !f.saysAll() {
-			a.Rows = append(a.Rows, "Codex did not say all that it would change in "+strconv.Quote(visible(f.Path)))
+			a.Rows = append(a.Rows, "Codex did not say all that it would change in "+strconv.Quote(driver.Visible(f.Path)))
 			a.Partial = "Codex did not say what it would change in every file"
 		}
 	}
@@ -265,14 +264,14 @@ func (a *ask) options() []string {
 }
 
 func (f changedFile) says() string {
-	path := visible(f.Path)
+	path := driver.Visible(f.Path)
 	switch {
 	case f.Kind.Type == "add":
 		return "add " + path
 	case f.Kind.Type == "delete":
 		return "delete " + path
 	case f.Kind.Move != "":
-		return "change " + path + " and move it to " + visible(f.Kind.Move)
+		return "change " + path + " and move it to " + driver.Visible(f.Kind.Move)
 	}
 	return "change " + path
 }
@@ -282,27 +281,14 @@ const (
 	// files of a change together, in characters. What is longer can only be refused.
 	askTextMax  = 32000
 	askFilesMax = 200
-	// indent sets the agent's text apart from this service's own.
-	indent = "    "
+	indent      = driver.QuoteIndent
 )
 
-// show adds a text of the agent, and reports whether it is all there. Of one that is too
-// long the middle is left out, and that is said: its end can matter as much as its start.
+// show adds a text of the agent, and reports whether it is all there (driver.Quoted).
 func (a *ask) show(text string, limit int) (whole bool) {
-	add := func(part string) {
-		for _, line := range strings.Split(part, "\n") {
-			a.Rows = append(a.Rows, indent+visible(line))
-		}
-	}
-	all := []rune(text)
-	if len(all) <= limit {
-		add(text)
-		return true
-	}
-	add(string(all[:limit/2]))
-	a.Rows = append(a.Rows, fmt.Sprintf("(%d characters are not shown here)", len(all)-limit/2*2))
-	add(string(all[len(all)-limit/2:]))
-	return false
+	rows, whole := driver.Quoted(text, limit)
+	a.Rows = append(a.Rows, rows...)
+	return whole
 }
 
 // reason adds why the agent asks. It is not what is allowed, so it can be cut.
@@ -311,25 +297,6 @@ func (a *ask) reason(text string) {
 		a.Rows = append(a.Rows, "The reason it gives:")
 		a.show(text, askTextMax/32)
 	}
-}
-
-// blank are characters that count as printable and show nothing, or only change how the one
-// before them looks.
-var blank = []*unicode.RangeTable{unicode.Other_Default_Ignorable_Code_Point, unicode.Variation_Selector,
-	{R16: []unicode.Range16{{Lo: 0x2800, Hi: 0x2800, Stride: 1}}}} // the empty Braille pattern
-
-// visible shows a character that would not be seen, or would change how the rest is read,
-// as its number. A tab stays: it is only a wide space.
-func visible(s string) string {
-	var b strings.Builder
-	for _, r := range s {
-		if strconv.IsPrint(r) && !unicode.In(r, blank...) || r == '\t' || r == '\u3000' { // the space of Japanese and Chinese text
-			b.WriteRune(r)
-		} else {
-			fmt.Fprintf(&b, `\u{%x}`, r)
-		}
-	}
-	return b.String()
 }
 
 // verdict is the server's word for an answer, in the form of the request.

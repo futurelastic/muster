@@ -94,9 +94,13 @@ type seenRecord struct {
 	// NameHeld marks a Name this service keeps itself (muster #872): a rename
 	// set it on a session whose id is fixed. No sighting replaces it, since the
 	// runtime may list its own older title or none.
-	NameHeld bool               `json:"nameHeld,omitempty"`
-	Cwd      fleet.AbsolutePath `json:"cwd,omitempty"`
-	Agent    fleet.AgentId      `json:"agent,omitempty"`
+	NameHeld bool `json:"nameHeld,omitempty"`
+	// NameAt is when a rename through this service last moved a handle that
+	// listings read (muster #873). Not saved: it only orders one process's
+	// listings against its renames.
+	NameAt time.Time          `json:"-"`
+	Cwd    fleet.AbsolutePath `json:"cwd,omitempty"`
+	Agent  fleet.AgentId      `json:"agent,omitempty"`
 	// Account is the account a listing or the create named for this run (muster
 	// #795).
 	Account      string                 `json:"account,omitempty"`
@@ -139,6 +143,13 @@ type seenRecord struct {
 	// (muster #612).
 	OpenedBy *fleet.Opener        `json:"openedBy,omitempty"`
 	Parent   *fleet.ParentSession `json:"parent,omitempty"`
+
+	// State is the last status read of this run (muster #993), saved in the
+	// states document (statekeeper.go) and not in the history document.
+	State *fleet.LastState `json:"-"`
+	// restored marks a record loaded at start that this process has not seen
+	// alive: its end, if one is found, was learned from the start-up read.
+	restored bool
 }
 
 // launchFacts is what a create through this service gave a session at launch
@@ -227,6 +238,10 @@ type historyStore struct {
 	// memory only: it spans one request (a close) or one listing (an absence or
 	// an exit), and the tombstone that takes it is what persists.
 	pending map[labelKey]pendingFinal
+	// reserved holds the names creates and moving renames have claimed, and
+	// claimCalls numbers those calls (muster #926). In memory only.
+	reserved   map[string]nameReservation
+	claimCalls uint64
 	// scanned counts the tombstones withdrawLocked has examined. It exists so a
 	// test can measure what the index removes; nothing reads it in production.
 	scanned   int64
@@ -237,6 +252,20 @@ type historyStore struct {
 	savedAt time.Time
 	saved   saveStanding
 	now     func() time.Time
+
+	// statesDirty says a state was read since the states document was last
+	// written; statesSaved is that document's standing (muster #993).
+	statesDirty bool
+	statesSaved saveStanding
+	// listed is when each runtime was last listed completely.
+	listed map[fleet.RuntimeId]time.Time
+	// closing holds the closes asked of a driver and not yet recorded.
+	closing map[labelKey][]*closeIntent
+	// foundEnds are records written for sessions found gone from before this
+	// process started, waiting to be put on the feed.
+	foundEnds []fleet.ClosedSession
+	// frozen is set when the service is told to stop.
+	frozen bool
 }
 
 // pendingFinal is one driver-kept figure waiting for its tombstone, and when it
@@ -272,6 +301,9 @@ func newHistoryStore(self fleet.MachineId) *historyStore {
 		seen:      map[labelKey]*seenRecord{},
 		launches:  map[labelKey]*launchRecord{},
 		ended:     map[labelKey][]*endedRecord{},
+		reserved:  map[string]nameReservation{},
+		listed:    map[fleet.RuntimeId]time.Time{},
+		closing:   map[labelKey][]*closeIntent{},
 		retention: DefaultClosedRetention,
 		now:       time.Now,
 	}
@@ -301,8 +333,10 @@ func (h *historyStore) load(st *state.Store) error {
 		if r.ID == "" {
 			continue
 		}
+		r.restored = true
 		h.seen[labelKey{r.Runtime, r.ID}] = &r
 	}
+	h.loadStatesLocked()
 	h.closed = doc.Closed
 	h.closedChangedLocked()
 	for i := range doc.Ended {
@@ -508,6 +542,7 @@ func (h *historyStore) sightLocked(rt fleet.RuntimeId, s fleet.Session, at time.
 		h.syncLaunchLocked(r, at)
 		return true
 	}
+	r.restored = false
 	changed := false
 	replaced := false
 	// §5.4: a sighting of another run under the same id. Nothing this record
@@ -529,8 +564,11 @@ func (h *historyStore) sightLocked(rt fleet.RuntimeId, s fleet.Session, at time.
 	if !r.NameHeld && s.Name != "" && s.Name != r.Name {
 		// muster #871: a name that changes under a fixed id is the same run
 		// renamed, so the old name joins the history. A new run has already
-		// cleared the list in startRun above; its name is just set.
-		if replaced {
+		// cleared the list in startRun above; its name is just set. So is the
+		// first name of a record that has none (muster #928): a create, or a
+		// write about a session not yet listed, makes the record before any
+		// name is read, and the id it is still addressed by is no earlier name.
+		if replaced || r.Name == "" {
 			r.Name = s.Name
 		} else {
 			r.moveName(s.ID, s.Name)
@@ -578,6 +616,7 @@ func (r *seenRecord) startRun(at time.Time) {
 	r.SetModelAt, r.SetEffortAt = time.Time{}, time.Time{}
 	r.OpenedBy, r.Parent = nil, nil
 	r.PreviousNames = nil
+	r.State = nil
 	if r.NameHeld {
 		r.Name, r.NameHeld = "", false
 	}
@@ -789,7 +828,10 @@ func (h *historyStore) appendClosedLocked(r *seenRecord, closedAt time.Time, by 
 	if name == "" {
 		name = r.ID
 	}
+	found := r.restored
 	c := fleet.ClosedSession{
+		LastState:     copyOf(r.State),
+		FoundAtStart:  &found,
 		SessionRef:    fleet.SessionRef{Machine: h.self, ID: r.ID, Name: name},
 		Runtime:       r.Runtime,
 		Cwd:           r.Cwd,
@@ -813,6 +855,9 @@ func (h *historyStore) appendClosedLocked(r *seenRecord, closedAt time.Time, by 
 	h.closed = append(h.closed, c)
 	h.closedChangedLocked()
 	h.keepLocked(r, c, now)
+	if found {
+		h.foundEnds = append(h.foundEnds, c)
+	}
 }
 
 // tombstoneExitLocked writes the tombstone for a session an ExitReporter
@@ -938,6 +983,7 @@ func (h *historyStore) created(rt fleet.RuntimeId, s fleet.Session, c createdFac
 		r.StartedAt = s.StartedAt
 	}
 	h.sightLocked(rt, s, now)
+	h.noteStateLocked(h.seen[k], s.State.Status, now)
 	if c.launch != nil {
 		r.Launch = c.launch
 		h.syncLaunchLocked(r, now)
@@ -959,6 +1005,7 @@ func (h *historyStore) renamed(rt fleet.RuntimeId, from, to string, at time.Time
 		return false
 	}
 	delete(h.seen, labelKey{rt, from})
+	r.restored = false
 	r.moveName(to, to)
 	h.seen[labelKey{rt, to}] = r
 	h.saveLocked(h.now())
@@ -987,6 +1034,31 @@ func (h *historyStore) renamedUnseen(rt fleet.RuntimeId, from, to string, starte
 		return
 	}
 	tr.pushPrevious(from)
+	h.saveLocked(now)
+}
+
+// handleRenamed records a rename that moved a runtime's handle and left the id
+// where it is (muster #873). The name is not held: the runtime's own is the
+// live one, so a later rename from outside this service is still seen. at is
+// when the rename took effect; a name read by a listing that began before it is
+// not believed. previous is the name the session had, "" when it had none.
+func (h *historyStore) handleRenamed(rt fleet.RuntimeId, id, previous, name string, startedAt *fleet.Timestamp) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	now := h.now()
+	k := labelKey{rt, id}
+	r, ok := h.seen[k]
+	if !ok {
+		r = &seenRecord{Runtime: rt, ID: id, Name: previous, StartedAt: startedAt, FirstSeen: now, LastSeen: now}
+		h.seen[k] = r
+	} else if r.StartedAt != nil && startedAt != nil && !r.StartedAt.Equal(*startedAt) {
+		return // the id holds another run
+	}
+	r.NameAt, r.restored = now, false
+	if r.Name != name {
+		r.Name = name
+		r.pushPrevious(previous)
+	}
 	h.saveLocked(now)
 }
 
@@ -1082,20 +1154,42 @@ func (h *historyStore) relabel(rt fleet.RuntimeId, s fleet.Session, began time.T
 // acted, which is what finds the run: a session that took the name afterwards is
 // left alone.
 func (h *historyStore) closedByRequest(rt fleet.RuntimeId, id string, at time.Time) {
+	h.recordClose(rt, id, at, nil)
+}
+
+// recordClose is closedByRequest for a close whose caller was noted with
+// beginClose; in is nil when none was.
+func (h *historyStore) recordClose(rt fleet.RuntimeId, id string, at time.Time, in *closeIntent) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	now := h.now()
 	k := labelKey{rt, id}
 	const evidence = "closed through this service"
+	// written is the kept record of the run this close ends.
+	var written *endedRecord
+	newest := func() *endedRecord { list := h.ended[k]; return list[len(list)-1] }
 	if r, ok := h.seen[k]; ok && sameRun(r, nil, at) {
 		delete(h.seen, k)
+		// Asked for, so not the start-up read's finding.
+		r.restored = false
 		h.tombstoneLocked(r, now, fleet.ClosedByClose, evidence)
-	} else if end := h.keptLocked(k, nil, at, now); end == nil || end.By != fleet.ClosedByAbsent ||
-		!h.completeLocked(end, now, fleet.ClosedByClose, evidence, nil, now) {
+		written = newest()
+	} else if end := h.keptLocked(k, nil, at, now); end != nil && end.By == fleet.ClosedByAbsent &&
+		h.completeLocked(end, now, fleet.ClosedByClose, evidence, nil, now) {
+		written = end
+	} else {
 		// Never sighted by this service (it started before any listing and
 		// was closed before one ran). The end is still a fact worth keeping;
 		// only the metadata is thin, and it says so by being absent.
 		h.tombstoneLocked(&seenRecord{Runtime: rt, ID: id}, now, fleet.ClosedByClose, evidence)
+		written = newest()
+	}
+	if i := h.closedIndexLocked(written); i >= 0 {
+		h.closed[i].FoundAtStart = new(bool)
+		if in != nil {
+			h.closed[i].ClosedFor = copyOf(&in.closedFor)
+			written.announced = in.announced
+		}
 	}
 	h.saveLocked(now)
 }
@@ -1124,6 +1218,15 @@ func (h *historyStore) observe(rt fleet.RuntimeId, items []fleet.Session, comple
 	// "absent from a listing" tombstone below, the very thing an ExitReporter
 	// exists to do better than.
 	changed := h.exitsLocked(rt, exits, now)
+	if complete {
+		h.listed[rt] = listedAt
+	}
+	// A row is a sighting, and its state was read at listedAt.
+	sight := func(s fleet.Session) bool {
+		c := h.sightLocked(rt, s, now)
+		h.noteStateLocked(h.seen[labelKey{rt, s.ID}], s.State.Status, listedAt)
+		return c
+	}
 
 	var revived []revivedRun
 	var moved []movedRun
@@ -1135,7 +1238,12 @@ func (h *historyStore) observe(rt fleet.RuntimeId, items []fleet.Session, comple
 		replaced := false
 		if r, had := h.seen[k]; had {
 			if sameRun(r, s.StartedAt, time.Time{}) {
-				if h.sightLocked(rt, s, now) {
+				// muster #873: a name read before a rename of this session
+				// took effect does not move it back.
+				if r.NameAt.After(listedAt) {
+					s.Name = ""
+				}
+				if sight(s) {
 					changed = true
 				}
 				continue
@@ -1164,13 +1272,13 @@ func (h *historyStore) observe(rt fleet.RuntimeId, items []fleet.Session, comple
 			if len(s.Labels) == 0 {
 				s.Labels = nil
 			}
-			h.sightLocked(rt, s, now)
+			sight(s)
 			revived = append(revived, *back)
 			changed = true
 			continue
 		}
 		if replaced {
-			h.sightLocked(rt, s, now)
+			sight(s)
 			continue
 		}
 		fresh = append(fresh, s)
@@ -1188,6 +1296,8 @@ func (h *historyStore) observe(rt fleet.RuntimeId, items []fleet.Session, comple
 				s := items[i]
 				delete(h.seen, k)
 				r.moveName(s.ID, s.Name)
+				r.restored = false
+				h.noteStateLocked(r, s.State.Status, listedAt)
 				h.seen[labelKey{rt, s.ID}] = r
 				claimed[s.ID] = true
 				moved = append(moved, movedRun{runtime: rt, from: k.id, to: s.ID})
@@ -1205,7 +1315,7 @@ func (h *historyStore) observe(rt fleet.RuntimeId, items []fleet.Session, comple
 		if claimed[s.ID] {
 			continue
 		}
-		h.sightLocked(rt, s, now)
+		sight(s)
 		changed = true
 	}
 
@@ -1414,6 +1524,9 @@ func (s *Service) SweepLocal(ctx context.Context) {
 // request arriving while one runs schedules exactly one more, so the last
 // change is always read after it happened.
 func (s *Service) requestSweep() {
+	if s.history.stopping() {
+		return
+	}
 	s.sweepMu.Lock()
 	if s.sweeping {
 		s.sweepAgain = true

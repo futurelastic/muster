@@ -26,6 +26,9 @@ type replyTarget struct {
 	request string
 	handle  string
 	runtime fleet.RuntimeId
+	// startedAt is when that session started (muster #938): the write lands on
+	// that run or on nothing. Nil on a machine that does not own the request.
+	startedAt *fleet.Timestamp
 }
 
 // sendRequest is what one send does about being answered. The zero value does
@@ -155,11 +158,8 @@ func (svc *Service) relayedRequest(cfg Config, r *http.Request, from *fleet.Mess
 	if state == extensionAbsent {
 		return sendRequest{}
 	}
-	if r.Header.Get(onBehalfOfHeader) == "" || !svc.relayTrusted(r) || from == nil {
-		return sendRequest{}
-	}
-	origin := from.Machine
-	if _, isPeer := svc.peerDrivers()[origin]; !isPeer || origin == svc.Self() {
+	origin, ok := svc.relayOrigin(r, from)
+	if !ok {
 		return sendRequest{}
 	}
 	p, named := principalOf(r)
@@ -184,6 +184,37 @@ func (svc *Service) relayedRequest(cfg Config, r *http.Request, from *fleet.Mess
 	}
 	return sendRequest{number: number, target: target, watched: stopKey{origin, request},
 		reply: &fleet.ReplyReceipt{Request: request, Number: number}}
+}
+
+// relayOrigin is the configured peer a relayed call entered the fleet on: from
+// a trusted relay whose stamped machine is a peer of this one. That is the one
+// place anything this machine sends back about the call would go.
+func (svc *Service) relayOrigin(r *http.Request, from *fleet.MessageFrom) (fleet.MachineId, bool) {
+	if r.Header.Get(onBehalfOfHeader) == "" || !svc.relayTrusted(r) || from == nil {
+		return "", false
+	}
+	if _, isPeer := svc.peerDrivers()[from.Machine]; !isPeer || from.Machine == svc.Self() {
+		return "", false
+	}
+	return from.Machine, true
+}
+
+// relayedMessage reads the id a peer gave the session's message this call
+// relays (muster #739). It is honoured only where the peer relaying is the one
+// the call entered on.
+func (svc *Service) relayedMessage(r *http.Request, from *fleet.MessageFrom) (origin fleet.MachineId, message string, ok bool) {
+	origin, ok = svc.relayOrigin(r, from)
+	if !ok {
+		return "", "", false
+	}
+	if p, named := principalOf(r); named && p.Name != string(origin) {
+		return "", "", false
+	}
+	message, state := relayExtension(r, peerkey.DeliveryIDHeader)
+	if state != extensionHonoured || !plainValue(message, maxActingPartBytes) {
+		return "", "", false
+	}
+	return origin, message, true
 }
 
 // peerMayReply reports whether this machine would accept a send from the peer,
@@ -266,12 +297,12 @@ func handleReply(svc *Service, cfg Config) http.HandlerFunc {
 			writeError(w, noSuchRequest)
 			return
 		}
-		sender, ferr := svc.resolveSender(r.Context(), requestFrom(r), rec.Handle, parseDeadline(r))
+		rec, sender, ferr := svc.requestSender(r.Context(), requestFrom(r), request, parseDeadline(r))
 		if ferr != nil {
 			writeError(w, ferr)
 			return
 		}
-		target.handle, target.runtime = rec.Handle, sender.Runtime
+		target.handle, target.runtime, target.startedAt = rec.Handle, sender.Runtime, sender.StartedAt
 		r.SetPathValue("id", sender.ID)
 		// This route names no session, so mutating() saw none: the mark of a paced
 		// relaunch (muster #714) is checked here, on the one the reply goes to.
@@ -285,10 +316,41 @@ func handleReply(svc *Service, cfg Config) http.HandlerFunc {
 	}
 }
 
+// requestSender is resolveSender for the session that sent request, across a paced
+// relaunch of it (muster #766): while the run is replacing that session the answer
+// is retryable, not "closed", and once its records have moved the new session is
+// resolved. rec is the record as it was resolved.
+func (svc *Service) requestSender(ctx context.Context, req fleet.Request, request string, deadline time.Duration) (outboundRequest, senderAddress, *fleet.Error) {
+	rec, ok := svc.requests.outbound(request)
+	if !ok {
+		return rec, senderAddress{}, noSuchRequest(svc.Self())
+	}
+	for {
+		sender, ferr := svc.resolveSender(ctx, req, rec.Handle, deadline)
+		if ferr == nil || ferr.Reason != fleet.ReasonSenderClosed {
+			return rec, sender, ferr
+		}
+		if id, replacing := svc.relaunch.replacing(rec.Handle); replacing {
+			return rec, senderAddress{}, relaunchingRefusal(svc.Self(), id)
+		}
+		// In this order: no row holds the handle, so a move has been written.
+		next, ok := svc.requests.outbound(request)
+		if !ok || next.Handle == rec.Handle {
+			return rec, sender, ferr
+		}
+		rec = next
+	}
+}
+
 // senderAddress is the session a request was sent by, as it is called now.
 type senderAddress struct {
 	Runtime fleet.RuntimeId
 	ID      string
+	// StartedAt goes with a write to that id (muster #938): the check made here
+	// and the write are two steps, and a new session can take the name between
+	// them. Nil when the runtime reports no start time, and the write is then by
+	// name alone.
+	StartedAt *fleet.Timestamp
 }
 
 // resolveSender turns a handle into the session it names now. It first lists
@@ -315,5 +377,5 @@ func (svc *Service) resolveSender(ctx context.Context, req fleet.Request, handle
 		return senderAddress{}, &fleet.Error{Kind: fleet.ErrorUnreachable, Machine: svc.Self(), Retryable: true,
 			Message: "this machine could not verify that the sending session is still open: send the reply again"}
 	}
-	return senderAddress{Runtime: id.Runtime, ID: id.ID}, nil
+	return senderAddress{Runtime: id.Runtime, ID: id.ID, StartedAt: id.StartedAt}, nil
 }

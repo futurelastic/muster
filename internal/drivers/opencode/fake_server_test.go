@@ -330,6 +330,8 @@ func (f *fakeServer) handle(w http.ResponseWriter, r *http.Request) {
 		f.handlePermissionReply(w, r)
 	case r.Method == http.MethodGet && r.URL.Path == "/question":
 		f.handleQuestion(w, r)
+	case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/question/") && strings.HasSuffix(r.URL.Path, "/reply"):
+		f.handleQuestionReply(w, r)
 	case r.Method == http.MethodGet && r.URL.Path == "/event":
 		f.handleEvent(w, r)
 	case r.Method == http.MethodGet && r.URL.Path == "/session":
@@ -510,6 +512,25 @@ func (f *fakeServer) handleQuestion(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(qs)
+}
+
+// handleQuestionReply takes a whole-ask reply: the question is gone and the
+// parked turn ends.
+func (f *fakeServer) handleQuestionReply(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/question/"), "/reply")
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i, q := range f.questions {
+		if q.ID != id {
+			continue
+		}
+		f.questions = append(f.questions[:i:i], f.questions[i+1:]...)
+		delete(f.statuses, q.SessionID)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte("true"))
+		return
+	}
+	w.WriteHeader(http.StatusNotFound)
 }
 
 // repliesSnapshot is the replies the fake has received, in order.
@@ -944,6 +965,11 @@ func (f *fakeServer) handleEvent(w http.ResponseWriter, r *http.Request) {
 		case frame := <-c.events:
 			write(frame)
 		case <-c.cut:
+			// What was emitted before the cut goes out before the connection ends:
+			// the select may take the cut while frames still wait (#950).
+			for len(c.events) > 0 {
+				write(<-c.events)
+			}
 			return
 		case <-r.Context().Done():
 			return

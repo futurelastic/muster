@@ -1,11 +1,319 @@
 # Release notes
 
 Deprecations and behaviour changes adopters need to know about, newest version
-first. When a final is tagged, rename the "Next version (unreleased)" heading to
-that version and start a fresh "Next version (unreleased)" section above it, so
-every entry sits under the release that actually carries it.
+first. A new entry is a file of its own in [`release-notes.d/`](release-notes.d/),
+not a line here. What is there, and what is under "Next version (unreleased)",
+is not released yet. Whoever tags a final files them right after, in a commit on
+trunk: `scripts/release-notes-guard.sh --file` moves the entries the final
+carries under a `## vX.Y.Z` heading, and "Next version (unreleased)" stays above
+it for what came later. Until that is done the release workflow cuts no further
+candidate (`scripts/release-notes-guard.sh`). An entry sits under the first
+final that carried it; a final that carried no entry has no heading.
 
 ## Next version (unreleased)
+
+## v0.41.0
+
+- **A person's own create now delivers a first prompt that is a command on `acp` sessions too** (muster #983). The
+  create was refused `invalid` for every caller, although `input` took the same text from a person. It is now
+  delivered as typed where the service finds the create to be a person's own turn, by the same rules as `input`.
+  Without that it is refused as before. **What to do:** note that a client holding `human-relay` has its create's
+  `/` prompt run as a command.
+
+- **The machine's `credentialGeneration` now moves on a sign-in, not on ordinary use, where the sign-in is kept in a
+  file** (muster #853, terminal runtime). On Linux it was the time of the runtime's state file, which is rewritten all
+  the time, so `machine.account` fired and sessions read older than the sign-in in force with no new sign-in. It is now
+  the sign-in file's time, and absent where there is no such file (a machine signed in by an environment token). A
+  refused block on the machine's own sign-in likewise no longer ends on a state write. Elsewhere nothing changes.
+  **What to do:** treat an absent value as "cannot tell"; off Linux, do not read a move as proof of a sign-in.
+
+- **A session that opens another session can prove it, and the new one records its `parent`** (muster #914).
+  A create may carry `Fleet-Session-Proof`, the calling session's own credential, beside its normal bearer. It
+  needs `sessionCredentials`, grants nothing, and changes no call that does not send it. **What to do:** a tool
+  that creates sessions from inside a session sends the header to its own machine's service
+  (`docs/install.md`). For a create on a peer to record the parent, that peer must grant the relaying machine
+  `acting-person`.
+
+- **A stopped tmux 3.6a server no longer dies when it is resumed** (muster #982, terminal runtime). The command
+  channel closed control clients that a stopped server had not answered, and 3.6a could then crash on resume,
+  losing every session. A client is now started only after the server has answered a read, is left waiting until
+  it attaches, and is ended only when the service stops; the new counter `cmdchannel.attach_late` counts one
+  that is slow. **What to do:** nothing. `FLEET_TMUX_COMMAND_CHANNEL=off` is no longer needed for this.
+
+- **The record says whether an `opencode` file write created or replaced the file** (muster #530). A completed
+  `write` call carries `tool.fileExisted`: `true` it replaced a file, `false` it created one, absent not
+  reported. Until now both read alike. **What to do:** to label such a row, read the field and say neither
+  word when it is absent. The terminal runtime does not set it; its result text already says which.
+
+- **`muster run-default -- <command>` starts a command on the machine's default account** (muster #985,
+  terminal runtime, macOS and Linux), for a program that starts the runtime itself rather than through a
+  create. **What to do:** after upgrading, let the service start once, which records where the accounts
+  are; until then the command refuses. Then start such programs through it
+  ([client-guide.md](client-guide.md#running-a-command-on-the-default-account-without-a-session)).
+
+- **A sandboxed create no longer loses its first prompt on a machine with a delivery module** (muster #979,
+  terminal runtime). Where the session's lane never came up, the create answered `201`, `promptDelivery.outcome`
+  read `unknown` and nothing was ever written. The prompt now stays pending (`waitingOn: "starting"`, the
+  `evidence` naming the lane) and is delivered once: by the lane if it comes up, otherwise typed into the session
+  after the service stops waiting for the lane, two minutes by default. **What to do:** allow for that delay
+  before you treat a pending prompt as lost.
+
+- **A `bypass` or `auto` `acp` session no longer stops on an env file or a repeated tool call** (muster #976). The
+  `opencode` profile asked before a read of a `*.env` or `*.env.*` file and when one model answer held the same
+  call three times over, so the session waited at `waiting_input`. Both are now allowed, as on an `opencode`
+  session (#882, #966). A `default` session still asks. **What to do:** nothing.
+
+- **A person's slash command is now in the session record** (muster #881, terminal runtime). `GET …/record` left
+  out `/some-skill args`, so a client showed the agent answering a message nobody saw. It is now a `text` entry,
+  role `user`, reading the command as typed, and it carries `sender` like any delivered message. Commands this
+  service types itself (`/rename`, `/remote-control`) show too, and a session holding only commands no longer
+  counts as an empty conversation for a relaunch. **What to do:** a client that assumes every user entry is prose
+  should show one that starts with `/` as a command.
+
+- **A person's own create now delivers a first prompt that is a slash command** (muster #951). `create` with
+  `prompt: "/…"` answered `201` and the session then never received it, even with a valid human proof, on the
+  terminal runtime. It is now delivered as typed where the machine that runs the session finds the create to be
+  a person's own turn, by the same rules as `input`: the `human-relay` grant, a listed acting person, a relay's
+  assertion of either, or a proof. Without one it is refused as before. **What to do:** note that a client
+  holding `human-relay` now has its create's `/` prompt run as a command, as its `input` already does.
+
+- **An account can be removed from a machine** (muster #796, terminal and Codex runtimes).
+  `DELETE /v1/runtimes/{runtime}/accounts/{id}`, behind the `credentials` grant, deletes the stored sign-in and
+  the account's folder. Nothing is revoked at the provider. It is refused while a session is bound to the
+  account (`409 account-in-use`, the sessions listed). Removing the default account takes `newDefault=<id>` or
+  `noDefault=true`; with no default, a create that names no account is refused `default-account-gone`. On the
+  terminal runtime the machine's own sign-in is removable on Linux only. **What to do:** do not assume that the
+  account list has a default or lists `_primary`.
+
+- **Request numbers stay answerable across a paced relaunch** (muster #766). After a relaunch, a reply to a
+  numbered message the old session had sent was refused `sender-closed`, and the resumed session got
+  `no-such-request` for numbers it still showed. The run now moves those records to the session that replaces
+  the old one, once it is shown to hold the same conversation. In between, a reply answers `409`
+  `relaunching`, to be sent again. A close and resume by hand is unchanged. **What to do:** send again on
+  `relaunching`, as for any send. A row that ends `resumed` with an `error` kept its numbers unmoved.
+
+- **An `opencode` session stopped on the agent's question now reads `waiting_input`, and `respond` answers it**
+  (muster #812, both runtime lines). It read `working` with no prompt, and `respond` answered `501`. The runtime's
+  `respond` capability now declares `unclassified: true`. An ask of several questions is answered one at a time
+  and reaches the runtime only with the last answer. **What to do:** a client that lists or auto-handles
+  `waiting_input` sessions will now see these; send the prompt's `nonce` with every answer.
+
+- **A waiting message is no longer lost track of when the service stops while taking it back** (muster #864).
+  A message sent with `turn: next` could be left marked as queued and held nowhere: it stayed `open`, a cancel
+  answered `409`, and it ended `unknown` at its expiry although it was never delivered. It is now withdrawn, or
+  queued again. **What to do:** nothing.
+
+- **The API now says that a model or effort switch also moves the default** (muster #847, terminal runtime). No
+  behaviour changed. `POST …/model` and `…/effort` type the runtime's own command, and the runtime saves the value
+  in the user's settings as the default for new sessions, for every account that shares that settings file. A later session that names no
+  `model` starts on a switched model. **What to do:** hold the `model` and `effort` grants on that understanding,
+  and name `model` on a create that must not be moved.
+
+- **A `bypass` or `auto` `opencode` session no longer stops on a repeated tool call** (muster #966). On the 1.x
+  line the runtime asks (`doom_loop`) when one model answer holds the same call three times over, and such a
+  session stayed at `waiting_input` with nobody to answer. Its configuration now allows it. A deny was not
+  chosen: it ends the turn as failed, and the model never reads it. **What to do:** nothing; a session started
+  by an earlier build keeps the old rule until it is started again.
+
+- **An environment whose variable names could not be listed is not reported as complete** (muster #974,
+  terminal runtime). A startup file that left a `PATH` without `env`, `tr`, `sed` or `sort` gave
+  `known: true` with the `PATH` and no names, which read as a session with no variables. It now answers
+  `known: false` with a `reason`, and still carries that `path`. **What to do:** nothing.
+
+- **A waiting message is no longer staged into a session a paced relaunch has just taken** (muster #922).
+  A pass over the messages sent with `turn: next` that was already under way when the relaunch marked the
+  session could still stage one into the run about to be closed. The mark now waits for that pass to end.
+  **What to do:** nothing.
+
+- **A terminal session can have an id of its own, apart from its name** (muster #873). With
+  `FLEET_TMUX_FIXED_IDS=on` each new session gets a 10-character id the service makes, and a rename changes
+  the name only: the id, labels, holds and history stay, and `session.renamed` carries `id`, `name` and
+  `previousName` instead of `from` and `to`. A session someone else started gets an id when first listed.
+  Off by default, and with it off nothing on the wire changes. **What to do:** nothing to keep today's
+  behaviour. Before turning it on, make sure no client assumes a session's `id` equals its name.
+
+- **A machine can continue past the account-changed dialog by itself** (muster #735, terminal runtime). The new
+  setting `accountChanged` is `ask` (the default) or `continue`. With `continue`, a resumed conversation whose
+  folder was signed in to another account goes on with no client action, which shares it with that account.
+  **What to do:** nothing to keep asking. To continue, read [docs/install.md](install.md) first.
+
+- **A session's environment record is read only when it is finished** (muster #965, terminal runtime). A read
+  that landed while the record was being written answered `known: true` with the session's `PATH` and no names,
+  and stayed so. The record is now written beside its path and renamed into place. **What to do:** nothing.
+
+- **A rename onto a name in use answers `409 conflict`** (muster #927, terminal runtime). It answered
+  `400 invalid`, on its own machine and through a relay, while the API reference says `409` and a fixed-id
+  session already answered it. **What to do:** a client that matched `invalid` for this refusal matches
+  `conflict`.
+
+- **A refused turn under a prompt is seen, and a prompt with an empty line is not one** (muster #883, terminal
+  runtime). The echo of a prompt is left out of the failed-turn check. It took in an error notice drawn directly
+  under the prompt, so that turn had no `lastTurn`, and it stopped at an empty line in the prompt, so the words
+  `API Error` below that line gave `failed` with no turn answered. **What to do:** nothing.
+
+- **A client can read what a session sent, with each send's outcome and answer** (muster #739).
+  `GET /v1/machines/{machine}/sessions/{id}/sent`, under the `record` grant, lists the sends a session made with its
+  own credential: the target, the text, `delivered`/`held`/`refused`/`undelivered`/`unconfirmed`, and whether and by
+  which message it was answered. A record entry now says which request it opened or answers. The service therefore
+  keeps the text of messages between sessions on disk (16 KiB each, 1 MiB in all, 30 days); the input audit still
+  keeps none. **What to do:** grant `record` to a client that should read it. Set `"refuseRecordReads": true` to keep
+  no text. A held message on a peer reports its ending only when both machines run this version.
+
+- **A session read lists the background work it is still waiting for** (muster #963, terminal runtime).
+  `GET /v1/machines/{machine}/sessions/{id}` carries `state.openTasks`: `[{id, kind, tool, since}]`, with `kind`
+  `mcp`, `shell` or `agent`. An `idle` session with open tasks stays `idle`. `[]` means none and an absent field
+  means not known; `/v1/runtimes` says `reportsOpenTasks`. It is not in listings or events.
+  **What to do:** a client that takes `idle` for "finished" should also check this list.
+
+- **`muster guide` sets up, repairs and calls the service from the binary alone** (muster #745). `muster guide`
+  lists the topics (`setup`, `repair`, `api`) and prints one as Markdown, offline. A failing `muster doctor` row
+  names its `repair` entry (`repair` in `--json`). `--help` works after every command and covers that command;
+  every command that reads takes `--json`. A bad command line is now **one line** with the next command and, for a
+  near miss, "did you mean", instead of the whole usage. **What to do:** a script that read the usage text from an
+  error must not. These are now refused (exit 2) where they were ignored before: an unknown `machine-list` flag,
+  a stray word or flag after `principal add|list`, a stray word after `version` or
+  `machine-list keygen|create|sign`, and a flag on a `key` or `grant` command that does not take it.
+  `muster principal add --help` prints help; it enrolled a principal of that name before.
+
+- **A reply cannot reach a new session that took its sender's name** (muster #938). A session that ended
+  outside this service, with another started under its name while a reply to it was being written, could
+  receive that reply. The write is now bound to the session that was checked, for a reply, a held reply, a
+  stop notice and a held numbered message. Such a reply answers `sender-closed`, and a held one ends
+  `ended`. **What to do:** nothing.
+
+- **Every terminal-runtime session starts with the messaging tool** (muster #640, ADR 640). With
+  `sessionCredentials` on, a create, a resume and a relaunch give the agent the service's tool server
+  `muster-sessions`, beside any `mcpConfig` the create names, and its calls are not asked about, so a
+  session in any permission mode but plan can list sessions and write to them without a person.
+  `isolateConfiguration` sessions have it too. Where a session has a proxy, the loopback addresses are
+  added to its `NO_PROXY`. Its state now carries `messagingTool`, with the reason when it is without
+  the tool; on Linux a sandbox with a closed network is one. **What to do:** to keep a session from
+  using it, write a deny rule `mcp__muster-sessions` in the settings it loads. Rename a tool server of
+  your own called `muster-sessions`. Sessions that send with a client token from their shell keep
+  working. A session already running gets the tool when it is next started.
+
+- **The terminal runtime can be signed out, and saved token files removed, through the API** (muster #628).
+  `DELETE …/anthropic/subscription` answered `501`; it now runs the runtime's own sign-out, which **revokes the
+  login** at the provider, and takes `confirmRevoke=true` (and `account=<id>` where several accounts are held).
+  `GET` and `DELETE /v1/runtimes/{runtime}/saved-credentials` list and remove token files that belong to no
+  account. All are behind the `credentials` grant. **What to do:** nothing; before you give a client the
+  `credentials` grant, know that it can now revoke a login.
+
+- **A held or waiting message leaves its queue in one step** (muster #923, #967). A held message that was then
+  refused, expired or cancelled could, for a moment, read as gone while its stop notice was still being watched,
+  so a sender could be told the other session "stopped: finished" for a message it never got. A waiting message
+  could likewise be listed as neither waiting nor ended, or as both. **What to do:** nothing.
+
+- **A session renamed right after its create keeps its environment record** (muster #849, terminal runtime). A
+  record read after the rename was stored under the old name, so the renamed session had none and a new session of
+  the old name could be shown it. It now follows the session, and is dropped when a later session took the name.
+  **What to do:** nothing.
+
+- **A `bypass` or `auto` `opencode` session reads an env file without asking** (muster #882). The runtime asks
+  before it reads a file named `*.env` or `*.env.*`, and such a session stopped at that question with nobody to
+  answer it. Its configuration now allows both. A `deny` the project or an agent writes still wins. **What to do:**
+  if a session must not read such a file, write that `deny`, or keep the file outside what its sandbox opens. A
+  session started by an earlier build keeps the old rules until it is started again.
+
+- **A create on an `acp` runtime takes an `effort`** (muster #956, ADR 805 § 1). It was refused `unsupported`.
+  It needs a `model` beside it (`invalid` without one); a level the model does not take is `unsupported` before
+  anything starts. The session starts at that level, reports it, and is set to it again whenever its agent is
+  started again. `capabilities.supportsPin.effort` is `true` once the runtime has read a level on any model.
+  **What to do:** nothing; a caller that set the level with a second call may name it on the create.
+
+- **A service whose state directory lost its owner permissions now starts** (muster #920). It failed with
+  `permission denied` before it could take the lock. A start now gives the owner back read, write and search on the
+  directory, and read and write on `muster.lock`, when this user owns them and neither is a link, and logs one line
+  with both modes. Group and other bits are left as they are. So a directory made read-only for its owner on purpose
+  is made writable again. `muster doctor` reports such a directory as a warning, not a failure.
+  **What to do:** nothing.
+
+- **A read of a stopped session server answers by its deadline** (muster #960, terminal runtime). A call to a
+  server that was already stopped or wedged could still wait on the read it makes first. It now returns at its
+  deadline, this machine's source reads `unreachable`, and the server is never read as empty. At most eight such
+  reads of one server wait at once. A change a server refuses with `no server running` is now believed only when
+  the server is shown to be gone; otherwise it is `outcome-unknown`, not "no such session".
+  **What to do:** nothing; treat `unreachable` as retryable, as before.
+
+- **A change asked of a stopped session server answers by its deadline** (muster #828, terminal runtime). A
+  send, close, rename, key or create sent to a server that was stopped or wedged held its caller until the
+  server ran again, past the deadline, and then could read as refused. It now returns about half a second
+  after the deadline as not known: the `unknown` receipt for a send, `respond` and `keys`, `504`
+  `outcome-unknown` for the others, `create-outcome-unknown` for a create as before. The change may still
+  take effect when the server runs again. Reads of the service's own server are the entry above (muster #960).
+  **What to do:** read the session before repeating a call answered `outcome-unknown`.
+
+- **A prompt's words can come from the runtime's own report** (muster #663, ADR 663). A terminal session started
+  by this build runs hooks that say what the agent is about to ask. While the dialog on screen shows that, an
+  `AskUserQuestion`, a `Bash` permission and a cut-off new file are reported whole and as written, and the prompt
+  carries `contentSource: "hook"` and `contentAt`. The screen still decides that a dialog is open, and its `nonce`
+  is what it was. Sandboxed sessions, and sessions started before the upgrade, read from the screen as before.
+  So does a dialog that two waiting requests fit with different words.
+  **What to do:** nothing to keep working. A client that shows `question` as one line may now be given more of it.
+  Run `muster compat` on a new runtime build as usual: F-PROMPTHOOK warns when the report's field names change.
+
+- **A new session no longer lists its own id in `previousNames`** (muster #928). On a runtime whose session ids never
+  change, the first name of a new session was recorded as a rename from its id. A session created by an earlier build
+  keeps that extra entry until its run ends. **What to do:** nothing.
+
+- **A message to a `codex` session that compacts is held** (muster #907, ADR 901 § 5). One that met a compaction as
+  a new turn read `unknown`, although nothing was taken. It is now refused as one that clears by itself, so the
+  service holds it and sends it later. **What to do:** nothing.
+
+- **A create no longer takes a name another session answers to** (muster #926). The terminal runtime
+  numbered a new session's name against its own sessions only, and runtimes with ids of their own numbered nothing,
+  so a create could share a name with another session, one whose name the service holds included. A call by that name then answered `409 ambiguous-name`, or on the
+  terminal runtime reached the new session. The create is now numbered (`web-2`), and two runtimes with ids of
+  their own no longer give two sessions one name. A rename onto a name that is still being created answers
+  `409`. **What to do:** read the returned `name`, as the contract already says.
+
+- **A record page reads its sub-task files through an index** (muster #898, ADR 898). A newest or `before=` page
+  of a session with many delegated sub-tasks no longer rescans each of their files. On a record whose times go back,
+  or that holds a row twice, such a page could differ from a full read; it now matches it. The record indexes on
+  disk are rebuilt once. **What to do:** nothing.
+
+- **A `close` on the terminal runtime can no longer end another session** (muster #856, #863). The kill named the
+  session by its name, so a session that ended just before it could take a sibling with it (`probe` gone, `probe-2`
+  killed), or a new session that had taken the same name. It now names the session it checked. A close that loses that
+  race answers `404 not_found`, or `409 conflict` where another session already has the name. A sandboxed session
+  whose create saw the clock set back is listed with its `sandbox` again, for sessions started from this build on.
+  **What to do:** nothing.
+
+- **A running session of an `acp` runtime can be switched to another model** (muster #936, ADR 805 § 1).
+  `POST …/model` and `…/effort` answered `501`; the runtime's row now declares `capabilities.switch`, the models
+  it lists and, where a model has any, their effort levels, which its `models` block now carries too. A
+  `provider/model` id is accepted on these runtimes; the other runtimes take the same values as before. The switch
+  is kept over a restart of the service and of the session's agent. The same runtimes now answer
+  `GET …/environment` (names only) and list `credentials`. **What to do:** grant `model` or `effort` to a client
+  that should switch, as on any runtime. To read a model's levels, the service's scratch session now chooses each
+  model once after a start.
+
+- **A session on an added account no longer stops at the browser-tools question** (muster #887). The answer was
+  not among those kept in step between account folders, so every new session on an added account asked it again.
+  It is now added to a state file that lacks it, taking the machine's own answer, yes or no; a folder that has an
+  answer keeps it. **What to do:** nothing. A session already waiting at the question stays there until answered.
+
+- **The record and the turns of an `acp` session can be read** (muster #895, ADR 805 § 3). `GET …/record` and
+  `GET …/turns` answered `501` on these runtimes; their rows now declare `readsTurns`, `readsRecord`, `recordFormat`
+  and `reportsConversation`, a session carries `conversation`, and `session.record` says that a record grew. It reads
+  the same after a restart of the service and after a resume. A message of the agent's appears once it is whole.
+  **What to do:** nothing. The record needs the `record` grant, and a session that is open over this update has its
+  record from its beginning, as far as its journal goes back.
+
+- **An interrupt of a `codex` session stops its sub-agents too** (muster #945, ADR 901 § 5). It ended only the
+  session's own turn: a sub-agent and its commands ran on, and the session read `idle` while one worked. Now every
+  turn of the session is stopped with its commands, and while only a sub-agent works the session reads `working`.
+  `interrupt` can now fail `unreachable` (retryable) when a sub-agent could not be confirmed stopped, and no longer
+  answers with a note that a sub-agent waits for an approval: its request ends with its turn. **What to do:** ask
+  again on that error. A client that answered a sub-agent's request after an interrupt has nothing left to answer.
+
+- **A permission request of an `acp` session can be answered** (muster #894, ADR 805 § 4). Where the agent asks
+  before a call in permission mode `default`, the session reads `waiting_input` with a prompt of kind
+  `tool-permission`: the call's title, kind and input, and the agent's own options in its order. The row now
+  declares `respond` for `tool-permission`, where it declared none, and `POST …/respond` answers `queued` where it
+  answered `501`. A choice must carry the prompt's `nonce`. **What to do:** nothing to configure. A client that
+  answers by position must read the options: the order is the agent's, and `1` allows with `opencode`, where on a
+  `codex` session it refuses.
 
 - **An Agent Client Protocol runtime lists its models** (muster #919, ADR 805 § 1). Its row of `GET /v1/runtimes`
   answered `models.source` `none`; it is now `runtime`, with the ids the agent offers, shortly after the service
@@ -13,9 +321,10 @@ every entry sits under the release that actually carries it.
   removes it again. The list has no default and no efforts. **What to do:** nothing.
 
 - **`muster compat --codex` checks a Codex build before you take it** (muster #907): it runs this service's driver
-  on an unpacked package with a scripted model, and needs no account and no network. Nine `must` checks say whether
-  the guard is still asked of every call and obeyed, and whether a session still comes back as it was. The report has
-  an additive `codex` object, and the schema stays 1. The service still runs its one supported release only.
+  on an unpacked package with a scripted model, and needs no account and no network. Its `must` checks say whether
+  the guard is still asked of every call and obeyed, whether a session still comes back as it was, and whether
+  messages, interrupts, approvals, models, usage and a lost sign-in still work as the driver reads them; two more
+  checks only warn. The report has an additive `codex` object, and the schema stays 1. The service still runs its one supported release only.
   **What to do:** nothing; see [compat.md](compat.md#isolation--the-codex-runtime---codex).
 
 - **The record and the turns of a `codex` session can be read** (muster #931, ADR 901 § 7). `GET …/record` and
@@ -54,9 +363,8 @@ every entry sits under the release that actually carries it.
   with later messages held, `interrupt`, the messaging tool, the context's size, and resume after a
   restart of the service or the end of an agent. The runtime's capabilities now read `supportsResume`,
   `revives` and `reportsContext` true. A session whose agent ends is started again where it used to
-  read `dead`. A permission request cannot be answered yet (#894). **What to do:** nothing to
-  configure; create with `permissionMode` `auto` or `bypass` until #894. A session the build before
-  this one created is taken over while its agent runs, and reads `dead` once that ends: close it.
+  read `dead`. **What to do:** nothing to configure. A session the build before this one created is
+  taken over while its agent runs, and reads `dead` once that ends: close it.
 
 - **A `codex` session asks before it acts** (muster #904, ADR 901 § 6). In permission mode `default`,
   which is also what a create without one gets, a command, a file change and the call of a tool server
@@ -197,6 +505,32 @@ every entry sits under the release that actually carries it.
   Windows, where the engine's Job Object already holds every descendant.
   **What to do:** nothing; stopping a session now ends what it started.
 
+- **A message or a read addressed by a session's old name now reaches it**
+  (muster #871): a session-addressed call resolves the `{id}` in its path by the
+  id, then the session's **current name**, then a name the open session **used to
+  hold**, so a caller that missed a rename no longer gets `not_found`. A read
+  returns the session with `previousNames` (newest first, the key absent when there
+  are none); a call answered with a receipt rather than a session carries the
+  response header `Fleet-Name-Moved: <the current name>` (percent-encoded UTF-8),
+  present exactly when the address resolved through an old name. An old name that
+  fits more than one live session is refused `409 ambiguous-name`, with the live
+  sessions it names in `candidates`. The five verbs that must not act through an
+  old name — `close`, `interrupt`, `discard`, `keys` and `rename` — are refused
+  `409 stale-name`, naming the session's present id, and change nothing; the other
+  verbs act through an old name, each with its own guard. A **current** name wins
+  over an old one: if a newer session has taken the name, the newer session
+  answers. The history lasts for the life of the open session, across a service
+  restart, and is gone once it closes. **What to do:** nothing; a caller that would
+  rather fail on an old name can still compare the returned `name`, or the
+  `Fleet-Name-Moved` header, against the string it addressed. A call addressed to
+  a peer forwards a named `runtime` and returns the peer's own answer: an id the
+  peer holds under more than one of its runtimes is now refused `400 invalid`
+  asking for `?runtime=` (the calling machine no longer listed the peer and picked
+  a row, which answered 200), and a relayed `dead` read names the peer's own
+  `runtime` for the record.
+
+## v0.40.0
+
 - **A question cut above its last rows now says it may be missing a start**
   (muster #662, terminal runtime): when a numbered menu had no header, divider
   or opening rule to say where its question began, the driver kept only the last
@@ -226,43 +560,6 @@ every entry sits under the release that actually carries it.
   background command left running holds `finished` back. A client that checks the
   exact list of tools at `POST /v1/mcp` finds a fourth.
 
-- **A message or a read addressed by a session's old name now reaches it**
-  (muster #871): a session-addressed call resolves the `{id}` in its path by the
-  id, then the session's **current name**, then a name the open session **used to
-  hold**, so a caller that missed a rename no longer gets `not_found`. A read
-  returns the session with `previousNames` (newest first, the key absent when there
-  are none); a call answered with a receipt rather than a session carries the
-  response header `Fleet-Name-Moved: <the current name>` (percent-encoded UTF-8),
-  present exactly when the address resolved through an old name. An old name that
-  fits more than one live session is refused `409 ambiguous-name`, with the live
-  sessions it names in `candidates`. The five verbs that must not act through an
-  old name — `close`, `interrupt`, `discard`, `keys` and `rename` — are refused
-  `409 stale-name`, naming the session's present id, and change nothing; the other
-  verbs act through an old name, each with its own guard. A **current** name wins
-  over an old one: if a newer session has taken the name, the newer session
-  answers. The history lasts for the life of the open session, across a service
-  restart, and is gone once it closes. **What to do:** nothing; a caller that would
-  rather fail on an old name can still compare the returned `name`, or the
-  `Fleet-Name-Moved` header, against the string it addressed. A call addressed to
-  a peer forwards a named `runtime` and returns the peer's own answer: an id the
-  peer holds under more than one of its runtimes is now refused `400 invalid`
-  asking for `?runtime=` (the calling machine no longer listed the peer and picked
-  a row, which answered 200), and a relayed `dead` read names the peer's own
-  `runtime` for the record.
-
-- **A transcript row written twice under one uuid reads once** (muster #851,
-  terminal runtime): `/record` and `/turns` could serve the same message twice
-  when the runtime wrote one row twice under the same `uuid`. One `uuid` is now
-  one message, in the place of its first copy, with the content of the last
-  copy; a `since` read that starts between the copies does not serve it again.
-  The conversation's record index remembers each `uuid`'s first line, so an
-  ordinary poll does not read back before its cursor; the index is rebuilt once,
-  on the first read of each conversation after the upgrade. A sub-task file, or
-  a read with no index, checks only the last 64 KiB, and a copy further apart
-  than that is served again. Rows without a `uuid`, and different rows that
-  share only their text, stay separate. **What to do:** nothing; upgrade the
-  machines.
-
 - **A plugin an agent definition names now works on the opencode 2.x line**
   (muster #781, opencode runtime): a definition's `agentSpec.plugins` was refused
   on 2.x, where the plugin interface differs. The service now writes each plugin
@@ -278,6 +575,21 @@ every entry sits under the release that actually carries it.
   it as a default export with an `id` and a `setup` function — **before** moving a
   machine to 2.x, because a relaunch of a session that names the old shape is
   refused and the session is kept.
+
+## v0.39.0
+
+- **A transcript row written twice under one uuid reads once** (muster #851,
+  terminal runtime): `/record` and `/turns` could serve the same message twice
+  when the runtime wrote one row twice under the same `uuid`. One `uuid` is now
+  one message, in the place of its first copy, with the content of the last
+  copy; a `since` read that starts between the copies does not serve it again.
+  The conversation's record index remembers each `uuid`'s first line, so an
+  ordinary poll does not read back before its cursor; the index is rebuilt once,
+  on the first read of each conversation after the upgrade. A sub-task file, or
+  a read with no index, checks only the last 64 KiB, and a copy further apart
+  than that is served again. Rows without a `uuid`, and different rows that
+  share only their text, stay separate. **What to do:** nothing; upgrade the
+  machines.
 
 - **The first move of a large 1.x history now gets time to finish, and a request
   made while it runs answers "being moved"** (muster #770, opencode runtime): a
@@ -328,6 +640,32 @@ every entry sits under the release that actually carries it.
   "cannot tell" rather than as proof the message was lost. **What to do:**
   nothing beyond upgrading.
 
+- **`muster compat --claude` gains a `must` check that a permission row keeps
+  taking text after `Tab`** (muster #846): `F-PERM` starts a trusted directory
+  whose home directory is its own, with `--permission-mode default` against a
+  loopback model, and opens a real tool-permission dialog by asking for a run
+  the model can request but not perform — no account is used and nothing is
+  spent. It presses `Tab` on the highlighted `Yes` and fails when the row the
+  driver now types into (the row that draws the one-cell reverse-video cursor
+  that tells a row taking text from a chosen one) draws no cursor, the reading
+  session input relies on (#837). **What to do:** nothing; a build where the
+  check fails would type an answer into the wrong row.
+
+- **Messages from sessions are bounded per receiving session, and the excess
+  waits** (muster #750): a machine accepts at most 20 messages an hour into one
+  of its sessions from other sessions. One more is kept for that session's next
+  turn, with a `deferred` receipt carrying `limited: true` and a `holdId`, not
+  refused. A person's message goes at once and clears the count. The count is
+  in the state directory, so it survives a restart and follows a rename. The
+  receiving session's `state.messageLimit` carries the occurrence and one
+  `session.limited` event announces it. Set the bound per machine with
+  `sessionMessagesPerHour` (a whole number from 1 to 1000, or `"off"`); it is
+  read at start. **What to do:** nothing. A sender that used to see `refused`
+  at the old interim bound now sees `deferred` with `limited: true`; do not
+  resend it.
+
+## v0.38.0
+
 - **A message can wait for the receiver's next turn instead of starting one**
   (muster #749): `POST …/input` and the `send_message` tool take
   `turn: "next"`. The answer is `deferred`; the session reads the message inside
@@ -342,17 +680,6 @@ every entry sits under the release that actually carries it.
   --claude` has a new `must` check, `F-HOOKROLE`.
   **What to do:** nothing; sessions started before the upgrade refuse
   `turn: "next"` until they are started again.
-
-- **`muster compat --claude` gains a `must` check that a permission row keeps
-  taking text after `Tab`** (muster #846): `F-PERM` starts a trusted directory
-  whose home directory is its own, with `--permission-mode default` against a
-  loopback model, and opens a real tool-permission dialog by asking for a run
-  the model can request but not perform — no account is used and nothing is
-  spent. It presses `Tab` on the highlighted `Yes` and fails when the row the
-  driver now types into (the row that draws the one-cell reverse-video cursor
-  that tells a row taking text from a chosen one) draws no cursor, the reading
-  session input relies on (#837). **What to do:** nothing; a build where the
-  check fails would type an answer into the wrong row.
 
 - **A close or an interrupt of a session that does not exist answers `404
   not_found`, not `400 invalid`** (muster #845, terminal runtime): the second
@@ -377,15 +704,17 @@ every entry sits under the release that actually carries it.
   records kept. That holds too for a server that is running but does not answer:
   reading it is now given up, where it used to block the listing and a restart,
   and that holds however long it stays stopped. A default server is given up only
-  once it is really gone — a missing socket file, or an empty listing — or, on
-  macOS, a refusal the kernel's socket table agrees the path has gone. A server
-  that stays stopped is never read as empty, and its sessions stay unknown, not
-  given up, until it answers again (muster #868). At most eight reads of it wait
-  at once, and a service that stops kills the clients still waiting, so no
-  orphaned client is left behind. While a server is unknown a rename is refused,
-  and a new session is not given a name last seen there. **What to do:** upgrade.
-  A machine that reads `unreachable` for this reason recovers on the update; the
-  empty server can be left running.
+  once it is really gone: a missing socket file, an empty listing, or a refused
+  connection. Linux and every other system except macOS believe a refusal
+  outright; macOS believes it only when the kernel's socket table agrees the path
+  has gone. A server that stays stopped is never read as empty, and its sessions
+  stay unknown, not given up, until it answers again (muster #868). At most eight
+  reads of it wait at once, and a service that stops normally kills the clients
+  still waiting, so it leaves no orphaned client; after a crash or a `SIGKILL` of
+  the service, up to eight can stay until the server answers. While a server is
+  unknown a rename is refused, and a new session is not given a name last seen
+  there. **What to do:** upgrade. A machine that reads `unreachable` for this
+  reason recovers on the update; the empty server can be left running.
 
 - **A line break in a session option or a working directory no longer hides
   every session** (muster #830, terminal runtime): the listing was split on line
@@ -450,6 +779,8 @@ every entry sits under the release that actually carries it.
   minutes after that call. **On a rollback,** an older build removes, after its
   grace period, the directories of a session renamed since it started, and of one
   started under a name that still had a directory.
+
+## v0.37.0
 
 - **A session whose login shell is too slow no longer starts without its
   environment** (muster #836): the staged variables are withdrawn 20 s after the
@@ -850,6 +1181,25 @@ every entry sits under the release that actually carries it.
   of its last finished copy, or of its last copy when none is finished.
   `…/turns` follows the same rule since #807. **What to do:** nothing.
 
+- **An opencode session with a large agent definition relaunches again**
+  (muster #762): a definition within the size limit could be stored over the
+  limit it is read back under, because JSON writes characters such as `<`, `>`,
+  `&`, quotes and line breaks longer than they are. Its session was then listed
+  `unknown` after a restart or a park. The read limit now covers the longest
+  encoding, so a session already stored that way comes back too.
+  **What to do:** nothing.
+
+- **Every opencode session starts with the messaging tool** (muster #639): with
+  `sessionCredentials` on, a session the `opencode` runtime starts in isolated
+  mode is given the tool that lists sessions, sends to one and answers one, and
+  its state says so in `messagingTool`, or says why not. With the setting off,
+  the default, those states carry `messagingTool.available: false`. **What to
+  do:** nothing to switch on beyond `sessionCredentials`; give `FLEET_ADDR` a
+  fixed port; a session that was already running gets the tool when its runtime
+  next starts.
+
+## v0.36.0
+
 - **A long sender keeps its session and machine on the label, and `from` has a
   size limit** (muster #760): on `…/input` and on a reply, a `from.agent` over 256
   bytes or a `from.session` over 512 is now `400`, and nothing is delivered or
@@ -869,6 +1219,7 @@ every entry sits under the release that actually carries it.
   the 1.x line. At least one plugin the definition names must register a
   `tool.execute.before` hook, or the create is refused. **What to do:** nothing,
   unless you want it.
+
 - **The input audit no longer rewrites its log for each record** (muster #752):
   recording or dropping one record now appends a line, and the file is rewritten
   in batches, so an input costs the same however large the log is. An expired
@@ -877,6 +1228,7 @@ every entry sits under the release that actually carries it.
   loads unchanged. **What to do:** nothing to upgrade. **Before rolling back**,
   note that an older build ignores the new removal lines and reads the records
   they dropped (a replayed create's) back.
+
 - **A very long session title no longer hides the input box** (muster #773):
   the runtime prints the title inside the rule above the box, so a title wider
   than the pane left that rule unrecognised. The session read `unknown`
@@ -891,23 +1243,6 @@ every entry sits under the release that actually carries it.
   spinner (for the row under a dialog, see muster #799 above). **What to do:**
   nothing; sessions stuck this way read correctly on the next look.
 
-- **`model` and `effort` on a session now mean what was asked** (muster #611):
-  the create's values, then each confirmed switch, kept across a restart, a
-  rename and on the closed record. What the runtime was seen to run is the new
-  `modelObserved`; on the opencode runtime a pinned session's read by id gave
-  that in `model` before. **What to do:** a client that reads `model` as proof of
-  what ran must read `modelObserved`. A peer on an older build still sends
-  `model` with the old meaning.
-- **A session says who opened it** (muster #612): `openedBy` and `parent`, on the
-  session and on the closed record, from what the service verified, never from
-  the create body. A host names the person with the acting-person headers, or the
-  session with the new `Fleet-Acting-Session`, under the `acting-person` grant.
-  **What to do:** set `"kind": "service"` or `"channel"` on the principals that
-  are one, or their sessions read `unknown`. See `docs/api.md`. A relayed create
-  now also carries the acting person, which it did not before. **Before rolling
-  back**, take `kind` out of the config: an older build refuses to start on it
-  (`unknown field "kind"`).
-
 - **The service log writes request text escaped and cut** (muster #759): a session
   id or machine name holding a line break used to put the rest of its text on a line
   of its own, which read like a separate record. In `audit:` lines, `target=` is now
@@ -917,6 +1252,26 @@ every entry sits under the release that actually carries it.
   to do:** nothing, unless a script of yours matches `target=` for a session whose
   name holds a space; match the quoted form for those. The `tmux: send session=`
   line and the peer-call failure line's `on_behalf_of=` follow the same rule.
+
+## v0.35.0
+
+- **`model` and `effort` on a session now mean what was asked** (muster #611):
+  the create's values, then each confirmed switch, kept across a restart, a
+  rename and on the closed record. What the runtime was seen to run is the new
+  `modelObserved`; on the opencode runtime a pinned session's read by id gave
+  that in `model` before. **What to do:** a client that reads `model` as proof of
+  what ran must read `modelObserved`. A peer on an older build still sends
+  `model` with the old meaning.
+
+- **A session says who opened it** (muster #612): `openedBy` and `parent`, on the
+  session and on the closed record, from what the service verified, never from
+  the create body. A host names the person with the acting-person headers, or the
+  session with the new `Fleet-Acting-Session`, under the `acting-person` grant.
+  **What to do:** set `"kind": "service"` or `"channel"` on the principals that
+  are one, or their sessions read `unknown`. See `docs/api.md`. A relayed create
+  now also carries the acting person, which it did not before. **Before rolling
+  back**, take `kind` out of the config: an older build refuses to start on it
+  (`unknown field "kind"`).
 
 - **`GET /v1/sessions?detail=list`, a leaner session list** (muster #608): what
   `detail=summary` leaves out (`evidence` sentences, the `attach` argv) and also
@@ -932,6 +1287,7 @@ every entry sits under the release that actually carries it.
   sessions on the 2.x wire, and a session recorded on 1.x is relaunched onto 2.x
   the first time. **Moving a session to 2.x is one way**: a 2.x session is refused
   on a 1.x runtime and does not move back. See `docs/install.md` and ADR 575.
+
 - **A paced relaunch of a runtime's sessions** (muster #714): `POST
   /v1/runtimes/{runtime}/relaunch` closes and resumes them a few at a time, as a run that
   survives a restart of the service; `GET` and `DELETE …/relaunch/{id}` read and cancel it.
@@ -974,6 +1330,28 @@ every entry sits under the release that actually carries it.
   there: `conflict` when a session of that name is running, `unreachable` (retryable) when that
   cannot be told either.
 
+- **An agent definition can name tool servers, carry commands and name plugins** (muster #631,
+  `opencode` runtime). `agentSpec.mcpServers` requires servers the operator has configured;
+  `agentSpec.commands` carries text the agent follows when a message starts with `/<name>`;
+  `agentSpec.plugins` loads files the operator lists in the new `opencode.plugins` setting, or refuses
+  the session (1.x runtime line only). No refusal of a definition that names a plugin carries the
+  `agent-spec-unsupported` reason: do not answer one by starting the agent by name, which would run it
+  without the plugin. Read `capabilities.agentSpecParts` first: a build without it
+  ignores all three fields. A session created with any of them is stored so that an older build
+  refuses to relaunch it rather than start it without them. See `docs/api.md` and `docs/install.md`.
+
+## v0.34.0
+
+- **`muster service install` drops a retired `FLEET_*` key from the unit, and prints one line per kept
+  variable** (muster #676). An install, an update included, now leaves a retired `FLEET_*` key out of the unit
+  it rewrites and names it in a `dropped` line; before, every `FLEET_*` name was kept. The single
+  comma-separated list of carried names is now one `kept` line per variable, with the class of a `FLEET_*` one
+  (`ordinary`, `escape-hatch` or `unknown`); `LANG` and `LC_*` print as a bare name. The `carried N
+  variable(s)` line stays, without the names. No value is printed, as before. **What to do:** a script that
+  read the names from that one line must read the `kept` lines instead. See `docs/install.md`.
+
+## v0.33.0
+
 - **An opencode prompt-free (`permissionMode: "bypass"`) session no longer needs a `sandbox`**
   (muster #655): a caller whose keys hold `send` may start one unconfined, with no `createPolicy`
   rule required — the grant is the boundary, exactly as on the terminal runtime. Its tools are
@@ -997,6 +1375,8 @@ every entry sits under the release that actually carries it.
   fixes the name when it arrives and replays it on release. See `docs/api.md` and
   ADR 604.
 
+## v0.31.0
+
 - **A session's `quota_blocked` status now means the runtime refused THAT session,
   and the account block is reported separately** (muster #622; a compatibility
   change, so a minor bump). A usage limit belongs to a credential, so the service
@@ -1017,51 +1397,20 @@ every entry sits under the release that actually carries it.
   status still clears only on a recorded answer dated after the refusal, or on a
   send the caller submits to it — never on a session merely seen working. See
   `docs/client-guide.md`, `docs/spec/session-abstraction.md` (F65) and ADR 622.
+
 - **A quota block now clears only on a recorded answer, not on a session merely seen working** (muster #621). A session observed `working` used to end a credential's usage block, but a spinner is a turn that only just started — a retry a still-refusing account will fail looks the same — so it could clear the block for a session that then failed. The block now ends when a turn the credential served, dated after the newest refusal, appears in any session's own record on that credential (#489), or, where no record store exists, when a turn this driver saw begin after the refusal and then finish clean. A record that opens but holds no answer is not proof the account serves, and the newest refusal is remembered across reads, so a listing that omits the session whose record dated it does not read the account as unblocked. See `docs/client-guide.md` and `docs/spec/session-abstraction.md`.
+
 - **`muster doctor` gains an `env.overrides` row** (muster #675). It judges the `FLEET_*` variables the environment sets against the binary's own key table (`cmd/muster/envkeys.go`), warning on a temporary **escape hatch** (naming its value, the issue it works around and, once that issue is fixed, the release that fixed it, so the row reads as a reason to remove the setting rather than to keep it — today only `FLEET_TMUX_COMMAND_CHANNEL`: #543, fixed in v0.23.2), a **retired** variable the binary no longer reads (only its name and the release that dropped it), and any `FLEET_*` name the binary does not know at all. It is a warning, never a failure, and it prints a value only for an escape hatch (`FLEET_TOKEN` and `FLEET_PEERS` may hold credentials). See `docs/install.md`.
+
 - **The start-up trust-seed pass runs after the port opens** (muster #679): the fixed start-up steps no longer include the pass over the configured trust roots, so a pass that a contended disk makes slow cannot keep `/v1/health` from answering (#508's bound). A worktree created before the pass ends is still seeded per-create. See `docs/deploy.md` and ADR 508.
+
 - **Muster closes a session that is `done` or past its idle lease** (muster #694). A session carrying `done` that has been quiet for `FLEET_DONE_IDLE` (default 5m), or `idle-close=<minutes>` and quiet that long, is closed by the service, and `session.closed` says why (`reason: done|idle-lease`, `principal: muster`). Never closed: a `keep` label, input the service holds, a pending prompt, unsent text, a turn in progress, or (for `done`) a turn that ended 15 minutes after the label. It is **on by default and acts only on those two labels**; `FLEET_AUTO_CLOSE=off` turns it off and `dry-run` reports what it would close on `GET /v1/health` and closes nothing. A client that swept for `done` itself may stop; its sweep stays safe alongside this. See `docs/spec/session-abstraction.md` §2.1.
-- **The `opencode` runtime's file watcher is off by default** (muster #682): the driver starts every runtime with `OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER=1`, because on runtime 1.19.6 the watcher hung about half of first turns. A `sessionEnv` entry or a create's `env` that sets the variable to `0` turns it back on. See `docs/install.md`.
+
 - **A retired `FLEET_*` key that is still set warns at start-up** (muster #677). #600 stopped reading `FLEET_INBOX_INDEX` and stopped warning about it, so a unit that still set it went silent. A retired key now warns for at least one release, driven from the binary's own key table (`cmd/muster/envkeys.go`) so every future retirement gets the same warning for free: `muster: FLEET_X is set but ignored since vY (#N) — remove it from the unit`. The line names the key, the release that dropped it and the issue that retired it, and never its value. See `docs/deploy.md`.
-- **An agent definition can name tool servers, carry commands and name plugins** (muster #631,
-  `opencode` runtime). `agentSpec.mcpServers` requires servers the operator has configured;
-  `agentSpec.commands` carries text the agent follows when a message starts with `/<name>`;
-  `agentSpec.plugins` loads files the operator lists in the new `opencode.plugins` setting, or refuses
-  the session (1.x runtime line only). No refusal of a definition that names a plugin carries the
-  `agent-spec-unsupported` reason: do not answer one by starting the agent by name, which would run it
-  without the plugin. Read `capabilities.agentSpecParts` first: a build without it
-  ignores all three fields. A session created with any of them is stored so that an older build
-  refuses to relaunch it rather than start it without them. See `docs/api.md` and `docs/install.md`.
 
-- **An opencode session with a large agent definition relaunches again**
-  (muster #762): a definition within the size limit could be stored over the
-  limit it is read back under, because JSON writes characters such as `<`, `>`,
-  `&`, quotes and line breaks longer than they are. Its session was then listed
-  `unknown` after a restart or a park. The read limit now covers the longest
-  encoding, so a session already stored that way comes back too.
-  **What to do:** nothing.
+## v0.29.0
 
-- **Every opencode session starts with the messaging tool** (muster #639): with
-  `sessionCredentials` on, a session the `opencode` runtime starts in isolated
-  mode is given the tool that lists sessions, sends to one and answers one, and
-  its state says so in `messagingTool`, or says why not. With the setting off,
-  the default, those states carry `messagingTool.available: false`. **What to
-  do:** nothing to switch on beyond `sessionCredentials`; give `FLEET_ADDR` a
-  fixed port; a session that was already running gets the tool when its runtime
-  next starts.
-
-- **Messages from sessions are bounded per receiving session, and the excess
-  waits** (muster #750): a machine accepts at most 20 messages an hour into one
-  of its sessions from other sessions. One more is kept for that session's next
-  turn, with a `deferred` receipt carrying `limited: true` and a `holdId`, not
-  refused. A person's message goes at once and clears the count. The count is
-  in the state directory, so it survives a restart and follows a rename. The
-  receiving session's `state.messageLimit` carries the occurrence and one
-  `session.limited` event announces it. Set the bound per machine with
-  `sessionMessagesPerHour` (a whole number from 1 to 1000, or `"off"`); it is
-  read at start. **What to do:** nothing. A sender that used to see `refused`
-  at the old interim bound now sees `deferred` with `limited: true`; do not
-  resend it.
+- **The `opencode` runtime's file watcher is off by default** (muster #682): the driver starts every runtime with `OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER=1`, because on runtime 1.19.6 the watcher hung about half of first turns. A `sessionEnv` entry or a create's `env` that sets the variable to `0` turns it back on. See `docs/install.md`.
 
 ## v0.28.1
 

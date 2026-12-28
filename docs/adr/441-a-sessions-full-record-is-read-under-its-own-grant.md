@@ -76,7 +76,8 @@ not a wider `turns`: `turns` keeps its shape, its boundary and its grant.
     routes cannot disagree about what the agent said (with `model` set);
   - a message a person typed: a top-level user entry, from a human origin, prompt
     source typed or queued, whose content is text and only text, and which is not
-    the runtime's own markup (a slash command or its output, a bash-mode line, an
+    the runtime's own markup (a slash command or its output — the command itself was
+    admitted later, ADR 442, muster #881 — a bash-mode line, an
     injected reminder or hook output, an interruption note).
 
   Out, always, for now: tool calls and results, reasoning, sub-agent entries,

@@ -141,6 +141,10 @@ const (
 	// refused without human-relay. The value must be one the runtime advertises
 	// under capabilities.switch. Absent means denied, like every other grant, and
 	// neither is in `muster service install`'s default set.
+	//
+	// What they reach is wider than the session named (muster #847): the terminal
+	// runtime's command also saves the value as the user's default for new
+	// sessions (api-http §3.3).
 	GrantModel  Grant = "model"
 	GrantEffort Grant = "effort"
 	// GrantHumanRelay marks a principal as a HUMAN relay (muster round-3
@@ -254,8 +258,10 @@ const (
 	GrantRecord Grant = "record"
 	// GrantCredentials lets a principal link and unlink a runtime's provider
 	// credentials over HTTP (muster #498): an API key written into this service's
-	// state, the subscription sign-in's start, poll and sign-out. Every route under
-	// /v1/runtimes/{runtime}/credentials/ needs it, reading a pending sign-in
+	// state, the subscription sign-in's start, poll and sign-out. A sign-out can
+	// revoke a login, and the saved-credentials routes remove token files (muster
+	// #628). Every route under /v1/runtimes/{runtime}/credentials/ and
+	// …/saved-credentials needs it, reading a pending sign-in
 	// attempt included (the code it shows signs this machine in to whichever
 	// account approves it). Naming the default account (muster #792) needs it too.
 	// Seeing which credentials or accounts exist is not this grant: that is
@@ -461,6 +467,14 @@ func grantForVerb(r *http.Request) Grant {
 		// is less than the turns the same grant reveals. Unlisted, either would read
 		// as a read.
 		return GrantSend
+	case r.Method == http.MethodPost && isSentOutcomePath(path):
+		// A peer saying how a message it held ended (muster #739): it is about a
+		// send, so it takes that grant. An unlisted route would read as a read.
+		return GrantSend
+	case r.Method == http.MethodGet && isSentPath(path):
+		// What a session sent carries its text (muster #739): the record grant,
+		// which recordGate checks, and never plain read.
+		return GrantRecord
 	case r.Method == http.MethodPost && strings.HasSuffix(path, "/respond"):
 		// Answering a prompt drives the session, same blast radius as
 		// delivering input, so it shares that grant rather than inventing a

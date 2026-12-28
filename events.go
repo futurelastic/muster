@@ -165,6 +165,14 @@ type SessionStatePayload struct {
 	// service's own closer", never as a claim about who closed it.
 	Reason    string `json:"reason,omitempty"`
 	Principal string `json:"principal,omitempty"`
+
+	// LastState, FoundAtStart and ClosedFor are the three fields of the same
+	// name on ClosedSession (muster #993), set only on session.closed and only
+	// by the machine that owns the session. Each is absent when not known.
+	// ClosedFor.Reason is the caller's reason and is not the Reason above.
+	LastState    *LastState `json:"lastState,omitempty"`
+	FoundAtStart *bool      `json:"foundAtStart,omitempty"`
+	ClosedFor    *ClosedFor `json:"closedFor,omitempty"`
 }
 
 // SessionLimitedPayload is session.limited's payload (muster #750): the
@@ -240,6 +248,9 @@ type ControlResyncPayload struct {
 }
 
 // MachineAccountPayload is machine.account's payload (#12).
+//
+// Where the runtime keeps no sign-in file, the store is a file it also writes
+// in ordinary use, and the event then fires with no new sign-in (muster #853).
 //
 // Generation is the credential store's new modification time — an identity
 // marker, not a willingness or health claim. It names WHICH generation is

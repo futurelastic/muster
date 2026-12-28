@@ -123,7 +123,7 @@ func TestView_ATurnFromItsStartToItsEnd(t *testing.T) {
 func TestView_AnotherThread(t *testing.T) {
 	j := probed()
 	j.turn("turn/started", otherThread, "sub", "inProgress")
-	if v := j.view(nil); v.Turn != "" || v.state().Status != fleet.StatusIdle {
+	if v := j.view(nil); v.Turn != "" || v.state().Status != fleet.StatusWorking {
 		t.Errorf("a sub-agent's turn made the session %+v", v)
 	}
 	id := messageID(1, "hello")
@@ -136,6 +136,125 @@ func TestView_AnotherThread(t *testing.T) {
 	v := j.view(nil)
 	if m := v.message(id); v.Turn != "t1" || v.Last != nil || m.seen || m.over || !m.touched || v.Commands != nil || v.Model != "" {
 		t.Errorf("another thread changed the session's: %+v, %+v", v, m)
+	}
+}
+
+// The session works while a turn of a sub-agent runs, and what that turn started is
+// kept after its end, for an interrupt that ends it then.
+func TestView_ASubAgentWorks(t *testing.T) {
+	j := probed()
+	j.turn("turn/started", mainThread, "t1", "inProgress")
+	j.turn("turn/started", otherThread, "a", "inProgress")
+	j.turn("turn/started", "thread-of-a-second", "b", "inProgress")
+	j.out(`{"method":"item/started","params":{"threadId":%q,"turnId":"a","item":{"type":"commandExecution","id":"call-a"}}}`, otherThread)
+	j.turn("turn/completed", mainThread, "t1", "completed")
+	v := j.view(nil)
+	if st := v.state(); st.Status != fleet.StatusWorking || !strings.Contains(st.Evidence, "sub-agent") || st.Since == nil || v.quiet() {
+		t.Fatalf("while two of them work: %+v", st)
+	}
+	if got := v.running(); !reflect.DeepEqual(got, []turnRef{{otherThread, "a"}, {"thread-of-a-second", "b"}}) {
+		t.Errorf("running are %v", got)
+	}
+	j.turn("turn/completed", otherThread, "older", "completed") // of the thread, and not the one that runs
+	j.turn("turn/completed", "thread-of-a-second", "b", "failed")
+	if v = j.view(nil); v.state().Status != fleet.StatusWorking {
+		t.Fatalf("while one of them works: %+v", v.state())
+	}
+	j.turn("turn/completed", otherThread, "a", "interrupted")
+	v = j.view(nil)
+	last := time.Date(2026, 1, 2, 3, 4, len(j.frames), 0, time.UTC)
+	if st := v.state(); st.Status != fleet.StatusIdle || !v.quiet() || st.Since == nil || !st.Since.Equal(last) {
+		t.Errorf("after the last one: %+v", st)
+	}
+	if items, unnamed := v.commandsOf(turnRef{otherThread, "a"}); !reflect.DeepEqual(items, []string{"call-a"}) || unnamed {
+		t.Errorf("its commands are %v, %v", items, unnamed)
+	}
+	if saved := v.atRest(); len(saved.subs) != 0 || !saved.Tracked {
+		t.Errorf("the saved view holds %+v", saved)
+	}
+}
+
+// After a gap, only a turn whose start was not read may have commands that cannot be
+// named. One that starts later names each, and what its thread left running goes on.
+func TestView_CommandsAfterAGap(t *testing.T) {
+	v := probed().view(nil)
+	v.apply(keeper.Frame{K: frameDrop, Through: v.Seq + 1}, nil)
+	next := func(body string, args ...any) {
+		v.apply(keeper.Frame{S: v.Seq + 1, K: frameOut}, fmt.Appendf(nil, body, args...))
+	}
+	next(`{"method":"item/started","params":{"threadId":%q,"turnId":"old","item":{"type":"commandExecution","id":"c1"}}}`, otherThread)
+	if items, unnamed := v.commandsOf(turnRef{otherThread, "old"}); len(items) != 1 || !unnamed {
+		t.Errorf("of a turn that began in the gap: %v, %v", items, unnamed)
+	}
+	next(`{"method":"turn/completed","params":{"threadId":%q,"turn":{"id":"old","status":"completed"}}}`, otherThread)
+	next(`{"method":"turn/started","params":{"threadId":%q,"turn":{"id":"new"}}}`, otherThread)
+	if items, unnamed := v.commandsOf(turnRef{otherThread, "new"}); len(items) != 0 || unnamed {
+		t.Errorf("of a turn that began after it: %v, %v", items, unnamed)
+	}
+}
+
+// Until the session's own thread is named, a turn of any thread can be its own.
+func TestView_NoSubAgentBeforeTheThread(t *testing.T) {
+	j := &aJournal{}
+	j.turn("turn/started", mainThread, "probe", "inProgress")
+	if v := j.view(&view{Run: "run"}); len(v.subs) != 0 {
+		t.Errorf("the probe is taken for a sub-agent's: %+v", v.subs[0])
+	}
+}
+
+// After a gap the server says which sub-agents work, and the journal is newer where it has
+// spoken since.
+func TestView_AListAndTheRecords(t *testing.T) {
+	gap := func(v *view) {
+		v.apply(keeper.Frame{K: frameDrop, Through: v.Seq + 1}, nil)
+		v.found("", time.Now())
+	}
+	next := func(v *view, body string, args ...any) {
+		v.apply(keeper.Frame{S: v.Seq + 1, K: frameOut}, fmt.Appendf(nil, body, args...))
+	}
+	list := []turnRef{{otherThread, "a"}}
+
+	v := probed().view(nil)
+	gap(v)
+	if st := v.state(); st.Status != fleet.StatusUnknown || v.quiet() {
+		t.Fatalf("before the server said it: %+v", st)
+	}
+	v.listed(list, true, v.gaps, time.Now())
+	if items, unnamed := v.commandsOf(list[0]); v.state().Status != fleet.StatusWorking || len(items) != 0 || !unnamed {
+		t.Errorf("after the list: %+v, and its commands are %v, %v", v.state(), items, unnamed)
+	}
+
+	v = probed().view(nil)
+	gap(v)
+	next(v, `{"method":"turn/completed","params":{"threadId":%q,"turn":{"id":"a","status":"completed"}}}`, otherThread)
+	v.listed(list, true, v.gaps, time.Now()) // older than the record
+	if st := v.state(); st.Status != fleet.StatusIdle || !v.quiet() {
+		t.Errorf("an end that was read is undone: %+v", st)
+	}
+
+	v = probed().view(nil)
+	gap(v)
+	asked := v.gaps
+	gap(v)
+	v.listed(nil, true, asked, time.Now())
+	if st := v.state(); st.Status != fleet.StatusUnknown {
+		t.Errorf("an answer from before a gap was taken: %+v", st)
+	}
+	v.listed(nil, false, v.gaps, time.Now()) // one of them reads active with no turn
+	if st := v.state(); st.Status != fleet.StatusUnknown {
+		t.Errorf("an answer that is not complete was taken for one: %+v", st)
+	}
+}
+
+// A view that an earlier build saved says nothing of the sub-agents, so they are asked for.
+func TestView_ARecordThatDidNotFollowSubAgents(t *testing.T) {
+	old := newSession("k", record{ID: mainThread, View: &view{Run: "run"}})
+	if !old.view.unlisted {
+		t.Error("an earlier build's view is taken to have no sub-agent at work")
+	}
+	saved := probed().view(nil).atRest()
+	if s := newSession("k", record{ID: mainThread, View: saved}); s.view.unlisted {
+		t.Error("this build's view is asked about")
 	}
 }
 
@@ -184,6 +303,7 @@ func TestView_TheSameFramesTwice(t *testing.T) {
 	}
 	got := j.view(&back)
 	whole.sent = whole.sent[1:] // the settled one is not saved
+	whole.Tracked = true        // and a saved view says that it follows the sub-agents
 	if !reflect.DeepEqual(got, whole) {
 		t.Errorf("from the saved view\n%+v\nfrom the beginning\n%+v", got, whole)
 	}
@@ -326,6 +446,7 @@ func TestView_AGapAndAnEnd(t *testing.T) {
 	f := keeper.Frame{S: v.Seq + 1, K: frameOut, T: time.Now().UTC().Format(time.RFC3339Nano)}
 	v.apply(f, []byte(`{"method":"turn/completed","params":{"threadId":"`+mainThread+`","turn":{"id":"t1","status":"completed"}}}`))
 	v.found("t1", time.Now()) // older than the record
+	v.listed(nil, true, v.gaps, time.Now())
 	if v.Blind || v.Turn != "" {
 		t.Errorf("an answer older than a record was taken: %+v", v)
 	}
@@ -339,6 +460,7 @@ func TestView_AGapAndAnEnd(t *testing.T) {
 		v := probed().view(nil)
 		v.apply(keeper.Frame{K: frameDrop, Through: v.Seq + 1}, nil)
 		v.found("", time.Now())
+		v.listed(nil, true, v.gaps, time.Now())
 		return v
 	}
 	if v := idle(); v.state().Status != fleet.StatusIdle || !lost(v) || !v.quiet() || !lost(v.atRest()) {

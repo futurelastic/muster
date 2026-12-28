@@ -47,7 +47,9 @@ func whyNotTaken(e *rpcError) notTaken {
 	}
 	_ = json.Unmarshal(e.Data, &data)
 	switch {
-	case data.Info["activeTurnNotSteerable"] != nil, strings.HasPrefix(e.Message, "cannot steer a "):
+	// A new turn during a compaction is refused with no data, and names it in the message.
+	case data.Info["activeTurnNotSteerable"] != nil, strings.HasPrefix(e.Message, "cannot steer a "),
+		strings.HasPrefix(e.Message, "failed to submit turn input: ActiveTurnNotSteerable "):
 		return notSteerable
 	case e.Message == "no active turn to steer", strings.HasPrefix(e.Message, "expected active turn id "):
 		return noTurn
@@ -64,8 +66,13 @@ func unknown(reason string) fleet.DeliveryReceipt {
 }
 
 // Send implements driver.Driver: a message starts a turn, or joins the running one.
-func (d *Driver) Send(ctx context.Context, _ fleet.Request, ref fleet.SessionRef, text string, opts driver.SendOptions) (fleet.DeliveryReceipt, error) {
+func (d *Driver) Send(ctx context.Context, req fleet.Request, ref fleet.SessionRef, text string, opts driver.SendOptions) (fleet.DeliveryReceipt, error) {
 	s := d.find(ref.ID)
+	// muster #938: s is what gets written to, so a run that is the one meant here
+	// stays the one written to.
+	if want := req.Expect.StartedAt; want != nil && (s == nil || !s.record().StartedAt.Equal(*want)) {
+		return fleet.DeliveryReceipt{}, driver.ErrAnotherSession
+	}
 	switch {
 	case s == nil:
 		return fleet.DeliveryReceipt{}, d.noSession(ref)

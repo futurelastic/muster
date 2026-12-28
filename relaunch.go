@@ -37,6 +37,11 @@ type RelaunchRequest struct {
 	// session known to have had a caller environment or an agent definition is
 	// still skipped.
 	AssumeOrdinaryLaunch bool `json:"assumeOrdinaryLaunch,omitempty"`
+	// IgnoreOpenTasks closes a session whatever background work it has open
+	// (SessionState.OpenTasks), and whether or not that is known: the work is
+	// lost with the close. Without it such a session is left, with the reason
+	// RelaunchOpenTasks or RelaunchOpenTasksUnknown (muster #973).
+	IgnoreOpenTasks bool `json:"ignoreOpenTasks,omitempty"`
 	// Env is the caller environment of a session, by session id. Values are held
 	// in memory for the run only and are never written to disk.
 	Env map[string]map[string]string `json:"env,omitempty"`
@@ -97,7 +102,8 @@ const (
 	RelaunchRowSkipped RelaunchRowState = "skipped"
 )
 
-// Why a row is skipped, held or failed.
+// Why a row is skipped, held or failed. A row still waiting carries one only
+// while its background tasks keep it from being closed (muster #973).
 const (
 	RelaunchLaunchUnrecorded    = "launch-unrecorded"
 	RelaunchCallerEnvironment   = "caller-environment"
@@ -131,6 +137,12 @@ const (
 	RelaunchUnconfirmed         = "unconfirmed"
 	RelaunchExited              = "exited"
 	RelaunchStartupMenu         = "startup-menu"
+	// RelaunchOpenTasks: background work the session started is still open, and
+	// a close would lose it (muster #973).
+	RelaunchOpenTasks = "open-tasks"
+	// RelaunchOpenTasksUnknown: the runtime tells open tasks, and what this
+	// session has open could not be told.
+	RelaunchOpenTasksUnknown = "open-tasks-unknown"
 )
 
 // RelaunchPace is the pace in force now.
