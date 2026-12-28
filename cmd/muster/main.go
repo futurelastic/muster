@@ -468,6 +468,10 @@ func main() {
 	if handled, code := runGrant(args, os.Getenv, os.Stdout, os.Stderr); handled {
 		os.Exit(code)
 	}
+	// run-default (muster #985) becomes the command it is given, on the default account.
+	if handled, code := runRunDefault(args, os.Getenv, os.Stdout, os.Stderr); handled {
+		os.Exit(code)
+	}
 	// guide (muster #745) prints the text built into this binary.
 	if handled, code := runGuide(args, os.Stdout, os.Stderr); handled {
 		os.Exit(code)
@@ -1834,6 +1838,7 @@ func usageTop() string {
 	return strings.Join([]string{
 		"usage: muster serve                    start the service (configured by FLEET_* environment only)",
 		"       muster guide [setup|repair|api]  how to set up, repair and call the service (works offline)",
+		"       muster run-default -- <command>  start a command on the default account (muster run-default -h)",
 		"       muster doctor [--json] ...      read-only installation check (muster doctor --help)",
 		"       muster compat --claude|--opencode|--codex PATH   check a candidate runtime build (muster compat --help)",
 		"       muster service " + strings.Join(svcSubcommands, "|") + "  set up this binary as a per-user service (muster service -h)",

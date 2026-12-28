@@ -477,6 +477,22 @@ var cliVerbs = []cliVerb{
 		flags:   flagStateDir,
 	},
 	{
+		path: "run-default", args: "[flags] -- <command> [<argument>...]", kind: cliRuns,
+		summary: "start a command on the machine's default account",
+		long: []string{
+			"For a program that is not a session: a scheduled job, a terminal, a chat bridge. A session is the first",
+			"choice. The default is read at each start, so a new choice reaches the next run; the service need not be",
+			"running. The command, its arguments, streams, signals and exit status are passed on unchanged. Variables",
+			"that would choose another account or credential are taken out. It runs on the terminal runtime's accounts",
+			"(Claude Code), on macOS and Linux.",
+			"",
+			"Exit status before the command starts: 2 bad usage, 125 refused (nothing started), 126 the command could",
+			"not be started, 127 it was not found.",
+		},
+		example: "muster run-default -- claude --version",
+		flags:   flagStateDir,
+	},
+	{
 		path: "guide", args: "[<topic>]", kind: cliReads, summary: "how to set up, repair and call the service",
 		long:    []string{"With no topic it lists the topics. The text is in the binary and needs no network."},
 		example: "muster guide setup",
@@ -700,7 +716,8 @@ func usageLine(v cliVerb) string {
 	if v.args != "" {
 		line += " " + v.args
 	}
-	if v.flags != nil {
+	// A verb whose flags must come before its arguments places them itself.
+	if v.flags != nil && !strings.Contains(v.args, "[flags]") {
 		line += " [flags]"
 	}
 	return line

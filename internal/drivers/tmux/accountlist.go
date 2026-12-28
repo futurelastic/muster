@@ -67,15 +67,31 @@ func (d *Driver) heldAccounts() ([]heldAccount, error) {
 	if err != nil {
 		return nil, err
 	}
+	return heldFrom(folders, d.ownSignInRemoved(st)), nil
+}
+
+// heldFrom is the accounts held: the machine's own sign-in, unless it was
+// removed, and one per account folder.
+func heldFrom(folders []string, ownRemoved bool) []heldAccount {
 	var out []heldAccount
-	if !d.ownSignInRemoved(st) {
+	if !ownRemoved {
 		out = append(out, heldAccount{id: primaryAccountID, digest: credentialDefault})
 	}
 	for _, f := range folders {
 		out = append(out, heldAccount{id: filepath.Base(f), folder: f,
 			digest: credentialIdentity(map[string]string{configDirVar: f})})
 	}
-	return out, nil
+	return out
+}
+
+// startDefault is what the record says about a start that names no account: the
+// id it goes on, "" when no default was chosen, or none when a person chose to
+// have no default, so that nothing may be started.
+func (st accountsState) startDefault() (id string, none bool) {
+	if st.NoDefault {
+		return "", true
+	}
+	return st.Default, false
 }
 
 // accountsRecord is what is recorded about accounts.

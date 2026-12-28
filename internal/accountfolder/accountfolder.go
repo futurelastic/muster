@@ -780,6 +780,30 @@ func (f *Folders) Existing() ([]string, error) {
 	return out, nil
 }
 
+// Shares reports whether the account folder at path already shares what a
+// session must share, so that a runtime started on it leaves nothing of its own
+// there for Prepare to refuse later. Where Prepare makes those links, this only
+// reads (muster #985).
+func (f *Folders) Shares(path string) bool {
+	if f == nil {
+		return false
+	}
+	for _, name := range sharedRequired {
+		target := f.o.ProjectsDir
+		if name == "sessions" {
+			target = f.o.SessionsDir
+		}
+		if target == "" {
+			continue
+		}
+		info, err := os.Lstat(filepath.Join(path, name))
+		if err != nil || info.Mode()&fs.ModeSymlink == 0 || !leadsTo(filepath.Join(path, name), target) {
+			return false
+		}
+	}
+	return true
+}
+
 // ConfigDir is the default configuration folder, or "".
 func (f *Folders) ConfigDir() string {
 	if f == nil {

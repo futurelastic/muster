@@ -74,6 +74,14 @@ func Open(dir string) (*Store, error) {
 	return &Store{dir: dir}, nil
 }
 
+// Read reads one document of the state directory dir for a program that is not
+// the one that owns it (muster #985). It creates nothing and takes no lock: a
+// document is replaced by rename (Save), so a reader sees the old one or the new
+// one, never part of one.
+func Read(dir, name string, v any) (bool, error) {
+	return (&Store{dir: dir}).Load(name, v)
+}
+
 // Dir reports where this store writes, for logs and diagnostics.
 func (s *Store) Dir() string {
 	if s == nil {

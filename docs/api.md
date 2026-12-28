@@ -794,6 +794,11 @@ of them, and a missing key means *nobody said* — offer nothing on it, and do n
 read it as "cannot". A `false` is the runtime saying it cannot. `kinds` and `via`
 are open sets: compare strings, and ignore a value you do not know.
 
+**Outside the API, `muster run-default -- <command>`** (muster #985) starts a command of the caller's
+own on the terminal runtime's default account, on the machine it runs on. It is a subcommand, not a
+route: it reads the state directory and calls nothing. See
+[client-guide.md](client-guide.md#running-a-command-on-the-default-account-without-a-session).
+
 ### `GET /v1/sessions`
 
 Filters: `status`, `agent`, `cwdPrefix`, `label`, `machine`, and `scope`.

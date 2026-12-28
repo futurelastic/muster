@@ -1235,6 +1235,7 @@ func New(machine fleet.MachineId, opts ...Option) *Driver {
 	d.loadCreateRecords()
 	d.recIndex = newRecIndexStore(d.store)
 	d.installAccountFolders()
+	d.recordAccountLayout()
 	d.initModules()
 	return d
 }
