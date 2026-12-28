@@ -7,10 +7,14 @@
 #                                         upgrade restarts -> uninstall, against
 #                                         a real `systemd --user`.
 #   e2e-service.sh lint <muster-binary>   macOS: install --no-start, then lint
-#                                         the plist it wrote. Loading a Background
-#                                         launchd job needs a login session a hosted
-#                                         runner does not give; the Linux run is
+#                                         the plists it wrote; the Linux run is
 #                                         where the lifecycle is exercised.
+#   e2e-service.sh locked <muster-binary> macOS: install and load the real unit,
+#                                         stop it, take the state directory's
+#                                         owner access away, and start it again
+#                                         through the login item: it has to come
+#                                         up and repair the directory (muster
+#                                         #964; a hosted runner does load both).
 #
 # It works in the HOME it is run in and --purge removes what it made, so run it
 # on a throwaway account (a CI runner), not on a machine that has a muster
@@ -20,7 +24,7 @@ set -eu
 mode="${1:-}"
 bin="${2:-}"
 if [ -z "$mode" ] || [ -z "$bin" ] || [ ! -x "$bin" ]; then
-	echo "usage: $0 full|lint <muster-binary>" >&2
+	echo "usage: $0 full|lint|locked <muster-binary>" >&2
 	exit 2
 fi
 bin="$(cd "$(dirname "$bin")" && pwd)/$(basename "$bin")"
@@ -94,6 +98,58 @@ lint)
 	[ ! -e "$login" ] || fail "the login item survived uninstall, and would put the service back at the next login"
 	echo; echo "OK"
 	;;
+locked)
+	uid="$(id -u)"
+	label="com.futurelastic.muster"
+	state="$HOME/.local/state/muster"
+	plist="$HOME/Library/LaunchAgents/$label.plist"
+	login="$HOME/Library/LaunchAgents/$label.login.plist"
+	installed="$HOME/.local/bin/muster"
+	# Whatever this leaves behind, the next step on the runner starts clean.
+	cleanup() {
+		chmod 700 "$state" 2>/dev/null || true
+		launchctl bootout "gui/$uid/$label.login" >/dev/null 2>&1 || true
+		"$bin" service uninstall --purge >/dev/null 2>&1 || true
+	}
+	trap cleanup EXIT
+
+	step "install and load the unit"
+	"$bin" service install --addr "$addr" --tmux "$tmux_bin" | tee /tmp/e2e-service.out
+	grep -q 'health    ok' /tmp/e2e-service.out || fail "install did not report a healthy service"
+
+	step "stop it, and take the owner's access to the state directory away"
+	launchctl bootout "user/$uid/$label"
+	n=0
+	while launchctl print "user/$uid/$label" >/dev/null 2>&1; do
+		n=$((n + 1))
+		[ "$n" -lt 30 ] || fail "the unit would not unload"
+		sleep 1
+	done
+	chmod 000 "$state"
+
+	step "start it as a GUI login does, through the login item"
+	launchctl bootstrap "gui/$uid" "$login"
+	n=0
+	until "$installed" service status >/tmp/e2e-service.out 2>&1; do
+		n=$((n + 1))
+		if [ "$n" -ge 60 ]; then
+			cat /tmp/e2e-service.out
+			for job in "gui/$uid/$label.login" "user/$uid/$label"; do
+				echo "-- $job"
+				launchctl print "$job" 2>&1 | grep -E 'state =|last exit|runs =' || true
+			done
+			fail "the service did not come back with its state directory at mode 000"
+		fi
+		sleep 1
+	done
+	cat /tmp/e2e-service.out
+	mode_now="$(stat -f '%Lp' "$state")"
+	[ "$mode_now" = 700 ] || fail "the state directory is mode $mode_now after the start, want 700"
+	log="$(plutil -extract StandardOutPath raw "$plist")"
+	[ "$log" = "$HOME/Library/Logs/muster.log" ] || fail "the unit logs to $log"
+	[ -s "$log" ] || fail "nothing was logged to $log"
+	echo; echo "OK"
+	;;
 full)
 	step "install"
 	"$bin" service install --addr "$addr" --tmux "$tmux_bin" | tee /tmp/e2e-service.out
@@ -141,7 +197,7 @@ full)
 	echo; echo "OK"
 	;;
 *)
-	echo "usage: $0 full|lint <muster-binary>" >&2
+	echo "usage: $0 full|lint|locked <muster-binary>" >&2
 	exit 2
 	;;
 esac

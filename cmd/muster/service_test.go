@@ -877,6 +877,12 @@ func TestServiceUninstallKeepsDataUnlessPurged(t *testing.T) {
 					t.Errorf("uninstall removed %s", keep)
 				}
 			}
+			// The fixture loads no real job, so stand in for what launchd writes.
+			if f.p.Log != "" {
+				if err := os.WriteFile(f.p.Log, []byte("a line\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
 			// Again: nothing to do, and no error.
 			if code := f.run(t, "uninstall"); code != 0 || !strings.Contains(f.out.String(), "absent") {
 				t.Errorf("second uninstall: exit %d\n%s", code, f.out)
@@ -884,12 +890,43 @@ func TestServiceUninstallKeepsDataUnlessPurged(t *testing.T) {
 			if code := f.run(t, "uninstall", "--purge"); code != 0 {
 				t.Fatalf("purge exit %d\n%s%s", code, f.out, f.errb)
 			}
-			for _, gone := range []string{f.p.ConfigDir, f.p.StateDir, f.p.Bin} {
+			gonePaths := []string{f.p.ConfigDir, f.p.StateDir, f.p.Bin}
+			if f.p.Log != "" {
+				gonePaths = append(gonePaths, f.p.Log)
+			}
+			for _, gone := range gonePaths {
 				if _, err := os.Stat(gone); err == nil {
 					t.Errorf("--purge left %s", gone)
 				}
 			}
 		})
+	}
+}
+
+// muster #964: launchd starts no job whose log it cannot open, so neither macOS
+// job may log into the state directory, whose lost owner access the service
+// itself repairs once it runs.
+func TestServiceMacOSLogIsOutsideTheStateDirectory(t *testing.T) {
+	f := newSvcFixture(t, "darwin")
+	if want := filepath.Join(f.env.Home, "Library", "Logs", "muster.log"); f.p.Log != want {
+		t.Fatalf("the log is %s, want %s", f.p.Log, want)
+	}
+	if code := f.install(t); code != 0 {
+		t.Fatalf("install: %d\n%s%s", code, f.out, f.errb)
+	}
+	if st, err := os.Stat(filepath.Dir(f.p.Log)); err != nil || !st.IsDir() {
+		t.Errorf("install left no folder for the log: %v", err)
+	}
+	for _, unit := range []string{f.p.Unit, f.p.LoginUnit} {
+		b, err := os.ReadFile(unit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, key := range []string{"StandardOutPath", "StandardErrorPath"} {
+			if want := "<key>" + key + "</key>\n\t<string>" + xmlEscape(f.p.Log) + "</string>"; !strings.Contains(string(b), want) {
+				t.Errorf("%s: %s is not %s", filepath.Base(unit), key, f.p.Log)
+			}
+		}
 	}
 }
 

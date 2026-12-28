@@ -31,6 +31,8 @@ table in `~/.config/muster/config.json`, writes the unit, runs `muster doctor`
 under the unit's own environment and prints it, then copies the running binary
 to `~/.local/bin/muster` (so an npm upgrade never changes what the unit
 executes), loads the unit and checks `/v1/health`.
+On macOS the service logs to `~/Library/Logs/muster.log`; on Linux to the journal
+(`journalctl --user -u muster`).
 The unit is a launchd job in the user's **Background** domain on macOS and a
 `systemd --user` service on Linux; it sets `FLEET_MACHINE` (the short
 hostname), `FLEET_ADDR` (`127.0.0.1:9470`), `FLEET_STATE_DIR`, `FLEET_CONFIG`
@@ -255,7 +257,7 @@ and restarts the service when it exits.
 ```sh
 muster service status        # unit present, loaded, running, healthy, which binary, and the health build matches it; exit 1 unless all hold
 muster service restore       # load it into the Background domain (macOS: moving a gui/<uid> copy out), start it, check health
-muster service uninstall     # unload and remove the unit; configuration, tokens, state and binary stay
+muster service uninstall     # unload and remove the unit; configuration, tokens, state, binary and the macOS log stay
 muster service uninstall --purge   # ...and delete them (the tokens go too)
 ```
 
@@ -460,10 +462,13 @@ this page that the installed binary carries (muster #745).
    log line names each path with its old and new mode. Group and other bits stay
    as they are. Nothing is changed through a link, on a directory another user
    owns, or on any other file in the directory. `muster doctor` says when a start
-   would repair it. An installed macOS unit writes its log into this directory,
-   and the service manager opens that file before the service runs; whether it
-   still starts the service then has not been measured, so if nothing starts, run
-   `chmod u+rwx` on the directory yourself.
+   would repair it. That holds for an installed service too: its macOS log is
+   outside this directory, in `~/Library/Logs/muster.log` (muster #964). launchd
+   opens a job's log before the job runs and starts no job whose log it cannot
+   open (`last exit code = 78: EX_CONFIG`, measured on macOS 26), so a unit
+   written by an earlier release, which logs into this directory, stays down
+   until `muster service install` rewrites it or you run `chmod u+rwx` on the
+   directory.
 
    **One service owns a state directory at a time.** The service takes it before
    it reads or changes anything in it, by holding a lock on `muster.lock` there

@@ -284,7 +284,13 @@ func svcLayout(goos, home string) (svcPaths, error) {
 	case "darwin":
 		p.Unit = filepath.Join(home, "Library", "LaunchAgents", svcLabel+".plist")
 		p.LoginUnit = filepath.Join(home, "Library", "LaunchAgents", svcLoginLabel+".plist")
-		p.Log = filepath.Join(p.StateDir, "muster.log")
+		// Outside the state directory, on purpose (muster #964): launchd opens the
+		// log before the service runs and starts no job whose log it cannot open
+		// (exit 78), so a log in a state directory that lost its owner access kept
+		// the service, and the repair a start makes, from ever running. The file
+		// is directly in ~/Library/Logs: launchd creates the file, and there is no
+		// folder of ours to lose.
+		p.Log = filepath.Join(home, "Library", "Logs", "muster.log")
 	case "linux":
 		p.Unit = filepath.Join(home, ".config", "systemd", "user", svcUnitName)
 	default:
@@ -1335,6 +1341,11 @@ func svcInstall(ctx context.Context, e svcEnv, o svcInstallOpts) (err error) {
 
 	var content string
 	if e.GOOS == "darwin" {
+		// The folder the unit and the login item log into; an account that has
+		// run nothing yet may not have it.
+		if _, err := ensureDir(filepath.Dir(p.Log)); err != nil {
+			return fmt.Errorf("log directory: %w", err)
+		}
 		content = renderLaunchdPlist(p, s)
 	} else {
 		content = renderSystemdUnit(p, s)
@@ -2029,11 +2040,17 @@ func svcUninstall(ctx context.Context, e svcEnv, purge bool) error {
 	if err := e.removeSessionSlice(ctx, p); err != nil {
 		return err
 	}
+	paths := []string{p.ConfigDir, p.StateDir, p.Bin}
+	kept := fmt.Sprintf("%s (configuration and tokens), %s (state), %s", p.ConfigDir, p.StateDir, p.Bin)
+	if p.Log != "" {
+		paths = append(paths, p.Log)
+		kept += ", " + p.Log + " (the service log)"
+	}
 	if !purge {
-		fmt.Fprintf(e.Out, "kept      %s (configuration and tokens), %s (state), %s\n          --purge deletes them\n", p.ConfigDir, p.StateDir, p.Bin)
+		fmt.Fprintf(e.Out, "kept      %s\n          --purge deletes them\n", kept)
 		return nil
 	}
-	for _, path := range []string{p.ConfigDir, p.StateDir, p.Bin} {
+	for _, path := range paths {
 		if err := os.RemoveAll(path); err != nil {
 			return err
 		}
