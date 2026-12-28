@@ -39,7 +39,7 @@ func (d *Driver) sessionsHoldingConversation(ctx context.Context, rows []paneRow
 		if r.dead {
 			continue
 		}
-		conv := d.conversations.lookup(conversationKey{pane: r.paneID, created: r.created}, r.cwd, r.session, r.created,
+		conv := d.conversations.lookup(conversationKey{pane: r.paneID, created: r.created}, r.cwd, r.muxName(), r.created,
 			processGeneration{pid: r.pid}, d.liveConversationSource(ctx, r.pid, r.cwd))
 		if requested, ok := d.conversationIntentFor(r.session, r.cwd); ok {
 			conv = conversationIntentOutcome(requested, conv)

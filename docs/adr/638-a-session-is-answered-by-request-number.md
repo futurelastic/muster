@@ -39,6 +39,16 @@ neither be addressed nor reach a later session that took the name. The session's
 routes (ADR 637 §2) grow by the MCP endpoint and by the reply route for a request
 it received.
 
+**Amended 2026-12-28 (muster #766).** A paced relaunch (muster #714) closes and
+resumes every session of a runtime, which would end every open question between
+them at once. So a record has one way to outlive its credential: the service's
+own run moves a session's records, sent and received, to the session that
+replaced it, when it closed the old one itself and a listing shows the new one
+holding the same conversation. Numbers do not change. Rejected: leaving it as a
+close and resume by hand (the other side would have to ask again), and moving on
+every resume of a conversation (any caller that may create a session could then
+take over another's open requests).
+
 A held message that carries a number is bound to the credential record that the
 number was given to, for the same reason: a name can pass to another session
 while the message waits. A rename in progress never ends a held message. A

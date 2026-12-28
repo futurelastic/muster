@@ -34,22 +34,38 @@ func (d *Driver) ProbeSession(ctx context.Context, _ fleet.Request, ref fleet.Se
 
 	sep := d.nonce() + "F"
 	// The path goes last: it is the one field whose text nobody here chose.
-	format := strings.Join([]string{"#{session_name}", "#{session_created}", "#{pane_current_path}"}, sep)
+	format := strings.Join([]string{"#{session_name}", "#{session_created}#{session_id}",
+		"#{" + sessionIDOption + "}", "#{pane_current_path}"}, sep)
+	// muster #873: a fixed id is not what the multiplexer calls the session.
+	mux := d.muxNameFor(ref.ID)
 	// "=name:" is exactly that session's current window, and the filter its
 	// active pane: the one row a full listing carries for it.
-	out, err := d.run(ctx, d.bin, "list-panes", "-t", "="+ref.ID+":", "-f", "#{pane_active}", "-F", format)
+	out, err := d.run(ctx, d.bin, "list-panes", "-t", "="+mux+":", "-f", "#{pane_active}", "-F", format)
 	if err != nil {
 		return false
 	}
-	f := strings.SplitN(strings.TrimRight(string(out), "\n"), sep, 3)
-	if len(f) != 3 || f[0] != ref.ID {
+	f := strings.SplitN(strings.TrimRight(string(out), "\n"), sep, 4)
+	if len(f) != 4 || f[0] != mux {
 		return false
 	}
-	created, err := strconv.ParseInt(f[1], 10, 64)
+	createdText, idDigits, _ := strings.Cut(f[1], "$")
+	created, err := strconv.ParseInt(createdText, 10, 64)
 	if err != nil {
 		return false
 	}
-	d.noteSighting(ref.ID, time.Unix(created, 0), f[2])
+	// muster #873: true only for the session whose address this is. One that a
+	// listing would give an id first is left to State, which lists.
+	row := paneRow{session: f[0], created: time.Unix(created, 0), cwd: f[3]}
+	if idDigits != "" {
+		row.sessionID = "$" + idDigits
+	}
+	if driver.ValidSessionID(f[2]) {
+		row.optionID = f[2]
+	}
+	if !d.answersTo(row, ref.ID) {
+		return false
+	}
+	d.noteSighting(ref.ID, row.created, row.cwd)
 	return true
 }
 

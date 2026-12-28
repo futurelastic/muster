@@ -476,7 +476,9 @@ func (s *Service) landCarried(ctx context.Context, req fleet.Request, h holdReco
 }
 
 // renumber gives a carried message its number in the new run, whose credential
-// is another one. A message that cannot have one goes without.
+// is another one. It keeps the number it has when the relaunch moved its record
+// (muster #766), and is numbered again when it did not. A message that cannot have
+// one goes without.
 func (s *Service) renumber(h holdRecord, runtime fleet.RuntimeId) (handle string, reply *fleet.ReplyReceipt) {
 	if h.TargetHandle == "" {
 		return "", h.Reply
@@ -511,8 +513,12 @@ func (s *Service) renumber(h holdRecord, runtime fleet.RuntimeId) (handle string
 	case handle == h.TargetHandle:
 		return h.TargetHandle, h.Reply
 	}
-	inbound, found := s.requests.byNumber(h.TargetHandle, h.replyNumber())
-	if !found {
+	inbound, found := s.requests.numbered(h.replyNumber())
+	switch {
+	case found && inbound.Handle == handle:
+		s.renumberStop(inbound.Origin, inbound.Request, handle, inbound.Number)
+		return handle, h.Reply
+	case !found || inbound.Handle != h.TargetHandle:
 		return unbound()
 	}
 	number, err := s.requests.assign(handle, inbound.Origin, inbound.Sender, inbound.Request)

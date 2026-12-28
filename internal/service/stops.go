@@ -650,7 +650,9 @@ func (s *Service) watchOf(h holdRecord) (stopKey, bool) {
 	if h.TargetHandle == "" || h.replyNumber() == 0 {
 		return stopKey{}, false
 	}
-	rec, ok := s.requests.byNumber(h.TargetHandle, h.replyNumber())
+	// By number alone: a paced relaunch may have moved the record to the new
+	// session before the message has followed it (muster #766).
+	rec, ok := s.requests.numbered(h.replyNumber())
 	return stopKey{rec.Origin, rec.Request}, ok
 }
 
@@ -990,8 +992,8 @@ func (s *Service) landStops(runtime fleet.RuntimeId, id, now string) {
 	s.readStopsNow(runtime)
 }
 
-// renumberStop follows a message that waited through a relaunch: it has another
-// number in the new run.
+// renumberStop follows a message that waited through a relaunch: the new run has
+// another credential, and the message may have another number.
 func (s *Service) renumberStop(origin fleet.MachineId, request, handle string, number int) {
 	s.stops.change(stopKey{origin, request}, func(w *stopWatch) {
 		w.Handle, w.Number, w.Carrying, w.Checked = handle, number, "", false

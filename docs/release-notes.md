@@ -10,6 +10,13 @@ first final that carried it; a final that carried no entry has no heading.
 
 ## Next version (unreleased)
 
+- **Request numbers stay answerable across a paced relaunch** (muster #766). After a relaunch, a reply to a
+  numbered message the old session had sent was refused `sender-closed`, and the resumed session got
+  `no-such-request` for numbers it still showed. The run now moves those records to the session that replaces
+  the old one, once it is shown to hold the same conversation. In between, a reply answers `409`
+  `relaunching`, to be sent again. A close and resume by hand is unchanged. **What to do:** send again on
+  `relaunching`, as for any send. A row that ends `resumed` with an `error` kept its numbers unmoved.
+
 - **A waiting message is no longer lost track of when the service stops while taking it back** (muster #864).
   A message sent with `turn: next` could be left marked as queued and held nowhere: it stayed `open`, a cancel
   answered `409`, and it ended `unknown` at its expiry although it was never delivered. It is now withdrawn, or
@@ -36,6 +43,13 @@ first final that carried it; a final that carried no entry has no heading.
   A pass over the messages sent with `turn: next` that was already under way when the relaunch marked the
   session could still stage one into the run about to be closed. The mark now waits for that pass to end.
   **What to do:** nothing.
+
+- **A terminal session can have an id of its own, apart from its name** (muster #873). With
+  `FLEET_TMUX_FIXED_IDS=on` each new session gets a 10-character id the service makes, and a rename changes
+  the name only: the id, labels, holds and history stay, and `session.renamed` carries `id`, `name` and
+  `previousName` instead of `from` and `to`. A session someone else started gets an id when first listed.
+  Off by default, and with it off nothing on the wire changes. **What to do:** nothing to keep today's
+  behaviour. Before turning it on, make sure no client assumes a session's `id` equals its name.
 
 - **A machine can continue past the account-changed dialog by itself** (muster #735, terminal runtime). The new
   setting `accountChanged` is `ask` (the default) or `continue`. With `continue`, a resumed conversation whose
