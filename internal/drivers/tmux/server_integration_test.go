@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -1135,5 +1136,59 @@ func TestFullQueueChangeIsNotNoSuchSession(t *testing.T) {
 	}
 	if noSessionsListed(err) {
 		t.Errorf("a full queue reads as no server: %v", err)
+	}
+}
+
+// TEMPORARY PROBE, to be removed: does a stopped server survive control clients
+// that are killed before it resumes? No driver is involved.
+func TestStoppedOwnServerStaysUnreadProbe(t *testing.T) {
+	for name, early := range map[string]bool{"dialled after the stop": false, "attached before the stop": true} {
+		t.Run(name, func(t *testing.T) {
+			r := newServerRig(t)
+			if o, err := r.mux("-L", r.name, "new-session", "-d", "-s", "own1", "exec cat"); err != nil {
+				t.Fatalf("server: %v %s", err, o)
+			}
+			ver, _ := r.mux("-V")
+			pid, _ := ownServerPidAndSocket(t, r)
+			resume := func() { _ = syscall.Kill(pid, syscall.SIGCONT) }
+			t.Cleanup(resume)
+			dial := func() []cmdConn {
+				var conns []cmdConn
+				for i := 0; i < 4; i++ {
+					c, err := dialCmdReal(r.wrapper, r.name, false)
+					if err != nil {
+						t.Fatal(err)
+					}
+					go func() { _, _ = io.Copy(io.Discard, c.r) }()
+					conns = append(conns, c)
+				}
+				return conns
+			}
+			var conns []cmdConn
+			if early {
+				conns = dial()
+				time.Sleep(time.Second)
+			}
+			if err := syscall.Kill(pid, syscall.SIGSTOP); err != nil {
+				t.Fatal(err)
+			}
+			if !early {
+				conns = dial()
+			}
+			for _, c := range conns {
+				_, _ = io.WriteString(c.w, "list-panes -a\n")
+			}
+			time.Sleep(time.Second)
+			for _, c := range conns {
+				c.close()
+			}
+			resume()
+			time.Sleep(2 * time.Second)
+			o, err := r.mux("-L", r.name, "list-sessions", "-F", "#{session_name}")
+			t.Logf("%s: server process: %v; list-sessions: %q %v", strings.TrimSpace(ver), syscall.Kill(pid, 0), o, err)
+			if err != nil {
+				t.Error("the server did not survive")
+			}
+		})
 	}
 }
