@@ -3,6 +3,7 @@
 package opencode
 
 import (
+	"os"
 	"sync"
 	"syscall"
 	"testing"
@@ -45,9 +46,34 @@ func TestCatalogFile_AReadWaitsForAHandleThatSharesNothing(t *testing.T) {
 	}
 }
 
+// Another reader of the list, the doctor among them, must not cost the service
+// its write.
+func TestCatalogFile_AWriteWaitsForAReaderOfTheList(t *testing.T) {
+	path := catalogFileIn(t.TempDir())
+	if err := writeCatalogFile(path, aStoredList()); err != nil {
+		t.Fatal(err)
+	}
+	held, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	released := make(chan error, 1)
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		released <- held.Close()
+	}()
+	werr := writeCatalogFile(path, aStoredList())
+	if err := <-released; err != nil {
+		t.Fatal(err)
+	}
+	if werr != nil {
+		t.Fatalf("write while the list was open = %v", werr)
+	}
+}
+
 // The reader and the writer the failure was seen between: the stored list is
 // replaced by rename while it is read.
-func TestCatalogFile_EveryReadSucceedsWhileTheListIsReplaced(t *testing.T) {
+func TestCatalogFile_EveryReadAndWriteSucceedWhileTheyRace(t *testing.T) {
 	path := catalogFileIn(t.TempDir())
 	if err := writeCatalogFile(path, aStoredList()); err != nil {
 		t.Fatal(err)
@@ -83,6 +109,9 @@ func TestCatalogFile_EveryReadSucceedsWhileTheListIsReplaced(t *testing.T) {
 	t.Logf("%d reads, failed: %v; %d writes, failed: %v", reads, failedReads, writes, failedWrites)
 	if len(failedReads) > 0 {
 		t.Errorf("reads failed: %v", failedReads)
+	}
+	if len(failedWrites) > 0 {
+		t.Errorf("writes failed: %v", failedWrites)
 	}
 }
 
