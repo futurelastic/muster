@@ -180,13 +180,6 @@ jobs:
             FLEET_OPENCODE_INTEGRATION=1 FLEET_OPENCODE_BIN="$dir/opencode" \
               go test ./cmd/muster -run '^TestServeMessagingToolWithARealRuntime$' -count=1 -v
           done
-      - name: sandbox against a real multiplexer (753, temporary)
-        run: |
-          set -eo pipefail
-          export PATH="$RUNNER_TEMP/opencode-v1.19.6:$PATH"
-          FLEET_OPENCODE_INTEGRATION=1 go test ./internal/drivers/opencode \
-            -run '^TestSandboxedSessionCannotReachARealMultiplexerServer$' -count=1 -v | tee "$RUNNER_TEMP/sbx.log"
-          grep -F -- '--- PASS: TestSandboxedSessionCannotReachARealMultiplexerServer' "$RUNNER_TEMP/sbx.log"
       # muster #913: a tool server whose engine died first is named only by the
       # list kept while the engine lived. Here that list is read from `ps` and
       # tied to the boot's identity, not read from /proc, so no Linux job runs
