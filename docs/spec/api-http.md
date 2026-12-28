@@ -6490,6 +6490,16 @@ the only one, which is why the list has no `since=`.
   rather than refuse a send over it. A call is relayed when it carries `Fleet-On-Behalf-Of` **or** its
   principal is named after a configured peer. A peer built before these headers
   ignores them and accepts the create.
+- **A session proves it is the caller** (muster #914). A create MAY carry
+  `Fleet-Session-Proof: <session credential>` beside its bearer. It MUST NOT
+  widen what the bearer may do. A service that minted that credential for a live
+  session records it as `parent` (and as `openedBy` of kind `session` where no
+  person was honoured). It MUST drop, and log without the value, a proof that is
+  unknown, ended, malformed, repeated or on a relayed call, and MUST record no
+  `parent` when the proof and an honoured `Fleet-Acting-Session` name different
+  sessions. The request is served either way. The credential MUST NOT be sent to
+  a peer: the entering machine forwards the verified session as
+  `Fleet-Acting-Session`, which the peer judges as above.
 - **What a relayed create says about its prompt** (muster #751). Beside
   `Fleet-Human-Relay`, sent under the same rules as for a send, the entering
   machine sends `Fleet-Delivery-Id`, a header that signs itself: the id of its own

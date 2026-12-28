@@ -12,6 +12,13 @@ final that carried it; a final that carried no entry has no heading.
 
 ## Next version (unreleased)
 
+- **A session that opens another session can prove it, and the new one records its `parent`** (muster #914).
+  A create may carry `Fleet-Session-Proof`, the calling session's own credential, beside its normal bearer. It
+  needs `sessionCredentials`, grants nothing, and changes no call that does not send it. **What to do:** a tool
+  that creates sessions from inside a session sends the header to its own machine's service
+  (`docs/install.md`). For a create on a peer to record the parent, that peer must grant the relaying machine
+  `acting-person`.
+
 - **The record says whether an `opencode` file write created or replaced the file** (muster #530). A completed
   `write` call carries `tool.fileExisted`: `true` it replaced a file, `false` it created one, absent not
   reported. Until now both read alike. **What to do:** to label such a row, read the field and say neither
