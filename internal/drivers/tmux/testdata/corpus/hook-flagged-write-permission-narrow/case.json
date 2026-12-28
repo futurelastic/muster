@@ -1,0 +1,33 @@
+{
+  "name": "hook-flagged-write-permission-narrow",
+  "for": "The hook-flagged write dialog on a 28-column pane. The runtime does not wrap the overflow row there, it cuts it ('↑ 48 more lines · flagged …'), and the driver accepted that row only with the whole reason, so it counted as a row of the dialog's own between the last option and the footer: no prompt, and a session nothing could answer. This case pins that a known reason cut short is read as chrome, and that the footer wrapped onto two rows still names a tool permission. The second option wraps onto continuation rows, read as its description.",
+  "source": "#825",
+  "redactedFrom": "real capture: runtime 2.1.358 at 28x40 on a scratch home against a stub model, a PreToolUse hook answering ask on a long file write, read through a pseudo-terminal and a terminal-emulator library (text only, no escape sequences); redacted by corpus-redact.",
+  "alive": true,
+  "observations": [
+    {
+      "afterSeconds": 0,
+      "young": false,
+      "want": "waiting_input",
+      "wantKind": "tool-permission",
+      "wantOptions": [
+        "Yes",
+        "[redacted]",
+        "No"
+      ],
+      "wantFreeText": false
+    },
+    {
+      "afterSeconds": 30,
+      "young": false,
+      "want": "waiting_input",
+      "wantKind": "tool-permission",
+      "wantOptions": [
+        "Yes",
+        "[redacted]",
+        "No"
+      ],
+      "wantFreeText": false
+    }
+  ]
+}

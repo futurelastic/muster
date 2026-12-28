@@ -29,6 +29,28 @@ with any other reason is still stray, so a screen the classifier has not been
 measured on reads as no prompt rather than as a guessed one. Check `F-DIALOG`
 in `muster compat` fails when the runtime stops printing the known reason.
 
+A narrow pane does not wrap the row. The runtime cuts it at whatever character
+the width falls on and ends it in `…` (muster#825, measured on 2.1.358):
+
+| pane columns | the row |
+|---|---|
+| 38 and wider | `↑ 101 more lines · flagged by a hook` |
+| 36 | `↑ 102 more lines · flagged by a ho…` |
+| 28 | `↑ 48 more lines · flagged …`, `↑ 219 more lines · flagged…` |
+| 24 | `↑ 232 more lines · fla…` |
+| 20 | `↑ 234 more lines ·…` |
+| 18 | `↑ 258 more lines…` |
+| 16 | `↑ 366 more lin…` |
+
+So a row ending in `…` is the notice when what follows "more lines" begins
+` · ` and a known reason, and is shorter than the whole of it. A different
+reason cut before the point where it differs from a known one cannot be told
+apart, and is read as the notice. A cut into "more lines" itself (16 columns)
+is not read.
+
+The same pane wraps the footer onto two rows. That needs nothing: `tab to
+amend` stays on the first.
+
 Both options are also redacted verbatim (`Yes`, `No`, exact match only) so a
 corpus capture of this dialog can carry them.
 
