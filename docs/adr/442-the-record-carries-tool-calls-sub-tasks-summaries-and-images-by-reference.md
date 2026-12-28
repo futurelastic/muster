@@ -166,7 +166,7 @@ same way as any text; a result's non-text parts other than images are not carrie
 result an error, which includes a call that was interrupted.
 
 Still out, always: meta entries and hook output, attachments, queued placeholders,
-the runtime's own markup, a message from another session, a user message that mixes
+the runtime's own markup (a person's slash command is not that: see the amendment below), a message from another session, a user message that mixes
 text with a block that is not text or an image, reasoning that is not written out,
 and any entry the reader cannot classify with certainty. They are absent, not empty.
 The `system` kind is still emitted by no runtime.
@@ -183,6 +183,20 @@ keeps the record in time order, the order a backward read keys on. No second ent
 is made for it, because the runtime writes the attachment or the user line, never
 both (no shared id or send time in any transcript measured); two messages with the
 same words stay two entries.
+
+**Amended (#881): a person's slash command is in.** The runtime records a command as
+markup around the name and the arguments, and leaving that markup out dropped the
+person's message with it: a viewer showed the agent answering something nobody had
+sent. The wrapping is removed, not the message. An entry that passes the same
+human-origin rules as any other and is command markup **and nothing else** is a `text`
+entry, role `user`, reading `/name args`. A command the runtime runs itself is a
+`system`/`local_command` pair, an echo and a result; it is served once, from the echo,
+and the result, which is the command's output, is never served. Still out: a name
+without its leading slash (the model invoking a skill), markup with text or an element
+this reader does not know beside it, and every other markup listed above. A delivered
+command keeps its sender as any delivered message does (#738). A command this service
+types itself (`/rename`, `/remote-control`) is recorded and served the same way. The
+on-disk record index changed version, because what it had counted changed.
 
 ## Alternatives considered
 

@@ -10,6 +10,13 @@ first final that carried it; a final that carried no entry has no heading.
 
 ## Next version (unreleased)
 
+- **A person's slash command is now in the session record** (muster #881, terminal runtime). `GET …/record` left
+  out `/some-skill args`, so a client showed the agent answering a message nobody saw. It is now a `text` entry,
+  role `user`, reading the command as typed, and it carries `sender` like any delivered message. Commands this
+  service types itself (`/rename`, `/remote-control`) show too, and a session holding only commands no longer
+  counts as an empty conversation for a relaunch. **What to do:** a client that assumes every user entry is prose
+  should show one that starts with `/` as a command.
+
 - **A person's own create now delivers a first prompt that is a slash command** (muster #951). `create` with
   `prompt: "/…"` answered `201` and the session then never received it, even with a valid human proof, on the
   terminal runtime. It is now delivered as typed where the machine that runs the session finds the create to be

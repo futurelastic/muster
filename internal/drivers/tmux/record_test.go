@@ -319,7 +319,13 @@ func TestReadRecord_ExcludedStayOut(t *testing.T) {
 			"message": map[string]any{"role": "assistant", "model": "model-x", "content": []map[string]any{textBlock(leak + " sub-agent")}}}),
 		user(t, 10, leak+" summary that is also meta", map[string]any{"isCompactSummary": true, "isMeta": true}),
 		user(t, 11, leak+" viewer only", map[string]any{"isVisibleInTranscriptOnly": true}),
+		// a person's command is in (muster #881); the same tags around anything
+		// else, and a skill the model invoked, are not
+		user(t, 12, "<command-name>/clear</command-name>", nil),
 		user(t, 12, "<command-name>/clear</command-name> "+leak, nil),
+		user(t, 12, "<command-message>"+leak+"</command-message>\n<command-name>"+leak+"</command-name>", nil),
+		jsonLine(t, map[string]any{"type": "system", "subtype": "local_command", "timestamp": tsAt(12),
+			"content": "<local-command-stdout>" + leak + "</local-command-stdout>", "commandRun": map[string]any{"command": leak}}),
 		user(t, 13, "<local-command-stdout>"+leak+"</local-command-stdout>", nil),
 		user(t, 14, "<bash-input>"+leak+"</bash-input>", nil),
 		user(t, 15, "<system-reminder>"+leak+"</system-reminder>", nil),
@@ -349,7 +355,7 @@ func TestReadRecord_ExcludedStayOut(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []string{
-		"user:user-prompt-string", "user:user-prompt-blocks", "assistant:assistant-text", "user:explicit-human",
+		"user:user-prompt-string", "user:user-prompt-blocks", "assistant:assistant-text", "user:/clear", "user:explicit-human",
 	}
 	if got := recordTexts(page); strings.Join(got, "|") != strings.Join(want, "|") {
 		t.Fatalf("messages = %q, want %q", got, want)
