@@ -2780,8 +2780,8 @@ only after checking it is such an image.
 
 ### 2.18 SentPage
 
-What one session sent with its own credential (muster #739, `GET …/{id}/sent`,
-api-http.md §3.2;
+What one session sent with its own credential, or with the one a paced relaunch
+moved from (muster #739, #978, `GET …/{id}/sent`, api-http.md §3.2;
 `docs/adr/739-what-a-session-sent-is-read-under-the-record-grant.md`). It is kept
 by the machine of the **sending** session and answered from there without asking a
 peer about any message. It carries message text, so it is read under the `record`
@@ -2789,7 +2789,7 @@ grant and the record switch, never `read`.
 
 ```
 SentPage {
-  messages   : SentMessage[]   // the newest `limit`, oldest first; [] when the session sent nothing
+  messages   : SentMessage[]   // the newest `limit`, oldest first; [] when it lists nothing
   truncated? : boolean         // older messages were left out by the limit
 }
 

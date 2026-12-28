@@ -1,7 +1,8 @@
 package service
 
 // muster #766: a paced relaunch (muster #714) moves a session's open request
-// records to the session that replaces it. The rig is mcp_test.go's two
+// records to the session that replaces it, and (muster #978) the list of what it
+// sent. The rig is mcp_test.go's two
 // machines, the first of which also has a runtime a run can act on.
 
 import (
@@ -230,6 +231,59 @@ func (r *rlReq) records() string {
 	return string(raw)
 }
 
+// sentHandles is which session holds each sent entry of machine one.
+func (r *rlReq) sentHandles() string { return r.one.svc.sent.held() }
+
+// sentRead is the sent list of a session of machine one, as it is served.
+func (r *rlReq) sentRead(name string) string {
+	r.t.Helper()
+	raw, err := json.Marshal(r.one.sentList(r.t, name))
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	return string(raw)
+}
+
+// texts is the text of each entry of the sent list of a session of machine one.
+func (r *rlReq) texts(name string) []string {
+	r.t.Helper()
+	out := []string{}
+	for _, m := range r.one.sentList(r.t, name) {
+		out = append(out, m.Text)
+	}
+	return out
+}
+
+// say sends bob a message that expects no answer, so no request record is kept.
+func (r *rlReq) say(token, text string) {
+	r.t.Helper()
+	got := r.one.tool(r.t, token, "send_message",
+		map[string]any{"session": "bob", "text": text, "expectsReply": false})
+	if got.isError {
+		r.t.Fatalf("send = %+v", got)
+	}
+}
+
+// block stops machine one from writing a state document until the returned
+// function is called: a directory with something in it is where the document
+// goes, so no write replaces it.
+func (r *rlReq) block(document string) (unblock func()) {
+	r.t.Helper()
+	path := filepath.Join(r.one.dir, document+".json")
+	if err := os.Remove(path); err != nil {
+		r.t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(path, "in the way"), 0o700); err != nil {
+		r.t.Fatal(err)
+	}
+	return func() {
+		r.t.Helper()
+		if err := os.RemoveAll(path); err != nil {
+			r.t.Fatal(err)
+		}
+	}
+}
+
 // setConversation changes what the listing says about a session's conversation;
 // an empty id is one it cannot name.
 func (r *rlReq) setConversation(name, id string) {
@@ -315,10 +369,13 @@ func (r *rlReq) ask2(from *chatMachine, token, session, text string) int {
 
 func TestRelaunchRequests_BothDirectionsKeepTheirNumbers(t *testing.T) {
 	onBoth(t, func(t *testing.T, r *rlReq, to *chatMachine, bob string, toBob, toAlice int) {
-		before := r.token("alice")
+		before, sent := r.token("alice"), r.sentRead("alice")
 		r.relaunch("alice")
 		if r.token("alice") == before {
 			t.Fatal("the session was not started again")
+		}
+		if after := r.sentRead("alice"); after != sent {
+			t.Fatalf("the sent list changed:\n%s\n%s", sent, after)
 		}
 		r.answersBoth(to, bob, toBob, toAlice)
 	})
@@ -348,7 +405,7 @@ func TestRelaunchRequests_AHandMadeResumeMovesNothing(t *testing.T) {
 	bob := r.one.join(t, "bob")
 	toBob := r.ask(r.token("alice"), r.one, "bob", "from alice")
 	toAlice := r.ask2(r.one, bob, "alice", "from bob")
-	before, conv := r.records(), r.conversation("alice")
+	before, sent, conv := r.records(), r.sentHandles(), r.conversation("alice")
 
 	r.one.close(t, "alice")
 	r.clock.advance(time.Minute)
@@ -366,6 +423,12 @@ func TestRelaunchRequests_AHandMadeResumeMovesNothing(t *testing.T) {
 	}
 	if after := r.records(); after != before {
 		t.Fatalf("records moved:\n%s\n%s", before, after)
+	}
+	if after := r.sentHandles(); after != sent {
+		t.Fatalf("sent entries moved:\n%s\n%s", sent, after)
+	}
+	if got := r.texts("alice"); len(got) != 0 {
+		t.Fatalf("a session resumed by hand reads %q", got)
 	}
 }
 
@@ -432,7 +495,7 @@ func TestRelaunchRequests_OtherEndsMoveNothing(t *testing.T) {
 			bob := r.one.join(t, "bob")
 			r.ask(r.token("alice"), r.one, "bob", "from alice")
 			r.ask2(r.one, bob, "alice", "from bob")
-			before := r.records()
+			before, sent := r.records(), r.sentHandles()
 			c.set(r, r.conversation("alice"))
 
 			row := rowOf(t, r.finish(r.begin("alice")), "alice")
@@ -441,6 +504,9 @@ func TestRelaunchRequests_OtherEndsMoveNothing(t *testing.T) {
 			}
 			if after := r.records(); after != before {
 				t.Fatalf("records moved:\n%s\n%s", before, after)
+			}
+			if after := r.sentHandles(); after != sent {
+				t.Fatalf("sent entries moved:\n%s\n%s", sent, after)
 			}
 		})
 	}
@@ -458,6 +524,9 @@ func TestRelaunchRequests_AHeldRowMovesOnceConfirmed(t *testing.T) {
 	row := rowOf(t, r.finish(r.begin("alice")), "alice")
 	if row.State != fleet.RelaunchRowHeld || row.Error != "" {
 		t.Fatalf("row = %+v", row)
+	}
+	if got := r.texts("alice"); !slices.Equal(got, []string{"from alice"}) {
+		t.Fatalf("alice reads %q", got)
 	}
 	if got := r.one.replyTool(t, bob, toBob, "for alice"); got.isError {
 		t.Fatalf("reply = %+v", got)
@@ -486,6 +555,9 @@ func TestRelaunchRequests_NoPositiveMatchMovesNothing(t *testing.T) {
 		}
 		if after := r.records(); after != before {
 			t.Fatalf("records moved:\n%s\n%s", before, after)
+		}
+		if got := r.texts("alice"); len(got) != 0 {
+			t.Fatalf("alice reads %q", got)
 		}
 		if got := r.one.replyTool(t, bob, toBob, "late"); got.Reason != fleet.ReasonSenderClosed {
 			t.Fatalf("reply = %+v", got)
@@ -537,16 +609,25 @@ func (r *rlReq) copyState() string {
 	return dir
 }
 
-// A restart at the move: before it was written, and after it was written with the
-// row still settling.
+// A restart at the move: before either document was written, between the two, and
+// after both, with the row still settling each time (muster #766, #978).
 func TestRelaunchRequests_ARestartAtTheMove(t *testing.T) {
-	for _, moved := range []bool{false, true} {
-		t.Run("move written "+strconv.FormatBool(moved), func(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		written []string
+	}{
+		{"nothing written", nil},
+		{"requests written", []string{requestStateName}},
+		{"sent written", []string{sentStateName}},
+		{"both written", []string{requestStateName, sentStateName}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
 			r := newRlReq(t)
 			r.open("alice")
 			bob := r.one.join(t, "bob")
 			toBob := r.ask(r.token("alice"), r.one, "bob", "from alice")
 			toAlice := r.ask2(r.one, bob, "alice", "from bob")
+			sent := r.sentRead("alice")
 			reveal := r.unnamed()
 			run := r.begin("alice")
 			r.until(run, "alice", fleet.RelaunchRowSettling)
@@ -555,12 +636,12 @@ func TestRelaunchRequests_ARestartAtTheMove(t *testing.T) {
 			reveal("alice")
 			conv := r.conversation("alice")
 			r.finish(run)
-			if moved {
-				raw, err := os.ReadFile(filepath.Join(r.one.dir, requestStateName+".json"))
+			for _, document := range c.written {
+				raw, err := os.ReadFile(filepath.Join(r.one.dir, document+".json"))
 				if err != nil {
 					t.Fatal(err)
 				}
-				if err := os.WriteFile(filepath.Join(picture, requestStateName+".json"), raw, 0o600); err != nil {
+				if err := os.WriteFile(filepath.Join(picture, document+".json"), raw, 0o600); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -571,6 +652,10 @@ func TestRelaunchRequests_ARestartAtTheMove(t *testing.T) {
 			r.one.dir, r.d = picture, &rlChat{rlDriver: left}
 			r.setConversation("alice", conv)
 			r.one.start(t)
+			// Until the run goes on, the list shows what was written.
+			if moved := slices.Contains(c.written, sentStateName); moved != (len(r.texts("alice")) == 1) {
+				t.Fatalf("before the run goes on alice reads %q", r.texts("alice"))
+			}
 			if row := rowOf(t, r.finish(run), "alice"); row.State != fleet.RelaunchRowResumed || row.Error != "" {
 				t.Fatalf("row = %+v", row)
 			}
@@ -580,7 +665,98 @@ func TestRelaunchRequests_ARestartAtTheMove(t *testing.T) {
 			if records != 4 {
 				t.Fatalf("%d records", records)
 			}
+			if after := r.sentRead("alice"); after != sent {
+				t.Fatalf("the sent list changed:\n%s\n%s", sent, after)
+			}
 			r.answersBoth(r.one, bob, toBob, toAlice)
+		})
+	}
+}
+
+// A session with nothing but sent messages is waited for too (muster #978).
+func TestRelaunchSent_WithNoRequestRecords(t *testing.T) {
+	r := newRlReq(t)
+	r.open("alice")
+	r.one.join(t, "bob")
+	r.say(r.token("alice"), "fyi")
+	sent := r.sentRead("alice")
+	reveal := r.unnamed()
+	run := r.begin("alice")
+	r.until(run, "alice", fleet.RelaunchRowSettling)
+	for range 5 {
+		r.step()
+	}
+	if got, _ := r.get(run); rowOf(t, got, "alice").State != fleet.RelaunchRowSettling {
+		t.Fatalf("row = %+v", rowOf(t, got, "alice"))
+	}
+	if got := r.texts("alice"); len(got) != 0 {
+		t.Fatalf("moved before the proof: %q", got)
+	}
+	// What the new session sends meanwhile is listed after what moves.
+	r.say(r.token("alice"), "while settling")
+	reveal("alice")
+	if row := rowOf(t, r.finish(run), "alice"); row.State != fleet.RelaunchRowResumed || row.Error != "" {
+		t.Fatalf("row = %+v", row)
+	}
+	if got := r.texts("alice"); !slices.Equal(got, []string{"fyi", "while settling"}) {
+		t.Fatalf("alice reads %q", got)
+	}
+	if first := r.sentRead("alice"); !strings.HasPrefix(first, strings.TrimSuffix(sent, "]")) {
+		t.Fatalf("the moved entry changed:\n%s\n%s", sent, first)
+	}
+	// A second relaunch keeps all of it.
+	r.started = nil
+	reveal("alice")
+	r.relaunch("alice")
+	if got := r.texts("alice"); !slices.Equal(got, []string{"fyi", "while settling"}) {
+		t.Fatalf("after a second relaunch alice reads %q", got)
+	}
+}
+
+// A write of the sent list that fails is tried again, and a row that ends without
+// it says that the sent messages stayed behind (muster #978).
+func TestRelaunchSent_AFailedSave(t *testing.T) {
+	for _, recovers := range []bool{true, false} {
+		t.Run("recovers "+strconv.FormatBool(recovers), func(t *testing.T) {
+			r := newRlReq(t)
+			r.open("alice")
+			bob := r.one.join(t, "bob")
+			toBob := r.ask(r.token("alice"), r.one, "bob", "from alice")
+			unblock := r.block(sentStateName)
+			run := r.begin("alice")
+			r.until(run, "alice", fleet.RelaunchRowSettling)
+			for range 5 {
+				r.step()
+			}
+			if got, _ := r.get(run); rowOf(t, got, "alice").State != fleet.RelaunchRowSettling {
+				t.Fatalf("row = %+v", rowOf(t, got, "alice"))
+			}
+			if got := r.texts("alice"); len(got) != 0 {
+				t.Fatalf("moved in memory: %q", got)
+			}
+			if recovers {
+				unblock()
+			}
+			row := rowOf(t, r.finish(run), "alice")
+			if row.State != fleet.RelaunchRowResumed {
+				t.Fatalf("row = %+v", row)
+			}
+			want := []string{}
+			if recovers {
+				want = []string{"from alice"}
+				if row.Error != "" {
+					t.Fatalf("row = %+v", row)
+				}
+			} else if !strings.Contains(row.Error, "sent messages were not moved") || strings.Contains(row.Error, "request numbers") {
+				t.Fatalf("row = %+v", row)
+			}
+			if got := r.texts("alice"); !slices.Equal(got, want) {
+				t.Fatalf("alice reads %q", got)
+			}
+			// The request records did not wait for it.
+			if got := r.one.replyTool(t, bob, toBob, "for alice"); got.isError {
+				t.Fatalf("reply = %+v", got)
+			}
 		})
 	}
 }

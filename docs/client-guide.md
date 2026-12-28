@@ -1982,7 +1982,8 @@ GET /v1/machines/{machine}/sessions/{id}/sent?limit=50
   the record switch. It is not offered to a session's own credential.
 - **It is not an archive.** At most 200 per session for 30 days, and old texts are
   dropped first. A session resumed or started again under the same name starts
-  with an empty list.
+  with an empty list, except after the service's own paced relaunch, which keeps
+  it: an entry can then be older than the session's `startedAt`.
 
 ## 8. Events — subscribe, do not poll
 
