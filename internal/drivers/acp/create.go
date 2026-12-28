@@ -111,6 +111,8 @@ type admission struct {
 	mode   string
 	model  string
 	effort string
+	// confine is the sandbox the session is started in, nil for none.
+	confine *confinement
 }
 
 func (a admission) preApproved() bool { return a.mode != string(fleet.PermissionModeDefault) }
@@ -135,8 +137,8 @@ func (d *Driver) admit(ctx context.Context, spec fleet.SessionSpec, humanRelay b
 			return a, d.refuse(fleet.ErrorUnsupported, "the %s runtime cannot honour %q", d.runtime, f.field)
 		}
 	}
-	if spec.Sandbox != nil {
-		return a, d.refuse(fleet.ErrorUnsupported, "sandbox: %s", d.Capabilities().SandboxUnavailable)
+	if err := d.checkSandboxShape(spec); err != nil {
+		return a, err
 	}
 	// The same rule as Send's (muster #983): only a person's own turn sends a
 	// command.
@@ -162,7 +164,10 @@ func (d *Driver) admit(ctx context.Context, spec fleet.SessionSpec, humanRelay b
 	if a.env, err = d.callerEnv(spec); err != nil {
 		return a, err
 	}
-	a.cwd, err = d.checkCwd(spec.Cwd)
+	if a.cwd, err = d.checkCwd(spec.Cwd); err != nil {
+		return a, err
+	}
+	a.confine, err = d.checkSandbox(ctx, spec, a.cwd)
 	return a, err
 }
 
@@ -257,7 +262,10 @@ func (d *Driver) create(ctx context.Context, spec fleet.SessionSpec, call string
 	rec := record{Version: recordVersion, Cwd: string(spec.Cwd), Name: name,
 		StartedAt: d.now().UTC().Truncate(time.Millisecond), Mode: fleet.PermissionModeState(a.mode),
 		Start: &startRecord{Cwd: a.cwd, Marker: spec.Marker, Model: spec.Model, Effort: spec.Effort,
-			EnvNames: slices.Sorted(maps.Keys(spec.Env))}}
+			EnvNames: slices.Sorted(maps.Keys(spec.Env)), Sandbox: a.confine.asked()}}
+	if a.confine != nil {
+		rec.Version = confinedRecordVersion
+	}
 	if rec.Start.EnvNames == nil {
 		rec.Start.EnvNames = []string{}
 	}
@@ -337,7 +345,9 @@ func fileURL(path string) string {
 // started with.
 type prepared struct {
 	receipt, nonce string
-	env            *envRecord
+	// sandbox is what the agent was started in, nil for none.
+	sandbox *fleet.SandboxState
+	env     *envRecord
 }
 
 // prepare writes the session's folders: the home, the guard written fresh with
@@ -465,10 +475,21 @@ func (d *Driver) launch(key string, a admission, tool toolStart, credential stri
 	}
 	hidden := masks(secrets)
 
+	argv := append([]string{d.binary}, d.profile.args...)
+	if a.confine != nil {
+		plan, more := d.plan(a.confine, dir, credential)
+		if argv, err = plan.WrapInline(argv); err != nil {
+			d.logf("%s: a session's sandbox could not be prepared: %s", d.runtime, logtext.Text(err.Error(), logMax))
+			return nil, p, nil, refusal("the sandbox could not be prepared")
+		}
+		maps.Copy(env, more)
+		p.sandbox = plan.State()
+	}
 	keeperDir := filepath.Join(dir, keeperName)
+	// After the sandbox's own variables, so the record names them too.
 	p.env = d.startedWith(env)
 	h, err := keeper.Start(keeper.StartOptions{Dir: keeperDir, Socket: keeper.SocketPath(d.stateDir, keeperDir),
-		Argv: append([]string{d.binary}, d.profile.args...), Env: envList(env), WorkDir: a.cwd,
+		Argv: argv, Env: envList(env), WorkDir: a.cwd,
 		Mask: hidden, Slice: d.slice, Exe: sandbox.Launcher(), Config: d.limits.journal})
 	if err != nil {
 		d.logf("%s: a session's agent could not be started: %s", d.runtime, logtext.Text(err.Error(), logMax))
@@ -664,7 +685,7 @@ func (d *Driver) openSession(outer context.Context, s *session, a admission, too
 	if err != nil {
 		return o, err
 	}
-	if err := d.change(s, false, func(r *record) { r.Server, r.Run, r.Env = h.Run.Agent, h.Run.Run, p.env }); err != nil {
+	if err := d.change(s, false, func(r *record) { r.Server, r.Run, r.Env, r.Sandbox = h.Run.Agent, h.Run.Run, p.env, p.sandbox }); err != nil {
 		return o, d.storeFailed(err)
 	}
 

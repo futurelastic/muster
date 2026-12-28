@@ -209,6 +209,22 @@ jobs:
             TestV2Wire_ADeadEnginesToolServerIsStopped/2.x; do
             grep -F -- "--- PASS: $name" "$log"
           done
+      # muster #896: an Agent Client Protocol session inside the sandbox, with the real
+      # agent and the live suite's probe, with the network open and closed. Reuses the
+      # v1.19.6 binary the step above downloaded and digest-checked. A skip is not a
+      # pass: both postures must have run.
+      - name: an Agent Client Protocol session inside the sandbox (opencode 1.19.6)
+        run: |
+          set -eo pipefail
+          log="$RUNNER_TEMP/acp-sandbox.log"
+          PATH="$RUNNER_TEMP/opencode-v1.19.6:$PATH" FLEET_OPENCODE_INTEGRATION=1 MUSTER_SANDBOX_REQUIRE=1 \
+            go test ./e2e/live/internal/acpprobe -run '^TestSandboxProbe$' -count=1 -v | tee "$log"
+          if grep -F -- '--- SKIP: TestSandboxProbe' "$log"; then
+            echo "the sandbox probe was skipped" >&2
+            exit 1
+          fi
+          grep -F -- '--- PASS: TestSandboxProbe/open' "$log"
+          grep -F -- '--- PASS: TestSandboxProbe/closed' "$log"
       # muster #763: a real 2.6.6 tool server that ignores its closed input must
       # not outlive its session, whether the session was refused at create or
       # stopped later. The stray sweep cannot read a hidden environment, so what

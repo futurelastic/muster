@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -63,6 +64,11 @@ type script struct {
 	NoResume, NoLoad, NoHTTP bool
 	// Offers is what a new session offers, in place of the stand-in's own.
 	Offers []any
+	// Into is where the stand-in writes what it saw, "" for its own folder. A
+	// sandboxed one is granted it.
+	Into string
+	// Probe has each start try what a session must not reach.
+	Probe bool
 	// Levels are the effort levels of a model, listed only while it is chosen, as
 	// the measured release does.
 	Levels map[string][]string
@@ -101,6 +107,8 @@ type started struct {
 	Env    []string
 	Cwd    string
 	Config map[string]any
+	// Reached is what of its session's folder and the service's it could get at.
+	Reached []string
 }
 
 func TestMain(m *testing.M) {
@@ -167,18 +175,25 @@ func standIn() {
 		syscall.Exit(0)
 	}
 
+	into := dir
+	if sc.Into != "" {
+		into = sc.Into
+	}
 	start := started{Args: os.Args[1:], Env: os.Environ()}
+	if sc.Probe {
+		start.Reached = reach()
+	}
 	start.Cwd, _ = os.Getwd()
 	configDir := filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "opencode")
 	cfg, _ := os.ReadFile(filepath.Join(configDir, "opencode.json"))
 	_ = json.Unmarshal(cfg, &start.Config)
-	appendLine(filepath.Join(dir, "starts"), start)
+	appendLine(filepath.Join(into, "starts"), start)
 
-	a := &agentStandIn{dir: dir, sc: sc, config: start.Config, out: json.NewEncoder(os.Stdout)}
+	a := &agentStandIn{dir: into, own: dir, sc: sc, config: start.Config, out: json.NewEncoder(os.Stdout)}
 	in := bufio.NewScanner(os.Stdin)
 	in.Buffer(nil, 1<<20)
 	for in.Scan() {
-		appendLine(filepath.Join(dir, "messages"), json.RawMessage(in.Bytes()))
+		appendLine(filepath.Join(into, "messages"), json.RawMessage(in.Bytes()))
 		var m standInMessage
 		if json.Unmarshal(in.Bytes(), &m) == nil {
 			a.take(m)
@@ -187,6 +202,28 @@ func standIn() {
 	if sc.Stubborn {
 		time.Sleep(time.Hour)
 	}
+}
+
+// reach tries, as a tool of the session would, the guard, the journal's folder and
+// the keeper's socket of its own session, and says which it got at. The session's
+// folder is two above its HOME, and the state directory four above that.
+func reach() (got []string) {
+	dir := filepath.Dir(filepath.Dir(os.Getenv("HOME")))
+	if f, err := os.OpenFile(filepath.Join(dir, guardName, loaderName), os.O_WRONLY, 0); err == nil {
+		_ = f.Close()
+		got = append(got, "guard")
+	}
+	mine := filepath.Join(dir, keeperName, "from-inside")
+	if err := os.WriteFile(mine, nil, 0o600); err == nil {
+		_ = os.Remove(mine)
+		got = append(got, "journal")
+	}
+	state := filepath.Dir(filepath.Dir(filepath.Dir(filepath.Dir(dir))))
+	if c, err := net.Dial("unix", keeper.SocketPath(state, filepath.Join(dir, keeperName))); err == nil {
+		_ = c.Close()
+		got = append(got, "socket")
+	}
+	return got
 }
 
 type standInMessage struct {
@@ -198,7 +235,10 @@ type standInMessage struct {
 }
 
 type agentStandIn struct {
-	dir    string
+	dir string
+	// own is the stand-in's own folder, where its script is. dir is another one
+	// for a sandboxed start.
+	own    string
 	sc     script
 	config map[string]any
 
@@ -370,7 +410,7 @@ func (a *agentStandIn) take(m standInMessage) {
 		value, _ := m.Params["value"].(string)
 		option, _ := m.Params["configId"].(string)
 		var now script
-		raw, _ := os.ReadFile(filepath.Join(a.dir, "script.json"))
+		raw, _ := os.ReadFile(filepath.Join(a.own, "script.json"))
 		_ = json.Unmarshal(raw, &now)
 		switch {
 		case now.SwitchMute == option:
@@ -610,12 +650,15 @@ type rig struct {
 	agent, state, own string
 	log               *strings.Builder
 	logMu             chan struct{}
+	// into is where the stand-in writes what it saw.
+	into string
 }
 
 func newRig(t *testing.T) *rig {
 	t.Helper()
 	r := &rig{t: t, agent: resolved(t, t.TempDir()), state: resolved(t, t.TempDir()), own: resolved(t, t.TempDir()),
 		log: &strings.Builder{}, logMu: make(chan struct{}, 1)}
+	r.into = r.agent
 	self, err := os.Executable()
 	must(t, err)
 	must(t, os.Symlink(self, r.binary()))
@@ -680,11 +723,11 @@ func lines[T any](t *testing.T, path string) []T {
 	return out
 }
 
-func (r *rig) starts() []started { return lines[started](r.t, filepath.Join(r.agent, "starts")) }
+func (r *rig) starts() []started { return lines[started](r.t, filepath.Join(r.into, "starts")) }
 
 // got are the messages the agent was sent, as it read them.
 func (r *rig) got() []map[string]any {
-	return lines[map[string]any](r.t, filepath.Join(r.agent, "messages"))
+	return lines[map[string]any](r.t, filepath.Join(r.into, "messages"))
 }
 
 // prompts are the texts the agent was given, in order.
@@ -704,19 +747,19 @@ func (r *rig) prompts() (out []string) {
 // release lets the turn waiting for name be answered.
 func (r *rig) release(name string) {
 	r.t.Helper()
-	must(r.t, os.WriteFile(filepath.Join(r.agent, "release-"+name), nil, 0o600))
+	must(r.t, os.WriteFile(filepath.Join(r.into, "release-"+name), nil, 0o600))
 }
 
 // answers are the answers to the agent's requests for permission, in order.
 func (r *rig) answers() []string {
-	return lines[string](r.t, filepath.Join(r.agent, "answers"))
+	return lines[string](r.t, filepath.Join(r.into, "answers"))
 }
 
 // onePromptAtATime fails the test if the agent was given a second prompt while
 // one was in flight.
 func (r *rig) onePromptAtATime() {
 	r.t.Helper()
-	if got := lines[string](r.t, filepath.Join(r.agent, "violations")); len(got) != 0 {
+	if got := lines[string](r.t, filepath.Join(r.into, "violations")); len(got) != 0 {
 		r.t.Errorf("the agent held two prompts at once: %q came while another was in flight", got)
 	}
 }

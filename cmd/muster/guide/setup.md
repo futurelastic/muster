@@ -117,7 +117,10 @@ choose. Restart after changing it.
 `profile` names which measured agent it is, `binary` is its program (an absolute
 path) and `guard` is the plugin that judges every tool call: a `.js`, `.mjs` or
 `.ts` plugin of the agent that exports one function with a `tool.execute.before`
-hook. Without a guard no session starts. These runtimes have no sandbox.
+hook. Without a guard no session starts. A create with `sandbox` starts the agent
+inside the service's sandbox. On Linux the network can only be `open` there: the
+agent calls its own server over loopback, so `closed` is refused. A session
+without a sandbox is not confined.
 
 ## Sandbox and package cache for creates
 

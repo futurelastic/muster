@@ -4,8 +4,8 @@ Status: **accepted, partly built** (muster #805, first child of #817). The drive
 closes sessions with the `opencode` profile (muster #892), runs their turns, with resume
 after a restart (muster #893), lists their models (muster #919), shows and answers their
 permission requests (muster #894), serves their record and turns (muster #895), switches a
-running session's model and effort, and reports its environment and credentials (muster #936); the
-sandbox is not built.
+running session's model and effort, reports its environment and credentials (muster #936), and
+puts the service's sandbox around a session that asks for one (muster #896).
 Every other statement about what the runtime does is a decision to be built. Statements under
 *What was measured* are things an agent did.
 
@@ -283,9 +283,10 @@ restart. A create or a resume records nothing from its own options: the caller's
 working folder's configuration can change them.
 
 **The capabilities are `source: observed` also before a probe has answered.** An earlier form of this
-record said `assumed` until then. `assumed` lets a `default` sandbox rule put a sandbox into a create,
-which this driver refuses until muster #896, so every create in that first moment would fail. What is
-declared comes from the profile's measurement, not from the probe.
+record said `assumed` until then, which would have left a `default` sandbox rule to put a sandbox into
+a create that the machine may not be able to keep. What is declared comes from the profile's
+measurement, not from the probe; `sandbox` is declared once the agent answered its version from inside
+the sandbox on this host.
 
 ## 2. State
 
@@ -561,6 +562,15 @@ attended session's unasked calls to nothing.
   everything it starts. The home is inside the session's directory and writable by the
   process; the guard and the journal are not writable by it. An agent's own sandbox may
   be turned on as well by its profile; `state.sandbox` reports only the service's.
+  Built (muster #896), and measured for `opencode` 1.19.6 on Linux: it needs no grant besides its
+  working folder, its home and the receipt's folder to write, and the system, its install, the
+  guard's copy and its own credential to read. Its ACP mode starts a server on loopback TCP and is
+  that server's client, with no way to do without it, so **under the Linux closed posture
+  `session/new` fails**: there only `open` is declared, and `closed` is refused. Rejected: a Landlock
+  connect rule for the agent's port (the rules are by port and not by address, so a tool could reach
+  that port on any host, and `closed` would mean less than it says); a network namespace of its own (a
+  new mechanism, which a host that refuses unprivileged user namespaces cannot run). macOS declares
+  both postures; its closed profile allows loopback.
 - **Exclusivity and clean-up** are the service's: one lock per agent home, process-group
   stops, the memory bound and the session slice as for other runtimes, and the home and
   journal removed on close.
@@ -652,7 +662,8 @@ runtime come first.
 - opencode 2.x's ACP mode. A profile for it needs its own measurement, and ADR 656's
   reason for refusing a guard there (tools a hook on the shell does not see) stands.
 - That the guard reaches a sub-agent over ACP. ADR 656 measured it on the server mode.
-- A sandboxed ACP process, on either platform.
+- That the macOS developer toolchain grant is enough where a versioned Xcode is selected; the rule
+  is the one the opencode driver uses.
 - `session/request_permission` for tools other than the shell.
 - A tool server given over `http` with a header, and whether a project's own configuration
   can redefine one the client passed. ADR 639 measured that for the server mode's

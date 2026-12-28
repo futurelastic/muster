@@ -130,14 +130,26 @@ func TestDoctorACPRows(t *testing.T) {
 	}
 }
 
-// A required sandbox that reaches such a runtime refuses every create there, and
-// the doctor says so before the first one.
-func TestDoctorACPHasNoSandbox(t *testing.T) {
-	host := func() *sandbox.HostReport { return &sandbox.HostReport{Support: &fleet.SandboxSupport{}} }
-	policy := createpolicy.Policy{{AppliesTo: sessionenv.Scope{Runtimes: []string{"mine"}},
-		Sandbox: &createpolicy.SandboxRule{Mode: createpolicy.SandboxRequired}}}
-	row := checkSandboxPolicy(policy, []fleet.RuntimeId{"mine"}, false, host, "mine")
-	if row.Status != statusFail || !strings.Contains(row.Summary, "#896") {
-		t.Errorf("the row is %+v", row)
+// Such a runtime is confined like any other, but on Linux it cannot close the
+// network, and the doctor says so before the first create is refused.
+func TestDoctorACPSandbox(t *testing.T) {
+	for name, c := range map[string]struct {
+		mechanism string
+		network   fleet.SandboxNetwork
+		want      rowStatus
+	}{
+		"open on Linux":   {sandbox.MechanismLinux, fleet.SandboxNetworkOpen, statusPass},
+		"closed on Linux": {sandbox.MechanismLinux, fleet.SandboxNetworkClosed, statusFail},
+		"closed on macOS": {sandbox.Mechanism, fleet.SandboxNetworkClosed, statusPass},
+	} {
+		host := func() *sandbox.HostReport {
+			return &sandbox.HostReport{Support: &fleet.SandboxSupport{Mechanism: c.mechanism}}
+		}
+		policy := createpolicy.Policy{{AppliesTo: sessionenv.Scope{Runtimes: []string{"mine"}},
+			Sandbox: &createpolicy.SandboxRule{Mode: createpolicy.SandboxRequired, Spec: fleet.SandboxSpec{Network: c.network}}}}
+		row := checkSandboxPolicy(policy, []fleet.RuntimeId{"mine"}, false, host, "mine")
+		if row.Status != c.want || (c.want == statusFail && !strings.Contains(row.Summary, "loopback")) {
+			t.Errorf("%s: the row is %+v", name, row)
+		}
 	}
 }
