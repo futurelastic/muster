@@ -116,4 +116,7 @@ func finishStartup(ctx context.Context, svc *service.Service, localDriver driver
 	sweepCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	svc.SweepLocal(sweepCtx)
 	cancel()
+	// muster #993: from here each live session's last state is kept no more
+	// than about a minute old.
+	svc.StartStateKeeper()
 }

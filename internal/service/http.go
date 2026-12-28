@@ -10,6 +10,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -1963,7 +1964,7 @@ func handleCreateSession(svc *Service) http.HandlerFunc {
 		// muster #612: who is opening it, from the request. A session served here
 		// is recorded with it; a create for a peer carries what was verified, for
 		// the owner to judge.
-		caller := svc.createCallerOf(r)
+		caller := svc.callerOf(r)
 		if via == resolvedPeer {
 			req.ActingSession = caller.parent
 			req.Sender = &fleet.Opener{Kind: caller.sender.Kind, ID: caller.sender.Name, Machine: caller.sender.Machine}
@@ -3479,10 +3480,41 @@ func handleInterrupt(svc *Service) http.HandlerFunc {
 	}
 }
 
+// closeReasonOf reads a close's `reason` query parameter (muster #993): a
+// label, not content, so one that is not one bounded line is refused rather
+// than cut. An empty one is none.
+func closeReasonOf(r *http.Request) (string, *fleet.Error) {
+	invalid := func(msg string) *fleet.Error { return &fleet.Error{Kind: fleet.ErrorInvalid, Message: msg} }
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		return "", invalid("malformed query: " + err.Error())
+	}
+	values := q["reason"]
+	switch {
+	case len(values) == 0:
+		return "", nil
+	case len(values) > 1:
+		return "", invalid("reason may be given once")
+	case values[0] == "":
+		return "", nil
+	case !validCloseReason(values[0]):
+		return "", invalid(fmt.Sprintf("reason must be one line of at most %d bytes, without control characters", fleet.MaxCloseReasonBytes))
+	}
+	return values[0], nil
+}
+
 func handleClose(svc *Service) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		machine := fleet.MachineId(r.PathValue("machine"))
 		req := requestFrom(r)
+		// muster #993: a bad reason refuses the close before anything is asked.
+		reason, ferr := closeReasonOf(r)
+		if ferr != nil {
+			ferr.Machine = machine
+			writeError(w, ferr)
+			return
+		}
+		noteCloseReason(w, reason)
 
 		a, ok := svc.address(w, r, refusesOldName)
 		if !ok {
@@ -3495,6 +3527,19 @@ func handleClose(svc *Service) http.HandlerFunc {
 		deadline := effectiveDeadline(d.Capabilities().DeadlineMs, parseDeadline(r))
 		ctx, cancel := context.WithTimeout(a.Ctx, deadline)
 		defer cancel()
+
+		// muster #993: who is asking. A close served here records it; one for a
+		// peer carries what was verified, for the owner to judge.
+		caller := svc.callerOf(r)
+		var intent *closeIntent
+		if via == resolvedPeer {
+			req.CloseReason = reason
+			req.ActingSession = caller.parent
+			req.Sender = &fleet.Opener{Kind: caller.sender.Kind, ID: caller.sender.Name, Machine: caller.sender.Machine}
+		} else {
+			intent = svc.history.beginClose(resolvedRuntime, id, closedForOf(caller.openedBy, reason))
+			defer svc.history.endClose(resolvedRuntime, id, intent)
+		}
 
 		// Read the time BEFORE the driver's Close (muster #637): if a create
 		// grabs the same name the instant Close returns, End must not take the
@@ -3521,7 +3566,7 @@ func handleClose(svc *Service) http.HandlerFunc {
 			return
 		}
 		if via != resolvedPeer {
-			svc.afterLocalClose(d, resolvedRuntime, id, closedAt)
+			svc.afterLocalClose(d, resolvedRuntime, id, closedAt, intent)
 		}
 		writeJSON(w, http.StatusAccepted, ack)
 	}
@@ -3536,7 +3581,7 @@ func handleClose(svc *Service) http.HandlerFunc {
 // accepted and then a create of the same name would otherwise let the close's
 // End take the new session's credential. Passing the earlier time spares any
 // record that claimed the name after it.
-func (s *Service) afterLocalClose(d driver.Driver, runtime fleet.RuntimeId, id string, at time.Time) {
+func (s *Service) afterLocalClose(d driver.Driver, runtime fleet.RuntimeId, id string, at time.Time, by *closeIntent) {
 	s.labels.remove(runtime, id, at)
 	s.speakers.end(runtime, id, at) // muster #605
 	// muster #750: a session's count ends with it, but what a paced relaunch
@@ -3564,7 +3609,7 @@ func (s *Service) afterLocalClose(d driver.Driver, runtime fleet.RuntimeId, id s
 	// muster #775: the record the runtime wrote outlives the session, so an
 	// answer not yet read still reaches the closed record.
 	s.settleSwitches(context.Background(), runtime, d, id, nil)
-	s.history.closedByRequest(runtime, id, at)
+	s.history.recordClose(runtime, id, at, by)
 	s.endSessionHolds(id)
 	// muster #718: whoever waits on this session is told now.
 	s.readStopsNow(runtime)
@@ -3573,20 +3618,20 @@ func (s *Service) afterLocalClose(d driver.Driver, runtime fleet.RuntimeId, id s
 // closeLocalSession closes one of this machine's own sessions on behalf of the
 // service itself (the closer, muster #694), through the same driver call and the
 // same bookkeeping as the API's close.
-func (s *Service) closeLocalSession(ctx context.Context, req fleet.Request, id string, runtimeHint fleet.RuntimeId) error {
-	return s.closeLocal(ctx, req, id, runtimeHint, false, (*closingWaiting).ended, (*closingWaiting).abort)
+func (s *Service) closeLocalSession(ctx context.Context, req fleet.Request, id string, runtimeHint fleet.RuntimeId, by fleet.ClosedFor) error {
+	return s.closeLocal(ctx, req, id, runtimeHint, by, false, (*closingWaiting).ended, (*closingWaiting).abort)
 }
 
 // closeForRelaunch closes a session a paced relaunch is about to start again
 // (muster #714): what waits for its next turn is kept for the run that replaces
 // it (muster #749), also when the close reports an error, since the row then
 // settles whether the session is still there.
-func (s *Service) closeForRelaunch(ctx context.Context, req fleet.Request, id string, runtimeHint fleet.RuntimeId) error {
-	return s.closeLocal(ctx, req, id, runtimeHint, true, (*closingWaiting).carried, (*closingWaiting).carried)
+func (s *Service) closeForRelaunch(ctx context.Context, req fleet.Request, id string, runtimeHint fleet.RuntimeId, by fleet.ClosedFor) error {
+	return s.closeLocal(ctx, req, id, runtimeHint, by, true, (*closingWaiting).carried, (*closingWaiting).carried)
 }
 
 func (s *Service) closeLocal(ctx context.Context, req fleet.Request, id string, runtimeHint fleet.RuntimeId,
-	relaunch bool, closed, refused func(*closingWaiting)) error {
+	by fleet.ClosedFor, relaunch bool, closed, refused func(*closingWaiting)) error {
 	d, runtime, via, rerr := s.resolveSessionDriver(ctx, req, s.self, id, runtimeHint, 0)
 	if rerr != nil {
 		return rerr
@@ -3604,11 +3649,13 @@ func (s *Service) closeLocal(ctx context.Context, req fleet.Request, id string, 
 	if relaunch {
 		s.carryStops(runtime, id)
 	}
+	intent := s.history.beginClose(runtime, id, by)
+	defer s.history.endClose(runtime, id, intent)
 	if _, err := d.Close(cctx, req, fleet.SessionRef{Machine: s.self, ID: id}); err != nil {
 		refused(waiting)
 		return err
 	}
-	s.afterLocalClose(d, runtime, id, closedAt)
+	s.afterLocalClose(d, runtime, id, closedAt, intent)
 	closed(waiting)
 	return nil
 }

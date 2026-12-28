@@ -95,6 +95,8 @@ var specFieldTypes = map[string]any{
 
 	// #612: who opened a session, and the session it was opened from.
 	"Opener":        Opener{},
+	"LastState":     LastState{},
+	"ClosedFor":     ClosedFor{},
 	"ParentSession": ParentSession{},
 
 	// #509: the portable agent definition a create carries.

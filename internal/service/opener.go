@@ -117,8 +117,9 @@ func (svc *Service) resolveActingSession(r *http.Request) actingSessionResult {
 	return actingSessionResult{Session: &said}
 }
 
-// createCaller is what a create's request says about who is opening the session.
-type createCaller struct {
+// callerInfo is what a request says about who is asking: who opens a session on
+// a create, who asks for a close (muster #993).
+type callerInfo struct {
 	openedBy *fleet.Opener
 	// parent is also what a create relayed to a peer forwards as its acting
 	// session, with sender.
@@ -126,12 +127,12 @@ type createCaller struct {
 	sender senderFacts
 }
 
-// createCallerOf decides openedBy and parent. First match wins: an honoured
+// callerOf decides openedBy and parent. First match wins: an honoured
 // acting person; a session (parent); the caller's kind, when it is a service or
 // a channel; else unknown. parent is the session a verified proof names, or the
 // honoured acting session, so a person acting from a session gives both. A proof
 // and a claim that name two different sessions give neither.
-func (svc *Service) createCallerOf(r *http.Request) createCaller {
+func (svc *Service) callerOf(r *http.Request) callerInfo {
 	claim := svc.resolveActingSession(r)
 	proof := svc.resolveSessionProof(r)
 	dropped := func(what, reason string) {
@@ -145,7 +146,7 @@ func (svc *Service) createCallerOf(r *http.Request) createCaller {
 	if proof.Dropped != "" {
 		dropped("session-proof", proof.Dropped)
 	}
-	out := createCaller{sender: svc.callerFacts(r)}
+	out := callerInfo{sender: svc.callerFacts(r)}
 	var parent *fleet.ParentSession
 	switch named, proven := claim.Session, proof.Session; {
 	case proven == nil:

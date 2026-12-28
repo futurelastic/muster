@@ -1641,6 +1641,10 @@ func (d *Driver) doWithHeaders(ctx context.Context, req fleet.Request, method, p
 	if body != nil {
 		httpReq.Header.Set("Content-Type", "application/json")
 	}
+	// muster #993: a close carries who asked for it, as a create does.
+	if err := setCallerExtensions(httpReq, req); err != nil {
+		return err
+	}
 	for k, v := range headers {
 		httpReq.Header.Set(k, v)
 	}
@@ -2330,6 +2334,33 @@ const (
 	missLogNameMax  = 512
 )
 
+// setCallerExtensions puts on a relayed call what this machine verified about
+// its caller beyond the person: the session it acts for, and the caller itself.
+// Both are set only on a create and a close; the owner judges each again.
+func setCallerExtensions(httpReq *http.Request, req fleet.Request) error {
+	if parent := req.ActingSession; parent != nil {
+		if err := setExtension(httpReq, peerkey.ActingSessionHeader, parent); err != nil {
+			return err
+		}
+	}
+	if from := req.Sender; from != nil {
+		said := struct {
+			Kind    fleet.OpenerKind `json:"kind"`
+			Name    string           `json:"name,omitempty"`
+			Machine fleet.MachineId  `json:"machine,omitempty"`
+		}{from.Kind, from.ID, from.Machine}
+		// The owner reads no longer a name, and a much longer one cannot be
+		// signed: it is left out, never cut, and the owner reads "unknown".
+		if len(said.Name) > maxSenderNameBytes {
+			said.Name = ""
+		}
+		if err := setExtension(httpReq, peerkey.SenderHeader, said); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // doWithKey is do() plus the Idempotency-Key header.
 func (d *Driver) doWithKey(ctx context.Context, req fleet.Request, method, path string, body any, key string, out any) (http.Header, error) {
 	token, behalf, ok := d.bearerFor(req)
@@ -2359,25 +2390,8 @@ func (d *Driver) doWithKey(ctx context.Context, req fleet.Request, method, path 
 		httpReq.Header.Set("Fleet-Acting-Person", person.ID)
 		httpReq.Header.Set("Fleet-Acting-Issuer", person.Issuer)
 	}
-	if parent := req.ActingSession; parent != nil {
-		if err := setExtension(httpReq, peerkey.ActingSessionHeader, parent); err != nil {
-			return nil, err
-		}
-	}
-	if from := req.Sender; from != nil {
-		said := struct {
-			Kind    fleet.OpenerKind `json:"kind"`
-			Name    string           `json:"name,omitempty"`
-			Machine fleet.MachineId  `json:"machine,omitempty"`
-		}{from.Kind, from.ID, from.Machine}
-		// The owner reads no longer a name, and a much longer one cannot be
-		// signed: it is left out, never cut, and the owner reads "unknown".
-		if len(said.Name) > maxSenderNameBytes {
-			said.Name = ""
-		}
-		if err := setExtension(httpReq, peerkey.SenderHeader, said); err != nil {
-			return nil, err
-		}
+	if err := setCallerExtensions(httpReq, req); err != nil {
+		return nil, err
 	}
 	// muster #743: a proof for a create's initial prompt travels to the owning
 	// machine unchanged, exactly as an input's does in Send. This machine does
@@ -2642,6 +2656,15 @@ func (d *Driver) Close(ctx context.Context, req fleet.Request, ref fleet.Session
 		path += "?startedAt=" + url.QueryEscape(want.UTC().Format(time.RFC3339Nano))
 	}
 	path = withRuntimeHint(req, path)
+	// muster #993: a peer that predates the parameter ignores it, and the
+	// close still happens.
+	if req.CloseReason != "" {
+		sep := "?"
+		if strings.Contains(path, "?") {
+			sep = "&"
+		}
+		path += sep + url.Values{"reason": {req.CloseReason}}.Encode()
+	}
 	// The peer's own note travels (muster #473): a close it carried out without its
 	// runtime's confirmation says so, and a relay that dropped that would turn the
 	// peer's candour into the relay's silence. A peer that predates it sends none.

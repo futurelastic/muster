@@ -243,7 +243,8 @@ means "none left" only once `build` says the service carries it.
 **`stateBehind` is a state document that could not be saved** (#776). The service writes
 session labels and the session history to its state directory, and reads them back at a
 start. When a save fails, the request that caused it still succeeds, so this is where the
-failure shows. The key is a map from document name (`labels`, `session-history`) to when
+failure shows. The key is a map from document name (`labels`, `session-history`,
+`session-states` — the last state of each live session, #993) to when
 its saves began to fail:
 
 ```json
@@ -888,6 +889,38 @@ was known — plus:
   the runtime's own record goes with the session's directory. Its start and end
   are the record's `startedAt` and `closedAt`. Absent means no figure was read,
   never zero — and it is also on `session.closed` as `finalUsage`.
+
+**What it was doing, and how it came to end (#993).** Three more fields, for a
+client that offers to bring ended sessions back. The service judges nothing:
+which sessions are worth resuming is yours to decide.
+
+- `lastState: {status, at}` — the status the service last read, and when. A
+  session cut off in a turn reads `working`, one at a question
+  `waiting_input`, an idle one `idle`. `waiting_input` also covers text typed
+  and not sent. The state is read at least about once a minute on each local
+  runtime, so `at` can be that much older than the end, and older still on a
+  runtime that could not be read. `unknown` and `dead` never replace a status
+  that was read.
+- `foundAtStart` — `true` when the end was learned from the service's own
+  start-up read, as after a reboot: a session it held from before it started
+  and never saw alive since. `false` otherwise.
+- `closedFor: {kind, id?, issuer?, machine?, reason?}` — only for
+  `closedBy: "close"`: who asked, with the fields and kinds of `openedBy`
+  ([below](#who-opened-a-session-openedby-parent)), and the `reason` the close
+  was given. The service's own closer reads `{kind: "service", id: "muster",
+  reason: "done" | "idle-lease"}`; a paced relaunch reads whoever started the
+  run, with `reason: "relaunch"`.
+
+**Each is absent when it is not known**, on a record written before the field,
+and from a peer that predates it. Absent never means idle, `false` or "a
+person". All three are also on `session.closed`, from the machine that owns the
+session.
+
+**Giving a reason.** `DELETE …/sessions/{id}?reason=finished` takes a label for
+why: one line, at most 200 bytes, no control characters. A longer or malformed
+one, or two of them, is `400` and nothing is closed. It is a label and not
+content: it is kept with the record and written to the audit line as
+`closeReason`. A peer that predates it closes the session and keeps no reason.
 
 A rename is not an end. A peer on a build that predates the route shows up in
 `sources` as `degraded`, so a fleet read is `complete: false` rather than

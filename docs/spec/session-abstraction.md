@@ -1492,8 +1492,9 @@ Request {
   expect : Expectation
   runtimeHint? : RuntimeId  // the runtime the caller named for a session-addressed call (muster #461)
   humanProof? : string      // a signed human proof the caller carried, to be judged by the machine that owns the target (muster #743)
-  actingSession? : ParentSession  // the session a create was made from, verified where the call entered (muster #612)
+  actingSession? : ParentSession  // the session a create or a close was made from, verified where the call entered (muster #612, #993)
   sender?        : Opener         // what the entering machine verified its caller to be; id is the principal's name
+  closeReason?   : string         // a close's label, already validated, for the machine that owns the session (muster #993)
   bodyDigest?    : string         // identifies a create's body as the caller sent it, stored with its idempotency key (muster #758, §10)
   deliveryID?    : string         // the input-audit record of a create's initial prompt (muster #751)
   humanRelay?    : boolean        // a create's prompt is a person's own message, as the service found (muster #751, #951)
@@ -1567,7 +1568,7 @@ means the call carries no proof, which is every call made before the field
 existed; and a proof is never required, so its absence changes no operation's
 outcome.
 
-`actingSession` and `sender` are set only on a `create` relayed to a peer. Both
+`actingSession` and `sender` are set only on a `create` or a `close` relayed to a peer. Both
 are what the entering machine verified, never what the caller said, and the
 owning machine judges them again (§2.12a).
 

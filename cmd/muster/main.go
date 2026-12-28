@@ -1542,6 +1542,9 @@ func main() {
 		}
 	}
 
+	// muster #993: before anything is taken down, so that a session that goes
+	// away from here on is left for the next start to find.
+	svc.StopSweeps()
 	stopStartup()
 	// muster #714: first of all, so a paced relaunch closes no further session
 	// while the rest is being taken down.

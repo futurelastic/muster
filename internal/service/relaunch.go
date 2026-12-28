@@ -82,7 +82,11 @@ type relaunchRun struct {
 	Key     string          `json:"key"`
 	// Principal is who started the run; its grants were checked then. Empty on a
 	// machine with no principal table.
-	Principal string             `json:"principal,omitempty"`
+	Principal string `json:"principal,omitempty"`
+	// StartedBy is that caller as a closed record names it (muster #993), for
+	// the closedFor of every session the run closes. A run saved before the
+	// field reads none, and its closes say `unknown`.
+	StartedBy *fleet.Opener      `json:"startedBy,omitempty"`
 	When      fleet.RelaunchWhen `json:"when"`
 	Assume    bool               `json:"assume,omitempty"`
 	// IgnoreOpenTasks is fleet.RelaunchRequest.IgnoreOpenTasks.
@@ -1309,7 +1313,7 @@ func (s *Service) launchRow(ctx context.Context, run *relaunchRun, d driver.Driv
 
 	req := s.relaunchCaller(run)
 	req.Expect.StartedAt = row.StartedAt
-	err := s.closeForRelaunch(ctx, req, row.ID, run.Runtime)
+	err := s.closeForRelaunch(ctx, req, row.ID, run.Runtime, closedForOf(run.StartedBy, "relaunch"))
 	s.lists.invalidate()
 	s.auditRelaunch(run, GrantClose, row.ID, err)
 	rr.update(func() { run.Open, run.LastLaunch = true, rr.now() })

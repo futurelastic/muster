@@ -125,14 +125,16 @@ var (
 	pDeadline = inHeader("Fleet-Deadline-Ms", "Shortens the time this call may take, in milliseconds. It never lengthens it.").as(integerSchema)
 	pScope    = inQuery("scope", "`fleet` (the default) asks every machine, `local` only this one.").
 			as(enumSchema(string(ScopeLocal), string(ScopeFleet)))
-	pRuntime    = inQuery("runtime", "The runtime that holds the session, when the id alone does not say.")
-	pStartedAt  = inQuery("startedAt", "Refuses the call if the session under this id started at another time.").as(timeSchema)
-	pLabel      = inQuery("label", "`key:value`; every pair given must match.").many()
-	pLimit      = inQuery("limit", "The most entries to answer.").as(integerSchema)
-	pVerifyOne  = inQuery("machine", "Only this machine's own id is accepted; another is refused.")
-	pIdemKey    = inHeader("Idempotency-Key", "Makes a repeat of this call answer as the first one did.")
-	pHumanProof = inHeader(humanProofHeader, "Proof that a person wrote this text, where the machine asks for one.")
-	// pSessionProof is the create's alone (muster #914).
+	pRuntime     = inQuery("runtime", "The runtime that holds the session, when the id alone does not say.")
+	pStartedAt   = inQuery("startedAt", "Refuses the call if the session under this id started at another time.").as(timeSchema)
+	pLabel       = inQuery("label", "`key:value`; every pair given must match.").many()
+	pLimit       = inQuery("limit", "The most entries to answer.").as(integerSchema)
+	pVerifyOne   = inQuery("machine", "Only this machine's own id is accepted; another is refused.")
+	pIdemKey     = inHeader("Idempotency-Key", "Makes a repeat of this call answer as the first one did.")
+	pHumanProof  = inHeader(humanProofHeader, "Proof that a person wrote this text, where the machine asks for one.")
+	pCloseReason = inQuery("reason", "A label for why the session is closed, kept on its closed record (muster #993): "+
+		"one line of at most 200 bytes, refused when longer. It is not content.")
+	// pSessionProof is the create's and the close's (muster #914, #993).
 	pSessionProof = inHeader(sessionProofHeader, "The calling session's own credential, beside the bearer: proof "+
 		"of which session opens this one, recorded as `parent`. It grants nothing. Send it only to that session's own machine.")
 
@@ -357,7 +359,8 @@ func apiRoutes() []apiRoute {
 			description: "Takes the `create` and `send` grants: it starts a process with the caller's `env`.",
 			params:      onChange, body: strictBody[fleet.ReviveRequest]("env"), answers: okJSON[fleet.Session]()},
 		{pattern: "DELETE " + sessionPath, summary: "Close a session",
-			params: onChange, answers: accepted[fleet.Ack]()},
+			description: "The closed record says who asked, in `closedFor`, with `reason` when one is given.",
+			params:      with(onChange, pCloseReason, pSessionProof), answers: accepted[fleet.Ack]()},
 
 		{pattern: "POST " + runtimePath + "/relaunch", summary: "Relaunch a runtime's sessions, a few at a time",
 			params: []apiParam{pIdemKey.must(), pActingPerson, pActingIssuer},
