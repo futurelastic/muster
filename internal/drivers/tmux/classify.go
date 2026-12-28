@@ -241,8 +241,9 @@ func isHookSettingsHint(line string) bool {
 //
 // The runtime draws it for a write a hook flagged (muster#544). It says how
 // much of the preview above the question is cut off and why the dialog was
-// raised; it is neither an option, nor a description, nor a question.
-var dialogOverflowRow = regexp.MustCompile(`^[↑↓] \d+ more lines?(?: · (.+))?$`)
+// raised; it is neither an option, nor a description, nor a question. The
+// second group is whatever follows "more lines", reason and all.
+var dialogOverflowRow = regexp.MustCompile(`^[↑↓] \d+ more lines?(.*)$`)
 
 // dialogNoticeSuffixes are the reasons the runtime appends to the overflow row.
 // They are fixed wording, listed because a row that ends in anything else is
@@ -251,8 +252,18 @@ var dialogOverflowRow = regexp.MustCompile(`^[↑↓] \d+ more lines?(?: · (.+)
 // rediscovered as a stuck session.
 var dialogNoticeSuffixes = []string{"flagged by a hook"}
 
+// dialogNoticeSeparator stands between the overflow row's count and its reason.
+const dialogNoticeSeparator = " · "
+
 // isDialogOverflowNotice reports whether a row is the dialog's overflow notice:
 // an arrow, a count and "more lines", then at most one known reason.
+//
+// A pane too narrow for the row does not wrap it: the runtime cuts it and ends
+// it in "…", at whatever character the width falls on — "· flagged…", "· fla…",
+// or "·…" with none of the reason left (muster#825). What stands before the
+// ellipsis must then be the beginning of a known reason's tail, and shorter
+// than all of it: a whole reason with more cut off behind it is a longer,
+// unknown one.
 func isDialogOverflowNotice(line string) bool {
 	m := dialogOverflowRow.FindStringSubmatch(line)
 	if m == nil {
@@ -261,8 +272,13 @@ func isDialogOverflowNotice(line string) bool {
 	if m[1] == "" {
 		return true
 	}
+	shown, cut := strings.CutSuffix(m[1], "…")
 	for _, suffix := range dialogNoticeSuffixes {
-		if strings.EqualFold(m[1], suffix) {
+		whole := dialogNoticeSeparator + suffix
+		if !cut && strings.EqualFold(shown, whole) {
+			return true
+		}
+		if cut && len(shown) < len(whole) && strings.EqualFold(shown, whole[:len(shown)]) {
 			return true
 		}
 	}

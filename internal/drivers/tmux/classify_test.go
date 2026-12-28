@@ -2189,6 +2189,15 @@ func TestAnUnknownOverflowReasonStillHidesTheDialog(t *testing.T) {
 	}
 }
 
+// A cut row is read past only when what is left of its reason begins a known
+// one (#825). Anything else still stands between the run and its footer.
+func TestACutUnknownOverflowReasonStillHidesTheDialog(t *testing.T) {
+	screen := strings.Replace(fixtureHookFlaggedWrite, "flagged by a hook", "flagged by a pers…", 1)
+	if p, _ := readPrompt(newScreen(screen)); p != nil {
+		t.Errorf("prompt = %+v; a cut reason that begins no known one must not be read past", p)
+	}
+}
+
 // What names the dialog a tool permission is the footer only it paints, not the
 // options alone: the same Yes/No under a select footer is not claimed.
 func TestAYesNoMenuUnderAnotherFooterIsNotAToolPermission(t *testing.T) {
@@ -2233,6 +2242,30 @@ func TestIsDialogOverflowNotice(t *testing.T) {
 		{"↑ 85 more lines · other", false},
 		{"the ↑ 85 more lines row", false},
 		{"", false},
+		// Cut short by a narrow pane (#825). Each form was drawn by the
+		// runtime at some width.
+		{"↑ 48 more lines · flagged by a ho…", true},
+		{"↑ 102 more lines · flagged by a …", true},
+		{"↑ 107 more lines · flagged b…", true},
+		{"↑ 48 more lines · flagged …", true},
+		{"↑ 219 more lines · flagged…", true},
+		{"↑ 232 more lines · fla…", true},
+		{"↑ 233 more lines · f…", true},
+		{"↑ 234 more lines ·…", true},
+		{"↑ 235 more lines …", true},
+		{"↑ 258 more lines…", true},
+		{"↑ 1 more line · Flagged…", true},
+		// What only resembles a cut notice.
+		{"↑ 48 more lines · flagged", false},
+		{"↑ 48 more lines · flagged by a hook…", false},
+		{"↑ 48 more lines · flagged by a pe…", false},
+		{"↑ 48 more lines · other…", false},
+		{"↑ 48 more lines flagged…", false},
+		{"↑ 48 more lines of output…", false},
+		{"↑ 48 more lines · flagged… and then some", false},
+		{"the ↑ 48 more lines · flagged…", false},
+		// A cut into the row's own words is not read.
+		{"↑ 366 more lin…", false},
 	} {
 		if got := isDialogOverflowNotice(tc.line); got != tc.want {
 			t.Errorf("isDialogOverflowNotice(%q) = %v, want %v", tc.line, got, tc.want)
