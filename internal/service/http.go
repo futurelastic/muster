@@ -3230,10 +3230,9 @@ func (svc *Service) serveSend(w http.ResponseWriter, r *http.Request, cfg Config
 	}
 	// #551: §3.3 requires a refusal to answer 200, so the mutation audit's
 	// status-derived outcome would read `performed` for text that never
-	// reached the composer. The receipt is the fact; say so in the audit.
-	if receipt.Outcome == fleet.OutcomeRefused {
-		noteAuditOutcome(w, string(receipt.Outcome))
-	}
+	// reached the composer. The receipt is the fact; say so in the audit,
+	// with its reason (#416).
+	noteAuditReceipt(w, receipt)
 	// api-http.md §3.3: a refusal is 200, not an HTTP error — this is
 	// the same 200 whether Outcome is submitted, queued, refused, or
 	// unknown.
@@ -3446,10 +3445,15 @@ func handleRespond(svc *Service) http.HandlerFunc {
 			return
 		}
 		// #551: a respond that typed nothing is a refusal answered 200 (§3.3);
-		// record the receipt's outcome rather than the status's.
-		if receipt.Outcome == fleet.OutcomeRefused {
-			noteAuditOutcome(w, string(receipt.Outcome))
+		// record the receipt's outcome rather than the status's, and its reason
+		// (#416). Past a refusal the reason can name the option that was pressed
+		// in the prompt's own words, which is the session's text, so only the
+		// outcome goes to the log.
+		logged := receipt
+		if logged.Outcome != fleet.OutcomeRefused {
+			logged.Reason = ""
 		}
+		noteAuditReceipt(w, logged)
 		writeJSON(w, http.StatusOK, receipt)
 	}
 }
@@ -4189,6 +4193,7 @@ func handleSwitch(svc *Service, kind switchKind) http.HandlerFunc {
 			writeDriverError(w, machine, deadline, err)
 			return
 		}
+		noteAuditReceipt(w, receipt)
 		writeJSON(w, http.StatusOK, receipt)
 	}
 }
@@ -4267,6 +4272,7 @@ func handleKeys(svc *Service) http.HandlerFunc {
 			writeDriverError(w, machine, deadline, err)
 			return
 		}
+		noteAuditReceipt(w, receipt)
 		writeJSON(w, http.StatusOK, receipt)
 	}
 }
