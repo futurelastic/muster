@@ -606,11 +606,13 @@ sign-in of §1 starts one), asked for `model/list`, and given back once the serv
 prompt is sent and no turn is spent. Where no seat is signed in, the server of the first sign-in is
 asked before it is stopped. The read **gives way**: a create, a move of a session to another seat and
 a removal of an account end it and wait until its seat is free, and one that was ended is run again
-afterwards. The account list counts the borrowed seat as free. A service killed during the read leaves
-a held seat that names no session, which the next start empties and frees, as it does for a create
-that never finished; the server ends with its pipes and has no thread, so it runs no tool. A read that
+afterwards. The account list counts the borrowed seat as free. The register holds the seat under a
+name of the read's own; after a service killed during the read, the next start empties and frees it
+before it reads, since the server ends with its pipes and had no thread, so it ran no tool. A read that
 fails keeps the stored list, is logged once and is not tried again until a sign-in or a start of the
-service. Where every seat is held, the read waits for one to be given back. Rejected: **a copy of the
+service. Where every seat is held at a start, nothing is read and the stored list stays until a create
+reads it. Rejected: **a read whenever a seat is given back**, which would take a home at moments
+nobody asked for, and **a copy of the
 sign-in file in a folder of the read's own**, because the service never reads that file and Codex
 renews it in place; **the create waiting for the read**, which would spend the create's time on a list
 it reads itself. Both

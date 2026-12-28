@@ -114,27 +114,20 @@ func TestModels_AFailedReadKeepsTheStoredListAndIsSaidOnce(t *testing.T) {
 	noServersLeft(t, r)
 }
 
-func TestModels_WithEveryHomeTakenTheReadWaitsForOne(t *testing.T) {
+func TestModels_WithEveryHomeTakenNothingIsReadOrSaid(t *testing.T) {
 	r := newRig(t)
-	signedInWithNoList(t, r)
 	d := r.driver(quick())
-	eventually(t, "the start's read ended", func() bool { return readByThisRun(d) && idle(d) })
-	seat, err := d.seats.take("a-holder", "") // not a name of this driver's: the next start leaves it
+	addAccount(t, r, d, "one@example.test")
+	_, err := d.seats.take("a-holder", "") // not a name of this driver's: the next start leaves it
 	must(t, err)
 	must(t, d.Shutdown())
 	must(t, os.Remove(filepath.Join(r.state, folderName, modelsName+".json")))
 
-	before := len(r.starts())
+	before, logged := len(r.starts()), r.logged()
 	d = r.driver(quick())
-	if got := d.Models(); got.Source != fleet.ModelsNone || len(r.starts()) != before {
-		t.Fatalf("with the one home taken the models are %+v, %d servers more", got, len(r.starts())-before)
+	if got := d.Models(); got.Source != fleet.ModelsNone || len(r.starts()) != before || r.logged() != logged {
+		t.Errorf("with the one home taken: %+v, %d servers more, the log:\n%s", got, len(r.starts())-before, r.logged())
 	}
-	if strings.Contains(r.logged(), "could not be read: codex: no signed-in home") {
-		t.Errorf("no free home was said as a failed read:\n%s", r.logged())
-	}
-	must(t, d.seats.giveBack(seat.ID, "a-holder"))
-	eventually(t, "the list was read", func() bool { return readByThisRun(d) && idle(d) })
-	seatIsFree(t, d)
 }
 
 // readingNow starts a driver whose read of the models hangs, holding the one home. What is

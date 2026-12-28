@@ -64,12 +64,15 @@ func (c *conn) readModels(ctx context.Context) ([]model, error) {
 	}
 }
 
+// reader holds the seat such a read borrows. It has the shape of a session's key, which is
+// random, so that an older build takes a seat it finds held by it for a create that never
+// finished, and frees it.
+const reader = "00000000000000000000000000000998"
+
 // borrowed is a read of the list that is under way on a seat.
 type borrowed struct {
 	stop context.CancelFunc
 	back chan struct{} // closed once the seat is the register's again
-	// again says that another read was asked for while this one ran. Under Driver.mu.
-	again bool
 }
 
 var errNoModels = errors.New("the server listed no model")
@@ -84,11 +87,7 @@ func (d *Driver) readListSoon() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	// `muster compat` counts the servers its own checks start.
-	if d.closed || d.candidate != nil || d.keeping > 0 || d.listFailed || d.fromThisRun() {
-		return
-	}
-	if d.reading != nil {
-		d.reading.again = true // it may have looked for a seat before what asks now
+	if d.closed || d.candidate != nil || d.keeping > 0 || d.reading != nil || d.listFailed || d.fromThisRun() {
 		return
 	}
 	ctx, stop := context.WithCancel(d.ctx)
@@ -105,12 +104,8 @@ func (d *Driver) readListSoon() {
 		}
 		d.mu.Lock()
 		d.reading = nil
-		again := r.again
 		d.mu.Unlock()
 		close(r.back)
-		if again {
-			d.readListSoon()
-		}
 	}()
 }
 
@@ -120,6 +115,7 @@ func (d *Driver) keepSeats() (done func()) {
 	d.mu.Lock()
 	d.keeping++
 	r := d.reading
+	d.readEnded = d.readEnded || r != nil
 	d.mu.Unlock()
 	if r != nil {
 		r.stop()
@@ -128,8 +124,14 @@ func (d *Driver) keepSeats() (done func()) {
 	return func() {
 		d.mu.Lock()
 		d.keeping--
+		again := d.keeping == 0 && d.readEnded
+		if again {
+			d.readEnded = false
+		}
 		d.mu.Unlock()
-		d.readListSoon() // one that was ended is still owed
+		if again {
+			d.readListSoon() // the one that was ended is still owed
+		}
 	}
 }
 
@@ -145,14 +147,14 @@ func (d *Driver) readOnSeat(ctx context.Context) (err error) {
 	if i < 0 {
 		return errNoSpareSeat
 	}
-	seat, err := d.seats.take(d.reader, accounts[i])
+	seat, err := d.seats.take(reader, accounts[i])
 	if err != nil {
 		return err
 	}
 	// The seat stays marked as one nothing was started on: the server has no thread, so
 	// it runs no tool, and it ends with its pipes.
 	defer func() {
-		if back := d.seats.giveBack(seat.ID, d.reader); err == nil {
+		if back := d.seats.giveBack(seat.ID, reader); err == nil {
 			err = back
 		}
 	}()

@@ -185,8 +185,8 @@ type Driver struct {
 	reading    *borrowed
 	keeping    int
 	listFailed bool
-	// reader holds the seat such a read borrows. It never changes.
-	reader string
+	// readEnded says that a read was ended for its seat and is to be run again.
+	readEnded bool
 }
 
 // emptyingGrace is how long the end of the service waits for a seat that is given back to
@@ -255,7 +255,7 @@ func New(cfg Config) (*Driver, error) {
 	d := &Driver{machine: cfg.Machine, pkg: cfg.Package, candidate: cfg.candidate, guard: cfg.Guard, logf: cfg.Logf, now: time.Now, limits: defaultLimits(),
 		sessionEnv: cfg.SessionEnv, service: cfg.ServiceFiles, slice: cfg.Slice, host: cfg.host, sessions: map[string]*session{},
 		credentials: cfg.Credentials, messagingURL: cfg.MessagingURL,
-		removeAll: privfs.RemoveAll, openRollout: openRollout, starting: make(chan struct{}, 2), reader: newSeatID(),
+		removeAll: privfs.RemoveAll, openRollout: openRollout, starting: make(chan struct{}, 2),
 		quotaSaid: map[string]*fleet.QuotaBlock{}, quotaDue: map[string]*time.Timer{}, askings: map[string]*asking{},
 		labels: goos == "darwin", endLabelled: cfg.endLabelled, problem: cfg.problem}
 	if d.host == nil {
@@ -292,8 +292,7 @@ func New(cfg Config) (*Driver, error) {
 		d.seats.remove = cfg.remove
 	}
 	if err == nil {
-		// A freed seat is also one the models can be read on, where that is still owed.
-		d.seats.freed = func() { go func() { d.kickAll(); d.readListSoon() }() }
+		d.seats.freed = func() { go d.kickAll() }
 		d.records, err = openRecords(d.stateDir)
 	}
 	if err == nil {
