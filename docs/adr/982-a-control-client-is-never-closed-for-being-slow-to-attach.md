@@ -31,7 +31,8 @@ stopped, each with a command queued, then `SIGCONT`.
   server therefore starts none.
 - A client that has not attached is left waiting, with no limit. It keeps its slot, so a slot holds at most
   one client. Five seconds now only counts it (`cmdchannel.attach_late`).
-- Stopping the service ends every client, attached or waiting, and returns once their processes are gone.
+- Stopping the service ends every client of the command channel, attached or waiting, and returns once their
+  processes are gone. The event stream does not end a waiting client (below).
 
 ## Rejected
 
@@ -50,8 +51,31 @@ stopped, each with a command queued, then `SIGCONT`.
 - Stopping a service whose server is stopped takes about two seconds longer: the clients are asked to leave,
   then killed.
 - On a server with no sessions no client is started. Before, one was tried with a backoff and failed.
-- Not covered: the event stream's content clients are started and closed by their own rules, and were not
-  measured against a stopped 3.6a server.
+- The event stream (muster #990) starts its clients only after a listing that answered. Closing a stream
+  closes every client's input, and kills after two seconds only a client that has attached. One still
+  waiting is left, a service stop included, and leaves by itself once the server runs: a stream can hold 17,
+  so killing them would be far over the count that killed the server. A client left this way does not add up:
+  a stream opened on a stopped server starts none.
 - Not covered: a server stopped between an answered read and the attach keeps up to two clients waiting, and a
   service stop then ends them. That is under the count that killed the server, and it does not add up over
   restarts.
+
+## The event stream, measured (muster #990)
+
+3.6a from the release tarball, a private server, the real subscribe and close. Measured before the change:
+
+| order | clients at the close | server and all sessions lost |
+|---|---|---|
+| stopped between the listing and the attach | 7 waiting | 10 of 10 |
+| the same | 4 waiting | 5 of 5 |
+| the same | 3 waiting | 4 of 10 |
+| the same, stream left open until after the resume | 7 waiting | 0 of 10 |
+| stopped while the stream is open | 7 and 17 attached | 0 of 10 at each |
+
+So an attached client may be killed and a waiting one may not. Three waiting clients were enough here in some
+runs, though three killed lost nothing in the first table: fewer than four is not a safe count. The command
+channel can still hold two waiting clients at a service stop (see above), and two alone were not measured.
+
+`TestStoppedServerSurvivesAStreamClose` runs both orders ten times each, with six clients, on 3.6a and 3.7c in
+CI. Without the change it lost the server in 10 of 10 runs of the first order on 3.6a, in none of the second,
+and in none of either on 3.7c.

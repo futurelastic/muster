@@ -1206,3 +1206,193 @@ func TestFullQueueChangeIsNotNoSuchSession(t *testing.T) {
 		t.Errorf("a full queue reads as no server: %v", err)
 	}
 }
+
+// muster #990: an event stream closed while its server is stopped ends no control
+// client that has not attached, so the server keeps its sessions once it runs
+// again. Two orders reach the close with the server stopped, and each is run ten
+// times, on a server of its own.
+func TestStoppedServerSurvivesAStreamClose(t *testing.T) {
+	const runs, sessions = 10, 5 // one content client each, and the lifecycle client
+	for _, order := range []struct {
+		name    string
+		waiting bool // stop between the listing and the attach, not after it
+	}{
+		{"stopped between the listing and the attach", true},
+		{"stopped while the stream is open", false},
+	} {
+		for i := range runs {
+			// Every rig is made before any run starts: each writes a script that
+			// it later executes, and the runs are side by side.
+			r := newServerRig(t)
+			t.Run(fmt.Sprintf("%s/%d", order.name, i), func(t *testing.T) {
+				t.Parallel()
+				closeStreamBesideAStoppedServer(t, r, sessions, order.waiting)
+			})
+		}
+	}
+}
+
+func closeStreamBesideAStoppedServer(t *testing.T, r *serverRig, sessions int, waiting bool) {
+	t.Helper()
+	var want string
+	for i := range sessions {
+		name := fmt.Sprintf("own%d", i+1)
+		if o, err := r.mux("-L", r.name, "new-session", "-d", "-s", name, "exec cat"); err != nil {
+			t.Fatalf("server: %v %s", err, o)
+		}
+		want += name + "\n"
+	}
+	pid, _ := ownServerPidAndSocket(t, r)
+	resume := func() { _ = syscall.Kill(pid, syscall.SIGCONT) }
+	// Registered after the rig's cleanup, so it runs before it: ending a stopped
+	// server would hang.
+	t.Cleanup(resume)
+	watchdog := time.AfterFunc(90*time.Second, resume) // so this test always ends
+	defer watchdog.Stop()
+	var stopped sync.Once
+	stop := func() {
+		stopped.Do(func() {
+			if err := syscall.Kill(pid, syscall.SIGSTOP); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+
+	// The real transport, noting each client's process, and in the first order
+	// stopping the server as the first client is about to be started.
+	var mu sync.Mutex
+	var clients []int
+	dial := func(ctx context.Context, bin, session string) (ctlConn, error) {
+		if waiting {
+			stop()
+		}
+		conn, err := dialReal(ctx, bin, session)
+		if err == nil {
+			mu.Lock()
+			clients = append(clients, conn.(*realCtlConn).cmd.Process.Pid)
+			mu.Unlock()
+		}
+		return conn, err
+	}
+	d := New("testbox", WithBinary(r.wrapper), WithServer(r.name), WithDeadline(2*time.Second), withCtlDialer(dial))
+	t.Cleanup(d.StopDefaultReads)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	stream, err := d.Subscribe(ctx, testCaller, driver.SubscribeFilter{})
+	if err != nil {
+		t.Fatalf("subscribe: %v", err)
+	}
+	t.Cleanup(func() { _ = stream.Close() })
+
+	mu.Lock()
+	started := slices.Clone(clients)
+	mu.Unlock()
+	if len(started) != sessions+1 {
+		t.Fatalf("%d control clients started, want %d", len(started), sessions+1)
+	}
+	alive := func() (n int) {
+		for _, p := range started {
+			if syscall.Kill(p, 0) == nil {
+				n++
+			}
+		}
+		return n
+	}
+	if !waiting {
+		attached := func() bool {
+			o, err := r.mux("-L", r.name, "list-clients", "-F", "#{client_pid}")
+			if err != nil {
+				return false
+			}
+			got := strings.Fields(o)
+			return !slices.ContainsFunc(started, func(p int) bool { return !slices.Contains(got, strconv.Itoa(p)) })
+		}
+		if !cmdWaitFor(10*time.Second, attached) {
+			t.Fatal("the control clients did not attach")
+		}
+		stop()
+	}
+	atStop := alive()
+	if atStop != sessions+1 {
+		t.Fatalf("%d control clients at the stop, want %d", atStop, sessions+1)
+	}
+
+	if err := stream.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	time.Sleep(500 * time.Millisecond) // a killed client is reaped at once
+	ended := atStop - alive()
+	state, wantEnded := "attached", atStop
+	if waiting {
+		state, wantEnded = "waiting", 0
+	}
+	t.Logf("%d control clients %s at the stop, %d ended before the resume", atStop, state, ended)
+	if ended != wantEnded {
+		t.Errorf("%d of %d %s clients were ended before the resume, want %d", ended, atStop, state, wantEnded)
+	}
+
+	if !watchdog.Stop() {
+		t.Fatal("the server was resumed before the stream was closed")
+	}
+	resume()
+	if !cmdWaitFor(10*time.Second, func() bool {
+		o, err := r.mux("-L", r.name, "list-sessions", "-F", "#{session_name}")
+		return err == nil && o == want
+	}) {
+		o, err := r.mux("-L", r.name, "list-sessions", "-F", "#{session_name}")
+		t.Fatalf("after the resume: server process: %v; its own list-sessions: %q %v", syscall.Kill(pid, 0), o, err)
+	}
+	// A client left waiting leaves by itself once the server answers.
+	if !cmdWaitFor(10*time.Second, func() bool { return alive() == 0 }) {
+		t.Errorf("%d control clients left behind after the resume", alive())
+	}
+}
+
+// muster #990: Close kills a client that does not leave only if the server has
+// answered it. The client programs are stand-ins that never leave; one of them
+// prints the line an attach is answered with.
+func TestCloseKillsOnlyAnAttachedControlClient(t *testing.T) {
+	for _, tc := range []struct {
+		name, script string
+		killed       bool
+	}{
+		{"waiting to attach", "exec sleep 60", false},
+		{"attached", "echo '%begin 1 1 0'; exec sleep 60", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bin := filepath.Join(t.TempDir(), "mux")
+			if err := os.WriteFile(bin, []byte("#!/bin/sh\n"+tc.script+"\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			conn, err := dialReal(context.Background(), bin, "any")
+			if err != nil {
+				t.Fatal(err)
+			}
+			pid := conn.(*realCtlConn).cmd.Process.Pid
+			alive := func() bool { return syscall.Kill(pid, 0) == nil }
+			t.Cleanup(func() {
+				if alive() {
+					_ = syscall.Kill(pid, syscall.SIGKILL)
+				}
+			})
+			if tc.killed {
+				select {
+				case <-conn.Notes():
+				case <-time.After(10 * time.Second):
+					t.Fatal("the attach line was not read")
+				}
+			}
+			_ = conn.Close()
+			if tc.killed {
+				if !cmdWaitFor(5*time.Second, func() bool { return !alive() }) {
+					t.Error("an attached client that did not leave was not killed")
+				}
+				return
+			}
+			time.Sleep(500 * time.Millisecond)
+			if !alive() {
+				t.Error("a client that had not attached was ended")
+			}
+		})
+	}
+}
