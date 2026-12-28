@@ -430,6 +430,109 @@ func TestSpool_AKnownMessageThatCannotBeFoundIsNotAbsent(t *testing.T) {
 	}
 }
 
+// A service that stops at any step of a withdrawal stages the message again when
+// it is back, if the withdrawal was not reported: the message is then waiting,
+// once (muster #864).
+func TestSpool_AStoppedWithdrawalLeavesAMessageThatIsQueuedAgain(t *testing.T) {
+	msg := Message{ID: "m", Seq: 1, Text: "x"}
+	stopped := 0
+	for stopAt := 1; ; stopAt++ {
+		s := Spool{Dir: t.TempDir()}
+		if err := s.Stage(msg); err != nil {
+			t.Fatal(err)
+		}
+		steps := 0
+		withdrawing = func() {
+			if steps++; steps == stopAt {
+				runtime.Goexit()
+			}
+		}
+		returned := false
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			s.Withdraw("m")
+			returned = true
+		}()
+		<-done
+		withdrawing = func() {}
+		if returned {
+			break
+		}
+		stopped++
+		if err := s.Stage(msg); err != nil {
+			t.Fatal(err)
+		}
+		if got := s.Take(now, Taken{}, nil); len(got) != 1 {
+			t.Errorf("stopped at step %d: %d messages to take after staging again", stopAt, len(got))
+		}
+	}
+	if stopped != 2 {
+		t.Fatalf("stopped at %d steps", stopped)
+	}
+}
+
+// A take that wins against a withdrawal leaves the message marked as queued.
+func TestSpool_AWithdrawalThatLosesKeepsTheMark(t *testing.T) {
+	s := Spool{Dir: t.TempDir()}
+	if err := s.Stage(Message{ID: "m", Seq: 1, Text: "x"}); err != nil {
+		t.Fatal(err)
+	}
+	lookedInWait = func() { s.Take(now, Taken{}, nil) }
+	defer func() { lookedInWait = func() {} }()
+	if s.Withdraw("m") {
+		t.Fatal("a taken message was reported as never written")
+	}
+	if _, err := os.Lstat(filepath.Join(s.Dir, stagedName("m"))); err != nil {
+		t.Fatalf("the mark is gone: %v", err)
+	}
+}
+
+// Stage marks a message it finds queued without one, as when the service stopped
+// between queueing and marking it.
+func TestSpool_StagingMarksAMessageAlreadyQueued(t *testing.T) {
+	s := Spool{Dir: t.TempDir()}
+	msg := Message{ID: "m", Seq: 1, Text: "x"}
+	if err := s.Stage(msg); err != nil {
+		t.Fatal(err)
+	}
+	mark := filepath.Join(s.Dir, stagedName("m"))
+	if err := os.Remove(mark); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Stage(msg); err != nil || s.Waiting() != 1 {
+		t.Fatalf("staged again: %v, waiting %d", err, s.Waiting())
+	}
+	if _, err := os.Lstat(mark); err != nil {
+		t.Fatalf("not marked: %v", err)
+	}
+}
+
+// Nothing is kept of a forgotten message, its mark included: marks would
+// otherwise pile up for as long as a session runs.
+func TestSpool_ForgetRemovesTheMark(t *testing.T) {
+	s := Spool{Dir: t.TempDir()}
+	if err := s.Stage(Message{ID: "m", Seq: 1, Text: "x"}); err != nil {
+		t.Fatal(err)
+	}
+	s.Forget("m")
+	if _, err := os.Lstat(filepath.Join(s.Dir, stagedName("m"))); !os.IsNotExist(err) {
+		t.Fatalf("the mark is still there: %v", err)
+	}
+}
+
+// A spool whose own directory cannot be opened may hold something: only one that
+// is not there holds nothing.
+func TestSpool_ASpoolThatCannotBeOpenedMayHold(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "spool")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !(Spool{Dir: file}).Holds() {
+		t.Fatal("a spool that cannot be opened reads as empty")
+	}
+}
+
 // A folder of a spool that cannot be searched may hold something: a spool is
 // removed only when it does not.
 func TestSpool_AFolderThatCannotBeSearchedMayHold(t *testing.T) {
