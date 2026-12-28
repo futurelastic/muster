@@ -991,6 +991,14 @@ Three places say what is actually in force:
   changed. A folder the service declined to seed (outside every root, or one that
   resolves to home) is logged as a `trust-seed` refusal, as before.
 
+The service writes the state file under the runtime's own lock of it (the directory
+`<state file>.lock`, muster #981). A create whose write is abandoned, because the
+lock stayed held or the file changed, tries again; when it still cannot keep the
+answer it logs `trustseed: could not keep the seed for <folder> at create` and
+starts the session, which may stop on the folder-trust dialog. For account folders
+the line is `tmux: account answers: <n> state file(s) not written before a session
+starts in <folder>`.
+
 ### Account folders: a second account for the terminal runtime
 
 A session of the terminal runtime runs on one account for as long as it lives. A second account is a

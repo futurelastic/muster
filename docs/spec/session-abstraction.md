@@ -1920,7 +1920,10 @@ should count as trusted because of anything it observed. See prompt.go's
 `PromptFolderTrust` doc comment for where exactly that line is drawn, and
 `internal/trustseed`'s package doc for the add-only, race-tolerant mechanism
 that lets it write into a file the runtime itself rewrites wholesale while
-sessions hold it open.
+sessions hold it open. Each write is made under the runtime's own lock of that
+file, and a create whose write is abandoned tries again before the session
+starts; when it cannot keep the answer it says so in the log and the create goes
+on (muster #981).
 
 ### 2.7a Response
 

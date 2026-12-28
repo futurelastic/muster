@@ -4,6 +4,7 @@ import (
 	"log"
 	"path/filepath"
 	"runtime"
+	"time"
 
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/accountfolder"
@@ -127,4 +128,24 @@ func (d *Driver) prepareAccountFolder(path string) error {
 // no account folder it does nothing.
 func (d *Driver) SyncAccountAnswers() (accountfolder.SyncResult, error) {
 	return d.accounts.Sync()
+}
+
+// startSyncAttempts is how many passes a start makes before it gives up on a
+// write, and startSyncPause how long it waits before the second.
+const (
+	startSyncAttempts = 3
+	startSyncPause    = 50 * time.Millisecond
+)
+
+// carryAnswersForStart is sync for a session about to start. The interval pass
+// makes good a write that was abandoned; a start cannot wait for it, so the pass
+// is run again (muster #981). The result is the last pass's.
+func carryAnswersForStart(sync func() (accountfolder.SyncResult, error), pause time.Duration) (res accountfolder.SyncResult, err error) {
+	for attempt := 1; ; attempt++ {
+		res, err = sync()
+		if res.LostRace == 0 || attempt == startSyncAttempts {
+			return res, err
+		}
+		time.Sleep(time.Duration(attempt) * pause)
+	}
 }
