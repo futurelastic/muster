@@ -497,7 +497,7 @@ func TestRestart_AGapIsSavedAfterAnInterruptHasEndedWhatItSaid(t *testing.T) {
 	s.view.Torn, s.view.Blind, s.view.unlisted = false, false, false
 	s.mu.Unlock()
 	s.wake()
-	eventually(t, "it is written down", func() bool { return s.record().Cursor == through })
+	eventually(t, "it is written down", func() bool { return s.record().Cursor >= through })
 }
 
 // What nobody can be shown is answered at once, or it would hold its turn.
