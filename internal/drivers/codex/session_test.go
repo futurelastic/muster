@@ -448,7 +448,8 @@ func TestCreate_RefusedAndNothingIsLeft(t *testing.T) {
 		"a sandbox this host cannot enforce": {set: func(_ *rig, c *Config) {
 			c.host = func() (*fleet.SandboxSupport, string) { return nil, "the kernel has no Landlock" }
 		}, kind: unsupported, say: "the kernel has no Landlock"},
-		"an account":       {spec: func(_ *rig, s *fleet.SessionSpec) { s.Account = "work" }, kind: unsupported, say: `"account"`},
+		"an account this machine does not hold": {spec: func(_ *rig, s *fleet.SessionSpec) { s.Account = "work" }, kind: fleet.ErrorInvalid,
+			reason: fleet.ReasonAccountUnknown, say: "no account with that id"},
 		"a closed network": {spec: func(_ *rig, s *fleet.SessionSpec) { s.Sandbox.Network = fleet.SandboxNetworkClosed }, kind: unsupported, say: "open"},
 		"no guard configured": {set: func(_ *rig, c *Config) { c.Guard = Guard{} }, kind: unsupported,
 			reason: fleet.ReasonRuntimeUnavailable, say: "no guard is configured"},
@@ -1205,6 +1206,53 @@ func TestRestart_AfterTheServiceWasKilledInACreate(t *testing.T) {
 	}
 }
 
+// muster #921: a create takes a home of the account it names, and no other one
+// stands in. The session says which account it runs on, named or not.
+func TestCreate_OnTheAccountItNames(t *testing.T) {
+	r, cfg := sessionRig(t)
+	d := open(t, cfg)
+	one := addAccount(t, r, d, "one@example.test")
+	addAccount(t, r, d, "one@example.test") // the default has a home to spare
+	two := addAccount(t, r, d, "two@example.test")
+	named := in(t.TempDir())
+	named.Account = two
+	s := mustCreate(t, d, named)
+	if s.Account != two || s.AccountDigest != two {
+		t.Errorf("the named session says %q, digest %q", s.Account, s.AccountDigest)
+	}
+
+	_, err := create(d, named)
+	if kind, reason, retry := kindOf(err); kind != fleet.ErrorConflict || reason != fleet.ReasonNoFreeSeat || !retry || !strings.Contains(err.Error(), "named account") {
+		t.Errorf("with the account's one home taken: %v", err)
+	}
+	for _, seat := range d.seats.view().Seats {
+		if seat.Account == one && seat.State != seatFree {
+			t.Errorf("a home of another account was taken: %+v", seat)
+		}
+	}
+
+	unnamed := mustCreate(t, d, in(t.TempDir()))
+	if unnamed.Account != one || unnamed.AccountDigest != one {
+		t.Errorf("the session on the default says %q, digest %q", unnamed.Account, unnamed.AccountDigest)
+	}
+
+	want := map[string]string{s.ID: two, unnamed.ID: one}
+	says := func(when string) {
+		t.Helper()
+		got := map[string]string{}
+		for _, one := range sessions(t, d) {
+			got[one.ID] = one.Account
+		}
+		if !maps.Equal(got, want) {
+			t.Errorf("%s the list says %v, want %v", when, got, want)
+		}
+	}
+	says("after the creates")
+	must(t, d.Shutdown())
+	d = open(t, cfg)
+	says("after a restart")
+}
+
 // The steps of a create before anything runs, each as a crash leaves it.
 func TestRestart_FinishesACreateCutBeforeItsServer(t *testing.T) {
 	for step, name := range []string{"the record", "the seat", "the folder"} {
@@ -1215,7 +1263,7 @@ func TestRestart_FinishesACreateCutBeforeItsServer(t *testing.T) {
 			key := newSeatID()
 			must(t, d.records.Save(key, record{Version: recordVersion, Cwd: "/"}))
 			if step >= 1 {
-				_, err := d.seats.take(key)
+				_, err := d.seats.take(key, "")
 				must(t, err)
 			}
 			if step >= 2 {

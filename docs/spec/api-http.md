@@ -135,7 +135,8 @@ unless a case documents one. Among them:
   The distinction is the point: a bare `unreachable` reads as "the machine did
   not answer", and a viewer then shows the whole host as down when only one
   session's runtime is stuck. `retryable: true`. Absent when the caller itself
-  hung up (that says nothing about the runtime) and on the answers the service
+  hung up (that says nothing about the runtime), on a send a close of the session
+  stopped before anything was written (muster #987), and on the answers the service
   gives because it is stopping. On an answer relayed from a peer the reason is the peer's, passed on unchanged, and speaks
   of the peer's runtime; a peer that does not answer at all has no reason. See
   §3.3.
@@ -159,10 +160,10 @@ unless a case documents one. Among them:
   its own. All `retryable: false`, and nothing is started. See §3.3.
 - `no-free-seat` and `sign-in-required` on a `conflict` (muster #911) — a `create`
   on a runtime where each open session needs a sign-in of its own (a seat): the
-  first (`retryable: true`) when every seat of the default account is in use,
-  with how many there are, the second (`retryable: false`) when no working
-  sign-in is there. No create answers either yet: the one runtime that has seats
-  starts no session in this build.
+  first (`retryable: true`) when every seat of the account is in use, with how
+  many there are, the second (`retryable: false`) when the account has no working
+  sign-in. The account is the one the create names, or the default one; another
+  one is never used instead (muster #921).
 - `not-revivable` on a `conflict` (muster #427) — a `revive` of a session that is
   not one a revive can bring back: it is running, or it is `unknown` for a cause
   the environment has nothing to do with, or the runtime no longer holds it.
@@ -2222,7 +2223,8 @@ one session's **own runtime** — it accepted the connection and never answered
 past the deadline — carries `reason: "runtime-silent"`: same `kind`, same 504,
 same `retryable: true`, but a caller can show "this session's runtime is not
 answering" rather than "the machine is unreachable". It is absent when the caller
-hung up (that says nothing about the runtime). A relaying service passes a peer's
+hung up (that says nothing about the runtime), and on a send that a close of the
+session stopped before anything was written (muster #987). A relaying service passes a peer's
 reason on unchanged, and it speaks of the peer's runtime; a peer that does not
 answer at all has no reason. A runtime the service could not reach at
 all — nothing was listening — is the same `runtime-silent`: the machine is up,
@@ -2245,7 +2247,8 @@ connected to at all** — nothing was written — is still `unreachable` (504,
 `retryable: true`) here: nothing reached the runtime, so the caller's remedy
 really is to try again, and it carries the same `reason: "runtime-silent"` as
 above (the machine is up; that session's runtime is not taking the request),
-absent when the caller hung up. That includes a caller whose **deadline** ran out
+absent when the caller hung up or a close of the session stopped the send
+(muster #987). That includes a caller whose **deadline** ran out
 before the message was written — a request the runtime needs first was never
 answered, or there was no free place among its requests: the deadline is not a
 hang-up.
@@ -2352,8 +2355,14 @@ changes it.
 - **An account at its usage limit is not skipped.** The create starts the session on it and the
   `201` carries `state.quota`, with `resetsAt` when the runtime gave one. It is never started on
   another account. An account that needs a new sign-in is not skipped either.
-- **Only the terminal runtime binds a session to a named account.** Every other runtime answers a
-  create that names one `501 unsupported`.
+- **The terminal runtime and `codex` bind a session to a named account** (muster #795, #921).
+  Every other runtime answers a create that names one `501 unsupported`.
+- **On `codex` the account is that of the session's seat** (session-abstraction.md §4.6), and every
+  session has one, so `account` is on every `codex` session, one that named none included. Such a
+  session is handed no sign-in of the caller's, so the two rows above about a token or a
+  configuration folder do not arise. A named account with no free seat is `409 no-free-seat`, one
+  with no working sign-in `409 sign-in-required`. A create that names none, on a machine with no
+  default, is `409 sign-in-required`, not `default-account-gone`.
 - **One audit line per bind**, with who asked, the session and the account's digest.
 - **Across a relay**, a create that names an account is sent only to a peer whose health says
   `supportsAccount`; otherwise it is refused `501 unsupported` before the peer sees it. A create

@@ -284,13 +284,15 @@ const ReasonSessionNotReady = "session-not-ready"
 
 // ReasonNoFreeSeat marks the conflict (409, retryable) a create gets on a runtime
 // where each open session needs a signed-in home of its own, and every one of the
-// default account's is taken (session-abstraction.md §4.6, muster #911). Closing a
-// session on it frees one. Another account's is never used instead.
+// account's is taken: the account the create names, or the default one
+// (session-abstraction.md §4.6, muster #911, #921). Closing a session on it frees
+// one. Another account's is never used instead.
 const ReasonNoFreeSeat = "no-free-seat"
 
 // ReasonSignInRequired marks the conflict (409, not retryable) a create gets on such
-// a runtime when no working sign-in of its default account is there: a person has
-// to sign one in first (muster #911). A send gets it too when the session's own
+// a runtime when no working sign-in of the account it takes is there, the one it
+// names or the default one: a person has to sign one in first (muster #911, #921).
+// A send gets it too when the session's own
 // sign-in is lost, and nothing was written (muster #903).
 const ReasonSignInRequired = "sign-in-required"
 

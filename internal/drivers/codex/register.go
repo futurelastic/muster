@@ -417,9 +417,10 @@ func (r *register) knowProvider(id, provider string) error {
 	})
 }
 
-// take hands a free seat of the default account to holder, until giveBack. It never
-// takes one of another account. A seat whose sign-in has gone is marked on the way.
-func (r *register) take(holder string) (seatRecord, error) {
+// take hands holder a free seat of the account named, "" for the default one, until
+// giveBack. It never takes one of another account. A seat whose sign-in has gone is
+// marked on the way. An account that is not listed is refused, and nothing changes.
+func (r *register) take(holder, named string) (seatRecord, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	var got *seatRecord
@@ -431,7 +432,13 @@ func (r *register) take(holder string) (seatRecord, error) {
 		if slices.ContainsFunc(doc.Seats, func(s seatRecord) bool { return s.Holder == holder }) {
 			return &fleet.Error{Kind: fleet.ErrorConflict, Message: "this session already holds a signed-in home of the codex runtime"}
 		}
-		account := doc.defaultAccount()
+		account := named
+		if account == "" {
+			account = doc.defaultAccount()
+		} else if doc.account(account) == nil {
+			return &fleet.Error{Kind: fleet.ErrorInvalid, Reason: fleet.ReasonAccountUnknown,
+				Message: "create: this machine holds no account with that id; see the account list"}
+		}
 		total, working, unread := 0, 0, 0
 		for i := range doc.Seats {
 			s := &doc.Seats[i]
@@ -458,15 +465,23 @@ func (r *register) take(holder string) (seatRecord, error) {
 		}
 		switch {
 		case got != nil:
+		case working == 0 && named != "":
+			refusal = &fleet.Error{Kind: fleet.ErrorConflict, Reason: fleet.ReasonSignInRequired,
+				Message: "the named account of the codex runtime has to be signed in again; add it once more " +
+					"through the accounts routes, or name another account"}
 		case working == 0:
 			refusal = signInRequired(len(doc.Accounts), account)
 		case unread > 0:
 			refusal = &fleet.Error{Kind: fleet.ErrorUnreachable, Retryable: true,
 				Message: "a signed-in home of the codex runtime could not be read, so none was taken"}
 		default:
+			whose := "default"
+			if named != "" {
+				whose = "named"
+			}
 			refusal = &fleet.Error{Kind: fleet.ErrorConflict, Retryable: true, Reason: fleet.ReasonNoFreeSeat,
-				Message: fmt.Sprintf("no signed-in home of the codex runtime's default account is free (it has %d); "+
-					"close a session on it, or sign the account in once more", total)}
+				Message: fmt.Sprintf("no signed-in home of the codex runtime's %s account is free (it has %d); "+
+					"close a session on it, or sign the account in once more", whose, total)}
 		}
 		return nil
 	})

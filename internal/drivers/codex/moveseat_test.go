@@ -479,7 +479,7 @@ func TestRestart_ASeatThatIsLeftAgainIsNotFreed(t *testing.T) {
 			var left seatRecord
 			during(first, func() {
 				d.seats.settleLeft(t.Context(), "s")
-				got, err := d.seats.take(tc.holder)
+				got, err := d.seats.take(tc.holder, "")
 				if err != nil || got.ID != second {
 					t.Errorf("it took %+v, %v; the case needs seat %s", got, err, second)
 					return

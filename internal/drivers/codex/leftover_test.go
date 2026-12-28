@@ -107,7 +107,7 @@ func TestRestart_AKeeperThatStartsLate(t *testing.T) {
 	key := newSeatID()
 	dir, ran := filepath.Join(d.sessionDir(key), keeperName), filepath.Join(t.TempDir(), "ran")
 	must(t, d.records.Save(key, record{Version: recordVersion, Cwd: "/"}))
-	seat, err := d.seats.take(key)
+	seat, err := d.seats.take(key, "")
 	must(t, err)
 	must(t, os.MkdirAll(dir, 0o700))
 	label := ""
@@ -257,7 +257,7 @@ func TestRestart_ASeatNotShownClearStaysKept(t *testing.T) {
 			d := open(t, cfg)
 			addAccount(t, r, d, "one@example.test")
 			key := newSeatID()
-			seat, err := d.seats.take(key)
+			seat, err := d.seats.take(key, "")
 			must(t, err)
 			if tc.tree != "" {
 				must(t, d.seats.mark(seat.ID, key, tc.tree))
@@ -319,7 +319,7 @@ func TestSession_ASeatNotShownClearCannotBeGivenBack(t *testing.T) {
 	r, cfg := sessionRig(t)
 	d := open(t, cfg)
 	addAccount(t, r, d, "one@example.test")
-	seat, err := d.seats.take("s")
+	seat, err := d.seats.take("s", "")
 	must(t, err)
 	for _, tree := range []seatTree{treeStarted, treeKept, treeStarted} {
 		must(t, d.seats.mark(seat.ID, "s", tree))
