@@ -110,6 +110,9 @@ type sendEntry struct {
 
 	result fleet.DeliveryReceipt
 	err    error
+	// unsent is the failure of a post that reached none of the wire. err is then
+	// only the post's own view of it; answer says it again for each waiter.
+	unsent error
 
 	createdAt  time.Time
 	acceptedAt time.Time
@@ -380,13 +383,26 @@ func (l *sendLedger) submit(ctx context.Context, id, text, key string, link post
 func (l *sendLedger) await(ctx context.Context, e *sendEntry) (fleet.DeliveryReceipt, error) {
 	select {
 	case <-e.done:
-		l.mu.Lock()
-		rec, err := e.result, e.err
-		l.mu.Unlock()
-		return rec, err
+		return l.answer(ctx, e)
 	case <-ctx.Done():
 		return l.leave(ctx, e)
 	}
+}
+
+// answer is what one waiter is told once the entry has ended.
+//
+// "Nothing was sent" is said again for THIS waiter (muster #740): whether it
+// carries runtime-silent turns on why this caller left, and the post's own
+// context cannot say that — the last caller to leave cancels it, so a deadline
+// would read as a hang-up. A close of the session or a service stop cancelled the
+// post for a reason of its own, and that answer stands.
+func (l *sendLedger) answer(ctx context.Context, e *sendEntry) (fleet.DeliveryReceipt, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if e.unsent != nil && !e.interrupted && !l.closed {
+		return fleet.DeliveryReceipt{}, l.d.nothingSentError(ctx, e.id, e.unsent)
+	}
+	return e.result, e.err
 }
 
 // leave is a waiter giving up. While others remain the send goes on and this
@@ -428,10 +444,7 @@ func (l *sendLedger) leave(ctx context.Context, e *sendEntry) (fleet.DeliveryRec
 			}
 			l.mu.Unlock()
 			<-e.done
-			l.mu.Lock()
-			rec, err := e.result, e.err
-			l.mu.Unlock()
-			return rec, err
+			return l.answer(ctx, e)
 		}
 		// On the wire: let the post run to its answer or its bound, and leave with
 		// unknown. The entry stays so a repeat joins it.
@@ -574,6 +587,7 @@ func (l *sendLedger) settlePost(e *sendEntry, err error) {
 		// Nothing reached the wire: a refused or dropped connection, a slot wait, a
 		// 2.x pre-request that failed, or a cancel before the write. Retryable, and
 		// nothing was written; the underlying cause is kept in the message.
+		e.unsent = err
 		e.err = l.d.nothingSentError(e.ctx, e.id, err)
 		l.removeLocked(e)
 	default:

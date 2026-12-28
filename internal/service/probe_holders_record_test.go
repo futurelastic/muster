@@ -112,3 +112,47 @@ func TestClose_WithNoRuntimeHintReachesTheDriverThatHoldsABrokenSession(t *testi
 		t.Errorf("a close of an unknown id reached the broken driver: %v", broken.closed)
 	}
 }
+
+// stateCountingDriver counts the State probes it is asked for.
+type stateCountingDriver struct {
+	holdingDriver
+	probes int
+}
+
+func (d *stateCountingDriver) State(ctx context.Context, req fleet.Request, ref fleet.SessionRef) (fleet.SessionState, error) {
+	d.probes++
+	return d.holdingDriver.State(ctx, req, ref)
+}
+
+// muster #673, plan P0: a driver whose own record holds the id is the holder
+// without being asked for its state — its runtime may be the silent part, and
+// asking would spend the caller's deadline before the read began. The other
+// drivers are still asked, and two holders are still two.
+func TestProbeHolders_ARecordHolderIsNotAskedForItsState(t *testing.T) {
+	counting := func(held ...string) *stateCountingDriver {
+		d := &stateCountingDriver{holdingDriver: holdingDriver{
+			idDriver: idDriver{Driver: stub.Driver{DeadlineMs: 200}}, record: map[string]bool{}}}
+		for _, id := range held {
+			d.record[id] = true
+		}
+		return d
+	}
+	svc := New("test-machine")
+	holder, other := counting("ses_a"), counting()
+	local := map[fleet.RuntimeId]driver.Driver{"holder": holder, "other": other}
+
+	holders, inconclusive, _ := svc.probeHolders(context.Background(), fleet.Request{}, local, "ses_a", nil, 0)
+	if len(holders) != 1 || holders["holder"] == nil || len(inconclusive) != 0 {
+		t.Errorf("holders = %v, inconclusive = %v, want the record holder alone", holders, inconclusive)
+	}
+	if holder.probes != 0 || other.probes != 1 {
+		t.Errorf("state probes: holder %d, other %d; want 0 and 1", holder.probes, other.probes)
+	}
+
+	second := counting("ses_a")
+	local["second"] = second
+	holders, _, _ = svc.probeHolders(context.Background(), fleet.Request{}, local, "ses_a", nil, 0)
+	if len(holders) != 2 || second.probes != 0 {
+		t.Errorf("holders = %v, second probed %d times; want both holders, unasked", holders, second.probes)
+	}
+}

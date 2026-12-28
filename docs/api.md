@@ -3922,7 +3922,9 @@ silent past the deadline, or it is not reachable at all. Without the reason a
 caller can only show "the machine is unreachable", which reads as the whole host
 being down while only one session's runtime is stuck. Show the session's runtime
 as silent, not the machine. The reason is absent when you hung up (that says
-nothing about the runtime) and on an answer relayed from a peer.
+nothing about the runtime). An answer relayed from a peer carries the peer's
+reason, and it speaks of the peer's runtime; a peer that does not answer at all
+has no reason.
 
 `"outcome-unknown"` (#828, terminal runtime) means a change was asked of the
 session server and got no answer by the deadline. It may have happened, and may
