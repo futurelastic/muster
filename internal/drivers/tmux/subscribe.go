@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	fleet "github.com/futurelastic/muster"
@@ -282,6 +283,9 @@ type realCtlConn struct {
 	stdin io.WriteCloser
 	notes chan ctlNote
 	once  sync.Once
+	// attached is set when the server answers this client for the first time
+	// (the reply to its own attach). See Close.
+	attached atomic.Bool
 }
 
 // ctlAttachArgs is the argv of a content-mode client attached to session.
@@ -326,6 +330,9 @@ func dialReal(ctx context.Context, bin, session string) (ctlConn, error) {
 			if !ok {
 				continue
 			}
+			if note.Name == "begin" {
+				c.attached.Store(true)
+			}
 			select {
 			case c.notes <- note:
 			default:
@@ -343,6 +350,14 @@ func dialReal(ctx context.Context, bin, session string) (ctlConn, error) {
 
 func (c *realCtlConn) Notes() <-chan ctlNote { return c.notes }
 
+// Close detaches the client, and kills it if it has attached and not left two
+// seconds later.
+//
+// A client that has not attached is never killed (muster #990, ADR 982): its
+// server is not answering, and multiplexer 3.6a dies on resume, with every
+// session, when clients that were waiting to attach were killed while it was
+// stopped. With its input closed it leaves by itself once the server runs, and
+// the wait below reaps it then.
 func (c *realCtlConn) Close() error {
 	c.once.Do(func() {
 		// Closing stdin asks the client to detach cleanly; killing is the
@@ -353,7 +368,9 @@ func (c *realCtlConn) Close() error {
 		select {
 		case <-done:
 		case <-time.After(2 * time.Second):
-			_ = c.cmd.Process.Kill()
+			if c.attached.Load() {
+				_ = c.cmd.Process.Kill()
+			}
 		}
 	})
 	return nil
