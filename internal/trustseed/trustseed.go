@@ -59,8 +59,11 @@
 // add-only (a key is only ever set to true, never removed, never rewritten
 // once already true), and every write is abandoned rather than forced the
 // moment the file is found to have changed since it was read — see
-// ensureKeys. Losing that race costs nothing: the next pass (on start, on an
-// interval, or on the next session create) reads fresh and tries again.
+// ensureKeys. A write is also made under the runtime's own lock of the file
+// (LockRuntimeState), so a save that had read the file earlier cannot put it
+// back without the new key (muster #981). A periodic pass that loses either way
+// is made good by the next one. A create is not: its session starts at once, so
+// SeedPath tries again before it returns and says so when it could not.
 package trustseed
 
 import (
@@ -73,6 +76,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/futurelastic/muster/internal/logtext"
 )
@@ -123,10 +127,11 @@ const (
 	// for the question, and never moves without the approval it accompanies.
 	CounterImportsGranted = "trust_seed.imports_granted"
 	// CounterLostRace counts a write abandoned because the state file
-	// changed between being read and being committed — see the package doc.
-	// Expected to be rare and always eventually followed by a granted count
-	// once a later pass wins the race; a rate that never resolves is the
-	// regression worth a human's attention.
+	// changed between being read and being committed, or because its lock
+	// stayed held — see the package doc. Every abandoned attempt is counted,
+	// those a create then retried included. Expected to be rare and followed by
+	// a granted count; a rate that never resolves is the regression worth a
+	// human's attention.
 	CounterLostRace = "trust_seed.lost_race"
 	// CounterRootMissing counts a configured root not found on disk during a
 	// pass. Not a silent skip (see New's doc comment): every pass a missing
@@ -140,11 +145,18 @@ const (
 	CounterRefused = "trust_seed.refused"
 )
 
-// errLostRace is ensureKeys' internal signal that a write was abandoned
-// because the file changed since it was read. Never returned to a caller of
-// SeedAll/SeedPath as an error — see their doc comments: losing this race is
-// an expected, harmless outcome, not a failure.
-var errLostRace = errors.New("trustseed: state file changed since it was read; abandoning this write")
+// errLostRace is ensureKeys' internal signal that a write was abandoned: the
+// file changed since it was read, or its lock stayed held. Never returned to a
+// caller of SeedAll/SeedPath as an error — see their doc comments.
+var errLostRace = errors.New("trustseed: abandoning this write")
+
+// seedAttempts is how many times a create writes before it gives the seed up,
+// and seedRetryPause how long it waits before the second; the next waits twice
+// that.
+const (
+	seedAttempts   = 3
+	seedRetryPause = 50 * time.Millisecond
+)
 
 // Seeder maintains the trust and external-imports keys in projects[...] of one
 // runtime state file, for every repository or worktree root under a fixed set
@@ -180,10 +192,14 @@ type Seeder struct {
 	// read what was said. Never nil on a Seeder New built.
 	logf func(format string, args ...any)
 
-	// afterRead is a test hook: called once, after the state file has been
-	// read and before ensureKeys decides what to write, so a test can inject
-	// a concurrent external write into the exact window this package exists
-	// to survive. Nil in production.
+	// lockWait is how long one write waits for the runtime's lock:
+	// RuntimeLockWait, shortened by a test that holds the lock.
+	lockWait time.Duration
+
+	// afterRead is a test hook: called once per write, after the state file has
+	// been read for it and before it is committed, so a test can inject a
+	// concurrent external write into the exact window this package exists to
+	// survive. Nil in production.
 	afterRead func()
 
 	// onList and onLstat are test hooks for the periodic walk: onList is called
@@ -223,6 +239,7 @@ func New(statePath, home string, roots []string) *Seeder {
 		counterMap: map[string]int64{},
 		keys:       seededKeys,
 		logf:       log.Printf,
+		lockWait:   RuntimeLockWait,
 	}
 	for _, c := range ActiveRoots(home, roots) {
 		s.roots = append(s.roots, configuredRoot{spelling: c, walk: resolveRootForWalk(c)})
@@ -413,9 +430,9 @@ type Result struct {
 	// CounterRootMissing.
 	RootsMissing []string
 	// LostRace is true when a write this pass was abandoned because the
-	// state file changed underneath it. Not an error — see ensureKeys — but
-	// worth a caller logging it, since a rate that never resolves is the
-	// regression this whole mechanism is countable against.
+	// state file changed underneath it or its lock stayed held. Not an error —
+	// see ensureKeys — but worth a caller logging it, since a rate that never
+	// resolves is the regression this whole mechanism is countable against.
 	LostRace bool
 }
 
@@ -481,11 +498,15 @@ const logPathMax = 1024
 // filesystem root — the scope guards in the issue's "Scope guards" section.
 // A refusal is not escalated to a hard failure a caller must handle
 // specially: it is reported through CounterRefused and a returned error the
-// caller is expected to log and otherwise ignore, exactly like a lost race.
+// caller is expected to log and otherwise ignore.
 // This package seeds a standing policy an operator wrote into configuration;
 // it does not get to decide, session by session, that some other directory
 // should count as trusted too — that would be this layer making the
 // decision prompt.go says belongs to whoever named the directory.
+//
+// An abandoned write is tried again, because the session starts when this
+// returns (muster #981). When every attempt is abandoned one line says so and no
+// error is returned: the create goes on.
 func (s *Seeder) SeedPath(dir string) error {
 	if !s.Enabled() || dir == "" {
 		return nil
@@ -506,10 +527,19 @@ func (s *Seeder) SeedPath(dir string) error {
 		return fmt.Errorf("trustseed: refusing %s: outside every configured root", root)
 	}
 
-	granted, err := s.ensureKeys([]string{root})
-	if errors.Is(err, errLostRace) {
+	var granted grants
+	for attempt := 1; ; attempt++ {
+		granted, err = s.ensureKeys([]string{root})
+		if !errors.Is(err, errLostRace) {
+			break
+		}
 		s.incr(CounterLostRace)
-		return nil
+		if attempt == seedAttempts {
+			s.logf("trustseed: could not keep the seed for %s at create after %d attempts (%v); the session may stop on the folder-trust dialog",
+				logtext.Text(root, logPathMax), attempt, err)
+			return nil
+		}
+		time.Sleep(time.Duration(attempt) * seedRetryPause)
 	}
 	if err != nil {
 		return err
@@ -760,40 +790,90 @@ var seededKeys = []string{trustKey, importsApprovedKey, importsShownKey}
 // ensureKeys is the add-only, race-tolerant writer every exported method
 // funnels through. It sets every key in s.keys true for every path variant
 // of every target that does not already carry it, and commits the whole batch
-// in one write — or abandons the whole batch (errLostRace) the moment the state
-// file is found to have changed since it was read. There is no partial
-// commit: a caller that wants some of a batch seeded even when the rest
-// raced would be reading a promise this function does not make.
+// in one write made under the runtime's lock — or abandons the whole batch
+// (errLostRace) when that lock stays held, or the moment the state file is found
+// to have changed since it was read. There is no partial commit: a caller that
+// wants some of a batch seeded even when the rest raced would be reading a
+// promise this function does not make.
 //
-// Each key is judged on its own, so a project entry the runtime wrote with the
-// imports keys present and false (its default, measured on a real state file)
-// is answered, not skipped because a neighbouring key was already true. A key
-// already true is never rewritten and no key is ever removed.
+// The file is looked at first without the runtime's lock: it is only ever
+// replaced whole, and a pass with nothing to add has no reason to make a save
+// wait.
 func (s *Seeder) ensureKeys(targets []string) (granted grants, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	defer LockStateFile(s.statePath)()
 
-	before, err := os.Stat(s.statePath)
+	_, raw, err := s.readState()
 	if err != nil {
-		return grants{}, fmt.Errorf("trustseed: %s: %w", s.statePath, err)
+		return grants{}, err
 	}
-	raw, err := os.ReadFile(s.statePath)
+	if out, _, err := s.withKeys(raw, targets); err != nil || out == nil {
+		return grants{}, err
+	}
+
+	release, err := LockRuntimeState(s.statePath, s.lockWait)
+	if errors.Is(err, ErrLockHeld) {
+		return grants{}, fmt.Errorf("%w: %w", errLostRace, err)
+	}
 	if err != nil {
-		return grants{}, fmt.Errorf("trustseed: reading %s: %w", s.statePath, err)
+		return grants{}, fmt.Errorf("trustseed: locking %s: %w", s.statePath, err)
+	}
+	defer release()
+
+	before, raw, err := s.readState()
+	if err != nil {
+		return grants{}, err
 	}
 	if s.afterRead != nil {
 		s.afterRead()
 	}
+	out, granted, err := s.withKeys(raw, targets)
+	if err != nil || out == nil {
+		return grants{}, err
+	}
 
+	// The second guard: something that does not take the lock can still have
+	// rewritten the file since it was read, and committing anyway would discard
+	// what it just wrote.
+	if err := WriteFileIfUnchanged(s.statePath, out, before); err != nil {
+		if errors.Is(err, ErrChanged) {
+			return grants{}, fmt.Errorf("%w: %w", errLostRace, err)
+		}
+		return grants{}, fmt.Errorf("trustseed: writing %s: %w", s.statePath, err)
+	}
+	return granted, nil
+}
+
+// readState reads the state file and what it was when read.
+func (s *Seeder) readState() (fs.FileInfo, []byte, error) {
+	before, err := os.Stat(s.statePath)
+	if err != nil {
+		return nil, nil, fmt.Errorf("trustseed: %s: %w", s.statePath, err)
+	}
+	raw, err := os.ReadFile(s.statePath)
+	if err != nil {
+		return nil, nil, fmt.Errorf("trustseed: reading %s: %w", s.statePath, err)
+	}
+	return before, raw, nil
+}
+
+// withKeys is raw with every key of s.keys that targets lack set to true, and
+// what that sets; out is nil when they lack none.
+//
+// Each key is judged on its own, so a project entry the runtime wrote with the
+// imports keys present and false (its default, measured on a real state file)
+// is answered, not skipped because a neighbouring key was already true. A key
+// already true is never rewritten and no key is ever removed.
+func (s *Seeder) withKeys(raw []byte, targets []string) (out []byte, granted grants, err error) {
 	var top map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &top); err != nil {
-		return grants{}, fmt.Errorf("trustseed: %s is not the expected object shape: %w", s.statePath, err)
+		return nil, grants{}, fmt.Errorf("trustseed: %s is not the expected object shape: %w", s.statePath, err)
 	}
 	projects := map[string]json.RawMessage{}
 	if pr, ok := top["projects"]; ok {
 		if err := json.Unmarshal(pr, &projects); err != nil {
-			return grants{}, fmt.Errorf("trustseed: %s#projects is not the expected object shape: %w", s.statePath, err)
+			return nil, grants{}, fmt.Errorf("trustseed: %s#projects is not the expected object shape: %w", s.statePath, err)
 		}
 	}
 
@@ -849,32 +929,19 @@ func (s *Seeder) ensureKeys(targets []string) (granted grants, err error) {
 	}
 
 	if !dirty {
-		return grants{}, nil
+		return nil, grants{}, nil
 	}
 
 	encodedProjects, err := json.Marshal(projects)
 	if err != nil {
-		return grants{}, fmt.Errorf("trustseed: encoding projects: %w", err)
+		return nil, grants{}, fmt.Errorf("trustseed: encoding projects: %w", err)
 	}
 	top["projects"] = encodedProjects
-	out, err := json.Marshal(top)
+	out, err = json.Marshal(top)
 	if err != nil {
-		return grants{}, fmt.Errorf("trustseed: encoding %s: %w", s.statePath, err)
+		return nil, grants{}, fmt.Errorf("trustseed: encoding %s: %w", s.statePath, err)
 	}
-
-	// The check this whole package exists for: the state file is rewritten
-	// wholesale by something else entirely while this was being computed.
-	// Committing anyway would silently discard whatever that something else
-	// just wrote. Abandoning costs nothing — the merge above is add-only, so
-	// nothing this pass would have contributed is lost, only delayed to the
-	// next one.
-	if err := WriteFileIfUnchanged(s.statePath, out, before); err != nil {
-		if errors.Is(err, ErrChanged) {
-			return grants{}, errLostRace
-		}
-		return grants{}, fmt.Errorf("trustseed: writing %s: %w", s.statePath, err)
-	}
-	return granted, nil
+	return out, granted, nil
 }
 
 // isTrue reports whether one project-entry field is the JSON literal true.
@@ -938,7 +1005,8 @@ var ErrChanged = errors.New("trustseed: state file changed since it was read")
 // unless it is no longer the file that was read: another file, size or
 // modification time. The comparison is made after the new content is on disk,
 // just ahead of the rename, so the window left for another process's write is as
-// small as this can make it. It is not zero: the runtime takes no lock of ours.
+// small as this can make it. It is not zero; what closes it against the
+// runtime's own saves is the caller holding LockRuntimeState.
 //
 // A path that is a link stays a link: what it leads to is replaced. Renaming
 // over the link would leave a person who keeps the file elsewhere with two files

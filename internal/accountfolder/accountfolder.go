@@ -27,10 +27,10 @@
 // folder. Sync copies the answers between the default state file and every
 // account's. It only ever adds: an answer is never removed, a "no" the person
 // gave is never turned into "yes", and where two folders answered the same
-// question differently neither answer is carried. A write is abandoned when the
-// file has changed since it was read, because running sessions rewrite it whole.
-// The runtime takes no lock of ours, so a small gap remains between that last
-// check and the rename in which its write can still be lost.
+// question differently neither answer is carried. Running sessions rewrite these
+// files whole, so Sync reads and writes them under the runtime's own lock of
+// each (muster #981), and still abandons a write when the file has changed since
+// it was read.
 //
 // # Who may write a folder
 //
@@ -53,6 +53,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -831,7 +832,8 @@ func SignInFileIn(dir string) string { return filepath.Join(dir, credentialsName
 type SyncResult struct {
 	// Files is how many state files were written.
 	Files int
-	// LostRace is how many writes were abandoned because the file changed.
+	// LostRace is how many writes were abandoned because the file changed or
+	// its lock stayed held.
 	LostRace int
 	// Unreadable is how many state files could not be read as one.
 	Unreadable int
@@ -870,6 +872,23 @@ func (f *Folders) Sync() (SyncResult, error) {
 		return res, nil
 	}
 
+	// The runtime's own lock of each file, held from the read to the write, so
+	// that a session saving it cannot write back what it read before this pass
+	// (muster #981). A file whose lock cannot be had is read and not written.
+	unlocked := map[string]error{}
+	deadline := time.Now().Add(trustseed.RuntimeLockWait)
+	for _, p := range paths {
+		if _, err := os.Stat(p); err != nil {
+			continue
+		}
+		release, err := trustseed.LockRuntimeState(p, time.Until(deadline))
+		if err != nil {
+			unlocked[p] = err
+			continue
+		}
+		defer release()
+	}
+
 	var docs []*stateDoc
 	var readErr error
 	for _, p := range paths {
@@ -901,6 +920,13 @@ func (f *Folders) Sync() (SyncResult, error) {
 			continue
 		}
 		if !changed {
+			continue
+		}
+		if err := unlocked[d.path]; errors.Is(err, trustseed.ErrLockHeld) {
+			res.LostRace++
+			continue
+		} else if err != nil {
+			readErr = errors.Join(readErr, fmt.Errorf("locking %s: %w", d.path, err))
 			continue
 		}
 		err = trustseed.WriteFileIfUnchanged(d.path, out, d.info)

@@ -7002,19 +7002,25 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	// #47, point 5: seed this session's own working directory before the
 	// process that would ask about it is even started, closing the same
 	// race a periodic-only pass leaves open for a worktree younger than the
-	// interval. Best-effort by design — a refusal, a lost race, or the
-	// feature being unconfigured must never fail a create it is only trying
-	// to help; d.trustSeed is nil-safe (see WithTrustSeed) and the error, if
-	// any, is already counted inside it. This session simply meets its
-	// Consents path below, exactly as it would have without this.
+	// interval. Best-effort by design — a refusal, a seed that could not be
+	// kept, or the feature being unconfigured must never fail a create it is
+	// only trying to help; d.trustSeed is nil-safe (see WithTrustSeed). A lost
+	// write is retried and then logged inside it (muster #981). This session
+	// simply meets its Consents path below, exactly as it would have without
+	// this.
 	if err := d.trustSeed.SeedPath(string(spec.Cwd)); err != nil {
 		// The error names the cwd as the caller sent it (muster #759).
 		log.Printf("tmux: trust-seed: %s", logtext.Text(err.Error(), logErrorMax))
 	}
 	// muster #790: then the answers, the one just seeded included, reach the
 	// folder this session starts on. Best effort, like the seed.
-	if _, err := d.SyncAccountAnswers(); err != nil {
+	carried, err := carryAnswersForStart(d.SyncAccountAnswers, startSyncPause)
+	if err != nil {
 		log.Printf("tmux: account answers: %s", logtext.Text(err.Error(), logErrorMax))
+	}
+	if carried.LostRace > 0 {
+		log.Printf("tmux: account answers: %d state file(s) not written before a session starts in %s; on one of those accounts it may stop on the folder-trust dialog",
+			carried.LostRace, logtext.Text(string(spec.Cwd), logErrorMax))
 	}
 
 	args := append([]string{

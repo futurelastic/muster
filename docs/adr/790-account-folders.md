@@ -55,7 +55,9 @@ A `CLAUDE_CONFIG_DIR` outside the account root keeps its old behaviour.
 
 - Removing an answer or a tool server under one account does not remove it under the others.
 - A sandboxed session cannot renew its token, as on the default account.
-- The runtime takes no lock: a write it makes between the service's last check and its rename is lost.
+- The service reads and writes each state file under the runtime's own lock of it (muster #981,
+  read off build 2.1.358, not a documented contract). A writer that takes no lock can still lose a
+  write it makes between the service's last check and its rename.
 - A session without a sandbox has the service user's full access, account folders included.
 - Verified on Linux. On macOS, where the sign-in is stored and whether the profile is enough have
   not been measured here.
