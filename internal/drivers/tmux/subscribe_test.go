@@ -24,9 +24,21 @@ type fakeCtl struct {
 	closed  bool // reaped: Close was called
 	dead    bool // exited on its own: notes closed, Close NOT called
 	mu      sync.Mutex
+	// answered is nil unless the test answers this client itself.
+	answered chan struct{}
 }
 
 func (c *fakeCtl) Notes() <-chan ctlNote { return c.notes }
+
+// Answered is closed at once, unless the registry holds the answer back.
+func (c *fakeCtl) Answered() <-chan struct{} {
+	if c.answered != nil {
+		return c.answered
+	}
+	done := make(chan struct{})
+	close(done)
+	return done
+}
 func (c *fakeCtl) Close() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -73,6 +85,10 @@ type ctlRegistry struct {
 	// which lives on an arbitrary session, can stay healthy while a watched
 	// session flaps.
 	dieFor map[string]bool
+	// unansweredFrom leaves the client with that number, counted from 1, and
+	// every one after it without an answer, as a server that stopped there
+	// would. 0 answers all.
+	unansweredFrom int
 }
 
 func (r *ctlRegistry) dial(ctx context.Context, bin, session string) (ctlConn, error) {
@@ -82,6 +98,9 @@ func (r *ctlRegistry) dial(ctx context.Context, bin, session string) (ctlConn, e
 		return nil, errors.New("cannot attach")
 	}
 	c := &fakeCtl{session: session, notes: make(chan ctlNote, 16)}
+	if r.unansweredFrom > 0 && len(r.opened)+1 >= r.unansweredFrom {
+		c.answered = make(chan struct{})
+	}
 	r.opened = append(r.opened, c)
 	if r.dieFor[session] {
 		c.die()
@@ -1416,6 +1435,74 @@ func TestSettled(t *testing.T) {
 		if got := settled(tc.st); got != tc.want {
 			t.Errorf("%s: settled = %v, want %v", tc.name, got, tc.want)
 		}
+	}
+}
+
+// muster #1001: an event stream starts no control client while the one before it
+// is unanswered, a second subscription included. The sessions it went without
+// are attached by a later pass once that client is answered.
+func TestSubscribeStartsOneUnansweredClientAtATime(t *testing.T) {
+	f := twoSessions()
+	r := &ctlRegistry{unansweredFrom: 1}
+	d := newSubDriver(f, r)
+	d.deadline = 100 * time.Millisecond // how long a client is waited for
+	d.backstopInterval = 50 * time.Millisecond
+
+	s, err := d.Subscribe(context.Background(), testCaller, driver.SubscribeFilter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if got := r.count(); got != 1 {
+		t.Fatalf("%d control clients started behind an unanswered one, want 1", got)
+	}
+
+	if _, err := d.Subscribe(context.Background(), testCaller, driver.SubscribeFilter{}); !errors.Is(err, driver.ErrNotReady) {
+		t.Fatalf("a second subscription = %v, want not ready", err)
+	}
+	if got := r.count(); got != 1 {
+		t.Fatalf("%d control clients after the second subscription, want 1", got)
+	}
+
+	r.mu.Lock()
+	r.unansweredFrom = 0
+	r.mu.Unlock()
+	close(r.at(0).answered)
+	if !cmdWaitFor(3*time.Second, func() bool { return r.count() == 3 }) {
+		t.Fatalf("%d control clients after the answer, want 3", r.count())
+	}
+	if r.contentFor("alpha💬") == nil {
+		t.Error("alpha was never attached")
+	}
+}
+
+// muster #1001: nor is a client closed while one is unanswered: a server that
+// stopped there would read it as gone on resume, beside a client it has only
+// half identified.
+func TestStreamCloseWaitsForTheUnansweredClient(t *testing.T) {
+	f := twoSessions()
+	r := &ctlRegistry{unansweredFrom: 3} // the lifecycle client and one content client answered
+	d := newSubDriver(f, r)
+
+	s, err := d.Subscribe(context.Background(), testCaller, driver.SubscribeFilter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := r.count(); got != 3 {
+		t.Fatalf("%d control clients, want 3", got)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if !r.at(2).isClosed() {
+		t.Error("the unanswered client's input was not closed")
+	}
+	if r.at(0).isClosed() || r.at(1).isClosed() {
+		t.Error("an answered client was closed beside an unanswered one")
+	}
+	close(r.at(2).answered)
+	if !cmdWaitFor(3*time.Second, r.allClosed) {
+		t.Error("the held clients were not closed after the answer")
 	}
 }
 
