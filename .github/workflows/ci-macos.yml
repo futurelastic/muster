@@ -79,6 +79,25 @@ jobs:
           go-version-file: go.mod
       - name: Build
         run: go build -o "$RUNNER_TEMP/muster" ./cmd/muster
+      # muster #952, a measurement, removed once it is read: which profile rule,
+      # if any, refuses a closed session this machine's own addresses. Two more
+      # addresses are added so that "own address" is more than one of each family.
+      - name: MEASURE closed-network candidates (muster #952)
+        run: |
+          set -euo pipefail
+          sw_vers
+          iface="$(route -n get default | awk '/interface:/{print $2}')"
+          sudo ifconfig "$iface" alias 192.0.2.10 255.255.255.255
+          sudo ifconfig "$iface" inet6 fd00:952::10 prefixlen 128 alias
+          for _ in $(seq 20); do
+            ifconfig "$iface" | grep 'fd00:952' | grep -q tentative || break
+            sleep 0.5
+          done
+          echo "--- network filter forms in the profiles the system ships"
+          grep -rhoE '\((remote|local) [a-z0-9-]+|\([a-z-]*interface[a-z-]*|\(socket-[a-z-]+' \
+            /System/Library/Sandbox/Profiles /usr/share/sandbox 2>/dev/null | sort | uniq -c || true
+          echo "--- candidates"
+          MUSTER_SBPL_MEASURE=1 go test ./internal/sandbox -run '^TestClosedLoopbackCandidates$' -count=1 -v
       # The keeper (#890) starts a real agent, holds its pipes over a unix socket
       # in an owner-only directory, and journals both ways. Its process-identity
       # branch (kern.bootsessionuuid, ps -o lstart=) and its shorter socket-path
