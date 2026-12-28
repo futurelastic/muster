@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -179,11 +180,8 @@ func TestClosedLoopbackCandidates(t *testing.T) {
 	}
 	needLabel(t)
 	targets := netTargets(t)
-	var ownV4, port string
+	ownV4 := ""
 	for _, to := range targets {
-		if to.label == "loop-v4" {
-			port = to.port
-		}
 		if to.label == "own-v4-1" {
 			ownV4 = to.ip
 		}
@@ -191,57 +189,26 @@ func TestClosedLoopbackCandidates(t *testing.T) {
 	if ownV4 == "" {
 		t.Fatal("this machine has no address but loopback")
 	}
-	hostname, err := os.Hostname()
-	if err != nil {
-		t.Fatal(err)
-	}
-	redact := strings.NewReplacer(ownV4, "<own-v4-1>", hostname, "<hostname>")
+	redact := strings.NewReplacer(ownV4, "<own-v4-1>")
 
 	const current = "(allow network-outbound (remote ip \"localhost:*\"))\n"
 	profile := closedProfile(t)
 	if n := strings.Count(profile, current); n != 1 {
 		t.Fatalf("the rule to replace occurs %d times in\n%s", n, profile)
 	}
-	allow := func(filter string) string { return "(allow network-outbound " + filter + ")" }
-	remote := func(proto, host string) string { return "(remote " + proto + " \"" + host + "\")" }
-	c0 := allow(remote("ip", "localhost:*"))
-	type candidate struct{ name, version, rule string }
+	type candidate struct{ name, profile string }
 	candidates := []candidate{
-		{"deny-all", "", ""},
-		{"made-up-filter", "", allow(`(remote no-such-filter "x")`)},
-		{"C0", "", c0},
+		{"deny-all", strings.Replace(profile, current, "", 1)},
+		{"C0", profile},
 	}
-	one := func(name, version, rule string) {
-		candidates = append(candidates, candidate{name, version, rule})
+	// The newer profile dialects reject a filter the profile uses elsewhere, so
+	// the address filter is asked on its own.
+	for _, version := range []string{"1", "2", "3"} {
+		for name, host := range map[string]string{"localhost": "localhost:*", "v4": "127.0.0.1:*", "v6": "::1:*"} {
+			candidates = append(candidates, candidate{"minimal-v" + version + "-" + name,
+				"(version " + version + ")\n(allow default)\n(deny network-outbound)\n(allow network-outbound (remote ip \"" + host + "\"))\n"})
+		}
 	}
-	for _, proto := range []string{"ip", "ip4"} {
-		one("C1-"+proto+"-127.0.0.1", "", allow(remote(proto, "127.0.0.1:*")))
-		one("C1-"+proto+"-127/8", "", allow(remote(proto, "127.0.0.0/8:*")))
-	}
-	for _, proto := range []string{"ip", "ip6"} {
-		one("C1-"+proto+"-::1", "", allow(remote(proto, "::1:*")))
-		one("C1-"+proto+"-[::1]", "", allow(remote(proto, "[::1]:*")))
-	}
-	one("C2-v2-numeric", "2", allow(remote("ip", "127.0.0.1:*")))
-	one("C2-v3-numeric", "3", allow(remote("ip", "127.0.0.1:*")))
-	one("C2-v3-localhost", "3", c0)
-	for _, proto := range []string{"ip4", "tcp", "tcp4", "ip6", "tcp6"} {
-		one("C3-"+proto+"-localhost", "", allow(remote(proto, "localhost:*")))
-	}
-	one("C4-ip4+ip6", "", allow(remote("ip4", "localhost:*")+" "+remote("ip6", "localhost:*")))
-	one("C5-local", "", allow(`(local ip "localhost:*")`))
-	one("C5-local-and-remote", "", allow(`(require-all (local ip "localhost:*") (remote ip "localhost:*"))`))
-	one("C6-deny-own", "", c0+"\n(deny network-outbound "+remote("ip", ownV4+":*")+")")
-	one("C6-deny-hostname", "", c0+"\n(deny network-outbound "+remote("ip", hostname+":*")+")")
-	one("C7-not-own", "", allow(`(require-all (remote ip "localhost:*") (require-not (remote ip "`+ownV4+`:*")))`))
-	one("C7-not-local", "", allow(`(require-all (remote ip "localhost:*") (require-not (local ip "localhost:*")))`))
-	one("C7-ip-not-ip4", "", allow(`(require-all (remote ip "localhost:*") (require-not (remote ip4 "localhost:*")))`))
-	one("C8-interface", "", allow(`(interface "lo0")`))
-	one("C8-network-interface", "", allow(`(network-interface "lo0")`))
-	one("C8-remote-interface", "", allow(`(remote interface "lo0")`))
-	one("C9-regex", "", allow(`(remote ip (regex #"^127\."))`))
-	one("C9-prefix", "", allow(`(remote ip (prefix "127."))`))
-	one("C10-one-port", "", allow(remote("ip", "localhost:"+port)))
 
 	line := func(name string, run func(netTarget) (string, bool)) map[string]string {
 		got := map[string]string{}
@@ -268,13 +235,10 @@ func TestClosedLoopbackCandidates(t *testing.T) {
 	if control["loop-v4"] != "connected" || control["own-v4-1"] != "connected" {
 		t.Fatal("the control failed, so nothing below would mean anything")
 	}
+	// An address nothing reaches even unconfined costs a timeout per candidate.
+	targets = slices.DeleteFunc(targets, func(to netTarget) bool { return control[to.label] != "connected" })
 	for _, c := range candidates {
-		p := strings.Replace(profile, current, c.rule+"\n", 1)
-		if c.version != "" {
-			p = strings.Replace(p, "(version 1)\n", "(version "+c.version+")\n", 1)
-		}
-		t.Log(c.name + " rule: " + redact.Replace(strings.ReplaceAll(c.rule, "\n", " ")))
-		got := line(c.name, dialer(t, p))
+		got := line(c.name, dialer(t, c.profile))
 		if c.name == "deny-all" {
 			for _, to := range targets {
 				if got[to.label] != "EPERM" {
