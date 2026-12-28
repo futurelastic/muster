@@ -137,8 +137,8 @@ import (
 // receipt says so (the tmux driver's wording, §5.6).
 //
 // A runtime "question" (its structured ask-the-user surface, a different list
-// from permissions) is not mapped onto this shape. A session parked on one is
-// answered `unsupported` with the reason, never a guessed choice.
+// from permissions) is not mapped onto this shape: it has its own prompt and its
+// own answer (question.go, muster #812).
 
 // permissionConfigRel is where the runtime reads the session's own configuration,
 // relative to the session directory.
@@ -677,8 +677,9 @@ func blockedOnAsk(ask *wirePermissionAsk) fleet.SessionState {
 }
 
 // withPermission refines a state classify gave a session that is not idle: if the
-// runtime is holding an ask for it, the session is blocked, not busy. Any other
-// status is returned unchanged.
+// runtime is holding an ask or a question for it, the session is blocked, not
+// busy. An ask is reported before a question. Any other status is returned
+// unchanged.
 //
 // asked is false when the runtime could not be asked, so a working state says
 // nothing about whether the turn is stopped on an ask (stampBusy).
@@ -691,47 +692,53 @@ func (d *Driver) withPermission(ctx context.Context, srv *server, id string, st 
 		st.Evidence += " (whether the runtime is waiting on a permission ask could not be read: " + err.Error() + ")"
 		return st, false
 	}
-	if ask == nil {
-		return st, true
+	var blocked fleet.SessionState
+	if ask != nil {
+		blocked = blockedOnAsk(ask)
+	} else {
+		asks, err := d.questionsOf(ctx, srv)
+		if err != nil {
+			st.Evidence += " (whether the runtime is waiting on a question could not be read: " + err.Error() + ")"
+			return st, false
+		}
+		question := questionListedFor(asks, id)
+		if question == nil {
+			return st, true
+		}
+		if !question.readable() {
+			st.Evidence += " (the runtime holds a question for this session in a form this driver cannot read)"
+			return st, false
+		}
+		blocked = blockedOnQuestion(question, d.keptFor(id).at(question))
 	}
-	blocked := blockedOnAsk(ask)
 	blocked.LastTurn = st.LastTurn
 	return blocked, true
 }
 
-// wireQuestionAsk is one entry of GET /question: a structured question the
-// runtime is waiting on. Only the owner is decoded — this driver never answers
-// one, it only needs to know that one is the reason a session is parked.
-type wireQuestionAsk struct {
-	ID        string `json:"id"`
-	SessionID string `json:"sessionID"`
-}
-
-// pendingQuestion reports whether the runtime holds a question for session id. A
-// failed read is "do not know", which the caller treats as no question: the only
-// use of the answer is to word a refusal more precisely.
-func (d *Driver) pendingQuestion(ctx context.Context, srv *server, id string) bool {
-	var qs []wireQuestionAsk
-	if err := d.do(ctx, srv, "GET", "/question", nil, &qs); err != nil {
-		return false
-	}
-	for i := range qs {
-		if qs[i].SessionID == id {
-			return true
-		}
-	}
-	return false
-}
-
-// answerAsk applies resp to the ask the runtime is holding for session id.
-// Everything that can be decided from the request alone is decided first, so a
-// malformed answer costs no round trip and never reaches the runtime.
+// answerAsk applies resp to what the runtime is holding for session id: a
+// tool-permission ask first, else a structured question (question.go). The ask is
+// read before the answer is judged, because what a valid answer is depends on
+// which of the two it is.
 func (d *Driver) answerAsk(ctx context.Context, srv *server, id string, resp fleet.Response) (fleet.DeliveryReceipt, error) {
 	refuse := func(reason string) (fleet.DeliveryReceipt, error) {
 		return fleet.DeliveryReceipt{Outcome: fleet.OutcomeRefused, Reason: reason}, nil
 	}
 	if err := resp.Validate(); err != nil {
 		return refuse(err.Error())
+	}
+	ask, err := d.pendingAsk(ctx, srv, id)
+	if err != nil {
+		return fleet.DeliveryReceipt{}, err // an unreadable list is not "nothing pending" (§5.7)
+	}
+	if ask == nil {
+		question, err := d.pendingQuestion(ctx, srv, id)
+		if err != nil {
+			return fleet.DeliveryReceipt{}, err
+		}
+		if question == nil {
+			return refuse("session is not waiting on a tool-permission ask or a question; nothing was sent")
+		}
+		return d.answerQuestion(ctx, srv, id, question, resp)
 	}
 	switch {
 	case resp.Cancel:
@@ -747,22 +754,6 @@ func (d *Driver) answerAsk(ctx context.Context, srv *server, id string, resp fle
 		return refuse("no such option on this prompt")
 	}
 
-	ask, err := d.pendingAsk(ctx, srv, id)
-	if err != nil {
-		return fleet.DeliveryReceipt{}, err // an unreadable list is not "nothing pending" (§5.7)
-	}
-	if ask == nil {
-		if d.pendingQuestion(ctx, srv, id) {
-			return fleet.DeliveryReceipt{}, &fleet.Error{
-				Kind: fleet.ErrorUnsupported,
-				Message: "respond: the runtime is holding a structured question for this session, not a " +
-					"tool-permission ask. This driver answers tool-permission asks only: a question is never " +
-					"mapped onto a guessed choice (§5.6). Interrupt the session to abandon the turn",
-				Machine: d.machine,
-			}
-		}
-		return refuse("session is not waiting on a tool-permission ask; nothing was sent")
-	}
 	if resp.Nonce != "" && resp.Nonce != ask.ID {
 		return refuse("the ask changed since it was read; answering now would answer a different " +
 			"tool request. Nothing was sent")

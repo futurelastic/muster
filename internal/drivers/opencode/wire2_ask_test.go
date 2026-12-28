@@ -61,8 +61,7 @@ func TestWire2Ask_PendingAskIsNilForASessionNotListed(t *testing.T) {
 }
 
 // A form is a question only when its metadata.kind says so; the ones that are
-// not are dropped, because the driver reads a question only to word a refusal
-// more precisely (permission.go).
+// not are dropped, and a question is never made up for one.
 func TestWire2Ask_PendingQuestionKeepsOnlyTheQuestionForms(t *testing.T) {
 	s := &wire2StandIn{reply: func(w http.ResponseWriter, path string) {
 		if path != "/api/form" {
@@ -76,15 +75,18 @@ func TestWire2Ask_PendingQuestionKeepsOnlyTheQuestionForms(t *testing.T) {
 	}}
 	d, srv := newWire2Driver(t, s)
 
-	if !d.pendingQuestion(context.Background(), srv, "ses_1") {
-		t.Errorf("a question form for ses_1 was not reported")
-	}
-	// ses_2 has a question form too; ses_1's non-question form is not one.
-	if !d.pendingQuestion(context.Background(), srv, "ses_2") {
-		t.Errorf("a question form for ses_2 was not reported")
-	}
-	if d.pendingQuestion(context.Background(), srv, "ses_3") {
-		t.Errorf("a question was reported for a session with none")
+	for sid, want := range map[string]string{"ses_1": "ses_1|frm_1", "ses_2": "ses_2|frm_3", "ses_3": ""} {
+		q, err := d.pendingQuestion(context.Background(), srv, sid)
+		if err != nil {
+			t.Fatalf("pendingQuestion(%s): %v", sid, err)
+		}
+		got := ""
+		if q != nil {
+			got = q.ID
+		}
+		if got != want {
+			t.Errorf("pendingQuestion(%s) = %q, want %q", sid, got, want)
+		}
 	}
 }
 
@@ -128,11 +130,10 @@ func TestWire2Ask_AnswerSendsTheDecisionToTheSessionScopedRoute(t *testing.T) {
 	}
 }
 
-// A session parked on a structured question, not a tool-permission ask, is a
-// typed refusal — the driver never maps a question onto a guessed choice
-// (§5.6). This runs through the question route translation, so it proves the
-// translated list is what the refusal reads.
-func TestWire2Ask_AnswerRefusesWhenTheSessionIsOnAQuestion(t *testing.T) {
+// A question form this driver cannot read (no fields) is a typed refusal — it is
+// never mapped onto a guessed choice (§5.6). This runs through the question route
+// translation, so it proves the translated list is what the refusal reads.
+func TestWire2Ask_AnswerRefusesAQuestionItCannotRead(t *testing.T) {
 	s := &wire2StandIn{reply: func(w http.ResponseWriter, path string) {
 		switch path {
 		case "/api/permission/request":
@@ -186,7 +187,7 @@ func TestWire2Ask_RouteTranslations(t *testing.T) {
 	if err := json.Unmarshal(qs, &out); err != nil {
 		t.Fatalf("the translated question list is not JSON: %v (%s)", err, qs)
 	}
-	if len(out) != 1 || out[0].ID != "frm_1" || out[0].SessionID != "ses_1" {
+	if len(out) != 1 || out[0].ID != "ses_1|frm_1" || out[0].SessionID != "ses_1" {
 		t.Errorf("translated question list = %+v, want only the question form", out)
 	}
 

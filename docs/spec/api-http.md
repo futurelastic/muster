@@ -288,7 +288,7 @@ GET /v1/runtimes
                                                                        restart left `unknown` (#427); absent =
                                                                        not declared
                                        "respond": { "kinds": ["tool-permission"],
-                                                    "unclassified": false },
+                                                    "unclassified": true },
                                        "permissionModeChange": { "live": false },
                                        "source": "observed",
                                        "observedAt": "..." },
@@ -2886,8 +2886,9 @@ service restart. A session that nevertheless stops on an ask the configuration d
 `waiting_input` with a `tool-permission` prompt, never `working`; the prompt's options are the three
 answers `respond` takes (allow once, allow always, reject) and its nonce is the ask's own id, so
 `respond` answers it through the runtime's permission-reply endpoint and refuses an answer meant
-for an ask that has since been resolved (muster #296; a runtime "question" is not mapped and stays
-`unsupported` with the reason); a list of asks that could not be read leaves the status as it was and says so in
+for an ask that has since been resolved (muster #296). A session stopped on the runtime's own
+question reads the same way, with no `kind`, and `respond` answers it (muster #812, *A question on a
+runtime with no screen*, below); a list of asks or questions that could not be read leaves the status as it was and says so in
 `evidence`, because an unasked question is not the answer "none".
 
 **A driver may offer `auto` as that posture with a guard attached** (muster #656). The local
@@ -5083,6 +5084,23 @@ typed behind looks like any other once the highlight leaves it.
 The receipt for a `choice`, or for accepting the highlighted row, is not
 `submitted` while the screen still shows the
 same question with only one row's words changed.
+
+**A question on a runtime with no screen** (muster #812, the `opencode` runtime) uses the same
+fields, built from the runtime's own record of the question. The prompt has no `kind` and no
+`selected`. `options` are the question's choices, then `Type something` when words of the caller's
+own are taken (`freeText: true`); on a multi-select question every row is painted `[ ] Label`.
+Differences a caller sees:
+
+- An ask of several questions is shown one question at a time, with `tabs` and `tab` for progress,
+  and the nonce is per question. `submitted` on any but the last means the answer is kept by the
+  service and **nothing has reached the runtime**; the last one hands every answer over in one
+  reply. There is no review screen. The runtime would take a partial reply and tell its model the
+  rest is unanswered, which is why nothing is sent early. Kept answers do not survive a service
+  restart.
+- The nonce is required when the ask holds more than one question.
+- `cancel` dismisses the whole ask.
+- A bare `choice` on a multi-select question, the free-text row named by number, or no answer at
+  all is `refused`: nothing is highlighted, so there is no default.
 
 `state.prompt.tabs` and `state.prompt.tab` report the tab bar of a tabbed dialog
 (muster issue #242). `tabs` is one `{header, state}` per question tab in the

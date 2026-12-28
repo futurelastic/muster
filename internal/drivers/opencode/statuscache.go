@@ -93,7 +93,9 @@ type statusCache struct {
 
 	status readCell[statusMap]
 	asks   readCell[[]wirePermissionAsk]
-	idle   map[string]*idleMemo
+	// questions is GET /question, kept the same way (muster #812).
+	questions readCell[[]wireQuestionAsk]
+	idle      map[string]*idleMemo
 
 	// recGen counts the moments a record read may have gone out of date: every
 	// drop, and every bus event that says a record moved. record holds, per
@@ -223,6 +225,7 @@ func (c *statusCache) drop() {
 	c.record = nil
 	c.status.reset()
 	c.asks.reset()
+	c.questions.reset()
 	c.idle = nil
 }
 
@@ -278,7 +281,8 @@ func busEventDrops(typ string) bool {
 	switch typ {
 	case "session.status", "session.idle", "session.error", "session.deleted", "session.updated",
 		"message.updated", "message.removed",
-		"permission.asked", "permission.updated", "permission.replied":
+		"permission.asked", "permission.updated", "permission.replied",
+		"question.asked", "question.replied", "question.rejected":
 		return true
 	}
 	return false
@@ -455,6 +459,14 @@ func (d *Driver) asksOf(ctx context.Context, srv *server) ([]wirePermissionAsk, 
 			err := d.do(ctx, srv, "GET", "/permission", nil, &asks)
 			return asks, err
 		})
+}
+
+// questionsOf is GET /question for srv, shared the same way (muster #812): it is
+// read only for a busy session that holds no permission ask.
+func (d *Driver) questionsOf(ctx context.Context, srv *server) ([]wireQuestionAsk, error) {
+	return readThrough(ctx, d, srv,
+		func(c *statusCache) *readCell[[]wireQuestionAsk] { return &c.questions },
+		func(ctx context.Context) ([]wireQuestionAsk, error) { return d.fetchQuestions(ctx, srv) })
 }
 
 // generation is the count a read about to start must remember, so that what it

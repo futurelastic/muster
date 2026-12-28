@@ -23,8 +23,12 @@ import (
 //     carried in the ask id this translator returns (below) and split back out.
 //   - GET /question reads the structured questions parked on. 2.x keeps them
 //     among its forms under /api/form; a form is a question when its
-//     metadata.kind says so, and the ones that are not are dropped, because the
-//     driver reads a question only to word a refusal (permission.go).
+//     metadata.kind says so, and the ones that are not are dropped. Each field of
+//     a question form is one question (muster #812).
+//   - POST /question/{id}/reply answers one: 2.x wants the session in the path and
+//     the answers keyed by field. A dismissal is DELETE on the form, which the
+//     driver asks for as DELETE /question/{id}; 1.x has a route of its own for
+//     it.
 //
 // The reply's 204 carries no body, and the 1.x caller decodes one (a *bool
 // verdict). Handing the empty body to json.Unmarshal would be a decode error, so
@@ -41,13 +45,42 @@ type wire2Permission struct {
 }
 
 // wire2Form is one entry of the 2.x form list, reduced to what tells a question
-// from any other form and names its session.
+// from any other form, names its session and says what it asks.
 type wire2Form struct {
 	ID        string `json:"id"`
 	SessionID string `json:"sessionID"`
 	Metadata  struct {
 		Kind string `json:"kind"`
 	} `json:"metadata"`
+	Fields []wire2Field `json:"fields"`
+}
+
+// wire2Field is one field of a question form. title is the question's header and
+// description its words.
+type wire2Field struct {
+	Key         string               `json:"key"`
+	Type        string               `json:"type"`
+	Title       string               `json:"title"`
+	Description string               `json:"description"`
+	Options     []wireQuestionOption `json:"options"`
+	Custom      bool                 `json:"custom"`
+}
+
+// questions reads the form's fields as questions. A field of a type that was never
+// measured makes the whole ask unreadable: none of it is shown.
+func (f wire2Form) questions() []wireQuestion {
+	out := make([]wireQuestion, 0, len(f.Fields))
+	for _, field := range f.Fields {
+		if field.Key == "" || (field.Type != "string" && field.Type != "multiselect") {
+			return nil
+		}
+		custom := field.Custom
+		out = append(out, wireQuestion{
+			Question: field.Description, Header: field.Title, Options: field.Options,
+			Multiple: field.Type == "multiselect", Custom: &custom, Key: field.Key,
+		})
+	}
+	return out
 }
 
 // askIDJoiner separates the session id from the request id inside the ask id this
@@ -110,6 +143,45 @@ func wire2QuestionRequest(method, path string, body any) (string, any) {
 	return "/api/form", body
 }
 
+// wire2FormPath is the 2.x path of the form a 1.x /question/{id}... path names.
+func wire2FormPath(path string) string {
+	seg := ""
+	if segs := strings.Split(strings.TrimPrefix(pathOnly(path), "/"), "/"); len(segs) >= 2 {
+		seg = segs[1]
+	}
+	id, err := url.PathUnescape(seg)
+	if err != nil {
+		id = seg
+	}
+	sid, fid := decode2xAskID(id)
+	return "/api/session/" + url.PathEscape(sid) + "/form/" + url.PathEscape(fid)
+}
+
+// wire2QuestionReplyRequest is the 2.x request for a 1.x
+// POST /question/{id}/reply: the answers keyed by field, a single choice as one
+// string and a multiple choice as a list.
+func wire2QuestionReplyRequest(method, path string, body any) (string, any) {
+	answer := map[string]any{}
+	if reply, ok := body.(questionReply); ok {
+		for i, given := range reply.Answers {
+			if i >= len(reply.keys) || len(given) == 0 {
+				continue
+			}
+			if reply.multiple[i] {
+				answer[reply.keys[i]] = given
+			} else {
+				answer[reply.keys[i]] = given[0]
+			}
+		}
+	}
+	return wire2FormPath(path) + "/reply", map[string]any{"answer": answer}
+}
+
+// wire2QuestionDismissRequest is the 2.x request that dismisses a question.
+func wire2QuestionDismissRequest(method, path string, body any) (string, any) {
+	return wire2FormPath(path), body
+}
+
 // wire2PermissionListRoute maps the 2.x permission list to the 1.x one: `action`
 // becomes the permission and `resources` its patterns, and the id is the one a
 // reply can name both by.
@@ -143,7 +215,9 @@ func wire2QuestionListRoute(path string, raw []byte) ([]byte, error) {
 		if f.Metadata.Kind != "question" {
 			continue
 		}
-		out = append(out, wireQuestionAsk{ID: f.ID, SessionID: f.SessionID})
+		out = append(out, wireQuestionAsk{
+			ID: encode2xAskID(f.SessionID, f.ID), SessionID: f.SessionID, Questions: f.questions(),
+		})
 	}
 	return json.Marshal(out)
 }
@@ -159,7 +233,8 @@ func wire2AcceptRoute(path string, raw []byte) ([]byte, error) {
 	return []byte("null"), nil
 }
 
-// The routes this part registers: read the asks, answer one, read the questions.
+// The routes this part registers: read the asks and the questions, answer either,
+// dismiss a question.
 func init() {
 	registerWire2Route("GET", "/permission", wire2Route{
 		toRequest:    wire2PermissionRequest,
@@ -172,5 +247,13 @@ func init() {
 	registerWire2Route("GET", "/question", wire2Route{
 		toRequest:    wire2QuestionRequest,
 		fromResponse: wire2QuestionListRoute,
+	})
+	registerWire2Route("POST", "/question/:id/reply", wire2Route{
+		toRequest:    wire2QuestionReplyRequest,
+		fromResponse: wire2AcceptRoute,
+	})
+	registerWire2Route("DELETE", "/question/:id", wire2Route{
+		toRequest:    wire2QuestionDismissRequest,
+		fromResponse: wire2AcceptRoute,
 	})
 }

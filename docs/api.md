@@ -772,8 +772,8 @@ runtime declares all three `false`.
 The terminal runtime, with its record root configured, declares all four yes
 (`respond` lists every kind and `unclassified: true`; `permissionModeChange` is
 `keys`). `opencode` declares `readsTurns`, `readsRecord` and `reportsConversation` yes, `respond`
-`["tool-permission"]` with `unclassified: false` (its own structured question is
-never offered as a prompt), `permissionModeChange: {"live": false}`, and `revives` yes when it has a state directory. An `acp` runtime
+`["tool-permission"]` with `unclassified: true` (its own structured question, muster #812),
+`permissionModeChange: {"live": false}`, and `revives` yes when it has a state directory. An `acp` runtime
 declares `readsTurns`, `readsRecord` and `reportsConversation` yes (muster #895), `respond`
 `["tool-permission"]` with `unclassified: false`, `permissionModeChange: {"live": false}` and
 `revives` yes. `codex` declares `readsTurns`,
@@ -2993,10 +2993,45 @@ the same call, sent to the runtime's own permission-reply endpoint:
   receipt says nothing verified it.
 - **Only this session's ask is ever answered**, and a session with nothing
   pending is refused rather than queued.
-- **A runtime "question" is not mapped.** A session parked on a structured
-  question answers `respond` with `unsupported` and says why; `interrupt` is how
-  to leave it. A list of asks that could not be read is an error, not a refusal:
-  an unasked question is not the answer "none".
+- **A list of asks or questions that could not be read is an error**, not a
+  refusal: an unasked question is not the answer "none".
+
+**A question on an `opencode` session** (muster #812). The agent's own question
+reads `waiting_input` with a prompt that has no `kind`, on both runtime lines,
+and `respond` answers it with the fields any question takes: `choice`, `choices`
+on a `multiSelect` prompt, `text` on a `freeText` one, and `cancel`.
+
+```json
+{ "prompt": { "question": "Which targets?", "options": ["[ ] linux", "[ ] darwin", "[ ] Type something"],
+              "multiSelect": true, "freeText": true, "nonce": "que_…#1",
+              "tabs": [ { "header": "Scope", "state": "answered" }, { "header": "Targets", "state": "current" } ],
+              "tab": 1 } }
+```
+
+```json
+{ "choices": [1, 2], "nonce": "que_…#1" }
+```
+
+- **One question at a time.** An ask can hold several. Each is its own prompt
+  with its own nonce, and `submitted` on an earlier one means the answer is
+  **kept by this service; the runtime has been told nothing yet**. All of them
+  are handed over together with the last, and there is no review step. A service
+  restart before that loses what was kept, and the prompt reads question 1 again.
+- **The nonce is required when an ask holds several questions**: without it a
+  resent answer would land on the next one. A lone question takes an answer
+  without it, and the receipt says nothing verified it.
+- **Nothing is picked that was not named.** A bare `choice` on a multi-select
+  question, the free-text row named by number, `text` where the question takes
+  none, or no answer at all is `refused` and nothing is sent.
+- **`cancel` dismisses the whole ask**, at any of its questions, and the runtime
+  ends the question tool as dismissed.
+- **If the runtime refuses the final reply**, nothing was applied, the kept
+  answers are dropped and the ask reads from question 1. If it cannot be reached
+  or fails, the answers stay and the same call can be made again.
+- **A question in a form this driver cannot read** is not half-shown: the session
+  reads `working`, `evidence` says so, `respond` answers `unsupported` and
+  `interrupt` is how to leave it.
+- A permission ask is shown before a question.
 
 **A permission request on an `acp` session** (muster #894). Where the agent asks
 before a call (its own configuration decides, in permission mode `default`), the

@@ -520,6 +520,25 @@ func (f *busFeed) dispatch(data []byte) {
 		srv.touch(now)
 	}
 
+	f.hand(evs)
+}
+
+// announceQuestion tells srv's followers to look at session id again: moving on to
+// the next question of an ask is this driver's doing, so the runtime raises
+// nothing (muster #812). It goes through the taps' queues, so it is read in order
+// with what the runtime said.
+func (d *Driver) announceQuestion(srv *server, id string) {
+	srv.feedMu.Lock()
+	f := srv.feed
+	srv.feedMu.Unlock()
+	if f != nil {
+		f.hand([]busEvent{wire2SessionEvent("question.asked", id)})
+	}
+}
+
+// hand queues evs for every follower of the feed.
+func (f *busFeed) hand(evs []busEvent) {
+	d := f.d
 	f.mu.Lock()
 	var slow []*busTap
 	// One 1.x event is one item; a 2.x event that translates into none is dropped
