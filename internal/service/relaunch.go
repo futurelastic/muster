@@ -141,8 +141,9 @@ type relaunchRow struct {
 	OpenedBy *fleet.Opener        `json:"openedBy,omitempty"`
 	Parent   *fleet.ParentSession `json:"parent,omitempty"`
 	// Handle names the credential record of the session the run closed, whose
-	// request records move to the one that replaces it (muster #766). Saved before
-	// the close; empty moves nothing. Not on the wire.
+	// request records (muster #766) and sent messages (muster #978) move to the one
+	// that replaces it. Saved before the close; empty moves nothing. Not on the
+	// wire.
 	Handle string `json:"handle,omitempty"`
 	// Recipe is how the session was launched; nil when nothing was recorded.
 	Recipe *launchRecipe `json:"recipe,omitempty"`
@@ -1751,7 +1752,7 @@ func (s *Service) settleRow(ctx context.Context, run *relaunchRun, d driver.Driv
 		}
 		// muster #766: a session can read idle before the listing names its
 		// conversation, so a move that is owed is waited for.
-		moved, why := s.keepRequests(run, i, items)
+		moved, why := s.moveRecords(run, i, items)
 		if !moved && now.Sub(row.Progress) < relaunchSettleWait {
 			return
 		}
@@ -1764,44 +1765,72 @@ func (s *Service) settleRow(ctx context.Context, run *relaunchRun, d driver.Driv
 }
 
 // ---------------------------------------------------------------------------
-// Request records (muster #766)
+// What follows the conversation (muster #766, #978)
 // ---------------------------------------------------------------------------
 
-// holdRow ends a row held at a prompt. The request numbers move if the new session
-// is already shown to hold the conversation. A person must be able to answer the
-// prompt, so the row does not wait for that.
+// holdRow ends a row held at a prompt. The request numbers and the sent messages
+// move if the new session is already shown to hold the conversation. A person must
+// be able to answer the prompt, so the row does not wait for that.
 func (s *Service) holdRow(ctx context.Context, run *relaunchRun, d driver.Driver, i int, reason, errText string) {
 	items, _ := s.runtimeSessions(ctx, d, run.Runtime)
-	if _, why := s.keepRequests(run, i, items); why != "" {
+	if _, why := s.moveRecords(run, i, items); why != "" {
 		errText = strings.TrimPrefix(errText+"; "+why, "; ")
 	}
 	s.endRow(run, i, fleet.RelaunchRowHeld, reason, errText)
 }
 
-// keepRequests moves the request records of the session a row closed to the one
-// that replaced it, once items shows that the new one holds the same conversation.
-// done is false while that is not shown and may still be; why says what stopped a
-// move that was owed. The caller still holds the row's mark.
-func (s *Service) keepRequests(run *relaunchRun, i int, items []fleet.Session) (done bool, why string) {
+// moveRecords moves what is kept under the credential of the session a row closed
+// to the one that replaced it, once items shows that the new one holds the same
+// conversation: its request records (muster #766) and then what it sent (muster
+// #978). The two are separate documents, each written whole, and the row is on
+// disk as unfinished until it ends, so a restart between the two writes moves what
+// is left. done is false while the conversation is not shown or a write failed,
+// and either may still come right; why names what stayed behind. The caller still
+// holds the row's mark.
+func (s *Service) moveRecords(run *relaunchRun, i int, items []fleet.Session) (done bool, why string) {
 	row := run.Rows[i]
-	if row.Handle == "" || !s.requests.names(row.Handle) {
+	if row.Handle == "" {
 		return true, ""
 	}
-	const kept = "the request numbers were not moved to the new session: "
+	requests, sent := s.requests.names(row.Handle), s.sent.names(row.Handle)
+	if !requests && !sent {
+		return true, ""
+	}
 	n := slices.IndexFunc(items, func(it fleet.Session) bool { return it.ID == row.NewID })
 	if n < 0 || !s.ownCreate(row, items[n]) || row.Conversation == "" || conversationID(items[n]) != row.Conversation {
-		return false, kept + "it was not shown to hold the same conversation"
+		return false, notMoved(requests, sent, "it was not shown to hold the same conversation")
 	}
 	handle, ok := s.sessionHandle(run.Runtime, row.NewID, items[n].StartedAt)
 	if !ok || handle == row.Handle {
-		return true, kept + "it has no credential of its own"
+		return true, notMoved(requests, sent, "it has no credential of its own")
 	}
-	if err := s.requests.move(row.Handle, handle); err != nil {
-		log.Printf("muster: relaunch %s: request records of %q could not be moved: %s (#766)",
-			run.ID, row.ID, logtext.Text(err.Error(), auditErrorMax))
-		return false, kept + "they could not be saved"
+	failed := func(what string, err error) bool {
+		if err == nil {
+			return false
+		}
+		log.Printf("muster: relaunch %s: %s of %q could not be moved: %s (#766, #978)",
+			run.ID, what, row.ID, logtext.Text(err.Error(), auditErrorMax))
+		return true
+	}
+	// Each is tried whether or not the other could be saved.
+	requests = requests && failed("request records", s.requests.move(row.Handle, handle))
+	sent = sent && failed("sent messages", s.sent.move(row.Handle, handle))
+	if requests || sent {
+		return false, notMoved(requests, sent, "they could not be saved")
 	}
 	return true, ""
+}
+
+// notMoved says which of a closed session's records stayed behind, and why.
+func notMoved(requests, sent bool, reason string) string {
+	what := "the sent messages"
+	switch {
+	case requests && sent:
+		what = "the request numbers and the sent messages"
+	case requests:
+		what = "the request numbers"
+	}
+	return what + " were not moved to the new session: " + reason
 }
 
 // sessionHandle is the credential handle of the session at (rt, id) that started

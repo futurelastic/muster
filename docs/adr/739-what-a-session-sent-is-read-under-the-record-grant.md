@@ -37,12 +37,27 @@ nothing to read.
   owner queues a report when the hold ends and hands it over with the loop that
   relays stop notices (ADR 718), which already survives a restart and a lost link.
 - **Entries follow the credential, not the name.** A rename keeps them; a session
-  started again under the name, or resumed with a new credential, sees none.
+  started again under the name, or resumed with a new credential, sees none. The
+  one exception is a paced relaunch, below.
+
+**Amended 2026-12-28 (muster #978).** A paced relaunch (muster #714) gives a
+conversation a new credential, and already moves its request records (ADR 638,
+muster #766). The service's own run now moves the sent entries too, after the same
+proof: it closed the old session itself, and a listing shows the new one holding
+the same conversation. A close and resume by hand still starts an empty list, and
+so does every row that ends without the proof. The two are separate documents,
+each written whole, records first; the unfinished row on disk is what finishes a
+move a stop cut in two. Rejected: keeping the list per credential (the resumed
+session could be answered by a number whose message its own list no longer
+shows); one document for both (every change of a request would rewrite all the
+kept text); and following a link from the old credential at read time (the runs
+that would hold it are pruned).
 
 ## Consequences
 
 Message text between sessions now stays on disk after delivery, in the owner-only
 state directory. A busy session can push other sessions' older texts out of the
 shared bound, never their outcomes. A closed session's entries stay until they
-expire but cannot be read, because an id can be used again. A send that a later
+expire but cannot be read, because an id can be used again, unless a paced
+relaunch moved them. A send that a later
 check of the composer completes stays `unconfirmed`.

@@ -3424,8 +3424,12 @@ through a shared token cannot be tied to a session and is not listed. The newest
 2000 in all, for 30 days, at most 16 KiB of text per message and 1 MiB of text in
 all; past that the oldest texts are dropped first (`textDropped`) and the entries
 stay. A session started again under the same name, or resumed with a new
-credential, starts with an empty list. A send answered with an existing hold on the
-same machine is the same send and is listed once.
+credential, starts with an empty list. One resume keeps it: the service's own
+paced relaunch (§3.5) moves the list to the session that replaced the one it
+closed (muster #978). Entries that moved can be older than the session's
+`startedAt`, and the 200 count the moved and the new ones together. A send
+answered with an existing hold on the same machine is the same send and is listed
+once.
 
 The entry is written before the driver is asked, so a send under way reads
 `sending`, and one that was under way when the service stopped reads `unconfirmed`,
@@ -5851,24 +5855,34 @@ naming the new one. If the conversation is already running as another session wh
 the create is due, none is made: the row ends `failed` `conversation-live`, with
 that id in `newSession`.
 
-The new session has a **new credential**, and the run moves the old one's request
-records (§3.4) to it: a reply to a numbered message the old session sent reaches
-the new one, the new one answers by number what the old one received, and it
-reads with `read_answer` what was asked by number. The numbers do not change.
+The new session has a **new credential**, and the run moves to it what the old
+one's credential held: its request records (§3.4) and its list of sent messages
+(§3.2, muster #978). A reply to a numbered message the old session sent reaches
+the new one, the new one answers by number what the old one received, it reads
+with `read_answer` what was asked by number, and `GET …/{id}/sent` lists what
+was sent before the run ahead of what it sends itself. The numbers do not change.
 Only the records on this machine name a credential, so nothing changes on a peer.
 
-- **Proof first (muster #766).** The records move only once a listing shows the
-  new session, started after the close, holding the conversation the old one held
-  as it was closed. A session that reads ready before the listing names its
+- **Proof first (muster #766).** Both move only once a listing shows the new
+  session, started after the close, holding the conversation the old one held as
+  it was closed. A session that reads ready before the listing names its
   conversation is waited for, up to 60 s from its launch, and its row stays
   `settling`. After that the row ends `resumed` with **nothing moved**, and its
-  `error` says so. A row with no records to move does not wait.
+  `error` says so. A row with neither request records nor sent messages to move
+  does not wait.
 - **Every other end of a row moves nothing:** `failed` and `skipped`, and `held`
   unless the conversation is already shown when the prompt is seen (a held row is
   not waited for: a person has to answer it).
-- **One write, both sides.** A restart between the proof and the move ends with
-  the records moved once, or not at all; a write that fails moves nothing and is
-  tried again while the row is waited for.
+- **One write for each.** The request records are one document, holding both
+  sides of each request, and the sent list is another; the records are written
+  first. A write that fails moves nothing of its document and is tried again
+  while the row is waited for, and the row's `error` names what stayed behind.
+- **A restart between the two writes** leaves the request records moved and the
+  sent list not: until the run goes on, `GET …/{id}/sent` lists only what the new
+  session sent itself. The row is still `settling`, so the next start asks for
+  the proof again and moves the list, once. If the proof cannot be made again,
+  or the new session has exited, the row ends with the list not moved; its
+  entries are read by nobody and expire. A row that has ended is not tried again.
 - **Until the move**, what would otherwise end `sender-closed` or
   `no-such-request` is refused `409` `relaunching`, to be tried again: a reply to
   the session, from this machine or a peer, and the new session's own `reply` and

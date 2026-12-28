@@ -1767,7 +1767,9 @@ What one session **sent** to other sessions, with how each send ended (muster #7
 `docs/adr/739-what-a-session-sent-is-read-under-the-record-grant.md`;
 [spec](spec/api-http.md) §3.2 is the normative text). The runtime's own record holds
 only a tool call for a send, and the input audit keeps only a hash; this keeps the
-text and the ending, on the machine of the sending session.
+text and the ending, on the machine of the sending session. The list is the
+sending credential's: a session closed and resumed by hand starts an empty one,
+and a paced relaunch keeps it.
 
 Query: `limit` (1–200, default 50), `startedAt`, `runtime`.
 
@@ -3501,8 +3503,9 @@ and the restart rules are in [`docs/spec/api-http.md`](spec/api-http.md),
 *The paced relaunch*.
 
 A session the run resumes has a new credential. The run moves its open request
-numbers to it, so questions between sessions can still be answered by number; a
-row whose `error` says they were not moved is the case where they cannot.
+numbers to it, so questions between sessions can still be answered by number, and
+its list of sent messages, so that `GET …/{id}/sent` still lists what it sent
+before; a row's `error` says which of the two were not moved, where one was not.
 
 ### `POST /v1/runtimes/{runtime}/quota/resume` (#623)
 

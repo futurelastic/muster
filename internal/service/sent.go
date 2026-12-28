@@ -49,7 +49,8 @@ const (
 type sentRecord struct {
 	ID string `json:"id"`
 	// Handle names the sending session's credential record, so a later session
-	// under the same name never reads these.
+	// under the same name never reads these. Only a paced relaunch changes it
+	// (muster #978).
 	Handle string    `json:"handle"`
 	At     time.Time `json:"at"`
 
@@ -124,13 +125,18 @@ func (ss *sentStore) load(st *state.Store) error {
 	return nil
 }
 
+// writeLocked writes the document.
+func (ss *sentStore) writeLocked() error {
+	if ss.st == nil {
+		return nil
+	}
+	return ss.st.Save(sentStateName, sentDoc{Messages: ss.recs})
+}
+
 // saveLocked writes the document. A failure is logged: it must not fail the send
 // that made the entry.
 func (ss *sentStore) saveLocked() {
-	if ss.st == nil {
-		return
-	}
-	if err := ss.st.Save(sentStateName, sentDoc{Messages: ss.recs}); err != nil {
+	if err := ss.writeLocked(); err != nil {
 		log.Printf("sent: could not persist: %v", err)
 	}
 }
@@ -340,6 +346,48 @@ func (ss *sentStore) stopped(request, reason string) {
 	if changed {
 		ss.saveLocked()
 	}
+}
+
+// names reports whether any entry is the session handle's.
+func (ss *sentStore) names(handle string) bool {
+	ss.mu.Lock()
+	defer ss.mu.Unlock()
+	ss.expireLocked()
+	return handle != "" && slices.ContainsFunc(ss.recs, func(r *sentRecord) bool { return r.Handle == handle })
+}
+
+// move gives the entries of the session from to the session to (muster #978), by
+// the rule of requestStore.move: only a paced relaunch calls it, for a session it
+// closed itself and the one it has shown to hold the same conversation. Each
+// entry keeps its place, so the merged list stays in creation order, and the
+// per-session limit then drops its oldest. Nothing changes when the write fails.
+// With nothing under from it writes nothing, so a repeat is safe.
+func (ss *sentStore) move(from, to string) error {
+	if from == "" || to == "" || from == to {
+		return nil
+	}
+	ss.mu.Lock()
+	defer ss.mu.Unlock()
+	ss.expireLocked()
+	before := slices.Clone(ss.recs)
+	moved := false
+	for i, r := range ss.recs {
+		if r.Handle != from {
+			continue
+		}
+		next := *r
+		next.Handle = to
+		ss.recs[i], moved = &next, true
+	}
+	if !moved {
+		return nil
+	}
+	ss.boundLocked(to)
+	if err := ss.writeLocked(); err != nil {
+		ss.recs = before
+		return err
+	}
+	return nil
 }
 
 // page is the newest limit messages of one session, oldest first.
