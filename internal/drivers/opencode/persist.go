@@ -221,9 +221,18 @@ func (s *recordStore) write(r *sessionRecord) error {
 	if err := privfs.MkdirAll(s.dir); err != nil {
 		return fmt.Errorf("opencode: creating the record directory: %w", err)
 	}
-	tmp, err := privfs.CreateTemp(s.dir, ".rec-*")
-	if err != nil {
+	if err := writeFileAtomic(s.dir, s.path(r.ID), raw); err != nil {
 		return fmt.Errorf("opencode: writing the session record: %w", err)
+	}
+	return nil
+}
+
+// writeFileAtomic writes raw to path through a temporary file in dir, readable by
+// the service user alone.
+func writeFileAtomic(dir, path string, raw []byte) error {
+	tmp, err := privfs.CreateTemp(dir, ".rec-*")
+	if err != nil {
+		return err
 	}
 	name := tmp.Name()
 	_, werr := tmp.Write(raw)
@@ -235,20 +244,25 @@ func (s *recordStore) write(r *sessionRecord) error {
 		werr = os.Chmod(name, 0o600)
 	}
 	if werr == nil {
-		werr = os.Rename(name, s.path(r.ID))
+		werr = os.Rename(name, path)
 	}
 	if werr != nil {
 		_ = os.Remove(name)
-		return fmt.Errorf("opencode: writing the session record: %w", werr)
 	}
-	return nil
+	return werr
 }
 
-// remove deletes the record of id; a record already gone is not an error.
+// trailPath is where the list of the processes id's engine started is kept
+// (muster #913; trail.go).
+func (s *recordStore) trailPath(id string) string { return filepath.Join(s.dir, id+trailSuffix) }
+
+// remove deletes the record of id, and the list kept beside it; a record already
+// gone is not an error.
 func (s *recordStore) remove(id string) error {
 	if !safeID(id) {
 		return nil
 	}
+	_ = os.Remove(s.trailPath(id)) // a list left behind has no reader: nothing names the session
 	if err := os.Remove(s.path(id)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}

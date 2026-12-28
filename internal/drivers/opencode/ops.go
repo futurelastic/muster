@@ -456,6 +456,8 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 		created.dir = srv.dir
 	}
 	d.markSeen(sess.ID, created)
+	// muster #913: the tool servers were checked above, so they are running to be listed.
+	d.startTrail(sess.ID, srv)
 	// muster #637: the session is started; settle its credential and end any
 	// earlier holder of the id.
 	if credential != nil {
