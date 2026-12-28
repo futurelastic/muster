@@ -400,6 +400,13 @@ A second process is never started on a session while the first is not confirmed 
 one lock per agent home, held by its keeper, because the agent itself may not refuse
 (measured).
 
+**`session/load` against the agent** (muster #897, 1.19.6, a stand-in model server). The
+measured agent declares `resume`, so a build made to pass `resume` over was run for this.
+After the agent was killed the next send loaded the session: the agent gave back a token
+from before, the record held the earlier entries unchanged and gained the two new ones,
+and nothing the replay held was served again. The replay itself sends each message as one
+piece, with tool calls, before the load is answered.
+
 Rejected: **the service holding the pipes itself.** It is the smaller build, and it ends
 every running turn at every update. Rejected: **relying on the agent to keep the record** — one of the two
 measured restores without replay, and `load` replay carries none of the service's own

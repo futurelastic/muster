@@ -453,6 +453,23 @@ keeper: 15 MB idle with an empty journal, of which 3 MB is its own and the rest 
 binary's shared pages; 22 MB after 160 MB of 4 KB lines had gone through it, with the
 journal at its 128 MiB bound; 22 MB after replaying those 121 MiB to a second service.
 
+**How large the journal of a long session grows** (muster #897): one `acp` session with the
+`opencode` profile (1.19.6, Linux x64) over 60 turns, each answered with 2,000 characters
+in pieces of four, every third one after a shell call. A stand-in model server set the
+pieces, so that the count is the agent's and the keeper's own and not one model's.
+
+| Turns | Journal |
+|---|---|
+| start only | 8 KB |
+| 1 | 165 KB |
+| 10 | 1.6 MB |
+| 60 | 9.6 MB (30,000 text updates, 20 tool calls) |
+
+About 160 KB a turn, growing in a straight line. Each text update is a journal line of
+about 230 bytes whatever it carries, so the size follows how finely a model streams more
+than how much it says. At this rate the 128 MiB bound holds about 800 turns; past it the
+oldest whole segment of an `acp` session's record goes.
+
 ## Not verified
 
 - **Survival under the real service units.** The tests kill a service process;
