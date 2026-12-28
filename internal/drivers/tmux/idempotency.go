@@ -349,6 +349,26 @@ func (s *idemStore) release(key string) error {
 	return s.saveLocked()
 }
 
+// pendingOn are the start calls on account id that no answer has settled: each
+// may have started a session (muster #796).
+func (s *idemStore) pendingOn(id string) []idemAttempt {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.sweepLocked(s.now())
+	var out []idemAttempt
+	for _, r := range s.keys {
+		if r.Phase != idemPending {
+			continue
+		}
+		for _, a := range r.Attempts {
+			if a.Account == id {
+				out = append(out, a)
+			}
+		}
+	}
+	return out
+}
+
 // pendingEnvPaths are the staged environment files a pending key still names.
 func (s *idemStore) pendingEnvPaths() map[string]bool {
 	s.mu.Lock()

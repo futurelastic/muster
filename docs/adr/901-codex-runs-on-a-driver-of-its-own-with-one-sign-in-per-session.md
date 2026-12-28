@@ -153,8 +153,9 @@ another account. `…/accounts` lists accounts, not seats, and gains three optio
 seats, seats free, seats that need a sign-in. The account must allow device-code sign-in,
 which is off by default; the refusal says so.
 
-Removing a seat (`account/logout`, then the folder) belongs to account removal (#796). Until
-it exists, `docs/install.md` gives the manual steps.
+Removing an account removes its seats (#796, ADR 796). It runs no `account/logout`: removing an
+account from a machine revokes nothing at the provider. Removing one seat of an account that stays
+is still the manual steps of `docs/install.md`.
 
 ### Taking one
 

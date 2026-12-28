@@ -145,6 +145,7 @@ func buildMux(svc *Service, cfg Config) *timedMux {
 	// machine, never relayed.
 	mux.HandleFunc("GET /v1/runtimes/{runtime}/accounts", withAuth(svc, cfg, reading(handleAccounts(svc))))
 	mux.HandleFunc("PUT /v1/runtimes/{runtime}/accounts/default", withAuth(svc, cfg, credentialsGate(svc, handleDefaultAccount(svc))))
+	mux.HandleFunc("DELETE /v1/runtimes/{runtime}/accounts/{id}", withAuth(svc, cfg, credentialsGate(svc, handleRemoveAccount(svc))))
 	mux.HandleFunc("POST /v1/runtimes/{runtime}/accounts/login", withAuth(svc, cfg, credentialsGate(svc, handleAccountLoginStart(svc))))
 	mux.HandleFunc("GET /v1/runtimes/{runtime}/accounts/login/{id}", withAuth(svc, cfg, credentialsGate(svc, handleAccountLoginStatus(svc))))
 	mux.HandleFunc("PUT /v1/runtimes/{runtime}/accounts/login/{id}", withAuth(svc, cfg, credentialsGate(svc, handleAccountLoginCode(svc))))

@@ -408,6 +408,23 @@ type AccountDefault struct {
 	ID string `json:"id"`
 }
 
+// AccountRemoval is the answer of DELETE /v1/runtimes/{runtime}/accounts/{id}
+// (muster #796): the account's stored sign-in is gone from this machine.
+// Nothing was revoked at the provider.
+type AccountRemoval struct {
+	ID      string `json:"id"`
+	Removed bool   `json:"removed"`
+	// Default is the default account after the remove, absent when the machine
+	// has none.
+	Default string `json:"default,omitempty"`
+	// StillSignedInBy names the variables of the machine's declared environment
+	// that still sign in a session naming no account, after the machine's own
+	// sign-in was removed. No remove touches them.
+	StillSignedInBy []string `json:"stillSignedInBy,omitempty"`
+	// Reason says what the remove could not take away.
+	Reason string `json:"reason,omitempty"`
+}
+
 // PlanWindow is one usage window of a subscription plan.
 type PlanWindow struct {
 	// Window names the window: "5h", "weekly", or "<model>-<window>" for a window

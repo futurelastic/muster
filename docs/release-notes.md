@@ -17,6 +17,14 @@ first final that carried it; a final that carried no entry has no heading.
   assertion of either, or a proof. Without one it is refused as before. **What to do:** note that a client
   holding `human-relay` now has its create's `/` prompt run as a command, as its `input` already does.
 
+- **An account can be removed from a machine** (muster #796, terminal and Codex runtimes).
+  `DELETE /v1/runtimes/{runtime}/accounts/{id}`, behind the `credentials` grant, deletes the stored sign-in and
+  the account's folder. Nothing is revoked at the provider. It is refused while a session is bound to the
+  account (`409 account-in-use`, the sessions listed). Removing the default account takes `newDefault=<id>` or
+  `noDefault=true`; with no default, a create that names no account is refused `default-account-gone`. On the
+  terminal runtime the machine's own sign-in is removable on Linux only. **What to do:** do not assume that the
+  account list has a default or lists `_primary`.
+
 - **Request numbers stay answerable across a paced relaunch** (muster #766). After a relaunch, a reply to a
   numbered message the old session had sent was refused `sender-closed`, and the resumed session got
   `no-such-request` for numbers it still showed. The run now moves those records to the session that replaces
