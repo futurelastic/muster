@@ -135,9 +135,10 @@ unless a case documents one. Among them:
   The distinction is the point: a bare `unreachable` reads as "the machine did
   not answer", and a viewer then shows the whole host as down when only one
   session's runtime is stuck. `retryable: true`. Absent when the caller itself
-  hung up (that says nothing about the runtime) and on a relayed answer, whose
-  machine is the peer and whose silent part the relay cannot speak for
-  (`setResolutionHeaders`). See §3.3.
+  hung up (that says nothing about the runtime) and on the answers the service
+  gives because it is stopping. On an answer relayed from a peer the reason is the peer's, passed on unchanged, and speaks
+  of the peer's runtime; a peer that does not answer at all has no reason. See
+  §3.3.
 - `unsafe_server_context` on an `unsupported` (muster #336) — a `create` that
   would start the terminal runtime's session server from a macOS context other
   than `Background`. `retryable: false`; see §3.1.
@@ -2221,8 +2222,9 @@ one session's **own runtime** — it accepted the connection and never answered
 past the deadline — carries `reason: "runtime-silent"`: same `kind`, same 504,
 same `retryable: true`, but a caller can show "this session's runtime is not
 answering" rather than "the machine is unreachable". It is absent when the caller
-hung up (that says nothing about the runtime) and on a relayed answer (the relay
-cannot speak for the peer's runtime). A runtime the service could not reach at
+hung up (that says nothing about the runtime). A relaying service passes a peer's
+reason on unchanged, and it speaks of the peer's runtime; a peer that does not
+answer at all has no reason. A runtime the service could not reach at
 all — nothing was listening — is the same `runtime-silent`: the machine is up,
 the runtime is not taking the request.
 
@@ -2243,7 +2245,10 @@ connected to at all** — nothing was written — is still `unreachable` (504,
 `retryable: true`) here: nothing reached the runtime, so the caller's remedy
 really is to try again, and it carries the same `reason: "runtime-silent"` as
 above (the machine is up; that session's runtime is not taking the request),
-absent only when the caller hung up.
+absent when the caller hung up. That includes a caller whose **deadline** ran out
+before the message was written — a request the runtime needs first was never
+answered, or there was no free place among its requests: the deadline is not a
+hang-up.
 
 A create that fails before the runtime ever runs is answered the same way
 (muster #479): there was no port or credential to be had, the sandbox's command

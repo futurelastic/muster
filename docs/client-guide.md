@@ -486,8 +486,20 @@ A client that treats 504 as 404 will confidently report live work as lost.
 and an operator chases a machine that is fine while one session's runtime is
 stuck. When the reason is present the machine is up — say *the session's runtime*
 is not answering, not the machine. It is absent when you hung up (that says
-nothing about the runtime) and on an answer relayed from a peer. The remedy is
-unchanged: still `retryable: true`.
+nothing about the runtime). An answer relayed from a peer carries the peer's
+reason, and it speaks of the peer's runtime; a peer that does not answer at all
+has no reason. The remedy is unchanged: still `retryable: true`.
+
+Two things to do so that you get this answer, and keep getting a useful one:
+
+- **Send `Fleet-Deadline-Ms` below your own client timeout.** If your timeout
+  fires first you have hung up, and the answer that names the runtime never
+  reaches you.
+- **Repeat a read with `?runtime=`**, set from the session's `runtime` field (a
+  direct answer also names it in the `Fleet-Runtime` header; a relayed one does
+  not). On a machine with several runtimes and no default, a bare-id read sent
+  after the session was closed gets `400 invalid` asking for `?runtime=`, not
+  `404 not_found`.
 
 **A session closed while your read of it was waiting is `not_found`, not
 `unreachable` (#673).** If you ask for a session and it is closed — or its

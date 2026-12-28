@@ -3,6 +3,11 @@ package opencode
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptrace"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -406,5 +411,259 @@ func TestSend_TwoPeopleUnansweredPostTwice(t *testing.T) {
 	wg.Wait()
 	if got := len(f.promptsFor(ref.ID)); got != 2 {
 		t.Fatalf("the runtime received %d prompts, want both people's", got)
+	}
+}
+
+// muster #740: the two places a send can wait with nothing of the prompt on the
+// wire. Each rig leaves the driver stuck there; reached reports that it got there,
+// and prompts counts the prompts the runtime received.
+var beforeTheWire = []struct {
+	name string
+	rig  func(t *testing.T) (d *Driver, ref fleet.SessionRef, reached func() bool, prompts func() int)
+}{
+	{"a 2.x agent write nobody answers", func(t *testing.T) (*Driver, fleet.SessionRef, func() bool, func() int) {
+		release := make(chan struct{})
+		rec := &ocRecorder{reply: func(w http.ResponseWriter, c ocCall) {
+			if c.path == "/api/session/ses_p/agent" {
+				<-release
+			}
+			w.Write([]byte(`{}`))
+		}}
+		d, srv := newWire2RecDriver(t, rec)
+		t.Cleanup(func() { close(release) }) // before the server's own Close
+		d.markSeen("ses_p", knownSession{srv: srv, cwd: "/w", name: "p", specAgent: "build"})
+		count := func(suffix string) (n int) {
+			for _, c := range rec.recorded() {
+				if strings.HasSuffix(c.path, suffix) {
+					n++
+				}
+			}
+			return n
+		}
+		return d, fleet.SessionRef{ID: "ses_p"},
+			func() bool { return count("/agent") == 1 },
+			func() int { return count("/prompt") }
+	}},
+	{"no free request slot for the prompt", func(t *testing.T) (*Driver, fleet.SessionRef, func() bool, func() int) {
+		f := newFakeServer(t)
+		d := newTestDriver(t, f)
+		ref := createOne(t, d, "/work/x", "k-740-slot")
+		known, _ := d.wasSeen(ref.ID)
+		for range engineMaxInflight {
+			known.srv.slots() <- struct{}{}
+		}
+		return d, ref,
+			func() bool { stage, ok := ledgerStageOf(d, ref.ID); return ok && stage == sendPosting },
+			func() int { return len(f.promptsFor(ref.ID)) }
+	}},
+}
+
+// muster #740, Done-when (1): nothing of the prompt was written, so the answer is
+// the retryable unreachable either way — and whether it names the silent runtime
+// turns on why the CALLER left. The post's own context is cancelled by the leave
+// in both cases, so it cannot be what decides.
+func TestSend_ACallerWhoLeavesBeforeThePromptIsOnTheWire(t *testing.T) {
+	for _, c := range beforeTheWire {
+		for _, leaving := range []struct {
+			name   string
+			reason string
+		}{
+			{"deadline", fleet.ReasonRuntimeSilent},
+			{"cancel", ""},
+		} {
+			t.Run(c.name+"/"+leaving.name, func(t *testing.T) {
+				d, ref, reached, prompts := c.rig(t)
+				ctx, cancel := context.WithCancel(context.Background())
+				if leaving.name == "deadline" {
+					ctx, cancel = context.WithTimeout(context.Background(), 200*time.Millisecond)
+				}
+				defer cancel()
+				answer := sendAsync(d, ctx, ref, "hello")
+				waitFor(t, "the send to be stuck before the prompt", reached)
+				if leaving.name == "cancel" {
+					cancel()
+				}
+
+				got := <-answer
+				var fe *fleet.Error
+				if !errors.As(got.err, &fe) {
+					t.Fatalf("answer = %+v / %v, want a *fleet.Error", got.rec, got.err)
+				}
+				if fe.Kind != fleet.ErrorUnreachable || !fe.Retryable || !strings.Contains(fe.Message, "nothing was sent") {
+					t.Fatalf("err = %+v, want the retryable nothing-was-sent unreachable", fe)
+				}
+				if fe.Reason != leaving.reason {
+					t.Errorf("Reason = %q, want %q", fe.Reason, leaving.reason)
+				}
+				if n := prompts(); n != 0 {
+					t.Errorf("the runtime received %d prompts, want 0", n)
+				}
+				if n := ledgerEntryCount(d, ref.ID); n != 0 {
+					t.Errorf("the ledger kept %d entries for a send that wrote nothing", n)
+				}
+			})
+		}
+	}
+}
+
+// muster #740, Done-when (2): on the 2.x wire the agent is written before the
+// prompt, unprobed, so a refusal of that write reaches the ledger with "nothing on
+// the wire" also true. The refusal must win: the caller gets the runtime's answer
+// back, not "nothing was sent, retry".
+func TestSend_ARefused2xAgentWriteGivesThatAnswerBack(t *testing.T) {
+	kind := func(want fleet.ErrorKind) func(error) bool {
+		return func(err error) bool {
+			var fe *fleet.Error
+			return errors.As(err, &fe) && fe.Kind == want
+		}
+	}
+	for _, c := range []struct {
+		status int
+		want   func(error) bool
+	}{
+		{http.StatusBadRequest, kind(fleet.ErrorInvalid)},
+		{http.StatusUnauthorized, kind(fleet.ErrorUnauthorized)},
+		{http.StatusNotFound, func(err error) bool { return errors.Is(err, fleet.ErrNoSuchSession) }},
+		{http.StatusInternalServerError, isRuntimeFailure},
+	} {
+		t.Run(http.StatusText(c.status), func(t *testing.T) {
+			rec := &ocRecorder{reply: func(w http.ResponseWriter, call ocCall) {
+				if call.path == "/api/session/ses_p/agent" {
+					w.WriteHeader(c.status)
+					return
+				}
+				w.Write([]byte(`{}`))
+			}}
+			d, srv := newWire2RecDriver(t, rec)
+			d.markSeen("ses_p", knownSession{srv: srv, cwd: "/w", name: "p", specAgent: "build"})
+
+			_, err := d.Send(context.Background(), fleet.RequestFrom(ledgerCaller),
+				fleet.SessionRef{ID: "ses_p"}, "hello", driver.SendOptions{Submit: true})
+			if err == nil || !c.want(err) || strings.Contains(err.Error(), "nothing was sent") {
+				t.Fatalf("err = %v (%T), want the runtime's own %d", err, err, c.status)
+			}
+			for _, call := range rec.recorded() {
+				if strings.HasSuffix(call.path, "/prompt") {
+					t.Errorf("the prompt was posted after a refused agent write")
+				}
+			}
+		})
+	}
+}
+
+// muster #740, Done-when (3): the send that is held before its connection owns the
+// session's lifecycle lock, and a replacement of the runtime waits for that lock.
+// Shutdown waits for the replacement, so it has to cancel the send first or it
+// sits out the whole post bound.
+func TestSend_ShutdownDoesNotWaitOutASendThatAReplacementIsQueuedBehind(t *testing.T) {
+	hold := &gatedTransport{holdPath: "prompt_async", gate: make(chan struct{})}
+	d, _, _, _ := newWedgeDriver(t, WithHTTPClient(&http.Client{Transport: hold}))
+	t.Cleanup(func() { close(hold.gate) })
+	d.sendBound = time.Minute
+	sess := mustCreate(t, d, "k-740-shutdown", fleet.SessionSpec{})
+	known, _ := d.wasSeen(sess.ID)
+
+	answer := sendAsync(d, context.Background(), sess.SessionRef, "hello")
+	waitFor(t, "the post to be held before the wire", func() bool { return hold.heldCount() == 1 })
+	d.startReplace(known.srv, func() string { return "test: replace it" })
+	time.Sleep(100 * time.Millisecond) // the replacement is a goroutine: give it time to queue
+	if !known.srv.restarting.Load() || known.srv.wedge.Load() != nil {
+		t.Fatal("the replacement is not waiting for the session's lock")
+	}
+
+	started := time.Now()
+	if err := d.Shutdown(); err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+	if took := time.Since(started); took > d.sendBound/3 {
+		t.Fatalf("Shutdown took %s with a post bound of %s: it waited the send out", took, d.sendBound)
+	}
+	var fe *fleet.Error
+	if got := <-answer; !errors.As(got.err, &fe) || fe.Kind != fleet.ErrorUnreachable || fe.Reason != "" {
+		t.Errorf("the waiter = %+v / %v, want unreachable with no reason: the service is stopping", got.rec, got.err)
+	}
+}
+
+// gotConnGate blocks the prompt POST at the instant its connection is obtained,
+// before the send's own probe has been told: a trace hook added later runs first.
+type gotConnGate struct{ reached, release chan struct{} }
+
+func (g gotConnGate) RoundTrip(r *http.Request) (*http.Response, error) {
+	if strings.HasSuffix(r.URL.Path, "/prompt_async") {
+		r = r.WithContext(httptrace.WithClientTrace(r.Context(), &httptrace.ClientTrace{
+			GotConn: func(httptrace.GotConnInfo) {
+				close(g.reached)
+				<-g.release
+			},
+		}))
+	}
+	return http.DefaultTransport.RoundTrip(r)
+}
+
+// muster #670, plan T12: the caller leaves exactly as the connection is obtained.
+// The leave reads "nothing sent" and cancels the post; the answer must follow what
+// the probe says AFTER the post ended.
+func TestSendLedger_ALeaveAsTheConnectionIsObtainedIsAnsweredUnknown(t *testing.T) {
+	f := newFakeServer(t)
+	f.promptHold = make(chan struct{})
+	t.Cleanup(func() { close(f.promptHold) })
+	d := newTestDriver(t, f)
+	ref := createOne(t, d, "/work/x", "k-670-t12")
+	gate := gotConnGate{reached: make(chan struct{}), release: make(chan struct{})}
+	d.client.Transport = gate
+
+	ctx, cancel := context.WithCancel(context.Background())
+	answer := sendAsync(d, ctx, ref, "hello")
+	<-gate.reached
+	cancel()
+	// waiters and the cancel change under one lock: no waiter means the post is cancelled.
+	waitFor(t, "the only caller to leave", func() bool { return ledgerWaiters(d, ref.ID) == 0 })
+	close(gate.release)
+
+	if got := <-answer; got.err != nil || got.rec.Outcome != fleet.OutcomeUnknown {
+		t.Fatalf("answer = %+v / %v, want unknown: the connection was obtained", got.rec, got.err)
+	}
+	if n := ledgerEntryCount(d, ref.ID); n != 1 {
+		t.Errorf("entries = %d, want the unresolved one kept so a repeat does not post", n)
+	}
+}
+
+// muster #670, plan T13: the runtime is replaced while a post is on the wire. The
+// message may have been stored, so the answer is unknown and a repeat is answered
+// from the same entry instead of reaching the new process.
+func TestSendLedger_AReplacementWhileAPostIsOnTheWireLeavesItUnresolved(t *testing.T) {
+	posts := &gatedTransport{holdPath: "prompt_async", gate: make(chan struct{})}
+	close(posts.gate) // holds nothing; it counts the prompt posts
+	d, _, _, _ := newWedgeDriver(t, WithHTTPClient(&http.Client{Transport: posts}))
+	sess := mustCreate(t, d, "k-670-t13", fleet.SessionSpec{})
+	known, _ := d.wasSeen(sess.ID)
+	old := known.srv
+	// The process accepts every request from now on and answers none.
+	hang := filepath.Join(string(known.cwd), fmt.Sprintf(".fake-hang-%d", pidOf(old)))
+	if err := os.WriteFile(hang, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	answer := sendAsync(d, context.Background(), sess.SessionRef, "hello")
+	waitFor(t, "the prompt to be on the wire", func() bool {
+		d.sends.mu.Lock()
+		defer d.sends.mu.Unlock()
+		for _, e := range d.sends.ents {
+			return e.probe.mayHaveSent()
+		}
+		return false
+	})
+	d.startReplace(old, func() string { return "test: replace it" })
+
+	if got := <-answer; got.err != nil || got.rec.Outcome != fleet.OutcomeUnknown {
+		t.Fatalf("answer = %+v / %v, want unknown", got.rec, got.err)
+	}
+	replacedBy(t, d, sess.ID, old)
+	again := <-sendAsync(d, context.Background(), sess.SessionRef, "hello")
+	if again.err != nil || again.rec.Outcome != fleet.OutcomeUnknown {
+		t.Errorf("repeat = %+v / %v, want unknown", again.rec, again.err)
+	}
+	if n := posts.heldCount(); n != 1 {
+		t.Errorf("prompt posts = %d, want the first one only", n)
 	}
 }
