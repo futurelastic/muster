@@ -50,3 +50,10 @@ func listDescendants(engine int, dir string) ([]listedProc, error) { return nil,
 func stopListed(dir string, listed []listedProc) (stopped, left []strayProc) {
 	return nil, nil
 }
+
+// trailOf lists nothing: there is no process table to keep a list from here
+// (muster #913).
+func trailOf(engine procID, kept []procID) (procs []procID, ok bool) { return nil, false }
+
+// engineEnded cannot say, so nothing is ended.
+func engineEnded(engine procID) bool { return false }

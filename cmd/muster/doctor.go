@@ -2750,11 +2750,13 @@ func checkHumanProof(paths []string) []doctorRow {
 // checkHumanProofPeople is one row for the host's people file (muster #604). The
 // file says how many people share this machine and what each proof person id is
 // called. On a machine whose count is above one a proven turn is named; a file
-// that cannot be read, or that says more than one person yet names none, leaves a
-// proven turn reading `[person: unidentified]` rather than unlabelled — the safe
-// direction, but not what the operator wrote down, and the reason two people's
-// turns read alike. A file that names people but sets count to one labels nothing
-// either: the count, not the list, decides.
+// that says more than one person yet names none leaves a proven turn reading
+// `[person: unidentified]` rather than unlabelled — the safe direction, but not
+// what the operator wrote down, and the reason two people's turns read alike. A
+// file that cannot be read changes nothing that a good read established: the last
+// good content still names turns, and if there was never a good read the count is
+// one and no line is added. A file that names people but sets count to one labels
+// nothing either: the count, not the list, decides.
 //
 // The doctor is its own reader. It reports the file's state now; it cannot know
 // whether a running service has ever read the file well, so it never claims what

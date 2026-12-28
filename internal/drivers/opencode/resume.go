@@ -172,6 +172,8 @@ func (d *Driver) resumeOne(ctx context.Context, it loaded) bool {
 		d.say("opencode: stopped a server left running by an earlier service (session %s, pid %d, port %d)", rec.ID, rec.Pid, rec.Port)
 		d.sayStrays("left running by an earlier service", sStopped, sLeft)
 	}
+	// muster #913: and what an engine that was already gone left running.
+	d.endRecorded(rec)
 	if why := rec.recreateReason(); why != "" {
 		base.unknown = why
 		base.recreate = recreateCallerEnv
@@ -335,6 +337,7 @@ func (d *Driver) relaunchWith(ctx context.Context, rec *sessionRecord, env map[s
 		srv.pauseForShutdown()
 		return nil, nil, err
 	}
+	d.startTrail(rec.ID, srv) // muster #913
 	return srv, d.interruptedTurn(rctx, srv, rec.ID), nil
 }
 
@@ -635,6 +638,7 @@ func (d *Driver) closeUnlaunched(req fleet.Request, ref fleet.SessionRef, prior 
 			d.say("opencode: stopped a server left running by an earlier service (session %s, pid %d, port %d)", rec.ID, rec.Pid, rec.Port)
 			d.sayStrays("still running when their session was closed", sStopped, sLeft)
 		}
+		d.endRecorded(rec) // muster #913
 	}
 	if prior.dir != "" {
 		// muster #405: and what the session started outside the server's process

@@ -267,6 +267,7 @@ func (d *Driver) adoptEngine(ctx context.Context, rec *sessionRecord) (*server, 
 		}
 	}
 	d.noteRelaunch(rec, false)
+	d.startTrail(rec.ID, srv) // muster #913: the list from before the restart carries on
 	d.say("opencode: adopted the runtime of session %s left running by the earlier service (pid %d, port %d)", rec.ID, rec.Pid, rec.Port)
 	return srv, interrupted, true
 }

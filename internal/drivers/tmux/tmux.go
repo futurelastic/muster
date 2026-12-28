@@ -8059,6 +8059,19 @@ func (d *Driver) deliverInitialPrompt(ctx context.Context, req fleet.Request, re
 	first := own
 	first.Route = fleet.RouteAuto
 	receipt, err := d.Send(ctx, req, ref, prompt, first)
+	if errors.Is(err, driver.ErrSessionNotReady) {
+		// muster #979: the session's delivery lane is still coming up and Send
+		// wrote nothing on any path, so this is a wait, not an answer. Leave the
+		// prompt PENDING with the lane's own words and let settleNewSession try
+		// again: the lane carries it once it is live, and the terminal does once
+		// the attach poll gives up (awaitLaneUp then lets the send through). A
+		// lane that never comes up can therefore delay the prompt by the whole
+		// attach window. The next attempt is built here from the same request,
+		// so a person's proof still goes with the prompt (#951).
+		w := readinessCheck{checked: true, present: true, waitingOn: fleet.WaitingStarting, reason: err.Error()}
+		d.notePromptPending(ref.ID, w.waitingOn, w.reason)
+		return false, w
+	}
 	if err != nil {
 		// A transport-level error Send itself already wraps and named. #86:
 		// resolved as unknown, not refused — nothing declined this delivery,

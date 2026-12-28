@@ -559,6 +559,9 @@ type Driver struct {
 	// wedgeWG counts the goroutines replacing a server that answers 5xx for ever
 	// (muster #513; wedge.go): Shutdown waits for them, so none outlives the driver.
 	wedgeWG sync.WaitGroup
+	// trailWG holds the reads of a session's processes made off a turn's end
+	// (muster #913; trail.go), for Shutdown to wait for.
+	trailWG sync.WaitGroup
 	// life holds one lifecycle lock per session (park.go); lifeMu guards the map and
 	// is a leaf.
 	lifeMu sync.Mutex
@@ -1231,6 +1234,7 @@ func (d *Driver) Shutdown() error {
 		}(s)
 	}
 	wg.Wait()
+	d.trailWG.Wait()      // muster #913: no list is still being written
 	d.stopMessagingAsks() // muster #639: their servers are gone or let go
 	return nil
 }
@@ -1285,6 +1289,9 @@ func (d *Driver) watchExit(s *server) {
 		}
 	}
 	d.announceProcessGone(s)
+	// muster #913: its tool servers have no parent link left; end the ones listed
+	// while it lived.
+	d.endTrail(s)
 }
 
 var (

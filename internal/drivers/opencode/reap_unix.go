@@ -679,6 +679,66 @@ func listDescendants(engine int, dir string) ([]listedProc, error) {
 	return out, nil
 }
 
+// trailOf is the list kept for a running engine (muster #913; trail.go): its
+// descendants, and those of kept that are still the same running processes with
+// their own descendants. ok is false, and the answer is not to be kept, when the
+// table cannot be read or the engine is not the process named.
+func trailOf(engine procID, kept []procID) (procs []procID, ok bool) {
+	if engine.Pid <= 1 {
+		return nil, false
+	}
+	table, err := processTable()
+	if err != nil {
+		return nil, false
+	}
+	uid := os.Getuid()
+	same := func(p procID) bool {
+		e, found := table[p.Pid]
+		return found && e.uid == uid && !e.zombie && e.start == p.Start
+	}
+	if !same(engine) {
+		return nil, false
+	}
+	protected := selfAndAncestors()
+	roots := []int{engine.Pid}
+	have := map[int]bool{engine.Pid: true}
+	for _, p := range kept {
+		if !have[p.Pid] && !protected[p.Pid] && same(p) {
+			have[p.Pid] = true
+			roots = append(roots, p.Pid)
+			procs = append(procs, p)
+		}
+	}
+	for _, e := range descendantsOf(table, uid, protected, roots...) {
+		if !have[e.pid] {
+			procs = append(procs, procID{Pid: e.pid, Start: e.start})
+		}
+	}
+	// The engine again, as listOwnDescendants checks it: a list read while it was
+	// ending is not kept.
+	if now, found := entryOf(engine.Pid); !found || now.zombie || now.start != engine.Start {
+		return nil, false
+	}
+	sort.Slice(procs, func(i, j int) bool { return procs[i].Pid < procs[j].Pid })
+	return procs, true
+}
+
+// engineEnded reports that the engine named is seen to have ended: gone, a
+// zombie, or its pid now another process's. A read that cannot say is false.
+func engineEnded(engine procID) bool {
+	table, err := processTable()
+	if err != nil {
+		return false
+	}
+	e, found := table[engine.Pid]
+	if !found {
+		// An entry can be missing because it could not be read; only the kernel
+		// saying there is no such process is the answer.
+		return errors.Is(syscall.Kill(engine.Pid, 0), syscall.ESRCH)
+	}
+	return e.zombie || e.start != engine.Start
+}
+
 // stopListed stops the processes recorded for an engine before it was stopped.
 // Each is signalled by its own pid — never by a group — and only after the table
 // is read again: a process whose pid and start time no longer match the recorded
