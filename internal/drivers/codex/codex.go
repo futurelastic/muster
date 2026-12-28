@@ -101,7 +101,7 @@ func defaultLimits() limits {
 		gate: 25 * time.Second, relink: 2 * time.Second, rehost: 30 * time.Second,
 		models: 5 * time.Second, answer: 10 * time.Second, confirm: 5 * time.Second, commands: 3 * time.Second,
 		again: []time.Duration{5 * time.Second, 30 * time.Second, 2 * time.Minute, 10 * time.Minute}, steady: time.Minute,
-		askGap: 2 * time.Minute, resetGrace: 2 * time.Minute, list: refresh.DailyOrTomorrow()}
+		askGap: 2 * time.Minute, resetGrace: 2 * time.Minute, list: refresh.Daily()}
 }
 
 // Driver is the codex runtime on one machine.

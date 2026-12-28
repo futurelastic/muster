@@ -778,7 +778,7 @@ func quick() limits {
 	return limits{version: 20 * time.Second, start: 10 * time.Second, receipt: 300 * time.Millisecond,
 		closeAsk: 2 * time.Second, relink: 50 * time.Millisecond, confirm: 5 * time.Second, settle: time.Second,
 		retry: []time.Duration{0, 20 * time.Millisecond, 40 * time.Millisecond}, steady: 30 * time.Second,
-		list: refresh.DailyOrTomorrow()}
+		list: refresh.Daily()}
 }
 
 func (r *rig) config() Config {

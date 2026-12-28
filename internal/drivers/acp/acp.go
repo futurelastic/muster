@@ -89,7 +89,7 @@ func defaultLimits() limits {
 		closeAsk: 3 * time.Second, relink: 2 * time.Second, confirm: 5 * time.Second, settle: 10 * time.Second,
 		retry: []time.Duration{0, 5 * time.Second, 30 * time.Second}, steady: time.Minute,
 		probe: []time.Duration{30 * time.Second, 2 * time.Minute, 10 * time.Minute}, probeAge: time.Hour,
-		list: refresh.DailyOrTomorrow()}
+		list: refresh.Daily()}
 }
 
 // Config is what New needs.

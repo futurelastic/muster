@@ -511,14 +511,13 @@ it at all is `reportsModelFacts` in §4.3.
   models is older than that list, and does not replace it. A session already
   running keeps the models it started with where the runtime does (1.x).
 - **A Codex list and an Agent Client Protocol list are at most a day old too**
-  (#1003), while their reads work. Each is read again when it is half a day old, in
+  (#1003). Each is read again when it is half a day old, in
   the background and the way the read after a start is made: no prompt, no turn, no
   session asked or disturbed, and a create is not refused because of it (the Codex
   read gives up its signed-in home to one; the other runs beside it). A read that
-  fails keeps the list, is logged once and is made again a day later, so until then
-  the list can be up to a day and a half old, and older for as long as the reads keep
-  failing. A create's read (Codex), or the read a create or a resume asks for once
-  the list is over an hour old (Agent Client Protocol), may replace it sooner. Where
+  fails keeps the list, is logged once and is made again after an hour, so a list is
+  older than a day only when the reads keep failing. A create's read (Codex), or the
+  read a create or a resume asks for once the list is over an hour old (Agent Client Protocol), may replace it sooner. Where
   an Agent Client Protocol runtime has read nothing since the start of the service,
   it serves the stored list and tries at least every 10 minutes. Where every Codex
   signed-in home is taken, the read waits for a free one. `readAt` says how old any

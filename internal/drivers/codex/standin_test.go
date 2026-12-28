@@ -534,7 +534,7 @@ func quick() limits {
 		gate: 20 * time.Second, relink: 20 * time.Millisecond,
 		models: 5 * time.Second, answer: 2 * time.Second, confirm: time.Second, commands: 3 * time.Second,
 		again: []time.Duration{20 * time.Millisecond, 100 * time.Millisecond, 300 * time.Millisecond}, steady: 200 * time.Millisecond,
-		askGap: 50 * time.Millisecond, resetGrace: 2 * time.Minute, list: refresh.DailyOrTomorrow()}
+		askGap: 50 * time.Millisecond, resetGrace: 2 * time.Minute, list: refresh.Daily()}
 }
 
 func (r *rig) config(l limits) Config {

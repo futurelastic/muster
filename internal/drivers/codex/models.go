@@ -109,7 +109,7 @@ func (d *Driver) keepListFresh() {
 }
 
 // readListSoon starts the read in the background, where one is due, none has failed within
-// the last day and nobody keeps the seats. It waits for nothing.
+// the last hour and nobody keeps the seats. It waits for nothing.
 func (d *Driver) readListSoon() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -219,7 +219,7 @@ func (d *Driver) readList(ctx context.Context, c *conn) error {
 	return nil
 }
 
-// listNotRead leaves the list as it is, until the read a day later, or a sign-in or a
+// listNotRead leaves the list as it is, until the read an hour later, or a sign-in or a
 // create, gets one. It is said once, until a list has been read.
 func (d *Driver) listNotRead(err error) {
 	d.mu.Lock()
@@ -227,7 +227,7 @@ func (d *Driver) listNotRead(err error) {
 	d.listFailed = d.now().Round(0)
 	d.mu.Unlock()
 	if first {
-		d.logf("codex: the list of models could not be read, and stays as it is until a day has passed or a sign-in or a create reads it: %s",
+		d.logf("codex: the list of models could not be read, and stays as it is until it is tried again in an hour, or a sign-in or a create reads it: %s",
 			logtext.Text(bareCause(err), logMax))
 	}
 }

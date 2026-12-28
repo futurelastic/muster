@@ -14,6 +14,7 @@ import (
 
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/driver"
+	"github.com/futurelastic/muster/internal/refresh"
 )
 
 // The read of the models with no session (muster #998).
@@ -266,29 +267,32 @@ func TestModels_AnOldListIsReadAgain(t *testing.T) {
 	noServersLeft(t, r)
 }
 
-// muster #1003: a daily read that fails keeps the list, is said once and is made
-// again a day later.
-func TestModels_AFailedDailyReadKeepsTheListAndWaitsADay(t *testing.T) {
+// muster #1003: a daily read that fails keeps the list and is made again an hour
+// later, and it is said once however many tries fail.
+func TestModels_AFailedDailyReadKeepsTheListAndWaitsAnHour(t *testing.T) {
 	r, d, c := listedRig(t)
 	r.script(script{NoModels: true})
 	said := func() int { return strings.Count(r.logged(), "the list of models could not be read") }
 	before := len(r.starts())
-	c.pass(13 * time.Hour)
-	eventually(t, "the failed read was said", func() bool { return said() == 1 && idle(d) })
-	quiet(t, r, "at once after one that failed")
-	c.pass(23 * time.Hour)
-	quiet(t, r, "within a day of one that failed")
-	if !readByThisRun(d) {
-		t.Errorf("after a failed read the models are %+v", d.Models())
+	tried := func(n int) {
+		t.Helper()
+		eventually(t, "the list was tried", func() bool { return len(r.starts()) == before+n && idle(d) })
 	}
+	c.pass(13 * time.Hour)
+	tried(1)
+	quiet(t, r, "at once after one that failed")
+	c.pass(50 * time.Minute)
+	quiet(t, r, "within the hour after one that failed")
 
-	c.pass(2 * time.Hour)
-	eventually(t, "it was tried again", func() bool { return len(r.starts()) == before+2 && idle(d) })
+	c.pass(11 * time.Minute)
+	tried(2)
+	c.pass(61 * time.Minute)
+	tried(3)
 	if said() != 1 || !readByThisRun(d) {
 		t.Errorf("said %d times, the models are %+v:\n%s", said(), d.Models(), r.logged())
 	}
 	r.script(script{ModelPage: newerPage})
-	c.pass(25 * time.Hour)
+	c.pass(61 * time.Minute)
 	eventually(t, "a read that works replaces the list", func() bool {
 		return slices.Equal(d.Models().IDs, []string{"gpt-7"}) && idle(d)
 	})
@@ -296,7 +300,7 @@ func TestModels_AFailedDailyReadKeepsTheListAndWaitsADay(t *testing.T) {
 }
 
 // A read that found no free home is made once there is one: it did not fail, so it
-// does not wait a day.
+// does not wait an hour.
 func TestModels_ADailyReadWaitsForAFreeHome(t *testing.T) {
 	r, d, c := listedRig(t)
 	seat, err := d.seats.take("a-holder", "")
@@ -337,7 +341,7 @@ func TestModels_ADailyReadGivesWayToACreate(t *testing.T) {
 
 func TestModels_ProductionKeepsTheListUnderADayOld(t *testing.T) {
 	l := defaultLimits().list
-	if l.Check <= 0 || l.Every <= 0 || l.Every+l.Check >= 24*time.Hour || l.Retry < time.Hour {
+	if l != refresh.Daily() || l.Every+l.Check >= 24*time.Hour {
 		t.Errorf("the schedule is %+v", l)
 	}
 }

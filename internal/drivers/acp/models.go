@@ -152,8 +152,8 @@ func (d *Driver) probeSoon() {
 
 // probeModels reads the list after a start of the service, tries again until that
 // works, and reads it anew once it is half a day old, or after a create or a resume
-// once the read is old. A later read that fails keeps the list and is made again a
-// day later, or after the next create or resume.
+// once the read is old. A later read that fails keeps the list and is made again an
+// hour later, or after the next create or resume.
 func (d *Driver) probeModels() {
 	defer d.wg.Done()
 	var left, said string // a scratch session not confirmed stopped, the failure last logged

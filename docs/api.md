@@ -504,14 +504,12 @@ form can offer a picker instead of a free-text box. Every row has one:
   signed-in home for a moment, sends no prompt, and gives way to a create, so it
   never makes one refused for want of a home. One that fails keeps the list there
   was and is logged once.
-  Both lists are at most a day old while their reads work (#1003). A read that
-  fails after one that worked is made again a day later, so until then the list can
-  be up to a day and a half old, and older for as long as the reads keep failing;
-  the next create or resume may read it sooner. An `acp` runtime that has read
-  nothing since the service started goes on serving a stored list and tries at least
-  every 10 minutes. A Codex runtime whose signed-in homes are all taken reads when
-  one is free, so with none free for long its list grows older. `readAt` is always
-  the list's true age.
+  Both lists are at most a day old (#1003). A read that fails keeps the list and is
+  made again after an hour, so a list is older than a day only when the reads keep
+  failing, or when a Codex runtime has had no free signed-in home to read on: it
+  reads when one is free. An `acp` runtime that has read nothing since the service
+  started goes on serving a stored list and tries at least every 10 minutes.
+  `readAt` is always the list's true age.
 - `"stored": true` — on a `source: "runtime"` list, the read is one an earlier run of
   the service made and this run has not replaced yet (#496); `readAt` is that read's
   time, not the restart's. Offer `ids` exactly as you would a fresh list. Absent

@@ -13,6 +13,7 @@ import (
 
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/guardfiles"
+	"github.com/futurelastic/muster/internal/refresh"
 	"github.com/futurelastic/muster/internal/sessionenv"
 )
 
@@ -314,7 +315,7 @@ func TestProbe_ProductionReads(t *testing.T) {
 	if len(l.probe) == 0 || l.probeAge <= 0 || slices.Min(l.probe) < time.Second {
 		t.Errorf("the bounds are %v and %v", l.probe, l.probeAge)
 	}
-	if s := l.list; s.Check <= 0 || s.Every <= 0 || s.Every+s.Check >= 24*time.Hour || s.Retry < time.Hour {
+	if s := l.list; s != refresh.Daily() || s.Every+s.Check >= 24*time.Hour {
 		t.Errorf("the schedule is %+v", s)
 	}
 }
@@ -412,37 +413,43 @@ func TestProbe_DailyRead(t *testing.T) {
 	r.nothingLeft(d, "the daily read")
 }
 
-// muster #1003: a later read that fails keeps the list, is said once and waits a
-// day, not the short waits of the first read.
-func TestProbe_AFailedDailyReadWaitsADay(t *testing.T) {
+// muster #1003: a later read that fails keeps the list and is made again an hour
+// later, not after the short waits of the first read, and it is said once however
+// many tries fail.
+func TestProbe_AFailedDailyReadWaitsAnHour(t *testing.T) {
 	r, cfg, c := dailyRig(t, 5*time.Millisecond)
 	d := open(t, cfg)
 	first := waitModels(t, d)
 	r.script(script{RefuseAt: "session/new"})
 	before := len(r.starts())
 	said := func() int { return strings.Count(r.logged(), "could not be read") }
-	kept := func() {
+	// The wait begins once the scratch session is gone, so the clock is not moved
+	// before that.
+	tried := func(n int) {
 		t.Helper()
-		if got := d.Models(); !slices.Equal(got.IDs, first.IDs) || !got.ReadAt.Equal(*first.ReadAt) {
-			t.Errorf("the models are %+v, were %+v", got, first)
-		}
+		eventually(t, "the list was tried", func() bool {
+			e, err := os.ReadDir(d.records.Dir())
+			return len(r.starts()) == before+n && err == nil && len(e) == 0 && said() > 0
+		})
+		quiet(t, r, "at once after one that failed")
 	}
 	c.pass(13 * time.Hour)
-	eventually(t, "the failed read was said", func() bool { return said() == 1 })
-	quiet(t, r, "at once after one that failed")
-	c.pass(23 * time.Hour)
-	quiet(t, r, "within a day of one that failed")
-	kept()
+	tried(1)
+	c.pass(50 * time.Minute)
+	quiet(t, r, "within the hour after one that failed")
 
-	c.pass(2 * time.Hour)
-	eventually(t, "it was tried again", func() bool { return len(r.starts()) == before+2 })
-	quiet(t, r, "after the second failure")
-	kept()
+	c.pass(11 * time.Minute)
+	tried(2)
+	c.pass(61 * time.Minute)
+	tried(3)
+	if got := d.Models(); !slices.Equal(got.IDs, first.IDs) || !got.ReadAt.Equal(*first.ReadAt) {
+		t.Errorf("the models are %+v, were %+v", got, first)
+	}
 	if said() != 1 {
 		t.Errorf("the failure was said %d times:\n%s", said(), r.logged())
 	}
 	r.script(script{Offers: newerOffers()})
-	c.pass(25 * time.Hour)
+	c.pass(61 * time.Minute)
 	eventually(t, "a read that works replaces the list", func() bool { return slices.Equal(d.Models().IDs, []string{"a/newer"}) })
 }
 

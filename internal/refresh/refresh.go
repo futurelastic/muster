@@ -30,15 +30,6 @@ func Daily() Schedule {
 	return Schedule{Every: 12 * time.Hour, Retry: time.Hour, Check: 5 * time.Minute}
 }
 
-// DailyOrTomorrow is Daily for a read that borrows something a person also uses,
-// or starts the runtime's own program for it alone: one that failed is tried again
-// a day later, not within the hour (muster #1003).
-func DailyOrTomorrow() Schedule {
-	s := Daily()
-	s.Retry = 24 * time.Hour
-	return s
-}
-
 // Run calls read at once, and again each time it falls due, until ctx ends. read
 // reports whether it worked; first is true for the first call. now is the clock
 // the due time is judged by.
