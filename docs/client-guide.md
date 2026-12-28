@@ -2210,10 +2210,10 @@ sign-in moves it and ordinary use does not. With no sign-in file (a machine
 signed in only by a token in its environment) the field is absent and no event
 fires. Whether renewing tokens also rewrites the file was not measured.
 Elsewhere the value is the time of the runtime's state file, which also changes
-in ordinary use, so `machine.account` can fire, and a session can read older than
-`generation`, with no new sign-in. Do not restart sessions on that alone there.
-The same is true on any platform where the service is run without its record
-root, or with a credential file of the operator's own.
+in ordinary use, so `machine.account` can fire, and a session's `startedAt` can
+be older than `generation`, with no new sign-in. Do not restart sessions on that
+alone there. A service run without its record root reads the state file on Linux
+too, and a credential file the operator names is read as it is.
 
 It describes the credential the service itself runs under, the one every
 session started with none of its own shares (`"default"` in `machine.quota`); a
