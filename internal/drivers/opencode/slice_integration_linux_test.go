@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -174,8 +175,11 @@ func TestRealSlice_AnOOMKillOfAToolLeavesTheRuntimeUp(t *testing.T) {
 
 // muster #770 point 4, against this host's own user manager and the REAL 2.6.6:
 // a tool server that ignores its closed input survives a group kill of the
-// engine, so it is the stray sweep — and only the stray sweep — that clears the
-// slice. Each case leaves the slice empty.
+// engine, and each case below leaves the slice empty. Only the case that kills
+// the engine needs the stray sweep for that (muster #980). The other three pass
+// with it off too: on a normal stop 2.6.6 ends its tool servers on the graceful
+// signal that comes before the group kill, which is what clears the close case;
+// for the refused create and the engine left behind the reason was not traced.
 //
 //	FLEET_SLICE_INTEGRATION=1        this host's user systemd manager
 //	FLEET_OPENCODE_INTEGRATION=1     the real-runtime gate
@@ -319,9 +323,8 @@ func waitSliceEmpty(t *testing.T, name string) {
 }
 
 // A tool server that ignores its closed input: the positive control, then a
-// close that leaves the slice empty. With the stray sweep off (withoutStraySweep)
-// the tool server survives the group kill and this case fails, which is what
-// proves the sweep is what clears the slice.
+// close that leaves the slice empty. It passes with the stray sweep off as well
+// (the engine ends the tool server itself), so it says nothing about the sweep.
 func TestRealSlice_AToolServerThatIgnoresItsClosedInputLeavesTheSlice(t *testing.T) {
 	bin := requireV2Probe(t)
 	name := slicetest.Real(t)
@@ -345,9 +348,46 @@ func TestRealSlice_AToolServerThatIgnoresItsClosedInputLeavesTheSlice(t *testing
 	waitSliceEmpty(t, name)
 }
 
+// The same tool server, and an engine that gets no chance to end it: SIGKILL, as
+// a crash would. The slice has to empty before any close, by the sweep that runs
+// when the engine ended by itself; with the stray sweep off (withoutStraySweep)
+// the tool server stays and this case fails.
+func TestRealSlice_AToolServerOfAnEngineThatDiedLeavesTheSlice(t *testing.T) {
+	bin := requireV2Probe(t)
+	name := slicetest.Real(t)
+	report := filepath.Join(t.TempDir(), "report")
+	d := v2StateDriver(t, bin, t.TempDir(),
+		WithProviders([]string{builtinProvider}),
+		WithSessionSlice(sessionslice.New(name, sessionslice.WithLogf(t.Logf))), withStraySweep(),
+		WithOperatorToolServers(sliceProbeServers(t, report)))
+	t.Cleanup(func() { _ = d.Shutdown() })
+
+	sess := sliceCreate(t, d, "died")
+	probe := waitMarker(t, report)
+	if !anyInSlice(probe, name) {
+		t.Fatalf("the tool server %v is not in the slice %s", probe, name)
+	}
+	t.Logf("the tool server %v is in %s", probe, name)
+
+	known, ok := d.wasSeen(sess.ID)
+	if !ok || known.srv == nil {
+		t.Fatalf("no engine is known for %s", sess.ID)
+	}
+	pid := known.srv.proc.pid()
+	if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
+		t.Fatalf("killing the engine %d: %v", pid, err)
+	}
+	waitGone(t, "the engine", pid)
+	waitSliceEmpty(t, name)
+
+	if _, err := d.Close(t.Context(), testReq, sess.SessionRef); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+}
+
 // A refused create: a second tool server exits at once, so the runtime cannot
-// connect it and the create is refused. What the engine and the probe it started
-// leave behind must be swept, and the slice must empty.
+// connect it and the create is refused. Whatever the engine and the probe it
+// started leave behind, the slice must empty.
 func TestRealSlice_ARefusedCreateLeavesTheSliceEmpty(t *testing.T) {
 	bin := requireV2Probe(t)
 	name := slicetest.Real(t)
