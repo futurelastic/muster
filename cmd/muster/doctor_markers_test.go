@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -30,6 +31,11 @@ func markerRows(t *testing.T, doc map[string]any) []doctorRow {
 // rulesScopedBy is one rule of every kind that takes an appliesTo, all scoped the
 // same way.
 func rulesScopedBy(scope map[string]any) map[string]any {
+	second := map[string]any{"access": "allow", "appliesTo": scope}
+	// A package-cache seed is a POSIX path, which a Windows config cannot hold (#303).
+	if runtime.GOOS != "windows" {
+		second["packageCache"] = map[string]any{"seed": "/srv/seed", "managers": []any{"npm"}}
+	}
 	return map[string]any{
 		"sessionEnv": []any{
 			map[string]any{"name": "PLAIN", "fromSession": "id"},
@@ -38,7 +44,7 @@ func rulesScopedBy(scope map[string]any) map[string]any {
 		"providerCredentials": []any{map[string]any{"provider": "openai", "use": "api-key", "appliesTo": scope}},
 		"createPolicy": []any{
 			map[string]any{"sandbox": map[string]any{"mode": "default", "network": "closed"}, "appliesTo": scope},
-			map[string]any{"packageCache": map[string]any{"seed": "/srv/seed", "managers": []any{"npm"}}, "appliesTo": scope},
+			second,
 		},
 		"opencode": map[string]any{"mcp": map[string]any{
 			"cards": map[string]any{"type": "remote", "url": "http://127.0.0.1:9/mcp", "appliesTo": scope},
@@ -55,7 +61,7 @@ func TestDoctor_WarnsAboutEachRuleThatNamesAMarker(t *testing.T) {
 		"sessionEnv[1] (SCOPED)",          // the environment rule
 		"providerCredentials[0] (openai)", // the credential rule
 		"createPolicy[0]",                 // the sandbox rule
-		"createPolicy[1]",                 // the package-cache rule
+		"createPolicy[1]",                 // the access and package-cache rule
 		`opencode.mcp "cards"`,
 	} {
 		if !strings.Contains(rows[0].Summary, place) {
