@@ -2,6 +2,7 @@ package tmux
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"fmt"
 	"io"
@@ -601,7 +602,7 @@ func (d *Driver) Subscribe(ctx context.Context, req fleet.Request, filter driver
 
 	// The lifecycle client: attached to an arbitrary session, listened to
 	// for fleet-wide session appearance and disappearance.
-	life, err := d.dial(d.dialCtx(streamCtx, rows[0].session), d.bin, rows[0].session)
+	life, err := d.dial(d.dialCtx(streamCtx, rows[0].muxName()), d.bin, rows[0].muxName())
 	if err != nil {
 		cancel()
 		return nil, fmt.Errorf("subscribe: opening lifecycle client: %w", err)
@@ -653,7 +654,7 @@ func (d *Driver) Subscribe(ctx context.Context, req fleet.Request, filter driver
 				len(rows), maxContentClients)
 			break
 		}
-		conn, err := d.dial(d.dialCtx(streamCtx, r.session), d.bin, r.session)
+		conn, err := d.dial(d.dialCtx(streamCtx, r.muxName()), d.bin, r.muxName())
 		if err != nil {
 			continue // a session that vanished between enumerate and dial
 		}
@@ -790,7 +791,7 @@ func (s *eventStream) reattachLifecycle(ctx context.Context) (ctlConn, error) {
 		cancel()
 		if err == nil || isDefaultUnread(err) {
 			for _, r := range rows {
-				if conn, derr := s.d.dial(s.d.dialCtx(ctx, r.session), s.d.bin, r.session); derr == nil {
+				if conn, derr := s.d.dial(s.d.dialCtx(ctx, r.muxName()), s.d.bin, r.muxName()); derr == nil {
 					return conn, nil
 				}
 			}
@@ -1453,7 +1454,9 @@ func (s *eventStream) attachContent(ctx context.Context, sess fleet.Session) {
 	if len(s.conns) >= maxContentClients+1 {
 		return
 	}
-	conn, err := s.d.dial(s.d.dialCtx(ctx, sess.ID), s.d.bin, sess.ID)
+	// muster #873: the client attaches by the multiplexer's name.
+	mux := cmp.Or(sess.Name, sess.ID)
+	conn, err := s.d.dial(s.d.dialCtx(ctx, mux), s.d.bin, mux)
 	if err != nil {
 		return
 	}

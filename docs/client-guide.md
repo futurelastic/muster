@@ -1030,11 +1030,11 @@ work. Offer it where the runtime's capabilities say `renames: true`.
 Read the event by the keys it has: a `to` means the id moved; `id` with `name` means
 only the name did. Never read `to` as present.
 
-> **Accepted, partly built.** A contract that separates the id from the name — the
+> **The id and the name.** A contract that separates the id from the name — the
 > service mints the id, fixed for the session's life, so a rename changes only
 > the name — is recorded in
 > [ADR 870](adr/870-a-session-has-a-fixed-id-made-by-the-service-and-a-separate-name.md)
-> and built in stages by #871–#873. **#871 has landed**: a call addressed by a
+> and built in stages by #871–#873. **#871**: a call addressed by a
 > name the session used to hold still reaches it, so `close`, `discard`, `keys`,
 > `rename` and `interrupt` through such an old name are refused `409 stale-name`
 > (the rest act, each carrying its own check), a read returns the session with its
@@ -1043,9 +1043,10 @@ only the name did. Never read `to` as present.
 > is percent-encoded UTF-8 (`url.PathEscape`) — a space is `%20`, a `+` is a literal
 > plus — so percent-decode it (not form decoding), or use it as it stands as the
 > `{id}` path segment; it is present exactly when the address resolved through an
-> old name. **#872 has landed** (the fixed-id half above). Still to come: a
-> service-minted fixed id on the terminal runtime (#873). The rest of
-> this guide describes the build today.
+> old name. **#872**: the fixed-id half above. **#873**: on a machine started with
+> `FLEET_TMUX_FIXED_IDS=on`, a new session on the terminal runtime has an id the
+> service made, so read the `id` a create returns and never expect it to equal the
+> name. A session made with the setting off keeps its name as its id.
 
 Read the `202` body's `title` field (muster#222) if you ever reconcile a
 session's name against anything the runtime itself reports — its own title is

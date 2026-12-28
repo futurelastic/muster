@@ -434,11 +434,12 @@ resolved name *is* the id, so a rename moves the session's id** — the process
 keeps the value it booted with, which after a rename no longer matches the
 session's current id or name.
 
-> **Accepted, not built.** A contract that separates the id from the name — the
-> service mints an opaque id, fixed for the session's life, so a rename changes
-> only the name and this value stays current — is recorded in
-> [ADR 870](adr/870-a-session-has-a-fixed-id-made-by-the-service-and-a-separate-name.md)
-> and built by #871–#873. This page describes the build today.
+> **With the fixed-id setting on** (`FLEET_TMUX_FIXED_IDS=on`, muster #873) a
+> session on the terminal runtime is given this value as an opaque id the service
+> made, fixed for the session's life, so a rename changes only the name and the
+> value stays current. A session made with the setting off is as described above.
+> The contract is recorded in
+> [ADR 870](adr/870-a-session-has-a-fixed-id-made-by-the-service-and-a-separate-name.md).
 
 **Only runtimes that know the id before the process starts can honour it.** The
 service resolves the id at create, so it exists before the process starts; whether

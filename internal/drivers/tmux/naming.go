@@ -220,7 +220,7 @@ func reservedSignInName(name string) bool {
 func dropReservedRows(rows []paneRow) []paneRow {
 	kept := rows[:0]
 	for _, r := range rows {
-		if reservedSignInName(r.session) {
+		if reservedSignInName(r.muxName()) {
 			continue
 		}
 		kept = append(kept, r)
@@ -310,6 +310,7 @@ func (d *Driver) claimName(ctx context.Context, requested, marker string) (claim
 	for held := range d.heldNames {
 		taken[held] = true
 	}
+	d.idsTaken(taken) // muster #873: no session takes another's id as its name
 	name, applied, ok := d.pickName(requested, marker, live, taken,
 		func(n string) bool { return driver.ClaimName(ctx, n) })
 	if !ok {
@@ -346,7 +347,7 @@ func (d *Driver) checkNameFree(ctx context.Context, name string, listed, keepsFi
 	if listed || !keepsFiles && !d.hasNameLeftovers(name) {
 		return nil
 	}
-	live, err := d.sessionLive(ctx, name)
+	live, err := d.nameLive(ctx, name)
 	if err != nil {
 		return &fleet.Error{
 			Kind: fleet.ErrorUnreachable,

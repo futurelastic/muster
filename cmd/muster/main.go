@@ -51,6 +51,10 @@
 //	                       server hands its security session to every
 //	                       session it runs, and a desktop one loses the
 //	                       login Keychain-held logins of agent runtimes.
+//	FLEET_TMUX_FIXED_IDS   set to "on" to give every new "tmux" session an id
+//	                       the service makes, fixed for its life and apart
+//	                       from its name, so a rename moves the name only
+//	                       (muster #873). Off by default.
 //	FLEET_TMUX_SANDBOX     set to "off" to stop the "tmux" runtime offering a
 //	                       sandbox (muster #345). Left on, the runtime declares
 //	                       one only on a host where its agent CLI was measured
@@ -764,6 +768,13 @@ func main() {
 		// keeps refusing with the reason. FLEET_TMUX_SANDBOX=off opts out.
 		if strings.ToLower(os.Getenv("FLEET_TMUX_SANDBOX")) != "off" {
 			opts = append(opts, tmux.WithSandbox(tmux.SandboxOptions{}))
+		}
+		// muster #873: give each new session a fixed id the service makes,
+		// apart from the name the multiplexer holds it under. Off by default;
+		// turning it off again keeps the ids already made.
+		if strings.ToLower(os.Getenv("FLEET_TMUX_FIXED_IDS")) == "on" {
+			opts = append(opts, tmux.WithFixedIDs())
+			log.Print("muster: FLEET_TMUX_FIXED_IDS=on — new terminal sessions get a fixed id of their own, apart from their name (#873)")
 		}
 		// Where the runtime keeps its own local credential material —
 		// stat'ed, never read, to answer #12 (SessionState.CredentialGeneration,
