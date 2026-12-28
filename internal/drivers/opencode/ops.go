@@ -984,14 +984,9 @@ func (d *Driver) usageForState(ctx context.Context, srv *server, id string, idle
 	return u
 }
 
-// Respond answers the tool-permission ask a session is parked on (§3, muster
-// #296): once, always or reject, through the runtime's own permission-reply
-// endpoint. permission.go has the contract and what is refused.
-//
-// Only a tool-permission ask is answerable here. A runtime "question" is a
-// different surface with a different shape, and mapping it onto this one would be
-// the guessed mapping §5.6 forbids: such a session is answered `unsupported`,
-// with the reason, and the caller still has Interrupt.
+// Respond answers what a session is parked on (§3): a tool-permission ask (muster
+// #296: once, always or reject; permission.go has the contract) or a structured
+// question (muster #812; question.go), each through the runtime's own route.
 func (d *Driver) Respond(ctx context.Context, req fleet.Request, ref fleet.SessionRef, resp fleet.Response) (fleet.DeliveryReceipt, error) {
 	known, unlock, err := d.liveFor(ctx, ref.ID) // muster #421: starts a parked session again
 	if err != nil {

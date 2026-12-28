@@ -134,22 +134,22 @@ var contractCases = []contractCase{
 		scenario: turns(turn(echo(), asksQuestion("which one?", "the first", "the second"), says("thank you"), idle())),
 		act: func(h *harness) func(fleet.RecordPage, fleet.TurnsPage) error {
 			h.sendQueued("choose")
-			before := h.be.Writes(h.t)
-			res := h.request("POST", h.sessionPath("/respond"), map[string]any{"choice": 1})
-			var answered error
-			if res.status != http.StatusOK {
-				answered = fmt.Errorf("respond to a structured question answered %d", res.status)
-				// Refused: whatever it said, nothing may have reached the engine.
-				if after := h.be.Writes(h.t); !slices.Equal(before, after) {
-					h.t.Errorf("a refused respond reached the engine: %q", after[len(before):])
-				}
-			} else {
-				h.await(fleet.StatusIdle)
-				if got := h.be.Answers(h.t); !slices.Equal(got, []int{1}) {
-					h.t.Errorf("the engine was answered %v, want option 1", got)
-				}
+			p := h.await(fleet.StatusWaitingInput).Prompt
+			if p == nil || p.Kind != "" || p.Nonce == "" || len(p.Options) < 2 ||
+				p.Options[0] != "the first" || p.Options[1] != "the second" {
+				h.t.Fatalf("waiting on input with the prompt %+v", p)
 			}
-			return func(fleet.RecordPage, fleet.TurnsPage) error { return answered }
+			var r fleet.DeliveryReceipt
+			h.into(h.request("POST", h.sessionPath("/respond"), map[string]any{"choice": 1, "nonce": p.Nonce}),
+				"respond", &r)
+			if r.Outcome != fleet.OutcomeSubmitted {
+				h.t.Fatalf("respond: outcome %q: %s", r.Outcome, r.Reason)
+			}
+			h.await(fleet.StatusIdle)
+			if got := h.be.Answers(h.t); !slices.Equal(got, []int{1}) {
+				h.t.Errorf("the engine was answered %v, want option 1", got)
+			}
+			return func(fleet.RecordPage, fleet.TurnsPage) error { return nil }
 		}},
 	{name: "permission_respond",
 		scenario: turns(turn(echo(), asksPermission("bash"), says("done"), idle())),
