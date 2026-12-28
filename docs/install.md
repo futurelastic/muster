@@ -1666,6 +1666,7 @@ authority than starting a session).
   session matches when its runtime is listed and it names one of the agents or
   markers; an axis left out means any; `exceptUnder`, which only `sessionEnv` takes,
   is refused here) and one axis of its own, `permissionModes`.
+  **`markers` is deprecated** (below, *`markers` is deprecated*).
   **A `bypass` session is excluded unless `permissionModes` names `"bypass"`**: left
   out, it means `["default"]`. Naming an agent or a marker that happens to run in
   `bypass` is not naming `bypass`. A remote server acts outside any sandbox by
@@ -1895,7 +1896,7 @@ that. So the operator chooses, in the file `FLEET_CONFIG` names:
 ```json
 {
   "providerCredentials": [
-    { "provider": "openai", "use": "api-key",      "appliesTo": { "markers": ["metered"] } },
+    { "provider": "openai", "use": "api-key",      "appliesTo": { "agents": ["metered"] } },
     { "provider": "openai", "use": "subscription" }
   ]
 }
@@ -1904,7 +1905,8 @@ that. So the operator chooses, in the file `FLEET_CONFIG` names:
 - **An entry names the provider (`openai`), the credential (`"subscription"` or
   `"api-key"`) and an optional `appliesTo`** with `runtimes`, `agents` and `markers`,
   the same shape and the same matching as those three of a `sessionEnv` entry's
-  (`exceptUnder` is `sessionEnv`'s alone and is refused here). **The first entry
+  (`exceptUnder` is `sessionEnv`'s alone and is refused here; `markers` is deprecated,
+  see *`markers` is deprecated* below). **The first entry
   whose scope matches a session decides**, in file order. An entry written after one
   that already matches everything it could is refused at start, naming it: it would do
   nothing. A misspelt runtime id is refused the same way.
@@ -1979,7 +1981,7 @@ default `packageCache` for a confined one.
 
 - **`appliesTo` is optional**, with `runtimes`, `agents` and `markers`: the same shape and the same
   matching as those three of a `sessionEnv` entry's (`exceptUnder` is `sessionEnv`'s alone and is
-  refused here), and `agents` also matches an `agentSpec`'s name. **For each key,
+  refused here; `markers` is deprecated, see below), and `agents` also matches an `agentSpec`'s name. **For each key,
   the first rule that sets it and whose scope matches a create decides**, in file order. The keys are
   decided on their own: the `access` rule that matched says nothing about the sandbox, so a later rule
   that sets one still reaches the same create. A rule written after one that already decides every create
@@ -2110,6 +2112,22 @@ that does not gets none. A `packageCache` rule key makes a seed the machine's ow
   each now), and by `muster doctor` as `packagecache.policy`: `fail` when a seed is not a directory that
   exists or lacks a manager's directory, `warn` when a runtime a rule reaches cannot start from it, `pass`
   otherwise; its detail says when no `sandbox` rule exists to give the unconfined creates a profile.
+
+### `markers` is deprecated
+
+A session's icon belongs at the end of its `name`, so `marker` leaves in a later
+version and `markers` leaves every `appliesTo` with it (muster #934,
+[ADR 934](adr/934-the-icon-is-part-of-the-name.md)): a `sessionEnv` entry's, a
+`providerCredentials` entry's, a `createPolicy` rule's and a tool server's.
+**Scope a rule by `agents` or `runtimes` instead.** It behaves as before until
+then.
+
+Move the rules before the callers. `markers` matches the `marker` a create sends
+and nothing in the name, so a create that puts its icon only in `name` already
+falls outside a rule that names it. `muster doctor` warns with row
+`config.markers`, naming every such rule by its place in the file:
+`createPolicy[0]`, `sessionEnv[2] (NAME)`, `providerCredentials[0] (openai)`,
+`opencode.mcp "name"`. A machine with no such rule has no row.
 
 ### Plan figures for the terminal runtime: `statusLinePlanLimits`
 
@@ -2396,15 +2414,22 @@ every tool server it was configured with has connected or given up, a project's
 own included, and a request cut off before then leaves it unable to run a turn.
 So a start waits a few seconds and goes on: the state says the runtime has not
 answered yet, and changes, with a `session.state` event, when it has. A runtime
-still unanswered when the service stops is not taken over at the next start; a
-new one is started for the session. A session created with caller-supplied
-environment is the exception: the service never keeps that environment, so it
-cannot start one, and the session is listed `unknown` until its caller revives
-it. Either way, a turn that was still waiting for that answer when the service
-stopped does not run by itself, so send it again; the conversation keeps its text. That turn is reported `interrupted`
-(retryable) where the stopping service ended the old runtime
-(`FLEET_OPENCODE_ADOPT=off`). Where the next start ended it, as it does by
-default, it is reported `failed` with `MessageAbortedError`.
+still unanswered when the service stops is ended by that stop, with adoption on
+too, and the next start starts a new one for the session. A session created with
+caller-supplied environment is the exception: the service never keeps that
+environment, so it cannot start one, and the session is listed `unknown` until
+its caller revives it. Either way, a turn that was still waiting for that answer
+does not run by itself, so send it again; the conversation keeps its text. That
+turn is reported `interrupted` (retryable). A service that ends without a clean
+stop (a crash, a kill) cannot end the runtime first, so a runtime that outlives
+it marks that turn aborted. It is not taken over, and the next start reports the
+turn `interrupted` all the same, from what the session's record kept: a turn the
+caller aborted, or one the runtime failed, still reads `failed`. It reads
+`failed` as well where the record cannot tell: an abort sent with no reply
+running (and no message of the caller's waiting for one) leaves later cut turns
+of that same runtime unlabelled, and a record written by an earlier version kept
+nothing. (A record that could not be saved when the abort was sent is logged; an
+aborted turn can then read `interrupted`.)
 
 The service listens on its loopback entries **earlier in a start** than on the
 rest while the runtime and the setting are both on, because a runtime connects its

@@ -1164,7 +1164,7 @@ Idempotency-Key: 4f1c9e2a-…          ← REQUIRED
   "name": "alpha",                   ← what you want it called; a REQUEST, not a guarantee
   "runtime": "claude-code-tmux",     ← optional; omitted means the machine's only runtime
   "agent": "…", "model": "…", "effort": "…",   ← optional hints (see below)
-  "marker": "…",                     ← optional session-type stamp appended to the name
+  "marker": "…",                     ← DEPRECATED: put the icon at the end of "name" (below)
   "remoteControl": true,             ← optional; OMITTED IS NOT false (see below)
   "prompt": "first instruction",     ← optional, delivered once the agent is ready
   "trustCwd": true,                  ← optional consent to the folder-trust question (see below)
@@ -1285,7 +1285,7 @@ its rules.
 this runtime: a client cannot add a tool server. The operator of a machine can define
 some (`opencode.mcp` in the machine's configuration file,
 [`install.md`](install.md#tool-servers-the-operator-gives-opencode-sessions)) and say
-which sessions get each by agent, marker or permission mode; a `bypass` or `auto` session
+which sessions get each by agent, runtime or permission mode (by marker too, deprecated); a `bypass` or `auto` session
 gets one only where the operator named `bypass` for it. You pass nothing on the create. The
 runtime lists such a server's tools like any other, under the posture and the provider
 policy the session already has. A server the machine meant for your session that cannot
@@ -1766,19 +1766,20 @@ read and check again rather than treating the create response as the final
 word. `remoteControl: false` is the one case that resolves immediately, to a
 settled `known: false`, because there was never anything to wait for.
 
-**`marker` stamps the session type onto the name**, because on some substrates
-the name is the only channel there is — it is what listings, remote clients and
-humans all see. The driver carries a marker and never stacks one: a name that
-already ends in a marker keeps the one it has. What a marker *means* is yours;
-the service has no vocabulary of its own.
+**A session's icon goes at the end of `name`** — on some substrates the name is
+the only channel there is, since it is what listings, remote clients and humans
+all see. A taken name is numbered in front of the icon (`alpha-2💬`), so it stays
+last. What an icon *means* is yours; the service has no vocabulary of its own.
+Read it from the end of `name`, and put a fact that must survive a rename in
+`labels`.
 
-**Group by `marker` on the session, not by the end of `name`.** Every read
-returns `marker` — the marker your create applied — so you never need a suffix
-test that cannot tell a marker from a name that merely ends in the same
-characters. It is read-only, it is not a label, and it survives a rename.
-Absent means the machine holds no record of one (no marker sent, the name kept
-a different marker it already had, or the session predates the field) — not
-that the session has no type.
+**`marker` is deprecated** (muster #934, [ADR 934](adr/934-the-icon-is-part-of-the-name.md)):
+both the field on a create and the field on a session leave in a later version.
+Until then a `marker` you send is appended to the name, never stacked (a name
+that already ends in one keeps it), and reported back as `marker`, which a rename
+does not change. So the two can disagree; the name is the one to believe. Before
+you stop sending it, ask the machine's operator whether a rule there names it: a
+`markers` rule does not match an icon that is only in `name`.
 
 **`name` may be rewritten, and this is when it matters.** The driver sanitises
 it, and numbers it if a session of that name is already live — so asking twice

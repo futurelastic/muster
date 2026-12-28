@@ -428,6 +428,14 @@ func (s *subscription) retryAttach(srv *server) {
 		delete(s.retrying, srv)
 		s.mu.Unlock()
 	}()
+	// muster #816: a panic ends this follower's stream as a gap: it may have said
+	// only part of where the server's sessions stand.
+	defer func() {
+		if p := recover(); p != nil {
+			s.d.sayPanic("attaching late to the event bus of session "+s.d.runtimeName(srv), p)
+			s.fail(s.d.gapAfterPanic("attaching late to the runtime's event bus"))
+		}
+	}()
 	wait := busReopenMin
 	for {
 		t := time.NewTimer(wait)

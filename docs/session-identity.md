@@ -35,7 +35,7 @@ A list under `sessionEnv` in the same JSON file `principals`, `peers`,
       "name": "FLEET_IDENTITY",
       "fromFile": "/absolute/path/an/operator/controls",
       "required": true,
-      "appliesTo": {"agents": ["some-agent"], "markers": []}
+      "appliesTo": {"agents": ["some-agent"]}
     }
   ]
 }
@@ -47,7 +47,7 @@ A list under `sessionEnv` in the same JSON file `principals`, `peers`,
 | `fromFile` | An absolute path this machine reads **fresh on every create** — see "Restart enables it; rotation needs nothing" below. "Absolute" follows the host's own rule: a leading `/` on Unix; a drive or UNC path on Windows (`C:\\ProgramData\\…\\token` once JSON-escaped). A relative path is refused on every host. It may carry the `{agent}` placeholder, so one entry reads a different file per agent — see "One entry, a file per agent". |
 | `fromSession` | The other source: the created session's own identity, `"ref"` (`<machine>/<id>`) or `"id"` (the bare id). Exactly one of `fromFile` / `fromSession` per entry — see "Exporting the session's own identity" below. |
 | `required` | Fail closed (`true`) or omit the variable (`false`) when the file cannot be used. An omission is quiet only when the file does not exist; a file that is there and unusable is reported — see "A `fromFile` value is one line". Per entry, not machine-wide — see "Fail-closed, per entry". |
-| `appliesTo` | Optional. `runtimes`, `agents` and/or `markers`: `runtimes` is matched against the runtime the session is created on, `agents` / `markers` against `SessionSpec.Agent` / `SessionSpec.Marker`. Absent or all-empty matches every session on every runtime the machine registers. `exceptUnder` takes sessions out again by their working folder — see "Scoping: `appliesTo`". |
+| `appliesTo` | Optional. `runtimes`, `agents` and/or `markers`: `runtimes` is matched against the runtime the session is created on, `agents` / `markers` against `SessionSpec.Agent` / `SessionSpec.Marker`. Absent or all-empty matches every session on every runtime the machine registers. `markers` is **deprecated** — see *`markers` is deprecated*. `exceptUnder` takes sessions out again by their working folder — see "Scoping: `appliesTo`". |
 
 Nothing here is optional to *validate*: every entry is checked once, at daemon
 start, against the same rule set a Go test exercises directly
@@ -278,6 +278,19 @@ other than the configured identity costs a configuration edit, not a code
 change and a deploy on the exact path where a bug means every new session on
 the machine refuses.
 
+### `markers` is deprecated
+
+A session's icon belongs at the end of its `name`, and `marker` leaves in a later
+version (muster #934, [ADR 934](adr/934-the-icon-is-part-of-the-name.md)). So does `markers`
+in every `appliesTo`: a `sessionEnv` entry's, a `providerCredentials` entry's, a
+`createPolicy` rule's and a tool server's. **Scope a rule by `agents` or
+`runtimes` instead.**
+
+Move the rules first. `markers` matches the `marker` a create sends and nothing in
+the name, so a create that puts its icon only in `name` already falls outside a
+rule that names it. `muster doctor` lists every rule that names a marker, by its
+place in the file (row `config.markers`).
+
 ### How the three selectors combine
 
 `runtimes` is a gate in front of `agents`/`markers`, not a third alternative
@@ -295,7 +308,7 @@ An empty list on any axis means "any" for that axis. So:
 | `{"runtimes": ["opencode"]}` | every session on that runtime, whatever its agent or marker |
 | `{"agents": ["sid"]}` | sessions of that agent, on every runtime — unchanged from before `runtimes` existed |
 | `{"runtimes": ["opencode"], "agents": ["sid"]}` | that agent's sessions on that runtime only |
-| `{"runtimes": ["opencode"], "agents": ["sid"], "markers": ["filing"]}` | on that runtime, sessions of that agent **or** carrying that marker |
+| `{"runtimes": ["opencode"], "agents": ["sid"], "markers": ["filing"]}` | on that runtime, sessions of that agent **or** carrying that marker (deprecated) |
 
 `agents` and `markers` alternate with each other exactly as they always did;
 adding `runtimes` narrows what they reach and never widens it.

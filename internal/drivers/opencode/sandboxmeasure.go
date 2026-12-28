@@ -162,7 +162,8 @@ func (d *Driver) refreshSandboxAsync() {
 		}()
 		ctx, cancel := context.WithTimeout(context.Background(), sandboxProbeTimeout+5*time.Second)
 		defer cancel()
-		d.sandboxCurrent(ctx, false)
+		// muster #816: a panic costs this measurement; the answer in hand stands.
+		d.contained("measuring the sandbox", func() { d.sandboxCurrent(ctx, false) })
 	}
 	if d.sandboxGo != nil {
 		d.sandboxGo(run)

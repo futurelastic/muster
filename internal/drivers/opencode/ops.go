@@ -448,6 +448,7 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 			rec.CacheCopy = srv.sandbox.PackageCache.Copy
 		}
 		d.stampProcess(rec, srv)
+		judgeRestart(rec, nil) // muster #992: no turn yet, so nothing has ended
 		if err := d.store.write(rec); err != nil {
 			d.discardServer(srv)
 			return fleet.Session{}, err
@@ -1013,6 +1014,7 @@ func (d *Driver) Interrupt(ctx context.Context, req fleet.Request, ref fleet.Ses
 	defer cancel()
 	defer d.invalidateStatus(known.srv) // muster #419: an aborted turn changes the status
 	path := "/session/" + url.PathEscape(ref.ID) + "/abort"
+	d.recordAbort(ctx, known.srv, ref.ID) // muster #992: before the abort is sent
 	if err := d.do(ctx, known.srv, "POST", path, nil, nil); err != nil {
 		if isNotFound(err) {
 			return fleet.Ack{}, fmt.Errorf("%w: %q", fleet.ErrNoSuchSession, ref.ID)
@@ -1342,7 +1344,21 @@ func (d *Driver) List(ctx context.Context, req fleet.Request, filter driver.List
 		wg.Add(1)
 		go func(srv *server, r *statusRead) {
 			defer wg.Done()
+			answered := false
+			// muster #816: a panic here costs this server its answer, or only the
+			// turn read that follows it, and no other server anything.
+			defer func() {
+				if p := recover(); p != nil {
+					d.sayPanic("the listing's read of session "+d.runtimeName(srv), p)
+					if !answered {
+						r.statuses, r.stale, r.err = nil, false, errPanicked("the listing's read of this session's runtime")
+					}
+				}
+			}()
+			d.reached(reachedListing)
 			r.statuses, r.staleAt, r.stale, r.refreshing, r.err = d.statusForListing(r.budget, ctx, srv)
+			answered = true
+			d.reached(reachedListingTurns)
 			if r.stale {
 				// The map is last known, not current: nothing in it may be
 				// observed as today's state (muster #549).

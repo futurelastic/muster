@@ -245,18 +245,28 @@ func (d *Driver) runMove(m *move, rec *sessionRecord, env map[string]string, bas
 	srv, interrupted, err := d.runMoveStart(m, rec, env, base)
 	m.srv, m.interrupted, m.err = srv, interrupted, err
 	unlock := d.lockLifecycle(m.id)
-	finish(srv, interrupted, err)
+	defer unlock()
+	// muster #816: finish runs under the lock; a panic in it must still free the
+	// lock and the entry.
+	d.contained("finishing the move of session "+m.id, func() { finish(srv, interrupted, err) })
 	d.mu.Lock()
 	delete(d.moves, m.id)
 	d.mu.Unlock()
-	unlock()
 }
 
 // runMoveStart takes a move slot, then runs the start under a context bounded by
 // the move's budget, timed from the slot so waiting for a slot does not eat it.
 // A move cancelled before it took a slot returns context.Canceled without
 // starting anything.
-func (d *Driver) runMoveStart(m *move, rec *sessionRecord, env map[string]string, base context.Context) (*server, *fleet.TurnEnd, error) {
+func (d *Driver) runMoveStart(m *move, rec *sessionRecord, env map[string]string, base context.Context) (srv *server, interrupted *fleet.TurnEnd, err error) {
+	// muster #816: a panic is a move that failed, which finish and every waiter
+	// already handle.
+	defer func() {
+		if p := recover(); p != nil {
+			d.sayPanic("moving session "+m.id, p)
+			srv, interrupted, err = nil, nil, errPanicked("moving this session")
+		}
+	}()
 	select {
 	case d.moveSlots() <- struct{}{}:
 		defer func() { <-d.moveSlots() }()

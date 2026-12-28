@@ -108,6 +108,13 @@ type sessionRecord struct {
 	// over, is described by what it has. Optional: a record from before it existed
 	// reads as a runtime that was never offered it.
 	MessagingTool *recordedMessaging `json:"messagingTool,omitempty"`
+	// Asked is what is known of the turns under a runtime that had not yet said
+	// whether the messaging tool connected, and CutReply the reply a start found
+	// cut by the end of the service (muster #992; cutreply.go). Both optional: a
+	// record from before they existed has no evidence, and its aborted turns read
+	// as the runtime stored them; the record's version is unchanged.
+	Asked    *askedRecord `json:"asked,omitempty"`
+	CutReply string       `json:"cutReply,omitempty"`
 	// PermissionMode is the posture the create asked for ("bypass", "auto" or
 	// empty), so a relaunch writes the same configuration and starts with the same
 	// arguments. A build that predates "auto" reads it as the ordinary mode, which

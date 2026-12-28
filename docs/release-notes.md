@@ -12,6 +12,21 @@ final that carried it; a final that carried no entry has no heading.
 
 ## Next version (unreleased)
 
+## v0.41.0
+
+- **A person's own create now delivers a first prompt that is a command on `acp` sessions too** (muster #983). The
+  create was refused `invalid` for every caller, although `input` took the same text from a person. It is now
+  delivered as typed where the service finds the create to be a person's own turn, by the same rules as `input`.
+  Without that it is refused as before. **What to do:** note that a client holding `human-relay` has its create's
+  `/` prompt run as a command.
+
+- **The machine's `credentialGeneration` now moves on a sign-in, not on ordinary use, where the sign-in is kept in a
+  file** (muster #853, terminal runtime). On Linux it was the time of the runtime's state file, which is rewritten all
+  the time, so `machine.account` fired and sessions read older than the sign-in in force with no new sign-in. It is now
+  the sign-in file's time, and absent where there is no such file (a machine signed in by an environment token). A
+  refused block on the machine's own sign-in likewise no longer ends on a state write. Elsewhere nothing changes.
+  **What to do:** treat an absent value as "cannot tell"; off Linux, do not read a move as proof of a sign-in.
+
 - **A session that opens another session can prove it, and the new one records its `parent`** (muster #914).
   A create may carry `Fleet-Session-Proof`, the calling session's own credential, beside its normal bearer. It
   needs `sessionCredentials`, grants nothing, and changes no call that does not send it. **What to do:** a tool

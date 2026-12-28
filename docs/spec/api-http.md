@@ -327,8 +327,8 @@ GET /v1/runtimes
                                           "appliesTo": { "agents": ["…"] },   runtime, in the order tried (#438);
                                           "readPaths": ["/abs"],              absent when none; appliesTo
                                           "writePaths": ["/abs"],             absent for a rule on every create
-                                          "network": "closed",
-                                          "enforceable": true } ],
+                                          "network": "closed",                ← `appliesTo.markers` is DEPRECATED (#934),
+                                          "enforceable": true } ],            in this list and the next
                      "packageCachePolicy": [ { "seed": "/abs",  ← the operator's default package-cache seeds
                                                "managers": ["go"],   that reach this runtime, in the order
                                                "allowFullCopy": false,   tried (#499); absent when none
@@ -618,7 +618,8 @@ PlanWindow {
   service does not know the provider of is **not listed**, never guessed, and one name
   that several providers read (two providers share one name) is not listed either. An
   entry whose `appliesTo` names other runtimes does not appear on this row; one that
-  narrows by agent or marker does, because the row is of the runtime and a session in
+  narrows by agent or marker (`markers`,
+  deprecated, muster #934) does, because the row is of the runtime and a session in
   that scope gets the key. A key file that is missing, unreadable, empty or malformed
   reads `degraded` with a reason, whether the entry is required or not — the reason says
   which of the two it is for a create — and a key file the service can read reads
@@ -2286,7 +2287,7 @@ Idempotency-Key: <caller-supplied, required>
                 "model": "...", "access": "ask",    ← instead of `agent` (#509)
                 "mcpServers": ["name"], "plugins": ["name"],        ← names the operator configured (#631)
                 "commands": [{"name": "...", "prompt": "..."}]},
-  "effort": "...", "name": "...", "marker": "...", "remoteControl": true,
+  "effort": "...", "name": "...", "marker": "...", "remoteControl": true,   ← `marker` is DEPRECATED (#934)
   "prompt": "...", "contextRef": "/abs/path", "trustCwd": false,
   "env": {"NAME": "value"}, "isolateEnvironment": true, "isolateConfiguration": true,
   "statusLinePlanLimits": false,                            ← opt in/out of the status line relay (#577)
@@ -2752,7 +2753,8 @@ itself (the opencode driver, session-abstraction.md §5.3) cannot use.
 
 **`name` is a request, not the id.** The driver owns the naming rules
 (session-abstraction.md §2.1) and may sanitize the name, number it against
-sessions already live, or append `marker`. A marker is carried, never
+sessions already live, or append `marker` (**deprecated**, muster #934: put the
+icon at the end of `name`; numbering goes in front of it). A marker is carried, never
 stacked, whatever alphabet it is drawn from — a name that already ends in
 the one sent keeps the one it has, so a caller resuming an already-marked
 name may send the same `marker` again without growing it (muster #88).
@@ -3517,7 +3519,8 @@ means the runtime carries it as of this read; `drifted: true` carries
 attempts one, lands on the *next* read, not this one — a single
 `drifted: true` is not a permanent condition.
 
-`marker` (session-abstraction.md §2.1) is the marker the session's `create`
+`marker` (session-abstraction.md §2.1, **deprecated**, muster #934: the icon is
+at the end of `name`, read it there) is the marker the session's `create`
 applied — sent as `marker` and ending the resolved name — so a caller groups
 sessions by type without a suffix test on `name` (muster #165). It is
 read-only: no route writes it, and `POST …/labels` cannot touch it, because it

@@ -153,8 +153,22 @@ func (d *Driver) postNextTurn(ctx context.Context, known knownSession, id string
 			}
 		}
 	}
+	// muster #816: a panic leaves none of them taken for ever. The one being posted
+	// is unknown if it may be on the wire; the rest go back to wait.
+	at, probe, settled := 0, &sendProbe{}, false
+	defer func() {
+		if settled || at >= len(msgs) {
+			return
+		}
+		if probe.mayHaveSent() {
+			d.finishNextTurn(s, id, msgs[at].ID, fleet.OutcomeUnknown,
+				"posting it panicked; the message may have arrived and is not sent again")
+			at++
+		}
+		back(at)
+	}()
 	for i, m := range msgs {
-		probe := &sendProbe{}
+		at, probe = i, &sendProbe{}
 		pctx, cancel := d.bounded(ctx)
 		link := d.linkMessage(id, m.Delivery, m.Text, true)
 		err := d.sendQuietPrompt(withProbe(pctx, probe), known.srv, id, m.Text,
@@ -176,15 +190,18 @@ func (d *Driver) postNextTurn(ctx context.Context, known knownSession, id string
 			// Refused for what it is: offering it again would be refused again.
 			d.finishNextTurn(s, id, m.ID, fleet.OutcomeRefused, "the runtime refused the message: "+err.Error())
 		case unwritten:
+			settled = true
 			back(i)
 			return
 		default:
 			d.finishNextTurn(s, id, m.ID, fleet.OutcomeUnknown,
 				"the runtime gave no answer; the message may have arrived and is not sent again")
+			settled = true
 			back(i + 1)
 			return
 		}
 	}
+	settled = true
 }
 
 func (d *Driver) finishNextTurn(s nextturn.Spool, session, id string, outcome fleet.Outcome, reason string) {

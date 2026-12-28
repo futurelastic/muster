@@ -1,5 +1,8 @@
 # ADR 165 — The applied marker is a read-only field on the session, not a label
 
+> Superseded by [934](934-the-icon-is-part-of-the-name.md): the icon belongs at the end of `name`, and
+> `marker` is deprecated. The field still works as below until a later version removes it.
+
 **Status:** accepted (2026-09-14)
 **Issue:** muster #165 · builds on #153, #96, #90
 

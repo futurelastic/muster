@@ -80,7 +80,7 @@ SessionSpec {
   effort?    : string
   account?   : string             // the account the session runs on, an id from the runtime's account list; absent means the machine's default; a driver that cannot put a session on a named account refuses `unsupported` (muster #795)
   name?      : string             // human-facing label
-  marker?    : string             // session-type stamp appended to the name
+  marker?    : string             // DEPRECATED (muster #934): session-type stamp appended to the name; the icon belongs at the end of `name`
   labels?    : map<string,string> // caller facts about the session, opaque; bounded (see below)
   remoteControl?: boolean         // reachable by remote clients; absent ≠ false
   prompt?    : string             // initial input
@@ -235,7 +235,7 @@ agent by name; the operator's value wins over the create's, and a value neither 
 the create with the reason.
 
 **A machine may make a sandbox the default, or require one** (muster #438). The operator's `createPolicy`
-(docs/install.md) may carry a `sandbox` rule for a runtime, agent or marker: a profile given to a create that
+(docs/install.md) may carry a `sandbox` rule for a runtime, agent or marker (deprecated, §2.1): a profile given to a create that
 names none (`default`), or one every create is held to (`required`). The same rule as everywhere in this
 section holds: a `required` profile a runtime cannot enforce refuses the create `unsupported` and is never
 started weaker, and a create's own profile is accepted under it only when it grants nothing the required one
@@ -508,6 +508,13 @@ it cannot read; or, for `done`, a last turn that ended — or work the service s
 input clears `done` and restarts the clock. The close is announced as `session.closed` with `reason`
 (`done` or `idle-lease`) and `principal: "muster"` (api-http.md §4). It is on by default and cheap
 while there is nothing to close: it runs only while some session carries one of these labels.
+
+**`marker` is deprecated** (muster #934, [ADR 934](../adr/934-the-icon-is-part-of-the-name.md)). A session's
+icon MUST be carried at the end of `name`, and a driver that numbers a taken name MUST number in front
+of the icon. `marker` on a create, `marker` on `Session` and `markers` in a rule's `appliesTo` leave in
+a later version; until then they behave as this section says. A caller SHOULD put the icon at the end of
+`name`, read it there, and scope a rule by `agents` or `runtimes`. `markers` matches only the `marker` a
+create sends, never an icon in `name`.
 
 **`marker` is also reported back, read-only, as `marker` on `Session`** (muster #165). It is
 the marker this session's create carried **and** the resolved name ended in, recorded by the driver

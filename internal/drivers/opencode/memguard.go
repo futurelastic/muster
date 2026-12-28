@@ -251,18 +251,21 @@ func (d *Driver) checkMemory(stop <-chan struct{}) {
 		if d.phaseOf(srv) != phaseRunning || srv.proc.pid() == 0 {
 			continue
 		}
-		rss, ok := d.measureRSS(srv)
-		if !ok {
-			continue
-		}
-		if d.memLimit > 0 && rss > d.memLimit {
-			d.stopForMemory(srv, causeMemoryLimit, fmt.Sprintf(
-				"the session's runtime process held %s of resident memory, over the limit of %s",
-				byteSize(rss), byteSize(d.memLimit)))
-			continue
-		}
-		left = append(left, memSample{id: id, srv: srv, rss: rss})
-		total += rss
+		// muster #816: a panic costs the pass this one session.
+		d.contained("the memory check of session "+id, func() {
+			rss, ok := d.measureRSS(srv)
+			if !ok {
+				return
+			}
+			if d.memLimit > 0 && rss > d.memLimit {
+				d.stopForMemory(srv, causeMemoryLimit, fmt.Sprintf(
+					"the session's runtime process held %s of resident memory, over the limit of %s",
+					byteSize(rss), byteSize(d.memLimit)))
+				return
+			}
+			left = append(left, memSample{id: id, srv: srv, rss: rss})
+			total += rss
+		})
 	}
 	if d.memBudget > 0 && total > d.memBudget {
 		d.stopOneForBudget(stop, left, total)
@@ -291,7 +294,10 @@ func (d *Driver) stopOneForBudget(stop <-chan struct{}, samples []memSample, tot
 			continue
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), parkReadTimeout)
-		idle, err := d.idleNow(ctx, c.srv, c.id)
+		var idle bool
+		var err error
+		// muster #816: a panic leaves this one not known to be idle.
+		d.contained("the idle check of session "+c.id, func() { idle, err = d.idleNow(ctx, c.srv, c.id) })
 		cancel()
 		if err == nil && idle {
 			d.stopForBudget(c, total)
@@ -366,9 +372,13 @@ func (d *Driver) stopForMemory(srv *server, cause, detail string) {
 		// The process is still there to ask: a session that was idle ended its last turn
 		// normally, and must not be reported as cut short.
 		ctx, cancel := context.WithTimeout(context.Background(), parkReadTimeout)
-		if idle, err := d.idleNow(ctx, srv, id); err == nil && idle {
-			note.lastTurn = d.turnVerdict(ctx, srv, id).turn
-		}
+		// muster #816: a panic in either read leaves the turn reported cut short, and
+		// the session is stopped for its memory all the same.
+		d.contained("reading how the last turn of session "+id+" ended", func() {
+			if idle, err := d.idleNow(ctx, srv, id); err == nil && idle {
+				note.lastTurn = d.turnVerdict(ctx, srv, id).turn
+			}
+		})
 		cancel()
 	}
 	// The record says so before the process stops, as a park does (muster #423): a
