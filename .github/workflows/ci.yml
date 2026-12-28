@@ -540,6 +540,23 @@ jobs:
             exit 1
           fi
           grep -F -- '--- PASS: TestStoppedServerSurvivesAStreamClose (' "$RUNNER_TEMP/streamclose.log"
+      # muster #1007: what `muster compat` can say about a candidate that never
+      # asks for bracketed paste differs below 3.7 and from it, so it is checked
+      # on both. The version line says the build above is the one that ran. A
+      # skip is not a pass.
+      - name: the composer checks on a candidate with no bracketed paste
+        env:
+          FLEET_TMUX_INTEGRATION: "1"
+        run: |
+          set -o pipefail
+          go test ./internal/drivers/tmux -run '^TestCompatBrokenSyntheticCandidates$/^(healthy|no_bracketed)' -count=1 -v -timeout 5m | tee "$RUNNER_TEMP/paste.log"
+          if grep -F -- '--- SKIP' "$RUNNER_TEMP/paste.log"; then
+            echo "a compat test was skipped; it must run against a private server" >&2
+            exit 1
+          fi
+          grep -F -- 'the multiplexer under test is tmux ${{ matrix.tmux }}' "$RUNNER_TEMP/paste.log"
+          grep -F -- '--- PASS: TestCompatBrokenSyntheticCandidates/healthy (' "$RUNNER_TEMP/paste.log"
+          grep -F -- '--- PASS: TestCompatBrokenSyntheticCandidates/no_bracketed_paste_fails_the_checks_that_paste,_and_says_why (' "$RUNNER_TEMP/paste.log"
       - name: muster compat --only M-SEND-RO
         run: |
           go build -o "$RUNNER_TEMP/muster" ./cmd/muster
