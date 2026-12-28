@@ -526,6 +526,20 @@ jobs:
           for name in TestStoppedDefaultServerStaysUnread TestFullQueueReadsUnread TestStaleSocketReadsEmpty TestStopDefaultReadsEndsWaitingClients TestStoppedDefaultServerDoesNotBlockTheService TestSessionsOnTheDefaultServerSurviveTheMove TestChangesToAStoppedServerAnswerByTheirDeadline TestStoppedOwnServerStaysUnread TestStoppedOwnServerStaysUnreadAcrossAServiceStop TestFullQueueOwnServerReadsUnread TestFullQueueChangeIsNotNoSuchSession; do
             grep -F -- "--- PASS: $name" "$RUNNER_TEMP/unread.log"
           done
+      # muster #990: an event stream closed while its server is stopped, before
+      # or after its control clients attached, must leave the server holding its
+      # sessions. A skip is not a pass.
+      - name: an event stream closed beside a stopped server
+        env:
+          FLEET_TMUX_INTEGRATION: "1"
+        run: |
+          set -o pipefail
+          go test ./internal/drivers/tmux -run TestStoppedServerSurvivesAStreamClose -count=1 -v -parallel 10 -timeout 8m | tee "$RUNNER_TEMP/streamclose.log"
+          if grep -F -- '--- SKIP' "$RUNNER_TEMP/streamclose.log"; then
+            echo "the stream-close test was skipped; it must run against a real multiplexer" >&2
+            exit 1
+          fi
+          grep -F -- '--- PASS: TestStoppedServerSurvivesAStreamClose (' "$RUNNER_TEMP/streamclose.log"
       - name: muster compat --only M-SEND-RO
         run: |
           go build -o "$RUNNER_TEMP/muster" ./cmd/muster
