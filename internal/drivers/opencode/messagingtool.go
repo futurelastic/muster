@@ -426,6 +426,8 @@ func (d *Driver) recordMessaging(id string, srv *server) (knownSession, bool) {
 	if d.store != nil && d.shared == nil {
 		if rec := d.store.load(id); rec != nil {
 			rec.MessagingTool = d.messagingRecord(srv)
+			// muster #992: the question is over, so no end of the service can cut it.
+			rec.Asked = nil
 			if err := d.store.write(rec); err != nil {
 				d.say("opencode: could not record whether session %s has the messaging tool: %v", id, err)
 			}

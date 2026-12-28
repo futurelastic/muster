@@ -42,11 +42,28 @@ Measured on the two supported runtime lines (1.19.6 and 2.6.6):
    session created with caller-supplied environment, which is listed `unknown`
    until its caller revives it. A turn still waiting for the answer at that stop
    does not run by itself, its text stays in the conversation, and it is reported
-   `interrupted` (retryable). This is done by not writing the false error rather
-   than by recognising it later: a caller's abort writes the same one (measured
-   on 1.19.6). So a service that ends without a clean stop is not covered: a
-   runtime that outlives it is not taken over, and its turn can read `failed`
-   (`MessageAbortedError`).
+   `interrupted` (retryable). A clean stop does this by not writing the false
+   error: the stored error cannot be reinterpreted on its own, since a caller's
+   abort writes the same one (measured on 1.19.6).
+1c. **After an unclean end the record tells the two apart** (muster #992). A crash
+   or a kill leaves no moment to end the runtime, and one that outlives the
+   service writes the abort. While a runtime is pending, the session's record
+   keeps the reply that had already ended when it started, and the caller's
+   latest abort: the reply it hit and the message that reply answers, written
+   **before** the abort is sent, so an end between the two reads as the caller's
+   abort. The start that replaces the runtime judges the newest reply once and
+   records the one it found cut, in the write that drops the pending mark; that
+   mark is what later reads and later starts answer from. A reply is cut only
+   when the record shows it was not ended before and no abort explains it.
+   - **An abort that finds only a finished reply, or nothing, is left unplaced**
+     and explains every later reply of that runtime: a send releases the
+     session's lock before the runtime has stored the message, so the abort may
+     be ending a turn that is not in the list yet. The error that leaves is the
+     older reading (`failed`), never a caller's abort offered as retryable.
+   - Rejected: a flag set while the question is open (an earlier abort can still
+     be the newest reply when a later runtime is pending); recording every abort
+     and no cut reply (an abort made under an earlier version is in no record, and
+     would be read as a cut); comparing times or ids (not shown to be ordered).
 1b. **The entry's name ends in a hash of the session's token**, so a project
    cannot write it down in advance and a session keeps one name across relaunches
    and wakes. A random name per start was tried: a resumed conversation then

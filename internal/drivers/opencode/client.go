@@ -95,7 +95,11 @@ type wireAssistantError struct {
 type wireMessageInfo struct {
 	ID   string `json:"id"`
 	Role string `json:"role"`
-	Time struct {
+	// ParentID is the caller's message an assistant reply answers. Every reply of
+	// one turn names the same one, which is how an abort is tied to its turn
+	// (muster #992).
+	ParentID string `json:"parentID"`
+	Time     struct {
 		Created int64 `json:"created"`
 		// Completed is set once the runtime finished the message. An assistant
 		// message without it, in a session no turn is running in, is a turn that

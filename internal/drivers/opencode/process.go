@@ -234,6 +234,10 @@ type server struct {
 	// sandbox is the profile this server's process runs under, nil when it is
 	// not sandboxed (muster #281). Reported on every state read.
 	sandbox *fleet.SandboxState
+	// cutReply is the reply a start found cut by the end of the service (muster
+	// #992), empty when there is none. Written before the server is tracked, and
+	// read-only after.
+	cutReply string
 	// cwdGiven is the working directory exactly as this server's process was
 	// started in it, and cwdPlanned the real path its sandbox plan granted for it
 	// (muster #474). Both are empty when there is nothing to compare: the session

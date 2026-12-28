@@ -138,6 +138,12 @@ func (d *Driver) turnVerdict(ctx context.Context, srv *server, id string) turnRe
 	if info.Error == nil {
 		return r
 	}
+	// muster #992: the abort a runtime wrote because the service ended under it,
+	// which a start judged from the session's record. It is not the turn's failure.
+	if info.ID != "" && info.ID == srv.cutReply && abortStored(info) {
+		r.turn = cutTurnEnd()
+		return r
+	}
 
 	// The name is the runtime's own, and where the API gave only its generic
 	// placeholder, the one its log gave (muster #284) — see turnFailure.

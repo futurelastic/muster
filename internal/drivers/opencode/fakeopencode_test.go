@@ -951,6 +951,12 @@ func runFakeOpencode(args []string) {
 			fakeAbortTurn()
 			writeJSON(w, true)
 		case path == "/session/"+sessionID+"/message":
+			// muster #992: a read of the record that fails. Not a 5xx, which is
+			// the wedge check's business.
+			if fileExists(".fake-fail-messages") {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
 			// Passed through as the planted file holds them, parts and all, and cut to
 			// the TAIL by `limit` the way the real server answers (muster #506): a
 			// stand-in that decoded into wireMessage dropped every part's text, so

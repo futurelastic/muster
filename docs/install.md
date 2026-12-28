@@ -2400,9 +2400,15 @@ environment, so it cannot start one, and the session is listed `unknown` until
 its caller revives it. Either way, a turn that was still waiting for that answer
 does not run by itself, so send it again; the conversation keeps its text. That
 turn is reported `interrupted` (retryable). A service that ends without a clean
-stop (a crash, a kill) cannot end the runtime first: a runtime that outlives it
-is not taken over, and the turn it was waiting on can be reported `failed` with
-`MessageAbortedError`.
+stop (a crash, a kill) cannot end the runtime first, so a runtime that outlives
+it marks that turn aborted. It is not taken over, and the next start reports the
+turn `interrupted` all the same, from what the session's record kept: a turn the
+caller aborted, or one the runtime failed, still reads `failed`. It reads
+`failed` as well where the record cannot tell: an abort sent with no reply
+running (and no message of the caller's waiting for one) leaves later cut turns
+of that same runtime unlabelled, and a record written by an earlier version kept
+nothing. (A record that could not be saved when the abort was sent is logged; an
+aborted turn can then read `interrupted`.)
 
 The service listens on its loopback entries **earlier in a start** than on the
 rest while the runtime and the setting are both on, because a runtime connects its
