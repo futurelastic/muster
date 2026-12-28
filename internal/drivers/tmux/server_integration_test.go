@@ -1069,7 +1069,12 @@ func TestStoppedOwnServerStaysUnread(t *testing.T) {
 				return err == nil && slices.Equal(ids, []string{"own1", "own2"}) && src.Status == fleet.SourceOK
 			}) {
 				ids, src, err := listOnce(ctx, d)
-				t.Fatalf("after resume: ids=%v src=%+v err=%v", ids, src, err)
+				// Which it is: a server that lost its sessions or died, or a
+				// listing that reads wrong. The multiplexer itself says.
+				alive := syscall.Kill(pid, 0)
+				o, oerr := r.mux("-L", r.name, "list-sessions", "-F", "#{session_name}")
+				t.Fatalf("after resume: ids=%v src=%+v err=%v; server process: %v; its own list-sessions: %q %v",
+					ids, src, err, alive, o, oerr)
 			}
 		})
 	}
