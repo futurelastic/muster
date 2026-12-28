@@ -419,6 +419,7 @@ RuntimeModels {
   readAt?  : Timestamp           // only for "runtime": when the runtime last answered with this list
   stored?  : true                // only for "runtime", and only when an earlier run of the service read it (#496)
   ids      : string[]            // the runtime's own spelling; [] (never null) when source is "none"
+  labels?  : map<string, string> // display name per id (#536); an id with no entry is its own name
   default  : string | null       // what the runtime uses when a create names no model, if known
   efforts? : { string: string[] } // model id -> the reasoning-effort values it takes (#657); see below
   input?   : { string: string[] } // model id -> the input modalities it takes (#665); see below
@@ -480,8 +481,10 @@ it at all is `reportsModelFacts` in §4.3.
   catalogue, and it is empty of any model the machine's operator does not
   permit.
 - `declared` — the runtime has no catalogue to ask, so the operator's
-  configuration, or the aliases the runtime documents, name these. A value
-  outside the list may still work, and **a client must still accept one**.
+  configuration, or the aliases the runtime documents, name these. For Claude
+  Code that is every alias its CLI documents, the 1M-context variants and the
+  plan alias included, and each carries a display name in `labels`. A value outside the list may still work, and **a client must still
+  accept one**.
 - `stored` — present, and `true`, on a `runtime` list that **an earlier run of the
   service read and this one has not yet replaced** (#496). The service keeps each
   catalogue it reads and serves it again after a restart, so an update does not put
@@ -510,6 +513,10 @@ it at all is `reportsModelFacts` in §4.3.
   unchanged.
 - `readAt` is omitted, not null, where nothing was read. `default` is always
   present and is null when it is not known with certainty.
+- `labels` (muster #536) is an optional display name per id, so a client shows a
+  readable name instead of the raw id (`opus[1m]` → "Opus (1M context)"). An id with no entry is its own name; a client that does not know
+  the key reads the same `ids` it always did. The id, never the label, is what a
+  create or a switch names.
 
 **`grants` is where a provider sign-in this machine holds for the runtime stands** (muster
 #451), so "every turn on this provider fails" has a reason a client can read.
@@ -6765,13 +6772,23 @@ the only one, which is why the list has no `since=`.
   shown, quoted and cut at 200 bytes (a cut one ends `...`). They come after
   `took=` and any `phase.*`, so a reader of those is unaffected; an error with no
   message prints no `reason`; a request that was not answered with an error
-  carries neither. A `DENIED` line carries them too, naming the principal and the
+  carries no `kind=`, and a `reason=` only as the next item says. A `DENIED` line carries them too, naming the principal and the
   grant it lacks. The `turns`, `composer` and `record` read lines end the same way
   (a `record-off` refusal keeps its bare `reason=record-off`). Two lines keep what
   they had: a `DENIED` for a principal pinned to this machine says `reason=local-only`,
   and a `verb=credentials` line already carries a `kind=` of its own, the
   credential's. A client refused hundreds of times a day no longer has to rebuild
   its request to learn why.
+- **So does a `200` that accepted nothing** (muster #416, #551). The `input`,
+  `respond`, `keys`, `model` and `effort` routes answer such a request with a
+  receipt, not an error. Its line carries the receipt's outcome (`refused`,
+  `unknown`, `stalled`, `ended`, …) as `outcome=` rather than `performed`, and ends
+  with ` reason="<receipt reason>"`, quoted and cut the same way, with no `kind=`.
+  A receipt that was accepted (`submitted`, `queued`, `delivered`, `deferred`)
+  adds neither. One exception: a `respond` that was not refused can name the option
+  it pressed in the prompt's own words, so its line carries the outcome and no
+  `reason`; a `respond` refusal that lists the options a request offers is printed
+  as the caller got it, within the cut.
 
 ## 6. What this API deliberately lacks
 

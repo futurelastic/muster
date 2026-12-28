@@ -69,6 +69,10 @@ type auditWriter struct {
 	// §3.3 requires a refused send to be 200, so the status cannot carry the
 	// distinction: without this a refusal audits as `performed`.
 	outcome string
+	// receiptReason is that receipt's own reason (muster #416), printed as
+	// `reason=` the way an error's message is: a 200 refusal has no error to
+	// take one from.
+	receiptReason string
 	// bytes counts what the handler wrote to the caller, so a content read's
 	// line can say how many bytes left (muster #653). Only logContentRead reads
 	// it; no other line uses it.
@@ -93,23 +97,35 @@ func noteCloseReason(w http.ResponseWriter, reason string) {
 	}
 }
 
-// noteOutcome is how a handler that answers 200 with a refusal receipt tells
-// the audit line what actually happened (#551). Only the first note wins:
-// the handler's own receipt is the fact, and nothing later should overwrite
-// it.
-func (w *auditWriter) noteOutcome(outcome string) {
+// noteOutcome is how a handler that answers 200 with a receipt tells the audit
+// line what actually happened (#551), and why where it has a reason (#416). Only
+// the first note wins: the handler's own receipt is the fact, and nothing later
+// should overwrite it.
+func (w *auditWriter) noteOutcome(outcome, reason string) {
 	if w.outcome == "" {
-		w.outcome = outcome
+		w.outcome, w.receiptReason = outcome, reason
 	}
 }
 
-// noteAuditOutcome reaches the audit writer through any response wrappers a
-// handler was given and records the receipt's outcome. A handler that is not
-// under an auditWriter simply does nothing.
-func noteAuditOutcome(w http.ResponseWriter, outcome string) {
+// noteAuditReceipt records a receipt that says nothing was accepted: its outcome
+// replaces the status-derived one, and its reason ends the line. A receipt that
+// was accepted leaves the line as the status says.
+func noteAuditReceipt(w http.ResponseWriter, receipt fleet.DeliveryReceipt) {
+	if !receipt.Outcome.Accepted() {
+		noteAudit(w, string(receipt.Outcome), receipt.Reason)
+	}
+}
+
+// noteAuditOutcome records an outcome that carries no reason onto the line: a
+// send the service is holding was not refused.
+func noteAuditOutcome(w http.ResponseWriter, outcome string) { noteAudit(w, outcome, "") }
+
+// noteAudit reaches the audit writer through any response wrappers a handler was
+// given. A handler that is not under an auditWriter simply does nothing.
+func noteAudit(w http.ResponseWriter, outcome, reason string) {
 	for {
-		if n, ok := w.(interface{ noteOutcome(string) }); ok {
-			n.noteOutcome(outcome)
+		if n, ok := w.(interface{ noteOutcome(string, string) }); ok {
+			n.noteOutcome(outcome, reason)
 			return
 		}
 		u, ok := w.(interface{ Unwrap() http.ResponseWriter })
@@ -378,6 +394,10 @@ func tookSuffix(r *http.Request) string {
 // times a day left only `outcome=refused status=400`, and the one place every
 // refusal passes through was the one that dropped the reason. They come after
 // took= and phase.*, so a reader of the line up to there is unaffected.
+//
+// A 200 whose receipt accepted nothing ends the line the same way, with the
+// receipt's reason and no kind= — there was no error. It was the common case:
+// one machine logged 686 refused sends in ten days and not one said why.
 func logMutation(p Principal, g Grant, target fleet.MachineId, r *http.Request, aw *auditWriter) {
 	if g == GrantRead {
 		return // reads are not mutations; logging them would drown the signal
@@ -400,6 +420,9 @@ func logMutation(p Principal, g Grant, target fleet.MachineId, r *http.Request, 
 	// Not `reason=`, which on this line is a refusal's message.
 	if aw.closeReason != "" {
 		line += fmt.Sprintf(" closeReason=%q", aw.closeReason)
+	}
+	if aw.receiptReason != "" {
+		line += " reason=" + strconv.Quote(clipReason(aw.receiptReason))
 	}
 	log.Print(line + aw.refusal.fields())
 }
