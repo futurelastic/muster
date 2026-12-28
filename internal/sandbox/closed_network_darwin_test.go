@@ -1,10 +1,12 @@
 package sandbox
 
 import (
+	"bufio"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -245,6 +247,86 @@ func TestClosedLoopbackCandidates(t *testing.T) {
 					t.Errorf("deny-all: %s answered %q, so the probe cannot see a refusal there", to.label, got[to.label])
 				}
 			}
+		}
+	}
+}
+
+// TestClosedInbound is the other half of the measurement (muster #952): whether
+// a listener inside a closed session is reached on this machine's own address.
+// The rule looks at the listener's address only, so a caller on this machine
+// asks the same question as one elsewhere.
+func TestClosedInbound(t *testing.T) {
+	if os.Getenv("MUSTER_SBPL_MEASURE") != "1" {
+		t.Skip("a measurement: set MUSTER_SBPL_MEASURE=1")
+	}
+	needLabel(t)
+	ownV4 := ""
+	for _, to := range netTargets(t) {
+		if to.label == "own-v4-1" {
+			ownV4 = to.ip
+		}
+	}
+	if ownV4 == "" {
+		t.Fatal("this machine has no address but loopback")
+	}
+	profile := closedProfile(t)
+	const inbound = "(allow network-inbound (local ip \"localhost:*\"))\n"
+	if n := strings.Count(profile, inbound); n != 1 {
+		t.Fatalf("the inbound rule occurs %d times in\n%s", n, profile)
+	}
+	ask := func(profile, bind, dial string) string {
+		argv := []string{self(t), "__listen", net.JoinHostPort(bind, "0")}
+		if profile != "" {
+			file := filepath.Join(t.TempDir(), "profile.sb")
+			if err := os.WriteFile(file, []byte(profile), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			argv = append([]string{"/usr/bin/sandbox-exec", "-f", file}, argv...)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+		out, err := cmd.StdoutPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		lines := bufio.NewScanner(out)
+		var said []string
+		caller := "not asked"
+		if lines.Scan() {
+			said = append(said, lines.Text())
+			if port, ok := strings.CutPrefix(lines.Text(), "port="); ok {
+				caller = "not served"
+				if c, err := net.DialTimeout("tcp4", net.JoinHostPort(dial, port), 3*time.Second); err == nil {
+					_ = c.SetDeadline(time.Now().Add(3 * time.Second))
+					got := make([]byte, 2)
+					if _, err := io.ReadFull(c, got); err == nil && string(got) == "hi" {
+						caller = "served"
+					}
+					_ = c.Close()
+				}
+			}
+		}
+		for lines.Scan() {
+			said = append(said, lines.Text())
+		}
+		_ = cmd.Wait()
+		return "caller " + caller + "; listener " + strings.Join(said, " ")
+	}
+	for _, p := range []struct{ name, profile string }{
+		{"unconfined", ""},
+		{"closed", profile},
+		{"closed-no-inbound-allow", strings.Replace(profile, inbound, "", 1)},
+	} {
+		for _, c := range []struct{ name, bind, dial string }{
+			{"bind-loopback dial-loopback", "127.0.0.1", "127.0.0.1"},
+			{"bind-own dial-own", ownV4, ownV4},
+			{"bind-any dial-own", "0.0.0.0", ownV4},
+		} {
+			t.Logf("inbound %s %s: %s", p.name, c.name, ask(p.profile, c.bind, c.dial))
 		}
 	}
 }

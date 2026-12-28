@@ -27,6 +27,9 @@ func testMain(m *testing.M) int {
 		case "__dial": // one connect, reported by errno (closed_network_darwin_test.go)
 			fmt.Println("result=" + dial(os.Args[2:]))
 			return 0
+		case "__listen": // one connection taken, reported line by line
+			serveOne(os.Args[2])
+			return 0
 		case "__detach": // a program with nothing that ties it to who started it
 			signal.Ignore(syscall.SIGTERM)
 			cmd := exec.Command(os.Args[2], os.Args[3:]...)
@@ -118,4 +121,24 @@ func errnoName(err error) string {
 		}
 	}
 	return "errno-" + strconv.Itoa(int(no))
+}
+
+// serveOne listens on an address, says which port it got, and greets one caller.
+func serveOne(address string) {
+	ln, err := net.Listen("tcp4", address)
+	if err != nil {
+		fmt.Println("listen=" + errnoName(err))
+		return
+	}
+	defer func() { _ = ln.Close() }()
+	fmt.Println("port=" + strconv.Itoa(ln.Addr().(*net.TCPAddr).Port))
+	_ = ln.(*net.TCPListener).SetDeadline(time.Now().Add(6 * time.Second))
+	c, err := ln.Accept()
+	if err != nil {
+		fmt.Println("accept=" + errnoName(err))
+		return
+	}
+	_, _ = c.Write([]byte("hi"))
+	_ = c.Close()
+	fmt.Println("accept=ok")
 }

@@ -93,11 +93,7 @@ jobs:
             ifconfig "$iface" | grep 'fd00:952' | grep -q tentative || break
             sleep 0.5
           done
-          echo "--- network filter forms in the profiles the system ships"
-          grep -rhoE '\((remote|local) [a-z0-9-]+|\([a-z-]*interface[a-z-]*|\(socket-[a-z-]+' \
-            /System/Library/Sandbox/Profiles /usr/share/sandbox 2>/dev/null | sort | uniq -c || true
-          echo "--- candidates"
-          MUSTER_SBPL_MEASURE=1 go test ./internal/sandbox -run '^TestClosedLoopbackCandidates$' -count=1 -v
+          MUSTER_SBPL_MEASURE=1 go test ./internal/sandbox -run '^TestClosedInbound$' -count=1 -v
       # The keeper (#890) starts a real agent, holds its pipes over a unix socket
       # in an owner-only directory, and journals both ways. Its process-identity
       # branch (kern.bootsessionuuid, ps -o lstart=) and its shorter socket-path
