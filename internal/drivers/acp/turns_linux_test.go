@@ -294,6 +294,35 @@ func TestCreate_WithAPrompt(t *testing.T) {
 	waitStatus(t, d, s, fleet.StatusIdle)
 }
 
+// muster #983: a create the service found to be a person's own turn delivers a
+// prompt that is a command, as `input` does; without the finding it is refused.
+func TestCreate_APromptThatIsACommand(t *testing.T) {
+	r, cfg := sessionRig(t)
+	d := open(t, cfg)
+	spec := in(t.TempDir())
+	spec.Prompt = "  /compact"
+
+	_, err := d.Create(t.Context(), fleet.Request{}, "nobodys-command", spec)
+	if kind, _ := kindOf(err); kind != fleet.ErrorInvalid || !strings.Contains(err.Error(), "human-relay") {
+		t.Fatalf("without the finding the create answered %v", err)
+	}
+	if got := r.prompts(); len(got) != 0 || len(sessions(t, d)) != 0 {
+		t.Fatalf("a refused create left %d session(s) and the prompts %q", len(sessions(t, d)), got)
+	}
+
+	s, err := d.Create(t.Context(), fleet.Request{HumanRelay: true}, "a-persons-command", spec)
+	must(t, err)
+	r.waitPrompts(1)
+	if got := r.prompts(); len(got) != 1 || got[0] != spec.Prompt {
+		t.Errorf("the agent was given %q, want the prompt as typed", got)
+	}
+	eventually(t, "the prompt reads queued", func() bool {
+		got := sessions(t, d)
+		return len(got) == 1 && got[0].ID == s.ID && got[0].PromptDelivery != nil &&
+			got[0].PromptDelivery.Outcome != nil && *got[0].PromptDelivery.Outcome == fleet.OutcomeQueued
+	})
+}
+
 // The agent's messaging tool: given with the session's own credential, which no
 // file the service wrote holds, and said to be there once the agent has used it.
 func TestMessagingTool(t *testing.T) {

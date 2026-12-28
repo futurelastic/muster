@@ -2423,8 +2423,9 @@ anyone else **must** deliver that `prompt` as typed. Without that finding it **m
 refuses an `input`, and nothing in the request body may supply the finding. The
 finding stays with the prompt while it waits for the session to be ready and
 covers any retry; an `Idempotency-Key` replay delivers nothing a second time. A
-leading `!` is refused as on `input`. The agent-protocol runtimes refuse a
-command-shaped `prompt` at the create for every caller.
+leading `!` is refused as on `input`. On the agent-protocol runtimes the
+refusal is of the create itself (`invalid`, no session is made), and with the
+finding the command-shaped `prompt` is delivered as typed (muster #983).
 
 **A `prompt` may carry a signed human proof (`Fleet-Human-Proof`, muster
 #743).** The header is read and judged exactly as it is on `input` — the same
@@ -6185,6 +6186,24 @@ the fact — every machine has some generation the moment a credential store
 exists, so there is no "already in force and worth repeating" case the way a
 block has; a joining subscriber instead reads `credentialGeneration` directly off
 each session (`SessionState.CredentialGeneration`).
+
+Which file is read decides what a change proves (muster #853). Where the
+runtime keeps its sign-in in a file (Linux), the machine's own `generation`, and
+`credentialGeneration` for a session on that sign-in, is the modification time
+of the sign-in file in the default configuration folder: an ordinary write of the
+runtime's state file does not move it, and with no sign-in file there the field
+is absent. A machine signed in only by a token in its environment therefore
+reports none. Whether the runtime also rewrites the sign-in file when it renews
+its own tokens was not measured, so a move may be a renewal.
+
+Everywhere else the value is the time of the state file, which the runtime also
+writes in ordinary use: it moves, and `machine.account` fires, with no new
+sign-in, and `startedAt < credentialGeneration` does not show that there was one.
+That is so on a platform where the sign-in may be kept in the system's own store,
+and on any platform where the service knows no default configuration folder (the
+record root is off, or is not a folder named `projects`). A credential file the
+operator names that is not that folder's state file (`FLEET_CREDENTIAL_PATH`) is
+read as it is.
 
 `generation` is an identity marker, not a health claim: it says which
 credential this machine now has, never that any particular session's binding

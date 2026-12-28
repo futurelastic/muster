@@ -78,7 +78,7 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	defer cancel()
 	defer context.AfterFunc(d.ctx, cancel)()
 
-	s, err := d.create(ctx, spec, req.DeliveryID)
+	s, err := d.create(ctx, spec, req.DeliveryID, req.HumanRelay)
 	if err != nil {
 		if d.ctx.Err() != nil {
 			err = d.fail(fleet.ErrorUnreachable, true, "the service is stopping")
@@ -116,7 +116,9 @@ type admission struct {
 func (a admission) preApproved() bool { return a.mode != string(fleet.PermissionModeDefault) }
 
 // admit refuses what can be refused before anything of the session exists.
-func (d *Driver) admit(ctx context.Context, spec fleet.SessionSpec) (admission, error) {
+// humanRelay is the service's finding that the create is a person's own turn
+// (fleet.Request.HumanRelay).
+func (d *Driver) admit(ctx context.Context, spec fleet.SessionSpec, humanRelay bool) (admission, error) {
 	var a admission
 	for _, f := range []struct {
 		field string
@@ -136,8 +138,11 @@ func (d *Driver) admit(ctx context.Context, spec fleet.SessionSpec) (admission, 
 	if spec.Sandbox != nil {
 		return a, d.refuse(fleet.ErrorUnsupported, "sandbox: %s", d.Capabilities().SandboxUnavailable)
 	}
-	if d.profile.readsAsCommand(spec.Prompt) {
-		return a, d.refuse(fleet.ErrorInvalid, `"prompt": this agent reads a message beginning with %q as a command of its own`, d.profile.commandPrefix)
+	// The same rule as Send's (muster #983): only a person's own turn sends a
+	// command.
+	if d.profile.readsAsCommand(spec.Prompt) && !humanRelay {
+		return a, d.refuse(fleet.ErrorInvalid, `"prompt": this agent reads a message beginning with %q as a command of its own; `+
+			`only a caller holding the human-relay grant sends one`, d.profile.commandPrefix)
 	}
 	a.mode = spec.PermissionMode
 	if a.mode == "" {
@@ -233,8 +238,8 @@ func randomHex(n int) string {
 	return hex.EncodeToString(b)
 }
 
-func (d *Driver) create(ctx context.Context, spec fleet.SessionSpec, call string) (*session, error) {
-	a, err := d.admit(ctx, spec)
+func (d *Driver) create(ctx context.Context, spec fleet.SessionSpec, call string, humanRelay bool) (*session, error) {
+	a, err := d.admit(ctx, spec, humanRelay)
 	if err != nil {
 		return nil, err
 	}

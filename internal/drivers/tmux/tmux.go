@@ -732,6 +732,8 @@ type Driver struct {
 
 	// credentialPath is the runtime's own local credential store, stat'ed to
 	// answer #12 (SessionState.CredentialGeneration, EventMachineAccount).
+	// Where the runtime also keeps a sign-in file, that file is stat'ed in its
+	// place (machineSignInFile, muster #853).
 	// Empty means unconfigured — the honest default for a constructor a
 	// test, a sandbox or another program can call — and every session then
 	// reports the field absent rather than a guessed value. See
@@ -1070,7 +1072,10 @@ func WithProcessSessionsRoot(path string) Option {
 
 // WithCredentialPath points this driver at the runtime's own local
 // credential store, enabling #12: a session's CredentialGeneration and the
-// machine.account event both come from stat'ing this one path.
+// machine.account event both come from stat'ing this path, or, when it is the
+// state file and the runtime keeps its sign-in in a file of its own, that file
+// (machineSignInFile, muster #853). The account's address is still read from
+// this path.
 //
 // Off by default for the same reason as WithRecordRoot — a driver
 // constructed for a test or a sandbox must not go stat'ing a real file
@@ -9089,9 +9094,28 @@ func (d *Driver) quotaBlocks() []fleet.QuotaBlock {
 	return out
 }
 
-// credentialGeneration reads the local credential store's own modification
-// time — the "generation" identifier #12 needs — or nil when unconfigured
-// or the stat fails.
+// machineSignInFile is the file the machine's own generation is read from, and
+// whether it is a sign-in file; "" when unconfigured.
+//
+// The credential path names the runtime's state file, which the runtime
+// rewrites in ordinary use (muster #853). Where the runtime keeps its sign-in
+// in a file, that file of the default configuration folder is read instead. A
+// credential path that is not that folder's state file was named by the
+// operator, and is read as it is.
+func (d *Driver) machineSignInFile() (file string, signInFile bool) {
+	if d.credentialPath == "" {
+		return "", false
+	}
+	if dir := d.accounts.ConfigDir(); d.signInInFile && dir != "" &&
+		filepath.Clean(d.credentialPath) == stateFileFor(dir) {
+		return accountfolder.SignInFileIn(dir), true
+	}
+	return d.credentialPath, false
+}
+
+// credentialGeneration reads the modification time of the machine's own
+// sign-in (machineSignInFile) — the "generation" identifier #12 needs — or nil
+// when unconfigured or the stat fails, a missing sign-in file included.
 //
 // One stat call, every read. No lock and no field on Driver remembers a
 // value across calls, unlike quotaBlock: a file's mtime does not evaporate
@@ -9105,10 +9129,11 @@ func (d *Driver) quotaBlocks() []fleet.QuotaBlock {
 // still bound to it" — see SessionState.CredentialGeneration for the
 // distinction this return value must not blur.
 func (d *Driver) credentialGeneration() *fleet.Timestamp {
-	if d.credentialPath == "" {
+	file, _ := d.machineSignInFile()
+	if file == "" {
 		return nil
 	}
-	info, err := os.Stat(d.credentialPath)
+	info, err := os.Stat(file)
 	if err != nil {
 		return nil
 	}

@@ -34,6 +34,14 @@ git grep -nEi '<internal hostnames>|<internal path prefix>' HEAD -- .   # must p
 The concrete vocabulary that check needs is machine-local and deliberately not
 in this file — see the working notes that never leave the machine.
 
+## A release note is a new file
+
+A change an adopter has to know about gets one file,
+`docs/release-notes.d/<issue>-<slug>.md`, not a line in
+[`docs/release-notes.md`](docs/release-notes.md): two branches that each added a
+line there conflicted on every landing (#986). The format is in that folder's
+`README.md`.
+
 ## Starting a scratch multiplexer server for a test
 
 An agent running inside one of this service's sessions must never reach the

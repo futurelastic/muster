@@ -629,7 +629,7 @@ SessionState {
   lastTurn?       : TurnEnd       // how the most recent turn ended, if the driver knows
   stalled?        : Stall         // status is `working` and nothing has been drawn for the whole stall bound (#391); only from a driver declaring observesStall (§4.3); absent = not judged stalled, never "healthy"
   turns?          : integer       // agent turns completed since the most recent prompt delivery (#111); 0 is a finding, absent means the driver could not count
-  credentialGeneration?: Timestamp // when the local sign-in THIS session runs on was last written, read at read time (#12): its account folder's own for a session on one (#833), else the machine's; absent = could not tell
+  credentialGeneration?: Timestamp // when the local sign-in THIS session runs on was last written, read at read time (#12): its account folder's own for a session on one (#833), else the machine's (its sign-in file where the runtime keeps one, else a state file that also moves without a sign-in, #853); absent = could not tell
   controlChannel?: ControlChannel  // what the RUNTIME says about its own remote-control channel (#48)
   permissionMode?: PermissionMode  // the permission mode the runtime shows the session to be in, when the driver can read it (#194); absent = nothing was read
   sandbox?       : SandboxState    // the profile the session runs under (#281): mechanism, denied classes, network, granted paths (defaults included), package cache; absent = not sandboxed
@@ -3788,7 +3788,8 @@ each model once on the scratch session (muster #936).
   to the agent's keeper broke, is `unknown`. The connection is given up and made again before any
   other message is taken, so the line is then in the journal or never will be (ADR 890 § 7).
 - A message that opens as one of the agent's commands (for `opencode`, `/`) is `refused` unless the
-  caller holds `human-relay`, and a create's `prompt` that does so is `invalid`.
+  caller holds `human-relay`, and a create's `prompt` that does so is `invalid` unless the service
+  found the create to be a person's own turn, by the rules it uses for `input` (muster #983).
 - `state` is read from the protocol: `working` while a prompt is unanswered, `waiting_input` while a
   permission request is, else `idle`.
 - `lastTurn` is `failed` for a turn that reached a limit, was refused by the model or ended in an
