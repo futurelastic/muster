@@ -1323,6 +1323,17 @@ engine and its adoption are untouched. The one place the set lives is the driver
 refused on that account, so a stand-in that does not answer `--version` cleanly is
 never mistaken for an unsupported build.
 
+**Admitting another version** means running the gated suite with it on Linux and
+on macOS. On Linux, set the variables under *Reproducing* in
+[ADR 575](adr/575-opencode-2x-wire.md) and run `go test ./internal/drivers/opencode`.
+The macOS half is the workflow `.github/workflows/opencode-macos.yml`, started by
+hand: record the digest of the new macOS archive in
+`scripts/opencode-releases.sha256`, name the version in the workflow, then run
+`gh workflow run opencode-macos.yml --ref <branch>`. It refuses an archive whose
+digest differs before anything is unpacked, never sets a variable that spends
+money, and puts the pass, fail and skip counts, with the reason of each skip, in
+the job summary. A run that never got a Mac says `Not run`, which is not a result.
+
 **Moving a session from the 1.x line to 2.x is one way** (muster #704): a session
 recorded on the 1.x line is relaunched on 2.x the first time the machine's runtime
 is 2.6.6, which is the upgrade this support exists for, but a session recorded on
