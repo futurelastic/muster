@@ -37,7 +37,7 @@ func (r *rlWaitingRig) watch() stopWatch {
 
 func TestStops_ARelaunchIsNotAClose(t *testing.T) {
 	// taken: the turn was running when the session was closed. waiting: the
-	// message was not read yet, and is numbered again for the new run.
+	// message was not read yet, and follows the session to the new run.
 	for _, taken := range []bool{true, false} {
 		r := newRlWaitingRig(t)
 		if taken {
@@ -74,4 +74,42 @@ func TestStops_ARelaunchThatFailsIsAClose(t *testing.T) {
 	r.d.createFails = func(fleet.SessionSpec) error { return errors.New("no room") }
 	r.finish(r.start(`{"sessions":["s01"]}`).ID)
 	holdWait(t, "session closed", func() bool { return slices.Equal(r.reasons(), []string{stopReasonClosed}) })
+}
+
+// muster #766: a receiver that finishes while the sender is being relaunched has
+// nobody to tell yet, which is not the same as nobody to tell.
+func TestStops_ANoticeToASessionBeingRelaunchedIsToldAfterwards(t *testing.T) {
+	for _, where := range []string{"local", "peer"} {
+		t.Run(where, func(t *testing.T) {
+			r := newRlReq(t)
+			to := r.one
+			if where == "peer" {
+				to = r.two
+			}
+			facts := newStopFacts()
+			to.d.facts = facts
+			r.open("alice")
+			to.join(t, "bob")
+			facts.set("bob", driver.StopResult{State: driver.StopRunning})
+			got := r.one.send(t, r.token("alice"), to, "bob", "do this")
+			if got.Reply == nil || !got.Reply.Notice {
+				t.Fatalf("send = %+v", got)
+			}
+			reveal := r.unnamed()
+			run := r.begin("alice")
+			r.until(run, "alice", fleet.RelaunchRowSettling)
+			facts.set("bob", answered("done"))
+			time.Sleep(100 * time.Millisecond) // several passes
+			if n := r.d.reached("alice", stopReasonFinished); n != 0 {
+				t.Fatalf("told %d times while relaunching", n)
+			}
+			reveal("alice")
+			r.finish(run)
+			eventually(t, "the notice", func() bool { return r.d.reached("alice", stopReasonFinished) > 0 })
+			time.Sleep(60 * time.Millisecond)
+			if n := r.d.reached("alice", stopReasonFinished); n != 1 {
+				t.Fatalf("told %d times", n)
+			}
+		})
+	}
 }

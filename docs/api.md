@@ -2662,7 +2662,8 @@ of acting.
 `{"text": "…"}`, with the same delivery receipt as a send. `{machine}` is the
 machine the request came from, `{request}` its id. The text reaches the session
 that sent the request, even if it has been renamed; `404` `sender-closed` if it
-has closed, `404` `no-such-request` if this caller has no such request. A session
+has closed, `404` `no-such-request` if this caller has no such request, and `409`
+`relaunching` (retryable) while a paced relaunch is replacing that session. A session
 credential may only answer a request it received.
 
 ### `GET /v1/machines/{machine}/requests/{request}/final-message` — what the receiver last wrote (#718)
@@ -3396,6 +3397,10 @@ with its own environment needs `env` for it in the request; the values are held 
 memory only. The request fields, the run, the row states and reasons, the pacing
 and the restart rules are in [`docs/spec/api-http.md`](spec/api-http.md),
 *The paced relaunch*.
+
+A session the run resumes has a new credential. The run moves its open request
+numbers to it, so questions between sessions can still be answered by number; a
+row whose `error` says they were not moved is the case where they cannot.
 
 ### `POST /v1/runtimes/{runtime}/quota/resume` (#623)
 

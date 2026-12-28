@@ -195,6 +195,9 @@ type chatMachine struct {
 	signer *peerkey.Signer
 	// holdsLater leaves the release loop for the test to start.
 	holdsLater bool
+	// prepare, when set, runs on each service this machine starts, before it
+	// does anything.
+	prepare func(t *testing.T, svc *Service)
 	// wrap, when set, sits in front of the mux: a test uses it to alter, lose or
 	// record what a peer is sent.
 	wrap atomic.Pointer[func(http.ResponseWriter, *http.Request, http.Handler)]
@@ -233,6 +236,9 @@ func (m *chatMachine) start(t *testing.T) {
 		t.Fatal(err)
 	}
 	svc.SetSessionCredentials(store)
+	if m.prepare != nil {
+		m.prepare(t, svc)
+	}
 	svc.setHoldPoll(5 * time.Millisecond)
 	if err := svc.RegisterLocalDriver("fake", m.d); err != nil {
 		t.Fatal(err)

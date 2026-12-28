@@ -10,6 +10,13 @@ first final that carried it; a final that carried no entry has no heading.
 
 ## Next version (unreleased)
 
+- **Request numbers stay answerable across a paced relaunch** (muster #766). After a relaunch, a reply to a
+  numbered message the old session had sent was refused `sender-closed`, and the resumed session got
+  `no-such-request` for numbers it still showed. The run now moves those records to the session that replaces
+  the old one, once it is shown to hold the same conversation. In between, a reply answers `409`
+  `relaunching`, to be sent again. A close and resume by hand is unchanged. **What to do:** send again on
+  `relaunching`, as for any send. A row that ends `resumed` with an `error` kept its numbers unmoved.
+
 - **The API now says that a model or effort switch also moves the default** (muster #847, terminal runtime). No
   behaviour changed. `POST …/model` and `…/effort` type the runtime's own command, and the runtime saves the value
   in the user's settings as the default for new sessions, for every account that shares that settings file. A later session that names no

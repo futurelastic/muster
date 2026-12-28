@@ -297,7 +297,7 @@ func handleReply(svc *Service, cfg Config) http.HandlerFunc {
 			writeError(w, noSuchRequest)
 			return
 		}
-		sender, ferr := svc.resolveSender(r.Context(), requestFrom(r), rec.Handle, parseDeadline(r))
+		rec, sender, ferr := svc.requestSender(r.Context(), requestFrom(r), request, parseDeadline(r))
 		if ferr != nil {
 			writeError(w, ferr)
 			return
@@ -313,6 +313,32 @@ func handleReply(svc *Service, cfg Config) http.HandlerFunc {
 		}
 		defer done()
 		svc.serveSend(w, r, cfg, send, &target)
+	}
+}
+
+// requestSender is resolveSender for the session that sent request, across a paced
+// relaunch of it (muster #766): while the run is replacing that session the answer
+// is retryable, not "closed", and once its records have moved the new session is
+// resolved. rec is the record as it was resolved.
+func (svc *Service) requestSender(ctx context.Context, req fleet.Request, request string, deadline time.Duration) (outboundRequest, senderAddress, *fleet.Error) {
+	rec, ok := svc.requests.outbound(request)
+	if !ok {
+		return rec, senderAddress{}, noSuchRequest(svc.Self())
+	}
+	for {
+		sender, ferr := svc.resolveSender(ctx, req, rec.Handle, deadline)
+		if ferr == nil || ferr.Reason != fleet.ReasonSenderClosed {
+			return rec, sender, ferr
+		}
+		if id, replacing := svc.relaunch.replacing(rec.Handle); replacing {
+			return rec, senderAddress{}, relaunchingRefusal(svc.Self(), id)
+		}
+		// In this order: no row holds the handle, so a move has been written.
+		next, ok := svc.requests.outbound(request)
+		if !ok || next.Handle == rec.Handle {
+			return rec, sender, ferr
+		}
+		rec = next
 	}
 }
 
