@@ -1399,3 +1399,42 @@ func TestCreateCarriesTheHumanRelayAssertion(t *testing.T) {
 		}
 	}
 }
+
+// muster #673, plan P1: `runtime-silent` is the OWNING machine's statement about
+// its own runtime. A peer that gives it has it passed on unchanged; a peer that
+// does not answer at all has said nothing, and its answer carries no reason.
+func TestRuntimeSilentIsPassedOnFromAPeerAndNeverInventedForOne(t *testing.T) {
+	read := func(t *testing.T, url string, opts ...Option) *fleet.Error {
+		t.Helper()
+		_, err := New("peerbox", url, opts...).State(context.Background(), caller, fleet.SessionRef{Machine: "peerbox", ID: "ses_a"})
+		var fe *fleet.Error
+		if !errors.As(err, &fe) {
+			t.Fatalf("err = %v (%T), want a *fleet.Error", err, err)
+		}
+		return fe
+	}
+
+	t.Run("the peer says its runtime is silent", func(t *testing.T) {
+		said := fleet.Error{
+			Kind: fleet.ErrorUnreachable, Retryable: true, Machine: "peerbox",
+			Reason: fleet.ReasonRuntimeSilent, Message: "no answer from the local opencode server",
+		}
+		srv := peerServing(t, http.StatusGatewayTimeout, fleet.ErrorEnvelope{Error: said}, nil)
+		got := read(t, srv.URL)
+		if got.Kind != said.Kind || got.Reason != said.Reason || got.Retryable != said.Retryable ||
+			got.Machine != said.Machine || got.Message != said.Message {
+			t.Errorf("err = %+v, want the peer's own %+v", got, said)
+		}
+	})
+
+	t.Run("the peer does not answer", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			<-r.Context().Done()
+		}))
+		defer srv.Close()
+		got := read(t, srv.URL, WithDeadline(300*time.Millisecond))
+		if got.Kind != fleet.ErrorUnreachable || got.Reason != "" {
+			t.Errorf("err = %+v, want unreachable with no reason: nothing is known about its runtimes", got)
+		}
+	})
+}

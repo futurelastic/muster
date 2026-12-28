@@ -252,9 +252,11 @@ const ReasonRuntimeUnavailable = "runtime-unavailable"
 // The Kind alone reads as "the machine did not answer. Nothing is known", which
 // is wrong: the machine answered for every other session, and only this session's
 // runtime is silent. A viewer shows "this session's runtime is not answering";
-// the Reason lets it do so without parsing Message. The same Reason is set on a
-// send whose request may already be on the runtime's wire (muster #670), where a
-// repeat is answered from the driver's own record rather than sent again.
+// the Reason lets it do so without parsing Message. A send carries it only when
+// nothing was written (muster #670): one that may already be on the runtime's
+// wire is answered `unknown`, which is a receipt and not an error. It is absent
+// when the caller hung up, and a relayed peer's Reason speaks of the peer's
+// runtime.
 const ReasonRuntimeSilent = "runtime-silent"
 
 // ReasonReconciling marks the unreachable (504, retryable) a mutating call on
