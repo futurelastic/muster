@@ -1886,8 +1886,9 @@ func handleCreateSession(svc *Service) http.HandlerFunc {
 
 		// muster #743: a create's initial prompt is audited exactly as an input
 		// is. The proof is judged with verb "create", its target this request's
-		// own Idempotency-Key (a session has no id yet), and only decides whether
-		// the record reads as the user's own turn; it never fails the create.
+		// own Idempotency-Key (a session has no id yet), and decides only whether
+		// the prompt is the user's own turn, for the record and, since #951, for
+		// its delivery; it never fails the create.
 		//
 		// The claim is taken HERE, immediately before the driver is asked to do
 		// anything and after every cheap 400 above: it judges (so spends) the
@@ -1945,6 +1946,12 @@ func handleCreateSession(svc *Service) http.HandlerFunc {
 			}
 			// muster #751: asserted to the owner under the same rules as a send.
 			req.HumanRelay, req.HumanRelayPerson = humanRelay, humanRelay && humanRelayByPerson
+		} else if haveClaim {
+			// muster #951: the finding decides delivery of the prompt as well as
+			// the record. A valid proof is nobody else's word, so it is not the
+			// listed-person form, as on input.
+			req.HumanRelay = ownClaim.humanRelay
+			req.HumanRelayPerson = ownClaim.humanRelay && humanRelayByPerson && !judged.Valid
 		}
 		// muster #450: the phases a slow create can be explained by. `create` is
 		// the driver's whole Create — starting the runtime, or the round trip to
