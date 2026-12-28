@@ -341,8 +341,11 @@ func shortWaits(t *testing.T) {
 	settle, boot, dialog, record, bracket, mode := compatSettleAge, compatBootWait, compatDialogWait, compatRecordWait, compatBracketWait, compatModeWait
 	compatSettleAge, compatBootWait, compatDialogWait, compatRecordWait, compatBracketWait, compatModeWait =
 		0, 6*time.Second, 3*time.Second, 2*time.Second, 2*time.Second, 2*time.Second
+	hold := compatStateHold
+	compatStateHold = time.Second
 	t.Cleanup(func() {
 		compatSettleAge, compatBootWait, compatDialogWait, compatRecordWait, compatBracketWait, compatModeWait = settle, boot, dialog, record, bracket, mode
+		compatStateHold = hold
 	})
 }
 
@@ -656,4 +659,38 @@ func TestCompatPromptHookChecksCanFail(t *testing.T) {
 			t.Errorf("exit %d, want 0", exit)
 		}
 	})
+}
+
+// muster #1002: F-STATELOCK passes a candidate whose save waits for the lock the
+// service writes under, and fails each way of not doing so. It starts no
+// multiplexer, so it needs only python3 and runs with the ordinary tests.
+func TestCompatStateLockCheckCanFail(t *testing.T) {
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("no python3 for the synthetic runtime")
+	}
+	for _, tc := range []struct{ broken, want string }{
+		{"", "pass: a save waited for the held lock"},
+		{"none", "was rewritten while the service's lock was held"},
+		{"renamed", "was rewritten while the service's lock was held"},
+		{"target", "the default state file, behind a link: the state file was rewritten"},
+		{"read-first", "written under the lock was gone"},
+		{"quits", "ended while the lock was held, without saving"},
+		{"stuck", "left the state file's lock behind"},
+		{"elsewhere", "went to moved-state.json"},
+	} {
+		t.Run("lock "+tc.broken, func(t *testing.T) {
+			rep, exit := runFake(t, python, map[string]string{"FAKE_STATE_LOCK": tc.broken}, "F-STATELOCK")
+			got, wantExit := rep["F-STATELOCK"], 0
+			if tc.broken != "" {
+				wantExit = 1
+				if !strings.HasPrefix(got, "fail: ") {
+					t.Errorf("F-STATELOCK = %s, want a failure", got)
+				}
+			}
+			if !strings.Contains(got, tc.want) || exit != wantExit {
+				t.Errorf("F-STATELOCK = %s (exit %d), want %q (exit %d)", got, exit, tc.want, wantExit)
+			}
+		})
+	}
 }

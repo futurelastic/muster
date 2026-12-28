@@ -1133,3 +1133,30 @@ func resultOf(text, result string) string {
 	raw, _ := json.Marshal(text)
 	return `{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"c1","content":` + string(raw) + `}]},"toolUseResult":` + result + `}`
 }
+
+// muster #1002: what F-STATELOCK could not judge is an error, not a verdict on
+// the candidate, and one state file that behaves differently outranks it.
+func TestFStateLockTellsCouldNotJudgeFromBehavesDifferently(t *testing.T) {
+	good := compatStateSave{what: "a file", freeSaved: true, hold: time.Second, saved: true, kept: true}
+	notSaved := compatStateSave{what: "a file", freeErr: "exit status 1"}
+	slow := compatStateSave{what: "a file", freeSaved: true, freeTook: 2 * time.Second}
+	lost := good
+	lost.kept = false
+	for name, tc := range map[string]struct {
+		saves []compatStateSave
+		want  compat.Verdict
+	}{
+		"both wait":                    {[]compatStateSave{good, good}, compat.Passed("")},
+		"nothing was saved":            {nil, compat.Errored("")},
+		"the command failed":           {[]compatStateSave{notSaved, good}, compat.Errored("")},
+		"too slow to judge":            {[]compatStateSave{good, slow}, compat.Errored("")},
+		"one lost, one failed command": {[]compatStateSave{notSaved, lost}, compat.Failed("")},
+	} {
+		h := &compatHarness{}
+		h.ev.stateLock.saves = tc.saves
+		got := evalCheck(t, h, "F-STATELOCK")
+		if got.Pass != tc.want.Pass || got.Err != tc.want.Err {
+			t.Errorf("%s: %+v", name, got)
+		}
+	}
+}

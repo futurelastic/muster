@@ -131,6 +131,12 @@ var catalogue = []Spec{
 		ReliedOn: []string{"internal/trustseed/trustseed.go#Seeder", "internal/trustseed/trustseed.go#seededKeys"},
 	},
 	{
+		ID:       "F-STATELOCK",
+		Gate:     GateMust,
+		Asserts:  "A save of the runtime's state file waits while the lock the service writes under (`<state file>.lock`, beside the path the runtime is given) is held, then lands in that same file and keeps what was written under the lock: how the folder-trust answer of a create survives the saves of the sessions already running (#981, #1002). The candidate saves with `mcp add` in home directories of its own, once into a default state file that is a link and once into an account folder's, so no account is used and nothing is spent.",
+		ReliedOn: []string{"internal/trustseed/lock.go#LockRuntimeState", "internal/accountfolder/accountfolder.go#Folders"},
+	},
+	{
 		ID:       "F-TRUST",
 		Gate:     GateMust,
 		Asserts:  "A directory outside the trust root shows the folder-trust dialog, which the driver classifies as such, reads as an unnumbered menu, and can find exactly one affirmative option in. Observed only: the dialog is never answered.",
