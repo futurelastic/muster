@@ -569,6 +569,11 @@ type RuntimeModels struct {
 	// Optional and additive: an id with no entry is shown as its own name, and
 	// absent means the same list a client that predates the key always read.
 	Labels map[string]string `json:"labels,omitempty"`
+	// Makers says who made each model, keyed by id (muster #997), so a client
+	// can group a long list. It is the runtime's or its driver's own word, in
+	// that spelling. Optional and additive: an id with no entry has a maker
+	// this machine does not know.
+	Makers map[string]string `json:"makers,omitempty"`
 	// Default is the id the runtime uses when a create names none, when this
 	// machine can say so with certainty; null otherwise.
 	Default *string `json:"default"`
@@ -620,12 +625,16 @@ func NoModels() RuntimeModels {
 	return RuntimeModels{Source: ModelsNone, IDs: []string{}}
 }
 
+// modelTextMax bounds, in bytes, a display name or a maker: both are text a
+// runtime or a peer writes. A longer one is left out, never cut short.
+const modelTextMax = 200
+
 // Normalized fixes the ways a value can be loosely formed: ids that are nil
 // become the empty list (the wire never carries null there), a missing or
 // "none" source drops everything else, because a list with no stated origin is
-// not one a client may offer, and labels are kept only for an id the list names
-// and a name that is not blank. The map is rebuilt, so a caller's copy can never
-// reach the value it came from.
+// not one a client may offer, and labels and makers are kept only for an id the
+// list names and a value that is neither empty nor over modelTextMax. The maps
+// are rebuilt, so a caller's copy can never reach the value it came from.
 func (m RuntimeModels) Normalized() RuntimeModels {
 	if m.Source == "" || m.Source == ModelsNone {
 		return NoModels()
@@ -633,26 +642,30 @@ func (m RuntimeModels) Normalized() RuntimeModels {
 	if m.IDs == nil {
 		m.IDs = []string{}
 	}
-	if len(m.Labels) == 0 {
-		m.Labels = nil
+	if len(m.Labels) == 0 && len(m.Makers) == 0 {
+		m.Labels, m.Makers = nil, nil
 		return m
 	}
 	known := make(map[string]bool, len(m.IDs))
 	for _, id := range m.IDs {
 		known[id] = true
 	}
-	labels := make(map[string]string, len(m.Labels))
-	for id, name := range m.Labels {
-		if name != "" && known[id] {
-			labels[id] = name
+	m.Labels, m.Makers = modelText(m.Labels, known), modelText(m.Makers, known)
+	return m
+}
+
+// modelText is a new map of the entries Normalized keeps, or nil for none.
+func modelText(in map[string]string, known map[string]bool) map[string]string {
+	out := make(map[string]string, len(in))
+	for id, text := range in {
+		if text != "" && len(text) <= modelTextMax && known[id] {
+			out[id] = text
 		}
 	}
-	if len(labels) == 0 {
-		m.Labels = nil
-	} else {
-		m.Labels = labels
+	if len(out) == 0 {
+		return nil
 	}
-	return m
+	return out
 }
 
 // Available reports whether the row describes a runtime with a working

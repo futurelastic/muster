@@ -211,9 +211,9 @@ const (
 
 // modelPages is the list of models, a page for each cursor.
 var modelPages = map[string]string{
-	"": `{"data":[{"id":"gpt-6-luna","model":"gpt-6-luna","hidden":false,"isDefault":true,"supportedReasoningEfforts":[{"reasoningEffort":"low"},{"reasoningEffort":"high"}],"defaultReasoningEffort":"low"},` +
-		`{"id":"gpt-6-inner","model":"gpt-6-inner","hidden":true,"isDefault":false,"supportedReasoningEfforts":[{"reasoningEffort":"low"}],"defaultReasoningEffort":"low"}],"nextCursor":"more"}`,
-	"more": `{"data":[{"id":"gpt-6-sol","model":"gpt-6-sol","hidden":false,"isDefault":false,"supportedReasoningEfforts":[{"reasoningEffort":"max"}],"defaultReasoningEffort":"max"}],"nextCursor":null}`,
+	"": `{"data":[{"id":"gpt-6-luna","model":"gpt-6-luna","displayName":"GPT-6 Luna","hidden":false,"isDefault":true,"supportedReasoningEfforts":[{"reasoningEffort":"low"},{"reasoningEffort":"high"}],"defaultReasoningEffort":"low"},` +
+		`{"id":"gpt-6-inner","model":"gpt-6-inner","displayName":"GPT-6 Inner","hidden":true,"isDefault":false,"supportedReasoningEfforts":[{"reasoningEffort":"low"}],"defaultReasoningEffort":"low"}],"nextCursor":"more"}`,
+	"more": `{"data":[{"id":"gpt-6-sol","model":"gpt-6-sol","displayName":"","hidden":false,"isDefault":false,"supportedReasoningEfforts":[{"reasoningEffort":"max"}],"defaultReasoningEffort":"max"}],"nextCursor":null}`,
 }
 
 type standInTurn struct {

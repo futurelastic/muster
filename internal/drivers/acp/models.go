@@ -1,7 +1,9 @@
 package acp
 
 import (
+	"encoding/json"
 	"errors"
+	"maps"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -40,6 +42,7 @@ func (d *Driver) Models() fleet.RuntimeModels {
 	}
 	got := d.models
 	got.IDs = slices.Clone(got.IDs)
+	got.Labels, got.Makers = maps.Clone(got.Labels), maps.Clone(got.Makers)
 	if got.Efforts != nil {
 		got.Efforts = map[string][]string{}
 		for id, levels := range d.models.Efforts {
@@ -90,6 +93,20 @@ func listed(choices []configChoice, ids []string, masked int) ([]string, int) {
 	return ids, masked
 }
 
+// modelNames adds to names what the agent calls each value of choices and of
+// their groups, the first name a value is given. A name the journal shows with a
+// secret's name in its place is not the agent's, and is left out.
+func modelNames(choices []configChoice, names map[string]string) {
+	for _, c := range choices {
+		var name string
+		if c.Value != "" && names[c.Value] == "" && json.Unmarshal(c.Name, &name) == nil &&
+			name != "" && !strings.Contains(name, "[secret:") {
+			names[c.Value] = name
+		}
+		modelNames(c.Options, names)
+	}
+}
+
 // keepModels makes what a new session offers the list. No default is named: a
 // working folder's own configuration may choose another model than the scratch
 // session's.
@@ -99,7 +116,15 @@ func (d *Driver) keepModels(options []configOption, efforts map[string][]string)
 	ids, masked := listed(o.Options, nil, 0)
 	if len(ids) > 0 {
 		at := d.now().UTC()
-		got = fleet.RuntimeModels{Source: fleet.ModelsFromRuntime, ReadAt: &at, IDs: ids, Efforts: efforts}
+		names, makers := map[string]string{}, map[string]string{}
+		modelNames(o.Options, names)
+		if maker := profiles[d.profileName].maker; maker != nil {
+			for _, id := range ids {
+				makers[id] = maker(id)
+			}
+		}
+		got = fleet.RuntimeModels{Source: fleet.ModelsFromRuntime, ReadAt: &at, IDs: ids, Efforts: efforts,
+			Labels: names, Makers: makers}.Normalized()
 	}
 	if masked > 0 {
 		d.logf("%s: %d model ids hold a value of the session's environment and are not listed", d.runtime, masked)

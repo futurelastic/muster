@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"sort"
@@ -36,8 +37,8 @@ import (
 //     answers nothing and is gone as soon as it has been asked (refreshCatalog).
 //
 // The file holds only ids, the runtime's own default per provider, the
-// per-model effort values, input modalities and context sizes, and a time: no
-// credential, no path, no session. The provider policy is applied when the list
+// per-model effort values, input modalities, context sizes and display names,
+// and a time: no credential, no path, no session. The provider policy is applied when the list
 // is built (Models), never when the file is written, so a policy narrowed across
 // the restart narrows what the stored list says.
 
@@ -58,6 +59,8 @@ type catalogRecord struct {
 	Efforts  map[string][]string `json:"efforts,omitempty"`
 	Input    map[string][]string `json:"input,omitempty"`
 	Context  map[string]int      `json:"context,omitempty"`
+	// Names is absent in a file written before muster #997, which still loads.
+	Names map[string]string `json:"names,omitempty"`
 }
 
 // stateBase is the directory a state directory keeps everything of this driver's in.
@@ -161,8 +164,17 @@ func readCatalogFile(path string) (*catalogSnapshot, error) {
 			contexts = nil
 		}
 	}
+	var names map[string]string
+	for id, name := range rec.Names {
+		if seen[id] && name != "" {
+			if names == nil {
+				names = make(map[string]string, len(rec.Names))
+			}
+			names[id] = name
+		}
+	}
 	return &catalogSnapshot{
-		answer: catalogAnswer{ids: ids, defaults: defaults, efforts: efforts, inputs: inputs, contexts: contexts},
+		answer: catalogAnswer{ids: ids, defaults: defaults, efforts: efforts, inputs: inputs, contexts: contexts, names: names},
 		readAt: time.UnixMilli(rec.ReadAtMs).UTC(),
 		stored: true,
 	}, nil
@@ -178,6 +190,7 @@ func writeCatalogFile(path string, snap *catalogSnapshot) error {
 		Efforts:  snap.answer.efforts,
 		Input:    snap.answer.inputs,
 		Context:  snap.answer.contexts,
+		Names:    snap.answer.names,
 	}
 	raw, err := json.MarshalIndent(rec, "", "  ")
 	if err != nil {
@@ -257,10 +270,13 @@ func (d *Driver) holdsCatalogModels() bool {
 }
 
 // sameAnswer reports whether two answers list the same ids, defaults, effort
-// values, input modalities and context sizes.
+// values, input modalities, context sizes and display names.
 func sameAnswer(a, b catalogAnswer) bool {
 	if len(a.ids) != len(b.ids) || len(a.defaults) != len(b.defaults) || len(a.efforts) != len(b.efforts) ||
 		len(a.inputs) != len(b.inputs) || len(a.contexts) != len(b.contexts) {
+		return false
+	}
+	if !maps.Equal(a.names, b.names) {
 		return false
 	}
 	for i := range a.ids {

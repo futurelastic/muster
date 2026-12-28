@@ -242,3 +242,20 @@ func TestRuntimeModels_StoredIsAnAdditiveMarkerOnARuntimeList(t *testing.T) {
 		t.Errorf("a none list kept the marker: %+v", got)
 	}
 }
+
+// muster #997: makers are an additive map like labels: kept for a listed id,
+// left out for an empty or over-long value and an unlisted id, and absent from
+// the wire when nothing is left.
+func TestRuntimeModels_MakersAndLongNames(t *testing.T) {
+	long := strings.Repeat("n", modelTextMax+1)
+	m := RuntimeModels{Source: ModelsFromRuntime, IDs: []string{"a/b", "a/c"},
+		Labels: map[string]string{"a/b": long, "a/c": long[1:]},
+		Makers: map[string]string{"a/b": "a", "a/c": "", "a/d": "a"}}.Normalized()
+	if !reflect.DeepEqual(m.Labels, map[string]string{"a/c": long[1:]}) || !reflect.DeepEqual(m.Makers, map[string]string{"a/b": "a"}) {
+		t.Errorf("labels = %v, makers = %v", m.Labels, m.Makers)
+	}
+	b, err := json.Marshal(RuntimeModels{Source: ModelsDeclared, IDs: []string{"a/b"}}.Normalized())
+	if err != nil || strings.Contains(string(b), "makers") {
+		t.Errorf("wire = %s, %v: an empty makers map must be left out", b, err)
+	}
+}

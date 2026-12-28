@@ -11,6 +11,7 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/futurelastic/muster/internal/driver"
 	"github.com/futurelastic/muster/internal/opencodeperm"
 	"github.com/futurelastic/muster/internal/pluginloader"
 	"github.com/futurelastic/muster/internal/sessionenv"
@@ -42,6 +43,9 @@ type profile struct {
 	// keyProviders names the provider of each variable the agent reads an API key
 	// from.
 	keyProviders map[string]string
+	// maker says who made the model an id of the agent's names, "" where the id
+	// does not say (muster #997). Nil for an agent whose ids never say.
+	maker func(id string) string
 }
 
 // readsAsCommand reports whether the agent would run text instead of taking it as
@@ -67,6 +71,7 @@ var profiles = map[string]profile{
 
 		commandPrefix: "/",
 		keyProviders:  sessionenv.OpencodeKeyProviders,
+		maker:         driver.ProviderModelMaker, // its ids are its provider catalogue's
 	},
 }
 

@@ -316,6 +316,9 @@ const (
 type wire2ModelFacts struct {
 	states map[string]wire2VariantState
 	named  bool
+	// name is the model's display name (muster #997), "" where the source gave
+	// none. It has nothing to do with named, which is about the variants.
+	name string
 }
 
 // wire2ProviderFacts is a 2.x catalog source's provider id to the facts of each
@@ -404,7 +407,8 @@ func wire2ModelFactsFromEntry(raw json.RawMessage) wire2ModelFacts {
 		return wire2ModelFacts{}
 	}
 	states, named := wire2Variants(obj["variants"])
-	return wire2ModelFacts{states: states, named: named}
+	name, _ := wire2String(obj["name"])
+	return wire2ModelFacts{states: states, named: named, name: name}
 }
 
 // wire2MergeFacts unions two sources' facts for one model: the model is named
@@ -414,6 +418,11 @@ func wire2ModelFactsFromEntry(raw json.RawMessage) wire2ModelFacts {
 // would make a create accept an effort that never reaches the provider, so the
 // union must not undo it. Otherwise a named variant is kept (set beats unknown).
 func wire2MergeFacts(have, add wire2ModelFacts) wire2ModelFacts {
+	// The later source wins a name: the model route is read last, and it is the
+	// runtime's own merged view of its catalogue and its configuration.
+	if add.name != "" {
+		have.name = add.name
+	}
 	if !add.named {
 		return have
 	}
@@ -708,7 +717,8 @@ func wire2ModelList(raw []byte) (wire2ProviderFacts, bool) {
 			out[provider] = map[string]wire2ModelFacts{}
 		}
 		states, named := wire2Variants(e["variants"])
-		out[provider][id] = wire2MergeFacts(out[provider][id], wire2ModelFacts{states: states, named: named})
+		name, _ := wire2String(e["name"])
+		out[provider][id] = wire2MergeFacts(out[provider][id], wire2ModelFacts{states: states, named: named, name: name})
 	}
 	return out, true
 }
@@ -900,11 +910,14 @@ func mergeProviders(dst, src wire2ProviderFacts) {
 // policy — pin a model, and it is judged against this catalog.
 func catalogFromProviders(providers wire2ProviderFacts, unknown bool) (catalogAnswer, catalogRead) {
 	var ans catalogAnswer
-	efforts := map[string][]string{}
+	efforts, names := map[string][]string{}, map[string]string{}
 	for provider, models := range providers {
 		for id, f := range models {
 			full := provider + "/" + id
 			ans.ids = append(ans.ids, full)
+			if f.name != "" {
+				names[full] = f.name
+			}
 			if f.named {
 				efforts[full] = f.takes()
 			}
@@ -913,6 +926,9 @@ func catalogFromProviders(providers wire2ProviderFacts, unknown bool) (catalogAn
 	sort.Strings(ans.ids)
 	if len(efforts) > 0 {
 		ans.efforts = efforts
+	}
+	if len(names) > 0 {
+		ans.names = names
 	}
 	switch {
 	case len(ans.ids) > 0:

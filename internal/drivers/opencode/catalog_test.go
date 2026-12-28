@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -811,6 +812,33 @@ func TestFetchCatalog_Wire2DoesNotAskTheConfigProvidersRoute(t *testing.T) {
 		if u == "/config/providers" || strings.HasPrefix(u, "/config/providers?") {
 			t.Errorf("the wire2 catalog asked the 1.x /config/providers route: %v", *seen)
 		}
+	}
+}
+
+// muster #997: 2.x names a model on the configuration document and on the model
+// route; the model route, read last, wins, and a model neither names has no name.
+func TestFetchCatalog_Wire2ReadsModelNames(t *testing.T) {
+	d, srv, _ := newWire2ConfigDriver(t, func(w http.ResponseWriter, path string) {
+		switch path {
+		case "/api/config":
+			w.Write([]byte(`{"data":[{"type":"document","info":{"providers":{"acme":{"models":{` +
+				`"big-one":{"name":"From the document"},"kept":{"name":"Kept"},"bare":{}}}}}}]}`))
+		case "/api/provider":
+			w.Write([]byte(`{"data":[{"id":"acme"}]}`))
+		case "/api/model":
+			w.Write([]byte(`{"data":[{"id":"big-one","providerID":"acme","name":"Big One"},{"id":"kept","providerID":"acme"}]}`))
+		default:
+			w.Write([]byte(`{"data":[]}`))
+		}
+	})
+
+	ans, read, err := d.fetchCatalog(context.Background(), srv)
+	if err != nil || read != catalogListed {
+		t.Fatalf("fetchCatalog: read = %v, err = %v", read, err)
+	}
+	want := map[string]string{"acme/big-one": "Big One", "acme/kept": "Kept"}
+	if !reflect.DeepEqual(ans.names, want) {
+		t.Errorf("names = %v, want %v", ans.names, want)
 	}
 }
 

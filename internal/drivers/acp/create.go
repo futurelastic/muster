@@ -527,8 +527,11 @@ func (o configOption) current() string {
 }
 
 type configChoice struct {
-	Value   string         `json:"value"`
-	Options []configChoice `json:"options"`
+	Value string `json:"value"`
+	// Name is what the agent calls the value (muster #997). Read as raw JSON, so
+	// a value that is not a string costs that one name and not the whole answer.
+	Name    json.RawMessage `json:"name,omitempty"`
+	Options []configChoice  `json:"options"`
 }
 
 func offers(choices []configChoice, value string, hidden []keeper.Mask) bool {

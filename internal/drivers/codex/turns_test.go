@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -799,6 +800,25 @@ func TestRestart_TheNextTurnNamesTheModel(t *testing.T) {
 	}
 	if got := a.d.Models(); got.Source != fleet.ModelsFromRuntime || !got.Stored || !slices.Equal(got.IDs, []string{"gpt-6-luna", "gpt-6-sol"}) ||
 		got.Default == nil || *got.Default != "gpt-6-luna" || !slices.Equal(got.Efforts["gpt-6-luna"], []string{"low", "high"}) {
+		t.Errorf("the models are %+v", got)
+	}
+	// muster #997: the names and the maker survive the restart, and a model the
+	// server named nothing for has no name.
+	got := a.d.Models()
+	if !maps.Equal(got.Labels, map[string]string{"gpt-6-luna": "GPT-6 Luna"}) ||
+		!maps.Equal(got.Makers, map[string]string{"gpt-6-luna": "openai", "gpt-6-sol": "openai"}) {
+		t.Errorf("labels = %v, makers = %v", got.Labels, got.Makers)
+	}
+}
+
+// muster #997: a list kept before names were still loads.
+func TestLoadModels_AListKeptWithoutNamesStillLoads(t *testing.T) {
+	_, cfg := sessionRig(t)
+	d := open(t, cfg)
+	must(t, d.seats.store.Save(modelsName, fleet.RuntimeModels{Source: fleet.ModelsFromRuntime, IDs: []string{"gpt-6-luna"}}))
+	d.loadModels()
+	got := d.Models()
+	if !got.Stored || !slices.Equal(got.IDs, []string{"gpt-6-luna"}) || got.Labels != nil || got.Makers != nil {
 		t.Errorf("the models are %+v", got)
 	}
 }

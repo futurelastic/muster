@@ -16,8 +16,12 @@ import (
 // modelsName is the state document (models.json).
 const modelsName = "models"
 
+// maker is who makes the models this runtime lists (muster #997).
+const maker = "openai"
+
 type model struct {
 	ID      string
+	Name    string // the server's display name (muster #997), "" where it gave none
 	Hidden  bool
 	Default bool
 	Efforts []string
@@ -31,6 +35,7 @@ func (c *conn) readModels(ctx context.Context) ([]model, error) {
 		var page struct {
 			Data []struct {
 				Model   string `json:"model"`
+				Name    string `json:"displayName"`
 				Hidden  bool   `json:"hidden"`
 				Default bool   `json:"isDefault"`
 				Efforts []struct {
@@ -43,7 +48,7 @@ func (c *conn) readModels(ctx context.Context) ([]model, error) {
 			return nil, err
 		}
 		for _, m := range page.Data {
-			got := model{ID: m.Model, Hidden: m.Hidden, Default: m.Default, Efforts: []string{}}
+			got := model{ID: m.Model, Name: m.Name, Hidden: m.Hidden, Default: m.Default, Efforts: []string{}}
 			for _, e := range m.Efforts {
 				got.Efforts = append(got.Efforts, e.Effort)
 			}
@@ -104,13 +109,18 @@ func shownModels(all []model) string {
 
 func (d *Driver) keepModels(all []model) {
 	at := d.now().UTC()
-	got := fleet.RuntimeModels{Source: fleet.ModelsFromRuntime, ReadAt: &at, IDs: []string{}, Efforts: map[string][]string{}}
+	got := fleet.RuntimeModels{Source: fleet.ModelsFromRuntime, ReadAt: &at, IDs: []string{}, Efforts: map[string][]string{},
+		Labels: map[string]string{}, Makers: map[string]string{}}
 	for _, m := range all {
 		if m.Hidden {
 			continue
 		}
 		got.IDs = append(got.IDs, m.ID)
 		got.Efforts[m.ID] = m.Efforts
+		got.Makers[m.ID] = maker
+		if m.Name != "" {
+			got.Labels[m.ID] = m.Name
+		}
 		if m.Default {
 			got.Default = &m.ID
 		}

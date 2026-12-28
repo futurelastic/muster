@@ -419,7 +419,8 @@ RuntimeModels {
   readAt?  : Timestamp           // only for "runtime": when the runtime last answered with this list
   stored?  : true                // only for "runtime", and only when an earlier run of the service read it (#496)
   ids      : string[]            // the runtime's own spelling; [] (never null) when source is "none"
-  labels?  : map<string, string> // display name per id (#536); an id with no entry is its own name
+  labels?  : map<string, string> // display name per id (#536, #997); an id with no entry is its own name
+  makers?  : map<string, string> // who made the model, per id (#997); no entry: not known
   default  : string | null       // what the runtime uses when a create names no model, if known
   efforts? : { string: string[] } // model id -> the reasoning-effort values it takes (#657); see below
   input?   : { string: string[] } // model id -> the input modalities it takes (#665); see below
@@ -483,7 +484,8 @@ it at all is `reportsModelFacts` in §4.3.
 - `declared` — the runtime has no catalogue to ask, so the operator's
   configuration, or the aliases the runtime documents, name these. For Claude
   Code that is every alias its CLI documents, the 1M-context variants and the
-  plan alias included, and each carries a display name in `labels`. A value outside the list may still work, and **a client must still
+  plan alias included, and each carries a display name in `labels`. A declared
+  list replaces them; an id of it that is one of those aliases keeps its name. A value outside the list may still work, and **a client must still
   accept one**.
 - `stored` — present, and `true`, on a `runtime` list that **an earlier run of the
   service read and this one has not yet replaced** (#496). The service keeps each
@@ -513,10 +515,26 @@ it at all is `reportsModelFacts` in §4.3.
   unchanged.
 - `readAt` is omitted, not null, where nothing was read. `default` is always
   present and is null when it is not known with certainty.
-- `labels` (muster #536) is an optional display name per id, so a client shows a
+- `labels` (muster #536, #997) is an optional display name per id, so a client shows a
   readable name instead of the raw id (`opus[1m]` → "Opus (1M context)"). An id with no entry is its own name; a client that does not know
   the key reads the same `ids` it always did. The id, never the label, is what a
-  create or a switch names.
+  create or a switch names. The name is the runtime's own, as it gives it: the
+  opencode runtime's is the one in its provider catalogue, Codex's the
+  `displayName` of its model list, an Agent Client Protocol runtime's the name its
+  agent sends with the model (which may open with the provider's name), and Claude
+  Code's the alias name above.
+- `makers` (muster #997) says who made each model, so a client can group a long
+  list. It is a short token in the runtime's own spelling, not a display name: for
+  the opencode runtime the provider, except for an id of the shape
+  `provider/maker/model` (a reseller, such as `openrouter/anthropic/…`), where it is
+  the middle part without a leading `~` (a longer id is a provider's own path, so
+  its maker stays the provider); for an Agent Client Protocol runtime running
+  opencode the same rule, and no entry for an id it cannot be read from; `openai`
+  for Codex; `anthropic` for Claude Code, declared ids included. A peer's `labels`
+  and `makers` are passed through. A name or maker that is empty or over 200 bytes
+  is left out, and either key is absent when it would be empty. A list kept by a
+  build from before these keys is served without what it did not keep, until it is
+  read again.
 
 **`grants` is where a provider sign-in this machine holds for the runtime stands** (muster
 #451), so "every turn on this provider fails" has a reason a client can read.
