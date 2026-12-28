@@ -1215,11 +1215,7 @@ func TestFullQueueChangeIsNotNoSuchSession(t *testing.T) {
 // Three orders reach the close with the server stopped, and each is run ten
 // times, on a server of its own.
 func TestStoppedServerSurvivesAStreamClose(t *testing.T) {
-	const runs = 10
-	sessions := 5 // one content client each, and the lifecycle client
-	if n, err := strconv.Atoi(os.Getenv("CAPTURE_SESSIONS")); err == nil && n > 0 {
-		sessions = n // TEMPORARY capture switch (muster #1001)
-	}
+	const runs, sessions = 10, 5 // one content client each, and the lifecycle client
 	for _, order := range []struct {
 		name string
 		// stopAt stops the server as that client is about to be started,
@@ -1255,21 +1251,6 @@ func closeStreamBesideAStoppedServer(t *testing.T, r *serverRig, sessions, stopA
 	slices.Sort(names) // the order the multiplexer lists them in
 	want := strings.Join(names, "\n") + "\n"
 	pid, _ := ownServerPidAndSocket(t, r)
-	t.Logf("capture: server pid %d", pid) // TEMPORARY (muster #1001)
-	if os.Getenv("CAPTURE_SERVER_LOG") == "1" {
-		logFile := fmt.Sprintf("tmux-server-%d.log", pid)
-		if err := syscall.Kill(pid, syscall.SIGUSR2); err != nil {
-			t.Fatal(err)
-		}
-		if !waitForFile(logFile, 5*time.Second) {
-			t.Fatalf("no server log %s", logFile)
-		}
-		t.Cleanup(func() {
-			if !t.Failed() {
-				_ = os.Remove(logFile)
-			}
-		})
-	}
 	resume := func() { _ = syscall.Kill(pid, syscall.SIGCONT) }
 	// Registered after the rig's cleanup, so it runs before it: ending a stopped
 	// server would hang.
@@ -1319,7 +1300,6 @@ func closeStreamBesideAStoppedServer(t *testing.T, r *serverRig, sessions, stopA
 	mu.Lock()
 	started := slices.Clone(clients)
 	mu.Unlock()
-	t.Logf("capture: client pids %v", started) // TEMPORARY (muster #1001)
 	// On a stopped server the client the stop met is the last one started.
 	wantStarted := sessions + 1
 	if stopAt > 0 {

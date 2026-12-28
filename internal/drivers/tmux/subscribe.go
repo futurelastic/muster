@@ -381,8 +381,8 @@ var errCtlUnanswered = fmt.Errorf("an earlier control client has not been answer
 // not finished identifying included, and dies doing so, with every session. A
 // server that was stopped takes the clients it was sent one by one, so while the
 // first of several attaches, reads the end of its closed input and leaves, the
-// last is still half identified. With one unanswered client there is no other to
-// write to.
+// last is still half identified. With one unanswered client, and none closed
+// meanwhile, there is no such pair.
 func (d *Driver) dialStream(ctx context.Context, session string) (ctlConn, error) {
 	wait := time.NewTimer(min(d.deadline, ctlAnswerWait))
 	defer wait.Stop()
@@ -776,7 +776,7 @@ func (d *Driver) Subscribe(ctx context.Context, req fleet.Request, filter driver
 		var conn ctlConn
 		if !held {
 			conn, err = d.dialStream(ctx, r.muxName())
-			held = errors.Is(err, errCtlUnanswered) || ctx.Err() != nil
+			held = errors.Is(err, errCtlUnanswered) || (err != nil && ctx.Err() != nil)
 		}
 		if held {
 			s.markUnattached(r.session)

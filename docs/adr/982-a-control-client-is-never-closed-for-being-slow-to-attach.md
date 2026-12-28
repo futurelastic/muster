@@ -112,6 +112,10 @@ server in 2 of 7,100 runs, both in this order, with the same stack
 ([run 52392683289](https://github.com/futurelastic/muster/actions/runs/52392683289)). The held clients cannot
 pile up, because no stream client is started meanwhile.
 
+**Measured with both rules,** same runners and build, no server lost and no dump: 11,500 runs, 10,360 of them
+of the order stopped after two attaches and the rest of all three orders, some with sixteen sessions
+([run 52398713980](https://github.com/futurelastic/muster/actions/runs/52398713980)).
+
 **Rejected.**
 
 - **Keep the input open until the server answers.** It covers a closed stream and not a stopping service, whose
