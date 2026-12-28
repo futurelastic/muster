@@ -41,6 +41,16 @@ Use the `id` of the answer from then on; it may differ from the name you asked
 for. After a `504` with `reason: "create-outcome-unknown"`, repeat the same call
 with the same key.
 
+Creating from inside a session (`MUSTER_SESSION_TOKEN_FILE` is set)? Send that
+file's content as `Fleet-Session-Proof`, beside your bearer, to your own
+machine's service, and the new session records yours as `parent`. Pipe it in, so
+it is on no command line:
+
+```sh
+printf 'Fleet-Session-Proof: %s\n' "$(cat "$MUSTER_SESSION_TOKEN_FILE")" |
+  curl -H @- ...   # plus the headers and body of the create
+```
+
 ## Send input
 
 `POST /v1/machines/{machine}/sessions/{id}/input` with a body of `{"text": "..."}`.
