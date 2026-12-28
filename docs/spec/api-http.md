@@ -2400,6 +2400,18 @@ started under, not a permission: nothing is to be allowed because of it.
 Where another session takes the name while the close is reading, the answer is
 `409 conflict` or `404 not_found`, and the new session runs on.
 
+**A person's own `prompt` is delivered as one (muster #951).** Where the machine
+that runs the session finds the create to be a person's own turn — by the same
+rules as for an `input`: the `human-relay` grant, a listed acting person, a
+trusted relay's assertion of either, or a valid proof (below, and the `route`
+table further on) — a driver that refuses a message beginning with `/` from
+anyone else **must** deliver that `prompt` as typed. Without that finding it **must** refuse it as it
+refuses an `input`, and nothing in the request body may supply the finding. The
+finding stays with the prompt while it waits for the session to be ready and
+covers any retry; an `Idempotency-Key` replay delivers nothing a second time. A
+leading `!` is refused as on `input`. The agent-protocol runtimes refuse a
+command-shaped `prompt` at the create for every caller.
+
 **A `prompt` may carry a signed human proof (`Fleet-Human-Proof`, muster
 #743).** The header is read and judged exactly as it is on `input` — the same
 checks in the same order — with two values of the create's own. `verb` is
@@ -2411,7 +2423,7 @@ is a session id never matches; `bodyHash` covers the exact `prompt` bytes. A
 valid proof makes the prompt the user's own turn and writes the input-audit
 record above (`via: "proof"`, `person`, `issuer`); a missing or invalid proof
 **never fails the create** — the prompt is delivered exactly as it is without
-one, and only the record differs (`proofRefused: <code>`). Across a relay the
+one, and the record says why (`proofRefused: <code>`). Across a relay the
 header is forwarded unchanged and the machine that will own the session judges
 it against its own trust list and its own id, as for `input`. The record is
 written before the prompt is handed to the driver and completed with the new
@@ -2434,8 +2446,10 @@ proof is judged before the driver answers, so a valid one is spent even when the
 call turns out to be a replay. One case takes an earlier decision instead of
 "the proof's id is spent": an **exact retry** of the key's first create (same
 text, same proof header) that **itself delivers**, while the key has not been
-seen to have a session and the service has not restarted. An expired header is
-still refused as expired. A peer that verifies signed relays but
+seen to have a session and the service has not restarted. Its prompt is
+delivered by that same decision (muster #951), so the record and the delivery
+agree. An expired header is still refused as expired. A peer that verifies
+signed relays but
 predates #565 refuses a relayed create that carries the header (401, the header
 read as an unauthenticated assertion); a peer that has #565 but not #743 accepts
 it and ignores the header. The owning machine is the caller's to know, and the

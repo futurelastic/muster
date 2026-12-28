@@ -3,8 +3,14 @@
 package opencode
 
 import (
+	"bytes"
+	"fmt"
+	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -14,8 +20,9 @@ import (
 )
 
 // muster #778, against the REAL runtimes: a pre-approved session's model is given
-// the project's AGENTS.md, and on 2.x nothing else of the project. What is
-// asserted is the request the stand-in provider RECEIVES.
+// the project's AGENTS.md, and on 2.x nothing else of the project. muster #824
+// adds which instruction files a session reads at all, per line. What is asserted
+// is the request the stand-in provider RECEIVES.
 //
 //	FLEET_OPENCODE_INTEGRATION=1     the family gate
 //	FLEET_OPENCODE_V1_BIN=<path>     a 1.19.x binary (the recorded run used 1.19.6)
@@ -302,4 +309,208 @@ func v2WaitSessionIdle(t *testing.T, d *Driver, id string) {
 		time.Sleep(200 * time.Millisecond)
 	}
 	t.Fatalf("session %s never went idle", id)
+}
+
+// ---- which files a session reads, per line (muster #824) -----------------------
+
+// instructionLayout is one project: the files it holds and the folder a session
+// works in. Each file carries a marker of its own.
+type instructionLayout struct {
+	name  string
+	git   bool
+	files map[string]string // path under the project's parent folder to contents
+	link  bool              // repo/sub/AGENTS.md links to a file outside the project
+}
+
+// The session works in repo/sub/inner. "above" is over the git root.
+var instructionLayouts = []instructionLayout{
+	{name: "every name side by side", git: true, link: true, files: map[string]string{
+		"AGENTS.md":                        "MARK-ABOVE",
+		"repo/AGENTS.md":                   "MARK-ROOT",
+		"repo/sub/inner/AGENTS.md":         "MARK-CWD\n\n@imported.md\n",
+		"repo/sub/inner/imported.md":       "MARK-IMPORT",
+		"repo/sub/inner/CLAUDE.md":         "MARK-CLAUDE",
+		"repo/sub/inner/CONTEXT.md":        "MARK-CONTEXT",
+		"repo/sub/inner/deeper/AGENTS.md":  "MARK-BELOW",
+		"repo/sub/inner/deeper/f.txt":      "hello",
+		"repo/sub/inner/.claude/CLAUDE.md": "MARK-DOTCLAUDE",
+	}},
+	{name: "CLAUDE.md alone", git: true, files: map[string]string{
+		"repo/CLAUDE.md":           "MARK-CLAUDEROOT",
+		"repo/sub/inner/CLAUDE.md": "MARK-CLAUDE",
+	}},
+	{name: "CONTEXT.md alone", git: true, files: map[string]string{
+		"repo/sub/inner/CONTEXT.md": "MARK-CONTEXT",
+		"repo/sub/inner/CLAUDE.md":  "MARK-CLAUDE",
+	}},
+	{name: "CONTEXT.md under a folder that has an AGENTS.md", git: true, files: map[string]string{
+		"repo/AGENTS.md":            "MARK-ROOT",
+		"repo/sub/inner/CONTEXT.md": "MARK-CONTEXT",
+	}},
+	{name: "outside git", files: map[string]string{
+		"AGENTS.md":                "MARK-ABOVE",
+		"repo/sub/inner/AGENTS.md": "MARK-CWD",
+	}},
+	{name: "a file over 64 KiB", git: true, files: map[string]string{
+		"repo/sub/inner/AGENTS.md": "MARK-CWD\n" + strings.Repeat("A line of the project's rules.\n", 3000) + "MARK-TAIL\n",
+	}},
+}
+
+func (l instructionLayout) build(t *testing.T) (cwd string) {
+	t.Helper()
+	home, write := projectTree(t)
+	repo := filepath.Join(home, "repo")
+	cwd = filepath.Join(repo, "sub", "inner")
+	if err := os.MkdirAll(cwd, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for rel, body := range l.files {
+		write(rel, body+"\n")
+	}
+	if l.link {
+		secret := write("outside.md", "MARK-SECRET\n")
+		if err := os.Symlink(secret, filepath.Join(repo, "sub", "AGENTS.md")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if l.git {
+		// A real repository with a commit: the runtime asks git about it.
+		for _, args := range [][]string{
+			{"init", "-q"},
+			{"-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "--no-gpg-sign", "-m", "one"},
+		} {
+			cmd := exec.Command("git", append([]string{"-C", repo, "-c", "core.hooksPath=/dev/null"}, args...)...)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("git %v: %v: %s", args, err, out)
+			}
+		}
+	}
+	return cwd
+}
+
+var instructionMarker = regexp.MustCompile(`MARK-[A-Z]+`)
+
+// marksGiven is every marker the provider has been sent so far, sorted, once the
+// request of the session's own turn that carries text has arrived: the one with
+// the tools in it, not the title helper's.
+func marksGiven(t *testing.T, rec *v2BodyRecorder, text string) []string {
+	t.Helper()
+	deadline := time.Now().Add(60 * time.Second)
+	for {
+		rec.mu.Lock()
+		arrived := false
+		var all []string
+		for _, b := range rec.bodies {
+			arrived = arrived || (bytes.Contains(b, []byte(text)) && bytes.Contains(b, []byte(`"tools"`)))
+			all = append(all, instructionMarker.FindAllString(string(b), -1)...)
+		}
+		n := len(rec.bodies)
+		rec.mu.Unlock()
+		if arrived {
+			slices.Sort(all)
+			return slices.Compact(all)
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no turn carrying %q reached the provider (%d requests seen)", text, n)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// What each supported line gives the model out of a project's instruction files,
+// in a session as this driver starts it. The spec (§2.1, "What isolation does
+// not do", item 3) and the package comment state these rows.
+func TestIntegration_WhichProjectInstructionFilesASessionReads(t *testing.T) {
+	requireOpencodeIntegration(t)
+	// What reached the model, by layout: for a session that asks about its tools
+	// and for a pre-approved (bypass) one.
+	type row struct{ asking, approved string }
+	both := func(marks string) row { return row{marks, marks} }
+	for _, line := range []struct {
+		name    string
+		bin     func(*testing.T) string
+		readArg string // the read tool's path key
+		rows    map[string]row
+	}{
+		{name: "1.x", bin: requireV1Probe, readArg: "filePath", rows: map[string]row{
+			// MARK-SECRET: a link out of the project is followed, pre-approved too.
+			"every name side by side":                         both("MARK-CWD MARK-ROOT MARK-SECRET"),
+			"CLAUDE.md alone":                                 both(""),
+			"CONTEXT.md alone":                                both("MARK-CONTEXT"),
+			"CONTEXT.md under a folder that has an AGENTS.md": both("MARK-ROOT"),
+			"outside git":                                     both("MARK-ABOVE MARK-CWD"),
+			"a file over 64 KiB":                              both("MARK-CWD MARK-TAIL"),
+		}},
+		{name: "2.x", bin: requireV2Probe, readArg: "path", rows: map[string]row{
+			// The service's copies for the pre-approved session refuse that link.
+			"every name side by side":                         {"MARK-CWD MARK-ROOT MARK-SECRET", "MARK-CWD MARK-ROOT"},
+			"CLAUDE.md alone":                                 both(""),
+			"CONTEXT.md alone":                                both(""),
+			"CONTEXT.md under a folder that has an AGENTS.md": both("MARK-ROOT"),
+			"outside git":                                     both("MARK-CWD"),
+			"a file over 64 KiB":                              both("MARK-CWD MARK-TAIL"),
+		}},
+	} {
+		t.Run(line.name, func(t *testing.T) {
+			bin := line.bin(t)
+			start := func(t *testing.T, l instructionLayout, mode string, extra map[string]string) (*Driver, fleet.Session, *v2BodyRecorder, string) {
+				cwd := l.build(t)
+				stub, rec := v2RecordingStub(t)
+				d, _ := v2LaunchDriver(t, bin)
+				env := v2StubEnv(t, stub, false)
+				maps.Copy(env, extra)
+				sess := mustCreate(t, d, "k-824", fleet.SessionSpec{
+					Cwd: fleet.AbsolutePath(cwd), Name: "rules", Model: "stub/m",
+					PermissionMode: mode, Env: env, Prompt: "USER-TEXT-ONE",
+				})
+				return d, sess, rec, cwd
+			}
+			for _, l := range instructionLayouts {
+				want, ok := line.rows[l.name]
+				if !ok {
+					t.Fatalf("no expectation for %q", l.name)
+				}
+				for _, m := range []struct {
+					name, want string
+					mode       string
+				}{
+					{"asking", want.asking, ""},
+					{"pre-approved", want.approved, fleet.PermissionModeBypass},
+				} {
+					t.Run(l.name+", "+m.name, func(t *testing.T) {
+						_, _, rec, _ := start(t, l, m.mode, nil)
+						if got := strings.Join(marksGiven(t, rec, "USER-TEXT-ONE"), " "); got != m.want {
+							t.Errorf("the model was given %q, want %q", got, m.want)
+						}
+					})
+				}
+			}
+			// A file below the working directory, after the session reads one there.
+			for _, m := range []struct{ name, mode string }{{"asking", ""}, {"pre-approved", fleet.PermissionModeBypass}} {
+				t.Run("a read in a subfolder, "+m.name, func(t *testing.T) {
+					d, sess, rec, cwd := start(t, instructionLayouts[0], m.mode, nil)
+					marksGiven(t, rec, "USER-TEXT-ONE")
+					v2WaitSessionIdle(t, d, sess.ID)
+					sendGo(t, d, sess.SessionRef, fmt.Sprintf(`TOOL:read {%q:%q}`, line.readArg, filepath.Join(cwd, "deeper", "f.txt")))
+					deadline := time.Now().Add(60 * time.Second)
+					for !rec.bodyContains("MARK-BELOW") {
+						if time.Now().After(deadline) {
+							t.Fatal("the subfolder's AGENTS.md never reached the model")
+						}
+						time.Sleep(100 * time.Millisecond)
+					}
+				})
+			}
+			// The control for the CLAUDE.md rows: the same project with the switch
+			// this driver sets turned back by the create's env, which shows that the
+			// rig sees the file when it is read.
+			t.Run("CLAUDE.md alone, the switch turned back", func(t *testing.T) {
+				_, _, rec, _ := start(t, instructionLayouts[1], "", map[string]string{"OPENCODE_DISABLE_CLAUDE_CODE": "0"})
+				got := strings.Join(marksGiven(t, rec, "USER-TEXT-ONE"), " ")
+				if want := "MARK-CLAUDE MARK-CLAUDEROOT"; got != want {
+					t.Errorf("the model was given %q, want %q", got, want)
+				}
+			})
+		})
+	}
 }

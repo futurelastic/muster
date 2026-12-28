@@ -1502,7 +1502,8 @@ own configuration carries under that name: one definition per agent.
 An `opencode` session runs with a home and configuration directories of its own,
 so it never reads the service user's instruction files (not
 `~/.config/opencode/AGENTS.md`, not a rules folder the operator keeps), and follows
-only the `AGENTS.md` of the project it works in. A Claude session on the same
+only the instruction files of the project it works in: its `AGENTS.md` (on the 1.x line a
+`CONTEXT.md` where there is none), never its `CLAUDE.md`. A Claude session on the same
 machine gets the operator's rules; without this setting an `opencode` session does
 not. To give every `opencode` session the same rules, list the files in
 `opencode.instructions` in the file `FLEET_CONFIG` names, as absolute paths:
@@ -1551,7 +1552,10 @@ expects), at most 1 MiB.
 
 ### What a pre-approved session reads of its project
 
-A session reads its project's `AGENTS.md`, pre-approved (bypass) or not. How it
+A session reads its project's `AGENTS.md`, pre-approved (bypass) or not, and not its
+`CLAUDE.md`: a project that keeps its rules in `CLAUDE.md` alone gives a session none. Every
+file name, per line, is in the session spec, "What a session reads of its project's
+instructions" (muster #824). How the `AGENTS.md`
 gets there, and what else of the project comes with it, differs by line:
 
 | Session | The project's `AGENTS.md` | The project's `opencode.json`, plugins and agents |

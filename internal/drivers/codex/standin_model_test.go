@@ -61,6 +61,7 @@ const (
 	breaksBusyWords    = "a new turn during a compaction is refused in other words"
 	breaksStubborn     = "a sub-agent's turn is not stopped"
 	breaksKeeps        = "an interrupted turn's command is not ended"
+	breaksNoItem       = "a command of the session's own turn is listed and never said"
 	breaksNoParams     = "a tool call is asked about without its arguments"
 	breaksAskKind      = "a tool call is asked about as another kind"
 	breaksItemAfter    = "the item of a change of a file comes after its request"
@@ -80,6 +81,9 @@ const (
 	breaksNoCompletion = "an interrupted command has no completion"
 	breaksUnasked      = "a local tool does not reach the hook"
 	breaksInstructions = "a resume drops the developer instructions"
+
+	// Not a break: the real server can do it, and the check must pass (muster #968).
+	saysLate = "a command is listed before its item is said"
 
 	// These leave nothing to judge.
 	breaksReach   = "no call reaches a tool"
@@ -676,8 +680,16 @@ func (a *standInAgent) cancelled(word string) {
 // asked, it is listed while it runs, and the call answers before it ends if it is long.
 func (a *standInAgent) shell(st step) any {
 	process := "model-" + a.call
-	a.s.out(`{"method":"item/started","params":{"item":{"type":"commandExecution","id":%q,"command":%q,"cwd":%q,"processId":%q,"status":"inProgress"},"threadId":%q,"turnId":%q},"emittedAtMs":1}`,
-		a.call, st.Command, a.s.cwd, process, a.thread, a.turn)
+	call, turn := a.call, a.turn
+	started := func() {
+		a.s.out(`{"method":"item/started","params":{"item":{"type":"commandExecution","id":%q,"command":%q,"cwd":%q,"processId":%q,"status":"inProgress"},"threadId":%q,"turnId":%q},"emittedAtMs":1}`,
+			call, st.Command, a.s.cwd, process, a.thread, turn)
+	}
+	// Of the session's own turn only: a sub-agent's is not held back.
+	late := !a.sub && a.s.sc.Breaks == saysLate
+	if !late && (a.sub || a.s.sc.Breaks != breaksNoItem) {
+		started()
+	}
 	if a.s.policy != "never" {
 		word := decided(a.s.ask(a.thread, a.turn, `"method":"item/commandExecution/requestApproval","params":%s`, commandRequest(a.thread, a.turn, a.call, st.Command, a.s.cwd)))
 		if word != "accept" {
@@ -688,6 +700,9 @@ func (a *standInAgent) shell(st step) any {
 		}
 	}
 	done := a.s.launch(a.thread, a.turn, a.call, process, st.Command)
+	if late {
+		time.AfterFunc(time.Second, started)
+	}
 	yield := 10 * time.Second
 	if st.Leave {
 		yield = 200 * time.Millisecond
