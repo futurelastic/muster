@@ -23,6 +23,7 @@ import (
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/guardfiles"
 	"github.com/futurelastic/muster/internal/keeper"
+	"github.com/futurelastic/muster/internal/refresh"
 	"github.com/futurelastic/muster/internal/sandbox"
 )
 
@@ -776,7 +777,8 @@ func (r *rig) methods() (out []string) {
 func quick() limits {
 	return limits{version: 20 * time.Second, start: 10 * time.Second, receipt: 300 * time.Millisecond,
 		closeAsk: 2 * time.Second, relink: 50 * time.Millisecond, confirm: 5 * time.Second, settle: time.Second,
-		retry: []time.Duration{0, 20 * time.Millisecond, 40 * time.Millisecond}, steady: 30 * time.Second}
+		retry: []time.Duration{0, 20 * time.Millisecond, 40 * time.Millisecond}, steady: 30 * time.Second,
+		list: refresh.DailyOrTomorrow()}
 }
 
 func (r *rig) config() Config {

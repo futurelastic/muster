@@ -609,9 +609,13 @@ a removal of an account end it and wait until its seat is free, and one that was
 afterwards. The account list counts the borrowed seat as free. The register holds the seat under a
 name of the read's own; after a service killed during the read, the next start empties and frees it
 before it reads, since the server ends with its pipes and had no thread, so it ran no tool. A read that
-fails keeps the stored list, is logged once and is not tried again until a sign-in or a start of the
-service. Where every seat is held at a start, nothing is read and the stored list stays until a create
-reads it. Rejected: **a read whenever a seat is given back**, which would take a home at moments
+fails keeps the stored list, is logged once and is not tried again for a day, unless a sign-in or a
+create reads the list first. Where every seat is held, nothing is read until one is free.
+
+**The same read, again** (#1003). A service runs for weeks, so the list is also read when it is half a
+day old: every five minutes the driver looks whether one is due, by the wall clock, on the timing of
+`internal/refresh`. It is at most a day old while the reads work. A look starts no server, and a seat
+is borrowed only for a list that is due. Rejected: **a read whenever a seat is given back**, which would take a home at moments
 nobody asked for, and **a copy of the
 sign-in file in a folder of the read's own**, because the service never reads that file and Codex
 renews it in place; **the create waiting for the read**, which would spend the create's time on a list

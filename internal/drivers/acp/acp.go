@@ -26,6 +26,7 @@ import (
 	"github.com/futurelastic/muster/internal/driver"
 	"github.com/futurelastic/muster/internal/guardfiles"
 	"github.com/futurelastic/muster/internal/keeper"
+	"github.com/futurelastic/muster/internal/refresh"
 	"github.com/futurelastic/muster/internal/sandbox"
 	"github.com/futurelastic/muster/internal/sessioncred"
 	"github.com/futurelastic/muster/internal/sessionenv"
@@ -74,6 +75,10 @@ type limits struct {
 	// create or a resume has it made again.
 	probe    []time.Duration
 	probeAge time.Duration
+	// list says how the list is kept less than a day old (muster #1003): one that
+	// is Every old is read again, a read that fails after one that worked is made
+	// again after Retry, and Check is how often the wall clock is looked at.
+	list refresh.Schedule
 	// journal sets the keeper's bounds. Its zero value is the keeper's own, which
 	// is what a service runs; a test makes them small.
 	journal keeper.Config
@@ -83,7 +88,8 @@ func defaultLimits() limits {
 	return limits{version: 20 * time.Second, start: 50 * time.Second, receipt: 3 * time.Second,
 		closeAsk: 3 * time.Second, relink: 2 * time.Second, confirm: 5 * time.Second, settle: 10 * time.Second,
 		retry: []time.Duration{0, 5 * time.Second, 30 * time.Second}, steady: time.Minute,
-		probe: []time.Duration{30 * time.Second, 2 * time.Minute, 10 * time.Minute}, probeAge: time.Hour}
+		probe: []time.Duration{30 * time.Second, 2 * time.Minute, 10 * time.Minute}, probeAge: time.Hour,
+		list: refresh.DailyOrTomorrow()}
 }
 
 // Config is what New needs.
@@ -118,6 +124,7 @@ type Config struct {
 	Logf func(format string, args ...any)
 
 	goos   string
+	now    func() time.Time
 	limits *limits
 	// host answers what sandbox this machine can enforce; nil asks it
 	// (sandbox.HostSupport). toolchain is the macOS developer directory in force;
@@ -229,6 +236,9 @@ func New(cfg Config) (*Driver, error) {
 	d.support, d.supportWhy = hostSandbox(host)
 	if cfg.limits != nil {
 		d.limits = *cfg.limits
+	}
+	if cfg.now != nil {
+		d.now = cfg.now
 	}
 	if d.logf == nil {
 		d.logf = func(string, ...any) {}

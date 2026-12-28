@@ -5,6 +5,7 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"time"
 
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/logtext"
@@ -20,6 +21,9 @@ import (
 // a create takes one, there is no thread and no prompt, and the server is stopped and the
 // seat emptied afterwards. Whoever needs the seats ends the read first (keepSeats). Where
 // no account is signed in, the server of a sign-in is asked before it stops (login.go).
+//
+// A service runs for weeks, so the same read is made again when the list is half a day
+// old, and it is at most a day old while the reads work (muster #1003; internal/refresh).
 
 // modelsName is the state document (models.json).
 const modelsName = "models"
@@ -86,13 +90,32 @@ var errNoModels = errors.New("the server listed no model")
 // that only an earlier run kept is read again. The caller has d.mu.
 func (d *Driver) fromThisRun() bool { return d.models.Source != "" && !d.models.Stored }
 
-// readListSoon starts the read in the background, where this run has no list, no read of
-// it has failed and nobody keeps the seats. It waits for nothing.
+// listDue reports whether the list is to be read: this run has had none, or the one it
+// had is old. The caller has d.mu.
+func (d *Driver) listDue() bool {
+	return !d.fromThisRun() || d.now().Round(0).Sub(*d.models.ReadAt) >= d.limits.list.Every
+}
+
+// keepListFresh looks, for as long as the service runs, whether a read is due. It looks
+// often and reads seldom: a look costs nothing, and a home may be free only for a while.
+func (d *Driver) keepListFresh() {
+	defer d.wg.Done()
+	for {
+		if _, ok := d.limits.list.Await(d.ctx, d.now, d.now().Round(0).Add(d.limits.list.Check), nil); !ok {
+			return
+		}
+		d.readListSoon()
+	}
+}
+
+// readListSoon starts the read in the background, where one is due, none has failed within
+// the last day and nobody keeps the seats. It waits for nothing.
 func (d *Driver) readListSoon() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	// `muster compat` counts the servers its own checks start.
-	if d.closed || d.candidate != nil || d.keeping > 0 || d.reading != nil || d.listFailed || d.fromThisRun() {
+	if d.closed || d.candidate != nil || d.keeping > 0 || d.reading != nil || !d.listDue() ||
+		!d.listFailed.IsZero() && d.now().Round(0).Sub(d.listFailed) < d.limits.list.Retry {
 		return
 	}
 	ctx, stop := context.WithCancel(d.ctx)
@@ -196,14 +219,15 @@ func (d *Driver) readList(ctx context.Context, c *conn) error {
 	return nil
 }
 
-// listNotRead leaves the list as it is, until a sign-in or a create reads it. It is said once.
+// listNotRead leaves the list as it is, until the read a day later, or a sign-in or a
+// create, gets one. It is said once, until a list has been read.
 func (d *Driver) listNotRead(err error) {
 	d.mu.Lock()
-	first := !d.listFailed
-	d.listFailed = true
+	first := d.listFailed.IsZero()
+	d.listFailed = d.now().Round(0)
 	d.mu.Unlock()
 	if first {
-		d.logf("codex: the list of models could not be read, and stays as it is until a sign-in or a create reads it: %s",
+		d.logf("codex: the list of models could not be read, and stays as it is until a day has passed or a sign-in or a create reads it: %s",
 			logtext.Text(bareCause(err), logMax))
 	}
 }
@@ -274,7 +298,7 @@ func (d *Driver) keepModels(all []model) {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.models = got
+	d.models, d.listFailed = got, time.Time{}
 	if err := d.seats.store.Save(modelsName, got); err != nil {
 		d.logf("codex: the list of models could not be kept: %s", logtext.Text(bareCause(err), logMax))
 	}

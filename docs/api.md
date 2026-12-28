@@ -481,8 +481,9 @@ form can offer a picker instead of a free-text box. Every row has one:
   next read. `readAt` says when it was read. It is a hint for a picker: **the create is
   the authority**.
   An Agent Client Protocol runtime (#919) reports it too: the `model` option of a
-  scratch session, opened after a start of the service, again until that works, and
-  anew after a create or a resume once the read is over an hour old. It is what a
+  scratch session, opened after a start of the service, again until that works, anew
+  when the list is half a day old (#1003), and anew after a create or a resume once
+  the read is over an hour old. It is what a
   create that brings no `env` of its own, in a folder with no configuration of the
   agent's, is offered; either can change that, so a value outside the list may work.
   It has no `default`. Its `efforts` (#936) are read by choosing each model once on that
@@ -497,11 +498,20 @@ form can offer a picker instead of a free-text box. Every row has one:
   `true` once the read found a level on any model.
   The Codex runtime (#998) reports what its server's `model/list` gives, hidden
   models left out, with `default` and `efforts`. It reads the list on every create,
-  once after a start of the service and, on a machine where nothing was signed in
-  then, on the server of the first sign-in. The read with no session takes a free
+  once after a start of the service, again when the list is half a day old (#1003)
+  and, on a machine where nothing was signed in at the start, on the server of the
+  first sign-in. A read with no session takes a free
   signed-in home for a moment, sends no prompt, and gives way to a create, so it
   never makes one refused for want of a home. One that fails keeps the list there
   was and is logged once.
+  Both lists are at most a day old while their reads work (#1003). A read that
+  fails after one that worked is made again a day later, so until then the list can
+  be up to a day and a half old, and older for as long as the reads keep failing;
+  the next create or resume may read it sooner. An `acp` runtime that has read
+  nothing since the service started goes on serving a stored list and tries at least
+  every 10 minutes. A Codex runtime whose signed-in homes are all taken reads when
+  one is free, so with none free for long its list grows older. `readAt` is always
+  the list's true age.
 - `"stored": true` — on a `source: "runtime"` list, the read is one an earlier run of
   the service made and this run has not replaced yet (#496); `readAt` is that read's
   time, not the restart's. Offer `ids` exactly as you would a fresh list. Absent
