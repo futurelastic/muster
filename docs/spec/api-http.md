@@ -3300,6 +3300,14 @@ the call with exactly its id (the first result only); one that cannot be tied to
 call is omitted. `input` is the raw JSON the runtime recorded; over 64 KiB it is a JSON
 string of its leading part and the message is `truncated`.
 
+**Whether a written file existed** (muster #530). A `tool` message may carry
+`tool.fileExisted`: `true` when the call replaced a file, `false` when it created one.
+The `opencode` runtime sets it on a completed `write` call it reports the fact for. It
+is absent while the call runs, on a failed call, on every other tool and from a runtime
+that does not set it — the terminal runtime does not; its `result` text already says
+which it was. **Absent is not `false`:** a client says neither "created" nor "updated"
+then. `result` is the runtime's own text either way.
+
 The cursor is opaque, bound to the conversation it was issued against, and its own:
 it is `400` on `turns`, and a `turns` cursor is `400` here. It holds a position in
 the conversation's record and in each sub-task that still needs one, so it can be a

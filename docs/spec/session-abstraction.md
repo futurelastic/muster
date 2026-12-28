@@ -2631,6 +2631,7 @@ RecordTool {
   input?  : any                // as the runtime recorded it; over 64 KiB a JSON string of its leading part, with `truncated`
   result? : string             // absent while the call has not returned; at most 64 KiB
   status? : "running" | "completed" | "error"   // running: the record holds no result for the call yet; error: the runtime marked the result an error
+  fileExisted? : boolean       // a completed write (muster #530): true, it replaced a file; false, it created one; absent, the runtime did not report it — absent is not false
 }
 ```
 

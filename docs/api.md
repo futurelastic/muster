@@ -1485,7 +1485,7 @@ One message is `{"at", "kind", "role", "text"?, "tool"?, "parent"?, "model"?, "m
 | `kind` | `text` · `reasoning` · `tool` · `image` · `summary` · `system`. **Skip a kind you do not know**: later work adds kinds under the same `format`. |
 | `role` | `user` or `assistant`. |
 | `text` | For `text`, `reasoning`, `summary` and `system`. |
-| `tool` | `{id, name, input, result, status}`: a call and its result, paired by exact id. `status` is `running`, `completed` or `error`. **A `tool` message whose `tool.id` you already hold replaces it** — see below. |
+| `tool` | `{id, name, input, result, status, fileExisted}`: a call and its result, paired by exact id. `status` is `running`, `completed` or `error`. `fileExisted` is on a completed file write only: `true` it replaced a file, `false` it created one, absent not reported (say neither; the `opencode` runtime sets it, muster #530). **A `tool` message whose `tool.id` you already hold replaces it** — see below. |
 | `parent` | The id of the tool call that started the delegated sub-task this entry was made inside; absent for a top-level entry. |
 | `model` | The model that wrote an assistant entry, when the record says. |
 | `media` | A reference for an `image`, read through `GET …/record/media/{ref}`; image bytes are never inline. Opaque. |
@@ -1575,7 +1575,8 @@ for it (`running`, `completed`, or `error` with the runtime's error text as the
 attached and one a completed tool returned. A model round is a message, so a prompt
 that uses a tool reads as two assistant `text` entries with the `tool` between them.
 Left out: an errored message, a message from no model, step, snapshot, patch, agent,
-retry, compaction and subtask parts, a tool's metadata and title, a file that is not an
+retry, compaction and subtask parts, a tool's metadata and title (but for whether a
+completed `write` replaced a file, `tool.fileExisted`, muster #530), a file that is not an
 inline image of the four types (a link, a path, an SVG), and any part the reader cannot
 classify. A delegated sub-task is a session of its own in this runtime; its entries
 are read from that session and arrive **nested under the `task` call that started it**,
