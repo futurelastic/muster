@@ -91,6 +91,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net/http"
 	"net/url"
 	"sort"
@@ -531,12 +532,7 @@ func (d *Driver) Models() fleet.RuntimeModels {
 func cloneModels(m fleet.RuntimeModels) fleet.RuntimeModels {
 	out := m
 	out.IDs = append([]string(nil), m.IDs...)
-	if len(m.Labels) > 0 {
-		out.Labels = make(map[string]string, len(m.Labels))
-		for id, name := range m.Labels {
-			out.Labels[id] = name
-		}
-	}
+	out.Labels, out.Makers = maps.Clone(m.Labels), maps.Clone(m.Makers)
 	if m.ReadAt != nil {
 		at := *m.ReadAt
 		out.ReadAt = &at

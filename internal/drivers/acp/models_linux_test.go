@@ -2,6 +2,7 @@ package acp
 
 import (
 	"encoding/json"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -310,5 +311,49 @@ func TestProbe_AnOldList(t *testing.T) {
 func TestProbe_ProductionReads(t *testing.T) {
 	if l := defaultLimits(); len(l.probe) == 0 || l.probeAge <= 0 || slices.Min(l.probe) < time.Second {
 		t.Errorf("the bounds are %v and %v", l.probe, l.probeAge)
+	}
+}
+
+// muster #997: each model carries the name the agent sends and, from its id, who
+// made it; a model sent no name has no name key; both are kept for the next
+// start, and a list kept before them still loads.
+func TestProbe_NamesAndMakers(t *testing.T) {
+	r, cfg := probeRig(t, time.Hour)
+	r.script(script{Offers: []any{map[string]any{"id": "model", "category": "model", "type": "select",
+		"currentValue": "a/one", "options": []any{
+			map[string]any{"value": "a/one", "name": "A/One"},
+			map[string]any{"group": "g", "name": "A group", "options": []any{
+				map[string]any{"value": "a/two"},
+				map[string]any{"value": "openrouter/~maker/three", "name": "Three"},
+				map[string]any{"value": "a/odd", "name": 7},
+				map[string]any{"value": "plain", "name": "Plain"},
+			}},
+		}}}})
+	d := open(t, cfg)
+	m := waitModels(t, d)
+	labels := map[string]string{"a/one": "A/One", "openrouter/~maker/three": "Three", "plain": "Plain"}
+	makers := map[string]string{"a/one": "a", "a/two": "a", "openrouter/~maker/three": "maker", "a/odd": "a"}
+	if !maps.Equal(m.Labels, labels) || !maps.Equal(m.Makers, makers) {
+		t.Fatalf("labels = %v, makers = %v (ids %v)", m.Labels, m.Makers, m.IDs)
+	}
+	m.Labels["a/one"], m.Makers["a/one"] = "tampered", "tampered"
+	if again := d.Models(); !maps.Equal(again.Labels, labels) || !maps.Equal(again.Makers, makers) {
+		t.Errorf("a caller reached the driver's maps: %v, %v", again.Labels, again.Makers)
+	}
+	must(t, d.Shutdown())
+
+	next := r.config() // no probe of its own
+	d = open(t, next)
+	if got := d.Models(); !got.Stored || !maps.Equal(got.Labels, labels) || !maps.Equal(got.Makers, makers) {
+		t.Errorf("after a start: %+v", got)
+	}
+	var kept keptModels
+	_, err := d.modelStore.Load(modelsName, &kept)
+	must(t, err)
+	kept.Models.Labels, kept.Models.Makers = nil, nil
+	must(t, d.modelStore.Save(modelsName, kept))
+	d.loadModels()
+	if got := d.Models(); !got.Stored || len(got.IDs) != 5 || got.Labels != nil || got.Makers != nil {
+		t.Errorf("a list kept without them: %+v", got)
 	}
 }

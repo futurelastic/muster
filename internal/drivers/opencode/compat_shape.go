@@ -316,7 +316,7 @@ var (
 
 	// shapeProviders is wireProviders (catalog.go): GET /config/providers. A
 	// provider's models is an object keyed by model id, and the driver reads
-	// only a few named fields inside each entry (variants, capabilities, limit),
+	// only a few named fields inside each entry (name, variants, capabilities, limit),
 	// so the object as a whole is not pinned.
 	shapeProviders = objectShape(
 		field("providers", arrayShape(objectShape(

@@ -460,6 +460,10 @@ form can offer a picker instead of a free-text box. Every row has one:
                        "deepseek/deepseek-v4-pro": ["text", "image"] },
             "context": { "deepseek/deepseek-flash": 128000,
                          "deepseek/deepseek-v4-pro": 200000 },
+            "labels": { "deepseek/deepseek-flash": "DeepSeek Flash",
+                        "deepseek/deepseek-v4-pro": "DeepSeek V4 Pro" },
+            "makers": { "deepseek/deepseek-flash": "deepseek",
+                        "deepseek/deepseek-v4-pro": "deepseek" },
             "default": null }
 ```
 
@@ -530,10 +534,16 @@ form can offer a picker instead of a free-text box. Every row has one:
   that carried none, such as the opencode 2.x catalogue), means the size is **not
   known** — never "unbounded". As with `input`, `reportsModelFacts` in
   `/v1/runtimes` says whether the driver reads it at all.
-- `labels` (#536) is an optional display name keyed by id, so a picker shows a
+- `labels` (#536, #997) is an optional display name keyed by id, so a picker shows a
   readable name (`opus[1m]` as "Opus (1M context)") instead of the raw id. An
   id with no entry is its own name, and a client that does not know the key reads
-  the same `ids`. The id, never the label, is what a create names.
+  the same `ids`. The id, never the label, is what a create names. Every runtime
+  fills it with the names it has itself.
+- `makers` (#997) says who made each model, keyed by id, so a picker can group a
+  long list. For opencode it is the provider, or the middle part of a
+  `provider/maker/model` id (without a leading `~`); `openai` for Codex;
+  `anthropic` for Claude Code; over the Agent Client Protocol it is present only
+  where the id says. No entry means not known.
 - A peer's row carries the list the peer reported when its capabilities were last
   read, with the peer's own `readAt`. It is `none` while those are unreached or
   stale, and for a peer on an older build. No request is made to build any of it.

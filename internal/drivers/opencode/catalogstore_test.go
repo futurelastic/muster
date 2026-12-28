@@ -688,3 +688,96 @@ func TestCatalogStore_InputAndContextSurviveARestart(t *testing.T) {
 		t.Errorf("openai/gpt-b context after a restart = %d present, want absent — the runtime named none", got)
 	}
 }
+
+// plantNamedCatalog is plantCatalog for a catalog whose entries carry display
+// names, written as the runtime sends them: no name, a blank one and one that is
+// not a string among them.
+func plantNamedCatalog(t *testing.T, dir, opus string) {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	raw := `{"providers":[{"id":"openrouter","models":{
+		"anthropic/claude-opus-5.5":{"name":"` + opus + `"},
+		"~openai/gpt-latest":{"name":"GPT Latest"},
+		"anthropic/unnamed":{},
+		"anthropic/blank":{"name":""},
+		"anthropic/odd":{"name":7}}},
+		{"id":"fireworks-ai","models":{"accounts/fireworks/models/deep":{"name":"Deep"}}},
+		{"id":"openai","models":{"gpt-a":{"name":"GPT-A"}}}],"default":{}}`
+	if err := os.WriteFile(filepath.Join(dir, ".fake-providers.json"), []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// muster #997: each listed model carries the catalogue's name for it and who made
+// it, both survive a restart, and a model the catalogue named nothing for has no
+// name key.
+func TestCatalogStore_NamesAndMakersSurviveARestart(t *testing.T) {
+	state := t.TempDir()
+	_, root := stateLayout(state)
+	plantNamedCatalog(t, root, "Claude Opus 5.5")
+	policy := WithProviders([]string{"openrouter", "fireworks-ai", "openai"})
+
+	wantNames := map[string]string{
+		"openrouter/anthropic/claude-opus-5.5":        "Claude Opus 5.5",
+		"openrouter/~openai/gpt-latest":               "GPT Latest",
+		"fireworks-ai/accounts/fireworks/models/deep": "Deep",
+		"openai/gpt-a": "GPT-A",
+	}
+	wantMakers := map[string]string{
+		"openrouter/anthropic/claude-opus-5.5":        "anthropic",
+		"openrouter/~openai/gpt-latest":               "openai",
+		"openrouter/anthropic/unnamed":                "anthropic",
+		"openrouter/anthropic/blank":                  "anthropic",
+		"openrouter/anthropic/odd":                    "anthropic",
+		"fireworks-ai/accounts/fireworks/models/deep": "fireworks-ai",
+		"openai/gpt-a":                                "openai",
+	}
+
+	d := catalogDriver(t, state, policy)
+	waitFor(t, "the start-up read to list the models", func() bool { return d.Models().Source == fleet.ModelsFromRuntime })
+	refreshed(t, d)
+	fresh := d.Models()
+	if !reflect.DeepEqual(fresh.Labels, wantNames) || !reflect.DeepEqual(fresh.Makers, wantMakers) {
+		t.Errorf("fresh read: labels = %v, makers = %v", fresh.Labels, fresh.Makers)
+	}
+	if err := d.Shutdown(); err != nil {
+		t.Fatal(err)
+	}
+	unplantCatalog(t, root)
+
+	again := storedDriver(t, state, policy).Models()
+	if !again.Stored || !reflect.DeepEqual(again.Labels, wantNames) || !reflect.DeepEqual(again.Makers, wantMakers) {
+		t.Errorf("after a restart: stored = %v, labels = %v, makers = %v", again.Stored, again.Labels, again.Makers)
+	}
+}
+
+// muster #997: a file written before names were kept still loads, with makers
+// (the ids say them) and no names.
+func TestCatalogStore_AFileWithoutNamesStillLoads(t *testing.T) {
+	state := t.TempDir()
+	file := catalogFileIn(state)
+	if err := os.MkdirAll(filepath.Dir(file), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	old := `{"version":1,"readAtMs":1767000000000,"ids":["openai/gpt-a"]}`
+	if err := os.WriteFile(file, []byte(old), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got := storedDriver(t, state).Models()
+	wantIDs(t, "an older file", got, "openai/gpt-a")
+	if got.Labels != nil || got.Makers["openai/gpt-a"] != "openai" {
+		t.Errorf("labels = %v, makers = %v, want no names and the maker openai", got.Labels, got.Makers)
+	}
+}
+
+// muster #997: two answers that differ only in a name are not the same answer.
+func TestSameAnswer_ADifferentNameIsAChange(t *testing.T) {
+	a := catalogAnswer{ids: modelCatalog{"openai/gpt-a"}, names: map[string]string{"openai/gpt-a": "GPT-A"}}
+	b := catalogAnswer{ids: modelCatalog{"openai/gpt-a"}, names: map[string]string{"openai/gpt-a": "GPT A"}}
+	none := catalogAnswer{ids: modelCatalog{"openai/gpt-a"}}
+	if !sameAnswer(a, a) || sameAnswer(a, b) || sameAnswer(a, none) {
+		t.Error("sameAnswer does not judge the names")
+	}
+}

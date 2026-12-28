@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/url"
 	"sort"
 	"strings"
@@ -35,6 +36,9 @@ type wireProviders struct {
 // variant configs themselves are not read — the create carries the effort as the
 // model's `variant` and the runtime decides. A model with no variants takes none.
 type wireModelEntry struct {
+	// Name is the model's display name (muster #997). Read as raw JSON, so a
+	// value that is not a string costs that one name and not the whole read.
+	Name     json.RawMessage            `json:"name"`
 	Variants map[string]json.RawMessage `json:"variants"`
 	// Capabilities is the runtime's capability object. Only its `input` object
 	// — a map of modality names to booleans, e.g.
@@ -165,6 +169,10 @@ type catalogAnswer struct {
 	// known", never as "unbounded" or "zero". A map absent in whole is nil, which
 	// is what a 2.x read is.
 	contexts map[string]int
+	// names maps a "provider/model" id to the display name the runtime's
+	// provider catalogue gives it (muster #997). A key absent means it gave
+	// none. Who made a model is not held: the id says it (Models).
+	names map[string]string
 }
 
 // catalogSnapshot is the last usable answer this driver read, and when
@@ -340,6 +348,7 @@ func (d *Driver) fetchCatalog(ctx context.Context, srv *server) (ans catalogAnsw
 	ans.efforts = map[string][]string{}
 	ans.inputs = map[string][]string{}
 	ans.contexts = map[string]int{}
+	ans.names = map[string]string{}
 	for _, p := range wire.Providers {
 		for id, entry := range p.Models {
 			full := p.ID + "/" + id
@@ -356,6 +365,9 @@ func (d *Driver) fetchCatalog(ctx context.Context, srv *server) (ans catalogAnsw
 			}
 			if n, ok := modelContext(entry.Limit); ok {
 				ans.contexts[full] = n
+			}
+			if name, ok := wire2String(entry.Name); ok && name != "" {
+				ans.names[full] = name
 			}
 		}
 	}
@@ -395,6 +407,7 @@ func (d *Driver) noteCatalog(ans catalogAnswer) {
 			snap.answer.contexts[id] = n
 		}
 	}
+	snap.answer.names = maps.Clone(ans.names)
 	d.catMu.Lock()
 	defer d.catMu.Unlock()
 	// A stored read is replaced by any fresh one: its time is another run's clock,
@@ -470,6 +483,12 @@ func (d *Driver) Models() fleet.RuntimeModels {
 		if len(contexts) > 0 {
 			m.Context = contexts
 		}
+	}
+	// Names ride the policy filter too: Normalized keeps one only for a listed id.
+	m.Labels = snap.answer.names
+	m.Makers = make(map[string]string, len(ids))
+	for _, id := range ids {
+		m.Makers[id] = driver.ProviderModelMaker(id)
 	}
 	if def := snap.answer.soleDefault(ids); def != "" {
 		m.Default = &def

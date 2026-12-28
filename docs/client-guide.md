@@ -167,13 +167,19 @@ rather than assume when one is missing:
                         "sonnet": "Sonnet", "opus": "Opus", "haiku": "Haiku",
                         "sonnet[1m]": "Sonnet (1M context)",
                         "opus[1m]": "Opus (1M context)", "opusplan": "Opus Plan" },
+            "makers": { "default": "anthropic", "best": "anthropic", "fable": "anthropic",
+                        "sonnet": "anthropic", "opus": "anthropic", "haiku": "anthropic",
+                        "sonnet[1m]": "anthropic", "opus[1m]": "anthropic",
+                        "opusplan": "anthropic" },
             "default": null }
 ```
 
 `models` is the list to offer in a picker. An id with an entry in `labels` is
-shown by that name; an id without one is shown as the id (an operator's declared
-ids carry no names, because only the CLI knows what it calls them). The label is
-display only — the id, never the label, is what a create names. When `source` is
+shown by that name; an id without one is shown as the id (on Claude Code an
+operator's declared ids carry a name only where they are one of the aliases,
+because only the CLI knows what it calls the others). `makers` says who made each
+model, to group a long list by; put an id with no entry in a group of its own.
+The label is display only — the id, never the label, is what a create names. When `source` is
 not `runtime` the list is advice: keep accepting a typed value outside it.
 
 Read `source` too. `assumed` means **nobody has confirmed these** — they are a

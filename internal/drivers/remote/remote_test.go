@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -1285,6 +1286,9 @@ func TestModelsComeFromThePeersRowAndAreAsFreshAsItsCapabilities(t *testing.T) {
 			Models: &fleet.RuntimeModels{
 				Source: fleet.ModelsFromRuntime, ReadAt: &readAt,
 				IDs: []string{"deepseek/deepseek-flash", "deepseek/deepseek-v4-pro"}, Default: &def,
+				// muster #997: both maps cross unchanged.
+				Labels:  map[string]string{"deepseek/deepseek-v4-pro": "DeepSeek V4 Pro"},
+				Makers:  map[string]string{"deepseek/deepseek-flash": "deepseek", "deepseek/deepseek-v4-pro": "deepseek"},
 				Input:   map[string][]string{"deepseek/deepseek-v4-pro": {"text", "image"}},
 				Context: map[string]int{"deepseek/deepseek-v4-pro": 200000},
 			},
@@ -1317,6 +1321,15 @@ func TestModelsComeFromThePeersRowAndAreAsFreshAsItsCapabilities(t *testing.T) {
 	}
 	if n := got.Context["deepseek/deepseek-v4-pro"]; n != 200000 {
 		t.Errorf("context = %v, want the peer's 200000 passed through", got.Context)
+	}
+	wantLabels := map[string]string{"deepseek/deepseek-v4-pro": "DeepSeek V4 Pro"}
+	wantMakers := map[string]string{"deepseek/deepseek-flash": "deepseek", "deepseek/deepseek-v4-pro": "deepseek"}
+	if !reflect.DeepEqual(got.Labels, wantLabels) || !reflect.DeepEqual(got.Makers, wantMakers) {
+		t.Errorf("labels = %v, makers = %v, want the peer's passed through", got.Labels, got.Makers)
+	}
+	got.Makers["deepseek/deepseek-flash"] = "tampered"
+	if again := d.Models(); !reflect.DeepEqual(again.Makers, wantMakers) {
+		t.Errorf("the cache was reached through the returned makers: %v", again.Makers)
 	}
 	// A caller that edits what it was handed must not reach the cache.
 	got.IDs[0] = "tampered"
