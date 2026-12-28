@@ -66,14 +66,18 @@ func (d *Driver) errSignOutUnconfirmed() error {
 // errSigningOut refuses a sign-in while a sign-out is running.
 func (d *Driver) errSigningOut() error {
 	return &fleet.Error{Kind: fleet.ErrorConflict, Machine: d.machine,
-		Message: "a sign-out is running; try again when it has answered"}
+		Message: "a sign-out or a remove of an account is running; try again when it has answered"}
 }
 
 // pickAccount is the account a sign-out is for. It never guesses between two.
 func (d *Driver) pickAccount(held []heldAccount, id string) (heldAccount, error) {
 	if id == "" {
-		if len(held) == 1 {
+		switch len(held) {
+		case 1:
 			return held[0], nil
+		case 0:
+			return heldAccount{}, &fleet.Error{Kind: fleet.ErrorNotFound, Reason: fleet.ReasonAccountUnknown,
+				Machine: d.machine, Message: "this machine holds no account"}
 		}
 		return heldAccount{}, &fleet.Error{Kind: fleet.ErrorInvalid, Reason: fleet.ReasonAccountRequired,
 			Machine: d.machine,
@@ -88,9 +92,10 @@ func (d *Driver) pickAccount(held []heldAccount, id string) (heldAccount, error)
 		Machine: d.machine, Message: "this machine holds no account with that id; see the account list"}
 }
 
-// claimSignOut takes the one slot that keeps a sign-out, a sign-in and an add
-// apart, and returns what gives it back. Both ends drop the cached sign-in
-// state, so a read in flight cannot put an older answer back.
+// claimSignOut takes the one slot that keeps a sign-out, a remove of an account
+// (muster #796), a sign-in and an add apart, and returns what gives it back.
+// Both ends drop the cached sign-in state, so a read in flight cannot put an
+// older answer back.
 func (d *Driver) claimSignOut() (func(), error) {
 	m := d.signIn()
 	m.mu.Lock()
@@ -103,7 +108,7 @@ func (d *Driver) claimSignOut() (func(), error) {
 		return nil, d.errSigningOut()
 	case live(m.attempt), live(m.adding):
 		return nil, &fleet.Error{Kind: fleet.ErrorConflict, Machine: d.machine,
-			Message: "a sign-in is in progress; finish it or let it expire, then sign out"}
+			Message: "a sign-in is in progress; finish it or let it expire, then try again"}
 	}
 	m.signingOut = true
 	m.hasCurrent = false

@@ -1127,7 +1127,10 @@ on macOS it costs none as a rule. **After a lost sign-in a session goes to a fre
 one is lost too, it waits until you sign the account in once more, although another one may be free: the provider
 may have the account itself in doubt, and one session does not use up all of them.
 
-**Removing one, by hand** (until muster #796): `codex/register.json` in the state directory says which
+**Removing an account** is `DELETE /v1/runtimes/codex/accounts/{id}` (docs/spec/api-http.md): every
+folder of the account goes, once no session holds one. It signs nothing out at the provider.
+
+**Removing one folder of an account, by hand:** `codex/register.json` in the state directory says which
 folder is whose. Close its session, stop the service, sign the folder out, remove it and start the service,
 which then forgets it.
 

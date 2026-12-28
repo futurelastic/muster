@@ -12,6 +12,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -1621,6 +1622,51 @@ type AccountManager interface {
 	// no running session. It returns the account's opaque credential digest, for
 	// the audit line.
 	SetDefaultAccount(ctx context.Context, id string) (digest string, err error)
+}
+
+// AccountRemoveRequest is what a remove of an account was asked for.
+type AccountRemoveRequest struct {
+	// NewDefault is the id of the account that is the default afterwards, and
+	// NoDefault says there is none. At most one is set, and one of them must be
+	// when the account removed is the default.
+	NewDefault string
+	NoDefault  bool
+}
+
+// Check refuses a request that does not fit the remove of account id: isDefault
+// says id is the default account now, and held lists every account held. Every
+// AccountRemover asks it, so one request reads the same on every runtime.
+func (r AccountRemoveRequest) Check(id string, isDefault bool, held []string) *fleet.Error {
+	invalid := func(reason, message string) *fleet.Error {
+		return &fleet.Error{Kind: fleet.ErrorInvalid, Reason: reason, Message: message}
+	}
+	asked := r.NewDefault != "" || r.NoDefault
+	switch {
+	case r.NewDefault != "" && r.NoDefault:
+		return invalid("", "give newDefault or noDefault=true, not both; nothing was removed")
+	case !isDefault && asked:
+		return invalid("", "the account is not the default, so newDefault and noDefault are not taken; nothing was removed")
+	case isDefault && !asked:
+		return invalid(fleet.ReasonNewDefaultRequired, "this is the default account; say which account is the default "+
+			"afterwards with newDefault, or that there is none with noDefault=true. Nothing was removed")
+	case r.NewDefault != "" && (r.NewDefault == id || !slices.Contains(held, r.NewDefault)):
+		return invalid(fleet.ReasonAccountUnknown, "newDefault must be the id of another account this machine holds; nothing was removed")
+	}
+	return nil
+}
+
+// AccountRemover is another OPTIONAL capability, beside AccountManager: a driver
+// that can remove an account from this machine (muster #796). It deletes what
+// the machine stores of the account and revokes nothing at the provider.
+//
+// It refuses while any session is bound to the account, naming them in
+// Error.Sessions, and moves and closes none. It must exclude a create, a sign-in
+// and an add that would use the account while it is being removed. digest is the
+// account's opaque credential digest for the audit line, returned with an error
+// too once the account is found. No method may log or return an address or a
+// path.
+type AccountRemover interface {
+	RemoveAccount(ctx context.Context, id string, req AccountRemoveRequest) (removal fleet.AccountRemoval, digest string, err error)
 }
 
 // AccountChecker is another OPTIONAL capability: a driver that puts a session on
