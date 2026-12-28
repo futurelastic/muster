@@ -456,6 +456,12 @@ func (d *Driver) startServerIn(ctx context.Context, spec fleet.SessionSpec, exis
 		cleanup()
 		return nil, d.invalidStart(err)
 	}
+	// muster #999: a 1.x server fixes its model list from the catalog file it
+	// finds, so it is given the one the list was last refreshed from. 2.x fetches
+	// its own and picks it up while running.
+	if wire != wire2 && !operatorOwnsCatalog(extra) {
+		d.seedCatalogSource(ctx, dir)
+	}
 	// muster #420: the runtime's own log is owner-only before the runtime can write
 	// to it, on a relaunch as on a first start.
 	err = privateRuntimeLog(dir)

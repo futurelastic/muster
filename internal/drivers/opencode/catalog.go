@@ -188,6 +188,28 @@ type catalogSnapshot struct {
 	answer catalogAnswer
 	readAt time.Time
 	stored bool
+	// fetchedAt is when the runtime fetched the catalog the list was last
+	// refreshed from, and failedAt the latest refresh that failed since (muster
+	// #999; catalogrefresh.go). Zero when there was none.
+	fetchedAt time.Time
+	failedAt  time.Time
+}
+
+// behind reports whether a is an older view than held: it lists a provider held
+// lists and leaves out a model held has for it.
+func (a catalogAnswer) behind(held catalogAnswer) bool {
+	listed := make(map[string]bool, len(a.ids))
+	providers := map[string]bool{}
+	for _, id := range a.ids {
+		listed[id] = true
+		providers[providerOfModel(id)] = true
+	}
+	for _, id := range held.ids {
+		if providers[providerOfModel(id)] && !listed[id] {
+			return true
+		}
+	}
+	return false
 }
 
 // modelCatalog is the runtime's answer flattened to "provider/model" ids, the
@@ -381,7 +403,56 @@ func (d *Driver) fetchCatalog(ctx context.Context, srv *server) (ans catalogAnsw
 
 // noteCatalog records ans as the latest usable answer, and keeps it in the state
 // directory so a restart still has it (muster #496).
+//
+// One answer is not recorded: one that is behind a list the service refreshed
+// (muster #999). A server that has only just started can answer with the list
+// compiled into the binary, and that must not put a day's models back a month.
 func (d *Driver) noteCatalog(ans catalogAnswer) {
+	snap := d.snapshotOf(ans)
+	d.catMu.Lock()
+	defer d.catMu.Unlock()
+	if held := d.lastCatalog; held != nil {
+		// A stored read is replaced by any fresh one: its time is another run's
+		// clock, and one that is ahead of this one must not hold the list for ever.
+		if !held.stored && snap.readAt.Before(held.readAt) {
+			return
+		}
+		if !held.fetchedAt.IsZero() && ans.behind(held.answer) {
+			return
+		}
+		snap.fetchedAt, snap.failedAt = held.fetchedAt, held.failedAt
+	}
+	d.lastCatalog = snap
+	d.persistCatalog(snap)
+}
+
+// noteRefreshed records ans as what a catalog fetched just now lists: it
+// replaces whatever is held (muster #999).
+func (d *Driver) noteRefreshed(ans catalogAnswer) {
+	snap := d.snapshotOf(ans)
+	snap.fetchedAt = snap.readAt
+	d.catMu.Lock()
+	defer d.catMu.Unlock()
+	d.lastCatalog = snap
+	d.persistCatalog(snap)
+}
+
+// noteRefreshFailed records with the list held that the latest refresh failed, so
+// the doctor can say why a list is old (muster #999). The list itself is kept.
+func (d *Driver) noteRefreshFailed() {
+	d.catMu.Lock()
+	defer d.catMu.Unlock()
+	if d.lastCatalog == nil {
+		return
+	}
+	snap := *d.lastCatalog
+	snap.failedAt = d.now().UTC()
+	d.lastCatalog = &snap
+	d.persistCatalog(&snap)
+}
+
+// snapshotOf is a copy of ans, read now.
+func (d *Driver) snapshotOf(ans catalogAnswer) *catalogSnapshot {
 	snap := &catalogSnapshot{answer: catalogAnswer{
 		ids:      append(modelCatalog(nil), ans.ids...),
 		defaults: make(map[string]string, len(ans.defaults)),
@@ -408,15 +479,7 @@ func (d *Driver) noteCatalog(ans catalogAnswer) {
 		}
 	}
 	snap.answer.names = maps.Clone(ans.names)
-	d.catMu.Lock()
-	defer d.catMu.Unlock()
-	// A stored read is replaced by any fresh one: its time is another run's clock,
-	// and one that is ahead of this one must not hold the list for ever.
-	if d.lastCatalog != nil && !d.lastCatalog.stored && snap.readAt.Before(d.lastCatalog.readAt) {
-		return
-	}
-	d.lastCatalog = snap
-	d.persistCatalog(snap)
+	return snap
 }
 
 // Models is the list GET /v1/runtimes reports for this runtime (muster #400):
