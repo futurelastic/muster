@@ -27,7 +27,7 @@ var goroutineStarts = map[string][]goroutineStart{
 	"bus.go:loop":        {{test: "TestRecover_ABusLoopThatPanickedConnectsAgain"}},
 	"bus.go:lose":        {{reason: "a timer that closes an unused connection; reads nothing"}},
 
-	"catalogstore.go:startCatalogRefresh": {{test: "TestRecover_AStartUpCatalogReadThatPanickedKeepsTheStoredList"}},
+	"catalogrefresh.go:startCatalogRefresh": {{test: "TestRecover_AStartUpCatalogReadThatPanickedKeepsTheStoredList"}},
 
 	"compat_wire2.go:openWire2Events":      {{reason: "part of `muster compat`, a command of its own; the service never runs it"}},
 	"compat_wire2_stub.go:startCompatStub": {{reason: "part of `muster compat`; an http.Server, which recovers its handlers"}},

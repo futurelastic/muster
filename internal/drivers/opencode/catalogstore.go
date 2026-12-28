@@ -1,7 +1,6 @@
 package opencode
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,7 +12,6 @@ import (
 	"strings"
 	"time"
 
-	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/privfs"
 )
 
@@ -32,9 +30,9 @@ import (
 //     marker that says it was read by an earlier run (`stored`), until a fresh read
 //     replaces it. A source of its own would read as `none` to every client that
 //     predates it, which is the bug.
-//   - The service reads the catalog itself once it is up: from a relaunched session's
-//     server when one is running, else from one short-lived server of its own that
-//     answers nothing and is gone as soon as it has been asked (refreshCatalog).
+//   - The service reads the catalog itself once it is up, and again at least every
+//     half day, from one short-lived server of its own that answers nothing and is
+//     gone as soon as it has been asked (catalogrefresh.go, muster #999).
 //
 // The file holds only ids, the runtime's own default per provider, the
 // per-model effort values, input modalities, context sizes and display names,
@@ -61,6 +59,11 @@ type catalogRecord struct {
 	Context  map[string]int      `json:"context,omitempty"`
 	// Names is absent in a file written before muster #997, which still loads.
 	Names map[string]string `json:"names,omitempty"`
+	// FetchedAtMs is when the runtime last fetched a catalog this list comes
+	// from, and RefreshFailedAtMs the latest refresh that failed since (muster
+	// #999). Both are absent in an older file, and when there was none.
+	FetchedAtMs       int64 `json:"fetchedAtMs,omitempty"`
+	RefreshFailedAtMs int64 `json:"refreshFailedAtMs,omitempty"`
 }
 
 // stateBase is the directory a state directory keeps everything of this driver's in.
@@ -174,23 +177,27 @@ func readCatalogFile(path string) (*catalogSnapshot, error) {
 		}
 	}
 	return &catalogSnapshot{
-		answer: catalogAnswer{ids: ids, defaults: defaults, efforts: efforts, inputs: inputs, contexts: contexts, names: names},
-		readAt: time.UnixMilli(rec.ReadAtMs).UTC(),
-		stored: true,
+		answer:    catalogAnswer{ids: ids, defaults: defaults, efforts: efforts, inputs: inputs, contexts: contexts, names: names},
+		readAt:    time.UnixMilli(rec.ReadAtMs).UTC(),
+		stored:    true,
+		fetchedAt: fromMillis(rec.FetchedAtMs),
+		failedAt:  fromMillis(rec.RefreshFailedAtMs),
 	}, nil
 }
 
 // writeCatalogFile stores snap atomically, readable by the service user alone.
 func writeCatalogFile(path string, snap *catalogSnapshot) error {
 	rec := catalogRecord{
-		Version:  catalogRecordVersion,
-		ReadAtMs: snap.readAt.UnixMilli(),
-		IDs:      append([]string{}, snap.answer.ids...),
-		Defaults: snap.answer.defaults,
-		Efforts:  snap.answer.efforts,
-		Input:    snap.answer.inputs,
-		Context:  snap.answer.contexts,
-		Names:    snap.answer.names,
+		Version:           catalogRecordVersion,
+		ReadAtMs:          snap.readAt.UnixMilli(),
+		IDs:               append([]string{}, snap.answer.ids...),
+		Defaults:          snap.answer.defaults,
+		Efforts:           snap.answer.efforts,
+		Input:             snap.answer.inputs,
+		Context:           snap.answer.contexts,
+		Names:             snap.answer.names,
+		FetchedAtMs:       toMillis(snap.fetchedAt),
+		RefreshFailedAtMs: toMillis(snap.failedAt),
 	}
 	raw, err := json.MarshalIndent(rec, "", "  ")
 	if err != nil {
@@ -221,6 +228,42 @@ func writeCatalogFile(path string, snap *catalogSnapshot) error {
 		return werr
 	}
 	return nil
+}
+
+// toMillis and fromMillis keep "never" as zero in the stored file.
+func toMillis(t time.Time) int64 {
+	if t.IsZero() {
+		return 0
+	}
+	return t.UnixMilli()
+}
+
+func fromMillis(ms int64) time.Time {
+	if ms <= 0 {
+		return time.Time{}
+	}
+	return time.UnixMilli(ms).UTC()
+}
+
+// CatalogAge says how old the stored model list is (muster #999). A zero time is
+// one the file does not name.
+type CatalogAge struct {
+	// ReadAt is when a server last answered with the list.
+	ReadAt time.Time
+	// FetchedAt is when the runtime last fetched the catalog the list comes from.
+	FetchedAt time.Time
+	// FailedAt is the latest refresh that failed since FetchedAt.
+	FailedAt time.Time
+}
+
+// ReadCatalogAge reads the age of the list stored under stateDir. Nil with no
+// error: nothing is stored yet.
+func ReadCatalogAge(stateDir string) (*CatalogAge, error) {
+	snap, err := readCatalogFile(catalogFileIn(stateDir))
+	if err != nil || snap == nil {
+		return nil, err
+	}
+	return &CatalogAge{ReadAt: snap.readAt, FetchedAt: snap.fetchedAt, FailedAt: snap.failedAt}, nil
 }
 
 // loadStoredCatalog makes the catalog an earlier run stored this driver's last
@@ -317,128 +360,4 @@ func sameAnswer(a, b catalogAnswer) bool {
 		}
 	}
 	return true
-}
-
-// startCatalogRefresh starts the read of the catalog that a restart owes the list
-// (muster #496). It runs only with a state directory — the same condition as the
-// stored file, and as everything else the driver does at a start — and stops with
-// Shutdown. In the background: a runtime that is slow to start must not hold the
-// service's start, and the stored list is already being served meanwhile.
-func (d *Driver) startCatalogRefresh() {
-	if d.noCatalogRefresh || d.store == nil || d.shared != nil || d.refreshDone != nil {
-		return
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	d.refreshCancel = cancel
-	d.refreshDone = make(chan struct{})
-	done := d.refreshDone
-	go func() {
-		defer close(done)
-		// muster #816: a panic costs this read; the stored list goes on being served.
-		d.contained("the start-up read of the model catalog", func() { d.refreshCatalog(ctx) })
-	}()
-}
-
-// stopCatalogRefresh ends the refresh and waits for it, so the server it may have
-// started is gone before Shutdown stops the others. Safe to call any number of times.
-func (d *Driver) stopCatalogRefresh() {
-	if d.refreshDone == nil {
-		return
-	}
-	d.refreshCancel()
-	<-d.refreshDone
-}
-
-// refreshCatalog reads /config/providers once the service is up, so the list a
-// restart left stored (or lacked) is replaced by what the runtime says now. It asks
-// a session's own server when one is running — those were relaunched a moment ago
-// with this machine's credentials — and otherwise starts one server of its own, with
-// no session on it: no prompt is sent and nothing is spent, and it is stopped as soon
-// as it has answered. Sessions that are parked have no server to ask and are not
-// started for this.
-func (d *Driver) refreshCatalog(ctx context.Context) {
-	d.mu.RLock()
-	var running []*server
-	for _, k := range d.seen {
-		if k.srv != nil && d.phaseOf(k.srv) == phaseRunning {
-			running = append(running, k.srv)
-		}
-	}
-	d.mu.RUnlock()
-	for _, srv := range running {
-		if ctx.Err() != nil {
-			return
-		}
-		if d.readForRefresh(ctx, srv) {
-			return
-		}
-	}
-	if ctx.Err() != nil {
-		return
-	}
-	rctx, cancel := d.bounded(ctx)
-	defer cancel()
-	// The probe's working directory is the session root: a directory this driver
-	// owns, holding nothing a project would configure. It is started as a create
-	// with no agent and no model would be, so it has the credentials such a create
-	// has and answers what such a create would be told.
-	probe, err := d.startSessionServer(rctx, fleet.SessionSpec{Cwd: fleet.AbsolutePath(d.sessionRoot)})
-	if err != nil {
-		if ctx.Err() == nil {
-			d.say("opencode: the model catalog could not be read at start-up, because the runtime did not start: %v", err)
-		}
-		return
-	}
-	defer d.discardServer(probe)
-	d.readForRefresh(ctx, probe)
-}
-
-// readForRefresh reads srv's catalog until two answers in a row agree or the settle
-// window ends, and records what it learned. The first answer of a server that has
-// only just started can be the list built into the binary, before it has fetched a
-// newer one (muster #384), so one answer is not trusted; a create, which needs no
-// such care, has its own settle. It reports whether the server gave an answer at
-// all, which is what decides whether another server is worth asking.
-//
-// What a start-up read records is narrower than what a create's does: an answer that
-// lists models is the latest read and replaces whatever is held, but an answer that
-// lists NONE replaces nothing that lists some. A restart never empties a runtime that
-// had a list; the create-time check, which reads for itself, is what refuses a model
-// the runtime no longer has.
-func (d *Driver) readForRefresh(ctx context.Context, srv *server) bool {
-	window := time.NewTimer(d.catalogSettle)
-	defer window.Stop()
-	tick := time.NewTicker(d.catalogPoll)
-	defer tick.Stop()
-	var prev *catalogAnswer
-	answered := false
-	for {
-		ans, read, err := d.fetchCatalog(ctx, srv)
-		if err != nil {
-			return answered
-		}
-		switch read {
-		case catalogListed:
-			d.noteCatalog(ans)
-		case catalogEmpty:
-			if !d.holdsCatalogModels() {
-				d.noteCatalog(ans)
-			}
-		}
-		if read != catalogUnknown {
-			answered = true
-			if prev != nil && sameAnswer(*prev, ans) {
-				return true
-			}
-			a := ans
-			prev = &a
-		}
-		select {
-		case <-ctx.Done():
-			return answered
-		case <-window.C:
-			return answered
-		case <-tick.C:
-		}
-	}
 }

@@ -27,6 +27,10 @@ import (
 // catalogTiming keeps the start-up read's settle short: two answers that agree end it.
 var catalogTiming = withCatalogTiming(300*time.Millisecond, 10*time.Millisecond)
 
+// catalogOnce keeps a test to the start-up read: the next is an hour away, and a
+// runtime that fetches nothing is given two seconds.
+var catalogOnce = withCatalogSchedule(time.Hour, time.Hour, 10*time.Millisecond, 2*time.Second)
+
 // plantCatalog is what a stand-in started in dir will say its catalog is.
 func plantCatalog(t *testing.T, dir string, providers map[string][]string, defaults map[string]string) {
 	t.Helper()
@@ -134,7 +138,7 @@ func plantCatalogWithFacts(t *testing.T, dir string, providers map[string][]stri
 // production default, which the other tests turn off.
 func catalogDriver(t *testing.T, state string, extra ...Option) *Driver {
 	t.Helper()
-	d := newStateDriver(t, state, append([]Option{withCatalogRefresh(), catalogTiming}, extra...)...)
+	d := newStateDriver(t, state, append([]Option{withCatalogRefresh(), catalogTiming, catalogOnce}, extra...)...)
 	t.Cleanup(func() { _ = d.Shutdown() })
 	return d
 }
@@ -151,11 +155,11 @@ func storedDriver(t *testing.T, state string, extra ...Option) *Driver {
 // refreshed waits for the start-up read to be over.
 func refreshed(t *testing.T, d *Driver) {
 	t.Helper()
-	if d.refreshDone == nil {
+	if d.refreshedOnce == nil {
 		t.Fatal("the start-up read was not started")
 	}
 	select {
-	case <-d.refreshDone:
+	case <-d.refreshedOnce:
 	case <-time.After(wait):
 		t.Fatal("timed out waiting for the start-up read to end")
 	}
@@ -245,31 +249,50 @@ func TestCatalogStore_ARestartWithNoSessionsListsTheModelsWithNoCreate(t *testin
 	}
 }
 
-func TestCatalogStore_ARelaunchedSessionsServerIsAskedBeforeAnyOtherIsStarted(t *testing.T) {
-	state := t.TempDir()
-	_, root := stateLayout(state)
-	cwd := t.TempDir()
-	plantCatalog(t, cwd, map[string][]string{"openai": {"gpt-a"}}, nil)
+// muster #999: the list is read from a server of the service's own, which has
+// just fetched its catalog. A relaunched session's server holds whatever it
+// started with, so it is asked only when no fetch worked and nothing is held.
+func TestCatalogStore_ARelaunchedSessionsServerIsAskedOnlyWhenNothingElseCanBe(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		offline bool
+		want    string
+	}{
+		{name: "the fetch works", want: "openai/gpt-c"},
+		{name: "the fetch fails and nothing is stored", offline: true, want: "openai/gpt-b"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := t.TempDir()
+			_, root := stateLayout(state)
+			cwd := t.TempDir()
+			plantCatalog(t, cwd, map[string][]string{"openai": {"gpt-a"}}, nil)
 
-	d1 := newStateDriver(t, state)
-	sess := mustCreate(t, d1, "k1", fleet.SessionSpec{Cwd: fleet.AbsolutePath(cwd), Name: "survivor"})
-	if err := d1.Shutdown(); err != nil {
-		t.Fatal(err)
-	}
+			d1 := newStateDriver(t, state)
+			sess := mustCreate(t, d1, "k1", fleet.SessionSpec{Cwd: fleet.AbsolutePath(cwd), Name: "survivor"})
+			if err := d1.Shutdown(); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(catalogFileIn(state)); err != nil {
+				t.Fatal(err)
+			}
 
-	// The runtime now says something else, to the session's server and to any other.
-	plantCatalog(t, cwd, map[string][]string{"openai": {"gpt-b"}}, nil)
-	plantCatalog(t, root, map[string][]string{"openai": {"gpt-c"}}, nil)
+			// The runtime now says something else, to the session's server and to any other.
+			plantCatalog(t, cwd, map[string][]string{"openai": {"gpt-b"}}, nil)
+			plantCatalog(t, root, map[string][]string{"openai": {"gpt-c"}}, nil)
+			if tc.offline {
+				mustWrite(t, filepath.Join(root, ".fake-no-fetch"), "")
+			}
 
-	d2 := catalogDriver(t, state)
-	waitFor(t, "the read to replace the stored list", func() bool { return !d2.Models().Stored })
-	refreshed(t, d2)
-	wantIDs(t, "after the relaunch", d2.Models(), "openai/gpt-b")
-	if _, ok := listed(t, d2)[sess.ID]; !ok {
-		t.Error("the session is not listed after the restart")
-	}
-	if n := liveCount(d2); n != 1 {
-		t.Errorf("%d servers tracked, want only the relaunched session's: the read needed no server of its own", n)
+			d2 := catalogDriver(t, state)
+			refreshed(t, d2)
+			wantIDs(t, "after the relaunch", d2.Models(), tc.want)
+			if _, ok := listed(t, d2)[sess.ID]; !ok {
+				t.Error("the session is not listed after the restart")
+			}
+			if n := liveCount(d2); n != 1 {
+				t.Errorf("%d servers tracked, want only the relaunched session's", n)
+			}
+		})
 	}
 }
 
@@ -541,7 +564,7 @@ func TestCatalogStore_AParkedServerIsNotAskedForTheCatalog(t *testing.T) {
 	_, root := stateLayout(d.stateDir)
 	plantCatalog(t, root, map[string][]string{"openai": {"gpt-a"}}, nil)
 
-	d.refreshCatalog(context.Background())
+	d.refreshCatalog(context.Background(), true)
 	wantIDs(t, "after a read with only a parked session", d.Models(), "openai/gpt-a")
 	if n := liveCount(d); n != 0 {
 		t.Errorf("%d servers tracked, want none", n)

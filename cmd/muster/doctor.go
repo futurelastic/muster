@@ -420,6 +420,11 @@ func runChecks(ctx context.Context, env doctorEnv) []doctorRow {
 	}
 	c.add(checkOpencodeProviders(getenv("FLEET_RUNTIME_OPENCODE") == "1", getenv("FLEET_OPENCODE_PROVIDERS")))
 	c.add(checkOpencodeGrant(getenv("FLEET_RUNTIME_OPENCODE") == "1", getenv("FLEET_STATE_DIR"), getenv("FLEET_OPENCODE_PROVIDERS"), time.Now()))
+	doctorNow := env.Now
+	if doctorNow == nil {
+		doctorNow = time.Now
+	}
+	c.add(checkOpencodeModels(getenv("FLEET_RUNTIME_OPENCODE") == "1", getenv("FLEET_STATE_DIR"), doctorNow()))
 	var credRules credrule.Rules
 	var credEnv []sessionenv.Entry
 	if cfg != nil {
@@ -2015,6 +2020,78 @@ func checkOpencodeServers(enabled bool, stateDir string, scan func(string) ([]in
 		row.Summary = "no opencode server runs without a session"
 	}
 	return row
+}
+
+// opencodeModelsStale is the age past which the model list is warned about: the
+// service refreshes it at least daily, so two days is two refreshes missed.
+const opencodeModelsStale = 48 * time.Hour
+
+// checkOpencodeModels is the runtime.opencode.models row (muster #999): how old
+// the model list GET /v1/runtimes serves for opencode is. The age is that of the
+// catalog the runtime last fetched, not of the last read: a read of an old
+// catalog is as old as the catalog. It reads the stored list only.
+func checkOpencodeModels(enabled bool, stateDir string, now time.Time) doctorRow {
+	row := doctorRow{ID: "runtime.opencode.models", Refs: []int{999}}
+	switch {
+	case !enabled:
+		row.Status = statusSkip
+		row.Summary = "FLEET_RUNTIME_OPENCODE is not 1 — the opencode runtime is not enabled"
+		return row
+	case stateDir == "":
+		row.Status = statusSkip
+		row.Summary = "FLEET_STATE_DIR is not set — the opencode model list is neither stored nor refreshed"
+		return row
+	}
+	age, err := opencode.ReadCatalogAge(stateDir)
+	switch {
+	case err != nil:
+		row.Status = statusUnknown
+		row.Summary = "the stored opencode model list could not be read"
+		row.Detail = redact(err.Error(), stateDir, "FLEET_STATE_DIR")
+		return row
+	case age == nil:
+		row.Status = statusSkip
+		row.Summary = "no opencode model list is stored yet — the service stores one at its first read"
+		return row
+	}
+	const why = "the service refreshes it at start-up and at least daily; its log says why a refresh failed. " +
+		"The list held goes on being served"
+	failed := ""
+	if !age.FailedAt.IsZero() {
+		failed = "; the last refresh, " + modelsAge(now.Sub(age.FailedAt)) + " ago, failed"
+	}
+	switch {
+	case age.FetchedAt.IsZero() && !age.FailedAt.IsZero():
+		row.Status = statusWarn
+		row.Summary = "the opencode model list has never been refreshed" + failed
+		row.Detail = why
+	case age.FetchedAt.IsZero() && now.Sub(age.ReadAt) > opencodeModelsStale:
+		row.Status = statusWarn
+		row.Summary = "the opencode model list was last read " + modelsAge(now.Sub(age.ReadAt)) + " ago and no refresh is recorded"
+		row.Detail = why
+	case age.FetchedAt.IsZero():
+		row.Status = statusPass
+		row.Summary = "the opencode model list was read " + modelsAge(now.Sub(age.ReadAt)) + " ago; no refresh is recorded yet"
+	case now.Sub(age.FetchedAt) > opencodeModelsStale:
+		row.Status = statusWarn
+		row.Summary = "the opencode model list is " + modelsAge(now.Sub(age.FetchedAt)) + " old" + failed
+		row.Detail = why
+	default:
+		row.Status = statusPass
+		row.Summary = "the opencode model list was refreshed " + modelsAge(now.Sub(age.FetchedAt)) + " ago" + failed
+	}
+	return row
+}
+
+// modelsAge says a duration in hours, or in days past two of them.
+func modelsAge(d time.Duration) string {
+	if d < 0 {
+		d = 0
+	}
+	if d < 48*time.Hour {
+		return fmt.Sprintf("%d hour(s)", int(d/time.Hour))
+	}
+	return fmt.Sprintf("%d days", int(d/(24*time.Hour)))
 }
 
 // checkOpencodeDirs is the runtime.opencode.dirs row (muster #399): how many

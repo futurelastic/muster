@@ -472,11 +472,14 @@ form can offer a picker instead of a free-text box. Every row has one:
   on that machine would accept: the same read, and the same filter by the
   operator's provider policy, as the check a create runs — so it leaves out a
   model the machine does not permit even when the runtime offers it. The service
-  reads the catalogue when it starts and on every create, and keeps the last read in
-  its state directory, so a restart or an update does not empty the list: a machine
-  reports `source: "none"` only when nothing has ever been read there. The list can
-  lag a change of credentials until the next read. `readAt` says how old it is. It is
-  a hint for a picker: **the create is the authority**.
+  reads the catalogue when it starts, at least every half day after that, and on every
+  create, and keeps the last read in its state directory, so a restart or an update
+  does not empty the list: a machine reports `source: "none"` only when nothing has
+  ever been read there. The daily read makes the runtime fetch its model catalogue
+  first, so the list is at most a day old while that works; `muster doctor` warns when
+  it is more than two days old. The list can lag a change of credentials until the
+  next read. `readAt` says when it was read. It is a hint for a picker: **the create is
+  the authority**.
   An Agent Client Protocol runtime (#919) reports it too: the `model` option of a
   scratch session, opened after a start of the service, again until that works, and
   anew after a create or a resume once the read is over an hour old. It is what a
