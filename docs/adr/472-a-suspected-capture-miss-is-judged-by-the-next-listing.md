@@ -40,6 +40,10 @@ was compared with, and the next listing settles it:
   fingerprints is what a multiplexer that does not report output looks like; one
   pane is a pane.
 
+"Next" means a listing taken after the differing read (amended by #877):
+listings run side by side, and one taken before the output can arrive afterwards
+with the fingerprint unmoved, which would confirm a miss that never happened.
+
 A suspect whose pane has gone, or whose listing carried no fingerprint, is
 dropped unjudged. The read that found the difference is cached as usual: it is the
 screen as it was read, and the fingerprint comparison on the next pass decides

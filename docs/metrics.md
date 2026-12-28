@@ -59,6 +59,11 @@ A record or turns read asks the multiplexer for the one session's row first, and
 that targeted listing is its pass, with no pane (#688). It lists every session
 only when the targeted read did not find it.
 
+On the `stream` row, `panes` over `count` is about the number of sessions that
+printed since the stream's previous pass, plus a slow share of quiet ones read
+again at the age ceiling (muster #877). It does not rise with the number of event
+subscribers, who share one subscription.
+
 The set of reasons is closed:
 
 | reason | whose passes |

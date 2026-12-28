@@ -35,8 +35,13 @@ import (
 // The activity second has one-second granularity, so a capture taken in the same
 // second as the last output cannot prove that nothing came after it. A cached
 // capture is therefore trusted only when the pane's last output was strictly
-// earlier than the second the listing was taken in (reuseSafe). Any output after
-// that listing has a later second, so it changes the fingerprint.
+// earlier than the second the listing was taken in (cachedCapture.safe). Any output
+// after that listing has a later second, so it changes the fingerprint.
+//
+// That rule is what makes a reused screen current; the idle bound on top of it is
+// only a margin, so its default is short (2 s, cmd/muster). It was 2 minutes, which
+// read every recently active pane on every pass with nothing new on it: on a fleet
+// that is mostly between turns, most of what the event stream read (muster #877).
 //
 // # What stays as it was
 //
@@ -60,7 +65,10 @@ import (
 //     can tell the two apart, and the verdict waits for it (muster #472, below);
 //   - no reuse for a pane that is dead, still starting, or listed without the
 //     fields (a multiplexer that does not report them), and none after any input
-//     this driver sent to it.
+//     this driver sent to it;
+//   - a capture that a failed invocation may have cut short is not kept, and a
+//     wall clock that reads earlier than the capture's own listing reads the pane
+//     again (muster #877).
 //
 // # A suspected miss is judged by the next listing, and costs one pane
 //
@@ -76,9 +84,11 @@ import (
 // So a differing read is only a SUSPECT. The next listing settles it: if the
 // pane's fingerprint has moved, the output is explained and nothing was missed
 // (counted as a race, capture.reuse_raced); if it still equals the cached one,
-// nothing explains the change and the signal missed it. Then the pane that was
-// shown to miss is read on every pass from now on, and the rest keep their
-// saving. Only reuseDistrustLimit panes shown to miss switch it off for the
+// nothing explains the change and the signal missed it. "Next" means taken after
+// the differing read: listings overlap, and one taken before it can reach the cache
+// afterwards with the fingerprint from before the output (muster #877). Then the
+// pane that was shown to miss is read on every pass from now on, and the rest keep
+// their saving. Only reuseDistrustLimit panes shown to miss switch it off for the
 // host, because several distinct panes disagreeing is what a multiplexer that
 // does not report output looks like.
 //
@@ -150,12 +160,21 @@ type captureReuse struct {
 	off     bool // latched when reuseDistrustLimit panes were shown to miss output
 
 	// suspects are the panes whose last forced read showed a screen different from
-	// the cached one under an unchanged fingerprint, keyed to that fingerprint.
-	// The next listing resolves each one (split).
-	suspects map[string]string
+	// the cached one under an unchanged fingerprint. The next listing taken after
+	// that read resolves each one (split).
+	suspects map[string]suspect
 	// distrusted are the panes whose fingerprint was shown to miss output: they
 	// are read on every pass for as long as the pane lives.
 	distrusted map[string]bool
+}
+
+// suspect is one differing read waiting for a listing to explain or confirm it.
+type suspect struct {
+	// sig is the fingerprint the differing screen was read under.
+	sig string
+	// at is when the differing read was judged, on the driver's clock. A listing
+	// taken earlier says nothing about the pane after that read.
+	at time.Time
 }
 
 // reuseDistrustLimit is how many distinct panes must be shown to change under an
@@ -210,7 +229,7 @@ func (c *captureReuse) split(rows []paneRow, want paneSelect, now time.Time, ser
 	dec := reuseDecision{reused: map[string]paneCapture{}, verify: map[string]cachedCapture{}}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.resolveSuspects(rows, server, &dec)
+	c.resolveSuspects(rows, now, server, &dec)
 	for _, r := range selectRows(rows, want) {
 		e, have := c.entries[r.paneID]
 		switch {
@@ -218,7 +237,11 @@ func (c *captureReuse) split(rows []paneRow, want paneSelect, now time.Time, ser
 			!have, r.sig == "", !e.safe, e.sig != r.sig,
 			!e.created.Equal(r.created), e.pid != r.pid,
 			r.dead, now.Sub(r.created) < startingWindow,
-			now.Sub(time.Unix(r.activity, 0)) < c.idleAfter:
+			now.Sub(time.Unix(r.activity, 0)) < c.idleAfter,
+			// The wall clock stepped back behind the cached listing: a second the
+			// capture already covers can come round again, so the fingerprint no
+			// longer tells new output from old.
+			now.Unix() < e.listedAt.Unix():
 			dec.capture = append(dec.capture, r)
 		case now.Sub(e.listedAt) >= c.ceilingFor(r.paneID):
 			dec.capture = append(dec.capture, r)
@@ -242,7 +265,7 @@ func (c *captureReuse) remember(rows, read []paneRow, captured map[string]paneCa
 	c.forgetUnlisted(rows, server)
 	for _, r := range read {
 		cap, ok := captured[r.paneID]
-		if !ok || r.sig == "" {
+		if !ok || cap.cut || r.sig == "" {
 			// Nothing was read, or nothing can vouch for it: do not keep a screen
 			// that a later pass could mistake for current.
 			delete(c.entries, r.paneID)
@@ -278,7 +301,7 @@ func (c *captureReuse) forgetUnlisted(rows []paneRow, server serverTag) {
 	gone := func(id string) bool { return server.ownsPane(id) && !live[id] }
 	maps.DeleteFunc(c.entries, func(id string, _ cachedCapture) bool { return gone(id) })
 	maps.DeleteFunc(c.distrusted, func(id string, _ bool) bool { return gone(id) })
-	maps.DeleteFunc(c.suspects, func(id string, _ string) bool { return gone(id) })
+	maps.DeleteFunc(c.suspects, func(id string, _ suspect) bool { return gone(id) })
 }
 
 // forget drops the cached screen of a pane after input was sent to it. A target
@@ -317,23 +340,24 @@ func (c *captureReuse) noteInput(args []string) {
 	}
 }
 
-// resolveSuspects settles the suspects the previous pass recorded on server,
-// against the fingerprints of this listing of it; the other server's wait for its
-// own. Called with c.mu held. A pane whose fingerprint moved had output the
-// previous pass could not have seen (it raced the listing); one whose fingerprint
-// is still the cached one changed with nothing to explain it, so its signal is not
-// trusted any more. A suspect with no signal this time, or whose pane is gone, is
+// resolveSuspects settles the suspects recorded on server against the
+// fingerprints of this listing of it, taken at listedAt; the other server's wait
+// for its own, and so does one recorded after listedAt. Called with c.mu held.
+//
+// A pane whose fingerprint moved had output the previous pass could not have seen
+// (it raced the listing); one whose fingerprint is still the cached one changed
+// with nothing to explain it, so its signal is not trusted any more. A suspect with no signal this time, or whose pane is gone, is
 // dropped unjudged.
-func (c *captureReuse) resolveSuspects(rows []paneRow, server serverTag, dec *reuseDecision) {
+func (c *captureReuse) resolveSuspects(rows []paneRow, listedAt time.Time, server serverTag, dec *reuseDecision) {
 	if len(c.suspects) == 0 {
 		return
 	}
 	for _, r := range rows {
-		sig, ok := c.suspects[r.paneID]
-		if !ok || r.sig == "" {
+		s, ok := c.suspects[r.paneID]
+		if !ok || r.sig == "" || listedAt.Before(s.at) {
 			continue
 		}
-		if r.sig != sig {
+		if r.sig != s.sig {
 			dec.raced++
 			continue
 		}
@@ -345,7 +369,7 @@ func (c *captureReuse) resolveSuspects(rows []paneRow, server serverTag, dec *re
 			dec.confirmed = append(dec.confirmed, r.paneID)
 		}
 	}
-	maps.DeleteFunc(c.suspects, func(id string, _ string) bool { return server.ownsPane(id) })
+	maps.DeleteFunc(c.suspects, func(id string, s suspect) bool { return server.ownsPane(id) && !listedAt.Before(s.at) })
 	if len(c.distrusted) >= reuseDistrustLimit && !c.off {
 		c.off = true
 		c.entries = nil
@@ -359,14 +383,16 @@ func (c *captureReuse) resolveSuspects(rows []paneRow, server serverTag, dec *re
 // after the listing that fingerprinted the pane (see the file comment).
 func (d *Driver) suspectReuseMisses(verify map[string]cachedCapture, captured map[string]paneCapture) {
 	c := d.reuse
+	at := d.now()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for id, e := range verify {
-		if got, ok := captured[id]; ok && got.text != e.pane.text {
+		// A cut capture differs because it is short, not because the pane moved.
+		if got, ok := captured[id]; ok && !got.cut && got.text != e.pane.text {
 			if c.suspects == nil {
-				c.suspects = map[string]string{}
+				c.suspects = map[string]suspect{}
 			}
-			c.suspects[id] = e.sig
+			c.suspects[id] = suspect{sig: e.sig, at: at}
 		}
 	}
 }

@@ -5,14 +5,17 @@ package tmux
 
 import (
 	"context"
+	"fmt"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/driver"
+	"github.com/futurelastic/muster/internal/service"
 	"github.com/futurelastic/muster/internal/state"
 	"github.com/futurelastic/muster/internal/telemetry"
 )
@@ -590,5 +593,167 @@ func TestActingOnOneSessionCapturesOnlyItsPane(t *testing.T) {
 				t.Errorf("%d screen pass(es), want at least %d", passes, c.passes)
 			}
 		})
+	}
+}
+
+// shippedIdleAfter is the idle bound the service starts with (cmd/muster,
+// defaultCaptureIdleAfter).
+const shippedIdleAfter = 2 * time.Second
+
+// workingNoLink is the working screen without its remote-control footer: with it
+// the link reads as still coming up, and the stream follows such a session up with
+// reads of its own.
+var workingNoLink = strings.Replace(fixtureWorking, "/rc", "", 1)
+
+// mixedFleet is n sessions of which the first three are printing in the second of
+// the driver's clock and the rest printed ten seconds ago: quiet, and well inside
+// the two minutes that used to have them read on every pass.
+func mixedFleet(n int) *fakeMux {
+	at := int64(1785760000)
+	f := &fakeMux{captures: map[string]string{}}
+	for i := 1; i <= n; i++ {
+		name := "s" + intToStr(i)
+		id := "%" + intToStr(i)
+		s := fakeSession{name: name, paneID: id, cwd: "/work/" + name, pid: 100 + i,
+			created: at - 160000, title: "2_1_220", activity: at - 10}
+		screen := idleFixtureFor(name)
+		if i <= 3 {
+			s.activity, screen = at, workingNoLink
+		}
+		f.sessions = append(f.sessions, s)
+		f.captures[id] = screen
+	}
+	return f
+}
+
+// #877: what the event stream reads follows the sessions whose screen changed —
+// not how many sessions the machine holds, and not how many are listening. Both
+// are counted here, through the service and its one subscription to the driver.
+func TestStreamReadsFollowChangedScreensNotSessionsOrSubscribers(t *testing.T) {
+	for _, tc := range []struct{ sessions, subscribers int }{{45, 1}, {45, 5}, {60, 1}, {60, 5}} {
+		t.Run(fmt.Sprintf("%d sessions, %d subscribers", tc.sessions, tc.subscribers), func(t *testing.T) {
+			f, reg, ctls := mixedFleet(tc.sessions), telemetry.New(), &ctlRegistry{}
+			d := countedDriver(f, reg, withCtlDialer(ctls.dial), WithCaptureReuse(shippedIdleAfter, time.Hour))
+			svc := service.New("testbox")
+			defer svc.Close()
+			if err := svc.RegisterLocalDriver("claude-code-tmux", d); err != nil {
+				t.Fatalf("RegisterLocalDriver: %v", err)
+			}
+			for range tc.subscribers {
+				events, _, _, cancel := svc.Events(context.Background(), service.ScopeLocal, driver.SubscribeFilter{}, 0, "")
+				defer cancel()
+				go func() {
+					for range events {
+					}
+				}()
+			}
+			stream := func() passFigures {
+				byReason, _ := passesOf(t, reg)
+				return byReason["stream"]
+			}
+			// The subscription is up once the seed listing has read the whole fleet
+			// and every client it opens is there.
+			waitFor(t, "the subscription", func() bool {
+				return stream().panes >= int64(tc.sessions) && ctls.count() > maxContentClients
+			})
+
+			// pass fires one notification and returns what the pass after it cost.
+			pass := func() passFigures {
+				before := stream()
+				fire(ctls.at(1), "output")
+				waitFor(t, "a stream pass", func() bool { return stream().passes > before.passes })
+				time.Sleep(3 * coalesceWindow) // a second pass, if one notification bought two
+				after := stream()
+				return passFigures{after.passes - before.passes, after.panes - before.panes}
+			}
+			pass() // the first after the seed
+			if got := pass(); got != (passFigures{1, 3}) {
+				t.Errorf("a pass cost %+v, want one pass reading the 3 printing sessions", got)
+			}
+
+			f.mu.Lock()
+			f.sessions[9].activity = 1785760000
+			f.captures["%10"] = fixtureUnsent
+			f.mu.Unlock()
+			if got := pass(); got != (passFigures{1, 4}) {
+				t.Errorf("after one more screen changed a pass cost %+v, want one pass reading 4", got)
+			}
+			if ctls.count() > maxContentClients+1 {
+				t.Errorf("more than one subscription to the driver: %d subscribers opened more than %d clients",
+					tc.subscribers, maxContentClients+1)
+			}
+		})
+	}
+}
+
+// #877: a session that had been quiet for seconds is served from its last capture,
+// and what happens to it is still reported by the next pass: a prompt that opens,
+// a turn that ends, a session that dies.
+func TestStreamReportsAQuietSessionsEventsOnTheNextPass(t *testing.T) {
+	base := time.Unix(1785760000, 0)
+	var mu sync.Mutex
+	now := base
+	advance := func() int64 {
+		mu.Lock()
+		defer mu.Unlock()
+		now = now.Add(time.Second)
+		return now.Unix()
+	}
+	f := mixedFleet(7)
+	f.captures["%5"] = workingNoLink // a turn that will end
+	ctls := &ctlRegistry{}
+	reg := telemetry.New()
+	d := countedDriver(f, reg, withCtlDialer(ctls.dial), WithCaptureReuse(shippedIdleAfter, time.Hour),
+		withClock(func() time.Time { mu.Lock(); defer mu.Unlock(); return now }), liveDeadline())
+	s, err := d.Subscribe(context.Background(), testCaller, driver.SubscribeFilter{})
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	defer s.Close()
+
+	// next waits for the event about one session, past those about the others.
+	next := func(id string, kind fleet.EventKind, status fleet.Status) {
+		t.Helper()
+		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
+			ev, ok := nextWithin(t, s, time.Second)
+			if !ok {
+				continue
+			}
+			if p, ok := ev.Payload.(fleet.SessionStatePayload); ok && ev.Kind == kind &&
+				p.Ref.ID == id && p.State.Status == status {
+				return
+			}
+		}
+		t.Fatalf("no %s event reading %s for %s", kind, status, id)
+	}
+	change := func(session string, edit func(*fakeSession, int64), pane, screen string) {
+		at := advance()
+		f.mu.Lock()
+		for i := range f.sessions {
+			if f.sessions[i].name == session {
+				edit(&f.sessions[i], at)
+			}
+		}
+		if screen != "" {
+			f.captures[pane] = screen
+		}
+		f.mu.Unlock()
+		fire(ctls.contentFor(session), "output")
+	}
+	printed := func(s *fakeSession, at int64) { s.activity = at }
+
+	change("s4", printed, "%4", fixturePermissionDialog)
+	next("s4", fleet.EventSessionState, fleet.StatusWaitingInput)
+
+	change("s5", printed, "%5", idleFixtureFor("done"))
+	next("s5", fleet.EventSessionState, fleet.StatusIdle)
+
+	// The process ends and prints nothing: the listing's dead flag is all there is.
+	change("s6", func(s *fakeSession, _ int64) { s.dead = true }, "%6", "")
+	next("s6", fleet.EventSessionState, fleet.StatusDead)
+
+	if byReason, _ := passesOf(t, reg); byReason["stream"].panes >= byReason["stream"].passes*7 {
+		t.Errorf("every pass read every pane (%+v): nothing was served from a capture, so this proved nothing",
+			byReason["stream"])
 	}
 }

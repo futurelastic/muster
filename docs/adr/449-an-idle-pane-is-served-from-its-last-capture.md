@@ -61,7 +61,8 @@ Bounds, because the signal is the multiplexer's and not this service's:
 Only `List` reads through the cache. Every verb that acts on a screen — a send, a
 response, a discard, a key — captures fresh.
 
-Configuration is `FLEET_CAPTURE_IDLE_AFTER` (default 2 m) and
+Configuration is `FLEET_CAPTURE_IDLE_AFTER` (default 2 s, 2 m before the
+amendment of #877) and
 `FLEET_CAPTURE_IDLE_MAX` (default 30 s); `0` or `off` on either reads every pane
 every pass. The library default is off, so a driver built for a test behaves as it
 always did; the composition root turns it on.
@@ -140,3 +141,44 @@ rows it listed" above means that server's. Judged against one server's rows, eve
 pane of the other looked closed, and nothing was ever reused while both held
 sessions. A server that lists no session has its panes forgotten at once, by any
 pass, because the default server is not listed again after that answer.
+
+## Amendment (#877) — the idle bound is a margin, and short
+
+The event stream lists the fleet after every burst of output, and those passes
+read most of the screens a machine reads: 121,944 of 140,297 in one measured
+hour on a host with 59 sessions, about 17 a pass. A pane that had printed within
+the idle bound was read on each of them although its fingerprint had not moved,
+so what the stream read followed the sessions recently active, not the ones whose
+screen changed.
+
+The bound was never what made a reused screen current. The same-second rule
+above does that: a capture is trusted only when the last output was strictly
+before the second of the listing that took it, and the multiplexer moves the
+activity second on every chunk of output it parses (read in its source at 3.2a,
+3.4 and the development branch: one ungated call on the parse path). So the
+default is now **2 s**, a margin over the one-second granularity.
+`FLEET_CAPTURE_IDLE_AFTER=2m` restores the old behaviour.
+
+Panes are now reused while their session is still being worked with, which the
+two-minute bound mostly kept from happening, so three edges are closed:
+
+- **A cut capture is not kept.** A killed or failed invocation hands back what it
+  had printed; its last screen may be part of one. The pass uses it as before and
+  the next one reads the pane again.
+- **Only a later listing settles a suspect** ([ADR 472](472-a-suspected-capture-miss-is-judged-by-the-next-listing.md)).
+  Listings overlap, and one taken before the output can reach the cache after the
+  read that saw it, with the fingerprint from before.
+- **A wall clock behind the capture reads the pane**, since a second the capture
+  covers could come round again.
+
+What it costs, stated: output that lands between a pass's listing and the read it
+would have made is now reported by the following pass, where a pass that read the
+pane anyway caught it at once. The output itself triggers that pass for a session
+with a content client; one without waits for any other trigger or the backstop.
+This is how a pane quiet for two minutes already behaved.
+
+What still grows with the number of sessions is the ceiling: each quiet pane is
+read once every 15 to 30 s whatever the passes do.
+
+Subscribers never multiplied the reads: the service holds one subscription per
+runtime however many are listening.
