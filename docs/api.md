@@ -193,6 +193,7 @@ the same on every machine running one build.
 | `GET` | `/v1/runtimes/{runtime}/accounts` | The accounts this machine holds for a runtime: state, plan figures, sessions on each, which is the default | `read` | this machine only |
 | `PUT` | `/v1/runtimes/{runtime}/accounts/default` | Name the default account; no running session is touched | `credentials` | this machine only |
 | `POST` · `GET` · `PUT` | `/v1/runtimes/{runtime}/accounts/login` · `…/login/{id}` | Add an account through the runtime's own sign-in: start (the address to show a person) · where it stands · hand over the code. Listed only once proved; on the Codex runtime the person types a code instead, and the same address again adds a sign-in | `credentials` | this machine only |
+| `DELETE` | `/v1/runtimes/{runtime}/accounts/{id}` | Remove an account from this machine: its stored sign-in and folder are deleted, nothing is revoked at the provider. Refused while a session is bound to it | `credentials` | this machine only |
 | `GET` | `/v1/debug/pprof/` · `…/{name}` | Profile this service's own process (CPU, trace, heap, goroutines); off unless the machine's config switches it on | `debug` | this machine only |
 | `GET` | `/v1/metrics` | Per-route and per-loop latency, per caller, over the last hour and the last day — JSON, or Prometheus text with `?format=prometheus` | `read` | this machine only |
 

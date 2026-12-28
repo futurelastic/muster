@@ -118,6 +118,8 @@ func TestAccounts_RemoveSeesASessionARelaunchHasClosed(t *testing.T) {
 		{ID: "own", Name: "bare", State: fleet.RelaunchRowCreating, Closed: true},
 		{ID: "up", Name: "still up", Account: "a2", State: fleet.RelaunchRowWaiting},
 		{ID: "done", Name: "over", Account: "a2", State: fleet.RelaunchRowResumed, Closed: true},
+		// A close nobody has answered: the session may be gone already (muster #828).
+		{ID: "shut", Name: "unanswered", Account: "a3", State: fleet.RelaunchRowClosing},
 	}}
 	svc.relaunch.mu.Lock()
 	svc.relaunch.runs = append(svc.relaunch.runs, run)
@@ -131,6 +133,10 @@ func TestAccounts_RemoveSeesASessionARelaunchHasClosed(t *testing.T) {
 	code, body = credDo(t, srv, "tok-cred", "DELETE", "/v1/runtimes/rt/accounts/_primary", "")
 	if code != http.StatusConflict || !strings.Contains(string(body), `"bare"`) {
 		t.Errorf("the own sign-in under a relaunch: %d %s", code, body)
+	}
+	code, body = credDo(t, srv, "tok-cred", "DELETE", "/v1/runtimes/rt/accounts/a3", "")
+	if code != http.StatusConflict || !strings.Contains(string(body), `"unanswered"`) {
+		t.Errorf("an account under a close nobody answered: %d %s", code, body)
 	}
 	if got := rd.called(); len(got) != 0 {
 		t.Fatalf("the driver was asked to remove under a relaunch: %v", got)

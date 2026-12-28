@@ -340,7 +340,7 @@ func handleRemoveAccount(svc *Service) http.HandlerFunc {
 		if between := svc.relaunch.between(svc.Self(), rt, id); len(between) > 0 {
 			writeError(w, &fleet.Error{Kind: fleet.ErrorConflict, Reason: fleet.ReasonAccountInUse, Machine: svc.Self(),
 				Retryable: true, Sessions: between,
-				Message: "a relaunch is starting sessions on this account again; nothing was removed"})
+				Message: "a relaunch is closing and starting again sessions on this account; nothing was removed"})
 			return
 		}
 		out, digest, err := m.RemoveAccount(r.Context(), id, req)

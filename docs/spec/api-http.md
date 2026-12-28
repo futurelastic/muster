@@ -1554,7 +1554,8 @@ DELETE …/accounts/{id}[?newDefault=<id> | ?noDefault=true]  →  200  AccountR
   `noDefault=true`. With `noDefault` the machine has no default until one is named: a create that
   names no account is `409 conflict`, `default-account-gone`, and nothing picks one for it.
 - **Bound** means a live session the list counts on the account, a create on it whose outcome is
-  not known, and, on a running paced relaunch (§3.5), a session closed and not yet started again. A
+  not known, and, on a running paced relaunch (§3.5), a session closed, or with a close nobody has
+  answered, and not yet started again. A
   closed conversation that could be resumed does not block: resuming it on a removed account is
   refused. A session this service did not start is not seen.
 - **No other account's sign-in is read or written.** Links in an account folder are removed, never

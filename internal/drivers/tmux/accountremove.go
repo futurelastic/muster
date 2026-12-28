@@ -260,7 +260,7 @@ func (d *Driver) deleteAndRecord(a heldAccount, req driver.AccountRemoveRequest)
 			log.Printf("tmux: remove account: the record of the default account could not be put back")
 		}
 		return &fleet.Error{Kind: fleet.ErrorUnreachable, Retryable: true, Machine: d.machine,
-			Message: "the account's stored sign-in could not be deleted; read the account list before trying again"}
+			Message: "the remove did not finish; read the account list before trying again"}
 	}
 	return nil
 }
