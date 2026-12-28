@@ -28,9 +28,13 @@ import (
 //     taken effect, and may still do so: a stopped server runs what a killed
 //     client had already sent once it runs again.
 //
-// Reads are not touched: a read of the default server has its own rule
-// (defaultreads.go, muster #868), and a read of the service's own server is
-// waited for as before.
+// One refusal is not taken at its word: `no server running on <path>` is also
+// what a stopped server with a full accept queue says, so it is believed only
+// with the evidence a read needs (judgeRefusedChange, muster #960).
+//
+// Reads are not decided here: a read of the default server has its own rule
+// (defaultreads.go, muster #868), and so has one of the service's own
+// (ownreads.go, muster #960).
 
 // unansweredMessage is what a caller is told. It travels alone on the wire
 // (writeDriverError sends the typed error, not what wraps it), so it says
@@ -106,8 +110,13 @@ func changeAnswer(ctx context.Context, state *os.ProcessState, err error) error 
 	case state.Exited() && !unansweredWords(ctx, err):
 		return err
 	}
+	return unanswered(ctx, err)
+}
+
+// unanswered is the answer to a change that may or may not have taken effect.
+func unanswered(ctx context.Context, cause error) error {
 	return &unansweredError{
-		cause: err,
+		cause: cause,
 		ended: ctx.Err(),
 		answer: &fleet.Error{
 			Kind:      fleet.ErrorUnreachable,
@@ -116,6 +125,29 @@ func changeAnswer(ctx context.Context, state *os.ProcessState, err error) error 
 			Retryable: true,
 		},
 	}
+}
+
+// errRefusalUnproven is the cause of a refusal that nothing bears out. It says
+// nothing a reader takes for "empty" or "no such session": it carries no
+// *exec.ExitError, so noSessionsListed is false for it.
+var errRefusalUnproven = errors.New("the multiplexer refused the connection, and its socket is not shown to be gone")
+
+// judgeRefusedChange decides what a change that failed with err answers. A `no
+// server running on <path>` refusal stands only if the server is shown to be
+// gone (defaultgone.go); otherwise the change is unanswered, so a close of a
+// session on a stopped server never reads as "no such session" (muster #960).
+// Every other error stands as it was.
+func (d *Driver) judgeRefusedChange(ctx context.Context, err error) error {
+	path, refused := noServerRunningPath(err)
+	if !refused || isUnanswered(err) {
+		return err
+	}
+	rctx, cancel := context.WithTimeout(ctx, defaultRefusalEvidenceTimeout)
+	defer cancel()
+	if d.serverGone(rctx, path) {
+		return err
+	}
+	return unanswered(ctx, errRefusalUnproven)
 }
 
 // unansweredWords reports whether a client that exited non-zero nevertheless

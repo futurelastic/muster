@@ -79,7 +79,7 @@ func sliceDriver(t *testing.T, m *sliceMux, mode slicetest.Mode, extra ...Option
 	stub := slicetest.New(t, mode)
 	slice := sessionslice.New(sessionslice.DefaultName,
 		sessionslice.WithGOOS("linux"), sessionslice.WithSystemdRun(stub.Path))
-	opts := append([]Option{withExec(m.exec), WithServer(testSliceServer), WithSessionSlice(slice)}, extra...)
+	opts := append([]Option{withExec(m.exec), withRefusalProven(), WithServer(testSliceServer), WithSessionSlice(slice)}, extra...)
 	return New("testbox", opts...), stub
 }
 
@@ -189,7 +189,7 @@ func TestCreateStartsTheServerInTheSlice(t *testing.T) {
 	stub := slicetest.New(t, slicetest.OK)
 	slice := sessionslice.New(sessionslice.DefaultName,
 		sessionslice.WithGOOS("linux"), sessionslice.WithSystemdRun(stub.Path))
-	d := New("testbox", WithSessionSlice(slice), withNonce(func() string { return testNonce }),
+	d := New("testbox", WithSessionSlice(slice), withNonce(func() string { return testNonce }), withRefusalProven(),
 		withExec(func(ctx context.Context, name string, args ...string) ([]byte, error) {
 			if name == stub.Path {
 				placed = args

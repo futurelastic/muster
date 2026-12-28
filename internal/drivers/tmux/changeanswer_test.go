@@ -146,7 +146,7 @@ case "$1" in
 new-session) `+held+` exec sleep 20 ;;
 list-panes|list-sessions) echo "no server running on /nowhere" >&2; exit 1 ;;
 esac`, WithCommandBuilder(func(fleet.SessionSpec, string) []string { return []string{"sh", "-c", "exec cat"} }),
-		WithDeadline(time.Minute))
+		WithDeadline(time.Minute), withRefusalProven())
 	spec := fleet.SessionSpec{Name: "one", Cwd: fleet.AbsolutePath(t.TempDir())}
 	for _, call := range []string{"the create", "its retry"} {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)

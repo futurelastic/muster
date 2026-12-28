@@ -10,6 +10,13 @@ first final that carried it; a final that carried no entry has no heading.
 
 ## Next version (unreleased)
 
+- **A read of a stopped session server answers by its deadline** (muster #960, terminal runtime). A call to a
+  server that was already stopped or wedged could still wait on the read it makes first. It now returns at its
+  deadline, this machine's source reads `unreachable`, and the server is never read as empty. At most eight such
+  reads of one server wait at once. A change a server refuses with `no server running` is now believed only when
+  the server is shown to be gone; otherwise it is `outcome-unknown`, not "no such session".
+  **What to do:** nothing; treat `unreachable` as retryable, as before.
+
 - **Request numbers stay answerable across a paced relaunch** (muster #766). After a relaunch, a reply to a
   numbered message the old session had sent was refused `sender-closed`, and the resumed session got
   `no-such-request` for numbers it still showed. The run now moves those records to the session that replaces
@@ -147,7 +154,7 @@ first final that carried it; a final that carried no entry has no heading.
   server ran again, past the deadline, and then could read as refused. It now returns about half a second
   after the deadline as not known: the `unknown` receipt for a send, `respond` and `keys`, `504`
   `outcome-unknown` for the others, `create-outcome-unknown` for a create as before. The change may still
-  take effect when the server runs again. A read of the service's own server is unchanged.
+  take effect when the server runs again. Reads of the service's own server are the entry above (muster #960).
   **What to do:** read the session before repeating a call answered `outcome-unknown`.
 
 - **A prompt's words can come from the runtime's own report** (muster #663, ADR 663). A terminal session started
