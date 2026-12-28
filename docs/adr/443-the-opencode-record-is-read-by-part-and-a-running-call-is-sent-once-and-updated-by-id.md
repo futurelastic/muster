@@ -4,6 +4,7 @@
 **Status:** decided — within the rulings of [`441-a-sessions-full-record-is-read-under-its-own-grant.md`](441-a-sessions-full-record-is-read-under-its-own-grant.md) and [`442-the-record-carries-tool-calls-sub-tasks-summaries-and-images-by-reference.md`](442-the-record-carries-tool-calls-sub-tasks-summaries-and-images-by-reference.md); no new grant, route, audit event or switch
 **Extends:** ADR 442's "what the terminal runtime emits now", for the `opencode` runtime
 **Amended by:** #531 — a sub-task's entries are carried, nested under their call (*Sub-tasks*, below)
+**Amended by:** #530 — a completed `write` call says whether the file existed (*One fact from a tool's metadata*, below)
 
 ## Context
 
@@ -58,11 +59,29 @@ runtime's error text is the `result`). A `pending` call is one whose input is st
 arriving and is not a call yet. `at` is the runtime's time for the part: the end of a
 text or reasoning part, else its start, else the message's; for a call, when it began,
 which is the same in every state. A tool's metadata, title and compaction mark are
-never carried, and neither is any part this reader does not name: step, snapshot, patch,
+never carried (with the one exception below), and neither is any part this reader does not name: step, snapshot, patch,
 agent, retry, compaction and subtask parts (the `subtask` PART, the prompt that asks for
 a sub-task, stays out; the sub-task's own session is what is read), or a part that does
 not decode. A part that
 does not decode costs that part, not its neighbours.
+
+**One fact from a tool's metadata** (amended by #530). A completed `write` call carries
+`tool.fileExisted`: whether the file was there before the call. A client that labels the
+row "Created" or "Updated" could not tell for this runtime. Where the fact is differs by
+line, measured on 1.19.6 and 2.6.6:
+
+- **1.x** returns `Wrote file successfully.` for a new file and a replaced one alike. Only
+  `state.metadata.exists` says which. No other metadata key is admitted
+  (`diagnostics` and `filepath` sit beside it and stay out).
+- **2.x** keeps it only in the result text, `Created file successfully: <name>` or
+  `Wrote file successfully: <name>`; its metadata holds `truncated` and nothing of it.
+  The translator puts it in `metadata.exists` for this reader. Any other text sets nothing.
+
+A field, not a line added to `result`: the result stays what the call returned, and a
+client matches no strings whose wording differs by line. It is optional and `false` is
+written, so absent reads as unknown; the record format stays 1. A failed or running call
+and every other tool carry none — `edit` and `apply_patch` can create a file too and get
+no field.
 
 **What may be referenced as an image** is as in ADR 442: an inline `data:` URL of one of
 the four named types, the type the file says it is, starting with that type's signature,
@@ -265,3 +284,7 @@ the cost has not been measured to be worth that, so the record reads it live.
   key was read from the shipped runtime, 1.19.6), and `parentID` on a session, which the
   OpenAPI document does name. A release that renames the key costs the sub-task's entries,
   not a leak: with no id the call has none under it.
+  `tool.fileExisted` (#530) rests on two more: `state.metadata.exists` on a `write` call
+  on 1.x, and the opening words of its result text on 2.x. A release that changes either
+  costs the field, which goes absent, never wrong. The opt-in integration test notices a
+  changed 2.x sentence; it does not run in CI.

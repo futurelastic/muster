@@ -5,6 +5,7 @@ package opencode
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -515,5 +516,67 @@ func TestV2Wire_LongHistoryIsReadWhole(t *testing.T) {
 	}
 	if page.HasOlder == nil || !*page.HasOlder {
 		t.Errorf("a page of a long history reports hasOlder=%v, want true", page.HasOlder)
+	}
+}
+
+// Writing one file twice reads as "created it", then "replaced it" (muster #530):
+// 2.x keeps that fact only in the result sentence, so this is what notices a
+// release that words it differently.
+func TestV2Wire_RecordOfAWriteSaysWhetherTheFileExisted(t *testing.T) {
+	bin := requireV2Probe(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
+	defer cancel()
+
+	stub := newV2Stub(t)
+	cwd := t.TempDir()
+	d := v2MessageDriver(t, bin)
+	srv, err := d.startSessionServer(ctx, fleet.SessionSpec{
+		Cwd:  fleet.AbsolutePath(cwd),
+		Name: "wire2 record write",
+		Env:  v2StubEnvExtra(t, stub, map[string]any{"permission": map[string]any{"edit": "allow"}}),
+	})
+	if err != nil {
+		t.Fatalf("startSessionServer: %v", err)
+	}
+	id := v2Create2x(t, srv, cwd)
+	created := v2SessionCreated(t, ctx, d, srv, id)
+
+	// writes are the page's write calls, oldest first. v2ToolCall would answer
+	// with the first one both times.
+	writes := func() []fleet.RecordMessage {
+		page := v2RecordPage(t, ctx, d, srv, id, created, fleet.RecordQuery{}, fleet.MaxRecordLimit)
+		var out []fleet.RecordMessage
+		for _, m := range page.Messages {
+			if m.Tool != nil && m.Tool.Name == "write" {
+				out = append(out, m)
+			}
+		}
+		return out
+	}
+	prompt := `TOOL:write {"path":` + strconv.Quote(filepath.Join(cwd, "a.txt")) + `,"content":"a"}`
+	for n := 1; n <= 2; n++ {
+		v2Prompt2x(t, srv, id, prompt)
+		deadline := time.Now().Add(60 * time.Second)
+		for got := writes(); len(got) < n || got[n-1].Tool.Status == fleet.RecordToolRunning; got = writes() {
+			if time.Now().After(deadline) {
+				t.Fatalf("write %d never finished: %+v", n, got)
+			}
+			time.Sleep(200 * time.Millisecond)
+		}
+		v2WaitIdle2x(t, srv, id, 60*time.Second)
+	}
+
+	got := writes()
+	if len(got) != 2 {
+		t.Fatalf("the record holds %d write calls, want 2", len(got))
+	}
+	for i, want := range []string{"false", "true"} {
+		m := got[i]
+		if m.Tool.Status != fleet.RecordToolCompleted {
+			t.Fatalf("write %d = %q with result %q", i+1, m.Tool.Status, m.Tool.Result)
+		}
+		if have := fileExisted(m); have != want {
+			t.Errorf("write %d: fileExisted = %s, want %s (result %q)", i+1, have, want, m.Tool.Result)
+		}
 	}
 }
