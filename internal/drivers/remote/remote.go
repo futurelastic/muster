@@ -544,14 +544,16 @@ func cloneModels(m fleet.RuntimeModels) fleet.RuntimeModels {
 	if m.Efforts != nil {
 		efforts := make(map[string][]string, len(m.Efforts))
 		for id, vals := range m.Efforts {
-			efforts[id] = append([]string(nil), vals...)
+			// Never nil: an empty list, or a peer's null for one, stays an empty
+			// list on the wire (muster #1000).
+			efforts[id] = append([]string{}, vals...)
 		}
 		out.Efforts = efforts
 	}
 	if m.Input != nil {
 		inputs := make(map[string][]string, len(m.Input))
 		for id, vals := range m.Input {
-			inputs[id] = append([]string(nil), vals...)
+			inputs[id] = append([]string{}, vals...)
 		}
 		out.Input = inputs
 	}

@@ -674,6 +674,80 @@ func TestCatalogStore_EffortValuesSurviveARestart(t *testing.T) {
 	}
 }
 
+// wireModels is the per-model lists of a models block as GET /v1/runtimes encodes them.
+func wireModels(t *testing.T, m fleet.RuntimeModels) map[string]map[string]json.RawMessage {
+	t.Helper()
+	raw, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var block struct {
+		Efforts map[string]json.RawMessage `json:"efforts"`
+		Input   map[string]json.RawMessage `json:"input"`
+	}
+	if err := json.Unmarshal(raw, &block); err != nil {
+		t.Fatal(err)
+	}
+	return map[string]map[string]json.RawMessage{"efforts": block.Efforts, "input": block.Input}
+}
+
+// muster #1000: a model that takes no effort is an empty list on the wire, never
+// null — after a fresh read and after a restart.
+func TestCatalogStore_NoEffortIsAnEmptyListOnTheWire(t *testing.T) {
+	state := t.TempDir()
+	_, root := stateLayout(state)
+	plantCatalogWithVariants(t, root,
+		map[string][]string{"openai": {"gpt-a", "gpt-b"}},
+		map[string]string{"openai": "gpt-a"},
+		map[string]map[string][]string{"openai": {"gpt-a": {"low"}}})
+	check := func(what string, m fleet.RuntimeModels) {
+		t.Helper()
+		if got := string(wireModels(t, m)["efforts"]["openai/gpt-b"]); got != "[]" {
+			t.Errorf("%s: the efforts of a model that takes none are %q, want []", what, got)
+		}
+	}
+
+	d := catalogDriver(t, state)
+	waitFor(t, "the start-up read to list the models", func() bool { return d.Models().Source == fleet.ModelsFromRuntime })
+	refreshed(t, d)
+	check("after a fresh read", d.Models())
+	if err := d.Shutdown(); err != nil {
+		t.Fatal(err)
+	}
+	unplantCatalog(t, root)
+
+	again := storedDriver(t, state)
+	check("after a restart", again.Models())
+}
+
+// muster #1000: a list an earlier build stored as null reads back as the empty list
+// it stands for, and a model the read said nothing about stays absent.
+func TestCatalogStore_AStoredNullListReadsBackEmpty(t *testing.T) {
+	state := t.TempDir()
+	path := catalogFileIn(state)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	stored := `{"version":1,"readAtMs":1700000000000,"ids":["openai/gpt-a","openai/gpt-b","openai/gpt-c"],
+		"efforts":{"openai/gpt-a":null,"openai/gpt-b":[]},"input":{"openai/gpt-a":null}}`
+	if err := os.WriteFile(path, []byte(stored), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	wire := wireModels(t, storedDriver(t, state).Models())
+	for _, id := range []string{"openai/gpt-a", "openai/gpt-b"} {
+		if got := string(wire["efforts"][id]); got != "[]" {
+			t.Errorf("efforts of %s = %q, want []", id, got)
+		}
+	}
+	if got, ok := wire["efforts"]["openai/gpt-c"]; ok {
+		t.Errorf("a model the file says nothing about has efforts %s, want none", got)
+	}
+	if got, ok := wire["input"]["openai/gpt-a"]; ok {
+		t.Errorf("input of a model that names no modality = %s, want the key absent", got)
+	}
+}
+
 // muster #665: the input modalities and the largest input (context) a model
 // takes survive the stored catalog, so a restart still reports them without a
 // fresh read — and a model the runtime named none for is absent, which a client
