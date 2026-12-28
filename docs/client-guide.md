@@ -1575,6 +1575,73 @@ request; the chooser asks *which* conversation, and its options are summaries of
 prior sessions with nothing in the text identifying yours. Read `state.prompt`
 and answer that one by index.
 
+### Running a command on the default account, without a session
+
+A create runs on the default account. A program that starts the runtime itself (a scheduled job, a
+terminal, a chat bridge) does not go through a create, so it stays on the machine's original sign-in
+when a person names another default. `muster run-default` puts such a run on the default account too
+(muster #985):
+
+```sh
+muster run-default [--state-dir=DIR] -- <command> [<argument>...]
+```
+
+**A session stays the first choice.** A session is listed, can be read, answered and closed, and is
+kept on its account. A command started this way is none of that: the service does not know it exists.
+Use this only where the program has to start the runtime itself.
+
+What it does:
+
+- **It runs on the terminal runtime's (Claude Code) default account**, on macOS and Linux. Other
+  runtimes' accounts are not covered.
+- **The default is read at each start**, never kept, so a new choice reaches the next run with no
+  restart of anything. Do not write an account folder into the caller instead: that is a second copy
+  of the choice, and it goes stale.
+- **The command is not changed.** It takes the place of the `muster` process: the same process id,
+  arguments, standard streams, signals and exit status.
+- **The caller's environment cannot choose another account.** `ANTHROPIC_API_KEY`,
+  `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN` and `CLAUDE_CONFIG_DIR` are removed, the ones a
+  bound session is denied; `CLAUDE_CONFIG_DIR` is then set where the account needs it. This also
+  holds when no default was chosen: the run is then on the machine's original sign-in. Everything
+  else passes unchanged.
+- **It works while the service is stopped.** It reads the service's state directory and writes
+  nothing. The state directory is `--state-dir`, else `FLEET_STATE_DIR`, else the one the service
+  installer uses. The service has to have started once on that directory, with a version that has
+  this command.
+- **An account at its usage limit is used**, not skipped, as for a create.
+- **It prints no credential and no address.** It prints nothing of its own once the command starts.
+
+Before the command starts, the exit status is one of these, with one line on standard error. After
+it starts, the status is the command's own.
+
+| Status | Meaning |
+|---|---|
+| `2` | bad usage |
+| `125` | refused, nothing started: the default account is gone, a person chose to have none, its folder was never used by a session, the state could not be read, no service has used the state directory, or the platform has no terminal runtime |
+| `126` | the command was found but could not be started |
+| `127` | the command was not found |
+
+**Where a program setting takes one path and no arguments**, write a script and name it there:
+
+```sh
+#!/bin/sh
+exec /path/to/muster run-default --state-dir=/path/to/state -- /path/to/claude "$@"
+```
+
+Make it executable, and write all three paths in full: a script that is itself named `claude` and
+calls plain `claude` would start itself for ever. It holds no account, so it does not go stale when
+the default changes.
+
+Limits:
+
+- Removing an account is not refused while a command started this way runs on it.
+- The machine's `sessionEnv` entries are not applied, and what the shared `settings.json` sets (a
+  token or `apiKeyHelper`) still applies to every account, as for a session.
+- A variable that moves the runtime to another provider is not removed, as for a session.
+- On macOS an account added through the service keeps its sign-in where the service's session server
+  can read it. Whether a program in another context (a login terminal, a scheduled job) can use it
+  has not been measured: try one run from that program before relying on it.
+
 ### Giving the session what it needs to be itself
 
 These fields exist because a session created through this API used to be a

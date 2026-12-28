@@ -96,6 +96,10 @@ func commandProblem(code string) string {
 	}
 	have := append(flagNames(verbFlagSet(v, &cliFlags{})), "--help")
 	for _, w := range rest {
+		// What follows `--` belongs to another program.
+		if w == "--" {
+			break
+		}
 		if strings.HasPrefix(w, "--") {
 			name, _, _ := strings.Cut(w, "=")
 			if !slices.Contains(have, name) {
@@ -118,6 +122,8 @@ func TestGuideCommandCheckerCatchesWhatTheAppDoesNotHave(t *testing.T) {
 		"muster machine-list --help":    false,
 		"muster <command> --help":       false,
 		"muster --version  # the build": false,
+		"muster run-default -- x --y":   false,
+		"muster run-default --y -- x":   true,
 		"journalctl --user -u muster":   false,
 		"--adopt <unit>":                false,
 	} {

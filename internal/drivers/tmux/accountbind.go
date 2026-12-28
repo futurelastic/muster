@@ -55,14 +55,15 @@ func (d *Driver) bindAccount(spec fleet.SessionSpec) (accountBinding, error) {
 		if err != nil {
 			return none, err
 		}
-		if st.NoDefault {
+		chosen, noDefault := st.startDefault()
+		if noDefault {
 			return none, &fleet.Error{Kind: fleet.ErrorConflict, Reason: fleet.ReasonDefaultAccountGone, Machine: d.machine,
 				Message: "create: this machine has no default account; name an account, or choose a default"}
 		}
-		if st.Default == "" {
+		if chosen == "" {
 			return none, nil
 		}
-		want = st.Default
+		want = chosen
 	}
 	held, err := d.heldAccounts()
 	if err != nil {
@@ -145,12 +146,11 @@ func (d *Driver) accountCommand(b accountBinding) []string {
 	}
 	assign := ""
 	if b.id == primaryAccountID {
-		cfg := d.accounts.ConfigDir()
-		home, err := os.UserHomeDir()
-		if cfg == "" || (err == nil && cfg == filepath.Join(home, ".claude")) {
+		home, _ := os.UserHomeDir()
+		if dir := ownSignInConfigDir(d.accounts.ConfigDir(), home); dir == "" {
 			argv = append(argv, "-u", configDirVar)
 		} else {
-			assign = configDirVar + "=" + cfg
+			assign = configDirVar + "=" + dir
 		}
 	}
 	argv = append(argv, "--")
@@ -158,6 +158,17 @@ func (d *Driver) accountCommand(b accountBinding) []string {
 		argv = append(argv, assign)
 	}
 	return argv
+}
+
+// ownSignInConfigDir is what the configuration folder variable must hold for a
+// run on the machine's own sign-in, by a runtime whose home folder is home: ""
+// when it must not be set, which is where the default folder cfg is the
+// runtime's conventional one.
+func ownSignInConfigDir(cfg, home string) string {
+	if cfg == "" || (home != "" && cfg == filepath.Join(home, ".claude")) {
+		return ""
+	}
+	return cfg
 }
 
 // runningAccount names the account of a session started on the account folder

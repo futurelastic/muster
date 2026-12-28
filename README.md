@@ -263,6 +263,7 @@ across the hop) is [`docs/driving-a-machine.md`](docs/driving-a-machine.md).
 | `muster serve` | Starts the service. Configured by the `FLEET_*` environment and an optional config file |
 | `muster service install \| status \| restore \| uninstall` | A per-user service unit: launchd on macOS, `systemd --user` on Linux |
 | `muster guide [setup \| repair \| api]` | How to set up, repair and call the service, from the binary alone |
+| `muster run-default -- <command>` | Start a command on the machine's default account, for a program that is not a session (macOS and Linux) |
 | `muster doctor` | A read-only check of an installation; exits 1 on any failing row |
 | `muster principal add \| list \| grant \| revoke` | Enrol a client and change its grants; a running service picks the change up |
 | `muster human-proof trust \| untrust \| list` | The key lists whose signed proofs that a person asked are believed |

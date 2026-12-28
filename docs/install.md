@@ -1064,6 +1064,13 @@ from what its login shell would hand it. What the shared `settings.json` sets ap
 account, so keep tokens and `apiKeyHelper` out of it on a machine with several accounts
 ([client-guide.md](client-guide.md#creating-a-session)).
 
+**A program outside the service** (a scheduled job, a terminal, a chat bridge) starts no session, so
+it starts the runtime on the machine's original sign-in whatever the default is. Start it through
+`muster run-default -- <command>` to put it on the default account (muster #985,
+[client-guide.md](client-guide.md#running-a-command-on-the-default-account-without-a-session)). The
+service records where its accounts are each time it starts, so after an upgrade start it once before
+the first such run.
+
 **Where the sign-in is kept.** On Linux the agent CLI writes it to `.credentials.json` (mode 0600)
 inside the configuration folder.
 

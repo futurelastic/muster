@@ -15,6 +15,12 @@ first final that carried it; a final that carried no entry has no heading.
   reported. Until now both read alike. **What to do:** to label such a row, read the field and say neither
   word when it is absent. The terminal runtime does not set it; its result text already says which.
 
+- **`muster run-default -- <command>` starts a command on the machine's default account** (muster #985,
+  terminal runtime, macOS and Linux), for a program that starts the runtime itself rather than through a
+  create. **What to do:** after upgrading, let the service start once, which records where the accounts
+  are; until then the command refuses. Then start such programs through it
+  ([client-guide.md](client-guide.md#running-a-command-on-the-default-account-without-a-session)).
+
 - **A sandboxed create no longer loses its first prompt on a machine with a delivery module** (muster #979,
   terminal runtime). Where the session's lane never came up, the create answered `201`, `promptDelivery.outcome`
   read `unknown` and nothing was ever written. The prompt now stays pending (`waitingOn: "starting"`, the
