@@ -12,7 +12,8 @@ import (
 	"time"
 )
 
-// muster #868: evidence that a refused default server is gone.
+// muster #868: evidence that a refused server is gone. It began with the default
+// server and judges the service's own too (muster #960).
 //
 // Only one refusal is ambiguous: `no server running on <path>`. The others keep
 // their meaning — a missing socket file (`error connecting to <path> (No such
@@ -101,10 +102,9 @@ func (d *Driver) darwin() bool {
 	return goos == "darwin"
 }
 
-// defaultServerGone reports whether a refusal of the default server is evidence
-// the server is really gone rather than a stopped server whose accept queue is
-// full (muster #868).
-func (d *Driver) defaultServerGone(ctx context.Context, path string) bool {
+// serverGone reports whether a refusal is evidence the server is really gone
+// rather than a stopped server whose accept queue is full (muster #868).
+func (d *Driver) serverGone(ctx context.Context, path string) bool {
 	if !d.darwin() {
 		// A full queue waits rather than refuses here, so a refusal means
 		// nobody listens.

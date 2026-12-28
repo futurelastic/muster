@@ -366,7 +366,7 @@ func TestCmdChannelClientDeathMidRequestRetriesOnExec(t *testing.T) {
 	d := New("m", withExec(func(ctx context.Context, name string, args ...string) ([]byte, error) {
 		execs.Add(1)
 		return nil, &exec.ExitError{Stderr: []byte("no server running on /x\n")}
-	}), withCommandDial(dial))
+	}), withRefusalProven(), withCommandDial(dial))
 	defer d.CloseCommandChannel()
 	for i := 0; i < 400 && d.cmdPool.pick() == nil; i++ {
 		d.cmdPool.ensure()

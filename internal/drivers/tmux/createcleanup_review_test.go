@@ -217,6 +217,7 @@ func TestCreateThatCannotReadTheDefaultServersNamesLeavesItsSessionsAlone(t *tes
 func TestNamesAreListedWhenNoDefaultServerIsRunning(t *testing.T) {
 	e, serve := twoServers(t)
 	serve(&exec.ExitError{Stderr: []byte("no server running on /x\n")})
+	withRefusalProven()(e.d)
 	claim, release, ok := e.d.claimName(context.Background(), "delta", "")
 	if !ok || !claim.listed {
 		t.Fatalf("claim = %+v ok=%v, want the names read", claim, ok)

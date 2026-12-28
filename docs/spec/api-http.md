@@ -101,8 +101,9 @@ unless a case documents one. Among them:
   its own `create-outcome-unknown`, and a model or effort switch the `unknown`
   receipt with what was typed. A send whose text got as far as the multiplexer
   is remembered, so `resumeIfStranded` submits it if it turns up in the
-  composer. A change the multiplexer refused keeps its usual answer. A read is
-  not covered by this reason.
+  composer. A change the multiplexer refused keeps its usual answer, except a
+  `no server running` refusal from a server not shown to be gone, which is one
+  of these (muster #960). A read is not covered by this reason.
 - `replay-of-ended-session` on a `conflict` — `create`'s own (§3.3). It also
   carries `session` (the ended session's own ref) and `closedAt` (when this
   machine observed the absence, an upper bound on the true end — the same rule

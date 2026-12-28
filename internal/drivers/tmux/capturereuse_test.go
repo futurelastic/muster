@@ -92,6 +92,7 @@ func startReuseRig(t *testing.T, r *reuseRig, opts ...Option) *reuseRig {
 		// and these fixtures run on a clock fixed in the past, so the deadline
 		// must be kept far ahead of it or every read answers unread at once.
 		liveDeadline(),
+		withRefusalProven(),
 	}, opts...)
 	r.d = New("testbox", all...)
 	return r

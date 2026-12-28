@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -648,8 +649,10 @@ func TestReconcileStartTimeReadNeedsABoundOfItsOwn(t *testing.T) {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			if len(args) > 0 && args[0] == "list-panes" && n.Add(1) == 1 {
-				time.Sleep(150 * time.Millisecond) // a listing that ignores the caller's bound
+			// A screen capture, not the listing: the listing is given up at the
+			// caller's bound whatever the runner does (muster #960).
+			if slices.Contains(args, readCaptureCommand) && n.Add(1) == 1 {
+				time.Sleep(150 * time.Millisecond) // a read that ignores the caller's bound
 			}
 			return f.exec(ctx, name, args...)
 		}
