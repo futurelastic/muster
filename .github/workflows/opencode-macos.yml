@@ -16,8 +16,6 @@ name: opencode suite macOS
 # holds no secret. The counts, and each skip with its reason, are in the job
 # summary. A run that never got a Mac says "Not run".
 on:
-  push:
-    branches: ["fix/capture-cause-macos-checks-753-884-964"]
   workflow_dispatch:
     inputs:
       ref:
@@ -61,6 +59,9 @@ jobs:
             ./tools/scripts/fetch-opencode.sh "$version" "$RUNNER_TEMP/opencode-$version"
             "$RUNNER_TEMP/opencode-$version/opencode" --version
           done
+      # One sandbox test drives a real multiplexer server, and skips without one.
+      - name: a multiplexer for the sandbox test
+        run: command -v tmux >/dev/null || brew install tmux
       - name: gated suite
         working-directory: under-test
         env:
