@@ -516,6 +516,10 @@ func runChecks(ctx context.Context, env doctorEnv) []doctorRow {
 	default:
 		c.add(checkPackageCachePolicy(cfg.createPolicy(), enabledRuntimes(runtime, getenv("FLEET_RUNTIME_OPENCODE") == "1"), measureHost))
 	}
+	// Rules that still name the deprecated marker (#934). No row on a machine with none.
+	if row, ok := checkDeprecatedMarkers(cfg); ok {
+		c.add(row)
+	}
 
 	// --- the service manager's own record (Windows only) -----------------------
 	// muster installs no service manager; where the supported one is a scheduled
