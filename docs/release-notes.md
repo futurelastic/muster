@@ -19,6 +19,12 @@ final that carried it; a final that carried no entry has no heading.
   (`docs/install.md`). For a create on a peer to record the parent, that peer must grant the relaying machine
   `acting-person`.
 
+- **A stopped tmux 3.6a server no longer dies when it is resumed** (muster #982, terminal runtime). The command
+  channel closed control clients that a stopped server had not answered, and 3.6a could then crash on resume,
+  losing every session. A client is now started only after the server has answered a read, is left waiting until
+  it attaches, and is ended only when the service stops; the new counter `cmdchannel.attach_late` counts one
+  that is slow. **What to do:** nothing. `FLEET_TMUX_COMMAND_CHANNEL=off` is no longer needed for this.
+
 - **The record says whether an `opencode` file write created or replaced the file** (muster #530). A completed
   `write` call carries `tool.fileExisted`: `true` it replaced a file, `false` it created one, absent not
   reported. Until now both read alike. **What to do:** to label such a row, read the field and say neither

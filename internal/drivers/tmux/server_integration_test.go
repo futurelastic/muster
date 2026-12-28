@@ -1064,17 +1064,11 @@ func TestStoppedOwnServerStaysUnread(t *testing.T) {
 				t.Fatal("the server was resumed before every call had answered")
 			}
 			resume()
-			// Multiplexer 3.6a dies on resume when a control client that
-			// attached while it was stopped has been closed, which the command
-			// channel does (muster #982). A server that is gone holds nothing,
-			// so only that process being gone excuses the sessions, and only
-			// with the channel on.
-			gone := func() bool { return len(opts) > 0 && syscall.Kill(pid, 0) != nil }
 			back := func() bool {
 				ids, src, err := listOnce(ctx, d)
 				return err == nil && slices.Equal(ids, []string{"own1", "own2"}) && src.Status == fleet.SourceOK
 			}
-			if !cmdWaitFor(30*time.Second, func() bool { return gone() || back() }) {
+			if !cmdWaitFor(30*time.Second, back) {
 				ids, src, err := listOnce(ctx, d)
 				// Which it is: a server that lost its sessions or died, or a
 				// listing that reads wrong. The multiplexer itself says.
@@ -1083,10 +1077,75 @@ func TestStoppedOwnServerStaysUnread(t *testing.T) {
 				t.Fatalf("after resume: ids=%v src=%+v err=%v; server process: %v; its own list-sessions: %q %v",
 					ids, src, err, alive, o, oerr)
 			}
-			if gone() {
-				t.Log("the server died on resume (muster #982)")
-			}
 		})
+	}
+}
+
+// muster #982: a service that stops while its server is stopped leaves no
+// control client behind, neither one that had attached nor one still waiting,
+// and the server holds its sessions once it runs again.
+func TestStoppedOwnServerStaysUnreadAcrossAServiceStop(t *testing.T) {
+	r := newServerRig(t)
+	d, start := ownServerDriver(t, r, WithCommandChannel())
+	up := func() int {
+		d.cmdPool.ensure()
+		d.cmdPool.mu.Lock()
+		defer d.cmdPool.mu.Unlock()
+		n := 0
+		for _, s := range d.cmdPool.slots {
+			if s.client != nil {
+				n++
+			}
+		}
+		return n
+	}
+	if !cmdWaitFor(10*time.Second, func() bool { return up() == commandChannelPool }) {
+		t.Fatalf("%d control clients attached before the stop", up())
+	}
+	// The control clients this rig's server has, as processes on this machine.
+	clients := func() int {
+		out, err := exec.Command("ps", "-A", "-ww", "-o", "args=").Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		n := 0
+		for _, line := range strings.Split(string(out), "\n") {
+			if strings.Contains(line, "-L "+r.name+" ") && strings.Contains(line, " -C attach-session") {
+				n++
+			}
+		}
+		return n
+	}
+
+	pid, _ := ownServerPidAndSocket(t, r)
+	resume := func() { _ = syscall.Kill(pid, syscall.SIGCONT) }
+	t.Cleanup(resume)
+	watchdog := time.AfterFunc(60*time.Second, resume)
+	defer watchdog.Stop()
+	if err := syscall.Kill(pid, syscall.SIGSTOP); err != nil {
+		t.Fatal(err)
+	}
+	d2 := start() // its clients are dialled at a stopped server
+	d2.cmdPool.ensure()
+	if !cmdWaitFor(10*time.Second, func() bool { return clients() == 2*commandChannelPool }) {
+		t.Fatalf("%d control clients on a stopped server, want %d", clients(), 2*commandChannelPool)
+	}
+	d2.CloseCommandChannel()
+	d.CloseCommandChannel()
+	if n := clients(); n != 0 {
+		t.Errorf("%d control clients left behind", n)
+	}
+
+	if !watchdog.Stop() {
+		t.Fatal("the server was resumed before the clients were closed")
+	}
+	resume()
+	if !cmdWaitFor(10*time.Second, func() bool {
+		o, err := r.mux("-L", r.name, "list-sessions", "-F", "#{session_name}")
+		return err == nil && o == "own1\nown2\n"
+	}) {
+		o, err := r.mux("-L", r.name, "list-sessions", "-F", "#{session_name}")
+		t.Fatalf("after the resume: %q %v", o, err)
 	}
 }
 
