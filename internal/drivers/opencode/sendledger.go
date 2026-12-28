@@ -426,6 +426,7 @@ func (l *sendLedger) leave(ctx context.Context, e *sendEntry) (fleet.DeliveryRec
 		// yet. Mark the entry cancelled so it refuses to post, take it out, and
 		// answer: nothing was sent. The goroutine settles only its own pointer.
 		e.cancelled = true
+		closed := e.interrupted
 		l.removeLocked(e)
 		l.mu.Unlock()
 		// muster #770: a send that gave up while a move was starting its session is
@@ -434,7 +435,11 @@ func (l *sendLedger) leave(ctx context.Context, e *sendEntry) (fleet.DeliveryRec
 		if m := l.d.moveFor(e.id); m != nil {
 			cause = l.d.beingMovedError(m.size)
 		}
-		return fleet.DeliveryReceipt{}, l.d.nothingSentError(ctx, e.id, cause)
+		unsent := l.d.nothingSentError(ctx, e.id, cause)
+		if closed {
+			unsent.Reason = "" // muster #987: as in enterPosting
+		}
+		return fleet.DeliveryReceipt{}, unsent
 	default:
 		if !mayHaveSent {
 			// Past liveFor but before the connection: cancel the post and wait for
@@ -516,7 +521,13 @@ func (l *sendLedger) enterPosting(e *sendEntry, opening *openingReport) bool {
 	defer l.mu.Unlock()
 	if e.cancelled || e.interrupted || e.ctx.Err() != nil {
 		if !e.settled {
-			e.err = l.d.nothingSentError(e.ctx, e.id, nil)
+			unsent := l.d.nothingSentError(e.ctx, e.id, nil)
+			if e.interrupted {
+				// muster #987: a close stopped the send, which says nothing of
+				// the runtime, and the post's context was not cancelled to say so.
+				unsent.Reason = ""
+			}
+			e.err = unsent
 			l.removeLocked(e)
 			e.finish()
 		}
