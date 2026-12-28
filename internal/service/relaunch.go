@@ -37,8 +37,9 @@ import (
 //
 // The one rule every check below serves: a session is closed only when the run
 // can bring it back, and only when closing it destroys nothing — no turn in
-// progress, no text nobody submitted, no send waiting. A row that fails that says
-// why and keeps its session.
+// progress, no text nobody submitted, no send waiting, no background task still
+// open (unless the run was asked to ignore those, muster #973). A row that fails
+// that says why and keeps its session.
 //
 // Caller environment values live in this process's memory only. The run's
 // document carries their names, so a restart can tell that a session needs them
@@ -57,6 +58,17 @@ const (
 	relaunchSettleWait     = 60 * time.Second
 	relaunchCreateTries    = 3
 	relaunchCreateRetryGap = 5 * time.Second
+	// relaunchTaskLookGap is how often a session kept by its open tasks is read
+	// again (muster #973): a task may never end, and the run may wait a day.
+	relaunchTaskLookGap = 30 * time.Second
+	// relaunchTasksUnknownWait is how long a list of tasks that is not known is
+	// waited for. A long record is read in the background, and the first answer
+	// for it is "not known".
+	relaunchTasksUnknownWait = 60 * time.Second
+	// relaunchTasksNamed and relaunchTaskFieldMax bound what a row quotes of the
+	// tasks: their ids and tool names come from outside the service.
+	relaunchTasksNamed   = 5
+	relaunchTaskFieldMax = 64
 )
 
 // relaunchDoc is the persisted form.
@@ -70,14 +82,16 @@ type relaunchRun struct {
 	Key     string          `json:"key"`
 	// Principal is who started the run; its grants were checked then. Empty on a
 	// machine with no principal table.
-	Principal  string               `json:"principal,omitempty"`
-	When       fleet.RelaunchWhen   `json:"when"`
-	Assume     bool                 `json:"assume,omitempty"`
-	CreatedAt  time.Time            `json:"createdAt"`
-	ExpiresAt  time.Time            `json:"expiresAt"`
-	FinishedAt *time.Time           `json:"finishedAt,omitempty"`
-	Status     fleet.RelaunchStatus `json:"status"`
-	Knobs      fleet.RelaunchKnobs  `json:"knobs"`
+	Principal string             `json:"principal,omitempty"`
+	When      fleet.RelaunchWhen `json:"when"`
+	Assume    bool               `json:"assume,omitempty"`
+	// IgnoreOpenTasks is fleet.RelaunchRequest.IgnoreOpenTasks.
+	IgnoreOpenTasks bool                 `json:"ignoreOpenTasks,omitempty"`
+	CreatedAt       time.Time            `json:"createdAt"`
+	ExpiresAt       time.Time            `json:"expiresAt"`
+	FinishedAt      *time.Time           `json:"finishedAt,omitempty"`
+	Status          fleet.RelaunchStatus `json:"status"`
+	Knobs           fleet.RelaunchKnobs  `json:"knobs"`
 
 	Batch   int  `json:"batch"`
 	Gap     int  `json:"gap"`
@@ -235,6 +249,9 @@ type relaunchRunner struct {
 	env map[relaunchRowRef]map[string]string
 	// armed is when a row's first state read passed, for the second read.
 	armed map[relaunchRowRef]time.Time
+	// tasks is what is remembered of a waiting row its background tasks keep
+	// (muster #973). In memory only: a restart looks again at once.
+	tasks map[relaunchRowRef]taskWait
 	marks map[labelKey]bool
 	// inflight counts the changing calls in progress per session id.
 	inflight map[string]int
@@ -256,6 +273,7 @@ func newRelaunchRunner() *relaunchRunner {
 	return &relaunchRunner{
 		env:      map[relaunchRowRef]map[string]string{},
 		armed:    map[relaunchRowRef]time.Time{},
+		tasks:    map[relaunchRowRef]taskWait{},
 		marks:    map[labelKey]bool{},
 		inflight: map[string]int{},
 		now:      time.Now,
@@ -597,7 +615,8 @@ func (s *Service) endWaiting(run *relaunchRun) {
 		if row.State != fleet.RelaunchRowWaiting {
 			continue
 		}
-		s.skipRow(run, i, reason, "")
+		// A row that was waiting on something it could name keeps the words.
+		s.skipRow(run, i, reason, row.Error)
 		if reason == fleet.RelaunchExpiredRow {
 			rr.update(func() { run.Expired = true })
 		}
@@ -612,6 +631,7 @@ func (s *Service) skipRow(run *relaunchRun, i int, reason, errText string) {
 	rr.update(func() {
 		row.State, row.Reason, row.Error = fleet.RelaunchRowSkipped, reason, errText
 		delete(rr.armed, relaunchRowRef{run.ID, i})
+		delete(rr.tasks, relaunchRowRef{run.ID, i})
 		delete(rr.env, relaunchRowRef{run.ID, i})
 	})
 }
@@ -929,6 +949,13 @@ func (s *Service) armRow(ctx context.Context, run *relaunchRun, d driver.Driver,
 			return false
 		}
 	}
+	// A session kept by its background tasks is not read again on every pass.
+	rr.mu.Lock()
+	early := rr.now().Before(rr.tasks[relaunchRowRef{run.ID, i}].lookAt)
+	rr.mu.Unlock()
+	if early {
+		return false
+	}
 	// A cheap read before the mark.
 	if reason, errText := s.readReady(ctx, d, run, row); reason != "" {
 		s.busy(run, i, reason, errText)
@@ -940,6 +967,10 @@ func (s *Service) armRow(ctx context.Context, run *relaunchRun, d driver.Driver,
 	}
 	if reason, errText := s.conversationSkip(ctx, run, d, row); reason != "" {
 		s.skipRow(run, i, reason, errText)
+		return false
+	}
+	// Before the mark and the second state read, which stays the last one.
+	if !s.clearOfTasks(ctx, run, d, i) {
 		return false
 	}
 	if !s.markRelaunch(run.Runtime, row.ID) {
@@ -968,6 +999,123 @@ func (s *Service) busy(run *relaunchRun, i int, reason, errText string) {
 	rr.mu.Lock()
 	delete(rr.armed, relaunchRowRef{run.ID, i})
 	rr.mu.Unlock()
+	s.forgetTasks(run, i)
+}
+
+// taskWait is what a run remembers of a row its background tasks keep.
+type taskWait struct {
+	// lookAt is when the session is read again.
+	lookAt time.Time
+	// unknownSince is when the list was first not known, zero once it was.
+	unknownSince time.Time
+}
+
+// forgetTasks drops what was remembered of a waiting row's tasks, and takes their
+// reason off the row. An unchanged row is not written.
+func (s *Service) forgetTasks(run *relaunchRun, i int) {
+	rr := s.relaunch
+	row := run.Rows[i]
+	rr.mu.Lock()
+	delete(rr.tasks, relaunchRowRef{run.ID, i})
+	rr.mu.Unlock()
+	if row.Reason != "" || row.Error != "" {
+		rr.update(func() { row.Reason, row.Error = "", "" })
+	}
+}
+
+// clearOfTasks reports whether no background task keeps the row's session from
+// being closed (muster #973). When one does, or that cannot be told, it ends the
+// row or leaves it waiting with the reason on it.
+func (s *Service) clearOfTasks(ctx context.Context, run *relaunchRun, d driver.Driver, i int) bool {
+	rr := s.relaunch
+	row := run.Rows[i]
+	reason, errText := s.openTasksReason(ctx, d, run, row)
+	switch {
+	case reason == "":
+		s.forgetTasks(run, i)
+		return true
+	case reason == fleet.RelaunchSessionReplaced,
+		// A list not known yet is waited for under `now` too.
+		run.When == fleet.RelaunchNow && reason != fleet.RelaunchOpenTasksUnknown:
+		s.skipRow(run, i, reason, errText)
+		return false
+	}
+	ref := relaunchRowRef{run.ID, i}
+	now := rr.now()
+	rr.mu.Lock()
+	wait := rr.tasks[ref]
+	gap := relaunchReadGap
+	switch reason {
+	case fleet.RelaunchOpenTasks:
+		gap, wait.unknownSince = relaunchTaskLookGap, time.Time{}
+	case fleet.RelaunchOpenTasksUnknown:
+		if wait.unknownSince.IsZero() {
+			wait.unknownSince = now
+		}
+	}
+	wait.lookAt = now.Add(gap)
+	rr.tasks[ref] = wait
+	rr.mu.Unlock()
+	if reason == fleet.RelaunchOpenTasksUnknown && now.Sub(wait.unknownSince) >= relaunchTasksUnknownWait {
+		s.skipRow(run, i, reason, errText)
+		return false
+	}
+	rr.unmark(run.Runtime, row.ID)
+	if row.Reason != reason || row.Error != errText {
+		rr.update(func() { row.Reason, row.Error = reason, errText })
+	}
+	return false
+}
+
+// openTasksReason is why background work keeps the row's session from being
+// closed, or "". It is a read of its own, next to readReady and never instead of
+// it: the single-session read may answer from an earlier capture of the screen.
+func (s *Service) openTasksReason(ctx context.Context, d driver.Driver, run *relaunchRun, row *relaunchRow) (reason, errText string) {
+	if run.IgnoreOpenTasks || !d.Capabilities().ReportsOpenTasks {
+		return "", ""
+	}
+	reader, ok := d.(driver.SessionReader)
+	if !ok {
+		return fleet.RelaunchOpenTasksUnknown, "this runtime has no single-session read"
+	}
+	cctx, cancel := s.driverCtx(ctx, d)
+	defer cancel()
+	req := s.relaunchCaller(run)
+	req.Expect.StartedAt = row.StartedAt
+	read, err := reader.ReadSession(cctx, req, fleet.SessionRef{Machine: s.self, ID: row.ID}, nil)
+	switch {
+	case err != nil:
+		return fleet.RelaunchStateUnread, err.Error()
+	case read.Session == nil:
+		return fleet.RelaunchStateUnread, "the session was not there to be read"
+	case row.StartedAt != nil && read.Session.StartedAt != nil && !row.StartedAt.Equal(*read.Session.StartedAt):
+		return fleet.RelaunchSessionReplaced, ""
+	}
+	tasks := read.Session.State.OpenTasks
+	switch {
+	case tasks == nil:
+		return fleet.RelaunchOpenTasksUnknown, "which background tasks are open is not known"
+	case len(tasks) == 0:
+		return "", ""
+	}
+	return fleet.RelaunchOpenTasks, openTasksText(tasks)
+}
+
+// openTasksText names the tasks a row is kept by. It carries no ages, so a row
+// whose tasks have not changed is not written again.
+func openTasksText(tasks []fleet.OpenTask) string {
+	named := make([]string, 0, relaunchTasksNamed)
+	for _, t := range tasks[:min(len(tasks), relaunchTasksNamed)] {
+		named = append(named, fmt.Sprintf("%s %s (%s)",
+			logtext.Text(string(t.Kind), relaunchTaskFieldMax),
+			logtext.Text(t.ID, relaunchTaskFieldMax),
+			logtext.Text(t.Tool, relaunchTaskFieldMax)))
+	}
+	out := "open tasks: " + strings.Join(named, ", ")
+	if more := len(tasks) - len(named); more > 0 {
+		out += fmt.Sprintf(", and %d more", more)
+	}
+	return out
 }
 
 // preflight asks, before anything is closed, whether a create of this session
@@ -1115,6 +1263,10 @@ func (s *Service) launchRow(ctx context.Context, run *relaunchRun, d driver.Driv
 		return // a rename moved it: the next pass arms it under its new id
 	}
 	s.refreshRow(run, i, sess)
+	// A task may have started since the row was armed. The state is read after it.
+	if !s.clearOfTasks(ctx, run, d, i) {
+		return
+	}
 	if reason, errText := s.readReady(ctx, d, run, row); reason != "" {
 		s.busy(run, i, reason, errText)
 		return
