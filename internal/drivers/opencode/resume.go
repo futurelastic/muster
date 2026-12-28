@@ -248,7 +248,20 @@ func (d *Driver) relaunch(ctx context.Context, rec *sessionRecord) (*server, *fl
 // record alone, as at a service start and for a parked session. The values live
 // in this call's spec and the process's environment and nowhere else — the record
 // written below changes only what names the process.
-func (d *Driver) relaunchWith(ctx context.Context, rec *sessionRecord, env map[string]string) (*server, *fleet.TurnEnd, error) {
+func (d *Driver) relaunchWith(ctx context.Context, rec *sessionRecord, env map[string]string) (relaunched *server, cut *fleet.TurnEnd, rerr error) {
+	// muster #816: a panic is a start that failed. A relaunch runs on the resume
+	// slot's, the replacement's and the move's goroutines, and in a revive that holds
+	// the session's lock; each already handles a failed start.
+	var started *server
+	defer func() {
+		if p := recover(); p != nil {
+			d.sayPanic("starting the runtime of session "+rec.ID, p)
+			if started != nil {
+				started.pauseForShutdown()
+			}
+			relaunched, cut, rerr = nil, nil, errPanicked("starting this session's runtime")
+		}
+	}()
 	if err := d.checkRelaunchable(rec); err != nil {
 		return nil, nil, err
 	}
@@ -286,6 +299,7 @@ func (d *Driver) relaunchWith(ctx context.Context, rec *sessionRecord, env map[s
 	if err != nil {
 		return nil, nil, err
 	}
+	started = srv
 	// muster #770: only the start and the readiness wait get the (possibly long)
 	// move budget ctx carries; the checks and reads that follow are quick and get
 	// the driver's own deadline, so a move does not hold the session's lock for

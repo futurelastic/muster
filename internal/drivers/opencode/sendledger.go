@@ -466,12 +466,47 @@ func (l *sendLedger) run(e *sendEntry, text string, post postLink) {
 	defer l.wg.Done()
 	ctx := e.ctx
 
+	release := func() {}
+	// What a panic below has to settle: the delivery link and a create's opening
+	// report, when the post had not yet said how it ended.
+	var linked string
+	var report *openingReport
+	var srv *server
+	// muster #816: a panic costs this send. Its waiters are answered as for any post
+	// that failed — nothing sent, or unknown once the prompt may be on the wire — and
+	// the session is left unlocked.
+	defer func() {
+		p := recover()
+		if p == nil {
+			return
+		}
+		l.d.sayPanic("sending to session "+e.id, p)
+		release()
+		sent := e.probe.mayHaveSent()
+		if linked != "" && !sent {
+			l.d.links.RemoveLink(linked)
+		}
+		if srv != nil {
+			// As for a post that failed: what was read of the runtime may be out of
+			// date, and a prompt on the wire may be running.
+			if sent {
+				l.d.endIdleStretch(e.id)
+			}
+			l.d.invalidateStatus(srv)
+		}
+		if report != nil {
+			l.d.openingPosted(report, errPanicked("the send"), sent)
+		}
+		l.settlePost(e, errPanicked("the send"))
+	}()
+
 	known, unlock, err := l.d.liveFor(ctx, e.id)
 	if err != nil {
 		l.settleStart(e, err)
 		return
 	}
-	release := sync.OnceFunc(unlock)
+	release = sync.OnceFunc(unlock)
+	srv = known.srv
 	// The probe releases the lock the moment the prompt is on the wire. This must
 	// be set after liveFor, while the lock is held.
 	e.probe.onWritten = release
@@ -480,11 +515,13 @@ func (l *sendLedger) run(e *sendEntry, text string, post postLink) {
 		release()
 		return
 	}
+	report = post.opening
 	// muster #749: what waits for this session's next turn is written first, so
 	// the turn this prompt starts reads it.
 	l.d.postNextTurn(ctx, known, e.id)
 	// muster #738: the message's id is chosen and linked before the post.
 	link := l.d.linkMessage(e.id, post.delivery, text, post.labelled)
+	linked = link.ID
 	if post.writing != nil {
 		post.writing() // muster #605
 	}
@@ -497,6 +534,7 @@ func (l *sendLedger) run(e *sendEntry, text string, post postLink) {
 	case isNotFound(perr), isRuntimeRefusal(perr), !e.probe.mayHaveSent():
 		l.d.links.RemoveLink(link.ID) // nothing was written
 	}
+	linked = ""
 	if perr == nil {
 		// A new turn supersedes the one a restart interrupted (muster #282), and is
 		// one a listing will have to read the end of (muster #426).
@@ -508,6 +546,7 @@ func (l *sendLedger) run(e *sendEntry, text string, post postLink) {
 	release()
 	// Before the waiters wake, so a create's answer reads it (muster #751).
 	if post.opening != nil {
+		report = nil // told once: the recover above must not tell it again
 		l.d.openingPosted(post.opening, perr, e.probe.mayHaveSent())
 	}
 	l.settlePost(e, perr)

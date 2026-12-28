@@ -116,6 +116,12 @@ func (d *Driver) usageOf(ctx context.Context, srv *server, id string, idle bool)
 		}
 		var wire []wireMessage
 		err := d.do(ctx, srv, "GET", path, nil, &wire)
+		// Before the lock (muster #816): a panic on the engine's answer must not
+		// leave the memo locked.
+		fresh := make([]usageMsg, 0, len(wire))
+		for _, w := range wire {
+			fresh = append(fresh, usageOfMessage(w))
+		}
 		m.mu.Lock()
 		if err != nil {
 			if limit == 0 {
@@ -123,10 +129,6 @@ func (d *Driver) usageOf(ctx context.Context, srv *server, id string, idle bool)
 			}
 			defer m.mu.Unlock()
 			return m.stamp(m.snapshot(idle), srv.credential) // stale beats absent; AsOf says how stale
-		}
-		fresh := make([]usageMsg, 0, len(wire))
-		for _, w := range wire {
-			fresh = append(fresh, usageOfMessage(w))
 		}
 		whole := limit == 0 || len(wire) < limit
 		if whole {

@@ -184,7 +184,7 @@ func (d *Driver) recordsByDir() map[string]*sessionRecord {
 // when there is one and every part of its identity holds: nil, false otherwise, with the
 // reason in the log where there was an engine and it was refused. Nothing is stopped
 // here; a refusal leaves the process to resumeOne's reap, and then to the relaunch.
-func (d *Driver) adoptEngine(ctx context.Context, rec *sessionRecord) (*server, *fleet.TurnEnd, bool) {
+func (d *Driver) adoptEngine(ctx context.Context, rec *sessionRecord) (adopted *server, cut *fleet.TurnEnd, ok bool) {
 	if !d.adopt || !adoptSupported || d.shared != nil || d.store == nil || rec.Pid <= 1 || rec.Port == 0 || rec.Parked != nil {
 		return nil, nil, false
 	}
@@ -246,6 +246,14 @@ func (d *Driver) adoptEngine(ctx context.Context, rec *sessionRecord) (*server, 
 		srv.proc.adopted.gone(srv.proc)
 		return nil, nil, false
 	}
+	// muster #816: this runs on a resume slot's goroutine. A panic while reading the
+	// engine is an adoption that did not work out: a new runtime is started.
+	defer func() {
+		if p := recover(); p != nil {
+			d.sayPanic("adopting the runtime of session "+rec.ID, p)
+			adopted, cut, ok = refuse("reading it panicked")
+		}
+	}()
 	pctx, cancel := context.WithTimeout(ctx, adoptProbe)
 	defer cancel()
 	var sess wireSession
