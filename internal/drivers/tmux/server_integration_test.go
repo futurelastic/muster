@@ -1347,3 +1347,52 @@ func closeStreamBesideAStoppedServer(t *testing.T, r *serverRig, sessions int, w
 		t.Errorf("%d control clients left behind after the resume", alive())
 	}
 }
+
+// muster #990: Close kills a client that does not leave only if the server has
+// answered it. The client programs are stand-ins that never leave; one of them
+// prints the line an attach is answered with.
+func TestCloseKillsOnlyAnAttachedControlClient(t *testing.T) {
+	for _, tc := range []struct {
+		name, script string
+		killed       bool
+	}{
+		{"waiting to attach", "exec sleep 60", false},
+		{"attached", "echo '%begin 1 1 0'; exec sleep 60", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bin := filepath.Join(t.TempDir(), "mux")
+			if err := os.WriteFile(bin, []byte("#!/bin/sh\n"+tc.script+"\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			conn, err := dialReal(context.Background(), bin, "any")
+			if err != nil {
+				t.Fatal(err)
+			}
+			pid := conn.(*realCtlConn).cmd.Process.Pid
+			alive := func() bool { return syscall.Kill(pid, 0) == nil }
+			t.Cleanup(func() {
+				if alive() {
+					_ = syscall.Kill(pid, syscall.SIGKILL)
+				}
+			})
+			if tc.killed {
+				select {
+				case <-conn.Notes():
+				case <-time.After(10 * time.Second):
+					t.Fatal("the attach line was not read")
+				}
+			}
+			_ = conn.Close()
+			if tc.killed {
+				if !cmdWaitFor(5*time.Second, func() bool { return !alive() }) {
+					t.Error("an attached client that did not leave was not killed")
+				}
+				return
+			}
+			time.Sleep(500 * time.Millisecond)
+			if !alive() {
+				t.Error("a client that had not attached was ended")
+			}
+		})
+	}
+}
