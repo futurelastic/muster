@@ -474,9 +474,12 @@ func reached(t *testing.T, d *Driver, s fleet.Session) {
 
 // A keeper that does not journal a prompt in time: the line is still on its way,
 // so the connection is given up before anybody else may write.
+//
+// The confirm limit stays the rig's own (muster #1004). It bounds the sends that
+// follow the thaw too, and one shortened to make the stalled send quick is one a
+// loaded machine does not always meet.
 func TestSend_AStalledKeeperNeverGivesTheAgentTwoPrompts(t *testing.T) {
 	r, cfg := sessionRig(t)
-	cfg.limits.confirm = 300 * time.Millisecond
 	d := open(t, cfg)
 	s := mustCreate(t, d, in(t.TempDir()))
 	thaw := r.freeze(d, s)
@@ -509,7 +512,8 @@ func TestSend_AStalledKeeperNeverGivesTheAgentTwoPrompts(t *testing.T) {
 func TestSend_ALargeMessageToAStalledKeeper(t *testing.T) {
 	large := "WAIT " + strings.Repeat("x", 4<<20)
 	// stalled is a session whose keeper does not read, on a connection the test
-	// holds, so that it can tell when the message is on it.
+	// holds, so that it can tell when the message is on it. confirm also bounds
+	// what is sent once the keeper runs again.
 	stalled := func(t *testing.T, confirm time.Duration) (*rig, *Driver, fleet.Session, func(), *link) {
 		r, cfg := sessionRig(t)
 		cfg.limits.confirm = confirm
@@ -535,7 +539,9 @@ func TestSend_ALargeMessageToAStalledKeeper(t *testing.T) {
 	const slack = 3 * time.Second
 
 	t.Run("send", func(t *testing.T) {
-		const confirm = 300 * time.Millisecond
+		// The rig's own limit, not a short one: the message after the thaw is
+		// given the same, and has to be taken within it (muster #1004).
+		confirm := quick().confirm
 		r, d, s, thaw, l := stalled(t, confirm)
 		select {
 		case receipt := <-sending(d, s):
