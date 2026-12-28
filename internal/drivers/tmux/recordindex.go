@@ -69,8 +69,9 @@ const (
 	// HeadLen, so a head fingerprint records how many bytes it covers (muster
 	// #690). v3 added IDs, each row uuid's first line offset (muster #851). v4
 	// added Dup, which marks the entries of a repeated row, and made Pair the
-	// place of the result, Res (muster #898).
-	recIndexVersion = 4
+	// place of the result, Res (muster #898). v5 is a change of what is
+	// classified, not of shape: a slash command is now an entry (muster #881).
+	recIndexVersion = 5
 
 	// recIndexHeadBytes is how much of the head of the file is fingerprinted.
 	// Enough to tell a replaced file from an appended one without reading it

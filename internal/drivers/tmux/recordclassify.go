@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode"
 
 	fleet "github.com/futurelastic/muster"
 )
@@ -33,6 +34,8 @@ import (
 //     by name;
 //   - what a person typed, under the allow-list humanTextEntry always had, now also
 //     when the message carries images;
+//   - a slash command a person sent, as a person's `text` reading `/name args`:
+//     the runtime's markup around it is removed, not the message (muster #881);
 //   - what a person typed while the agent was mid-turn and the runtime absorbed
 //     into that turn, which it records as a `queued_command` attachment and never
 //     as a user entry (muster #538), as a person's `text`;
@@ -44,8 +47,8 @@ import (
 //     response requested") is not an error and stays out.
 //
 // Everything else — meta and hook output, every other attachment, queued
-// placeholders, the runtime's own markup, a message from another session, an entry of a shape this
-// code has not seen — is out. A field that does not have the shape this reader
+// placeholders, the runtime's other markup, a message from another session, an
+// entry of a shape this code has not seen — is out. A field that does not have the shape this reader
 // expects fails the whole line; a field it has never seen is not consulted, which
 // is why each category it excludes is named. A line from the sub-task directory is
 // classified by the same rules and carries its own scope (recScope).
@@ -123,17 +126,22 @@ type recScope struct {
 // recEnvelope is the part of a line every kind shares. Fields whose content this
 // reader never reads are decoded into types that do not keep it.
 type recEnvelope struct {
-	Type                      string     `json:"type"`
-	Timestamp                 string     `json:"timestamp"`
-	IsSidechain               bool       `json:"isSidechain"`
-	IsMeta                    bool       `json:"isMeta"`
-	IsCompactSummary          bool       `json:"isCompactSummary"`
-	IsVisibleInTranscriptOnly bool       `json:"isVisibleInTranscriptOnly"`
-	IsAPIErrorMessage         bool       `json:"isApiErrorMessage"`
-	Error                     string     `json:"error"`
-	AgentID                   string     `json:"agentId"`
-	SessionID                 string     `json:"sessionId"`
-	ToolUseResult             recPresent `json:"toolUseResult"`
+	Type                      string `json:"type"`
+	Timestamp                 string `json:"timestamp"`
+	IsSidechain               bool   `json:"isSidechain"`
+	IsMeta                    bool   `json:"isMeta"`
+	IsCompactSummary          bool   `json:"isCompactSummary"`
+	IsVisibleInTranscriptOnly bool   `json:"isVisibleInTranscriptOnly"`
+	IsAPIErrorMessage         bool   `json:"isApiErrorMessage"`
+	// Subtype and Content are what a `system` line carries at its top level: a
+	// command the runtime ran itself (muster #881). Kept raw, so a line that
+	// writes them in another shape is still read.
+	Subtype       json.RawMessage `json:"subtype"`
+	Content       json.RawMessage `json:"content"`
+	Error         string          `json:"error"`
+	AgentID       string          `json:"agentId"`
+	SessionID     string          `json:"sessionId"`
+	ToolUseResult recPresent      `json:"toolUseResult"`
 	// UUID and SentAtMs are a line's own id and the time its message was sent,
 	// what a delivery link names it by (muster #738). Kept raw: a line that
 	// writes them in another shape is still read.
@@ -325,19 +333,68 @@ func admitImage(im recImage) (string, bool) {
 }
 
 // runtimeMarkupPrefixes open a user-typed entry that is not a person's message:
-// the runtime recording a slash command or its output, a bash-mode line, an
-// injected reminder or hook output, or the note that a turn was interrupted.
-// That is the runtime speaking in the user's voice, and not in this issue's
-// shape. The `system` kind carries the runtime's own refusal (muster #624); it
-// does not carry this markup.
+// the runtime recording a command's output, a bash-mode line, an injected
+// reminder or hook output, or the note that a turn was interrupted. That is the
+// runtime speaking in the user's voice, and not in this issue's shape. The
+// `system` kind carries the runtime's own refusal (muster #624); it does not
+// carry this markup. A slash command's own markup is not listed: the person sent
+// what is inside it (see typedCommand).
 var runtimeMarkupPrefixes = []string{
-	"<command-name>",
-	"<command-message>",
 	"<local-command-",
 	"<bash-",
 	"<system-reminder>",
 	"<user-prompt-submit-hook>",
 	"[Request interrupted by user",
+}
+
+// typedCommand rebuilds "/name args" from an entry that is the runtime's markup
+// for a slash command and nothing else (muster #881). ok is false for anything
+// else: an entry that is not command markup, one with text outside its elements
+// or an element this reader does not know, and a name without its leading slash,
+// which is the model invoking a skill and not a person.
+//
+// The elements come in either order (#262). The arguments are the person's own
+// words and may themselves hold a closing tag, so their element ends at the last
+// one.
+func typedCommand(entry string) (line string, ok bool) {
+	rest := strings.TrimSpace(entry)
+	if !isCommandMarkup(rest) {
+		return "", false
+	}
+	var name, args string
+next:
+	for rest != "" {
+		for _, element := range []string{"command-name", "command-message", "command-args"} {
+			body, opened := strings.CutPrefix(rest, "<"+element+">")
+			if !opened {
+				continue
+			}
+			shut := "</" + element + ">"
+			end := strings.Index(body, shut)
+			if element == "command-args" {
+				end = strings.LastIndex(body, shut)
+			}
+			if end < 0 {
+				return "", false
+			}
+			switch element {
+			case "command-name":
+				name = strings.TrimSpace(body[:end])
+			case "command-args":
+				args = strings.TrimSpace(body[:end])
+			}
+			rest = strings.TrimSpace(body[end+len(shut):])
+			continue next
+		}
+		return "", false
+	}
+	if len(name) < 2 || name[0] != '/' || strings.ContainsFunc(name, unicode.IsSpace) {
+		return "", false
+	}
+	if args != "" {
+		name += " " + args
+	}
+	return name, true
 }
 
 // classifyRecordLine classifies one line of one file. entries is empty for a line
@@ -383,6 +440,8 @@ func classifyRecordLineQ(line []byte, sc recScope) (entries []recEntry, at time.
 		entries = classifyAssistant(&e, ts)
 	case "user":
 		entries = classifyUser(&e, ts, sc)
+	case "system":
+		entries = classifyLocalCommand(&e, ts)
 	case "attachment":
 		entries = classifyQueued(&e, ts)
 	}
@@ -677,14 +736,29 @@ func classifyQueued(e *recEnvelope, ts time.Time) []recEntry {
 	return out
 }
 
-// classifyHuman is the allow-list for what a person typed. It admits only an entry
-// the runtime wrote as a top-level user message, authored by a human at the
-// keyboard (or queued there), whose content is text and images and nothing else.
-func classifyHuman(e *recEnvelope, ts time.Time, sc recScope) []recEntry {
+// classifyLocalCommand: a command the runtime runs itself (/rename, /context)
+// writes no user line. It writes a `system`/`local_command` pair, an echo holding
+// the command's markup and then its result (#187, localCommandLine). The command
+// is served once, from the echo: the result's content is the command's output,
+// which is not command markup and is never served. No other `system` line is
+// admitted here.
+func classifyLocalCommand(e *recEnvelope, ts time.Time) []recEntry {
+	if rawString(e.Subtype) != "local_command" || !humanAuthored(e) {
+		return nil
+	}
+	content := rawString(e.Content)
+	if !isCommandMarkup(strings.TrimSpace(content)) {
+		return nil
+	}
+	return humanText(content, ts)
+}
+
+// humanAuthored reports whether a line's own fields leave a person as its author.
+func humanAuthored(e *recEnvelope) bool {
 	// Anything shown only in the runtime's own viewer is not a person speaking to
 	// this session, and a tool's structured result is recorded on a user line.
 	if e.IsVisibleInTranscriptOnly || bool(e.ToolUseResult) {
-		return nil
+		return false
 	}
 	// Another session or the runtime sending in is not a human typing; format 1
 	// has no field to attribute it, so it stays out.
@@ -693,10 +767,17 @@ func classifyHuman(e *recEnvelope, ts time.Time, sc recScope) []recEntry {
 			Kind string `json:"kind"`
 		}
 		if err := json.Unmarshal(e.Origin, &origin); err != nil || (origin.Kind != "" && origin.Kind != "human") {
-			return nil
+			return false
 		}
 	}
-	if e.PromptSource != "" && e.PromptSource != "typed" && e.PromptSource != "queued" {
+	return e.PromptSource == "" || e.PromptSource == "typed" || e.PromptSource == "queued"
+}
+
+// classifyHuman is the allow-list for what a person typed. It admits only an entry
+// the runtime wrote as a top-level user message, authored by a human at the
+// keyboard (or queued there), whose content is text and images and nothing else.
+func classifyHuman(e *recEnvelope, ts time.Time, sc recScope) []recEntry {
+	if !humanAuthored(e) {
 		return nil
 	}
 	c := e.Message.Content
@@ -749,11 +830,19 @@ func classifyHuman(e *recEnvelope, ts time.Time, sc recScope) []recEntry {
 }
 
 // humanText is the text entry of a person's message, or nil when the text is empty
-// or the runtime's own markup.
+// or the runtime's own markup. A slash command's markup is read back as the
+// command that was sent.
 func humanText(text string, ts time.Time) []recEntry {
 	trimmed := strings.TrimSpace(text)
 	if trimmed == "" {
 		return nil
+	}
+	if isCommandMarkup(trimmed) {
+		line, ok := typedCommand(trimmed)
+		if !ok {
+			return nil
+		}
+		text = line
 	}
 	for _, prefix := range runtimeMarkupPrefixes {
 		if strings.HasPrefix(trimmed, prefix) {
