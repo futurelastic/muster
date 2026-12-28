@@ -692,9 +692,9 @@ func TestRespond_SessionThatIsNotParkedIsRefused(t *testing.T) {
 	}
 }
 
-// A runtime question is a different surface. It is never answered with a guessed
-// choice: the caller is told it is unsupported, and why.
-func TestRespond_AQuestionAskStaysUnsupportedWithAReason(t *testing.T) {
+// A question the driver cannot read (no questions in it) is never answered with a
+// guessed choice: the caller is told it is unsupported, and why.
+func TestRespond_AnUnreadableQuestionStaysUnsupportedWithAReason(t *testing.T) {
 	f := newFakeServer(t)
 	d := newTestDriver(t, f)
 	ref := createOne(t, d, "/work/x", "key-1")

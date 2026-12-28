@@ -17,12 +17,31 @@ first final that carried it; a final that carried no entry has no heading.
   the server is shown to be gone; otherwise it is `outcome-unknown`, not "no such session".
   **What to do:** nothing; treat `unreachable` as retryable, as before.
 
+- **An account can be removed from a machine** (muster #796, terminal and Codex runtimes).
+  `DELETE /v1/runtimes/{runtime}/accounts/{id}`, behind the `credentials` grant, deletes the stored sign-in and
+  the account's folder. Nothing is revoked at the provider. It is refused while a session is bound to the
+  account (`409 account-in-use`, the sessions listed). Removing the default account takes `newDefault=<id>` or
+  `noDefault=true`; with no default, a create that names no account is refused `default-account-gone`. On the
+  terminal runtime the machine's own sign-in is removable on Linux only. **What to do:** do not assume that the
+  account list has a default or lists `_primary`.
+
 - **Request numbers stay answerable across a paced relaunch** (muster #766). After a relaunch, a reply to a
   numbered message the old session had sent was refused `sender-closed`, and the resumed session got
   `no-such-request` for numbers it still showed. The run now moves those records to the session that replaces
   the old one, once it is shown to hold the same conversation. In between, a reply answers `409`
   `relaunching`, to be sent again. A close and resume by hand is unchanged. **What to do:** send again on
   `relaunching`, as for any send. A row that ends `resumed` with an `error` kept its numbers unmoved.
+
+- **An `opencode` session stopped on the agent's question now reads `waiting_input`, and `respond` answers it**
+  (muster #812, both runtime lines). It read `working` with no prompt, and `respond` answered `501`. The runtime's
+  `respond` capability now declares `unclassified: true`. An ask of several questions is answered one at a time
+  and reaches the runtime only with the last answer. **What to do:** a client that lists or auto-handles
+  `waiting_input` sessions will now see these; send the prompt's `nonce` with every answer.
+
+- **A waiting message is no longer lost track of when the service stops while taking it back** (muster #864).
+  A message sent with `turn: next` could be left marked as queued and held nowhere: it stayed `open`, a cancel
+  answered `409`, and it ended `unknown` at its expiry although it was never delivered. It is now withdrawn, or
+  queued again. **What to do:** nothing.
 
 - **The API now says that a model or effort switch also moves the default** (muster #847, terminal runtime). No
   behaviour changed. `POST …/model` and `…/effort` type the runtime's own command, and the runtime saves the value

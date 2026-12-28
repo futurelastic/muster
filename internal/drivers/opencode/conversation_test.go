@@ -215,8 +215,8 @@ func TestCapabilities_DeclaresWhatAPersonFacingClientNeeds(t *testing.T) {
 		if caps.ReportsConversation == nil || !*caps.ReportsConversation {
 			t.Errorf("%s: ReportsConversation = %v; every session carries the runtime's own id (#378)", name, caps.ReportsConversation)
 		}
-		if r := caps.Respond; r == nil || len(r.Kinds) != 1 || r.Kinds[0] != fleet.PromptToolPermission || r.Unclassified {
-			t.Errorf("%s: Respond = %+v; want exactly tool-permission, and nothing unclassified", name, r)
+		if r := caps.Respond; r == nil || len(r.Kinds) != 1 || r.Kinds[0] != fleet.PromptToolPermission || !r.Unclassified {
+			t.Errorf("%s: Respond = %+v; want tool-permission, and the unclassified question (#812)", name, r)
 		}
 		if p := caps.PermissionModeChange; p == nil || p.Live || p.Via != "" {
 			t.Errorf("%s: PermissionModeChange = %+v; want declared and not live: the mode is fixed at create", name, p)

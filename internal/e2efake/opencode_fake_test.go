@@ -126,6 +126,21 @@ func (oc1x) Handler(e *ocEngine) http.Handler {
 		}
 		reply(w, out)
 	})
+	mux.HandleFunc("POST /question/{id}/reply", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Answers [][]string `json:"answers"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if len(body.Answers) != 1 || len(body.Answers[0]) != 1 {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if !e.AnswerQuestion(r.PathValue("id"), body.Answers[0][0]) {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		reply(w, true)
+	})
 	mux.HandleFunc("POST /permission/{id}/reply", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			Reply string `json:"reply"`

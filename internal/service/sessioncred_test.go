@@ -335,7 +335,7 @@ func TestSessionCredential_RelaysAsTheSessionToAPeer(t *testing.T) {
 // so a route added after this file was written is covered the day it is added.
 func TestSessionCredential_EveryOtherRouteIsRefused(t *testing.T) {
 	d := newTattleDriver()
-	_, srv, store, m := sessionCredRig(t, d)
+	svc, srv, store, m := sessionCredRig(t, d)
 
 	// The routes a session credential exists for, by the pattern the mux registered
 	// them under. A session may only list, send, ask its own name, and use the MCP
@@ -373,7 +373,10 @@ func TestSessionCredential_EveryOtherRouteIsRefused(t *testing.T) {
 	if code, _, raw := sendInput(t, srv, token, sess.ID); code != http.StatusOK {
 		t.Fatalf("the session credential cannot send: %d %s", code, raw)
 	}
-	// From here on, any driver operation is a leak of the refusal.
+	// The send above records a request, which starts the stop-notice loop, and
+	// that loop lists the runtime on its own time (muster #977). End it and wait
+	// for it, so that from here on only a refused route can reach the driver.
+	svc.stopStops()
 	before := len(d.seen())
 
 	for _, pattern := range m.registered {
