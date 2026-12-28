@@ -1489,7 +1489,7 @@ Request {
   sender?        : Opener         // what the entering machine verified its caller to be; id is the principal's name
   bodyDigest?    : string         // identifies a create's body as the caller sent it, stored with its idempotency key (muster #758, §10)
   deliveryID?    : string         // the input-audit record of a create's initial prompt (muster #751)
-  humanRelay?    : boolean        // a create's prompt is a person's own message, as the entering machine found (muster #751)
+  humanRelay?    : boolean        // a create's prompt is a person's own message, as the service found (muster #751, #951)
   humanRelayPerson? : boolean     // ... on the strength of a listed acting person, not of a grant
 }
 
@@ -1576,10 +1576,15 @@ answered reports it under this id, and on a replay names the id of the call whos
 prompt the session was handed, or none when it cannot say. A driver keeps it with
 the key; a remote driver sends it to the peer, which only hands it back.
 
-`humanRelay` and `humanRelayPerson` are set only on a `create` forwarded to a
-peer. They are asserted as a send's are ([`api-http.md`](api-http.md) §3.3) and
-judged again by the owning machine. They reach its audit record only: delivery
-of an initial prompt does not change.
+`humanRelay` and `humanRelayPerson` are set only on a `create`. On the machine
+that serves it they are the service's own finding, from the rules a send is
+judged by ([`api-http.md`](api-http.md) §3.3), a valid human proof included. A
+driver delivers the initial prompt by it: a runtime that refuses a message
+beginning with `/` from anyone else delivers it for such a turn and refuses it
+otherwise (muster #951). On a create forwarded to a peer they are the entering
+machine's finding, asserted as a send's are and judged again by the owning
+machine, which records it and delivers by it. Nothing a caller writes in the
+body sets either.
 
 **What does not belong here:** deadlines, which the context already carries and
 §4.4 already governs — a second field would be a second source of truth about

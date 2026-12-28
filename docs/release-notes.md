@@ -10,6 +10,13 @@ first final that carried it; a final that carried no entry has no heading.
 
 ## Next version (unreleased)
 
+- **A person's own create now delivers a first prompt that is a slash command** (muster #951). `create` with
+  `prompt: "/…"` answered `201` and the session then never received it, even with a valid human proof, on the
+  terminal runtime. It is now delivered as typed where the machine that runs the session finds the create to be
+  a person's own turn, by the same rules as `input`: the `human-relay` grant, a listed acting person, a relay's
+  assertion of either, or a proof. Without one it is refused as before. **What to do:** note that a client
+  holding `human-relay` now has its create's `/` prompt run as a command, as its `input` already does.
+
 - **An account can be removed from a machine** (muster #796, terminal and Codex runtimes).
   `DELETE /v1/runtimes/{runtime}/accounts/{id}`, behind the `credentials` grant, deletes the stored sign-in and
   the account's folder. Nothing is revoked at the provider. It is refused while a session is bound to the

@@ -112,6 +112,7 @@ type replayCreateDriver struct {
 	byKey     map[string]fleet.Session
 	delivered []replayedDelivery
 	created   []string
+	reqs      []fleet.Request
 	calls     int
 	n         int
 
@@ -148,6 +149,7 @@ func (d *replayCreateDriver) Create(_ context.Context, req fleet.Request, key st
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.calls++
+	d.reqs = append(d.reqs, req)
 	if d.forget[key] {
 		delete(d.forget, key)
 		delete(d.byKey, key)
@@ -207,6 +209,18 @@ func (d *replayCreateDriver) Create(_ context.Context, req fleet.Request, key st
 		return fleet.Session{}, fmt.Errorf("create: session %s was started but its opening prompt may still arrive", id)
 	}
 	return sess, nil
+}
+
+// findings is the person's-own-turn finding (muster #951) each create reached
+// the driver with, in order.
+func (d *replayCreateDriver) findings() []bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	out := make([]bool, len(d.reqs))
+	for i, r := range d.reqs {
+		out[i] = r.HumanRelay
+	}
+	return out
 }
 
 // callCount is how many times the driver's Create was asked.
@@ -865,6 +879,9 @@ func TestCreateProof_TheHumanRelayGrantMakesThePromptTheUsersOwnTurn(t *testing.
 	if !r.HumanRelay || r.Via != inputViaGrant || r.Direction != "local" {
 		t.Errorf("record = %+v, want a local turn via the human-relay grant", r)
 	}
+	if got := d.findings(); !slices.Equal(got, []bool{true}) {
+		t.Errorf("the driver was handed %v, want the grant's finding (#951)", got)
+	}
 }
 
 // A proof for a session another machine owns is not judged where it entered: the
@@ -919,6 +936,10 @@ func TestCreateProof_VerifiedOnTheOwningMachineAfterARelay(t *testing.T) {
 	if got := od.lastReq(t); got.HumanProof != "" {
 		t.Errorf("the owner forwarded its own proof (%q) instead of judging it", got.HumanProof)
 	}
+	if got := od.lastReq(t); !got.HumanRelay || got.HumanRelayPerson {
+		t.Errorf("the owner's driver was handed relay=%v person=%v, want a proven turn (#951)",
+			got.HumanRelay, got.HumanRelayPerson)
+	}
 
 	or := createRecordFor(t, owner, "owner", "auditor-token", prompt)
 	if !or.HumanRelay || or.Via != inputViaProof || or.Person != "boss" || or.Issuer != iss.fp || or.Direction != "relayed-in" {
@@ -931,6 +952,14 @@ func TestCreateProof_VerifiedOnTheOwningMachineAfterARelay(t *testing.T) {
 	er := createRecordFor(t, entry, "entrybox", "auditor-token", prompt)
 	if er.Direction != "relayed-out" || er.HumanRelay || er.Via != "" || er.ProofRefused != "" {
 		t.Errorf("entry's record = %+v, want a relayed-out record with no proof conclusion", er)
+	}
+
+	// Across the same wire with no proof, the owner hands its driver no finding.
+	status, _, raw = postCreateProof(t, entry, "owner", "creator-token", "relay-bare-key", nil,
+		createPromptBody("/some-skill"))
+	mustCreated(t, status, raw)
+	if got := od.lastReq(t); got.HumanRelay {
+		t.Error("an unproven relayed create reached the owner's driver as a person's turn")
 	}
 }
 
@@ -1848,5 +1877,101 @@ func TestCreateAudit_AReplayDoesNotCancelADecisionAlreadyHeld(t *testing.T) {
 	st.settleCreate(b, "s1", inputOutcomePending, false)
 	if len(st.recs) != 1 || st.recs[0].Via != inputViaProof || st.recs[0].ProofRefused != "" {
 		t.Errorf("records = %+v, want the one delivery, proven", st.recs)
+	}
+}
+
+// muster #951: what the driver is handed decides whether a prompt that begins
+// with "/" is typed, so it is the finding and nothing the caller can write.
+func TestCreateProof_TheDriverIsHandedTheFinding(t *testing.T) {
+	iss := newProofIssuer(t)
+	other := newProofIssuer(t)
+	srv, d := createProofServer(t, iss)
+	prompt := "/some-skill"
+	mint := func(i *proofIssuer, key, verb, text string) map[string]string {
+		return proofHeader(i.mint(t, proofFor{aud: "owner", target: key, verb: verb, text: text, id: "f-" + key}))
+	}
+	for _, c := range []struct {
+		name, key string
+		headers   map[string]string
+		want      bool
+	}{
+		{"a valid proof", "f-valid", mint(iss, "f-valid", "create", prompt), true},
+		{"no proof", "f-none", nil, false},
+		{"an input's proof", "f-verb", mint(iss, "f-verb", "input", prompt), false},
+		{"another text's proof", "f-text", mint(iss, "f-text", "create", "/other"), false},
+		{"an untrusted key", "f-key", mint(other, "f-key", "create", prompt), false},
+		{"a relay assertion from no peer", "f-assert", map[string]string{
+			humanRelayHeader: "1", onBehalfOfHeader: "someone",
+		}, false},
+	} {
+		status, _, raw := postCreateProof(t, srv, "owner", "creator-token", c.key, c.headers, createPromptBody(prompt))
+		mustCreated(t, status, raw)
+		if got := d.lastReq(t); got.HumanRelay != c.want || got.HumanRelayPerson {
+			t.Errorf("%s: driver handed relay=%v person=%v, want relay=%v", c.name, got.HumanRelay, got.HumanRelayPerson, c.want)
+		}
+	}
+
+	// Nothing in the body sets it: the field is not one a create has.
+	body := createPromptBody(prompt)
+	body["humanRelay"] = true
+	before := d.calls()
+	status, _, raw := postCreateProof(t, srv, "owner", "creator-token", "f-body", nil, body)
+	if status == http.StatusCreated && d.lastReq(t).HumanRelay {
+		t.Error("a body field made the create a person's own turn")
+	}
+	if status != http.StatusCreated && d.calls() != before {
+		t.Errorf("refused (%d %s) after the driver was asked", status, raw)
+	}
+}
+
+// The exact retry of a create that failed before delivering has its proof
+// answered "replayed". When it is lent the key's first decision, its delivery
+// goes by that decision too, so record and delivery agree (#951).
+func TestCreateProof_AnExactRetryDeliversByTheDecisionItsRecordTakes(t *testing.T) {
+	iss := newProofIssuer(t)
+	d := newReplayCreateDriver()
+	srv := createProofServerUsing(t, iss, d)
+	prompt := "/some-skill"
+	proof := proofHeader(iss.mint(t, proofFor{aud: "owner", target: "key-x", verb: "create", text: prompt, id: "x-1"}))
+
+	d.failOnce["key-x"] = true
+	status, _, raw := postCreateProof(t, srv, "owner", "creator-token", "key-x", proof, createPromptBody(prompt))
+	if status != http.StatusBadRequest {
+		t.Fatalf("create status = %d, want 400: %s", status, raw)
+	}
+	status, sess, raw := postCreateProof(t, srv, "owner", "creator-token", "key-x", proof, createPromptBody(prompt))
+	mustCreated(t, status, raw)
+	// After a session, the spent header is offered nothing more.
+	status, _, raw = postCreateProof(t, srv, "owner", "creator-token", "key-x", proof, createPromptBody(prompt))
+	mustCreated(t, status, raw)
+
+	if got := d.findings(); !slices.Equal(got, []bool{true, true, false}) {
+		t.Errorf("findings = %v, want the retry to deliver by the first decision", got)
+	}
+	for _, r := range recordsForPrompt(t, srv, "owner", "auditor-token", prompt) {
+		if r.Session == sess.ID && (!r.HumanRelay || r.Via != inputViaProof) {
+			t.Errorf("record = %+v, want the proven turn that was delivered", r)
+		}
+	}
+}
+
+// A retry without the first create's exact header is lent nothing, for delivery
+// as for the record.
+func TestCreateProof_ARetryWithoutTheExactHeaderDeliversAsNobodys(t *testing.T) {
+	iss := newProofIssuer(t)
+	d := newReplayCreateDriver()
+	srv := createProofServerUsing(t, iss, d)
+	prompt := "/some-skill"
+	proof := proofHeader(iss.mint(t, proofFor{aud: "owner", target: "key-y", verb: "create", text: prompt, id: "y-1"}))
+
+	d.failOnce["key-y"] = true
+	status, _, raw := postCreateProof(t, srv, "owner", "creator-token", "key-y", proof, createPromptBody(prompt))
+	if status != http.StatusBadRequest {
+		t.Fatalf("create status = %d, want 400: %s", status, raw)
+	}
+	status, _, raw = postCreateProof(t, srv, "owner", "creator-token", "key-y", nil, createPromptBody(prompt))
+	mustCreated(t, status, raw)
+	if got := d.findings(); !slices.Equal(got, []bool{true, false}) {
+		t.Errorf("findings = %v, want the bare retry unproven", got)
 	}
 }
