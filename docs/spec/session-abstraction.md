@@ -3433,11 +3433,34 @@ one is never on the list: group membership is not evidence. The walk is recursiv
 of a listed process that is still running before each signal step, so one it forks during the grace period
 is reached. Only a listed process is ever a root of the walk, and never the engine's own pid: that pid's
 group has already been stopped, so it may by now name another process of the same user, whose children must
-not be listed. What this cannot reach is a tool server whose own server is **already dead** — no parent link
-remains and nothing else safely names it — and, beside that, one the server itself starts **after the list
-is read**: it is a child of no listed process, so with an unreadable environment nothing names it. That
-window is the short interval between the read and the group stop, measured at about three seconds in review.
-The rule runs only with the sweep on, on the platforms whose table the sweep can read, doing nothing
+not be listed.
+
+A server that has **already died**, by itself or killed by the kernel, leaves its tool servers with no
+parent link to read (#913). So the list is also read **while the server lives**, and kept: once a start
+has checked the session's tool servers (a create, a relaunch, an adoption), and each time the driver
+learns that a turn ended (the event bus reports the session idle, or a read or a listing finds the turn
+over). It is not read continuously (#763). Each read lists the server's descendants and keeps the earlier
+entries that are still running, with their own descendants, so a process whose parent has exited since it
+was listed stays on it. The kept list holds each process's **pid and start time**, the identity of the
+server process they descend from and the **identity of the boot** it was read in — a pid and a start time
+alone do not survive a reboot, since Linux counts the start time from boot. It holds no command line and
+no environment. With a state directory it is copied beside the session's record, in a file of its own, so
+that a service that starts later still has it. It is used at these moments: when the server process ends
+and the service did not stop it; at any stop of the server, together with the list read then; and at the
+start-up and at the close of a session listed `unknown`, once the recorded server is gone. When the server
+did not stop by the driver's own hand, the list is acted on only after the process table was read and the
+server is not in it (or is a zombie, or its pid is now another process's): a table that cannot be read
+ends nothing. A list read in another boot is discarded and nothing is signalled. The listed processes are
+ended exactly as at a stop, by pid and never by group, each only after its pid, start time and owning user
+still match.
+
+What this cannot reach, in either list, is a tool server with an unreadable environment that **no read
+ever saw**: one started during the turn the server died in; one started in a turn whose end the driver
+never learned of, because nothing was subscribed to the session and nothing read it; one whose parent had
+already exited before the next read; and, at a stop, one the server itself starts after that stop's read
+and before the group stop, an interval measured at about three seconds in review. A platform that cannot
+identify its boot keeps no list, and without a state directory a list does not outlive the service. The
+rule runs only with the sweep on, on the platforms whose table the sweep can read, doing nothing
 elsewhere.
 
 A scoped directory that no record names is a second thing nothing used to remove (#399). What was

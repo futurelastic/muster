@@ -326,6 +326,10 @@ type server struct {
 	// straySweep is whether the teardown looks for them: set by the driver that
 	// tracks the server, so a server nobody tracks looks for none.
 	straySweep bool
+	// trail is the list of the engine's processes kept while it lives (muster #913;
+	// trail.go), nil where none is kept. Set once the server serves a session, after
+	// the server is tracked, so it is atomic.
+	trail atomic.Pointer[procTrail]
 	// deferRemoval is whether the teardown sets the directory aside and has it
 	// deleted in the background (privfs.Discard, muster #436) instead of deleting it
 	// before it returns. Set by the driver, and only where a state directory will
@@ -399,13 +403,27 @@ func (s *server) stop(keepPersisted bool) {
 		// the group and hide its environment, but while the engine lives its
 		// parent link is what names it. The group stop does not reach it; the
 		// list does.
+		//
+		// An engine that has already died has no descendants to read: the list kept
+		// while it lived stands in (muster #913), checked the same way. Its lock is
+		// held across the stop, so watchExit and this stop do not end it at the same
+		// time.
 		var listed []listedProc
+		var trail *procTrail
 		if s.straySweep {
 			listed = s.listOwnDescendants()
+			if trail = s.trail.Load(); trail != nil {
+				trail.mu.Lock()
+				defer trail.mu.Unlock()
+				listed = mergeListed(listed, trail.listedLocked())
+			}
 		}
 		s.proc.stop()
 		if s.straySweep {
 			descStopped, descLeft := stopListed(filepath.Base(s.dir), listed)
+			if trail != nil {
+				trail.settleLocked(descLeft)
+			}
 			// The group stop does not reach a process that left the group (muster #405);
 			// the scoped directory still names one, so this runs before it is removed.
 			envStopped, envLeft := stopStraysIn(s.dir)

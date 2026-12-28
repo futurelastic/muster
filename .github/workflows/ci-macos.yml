@@ -175,6 +175,35 @@ jobs:
             FLEET_OPENCODE_INTEGRATION=1 FLEET_OPENCODE_BIN="$dir/opencode" \
               go test ./cmd/muster -run '^TestServeMessagingToolWithARealRuntime$' -count=1 -v
           done
+      # muster #913: a tool server whose engine died first is named only by the
+      # list kept while the engine lived. Here that list is read from `ps` and
+      # tied to the boot's identity, not read from /proc, so no Linux job runs
+      # this branch. Reuses both binaries downloaded above. A skip is not a
+      # pass: every test and both runtime lines must have run.
+      - name: a dead engine's tool servers are stopped (1.19.6, 2.6.6)
+        run: |
+          set -eo pipefail
+          log="$RUNNER_TEMP/dead-engine-913.log"
+          FLEET_OPENCODE_INTEGRATION=1 \
+            FLEET_OPENCODE_V1_BIN="$RUNNER_TEMP/opencode-v1.19.6/opencode" \
+            FLEET_OPENCODE_V2_BIN="$RUNNER_TEMP/opencode-v2.6.6/opencode" \
+            go test ./internal/drivers/opencode \
+            -run '^(TestEngineDeath_.*|TestEndRecorded_SignalsOnlyWhatStillMatches|TestClose_StopsAListedProcessWhoseParentHasExited|TestV2Wire_ADeadEnginesToolServerIsStopped)$' \
+            -count=1 -v | tee "$log"
+          if grep -F -- '--- SKIP' "$log"; then
+            echo "a #913 test was skipped; every one must run on macOS" >&2
+            exit 1
+          fi
+          for name in \
+            TestEngineDeath_AHiddenToolServerAndItsChildAreStopped \
+            TestEngineDeath_WhileTheServiceIsDownTheNextStartStopsThem \
+            TestEngineDeath_AnAdoptedEnginesToolServersAreStopped \
+            TestEndRecorded_SignalsOnlyWhatStillMatches \
+            TestClose_StopsAListedProcessWhoseParentHasExited \
+            TestV2Wire_ADeadEnginesToolServerIsStopped/1.x \
+            TestV2Wire_ADeadEnginesToolServerIsStopped/2.x; do
+            grep -F -- "--- PASS: $name" "$log"
+          done
       # muster #763: a real 2.6.6 tool server that ignores its closed input must
       # not outlive its session, whether the session was refused at create or
       # stopped later. The stray sweep cannot read a hidden environment, so what
