@@ -17,15 +17,14 @@ set -eu
 cd "$(dirname "$0")/.."
 work="$(mktemp -d)"
 export MUSTER_SANDBOX_REQUIRE=1
+# The processes `driver` runs beside the compat one. The hosted Mac has three cores.
+others=3
 
-# passed <package> <pattern> <test>...: the tests of the pattern pass, none is skipped,
-# and each named one is among them.
-passed() {
-	package="$1"
-	pattern="$2"
-	shift 2
-	code=0
-	go test "$package" -run "$pattern" -count=1 -v -timeout 15m >"$work/log" 2>&1 || code=$?
+# judge <exit code> <test>...: reads $work/log. The run passed, no test was skipped and
+# each named one passed.
+judge() {
+	code="$1"
+	shift
 	grep -v '^=== \| audit: ' "$work/log" || true
 	[ "$code" = 0 ] || exit "$code"
 	if grep -F -- '--- SKIP' "$work/log"; then
@@ -38,6 +37,67 @@ passed() {
 			exit 1
 		fi
 	done
+}
+
+# passed <package> <pattern> <test>...: the tests of the pattern pass, none is skipped,
+# and each named one is among them.
+passed() {
+	package="$1"
+	pattern="$2"
+	shift 2
+	code=0
+	go test "$package" -run "$pattern" -count=1 -v -timeout 15m >"$work/log" 2>&1 || code=$?
+	judge "$code" "$@"
+}
+
+# side_by_side <package> <pattern> <test>...: what `passed` proves, in several processes
+# at once (muster #984). These tests mostly wait, on real processes and on their own
+# deadlines, so one process leaves the machine idle.
+#
+# Processes, not t.Parallel: tests set variables of the environment and count in package
+# variables, and a process shares neither. Each `go test` links a binary of its own, so
+# a test that looks for what it left running finds no other process's. One folder is
+# shared: on macOS a compat run works under /private/tmp, and a test counts the folders
+# there before and after. So every Compat_ and Candidate_ test is in the first process,
+# and a test that runs RunCompat must be named like them.
+#
+# -parallel: the compat tests' own subtests wait too, and the default is one per CPU.
+side_by_side() {
+	package="$1"
+	pattern="$2"
+	shift 2
+	go test "$package" -list "$pattern" >"$work/list" 2>&1 || {
+		cat "$work/list"
+		exit 1
+	}
+	names="$(grep '^Test' "$work/list" || true)"
+	if [ -z "$names" ]; then
+		echo "no test matches $pattern" >&2
+		exit 1
+	fi
+	printf '%s\n' "$names" | grep -E '^Test(Compat|Candidate)_' >"$work/names.0" || true
+	printf '%s\n' "$names" | grep -vE '^Test(Compat|Candidate)_' |
+		awk -v n="$others" -v dir="$work" '{ print > (dir "/names." (NR - 1) % n + 1) }'
+	pids=
+	logs=
+	for list in "$work"/names.*; do
+		[ -s "$list" ] || continue
+		log="$work/log.${list##*.}"
+		logs="$logs $log"
+		go test "$package" -run "^($(paste -sd '|' "$list"))\$" -count=1 -v -parallel 8 -timeout 15m >"$log" 2>&1 &
+		pids="$pids $!"
+	done
+	code=0
+	for pid in $pids; do
+		wait "$pid" || code=$?
+	done
+	# shellcheck disable=SC2086 # one word for each log; mktemp's folder has no space
+	cat $logs >"$work/log"
+	# Every test that is listed ran, whichever process had it.
+	for name in $names; do
+		set -- "$@" "$name"
+	done
+	judge "$code" "$@"
 }
 
 case "${1:-}" in
@@ -58,7 +118,7 @@ label)
 		TestProfile_WithoutASessionIsUnchanged
 	;;
 driver)
-	passed ./internal/drivers/codex '^Test(SignIn_|Session_[^O]|Create_|Close_|Restart_|Resume_|Seat_|Revive_|Rollout_|Switch_|Routes_|Send_|Respond_|Interrupt_|View_|Take_|GiveBack_|Start_|SystemProblem|Compat_|Candidate_)' \
+	side_by_side ./internal/drivers/codex '^Test(SignIn_|Session_[^O]|Create_|Close_|Restart_|Resume_|Seat_|Revive_|Rollout_|Switch_|Routes_|Send_|Respond_|Interrupt_|View_|Take_|GiveBack_|Start_|SystemProblem|Compat_|Candidate_)' \
 		TestCompat_StandInPasses \
 		TestCompat_EveryCheckCanFail \
 		TestCompat_NothingTriedIsAnError \

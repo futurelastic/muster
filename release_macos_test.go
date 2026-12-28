@@ -144,6 +144,52 @@ func TestReleaseMacOSGuardTakesASuccessAtTheCommit(t *testing.T) {
 	}
 }
 
+const (
+	// A session branch's run that did not need the Codex steps (#984): the job
+	// succeeded, and left them out.
+	jobLeftCodexOut = `{"name":"muster service plist (macOS)","status":"completed","conclusion":"success","runner_name":"GitHub Actions 5","steps":[{"name":"Build","conclusion":"success"},{"name":"the codex runtime, the label of a session","conclusion":"skipped"},{"name":"the codex runtime, sign-in, sessions and turns","conclusion":"skipped"},{"name":"the codex runtime, the pinned server (0.180.0)","conclusion":"skipped"}]}`
+	jobRanCodex     = `{"name":"muster service plist (macOS)","status":"completed","conclusion":"success","runner_name":"GitHub Actions 5","steps":[{"name":"Build","conclusion":"success"},{"name":"the codex runtime, the label of a session","conclusion":"success"},{"name":"the codex runtime, sign-in, sessions and turns","conclusion":"success"},{"name":"the codex runtime, the pinned server (0.180.0)","conclusion":"success"}]}`
+	// A pull request from this repository: the whole job is skipped.
+	jobSkippedWhole = `{"name":"muster service plist (macOS)","status":"completed","conclusion":"skipped","runner_name":"","steps":[]}`
+)
+
+// #984: a run that left the Codex steps out is no macOS result. Starting it again
+// would leave them out again, so a full run is dispatched at trunk.
+func TestReleaseMacOSGuardRefusesARunThatLeftStepsOut(t *testing.T) {
+	for what, job := range map[string]string{"the Codex steps": jobLeftCodexOut, "the whole job": jobSkippedWhole} {
+		dir := t.TempDir()
+		fakeTool(t, dir, "gh", releaseRunsOne, jobsJSON(job), "0|") // the last reply is `gh workflow run`
+		stdout, stderr, code := runReleaseMacOSGuard(t, dir, "abc")
+		if code != 0 || strings.TrimSpace(stdout) != "missing" {
+			t.Fatalf("%s left out must not let a release through; exit %d, stdout %q, stderr %q", what, code, stdout, stderr)
+		}
+		b, _ := os.ReadFile(filepath.Join(dir, "gh.args"))
+		if !strings.Contains(string(b), "workflow run ci-macos.yml --ref main") || strings.Contains(string(b), "run rerun") {
+			t.Errorf("%s left out: want a full run dispatched and nothing started again:\n%s", what, b)
+		}
+		if !strings.Contains(stderr, "left steps out") {
+			t.Errorf("the warning must say why nothing is cut:\n%s", stderr)
+		}
+	}
+}
+
+// #984: a full run at the same commit counts, whatever a newer one left out; a full
+// run still going is waited for, and nothing more is dispatched.
+func TestReleaseMacOSGuardLooksPastAPartialRun(t *testing.T) {
+	two := `0|{"workflow_runs":[{"id":201,"created_at":"2026-12-11T12:00:00Z"},{"id":200,"created_at":"2026-12-11T11:00:00Z"}]}`
+	for _, c := range []struct{ older, want string }{{jobRanCodex, "pass"}, {jobRunning, "missing"}} {
+		dir := t.TempDir()
+		fakeTool(t, dir, "gh", two, jobsJSON(jobLeftCodexOut), jobsJSON(c.older), "0|")
+		stdout, stderr, code := runReleaseMacOSGuard(t, dir, "abc")
+		if code != 0 || strings.TrimSpace(stdout) != c.want {
+			t.Fatalf("want %s; exit %d, stdout %q, stderr %q", c.want, code, stdout, stderr)
+		}
+		if b, _ := os.ReadFile(filepath.Join(dir, "gh.args")); strings.Contains(string(b), "workflow run") {
+			t.Errorf("nothing must be dispatched:\n%s", b)
+		}
+	}
+}
+
 // The release workflow must keep the guard wired before both the cut and the
 // final: a rename or a dropped `if:` would let a release go out with no macOS
 // result, which is exactly what #865 moves here.

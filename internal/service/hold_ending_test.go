@@ -48,7 +48,9 @@ func TestHoldEnding_TheWatchIsEndedBeforeTheMessageReadsAsGone(t *testing.T) {
 		hs.mu.Lock()
 		hs.recs[id].ExpiresAt = hs.now().Add(-time.Second)
 		hs.mu.Unlock()
-		m.svc.kickHolds()
+		// Not on this goroutine: the loop may already have taken the message and
+		// hold the queue while it waits for the watch store, which the test holds.
+		go m.svc.kickHolds()
 	}
 	// What the cancel route does for each queue. A session's own credential may
 	// not call that route, and only a session's message is watched. Not on this
