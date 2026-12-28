@@ -2955,14 +2955,15 @@ named `*.env` or `*.env.*`, one in the working directory included. A `bypass` or
 `auto` session's own configuration allows both, so the read goes through and the
 session does not stop at `waiting_input`. A `deny` for such a file that the
 project or an agent writes still wins. Without `bypass` or `auto` the runtime
-still asks.
+still asks. The same holds for an `acp` session that runs this runtime (#976).
 
 **A repeated call, under `bypass`** (#966). The 1.x line asks (`doom_loop`) when
 one model answer holds the same tool call three times over. A `bypass` or `auto`
 session's own configuration allows it, so the calls run and the session does not
 stop at `waiting_input`. The question only ever counted the calls of one answer
 (measured on 1.19.6): a model repeating a call answer after answer was never
-asked about it. Without `bypass` or `auto` the runtime still asks.
+asked about it. Without `bypass` or `auto` the runtime still asks. The same holds
+for an `acp` session that runs this runtime (#976).
 
 **A path outside the working directory, under `bypass`** (#298). The runtime asks
 separately before a tool names a path outside the working directory directly, and
