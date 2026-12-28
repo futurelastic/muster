@@ -1212,7 +1212,11 @@ func TestFullQueueChangeIsNotNoSuchSession(t *testing.T) {
 // again. Two orders reach the close with the server stopped, and each is run ten
 // times, on a server of its own.
 func TestStoppedServerSurvivesAStreamClose(t *testing.T) {
-	const runs, sessions = 10, 5 // one content client each, and the lifecycle client
+	const runs = 10
+	sessions := 5 // one content client each, and the lifecycle client
+	if n, err := strconv.Atoi(os.Getenv("CAPTURE_SESSIONS")); err == nil && n > 0 {
+		sessions = n // TEMPORARY capture switch (muster #1001)
+	}
 	for _, order := range []struct {
 		name    string
 		waiting bool // stop between the listing and the attach, not after it
@@ -1243,6 +1247,21 @@ func closeStreamBesideAStoppedServer(t *testing.T, r *serverRig, sessions int, w
 		want += name + "\n"
 	}
 	pid, _ := ownServerPidAndSocket(t, r)
+	t.Logf("capture: server pid %d", pid) // TEMPORARY (muster #1001)
+	if os.Getenv("CAPTURE_SERVER_LOG") == "1" {
+		logFile := fmt.Sprintf("tmux-server-%d.log", pid)
+		if err := syscall.Kill(pid, syscall.SIGUSR2); err != nil {
+			t.Fatal(err)
+		}
+		if !waitForFile(logFile, 5*time.Second) {
+			t.Fatalf("no server log %s", logFile)
+		}
+		t.Cleanup(func() {
+			if !t.Failed() {
+				_ = os.Remove(logFile)
+			}
+		})
+	}
 	resume := func() { _ = syscall.Kill(pid, syscall.SIGCONT) }
 	// Registered after the rig's cleanup, so it runs before it: ending a stopped
 	// server would hang.
@@ -1287,6 +1306,7 @@ func closeStreamBesideAStoppedServer(t *testing.T, r *serverRig, sessions int, w
 	mu.Lock()
 	started := slices.Clone(clients)
 	mu.Unlock()
+	t.Logf("capture: client pids %v", started) // TEMPORARY (muster #1001)
 	if len(started) != sessions+1 {
 		t.Fatalf("%d control clients started, want %d", len(started), sessions+1)
 	}
