@@ -134,14 +134,22 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-// serviceArg makes the test binary a service that creates one session and stays, so
-// that a test can kill a real one: package, state directory, guard, its rules, cwd.
+// serviceArg makes the test binary a service that stays, so that a test can kill a real
+// one: package and state directory, and to have it create one session also the guard, its
+// rules and the cwd.
 const serviceArg = "__service"
 
 func aService(args []string) {
 	l := quick()
-	d, err := New(Config{Machine: "testbox", Package: args[0], StateDir: args[1], Guard: Guard{Program: args[2], Files: args[3:4]}, limits: &l})
-	if err == nil {
+	cfg := Config{Machine: "testbox", Package: args[0], StateDir: args[1], limits: &l}
+	creates := len(args) > 2 // with no guard it only starts
+	if creates {
+		cfg.Guard = Guard{Program: args[2], Files: args[3:4]}
+	} else {
+		l.models = time.Hour // its read of the models is what gets killed
+	}
+	d, err := New(cfg)
+	if err == nil && creates {
 		_, err = d.Create(context.Background(), fleet.Request{}, "k", fleet.SessionSpec{Cwd: fleet.AbsolutePath(args[4]), Sandbox: &fleet.SandboxSpec{}})
 	}
 	if err != nil {
@@ -546,7 +554,25 @@ func (r *rig) driver(l limits) *Driver {
 	d, err := New(r.config(l))
 	must(r.t, err)
 	r.t.Cleanup(func() { _ = d.Shutdown() })
+	readDone(r.t, d)
 	return d
+}
+
+func idle(d *Driver) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.reading == nil
+}
+
+// readDone waits for the read of the models a start owes (#998), which has a seat while it
+// runs: what a test then looks at does not change under it.
+func readDone(t *testing.T, d *Driver) {
+	t.Helper()
+	for deadline := time.Now().Add(30 * time.Second); !idle(d); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the read of the models never ended")
+		}
+	}
 }
 
 // folders are the entries of the seats folder.

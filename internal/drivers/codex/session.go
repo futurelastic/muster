@@ -568,6 +568,8 @@ func (d *Driver) create(ctx context.Context, spec fleet.SessionSpec, call string
 	if err := d.records.Save(s.key, s.rec); err != nil {
 		return nil, d.storeFailed(err)
 	}
+	// Until the create ends: a read of the models may not have the seat this one needs.
+	defer d.keepSeats()()
 	seat, err := d.seats.take(s.key, spec.Account)
 	if err != nil {
 		d.forgetRecord(s.key)

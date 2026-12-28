@@ -488,6 +488,13 @@ form can offer a picker instead of a free-text box. Every row has one:
   has no entry, the new session's own answer judges it. The level is set again at
   every start of the session's agent, and `capabilities.supportsPin.effort` is
   `true` once the read found a level on any model.
+  The Codex runtime (#998) reports what its server's `model/list` gives, hidden
+  models left out, with `default` and `efforts`. It reads the list on every create,
+  once after a start of the service and, on a machine where nothing was signed in
+  then, on the server of the first sign-in. The read with no session takes a free
+  signed-in home for a moment, sends no prompt, and gives way to a create, so it
+  never makes one refused for want of a home. One that fails keeps the list there
+  was and is logged once.
 - `"stored": true` — on a `source: "runtime"` list, the read is one an earlier run of
   the service made and this run has not replaced yet (#496); `readAt` is that read's
   time, not the restart's. Offer `ids` exactly as you would a fresh list. Absent

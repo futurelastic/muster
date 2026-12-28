@@ -809,8 +809,8 @@ func TestCreate_AModelItDoesNotHave(t *testing.T) {
 	r, cfg := sessionRig(t)
 	d := open(t, cfg)
 	addAccount(t, r, d, "one@example.test")
-	if got := d.Models(); got.Source != fleet.ModelsNone {
-		t.Errorf("before a session the models are %+v", got)
+	if got := d.Models(); got.Source != fleet.ModelsFromRuntime || got.Stored {
+		t.Errorf("before a session the models are %+v", got) // the sign-in's server gave them (#998)
 	}
 	for name, tc := range map[string]struct {
 		model, effort string

@@ -124,6 +124,7 @@ func open(t *testing.T, cfg Config) *Driver {
 		}
 		_ = d.Shutdown()
 	})
+	readDone(t, d)
 	return d
 }
 
