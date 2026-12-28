@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	fleet "github.com/futurelastic/muster"
+	"github.com/futurelastic/muster/internal/opencodeperm"
 	"github.com/futurelastic/muster/internal/privfs"
 )
 
@@ -165,35 +166,16 @@ var runtimeOutputSubdirs = []string{"shell", "tool-output"}
 // session is started in names runs under --pure just the same).
 const pureFlag = "--pure"
 
-// bypassPermissions is the posture a bypass session is configured with: what the
-// runtime asks about by default, allowed. It is what writeSessionConfig writes
-// into the session's own config (below). It is never sent in a create body: on the
+// bypassPermissions is the posture a bypass session is configured with. It is
+// what writeSessionConfig writes into the session's own config (below), and the
+// list itself is the one every driver of this runtime writes (opencodeperm,
+// which says why each entry is there). It is never sent in a create body: on the
 // 2.x line a create sends NO rule list (muster #697, docs/adr/575 section 2, the
 // #575 ruling's option A) — the rules that are in force are the ones the
 // session's own configuration resolves, because an allow in the create body beats
-// an agent's deny and would turn an operator's deny into an allow.
-//
-// Three tool families are allowed whole. `read` is not: the runtime already allows
-// a read and asks only for a file named `*.env` or `*.env.*`, one in the working
-// directory included, so only those two patterns are answered (muster #882). The
-// narrow shape is also what survives a project's own `read` rules on the 1.x line:
-// the runtime merges its map with this one, where a plain "allow" would be
-// replaced by it and the ask would return. A deny the project or an agent writes
-// still wins. A path outside the working directory stays `external_directory`'s to
-// decide.
-//
-// `doom_loop` is what the 1.x line asks when one model answer holds the same call
-// three times over (muster #966, measured on 1.19.6). It is allowed, not denied:
-// a deny ends the whole turn as failed and the model is never given the error. The
-// question only ever covered the calls of one answer: the same call repeated
-// answer after answer runs without it.
-var bypassPermissions = map[string]any{
-	"edit":      "allow",
-	"bash":      "allow",
-	"webfetch":  "allow",
-	"read":      map[string]string{"*.env": "allow", "*.env.*": "allow"},
-	"doom_loop": "allow",
-}
+// an agent's deny and would turn an operator's deny into an allow. A path
+// outside the working directory stays `external_directory`'s to decide.
+var bypassPermissions = opencodeperm.PreApproved()
 
 // bypassArgs are the command-line arguments a 1.x bypass session's server is
 // started with, beyond the ones every session gets.

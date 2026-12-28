@@ -10,6 +10,18 @@ first final that carried it; a final that carried no entry has no heading.
 
 ## Next version (unreleased)
 
+- **A sandboxed create no longer loses its first prompt on a machine with a delivery module** (muster #979,
+  terminal runtime). Where the session's lane never came up, the create answered `201`, `promptDelivery.outcome`
+  read `unknown` and nothing was ever written. The prompt now stays pending (`waitingOn: "starting"`, the
+  `evidence` naming the lane) and is delivered once: by the lane if it comes up, otherwise typed into the session
+  after the service stops waiting for the lane, two minutes by default. **What to do:** allow for that delay
+  before you treat a pending prompt as lost.
+
+- **A `bypass` or `auto` `acp` session no longer stops on an env file or a repeated tool call** (muster #976). The
+  `opencode` profile asked before a read of a `*.env` or `*.env.*` file and when one model answer held the same
+  call three times over, so the session waited at `waiting_input`. Both are now allowed, as on an `opencode`
+  session (#882, #966). A `default` session still asks. **What to do:** nothing.
+
 - **A person's slash command is now in the session record** (muster #881, terminal runtime). `GET …/record` left
   out `/some-skill args`, so a client showed the agent answering a message nobody saw. It is now a `text` entry,
   role `user`, reading the command as typed, and it carries `sender` like any delivered message. Commands this

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/futurelastic/muster/internal/opencodeperm"
 	"github.com/futurelastic/muster/internal/pluginloader"
 	"github.com/futurelastic/muster/internal/sessionenv"
 )
@@ -188,8 +189,8 @@ func sessionConfig(loader string, preApproved bool, tool string) ([]byte, error)
 	}
 	permission := map[string]any{}
 	if preApproved {
-		permission = map[string]any{"edit": "allow", "bash": "allow", "webfetch": "allow",
-			"external_directory": map[string]string{"*": "allow"}}
+		permission = opencodeperm.PreApproved()
+		permission["external_directory"] = map[string]string{"*": "allow"}
 	}
 	if tool != "" {
 		permission[tool+"_*"] = "allow"
