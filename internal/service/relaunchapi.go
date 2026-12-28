@@ -30,6 +30,7 @@ type relaunchStartBody struct {
 	Exclude              []string                     `json:"exclude"`
 	When                 fleet.RelaunchWhen           `json:"when"`
 	AssumeOrdinaryLaunch bool                         `json:"assumeOrdinaryLaunch"`
+	IgnoreOpenTasks      bool                         `json:"ignoreOpenTasks"`
 	Env                  map[string]map[string]string `json:"env"`
 
 	FirstBatch      json.RawMessage `json:"firstBatch"`
@@ -210,10 +211,13 @@ func (s *Service) startRelaunch(ctx context.Context, rt fleet.RuntimeId, key, pr
 	}
 
 	knobs, warnings := body.knobs()
+	if !body.IgnoreOpenTasks && !d.Capabilities().ReportsOpenTasks {
+		warnings = append(warnings, "the "+string(rt)+" runtime cannot tell which background tasks a session has open: any such work is lost with the close")
+	}
 	now := rr.now()
 	run := &relaunchRun{
 		ID: "rl_" + randomHex(), Runtime: rt, Key: key, Principal: principal,
-		When: body.When, Assume: body.AssumeOrdinaryLaunch,
+		When: body.When, Assume: body.AssumeOrdinaryLaunch, IgnoreOpenTasks: body.IgnoreOpenTasks,
 		CreatedAt: now, ExpiresAt: now.Add(time.Duration(knobs.ExpiresInHours) * time.Hour),
 		Status: fleet.RelaunchRunning, Knobs: knobs,
 		Batch: knobs.FirstBatch, Gap: knobs.GapSeconds, Warnings: warnings,

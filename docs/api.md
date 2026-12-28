@@ -3482,10 +3482,13 @@ brought back and closing it loses nothing: idle or blocked on quota, no prompt, 
 unsent text, no held send, a conversation with something in it that no other
 session holds, a launch this service can repeat, and a new session that would be
 no less confined (same permission mode, sandbox and marker-scoped environment).
-No session is closed unless the run that can bring it back is saved to disk. Every other row says why it was left alone. **Background work
-under an idle screen is lost with the close, and the relaunch does not check for
-it**: read each session's `state.openTasks` first and put one that has work you
-want in `exclude`. A session created
+No session is closed unless the run that can bring it back is saved to disk. Every other row says why it was left alone. **A session with
+background work still open (`state.openTasks`) is left too** (#973): the row is
+`skipped` with `open-tasks`, or under `"when":"at-idle"` waits for the work to
+end. A shell that runs a server never ends; `"ignoreOpenTasks": true` closes
+whatever is open, and that work is lost. A list that is not known is not read as
+none (`open-tasks-unknown`). Work a delegated agent left running is not listed,
+so it is not seen. A session created
 with its own environment needs `env` for it in the request; the values are held in
 memory only. The request fields, the run, the row states and reasons, the pacing
 and the restart rules are in [`docs/spec/api-http.md`](spec/api-http.md),

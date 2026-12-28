@@ -5705,6 +5705,7 @@ POST /v1/runtimes/{runtime}/relaunch            (Idempotency-Key required)
   "exclude": ["id", …]?,
   "when": "now" | "at-idle"?,      default "now"
   "assumeOrdinaryLaunch": bool?,
+  "ignoreOpenTasks": bool?,        default false
   "env": { "id": { "NAME": "value" } }?,
   "firstBatch": 4?, "batchStep": 4?, "maxBatch": 8?, "gapSeconds": 25?,
   "maxGapSeconds": 120?, "retryLimit": 3?, "retryGapSeconds": 20?,
@@ -5750,7 +5751,8 @@ RelaunchRun
 
 A row's `state` is `waiting` → `closing` → `creating` → `settling`, ending
 `resumed`, `held` (running again, at a prompt that needs a person), `failed` or
-`skipped`.
+`skipped`. A `waiting` row has a `reason` only while its background tasks keep it
+(below).
 
 **No session is closed unless the row that can bring it back is on disk.** If a
 write fails at that point the session is left, and the run ends `stopped` with a
@@ -5789,13 +5791,38 @@ before the close, or the row keeps its session and says why:
   least 2 s apart both find it `idle` or `quota_blocked` with no prompt, no unsent
   text and no held send (`working`, `unsent-input`, `prompt`, `input-pending`,
   `state-unread`). The close quotes the listed `startedAt`.
+- no background work it started is still open (muster #973; below).
 
-**What these checks do not look at.** Work the agent left running in the
-background under an idle screen is **lost with the close**: the run does not read
-`state.openTasks` (muster #963), so read it yourself first. So is what a person
-is typing into an attached terminal between the last read and the close: the mark
-holds back calls to this service, not a keyboard. Leave such a session out with
-`exclude`.
+**Open background tasks.** A session reads `idle` while work it left in the
+background still runs, and a close loses that work. The run reads
+`state.openTasks` (muster #963) with a single-session read of its own, twice, at
+least 2 s apart, each time before the state read, which stays the last one.
+
+| What the read says | `when: "now"` | `when: "at-idle"` |
+|---|---|---|
+| `[]` | goes on | goes on |
+| one or more tasks | `skipped`, `open-tasks` | `waiting`, `open-tasks` |
+| the list is absent (not known) | `waiting`, `open-tasks-unknown`, then `skipped` after 60 s | the same |
+| the read failed | `skipped`, `state-unread` | `waiting`, `state-unread` |
+
+The row's `error` names up to five tasks by kind, id and tool, or gives the
+read's own error. A session kept by open tasks is read again every 30 s. A task
+may never end (a shell running a development server does not): the run does not
+guess from the kind, so such a row waits until the run expires or is cancelled,
+and ends `skipped` with that reason (`expired`, `cancelled`) and the tasks still
+in `error`. To close it all the same, cancel the run and start one with
+`sessions` and `ignoreOpenTasks`.
+
+**`ignoreOpenTasks: true`** reads no tasks: the run closes whether work is open,
+not known or neither, and every other check still applies. A runtime that does
+not declare `reportsOpenTasks` is relaunched without this check, and the run says
+so in `warnings`.
+
+**What these checks do not look at.** Work that `state.openTasks` does not list,
+what an agent the session delegated to has itself left running among it, is
+**lost with the close**. So is what a person is typing into an attached terminal
+between the last read and the close: the mark holds back calls to this service,
+not a keyboard. Leave such a session out with `exclude`.
 
 Under `"at-idle"` a session the listing shows busy is not read on its own, and a
 pass in which nothing changes writes nothing.

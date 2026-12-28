@@ -109,6 +109,17 @@ type rlDriver struct {
 	// stateRead runs after each state read, so a test can change a session
 	// between two of them.
 	stateRead func(name string)
+	// tasks are the open background tasks of a session (muster #973): no entry
+	// is none, a nil one is not known. Only the single-session read carries
+	// them, as in the terminal driver.
+	tasks map[string][]fleet.OpenTask
+	// cannotTellTasks declares a runtime that never tells them.
+	cannotTellTasks bool
+	// taskReadFails, when set, is what a single-session read answers.
+	taskReadFails error
+	// taskRead runs after each single-session read, and taskReads counts them.
+	taskRead  func(name string)
+	taskReads int
 }
 
 func newRlDriver(c *rlClock) *rlDriver {
@@ -121,6 +132,7 @@ func (d *rlDriver) Capabilities() fleet.DriverCapabilities {
 	c.Source = fleet.CapabilitiesObserved
 	c.SupportsResume = true
 	c.Relaunches = fleet.Declared(!d.noRelaunch)
+	c.ReportsOpenTasks = !d.cannotTellTasks
 	c.IsolatesEnvironment = true
 	c.IsolatesConfiguration = true
 	c.CreatePermissionModes = []string{string(fleet.PermissionModeDefault), fleet.PermissionModeBypass}
@@ -275,6 +287,53 @@ func (d *rlDriver) State(ctx context.Context, _ fleet.Request, ref fleet.Session
 	return st, nil
 }
 
+func (d *rlDriver) ReadSession(ctx context.Context, _ fleet.Request, ref fleet.SessionRef, _ []string) (driver.SessionRead, error) {
+	d.saw(ctx)
+	d.mu.Lock()
+	d.taskReads++
+	failed := d.taskReadFails
+	var read driver.SessionRead
+	s, ok := d.sessions[ref.ID]
+	if ok {
+		row := s.s
+		row.State = s.state
+		if !d.cannotTellTasks {
+			tasks, set := d.tasks[ref.ID]
+			if !set {
+				tasks = []fleet.OpenTask{}
+			}
+			row.State.OpenTasks = tasks
+		}
+		read.Session = &row
+	}
+	d.mu.Unlock()
+	if failed != nil {
+		return driver.SessionRead{}, failed
+	}
+	if !ok {
+		return driver.SessionRead{}, fmt.Errorf("%w: %q", fleet.ErrNoSuchSession, ref.ID)
+	}
+	if d.taskRead != nil {
+		d.taskRead(ref.ID)
+	}
+	return read, nil
+}
+
+func (d *rlDriver) setTasks(name string, tasks []fleet.OpenTask) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.tasks == nil {
+		d.tasks = map[string][]fleet.OpenTask{}
+	}
+	d.tasks[name] = tasks
+}
+
+func (d *rlDriver) taskReadCount() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.taskReads
+}
+
 func (d *rlDriver) Close(ctx context.Context, req fleet.Request, ref fleet.SessionRef) (fleet.Ack, error) {
 	d.saw(ctx)
 	if d.beforeClose != nil {
@@ -370,6 +429,7 @@ func (d *rlDriver) clone() *rlDriver {
 		out.sessions[k] = &cp
 	}
 	out.records = maps.Clone(d.records)
+	out.tasks = maps.Clone(d.tasks)
 	out.nextConv, out.nextName = d.nextConv, d.nextName
 	return out
 }
@@ -1450,7 +1510,7 @@ func TestRelaunch_KnobsFallBackAndAreReported(t *testing.T) {
 func TestRelaunch_TheWireRequestIsWhatTheRouteReads(t *testing.T) {
 	n := 2
 	req := fleet.RelaunchRequest{Sessions: []string{"s01"}, Exclude: []string{"s02"}, When: fleet.RelaunchAtIdle,
-		AssumeOrdinaryLaunch: true, Env: map[string]map[string]string{"s01": {"A": "b"}},
+		AssumeOrdinaryLaunch: true, IgnoreOpenTasks: true, Env: map[string]map[string]string{"s01": {"A": "b"}},
 		FirstBatch: &n, BatchStep: &n, MaxBatch: &n, GapSeconds: &n, MaxGapSeconds: &n,
 		RetryLimit: &n, RetryGapSeconds: &n, StopAfter: &n, ExpiresInHours: &n}
 	data, err := json.Marshal(req)
