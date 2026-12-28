@@ -79,17 +79,6 @@ jobs:
           go-version-file: go.mod
       - name: Build
         run: go build -o "$RUNNER_TEMP/muster" ./cmd/muster
-      - name: red before, trunk's binary (964, temporary)
-        run: |
-          set -euo pipefail
-          command -v tmux >/dev/null || brew install tmux
-          git worktree add "$RUNNER_TEMP/base" origin/main
-          (cd "$RUNNER_TEMP/base" && go build -o "$RUNNER_TEMP/muster-base" ./cmd/muster)
-          if ./scripts/e2e-service.sh locked "$RUNNER_TEMP/muster-base"; then
-            echo "trunk's binary passed the check that must fail on it" >&2
-            exit 1
-          fi
-          echo "trunk's binary failed the check, as expected"
       # The keeper (#890) starts a real agent, holds its pipes over a unix socket
       # in an owner-only directory, and journals both ways. Its process-identity
       # branch (kern.bootsessionuuid, ps -o lstart=) and its shorter socket-path

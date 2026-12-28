@@ -135,11 +135,14 @@ func TestOpencodeSuiteCounts(t *testing.T) {
 			t.Fatal(err)
 		}
 		into := filepath.Join(dir, "summary.md")
-		_, errOut, code := runScript(t, "scripts/opencode-suite-summary.sh", "",
+		printed, errOut, code := runScript(t, "scripts/opencode-suite-summary.sh", "",
 			[]string{"GITHUB_STEP_SUMMARY=" + into}, "counts", log)
 		b, err := os.ReadFile(into)
 		if err != nil {
 			t.Fatalf("no summary: %v\n%s", err, errOut)
+		}
+		if printed != string(b) {
+			t.Errorf("the job log and the summary differ:\n%q\n%q", printed, b)
 		}
 		return string(b), errOut, code
 	}

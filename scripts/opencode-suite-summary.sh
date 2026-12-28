@@ -4,9 +4,9 @@
 #
 #   opencode-suite-summary.sh counts <file>
 #       <file> holds the output of `go test -json`. Writes the pass, fail and
-#       skip counts, every failed test and every skip with its reason to
-#       $GITHUB_STEP_SUMMARY (stdout without it), and the output of each failed
-#       test to stderr. A count is one per test and per subtest. Exits 1 when
+#       skip counts, every failed test and every skip with its reason to stdout
+#       and to $GITHUB_STEP_SUMMARY (the job log is readable where the summary
+#       page is not), and the output of each failed test to stderr. A count is one per test and per subtest. Exits 1 when
 #       anything failed or did not finish, or when no test passed: an empty run
 #       is not a pass.
 #
@@ -18,15 +18,21 @@
 #       step, no runner. Exits 0, or 2 when the jobs cannot be read.
 set -eu
 
-summary="${GITHUB_STEP_SUMMARY:-/dev/stdout}"
+summary="${GITHUB_STEP_SUMMARY:-}"
+
+# publish <text>: to the job log, and to the job summary when there is one.
+publish() {
+	printf '%s\n' "$1"
+	if [ -n "$summary" ]; then
+		printf '%s\n' "$1" >>"$summary"
+	fi
+}
 
 counts() {
 	if [ ! -s "$1" ]; then
-		{
-			echo "## Gated opencode suite"
-			echo
-			echo "**The suite did not run:** there is no test output. See the step that failed."
-		} >>"$summary"
+		publish "## Gated opencode suite
+
+**The suite did not run:** there is no test output. See the step that failed."
 		exit 1
 	fi
 	# Lines that are not JSON (a build error on stderr) are skipped here; the
@@ -60,8 +66,7 @@ counts() {
 	             - [$all[] | select(.result == "fail") | .pkg] | unique)
 	  }')"
 
-	{
-		printf '%s' "$report" | jq -r '
+	publish "$(printf '%s' "$report" | jq -r '
 		  def row: "`\(.pkg)` \(.test)";
 		  "## Gated opencode suite",
 		  "",
@@ -73,8 +78,7 @@ counts() {
 		  (if (.broken | length) > 0 then "", "### Packages that failed outside any test", (.broken[] | "- `\(.)`") else empty end),
 		  (if (.fail | length) > 0 then "", "### Failed", (.fail[] | "- \(row)") else empty end),
 		  (if (.unfinished | length) > 0 then "", "### Did not finish", (.unfinished[] | "- \(row)") else empty end),
-		  (if (.skip | length) > 0 then "", "### Skipped, each with its reason", (.skip[] | "- \(row): \(.why)") else empty end)'
-	} >>"$summary"
+		  (if (.skip | length) > 0 then "", "### Skipped, each with its reason", (.skip[] | "- \(row): \(.why)") else empty end)')"
 
 	printf '%s' "$report" | jq -r '(.fail + .unfinished)[] | "==== \(.pkg) \(.test)\n\(.out | join(""))"' >&2
 	# What a broken package printed outside its tests (a panic, a build error).
@@ -98,11 +102,9 @@ acquired() {
 	ran) echo "\"$1\" got a runner; its own steps say what happened." ;;
 	unacquired)
 		echo "::warning title=opencode suite not run::\"$1\" never got a macOS runner. This is a queue on the hosting provider, not a test result: nothing here says the suite passed."
-		{
-			echo "## Gated opencode suite"
-			echo
-			echo "**Not run:** \"$1\" never got a macOS runner. Start the workflow again."
-		} >>"$summary"
+		publish "## Gated opencode suite
+
+**Not run:** \"$1\" never got a macOS runner. Start the workflow again."
 		;;
 	*)
 		echo "::error title=opencode suite::no job named \"$1\" in this run" >&2
