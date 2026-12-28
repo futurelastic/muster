@@ -211,6 +211,13 @@ row names.
 
 `FLEET_OPENCODE_PROVIDERS` does not parse. Fix the entry the row names.
 
+### runtime.opencode.models
+
+The opencode model list is more than two days old, so a new model is missing and
+a removed one is still offered. Check that the service is running and that this
+machine can reach the runtime's model catalog; the service log says why a refresh
+failed. The next refresh runs within an hour of a failure, or at a restart.
+
 ### runtime.opencode.grant
 
 The stored ChatGPT sign-in is unreadable, open to others or revoked. Run

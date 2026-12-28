@@ -785,7 +785,9 @@ this page that the installed binary carries (muster #745).
      stops, with it), so a regression shows without reading the service log; row
      `runtime.opencode.providers` shows which providers, and which models of them,
      `FLEET_OPENCODE_PROVIDERS` lets a session use, and fails on an entry the service
-     will refuse to start on; row `runtime.opencode.grant` reports a ChatGPT sign-in
+     will refuse to start on; row `runtime.opencode.models` is a `warn` when the model
+     list served for opencode is more than two days old, or has never been refreshed
+     (the service refreshes it at start-up and at least daily); row `runtime.opencode.grant` reports a ChatGPT sign-in
      made with `muster grant login`, below). A runtime that is enabled but
      not usable does not stop the service: it is listed on `GET /v1/runtimes`
      as `unavailable` with a `cause`, and a version check that merely timed out

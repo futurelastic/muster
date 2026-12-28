@@ -415,7 +415,7 @@ func TestRecover_AStartUpCatalogReadThatPanickedKeepsTheStoredList(t *testing.T)
 	if !b.fired() {
 		t.Fatal("the start-up read never asked")
 	}
-	waitForPanicLine(t, sink, "the start-up read of the model catalog")
+	waitForPanicLine(t, sink, "the refresh of the model catalog")
 	wantIDs(t, "after a read that panicked", d2.Models(), "openai/gpt-a")
 	if n := liveCount(d2); n != 0 {
 		t.Errorf("%d servers tracked, want none: the one started to ask is stopped", n)

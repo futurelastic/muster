@@ -496,13 +496,20 @@ it at all is `reportsModelFacts` in §4.3.
   as `none` to every client that predates it. `readAt` is the original read's, not
   the restart's, so the age a client shows is true. The ids are filtered by the
   provider policy **in force now**, so a policy narrowed across the restart narrows
-  the stored list. The service reads the catalogue again once it is up (from a
-  running session's server, else from one short-lived server it starts for the
-  purpose, with no prompt and no spend), and that read — or any create's — replaces
-  the stored list and takes the marker off. A start-up read that lists no models does
-  not replace a list that had some; the create is the authority, and refuses a model
-  the runtime no longer has. A stored file that cannot be used is read as `none`,
-  never as an error.
+  the stored list. The service reads the catalogue again once it is up, and that
+  read — or a create's — replaces the stored list and takes the marker off. A
+  start-up read that lists no models does not replace a list that had some; the
+  create is the authority, and refuses a model the runtime no longer has. A stored
+  file that cannot be used is read as `none`, never as an error.
+- **An opencode list is at most a day old** (#999). The service refreshes it at
+  start-up, then every 12 hours, and an hour after a refresh that failed. A refresh
+  is one short-lived server of the service's own, on an empty directory, with no
+  prompt and no spend, read only once the runtime has shown it fetched its model
+  catalogue. No session is asked, restarted or stopped. A refresh that fails keeps
+  the list; `muster doctor` warns when the list is more than two days old. A
+  create's read that lists a provider of a refreshed list and leaves out one of its
+  models is older than that list, and does not replace it. A session already
+  running keeps the models it started with where the runtime does (1.x).
 - `none` — this runtime cannot say, or has not yet (nothing has been read, and
   nothing is stored from an earlier run). `ids` is `[]`. A client keeps free text.
 - **The set of `source` values is open on read:** a client must treat one it
