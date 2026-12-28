@@ -61,8 +61,10 @@ it can name the people the same way.
 7. **The name is untrusted text and is normalised as one.** New
    `driver.PersonName(raw)`: drop every rune in Unicode `Ps`/`Pe` except the round
    brackets, then apply `SenderName`. The result is one printable line of at most
-   64 code points, with no square bracket or lookalike, so a name cannot close the
-   `[person: …]` label early, hold a `[from: …]`, or open a second line.
+   64 code points, with no square bracket and no lookalike that Unicode classes as
+   an opening or closing bracket. Lookalikes it classes as symbols stay (`⎡x⎤ ⌜y⌝`
+   comes through unchanged). The ASCII `]` is always removed, so a name cannot close
+   the `[person: …]` label early, hold a `[from: …]`, or open a second line.
 
 8. **Two people who send the same text are two turns.** The store's duplicate
    match and the delivery key are widened by the person: the text-hash match also
