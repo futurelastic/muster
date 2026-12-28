@@ -1448,6 +1448,15 @@ func (d *Driver) takeOver() error {
 	known := map[string]bool{}
 	unfinished := map[string]record{}
 	for _, e := range entries {
+		// muster #989: a save that a kill cut short. The entries were listed before
+		// this run saved any record, so none of them is a save under way.
+		if e.Type().IsRegular() && state.IsTemp(e.Name()) {
+			if err := os.Remove(filepath.Join(d.records.Dir(), e.Name())); err != nil {
+				d.logf("codex: a half-saved session record could not be removed; the next start tries again: %s",
+					logtext.Text(bareCause(err), logMax))
+			}
+			continue
+		}
 		key, isRecord := strings.CutSuffix(e.Name(), ".json")
 		if !isRecord || !isSeatID(key) {
 			continue

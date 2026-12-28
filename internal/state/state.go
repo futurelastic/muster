@@ -44,6 +44,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 
 	"github.com/futurelastic/muster/internal/privfs"
@@ -117,6 +118,23 @@ func (s *Store) Load(name string, v any) (bool, error) {
 	return true, nil
 }
 
+// tempInfix is in the name of the file Save writes before it renames it: "." and
+// the document's name before it, digits after it.
+const tempInfix = ".tmp"
+
+// IsTemp reports whether name is that of a file Save writes before the rename. One
+// that is there while no Save runs was left by a process killed inside Save
+// (muster #989).
+func IsTemp(name string) bool {
+	rest, dotted := strings.CutPrefix(name, ".")
+	i := strings.LastIndex(rest, tempInfix)
+	if !dotted || i < 1 {
+		return false
+	}
+	digits := rest[i+len(tempInfix):]
+	return digits != "" && strings.Trim(digits, "0123456789") == ""
+}
+
 // Save writes a document atomically.
 func (s *Store) Save(name string, v any) error {
 	if s == nil {
@@ -131,7 +149,7 @@ func (s *Store) Save(name string, v any) error {
 	}
 	raw = append(raw, '\n')
 
-	tmp, err := privfs.CreateTemp(s.dir, "."+name+".tmp*")
+	tmp, err := privfs.CreateTemp(s.dir, "."+name+tempInfix+"*")
 	if err != nil {
 		return fmt.Errorf("state: %w", err)
 	}

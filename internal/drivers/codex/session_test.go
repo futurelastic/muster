@@ -1193,6 +1193,9 @@ func TestRestart_AfterTheServiceWasKilledInACreate(t *testing.T) {
 			if len(r.ours()) == 0 {
 				t.Fatal("nothing was left running, so the case is not made")
 			}
+			// muster #989: what a kill in the middle of a save leaves.
+			records := filepath.Join(r.state, folderName, sessionsName)
+			must(t, os.WriteFile(filepath.Join(records, ".planted.tmp123"), []byte("{"), 0o600))
 			d = open(t, cfg)
 			eventually(t, "the seat is free", func() bool { return d.seats.view().Seats[0].State == seatFree })
 			eventually(t, "the record is gone", func() bool {
@@ -1251,6 +1254,30 @@ func TestCreate_OnTheAccountItNames(t *testing.T) {
 	must(t, d.Shutdown())
 	d = open(t, cfg)
 	says("after a restart")
+}
+
+// muster #989: a start removes what a save that was cut short left in the record
+// folder, and nothing else.
+func TestRestart_RemovesAHalfSavedRecord(t *testing.T) {
+	r := newRig(t)
+	records := filepath.Join(r.state, folderName, sessionsName)
+	d := r.driver(quick())
+	must(t, d.Shutdown())
+	must(t, os.WriteFile(filepath.Join(records, "."+newSeatID()+".tmp123"), []byte("{"), 0o600))
+	must(t, os.Mkdir(filepath.Join(records, ".folder.tmp1"), 0o700))
+	for _, other := range []string{"notes.txt", ".hidden", "kept.tmp123"} {
+		must(t, os.WriteFile(filepath.Join(records, other), nil, 0o600))
+	}
+	r.driver(quick())
+	entries, err := os.ReadDir(records)
+	must(t, err)
+	var left []string
+	for _, e := range entries {
+		left = append(left, e.Name())
+	}
+	if want := []string{".folder.tmp1", ".hidden", "kept.tmp123", "notes.txt"}; !slices.Equal(left, want) {
+		t.Errorf("the start left %v, want %v", left, want)
+	}
 }
 
 // The steps of a create before anything runs, each as a crash leaves it.
