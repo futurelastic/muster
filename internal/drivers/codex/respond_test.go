@@ -429,11 +429,15 @@ func TestRestart_ASubAgentsRequestLostInAGap(t *testing.T) {
 			if tc.refused {
 				a.sent("plan use 1; limit codex 5h=100; refused", fleet.OutcomeSubmitted)
 				a.reads(tc.status)
+				// The view is saved after the state says so, and not once the next turn
+				// has begun. The journal is dropped below, so only a save holds the refusal.
+				refused := a.d.find(a.s.ID)
+				eventually(t, "the refusal is written down", func() bool { v := refused.record().View; return v != nil && v.Refused != nil })
 			}
 			a.sent("spawnask touch sub", fleet.OutcomeSubmitted)
 			a.asks("touch sub")
 			a.down()
-			a.trim()
+			gone := a.trim()
 			if !tc.waits { // the sub-agent gives up while nobody reads
 				a.file(subFinishFile, true)
 				eventually(t, "it has given up", func() bool { return !thereIs(filepath.Join(a.cwd, subFinishFile)) })
@@ -463,13 +467,37 @@ func TestRestart_ASubAgentsRequestLostInAGap(t *testing.T) {
 				return // a view is saved only when nothing works
 			}
 			saved := a.d.find(a.s.ID)
-			eventually(t, "it is written down", func() bool { r := saved.record(); return r.View != nil && !r.View.Torn })
+			// The view saved before the gap says none of it either, so wait for one past it.
+			eventually(t, "it is written down", func() bool { r := saved.record(); return r.Cursor >= gone && r.View != nil && !r.View.Torn })
 			a.down()
 			a.up()
 			// A restart reads the journal from the last save, so a gap is not said again.
 			says(tc.after, false)
 		})
 	}
+}
+
+// A sub-agent's turn can end and an interrupt be answered before a save is due after a
+// gap. The view then says of the gap what the one saved before it said, no turn of the
+// session has ended since, and it is still to be written down.
+func TestRestart_AGapIsSavedAfterAnInterruptHasEndedWhatItSaid(t *testing.T) {
+	a := turnRig(t)
+	a.sent("good morning", fleet.OutcomeSubmitted)
+	a.reads(fleet.StatusIdle)
+	s := a.d.find(a.s.ID)
+	eventually(t, "the turn is written down", func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.rec.View != nil && s.rec.View.Last != nil && s.view.Last != nil && s.rec.View.Last.ID == s.view.Last.ID
+	})
+	// As the watcher finds it when all of that happened between two of its looks.
+	s.mu.Lock()
+	through := s.view.Seq + 1
+	s.view.apply(keeper.Frame{K: frameDrop, Through: through}, nil)
+	s.view.Torn, s.view.Blind, s.view.unlisted = false, false, false
+	s.mu.Unlock()
+	s.wake()
+	eventually(t, "it is written down", func() bool { return s.record().Cursor == through })
 }
 
 // What nobody can be shown is answered at once, or it would hold its turn.

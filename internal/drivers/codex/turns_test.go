@@ -170,12 +170,14 @@ func (a *aTurn) replies() (out []string) {
 	return out
 }
 
-// trim drops all that the journal holds, while the service is down.
-func (a *aTurn) trim() {
+// trim drops all that the journal holds, while the service is down, and says through which
+// record.
+func (a *aTurn) trim() (through uint64) {
 	a.t.Helper()
 	cl, err := keeper.Attach(filepath.Join(a.d.sessionDir(a.d.find(a.s.ID).key), keeperName), 0)
 	must(a.t, err)
-	must(a.t, cl.Trim(cl.Hello.Last))
+	through = cl.Hello.Last
+	must(a.t, cl.Trim(through))
 	for {
 		if f, _, err := cl.Next(); err != nil || f.K == "trimmed" {
 			must(a.t, err)
@@ -183,6 +185,7 @@ func (a *aTurn) trim() {
 		}
 	}
 	must(a.t, cl.Close())
+	return through
 }
 
 // states collects the session.state events of a session from now on.

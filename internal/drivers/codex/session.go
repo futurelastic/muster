@@ -1158,14 +1158,16 @@ func (d *Driver) amend(s *session, change func(*view)) {
 }
 
 // saveAtRest saves the view once a turn has ended and nothing is outstanding, so that a
-// restart reads the journal from there, and when what it says of a gap has changed. It also
-// drops the messages nobody asks about.
+// restart reads the journal from there, when what it says of a gap has changed, and once
+// after a gap it has met. It also drops the messages nobody asks about.
 func (d *Driver) saveAtRest(s *session, l *link) {
 	s.mu.Lock()
 	s.view.sent = slices.DeleteFunc(s.view.sent, func(m *sent) bool { return m.settled() && !s.followed[m.id] })
 	last, saved, start := s.view.Last, s.rec.View, s.rec.Start
 	due := s.view.quiet() && (last != nil && (saved == nil || saved.Run != s.view.Run || saved.Last == nil || saved.Last.ID != last.ID) ||
-		saved != nil && saved.Run == s.view.Run && saved.Torn != s.view.Torn) // an interrupt is not in the journal
+		// An interrupt is not in the journal. And a save from before a gap says nothing of it,
+		// also where an interrupt has ended what the gap made it say before a save was due.
+		saved != nil && saved.Run == s.view.Run && (saved.Torn != s.view.Torn || saved.gaps != s.view.gaps))
 	seat, thread := s.rec.Seat, s.rec.ID
 	s.mu.Unlock()
 	if !due {
