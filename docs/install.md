@@ -2375,15 +2375,16 @@ every tool server it was configured with has connected or given up, a project's
 own included, and a request cut off before then leaves it unable to run a turn.
 So a start waits a few seconds and goes on: the state says the runtime has not
 answered yet, and changes, with a `session.state` event, when it has. A runtime
-still unanswered when the service stops is not taken over at the next start; a
-new one is started for the session. A session created with caller-supplied
-environment is the exception: the service never keeps that environment, so it
-cannot start one, and the session is listed `unknown` until its caller revives
-it. Either way, a turn that was still waiting for that answer when the service
-stopped does not run by itself, so send it again; the conversation keeps its text. That turn is reported `interrupted`
-(retryable) where the stopping service ended the old runtime
-(`FLEET_OPENCODE_ADOPT=off`). Where the next start ended it, as it does by
-default, it is reported `failed` with `MessageAbortedError`.
+still unanswered when the service stops is ended by that stop, with adoption on
+too, and the next start starts a new one for the session. A session created with
+caller-supplied environment is the exception: the service never keeps that
+environment, so it cannot start one, and the session is listed `unknown` until
+its caller revives it. Either way, a turn that was still waiting for that answer
+does not run by itself, so send it again; the conversation keeps its text. That
+turn is reported `interrupted` (retryable). A service that ends without a clean
+stop (a crash, a kill) cannot end the runtime first: a runtime that outlives it
+is not taken over, and the turn it was waiting on can be reported `failed` with
+`MessageAbortedError`.
 
 The service listens on its loopback entries **earlier in a start** than on the
 rest while the runtime and the setting are both on, because a runtime connects its
