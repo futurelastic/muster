@@ -49,10 +49,11 @@ func enabledRuntimes(runtime string, opencodeOn bool) []fleet.RuntimeId {
 //     and is not a refusal either. `required` is the spelling that refuses.
 //
 // host is called only when a sandbox rule exists, so a machine with none measures
-// nothing; the Linux host check starts a child. unconfined names enabled runtimes
-// that offer no sandbox whatever the host can do.
+// nothing; the Linux host check starts a child. loopbackAgents names enabled
+// runtimes whose agent calls its own server over loopback: they cannot close the
+// network on Linux, where a closed one refuses loopback too.
 func checkSandboxPolicy(policy createpolicy.Policy, enabled []fleet.RuntimeId, multiplexerOff bool, host func() *sandbox.HostReport,
-	unconfined ...fleet.RuntimeId) doctorRow {
+	loopbackAgents ...fleet.RuntimeId) doctorRow {
 	row := doctorRow{ID: "sandbox.policy", Refs: []int{438}}
 	var rules []createpolicy.Rule
 	for _, r := range policy {
@@ -68,18 +69,19 @@ func checkSandboxPolicy(policy createpolicy.Policy, enabled []fleet.RuntimeId, m
 	}
 
 	rep := host()
-	offered := func(rt fleet.RuntimeId) (bool, string) {
+	offered := func(rt fleet.RuntimeId, spec fleet.SandboxSpec) (bool, string) {
 		switch {
 		case rt == "stub":
 			return false, "the stub runtime offers no sandbox"
-		case slices.Contains(unconfined, rt):
-			return false, "this build puts no sandbox around a session of this runtime (muster #896)"
 		case rt == tmux.DefaultRuntime && multiplexerOff:
 			return false, "FLEET_TMUX_SANDBOX=off stops it offering one"
 		case rep.Support == nil && rep.Mechanism == "":
 			return false, "this platform has no sandbox mechanism"
 		case rep.Support == nil:
 			return false, "this host is not offered the sandbox — " + rep.Reason
+		case slices.Contains(loopbackAgents, rt) && rep.Support.Mechanism == sandbox.MechanismLinux &&
+			spec.EffectiveNetwork() == fleet.SandboxNetworkClosed:
+			return false, "on Linux this runtime cannot close the network: its agent calls its own server over loopback"
 		}
 		return true, ""
 	}
@@ -94,7 +96,7 @@ func checkSandboxPolicy(policy createpolicy.Policy, enabled []fleet.RuntimeId, m
 		}
 		desc := fmt.Sprintf("rule %d (%s, %s)", i+1, r.Sandbox.Mode, describeRuleScope(r.AppliesTo))
 		for _, rt := range reach {
-			if good, why := offered(rt); !good {
+			if good, why := offered(rt, r.Sandbox.Spec); !good {
 				line := fmt.Sprintf("%s on %s: %s", desc, rt, why)
 				if r.Sandbox.Mode == createpolicy.SandboxRequired {
 					failing = append(failing, line)

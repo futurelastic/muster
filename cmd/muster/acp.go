@@ -187,7 +187,8 @@ func checkACPRuntime(ctx context.Context, rt fleet.RuntimeId, c acpConfig, state
 	}
 	row.Status = statusPass
 	row.Summary = string(rt) + " runtime enabled; its binary is a version the " + c.Profile + " profile was measured on"
-	row.Detail = "no sandbox is around its sessions yet (#896)"
+	row.Detail = "whether its agent starts inside the sandbox is said by the running service, in the runtime's row " +
+		"(`sandbox`, `sandboxUnavailable`)"
 	return row
 }
 

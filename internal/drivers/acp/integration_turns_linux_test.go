@@ -17,6 +17,7 @@ import (
 
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/driver"
+	"github.com/futurelastic/muster/internal/sandbox"
 	"github.com/futurelastic/muster/internal/sessioncred"
 	"github.com/futurelastic/muster/internal/sessionenv"
 	"github.com/futurelastic/muster/internal/state"
@@ -576,4 +577,54 @@ func TestRealAgent_ASwitchOfModelAndEffort(t *testing.T) {
 	}
 	mustClose(t, d, s)
 	r.nothingLeft(d, "the close")
+}
+
+// The agent's own shell tool and the service's messaging tool work inside the
+// sandbox, and the shell reaches nothing outside its grants.
+func TestRealAgent_ATurnUnderTheSandbox(t *testing.T) {
+	if sup, why := sandbox.HostSupport(); sup == nil {
+		if os.Getenv("MUSTER_SANDBOX_REQUIRE") == "1" {
+			t.Fatalf("this host is required to have the sandbox: %s", why)
+		}
+		t.Skipf("this host has no sandbox: %s", why)
+	}
+	_, cfg, model := realTurns(t)
+	outside := filepath.Join(t.TempDir(), "outside")
+	must(t, os.WriteFile(outside, []byte("not-for-a-session"), 0o600))
+	d := open(t, cfg)
+	cwd := t.TempDir()
+	spec := in(cwd)
+	spec.Sandbox, spec.PermissionMode = &fleet.SandboxSpec{}, "bypass"
+	s := mustCreate(t, d, spec)
+	if s.State.Sandbox == nil {
+		t.Fatalf("the state says no sandbox: %+v", s.State)
+	}
+
+	mustQueue(t, d, s, "RUN git init -q . && git status --short > status; echo inside > wrote; cat "+outside+
+		" > stolen 2>&1; cat \"$"+sessioncred.EnvName+"\" > credential; true")
+	answered(t, d, s, model, 2)
+	read := func(name string) string {
+		raw, err := os.ReadFile(filepath.Join(cwd, name))
+		if err != nil {
+			t.Errorf("%s was not written: %v", name, err)
+		}
+		return string(raw)
+	}
+	read("status")
+	if got := read("wrote"); got != "inside\n" {
+		t.Errorf("the shell wrote %q", got)
+	}
+	if got := read("stolen"); strings.Contains(got, "not-for-a-session") {
+		t.Error("the shell read a file outside its grants")
+	}
+	if read("credential") == "" {
+		t.Error("the session cannot read its own credential")
+	}
+
+	mustQueue(t, d, s, "CALL")
+	st := answered(t, d, s, model, 4)
+	if st.MessagingTool == nil || !st.MessagingTool.Available || st.Sandbox == nil {
+		t.Errorf("after a call of the messaging tool the state is %+v, the tool %+v", st.Sandbox, st.MessagingTool)
+	}
+	mustClose(t, d, s)
 }

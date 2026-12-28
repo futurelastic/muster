@@ -400,6 +400,30 @@ jobs:
         run: |
           sudo apt-get install -y tmux
           FLEET_TMUX_INTEGRATION=1 go test ./internal/drivers/tmux -run 'LiveLinux|LinuxSandbox' -count=1 -v
+      # muster #896: an Agent Client Protocol session inside the sandbox, with the real
+      # agent: the live suite's probe, a turn that uses the agent's shell tool, and the
+      # checks with a stand-in agent. The agent is checked against its published digest;
+      # its model is a stand-in of the test, so no account or key is involved. A skip is
+      # not a pass.
+      - name: an Agent Client Protocol session inside the sandbox (opencode 1.19.6)
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/opencode-1.19.6"
+          mkdir "$dir"
+          curl -fsSL -o "$dir.tar.gz" https://github.com/anomalyco/opencode/releases/download/v1.19.6/opencode-linux-x64.tar.gz
+          echo "47734e08968b30cc22a0bffb6d9feeed76ad4aa743213a12122040392d09a057  $dir.tar.gz" | sha256sum -c -
+          tar -xzf "$dir.tar.gz" -C "$dir"
+          "$dir/opencode" --version
+          log="$RUNNER_TEMP/acp-sandbox.log"
+          PATH="$dir:$PATH" FLEET_OPENCODE_INTEGRATION=1 \
+            go test ./e2e/live/internal/acpprobe ./internal/drivers/acp \
+            -run '^(TestSandboxProbe|TestRealAgent_ATurnUnderTheSandbox|TestSandbox_.*)$' -count=1 -v | tee "$log"
+          if grep -F -- '--- SKIP' "$log"; then
+            echo "a sandbox test of the Agent Client Protocol runtime was skipped" >&2
+            exit 1
+          fi
+          grep -F -- '--- PASS: TestSandboxProbe/open' "$log"
+          grep -F -- '--- PASS: TestRealAgent_ATurnUnderTheSandbox' "$log"
 
   # The multiplexer's own version decides whether a send is refused (#543). From
   # 3.7 a bare `send-keys` borrows the most recently active attached client as its

@@ -500,8 +500,8 @@ func runChecks(ctx context.Context, env doctorEnv) []doctorRow {
 	case cfgFailed:
 		c.add(doctorRow{ID: "sandbox.policy", Status: statusSkip, Summary: "undecidable until config.load passes", Refs: []int{438}})
 	default:
-		// The Agent Client Protocol runtimes are enabled by the file, and offer no
-		// sandbox yet: a required rule that reaches one refuses every create there.
+		// The Agent Client Protocol runtimes are enabled by the file. The agent of
+		// their one profile needs loopback, so on Linux they cannot keep a closed rule.
 		enabled := append(enabledRuntimes(runtime, getenv("FLEET_RUNTIME_OPENCODE") == "1"), cfg.acpRuntimes()...)
 		c.add(checkSandboxPolicy(cfg.createPolicy(), enabled,
 			strings.ToLower(getenv("FLEET_TMUX_SANDBOX")) == "off", measureHost, cfg.acpRuntimes()...))

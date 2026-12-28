@@ -350,14 +350,11 @@ func TestCreate_RefusedAndNothingIsLeft(t *testing.T) {
 		"the binary is not there": with("not found", func(r *rig, c *Config) { c.Binary = filepath.Join(r.agent, "gone") }),
 
 		"a prompt that is a command": spec(fleet.ErrorInvalid, "command", func(_ *rig, s *fleet.SessionSpec) { s.Prompt = " /init" }),
-		"a sandbox": spec(fleet.ErrorUnsupported, "#896", func(_ *rig, s *fleet.SessionSpec) {
-			s.Sandbox = &fleet.SandboxSpec{}
-		}),
-		"an account":              spec(fleet.ErrorUnsupported, `"account"`, func(_ *rig, s *fleet.SessionSpec) { s.Account = "work" }),
-		"a resume":                spec(fleet.ErrorUnsupported, `"resume"`, func(_ *rig, s *fleet.SessionSpec) { s.Resume = "ses_x" }),
-		"an agent":                spec(fleet.ErrorUnsupported, `"agent"`, func(_ *rig, s *fleet.SessionSpec) { s.Agent = "writer" }),
-		"an effort with no model": spec(fleet.ErrorInvalid, `needs a "model"`, func(_ *rig, s *fleet.SessionSpec) { s.Effort = "high" }),
-		"another mode":            spec(fleet.ErrorUnsupported, "permissionMode", func(_ *rig, s *fleet.SessionSpec) { s.PermissionMode = "plan" }),
+		"an account":                 spec(fleet.ErrorUnsupported, `"account"`, func(_ *rig, s *fleet.SessionSpec) { s.Account = "work" }),
+		"a resume":                   spec(fleet.ErrorUnsupported, `"resume"`, func(_ *rig, s *fleet.SessionSpec) { s.Resume = "ses_x" }),
+		"an agent":                   spec(fleet.ErrorUnsupported, `"agent"`, func(_ *rig, s *fleet.SessionSpec) { s.Agent = "writer" }),
+		"an effort with no model":    spec(fleet.ErrorInvalid, `needs a "model"`, func(_ *rig, s *fleet.SessionSpec) { s.Effort = "high" }),
+		"another mode":               spec(fleet.ErrorUnsupported, "permissionMode", func(_ *rig, s *fleet.SessionSpec) { s.PermissionMode = "plan" }),
 		"a reserved variable": spec(fleet.ErrorInvalid, "reserved", func(_ *rig, s *fleet.SessionSpec) {
 			s.Env = map[string]string{"OPENCODE_PURE": "1"}
 		}),
