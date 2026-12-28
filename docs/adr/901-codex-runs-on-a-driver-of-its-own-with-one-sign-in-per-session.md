@@ -596,7 +596,26 @@ No mode, `bypass` included, starts a session without the service's sandbox (§8)
 
 **Models.** The driver checks a model and an effort against `model/list` before it uses them,
 because Codex takes an unknown one without a word. It asks the session's own server, at every create,
-hidden models included. A list that cannot be read refuses only a create that names one of them. Both
+hidden models included. A list that cannot be read refuses only a create that names one of them. The
+newest list is kept beside the register and is what the runtime's row serves.
+
+So that the row has one before a first create (#998), it is also read with no session, once after a
+start of the service: in the background a free seat of the default account, else of another, is taken
+from the register as a create takes one, emptied, given a server with no thread and no keeper (as the
+sign-in of §1 starts one), asked for `model/list`, and given back once the server has stopped. No
+prompt is sent and no turn is spent. Where no seat is signed in, the server of the first sign-in is
+asked before it is stopped. The read **gives way**: a create, a move of a session to another seat and
+a removal of an account end it and wait until its seat is free, and one that was ended is run again
+afterwards. The account list counts the borrowed seat as free. The register holds the seat under a
+name of the read's own; after a service killed during the read, the next start empties and frees it
+before it reads, since the server ends with its pipes and had no thread, so it ran no tool. A read that
+fails keeps the stored list, is logged once and is not tried again until a sign-in or a start of the
+service. Where every seat is held at a start, nothing is read and the stored list stays until a create
+reads it. Rejected: **a read whenever a seat is given back**, which would take a home at moments
+nobody asked for, and **a copy of the
+sign-in file in a folder of the read's own**, because the service never reads that file and Codex
+renews it in place; **the create waiting for the read**, which would spend the create's time on a list
+it reads itself. Both
 are named again with every new turn, from the session's record. A switch is kept with the session and sent
 with the next turn, also after a resume or a move; the running turn is not changed. Its receipt is
 `queued`, and `pins` says whether the value was taken once `thread/settings/updated` names it. The values are

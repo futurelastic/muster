@@ -568,6 +568,8 @@ func (d *Driver) create(ctx context.Context, spec fleet.SessionSpec, call string
 	if err := d.records.Save(s.key, s.rec); err != nil {
 		return nil, d.storeFailed(err)
 	}
+	// Until the create ends: a read of the models may not have the seat this one needs.
+	defer d.keepSeats()()
 	seat, err := d.seats.take(s.key, spec.Account)
 	if err != nil {
 		d.forgetRecord(s.key)
@@ -1515,6 +1517,14 @@ func (d *Driver) takeOver() error {
 		settle(d.ctx)
 	}()
 	for _, seat := range doc.Seats {
+		// A read of the models that the last run did not finish (#998). It started no tool,
+		// so its seat is emptied here, before this run looks for one to read on.
+		if seat.Holder == reader {
+			if err := d.seats.giveBack(seat.ID, reader); err != nil {
+				d.logf("codex: the signed-in home a read of the models had could not be emptied: %s", logtext.Text(bareCause(err), logMax))
+			}
+			continue
+		}
 		// isSeatID: a holder this driver did not name is not its to end.
 		if isSeatID(seat.Holder) && !known[seat.Holder] {
 			unfinished[seat.Holder] = record{Seat: seat.ID}

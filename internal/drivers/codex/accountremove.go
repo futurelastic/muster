@@ -142,6 +142,7 @@ func (d *Driver) RemoveAccount(_ context.Context, id string, req driver.AccountR
 		d.wg.Done()
 	}()
 
+	defer d.keepSeats()() // a read of the models is no session of the account
 	digest := ""
 	if doc := d.seats.view(); doc.account(id) != nil {
 		digest = id
