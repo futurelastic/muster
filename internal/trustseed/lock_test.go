@@ -88,20 +88,21 @@ func TestSeedPathTakesAStaleLockOver(t *testing.T) {
 	}
 }
 
-func TestAPassWithNothingToAddDoesNotWaitForTheLock(t *testing.T) {
+// A folder seeded before has nothing to lose to a lock that stays held: the
+// create must not say its seed was not kept.
+func TestAHeldLockIsNoLossWhenThereIsNothingToAdd(t *testing.T) {
 	s, statePath, folder, cl := seedFixture(t)
 	if err := s.SeedPath(folder); err != nil {
 		t.Fatal(err)
 	}
-	s.lockWait = time.Minute
+	s.lockWait = 20 * time.Millisecond
 	heldLock(t, statePath, time.Now())
 
-	start := time.Now()
 	if err := s.SeedPath(folder); err != nil {
 		t.Fatal(err)
 	}
-	if took := time.Since(start); took > 5*time.Second {
-		t.Errorf("took %v for a folder already seeded", took)
+	if got := s.Counters()[CounterLostRace]; got != 0 {
+		t.Errorf("lost_race = %d, want 0", got)
 	}
 	if lines := cl.all(); len(lines) != 1 {
 		t.Errorf("want only the first seed's line, got %q", lines)

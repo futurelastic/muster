@@ -796,24 +796,18 @@ var seededKeys = []string{trustKey, importsApprovedKey, importsShownKey}
 // wants some of a batch seeded even when the rest raced would be reading a
 // promise this function does not make.
 //
-// The file is looked at first without the runtime's lock: it is only ever
-// replaced whole, and a pass with nothing to add has no reason to make a save
-// wait.
+// A lock that stays held is no loss to a pass with nothing to add, and the file
+// is only ever replaced whole, so that one case is looked at without it.
 func (s *Seeder) ensureKeys(targets []string) (granted grants, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	defer LockStateFile(s.statePath)()
 
-	_, raw, err := s.readState()
-	if err != nil {
-		return grants{}, err
-	}
-	if out, _, err := s.withKeys(raw, targets); err != nil || out == nil {
-		return grants{}, err
-	}
-
 	release, err := LockRuntimeState(s.statePath, s.lockWait)
 	if errors.Is(err, ErrLockHeld) {
+		if s.lacksNothing(targets) {
+			return grants{}, nil
+		}
 		return grants{}, fmt.Errorf("%w: %w", errLostRace, err)
 	}
 	if err != nil {
@@ -843,6 +837,17 @@ func (s *Seeder) ensureKeys(targets []string) (granted grants, err error) {
 		return grants{}, fmt.Errorf("trustseed: writing %s: %w", s.statePath, err)
 	}
 	return granted, nil
+}
+
+// lacksNothing says the state file can be read and already holds every key of
+// s.keys for every one of targets.
+func (s *Seeder) lacksNothing(targets []string) bool {
+	_, raw, err := s.readState()
+	if err != nil {
+		return false
+	}
+	out, _, err := s.withKeys(raw, targets)
+	return err == nil && out == nil
 }
 
 // readState reads the state file and what it was when read.
