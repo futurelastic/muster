@@ -2179,9 +2179,10 @@ picker instead of a free-text box (`docs/api.md`, `GET /v1/runtimes`). The
 policy, and needs no configuration. An Agent Client Protocol runtime reports what
 a scratch session of its agent offers, read after each start of the service, and
 takes no declared list either. The Claude Code runtime has no catalogue to
-ask, so it reports the aliases its CLI documents (`opus`, `sonnet`, `haiku`). To
-offer other ids, declare them in the file `FLEET_CONFIG` names, keyed by runtime
-id:
+ask, so it reports every alias its CLI documents (`default`, `best`, `fable`,
+`sonnet`, `opus`, `haiku`, `sonnet[1m]`, `opus[1m]`, `opusplan`), each with a
+display name. To offer other ids, declare them in the file `FLEET_CONFIG` names,
+keyed by runtime id:
 
 ```json
 { "models": { "claude-code-tmux": ["opus", "sonnet", "haiku", "claude-opus-4-1"] } }
