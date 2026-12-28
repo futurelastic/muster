@@ -16,13 +16,19 @@ import (
 // a REAL multiplexer (muster #449): a pane that is quiet keeps the same fingerprint,
 // so a listing serves its screen from the cache and asks the multiplexer to read
 // nothing; a pane that prints moves it, so the very next listing reads it and reports
-// what it printed. The fake models that rule; only the real thing can show the
-// multiplexer keeps it.
+// what it printed; and one that redraws a line in place, moving no cursor and
+// adding no scrollback, moves it too, which is what lets a pane be reused seconds
+// after it printed (muster #877). The fake models that rule; only the real thing
+// can show the multiplexer keeps it.
 func TestLiveActivityFingerprintMatchesOutput(t *testing.T) {
 	if os.Getenv("FLEET_TMUX_INTEGRATION") != "1" {
 		t.Skip("set FLEET_TMUX_INTEGRATION=1 to run against a real multiplexer")
 	}
-	bin, err := exec.LookPath("tmux")
+	name := os.Getenv("FLEET_TMUX_BIN") // the version a CI job built for this
+	if name == "" {
+		name = "tmux"
+	}
+	bin, err := exec.LookPath(name)
 	if err != nil {
 		t.Skip("no multiplexer on PATH")
 	}
@@ -38,8 +44,9 @@ func TestLiveActivityFingerprintMatchesOutput(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	wake := filepath.Join(dir, "wake")
-	body := "echo ready; while [ ! -f '" + wake + "' ]; do sleep 0.2; done; echo woke; exec sleep 600"
+	wake, redraw := filepath.Join(dir, "wake"), filepath.Join(dir, "redraw")
+	body := "echo ready; while [ ! -f '" + wake + "' ]; do sleep 0.2; done; printf 'woke spin-1'; " +
+		"while [ ! -f '" + redraw + "' ]; do sleep 0.2; done; printf '\\rwoke spin-2'; exec sleep 600"
 	cmd := exec.Command(wrapper, "new-session", "-d", "-x", "80", "-y", "24", "-s", "reuse-live", "sh", "-c", body)
 	cmd.Env = append(os.Environ(), "LANG=en_US.UTF-8", "LC_ALL=en_US.UTF-8")
 	if out, err := cmd.CombinedOutput(); err != nil {
@@ -134,5 +141,40 @@ func TestLiveActivityFingerprintMatchesOutput(t *testing.T) {
 	}
 	if !strings.Contains(text(caps), "woke") {
 		t.Errorf("the first listing after the pane printed still reports the old screen: %q", text(caps))
+	}
+
+	// In place: the same columns rewritten. Size, cursor and scrollback stay what
+	// they were, so the activity second is all that can say the screen changed.
+	time.Sleep(2200 * time.Millisecond)
+	list()
+	before = reads()
+	quiet, _ := list()
+	if got := reads() - before; got != 0 {
+		t.Fatalf("the pane was read %d time(s) before the redraw, want it served from its capture", got)
+	}
+	if err := os.WriteFile(redraw, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(100 * time.Millisecond) {
+		out, err := exec.Command(wrapper, readCommand, "-p", "-t", rows[0].paneID).Output()
+		if err == nil && strings.Contains(string(out), "spin-2") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the pane never redrew")
+		}
+	}
+	before = reads()
+	after, caps := list()
+	if got := reads() - before; got != 1 {
+		t.Errorf("the first listing after an in-place redraw read the pane %d time(s), want 1", got)
+	}
+	if !strings.Contains(text(caps), "spin-2") {
+		t.Errorf("the first listing after an in-place redraw still reports the old screen: %q", text(caps))
+	}
+	_, was, _ := strings.Cut(quiet[0].sig, "|")
+	_, is, _ := strings.Cut(after[0].sig, "|")
+	if was != is {
+		t.Errorf("the redraw moved more than the activity second (%q -> %q), so this proved less than it says", was, is)
 	}
 }

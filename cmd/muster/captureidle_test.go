@@ -17,18 +17,18 @@ func TestParseCaptureReuse(t *testing.T) {
 		wantOn         bool
 		noteContains   []string
 	}{
-		{"both absent is the default, on", "", "", 2 * time.Minute, 30 * time.Second, true, nil},
-		{"blank is absent", "  ", " ", 2 * time.Minute, 30 * time.Second, true, nil},
+		{"both absent is the default, on", "", "", 2 * time.Second, 30 * time.Second, true, nil},
+		{"blank is absent", "  ", " ", 2 * time.Second, 30 * time.Second, true, nil},
 		{"both set", "10m", "1m", 10 * time.Minute, time.Minute, true, nil},
 		{"only the idle bound set", "5m", "", 5 * time.Minute, 30 * time.Second, true, nil},
-		{"only the ceiling set", "", "45s", 2 * time.Minute, 45 * time.Second, true, nil},
+		{"only the ceiling set", "", "45s", 2 * time.Second, 45 * time.Second, true, nil},
 		{"zero idle bound is off", "0", "", 0, 0, false, []string{"FLEET_CAPTURE_IDLE_AFTER=0", "reuse off"}},
 		{"off idle bound is off", "off", "", 0, 0, false, []string{"FLEET_CAPTURE_IDLE_AFTER=off"}},
 		{"OFF is case-blind", "", "OFF", 0, 0, false, []string{"FLEET_CAPTURE_IDLE_MAX=OFF"}},
 		{"zero ceiling is off", "", "0s", 0, 0, false, []string{"FLEET_CAPTURE_IDLE_MAX=0s"}},
-		{"a typo keeps the default", "soon", "", 2 * time.Minute, 30 * time.Second, true, []string{"ignoring FLEET_CAPTURE_IDLE_AFTER"}},
-		{"a negative keeps the default", "", "-5s", 2 * time.Minute, 30 * time.Second, true, []string{"ignoring FLEET_CAPTURE_IDLE_MAX"}},
-		{"a bare number has no unit and is not guessed", "30", "", 2 * time.Minute, 30 * time.Second, true, []string{"ignoring FLEET_CAPTURE_IDLE_AFTER"}},
+		{"a typo keeps the default", "soon", "", 2 * time.Second, 30 * time.Second, true, []string{"ignoring FLEET_CAPTURE_IDLE_AFTER"}},
+		{"a negative keeps the default", "", "-5s", 2 * time.Second, 30 * time.Second, true, []string{"ignoring FLEET_CAPTURE_IDLE_MAX"}},
+		{"a bare number has no unit and is not guessed", "30", "", 2 * time.Second, 30 * time.Second, true, []string{"ignoring FLEET_CAPTURE_IDLE_AFTER"}},
 		{"a typo beside a valid value keeps both", "5m", "later", 5 * time.Minute, 30 * time.Second, true, []string{"ignoring FLEET_CAPTURE_IDLE_MAX"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
