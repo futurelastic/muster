@@ -618,22 +618,24 @@ func (r *compatRun) commandEnds(ctx context.Context) error {
 		r.failed(id, "of a running turn's two commands %d are listed", max(len(listed)-1, 0))
 		return nil
 	}
-	turn := running(s)
-	frames, err := r.journal(s)
+	// The list is answered from the server's own store, and the item/started of a command
+	// goes out through its event loop, so the list can be answered first (muster #968). The
+	// turn is read on every look: the word that it started comes by that loop too.
+	_, named, err := r.waitJournal(ctx, s, func(frames []compatFrame) bool {
+		turn, items := running(s), map[string]bool{}
+		for _, f := range frames {
+			if p := f.params(); !f.in && f.Method == "item/started" && p.Item != nil && p.TurnID == turn && p.Item.Type == "commandExecution" {
+				items[p.Item.ID] = true
+			}
+		}
+		return !slices.ContainsFunc(listed, func(c compatCommand) bool { return c.ItemID != earlier && !items[c.ItemID] })
+	})
 	if err != nil {
 		return err
 	}
-	items := map[string]bool{}
-	for _, f := range frames {
-		if p := f.params(); !f.in && f.Method == "item/started" && p.Item != nil && p.TurnID == turn && p.Item.Type == "commandExecution" {
-			items[p.Item.ID] = true
-		}
-	}
-	for _, c := range listed {
-		if c.ItemID != earlier && !items[c.ItemID] {
-			r.failed(id, "a command of the running turn is not listed under its item")
-			return nil
-		}
+	if !named {
+		r.failed(id, "a command of the running turn is not listed under its item")
+		return nil
 	}
 	ack, err := r.d.Interrupt(ctx, fleet.Request{}, s.ref)
 	if err != nil {
