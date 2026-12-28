@@ -23,6 +23,11 @@ first final that carried it; a final that carried no entry has no heading.
   and reaches the runtime only with the last answer. **What to do:** a client that lists or auto-handles
   `waiting_input` sessions will now see these; send the prompt's `nonce` with every answer.
 
+- **A waiting message is no longer lost track of when the service stops while taking it back** (muster #864).
+  A message sent with `turn: next` could be left marked as queued and held nowhere: it stayed `open`, a cancel
+  answered `409`, and it ended `unknown` at its expiry although it was never delivered. It is now withdrawn, or
+  queued again. **What to do:** nothing.
+
 - **The API now says that a model or effort switch also moves the default** (muster #847, terminal runtime). No
   behaviour changed. `POST …/model` and `…/effort` type the runtime's own command, and the runtime saves the value
   in the user's settings as the default for new sessions, for every account that shares that settings file. A later session that names no
