@@ -358,10 +358,11 @@ func (d *Driver) folderSignInTime(folder string) (time.Time, error) {
 
 // refusalGeneration is what a refused block on credential measures a new sign-in
 // against: for an account folder, folderSignInTime; for any other credential,
-// the machine's own store (credentialGeneration). nil when it cannot be told.
+// the machine's own sign-in (machineRefusalGeneration). nil when it cannot be
+// told.
 func (d *Driver) refusalGeneration(credential string) *fleet.Timestamp {
 	if credential == credentialDefault {
-		return d.credentialGeneration()
+		return d.machineRefusalGeneration()
 	}
 	held, err := d.heldAccounts()
 	if err != nil {
@@ -379,6 +380,19 @@ func (d *Driver) refusalGeneration(credential string) *fleet.Timestamp {
 			return nil
 		}
 		return &t
+	}
+	return d.machineRefusalGeneration()
+}
+
+// machineRefusalGeneration is credentialGeneration, except that a sign-in file
+// that is not there is signedOut, as for an account folder: a block that began
+// with nobody signed in then ends on the sign-in that follows (muster #853).
+func (d *Driver) machineRefusalGeneration() *fleet.Timestamp {
+	if file, signInFile := d.machineSignInFile(); signInFile {
+		if _, err := os.Stat(file); errors.Is(err, fs.ErrNotExist) {
+			t := signedOut
+			return &t
+		}
 	}
 	return d.credentialGeneration()
 }

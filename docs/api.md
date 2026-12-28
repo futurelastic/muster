@@ -1924,8 +1924,9 @@ ready, and covers the retry. On the terminal runtime a `/` prompt without it is
 refused (`promptDelivery.outcome: "refused"`), except the session commands
 `/rename`, `/rc` and `/remote-control` under their own rules; a leading `!` is
 refused for everyone. An `Idempotency-Key` replay delivers nothing a second
-time. The agent-protocol runtimes still refuse such a prompt at the create,
-whoever sends it.
+time. The agent-protocol runtimes follow the same rule for a prompt that
+begins with `/` (muster #983): with the finding it is delivered as typed,
+without it the create is refused `invalid` and no session is made.
 
 **`settings`** (#247) is a JSON object passed to the agent CLI at launch as
 `--settings '<json>'`, for settings the CLI reads only at boot and from no

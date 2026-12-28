@@ -2204,6 +2204,17 @@ fleet was healthy through exactly this kind of transition, and all three were
 wrong, because all three ultimately quote the process's own announcement
 about itself.
 
+**What a change proves depends on the platform** (muster #853). Where the
+runtime keeps its sign-in in a file (Linux), the value is that file's time: a
+sign-in moves it and ordinary use does not. With no sign-in file (a machine
+signed in only by a token in its environment) the field is absent and no event
+fires. Whether renewing tokens also rewrites the file was not measured.
+Elsewhere the value is the time of the runtime's state file, which also changes
+in ordinary use, so `machine.account` can fire, and a session's `startedAt` can
+be older than `generation`, with no new sign-in. Do not restart sessions on that
+alone there. A service run without its record root reads the state file on Linux
+too, and a credential file the operator names is read as it is.
+
 It describes the credential the service itself runs under, the one every
 session started with none of its own shares (`"default"` in `machine.quota`); a
 token a create handed a session is not in that store, and rotating it raises
