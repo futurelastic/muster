@@ -786,6 +786,10 @@ func main() {
 		// FLEET_RECORD_ROOT above: a driver built for a test must not go
 		// stat'ing a real file merely because it was constructed.
 		//
+		// The default is the runtime's state file, which also holds the account's
+		// address. Where the runtime keeps a sign-in file, the driver takes the
+		// generation from that file instead (muster #853).
+		//
 		// FLEET_CREDENTIAL_PATH overrides the location, and setting it empty
 		// turns the feature off — every session then reports the field
 		// absent rather than a guessed value.

@@ -887,7 +887,10 @@ type SessionState struct {
 	// account folder it is that folder's own sign-in (muster #833): the
 	// sign-in file where the runtime keeps one, else the newer of the folder's
 	// state file and sign-in file. For every other session it is the store of
-	// the machine's own sign-in, the one machine.account reports.
+	// the machine's own sign-in, the one machine.account reports: the sign-in
+	// file where the runtime keeps one, else its state file, which the runtime
+	// also writes in ordinary use, so there the value can move with no sign-in
+	// (muster #853).
 	//
 	// # What it answers, and what it does not
 	//
