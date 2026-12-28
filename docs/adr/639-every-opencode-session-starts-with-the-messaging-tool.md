@@ -36,13 +36,17 @@ Measured on the two supported runtime lines (1.19.6 and 2.6.6):
 1a. **On 1.x the question about the tool is never cancelled.** It is asked on a
    context the driver owns. A start waits a few seconds, then goes on; the answer
    is written to the session's record and announced when it comes. A runtime
-   whose question was still out when the service stopped is not taken over: a new
-   one is started, except for a session created with caller-supplied
-   environment, which is listed `unknown` until its caller revives it. A turn
-   still waiting for the answer at that stop does not run by itself and its text stays in the
-   conversation. It is reported `interrupted` (retryable) where the stopping
-   service ended the runtime, and `failed` (`MessageAbortedError`) where the
-   next start did, which is the default.
+   whose question is still out at a clean stop is ended by that stop, adoption
+   on or off (muster #840): left running, it would see the question cut and write
+   `MessageAbortedError` on the turn it is in. A new one is started, except for a
+   session created with caller-supplied environment, which is listed `unknown`
+   until its caller revives it. A turn still waiting for the answer at that stop
+   does not run by itself, its text stays in the conversation, and it is reported
+   `interrupted` (retryable). This is done by not writing the false error rather
+   than by recognising it later: a caller's abort writes the same one (measured
+   on 1.19.6). So a service that ends without a clean stop is not covered: a
+   runtime that outlives it is not taken over, and its turn can read `failed`
+   (`MessageAbortedError`).
 1b. **The entry's name ends in a hash of the session's token**, so a project
    cannot write it down in advance and a session keeps one name across relaunches
    and wakes. A random name per start was tried: a resumed conversation then

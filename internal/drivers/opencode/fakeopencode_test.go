@@ -767,6 +767,9 @@ func runFakeOpencode(args []string) {
 				select {
 				case <-r.Context().Done():
 					broken.Store(true)
+					// muster #840: before the marker, so a test that sees the
+					// marker finds the error on disk.
+					fakeAbortTurn()
 					_ = os.WriteFile(".fake-mcp-aborted", nil, 0o600)
 					return
 				case <-time.After(10 * time.Millisecond):
@@ -945,6 +948,7 @@ func runFakeOpencode(args []string) {
 			}
 			w.WriteHeader(http.StatusNoContent)
 		case path == "/session/"+sessionID+"/abort":
+			fakeAbortTurn()
 			writeJSON(w, true)
 		case path == "/session/"+sessionID+"/message":
 			// Passed through as the planted file holds them, parts and all, and cut to
@@ -1117,5 +1121,35 @@ func runProbeMCP(report string) {
 			result = map[string]any{}
 		}
 		_ = out.Encode(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": result})
+	}
+}
+
+// fakeAbortTurn is what 1.x writes on a reply it has not finished when the turn is
+// aborted, by a caller or by its question about the tool servers being cut off
+// (muster #840; measured on 1.19.6, the two are the same bytes): the reply is
+// completed and carries MessageAbortedError. With no unfinished reply in the
+// planted record it does nothing.
+func fakeAbortTurn() {
+	path := os.Getenv("XDG_DATA_HOME") + "/fake-messages.json"
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	var msgs []map[string]any
+	if json.Unmarshal(raw, &msgs) != nil || len(msgs) == 0 {
+		return
+	}
+	info, _ := msgs[len(msgs)-1]["info"].(map[string]any)
+	at, _ := info["time"].(map[string]any)
+	if info["role"] != "assistant" || info["error"] != nil || at == nil {
+		return
+	}
+	if done, _ := at["completed"].(float64); done != 0 {
+		return
+	}
+	at["completed"] = time.Now().UnixMilli()
+	info["error"] = map[string]any{"name": "MessageAbortedError", "data": map[string]string{"message": "Aborted"}}
+	if raw, err = json.Marshal(msgs); err == nil {
+		_ = os.WriteFile(path, raw, 0o600)
 	}
 }

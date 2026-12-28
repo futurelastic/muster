@@ -141,7 +141,16 @@ func (s *server) detach() {
 
 // detachable reports whether a clean stop of the service leaves this server running:
 // its session has a record to be found again by, and a process of its own is up.
+//
+// Not a 1.x runtime that is still being asked about its tool servers (muster #840):
+// Shutdown ends that question, and a runtime alive to see it cut writes
+// MessageAbortedError on the turn it is in, which then reads as the turn's own
+// failure. Stopped first, it writes nothing and the turn reads `interrupted`. No
+// start would have taken it over anyway (adoptEngine).
 func (d *Driver) detachable(s *server) bool {
+	if m := s.messagingTool(); m != nil && m.Reason == messagingPending {
+		return false
+	}
 	return d.adopt && adoptSupported && d.store != nil && d.shared == nil &&
 		s.persisted.Load() && s.proc != nil && !s.proc.exited() && s.proc.pid() > 1
 }
@@ -189,11 +198,13 @@ func (d *Driver) adoptEngine(ctx context.Context, rec *sessionRecord) (adopted *
 		return nil, nil, false
 	}
 	// muster #639: a 1.x runtime that was still being asked about its tool servers
-	// had that request cut off when the earlier service stopped, and such a
-	// runtime cannot run a turn again. A new one is started.
+	// when the earlier service ended cannot be relied on to run a turn again: where
+	// it outlived that question, the question was cut off. A new one is started. A
+	// clean stop ends such a runtime itself (detachable, muster #840), so this one
+	// is met running after a service that ended without one.
 	if rec.MessagingTool != nil && rec.MessagingTool.Reason == messagingPending {
-		d.say("opencode: session %s: the runtime an earlier service left running (pid %d) is not adopted: "+
-			"it was still connecting its tool servers when that service stopped; a new one is started", rec.ID, rec.Pid)
+		d.say("opencode: session %s: the runtime of an earlier service (pid %d) is not adopted: "+
+			"it was still connecting its tool servers when that service ended; a new one is started", rec.ID, rec.Pid)
 		return nil, nil, false
 	}
 	// A posture this driver would not start the session in is not one it takes over.
