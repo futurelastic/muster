@@ -292,31 +292,37 @@ func (d *Driver) lockLifecycle(id string) func() {
 // done, by calling unlock; on an error there is nothing to unlock.
 func (d *Driver) liveFor(ctx context.Context, id string) (knownSession, func(), error) {
 	unlock := d.lockSession(id)
+	// The lock is the caller's only once this returns it. Anything else that ends this
+	// call frees it, a panic included: a send and the next-turn follower recover from
+	// one and go on serving the session (muster #816).
+	handed := false
+	defer func() {
+		if !handed {
+			unlock()
+		}
+	}()
 	k, ok := d.wasSeen(id)
 	if !ok {
-		unlock()
 		return knownSession{}, nil, fmt.Errorf("%w: %q", fleet.ErrNoSuchSession, id)
 	}
 	if err := d.requireLive(k); err != nil {
-		unlock()
 		return knownSession{}, nil, err
 	}
 	if d.phaseOf(k.srv) == phaseWedged {
 		// Only reachable with no idle bound set (nothing then takes the session's lock for
 		// a write, so the replacement is not waited out): the write is refused as a
 		// restart refuses it, retryable, with nothing sent (muster #513).
-		unlock()
 		return knownSession{}, nil, d.wedgedError("this session")
 	}
 	if d.phaseOf(k.srv) == phaseParked {
 		nk, err := d.revive(ctx, id, k, &unlock)
 		if err != nil {
-			unlock()
 			return knownSession{}, nil, err
 		}
 		k = nk
 	}
 	k.srv.touch(d.now())
+	handed = true
 	return k, unlock, nil
 }
 
@@ -591,7 +597,8 @@ func (d *Driver) parkIdle() {
 		if quiet < d.idleStop && !srv.watch.Load() {
 			continue
 		}
-		d.tryPark(id, srv)
+		// muster #816: a panic costs the pass this one session, which stays running.
+		d.contained("the idle check of session "+id, func() { d.tryPark(id, srv) })
 	}
 }
 

@@ -473,6 +473,10 @@ type Driver struct {
 	stateDir string
 	store    *recordStore
 
+	// onReached is a test seam (recover.go): called where a goroutine is about to
+	// use what an engine sent. nil in the service.
+	onReached func(site string)
+
 	// logf receives the one-line notices this driver has (muster #398): a server it
 	// stopped that no session held. Nil logs nothing; WithLogf sets it.
 	logf func(format string, args ...any)

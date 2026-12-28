@@ -350,9 +350,7 @@ func startReadLocked[T any](ctx context.Context, d *Driver, c *statusCache, cl *
 	cl.flight = f
 	g0 := c.gen
 	go func() {
-		fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), d.deadline)
-		defer cancel()
-		v, err := fetch(fctx)
+		v, err := fetchShared(ctx, d, fetch)
 		at := d.now()
 		c.mu.Lock()
 		if err == nil && c.gen == g0 && !at.Before(c.holdUntil) {
@@ -431,7 +429,16 @@ func (d *Driver) startStatusRefresh(ctx context.Context, srv *server) {
 // read that ran out of time (ctx ended) keeps the mark.
 func (d *Driver) fetchStatus(ctx context.Context, srv *server) (statusMap, error) {
 	var m statusMap
+	answered := false
+	defer func() {
+		// muster #816: a read that panicked concluded too. It is not a slow server, so
+		// no later listing may go on serving the last state in its place (§5.7).
+		if !answered {
+			srv.status.clearMissedBudget()
+		}
+	}()
 	err := d.do(ctx, srv, "GET", "/session/status", nil, &m)
+	answered = true
 	if err == nil {
 		// A read that raced a drop is still a true observation, so it is kept
 		// here regardless of gen.

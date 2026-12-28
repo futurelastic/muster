@@ -1342,7 +1342,21 @@ func (d *Driver) List(ctx context.Context, req fleet.Request, filter driver.List
 		wg.Add(1)
 		go func(srv *server, r *statusRead) {
 			defer wg.Done()
+			answered := false
+			// muster #816: a panic here costs this server its answer, or only the
+			// turn read that follows it, and no other server anything.
+			defer func() {
+				if p := recover(); p != nil {
+					d.sayPanic("the listing's read of session "+d.runtimeName(srv), p)
+					if !answered {
+						r.statuses, r.stale, r.err = nil, false, errPanicked("the listing's read of this session's runtime")
+					}
+				}
+			}()
+			d.reached(reachedListing)
 			r.statuses, r.staleAt, r.stale, r.refreshing, r.err = d.statusForListing(r.budget, ctx, srv)
+			answered = true
+			d.reached(reachedListingTurns)
 			if r.stale {
 				// The map is last known, not current: nothing in it may be
 				// observed as today's state (muster #549).
