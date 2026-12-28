@@ -21,6 +21,7 @@ import (
 
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/keeper"
+	"github.com/futurelastic/muster/internal/refresh"
 	"github.com/futurelastic/muster/internal/sandbox"
 )
 
@@ -70,6 +71,8 @@ type script struct {
 	SignedInAs string
 	// NoModels refuses the list of models.
 	NoModels bool
+	// ModelPage is the whole list of models in place of the usual one.
+	ModelPage string
 	// ResumesAs is the id it gives a thread that is resumed, "" for the thread's own.
 	ResumesAs string
 	// ReviewerSays and ProviderSays replace what it reports for the thread.
@@ -302,7 +305,7 @@ func standIn() {
 			}
 			var p struct{ Cursor string }
 			_ = json.Unmarshal(m.Params, &p)
-			page := modelPages[p.Cursor]
+			page := cmp.Or(sc.ModelPage, modelPages[p.Cursor])
 			if setting("openai_base_url") != "" { // the check changes between two that share an effort
 				page = strings.Replace(page, `{"reasoningEffort":"max"}`, `{"reasoningEffort":"high"},{"reasoningEffort":"max"}`, 1)
 			}
@@ -531,7 +534,7 @@ func quick() limits {
 		gate: 20 * time.Second, relink: 20 * time.Millisecond,
 		models: 5 * time.Second, answer: 2 * time.Second, confirm: time.Second, commands: 3 * time.Second,
 		again: []time.Duration{20 * time.Millisecond, 100 * time.Millisecond, 300 * time.Millisecond}, steady: 200 * time.Millisecond,
-		askGap: 50 * time.Millisecond, resetGrace: 2 * time.Minute}
+		askGap: 50 * time.Millisecond, resetGrace: 2 * time.Minute, list: refresh.Daily()}
 }
 
 func (r *rig) config(l limits) Config {

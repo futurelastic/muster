@@ -7,11 +7,13 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/guardfiles"
+	"github.com/futurelastic/muster/internal/refresh"
 	"github.com/futurelastic/muster/internal/sessionenv"
 )
 
@@ -309,8 +311,12 @@ func TestProbe_AnOldList(t *testing.T) {
 }
 
 func TestProbe_ProductionReads(t *testing.T) {
-	if l := defaultLimits(); len(l.probe) == 0 || l.probeAge <= 0 || slices.Min(l.probe) < time.Second {
+	l := defaultLimits()
+	if len(l.probe) == 0 || l.probeAge <= 0 || slices.Min(l.probe) < time.Second {
 		t.Errorf("the bounds are %v and %v", l.probe, l.probeAge)
+	}
+	if s := l.list; s != refresh.Daily() || s.Every+s.Check >= 24*time.Hour {
+		t.Errorf("the schedule is %+v", s)
 	}
 }
 
@@ -356,4 +362,117 @@ func TestProbe_NamesAndMakers(t *testing.T) {
 	if got := d.Models(); !got.Stored || len(got.IDs) != 5 || got.Labels != nil || got.Makers != nil {
 		t.Errorf("a list kept without them: %+v", got)
 	}
+}
+
+// testClock is the service's clock, moved forward by a test.
+type testClock struct{ ahead atomic.Int64 }
+
+func (c *testClock) now() time.Time       { return time.Now().Add(time.Duration(c.ahead.Load())) }
+func (c *testClock) pass(d time.Duration) { c.ahead.Add(int64(d)) }
+
+// dailyRig is a probeRig with a clock the test moves and a look at it every few
+// milliseconds.
+func dailyRig(t *testing.T, waits ...time.Duration) (*rig, Config, *testClock) {
+	t.Helper()
+	r, cfg := probeRig(t, waits...)
+	c := &testClock{}
+	cfg.limits.list.Check, cfg.now = 5*time.Millisecond, c.now
+	return r, cfg, c
+}
+
+// newerOffers is a list the agent did not have at first.
+func newerOffers() []any {
+	return []any{map[string]any{"id": "model", "category": "model", "type": "select",
+		"options": []any{map[string]any{"value": "a/newer", "name": "Newer"}}}}
+}
+
+// quiet fails unless the agent is not started for a while.
+func quiet(t *testing.T, r *rig, what string) {
+	t.Helper()
+	before := len(r.starts())
+	time.Sleep(200 * time.Millisecond)
+	if got := len(r.starts()) - before; got != 0 {
+		t.Errorf("the agent was started %d times %s", got, what)
+	}
+}
+
+// muster #1003: a list half a day old is read again with no restart and no create.
+func TestProbe_DailyRead(t *testing.T) {
+	r, cfg, c := dailyRig(t, time.Hour)
+	d := open(t, cfg)
+	first := waitModels(t, d)
+	r.script(script{Offers: newerOffers()})
+	c.pass(11 * time.Hour)
+	quiet(t, r, "for a list that is not old yet")
+
+	c.pass(2 * time.Hour)
+	eventually(t, "the list was read again", func() bool { return slices.Equal(d.Models().IDs, []string{"a/newer"}) })
+	if got := d.Models(); !got.ReadAt.After(*first.ReadAt) || got.Stored {
+		t.Errorf("the models are %+v, were %+v", got, first)
+	}
+	r.nothingLeft(d, "the daily read")
+}
+
+// muster #1003: a later read that fails keeps the list and is made again an hour
+// later, not after the short waits of the first read, and it is said once however
+// many tries fail.
+func TestProbe_AFailedDailyReadWaitsAnHour(t *testing.T) {
+	r, cfg, c := dailyRig(t, 5*time.Millisecond)
+	d := open(t, cfg)
+	first := waitModels(t, d)
+	r.script(script{RefuseAt: "session/new"})
+	before := len(r.starts())
+	said := func() int { return strings.Count(r.logged(), "could not be read") }
+	// The wait begins once the scratch session is gone, so the clock is not moved
+	// before that.
+	tried := func(n int) {
+		t.Helper()
+		eventually(t, "the list was tried", func() bool {
+			e, err := os.ReadDir(d.records.Dir())
+			return len(r.starts()) == before+n && err == nil && len(e) == 0 && said() > 0
+		})
+		quiet(t, r, "at once after one that failed")
+	}
+	c.pass(13 * time.Hour)
+	tried(1)
+	c.pass(50 * time.Minute)
+	quiet(t, r, "within the hour after one that failed")
+
+	c.pass(11 * time.Minute)
+	tried(2)
+	c.pass(61 * time.Minute)
+	tried(3)
+	if got := d.Models(); !slices.Equal(got.IDs, first.IDs) || !got.ReadAt.Equal(*first.ReadAt) {
+		t.Errorf("the models are %+v, were %+v", got, first)
+	}
+	if said() != 1 {
+		t.Errorf("the failure was said %d times:\n%s", said(), r.logged())
+	}
+	r.script(script{Offers: newerOffers()})
+	c.pass(61 * time.Minute)
+	eventually(t, "a read that works replaces the list", func() bool { return slices.Equal(d.Models().IDs, []string{"a/newer"}) })
+}
+
+// muster #1003: a create made while the daily read runs is not refused.
+func TestProbe_ACreateBesideTheDailyRead(t *testing.T) {
+	r, cfg, c := dailyRig(t, time.Hour)
+	d := open(t, cfg)
+	first := waitModels(t, d)
+	asked := func() (n int) {
+		for _, m := range r.methods() {
+			if m == "session/new" {
+				n++
+			}
+		}
+		return n
+	}
+	r.script(script{MuteAt: "session/new"})
+	c.pass(13 * time.Hour)
+	eventually(t, "the daily read asks for a session", func() bool { return asked() == 2 })
+	r.script(script{})
+	s := mustCreate(t, d, in(t.TempDir()))
+	if got := d.Models(); !got.ReadAt.Equal(*first.ReadAt) {
+		t.Errorf("the read had already ended: %+v", got)
+	}
+	mustClose(t, d, s)
 }

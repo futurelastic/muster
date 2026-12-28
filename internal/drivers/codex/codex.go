@@ -31,6 +31,7 @@ import (
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/driver"
 	"github.com/futurelastic/muster/internal/privfs"
+	"github.com/futurelastic/muster/internal/refresh"
 	"github.com/futurelastic/muster/internal/sandbox"
 	"github.com/futurelastic/muster/internal/sessioncred"
 	"github.com/futurelastic/muster/internal/sessionenv"
@@ -72,6 +73,11 @@ type limits struct {
 	// models bounds asking a session's server for its models, and answer any other
 	// question to it.
 	models, answer time.Duration
+	// list says how the list of models is kept less than a day old (models.go,
+	// muster #1003): one that is Every old is read again, a read that failed is made
+	// again after Retry, and every Check it is looked whether one is due. With no
+	// Check nothing looks.
+	list refresh.Schedule
 	// confirm is how long a message's id, or the answer to one whose turn has ended, is
 	// waited for.
 	confirm time.Duration
@@ -95,7 +101,7 @@ func defaultLimits() limits {
 		gate: 25 * time.Second, relink: 2 * time.Second, rehost: 30 * time.Second,
 		models: 5 * time.Second, answer: 10 * time.Second, confirm: 5 * time.Second, commands: 3 * time.Second,
 		again: []time.Duration{5 * time.Second, 30 * time.Second, 2 * time.Minute, 10 * time.Minute}, steady: time.Minute,
-		askGap: 2 * time.Minute, resetGrace: 2 * time.Minute}
+		askGap: 2 * time.Minute, resetGrace: 2 * time.Minute, list: refresh.Daily()}
 }
 
 // Driver is the codex runtime on one machine.
@@ -181,10 +187,11 @@ type Driver struct {
 	// models is the newest list a server gave.
 	models fleet.RuntimeModels
 	// reading is the read of the list that has a seat, nil for none, and keeping how many
-	// let none begin. listFailed is set once a read has failed (models.go).
+	// let none begin. listFailed is when a read last failed, zero when the list has been
+	// read since (models.go).
 	reading    *borrowed
 	keeping    int
-	listFailed bool
+	listFailed time.Time
 	// readEnded says that a read was ended for its seat and is to be run again.
 	readEnded bool
 }
@@ -220,6 +227,7 @@ type Config struct {
 	// candidate is set by `muster compat` alone (compat.go).
 	candidate   *candidate
 	goos        string
+	now         func() time.Time
 	limits      *limits
 	host        func() (*fleet.SandboxSupport, string)
 	endLabelled func(label string) (bool, error)
@@ -273,6 +281,9 @@ func New(cfg Config) (*Driver, error) {
 	if cfg.limits != nil {
 		d.limits = *cfg.limits
 	}
+	if cfg.now != nil {
+		d.now = cfg.now
+	}
 	if d.logf == nil {
 		d.logf = func(string, ...any) {}
 	}
@@ -307,6 +318,10 @@ func New(cfg Config) (*Driver, error) {
 			Reason: "the codex runtime's record of its signed-in homes cannot be used; `muster doctor` and the service log say why"}
 	}
 	d.readListSoon()
+	if d.limits.list.Check > 0 {
+		d.wg.Add(1)
+		go d.keepListFresh()
+	}
 	return d, nil
 }
 
