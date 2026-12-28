@@ -463,13 +463,13 @@ func (d *Driver) snapshotOf(ans catalogAnswer) *catalogSnapshot {
 	if ans.efforts != nil {
 		snap.answer.efforts = make(map[string][]string, len(ans.efforts))
 		for id, vals := range ans.efforts {
-			snap.answer.efforts[id] = append([]string(nil), vals...)
+			snap.answer.efforts[id] = copyList(vals)
 		}
 	}
 	if ans.inputs != nil {
 		snap.answer.inputs = make(map[string][]string, len(ans.inputs))
 		for id, vals := range ans.inputs {
-			snap.answer.inputs[id] = append([]string(nil), vals...)
+			snap.answer.inputs[id] = copyList(vals)
 		}
 	}
 	if ans.contexts != nil {
@@ -481,6 +481,11 @@ func (d *Driver) snapshotOf(ans catalogAnswer) *catalogSnapshot {
 	snap.answer.names = maps.Clone(ans.names)
 	return snap
 }
+
+// copyList is a copy of a per-model list that is never nil (muster #1000). An entry
+// that is present and empty says the model takes nothing of the kind, and a nil
+// slice would be encoded as null where the API promises an empty list.
+func copyList(vals []string) []string { return append([]string{}, vals...) }
 
 // Models is the list GET /v1/runtimes reports for this runtime (muster #400):
 // the ids a create on this machine would accept, from the last catalog read.
@@ -514,7 +519,7 @@ func (d *Driver) Models() fleet.RuntimeModels {
 		efforts := map[string][]string{}
 		for _, id := range ids {
 			if vals, ok := snap.answer.efforts[id]; ok {
-				efforts[id] = append([]string(nil), vals...)
+				efforts[id] = copyList(vals)
 			}
 		}
 		if len(efforts) > 0 {
@@ -529,7 +534,7 @@ func (d *Driver) Models() fleet.RuntimeModels {
 		inputs := map[string][]string{}
 		for _, id := range ids {
 			if vals, ok := snap.answer.inputs[id]; ok {
-				inputs[id] = append([]string(nil), vals...)
+				inputs[id] = copyList(vals)
 			}
 		}
 		if len(inputs) > 0 {

@@ -201,7 +201,7 @@ func (d *Driver) outcome(a *attempt, srv *server, expires time.Time) (fleet.Cred
 	// Without a sign-in there was nothing to ask on, so the first one's server is asked
 	// for the models before it stops (muster #998).
 	d.mu.Lock()
-	owed := !d.fromThisRun()
+	owed := d.listDue()
 	d.mu.Unlock()
 	if owed {
 		if err := d.readList(d.ctx, srv.conn); err != nil && d.ctx.Err() == nil {

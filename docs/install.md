@@ -1256,7 +1256,8 @@ after changing it.
 It is one more local runtime: where the machine had one, name that one in `defaultRuntime`, or a
 create that names no runtime is refused.
 
-**One agent is started for a moment after each start of the service**, once per runtime, to read the
+**One agent is started for a moment after each start of the service, and again when the list it read is
+half a day old** (muster #1003), once per runtime, to read the
 models it offers (muster #919): guarded like any session, given no prompt, listed nowhere and removed
 with its folder. A model provider that `sessionEnv` gives only to some sessions is not asked. Why a
 runtime lists no models is in the service log.
