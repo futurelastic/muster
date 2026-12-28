@@ -31,6 +31,8 @@ table in `~/.config/muster/config.json`, writes the unit, runs `muster doctor`
 under the unit's own environment and prints it, then copies the running binary
 to `~/.local/bin/muster` (so an npm upgrade never changes what the unit
 executes), loads the unit and checks `/v1/health`.
+On macOS the service logs to `~/Library/Logs/muster.log`; on Linux to the journal
+(`journalctl --user -u muster`).
 The unit is a launchd job in the user's **Background** domain on macOS and a
 `systemd --user` service on Linux; it sets `FLEET_MACHINE` (the short
 hostname), `FLEET_ADDR` (`127.0.0.1:9470`), `FLEET_STATE_DIR`, `FLEET_CONFIG`
@@ -255,7 +257,7 @@ and restarts the service when it exits.
 ```sh
 muster service status        # unit present, loaded, running, healthy, which binary, and the health build matches it; exit 1 unless all hold
 muster service restore       # load it into the Background domain (macOS: moving a gui/<uid> copy out), start it, check health
-muster service uninstall     # unload and remove the unit; configuration, tokens, state and binary stay
+muster service uninstall     # unload and remove the unit; configuration, tokens, state, binary and the macOS log stay
 muster service uninstall --purge   # ...and delete them (the tokens go too)
 ```
 
@@ -396,7 +398,9 @@ supervising principal without the `keys` grant verifies clean and then refuses
 every keypress (#68).
 
 `muster doctor` reports each of these as a row — step 9 below — so the
-order of this page and the order of its output are the same.
+order of this page and the order of its output are the same. A failing row names
+its entry in `muster guide repair`, and `muster guide setup` is the short form of
+this page that the installed binary carries (muster #745).
 
 ## The procedure
 
@@ -451,6 +455,20 @@ order of this page and the order of its output are the same.
    idempotency keys and the event sequence live in memory and are lost on
    every restart (defect D5). The service creates it if it is missing; creating
    it yourself lets you choose the owner. Row: `state.dir`.
+
+   **Lost owner access is given back at start** (Linux and macOS). A state
+   directory, or the `muster.lock` in it, that no longer lets its owner read and
+   write it gets the owner bits back before the service takes the lock, and one
+   log line names each path with its old and new mode. Group and other bits stay
+   as they are. Nothing is changed through a link, on a directory another user
+   owns, or on any other file in the directory. `muster doctor` says when a start
+   would repair it. That holds for an installed service too: its macOS log is
+   outside this directory, in `~/Library/Logs/muster.log` (muster #964). launchd
+   opens a job's log before the job runs and starts no job whose log it cannot
+   open (`last exit code = 78: EX_CONFIG`, measured on macOS 26), so a unit
+   written by an earlier release, which logs into this directory, stays down
+   until `muster service install` rewrites it or you run `chmod u+rwx` on the
+   directory.
 
    **One service owns a state directory at a time.** The service takes it before
    it reads or changes anything in it, by holding a lock on `muster.lock` there
@@ -699,19 +717,40 @@ order of this page and the order of its output are the same.
        sessions are left out as unknown: their saved records stay, and they are not
        reported closed. A rename is refused then, because the new name cannot be
        shown free, and a new session is not given a name last seen there. A send
-       or other change already on its way to a server that does not answer can
-       still wait on it. That holds however long such a server is stopped: one
+       or other change already on its way to a server that does not answer is
+       given up at its deadline and answered as not known (`unknown` for a
+       delivery, `504` `outcome-unknown` otherwise, muster #828): the server may
+       still carry it out once it runs again. That holds however long such a server is stopped: one
        that stays stopped is never read as empty, and its sessions stay unknown,
        not given up, until it answers again (muster #868). A default server is
-       given up only once it is really gone — a missing socket file, or an empty
-       listing — or, on macOS, a refusal that the kernel's socket table agrees
-       the path has gone. At most eight reads of the default server wait at once,
-       and a service that stops kills the clients still waiting, so a stopped
-       server accumulates no orphaned client. New sessions go to the
+       given up only once it is really gone: a missing socket file, an empty
+       listing, or a refused connection. Linux and every other system except
+       macOS believe a refusal outright, because there a stopped server with a
+       full queue makes a client wait and only a server that is gone refuses.
+       macOS refuses on a full queue too, so there a refusal counts only when
+       the kernel's socket table agrees the path has gone. At most eight reads
+       of the default server wait at once, and a service that stops normally
+       kills the clients still waiting, so it leaves no orphaned client. After a
+       crash or a `SIGKILL` of the service, up to eight clients can stay until
+       the server answers. The service's own server is read
+       under the same rules (muster #960): a call returns by its deadline, a
+       stopped server leaves this machine's source `unreachable` and never
+       empty, and a send, close or rename asked of it is refused as not read,
+       not as a missing session. New sessions go to the
        named server. Until the last old session ends, a bare
        `kill-server` run from inside an *old* session still ends the old ones: they
        were started with the address in their environment, and a restart cannot take
        it back out.
+   - `FLEET_TMUX_FIXED_IDS=on` (muster #873, off by default) gives every new session
+     on the default runtime an id the service makes: 10 characters, fixed for the
+     session's life and never given to another one. The multiplexer session keeps
+     the readable name, so a rename moves the name and nothing kept by the id
+     moves with it. A session the service did not start gets an id when it is
+     first listed; sessions it already knew keep their name as their id. The id is
+     kept on the multiplexer session and in the state directory, and either copy
+     finds it again. Turning the setting off stops new ids being made and keeps the
+     ones made. A client that expects a create's `id` to equal the name it sent has
+     to read the returned `id` before this is turned on;
    - the default runtime offers a sandbox for the agent it starts (muster #345) on a
      host where the agent CLI was measured to start and authenticate inside the
      profile — `GET /v1/runtimes` shows `sandbox` there, or `sandboxUnavailable`
@@ -833,7 +872,7 @@ to it.
   `efforts` (the effort levels a client may switch a running session to, `POST …/effort`),
   `maxInputBytes`, `gateRemoteControlInput`, `statusLinePlanLimits`, `closedRetentionDays`,
   `inputAuditRetentionDays`, `deferredExpiryHours`, `profilingEndpoint`, `refuseRecordReads`, `sessionCredentials`, `humanProof`,
-  `humanRelay`, `quota` and `machineList` are read at start, so an edit that
+  `humanRelay`, `quota`, `accountChanged` and `machineList` are read at start, so an edit that
   changes one of them is **refused whole**, naming it, and none of that edit —
   principals and peers included — is applied until the service restarts. This is
   the same whole-file refusal an invalid file gets, for a different reason: the
@@ -1002,7 +1041,9 @@ What the folder holds:
 Answers a person gave once travel between the folders at each create and on the same interval as the
 trust seed (`FLEET_TRUST_SEED_INTERVAL`): folder trust, external imports, one-time notices,
 tool-server and API-key approvals. Answers are only ever added. Where one folder approved and another
-refused the same thing, neither answer is carried, and the next folder asks. A tool server you add to
+refused the same thing, neither answer is carried, and the next folder asks. The browser-tools
+question is the exception: your default account's answer, yes or no, goes to every folder that has
+none, and a folder with its own keeps it. A tool server you add to
 the default account reaches the others; one added under another account stays there, and removing one
 from the default does not remove it from them. `muster`'s health counters report it under
 `account_folder.*`.
@@ -1032,6 +1073,13 @@ that names a token or `CLAUDE_CONFIG_DIR`, a `required` one included, and those 
 from what its login shell would hand it. What the shared `settings.json` sets applies to every
 account, so keep tokens and `apiKeyHelper` out of it on a machine with several accounts
 ([client-guide.md](client-guide.md#creating-a-session)).
+
+**A program outside the service** (a scheduled job, a terminal, a chat bridge) starts no session, so
+it starts the runtime on the machine's original sign-in whatever the default is. Start it through
+`muster run-default -- <command>` to put it on the default account (muster #985,
+[client-guide.md](client-guide.md#running-a-command-on-the-default-account-without-a-session)). The
+service records where its accounts are each time it starts, so after an upgrade start it once before
+the first such run.
 
 **Where the sign-in is kept.** On Linux the agent CLI writes it to `.credentials.json` (mode 0600)
 inside the configuration folder.
@@ -1100,7 +1148,10 @@ on macOS it costs none as a rule. **After a lost sign-in a session goes to a fre
 one is lost too, it waits until you sign the account in once more, although another one may be free: the provider
 may have the account itself in doubt, and one session does not use up all of them.
 
-**Removing one, by hand** (until muster #796): `codex/register.json` in the state directory says which
+**Removing an account** is `DELETE /v1/runtimes/codex/accounts/{id}` (docs/spec/api-http.md): every
+folder of the account goes, once no session holds one. It signs nothing out at the provider.
+
+**Removing one folder of an account, by hand:** `codex/register.json` in the state directory says which
 folder is whose. Close its session, stop the service, sign the folder out, remove it and start the service,
 which then forgets it.
 
@@ -1131,8 +1182,9 @@ A session starts only when two things are true, and `muster doctor` has a row fo
 - **`runtime.codex.sandbox`: this machine can enforce the sandbox** (Linux 6.12 or newer, or macOS; the
   row `sandbox.host` has the details). On macOS the row also says whether the end of a session can be
   shown and whether `/etc/ssl/cert.pem` can be read; without either no session starts. Measured on macOS
-  26.7 (arm64) and 15.8 (x86_64). Every change is checked on arm64; x86_64 was checked when
-  this was built and is not on every change (`scripts/ci-macos-codex.sh` does it by hand). A create must ask for it, itself or through `createPolicy`; an empty
+  26.7 (arm64) and 15.8 (x86_64). Every change to what the runtime is built from is checked on
+  arm64; x86_64 was checked when this was built and is not on every change
+  (`scripts/ci-macos-codex.sh` does it by hand). A create must ask for it, itself or through `createPolicy`; an empty
   `"sandbox": {}` is enough, and `network: "closed"` is refused.
 
 **What the guard has to answer.** Codex runs it with no argument, with one event as JSON on standard
@@ -1161,15 +1213,15 @@ folders right again by itself, with one exception: if it does not start because 
 ### Agent Client Protocol runtimes
 
 Agents that speak the Agent Client Protocol run through one driver (ADR 805). Sessions on it are
-created, take messages one turn at a time, are interrupted, closed, and taken up again after a
-restart. It has no sandbox (muster #896), shows no permission request (#894) and keeps no record to
-read (#895). It needs `FLEET_STATE_DIR` and runs on Linux and macOS; it has been measured on Linux
-only.
+created, take messages one turn at a time, ask before a call, are interrupted, closed, and taken up
+again after a restart, and their record can be read. It has no sandbox (muster #896). It needs
+`FLEET_STATE_DIR` and runs on Linux and macOS; it has been measured on Linux only.
 
-**Create sessions with `permissionMode` `auto` or `bypass` for now.** A permission request cannot be
-answered yet (muster #894): where the agent's own configuration asks before a call, a session in
-`default` waits (`waiting_input`) until it is interrupted. In all three modes the guard judges every
-tool call.
+**Which calls a person is asked about is the agent's own configuration** (muster #894), and only in
+`permissionMode` `default`, which is also what a create without a mode gets: `auto` and `bypass` ask
+nobody. A request is the session's prompt, `waiting_input`, and is answered with `respond`
+([api.md](api.md), *A permission request on an `acp` session*). Unanswered, it holds the turn until
+it is interrupted. In all three modes the guard judges every tool call.
 
 Each entry of the `acp` object in the file `FLEET_CONFIG` names is one runtime, under an id you
 choose (a lower-case letter, then letters, digits or hyphens; not one of the service's own). Restart
@@ -1192,6 +1244,11 @@ after changing it.
 
 It is one more local runtime: where the machine had one, name that one in `defaultRuntime`, or a
 create that names no runtime is refused.
+
+**One agent is started for a moment after each start of the service**, once per runtime, to read the
+models it offers (muster #919): guarded like any session, given no prompt, listed nowhere and removed
+with its folder. A model provider that `sessionEnv` gives only to some sessions is not asked. Why a
+runtime lists no models is in the service log.
 
 **What the guard has to be.** A `.js`, `.mjs` or `.ts` plugin of the agent that exports exactly one
 function, whose hooks include `tool.execute.before`; a throw there refuses the call. A session installs
@@ -1220,6 +1277,10 @@ lists sessions, sends to one and answers one, in the protocol's `session/new`, `
 the agent has called the tool once. The reasons for not giving it are those of the `opencode` runtime
 below, and that the agent takes no tool server over HTTP. A credential for the service's own tool is
 also in the session's environment, as `MUSTER_SESSION_TOKEN_FILE`. Give `FLEET_ADDR` a fixed port.
+
+**The record and the turns** (muster #895) are read from the journal the session's keeper keeps in the
+session's folder, up to 128 MiB per session; past that the oldest entries are dropped and the record says
+so. The journal goes when the session is closed. Reading the record needs the `record` grant.
 
 **After a restart of the service** a session whose agent still runs goes on, and so does its turn.
 One whose agent has ended is started again and takes its conversation up, with its guard proved
@@ -1266,6 +1327,17 @@ engine and its adoption are untouched. The one place the set lives is the driver
 `supportedRuntime`; a binary that reports no version this service can read is not
 refused on that account, so a stand-in that does not answer `--version` cleanly is
 never mistaken for an unsupported build.
+
+**Admitting another version** means running the gated suite with it on Linux and
+on macOS. On Linux, set the variables under *Reproducing* in
+[ADR 575](adr/575-opencode-2x-wire.md) and run `go test ./internal/drivers/opencode`.
+The macOS half is the workflow `.github/workflows/opencode-macos.yml`, started by
+hand: record the digest of the new macOS archive in
+`scripts/opencode-releases.sha256`, name the version in the workflow, then run
+`gh workflow run opencode-macos.yml --ref <branch>`. It refuses an archive whose
+digest differs before anything is unpacked, never sets a variable that spends
+money, and puts the pass, fail and skip counts, with the reason of each skip, in
+the job summary. A run that never got a Mac says `Not run`, which is not a result.
 
 **Moving a session from the 1.x line to 2.x is one way** (muster #704): a session
 recorded on the 1.x line is relaunched on 2.x the first time the machine's runtime
@@ -1459,7 +1531,8 @@ own configuration carries under that name: one definition per agent.
 An `opencode` session runs with a home and configuration directories of its own,
 so it never reads the service user's instruction files (not
 `~/.config/opencode/AGENTS.md`, not a rules folder the operator keeps), and follows
-only the `AGENTS.md` of the project it works in. A Claude session on the same
+only the instruction files of the project it works in: its `AGENTS.md` (on the 1.x line a
+`CONTEXT.md` where there is none), never its `CLAUDE.md`. A Claude session on the same
 machine gets the operator's rules; without this setting an `opencode` session does
 not. To give every `opencode` session the same rules, list the files in
 `opencode.instructions` in the file `FLEET_CONFIG` names, as absolute paths:
@@ -1508,7 +1581,10 @@ expects), at most 1 MiB.
 
 ### What a pre-approved session reads of its project
 
-A session reads its project's `AGENTS.md`, pre-approved (bypass) or not. How it
+A session reads its project's `AGENTS.md`, pre-approved (bypass) or not, and not its
+`CLAUDE.md`: a project that keeps its rules in `CLAUDE.md` alone gives a session none. Every
+file name, per line, is in the session spec, "What a session reads of its project's
+instructions" (muster #824). How the `AGENTS.md`
 gets there, and what else of the project comes with it, differs by line:
 
 | Session | The project's `AGENTS.md` | The project's `opencode.json`, plugins and agents |
@@ -1585,10 +1661,12 @@ authority than starting a session).
   you want clients to rely on the same everywhere. A relaunch is judged the same way against the file as
   it then stands: remove a server and a parked session that names it is listed with the reason until it
   is put back.
-- **Which sessions get it.** `appliesTo` has the shape of a
+- **Which sessions get it.** `appliesTo` has the three selectors of a
   [`sessionEnv`](session-identity.md) entry's (`runtimes`, `agents`, `markers`: a
   session matches when its runtime is listed and it names one of the agents or
-  markers; an axis left out means any) and one axis of its own, `permissionModes`.
+  markers; an axis left out means any; `exceptUnder`, which only `sessionEnv` takes,
+  is refused here) and one axis of its own, `permissionModes`.
+  **`markers` is deprecated** (below, *`markers` is deprecated*).
   **A `bypass` session is excluded unless `permissionModes` names `"bypass"`**: left
   out, it means `["default"]`. Naming an agent or a marker that happens to run in
   `bypass` is not naming `bypass`. A remote server acts outside any sandbox by
@@ -1818,7 +1896,7 @@ that. So the operator chooses, in the file `FLEET_CONFIG` names:
 ```json
 {
   "providerCredentials": [
-    { "provider": "openai", "use": "api-key",      "appliesTo": { "markers": ["metered"] } },
+    { "provider": "openai", "use": "api-key",      "appliesTo": { "agents": ["metered"] } },
     { "provider": "openai", "use": "subscription" }
   ]
 }
@@ -1826,7 +1904,9 @@ that. So the operator chooses, in the file `FLEET_CONFIG` names:
 
 - **An entry names the provider (`openai`), the credential (`"subscription"` or
   `"api-key"`) and an optional `appliesTo`** with `runtimes`, `agents` and `markers`,
-  the same shape and the same matching as a `sessionEnv` entry's. **The first entry
+  the same shape and the same matching as those three of a `sessionEnv` entry's
+  (`exceptUnder` is `sessionEnv`'s alone and is refused here; `markers` is deprecated,
+  see *`markers` is deprecated* below). **The first entry
   whose scope matches a session decides**, in file order. An entry written after one
   that already matches everything it could is refused at start, naming it: it would do
   nothing. A misspelt runtime id is refused the same way.
@@ -1900,7 +1980,8 @@ default `packageCache` for a confined one.
 ```
 
 - **`appliesTo` is optional**, with `runtimes`, `agents` and `markers`: the same shape and the same
-  matching as a `sessionEnv` entry's, and `agents` also matches an `agentSpec`'s name. **For each key,
+  matching as those three of a `sessionEnv` entry's (`exceptUnder` is `sessionEnv`'s alone and is
+  refused here; `markers` is deprecated, see below), and `agents` also matches an `agentSpec`'s name. **For each key,
   the first rule that sets it and whose scope matches a create decides**, in file order. The keys are
   decided on their own: the `access` rule that matched says nothing about the sandbox, so a later rule
   that sets one still reaches the same create. A rule written after one that already decides every create
@@ -2032,6 +2113,22 @@ that does not gets none. A `packageCache` rule key makes a seed the machine's ow
   exists or lacks a manager's directory, `warn` when a runtime a rule reaches cannot start from it, `pass`
   otherwise; its detail says when no `sandbox` rule exists to give the unconfined creates a profile.
 
+### `markers` is deprecated
+
+A session's icon belongs at the end of its `name`, so `marker` leaves in a later
+version and `markers` leaves every `appliesTo` with it (muster #934,
+[ADR 934](adr/934-the-icon-is-part-of-the-name.md)): a `sessionEnv` entry's, a
+`providerCredentials` entry's, a `createPolicy` rule's and a tool server's.
+**Scope a rule by `agents` or `runtimes` instead.** It behaves as before until
+then.
+
+Move the rules before the callers. `markers` matches the `marker` a create sends
+and nothing in the name, so a create that puts its icon only in `name` already
+falls outside a rule that names it. `muster doctor` warns with row
+`config.markers`, naming every such rule by its place in the file:
+`createPolicy[0]`, `sessionEnv[2] (NAME)`, `providerCredentials[0] (openai)`,
+`opencode.mcp "name"`. A machine with no such rule has no row.
+
 ### Plan figures for the terminal runtime: `statusLinePlanLimits`
 
 The agent CLI reports how much of its subscription plan is used only to its **status line command**, so
@@ -2061,7 +2158,9 @@ that ran with the relay keeps it unless the resuming create says otherwise (#594
 `GET /v1/runtimes` carries a `models` list on every row, so a client can offer a
 picker instead of a free-text box (`docs/api.md`, `GET /v1/runtimes`). The
 `opencode` runtime reports what its own runtime lists, filtered by the provider
-policy, and needs no configuration. The Claude Code runtime has no catalogue to
+policy, and needs no configuration. An Agent Client Protocol runtime reports what
+a scratch session of its agent offers, read after each start of the service, and
+takes no declared list either. The Claude Code runtime has no catalogue to
 ask, so it reports the aliases its CLI documents (`opus`, `sonnet`, `haiku`). To
 offer other ids, declare them in the file `FLEET_CONFIG` names, keyed by runtime
 id:
@@ -2116,6 +2215,41 @@ Two things to know before turning it on:
 The runtime has its own "continue automatically" for some limits. A session it
 has already continued reads `working` and is skipped.
 
+### The account-changed dialog: `accountChanged`
+
+A resumed conversation stops on a dialog when the signed-in account is no longer
+the one that started it, and waits there until a person or a client answers. This
+machine can answer it itself:
+
+```json
+"accountChanged": "continue"
+```
+
+`ask` is the default and leaves every dialog alone. **Read this before setting
+`continue`:** continuing shares the conversation, including files the agent read,
+with the new account, whose organization's administrators may be able to read it.
+The setting is read at start and needs `FLEET_STATE_DIR`, where the service
+records which dialogs it has answered so that none is answered twice.
+
+With `continue` the service looks at its terminal sessions every 15 seconds and
+chooses "Continue, and don't ask again", never "Change login" or "Copy to". It
+answers only for a replaced sign-in: the account the session runs on now is
+signed in under the new address, and no other account on this machine
+([account folders](#account-folders-a-second-account-for-the-terminal-runtime))
+holds the old one. It leaves the dialog for a person, and says why once in its
+log, when:
+
+| the log says | what it means |
+|---|---|
+| `no-single-option` | the dialog does not offer exactly one option to continue and not be asked again, or that option is the highlighted one |
+| `other-account` | continuing would move the conversation from or to another account this machine holds |
+| `account-unknown` | the session's account cannot be told (it was handed a token, or two accounts share the address), an account's sign-in cannot be read, or the option names no address |
+| `not-recorded` | the answer could not be recorded, so it was not given |
+| `refused` | the screen moved, or another message was being typed; it is tried again |
+
+The answering rules were written from the dialog's wording, not from a screen
+captured live. A dialog worded differently is left unanswered.
+
 ### Sampling a slow service: the profiling endpoint
 
 Off by default. To take a CPU profile of a running release build, without
@@ -2154,7 +2288,10 @@ the **`record`** grant, which nothing implies and nobody holds by default
 install` enrols). To refuse the route outright on this machine, whatever grants are
 held, add `"refuseRecordReads": true` to the config file and **restart** the service
 (it is read at start; an edit made while the service runs is refused whole, naming
-it). The start logs a line saying the route is refused. Every call then answers
+it). The same switch refuses the read of what a session sent (`GET …/{id}/sent`,
+muster #739), and while it is on the service keeps no text of new sends; with it
+off, the service keeps the text of what sessions send to each other on disk in the
+state directory, for up to 30 days. The start logs a line saying the route is refused. Every call then answers
 `501 unsupported` with the reason `record-off`, for a local session, a peer target
 and a call relayed in alike; the grant is checked first, so a caller without it
 learns nothing about how the machine is set up.
@@ -2186,11 +2323,61 @@ Everything else answers `401 unauthorized`, reason `session-credential`. A send
 to a session on a peer is relayed under this machine's own identity, with the
 session asserted on the wire, so no session token ever reaches the peer.
 
+**A session that opens another session** can have the new one record it as
+`parent` (muster #914). It sends its token in `Fleet-Session-Proof`, beside the
+bearer it creates with, to the service on **its own** machine, also when the path
+names a peer. Keep the value off every command line, where other processes can
+read it: let the shell read the file and hand the header to `curl` on standard
+input (`printf` is part of the shell, so it starts no process).
+
+```sh
+printf 'Fleet-Session-Proof: %s\n' "$(cat "$MUSTER_SESSION_TOKEN_FILE")" |
+  curl -H @- -H @"$CLIENT_AUTH_HEADER" -H 'Content-Type: application/json' \
+       -H "Idempotency-Key: $KEY" -d '{"cwd":"/work/repo"}' \
+       http://127.0.0.1:9470/v1/machines/<machine>/sessions
+```
+
+`CLIENT_AUTH_HEADER` is an owner-only file holding the `Authorization: Bearer …`
+line of the principal that creates; the proof replaces none of it and grants
+nothing. An answer without `parent` means the proof was not recorded, and the
+service log says why. See [ADR 914](adr/914-a-create-may-carry-the-calling-sessions-credential-as-proof.md).
+
 `MUSTER_SESSION_TOKEN_FILE` is reserved, whether or not the setting is on: no
 create, revive or `sessionEnv` entry may name it. Off by default, because every
 other authority here is denied until written down — and once on, any session can
 type into any session this machine or its peers allow. The full reasoning is in
 [ADR 637](adr/637-a-session-holds-its-own-credential.md).
+
+#### The messaging tool every terminal session starts with
+
+With `sessionCredentials` on, every session the terminal runtime starts is given
+the service's own tool that lists sessions, sends to one and answers one. There is
+nothing else to set: it applies to every permission mode, sandboxed or not, and to
+a create, a resume and a relaunch alike. It is added to the agent's command line
+as `--mcp-config` naming a server `muster-sessions`, after the create's own
+`mcpConfig`, with `--allowedTools mcp__muster-sessions` so that a call is not
+asked about. Plan mode still asks before a send, and a deny rule of the user's or
+the project's still wins. The credential is read from its file by the server
+entry's `headersHelper`, so it is on no command line. A tool server of the user's
+or the project's with another name is untouched; one named `muster-sessions` is
+replaced. An `isolateConfiguration` session has the tool too.
+
+Where the session has a proxy (`HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY`, from
+the create, the machine or a startup file), `127.0.0.1`, `localhost` and `::1`
+are added to its `NO_PROXY`: the agent would otherwise send the tool's calls, and
+the credential, to the proxy.
+
+A start never fails for want of the tool; `messagingTool` says why a session is
+without it: `sessionCredentials` is off; sessions are started with no shell, or
+with a command of the operator's own; the service has no loopback address; the
+sandbox closes the network on Linux, which takes loopback with it; the session is
+older than the tool, or was not started by this service; the service's address
+changed since it was started; or it has not connected yet (it connects as it
+starts, after any question about trusting its folder). Sessions already running
+when the service is updated get the tool when they are next started. Give
+`FLEET_ADDR` a **fixed port**: with port `0` every restart moves the address. The
+full reasoning is in
+[ADR 640](adr/640-every-terminal-session-starts-with-the-messaging-tool.md).
 
 #### The messaging tool every opencode session starts with
 
@@ -2227,15 +2414,22 @@ every tool server it was configured with has connected or given up, a project's
 own included, and a request cut off before then leaves it unable to run a turn.
 So a start waits a few seconds and goes on: the state says the runtime has not
 answered yet, and changes, with a `session.state` event, when it has. A runtime
-still unanswered when the service stops is not taken over at the next start; a
-new one is started for the session. A session created with caller-supplied
-environment is the exception: the service never keeps that environment, so it
-cannot start one, and the session is listed `unknown` until its caller revives
-it. Either way, a turn that was still waiting for that answer when the service
-stopped does not run by itself, so send it again; the conversation keeps its text. That turn is reported `interrupted`
-(retryable) where the stopping service ended the old runtime
-(`FLEET_OPENCODE_ADOPT=off`). Where the next start ended it, as it does by
-default, it is reported `failed` with `MessageAbortedError`.
+still unanswered when the service stops is ended by that stop, with adoption on
+too, and the next start starts a new one for the session. A session created with
+caller-supplied environment is the exception: the service never keeps that
+environment, so it cannot start one, and the session is listed `unknown` until
+its caller revives it. Either way, a turn that was still waiting for that answer
+does not run by itself, so send it again; the conversation keeps its text. That
+turn is reported `interrupted` (retryable). A service that ends without a clean
+stop (a crash, a kill) cannot end the runtime first, so a runtime that outlives
+it marks that turn aborted. It is not taken over, and the next start reports the
+turn `interrupted` all the same, from what the session's record kept: a turn the
+caller aborted, or one the runtime failed, still reads `failed`. It reads
+`failed` as well where the record cannot tell: an abort sent with no reply
+running (and no message of the caller's waiting for one) leaves later cut turns
+of that same runtime unlabelled, and a record written by an earlier version kept
+nothing. (A record that could not be saved when the abort was sent is logged; an
+aborted turn can then read `interrupted`.)
 
 The service listens on its loopback entries **earlier in a start** than on the
 rest while the runtime and the setting are both on, because a runtime connects its

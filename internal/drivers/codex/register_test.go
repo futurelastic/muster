@@ -46,7 +46,7 @@ func TestTake_NeverHandsOneSeatToTwo(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			holder := fmt.Sprintf("session-%d", i)
-			s, err := d.seats.take(holder)
+			s, err := d.seats.take(holder, "")
 			if err != nil {
 				if kind, reason, retry := kindOf(err); kind != fleet.ErrorConflict || reason != fleet.ReasonNoFreeSeat || !retry || !strings.Contains(err.Error(), "3") {
 					t.Errorf("refused with %v", err)
@@ -76,7 +76,7 @@ func TestTake_NeverHandsOneSeatToTwo(t *testing.T) {
 	if after := seatsHeld(d); len(after) != 3 || fmt.Sprint(after) != fmt.Sprint(before) {
 		t.Errorf("held before the restart %v, after %v", before, after)
 	}
-	if _, err := d.seats.take("late"); err == nil {
+	if _, err := d.seats.take("late", ""); err == nil {
 		t.Error("a held seat was handed out after a restart")
 	}
 	// One given back is the next one taken; the wrong holder gives back nothing.
@@ -85,12 +85,12 @@ func TestTake_NeverHandsOneSeatToTwo(t *testing.T) {
 			t.Error("a seat was given back by a session that does not hold it")
 		}
 		must(t, d.seats.giveBack(id, holder))
-		s, err := d.seats.take("late")
+		s, err := d.seats.take("late", "")
 		must(t, err)
 		if s.ID != id {
 			t.Errorf("took %s, freed %s", s.ID, id)
 		}
-		if _, err := d.seats.take("late"); err == nil {
+		if _, err := d.seats.take("late", ""); err == nil {
 			t.Error("one session took two seats")
 		}
 		break
@@ -102,7 +102,7 @@ func TestTake_NoneSignedIn(t *testing.T) {
 	d := r.driver(quick())
 	need := func(why string) {
 		t.Helper()
-		_, err := d.seats.take("s")
+		_, err := d.seats.take("s", "")
 		if kind, reason, retry := kindOf(err); kind != fleet.ErrorConflict || reason != fleet.ReasonSignInRequired || retry {
 			t.Errorf("%s: %v", why, err)
 		}
@@ -124,7 +124,7 @@ func TestTake_NoneSignedIn(t *testing.T) {
 	}
 	// Signed in again, by one more seat.
 	addAccount(t, r, d, "one@example.test")
-	if _, err := d.seats.take("s"); err != nil {
+	if _, err := d.seats.take("s", ""); err != nil {
 		t.Error(err)
 	}
 }
@@ -140,7 +140,7 @@ func TestGiveBack_EmptiesAndFollowsNoLink(t *testing.T) {
 	r := newRig(t)
 	d := r.driver(quick())
 	addAccount(t, r, d, "one@example.test")
-	s, err := d.seats.take("s")
+	s, err := d.seats.take("s", "")
 	must(t, err)
 	dir := d.seats.seatDir(s.ID)
 
@@ -179,7 +179,7 @@ func TestGiveBack_OneThatCannotBeEmptiedIsNotUsedAgain(t *testing.T) {
 	r := newRig(t)
 	d := r.driver(quick())
 	addAccount(t, r, d, "one@example.test")
-	s, err := d.seats.take("s")
+	s, err := d.seats.take("s", "")
 	must(t, err)
 	dir := d.seats.seatDir(s.ID)
 	must(t, os.Rename(dir, dir+".away")) // no folder to empty
@@ -190,7 +190,7 @@ func TestGiveBack_OneThatCannotBeEmptiedIsNotUsedAgain(t *testing.T) {
 	if strings.Contains(r.logged(), r.state) || !strings.Contains(r.logged(), s.ID) {
 		t.Errorf("logged: %s", r.logged())
 	}
-	if _, err := d.seats.take("next"); err == nil {
+	if _, err := d.seats.take("next", ""); err == nil {
 		t.Fatal("it was handed to the next session")
 	}
 	rep, err := InspectSeats(r.state)
@@ -200,7 +200,7 @@ func TestGiveBack_OneThatCannotBeEmptiedIsNotUsedAgain(t *testing.T) {
 	}
 	must(t, os.Rename(dir+".away", dir))
 	must(t, d.seats.giveBack(s.ID, "s"))
-	if _, err := d.seats.take("next"); err != nil {
+	if _, err := d.seats.take("next", ""); err != nil {
 		t.Error(err)
 	}
 }
@@ -209,7 +209,7 @@ func TestGiveBack_ASessionThatRemovedItsSignIn(t *testing.T) {
 	r := newRig(t)
 	d := r.driver(quick())
 	addAccount(t, r, d, "one@example.test")
-	s, err := d.seats.take("s")
+	s, err := d.seats.take("s", "")
 	must(t, err)
 	file := filepath.Join(d.seats.seatDir(s.ID), codexName, signInName)
 	must(t, os.Remove(file))
@@ -287,6 +287,32 @@ func TestStart_ARegisterItCannotReadStopsItAndRemovesNothing(t *testing.T) {
 	}
 }
 
+// muster #921: a named account with no home that works is refused as that account's,
+// with a working default beside it.
+func TestTake_ANamedAccountWithNoWorkingHome(t *testing.T) {
+	r := newRig(t)
+	d := r.driver(quick())
+	addAccount(t, r, d, "one@example.test")
+	two := addAccount(t, r, d, "two@example.test")
+	must(t, d.seats.update(func(doc *registerDoc) error {
+		for i := range doc.Seats {
+			if doc.Seats[i].Account == two {
+				doc.Seats[i].State = seatSignInRequired
+			}
+		}
+		return nil
+	}))
+	_, err := d.seats.take("s", two)
+	if kind, reason, retry := kindOf(err); kind != fleet.ErrorConflict || reason != fleet.ReasonSignInRequired || retry || !strings.Contains(err.Error(), "named account") {
+		t.Errorf("the take answered %v", err)
+	}
+	for _, seat := range d.seats.view().Seats {
+		if seat.Holder != "" {
+			t.Errorf("a home was taken: %+v", seat)
+		}
+	}
+}
+
 func TestDefaultAccount_IsThePersonsChoice(t *testing.T) {
 	r := newRig(t)
 	d := r.driver(quick())
@@ -316,7 +342,7 @@ func TestDefaultAccount_IsThePersonsChoice(t *testing.T) {
 	if def() != two {
 		t.Error("the default was lost at a restart")
 	}
-	if s, err := d.seats.take("s"); err != nil || s.Account != two {
+	if s, err := d.seats.take("s", ""); err != nil || s.Account != two {
 		t.Errorf("took %+v, %v", s, err)
 	}
 	// The default gone and two left: nobody's guess.
@@ -329,7 +355,7 @@ func TestDefaultAccount_IsThePersonsChoice(t *testing.T) {
 	if def() != "" {
 		t.Error("a default was chosen among two")
 	}
-	if _, reason, _ := kindOf(func() error { _, err := d.seats.take("t"); return err }()); reason != fleet.ReasonSignInRequired {
+	if _, reason, _ := kindOf(func() error { _, err := d.seats.take("t", ""); return err }()); reason != fleet.ReasonSignInRequired {
 		t.Errorf("a create without a default account is answered %q", reason)
 	}
 }

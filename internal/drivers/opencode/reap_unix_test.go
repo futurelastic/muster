@@ -306,6 +306,7 @@ func spawnStandIn(t *testing.T, s standIn) runningStandIn {
 		t.Fatal(err)
 	}
 	pid := cmd.Process.Pid
+	noteEngine(pid, port) // muster #941: it goes with the test process
 	// Waited on, so a stopped stand-in is gone and not a zombie that still answers
 	// signal 0.
 	go func() { _ = cmd.Wait() }()

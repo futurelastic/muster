@@ -35,7 +35,7 @@ A list under `sessionEnv` in the same JSON file `principals`, `peers`,
       "name": "FLEET_IDENTITY",
       "fromFile": "/absolute/path/an/operator/controls",
       "required": true,
-      "appliesTo": {"agents": ["some-agent"], "markers": []}
+      "appliesTo": {"agents": ["some-agent"]}
     }
   ]
 }
@@ -47,16 +47,17 @@ A list under `sessionEnv` in the same JSON file `principals`, `peers`,
 | `fromFile` | An absolute path this machine reads **fresh on every create** — see "Restart enables it; rotation needs nothing" below. "Absolute" follows the host's own rule: a leading `/` on Unix; a drive or UNC path on Windows (`C:\\ProgramData\\…\\token` once JSON-escaped). A relative path is refused on every host. It may carry the `{agent}` placeholder, so one entry reads a different file per agent — see "One entry, a file per agent". |
 | `fromSession` | The other source: the created session's own identity, `"ref"` (`<machine>/<id>`) or `"id"` (the bare id). Exactly one of `fromFile` / `fromSession` per entry — see "Exporting the session's own identity" below. |
 | `required` | Fail closed (`true`) or omit the variable (`false`) when the file cannot be used. An omission is quiet only when the file does not exist; a file that is there and unusable is reported — see "A `fromFile` value is one line". Per entry, not machine-wide — see "Fail-closed, per entry". |
-| `appliesTo` | Optional. `runtimes`, `agents` and/or `markers`: `runtimes` is matched against the runtime the session is created on, `agents` / `markers` against `SessionSpec.Agent` / `SessionSpec.Marker`. Absent or all-empty matches every session on every runtime the machine registers — see "Scoping: `appliesTo`". |
+| `appliesTo` | Optional. `runtimes`, `agents` and/or `markers`: `runtimes` is matched against the runtime the session is created on, `agents` / `markers` against `SessionSpec.Agent` / `SessionSpec.Marker`. Absent or all-empty matches every session on every runtime the machine registers. `markers` is **deprecated** — see *`markers` is deprecated*. `exceptUnder` takes sessions out again by their working folder — see "Scoping: `appliesTo`". |
 
 Nothing here is optional to *validate*: every entry is checked once, at daemon
 start, against the same rule set a Go test exercises directly
 (`ValidateSessionEnv` in `internal/drivers/tmux`) — an entry with neither or
 both of `fromFile` / `fromSession`, a relative path, a `fromSession` other than
-`ref` / `id`, a brace in `fromFile` that is not the `{agent}` placeholder, a bad
-variable name, or the same `name` declared twice (unless the
-two entries are scoped to disjoint runtimes — see "One variable name, a
-different source per runtime") all fail startup with a message naming the
+`ref` / `id`, a brace in `fromFile` that is not the `{agent}` placeholder, a path
+in `appliesTo.exceptUnder` that is not absolute, a bad variable name, or the
+same `name` declared twice (unless the two entries are scoped to disjoint
+runtimes — see "One variable name, a different source per runtime") all fail
+startup with a message naming the
 entry, rather than becoming a create-time refusal every later caller meets.
 
 ### Why this is config-file-only, with no `FLEET_` environment variable
@@ -277,6 +278,19 @@ other than the configured identity costs a configuration edit, not a code
 change and a deploy on the exact path where a bug means every new session on
 the machine refuses.
 
+### `markers` is deprecated
+
+A session's icon belongs at the end of its `name`, and `marker` leaves in a later
+version (muster #934, [ADR 934](adr/934-the-icon-is-part-of-the-name.md)). So does `markers`
+in every `appliesTo`: a `sessionEnv` entry's, a `providerCredentials` entry's, a
+`createPolicy` rule's and a tool server's. **Scope a rule by `agents` or
+`runtimes` instead.**
+
+Move the rules first. `markers` matches the `marker` a create sends and nothing in
+the name, so a create that puts its icon only in `name` already falls outside a
+rule that names it. `muster doctor` lists every rule that names a marker, by its
+place in the file (row `config.markers`).
+
 ### How the three selectors combine
 
 `runtimes` is a gate in front of `agents`/`markers`, not a third alternative
@@ -294,7 +308,7 @@ An empty list on any axis means "any" for that axis. So:
 | `{"runtimes": ["opencode"]}` | every session on that runtime, whatever its agent or marker |
 | `{"agents": ["sid"]}` | sessions of that agent, on every runtime — unchanged from before `runtimes` existed |
 | `{"runtimes": ["opencode"], "agents": ["sid"]}` | that agent's sessions on that runtime only |
-| `{"runtimes": ["opencode"], "agents": ["sid"], "markers": ["filing"]}` | on that runtime, sessions of that agent **or** carrying that marker |
+| `{"runtimes": ["opencode"], "agents": ["sid"], "markers": ["filing"]}` | on that runtime, sessions of that agent **or** carrying that marker (deprecated) |
 
 `agents` and `markers` alternate with each other exactly as they always did;
 adding `runtimes` narrows what they reach and never widens it.
@@ -303,6 +317,45 @@ The runtime matched is **the one serving the create** — the driver's own id �
 not the `runtime` a caller put in the request, which is empty whenever the
 caller took the default and which a caller must not be able to use to pull a
 credential into a runtime it was not scoped to.
+
+### Leaving out a working folder: `exceptUnder`
+
+Every selector above only says which sessions an entry is for. The same agent can
+run both ordinary sessions and sessions whose folder belongs to a chat bridge,
+where people outside the organization write the prompts. `exceptUnder` keeps a
+credential out of the second kind without taking the agent off the entry:
+
+```json
+{"name": "SOME_API_TOKEN", "fromFile": "/absolute/path",
+ "appliesTo": {"agents": ["some-agent"], "exceptUnder": ["/absolute/path/of/a/bridge"]}}
+```
+
+- A session whose working folder (`cwd`) is one of these folders, or anywhere
+  below one, is outside the entry's reach, whatever its runtime, agent or marker.
+  **The exclusion wins over the selectors that include.** For that session the
+  entry does not exist: not provisioned, not required, not compared against.
+- It is judged at every start of the session: the create, a resume, and a
+  relaunch or restart.
+- Paths are absolute; one that is not is refused at startup.
+- Folders are compared as folders, after symbolic links are resolved. A link that
+  leads into an excluded folder is inside it, and on a volume that ignores letter
+  case another spelling is the same folder. A sibling that merely shares the
+  prefix (`bridge-archive` beside `bridge`) is not under it. A Windows directory
+  junction is not resolved: one that points *below* an excluded folder is not
+  recognized.
+- A working folder that cannot be resolved (relative, missing, unreadable) is
+  treated as excluded. A run that names no folder at all, such as a sign-in or
+  status run, is not.
+- Only `sessionEnv` takes this key. `providerCredentials`, `createPolicy` and the
+  opencode tool servers' `appliesTo` refuse it.
+
+What it does **not** do: it leaves a variable out of the session's environment,
+and that is all. It does not stop a session from reading the file itself (use a
+sandbox or file permissions for that), it does not remove a variable the caller
+sent in `env`, and a key linked through the credentials routes is not an entry in
+this file, so it is not covered. Something that needs the variable in that
+session, such as a tool server that reads it or a `providerCredentials` rule that
+names `api-key`, refuses the create.
 
 ### Hazard: an unscoped entry reaches every runtime, including ones registered later
 
@@ -394,11 +447,12 @@ resolved name *is* the id, so a rename moves the session's id** — the process
 keeps the value it booted with, which after a rename no longer matches the
 session's current id or name.
 
-> **Accepted, not built.** A contract that separates the id from the name — the
-> service mints an opaque id, fixed for the session's life, so a rename changes
-> only the name and this value stays current — is recorded in
-> [ADR 870](adr/870-a-session-has-a-fixed-id-made-by-the-service-and-a-separate-name.md)
-> and built by #871–#873. This page describes the build today.
+> **With the fixed-id setting on** (`FLEET_TMUX_FIXED_IDS=on`, muster #873) a
+> session on the terminal runtime is given this value as an opaque id the service
+> made, fixed for the session's life, so a rename changes only the name and the
+> value stays current. A session made with the setting off is as described above.
+> The contract is recorded in
+> [ADR 870](adr/870-a-session-has-a-fixed-id-made-by-the-service-and-a-separate-name.md).
 
 **Only runtimes that know the id before the process starts can honour it.** The
 service resolves the id at create, so it exists before the process starts; whether

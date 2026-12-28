@@ -4,6 +4,7 @@ package live
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
@@ -586,6 +587,9 @@ func (st *cellState) switchHalf(ctx context.Context, id, kind string, g kit.Gran
 		return false, "", fmt.Errorf("read applied %s: %w", kind, err)
 	}
 	start := applied(sess, kind)
+	if start == "" {
+		start = pinned(sess, kind)
+	}
 	target := ""
 	for _, v := range values {
 		if v != start {
@@ -625,6 +629,12 @@ func (st *cellState) switchTo(ctx context.Context, id, kind, value string) (stri
 	}
 	switch resp.Status {
 	case 200:
+		// A runtime's effort levels are of its models together, so a session
+		// whose model takes none refuses one (muster #936): that half did not run.
+		var rec kit.Receipt
+		if kind == "effort" && json.Unmarshal(resp.Body, &rec) == nil && rec.Outcome == "refused" {
+			return fmt.Sprintf("%s switch refused: %s", kind, firstNonEmpty(rec.Reason, "no reason")), nil
+		}
 	default:
 		if err := kit.GrantRefusal(resp.Status, resp.Body, st.relayed()); err != nil {
 			return "", err
@@ -634,7 +644,31 @@ func (st *cellState) switchTo(ctx context.Context, id, kind, value string) (stri
 		}
 		return "", fmt.Errorf("%s %q: unexpected status %d: %s", kind, value, resp.Status, kit.ErrorReason(resp.Body))
 	}
+	if kit.Traits(st.cell.Runtime).SwitchPins {
+		return "", st.confirmByPin(ctx, id, kind, value)
+	}
 	return "", st.waitSwitch(ctx, id, kind, value)
+}
+
+// confirmByPin confirms a switch on a runtime that says what it applied only
+// with the next turn: it sends one and reads the session's pins.
+func (st *cellState) confirmByPin(ctx context.Context, id, kind, want string) error {
+	if err := st.reply(ctx, kit.Nonce()); err != nil {
+		return fmt.Errorf("the turn after the %s switch: %w", kind, err)
+	}
+	sess, err := st.h.sessions.Get(ctx, st.cell.Target, id)
+	if err != nil {
+		return fmt.Errorf("read the %s pin: %w", kind, err)
+	}
+	return kit.PinHonoured(sess, kind, want)
+}
+
+// pinned is the value a session's pin says was applied, or "".
+func pinned(sess *kit.Session, kind string) string {
+	if pin := kit.PinOf(sess, kind); pin != nil {
+		return pin.Applied
+	}
+	return ""
 }
 
 // waitSwitch polls the session's applied value until it reads want.

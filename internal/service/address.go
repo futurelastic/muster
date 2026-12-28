@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -156,7 +157,7 @@ func (s *Service) resolveSession(ctx context.Context, req fleet.Request, q addre
 	// GET does not read the same absent id twice (muster #876).
 	var reads map[fleet.RuntimeId]sessionAnswer
 	if q.Address != "" {
-		matches := s.nameMatches(q)
+		matches := s.nameMatches(ctx, q, local)
 		if len(matches) > 0 {
 			return s.resolveByName(ctx, req, q, local, pending, matches, "")
 		}
@@ -204,7 +205,7 @@ func (s *Service) resolveSession(ctx context.Context, req fleet.Request, q addre
 // the name within that one driver's scope.
 func (s *Service) resolveWithin(ctx context.Context, req fleet.Request, q addressQuery, scope map[fleet.RuntimeId]driver.Driver, pending map[fleet.RuntimeId]unavailableRuntime, exactRT fleet.RuntimeId, viaExact runtimeResolution) (sessionTarget, *fleet.Error) {
 	if q.Address != "" {
-		if matches := s.nameMatches(q); len(matches) > 0 {
+		if matches := s.nameMatches(ctx, q, scope); len(matches) > 0 {
 			return s.resolveByName(ctx, req, q, scope, pending, matches, viaExact)
 		}
 	}
@@ -394,13 +395,33 @@ func (s *Service) defaultRuntimeLocked() fleet.RuntimeId {
 	return s.defaultRuntime
 }
 
-// nameMatches returns the history matches for an address, or nil when Names is
-// off. It is a memory read; no driver is asked.
-func (s *Service) nameMatches(q addressQuery) []nameMatch {
+// nameMatches returns the sessions an address names, or nil when Names is off:
+// this machine's name history, a memory read, and, where that has no current
+// holder of the name, a runtime that keeps a fixed id apart from the name it
+// holds (muster #873), which may know a session no listing of this service has
+// shown yet.
+func (s *Service) nameMatches(ctx context.Context, q addressQuery, scope map[fleet.RuntimeId]driver.Driver) []nameMatch {
 	if !q.Names || q.Address == "" {
 		return nil
 	}
-	return s.history.named(q.Address, q.Runtime)
+	matches := s.history.named(q.Address, q.Runtime)
+	if slices.ContainsFunc(matches, func(m nameMatch) bool { return m.Current }) {
+		return matches
+	}
+	for rt, d := range scope {
+		namer, ok := d.(driver.HandleNamer)
+		if !ok {
+			continue
+		}
+		id, startedAt, ok := namer.SessionOfHandle(ctx, q.Address)
+		if !ok {
+			continue
+		}
+		matches = slices.DeleteFunc(matches, func(m nameMatch) bool { return m.Runtime == rt && m.Ref.ID == id })
+		matches = append(matches, nameMatch{Runtime: rt, Ref: fleet.SessionRef{ID: id, Name: q.Address},
+			Current: true, StartedAt: &startedAt})
+	}
+	return matches
 }
 
 // ambiguousNameError is the 409 an address that fits several live sessions

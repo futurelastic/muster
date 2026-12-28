@@ -2,6 +2,7 @@ package service
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -134,12 +136,17 @@ func buildMux(svc *Service, cfg Config) *timedMux {
 	mux.HandleFunc("GET /v1/runtimes/{runtime}/credentials/{provider}/subscription/login/{id}", withAuth(svc, cfg, credentialsGate(svc, handleLoginStatus(svc))))
 	mux.HandleFunc("PUT /v1/runtimes/{runtime}/credentials/{provider}/subscription/login/{id}", withAuth(svc, cfg, credentialsGate(svc, handleLoginCode(svc))))
 	mux.HandleFunc("DELETE /v1/runtimes/{runtime}/credentials/{provider}/subscription", withAuth(svc, cfg, credentialsGate(svc, handleSignOut(svc))))
+	// Token files saved on this machine that belong to no account (muster #628).
+	// Local, like the routes above.
+	mux.HandleFunc("GET /v1/runtimes/{runtime}/saved-credentials", withAuth(svc, cfg, credentialsGate(svc, handleSavedCredentials(svc))))
+	mux.HandleFunc("DELETE /v1/runtimes/{runtime}/saved-credentials/{digest}", withAuth(svc, cfg, credentialsGate(svc, handleRemoveSavedCredential(svc))))
 	// The accounts of a runtime (muster #792, #794). The list is a read; naming
 	// the default decides what new sessions bill, and adding an account signs
 	// this machine in, so both are behind the credentials grant. Local to this
 	// machine, never relayed.
 	mux.HandleFunc("GET /v1/runtimes/{runtime}/accounts", withAuth(svc, cfg, reading(handleAccounts(svc))))
 	mux.HandleFunc("PUT /v1/runtimes/{runtime}/accounts/default", withAuth(svc, cfg, credentialsGate(svc, handleDefaultAccount(svc))))
+	mux.HandleFunc("DELETE /v1/runtimes/{runtime}/accounts/{id}", withAuth(svc, cfg, credentialsGate(svc, handleRemoveAccount(svc))))
 	mux.HandleFunc("POST /v1/runtimes/{runtime}/accounts/login", withAuth(svc, cfg, credentialsGate(svc, handleAccountLoginStart(svc))))
 	mux.HandleFunc("GET /v1/runtimes/{runtime}/accounts/login/{id}", withAuth(svc, cfg, credentialsGate(svc, handleAccountLoginStatus(svc))))
 	mux.HandleFunc("PUT /v1/runtimes/{runtime}/accounts/login/{id}", withAuth(svc, cfg, credentialsGate(svc, handleAccountLoginCode(svc))))
@@ -168,6 +175,10 @@ func buildMux(svc *Service, cfg Config) *timedMux {
 	// message kept for a request (muster #718). The read checks its own grant.
 	mux.HandleFunc(stopPattern, withAuth(svc, cfg, mutating(svc, cfg, handleStop(svc))))
 	mux.HandleFunc(finalMessagePattern, withAuth(svc, cfg, handleFinalMessage(svc)))
+	// What one session sent, read under the record grant and switch, and a
+	// peer's report of how a message it held ended (muster #739).
+	mux.HandleFunc(sentPattern, withAuth(svc, cfg, recordGate(handleSent(svc, cfg.RefuseRecord))))
+	mux.HandleFunc(sentOutcomePattern, withAuth(svc, cfg, mutating(svc, cfg, handleSentOutcome(svc))))
 	mux.HandleFunc("GET /v1/machines/{machine}/sessions/{id}/holds", withAuth(svc, cfg, reading(handleListHolds(svc))))
 	mux.HandleFunc("DELETE /v1/machines/{machine}/sessions/{id}/holds/{holdId}", withAuth(svc, cfg, mutating(svc, cfg, handleCancelHold(svc))))
 	mux.HandleFunc("GET /v1/machines/{machine}/input-audit", withAuth(svc, cfg, reading(handleInputAudit(svc))))
@@ -1876,8 +1887,9 @@ func handleCreateSession(svc *Service) http.HandlerFunc {
 
 		// muster #743: a create's initial prompt is audited exactly as an input
 		// is. The proof is judged with verb "create", its target this request's
-		// own Idempotency-Key (a session has no id yet), and only decides whether
-		// the record reads as the user's own turn; it never fails the create.
+		// own Idempotency-Key (a session has no id yet), and decides only whether
+		// the prompt is the user's own turn, for the record and, since #951, for
+		// its delivery; it never fails the create.
 		//
 		// The claim is taken HERE, immediately before the driver is asked to do
 		// anything and after every cheap 400 above: it judges (so spends) the
@@ -1935,6 +1947,12 @@ func handleCreateSession(svc *Service) http.HandlerFunc {
 			}
 			// muster #751: asserted to the owner under the same rules as a send.
 			req.HumanRelay, req.HumanRelayPerson = humanRelay, humanRelay && humanRelayByPerson
+		} else if haveClaim {
+			// muster #951: the finding decides delivery of the prompt as well as
+			// the record. A valid proof is nobody else's word, so it is not the
+			// listed-person form, as on input.
+			req.HumanRelay = ownClaim.humanRelay
+			req.HumanRelayPerson = ownClaim.humanRelay && humanRelayByPerson && !judged.Valid
 		}
 		// muster #450: the phases a slow create can be explained by. `create` is
 		// the driver's whole Create — starting the runtime, or the round trip to
@@ -1946,15 +1964,23 @@ func handleCreateSession(svc *Service) http.HandlerFunc {
 		// muster #612: who is opening it, from the request. A session served here
 		// is recorded with it; a create for a peer carries what was verified, for
 		// the owner to judge.
-		caller := svc.createCallerOf(r)
+		caller := svc.callerOf(r)
 		if via == resolvedPeer {
 			req.ActingSession = caller.parent
 			req.Sender = &fleet.Opener{Kind: caller.sender.Kind, ID: caller.sender.Name, Machine: caller.sender.Machine}
 		}
 		made := createOrigin{at: svc.history.now(), openedBy: caller.openedBy, parent: caller.parent}
-		sess, err := d.Create(ctx, req, key, spec)
+		// muster #926: the machine that serves the create numbers its name.
+		createCtx, endName := ctx, func(error) {}
+		if via != resolvedPeer {
+			createCtx, endName = svc.beginCreateName(ctx, req, d, resolvedRuntime,
+				"create/"+string(resolvedRuntime)+"/"+key, spec)
+		}
+		defer endName(nil)
+		sess, err := d.Create(createCtx, req, key, spec)
 		driver.NotePhase(r.Context(), "create", createStart)
 		if err != nil {
+			endName(err)
 			// The prompt may have been handed over before the failure (a runtime
 			// whose opening message "may still arrive"): record that, exactly as
 			// an input would. The entry machine of a relay records it too; what
@@ -1984,6 +2010,8 @@ func handleCreateSession(svc *Service) http.HandlerFunc {
 		}
 
 		svc.completeCreate(ctx, r, d, &sess, spec, resolvedRuntime, via != resolvedPeer, launch, made)
+		// The record holds the name now.
+		endName(nil)
 		// muster #743: settle what the claim reserved with what the driver did. A
 		// replay handed nothing over, so its pending record is dropped. Both
 		// machines of a relayed create write their own log, as with an input.
@@ -2757,7 +2785,18 @@ func (svc *Service) serveSend(w http.ResponseWriter, r *http.Request, cfg Config
 	// or expired by then, and still says whose retry it is.
 	repeatPerson := proof.repeatPerson()
 
+	// muster #739: a peer's session sent this, and said what it calls the
+	// message. It is kept on the audit record, which a hold carries, and the
+	// receipt tells the peer which session it reached.
+	messageOrigin, messageID, relayedMessage := svc.relayedMessage(r, from)
+
 	req := requestFrom(r)
+	// muster #938: only a reply binds its write to one run, the one its sender
+	// was verified as. A plain send goes by the name its caller addressed.
+	req.Expect = fleet.Expectation{}
+	if reply != nil {
+		req.Expect.StartedAt = reply.startedAt
+	}
 	callCtx := r.Context()
 	var (
 		d               driver.Driver
@@ -2834,15 +2873,25 @@ func (svc *Service) serveSend(w http.ResponseWriter, r *http.Request, cfg Config
 			svc.clearDoneOnAcceptedInput(machine, resolvedRuntime, id, nil)
 		}
 	}
+	// messageFor is the receipt's note to the sending machine. A session this
+	// machine owns is the only one it can speak for.
+	var peerMessage *fleet.MessageReceipt
+	if relayedMessage && via != resolvedPeer {
+		peerMessage = svc.messageReceipt(cfg, messageOrigin, resolvedRuntime, id)
+		// A peer this machine lets send and not read is not told the name.
+		if !namesVisible(r) {
+			peerMessage.Name = ""
+		}
+	}
 	if deferrable {
 		// A repeat while its hold is open is the same send: it gets that hold's
 		// receipt and nothing is queued twice.
 		current, _ := svc.sessionCredentialStore().HandleOf(resolvedRuntime, id)
 		if dup, ok := svc.holds.duplicate(id, holdPrincipal, textSHA256(body.Text), holdKey, repeatPerson, proof.repeatLapsed(), replyTo, current); ok {
 			clearDone()
-			svc.replyAccepted(r, machine, replyTo, fleet.OutcomeDeferred, via)
+			svc.replyAccepted(r, machine, replyTo, fleet.OutcomeDeferred, via, "")
 			noteAuditOutcome(w, string(fleet.OutcomeDeferred))
-			writeJSON(w, http.StatusOK, fleet.DeliveryReceipt{Outcome: fleet.OutcomeDeferred, Reason: dup.Reason, HoldID: dup.ID, Reply: dup.Reply})
+			writeJSON(w, http.StatusOK, fleet.DeliveryReceipt{Outcome: fleet.OutcomeDeferred, Reason: dup.Reason, HoldID: dup.ID, Reply: dup.Reply, Message: peerMessage})
 			return
 		}
 	}
@@ -2889,10 +2938,33 @@ func (svc *Service) serveSend(w http.ResponseWriter, r *http.Request, cfg Config
 	byPerson := humanRelay && !fromSession
 	counted := fromSession && submit && !waits && via != resolvedPeer
 	auditRec.Sender = svc.recordSender(caller, proof, from)
+	// muster #739: what links the record entry this text becomes to the lists of
+	// what each side sent.
+	if peerMessage != nil {
+		auditRec.RelayedID = string(messageOrigin) + "/" + messageID
+	}
+	if sr.watched != (stopKey{}) {
+		auditRec.Opens = &fleet.RequestRef{Machine: sr.watched.origin, Request: sr.watched.request}
+	}
+	if replyTo != "" {
+		auditRec.Answers = &fleet.RequestRef{Machine: machine, Request: replyTo}
+	}
 	auditID := svc.inputAudit.begin(auditRec)
 	// begin takes the record by value, and a hold keeps this copy: its release
 	// writes into the session under the id of the call that was answered.
 	auditRec.ID = auditID
+	// muster #739: a session's own send is listed for it from before the driver
+	// is asked. Its text is kept only where this machine serves records.
+	sentID := ""
+	if p := principalOrZero(r); p.isSession() && submit {
+		sentID = auditID
+		entry := sentRecord{ID: auditID, Handle: p.session.Handle, Machine: machine, Session: id,
+			Name: svc.sentTargetName(via, resolvedRuntime, id), Request: sr.outbound, Answers: auditRec.Answers}
+		if sr.outbound != "" && via != resolvedPeer && sr.number == 0 {
+			entry.Request = "" // no number was given, so no answer can come by it
+		}
+		svc.sent.begin(entry, body.Text, !svc.refuseRecord.Load())
+	}
 	forwardProof := ""
 	if proof.Forward {
 		forwardProof = proof.Header
@@ -2914,6 +2986,7 @@ func (svc *Service) serveSend(w http.ResponseWriter, r *http.Request, cfg Config
 		svc.publishHold(h, fleet.EventDeliveryDeferred, fleet.HoldOpen, "", reason)
 		svc.kickHolds()
 		noteAuditOutcome(w, string(fleet.OutcomeDeferred))
+		svc.sent.settle(sentID, sentUpdate{outcome: fleet.SentHeld, receipt: fleet.OutcomeDeferred, reason: reason, holdID: h.ID})
 		return fleet.DeliveryReceipt{Outcome: fleet.OutcomeDeferred, Reason: reason, HoldID: h.ID, Limited: h.Limited}
 	}
 	hold := func(reason string) fleet.DeliveryReceipt {
@@ -2926,6 +2999,9 @@ func (svc *Service) serveSend(w http.ResponseWriter, r *http.Request, cfg Config
 	var (
 		instance, cannot string
 		cerr             error
+		// closed is the refusal of a reply whose session was found closed
+		// while this call was under way (muster #938).
+		closed *fleet.Error
 	)
 	// 1. A repeat of a limited message already waiting is the same send.
 	// Answered before a place is taken, or a retry after the window moved
@@ -2936,9 +3012,10 @@ func (svc *Service) serveSend(w http.ResponseWriter, r *http.Request, cfg Config
 		if dup, ok := svc.waiting.duplicate(id, holdPrincipal, textSHA256(body.Text), holdKey, repeatPerson,
 			proof.repeatLapsed(), replyTo, current,
 			func(h holdRecord) bool { return h.Limited }); ok {
-			svc.replyAccepted(r, machine, replyTo, fleet.OutcomeDeferred, via)
+			svc.sent.drop(sentID)
+			svc.replyAccepted(r, machine, replyTo, fleet.OutcomeDeferred, via, "")
 			noteAuditOutcome(w, string(fleet.OutcomeDeferred))
-			writeJSON(w, http.StatusOK, fleet.DeliveryReceipt{Outcome: fleet.OutcomeDeferred, Reason: dup.Reason, HoldID: dup.ID, Limited: true, Reply: dup.Reply})
+			writeJSON(w, http.StatusOK, fleet.DeliveryReceipt{Outcome: fleet.OutcomeDeferred, Reason: dup.Reason, HoldID: dup.ID, Limited: true, Reply: dup.Reply, Message: peerMessage})
 			return
 		}
 	}
@@ -2957,15 +3034,28 @@ func (svc *Service) serveSend(w http.ResponseWriter, r *http.Request, cfg Config
 	if (waits || limited) && !(limited && composerBound) {
 		ref := fleet.SessionRef{Machine: machine, ID: id}
 		instance, cannot, cerr = svc.nextTurnCheck(ctx, d, ref, driver.LabelledBlock(body.Text, from, person, sr.number))
+		// muster #938: that run was read by name. It is the sender's only if the
+		// sender is still under the name afterwards.
+		if senderHandle != "" && cerr == nil && cannot == "" {
+			switch now, ferr := svc.resolveSender(r.Context(), req, senderHandle, parseDeadline(r)); {
+			case ferr != nil && ferr.Reason == fleet.ReasonSenderClosed:
+				closed = ferr
+			case ferr != nil:
+				cerr = ferr
+			case now.ID != id:
+				cerr = errors.New("the session being answered changed its name meanwhile: send the reply again")
+			}
+		}
 		if cerr == nil && waits {
 			// One kept for an earlier run of the name is not this send.
 			current, _ := svc.sessionCredentialStore().HandleOf(resolvedRuntime, id)
 			if dup, ok := svc.waiting.duplicate(id, holdPrincipal, textSHA256(body.Text), holdKey, repeatPerson,
 				proof.repeatLapsed(), replyTo, current,
 				func(h holdRecord) bool { return h.Carrying || h.Instance == instance }); ok {
-				svc.replyAccepted(r, machine, replyTo, fleet.OutcomeDeferred, via)
+				svc.sent.drop(sentID)
+				svc.replyAccepted(r, machine, replyTo, fleet.OutcomeDeferred, via, "")
 				noteAuditOutcome(w, string(fleet.OutcomeDeferred))
-				writeJSON(w, http.StatusOK, fleet.DeliveryReceipt{Outcome: fleet.OutcomeDeferred, Reason: dup.Reason, HoldID: dup.ID, Reply: dup.Reply})
+				writeJSON(w, http.StatusOK, fleet.DeliveryReceipt{Outcome: fleet.OutcomeDeferred, Reason: dup.Reason, HoldID: dup.ID, Reply: dup.Reply, Message: peerMessage})
 				return
 			}
 		}
@@ -2982,6 +3072,8 @@ func (svc *Service) serveSend(w http.ResponseWriter, r *http.Request, cfg Config
 	// stops in between still tells the sender what becomes of it.
 	svc.prepareStop(ctx, d, resolvedRuntime, id, auditID, sr)
 	switch {
+	case closed != nil:
+		err = closed
 	case limited:
 		switch {
 		case composerBound:
@@ -3061,9 +3153,26 @@ func (svc *Service) serveSend(w http.ResponseWriter, r *http.Request, cfg Config
 			}
 			spoken = svc.beginSpeaker(resolvedRuntime, id, auditID, proven, auditRec.Issuer)
 		}
-		receipt, err = d.Send(ctx, req, fleet.SessionRef{Machine: machine, ID: id}, body.Text, driver.SendOptions{OnWrite: svc.onWrite(spoken), DeliveryID: auditID, Sender: &caller, PersonID: repeatPerson, PersonLapsed: proof.repeatLapsed(), ReplyNumber: sr.number, ReplyRequest: sr.forward, ReplyTo: replyTo, HumanProof: forwardProof, Submit: submit, ResumeIfStranded: body.ResumeIfStranded, ReplaceIfStranded: body.ReplaceIfStranded, ExpectComposerDigest: body.Expect, From: from, Person: person, Route: route, HumanRelay: humanRelay, HumanRelayPerson: humanRelay && humanRelayByPerson, RemoteControl: svc.remoteControl(r), LiveLaneOnly: true, NextTurn: nextTurn})
+		receipt, err = d.Send(ctx, req, fleet.SessionRef{Machine: machine, ID: id}, body.Text, driver.SendOptions{OnWrite: svc.onWrite(spoken), DeliveryID: auditID, MessageID: sentID, Sender: &caller, PersonID: repeatPerson, PersonLapsed: proof.repeatLapsed(), ReplyNumber: sr.number, ReplyRequest: sr.forward, ReplyTo: replyTo, HumanProof: forwardProof, Submit: submit, ResumeIfStranded: body.ResumeIfStranded, ReplaceIfStranded: body.ReplaceIfStranded, ExpectComposerDigest: body.Expect, From: from, Person: person, Route: route, HumanRelay: humanRelay, HumanRelayPerson: humanRelay && humanRelayByPerson, RemoteControl: svc.remoteControl(r), LiveLaneOnly: true, NextTurn: nextTurn})
 		// Before any turning into a hold below: this is what the driver did.
 		svc.finishSpeaker(spoken, receipt, err)
+		// muster #938: another run took the sender's name between its check and
+		// the write, and nothing was written. The handle says what became of the
+		// sender. Closed is the answer. Otherwise the reply is kept, under the
+		// name the sender has now where that is known, and the release looks again.
+		if reply != nil && errors.Is(err, driver.ErrAnotherSession) {
+			now, ferr := svc.resolveSender(r.Context(), req, senderHandle, parseDeadline(r))
+			if ferr != nil && ferr.Reason == fleet.ReasonSenderClosed {
+				err = ferr
+			} else {
+				if ferr == nil {
+					id = now.ID
+				}
+				receipt, err = fleet.DeliveryReceipt{Outcome: fleet.OutcomeRefused,
+					Reason: "the name of the session being answered held another session when the reply was to be " +
+						"written; nothing was written"}.Clearing(), nil
+			}
+		}
 		switch {
 		case deferrable && err == nil && receipt.Outcome == fleet.OutcomeRefused && receipt.ClearsByItself:
 			receipt = hold(receipt.Reason)
@@ -3078,6 +3187,9 @@ func (svc *Service) serveSend(w http.ResponseWriter, r *http.Request, cfg Config
 	}
 	if err != nil {
 		svc.inputAudit.finish(auditID, inputOutcomeError)
+		// The driver was never asked when the call was refused before it.
+		svc.sent.settle(sentID, sentUpdate{outcome: sentOutcomeOfError(err, closed == nil && !(waits && cerr != nil)),
+			reason: err.Error()})
 		// A call that ran out of time may have written the message (muster #718).
 		svc.settleStop(sr, isDeadlineExceeded(err) || isCancelled(err))
 		// A refusal from the driver is not this branch — Send returns
@@ -3102,7 +3214,17 @@ func (svc *Service) serveSend(w http.ResponseWriter, r *http.Request, cfg Config
 	}
 	svc.settleStop(sr, receipt.Outcome.Accepted() || receipt.Outcome == fleet.OutcomeUnknown)
 	svc.settle(sr, &receipt)
-	svc.replyAccepted(r, machine, replyTo, receipt.Outcome, via)
+	// muster #739: what the list says, before the reply is marked and before the
+	// note meant for this machine is taken off the receipt.
+	if sentID != "" {
+		svc.sent.settle(sentID, svc.sentUpdateOf(cfg, via, machine, sr, receipt))
+	}
+	if via == resolvedPeer {
+		receipt.Message = nil
+	} else {
+		receipt.Message = peerMessage
+	}
+	svc.replyAccepted(r, machine, replyTo, receipt.Outcome, via, auditID)
 	if receipt.Outcome != fleet.OutcomeDeferred || receipt.HoldID == "" || via == resolvedPeer {
 		svc.inputAudit.finish(auditID, string(receipt.Outcome))
 	}
@@ -3118,11 +3240,52 @@ func (svc *Service) serveSend(w http.ResponseWriter, r *http.Request, cfg Config
 	writeJSON(w, http.StatusOK, receipt)
 }
 
+// sentTargetName is what a session this machine owns is called; a peer's says
+// so itself in the receipt, and until then the address stands.
+func (svc *Service) sentTargetName(via runtimeResolution, runtime fleet.RuntimeId, id string) string {
+	if via == resolvedPeer || id == "" {
+		return ""
+	}
+	if name := svc.history.nameOf(runtime, id); name != "" {
+		return name
+	}
+	return id
+}
+
+// sentUpdateOf reads a send's receipt for the sender's list (muster #739).
+func (svc *Service) sentUpdateOf(cfg Config, via runtimeResolution, machine fleet.MachineId, sr sendRequest,
+	receipt fleet.DeliveryReceipt) sentUpdate {
+	u := sentUpdate{outcome: sentOutcomeOf(receipt.Outcome), receipt: receipt.Outcome, reason: receipt.Reason,
+		holdID: receipt.HoldID,
+		// A request no number was given for is one nothing can answer.
+		noRequest: sr.outbound != "" && (receipt.Reply == nil || receipt.Reply.Number == 0)}
+	if via != resolvedPeer {
+		return u
+	}
+	got := receipt.Message
+	if got != nil && got.Session != "" && len(got.Session) <= maxSessionIDBytes && len(got.Name) <= maxSessionIDBytes {
+		u.session, u.name = got.Session, got.Name
+	}
+	if u.outcome != fleet.SentHeld {
+		return u
+	}
+	switch {
+	case got == nil:
+		u.noUpdate = "that machine does not report how a held message ends: it runs a version that does not"
+	case !got.OutcomeFollows:
+		u.noUpdate = "that machine cannot send back to this one, so it cannot report how the held message ends"
+	case !peerMayReply(cfg, machine):
+		u.noUpdate = fmt.Sprintf("this machine does not let %q send to it, so no report of how the held message ends can arrive", machine)
+	}
+	return u
+}
+
 // replyAccepted records a reply that was accepted (muster #638). On the replying
 // machine a held one counts: the replier was told not to send again. On the
 // machine of the sending session only text handed to it counts; a held reply is
 // marked when its hold is released (finishHold).
-func (svc *Service) replyAccepted(r *http.Request, machine fleet.MachineId, request string, outcome fleet.Outcome, via runtimeResolution) {
+func (svc *Service) replyAccepted(r *http.Request, machine fleet.MachineId, request string, outcome fleet.Outcome,
+	via runtimeResolution, auditID string) {
 	if request == "" || !outcome.Accepted() {
 		return
 	}
@@ -3133,6 +3296,9 @@ func (svc *Service) replyAccepted(r *http.Request, machine fleet.MachineId, requ
 		svc.stops.end(stopKey{machine, request}, stopReplied)
 	}
 	if via != resolvedPeer && outcome != fleet.OutcomeDeferred {
+		if rec, ok := svc.inputAudit.record(auditID); ok {
+			svc.sent.answered(request, svc.answerOf(rec))
+		}
 		svc.requests.answeredOutbound(request)
 	}
 }
@@ -3314,10 +3480,41 @@ func handleInterrupt(svc *Service) http.HandlerFunc {
 	}
 }
 
+// closeReasonOf reads a close's `reason` query parameter (muster #993): a
+// label, not content, so one that is not one bounded line is refused rather
+// than cut. An empty one is none.
+func closeReasonOf(r *http.Request) (string, *fleet.Error) {
+	invalid := func(msg string) *fleet.Error { return &fleet.Error{Kind: fleet.ErrorInvalid, Message: msg} }
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		return "", invalid("malformed query: " + err.Error())
+	}
+	values := q["reason"]
+	switch {
+	case len(values) == 0:
+		return "", nil
+	case len(values) > 1:
+		return "", invalid("reason may be given once")
+	case values[0] == "":
+		return "", nil
+	case !validCloseReason(values[0]):
+		return "", invalid(fmt.Sprintf("reason must be one line of at most %d bytes, without control characters", fleet.MaxCloseReasonBytes))
+	}
+	return values[0], nil
+}
+
 func handleClose(svc *Service) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		machine := fleet.MachineId(r.PathValue("machine"))
 		req := requestFrom(r)
+		// muster #993: a bad reason refuses the close before anything is asked.
+		reason, ferr := closeReasonOf(r)
+		if ferr != nil {
+			ferr.Machine = machine
+			writeError(w, ferr)
+			return
+		}
+		noteCloseReason(w, reason)
 
 		a, ok := svc.address(w, r, refusesOldName)
 		if !ok {
@@ -3330,6 +3527,19 @@ func handleClose(svc *Service) http.HandlerFunc {
 		deadline := effectiveDeadline(d.Capabilities().DeadlineMs, parseDeadline(r))
 		ctx, cancel := context.WithTimeout(a.Ctx, deadline)
 		defer cancel()
+
+		// muster #993: who is asking. A close served here records it; one for a
+		// peer carries what was verified, for the owner to judge.
+		caller := svc.callerOf(r)
+		var intent *closeIntent
+		if via == resolvedPeer {
+			req.CloseReason = reason
+			req.ActingSession = caller.parent
+			req.Sender = &fleet.Opener{Kind: caller.sender.Kind, ID: caller.sender.Name, Machine: caller.sender.Machine}
+		} else {
+			intent = svc.history.beginClose(resolvedRuntime, id, closedForOf(caller.openedBy, reason))
+			defer svc.history.endClose(resolvedRuntime, id, intent)
+		}
 
 		// Read the time BEFORE the driver's Close (muster #637): if a create
 		// grabs the same name the instant Close returns, End must not take the
@@ -3356,7 +3566,7 @@ func handleClose(svc *Service) http.HandlerFunc {
 			return
 		}
 		if via != resolvedPeer {
-			svc.afterLocalClose(d, resolvedRuntime, id, closedAt)
+			svc.afterLocalClose(d, resolvedRuntime, id, closedAt, intent)
 		}
 		writeJSON(w, http.StatusAccepted, ack)
 	}
@@ -3371,7 +3581,7 @@ func handleClose(svc *Service) http.HandlerFunc {
 // accepted and then a create of the same name would otherwise let the close's
 // End take the new session's credential. Passing the earlier time spares any
 // record that claimed the name after it.
-func (s *Service) afterLocalClose(d driver.Driver, runtime fleet.RuntimeId, id string, at time.Time) {
+func (s *Service) afterLocalClose(d driver.Driver, runtime fleet.RuntimeId, id string, at time.Time, by *closeIntent) {
 	s.labels.remove(runtime, id, at)
 	s.speakers.end(runtime, id, at) // muster #605
 	// muster #750: a session's count ends with it, but what a paced relaunch
@@ -3399,7 +3609,7 @@ func (s *Service) afterLocalClose(d driver.Driver, runtime fleet.RuntimeId, id s
 	// muster #775: the record the runtime wrote outlives the session, so an
 	// answer not yet read still reaches the closed record.
 	s.settleSwitches(context.Background(), runtime, d, id, nil)
-	s.history.closedByRequest(runtime, id, at)
+	s.history.recordClose(runtime, id, at, by)
 	s.endSessionHolds(id)
 	// muster #718: whoever waits on this session is told now.
 	s.readStopsNow(runtime)
@@ -3408,20 +3618,20 @@ func (s *Service) afterLocalClose(d driver.Driver, runtime fleet.RuntimeId, id s
 // closeLocalSession closes one of this machine's own sessions on behalf of the
 // service itself (the closer, muster #694), through the same driver call and the
 // same bookkeeping as the API's close.
-func (s *Service) closeLocalSession(ctx context.Context, req fleet.Request, id string, runtimeHint fleet.RuntimeId) error {
-	return s.closeLocal(ctx, req, id, runtimeHint, false, (*closingWaiting).ended, (*closingWaiting).abort)
+func (s *Service) closeLocalSession(ctx context.Context, req fleet.Request, id string, runtimeHint fleet.RuntimeId, by fleet.ClosedFor) error {
+	return s.closeLocal(ctx, req, id, runtimeHint, by, false, (*closingWaiting).ended, (*closingWaiting).abort)
 }
 
 // closeForRelaunch closes a session a paced relaunch is about to start again
 // (muster #714): what waits for its next turn is kept for the run that replaces
 // it (muster #749), also when the close reports an error, since the row then
 // settles whether the session is still there.
-func (s *Service) closeForRelaunch(ctx context.Context, req fleet.Request, id string, runtimeHint fleet.RuntimeId) error {
-	return s.closeLocal(ctx, req, id, runtimeHint, true, (*closingWaiting).carried, (*closingWaiting).carried)
+func (s *Service) closeForRelaunch(ctx context.Context, req fleet.Request, id string, runtimeHint fleet.RuntimeId, by fleet.ClosedFor) error {
+	return s.closeLocal(ctx, req, id, runtimeHint, by, true, (*closingWaiting).carried, (*closingWaiting).carried)
 }
 
 func (s *Service) closeLocal(ctx context.Context, req fleet.Request, id string, runtimeHint fleet.RuntimeId,
-	relaunch bool, closed, refused func(*closingWaiting)) error {
+	by fleet.ClosedFor, relaunch bool, closed, refused func(*closingWaiting)) error {
 	d, runtime, via, rerr := s.resolveSessionDriver(ctx, req, s.self, id, runtimeHint, 0)
 	if rerr != nil {
 		return rerr
@@ -3439,11 +3649,13 @@ func (s *Service) closeLocal(ctx context.Context, req fleet.Request, id string, 
 	if relaunch {
 		s.carryStops(runtime, id)
 	}
+	intent := s.history.beginClose(runtime, id, by)
+	defer s.history.endClose(runtime, id, intent)
 	if _, err := d.Close(cctx, req, fleet.SessionRef{Machine: s.self, ID: id}); err != nil {
 		refused(waiting)
 		return err
 	}
-	s.afterLocalClose(d, runtime, id, closedAt)
+	s.afterLocalClose(d, runtime, id, closedAt, intent)
 	closed(waiting)
 	return nil
 }
@@ -3514,6 +3726,7 @@ func handleRename(svc *Service) http.HandlerFunc {
 		ctx, cancel := context.WithTimeout(a.Ctx, deadline)
 		defer cancel()
 
+		releaseName := func() {}
 		if via != resolvedPeer {
 			// muster #872: a fixed id stays; only the name the service holds
 			// changes. A peer decides this for its own sessions.
@@ -3522,10 +3735,16 @@ func handleRename(svc *Service) http.HandlerFunc {
 				return
 			}
 			// The rename below moves the id, and its runtime cannot see a name
-			// the service holds for another runtime's session.
-			if name != id && svc.heldNameInUse(ctx, req, resolvedRuntime, id, name) {
-				writeError(w, nameInUse(machine, name))
-				return
+			// the service holds for another runtime's session, or one that is
+			// being created (muster #926).
+			if name != id {
+				release, ok := svc.claimMovingName(ctx, req, resolvedRuntime, id, name)
+				if !ok {
+					writeError(w, nameInUse(machine, name))
+					return
+				}
+				releaseName = release
+				defer releaseName()
 			}
 		}
 
@@ -3542,9 +3761,34 @@ func handleRename(svc *Service) http.HandlerFunc {
 			renamed = func() { held(); waiting() }
 		}
 		defer renamed()
+		// muster #873: read before the rename, which is what moves it.
+		previous := ""
+		if namer, ok := d.(driver.HandleNamer); ok && via != resolvedPeer {
+			previous, _ = namer.HandleName(id)
+		}
 		ack, err := d.Rename(ctx, req, fleet.SessionRef{Machine: machine, ID: id}, name)
 		if err != nil {
 			writeDriverError(w, machine, deadline, err)
+			return
+		}
+		// muster #873: an ack carrying an id from a local driver is a session
+		// with a fixed id whose handle moved. Nothing kept by the id moves.
+		if via != resolvedPeer && ack.ID != "" {
+			startedAt := req.Expect.StartedAt
+			if r, ok := svc.history.seenRecipe(resolvedRuntime, id); ok {
+				startedAt = cmp.Or(startedAt, r.StartedAt)
+				previous = cmp.Or(previous, r.Name)
+			}
+			if previous != name {
+				svc.history.handleRenamed(resolvedRuntime, id, previous, name, startedAt)
+			}
+			releaseName()
+			if previous != name {
+				svc.publishFixedRename(machine, id, name, previous, startedAt)
+			}
+			renamed()
+			ack.Title = syncTitle(ctx, d, req, fleet.SessionRef{Machine: machine, ID: id, Name: name})
+			writeJSON(w, http.StatusAccepted, ack)
 			return
 		}
 
@@ -3558,6 +3802,8 @@ func handleRename(svc *Service) http.HandlerFunc {
 				svc.history.renamedUnseen(resolvedRuntime, id, name, req.Expect.StartedAt)
 			}
 		}
+		// The record holds the name now.
+		releaseName()
 
 		// Announce it. A subscriber filtering by id would otherwise see the old
 		// id go quiet and a stranger appear — indistinguishable from a session
@@ -3841,9 +4087,16 @@ func handleSwitch(svc *Service, kind switchKind) http.HandlerFunc {
 				value = ""
 			}
 		}
-		if !fleet.ValidSwitchValue(value) {
+		// A value that is typed into a session is a plain token (muster #526). One
+		// that is not is judged again once the session's driver is known: a
+		// runtime that takes it as data may list such a value (muster #936).
+		plain := fleet.ValidSwitchValue(value)
+		notAValue := func() {
 			writeError(w, &fleet.Error{Kind: fleet.ErrorInvalid, Reason: fleet.ReasonSwitchValueNotOffered, Machine: machine,
 				Message: fmt.Sprintf(`%s needs {"%s": "<one of capabilities.switch.%s.values>"}; the value must be a plain token`, kind, kind, kind)})
+		}
+		if !plain && !fleet.ValidListedSwitchValue(value) {
+			notAValue()
 			return
 		}
 
@@ -3855,6 +4108,15 @@ func handleSwitch(svc *Service, kind switchKind) http.HandlerFunc {
 		defer a.Release()
 		d, resolvedRuntime, via := a.Target.Driver, a.Target.Runtime, a.Target.Via
 		id := a.Target.Ref.ID
+
+		// A peer's session is the peer's to judge: it applies the same rule with
+		// its own driver.
+		if !plain && via != resolvedPeer {
+			if _, byData := d.(driver.DataSwitcher); !byData {
+				notAValue()
+				return
+			}
+		}
 
 		unsupported := func(msg string) {
 			writeError(w, &fleet.Error{Kind: fleet.ErrorUnsupported, Reason: fleet.ReasonSwitchUnsupported, Machine: machine, Message: msg})
@@ -3914,6 +4176,11 @@ func handleSwitch(svc *Service, kind switchKind) http.HandlerFunc {
 					typedAt = typed.TypedAt
 				}
 				svc.restoreLabels(svc.history.switchedAt(resolvedRuntime, id, receipt.SwitchedRun, kind, value, typedAt, began))
+				// muster #936: the model taken has not the effort level the run
+				// was switched to, so none is reported any more.
+				if kind == switchModel && receipt.EffortDropped {
+					svc.restoreLabels(svc.history.switchedAt(resolvedRuntime, id, receipt.SwitchedRun, switchEffort, "", typedAt, began))
+				}
 			case typed != nil:
 				svc.restoreLabels(svc.history.awaitSwitch(resolvedRuntime, id, *typed, began))
 			}

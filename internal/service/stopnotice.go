@@ -156,6 +156,11 @@ func (s *Service) noticeStop(ctx context.Context, request, reason string, from f
 	if rec.closed() || slices.Contains(rec.Notified, reason) {
 		return nil
 	}
+	// muster #739: the sender's list says so whether or not the notice can be
+	// written into it just now.
+	if stopReasonFinal(reason) {
+		s.sent.stopped(request, reason)
+	}
 	// One at a time for a request: a relay repeated while the first is still being
 	// written must not be answered as if that one had arrived.
 	ss := s.stops
@@ -173,7 +178,8 @@ func (s *Service) noticeStop(ctx context.Context, request, reason string, from f
 		ss.mu.Unlock()
 	}()
 
-	sender, ferr := s.resolveSender(ctx, fleet.Request{}, rec.Handle, 0)
+	// muster #766: a session being relaunched is told afterwards, not given up on.
+	_, sender, ferr := s.requestSender(ctx, fleet.Request{}, request, 0)
 	if ferr != nil {
 		return ferr
 	}
@@ -203,7 +209,7 @@ func (s *Service) noticeStop(ctx context.Context, request, reason string, from f
 	s.serveSend(out, r, Config{}, sendBody{
 		Text: stopNoticeText(rec.Number, rec.Session, rec.Machine, reason),
 		From: &fleet.MessageFrom{Agent: "muster"},
-	}, &replyTarget{handle: rec.Handle, runtime: sender.Runtime})
+	}, &replyTarget{handle: rec.Handle, runtime: sender.Runtime, startedAt: sender.StartedAt})
 
 	var receipt fleet.DeliveryReceipt
 	if out.status == http.StatusOK && json.Unmarshal(out.body.Bytes(), &receipt) == nil &&

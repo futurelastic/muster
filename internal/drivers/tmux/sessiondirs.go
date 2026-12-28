@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io/fs"
 	"log"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/logtext"
 )
 
@@ -35,9 +37,13 @@ import (
 // Nothing here removes a directory on the strength of a name, and nothing
 // removes one while the start commands cannot be read.
 //
-// A sweep and a close decide on an id before they remove it, and they run the
-// multiplexer in between. They hold the ids for that whole span (dirsHeld, as a
-// create does), so no create is given one of them again in the middle.
+// A sweep and a close decide on an id before they remove it, and run the
+// multiplexer in between, so both hold it (dirsHeld, as a create does) and no
+// create is given it again in the middle. The sweep holds from before it asks
+// what names an id. A close holds only after its read, and may because it
+// removes nothing unless its kill then ends the very session it read, by that
+// session's own id (killCorroborated): until then that session named the
+// directories, so nothing else could take them.
 
 const (
 	dirIDPrefix = "s-"
@@ -45,7 +51,8 @@ const (
 
 	// closeReadTimeout bounds the read of start commands a close makes before it
 	// kills the session. A close that cannot read in time kills anyway and
-	// leaves the directories to the sweep.
+	// leaves the directories to the sweep: the kill names the session by its own
+	// id, so it cannot reach another one however long the read took.
 	closeReadTimeout = 2 * time.Second
 )
 
@@ -314,7 +321,7 @@ func (d *Driver) allStartCommands(ctx context.Context) (map[serverTag][]startedP
 // one, and the listing shows that one.
 func (d *Driver) rememberRun(r paneRow, panes []startedPane) (m dirMentions, found bool) {
 	for _, p := range panes {
-		if p.session != r.session || !p.created.Equal(r.created) {
+		if p.session != r.muxName() || !p.created.Equal(r.created) {
 			continue
 		}
 		found = true
@@ -533,42 +540,46 @@ func (d *Driver) forgetDirID(id string) {
 // read BEFORE the kill, so a create that takes the name right after cannot have
 // its own directories removed. An id another party holds is left to it. Empty
 // when the start commands cannot be read.
-func (d *Driver) closingDirs(ctx context.Context, session string) []string {
+//
+// The read also shows who has the name now. It refuses the close, with nothing
+// killed, when that is a session with another start time than row's (muster
+// #856: ErrAmbiguousTarget), or nobody (ErrNoSuchSession).
+func (d *Driver) closingDirs(ctx context.Context, row paneRow) ([]string, error) {
 	if !d.anySessionDir() {
-		return nil
+		return nil, nil
 	}
 	rctx, cancel := context.WithTimeout(ctx, closeReadTimeout)
 	defer cancel()
 	all, err := d.allStartCommands(rctx)
 	if err != nil {
 		log.Printf("tmux: close %q: the start commands could not be read, so its directories are left to the sweep: %s",
-			session, logtext.Text(err.Error(), logErrorMax))
-		return nil
+			row.session, logtext.Text(err.Error(), logErrorMax))
+		return nil, nil
 	}
-	// The server the kill goes to, by the rule routeArgs follows for a name.
-	var target serverTag
-	if d.server != "" {
-		target = tagDefault
-		if !d.def.hasName(session) {
-			for _, p := range all[tagNamed] {
-				if p.session == session {
-					target = tagNamed
-				}
-			}
-		}
-	}
+	target := d.rowServer(row)
+	_, targetRead := all[target]
+	shown := false
 	var mine, others dirMentions
 	for tag, panes := range all {
 		for _, p := range panes {
 			// Another session naming the same directory (a grouped view of
 			// this one, or a session of the same name on the other server)
 			// keeps it.
-			if tag == target && p.session == session {
-				mine.add(p.command)
-			} else {
+			if tag != target || p.session != row.muxName() {
 				others.add(p.command)
+				continue
 			}
+			if !p.created.Equal(row.created) {
+				return nil, fmt.Errorf(
+					"%w: id %q now holds a session started at %s; the one being closed started at %s",
+					ErrAmbiguousTarget, row.session, p.created.Format(time.RFC3339), row.created.Format(time.RFC3339))
+			}
+			shown = true
+			mine.add(p.command)
 		}
+	}
+	if targetRead && !shown {
+		return nil, fmt.Errorf("%w: %q", fleet.ErrNoSuchSession, row.session)
 	}
 	d.sandboxMu.Lock()
 	defer d.sandboxMu.Unlock()
@@ -578,7 +589,7 @@ func (d *Driver) closingDirs(ctx context.Context, session string) []string {
 			ids = append(ids, id)
 		}
 	}
-	return ids
+	return ids, nil
 }
 
 // removeSessionDirs removes every directory kept under ids.

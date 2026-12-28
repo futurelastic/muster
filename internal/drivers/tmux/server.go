@@ -282,22 +282,39 @@ func (d *Driver) routeArgs(ctx context.Context, args []string) (toDefault bool, 
 }
 
 // installServerBase makes every invocation of the multiplexer binary name the
-// driver's server. Called before the command channel is installed, so the
-// channel's own fallback exec carries it too; the channel's clients attach
-// with it as well (dialCmdReal).
+// driver's server and runs it through runOwn (ownreads.go, muster #960). Called
+// before the command channel is installed, so the channel's own fallback exec
+// carries both; the channel's clients attach with the name as well
+// (dialCmdReal).
 func (d *Driver) installServerBase() {
-	if d.server == "" {
-		return
-	}
 	base := d.run
 	d.rawRun = base
 	server := d.server
 	d.run = func(ctx context.Context, name string, args ...string) ([]byte, error) {
-		if name == d.bin {
+		if name != d.bin {
+			return base(ctx, name, args...)
+		}
+		if server != "" {
 			args = append([]string{"-L", server}, args...)
 		}
-		return base(ctx, name, args...)
+		return d.runOwn(ctx, name, args)
 	}
+}
+
+type pinnedServerKey struct{}
+
+// pinnedToServer tags ctx with a server and has the route send the call there
+// and nowhere else (muster #688). The route otherwise reads the server off the
+// target, and asks the default one again when the service's own has no session
+// by the name, so an answer would not say which server it came from: the caller
+// that needs that, to qualify a pane id, asks each in turn itself.
+func pinnedToServer(ctx context.Context, t serverTag) context.Context {
+	return context.WithValue(withServerTag(ctx, t), pinnedServerKey{}, true)
+}
+
+func isPinned(ctx context.Context) bool {
+	v, _ := ctx.Value(pinnedServerKey{}).(bool)
+	return v
 }
 
 // installServerRoute sends the calls meant for the default server straight to
@@ -310,6 +327,12 @@ func (d *Driver) installServerRoute() {
 	inner := d.run
 	d.run = func(ctx context.Context, name string, args ...string) ([]byte, error) {
 		if name != d.bin {
+			return inner(ctx, name, args...)
+		}
+		if isPinned(ctx) {
+			if serverTagOf(ctx) == tagDefault {
+				return d.runDefault(forDefaultServer(ctx, args), name, args)
+			}
 			return inner(ctx, name, args...)
 		}
 		toDefault, stripped, err := d.routeArgs(ctx, args)
@@ -327,6 +350,11 @@ func (d *Driver) installServerRoute() {
 				if e2 == nil {
 					return o2, nil
 				}
+				if isUnanswered(e2) {
+					// muster #828: the default server was asked to change something
+					// and did not answer. "can't find session" would say it did nothing.
+					return o2, e2
+				}
 				if isDefaultUnanswered(e2) {
 					// muster #868: a default server that did not answer is unread,
 					// not empty. The named server's "can't find session" says nothing
@@ -340,16 +368,17 @@ func (d *Driver) installServerRoute() {
 	}
 }
 
-// abandonOutputAfter is how long after a read of the default server has been
-// killed, or has ended, its output pipes are waited for.
+// abandonOutputAfter is how long after a read has been killed, or has ended, its
+// output pipes are waited for.
 const abandonOutputAfter = 500 * time.Millisecond
 
 type abandonOutputKey struct{}
 
-// forDefaultServer marks a command for the default server that only reads, so
-// that the runner gives up on its output rather than wait on the server. A
-// command that changes something is left alone: the same limit also runs after
-// a normal end, and one that had worked could then read as failed (#828).
+// forDefaultServer marks a command that only reads, so that the runner gives up
+// on its output rather than wait on the server; it began with the default server
+// and covers both (muster #960). A command that changes something is left alone:
+// the same limit also runs after a normal end, and one that had worked could
+// then read as failed (#828).
 func forDefaultServer(ctx context.Context, args []string) context.Context {
 	if !onlyReads(args) {
 		return ctx

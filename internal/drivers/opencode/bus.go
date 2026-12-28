@@ -102,6 +102,16 @@ func (t *busTap) stop() { t.once.Do(func() { close(t.quit) }) }
 // the subscription ends. A subscription's reads (a permission event's state read,
 // a turn's end) block here, never on the connection.
 func (t *busTap) run() {
+	// muster #816: a panic while handling an event ends this follower's stream as a
+	// gap — an event it did not get is a hole it could not otherwise see — and
+	// nobody else's.
+	defer func() {
+		if p := recover(); p != nil {
+			d := t.s.d
+			d.sayPanic("handling an event of session "+d.runtimeName(t.feed.srv), p)
+			t.s.fail(d.gapAfterPanic("handling an event of the runtime's bus"))
+		}
+	}()
 	for {
 		select {
 		case it := <-t.q:
@@ -306,15 +316,48 @@ func (f *busFeed) startLocked() {
 	f.cancel = cancel
 	f.running = true
 	f.exitErr = nil
-	go f.loop(ctx)
+	go f.loop(ctx, 0)
 }
 
 // loop keeps one connection to the server's bus open, and opens another, at a
-// bounded rate, when it ends.
-func (f *busFeed) loop(ctx context.Context) {
+// bounded rate, when it ends. first is the wait before the first connection: none,
+// or what a loop that panicked left to the one that takes over from it.
+func (f *busFeed) loop(ctx context.Context, first time.Duration) {
 	d, srv := f.d, f.srv
-	wait := time.Duration(0)
+	wait := first
 	next := busReopenMin
+	if first > 0 {
+		next = doubled(first)
+	}
+	// What the connection in hand holds, for the recover below: its body, the hold it
+	// has on the status cache, and whether followers have been reading from it with no
+	// gap announced to them yet.
+	var body io.ReadCloser
+	var held, followed bool
+	// muster #816: a panic here costs the connection, not the feed. Its followers are
+	// told of the gap, and another loop connects again at the same bounded rate.
+	defer func() {
+		p := recover()
+		if p == nil {
+			return
+		}
+		d.sayPanic("following the event bus of session "+d.runtimeName(srv), p)
+		if body != nil {
+			_ = body.Close()
+		}
+		if held {
+			srv.status.detached()
+		}
+		gap := d.gapAfterPanic("following the runtime's event bus")
+		f.mu.Lock()
+		f.connected, f.lastErr = false, gap
+		f.signalLocked()
+		f.mu.Unlock()
+		if followed {
+			f.lose(gap)
+		}
+		go f.loop(ctx, max(next, busReopenMin))
+	}()
 	for {
 		if wait > 0 {
 			t := time.NewTimer(wait)
@@ -336,7 +379,8 @@ func (f *busFeed) loop(ctx context.Context) {
 		}
 
 		opened := time.Now()
-		body, err := d.openBus(ctx, srv)
+		var err error
+		body, err = d.openBus(ctx, srv)
 		d.noteBus("opencode.bus-open", srv, time.Since(opened), err != nil)
 		if err != nil {
 			if ctx.Err() != nil {
@@ -358,19 +402,23 @@ func (f *busFeed) loop(ctx context.Context) {
 		// muster #419: the server's status may be kept for longer while a stream
 		// announces its changes (statuscache.go).
 		srv.status.attached()
+		held = true
 		d.say("opencode: opened the event bus of session %s", d.runtimeName(srv))
 		f.mu.Lock()
 		f.connected, f.lastErr = true, nil
 		f.signalLocked()
 		f.mu.Unlock()
+		followed = true
 
 		lived := time.Now()
 		readErr := readSSE(body, busMaxEventBytes, func(data []byte) { f.dispatch(data) })
 		_ = body.Close()
+		body = nil
 		age := time.Since(lived)
 		// Before the wait the outcome makes: from here nothing announces this
 		// server's changes any more.
 		srv.status.detached()
+		held = false
 		f.mu.Lock()
 		f.connected = false
 		f.signalLocked()
@@ -389,6 +437,7 @@ func (f *busFeed) loop(ctx context.Context) {
 		// The runtime is alive and the connection ended: what it said in the meantime
 		// was not seen. Every follower is told, and follows again from a fresh baseline.
 		f.gap(readErr)
+		followed = false
 		if age >= busStable {
 			next = busReopenMin
 		}
@@ -453,6 +502,17 @@ func (f *busFeed) gap(cause error) {
 	if cause == nil || errors.Is(cause, io.EOF) {
 		cause = errors.New("the server closed the stream")
 	}
+	f.lose(&fleet.Error{
+		Kind:      fleet.ErrorUnreachable,
+		Message:   fmt.Sprintf("the runtime's event bus connection ended (%v); changes after this point were not seen", cause),
+		Machine:   f.d.machine,
+		Retryable: true,
+	})
+}
+
+// lose ends every follow of this feed with err, each after the events it was
+// already handed.
+func (f *busFeed) lose(err *fleet.Error) {
 	f.mu.Lock()
 	taps := f.takeTapsLocked()
 	if len(taps) == 0 {
@@ -464,12 +524,6 @@ func (f *busFeed) gap(cause error) {
 		}
 	}
 	f.mu.Unlock()
-	err := &fleet.Error{
-		Kind:      fleet.ErrorUnreachable,
-		Message:   fmt.Sprintf("the runtime's event bus connection ended (%v); changes after this point were not seen", cause),
-		Machine:   f.d.machine,
-		Retryable: true,
-	}
 	for _, t := range taps {
 		t.s.mu.Lock()
 		if t.s.attached[f.srv] == t {
@@ -491,11 +545,23 @@ func (f *busFeed) gap(cause error) {
 // done once, here: what the driver has read of the server is the server's, not any
 // subscription's.
 func (f *busFeed) dispatch(data []byte) {
+	// muster #816: a panic costs this event. What it said is unknown, so what was
+	// read of the server is dropped and every follower is told of the gap; the
+	// connection stays.
+	defer func() {
+		if p := recover(); p != nil {
+			f.d.sayPanic("an event of the bus of session "+f.d.runtimeName(f.srv), p)
+			f.srv.status.recordMoved()
+			f.srv.status.invalidate()
+			f.lose(f.d.gapAfterPanic("an event of the runtime's bus"))
+		}
+	}()
 	evs, ok := busEvents(f.srv.wire, data)
 	if !ok {
 		return
 	}
 	srv, d := f.srv, f.d
+	d.reached(reachedDispatch)
 	d.noteLive(srv) // muster #583: a runtime that writes events is not one that answers nothing
 	now := d.now()
 	moved, dropped := false, false
@@ -520,6 +586,25 @@ func (f *busFeed) dispatch(data []byte) {
 		srv.touch(now)
 	}
 
+	f.hand(evs)
+}
+
+// announceQuestion tells srv's followers to look at session id again: moving on to
+// the next question of an ask is this driver's doing, so the runtime raises
+// nothing (muster #812). It goes through the taps' queues, so it is read in order
+// with what the runtime said.
+func (d *Driver) announceQuestion(srv *server, id string) {
+	srv.feedMu.Lock()
+	f := srv.feed
+	srv.feedMu.Unlock()
+	if f != nil {
+		f.hand([]busEvent{wire2SessionEvent("question.asked", id)})
+	}
+}
+
+// hand queues evs for every follower of the feed.
+func (f *busFeed) hand(evs []busEvent) {
+	d := f.d
 	f.mu.Lock()
 	var slow []*busTap
 	// One 1.x event is one item; a 2.x event that translates into none is dropped

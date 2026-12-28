@@ -1,6 +1,10 @@
 package tmux
 
-import fleet "github.com/futurelastic/muster"
+import (
+	"cmp"
+
+	fleet "github.com/futurelastic/muster"
+)
 
 // runtimeSurfaceFor turns a create record into a fleet.RuntimeSurfaceRef —
 // muster #85. The record's own SurfaceSeen is the latch this driver
@@ -10,6 +14,9 @@ import fleet "github.com/futurelastic/muster"
 // field for health — see the type's own doc comment on why the two must
 // not be conflated).
 func runtimeSurfaceFor(rec createRecord, name string) *fleet.RuntimeSurfaceRef {
+	// muster #873: a session with a fixed id is registered under the name it
+	// was launched as, which neither its id nor a later name is.
+	name = cmp.Or(rec.LaunchName, name)
 	if rec.SurfaceSeen {
 		return fleet.ResolvedRuntimeSurface(fleet.RuntimeSurfaceControlChannel, name, fleet.RuntimeSurfaceDerived,
 			"the runtime reports its own control channel active; the identifier it was given "+

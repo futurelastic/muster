@@ -67,13 +67,30 @@ type view struct {
 	// Exited is set when the agent of this run has ended.
 	Exited bool `json:"exited,omitempty"`
 
+	// Pending, Open and OpenCalls are what the record still waits for (record.go):
+	// of this session alone, and saved with the view.
+	Pending   *promptLine   `json:"pending,omitempty"`
+	Open      []openMessage `json:"open,omitempty"`
+	OpenCalls []openCall    `json:"openCalls,omitempty"`
+	// marks are what the newest frame added to the record, and at its time.
+	marks []mark
+	at    time.Time
+
 	// write is what became of the newest prompt that was written. It is kept past
 	// the turn's end, for whoever waits for that write, and is not saved: after a
 	// restart nobody does.
 	write written
+	// replied is the same of the newest answer to a request for permission; its id
+	// is the record of the request.
+	replied written
+	// described is what the agent has said of the tool calls of the running turn
+	// that have not ended, of any of its sessions, for a request for permission
+	// that names only its call (approval.go). It is not saved: the view is saved
+	// between turns.
+	described []call
 }
 
-// written is the fate of one prompt's line.
+// written is the fate of one line this service wrote.
 type written struct {
 	id           int64
 	line         uint64 // of its `in` record
@@ -84,11 +101,23 @@ type turnEnd struct {
 	// Outcome is "interrupted" or "failed".
 	Outcome string `json:"outcome"`
 	Reason  string `json:"reason,omitempty"`
+	// cause is the failure's category, for the record.
+	cause string
 }
 
 type ask struct {
 	ID     json.RawMessage `json:"id"`
 	Method string          `json:"method"`
+
+	// What follows is of a request for permission, and is read from the journal
+	// again after a restart: the view is not saved with a request open. seq is the
+	// request's record in the journal.
+	seq           uint64
+	at            time.Time
+	session, call string
+	text          callText
+	options       []option
+	left          int // options that are not offered
 }
 
 const (
@@ -105,6 +134,7 @@ var stopReasons = map[string]string{
 
 // apply takes one frame.
 func (v *view) apply(f keeper.Frame, body []byte) {
+	v.marks = nil
 	if f.K == frameDrop {
 		if f.Through > v.Seq {
 			v.Seq = f.Through
@@ -117,17 +147,31 @@ func (v *view) apply(f keeper.Frame, body []byte) {
 	}
 	v.Seq = f.S
 	at, _ := time.Parse(time.RFC3339Nano, f.T)
+	v.at = at
 	switch f.K {
 	case frameStart:
-		v.end(&turnEnd{Outcome: "interrupted", Reason: reasonLost}, at)
+		v.cutShort(at)
 		v.Loading, v.Asks, v.Blind, v.Broken, v.Exited, v.write = 0, nil, false, false, false, written{}
+		v.replied, v.described = written{}, nil
 	case frameIn:
 		v.wrote(f, body, at)
 	case frameSent:
 		if f.Of != 0 && f.Of == v.write.line {
 			v.write.sent = true
 		}
+		if f.Of != 0 && f.Of == v.replied.line {
+			v.replied.sent = true
+		}
+		if v.Pending != nil && f.Of == v.Pending.From {
+			v.written()
+		}
 	case frameFail:
+		if v.Pending != nil && f.Of == v.Pending.From {
+			v.Pending = nil // the agent never had it
+		}
+		if f.Of != 0 && f.Of == v.replied.line {
+			v.replied.failed = true
+		}
 		if f.Of != 0 && f.Of == v.write.line {
 			v.write.failed = true
 			if v.Prompt == v.write.id {
@@ -138,14 +182,30 @@ func (v *view) apply(f keeper.Frame, body []byte) {
 	case frameOut:
 		v.heard(body, at)
 	case frameExit:
-		v.end(&turnEnd{Outcome: "interrupted", Reason: reasonLost}, at)
-		v.Asks, v.Loading, v.Exited, v.Blind = nil, 0, true, false
+		v.cutShort(at)
+		v.Asks, v.Loading, v.Exited, v.Blind, v.described = nil, 0, true, false, nil
 	}
 }
 
 // gap: records are gone. What they said of a turn cannot be told.
 func (v *view) gap() {
 	v.Prompt, v.Asks, v.Loading, v.Blind, v.write = 0, nil, 0, true, written{}
+	v.Pending, v.Open, v.OpenCalls = nil, nil, nil
+	v.replied, v.described = written{}, nil
+}
+
+// cutShort closes what a run of the agent leaves open. A message that was not yet
+// known to be written is shown: it may have been.
+func (v *view) cutShort(at time.Time) {
+	turn := v.Prompt != 0
+	v.written()
+	v.settle()
+	v.closeCalls(overServer)
+	how := &turnEnd{Outcome: "interrupted", Reason: reasonLost}
+	v.end(how, at)
+	if turn {
+		v.markEnded(how)
+	}
 }
 
 // end closes the open turn, if there is one.
@@ -154,6 +214,7 @@ func (v *view) end(how *turnEnd, at time.Time) {
 		return
 	}
 	v.Prompt, v.Cancelled, v.Since, v.Last = 0, false, at, how
+	v.described = nil
 	v.Turns++
 }
 
@@ -173,7 +234,15 @@ func (v *view) wrote(f keeper.Frame, body []byte, at time.Time) {
 		return
 	}
 	if m.Method == "" { // an answer to a request of the agent's
-		v.Asks = slices.DeleteFunc(v.Asks, func(a ask) bool { return bytes.Equal(a.ID, m.ID) })
+		v.Asks = slices.DeleteFunc(v.Asks, func(a ask) bool {
+			if !bytes.Equal(a.ID, m.ID) {
+				return false
+			}
+			if a.Method == requestPermission {
+				v.replied = written{id: int64(a.seq), line: f.S}
+			}
+			return true
+		})
 		return
 	}
 	if m.Method == "session/cancel" {
@@ -187,7 +256,12 @@ func (v *view) wrote(f keeper.Frame, body []byte, at time.Time) {
 	v.MaxID = max(v.MaxID, id)
 	switch m.Method {
 	case "session/prompt":
+		v.written()
+		v.settle() // what came with no turn running
+		v.closeCalls(overTurn)
+		v.Pending = &promptLine{From: f.S, At: at}
 		v.Prompt, v.Since, v.Cancelled, v.Prompted = id, at, false, true
+		v.described = nil
 		v.write = written{id: id, line: f.S}
 	case "session/load":
 		v.Loading = id
@@ -203,7 +277,14 @@ func (v *view) heard(body []byte, at time.Time) {
 	switch {
 	case m.Method != "" && m.ID != nil:
 		// Of any session of the agent's: a request blocks the turn whoever asks.
-		v.Asks = append(v.Asks, ask{ID: slices.Clone(m.ID), Method: m.Method})
+		a := ask{ID: slices.Clone(m.ID), Method: m.Method, seq: v.Seq, at: at}
+		if m.Method == requestPermission {
+			v.requested(&a, m.Params)
+		}
+		v.Asks = append(v.Asks, a)
+		if m.Method == requestPermission && v.Loading == 0 {
+			v.asked(m.Params) // the call it is about is in the record now
+		}
 	case m.Method == "session/update":
 		if v.Loading == 0 {
 			v.update(m.Params, at)
@@ -222,7 +303,12 @@ func (v *view) heard(body []byte, at time.Time) {
 			v.Loading = 0
 		case id != 0 && id == v.Prompt:
 			v.Answered++
-			v.end(v.howEnded(m), at)
+			v.written()
+			v.settle()
+			v.closeCalls(overTurn)
+			how := v.howEnded(m)
+			v.end(how, at)
+			v.markEnded(how)
 		}
 	}
 }
@@ -234,7 +320,7 @@ func (v *view) howEnded(m taken) *turnEnd {
 		if v.Cancelled {
 			return &turnEnd{Outcome: "interrupted", Reason: reasonStopped}
 		}
-		return &turnEnd{Outcome: "failed", Reason: "the turn failed: the agent answered with an error (" + strconv.Itoa(m.Error.Code) + ")"}
+		return &turnEnd{Outcome: "failed", Reason: "the turn failed: the agent answered with an error (" + strconv.Itoa(m.Error.Code) + ")", cause: "error"}
 	}
 	var got struct {
 		StopReason string `json:"stopReason"`
@@ -247,7 +333,7 @@ func (v *view) howEnded(m taken) *turnEnd {
 		return &turnEnd{Outcome: "interrupted", Reason: reasonStopped}
 	}
 	if why, known := stopReasons[got.StopReason]; known {
-		return &turnEnd{Outcome: "failed", Reason: why}
+		return &turnEnd{Outcome: "failed", Reason: why, cause: got.StopReason}
 	}
 	return &turnEnd{Outcome: "failed", Reason: "the turn ended for a reason this service does not know"}
 }
@@ -255,15 +341,21 @@ func (v *view) howEnded(m taken) *turnEnd {
 // update takes a notice of the session.
 func (v *view) update(params json.RawMessage, at time.Time) {
 	var p struct {
-		SessionID string `json:"sessionId"`
-		Update    struct {
-			Kind  string `json:"sessionUpdate"`
-			Title string `json:"title"`
-			Used  int64  `json:"used"`
-			Size  int64  `json:"size"`
-		} `json:"update"`
+		SessionID string   `json:"sessionId"`
+		Update    updateOf `json:"update"`
 	}
-	if json.Unmarshal(params, &p) != nil || p.SessionID != v.Session {
+	if json.Unmarshal(params, &p) != nil {
+		return
+	}
+	if p.Update.Kind == "tool_call" || p.Update.Kind == "tool_call_update" {
+		// Of any session of the agent's, as its requests are.
+		var c struct {
+			Update toolCall `json:"update"`
+		}
+		_ = json.Unmarshal(params, &c)
+		v.told(p.SessionID, c.Update)
+	}
+	if p.SessionID != v.Session {
 		return
 	}
 	switch p.Update.Kind {
@@ -278,9 +370,25 @@ func (v *view) update(params json.RawMessage, at time.Time) {
 			c.Window = &size
 		}
 		v.Context = c
+	case "agent_message_chunk", "agent_thought_chunk":
+		if p.Update.said() != "" {
+			v.written()
+			v.chunk(messageKinds[p.Update.Kind], p.Update.MessageID)
+		}
 	case "tool_call":
 		if v.Tool != "" && strings.HasPrefix(p.Update.Title, v.Tool+"_") {
 			v.ToolSeen = true
+		}
+		v.written()
+		v.call(true, p.Update.CallID, p.Update.Status)
+	case "tool_call_update":
+		v.written()
+		v.call(false, p.Update.CallID, p.Update.Status)
+	case "plan":
+		if p.Update.plan() != "" {
+			v.written()
+			v.settle()
+			v.mark(mark{kind: markPlan, at: at, from: v.Seq, to: v.Seq})
 		}
 	}
 }
@@ -296,10 +404,6 @@ func (v *view) permissions() []ask {
 	return out
 }
 
-// waitsForPermission is what a state says while the agent asks: the question
-// itself is not shown by this build, so no prompt is on the state.
-const waitsForPermission = "the agent asks for permission, which this build cannot show or answer (muster #894); an interrupt cancels it"
-
 // state is the session's, from the journal alone.
 func (v *view) state() fleet.SessionState {
 	var since *fleet.Timestamp
@@ -310,8 +414,8 @@ func (v *view) state() fleet.SessionState {
 	switch {
 	case v.Blind:
 		return fleet.UnknownState(fleet.ConfidenceObserved, "a part of the session's journal is gone, so what its agent does cannot be told")
-	case len(v.permissions()) > 0:
-		return fleet.ObservedState(fleet.StatusWaitingInput, waitsForPermission, since)
+	case v.asking() != nil:
+		return v.waitingFor(v.asking())
 	case v.Prompt != 0:
 		return fleet.ObservedState(fleet.StatusWorking, "a prompt is unanswered", since)
 	}
@@ -345,6 +449,8 @@ func (v *view) quiet() bool {
 // atRest is a copy for the record.
 func (v *view) atRest() *view {
 	c := *v
-	c.write, c.Asks = written{}, slices.Clone(v.Asks)
+	c.write, c.marks, c.Asks = written{}, nil, slices.Clone(v.Asks)
+	c.Open, c.OpenCalls = slices.Clone(v.Open), slices.Clone(v.OpenCalls)
+	c.replied, c.described = written{}, nil
 	return &c
 }

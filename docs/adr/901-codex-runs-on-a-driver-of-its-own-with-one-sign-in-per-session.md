@@ -57,6 +57,10 @@ sign-in rows used made-up tokens and a local stand-in for the renewal server).
 | Interrupt with an approval pending | the turn ends, the command does not run, the next send works | #901 |
 | **Interrupt with a command running** | the turn ends and **the command goes on**, also through the next turn. `thread/backgroundTerminals/list` names it with its item id, and `…/terminate` ends that one and leaves an earlier turn's alone | #901 |
 | Server killed with an approval pending | the turn reads `interrupted`; it is not asked again | #901 |
+| A sub-agent's thread | no `thread/started` for it: its parent gets the item `subAgentActivity`, and its `turn/started`, `turn/completed` and command items come on the same connection. `thread/list` with `ancestorThreadId` names every one below a thread, with its status | #945 |
+| **Interrupt of a turn with sub-agents** | it stops one thread's turn and **nothing else**: not its sub-agents, not its commands. Each is stopped with `turn/interrupt` of its own thread; a waiting approval request of it then falls away (`serverRequest/resolved`) | #945 |
+| A running command, in `thread/turns/list` with all items | **not named**, before or after its turn was interrupted. Only the item notices name it | #945 |
+| A sub-agent's turn that ends | starts no turn of its idle parent (watched for 20 seconds) | #945 |
 | A call the guard refused | there is **no item** for it in the turn, only `hook/completed` | #901 |
 | Conversation in another home | copying its one rollout file is enough: a server on another home resumed it with its history, instructions and approval policy | #901 |
 | Home emptied except that file | the thread resumes | #901 |
@@ -71,6 +75,19 @@ sign-in rows used made-up tokens and a local stand-in for the renewal server).
 | Developer instructions on a start | whole, also 700 kB of them: a developer message in front of the first user message. A message that opens with `/word` arrives as it is | #910 (Linux) |
 | **Developer instructions on a resume** | the same text: there once, also after a compaction. **None: gone with the next compaction. Another text: the model goes on with the old one until a compaction** | #910 (Linux) |
 | Cost | 0.15 s from process start to a resumed, probed thread; about 150 MB resident after a few turns | #901 |
+| Approval requests | `item/commandExecution/requestApproval`, `item/fileChange/requestApproval`, and for a tool-server call `mcpServer/elicitation/request` with `codex_approval_kind: mcp_tool_call`, its arguments `{}` for a call without any. The item of a file change comes before its request. The service's own messaging tool is not asked about | #907 |
+| Answers to the three | `decline` refuses the call and the turn goes on. `cancel` ends the turn for a command and a file change, and drops only the call for a tool-server call | #907 |
+| Refusals in words | `no active turn to steer`, `no active turn to interrupt`, `expected active turn id … but found …`, `thread not found: …`. During a compaction a steer is refused `cannot steer a compact turn` with data, and `turn/start` with `failed to submit turn input: ActiveTurnNotSteerable …` and no data | #907 |
+| A message around a turn's end | each steer that was taken had its item before its turn's end (22 to 27 of 40 sent, in several runs). A sample, not a proof | #907 |
+| Model and effort on `turn/start` | reach the model and the thread's settings, also after a resume. An effort of `ultra` reaches the model as `xhigh` | #907 |
+| A running turn | `thread/read` says active, and `thread/turns/list` names it in progress | #907 |
+| Usage | the sum is what the model reported, each request once, a sub-agent's included: its first count holds no copy of its parent's. A turn's count comes before its end, and so does the notice of the limit that refused a request | #907 |
+| Sign-in that cannot be renewed | the turn fails `unauthorized` and `account/read` then names no account | #907 |
+| Items | the id of a hook's run ends with the call's, also for a refused call; a command that an interrupt ended completes; a sub-agent is a `subAgentActivity` item | #907 |
+| Other local tools | the tools that sleep, tell the time, list models, message a sub-agent, read tool-server resources, view an image, set a goal and ask the user reach the hook. Reading a goal and the script tool's wait do not. In the mode the driver uses the server answers the question tool itself and sends the service nothing | #907 |
+
+Rows marked #907 are what `muster compat --codex` asks of the pinned server again (§ 10): the service's own driver and
+sandbox, a scripted model on loopback and no account. They were measured on Linux; CI runs the checks on both systems.
 
 ## The shape
 
@@ -136,13 +153,17 @@ another account. `…/accounts` lists accounts, not seats, and gains three optio
 seats, seats free, seats that need a sign-in. The account must allow device-code sign-in,
 which is off by default; the refusal says so.
 
-Removing a seat (`account/logout`, then the folder) belongs to account removal (#796). Until
-it exists, `docs/install.md` gives the manual steps.
+Removing an account removes its seats (#796, ADR 796). It runs no `account/logout`: removing an
+account from a machine revokes nothing at the provider. Removing one seat of an account that stays
+is still the manual steps of `docs/install.md`.
 
 ### Taking one
 
-- A create takes a free seat of the runtime's **default account**. It never takes one from
-  another account, whatever the reason: that would be rotation.
+- A create takes a free seat of one account: the one it names with `account` (muster #921,
+  ADR 795), or the runtime's **default account**. It never takes one from another account,
+  whatever the reason: that would be rotation. A caller naming an account is not that. An id
+  the machine does not hold is refused `invalid`, reason `account-unknown`, and the session and
+  its closed record report the account of the seat.
 - **None free:** `conflict`, retryable, reason `no-free-seat`, with how many seats there are.
   Nothing is started. No queue: a create that waits for a person to close a session has no
   bound.
@@ -325,7 +346,8 @@ start.
   an `exit 0` that a tool wrote there let a denied call run: with zsh always, with bash and sh as a login
   shell, and with bash also when its input is a socket. With the guard's folder none of the twelve cases
   does, whichever shell Codex picks. **The tools get the seat's home** through the thread's settings,
-  `shell_environment_policy.set.HOME`.
+  `shell_environment_policy.set.HOME`. The real server gives that to the tools' shell and not to the hook's
+  (measured in #907, and checked by `CX-HOOKENV`, §10).
 
 Rejected: running the originals in place, which would break every running session when the operator
 replaces one. Rejected: `ZDOTDIR` for the shell's start-up files (zsh only), and refusing a machine by its
@@ -436,8 +458,12 @@ the service's own right to its folders. The driver therefore puts the modes back
 the service starts, before a create and a sign-in, and before and during a close. A tool that does it again
 and again beats every repair while it runs, and what ends it is the close. So where a step of a close is
 still not permitted after the repair, the server is killed by its process id at once, the keeper ends the
-rest, and the step is repeated for up to 10 s. Shown by `TestClose_AfterAToolClosedTheFolders`,
-`TestClose_WhileAToolKeepsClosingAFolder` and `TestRestart_RepairsWhatASessionClosed`.
+rest, and the step is repeated for up to 10 s. The repair also goes on every 50 ms while a step runs
+(muster #930): a step waits for the keeper, and the tool can close the keeper's folder once more
+after the last repair and before the keeper ends it, so that the keeper cannot record the end and the
+seat is kept back. Shown by `TestClose_AfterAToolClosedTheFolders`,
+`TestClose_WhileAToolKeepsClosingAFolder`, `TestEnder_RepairsWhileAStepRuns` and
+`TestRestart_RepairsWhatASessionClosed`.
 
 **The order of a create, and of undoing one.** A create writes the session's record, takes the seat,
 makes the session's folder, starts the keeper with the server, and passes the gate; only then does the
@@ -469,7 +495,7 @@ held seats after every refusal, `TestCreate_CutShort`, `TestRestart_FinishesACre
 | `Send` | served | starts a turn, or steers the running one (§5); `submit:false` unsupported |
 | `State` | served | from the driver's own view of the journal (§4), no round trip |
 | `Respond` | served with a stated limit | commands, file changes and tool calls (§6) |
-| `Interrupt` | served | `turn/interrupt`, then the turn's commands are ended (§5); no turn, nothing to do |
+| `Interrupt` | served | `turn/interrupt` of every turn that runs, the sub-agents' included, then those turns' commands are ended (§5); none, nothing to do |
 | `Close` | served | the thread needs no goodbye; the keeper is stopped, then §1 *Giving it back*. It closes when the server does not answer (ADR 473) |
 | `Discard` | unsupported | no composer |
 | `Rename` | unsupported | no substrate handle; the service holds the name (ADR 870) |
@@ -593,16 +619,17 @@ session that cannot have the tool starts without it, and `messagingTool` says wh
 | Status | Observed as |
 |---|---|
 | `starting` | from taking the seat until the gate has passed |
-| `working` | a turn has started and not completed, and nothing is waiting for an answer |
+| `working` | a turn has started and not completed, the session's own or a sub-agent's, and nothing is waiting for an answer |
 | `waiting_input` | an approval request is unanswered |
 | `quota_blocked` | a usage limit refused the last request of the session, and none was answered since (§9). A message the guard blocks changes nothing |
-| `idle` | the thread is loaded and no turn runs; also a parked session |
+| `idle` | the thread is loaded and no turn runs, a sub-agent's neither; also a parked session |
 | `dead` | the server is gone and cannot be resumed |
-| `unknown` | after a restart before the journal is read, waiting to be revived, a failed gate on resume, or a server that does not answer within the deadline |
+| `unknown` | after a restart before the journal is read, waiting to be revived, a failed gate on resume, or a server that does not answer within the deadline; after a gap in the journal, until the server has said what runs |
 
 Where two hold at once: a gap in the journal (`unknown`), then `waiting_input`, then `working`, then the
 last turn's refusal, then `idle`. A sub-agent's request makes the session `waiting_input` also when no turn
-of its own runs.
+of its own runs, and so does a sub-agent's turn make it `working` (#945): the evidence says that only a sub-agent works.
+A message sent then starts a turn of the session's own.
 
 All are `confidence: observed`: they come from `turn/started`, `turn/completed` and the
 server's requests. The thread's own status is a cross-check. Its `systemError` is not a
@@ -630,6 +657,9 @@ when that id comes back on a user message in the journal, and not before.**
 | the write's outcome cannot be told | | `unknown` |
 | `route` naming a module, `submit:false`, `resumeIfStranded`, `replaceIfStranded` | nothing | refused or unsupported |
 
+The words Codex refuses with are what tells a message that was not taken from one whose fate is unknown.
+`CX-WORDS` asks the server for each of them again (§ 10).
+
 **A steer can be accepted and lost.** If its turn ends and the id never came back, the message
 was not delivered. The driver then sends it once more, with the same id, as a new turn. The
 journal proves it did not land, so this cannot deliver it twice. If the journal has a gap
@@ -654,16 +684,29 @@ it to the model only after the answer, and an interrupt in between would lose it
 
 **Interrupt is two steps**, because Codex ends the turn and leaves its command running:
 `turn/interrupt`, then `thread/backgroundTerminals/list`, and `…/terminate` for each entry
-whose item belongs to that turn. A command an earlier turn left running on purpose, such as a
-development server, is not touched. The receipt says when a command could not be confirmed
+whose item belongs to that turn. A command an earlier turn of the session's own thread left running on purpose, such
+as a development server, is not touched. The receipt says when a command could not be confirmed
 ended. These methods are marked experimental in the release, so `muster compat` checks them.
 Rejected: `…/clean`, which ends the earlier ones too.
+
+**An interrupt means that the session stops working** (ruled on #945). So it stops the running turn of every
+sub-agent too, a sub-agent's sub-agent included, and ends the commands of those turns, also when the session's own
+turn is over. It goes in passes: each stops what the journal shows running, then asks `thread/list` for the
+sub-agents below the thread, until neither shows one. One that started meanwhile is stopped by the next pass.
+A sub-agent's turn that could not be confirmed stopped, or a list that was not answered, makes the call fail
+`unreachable` and retryable, saying whether the session's own turn was stopped and how many sub-agents may still
+work. It is an error because a caller never reads the note of an answer, so a partial stop must not look like a
+success. A sub-agent's commands are known by its item notices; where the start of its turn was in a gap, every command
+of its thread is ended.
+Rejected: stopping parents before their children in one pass, since any agent can wake another.
 
 A message sent before the interrupt and not yet read is delivered after it, as above.
 
 **What a resume takes from the conversation's file.** `thread/resume` takes each setting it is not given from
-that file, and the session's tools can write there (0.180.0, from the source). So a start and a resume name
-the same ones, and the answer must say them back:
+that file, and the session's tools can write there. So a start and a resume name the same ones, and the answer
+must say them back. Release 0.180.0 reads them from the last line of the type `thread_settings_applied`. The file
+says them in `turn_context` lines too, and a change there alone has no effect (both measured in #907, for the
+policy, the reviewer, the sandbox and the provider; the other rows are from the source):
 
 | Setting | From the file when it is not named | Here |
 |---|---|---|
@@ -679,7 +722,8 @@ the same ones, and the answer must say them back:
 
 An answer with another policy, reviewer, sandbox or provider is refused like a guard that does not prove itself.
 Shown by `TestResume_TheConversationChoosesNoSetting` and `TestCreate_RefusedAndNothingIsLeft`; that the real
-server says all four back on a start, by `TestPinnedServer_StartsAThreadUnderTheProfile`.
+server says all four back on a start, by `TestPinnedServer_StartsAThreadUnderTheProfile`; and that it follows the
+request and not a changed file, by the check `CX-RESUMEFILE` (§10).
 
 Rejected: **always `turn/start`**, which steers too when a turn runs. The driver could then not
 tell a new turn from a joined one, and a model switch would change a running turn. Rejected:
@@ -696,10 +740,10 @@ adds. Rejected: **reading the answer to a steer as the receipt** (measured wrong
 
 `kind` is `tool-permission`. `nonce` is a digest of the process run, the request's record in the
 journal, the request id, the options and the whole text: the server counts its ids from 0 in each process,
-and the files of a change can become known after its request. **A choice needs the nonce**, because the
+and the files of a change can become known, or change, after its request. **A choice needs the nonce**, because the
 options are the same on every request and the same choice sent twice would allow one that nobody
 read. `cancel` allows nothing and needs none. It sends `cancel`, which also ends the turn; of a tool-server
-call it drops only the call (in the source).
+call it drops only the call (measured, #907).
 
 Several requests are shown one at a time, oldest first, also those of a sub-agent.
 `serverRequest/resolved` clears one that was answered or fell away. A stale nonce, `text`, `choices`, or
@@ -716,12 +760,26 @@ changes how the rest reads, is shown as its number.
 **What is not shown in full cannot be allowed** (ruled on #904). Of a text of more than 32,000 characters the
 middle is left out, and of a change of more than 200 files the rest. Then only refuse and `cancel` are
 offered, and the question says why. So it is where Codex does not say which files it would change, what it
-would change in one, in which folder a command would run, or with what a tool would be called. When the
+would change in one, in which folder a command would run, of which tool server a tool is, or with what it would
+be called. What is left out is not the same as what is empty: an added file with an empty `diff` is an empty file,
+and one with no `diff` can only be refused. When the
 missing files become known, the question is another one, with another nonce, and allow is offered. A reason
 that is cut does not count: it is not what is allowed.
 
-**An interrupt** ends the session's own turn and what it asked. A sub-agent's request stays, the interrupt's
-note says so, and it can still be answered.
+**Refuse is always choice 1, and allow, when it is offered, choice 2** (ruled on #937). The number of an option
+does not depend on the text, so a client that sends one without reading the options never allows by it what
+it was not shown. Rejected: allow first, as #904 built it, where 1 was allow on a full text and refuse on a
+partial one.
+
+**A changed patch changes the question** (#937). The notice `item/fileChange/patchUpdated` names the thread, the
+turn, the item and all its changes, and counts as the item does: the text is written again, with another nonce
+and a state event. Changes that cannot be read leave only refuse, and so does a notice that does not say which
+change it is of, for every open one. Release 0.180.0 sends it only while the model still writes the patch,
+before the item, and only with a feature that is off (in the source). It can then hold a part of the patch, so
+one for a change that has no item and no open request is passed over, and the item brings the whole.
+
+**An interrupt** ends every turn of the session, the sub-agents' too (§ 5), and what each asked. A request of a
+sub-agent ends with its turn, and its nonce is refused like any other that is over.
 
 **Not offered:** the answer that also changes Codex's own rules for similar commands. It
 writes to the home, which is rebuilt at the next start, so the "always" would be forgotten
@@ -747,10 +805,12 @@ not, on Linux: that the keeper be the reaper of what its agent starts (§ 2a, AD
 - The journal is the record, so the driver never calls `trim`. The keeper itself drops the oldest part
   when the journal reaches its bound. **After such a gap** what the thread does is not known, so the state
   is `unknown` until the server has said it (`thread/read`, and `thread/turns/list` for a running turn),
-  and no message from before it is sent again.
+  and no message from before it is sent again. Which sub-agents work is asked too (`thread/list`), and until
+  that is answered a session with no turn of its own reads `unknown`, not `idle`. So is it once for a record
+  that a build from before #945 saved, which says nothing of them.
 - **One view of the journal** answers for the state, a delivery and an interrupt. It takes each frame once,
-  by its number, and says the same whether it is read as it grows or whole after a restart. When a turn
-  has ended and nothing is open, it is saved in the session's record, so that a restart reads on from there.
+  by its number, and says the same whether it is read as it grows or whole after a restart. When no turn
+  runs, a sub-agent's neither, and nothing is open, it is saved in the session's record, so that a restart reads on from there.
 - A request of the server that nobody answered, because the service was down, is asked when the journal
   has been read, or refused if it is not one that is shown (§6). Without that its turn would wait for ever.
 - **The record says what the session was started with**, and it is started again with that: the
@@ -881,8 +941,8 @@ not named is in § 5.
   and `TMPDIR` in the seat, and so is the tools' `HOME`; the server's own is the guard's folder
   (§2a). Those names, `CODEX_*` and the provider's key names are reserved.
 - **The package** is the operator's own download, named in the configuration. One version is
-  pinned, in the driver. A new one is taken only after `muster compat` has passed on it
-  (#907).
+  pinned, in the driver. A new one is taken only after `muster compat --codex` has passed on it
+  (§10).
 - **Parking** follows ADR 421. Starting again costs little (measured), but the seat stays
   held, so parking frees memory and not seats.
 
@@ -921,11 +981,48 @@ not named is in § 5.
 
 ## 10. Proof
 
-`muster compat` for a candidate version (#907) fails when: a hook passed per thread is
-skipped; a crashed hook lets a call run; the probe's receipt does not come back; typed
-terminal input passes the hook; a client id does not come back; an interrupted turn's command
-cannot be ended; a home with only the rollout file does not resume; the developer instructions a resume
-was given are not there after a compaction; a hosted tool is offered with the settings of §2.
+**`muster compat --codex`** (#907, [compat.md](../compat.md#isolation--the-codex-runtime---codex)) runs this
+driver on a candidate version, with the real keeper and sandbox, a sign-in that is made up and a model that the check
+serves on this machine. It needs no account. It fails when:
+
+- a hook passed per thread is skipped, or its receipt does not come back (`CX-PROOF`);
+- a denied command, patch, tool-server call or a sub-agent's command runs, or a sub-agent is started without the
+  guard being asked (`CX-DENY`), or a call runs whose hook crashed (`CX-CRASH`);
+- text typed into a terminal is run (`CX-TYPED`);
+- the guard is started with what is meant for the tools: their home's start-up files, or the environment of
+  `shell_environment_policy` (`CX-HOOKENV`);
+- a hosted tool is offered with the settings of §2, or the server asks for the provider's tool server or for another
+  host (`CX-HOSTED`). With its default settings the pinned release offers web and image tools and asks for that server;
+  with those of §2 it does neither;
+- a home with only the rollout file does not resume, also when the probe was its only turn, or it comes back without
+  its guard, its conversation or its tool server (`CX-RESUME`);
+- a resume follows the conversation's file and not the request (`CX-RESUMEFILE`, § 5);
+- a thread nobody has is refused in words the driver does not know (`CX-UNKNOWN`, § 7).
+
+It also fails when:
+
+- a message does not come back with its id before its turn's end, or one that joined a turn which was then stopped
+  does not reach the model exactly once (`CX-DELIVERY`);
+- a refusal of a steer or an interrupt comes in other words (`CX-WORDS`);
+- an interrupted turn's commands cannot be listed under their items and ended, an earlier turn's is ended too, or a
+  sub-agent that works is not stopped with its command (`CX-COMMANDS`);
+- an approval request is not of the form the driver reads, or an answer does something else than §6 says (`CX-ASK`);
+- the messaging tool is not connected or not called with the session's credential, or that credential is in a file
+  (`CX-MESSAGING`);
+- a model or an effort of a turn does not reach the model, also after a resume (`CX-MODEL`);
+- a running turn does not read as one when the driver looks again (`CX-GAP`);
+- the sums of usage are not what the model reported, or a refused request does not read `quota_blocked` (`CX-USAGE`);
+- a sign-in that cannot be renewed does not move the session to another seat (`CX-SIGNIN`);
+- the developer instructions are gone after a resume or a compaction (`CX-RESUME`).
+
+Two checks only warn: that the items the record is made of are as the driver reads them (`CX-ITEMS`), and that
+every other local tool reaches the hook (`CX-TOOLS`). CI runs the suite on the pinned release, on Linux and macOS.
+
+What the check changes in the driver is one value that nothing but it can set: the version a package may be of, lines
+added to the settings file, and the server's proxy. The checks of the account, the provider, the policy, the sandbox and
+the proof stay as they are. Rejected: **another provider in the settings** for the scripted model. The driver would then
+have to accept one, and that is what it is there to refuse. Rejected: **only a stand-in server**: it shows the driver's
+side and nothing of a new release. Shown by `TestCandidate_OnlyTheCheck` and the `TestCompat_*` tests.
 
 **Live-suite cells that must pass:** the ones ADR 805 §9 lists, with these differences:
 
@@ -938,7 +1035,8 @@ was given are not there after a compaction; a hosted tool is offered with the se
 | `F1`–`F9`, `X4`–`X6` | need two seats at once |
 | `D1`, `D1t` | run with the keeper |
 
-**Cells to add**, beside the guard cells of #897, which are used as they are:
+**Cells to add**, beside the guard cells of #897, which are used as they are. Cell *n* below
+is `C`*n* of the live suite ([live-suite.md](../live-suite.md#the-codex-runtime-full-only)):
 
 1. A steer into a running turn is confirmed by its id, and the turn is one turn.
 2. A steer followed at once by an interrupt is delivered exactly once.
@@ -948,7 +1046,7 @@ was given are not there after a compaction; a hosted tool is offered with the se
    still denied.
 6. A resume that fails the gate writes no prompt.
 7. An interrupt with a command running: the command is gone, and one left by an earlier turn
-   still runs.
+   still runs. The same with a sub-agent's command running: it is gone too.
 8. A create with no sandbox is refused `unsupported`, takes no seat and leaves no process.
 9. A session's tool cannot read the sign-in of another seat.
 
@@ -997,7 +1095,8 @@ file edits, which the server makes itself, and it does nothing on macOS.
   session is moved to as well, once that session's server ends or it is closed: two seats at most (§ 1). A session cannot
   kill it; the system can, when memory runs out. `docs/install.md` has the way out without a reboot.
   A session can cost its own seat in the same way, by closing its keeper's folder in the moment the
-  keeper is stopped.
+  keeper ends with no close running: a close puts the modes back while it waits for the keeper (§ 8),
+  and an end nobody waits for is not repaired in time.
 - **A context is refused in the state directory by its place there.** A second name (a hard link) that a
   session's tool gave its own sign-in, in its working folder, is not known as one: a create whose caller
   names that file as `contextRef` reads it. And because it is judged once it is open, a `contextRef` that
@@ -1030,8 +1129,13 @@ file edits, which the server makes itself, and it does nothing on macOS.
   and not in its sandbox, so nothing here ends it.
 - **A session's tools can change the definition in the conversation's file**, like the rest of its history. The
   text the service keeps is out of their reach, and is what the model gets after the next compaction.
-- **An interrupt ends the commands of the session's own thread.** What it does to a sub-agent that works, and to
-  that one's commands, is not known (#907).
+- **An interrupt ends the commands of the turns it stops.** One that a sub-agent's turn left running and that turn
+  is over goes on, like one of an earlier turn of the session's own. Where the start of a sub-agent's turn was lost
+  with a part of the journal, all commands of its thread are ended, one of an earlier turn included.
+- **A command that the session's own turn started inside a gap of the journal** cannot be named, so an interrupt
+  leaves it running.
+- **A second interrupt after one that timed out** finds no turn of what the first one stopped, so a command the first
+  did not get to end goes on.
 - **A session that is open over the update to #905** has no count of what it spent before. Its sums begin with the
   total Codex names next, and if the first request after the update is refused, the reset time is missing once.
 - **The name of the account's workspace**, which `account/read` can carry, is not masked in the journal.
@@ -1040,14 +1144,20 @@ file edits, which the server makes itself, and it does nothing on macOS.
 - **A message that holds a value the journal masks** names no sender, and is shown with the mask.
 - **A limit of one model that refused a session** reads `reset_due` when its time has passed, with no event of its own.
 - **A request that was open when a part of the journal was dropped is not shown again.** The server does
-  not repeat it. The session reads `working`, the state says that a request may have been lost, and an
-  interrupt ends the turn.
+  not repeat it, and the state says that a request may have been lost. While a turn of the session runs it reads
+  `working`, and an interrupt ends the turn. With none it reads `idle`, or `quota_blocked` after a refusal
+  by a usage limit, and the request can be a sub-agent's; that sub-agent's turn then still runs, so the session
+  reads `working` until an interrupt ends it.
+  The state says so until a turn starts or an interrupt is answered (ruled on #937), also after a restart of the
+  service.
+- **A tool server can mark a form of its own as the call of a tool** (measured in #907), with its own words, tool
+  name and arguments: only `serverName` is Codex's. The driver shows that name, and a session has no tool server but
+  the service's own today. This is to be settled before a caller's tool servers are offered.
 - **A lost message is written again on the word of the journal**: its steer was answered, its turn ended, and its
   id did not come. If the server ever wrote that id after the turn's end, the message would arrive twice.
-- **What the real server does with `shell_environment_policy` was not run** (#907). If it ignores it, tools
-  have a home they cannot write, and the guard holds. **If it applied it to the hook's shell as well, the
-  shell would have the seat's home again and a tool could turn the guard off**; the fix is then to drop
-  that setting.
+- **`modelProvider: "openai"` proves the provider's name and not its address** (measured in #907). A machine-wide Codex
+  configuration can give that provider another address, and the answer says `openai` all the same. Only an administrator
+  can write one.
 
 ## Build issues
 
@@ -1070,68 +1180,39 @@ next turn, resuming after a limit, images in the record, a plan mode, questions 
 
 ## Not verified
 
-- What #903 built, with the real server (#907). It was built against the release's source and the messages
-  measured above, and run with a stand-in server, the real keeper and the real sandbox on both systems. Open are:
-  - that the messaging tool's header in the settings of `thread/start` is used, that the notice of its
-    start names the thread, and that its approval setting holds under `untrusted`;
-  - that Codex writes that header to no file but the conversation's own, if to that;
-  - that the item of a user message always comes before its turn's `turn/completed`;
-  - the exact words of a refused steer and interrupt. Other words are taken as "not known", so nothing
-    is sent twice, but a steer into a turn that has just ended is then `unknown` instead of a new turn;
-  - `model/list`, and a model and effort on `turn/start`, with a signed-in account;
-  - an interrupt while a sub-agent works;
-  - `unauthorized` followed by an `account/read` that names nobody, with a sign-in that is really lost;
-  - that `decline` on the approval of a tool-server call lets the turn go on, and so does `cancel`.
-- The rest of what #904 built, with the real server (#907). The fields of the three requests were read in the
-  release's source, and the stand-in server sends them in that form. Open are the request for a tool-server
-  call and one from a sub-agent; whether a tool server can mark a form of its own as the call of a tool;
-  whether Codex always sends the arguments of a call, also of one that has none; that the item of a file
-  change comes before its request; and that an interrupt takes back what its turn asked.
-- What #931 built, with the real server (#907). The items were read in the release's source, and the stand-in server
-  sends them in that form. Open are that the id of a hook's run ends with the id of the call; that every item that
-  begins is also completed, but for a call that was cut; and that a resumed thread does not say its old items again.
-- What #929 built, with the real server (#907), for the same reason. Open are:
-  - that a resume keeps the real guard, with the tool servers in the same settings;
-  - that a session whose server ends before its first real message can be resumed: only the probe's empty turn is
-    in it, and its rollout file may not be there yet. If so it reads `dead`;
-  - that the rollout file lies below `codex/sessions/`, carries the thread's id in its name, has one name and no
-    link in its path;
-  - the words for a thread the server does not know (`no rollout found for …`, from the source). Other words are
-    taken as a refusal that may pass, and the session is tried again;
-  - a model and an effort on `turn/start` after a resume;
-  - what a resume takes from the conversation's file (§ 5), and that it says back who decides approvals and the
-    provider: read in the source;
-  - a sign-in that is really lost, and a move between two real seats.
-- That the pinned release passes the gate as built in #902. It was built against the messages
-  measured above and the release's source, and run with a stand-in server and guard only. With
-  them, and the real sandbox on Linux and macOS, a session could not read another seat, the register or
-  the journal, and could not write its guard; cell 9 of §10 checks it with the real server. On macOS
-  the real server was seen to start a thread and run commands under a session's sandbox, with nobody
-  signed in.
-- A Mac with System Integrity Protection on: every hosted one has it off. macOS 14.
-- Which shell the real server runs the hook with, whether as a login shell, and with a pipe or a
-  socket for its input: read in the source as the account's shell, `-c` and a pipe (#907).
-- More than two sign-ins of one account, and what the provider thinks of many.
-- Paid plans: every run with an account was on a free one.
+What `muster compat --codex` shows is in *What was measured* and § 10. A scripted model proves the program and not
+a model's habits. What is left needs signed-in seats at a run, and is a cell of the live suite (#944), or stays open.
+
+**Cells of the live suite (#944):**
+
+- The account's own `model/list`, and a model and effort on `turn/start`, with a signed-in account (`C10`).
+- A sign-in that is really revoked, and a move of a conversation to another seat with a real account. In the source,
+  the check that a thread's creator matches the account is off by default and does not apply to this kind of client (`C11`).
+- A request that is open over a restart of the service, on the real server (`D4`).
+- That a session on the real server cannot read another seat, the register or the journal, and cannot write its
+  guard (cell 9 of § 10, `C9`). With a stand-in server and the real sandbox it could not, on Linux and macOS.
+- Web search and images with a real account, more than two sign-ins of one account and what the provider thinks of
+  many, and two seats of one account on macOS (two accounts there were measured).
+- Paid plans, since every run with an account was on a free one: what `account/rateLimits/read` answers, what it says
+  when several windows are used up, and that `account/read` names the provider's id under `workspaceRouting` for
+  every kind of plan (`C12` asks for the figures; what they say of several used-up windows stays open).
+- `X7`, the record's cells, how fast a long session fills the journal, and everything above with a real model.
+
+**Stays open:**
+
+- A request that is open for hours: no test lane waits that long.
+- What a resume takes from the conversation's file beside the four settings that were measured (§ 5).
+- That a resumed thread does not say its old items again, and that every item which begins is also completed but
+  for a call that was cut (an interrupted command's is, #907). Read in the source; no check asks.
+- What the agent does after a question to the user is answered with an error: in the mode the driver uses no question
+  reached the service.
+- Of the interrupt of #945: a gap in the journal, a sub-agent that does not stop, and one that starts while the
+  others are stopped were run with a stand-in server only.
+- A count of usage that the server says only while it ends: `CX-USAGE` closes a session whose turns have ended.
+- Which shell the real server runs the hook with, whether as a login shell, and with a pipe or a socket for its
+  input: read in the source as the account's shell, `-c` and a pipe. No check reports it. That start-up files in
+  the seat's home do not reach it was measured (#907).
+- What a machine-wide Codex configuration adds to a session: it needs an administrator's folder.
 - Natural expiry over days. Renewal was forced or answered by a stand-in.
-- Two seats of one account on macOS. Two accounts there were measured.
-- Moving a conversation to another seat with a real account. In the source, the check that a
-  thread's creator matches the account is off by default and does not apply to this kind of
-  client.
-- Everything marked #901 above, on macOS and with a real model.
-- That `web_search = "disabled"` and the image setting remove those tools for a signed-in
-  account: the scripted provider was offered neither. The switch for the hosted tool server
-  was seen to work.
-- Whether the tools that only wait, list the models or talk to a running sub-agent reach the
-  hook. They were offered and not tried.
-- An approval request for a tool-server call, and one from a sub-agent: read in the source.
-- What the agent does after its question to the user is answered with an error.
-- What a machine-wide Codex configuration, which the system folders may hold, adds to a
-  session.
-- What #905 built, with the real server and a paid plan (#907). The notices, their order and the three errors were
-  read in the release's source, and the stand-in server sends them in that form. Open are:
-  - that a sub-agent's count is not in its parent's, and that it begins with a copy only in the one history mode;
-  - that a refused request repeats its thread's total and then sends the notice of the limit that refused it;
-  - what `account/rateLimits/read` answers for a paid plan, and what it says when several windows are used up;
-  - that `account/read` names the provider's id under `workspaceRouting` for every kind of plan;
-  - that the count of the last request comes before the server ends when its input is closed.
+- A Mac with System Integrity Protection on, and macOS 14: no hosted runner has them.
+- The rows marked #901 above that no check asks about again, on macOS.

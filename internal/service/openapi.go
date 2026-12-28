@@ -125,13 +125,18 @@ var (
 	pDeadline = inHeader("Fleet-Deadline-Ms", "Shortens the time this call may take, in milliseconds. It never lengthens it.").as(integerSchema)
 	pScope    = inQuery("scope", "`fleet` (the default) asks every machine, `local` only this one.").
 			as(enumSchema(string(ScopeLocal), string(ScopeFleet)))
-	pRuntime    = inQuery("runtime", "The runtime that holds the session, when the id alone does not say.")
-	pStartedAt  = inQuery("startedAt", "Refuses the call if the session under this id started at another time.").as(timeSchema)
-	pLabel      = inQuery("label", "`key:value`; every pair given must match.").many()
-	pLimit      = inQuery("limit", "The most entries to answer.").as(integerSchema)
-	pVerifyOne  = inQuery("machine", "Only this machine's own id is accepted; another is refused.")
-	pIdemKey    = inHeader("Idempotency-Key", "Makes a repeat of this call answer as the first one did.")
-	pHumanProof = inHeader(humanProofHeader, "Proof that a person wrote this text, where the machine asks for one.")
+	pRuntime     = inQuery("runtime", "The runtime that holds the session, when the id alone does not say.")
+	pStartedAt   = inQuery("startedAt", "Refuses the call if the session under this id started at another time.").as(timeSchema)
+	pLabel       = inQuery("label", "`key:value`; every pair given must match.").many()
+	pLimit       = inQuery("limit", "The most entries to answer.").as(integerSchema)
+	pVerifyOne   = inQuery("machine", "Only this machine's own id is accepted; another is refused.")
+	pIdemKey     = inHeader("Idempotency-Key", "Makes a repeat of this call answer as the first one did.")
+	pHumanProof  = inHeader(humanProofHeader, "Proof that a person wrote this text, where the machine asks for one.")
+	pCloseReason = inQuery("reason", "A label for why the session is closed, kept on its closed record (muster #993): "+
+		"one line of at most 200 bytes, refused when longer. It is not content.")
+	// pSessionProof is the create's and the close's (muster #914, #993).
+	pSessionProof = inHeader(sessionProofHeader, "The calling session's own credential, beside the bearer: proof "+
+		"of which session opens this one, recorded as `parent`. It grants nothing. Send it only to that session's own machine.")
 
 	// onSession is what every route on one session reads.
 	onSession     = []apiParam{pRuntime, pStartedAt, pDeadline}
@@ -222,13 +227,29 @@ func apiRoutes() []apiRoute {
 		{pattern: "PUT " + credentialPath + "/subscription/login/{id}", summary: "Submit the sign-in page's code",
 			body: strictBody[loginCodeBody]("code"), answers: login},
 		{pattern: "DELETE " + credentialPath + "/subscription", summary: "Sign out of a subscription",
+			params: []apiParam{pVerifyOne,
+				inQuery("confirmRevoke", "`true` confirms that the login is revoked at the provider, on every "+
+					"machine it was issued to. A runtime whose sign-out revokes refuses the call without it.").as(enumSchema("true")),
+				inQuery("account", "The account to sign out, by its id in the account list. Needed where the "+
+					"machine holds more than one.")},
 			answers: okJSON[fleet.CredentialRemoval]()},
+		{pattern: "GET " + runtimePath + "/saved-credentials", summary: "Token files saved on this machine",
+			params: []apiParam{pVerifyOne}, answers: okJSON[fleet.SavedCredentials]()},
+		{pattern: "DELETE " + runtimePath + "/saved-credentials/{digest}", summary: "Remove a saved token file",
+			params: []apiParam{pVerifyOne,
+				inQuery("force", "`true` removes a file a sessionEnv entry still points at.").as(enumSchema("true"))},
+			answers: okJSON[fleet.SavedCredentialRemoval]()},
 
 		{pattern: "GET " + runtimePath + "/accounts", summary: "The runtime's accounts",
 			params: []apiParam{pVerifyOne}, answers: okJSON[fleet.RuntimeAccounts]()},
 		{pattern: "PUT " + runtimePath + "/accounts/default", summary: "Name the account new sessions use",
 			params: []apiParam{pVerifyOne}, body: strictBody[defaultAccountBody]("id"),
 			answers: okJSON[fleet.AccountDefault]()},
+		{pattern: "DELETE " + runtimePath + "/accounts/{id}", summary: "Remove an account from this machine",
+			params: []apiParam{pVerifyOne,
+				inQuery("newDefault", "The id of the default account afterwards, when the one removed is the default."),
+				inQuery("noDefault", "`true` leaves no default, when the one removed is the default.").as(enumSchema("true"))},
+			answers: okJSON[fleet.AccountRemoval]()},
 		{pattern: "POST " + runtimePath + "/accounts/login", summary: "Start adding an account",
 			params: []apiParam{pVerifyOne}, answers: login},
 		{pattern: "GET " + runtimePath + "/accounts/login/{id}", summary: "Where adding an account stands",
@@ -260,7 +281,7 @@ func apiRoutes() []apiRoute {
 			description: "Takes the `create` grant. A body with `env`, `trustCwd`, `consents`, `mcpConfig` or " +
 				"`settings`, or one whose `permissionMode`, `posture` or `agentSpec` lets the session act without " +
 				"asking, takes `send` as well; the refusal names the field. An empty `env` takes nothing more.",
-			params: []apiParam{pIdemKey.must(), pHumanProof, pDeadline, pActingPerson, pActingIssuer},
+			params: []apiParam{pIdemKey.must(), pHumanProof, pSessionProof, pDeadline, pActingPerson, pActingIssuer},
 			body:   jsonBody[createSessionBody]("cwd"), answers: []apiAnswer{answers[fleet.Session](http.StatusCreated, "Created")}},
 		{pattern: "GET " + sessionPath, summary: "One session", params: onSession, answers: okJSON[fleet.Session]()},
 		{pattern: "GET " + sessionPath + "/environment", summary: "The environment a session was given",
@@ -274,6 +295,14 @@ func apiRoutes() []apiRoute {
 			answers: okJSON[fleet.RecordPage]()},
 		{pattern: "GET " + sessionPath + "/record/media/{ref}", summary: "One image of the record",
 			params: onSession, answers: []apiAnswer{media}},
+		{pattern: sentPattern, summary: "What the session sent to other sessions",
+			description: "Takes the `record` grant and follows the record switch. Lists the sends made with the session's " +
+				"own credential, with how each ended and which message answered it.",
+			params: with(onSession, pLimit), answers: okJSON[fleet.SentPage]()},
+		{pattern: sentOutcomePattern, summary: "Say how a held message ended",
+			description: "For the machine a message was sent to, which held it. `machine` is the sending session's and " +
+				"`message` the id it gave.",
+			params: []apiParam{pDeadline}, body: strictBody[fleet.SentReport]("state"), answers: okJSON[fleet.Ack]()},
 		{pattern: "GET " + sessionPath + "/composer", summary: "Text typed into the session and not sent",
 			params: onSession, answers: okJSON[fleet.ComposerRead]()},
 		{pattern: "POST " + sessionPath + "/input", summary: "Send a message",
@@ -330,7 +359,8 @@ func apiRoutes() []apiRoute {
 			description: "Takes the `create` and `send` grants: it starts a process with the caller's `env`.",
 			params:      onChange, body: strictBody[fleet.ReviveRequest]("env"), answers: okJSON[fleet.Session]()},
 		{pattern: "DELETE " + sessionPath, summary: "Close a session",
-			params: onChange, answers: accepted[fleet.Ack]()},
+			description: "The closed record says who asked, in `closedFor`, with `reason` when one is given.",
+			params:      with(onChange, pCloseReason, pSessionProof), answers: accepted[fleet.Ack]()},
 
 		{pattern: "POST " + runtimePath + "/relaunch", summary: "Relaunch a runtime's sessions, a few at a time",
 			params: []apiParam{pIdemKey.must(), pActingPerson, pActingIssuer},
@@ -393,8 +423,10 @@ var pathParams = map[string]string{
 	"provider": "A provider id of that runtime.",
 	"ref":      "The reference an image entry of the record carries.",
 	"holdId":   "The `holdId` of a held send.",
+	"message":  "The id of a sent message, as the sending machine knows it.",
 	"request":  "The number of the request being answered.",
 	"name":     "A profile name, from GET /v1/debug/pprof/.",
+	"digest":   "A saved credential's digest, from the saved-credentials list.",
 }
 
 var wildcard = regexp.MustCompile(`\{([A-Za-z0-9_]+)\}`)
@@ -440,6 +472,14 @@ func buildOpenAPI(routes []apiRoute) ([]byte, error) {
 		}
 		return map[string]any{"anyOf": shapes, "description": eventPayloadNote()}
 	}
+
+	// muster #934: `marker` leaves in two steps; this one only says so.
+	g.deprecated[fieldKey{reflect.TypeFor[createSessionBody](), "marker"}] = "Deprecated: " +
+		"put the icon at the end of `name`."
+	g.deprecated[fieldKey{reflect.TypeFor[fleet.Session](), "marker"}] = "Deprecated: " +
+		"read the icon from the end of `name`."
+	g.deprecated[fieldKey{reflect.TypeFor[fleet.RuntimePolicyScope](), "markers"}] = "Deprecated: " +
+		"scope a rule by `agents`, or by runtime."
 
 	// The envelope every failure answers, and the event both transports carry.
 	errorRef := g.of(reflect.TypeFor[fleet.ErrorEnvelope](), useAnswer)

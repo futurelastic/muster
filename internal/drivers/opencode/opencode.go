@@ -43,9 +43,13 @@
 // credential and cannot protect the model key itself, so give each lane its
 // own spend-capped key. The filesystem is not confined unless the create asks
 // for a sandbox (sandbox.go, #281): without one a session can read what the
-// service user can. The working directory's AGENTS.md and CLAUDE.md reach the
-// runtime (up to 64 KB; @path imports are not followed by one of the harnesses
-// measured). The
+// service user can. A project's AGENTS.md files reach the model, from the
+// working directory up to the git root, and its CLAUDE.md does not, on 1.19.6
+// and 2.6.6 alike: the switch env.go sets for the user's Claude Code files
+// keeps the project's out too. 1.19.6 also reads AGENTS.md above the working
+// directory outside git, and a CONTEXT.md where it finds no AGENTS.md; 2.6.6
+// reads neither. Neither follows an @path import (the spec, "What a session
+// reads of its project's instructions"). The
 // session's own server credential lets its holder add a tool server at runtime
 // through opencode's API (`POST /mcp`), which starts a child process: measured
 // on 1.18.3, reaching that authenticated route still needs the tool shell (its
@@ -136,13 +140,11 @@
 //
 // # What this driver deliberately does not attempt
 //
-// Discard, Rename and Keys all return driver.ErrUnsupported. Respond answers a
-// tool-permission ask and nothing else: opencode's other blocking surface, a
-// structured "question" reply, is not a safe fit for §2.3's model without real
-// design work of its own (a session-abstraction concept, not a wire mapping
-// exercise), so a session parked on one is answered `unsupported` with the
-// reason. Inventing a mapping to make that case non-empty would be exactly the
-// emulation §5.6 forbids.
+// Discard, Rename and Keys all return driver.ErrUnsupported. Respond answers the
+// two things the runtime stops a turn on: a tool-permission ask (below) and its
+// structured question (question.go, muster #812). A question in a shape the
+// driver cannot read is answered `unsupported`, never mapped onto a guessed
+// choice (§5.6).
 //
 // # Permissions (muster #283, #296)
 //
@@ -471,6 +473,10 @@ type Driver struct {
 	stateDir string
 	store    *recordStore
 
+	// onReached is a test seam (recover.go): called where a goroutine is about to
+	// use what an engine sent. nil in the service.
+	onReached func(site string)
+
 	// logf receives the one-line notices this driver has (muster #398): a server it
 	// stopped that no session held. Nil logs nothing; WithLogf sets it.
 	logf func(format string, args ...any)
@@ -557,6 +563,9 @@ type Driver struct {
 	// wedgeWG counts the goroutines replacing a server that answers 5xx for ever
 	// (muster #513; wedge.go): Shutdown waits for them, so none outlives the driver.
 	wedgeWG sync.WaitGroup
+	// trailWG holds the reads of a session's processes made off a turn's end
+	// (muster #913; trail.go), for Shutdown to wait for.
+	trailWG sync.WaitGroup
 	// life holds one lifecycle lock per session (park.go); lifeMu guards the map and
 	// is a leaf.
 	lifeMu sync.Mutex
@@ -679,6 +688,10 @@ type knownSession struct {
 	turn turnRecord
 	// since is what state.since is measured from (muster #733; since.go).
 	since sinceMemo
+	// kept is the answers given to an ask of several questions that has not been
+	// sent to the runtime yet (muster #812; question.go). Written only through
+	// refreshSeen.
+	kept keptAnswers
 
 	// contextRef is the file the create named as the session's context, and
 	// context the text it held when this driver read it (muster #371). The path is
@@ -1225,6 +1238,7 @@ func (d *Driver) Shutdown() error {
 		}(s)
 	}
 	wg.Wait()
+	d.trailWG.Wait()      // muster #913: no list is still being written
 	d.stopMessagingAsks() // muster #639: their servers are gone or let go
 	return nil
 }
@@ -1279,6 +1293,9 @@ func (d *Driver) watchExit(s *server) {
 		}
 	}
 	d.announceProcessGone(s)
+	// muster #913: its tool servers have no parent link left; end the ones listed
+	// while it lived.
+	d.endTrail(s)
 }
 
 var (
@@ -1390,10 +1407,9 @@ func (d *Driver) Capabilities() fleet.DriverCapabilities {
 		SupportsAgentSpec: fleet.Declared(d.shared == nil),
 		// muster #631: and which optional parts of one.
 		AgentSpecParts: d.agentSpecParts(),
-		// respond: a tool-permission ask only. A runtime question is never
-		// reported as a prompt and respond answers it `unsupported` (permission.go),
-		// and an ask carries a kind, so nothing unclassified is answered.
-		Respond: &fleet.RespondSupport{Kinds: []fleet.PromptKind{fleet.PromptToolPermission}},
+		// respond: a tool-permission ask, and the runtime's own structured
+		// question (muster #812, question.go), which carries no kind.
+		Respond: &fleet.RespondSupport{Kinds: []fleet.PromptKind{fleet.PromptToolPermission}, Unclassified: true},
 		// A running session's mode cannot change: the posture is written into the
 		// session's configuration at create and there are no raw keys to change it
 		// with. CreatePermissionModes above is the only way to choose one.

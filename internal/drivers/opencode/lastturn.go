@@ -129,6 +129,7 @@ func (d *Driver) noteTurn(id string, gen uint64, r turnRead, ended bool) {
 		return
 	}
 	now := d.now()
+	over := false
 	d.refreshSeen(id, func(k *knownSession) {
 		t := &k.turn
 		if t.gen != gen {
@@ -141,11 +142,15 @@ func (d *Driver) noteTurn(id string, gen uint64, r turnRead, ended bool) {
 			t.last = copyTurnEnd(r.turn)
 		}
 		t.lastGen = gen
+		over = ended || t.open
 		t.open, t.seenWorking = false, false
 		// muster #733: a turn that finished after the idle stretch was thought to
 		// begin was not seen running.
 		k.since.turnEnded(r.completed, now)
 	})
+	if over {
+		d.turnOverTrail(id) // muster #913: what the turn started is listed while the engine lives
+	}
 }
 
 // claimTurnRead reports whether a listing should read how the session's newest

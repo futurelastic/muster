@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -218,5 +219,41 @@ func TestSwitch_CapabilityIsAdvertisedOnRuntimes(t *testing.T) {
 	raw, _ := io.ReadAll(resp.Body)
 	if !strings.Contains(string(raw), `"switch":{"model":{"values":["opus","sonnet"]},"effort":{"values":["low","high"]}}`) {
 		t.Fatalf("runtimes = %s, want capabilities.switch", raw)
+	}
+}
+
+// dataSwitcher is a driver that hands a value to its runtime as data (muster
+// #936).
+type dataSwitcher struct{ *swDriver }
+
+func (dataSwitcher) SwitchesByData() {}
+
+// What is typed into a session stays a plain token, also when such a value is
+// listed. A runtime that takes a value as data is given what it lists, and only
+// that; a model switch that dropped the effort level leaves none reported.
+func TestSwitch_AProviderModelID(t *testing.T) {
+	listed := &fleet.SwitchSupport{Model: &fleet.SwitchValues{Values: []string{"x/y", "a b"}}}
+	cfg := Config{Token: testToken, AllowLocalMutations: true}
+
+	typed := newSwDriver()
+	typed.support = listed
+	code, raw := swRequest(t, rcServer(t, typed, cfg), testToken, "model", `{"model":"x/y"}`)
+	if code != http.StatusBadRequest || !strings.Contains(raw, string(fleet.ReasonSwitchValueNotOffered)) || len(typed.calls) != 0 {
+		t.Fatalf("a typed runtime answered x/y with %d %s, driver saw %v", code, raw, typed.calls)
+	}
+
+	data := dataSwitcher{newSwDriver()}
+	data.support = listed
+	srv := rcServer(t, data, cfg)
+	if code, raw := swRequest(t, srv, testToken, "model", `{"model":"x/y"}`); code != http.StatusOK {
+		t.Fatalf("x/y → %d %s", code, raw)
+	}
+	for _, value := range []string{"x/z", "a b", ""} {
+		if code, raw := swRequest(t, srv, testToken, "model", `{"model":`+strconv.Quote(value)+`}`); code != http.StatusBadRequest {
+			t.Fatalf("%q → %d %s, want 400", value, code, raw)
+		}
+	}
+	if len(data.calls) != 1 || data.calls[0] != "model:x/y" {
+		t.Fatalf("driver saw %v", data.calls)
 	}
 }

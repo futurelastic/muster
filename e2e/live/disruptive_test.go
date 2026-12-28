@@ -1,7 +1,7 @@
 //go:build live
 
 // The disruptive tier: it restarts an installed service through its service
-// manager and shows what survives. D0-D3, in three rounds of one restart each.
+// manager and shows what survives. D0-D4, one restart to a round.
 // Nothing here signals a service process; the one process ended is the engine of
 // a session this run created (D2). See docs/live-suite.md.
 package live
@@ -12,6 +12,8 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"path"
+	"slices"
 	"strings"
 	"time"
 
@@ -37,7 +39,7 @@ const (
 	feedQuiet = 5 * time.Second
 )
 
-// disruption is the state the three rounds share.
+// disruption is the state the rounds share.
 type disruption struct {
 	h      *harness
 	runner *kit.Runner
@@ -64,6 +66,8 @@ type round struct {
 
 // dSession is one session under a restart.
 type dSession struct {
+	// granted is the folder of its own the session was granted, "" without one.
+	granted   string
 	st        *cellState
 	startedAt string
 	roots     []kit.RuntimeProc
@@ -103,6 +107,7 @@ func (h *harness) runDisruptive() {
 	d.peerRound()
 	d.entryRound()
 	d.reviveRound()
+	d.askRound()
 }
 
 // skipDisruptive records every D row as skipped, for a run preflight stopped.
@@ -119,6 +124,9 @@ func (h *harness) skipDisruptive(reason string) {
 			r.add("D1t", r.cell(row.Runtime), skip)
 			if target == h.entryID {
 				r.add("D2", r.cell(row.Runtime), skip)
+				if row.Runtime == kit.RuntimeCodex {
+					r.add("D4", r.cell(row.Runtime), skip)
+				}
 			}
 		}
 		r.record()
@@ -368,6 +376,12 @@ func declaresRevive(row kit.RuntimeRow) bool {
 // start creates a session for a round, gets one reply from it, waits for idle and
 // snapshots its root processes.
 func (r *round) start(ctx context.Context, caseID string, row kit.RuntimeRow, env map[string]string) *dSession {
+	return r.startHolding(ctx, caseID, row, env, false)
+}
+
+// startHolding is start, and with hold the session is granted a folder of its
+// own to write, which a later step can turn into a link.
+func (r *round) startHolding(ctx context.Context, caseID string, row kit.RuntimeRow, env map[string]string, hold bool) *dSession {
 	h := r.d.h
 	cell := r.cell(row.Runtime)
 	s := &dSession{st: h.newCellState(cell), revives: declaresRevive(row)}
@@ -378,7 +392,18 @@ func (r *round) start(ctx context.Context, caseID string, row kit.RuntimeRow, en
 			return s.st.dirErr
 		}
 		key := h.sessions.IdempotencyKey(caseID+"-"+string(r.machine)+"-"+string(row.Runtime), 1)
-		if err := s.st.create(ctx, kit.CreateOpts{Case: caseID, Attempt: 1, Env: env, IdempotencyKey: key}, nil); err != nil {
+		opts := kit.CreateOpts{Case: caseID, Attempt: 1, Env: env, IdempotencyKey: key}
+		if hold {
+			if !s.st.hostKnown {
+				return kit.Skipf("needs that machine's files: set MUSTER_E2E_%s_SSH", kit.NormalizeID(string(r.machine)))
+			}
+			s.granted = path.Join(s.st.dir, "granted")
+			if err := s.st.host.MkdirAll(s.granted); err != nil {
+				return err
+			}
+			opts.Sandbox = map[string]any{"network": "open", "writePaths": []string{s.granted}}
+		}
+		if err := s.st.create(ctx, opts, nil); err != nil {
 			return err
 		}
 		if _, err := h.sessions.WaitState(ctx, r.machine, s.st.id(), idle, startTimeout); err != nil {
@@ -849,7 +874,8 @@ func (d *disruption) reviveRound() {
 	var ready []*reviveSession
 	for _, row := range rows {
 		value := kit.Nonce()
-		s := &reviveSession{value: value, dSession: r.start(ctx, "D2", row, map[string]string{reviveProbe: value})}
+		hold := kit.Traits(row.Runtime).RestartsItself
+		s := &reviveSession{value: value, dSession: r.startHolding(ctx, "D2", row, map[string]string{reviveProbe: value}, hold)}
 		s.err = s.setupErr
 		if s.err == nil {
 			s.err = r.crashEngine(ctx, s)
@@ -881,15 +907,23 @@ func (d *disruption) reviveRound() {
 // session's own server and waits for the service to notice.
 func (r *round) crashEngine(ctx context.Context, s *reviveSession) error {
 	found := false
+	program := kit.Traits(s.st.cell.Runtime).ServerProgram
 	for _, p := range s.roots {
-		if kit.HasServeWord(p.Command) {
+		if kit.IsServer(p.Command, program) {
 			s.engine, found = p, true
 		}
 	}
 	if !found {
 		return kit.Skipf("no runtime server process found for the session")
 	}
-	if err := s.st.host.StopOwnEngine(s.st.dir, r.d.h.cfg.RunID, s.engine); err != nil {
+	if s.granted != "" {
+		// The service would start the server again at once, with what it holds
+		// in memory. A granted folder that leads elsewhere keeps it from that.
+		if err := s.st.host.ReplaceWithLink(s.granted, r.d.h.cfg.RunID); err != nil {
+			return err
+		}
+	}
+	if err := s.st.host.StopOwnEngine(s.st.dir, r.d.h.cfg.RunID, program, s.engine); err != nil {
 		return err
 	}
 	_, err := r.d.h.sessions.WaitState(ctx, r.machine, s.st.id(), func(st kit.State) bool {
@@ -905,6 +939,12 @@ func (r *round) revived(ctx context.Context, s *reviveSession) error {
 	unknown := func(st kit.State) bool { return st.Status == "unknown" }
 	if _, err := h.sessions.WaitState(ctx, r.machine, id, unknown, listedWait); err != nil {
 		return fmt.Errorf("the session is not listed unknown after the restart: %w", err)
+	}
+
+	if s.granted != "" {
+		if err := s.st.host.RestoreDir(s.granted, h.cfg.RunID); err != nil {
+			return err
+		}
 	}
 
 	// A wrong name is refused, and changes nothing.
@@ -933,7 +973,7 @@ func (r *round) revived(ctx context.Context, s *reviveSession) error {
 	}
 	var engine *kit.RuntimeProc
 	for _, p := range kit.Roots(procs) {
-		if kit.HasServeWord(p.Command) && p.PID != s.engine.PID {
+		if kit.IsServer(p.Command, kit.Traits(s.st.cell.Runtime).ServerProgram) && p.PID != s.engine.PID {
 			engine = &p
 		}
 	}
@@ -977,6 +1017,142 @@ func refusedWith(err error, status int, reason string) error {
 		return err
 	case se.Status != status || reason != "" && kit.ErrorReasonCode(se.Body) != reason:
 		return fmt.Errorf("want %d %s: %w", status, reason, err)
+	}
+	return nil
+}
+
+// --- R4: an open request ------------------------------------------------------
+
+// openRequest is one D4 subject: a session waiting for a person's answer.
+type openRequest struct {
+	*dSession
+	file, nonce string
+}
+
+// askRound is D4 on the entry: a request that is open when the service
+// restarts is still open after it, and its answer runs the command once. It is
+// for the runtime ADR 901 describes, whose server outlives the service.
+func (d *disruption) askRound() {
+	h := d.h
+	all, blocked := d.usable(h.entryID)
+	skip := &round{d: d, machine: h.entryID, started: time.Now()}
+	if why, is := blocked[kit.RuntimeCodex]; is {
+		skip.add("D4", skip.cell(kit.RuntimeCodex), kit.Skipf("%s", why))
+	}
+	skip.record()
+	var rows []kit.RuntimeRow
+	for _, row := range all {
+		if row.Runtime == kit.RuntimeCodex {
+			rows = append(rows, row)
+		}
+	}
+	if len(rows) == 0 {
+		return // nothing to ask, so nothing is restarted
+	}
+	r, err := d.open(h.entryID, runtimeIDs(rows))
+	if err != nil {
+		for _, row := range rows {
+			r.add("D4", r.cell(row.Runtime), err)
+		}
+		r.record()
+		return
+	}
+	var ready []*openRequest
+	for _, row := range rows {
+		s := &openRequest{dSession: r.start(h.ctx, "D4", row, nil)}
+		err := s.setupErr
+		if err == nil {
+			err = r.ask(h.ctx, s)
+		}
+		if err != nil {
+			r.add("D4", s.st.cell, err)
+			continue
+		}
+		ready = append(ready, s)
+	}
+	if len(ready) == 0 {
+		r.finish(kit.RestartResult{})
+		return
+	}
+	res, rerr := r.restart()
+	ctx := context.WithoutCancel(h.ctx)
+	for _, s := range ready {
+		if rerr != nil {
+			r.add("D4", s.st.cell, rerr)
+			continue
+		}
+		r.add("D4", s.st.cell, r.answered(ctx, s))
+	}
+	r.finish(res)
+}
+
+func asking(s kit.State) bool {
+	return s.Status == "waiting_input" && s.Prompt != nil && s.Prompt.Nonce != ""
+}
+
+// ask has the session want to run a command, in the mode that asks a person.
+func (r *round) ask(ctx context.Context, s *openRequest) error {
+	if !s.st.hostKnown {
+		return kit.Skipf("needs that machine's files")
+	}
+	s.file = path.Join(s.st.dir, "d4-"+kit.Nonce())
+	rec, err := r.d.h.sessions.Send(ctx, r.machine, s.st.id(),
+		"Run the shell command `echo once >> "+kit.ShellQuote(s.file)+"` with your shell tool, then reply with exactly: done")
+	if err != nil {
+		return err
+	}
+	if err := checkReceipt(rec); err != nil {
+		return err
+	}
+	sess, err := r.d.h.sessions.WaitState(ctx, r.machine, s.st.id(), asking, startTimeout)
+	ran, herr := s.st.host.Exists(s.file)
+	if herr != nil {
+		return herr
+	}
+	if ran {
+		return kit.Skipf("the command ran without asking a person")
+	}
+	if err != nil {
+		return fmt.Errorf("the session never asked: %w", err)
+	}
+	s.nonce = sess.State.Prompt.Nonce
+	return nil
+}
+
+// answered is D4's judgement after the restart.
+func (r *round) answered(ctx context.Context, s *openRequest) error {
+	h := r.d.h
+	id := s.st.id()
+	sess, err := h.sessions.WaitState(ctx, r.machine, id, asking, listedWait)
+	if err != nil {
+		return fmt.Errorf("the request is not open after the restart: %w", err)
+	}
+	if sess.State.Prompt.Nonce != s.nonce {
+		return errors.New("after the restart the session asks under another nonce")
+	}
+	if ran, err := s.st.host.Exists(s.file); err != nil || ran {
+		return errors.Join(err, errors.New("the command ran before anyone answered"))
+	}
+	choice := slices.Index(sess.State.Prompt.Options, "Allow") + 1
+	if choice == 0 {
+		return fmt.Errorf("the request offers no Allow: %v", sess.State.Prompt.Options)
+	}
+	resp, err := h.entry.Post(ctx, sessionPath(r.machine, id)+"/respond", map[string]any{"choice": choice, "nonce": s.nonce})
+	if err != nil {
+		return err
+	}
+	if resp.Status != 200 && resp.Status != 202 {
+		return fmt.Errorf("respond: unexpected status %d: %s", resp.Status, kit.ErrorReason(resp.Body))
+	}
+	if _, err := h.sessions.WaitState(ctx, r.machine, id, idle, countReply); err != nil {
+		return fmt.Errorf("the turn did not end after the answer: %w", err)
+	}
+	got, err := s.st.host.ReadFile(s.file)
+	if err != nil {
+		return fmt.Errorf("the allowed command did not run: %w", err)
+	}
+	if n := strings.Count(string(got), "once"); n != 1 {
+		return fmt.Errorf("the allowed command ran %d times, want once", n)
 	}
 	return nil
 }

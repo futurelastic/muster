@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"unicode"
+	"unicode/utf8"
 )
 
 // PinSupport is the per-field breakdown of DriverCapabilities.SupportsPin
@@ -115,6 +117,23 @@ func (r RespondSupport) MarshalJSON() ([]byte, error) {
 	return json.Marshal(plain(r))
 }
 
+// ValidListedSwitchValue bounds a switch value that a runtime takes as data of
+// its protocol and that nothing types (muster #936): 1 to MaxSwitchValueLen
+// bytes of printable characters, no space among them. It admits what the
+// plain-token rule of ValidSwitchValue refuses, such as a "provider/model" id.
+// It is never enough by itself: the value must still be one the runtime lists.
+func ValidListedSwitchValue(v string) bool {
+	if v == "" || len(v) > MaxSwitchValueLen || !utf8.ValidString(v) {
+		return false
+	}
+	for _, r := range v {
+		if !unicode.IsGraphic(r) || unicode.IsSpace(r) {
+			return false
+		}
+	}
+	return true
+}
+
 // SwitchValues is the closed set of values one switch verb accepts (muster
 // #526). Unlike RuntimeModels, whose "declared" list is advice a create may go
 // beyond, this list is an allow-list: a value outside it is refused with
@@ -174,8 +193,8 @@ func (s *SwitchSupport) Clone() *SwitchSupport {
 // MaxSwitchValueLen bounds a switch value.
 const MaxSwitchValueLen = 128
 
-// ValidSwitchValue reports whether v may be a switch value at all: 1 to
-// MaxSwitchValueLen bytes of ASCII letters, digits and . _ : [ ] -, starting
+// ValidSwitchValue reports whether v may be a switch value that is typed into a
+// session: 1 to MaxSwitchValueLen bytes of ASCII letters, digits and . _ : [ ] -, starting
 // with a letter or digit. It is the one rule the config loader, the HTTP
 // handler and the driver all apply, because the value is typed into a session
 // as part of a slash command: no space, no newline or other control character,
@@ -322,6 +341,12 @@ type DriverCapabilities struct {
 	// every flag here it inherits `source: assumed` from an unreached peer
 	// (§4.3, D3).
 	ReportsContext bool `json:"reportsContext"`
+	// ReportsOpenTasks reports whether the driver can tell which background
+	// tasks a session has not heard back from (SessionState.OpenTasks, muster
+	// #963). On a driver declaring this an absent list means not known at this
+	// read; on one that does not, never. Like every flag here it inherits
+	// `source: assumed` from an unreached peer (§4.3, D3).
+	ReportsOpenTasks bool `json:"reportsOpenTasks"`
 	// ReportsMemory reports whether the driver measures the resident memory of
 	// a session's runtime processes (SessionState.Memory, muster #535).
 	//

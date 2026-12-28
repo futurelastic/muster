@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"strconv"
 	"strings"
 )
@@ -92,6 +93,8 @@ const (
 	wire2ToolBash     = "bash"
 	wire2ToolSubagent = "subagent"
 	wire2ToolTask     = "task"
+	// The file-writing tool, spelled the same on both lines.
+	wire2ToolWrite = "write"
 
 	// wire2MessagePageMax is 2.x's own cap on one page of the message list: a
 	// `limit` above it is refused (docs/adr/575, measured: limit=1000 answered
@@ -507,7 +510,8 @@ func wire2ToolToWire1(item map[string]any, results []*wire2ChildResult, index in
 	}
 	// The metadata passes through unchanged so the record's child-walk reads the
 	// child session from it exactly as it does on 1.x (recordclassify.go, a
-	// `task` call's sessionId/sessionID).
+	// `task` call's sessionId/sessionID). A completed write is the one addition
+	// (wire2WriteExisted below).
 	if meta, ok := state["metadata"].(map[string]any); ok {
 		out["metadata"] = meta
 	}
@@ -536,7 +540,11 @@ func wire2ToolToWire1(item map[string]any, results []*wire2ChildResult, index in
 		// which 1.x keeps as one string.
 		switch status {
 		case "completed":
-			out["output"] = wire2ContentText(state["content"])
+			text := wire2ContentText(state["content"])
+			out["output"] = text
+			if name == wire2ToolWrite {
+				wire2WriteExisted(out, text)
+			}
 		case "error":
 			out["error"] = wire2ErrorText(state)
 		}
@@ -548,6 +556,40 @@ func wire2ToolToWire1(item map[string]any, results []*wire2ChildResult, index in
 		"tool":   wire2ToolName(name),
 		"state":  out,
 	}
+}
+
+// The two openings of the 2.x write tool's result sentence (measured on 2.6.6,
+// muster #530). The tool builds it from whether the file was there before the
+// write, and the runtime's own file summary reads it back the same way.
+const (
+	wire2WriteReplaced = "Wrote file successfully: "
+	wire2WriteCreated  = "Created file successfully: "
+)
+
+// wire2WriteExisted puts what a completed 2.x write says about the file where
+// 1.x records it, `metadata.exists`, so the record has one reader (muster #530).
+// 2.x keeps the fact only in the result sentence: its metadata holds nothing of
+// it. Any other sentence sets nothing, so a reworded runtime reads as unknown,
+// never as the wrong one. The result text itself is left as it was, and the
+// runtime's metadata map is copied, not written into.
+//
+// 2.x only: a 1.x write says "Wrote file successfully." in both cases.
+func wire2WriteExisted(out map[string]any, text string) {
+	var existed bool
+	switch {
+	case strings.HasPrefix(text, wire2WriteReplaced):
+		existed = true
+	case strings.HasPrefix(text, wire2WriteCreated):
+		existed = false
+	default:
+		return
+	}
+	meta := map[string]any{}
+	if have, ok := out["metadata"].(map[string]any); ok {
+		maps.Copy(meta, have)
+	}
+	meta["exists"] = existed
+	out["metadata"] = meta
 }
 
 // wire2ToolFiles maps the files a call returned — 2.x keeps them among

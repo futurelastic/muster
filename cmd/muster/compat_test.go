@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/futurelastic/muster/internal/compat"
+	"github.com/futurelastic/muster/internal/drivers/codex"
 	"github.com/futurelastic/muster/internal/drivers/opencode"
 	"github.com/futurelastic/muster/internal/drivers/tmux"
 )
@@ -138,13 +139,43 @@ func TestRunCompatOpencodeSelectsTheOpencodeChecker(t *testing.T) {
 	if tmuxCall.opts.Claude != "" {
 		t.Error("the claude checker ran for --opencode")
 	}
-} // A bad invocation exits 2, prints the usage, and never reaches the checker.
+}
+
+// --codex selects the codex checker and neither of the others, and the shared flags reach it.
+func TestRunCompatCodexSelectsTheCodexChecker(t *testing.T) {
+	skipOnWindows(t, "muster compat is refused on Windows (ADR 303), so its flag and report paths are unreachable there; the refusal is TestWindowsCompatRefuses")
+	claude := withChecker(t, compat.Report{}, nil)
+	http := withOpencodeChecker(t, compat.Report{}, nil)
+	var got codex.CompatOptions
+	old := runCodexCompatFn
+	runCodexCompatFn = func(_ context.Context, o codex.CompatOptions) (compat.Report, error) {
+		got = o
+		return reportWith(compat.Result{ID: "CX-PROOF", Pass: true, Detail: "ok"}), nil
+	}
+	t.Cleanup(func() { runCodexCompatFn = old })
+	handled, code, _, stderr := run(t, "compat", "--codex", "/opt/codex", "--only", "CX-PROOF", "--pack=/tmp/cp", "--json")
+	if !handled || code != 0 {
+		t.Fatalf("handled=%v code=%d stderr=%q", handled, code, stderr)
+	}
+	if got.Package != "/opt/codex" || got.PackDir != "/tmp/cp" || !reflect.DeepEqual(got.Only, []string{"CX-PROOF"}) || got.Log == nil {
+		t.Errorf("options = %+v", got)
+	}
+	if claude.opts.Claude != "" || http.opts.Bin != "" {
+		t.Error("another runtime's checker ran for --codex")
+	}
+}
+
+// A bad invocation exits 2, prints the usage, and never reaches the checker.
 func TestRunCompatBadInvocations(t *testing.T) {
 	skipOnWindows(t, "muster compat is refused on Windows (ADR 303), so its flag and report paths are unreachable there; the refusal is TestWindowsCompatRefuses")
 	cases := map[string][]string{
 		"no --claude":                {"compat"},
 		"no runtime flag":            {"compat", "--json"},
 		"both runtimes":              {"compat", "--claude", "/x", "--opencode", "/y"},
+		"claude and codex":           {"compat", "--claude", "/x", "--codex", "/y"},
+		"opencode and codex":         {"compat", "--opencode", "/x", "--codex", "/y"},
+		"--codex without a value":    {"compat", "--codex"},
+		"empty --codex":              {"compat", "--codex="},
 		"--opencode without a value": {"compat", "--opencode"},
 		"empty --opencode":           {"compat", "--opencode="},
 		"--claude without a value":   {"compat", "--claude"},
@@ -173,8 +204,8 @@ func TestRunCompatBadInvocations(t *testing.T) {
 			if stdout != "" {
 				t.Errorf("stdout = %q, want nothing: a bad invocation produces no report", stdout)
 			}
-			if !strings.Contains(stderr, "usage: muster compat") {
-				t.Errorf("stderr = %q, want the usage", stderr)
+			if !strings.Contains(stderr, "Run: muster compat --help") || strings.Count(stderr, "\n") != 1 {
+				t.Errorf("stderr = %q, want one line naming the next command", stderr)
 			}
 			if call.opts.Claude != "" {
 				t.Error("the checker ran on a bad invocation")

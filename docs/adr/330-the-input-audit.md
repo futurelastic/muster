@@ -139,9 +139,13 @@ record of that finding.
     the entry machine adds a session only to a key's first record there, read from
     the log so that a restart changes nothing; no
     capability check refuses the create, because an audit detail must not fail
-    one. `Fleet-Human-Relay` now crosses on a create as on a send, for the record
-    only. Not covered: the entry machine of a relayed create learns no outcome
-    later than the answer, as for an `input`; ask the owner.
+    one. `Fleet-Human-Relay` now crosses on a create as on a send. It was for
+    the record only; since #951 the owner's finding, a valid proof included, also
+    decides delivery of the prompt, so a person's own create may begin with `/`.
+    The finding delivery goes by is the one the record holds, and for an exact
+    retry the one it takes if the retry delivers. Not covered: the entry machine
+    of a relayed create learns no outcome later than the answer, as for an
+    `input`; ask the owner.
 
 ## Choices the issue left open, taken here
 

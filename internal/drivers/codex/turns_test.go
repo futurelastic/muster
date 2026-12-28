@@ -156,12 +156,28 @@ func (a *aTurn) journal() string {
 	return b.String()
 }
 
-// trim drops all that the journal holds, while the service is down.
-func (a *aTurn) trim() {
+// replies are the answers to requests of the server that were written to it. The journal
+// as a whole does not stand still: the service asks for the plan's figures by itself.
+func (a *aTurn) replies() (out []string) {
+	a.t.Helper()
+	for _, l := range strings.Split(a.journal(), "\n") {
+		kind, body, _ := strings.Cut(l, " ")
+		var m struct{ Method string }
+		if kind == "in" && json.Unmarshal([]byte(body), &m) == nil && m.Method == "" {
+			out = append(out, body)
+		}
+	}
+	return out
+}
+
+// trim drops all that the journal holds, while the service is down, and says through which
+// record.
+func (a *aTurn) trim() (through uint64) {
 	a.t.Helper()
 	cl, err := keeper.Attach(filepath.Join(a.d.sessionDir(a.d.find(a.s.ID).key), keeperName), 0)
 	must(a.t, err)
-	must(a.t, cl.Trim(cl.Hello.Last))
+	through = cl.Hello.Last
+	must(a.t, cl.Trim(through))
 	for {
 		if f, _, err := cl.Next(); err != nil || f.K == "trimmed" {
 			must(a.t, err)
@@ -169,6 +185,7 @@ func (a *aTurn) trim() {
 		}
 	}
 	must(a.t, cl.Close())
+	return through
 }
 
 // states collects the session.state events of a session from now on.
@@ -558,6 +575,149 @@ func TestInterrupt_EndsItsCommandAndNoOther(t *testing.T) {
 	a.sent("good morning", fleet.OutcomeSubmitted)
 }
 
+// ---- interrupt, and sub-agents --------------------------------------------------
+
+// sleeper is a command that writes its process id to the file and stays. What the
+// stand-in adds after it is a comment.
+func sleeper(file string) string { return "echo $$ >> " + file + "; exec sleep 1000 #" }
+
+// running waits for so many process ids in the file.
+func (a *aTurn) running(file string, n int) (pids []int) {
+	a.t.Helper()
+	eventually(a.t, file+" runs", func() bool {
+		raw, _ := os.ReadFile(filepath.Join(a.cwd, file))
+		pids = nil
+		for _, line := range strings.Fields(string(raw)) {
+			if pid, err := strconv.Atoi(line); err == nil {
+				pids = append(pids, pid)
+			}
+		}
+		return len(pids) == n
+	})
+	return pids
+}
+
+// gone checks that none of them runs.
+func (a *aTurn) gone(pids []int) {
+	a.t.Helper()
+	eventually(a.t, "the commands are gone", func() bool {
+		return !slices.ContainsFunc(pids, func(pid int) bool { return syscall.Kill(pid, 0) == nil })
+	})
+}
+
+// stopsIt interrupts and finds the session at rest, and usable.
+func (a *aTurn) stopsIt() {
+	a.t.Helper()
+	if ack := a.interrupt(); ack.Note != "" {
+		a.t.Errorf("the interrupt says %q", ack.Note)
+	}
+	a.reads(fleet.StatusIdle)
+	a.sent("good morning", fleet.OutcomeSubmitted)
+}
+
+// An interrupt stops the turns of the sub-agents and ends their commands, whether the
+// session's own turn runs or is over. A command that an earlier turn of the session's own
+// thread left running goes on.
+func TestInterrupt_StopsASubAgent(t *testing.T) {
+	for name, message := range map[string]string{"beside the session's own turn": "spawnheld ", "after it": "spawn "} {
+		t.Run(name, func(t *testing.T) {
+			a := turnRig(t)
+			a.sent("leave "+sleeper("first"), fleet.OutcomeSubmitted)
+			a.reads(fleet.StatusIdle)
+			first := a.running("first", 1)
+			a.sent(message+sleeper("sub"), fleet.OutcomeSubmitted)
+			sub := a.running("sub", 1)
+			if name == "after it" {
+				eventually(t, "only the sub-agent works", func() bool {
+					st := a.now()
+					return st.Status == fleet.StatusWorking && strings.Contains(st.Evidence, "sub-agent")
+				})
+			}
+			a.stopsIt()
+			a.gone(sub)
+			if syscall.Kill(first[0], 0) != nil {
+				t.Error("a command that an earlier turn of the session left running was ended too")
+			}
+		})
+	}
+}
+
+func TestInterrupt_ASubAgentOfASubAgent(t *testing.T) {
+	a := turnRig(t)
+	a.sent("spawnnested "+sleeper("both"), fleet.OutcomeSubmitted)
+	pids := a.running("both", 2)
+	a.stopsIt()
+	a.gone(pids)
+}
+
+// One that starts while the others are asked to stop is stopped too.
+func TestInterrupt_ASubAgentThatStartsMeanwhile(t *testing.T) {
+	a := turnRig(t)
+	a.sent("spawn "+sleeper("sub"), fleet.OutcomeSubmitted)
+	sub := a.running("sub", 1)
+	a.file(meanwhileFile, true, sleeper("late"))
+	a.stopsIt()
+	a.gone(append(sub, a.running("late", 1)...))
+}
+
+// A sub-agent that is not confirmed stopped makes the interrupt fail: it does not read as
+// done. What could be stopped is stopped, and asking again finishes it.
+func TestInterrupt_ASubAgentThatCannotBeStopped(t *testing.T) {
+	a := turnRig(t)
+	a.sent("spawnheld "+sleeper("sub"), fleet.OutcomeSubmitted)
+	sub := a.running("sub", 1)
+	a.file(stubbornFile, true)
+	_, err := a.d.Interrupt(a.t.Context(), fleet.Request{}, a.s.SessionRef)
+	var failed *fleet.Error
+	if !errors.As(err, &failed) || failed.Kind != fleet.ErrorUnreachable || !failed.Retryable ||
+		!strings.Contains(failed.Message, "the session's own turn was stopped") || !strings.Contains(failed.Message, "1 sub-agent") {
+		t.Fatalf("the interrupt answered %v", err)
+	}
+	if st := a.now(); st.Status != fleet.StatusWorking {
+		t.Errorf("the session is %+v", st)
+	}
+	if got := a.lastTurn(); got != "interrupted" {
+		t.Errorf("the session's own turn ended %s", got)
+	}
+	a.file(stubbornFile, false)
+	a.stopsIt()
+	a.gone(sub)
+}
+
+// While only a sub-agent works, a message starts a turn of the session's own.
+func TestSend_WhileOnlyASubAgentWorks(t *testing.T) {
+	a := turnRig(t)
+	a.sent("spawn "+sleeper("sub"), fleet.OutcomeSubmitted)
+	a.running("sub", 1)
+	eventually(t, "the session's own turn is over", func() bool { return a.lastTurn() == "completed" })
+	a.sent("good morning", fleet.OutcomeSubmitted)
+	if got := a.calls("good morning"); !slices.Equal(got, []string{"turn/start"}) {
+		t.Errorf("it was written as %v", got)
+	}
+	a.interrupt()
+}
+
+// After a gap the server says that a sub-agent works, and an interrupt ends its command
+// although the record that named it is gone.
+func TestRestart_ASubAgentWorksAfterAGap(t *testing.T) {
+	a := turnRig(t)
+	a.sent("spawn "+sleeper("sub"), fleet.OutcomeSubmitted)
+	sub := a.running("sub", 1)
+	eventually(t, "the session's own turn is over", func() bool { return a.lastTurn() == "completed" })
+	a.down()
+	a.trim()
+	a.up()
+	eventually(t, "it says that a sub-agent works", func() bool {
+		st := a.now()
+		if st.Status == fleet.StatusIdle {
+			t.Fatalf("it reads idle: %+v", st)
+		}
+		return st.Status == fleet.StatusWorking && strings.Contains(st.Evidence, "sub-agent")
+	})
+	a.stopsIt()
+	a.gone(sub)
+}
+
 // ---- a restart of the service ---------------------------------------------------
 
 func TestRestart_ARunningTurnFinishes(t *testing.T) {
@@ -929,5 +1089,26 @@ func TestSession_TheTokenIsInNoFile(t *testing.T) {
 	mustClose(t, a.d, a.s)
 	if _, err := os.Stat(files[0]); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		t.Error(err)
+	}
+}
+
+// muster #938: a send bound to one run is written to that run or not at all.
+func TestSend_BoundToARunOfTheName(t *testing.T) {
+	a := turnRig(t)
+	other := a.s.StartedAt.Add(-time.Hour)
+	for name, ref := range map[string]fleet.SessionRef{"another run holds the name": a.s.SessionRef, "nothing holds the name": {ID: "nobody"}} {
+		req := fleet.Request{Expect: fleet.Expectation{StartedAt: &other}}
+		if _, err := a.d.Send(t.Context(), req, ref, "not for you", driver.SendOptions{Submit: true}); !errors.Is(err, driver.ErrAnotherSession) {
+			t.Errorf("%s: err = %v, want ErrAnotherSession", name, err)
+		}
+	}
+	if lines := a.lines(linesFile); slices.ContainsFunc(lines, func(s string) bool { return strings.Contains(s, "not for you") }) {
+		t.Errorf("a refused send was written: %v", lines)
+	}
+	req := fleet.Request{Expect: fleet.Expectation{StartedAt: a.s.StartedAt}}
+	got, err := a.d.Send(t.Context(), req, a.s.SessionRef, "for you", driver.SendOptions{Submit: true})
+	must(t, err)
+	if got.Outcome != fleet.OutcomeSubmitted {
+		t.Errorf("a send to the run that was meant = %+v", got)
 	}
 }

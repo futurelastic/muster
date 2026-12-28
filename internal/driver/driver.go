@@ -11,6 +11,8 @@ package driver
 import (
 	"context"
 	"errors"
+	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -41,6 +43,12 @@ var ErrUnsupported = errors.New("driver: capability not supported")
 // minutes later reported it to nobody. The substrate was never incapable; it
 // was empty, which is a different fact and now has a different error.
 var ErrNotReady = errors.New("driver: capability not available yet")
+
+// ErrAnotherSession is Send's answer to a req.Expect.StartedAt that the session
+// now under the id did not start at, or to one that names an id no longer held
+// (muster #938). Nothing was written, which is what tells it apart from any other
+// fleet.ErrAmbiguousTarget: a caller may safely find the session again and retry.
+var ErrAnotherSession = fmt.Errorf("%w: the id does not hold the session the caller meant, and nothing was written", fleet.ErrAmbiguousTarget)
 
 // ErrSessionNotReady is returned by Send for a session that exists and will
 // take the message, but whose delivery lane is still coming up: the service is
@@ -292,6 +300,11 @@ type SendOptions struct {
 	// link; empty means no call asked for this write. It is never part of a key
 	// a driver recognises a repeat by.
 	DeliveryID string
+
+	// MessageID (muster #739) is set for a session's own send: the id of the
+	// sender's entry for it. Only a driver that forwards the call reads it, and
+	// sends it so the owning machine can report how a held message ended.
+	MessageID string
 
 	// Sender (muster #738) is what the service verified about the caller. Only a
 	// driver that forwards the call reads it: it travels in the Fleet-Sender
@@ -590,6 +603,15 @@ type RemoteControlSetter interface {
 type Switcher interface {
 	SwitchModel(ctx context.Context, req fleet.Request, ref fleet.SessionRef, model string) (fleet.DeliveryReceipt, error)
 	SwitchEffort(ctx context.Context, req fleet.Request, ref fleet.SessionRef, effort string) (fleet.DeliveryReceipt, error)
+}
+
+// DataSwitcher is an OPTIONAL marker beside Switcher (muster #936): the driver
+// hands a switch value to its runtime as a field of a protocol and never types
+// it, so the service takes any value of the declared set that
+// fleet.ValidListedSwitchValue allows, also one the plain-token rule of a typed
+// value refuses, such as a "provider/model" id.
+type DataSwitcher interface {
+	SwitchesByData()
 }
 
 // SwitchSettler is an OPTIONAL capability beside Switcher: reading, after the
@@ -896,11 +918,25 @@ type Driver interface {
 	// List already returns per session, not a second, poorer shape: a
 	// caller reading the 201 body and the first 200 body of the same
 	// session should never be able to tell they came from different code.
+	//
+	// # Names (muster #926)
+	//
+	// A driver that names the session it starts asks ClaimName about the
+	// final string before it uses it, and numbers on when the answer is no
+	// (ClaimNumbered): the name is one a session this driver cannot see
+	// answers to.
 	Create(ctx context.Context, req fleet.Request, key string, spec fleet.SessionSpec) (fleet.Session, error)
 
 	// Send delivers input (§3). Unlike Create, Send is not idempotent and
 	// must not pretend to be (§10) — repeat delivery is a legitimate
 	// req intent.
+	//
+	// req.Expect.StartedAt, when set, binds the write to the run that started
+	// then (muster #938): a check made before the call cannot do that, because a
+	// new session can take the id between the two. A local driver corroborates it
+	// against the very thing it is about to write to, and otherwise writes
+	// nothing and answers ErrAnotherSession. A driver whose runtime reports no
+	// start time for a session has nothing to compare and writes by id.
 	Send(ctx context.Context, req fleet.Request, ref fleet.SessionRef, text string, opts SendOptions) (fleet.DeliveryReceipt, error)
 
 	// State reads current state (§3). May return fleet.StatusUnknown as an
@@ -1508,6 +1544,42 @@ type CredentialManager interface {
 	SignOut(provider string) (fleet.CredentialRemoval, error)
 }
 
+// RevokeRequest is what a revoking sign-out was asked for.
+type RevokeRequest struct {
+	// Account is the id, in the account list, of the account to sign out. Empty
+	// is allowed only on a machine holding one.
+	Account string
+	// Confirmed is the caller's word that the login is to be revoked.
+	Confirmed bool
+}
+
+// CredentialRevoker is another OPTIONAL capability: a driver whose sign-out
+// revokes the login at the provider (muster #628). The sign-out route calls it
+// in place of CredentialManager.SignOut. Because every machine the login was
+// issued to loses it, an unconfirmed request is refused with nothing run.
+//
+// digest is the account's opaque credential digest for the audit line, "" when
+// no account was reached. It is returned with an error too, as is the login
+// kind in the removal once known, so a sign-out that ran and could not be
+// proved is still audited. Neither the removal's Reason nor an error may carry
+// an address, a path, a value or the runtime's own output.
+type CredentialRevoker interface {
+	RevokeLogin(ctx context.Context, provider string, req RevokeRequest) (removal fleet.CredentialRemoval, digest string, err error)
+}
+
+// SavedCredentialManager is another OPTIONAL capability: a driver that can list
+// the tokens saved in files that belong to none of its accounts, and remove one
+// by digest (muster #628). Removing revokes nothing. Neither answer carries a
+// value or a path, and neither does an error.
+type SavedCredentialManager interface {
+	// SavedCredentials lists them. An answer that could not read everything
+	// says so in Complete, never by being short alone.
+	SavedCredentials(ctx context.Context) (fleet.SavedCredentials, error)
+	// RemoveSavedCredential removes every file known to hold the token digest
+	// names. A file sessionEnv still points at is refused unless force.
+	RemoveSavedCredential(ctx context.Context, digest string, force bool) (fleet.SavedCredentialRemoval, error)
+}
+
 // CredentialLoginCoder is another OPTIONAL capability, separate from
 // CredentialManager: a driver whose subscription sign-in returns an address whose
 // page shows a code a person must submit to finish (muster #617, the Claude Code
@@ -1550,6 +1622,51 @@ type AccountManager interface {
 	// no running session. It returns the account's opaque credential digest, for
 	// the audit line.
 	SetDefaultAccount(ctx context.Context, id string) (digest string, err error)
+}
+
+// AccountRemoveRequest is what a remove of an account was asked for.
+type AccountRemoveRequest struct {
+	// NewDefault is the id of the account that is the default afterwards, and
+	// NoDefault says there is none. At most one is set, and one of them must be
+	// when the account removed is the default.
+	NewDefault string
+	NoDefault  bool
+}
+
+// Check refuses a request that does not fit the remove of account id: isDefault
+// says id is the default account now, and held lists every account held. Every
+// AccountRemover asks it, so one request reads the same on every runtime.
+func (r AccountRemoveRequest) Check(id string, isDefault bool, held []string) *fleet.Error {
+	invalid := func(reason, message string) *fleet.Error {
+		return &fleet.Error{Kind: fleet.ErrorInvalid, Reason: reason, Message: message}
+	}
+	asked := r.NewDefault != "" || r.NoDefault
+	switch {
+	case r.NewDefault != "" && r.NoDefault:
+		return invalid("", "give newDefault or noDefault=true, not both; nothing was removed")
+	case !isDefault && asked:
+		return invalid("", "the account is not the default, so newDefault and noDefault are not taken; nothing was removed")
+	case isDefault && !asked:
+		return invalid(fleet.ReasonNewDefaultRequired, "this is the default account; say which account is the default "+
+			"afterwards with newDefault, or that there is none with noDefault=true. Nothing was removed")
+	case r.NewDefault != "" && (r.NewDefault == id || !slices.Contains(held, r.NewDefault)):
+		return invalid(fleet.ReasonAccountUnknown, "newDefault must be the id of another account this machine holds; nothing was removed")
+	}
+	return nil
+}
+
+// AccountRemover is another OPTIONAL capability, beside AccountManager: a driver
+// that can remove an account from this machine (muster #796). It deletes what
+// the machine stores of the account and revokes nothing at the provider.
+//
+// It refuses while any session is bound to the account, naming them in
+// Error.Sessions, and moves and closes none. It must exclude a create, a sign-in
+// and an add that would use the account while it is being removed. digest is the
+// account's opaque credential digest for the audit line, returned with an error
+// too once the account is found. No method may log or return an address or a
+// path.
+type AccountRemover interface {
+	RemoveAccount(ctx context.Context, id string, req AccountRemoveRequest) (removal fleet.AccountRemoval, digest string, err error)
 }
 
 // AccountChecker is another OPTIONAL capability: a driver that puts a session on
@@ -1662,4 +1779,50 @@ const (
 	ResumePending ResumeVerdict = "pending"
 	ResumeServed  ResumeVerdict = "served"
 	ResumeRefused ResumeVerdict = "refused"
+)
+
+// AccountChangeContinuer is an OPTIONAL capability: a driver whose runtime stops
+// a resumed conversation on a dialog saying the signed-in account changed, and
+// that can answer it on the machine's behalf (muster #735). The service calls it
+// only where the machine's configuration says to; a driver without it is never
+// asked.
+type AccountChangeContinuer interface {
+	// ContinueAccountChanges looks once at every session of this driver and
+	// answers each such dialog that may be answered, at most once per session
+	// run and dialog. It returns what there is to report: every answer, and each
+	// dialog left alone the first time it is left for that reason.
+	ContinueAccountChanges(ctx context.Context) ([]AccountChangeResult, error)
+}
+
+// AccountChangeResult is one dialog a ContinueAccountChanges pass answered or
+// left alone. It carries no text of the dialog: that names accounts.
+type AccountChangeResult struct {
+	// ID is the session's id.
+	ID string
+	// Outcome is what the answer's receipt said, "" when no key was sent.
+	Outcome fleet.Outcome
+	// Reason says why no key was sent, "" when one was.
+	Reason AccountChangeReason
+}
+
+// AccountChangeReason is why an account-changed dialog was left for a person.
+// The set is closed.
+type AccountChangeReason string
+
+const (
+	// AccountChangeNoOption: not exactly one numbered, unhighlighted option
+	// reads "Continue, and don't ask again for …".
+	AccountChangeNoOption AccountChangeReason = "no-single-option"
+	// AccountChangeOtherAccount: continuing would carry the conversation from,
+	// or to, another account this machine holds.
+	AccountChangeOtherAccount AccountChangeReason = "other-account"
+	// AccountChangeUnknownAccount: the session's account, or a held account's
+	// sign-in, could not be established.
+	AccountChangeUnknownAccount AccountChangeReason = "account-unknown"
+	// AccountChangeNotRecorded: the answer could not be recorded, so it was not
+	// given.
+	AccountChangeNotRecorded AccountChangeReason = "not-recorded"
+	// AccountChangeRefused: the answer was refused before any key, because the
+	// screen moved or another writer held the session. It is tried again.
+	AccountChangeRefused AccountChangeReason = "refused"
 )

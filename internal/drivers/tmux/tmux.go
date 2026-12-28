@@ -65,6 +65,7 @@ package tmux
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -350,6 +351,10 @@ type CommandBuilder func(spec fleet.SessionSpec, contextFile string) []string
 //
 // The zero value is not usable; use New.
 type Driver struct {
+	// muster #873: whether new sessions are given a fixed id, and the ids known
+	// (sessionid.go).
+	fixedOn bool
+	ids     idStore
 	// born is when this process's driver was made. A saved status from after it
 	// is this process's own, so nothing about it says a restart happened
 	// (savedBeforeStart, muster #771).
@@ -378,11 +383,14 @@ type Driver struct {
 	// #868, defaultreads.go). Zero value is ready to use. socketTableRun, when
 	// non-nil, replaces the command that reads the kernel's unix-socket table
 	// (defaultgone.go); tests only.
-	defaultReads   defaultReadGate
+	defaultReads   readGate
 	socketTableRun socketTableRunFunc
 	// socketControl, when non-nil, replaces the control listener the socket
 	// table must be able to name (defaultgone.go); tests only.
 	socketControl socketControlFunc
+	// ownReads does the same for the reads of the service's own server that run
+	// as their own process (ownreads.go, muster #960).
+	ownReads readGate
 	// slice places the multiplexer server this driver starts in the machine's
 	// session slice (sessionslice.go, muster #706). Nil places nothing.
 	slice        *sessionslice.Launcher
@@ -447,6 +455,10 @@ type Driver struct {
 	// waiting message reaches it (muster #749, WithNextTurnHook). Empty
 	// refuses such a message.
 	nextTurnExe string
+	// promptMatched is the hook events that matched a prompt, by run, so that
+	// each is removed once its dialog is gone (muster #663, promptfacts.go).
+	promptMu      sync.Mutex
+	promptMatched map[string][]string
 	// recIndex is the append-only offset index of each conversation's record
 	// (muster #651); recIndexSwept is the last sweep of its directory, under
 	// sandboxMu. Nil when there is no state directory to keep an index in.
@@ -490,6 +502,9 @@ type Driver struct {
 	signinOnce sync.Once
 	signin     *signInManager
 
+	// savedMu keeps two removals of saved credential files apart (muster #628).
+	savedMu sync.Mutex
+
 	store   *state.Store
 	idemErr error
 
@@ -497,6 +512,9 @@ type Driver struct {
 	// tracks it for the session's life (muster #637, WithSessionCredentials).
 	// Nil is a no-op: the driver behaves exactly as it did before the feature.
 	sessionCreds *sessioncred.Store
+	// messagingURL, when non-nil, answers where a session reaches the service's
+	// messaging tool (muster #640, WithMessagingTool).
+	messagingURL func() string
 
 	// reconciling is true from BeginReconcile until the reconcile has saved its
 	// result; reconcileBase is the record set BeginReconcile read (reconcile.go,
@@ -570,6 +588,14 @@ type Driver struct {
 	// outlives a session's process.
 	resumeClaims []resumeClaim
 
+	// accountClaims is the account-changed dialogs this service has answered by
+	// itself (#735), kept in their own state document. accountSkips is the
+	// reason last reported for each dialog left alone, so it is said once.
+	// Both under mu.
+	accountClaims       []accountDialog
+	accountClaimsUnread bool
+	accountSkips        map[accountDialog]driver.AccountChangeReason
+
 	// stranded remembers, per session, text this driver delivered and could
 	// not confirm — the record a resume is checked against.
 	//
@@ -614,6 +640,10 @@ type Driver struct {
 	// usagerecord.go.
 	usage usageReader
 
+	// openTaskRecords is what each runtime record says of background tasks
+	// (muster #963); see opentasks.go.
+	openTaskRecords openTaskReader
+
 	// records is what the last listing read from each session's runtime
 	// record, kept so a caller that accepts bounded staleness can skip
 	// rereading it (muster #339); see recordcache.go.
@@ -657,10 +687,11 @@ type Driver struct {
 	// Environment.
 	environments map[string]fleet.SessionEnvironment
 
-	// envRuns names, per staged environment file still to be withdrawn, the
-	// session it was staged for. A later run of the name drops the entry, so
-	// what is learned late about an earlier run is not said of it (muster #771,
-	// #836).
+	// envRuns names, per file of a run still waited on — the staged environment
+	// still to be withdrawn, the record still to be read — the session it belongs
+	// to. A rename moves the entry, and a later run of the name drops it, so what
+	// is learned late about an earlier run is not said of it (muster #771, #836,
+	// #849).
 	envRuns map[string]string
 
 	// futile remembers, per session, that Discard's clear loop already
@@ -701,6 +732,8 @@ type Driver struct {
 
 	// credentialPath is the runtime's own local credential store, stat'ed to
 	// answer #12 (SessionState.CredentialGeneration, EventMachineAccount).
+	// Where the runtime also keeps a sign-in file, that file is stat'ed in its
+	// place (machineSignInFile, muster #853).
 	// Empty means unconfigured — the honest default for a constructor a
 	// test, a sandbox or another program can call — and every session then
 	// reports the field absent rather than a guessed value. See
@@ -723,7 +756,9 @@ type Driver struct {
 	// accounts are the per-account configuration folders (muster #790). Nil
 	// means none, and every method is then a no-op. See accounts.go.
 	accountsCfg *AccountFolderOptions
-	accounts    *accountfolder.Folders
+	// accountUse keeps a create and a remove of an account apart (muster #796).
+	accountUse accountUse
+	accounts   *accountfolder.Folders
 	// signInInFile says the runtime keeps a configuration folder's sign-in in a
 	// file there, so the file's absence means signed out (muster #792).
 	signInInFile bool
@@ -1037,7 +1072,10 @@ func WithProcessSessionsRoot(path string) Option {
 
 // WithCredentialPath points this driver at the runtime's own local
 // credential store, enabling #12: a session's CredentialGeneration and the
-// machine.account event both come from stat'ing this one path.
+// machine.account event both come from stat'ing this path, or, when it is the
+// state file and the runtime keeps its sign-in in a file of its own, that file
+// (machineSignInFile, muster #853). The account's address is still read from
+// this path.
 //
 // Off by default for the same reason as WithRecordRoot — a driver
 // constructed for a test or a sandbox must not go stat'ing a real file
@@ -1171,6 +1209,7 @@ func New(machine fleet.MachineId, opts ...Option) *Driver {
 	d.installServerBase()
 	d.installCommandChannel()
 	d.installServerRoute()
+	d.installChangeMarker() // muster #828
 	if d.reuse != nil {
 		// muster #449: any input this driver sends to a pane drops that pane's
 		// reusable screen. One place, because input goes out from more than twenty.
@@ -1194,7 +1233,9 @@ func New(machine fleet.MachineId, opts ...Option) *Driver {
 	d.idem.forget = func(envPath string) { _ = os.Remove(envPath) }
 	d.sweepStagedOnStart()
 	d.loadQuota()
+	d.loadAccountDialogs()
 	d.loadStranded()
+	d.loadIDs() // muster #873
 	d.loadDelivery()
 	d.loadResumeIntents()
 	d.loadConversationIntents()
@@ -1202,6 +1243,7 @@ func New(machine fleet.MachineId, opts ...Option) *Driver {
 	d.loadCreateRecords()
 	d.recIndex = newRecIndexStore(d.store)
 	d.installAccountFolders()
+	d.recordAccountLayout()
 	d.initModules()
 	return d
 }
@@ -1269,17 +1311,22 @@ func runReal(ctx context.Context, name string, args ...string) ([]byte, error) {
 
 func runExec(ctx context.Context, name string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
-	if outputMayBeAbandoned(ctx) {
+	change := isChange(ctx)
+	if change || outputMayBeAbandoned(ctx) {
 		// muster #857: a server that is stopped keeps the pipe of the client it
 		// was given, and Output would wait for it long after the client was
-		// killed. A client that ends well with the pipe still held answers
+		// killed. A read whose client ends well with the pipe still held answers
 		// exec.ErrWaitDelay: what it wrote may be cut short, so the read failed.
+		// A change that ends so worked (muster #828, changeanswer.go).
 		cmd.WaitDelay = abandonOutputAfter
 	}
 	out, err := cmd.Output()
 	var exitErr *exec.ExitError
 	if errors.As(err, &exitErr) && len(bytes.TrimSpace(exitErr.Stderr)) > 0 {
-		return out, &stderrExitError{ExitError: exitErr}
+		err = &stderrExitError{ExitError: exitErr}
+	}
+	if change && err != nil {
+		err = changeAnswer(ctx, cmd.ProcessState, err)
 	}
 	return out, err
 }
@@ -1433,6 +1480,9 @@ func (d *Driver) Capabilities() fleet.DriverCapabilities {
 		SandboxUnavailable: sandboxWhy,
 		ReportsUsage:       true, // muster #285: from the runtime's own record
 		ReportsContext:     true, // muster #313: the newest request's figures, same record
+		// muster #963: background tasks, from the same record, for the process
+		// the per-process record dates.
+		ReportsOpenTasks: d.reportsOpenTasks(),
 		// muster #301: true only once WithProcessAgent is wired, so an absent
 		// Session.Agent is answerable per machine rather than assumed.
 		ReportsAgent: d.agentFromProcess,
@@ -1559,12 +1609,28 @@ const managedSessionOption = "@colab-managed"
 
 // paneRow is one session's metadata as returned by the batched enumeration.
 type paneRow struct {
+	// session is the session's ADDRESS: its fixed id (muster #873), or the
+	// multiplexer's name for it when its id is its name. parseRows reads the
+	// name; resolveIDs turns it into the address, before anyone else sees the
+	// row. Everything kept by id is keyed by it.
 	session string
-	paneID  string
-	cwd     string
-	pid     int
-	created time.Time
-	dead    bool
+	// name is the multiplexer's name for a session with a fixed id, and empty
+	// for one whose id is its name. Read it through muxName.
+	name string
+	// optionID is the fixed id the session itself carries (sessionIDOption).
+	optionID string
+	// needsIDOption is set when the session is to be given that copy, and
+	// idConflict says why its two copies are not believed.
+	needsIDOption bool
+	idConflict    string
+	paneID        string
+	cwd           string
+	pid           int
+	created       time.Time
+	// sessionID is the multiplexer's own id for the session ("$3"), or "" when
+	// the listing gave none. No other session has it while its server runs.
+	sessionID string
+	dead      bool
 	// deadStatus is the pane's own process exit status (muster #235).
 	// Meaningful only when dead is true — the runtime reports an empty/zero
 	// value for a live pane, which parses indistinguishably from a real
@@ -1597,6 +1663,15 @@ type paneRow struct {
 	// them and the multiplexer answered: reuse never applies to a pane without.
 	activity int64
 	sig      string
+}
+
+// muxName is what the multiplexer calls the session: what a command targets, and
+// what the agent in it was started as or renamed to.
+func (r paneRow) muxName() string {
+	if r.name != "" {
+		return r.name
+	}
+	return r.session
 }
 
 // paneSelect says which of the listed panes a pass reads the screen of. A nil
@@ -1706,6 +1781,16 @@ func (d *Driver) enumerateWith(ctx context.Context, def driver.PassReason, want 
 			d.moveMovedNames(noted, rows)
 		}
 	}()
+	// muster #873: names become addresses here, before anyone reads a row. The
+	// captures are picked by address, so a fixed id's pane is asked for by the
+	// name the multiplexer holds it under.
+	seq := d.idSeq()
+	want = d.selectByName(want)
+	defer func() {
+		if err == nil || isDefaultUnread(err) {
+			d.resolveIDs(ctx, rows, idPass{adopt: true, complete: err == nil, seq: seq})
+		}
+	}()
 	if d.server == "" {
 		return d.enumerateServer(ctx, want, reuseIdle, &captured)
 	}
@@ -1737,7 +1822,7 @@ func (d *Driver) enumerateWith(ctx context.Context, def driver.PassReason, want 
 	}
 	names := make(map[string]bool, len(drows))
 	for _, r := range drows {
-		names[r.session] = true
+		names[r.muxName()] = true
 	}
 	d.def.setNames(names)
 	if len(rows) == 0 {
@@ -1827,24 +1912,22 @@ func (d *Driver) moveMovedNames(noted map[string]notedRun, rows []paneRow) {
 	}
 }
 
-// enumerateServer is enumerateWith for one server: the one the context is
-// tagged for, or the only one there is.
-// The screens it reads from the multiplexer are added to captured.
-func (d *Driver) enumerateServer(ctx context.Context, want paneSelect, reuseIdle bool, captured *int) ([]paneRow, map[string]paneCapture, error) {
-	nonce := d.nonce()
-	sep := nonce + "F"
-	mark := nonce + "P"
-	// muster #830: each row ends in a mark of its own, not in the line break the
-	// multiplexer prints after it. A session option and a working directory are
-	// printed as they are, line breaks and all.
-	end := nonce + "R"
+// activePaneOnly restricts a listing to the active pane of the active window:
+// one row per session. A session with several windows is still one session.
+const activePaneOnly = "#{&&:#{pane_active},#{window_active}}"
 
-	// Restrict to the active pane of the active window: one row per
-	// session. A session with several windows is still one session.
-	const activeOnly = "#{&&:#{pane_active},#{window_active}}"
+// rowFormat is the format of one listed row, which parseRows reads: the fields
+// joined by sep, the row closed by end.
+func (d *Driver) rowFormat(sep, end string) string {
 	fields := []string{
 		"#{session_name}", "#{pane_id}", "#{pane_current_path}",
-		"#{pane_pid}", "#{session_created}", "#{pane_dead}",
+		"#{pane_pid}",
+		// muster #856, #863: the multiplexer's own id for the session, written
+		// straight after the start time in one field. It begins with "$", which
+		// no number holds, so parseRows parts them there. A kill names it
+		// (killTarget).
+		"#{session_created}#{session_id}",
+		"#{pane_dead}",
 		// muster #235: carried alongside pane_dead, in the SAME
 		// invocation, rather than a second listing once a dead pane is
 		// found — driver.Driver.List's constant-spawn contract holds
@@ -1871,15 +1954,30 @@ func (d *Driver) enumerateServer(ctx context.Context, want paneSelect, reuseIdle
 		// (accountOption), so the account list counts it without asking anything
 		// else.
 		"#{" + accountOption + "}",
+		// muster #873: the session's fixed id, when it has one.
+		"#{" + sessionIDOption + "}",
 	}
 	// muster #449: the activity fingerprint, asked for only by a driver that will
 	// use it, so every other listing is the one it always was.
 	if d.reuse != nil {
 		fields = append(fields, captureReuseFormat...)
 	}
-	format := strings.Join(fields, sep) + end
+	return strings.Join(fields, sep) + end
+}
 
-	args := []string{"list-panes", "-a", "-f", activeOnly, "-F", format}
+// enumerateServer is enumerateWith for one server: the one the context is
+// tagged for, or the only one there is.
+// The screens it reads from the multiplexer are added to captured.
+func (d *Driver) enumerateServer(ctx context.Context, want paneSelect, reuseIdle bool, captured *int) ([]paneRow, map[string]paneCapture, error) {
+	nonce := d.nonce()
+	sep := nonce + "F"
+	mark := nonce + "P"
+	// muster #830: each row ends in a mark of its own, not in the line break the
+	// multiplexer prints after it. A session option and a working directory are
+	// printed as they are, line breaks and all.
+	end := nonce + "R"
+
+	args := []string{"list-panes", "-a", "-f", activePaneOnly, "-F", d.rowFormat(sep, end)}
 
 	// The listing must happen before the captures can be named, so this is
 	// two subprocesses on a cold call and one thereafter... except it need
@@ -2357,6 +2455,12 @@ const (
 	// Before muster#156 every stall ended in this cause, because
 	// the capture ran under the call's full budget.
 	captureBudgetExhausted = "call-budget-exhausted"
+	// captureDefaultUnanswered: the default server gave this read no answer
+	// while both contexts were still live. Either the read gate refused it and
+	// started no client (muster #868), or a client was refused and nothing bears
+	// the refusal out (defaultgone.go). Neither is the multiplexer's own
+	// answer (muster #884).
+	captureDefaultUnanswered = "default-unanswered"
 	// captureMultiplexerExit: the process exited on its own with an error —
 	// the multiplexer answering, not the clock.
 	captureMultiplexerExit = "multiplexer-exit"
@@ -2442,6 +2546,8 @@ func (d *Driver) captureChunk(ctx context.Context, chunkRows []indexedPaneRow, m
 		att.cause = captureBudgetExhausted
 	case runCtx.Err() != nil:
 		att.cause = captureSliceExpired
+	case isDefaultUnanswered(err) || isDefaultUnread(err):
+		att.cause = captureDefaultUnanswered
 	case err != nil:
 		att.cause = captureMultiplexerExit
 	default:
@@ -2598,16 +2704,16 @@ func parseRows(out, sep, end string) ([]paneRow, error) {
 		}
 		f := strings.Split(line, sep)
 		// 9 fields before muster #269 added the launch option, 10 before #490
-		// added the credential, 11 before #792 added the account; accepted so a
-		// listing from a multiplexer wrapper that predates any of them still
-		// parses. A driver that reuses captures (#449) asks for six more after
-		// them.
+		// added the credential, 11 before #792 added the account, 12 before #873
+		// added the id; accepted so a listing from a multiplexer wrapper that
+		// predates any of them still parses. A driver that reuses captures
+		// (#449) asks for six more after them.
 		base := len(f)
-		if base > 12 {
+		if base > 13 {
 			base -= captureReuseFields
 		}
-		if base < 9 || base > 12 {
-			return nil, fmt.Errorf("parseRows: expected 12 fields, got %d in %q", len(f), line)
+		if base < 9 || base > 13 {
+			return nil, fmt.Errorf("parseRows: expected 13 fields, got %d in %q", len(f), line)
 		}
 		launchRC, credential, account := "", "", ""
 		if base >= 10 {
@@ -2619,13 +2725,25 @@ func parseRows(out, sep, end string) ([]paneRow, error) {
 		if base >= 12 {
 			account = strings.TrimSpace(f[11])
 		}
+		optionID := ""
+		if base >= 13 {
+			// Only a value of the form an id has is one.
+			if v := strings.TrimSpace(f[12]); driver.ValidSessionID(v) {
+				optionID = v
+			}
+		}
 		var activity int64
 		var sig string
 		if len(f) > base {
 			activity, sig = reuseFingerprint(f[base:])
 		}
 		pid, _ := strconv.Atoi(f[3])
-		createdUnix, _ := strconv.ParseInt(f[4], 10, 64)
+		createdText, idDigits, _ := strings.Cut(f[4], "$")
+		createdUnix, _ := strconv.ParseInt(createdText, 10, 64)
+		sessionID := ""
+		if idDigits != "" && allDigits(idDigits) {
+			sessionID = "$" + idDigits
+		}
 		deadStatus, _ := strconv.Atoi(strings.TrimSpace(f[6]))
 		rows = append(rows, paneRow{
 			session:    f[0],
@@ -2633,6 +2751,7 @@ func parseRows(out, sep, end string) ([]paneRow, error) {
 			cwd:        f[2],
 			pid:        pid,
 			created:    time.Unix(createdUnix, 0),
+			sessionID:  sessionID,
 			dead:       f[5] == "1",
 			deadStatus: deadStatus,
 			title:      f[7],
@@ -2644,6 +2763,7 @@ func parseRows(out, sep, end string) ([]paneRow, error) {
 			launchRC:   launchRC,
 			credential: credential,
 			account:    account,
+			optionID:   optionID,
 			activity:   activity,
 			sig:        sig,
 		})
@@ -2836,6 +2956,13 @@ func (d *Driver) finishListing(ctx context.Context, filter driver.ListFilter, wa
 	driver.NotePhase(ctx, "list.enumerate", phase)
 	phase = time.Now()
 	rows = d.reapDeadRows(ctx, rows, captures, want)
+	// muster #873: a session missing its own copy of its id is given it. Once
+	// per session, so an ordinary listing spawns nothing for it.
+	for _, r := range rows {
+		if r.needsIDOption {
+			d.writeIDOption(ctx, r)
+		}
+	}
 	// muster #857: what is swept for being absent from the listing is left while
 	// the listing does not cover every server.
 	if unread == nil {
@@ -2932,6 +3059,7 @@ func (d *Driver) finishListing(ctx context.Context, filter driver.ListFilter, wa
 	// muster #345, #838: nil for a row unless that session is confined. Outside
 	// the lock: a run not seen before reads the multiplexer.
 	confined := d.sandboxStatesFor(ctx, rows, want)
+	tools := d.messagingToolsOf(rows) // muster #640; outside the lock too
 	d.mu.Lock()
 	for _, r := range rows {
 		// #729: a pane nobody asked about was not read, which is not the same as
@@ -2946,6 +3074,7 @@ func (d *Driver) finishListing(ctx context.Context, filter driver.ListFilter, wa
 		st, carried := d.stampSinceLocked(r.session, r.created, raw, now, captured)
 		st.CredentialGeneration = gens[r.paneID]
 		st.Sandbox = confined[r.paneID]
+		st.MessagingTool = tools[r.paneID]
 		// Published so a caller can quote it back on a raw key (keys.go). It
 		// is already computed for the classifier's own use; empty when the
 		// capture failed, which correctly leaves that session unkeyable rather
@@ -2957,7 +3086,7 @@ func (d *Driver) finishListing(ctx context.Context, filter driver.ListFilter, wa
 		// response must not see it agree silently the way #97's own
 		// measurement found it doing.
 		if nd, ok := driftBySession[r.session]; ok {
-			st.Evidence += "; " + driftSentence(nd.want, r.session)
+			st.Evidence += "; " + driftSentence(nd.want, r.muxName())
 		}
 		digestSince := d.digestSinceLocked(r.session, digest, now)
 		d.noteComposerAbsentLocked(r.session, st, c, captured, digest)
@@ -2973,13 +3102,16 @@ func (d *Driver) finishListing(ctx context.Context, filter driver.ListFilter, wa
 			lastTurnFailed: st.LastTurn != nil,
 		}, captured, *st.Since)
 		st.Stalled = d.stallVerdict(st, digest, digestSince, now) // muster #391
+		if r.idConflict != "" {
+			st = withIDConflict(st, r.idConflict) // muster #873
+		}
 		started := r.created
 		s := fleet.Session{
-			SessionRef: fleet.SessionRef{Machine: d.machine, ID: r.session, Name: r.session},
+			SessionRef: fleet.SessionRef{Machine: d.machine, ID: r.session, Name: r.muxName()},
 			StartedAt:  &started,
 			Runtime:    d.runtime,
 			Cwd:        fleet.AbsolutePath(r.cwd),
-			Attach:     d.attachHint(r.session),
+			Attach:     d.attachHint(r.muxName()),
 			State:      st,
 		}
 		// muster #102: the same fact the evidence sentence above
@@ -3045,7 +3177,7 @@ func (d *Driver) finishListing(ctx context.Context, filter driver.ListFilter, wa
 				index:   len(sessions),
 				key:     conversationKey{pane: r.paneID, created: r.created},
 				cwd:     r.cwd,
-				name:    r.session,
+				name:    r.muxName(),
 				started: r.created,
 				pid:     r.pid,
 			})
@@ -3164,6 +3296,7 @@ func (d *Driver) finishListing(ctx context.Context, filter driver.ListFilter, wa
 		if r, ok := rowByName[sessions[i].ID]; ok && !r.dead {
 			sessions[i].State.ControlChannel = d.resolveControlChannel(sessions[i].State.ControlChannel, sessions[i].Conversation, r)
 			d.latchSurfaceFromChannel(&sessions[i], r)
+			d.foldPromptFacts(ctx, rows, r, &sessions[i].State) // muster #663
 		}
 	}
 
@@ -3332,7 +3465,7 @@ func (d *Driver) reassertNames(ctx context.Context, rows []paneRow, drift []name
 	var reasserted []string
 	liveNames := make(map[string]bool, len(rows))
 	for _, r := range rows {
-		liveNames[r.session] = true
+		liveNames[r.muxName()] = true
 	}
 	for _, nd := range drift {
 		if liveNames[nd.want] {
@@ -3349,12 +3482,20 @@ func (d *Driver) reassertNames(ctx context.Context, rows []paneRow, drift []name
 			d.counters.incr(counterIdentityContested)
 			continue
 		}
-		if _, err := d.run(ctx, d.bin, "rename-session", "-t", "="+nd.live.session, nd.want); err != nil {
+		if _, err := d.run(ctx, d.bin, "rename-session", "-t", "="+nd.live.muxName(), nd.want); err != nil {
 			d.recordReassertAttempt(nd.live.session, nd.rec, false)
 			d.counters.incr(counterIdentityReassertFailed)
 			continue
 		}
-		d.def.renamed(nd.live.session, nd.want)
+		d.def.renamed(nd.live.muxName(), nd.want)
+		// muster #873: a fixed id does not move with the name, so nothing kept
+		// by it does either.
+		if nd.live.name != "" {
+			d.renameID(nd.live.session, nd.want)
+			d.recordReassertAttempt(nd.live.session, nd.rec, true)
+			d.counters.incr(counterIdentityReasserted)
+			continue
+		}
 		d.mu.Lock()
 		if o, ok := d.observed[nd.live.session]; ok {
 			d.observed[nd.want] = o
@@ -3435,25 +3576,30 @@ func (d *Driver) State(ctx context.Context, req fleet.Request, ref fleet.Session
 		// SessionState, not a Session), so this does its own lookup; that
 		// lookup memoises successes in conversationStore, so a session List
 		// already resolved this cycle costs a map read here, not a rescan.
-		st = d.upgradeLastTurnFromRecord(ctx, st, r.cwd, r.session, r.created, r.paneID, r.pid)
+		st = d.upgradeLastTurnFromRecord(ctx, st, r.cwd, r.muxName(), r.created, r.paneID, r.pid)
 		// Same record upgrade List applies to ControlChannel.Reason (#69),
 		// same reason State does its own lookup rather than reusing a
 		// resolved Conversation.
-		st = d.upgradeControlChannelFromRecord(ctx, st, r.cwd, r.session, r.created, r.paneID, r.pid)
+		st = d.upgradeControlChannelFromRecord(ctx, st, r.cwd, r.muxName(), r.created, r.paneID, r.pid)
 		// muster #269: where the screen found no label, the record and the launch
 		// decide — see resolveControlChannel. State does its own conversation
 		// lookup for the same reason it does the two upgrades around this line.
 		if !r.dead && d.conversations != nil {
-			conv := d.conversations.lookup(conversationKey{pane: r.paneID, created: r.created}, r.cwd, r.session, r.created,
+			conv := d.conversations.lookup(conversationKey{pane: r.paneID, created: r.created}, r.cwd, r.muxName(), r.created,
 				processGeneration{pid: r.pid}, d.liveConversationSource(ctx, r.pid, r.cwd))
 			st.ControlChannel = d.resolveControlChannel(st.ControlChannel, conv, r)
 		}
 		// #111: same split as the two upgrades just above — List resolves
 		// `turns` from its own pre-resolved Conversation, State does its own
 		// lookup.
-		st = d.upgradeTurnsFromRecord(ctx, st, r.cwd, r.session, r.created, r.paneID, r.pid)
-		st = d.upgradeUsageFromRecord(ctx, st, r.cwd, r.session, r.created, r.paneID, r.pid) // muster #285
-		st.Sandbox = d.sandboxStatesFor(ctx, rows, onlySession(r.session))[r.paneID]         // muster #345, #838
+		st = d.upgradeTurnsFromRecord(ctx, st, r)
+		st = d.upgradeUsageFromRecord(ctx, st, r.cwd, r.muxName(), r.created, r.paneID, r.pid) // muster #285
+		st.Sandbox = d.sandboxStatesFor(ctx, rows, onlySession(r.session))[r.paneID]           // muster #345, #838
+		st.MessagingTool = d.messagingToolOf(r.session, r.created)                             // muster #640
+		d.foldPromptFacts(ctx, rows, r, &st)                                                   // muster #663
+		if r.idConflict != "" {
+			st = withIDConflict(st, r.idConflict) // muster #873
+		}
 		// Same rewrite List applies, generalised to a one-session read (#10)
 		// — see quotaBlockedState's own comment for why a session's own
 		// state must not be reported as an unqualified "starting"/"idle"/
@@ -3520,7 +3666,8 @@ func (d *Driver) absentAnswer(ctx context.Context, rows []paneRow, id string) (f
 // message containing something like "C-c" is a live hazard; the paste
 // buffer takes bytes and interprets none of them.
 func (d *Driver) Send(ctx context.Context, req fleet.Request, ref fleet.SessionRef, text string, opts driver.SendOptions) (fleet.DeliveryReceipt, error) {
-	return d.sendAllowing(ctx, req, ref, text, opts, "")
+	// muster #828: a change the multiplexer did not answer is `unknown`.
+	return unansweredAsReceipt(d.sendAllowing(ctx, req, ref, text, opts, ""))
 }
 
 // sendAllowing is Send with one exemption from the slash-command refusal: text
@@ -3764,8 +3911,8 @@ func (d *Driver) send(ctx context.Context, req fleet.Request, ref fleet.SessionR
 				return fleet.DeliveryReceipt{}, fmt.Errorf("%s; nothing was written, send again in a moment: %w", why, driver.ErrSessionNotReady)
 			}
 		}
-		if receipt, handled := d.sendViaModule(ctx, req, ref, text, labelled, person, opts, forced, pinned, note); handled {
-			return receipt, nil
+		if receipt, handled, err := d.sendViaModule(ctx, req, ref, text, labelled, person, opts, forced, pinned, note); handled {
+			return receipt, err
 		}
 	} else {
 		note.path(d.moduleSkipReason(route, opts))
@@ -3856,7 +4003,11 @@ func noBaselineReceipt(why string) fleet.DeliveryReceipt {
 // composer lock and settled everything that is a decision about the request
 // alone; tr collects what this delivery amounted to, for the module's
 // counters.
-func (d *Driver) deliverViaPane(ctx context.Context, ref fleet.SessionRef, text string, opts driver.SendOptions, tr *sendTrace) (fleet.DeliveryReceipt, error) {
+//
+// want is the run the send is bound to (muster #938), nil for none. It is
+// judged on the row that also names the pane, and every write below is to that
+// pane, so no session that takes the name afterwards is written to.
+func (d *Driver) deliverViaPane(ctx context.Context, ref fleet.SessionRef, text string, opts driver.SendOptions, want *fleet.Timestamp, tr *sendTrace) (fleet.DeliveryReceipt, error) {
 	ctx, cancel := d.bounded(ctx)
 	defer cancel()
 
@@ -3870,6 +4021,9 @@ func (d *Driver) deliverViaPane(ctx context.Context, ref fleet.SessionRef, text 
 			target = &rows[i]
 			break
 		}
+	}
+	if want != nil && (target == nil || !target.created.Equal(*want)) {
+		return fleet.DeliveryReceipt{}, driver.ErrAnotherSession
 	}
 	if target == nil {
 		return d.noSuchSessionReceipt(ctx, rows, ref.ID), nil
@@ -4522,6 +4676,16 @@ func (d *Driver) deliverViaPane(ctx context.Context, ref fleet.SessionRef, text 
 			d.dropLink(link.link.ID)
 			return fleet.DeliveryReceipt{Outcome: fleet.OutcomeRefused, Reason: err.Error()}, nil
 		}
+		if isUnanswered(err) && opts.Submit {
+			// muster #828: the paste may still land once the server runs
+			// again, with no Enter after it. It is remembered, so a resume of
+			// the same text submits what is there rather than pasting beside
+			// it. Not NeverRendered, which would license a second paste.
+			d.noteStranded(ref.ID, target.cwd, text, "")
+			d.keepLink(ref.ID, target.cwd, text, link.link.ID)
+			return fleet.DeliveryReceipt{}, fmt.Errorf("send: the text may still reach the composer, unsubmitted; "+
+				"the same send with resumeIfStranded submits it if it is there: %w", err)
+		}
 		return fleet.DeliveryReceipt{}, err
 	}
 	// Nothing of a lost first paste ever reached the runtime, so its link ends
@@ -4752,6 +4916,8 @@ func (d *Driver) deliverViaPane(ctx context.Context, ref fleet.SessionRef, text 
 				} else {
 					submitEvidence = first + "; a second submit was pressed and did not register either (" + submitEvidence + ")"
 				}
+			} else if isUnanswered(err) {
+				submitEvidence += "; a second submit got no answer, so whether it was pressed is not known"
 			}
 		}
 	}
@@ -4914,7 +5080,7 @@ func (d *Driver) Close(ctx context.Context, req fleet.Request, ref fleet.Session
 				"%w: id %q now holds a session started at %s; the caller meant the one started at %s",
 				ErrAmbiguousTarget, ref.ID, live.created.Format(time.RFC3339), want.Format(time.RFC3339))
 		}
-		return d.killCorroborated(ctx, ref)
+		return d.killCorroborated(ctx, *live)
 	}
 
 	// The weak guarantee, applied only when the caller supplied nothing to
@@ -4942,7 +5108,7 @@ func (d *Driver) Close(ctx context.Context, req fleet.Request, ref fleet.Session
 			"%w: id %q now has working directory %q, not %q (weak check)",
 			ErrAmbiguousTarget, ref.ID, live.cwd, prior.cwd)
 	}
-	return d.killCorroborated(ctx, ref)
+	return d.killCorroborated(ctx, *live)
 }
 
 // Discard clears unsent composer text without submitting it (§3).
@@ -5809,7 +5975,9 @@ func (d *Driver) Rename(ctx context.Context, req fleet.Request, ref fleet.Sessio
 	if to == "" {
 		return fleet.RenameAck{}, errors.New("rename: new name is empty")
 	}
-	if to == ref.ID {
+	// muster #873: a fixed id may be given as a name, and is one the session
+	// does not have yet.
+	if _, fixed := d.HandleName(ref.ID); to == ref.ID && !fixed {
 		// Not an error: the caller asked for a state that already holds.
 		return fleet.RenameAck{Accepted: true}, nil
 	}
@@ -5854,14 +6022,20 @@ func (d *Driver) Rename(ctx context.Context, req fleet.Request, ref fleet.Sessio
 		}
 		// Refuse a collision rather than letting the multiplexer decide. Two
 		// sessions cannot share a name, and the failure mode of finding out
-		// afterwards is an operator who believes a rename happened.
-		if rows[i].session == to {
-			return fleet.RenameAck{}, fmt.Errorf("rename: %q is already in use on this machine", to)
+		// afterwards is an operator who believes a rename happened. Another
+		// session's fixed id is in use too (muster #873).
+		if rows[i].muxName() == to && rows[i].session != ref.ID || rows[i].session == to && to != ref.ID {
+			// muster #927: typed, because an untyped refusal is answered
+			// `400 invalid` and the request is well formed.
+			return fleet.RenameAck{}, &fleet.Error{Kind: fleet.ErrorConflict, Machine: d.machine,
+				Message: fmt.Sprintf("rename: %q is already in use on this machine", to)}
 		}
 	}
 	if live == nil {
 		return fleet.RenameAck{}, d.noSuchSession(ctx, rows, ref.ID)
 	}
+	// muster #873: a fixed id stays; the multiplexer's name is what moves.
+	fixed, from := live.name != "", live.muxName()
 
 	if want := req.Expect.StartedAt; want != nil {
 		if !live.created.Equal(*want) {
@@ -5895,7 +6069,10 @@ func (d *Driver) Rename(ctx context.Context, req fleet.Request, ref fleet.Sessio
 	// must not let them hold two different locks over it (terminalpath2_lock.go's
 	// own D5 hazard, reopened by rename). Rename itself never waits on this
 	// lock: a busy composer must not turn a rename into a failure.
-	d.aliasComposerLock(ref.ID, to)
+	// A fixed id keeps its one lock, being what it is keyed by.
+	if !fixed {
+		d.aliasComposerLock(ref.ID, to)
+	}
 
 	// muster #222: prime the conversation memo under the OLD name,
 	// before it stops matching anything. Name-and-date derivation
@@ -5907,7 +6084,7 @@ func (d *Driver) Rename(ctx context.Context, req fleet.Request, ref fleet.Sessio
 	// would have nothing to derive from until the runtime writes a fresh
 	// record under the new name, if it ever does.
 	if d.conversations != nil {
-		d.conversations.lookup(conversationKey{pane: live.paneID, created: live.created}, live.cwd, ref.ID,
+		d.conversations.lookup(conversationKey{pane: live.paneID, created: live.created}, live.cwd, from,
 			live.created, processGeneration{pid: live.pid}, d.liveConversationSource(ctx, live.pid, live.cwd))
 	}
 
@@ -5915,10 +6092,18 @@ func (d *Driver) Rename(ctx context.Context, req fleet.Request, ref fleet.Sessio
 	// patterns, and would happily rename a DIFFERENT session whose name merely
 	// starts with this one — which on a fleet full of `<repo>-<issue>` names is
 	// not a hypothetical.
-	if _, err := d.run(ctx, d.bin, "rename-session", "-t", "="+ref.ID, to); err != nil {
-		return fleet.RenameAck{}, fmt.Errorf("rename: %w", err)
+	if to != from {
+		if _, err := d.run(ctx, d.bin, "rename-session", "-t", "="+from, to); err != nil {
+			return fleet.RenameAck{}, fmt.Errorf("rename: %w", err)
+		}
+		d.def.renamed(from, to)
 	}
-	d.def.renamed(ref.ID, to)
+	if fixed {
+		// muster #873: nothing kept by the id moves.
+		d.renameID(ref.ID, to)
+		d.noteRenamedAs(ref.ID, ref.ID, to, live.cwd, live.paneID, live.created)
+		return fleet.RenameAck{Accepted: true, ID: ref.ID}, nil
+	}
 
 	// Carry the driver's own memory across, or the renamed session looks
 	// brand new: its `since` would reset and §12 would call it adopted.
@@ -5946,11 +6131,51 @@ func (d *Driver) Rename(ctx context.Context, req fleet.Request, ref fleet.Sessio
 	return fleet.RenameAck{Accepted: true}, nil
 }
 
-func (d *Driver) killCorroborated(ctx context.Context, ref fleet.SessionRef) (fleet.Ack, error) {
+// exactSession is the target that names a session by its whole name. A bare
+// name is resolved as a prefix too once no session has it exactly, so a kill
+// naming a session that is gone would end one whose name merely starts with it
+// (muster #863).
+func exactSession(name string) string { return "=" + name }
+
+// killTarget is how a kill names the session of row: by the multiplexer's own
+// id, which a session that takes the name afterwards does not have (muster
+// #856). A row listed without one is named by its exact name.
+func killTarget(row paneRow) string {
+	if row.sessionID != "" {
+		return row.sessionID
+	}
+	return exactSession(row.muxName())
+}
+
+// killCorroborated ends the session row was listed as: that one, or nothing.
+//
+// The listing checked one session, and a name can mean another by the time the
+// kill runs, so the kill names the session by its id (killTarget) and goes to
+// the row's own server only. The fallback that asks the default server for a
+// name the service's own lacks (installServerRoute) would otherwise run a
+// kill of an id, or of a name, on a server the row was never on.
+//
+// An id is not used again while its server runs. A server that exits and is
+// started again counts from the start, which the read in closingDirs sees as
+// another name or start time. Where there is no such read (no session has a
+// directory, or it failed) the kill rests on the id alone.
+func (d *Driver) killCorroborated(ctx context.Context, row paneRow) (fleet.Ack, error) {
+	ref := fleet.SessionRef{Machine: d.machine, ID: row.session, Name: row.muxName()}
 	// muster #755: which directories are this session's is read before it goes.
-	dirs := d.closingDirs(ctx, ref.ID)
+	dirs, err := d.closingDirs(ctx, row)
+	if err != nil {
+		return fleet.Ack{}, err
+	}
 	defer d.releaseDirs(dirs) // held until they are removed, or the kill fails
-	if _, err := d.run(ctx, d.bin, "kill-session", "-t", ref.ID); err != nil {
+	killCtx := ctx
+	if tag := d.rowServer(row); tag != 0 {
+		killCtx = pinnedToServer(ctx, tag)
+	}
+	if _, err := d.run(killCtx, d.bin, "kill-session", "-t", killTarget(row)); err != nil {
+		// It ended on its own, or another close got there first.
+		if namesNoSuchSession(err) || noSessionsListed(err) {
+			return fleet.Ack{}, fmt.Errorf("%w: %q", fleet.ErrNoSuchSession, row.session)
+		}
 		return fleet.Ack{}, fmt.Errorf("close: %w", err)
 	}
 	d.mu.Lock()
@@ -6039,7 +6264,7 @@ func (d *Driver) reapDeadRows(ctx context.Context, rows []paneRow, captures map[
 		if c, ok := captures[r.paneID]; ok {
 			screenPath = d.saveExitScreen(r.session, c)
 		}
-		if _, err := d.killCorroborated(ctx, fleet.SessionRef{Machine: d.machine, ID: r.session, Name: r.session}); err != nil {
+		if _, err := d.killCorroborated(ctx, r); err != nil {
 			// Still there for the next List to find and try again.
 			kept = append(kept, r)
 			continue
@@ -6239,6 +6464,10 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 					ClosedAt: &closedAt,
 				}
 			}
+			// muster #873: a repeat answers with the name the session has now.
+			if now, ok := d.HandleName(ref.ID); ok {
+				ref.Name = now
+			}
 			return d.replayOf(ref, rec, spec, spec.ConversationId), nil
 		}
 		answer, again, settled, err := d.settlePending(ctx, req, key, rec, spec)
@@ -6282,6 +6511,30 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	// and must run while it is still this create's (muster #717).
 	defer releaseName()
 	name, markerApplied := claim.name, claim.markerApplied
+	// muster #873: the session's address. sessionID is the fixed id it is to
+	// have, empty when its id is its name: a retry keeps the first attempt's
+	// answer, whatever the setting is now.
+	id, sessionID := name, ""
+	switch {
+	case prior != nil:
+		sessionID = prior.Attempts[0].SessionID
+		id = cmp.Or(sessionID, name)
+	case d.mintsIDs():
+		// Reserved before anything is asked for, so that a listing which already
+		// shows the session knows it by this id.
+		made, err := d.reserveID(ctx, "", name)
+		if err != nil {
+			return fleet.Session{}, fmt.Errorf("create: recording the session's id: %w", err)
+		}
+		id, sessionID = made, made
+	}
+	// Every way out before a session may exist lets the reservation go.
+	keepID := false
+	defer func() {
+		if !keepID && sessionID != "" {
+			d.releaseID(sessionID)
+		}
+	}()
 	if prior != nil {
 		markerApplied = name == requested && prior.Attempts[0].MarkerApplied
 		// The recorded name is taken: it may be the late session.
@@ -6331,11 +6584,14 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 		return fleet.Session{}, fmt.Errorf("create: %w", err)
 	}
 	// muster #795: which account the session is bound to, decided before any
-	// side effect so a create that cannot have it starts nothing.
-	bound, err := d.bindAccount(spec)
+	// side effect so a create that cannot have it starts nothing. The account is
+	// reserved until this call returns, so a remove cannot take it from under
+	// the start (muster #796).
+	bound, releaseAccount, err := d.bindAndReserve(spec)
 	if err != nil {
 		return fleet.Session{}, err
 	}
+	defer releaseAccount()
 	mergedEnv, err := d.provisionSessionEnv(spec, name, bound.id != "")
 	if err != nil {
 		return fleet.Session{}, err
@@ -6378,6 +6634,13 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 		env := maps.Clone(spec.Env)
 		env[configDirVar] = account
 		spec.Env = env
+	}
+	if bound.id == "" {
+		release, err := d.reserveUnbound(account, spec.Env)
+		if err != nil {
+			return fleet.Session{}, err
+		}
+		defer release()
 	}
 	// muster #329: every mode the runtime's CLI understands is accepted; the
 	// set is the one Capabilities advertises, so a caller that read it never
@@ -6538,7 +6801,7 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 				Retryable: true,
 			}
 		}
-		if err := p.Bind(name); err != nil {
+		if err := p.Bind(id); err != nil {
 			// Bind removed its own record on a failed write; Drop clears the
 			// token file it was still holding.
 			p.Drop()
@@ -6623,6 +6886,17 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 		}()
 	}
 	argv := d.build(built, contextFile)
+	// muster #640: the service's messaging tool. Added after the create's own
+	// configuration, and recorded on the credential before anything starts, so
+	// the session's first connect finds its record.
+	toolArgs, toolMark, err := d.messagingFor(spec, sandboxMech, credential)
+	if err != nil {
+		return fleet.Session{}, fmt.Errorf("create: naming the messaging tool: %w", err)
+	}
+	if credential != nil && d.messagingURL != nil {
+		credential.NoteTool(toolMark)
+	}
+	argv = append(argv, toolArgs...)
 	if waiting != nil {
 		argv = insertAfterProgram(argv, waiting.args)
 	}
@@ -6672,6 +6946,11 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	if bound.id != "" {
 		argv = append(d.accountCommand(bound), argv...)
 	}
+	// muster #640: the tool's address is on this machine, and no proxy is to see
+	// it or its credential.
+	if len(toolArgs) > 0 {
+		argv = exemptLoopback(argv)
+	}
 
 	// Wrap the agent in a login+interactive shell so it inherits the same
 	// environment a launcher-created session does, and stage a record of what
@@ -6687,7 +6966,7 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	// #185: an enabled delivery module may add environment of its own here —
 	// the ONLY way a name it reserves gets set. It can only add a lane, never
 	// stop a create: on any refusal the session simply launches without one.
-	launchEnv, _ := d.mods.offerLane(ctx, name, string(spec.Cwd), spec.Env, !d.bareExec)
+	launchEnv, _ := d.mods.offerLane(ctx, id, string(spec.Cwd), spec.Env, !d.bareExec)
 	if credential != nil {
 		// muster #637: hand the session the PATH of its token file through the
 		// staged environment. A clone, so spec.Env — and credentialIdentity over
@@ -6702,7 +6981,7 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	}
 	envPath, err := d.stageEnv(launchEnv)
 	if err != nil {
-		d.mods.abandon(name)
+		d.mods.abandon(id)
 		return fleet.Session{}, fmt.Errorf("create: staging env: %w", err)
 	}
 	// muster #757: the mark is what later proves a session is this call's own.
@@ -6751,7 +7030,7 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 		}
 	}
 	attempt := idemAttempt{
-		Mark: mark, Name: name, At: d.now(), EnvPath: envPath, RecordPath: recordPath,
+		Mark: mark, Name: name, SessionID: sessionID, At: d.now(), EnvPath: envPath, RecordPath: recordPath,
 		Agent: string(spec.Agent), Model: spec.Model, Effort: spec.Effort,
 		SurfaceRequested: spec.RemoteControl == nil || *spec.RemoteControl,
 		Delivery:         req.DeliveryID,
@@ -6775,7 +7054,7 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	// the next call resolves by looking rather than guessing. When it cannot be
 	// written, nothing is asked.
 	if err := d.idem.attempt(key, string(spec.Cwd), req.BodyDigest, spec.Labels, attempt); err != nil {
-		d.mods.abandon(name)
+		d.mods.abandon(id)
 		if envPath != "" {
 			_ = os.Remove(envPath)
 		}
@@ -6797,6 +7076,7 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 			// muster #757: the session may have started. The key stays, and so
 			// does everything that session would need: a retry settles it.
 			d.idem.unknown(key, mark)
+			keepID = true // muster #873: the session may still appear
 			// muster #637: settle the credential record without removing it, so
 			// a later listing decides, rather than delete a token a live
 			// session may be holding.
@@ -6812,7 +7092,8 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 			// shell: it stays until the key is settled. Outside the state
 			// directory nothing would ever find it again, so it goes as usual.
 			if envPath != "" && !d.keepsStagedEnv(envPath) {
-				d.beginEnvironment(name, envPath)
+				// No capture here: the adopting create starts one.
+				d.beginEnvironment(id, envPath, "")
 				go d.withdrawStagedEnv(envPath)
 			}
 			return fleet.Session{}, d.createOutcomeUnknown(
@@ -6821,11 +7102,12 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 		case startDuplicate:
 			// muster #757: the name may be held by an earlier attempt's own
 			// session, which arrived late. This call started nothing.
-			d.mods.abandon(name)
+			d.mods.abandon(id)
 			if envPath != "" {
 				_ = os.Remove(envPath)
 			}
 			if prior != nil {
+				keepID = true // muster #873: an earlier attempt's session holds it
 				look, cancelLook := context.WithTimeout(context.WithoutCancel(ctx), createFinishTimeout)
 				defer cancelLook()
 				hit, err := d.lookForStarted(look, *prior)
@@ -6849,8 +7131,8 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 		default:
 			// Nothing was started. The key is freed, unless an earlier attempt's
 			// outcome is still unsettled.
-			d.mods.abandon(name)
-			d.idem.drop(key, mark)
+			d.mods.abandon(id)
+			keepID = d.idem.drop(key, mark) > 0
 			// The staged file is certain to have no reader, and may hold a
 			// credential, so it goes now.
 			if envPath != "" {
@@ -6864,6 +7146,7 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	if credential != nil {
 		credential.Keep()
 	}
+	keepID = true
 	sandboxOK = true
 	agentSpecKept = true
 	statusRelayKept = true
@@ -6871,7 +7154,12 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	// The server may be new; do not let a health read keep reporting "no
 	// server" for the rest of the cache window (muster #336).
 	d.forgetServerContext()
-	d.beginEnvironment(name, envPath)
+	d.beginEnvironment(id, envPath, recordPath)
+	// Started here, not at the end: it is what ends the entry just made for the
+	// record, and a return in between would leave that behind.
+	if recordPath != "" {
+		go d.captureEnvironment(recordPath)
+	}
 	if envPath != "" {
 		// The wrapper unlinks it the moment it has read it. This is the case
 		// where it never does — the shell died or is still starting — and a
@@ -6890,12 +7178,12 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	d.finishStarted(ctx, name, attempt)
 	// #185: the process exists now, so the module can be asked to attach —
 	// asynchronously; this create's response never waits on it.
-	d.mods.launched(name)
+	d.mods.launched(id)
 
-	ref := fleet.SessionRef{Machine: d.machine, ID: name, Name: name}
+	ref := fleet.SessionRef{Machine: d.machine, ID: id, Name: name}
 	// Written before the key is marked complete (muster #757), so a repeat that
 	// finds the key complete finds these.
-	d.noteStartFacts(name, string(spec.Cwd), attempt, attempt.PromptCarried, "", false, createRun{})
+	d.noteStartFacts(id, name, string(spec.Cwd), attempt, attempt.PromptCarried, "", false, createRun{})
 	// muster #751: the call whose prompt this session is handed, which is what a
 	// later repeat may name as having delivered.
 	deliveredBy := ""
@@ -6906,14 +7194,11 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	if err := d.idem.complete(key, ref, deliveredBy, accountID, accountDigest); err != nil {
 		if attempt.PromptCarried {
 			// Nothing will type it now: the delivery below is never started.
-			d.notePromptDelivered(name, req.DeliveryID, fleet.OutcomeRefused, adoptedPromptEvidence)
+			d.notePromptDelivered(id, req.DeliveryID, fleet.OutcomeRefused, adoptedPromptEvidence)
 		}
 		return fleet.Session{}, fmt.Errorf("create: recording result: %w", err)
 	}
 
-	if recordPath != "" {
-		go d.captureEnvironment(name, recordPath)
-	}
 	// The step that answers a boot question runs whenever there is something for
 	// it to do: work to deliver once the session is ready, or a consent to spend
 	// on a question standing in front of it. A create carrying ONLY a consent —
@@ -6923,7 +7208,7 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	if spec.Prompt != "" || spec.TrustCwd || len(spec.Consents) > 0 {
 		go d.settleNewSession(req, ref, built)
 	}
-	rec, found := d.createRecordFor(name, string(spec.Cwd))
+	rec, found := d.createRecordFor(id, string(spec.Cwd))
 	pins, surface, prompt := sessionFactsFor(rec, found, name)
 	// muster #102: the identity this call just asserted, read back from
 	// the same durable record noteAssertedName just wrote above — honestly
@@ -6937,8 +7222,8 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 		Account: accountID, AccountDigest: accountDigest,
 		Pins: pins, RuntimeSurface: surface, PromptDelivery: prompt,
 		Conversation:      conversationCapturedRef(spec.ConversationId),
-		IdentityAssertion: d.identityAssertionForCreate(name),
-		Marker:            d.markerForCreate(name),
+		IdentityAssertion: d.identityAssertionForCreate(id),
+		Marker:            d.markerForCreate(id),
 	}, nil
 }
 
@@ -7137,6 +7422,18 @@ func safeArgvValue(v string) bool {
 // past its first question — which is how a fleet loses a session to a dialog
 // nobody can reach.
 func (d *Driver) Respond(ctx context.Context, req fleet.Request, ref fleet.SessionRef, resp fleet.Response) (fleet.DeliveryReceipt, error) {
+	// muster #828: a change the multiplexer did not answer is `unknown`.
+	return unansweredAsReceipt(d.answerDialog(ctx, req, ref, resp, nil))
+}
+
+// dialogGuard is a condition of the service's own on an answer it gives by
+// itself. It is asked about the row and the prompt of the capture the key will
+// be sent on, after the nonce matched and before any key. A reason other than ""
+// refuses the answer with it.
+type dialogGuard func(row paneRow, prompt *fleet.SessionPrompt, shape menuShape) string
+
+// answerDialog is Respond's body. guard is nil for a caller's own answer.
+func (d *Driver) answerDialog(ctx context.Context, req fleet.Request, ref fleet.SessionRef, resp fleet.Response, guard dialogGuard) (fleet.DeliveryReceipt, error) {
 	// Terminal path v2 / D4 — see Send's identical acquisition, and
 	// lockComposerOpsCtx's own doc comment for why the caller's ctx governs
 	// the wait rather than a bare, uninterruptible Lock(). Answering a
@@ -7279,6 +7576,11 @@ func (d *Driver) Respond(ctx context.Context, req fleet.Request, ref fleet.Sessi
 			Outcome: fleet.OutcomeRefused,
 			Reason:  "no such option on this prompt",
 		}, nil
+	}
+	if guard != nil {
+		if reason := guard(*target, before, shape); reason != "" {
+			return fleet.DeliveryReceipt{Outcome: fleet.OutcomeRefused, Reason: reason}, nil
+		}
 	}
 
 	// muster#176: a multi-select question is answered with a set, and
@@ -7788,7 +8090,29 @@ func (d *Driver) deliverInitialPrompt(ctx context.Context, req fleet.Request, re
 	// first attempt" above). LiveLaneOnly stays false on purpose (#257): a lane
 	// that declines before it wrote anything hands the prompt to the terminal
 	// rather than refusing a creator's launch instruction.
-	receipt, err := d.Send(ctx, req, ref, prompt, driver.SendOptions{Submit: true, Route: fleet.RouteAuto})
+	// muster #938: a create names no earlier run, so whatever its request says
+	// about one does not bind the prompt's write.
+	req.Expect = fleet.Expectation{}
+	// muster #951: what the service found about the create's caller travels with
+	// the prompt, however long it waited, so a prompt that begins with "/" is
+	// delivered for a person's own turn and refused for anyone else (#180).
+	own := driver.SendOptions{Submit: true, HumanRelay: req.HumanRelay, HumanRelayPerson: req.HumanRelayPerson}
+	first := own
+	first.Route = fleet.RouteAuto
+	receipt, err := d.Send(ctx, req, ref, prompt, first)
+	if errors.Is(err, driver.ErrSessionNotReady) {
+		// muster #979: the session's delivery lane is still coming up and Send
+		// wrote nothing on any path, so this is a wait, not an answer. Leave the
+		// prompt PENDING with the lane's own words and let settleNewSession try
+		// again: the lane carries it once it is live, and the terminal does once
+		// the attach poll gives up (awaitLaneUp then lets the send through). A
+		// lane that never comes up can therefore delay the prompt by the whole
+		// attach window. The next attempt is built here from the same request,
+		// so a person's proof still goes with the prompt (#951).
+		w := readinessCheck{checked: true, present: true, waitingOn: fleet.WaitingStarting, reason: err.Error()}
+		d.notePromptPending(ref.ID, w.waitingOn, w.reason)
+		return false, w
+	}
 	if err != nil {
 		// A transport-level error Send itself already wraps and named. #86:
 		// resolved as unknown, not refused — nothing declined this delivery,
@@ -7849,7 +8173,9 @@ func (d *Driver) deliverInitialPrompt(ctx context.Context, req fleet.Request, re
 	// The retry is pinned to the terminal, and is a resume: composer-shaped, so
 	// no lane is ever offered it, and it can only finish what the terminal's own
 	// stranded record holds (#184's reason for the pin, kept here).
-	retry, err := d.Send(ctx, req, ref, prompt, driver.SendOptions{Submit: true, ResumeIfStranded: true, Route: fleet.RouteTerminal})
+	resume := own
+	resume.ResumeIfStranded, resume.Route = true, fleet.RouteTerminal
+	retry, err := d.Send(ctx, req, ref, prompt, resume)
 	// #101: the resume path used to report `submitted` unconditionally, which
 	// is why this compared against it. It now confirms the submit the same
 	// way the first attempt does and reports `queued` on the same evidence
@@ -8803,9 +9129,28 @@ func (d *Driver) quotaBlocks() []fleet.QuotaBlock {
 	return out
 }
 
-// credentialGeneration reads the local credential store's own modification
-// time — the "generation" identifier #12 needs — or nil when unconfigured
-// or the stat fails.
+// machineSignInFile is the file the machine's own generation is read from, and
+// whether it is a sign-in file; "" when unconfigured.
+//
+// The credential path names the runtime's state file, which the runtime
+// rewrites in ordinary use (muster #853). Where the runtime keeps its sign-in
+// in a file, that file of the default configuration folder is read instead. A
+// credential path that is not that folder's state file was named by the
+// operator, and is read as it is.
+func (d *Driver) machineSignInFile() (file string, signInFile bool) {
+	if d.credentialPath == "" {
+		return "", false
+	}
+	if dir := d.accounts.ConfigDir(); d.signInInFile && dir != "" &&
+		filepath.Clean(d.credentialPath) == stateFileFor(dir) {
+		return accountfolder.SignInFileIn(dir), true
+	}
+	return d.credentialPath, false
+}
+
+// credentialGeneration reads the modification time of the machine's own
+// sign-in (machineSignInFile) — the "generation" identifier #12 needs — or nil
+// when unconfigured or the stat fails, a missing sign-in file included.
 //
 // One stat call, every read. No lock and no field on Driver remembers a
 // value across calls, unlike quotaBlock: a file's mtime does not evaporate
@@ -8819,10 +9164,11 @@ func (d *Driver) quotaBlocks() []fleet.QuotaBlock {
 // still bound to it" — see SessionState.CredentialGeneration for the
 // distinction this return value must not blur.
 func (d *Driver) credentialGeneration() *fleet.Timestamp {
-	if d.credentialPath == "" {
+	file, _ := d.machineSignInFile()
+	if file == "" {
 		return nil
 	}
-	info, err := os.Stat(d.credentialPath)
+	info, err := os.Stat(file)
 	if err != nil {
 		return nil
 	}

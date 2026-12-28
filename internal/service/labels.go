@@ -115,6 +115,7 @@ func (s *Service) stateBehind() map[string]behindHealth {
 		historyStateName: &s.history.saved,
 		labelStateName:   &s.labels.saved,
 		speakerStateName: &s.speakers.saved,
+		stateDocName:     &s.history.statesSaved,
 	} {
 		since := saved.since.Load()
 		if since == nil {

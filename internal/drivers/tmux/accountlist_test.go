@@ -531,6 +531,8 @@ func TestASessionOnAnAccountFolderReportsItsOwnSignInGeneration(t *testing.T) {
 			machine := filepath.Join(e.home, ".claude.json")
 			own := filepath.Join(other, ".claude.json")
 			if inFile {
+				// Both sign-ins are then kept in a file of their own (#853).
+				machine = filepath.Join(e.d.accounts.ConfigDir(), ".credentials.json")
 				own = filepath.Join(other, ".credentials.json")
 				if err := os.WriteFile(own, []byte(`{}`), 0o600); err != nil {
 					t.Fatal(err)

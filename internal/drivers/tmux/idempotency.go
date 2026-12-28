@@ -3,6 +3,7 @@ package tmux
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -117,9 +118,12 @@ type idemAttempt struct {
 	// Mark is a string only this attempt's start command holds. Empty for an
 	// attempt recorded by an older build, which is matched by name and
 	// directory instead.
-	Mark string    `json:"mark,omitempty"`
-	Name string    `json:"name"`
-	At   time.Time `json:"at"`
+	Mark string `json:"mark,omitempty"`
+	Name string `json:"name"`
+	// SessionID is the fixed id this attempt's session is to have (muster
+	// #873), and empty when its id is its name.
+	SessionID string    `json:"sessionId,omitempty"`
+	At        time.Time `json:"at"`
 	// UnknownAt is when the outcome became unknown. Zero while the start call
 	// runs.
 	UnknownAt time.Time `json:"unknownAt,omitempty"`
@@ -345,6 +349,26 @@ func (s *idemStore) release(key string) error {
 	return s.saveLocked()
 }
 
+// pendingOn are the start calls on account id that no answer has settled: each
+// may have started a session (muster #796).
+func (s *idemStore) pendingOn(id string) []idemAttempt {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.sweepLocked(s.now())
+	var out []idemAttempt
+	for _, r := range s.keys {
+		if r.Phase != idemPending {
+			continue
+		}
+		for _, a := range r.Attempts {
+			if a.Account == id {
+				out = append(out, a)
+			}
+		}
+	}
+	return out
+}
+
 // pendingEnvPaths are the staged environment files a pending key still names.
 func (s *idemStore) pendingEnvPaths() map[string]bool {
 	s.mu.Lock()
@@ -439,6 +463,17 @@ func (d *Driver) sessionLive(ctx context.Context, id string) (bool, error) {
 		}
 	}
 	return false, nil
+}
+
+// nameLive is sessionLive for a multiplexer name rather than an id: the two
+// differ for a session with a fixed id (muster #873).
+func (d *Driver) nameLive(ctx context.Context, name string) (bool, error) {
+	rows, err := d.enumerateRows(ctx, driver.PassCreate)
+	// Found is an answer even when the default server was not read (#857).
+	if slices.ContainsFunc(rows, func(r paneRow) bool { return r.muxName() == name }) {
+		return true, nil
+	}
+	return false, err
 }
 
 // keyHold is one idempotency key a running create has claimed (muster #717).

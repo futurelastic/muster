@@ -56,6 +56,15 @@ import (
 // replay and, if so, whose delivery the session has, in the entry machine's own
 // ids.
 //
+// # What delivery goes by
+//
+// The same finding decides whether the driver may type the prompt as the
+// person's own turn, which is what lets a prompt begin with "/" (muster #951).
+// It has to be known before the driver is asked, so the claim answers it
+// (createClaim.humanRelay): what this call's record holds, or, for the exact
+// retry below, what it will hold if the retry delivers. Delivery and record can
+// then never disagree.
+//
 // # A person's own retry
 //
 // A create that failed before delivering has spent its proof, so the verifier
@@ -82,6 +91,9 @@ type createClaim struct {
 	// first is set for an exact repeat whose proof was answered "replayed": what
 	// its record becomes if the call turns out to deliver.
 	first *InputRecord
+	// humanRelay is the finding this call's delivery goes by (muster #951):
+	// the grant or proof that makes the prompt the person's own turn.
+	humanRelay bool
 }
 
 // openCreate is what is remembered of a key's first create while its decision
@@ -152,6 +164,10 @@ func (a *inputAuditStore) claimCreate(machine fleet.MachineId, key, hash, header
 	a.adoptLocked(rec)
 	a.appendLocked(rec, true, now)
 	a.pruneLocked(now)
+	c.humanRelay = rec.HumanRelay
+	if c.first != nil && !c.open.delivered {
+		c.humanRelay = c.first.HumanRelay
+	}
 	return c
 }
 

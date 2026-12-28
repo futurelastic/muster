@@ -133,7 +133,7 @@ func startACP(svc *service.Service, cfg acp.Config) (stop func()) {
 	}
 }
 
-const acpInstallDoc = "docs/install.md, \"Agent Client Protocol runtimes\""
+const acpInstallDoc = "`muster guide setup`, \"Agent Client Protocol runtimes\","
 
 // checkACP is the runtime.acp rows (muster #892): for each configured runtime,
 // whether its binary is one its profile was measured on, and whether it has a
@@ -182,12 +182,12 @@ func checkACPRuntime(ctx context.Context, rt fleet.RuntimeId, c acpConfig, state
 	if f := acp.CheckBinary(ctx, c.Profile, c.Binary, c.Path, ""); f != nil {
 		row.Status = statusFail
 		row.Summary = string(rt) + " runtime enabled, and it starts no session: " + f.Problem + " (" + string(f.Cause) + ")"
-		row.Detail = acpInstallDoc + ", names the versions each profile was measured on"
+		row.Detail = acpInstallDoc + " names the versions each profile was measured on"
 		return row
 	}
 	row.Status = statusPass
 	row.Summary = string(rt) + " runtime enabled; its binary is a version the " + c.Profile + " profile was measured on"
-	row.Detail = "a permission request of its agent is not shown or answered yet (#894), and no sandbox is around its sessions yet (#896)"
+	row.Detail = "no sandbox is around its sessions yet (#896)"
 	return row
 }
 
@@ -202,7 +202,7 @@ func checkACPGuard(rt fleet.RuntimeId, c acpConfig, goos string) doctorRow {
 	if why := acp.CheckGuard(rt, c.guard()); why != "" {
 		row.Status = statusFail
 		row.Summary = string(rt) + " runtime enabled, and it starts no session: " + why
-		row.Detail = acpInstallDoc + ", says what the plugin has to be"
+		row.Detail = acpInstallDoc + " says what the plugin has to be"
 		return row
 	}
 	row.Status = statusPass

@@ -279,11 +279,18 @@ func TestDoctorStateDir(t *testing.T) {
 			return p
 		}
 		cases = append(cases,
-			stateCase{"not writable", mk("ro", 0o500), statusFail, true},
+			// muster #920: an own directory without owner access is repaired at
+			// start, so it warns; what this user cannot repair still fails.
+			stateCase{"own, not writable", mk("ro", 0o500), statusWarn, false},
+			stateCase{"own, closed", mk("closed", 0), statusWarn, false},
+			stateCase{"another user's, not writable", "/", statusFail, true},
 			stateCase{"too open", mk("open", 0o755), statusWarn, false},
 			stateCase{"0700", mk("good", 0o700), statusPass, false},
 		)
-		t.Cleanup(func() { _ = os.Chmod(filepath.Join(root, "ro"), 0o700) })
+		t.Cleanup(func() {
+			_ = os.Chmod(filepath.Join(root, "ro"), 0o700)
+			_ = os.Chmod(filepath.Join(root, "closed"), 0o700)
+		})
 	} else {
 		// Created the way the service creates it: the owner-only protected list
 		// applied at creation, which the row must read back as a pass.
@@ -312,12 +319,35 @@ func TestDoctorStateDir(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.needUser && os.Geteuid() == 0 {
-				t.Skip("root writes through 0500")
+				t.Skip("root writes everywhere")
 			}
 			if row := checkStateDir(tc.dir); row.Status != tc.want {
 				t.Fatalf("got %+v, want %s", row, tc.want)
 			}
 		})
+	}
+}
+
+// muster #920: the row names the mode the next start gives back, and doctor,
+// which only looks, leaves it as it is.
+func TestDoctorStateDirNamesTheModeToBeRepaired(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no POSIX modes")
+	}
+	dir := filepath.Join(t.TempDir(), "state")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	row := checkStateDir(dir)
+	if row.Status != statusWarn || !strings.Contains(row.Summary, "mode 0000,") || !strings.Contains(row.Detail, "becomes 0700") {
+		t.Errorf("row = %+v", row)
+	}
+	if fi, err := os.Stat(dir); err != nil || fi.Mode().Perm() != 0 {
+		t.Errorf("doctor changed the directory: %v, %v", fi, err)
 	}
 }
 

@@ -221,7 +221,16 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 
 	body := map[string]any{}
 	if spec.Name != "" {
-		body["title"] = spec.Name
+		// muster #926: numbered around a name another session answers to.
+		title, free := driver.ClaimNumbered(ctx, spec.Name)
+		if !free {
+			return fleet.Session{}, &fleet.Error{
+				Kind:    fleet.ErrorConflict,
+				Message: fmt.Sprintf("create: too many sessions already answer to %q", spec.Name),
+				Machine: d.machine,
+			}
+		}
+		body["title"] = title
 	}
 	if spec.Agent != "" {
 		body["agent"] = string(spec.Agent)
@@ -439,6 +448,7 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 			rec.CacheCopy = srv.sandbox.PackageCache.Copy
 		}
 		d.stampProcess(rec, srv)
+		judgeRestart(rec, nil) // muster #992: no turn yet, so nothing has ended
 		if err := d.store.write(rec); err != nil {
 			d.discardServer(srv)
 			return fleet.Session{}, err
@@ -447,6 +457,8 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 		created.dir = srv.dir
 	}
 	d.markSeen(sess.ID, created)
+	// muster #913: the tool servers were checked above, so they are running to be listed.
+	d.startTrail(sess.ID, srv)
 	// muster #637: the session is started; settle its credential and end any
 	// earlier holder of the id.
 	if credential != nil {
@@ -720,6 +732,14 @@ func (d *Driver) Send(ctx context.Context, req fleet.Request, ref fleet.SessionR
 	if !opts.Submit {
 		return fleet.DeliveryReceipt{}, driver.ErrUnsupported
 	}
+	// muster #938: an id here is the runtime's own conversation id, so a later run
+	// under it is that conversation resumed, which is what a start time tells.
+	if want := req.Expect.StartedAt; want != nil {
+		known, ok := d.wasSeen(ref.ID)
+		if !ok || (!known.startedAt.IsZero() && !known.startedAt.Equal(*want)) {
+			return fleet.DeliveryReceipt{}, driver.ErrAnotherSession
+		}
+	}
 	// muster #670: the post runs DETACHED from this caller (sendledger.go). A
 	// caller that runs out of time after the runtime may already have read the
 	// request is answered `unknown`, never a retry-inviting `unreachable`, so a
@@ -967,14 +987,9 @@ func (d *Driver) usageForState(ctx context.Context, srv *server, id string, idle
 	return u
 }
 
-// Respond answers the tool-permission ask a session is parked on (§3, muster
-// #296): once, always or reject, through the runtime's own permission-reply
-// endpoint. permission.go has the contract and what is refused.
-//
-// Only a tool-permission ask is answerable here. A runtime "question" is a
-// different surface with a different shape, and mapping it onto this one would be
-// the guessed mapping §5.6 forbids: such a session is answered `unsupported`,
-// with the reason, and the caller still has Interrupt.
+// Respond answers what a session is parked on (§3): a tool-permission ask (muster
+// #296: once, always or reject; permission.go has the contract) or a structured
+// question (muster #812; question.go), each through the runtime's own route.
 func (d *Driver) Respond(ctx context.Context, req fleet.Request, ref fleet.SessionRef, resp fleet.Response) (fleet.DeliveryReceipt, error) {
 	known, unlock, err := d.liveFor(ctx, ref.ID) // muster #421: starts a parked session again
 	if err != nil {
@@ -999,6 +1014,7 @@ func (d *Driver) Interrupt(ctx context.Context, req fleet.Request, ref fleet.Ses
 	defer cancel()
 	defer d.invalidateStatus(known.srv) // muster #419: an aborted turn changes the status
 	path := "/session/" + url.PathEscape(ref.ID) + "/abort"
+	d.recordAbort(ctx, known.srv, ref.ID) // muster #992: before the abort is sent
 	if err := d.do(ctx, known.srv, "POST", path, nil, nil); err != nil {
 		if isNotFound(err) {
 			return fleet.Ack{}, fmt.Errorf("%w: %q", fleet.ErrNoSuchSession, ref.ID)
@@ -1328,7 +1344,21 @@ func (d *Driver) List(ctx context.Context, req fleet.Request, filter driver.List
 		wg.Add(1)
 		go func(srv *server, r *statusRead) {
 			defer wg.Done()
+			answered := false
+			// muster #816: a panic here costs this server its answer, or only the
+			// turn read that follows it, and no other server anything.
+			defer func() {
+				if p := recover(); p != nil {
+					d.sayPanic("the listing's read of session "+d.runtimeName(srv), p)
+					if !answered {
+						r.statuses, r.stale, r.err = nil, false, errPanicked("the listing's read of this session's runtime")
+					}
+				}
+			}()
+			d.reached(reachedListing)
 			r.statuses, r.staleAt, r.stale, r.refreshing, r.err = d.statusForListing(r.budget, ctx, srv)
+			answered = true
+			d.reached(reachedListingTurns)
 			if r.stale {
 				// The map is last known, not current: nothing in it may be
 				// observed as today's state (muster #549).

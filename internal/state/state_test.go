@@ -139,3 +139,30 @@ func TestOpenRefusesAPathThatIsAFile(t *testing.T) {
 		t.Errorf("Open on a file succeeded: %+v", s)
 	}
 }
+
+// muster #989: the name Save gives its temporary file is known again, and no other.
+func TestIsTemp(t *testing.T) {
+	dir := t.TempDir()
+	f, err := privfs.CreateTemp(dir, ".0f3a"+tempInfix+"*") // as Save makes it
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	for name, want := range map[string]bool{
+		filepath.Base(f.Name()): true,
+		".register.tmp123":      true,
+		".a.tmp.tmp7":           true,
+		"0f3a.json":             false,
+		"0f3a.tmp123":           false,
+		".0f3a.tmp":             false,
+		".0f3a.tmp12x":          false,
+		".0f3a.tmp123.json":     false,
+		".tmp123":               false,
+		"..tmp123":              false,
+		".hidden":               false,
+	} {
+		if got := IsTemp(name); got != want {
+			t.Errorf("IsTemp(%q) = %v, want %v", name, got, want)
+		}
+	}
+}

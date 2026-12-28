@@ -52,7 +52,7 @@ func (h *compatHarness) muxSendProbe(ctx context.Context) error {
 	if out, err := w.tmux(ctx, "new-session", "-d", "-s", name, "-x", "80", "-y", "24", "--", "sh", "-c", "exec cat"); err != nil {
 		return fmt.Errorf("starting a session that reads input: %v: %s", err, strings.TrimSpace(out))
 	}
-	defer func() { _, _ = w.tmux(context.WithoutCancel(ctx), "kill-session", "-t", name) }()
+	defer func() { _, _ = w.tmux(context.WithoutCancel(ctx), "kill-session", "-t", exactSession(name)) }()
 	out, err := w.tmux(ctx, "list-panes", "-t", name, "-F", "#{pane_id}")
 	pane := strings.TrimSpace(out)
 	if err != nil || pane == "" {

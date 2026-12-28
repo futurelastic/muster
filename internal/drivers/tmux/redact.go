@@ -449,7 +449,8 @@ func redactRow(raw string, afterRule bool) string {
 
 	// The overflow notice a dialog paints under its options (muster#544) is
 	// fixed wording around a count, and isDialogOverflowNotice admits only a
-	// reason from its closed list, so a row it accepts carries nothing of the
+	// reason from its closed list, or the beginning of one where a narrow pane
+	// cut it (muster#825), so a row it accepts carries nothing of the
 	// session's. Kept whole: the classifier reads it, as it reads the footer.
 	if isDialogOverflowNotice(content) {
 		return stripped

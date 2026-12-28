@@ -172,6 +172,8 @@ func (d *Driver) resumeOne(ctx context.Context, it loaded) bool {
 		d.say("opencode: stopped a server left running by an earlier service (session %s, pid %d, port %d)", rec.ID, rec.Pid, rec.Port)
 		d.sayStrays("left running by an earlier service", sStopped, sLeft)
 	}
+	// muster #913: and what an engine that was already gone left running.
+	d.endRecorded(rec)
 	if why := rec.recreateReason(); why != "" {
 		base.unknown = why
 		base.recreate = recreateCallerEnv
@@ -246,7 +248,20 @@ func (d *Driver) relaunch(ctx context.Context, rec *sessionRecord) (*server, *fl
 // record alone, as at a service start and for a parked session. The values live
 // in this call's spec and the process's environment and nowhere else — the record
 // written below changes only what names the process.
-func (d *Driver) relaunchWith(ctx context.Context, rec *sessionRecord, env map[string]string) (*server, *fleet.TurnEnd, error) {
+func (d *Driver) relaunchWith(ctx context.Context, rec *sessionRecord, env map[string]string) (relaunched *server, cut *fleet.TurnEnd, rerr error) {
+	// muster #816: a panic is a start that failed. A relaunch runs on the resume
+	// slot's, the replacement's and the move's goroutines, and in a revive that holds
+	// the session's lock; each already handles a failed start.
+	var started *server
+	defer func() {
+		if p := recover(); p != nil {
+			d.sayPanic("starting the runtime of session "+rec.ID, p)
+			if started != nil {
+				started.pauseForShutdown()
+			}
+			relaunched, cut, rerr = nil, nil, errPanicked("starting this session's runtime")
+		}
+	}()
 	if err := d.checkRelaunchable(rec); err != nil {
 		return nil, nil, err
 	}
@@ -284,6 +299,7 @@ func (d *Driver) relaunchWith(ctx context.Context, rec *sessionRecord, env map[s
 	if err != nil {
 		return nil, nil, err
 	}
+	started = srv
 	// muster #770: only the start and the readiness wait get the (possibly long)
 	// move budget ctx carries; the checks and reads that follow are quick and get
 	// the driver's own deadline, so a move does not hold the session's lock for
@@ -326,6 +342,16 @@ func (d *Driver) relaunchWith(ctx context.Context, rec *sessionRecord, env map[s
 		}
 	}
 	d.stampProcess(rec, srv)
+	// muster #992: the newest message is read before the write that drops what was
+	// recorded of the earlier runtime, and judged by it. A failed read keeps what was
+	// recorded, for the next start to judge.
+	newest, err := d.newestMessage(rctx, srv, rec.ID)
+	if err != nil {
+		d.say("opencode: session %s: how its last turn ended could not be read at this start: %v", rec.ID, err)
+	} else {
+		judgeRestart(rec, newest)
+	}
+	srv.cutReply = rec.CutReply
 	// muster #423: a process serves the session now, so the record no longer says
 	// parked, in the same write that names the process.
 	rec.Parked = nil
@@ -335,7 +361,8 @@ func (d *Driver) relaunchWith(ctx context.Context, rec *sessionRecord, env map[s
 		srv.pauseForShutdown()
 		return nil, nil, err
 	}
-	return srv, d.interruptedTurn(rctx, srv, rec.ID), nil
+	d.startTrail(rec.ID, srv) // muster #913
+	return srv, turnCut(newest, rec.CutReply), nil
 }
 
 // errRuntimeLostSession is relaunch's answer when the runtime it started does not
@@ -538,30 +565,21 @@ func (d *Driver) serverShellFor(rec *sessionRecord) *server {
 		srv.sandbox = plan.state()
 	}
 	d.restoreMessaging(srv, rec)
+	srv.cutReply = rec.CutReply // muster #992
 	srv.persisted.Store(true)
 	return srv
 }
 
-// interruptedTurn reports a turn the previous process was in the middle of: the
-// newest message is the caller's with no answer, or an answer the runtime never
-// finished. Nothing is running in a freshly started server, so either is a turn
+// interruptedTurn reports a turn the previous process was in the middle of
+// (turnCut). Nothing is running for it in a freshly started server, so it is a turn
 // that stopped with the service rather than one still going. Nil when the history
 // shows none, or cannot be read — absence of evidence, not a claim of a clean end.
 func (d *Driver) interruptedTurn(ctx context.Context, srv *server, id string) *fleet.TurnEnd {
-	var msgs []wireMessage
-	if err := d.do(ctx, srv, "GET", "/session/"+url.PathEscape(id)+"/message?limit=1", nil, &msgs); err != nil || len(msgs) == 0 {
+	newest, err := d.newestMessage(ctx, srv, id)
+	if err != nil {
 		return nil
 	}
-	info := msgs[0].Info
-	cut := (info.Role == "user") || (info.Role == "assistant" && info.Error == nil && info.Time.Completed == 0)
-	if !cut {
-		return nil
-	}
-	return &fleet.TurnEnd{
-		Outcome:   "interrupted",
-		Reason:    "the service stopped while a turn was running; that turn did not finish",
-		Retryable: true,
-	}
+	return turnCut(newest, srv.cutReply)
 }
 
 // stampProcess records which process serves rec's session now: its binary, its
@@ -635,6 +653,7 @@ func (d *Driver) closeUnlaunched(req fleet.Request, ref fleet.SessionRef, prior 
 			d.say("opencode: stopped a server left running by an earlier service (session %s, pid %d, port %d)", rec.ID, rec.Pid, rec.Port)
 			d.sayStrays("still running when their session was closed", sStopped, sLeft)
 		}
+		d.endRecorded(rec) // muster #913
 	}
 	if prior.dir != "" {
 		// muster #405: and what the session started outside the server's process

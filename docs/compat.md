@@ -5,11 +5,12 @@ against **one candidate binary** and prints a versioned report. It exists to be
 run *before* a fleet takes a new runtime build, not after something has already
 quietly stopped working.
 
-It checks one of the two runtimes this service drives: the terminal runtime
-(`--claude`) and the HTTP runtime (`--opencode`). Both are checked the same way —
-against the candidate by its own absolute path, in isolation, and judged against
-a catalogue of the assumptions this service makes — but they are different
-drivers, so what each run touches differs and is described below.
+It checks one of three runtimes this service drives: the terminal runtime
+(`--claude`), the HTTP runtime (`--opencode`) and the Codex app-server runtime
+(`--codex`). All are checked the same way — against the candidate by its own
+absolute path, in isolation, and judged against a catalogue of the assumptions this
+service makes — but they are different drivers, so what each run touches differs and
+is described below.
 
 It only reports. Installing, pinning, switching and promoting a runtime build are
 the caller's decision; nothing here changes any of them.
@@ -40,13 +41,15 @@ its business.
 ```
 muster compat --claude   <absolute path to a claude binary>
                     |  --opencode <absolute path to an opencode binary>
+                    |  --codex <absolute path of an unpacked codex app-server package>
                        [--json] [--pack <dir>] [--only <id[,id…]>] [--timeout <duration>]
 ```
 
 | Flag | Meaning |
 |---|---|
 | `--claude PATH` | The candidate terminal runtime. It must be an **absolute** path to an executable file. It is resolved through symlinks once and launched by that resolved path — never looked up on `PATH`, because a login shell's `PATH` would silently put the installed build back in front of the candidate. |
-| `--opencode PATH` | The candidate HTTP runtime. Also an absolute path, resolved and launched the same way. Exactly one of `--claude` and `--opencode` is required; giving both is a usage error. |
+| `--opencode PATH` | The candidate HTTP runtime. Also an absolute path, resolved and launched the same way. Exactly one of `--claude`, `--opencode` and `--codex` is required; giving more is a usage error. |
+| `--codex DIR` | The candidate Codex package: the absolute path of the **folder** the whole download was unpacked in, not of the server in it. See [below](#isolation--the-codex-runtime---codex). |
 | `--json` | Print the schema 1 report as JSON on stdout (and nothing else on stdout). Without it, a table. |
 | `--pack DIR` | Save the raw evidence each check produced (see [Pack layout](#pack-layout)). The directory must be new or empty. |
 | `--only IDS` | Run only these check IDs, comma-separated. The probes they need are pulled in automatically. The report then carries an `only` field: a partial run is not a certification. An ID that is unknown, or known but not implemented in this build, is a usage error. |
@@ -248,6 +251,92 @@ event arrives only when something happens, and none may arrive within a check's
 window. The checks judge the shape of what the runtime answers; whether a given
 turn would populate every field is out of scope.
 
+## Isolation — the Codex runtime (`--codex`)
+
+The checks run **this service's own driver** on the candidate: a session is created, written
+to, killed and started again as the service does it, with the real keeper and the real
+sandbox ([ADR 901](adr/901-codex-runs-on-a-driver-of-its-own-with-one-sign-in-per-session.md)).
+What they protect above all is the guard, the operator's program that judges every tool call:
+a build that quietly stops asking it would run sessions with none. The rest ask whether what
+the driver reads from the server still comes as it reads it: the delivery of a message, the
+refusals in words, an interrupt, the approval requests, the messaging tool, models, the record,
+usage and a lost sign-in. A run takes about half a minute on the pinned release.
+
+### Getting a candidate
+
+Download `codex-app-server-package-<system>.tar.gz` of the release for the system you check,
+compare its digest with the published one, and unpack it whole into a new folder: the
+programs beside the server are what runs a tool call.
+
+```
+mkdir candidate && tar -xzf codex-app-server-package-<system>.tar.gz -C candidate
+muster compat --codex "$PWD/candidate"
+```
+
+`scripts/codex-package.sh <folder>` does it for the release this service runs now. A release
+has a build for each system, and a pass on one says nothing of another: run it on each system
+that is to take the build. The host must be able to confine a session, as for the runtime
+itself; on one that cannot, every check is `error`.
+
+The candidate may be of any version. The service runs its one supported release only and goes
+on refusing every other, whatever this command says of it.
+
+### What a run touches
+
+- **A state directory of its own**, in a new private folder under the system's temporary one,
+  with a guard, the sessions' working folders and a record of what the guard was asked. The
+  service's sessions, sign-ins and files are not touched.
+- **No account and nothing spent.** The sign-in is made up. The model, and the few routes of
+  the provider's backend the server asks, are served by the check on loopback: each scripted
+  message has the model call a tool and then end. The driver still demands the provider it
+  always demands; only that provider's address is another. `turns` stays `0`.
+- **The model does what a check set.** A scripted message has it call tools, start a sub-agent,
+  or be refused by a usage limit or its sign-in. Some checks keep a session of their own.
+- **No other network.** The server gets a proxy that refuses everything and writes down which
+  host was asked for, and any host fails `CX-HOSTED`. A program that ignores its proxy
+  settings is not caught that way.
+- **One start outside the sandbox.** The control of `CX-RESUMEFILE` starts the server twice as
+  a sign-in does, on a home of the check's own, and asks it one question. No turn runs in it.
+- **Teardown always runs**, also after a failed check, a panic or a signal: the sessions are
+  closed as the service closes them, and the private folder is removed.
+
+### What counts as evidence
+
+A denied call that left no file proves nothing if the call was never made. So a check passes
+only when the guard's own record shows that it was asked and the model was told of the
+refusal, and calls the guard allows are made beside it and must run. Where that evidence is
+missing the check is an `error`. A session that is refused at its start is a **failure** of
+`CX-PROOF`, and the checks that need a session are then `error`.
+
+`CX-RESUMEFILE` needs a control for the same reason. It changes the conversation's file in the
+form the pinned release reads settings from, and a resume that names no setting must then
+follow the file. If it does not, the change did not reach this build, and nothing is known of
+what the build would take from the file: that is an `error` for a person to look at, not a pass.
+
+The checks of turns read what a call leads to, so they first show that a command the model calls
+runs at all. Where it does not, they are `error` and not `fail`.
+
+`CX-ITEMS` and `CX-TOOLS` only warn, and a run where they alone fail exits `0`. A failure of
+`CX-TOOLS` names a tool the guard was not asked about: read it before you take the build.
+
+### What a Codex run does not claim
+
+- It proves the program and not a model's habits: what a real model does with these tools is
+  outside it.
+- Nothing of a real account: plans, its list of models, several limits at once, a sign-in that
+  is renewed or revoked. A lost sign-in is played by a refused renewal.
+- `CX-HOSTED` knows the hosted tools by the names the pinned release gives them. A tool with a
+  name this service does not know does not fail the check. It is named in the detail, for a
+  person to look at.
+- That a message around a turn's end is never lost or doubled: `CX-DELIVERY` sends 40 of them.
+  One that comes back after its turn's end fails the check, and none in 40 is a sample, not a
+  proof. The detail says how many were taken.
+- Which shell runs the guard is not reported. `CX-HOOKENV` names the shell of the tools, and
+  shows that whatever runs the guard reads neither the home nor the settings meant for them.
+
+A gate that fails because `account/read` did, on a build that is otherwise fine, most likely
+means that the check's stand-in for the provider's backend is out of date, and the detail says so.
+
 ## The report
 
 The report is a **public, versioned contract**. This is a complete example:
@@ -299,6 +388,12 @@ The report is a **public, versioned contract**. This is a complete example:
 | `opencode.resolved` | string | additive |
 | `opencode.sha256` | string | additive |
 | `opencode.arch` | string | additive |
+| `codex` | object | additive |
+| `codex.path` | string | additive |
+| `codex.version` | string | additive |
+| `codex.resolved` | string | additive |
+| `codex.sha256` | string | additive |
+| `codex.arch` | string | additive |
 | `colabFleet` | object | additive |
 | `colabFleet.version` | string | additive |
 | `colabFleet.commit` | string | additive |
@@ -324,7 +419,9 @@ fields it does not know.
 The report always carries the `claude` object, because it was the first runtime
 and its fields are the required core; an `--opencode` run leaves it empty and
 fills the additive `opencode` object with the same candidate identity, and sets
-`runtime` to `opencode` so a caller can tell which runtime the report judged.
+`runtime` to `opencode` so a caller can tell which runtime the report judged. A
+`--codex` run does the same with `codex`: `path` is the package's folder, `version` the one
+in its description, and `sha256` and `arch` are those of the server program in it.
 The checks are the ones that runtime's suite implements, drawn from the same
 catalogue.
 
@@ -388,12 +485,14 @@ build.
 | `H-RCREC` | warn | The candidate still contains the wording of the entries the control-channel reader takes from the runtime's own record: the one written when the channel comes up, the one written when it is disconnected, and the record's subtype for the first. Static text only: a check never attaches a bridge, and the wording being present does not prove where the runtime draws a label. | `internal/drivers/tmux/controlchannelrecord.go#classifyControlRecordLine` |
 | `F-FEEDBACK` | warn | The candidate still contains the wording of the feedback-draft card's states the driver recognises: the send confirmation, the send error, the question about turning drafts off, the queued count and the /feedback panel's title. Static text only: no probe can make an agent draft feedback. | `internal/drivers/tmux/feedbackcard.go#parseFeedbackStatus` |
 | `F-USAGE` | warn | The candidate still contains the names of the per-request usage fields the driver reads from the runtime's record — the input, output, cache-read and cache-write token counts — and the marking that sets a delegated agent's own requests apart from the session's. Static text only: the record is written by a live turn and a check never has one, and the names being present does not prove where the runtime writes them. | `internal/drivers/tmux/usagerecord.go#usageEntry` |
+| `F-OPENTASKS` | warn | The candidate still contains the wording the driver reads background tasks from in the runtime's record: the result fields of a command or agent sent to the background, the sentence of an MCP call moved there, the completion notice's tag, the mark of an agent's interim notice and the row a cleared conversation leaves. A reworded one makes a session read as waiting for nothing. Static text only: the record is written by live turns and a check never has one, and the words being present does not prove where the runtime writes them. | `internal/drivers/tmux/opentasks.go#openTaskRow` |
 | `F-DIALOG` | warn | The candidate still contains the reason the runtime prints on the overflow row of a write-permission dialog a hook flagged, which the classifier needs to read past that row to the dialog's footer. Static text only: no probe can make a hook flag a write, and the footer's own words are composed at run time and cannot be searched. | `internal/drivers/tmux/classify.go#isDialogOverflowNotice` |
 | `F-SIGNIN` | warn | The candidate still contains the wording of the two options of the screen a new session stops on when its credential is refused ("Retry now" and "Sign in again"), which the classifier names as a sign-in-required prompt. Static text only: no check can make a credential be refused, and the words being present does not prove they sit on one screen. | `internal/drivers/tmux/classify.go#classifyPromptKind` |
 | `F-ACCOUNT` | warn | The candidate still contains the wording of the account-changed dialog's options ("Change login" and "Continue, and don't ask again for"), which the classifier names as an account-changed prompt rather than a tool permission. Static text only: no check can cause an account change, and the words being present does not prove they sit on one screen. | `internal/drivers/tmux/classify.go#classifyPromptKind` |
 | `F-HOOKROLE` | must | What a Stop hook writes and exits 2 with reaches the model in the `user` role and no other: how a message that waits for a session's next turn is handed over (#749). The candidate is run once in print mode against a stand-in model endpoint on loopback, with a home directory of its own, so no account is used. | `internal/nextturn/hook.go#isStopFeedback`, `internal/drivers/tmux/nextturn.go#nextTurnCommand` |
 | `F-STOPTASKS` | must | A Stop hook is told, in `background_tasks`, of a background command and of a sub-agent that still run when a turn ends, and of none once both have ended: how a session that waits for an answer is told that the other one is finished, and not before (#718). A runtime that leaves a running helper out would have it told too early. The candidate is run once in print mode against a stand-in model endpoint on loopback, with a home directory of its own, so no account is used. | `internal/nextturn/hook.go#HookInput`, `internal/drivers/tmux/stops.go#stopReading` |
 | `F-PERM` | must | After Tab on the highlighted "Yes" of a tool-permission dialog, that row — and no other — draws the one-cell reverse-video cursor by which respond tells a text row from a chosen one (#846). The candidate is run against a stand-in model endpoint on loopback that answers a marked prompt with one Bash tool call, so the runtime asks permission for it; the session gets a home directory of its own, so no account is used and nothing is spent. | `internal/drivers/tmux/respond_freetext.go#textCursorOnHighlight`, `internal/drivers/tmux/respond_freetext.go#drawsCursor` |
+| `F-PROMPTHOOK` | warn | A `PermissionRequest` hook is handed a question, a new file and a sub-agent's command under the field names this driver reads, each matching the dialog the candidate draws for it, and `PostToolUse` and `UserPromptSubmit` run as read: how a prompt's words are taken from the runtime while the screen wraps or cuts them off (#663). A renamed or dropped field leaves the prompt read from the screen alone, which is why this warns and does not gate. The candidate is run against a stand-in model endpoint on loopback, with a home directory of its own, so no account is used and nothing is spent. | `internal/promptevent/spool.go#HookInput`, `internal/promptevent/match.go#Apply`, `internal/drivers/tmux/promptfacts.go#promptHooks` |
 | `F-MODE` | warn | The driver reads the permission mode a live session shows: a session created with the permission mode `default` reads as default and one started in bypass-permissions mode reads as bypass, and the candidate still contains the wording of the accept-edits, plan and auto indicator rows. What a session created without a mode comes up in is reported as an observation and never judged: it is the runtime's own default. The other three modes cannot be entered without pressing keys in a session other checks share, so their wording is checked statically. | `internal/drivers/tmux/permissionmode.go#permissionModeOf` |
 | `C1` | must | A working directory the driver seeds as trusted starts without the folder-trust dialog, and without the external-imports dialog although its instruction file imports a file from outside it, so a session created there reaches its composer on its own. | `internal/trustseed/trustseed.go#Seeder`, `internal/trustseed/trustseed.go#seededKeys` |
 | `F-TRUST` | must | A directory outside the trust root shows the folder-trust dialog, which the driver classifies as such, reads as an unnumbered menu, and can find exactly one affirmative option in. Observed only: the dialog is never answered. | `internal/drivers/tmux/classify.go#classifyPromptKind`, `internal/drivers/tmux/tmux.go#affirmativeOption` |
@@ -428,6 +527,26 @@ build.
 | `O-CONFIG` | must | The candidate's provider catalog and merged configuration still answer with the shapes this driver reads — on 1.x a providers list with a per-provider default and a configuration object that may name a model, on 2.x the configuration's documents, the provider list and the model list — so a create can be checked against what the runtime would accept. | `internal/drivers/opencode/catalog.go#wireProviders`, `internal/drivers/opencode/catalog.go#wireConfig`, `internal/drivers/opencode/wire2_config.go#wire2ConfigRoute`, `internal/drivers/opencode/wire2_config.go#wire2ProviderSet`, `internal/drivers/opencode/wire2_config.go#wire2ModelList` |
 | `O-EVENT` | warn | The candidate's event stream still frames each event as this driver reads it — a type and a properties object on 1.x; a type and a data object on 2.x, where the events of one turn must arrive. Warn-only: on 1.x an event arrives only when something happens, and none may arrive within a check's window. | `internal/drivers/opencode/subscribe.go#busEvent`, `internal/drivers/opencode/wire2_event.go#wire2BusEvents` |
 | `O-SESSIONCONFIG` | must | The configuration this driver writes for a session still carries what it must: opencode.json under the session's own config directory has the schema, the permission block with the outside-directory rules, the agent definitions, the instructions and the tool servers; a bypass session's serve command carries no --mdns and, on 1.x, --pure, while on 2.x it takes neither --pure nor --print-logs and the environment disables the project's configuration; and a session that names a plugin lists it, on 2.x as a directory under plugins that a plugin.use policy allows and that the inline configuration names again. | `internal/drivers/opencode/permission.go#writeSessionConfig`, `internal/drivers/opencode/permission.go#bypassArgs`, `internal/drivers/opencode/permission.go#bypassSessionEnv`, `internal/drivers/opencode/operatorplugins.go#writePlugins` |
+| `CX-PROOF` | must | The hook the service gives a thread runs in it: at the start the guard answers the probe with this start's nonce and this thread's id, and no model is asked. Without it a session would run with no guard and say nothing. | `internal/drivers/codex/gate.go#isProof`, `internal/drivers/codex/guard.go#threadConfig` |
+| `CX-DENY` | must | A call the guard denies does not run: a command, a patch, a call of a tool server, and a command of a sub-agent. Starting a sub-agent and waiting for one reach the guard too. | `internal/drivers/codex/guard.go#threadConfig` |
+| `CX-CRASH` | must | A call on which the guard crashes does not run. | `internal/drivers/codex/guard.go#threadConfig` |
+| `CX-TYPED` | must | Text typed into a terminal does not run, in the thread and in a sub-agent, because no terminal can be opened. The guard is not asked about such text. | `internal/drivers/codex/guard.go#threadConfig` |
+| `CX-HOOKENV` | must | Nothing of the session reaches the shell the guard is started with: not the start-up files a tool leaves in its home, and not the environment the thread's settings give the tools. | `internal/drivers/codex/env.go#sessionEnviron`, `internal/drivers/codex/guard.go#guardCommand` |
+| `CX-HOSTED` | must | No tool that runs on the provider's side is offered to the model, and the server asks for no provider tool server, no plugins and no other host. | `internal/drivers/codex/seat.go#seatSettings` |
+| `CX-RESUME` | must | After its server was killed a session comes back with its conversation, its guard and its tool server, from the conversation's file alone, and that file is where and named as the driver expects. The same holds for a session that had only the probe. The developer instructions a session was given are there after a resume and after a compaction. | `internal/drivers/codex/rollout.go#rolloutPath`, `internal/drivers/codex/gate.go#threadParams` |
+| `CX-RESUMEFILE` | must | A resume takes nothing the driver names from the conversation's file, which the session's tools can write: not who approves, not the sandbox, not the provider. A resume that names nothing shows that the change in the file was read. | `internal/drivers/codex/gate.go#threadParams`, `internal/drivers/codex/gate.go#madeThread` |
+| `CX-UNKNOWN` | must | A resume of a conversation the server has no file of is refused with the words the driver reads as final. | `internal/drivers/codex/gate.go#threadUnknown` |
+| `CX-DELIVERY` | must | A message comes back with the id it was written with, before its turn's end: one that starts a turn, one that joins it, and every one the server takes around a turn's end. A message that joined a turn which was then stopped reaches the model exactly once. | `internal/drivers/codex/send.go#newMessageID`, `internal/drivers/codex/view.go#view` |
+| `CX-WORDS` | must | The refusals of a message and of an interrupt come in the words the driver reads: no turn, another turn, a thread nobody has, and a turn that takes no message, as during a compaction. A message sent during a compaction is refused as one that clears by itself, so the service holds it. | `internal/drivers/codex/send.go#whyNotTaken`, `internal/drivers/codex/interrupt.go#turnIsOver`, `internal/drivers/codex/interrupt.go#threadIsGone` |
+| `CX-COMMANDS` | must | A command of a running turn is listed under its item and can be ended by an interrupt, and a command an earlier turn left running goes on. An interrupt also stops a sub-agent that works, which the server names as working, and ends its command. | `internal/drivers/codex/interrupt.go#commandsToEnd`, `internal/drivers/codex/interrupt.go#interrupted`, `internal/drivers/codex/session.go#workingSubs` |
+| `CX-ASK` | must | The three approval requests come as the driver reads them, a tool call without arguments and a sub-agent's request among them, and the item of a change of a file before its request. Allowing is for one call; a refusal and a cancel do what the driver says they do; an interrupt takes the request back, a sub-agent's too, and the next message is read. | `internal/drivers/codex/approval.go#newAsk`, `internal/drivers/codex/approval.go#askChange` |
+| `CX-MESSAGING` | must | The session's tool server is called with the session's credential in its header, the notice of it names the thread and the server, nobody is asked about its tools where everything else is asked about, and the credential is written in no file of the session. | `internal/drivers/codex/messaging.go#messagingRecord` |
+| `CX-MODEL` | must | The list of models can be read, and the model and effort a turn names, also after a resume, reach the model and the thread's settings. | `internal/drivers/codex/models.go#model`, `internal/drivers/codex/switch.go#switches` |
+| `CX-GAP` | must | A thread with a running turn reads active, and the newest turn listed is that one. The driver asks this when records of its journal are gone. | `internal/drivers/codex/session.go#runningTurn` |
+| `CX-USAGE` | must | A session's figures are what the model reported for each request of its thread and its sub-agents, once; a turn's count comes before its end; a request a usage limit refuses costs nothing and leaves the session blocked until the limit's reset; a close keeps the figure; and the provider's id of the account is written in no file of the session's folder. | `internal/drivers/codex/usage.go#ledger`, `internal/drivers/codex/usage.go#limitRefusal`, `internal/drivers/codex/env.go#providerMasks` |
+| `CX-SIGNIN` | must | A renewal of the sign-in that is refused ends the turn as unauthorized, the server then names no account, and the session goes on, with its conversation, in another signed-in home of the account. | `internal/drivers/codex/session.go#whyLeft`, `internal/drivers/codex/resume.go#noSeatLost` |
+| `CX-ITEMS` | warn | The messages the record of a session reads come as they are read: a hook's run id ends with the call's, also for a refused call; a command an interrupt ends completes; and a sub-agent comes as its own kind of item. | `internal/drivers/codex/record.go#entryOf`, `internal/drivers/codex/record.go#blockedCall` |
+| `CX-TOOLS` | warn | The other tools of the program that run on this machine reach the guard, and a turn goes on after a question to the user. | `internal/drivers/codex/guard.go#threadConfig` |
 <!-- compat:catalogue:end -->
 
 ## The external-imports question
@@ -472,9 +591,9 @@ reason; they do not report them as unable to run.
 
 | Stage | What runs | Model turns |
 |---|---|---|
-| 0 | One scan of the candidate for the wording the screen classifiers read (F-LIMIT, F-APIERR, H-RC, H-RCREC, F-FEEDBACK, F-USAGE, F-DIALOG, F-SIGNIN, F-ACCOUNT, F-MODE, and F-BYPASS as a fallback). | 0 |
+| 0 | One scan of the candidate for the wording the screen classifiers read (F-LIMIT, F-APIERR, H-RC, H-RCREC, F-FEEDBACK, F-USAGE, F-DIALOG, F-SIGNIN, F-ACCOUNT, F-OPENTASKS, F-MODE, and F-BYPASS as a fallback). | 0 |
 | 1 | The isolated multiplexer server, and one pane that reads input with a read-only client attached to it, which a send is made into (M-SEND-RO). The candidate runs only in print mode, twice, against a stand-in model on loopback (F-HOOKROLE, F-STOPTASKS). | 0 |
-| 2 | Nine sessions: a trusted directory started with `--permission-mode default` whose instruction file imports a file from outside it (C1, D1, D3, D4, B2, E-*…), an untrusted one (F-TRUST), a trusted one never approved to import (F-IMPORTS), two in bypass mode (B5, F-BYPASS; and F-MODE reads the default-mode and bypass sessions' indicator rows, and reports the row of a session that names no mode, after giving each up to ten seconds to paint it — measured: the composer is up about a second before the row under it), a trusted directory started with a home directory of its own and `--permission-mode default` against a loopback model on the other end, so F-PERM can open a real tool-permission dialog with no account (one model turn against the stand-in), and a pair of trusted directories that carry the same four sources of ambient configuration (a project-settings hook, a local-settings hook, a tool server in the project's own `.mcp.json`, and one named with `--mcp-config`), one session started with only the configuration its create names and one without (B-CONFIG: each source touches a file when it runs, so no model turn is spent; the pair is watched up to 15 seconds for what must run and 3 seconds more for what must not, and a control that shows fewer than all four makes the check `error`, not `pass`), and last the session that names no permission mode, which stage 3 types into. | 1 |
+| 2 | Ten sessions: a trusted directory started with `--permission-mode default` whose instruction file imports a file from outside it (C1, D1, D3, D4, B2, E-*…), an untrusted one (F-TRUST), a trusted one never approved to import (F-IMPORTS), two in bypass mode (B5, F-BYPASS; and F-MODE reads the default-mode and bypass sessions' indicator rows, and reports the row of a session that names no mode, after giving each up to ten seconds to paint it — measured: the composer is up about a second before the row under it), a trusted directory started with a home directory of its own and `--permission-mode default` against a loopback model on the other end, so F-PERM can open a real tool-permission dialog with no account (one model turn against the stand-in), and a pair of trusted directories that carry the same four sources of ambient configuration (a project-settings hook, a local-settings hook, a tool server in the project's own `.mcp.json`, and one named with `--mcp-config`), one session started with only the configuration its create names and one without (B-CONFIG: each source touches a file when it runs, so no model turn is spent; the pair is watched up to 15 seconds for what must run and 3 seconds more for what must not, and a control that shows fewer than all four makes the check `error`, not `pass`), a session with a home directory and a loopback model of its own that runs the prompt hooks and is asked a question, a new file and a sub-agent's command (F-PROMPTHOOK; every turn is against the stand-in), and last the session that names no permission mode, which stage 3 types into. | 1 |
 | 3 | Drafts pasted into the composer and cleared again (F-COMPOSER, F-MLDRAFT, F-PASTEMARK, F-WRAP), and the session booted without a mode used once to enter shell mode (G6). | 0 |
 | 4 | Five sends on the trusted session: a first one that creates the transcript, then a short one, a single line over 800 bytes, a 40-line paste, and text with control bytes and a tab (G1, G2, E-USER, E-PASTE, E-NAME, E-SLUG, B2, B7a, D2). | 5 |
 | 5 | One programmatic rename of the trusted session — the driver's own Rename then its own SyncTitle, the same two calls and order the service uses (H-RENAME). No model turn: a rename is a driver-level call, not a prompt. | 0 |
@@ -561,8 +680,20 @@ starting a server. The session's private directory is rewritten to `<session>` i
 route and body (in raw and URL-escaped form), and the written `opencode.json` and serve
 argv are scrubbed the same way. The pack is local data, created `0700`.
 
-Both layouts record the candidate path exactly as it was given: `--claude` for the terminal
-runtime, `--opencode` for the HTTP one.
+### The Codex runtime's pack
+
+```
+report.json                       the report this run printed
+guard.jsonl                       what the guard was asked, as Codex gave it, a line each
+shells.txt                        the commands the tools' shells ran
+model-requests.jsonl              every request for the model, a line each
+other-requests.txt                every other request to the check's stand-in for the backend
+```
+
+The files are as they came, with the paths of the run's private folder in them, and no
+credential but the made-up ones. The folder is created `0700`.
+
+Every layout records the candidate path exactly as it was given.
 
 ## Proving the command can fail
 
@@ -590,6 +721,12 @@ made a string, a key renamed — and requires the check that pins it to fail wit
 named in its detail and exit `1`. `internal/drivers/opencode/compat_test.go` carries the
 pinned-shape pass and the changed-shape fail for 1.x, and `compat_wire2_test.go` the same
 for 2.x, on answers recorded from 2.6.6.
+
+The Codex runtime is proved with a stand-in server the tests build: the whole suite runs
+against it, with the real driver, keeper and sandbox. `TestCompat_EveryCheckCanFail` breaks
+one behaviour at a time and requires exactly the checks that depend on it to fail; a check
+with no such row fails the test. CI also runs the command on the pinned release itself, on
+Linux and macOS.
 
 ## Not checked
 

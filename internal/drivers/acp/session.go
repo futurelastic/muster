@@ -54,8 +54,13 @@ type record struct {
 	// Without it the journal is read from its beginning.
 	View *view `json:"view,omitempty"`
 
-	Start  *startRecord          `json:"start,omitempty"`
-	Tool   *toolRecord           `json:"tool,omitempty"`
+	Start *startRecord `json:"start,omitempty"`
+	Tool  *toolRecord  `json:"tool,omitempty"`
+	// Offers is what a switch needs of the settings the session offers, as the
+	// agent answered last. A record without it is an earlier build's.
+	Offers *offeredSettings `json:"offers,omitempty"`
+	// Env is what the newest start gave the agent's process, by name.
+	Env    *envRecord            `json:"env,omitempty"`
 	Prompt *fleet.PromptDelivery `json:"prompt,omitempty"`
 }
 
@@ -66,7 +71,10 @@ type startRecord struct {
 	// Cwd is the working folder, resolved.
 	Cwd    string `json:"cwd"`
 	Marker string `json:"marker"`
+	// Model and Effort are what a start of the agent sets: what the create named,
+	// and from then on what the session was last switched to.
 	Model  string `json:"model"`
+	Effort string `json:"effort,omitempty"`
 	// EnvNames are the caller's variables, by name only.
 	EnvNames []string `json:"envNames"`
 }
@@ -82,6 +90,8 @@ type session struct {
 	writing chan struct{}
 	// kick wakes the session's watcher: something it looks at has changed.
 	kick chan struct{}
+	// indexing is held while the index of the record is made.
+	indexing sync.Mutex
 
 	mu   sync.Mutex
 	rec  record // changed by Driver.change only
@@ -92,6 +102,13 @@ type session struct {
 	up    bool
 	state fleet.SessionState
 	view  view
+	// index is the record's marks, nil until a page is read (record.go). newest
+	// is the newest of the live ones, unsaid until a session.record says it, and
+	// saying while one is due.
+	index  *index
+	newest mark
+	unsaid bool
+	saying bool
 	// told: the state was announced since the agent came up, and each change of it is.
 	told    bool
 	changed chan struct{} // closed, and made anew, when the view changes
@@ -155,6 +172,18 @@ func (s *session) wake() {
 	}
 }
 
+// unlink takes the session's link, if it has one, and ends it. The keeper and the
+// agent are not touched.
+func (s *session) unlink() {
+	s.mu.Lock()
+	l := s.link
+	s.link = nil
+	s.mu.Unlock()
+	if l != nil {
+		l.close()
+	}
+}
+
 // moved tells whoever waits that the session is not what it was. The caller has
 // its lock.
 func (s *session) moved() {
@@ -211,7 +240,8 @@ func (d *Driver) describe(s *session) fleet.Session {
 	defer s.mu.Unlock()
 	started := s.rec.StartedAt
 	return fleet.Session{SessionRef: d.refTo(s.rec), Runtime: d.runtime, Cwd: fleet.AbsolutePath(s.rec.Cwd),
-		StartedAt: &started, State: d.current(s), PromptDelivery: s.rec.Prompt}
+		StartedAt: &started, State: d.current(s), PromptDelivery: s.rec.Prompt,
+		Conversation: fleet.ResolvedConversation(s.rec.ID, fleet.ConversationCaptured, "the agent's own id of the session, which the journal of its record is kept for")}
 }
 
 func (d *Driver) announce(rec record, kind fleet.EventKind, payload any) {
@@ -257,6 +287,10 @@ func (d *Driver) fold(s *session, l *link, f keeper.Frame, body []byte) {
 	}
 	before := d.current(s)
 	s.view.apply(f, body)
+	if f.K == frameDrop && s.index != nil {
+		s.index.drop(f.Through)
+	}
+	d.grew(s, s.view.marks)
 	if s.up && s.told && !s.gone && d.current(s).MateriallyDiffers(before) {
 		d.announceNow(s)
 	}
@@ -271,11 +305,15 @@ var errOtherRun = errors.New("the agent was started by a run that did not finish
 // connect makes cl the session's link and folds what the journal holds. The view
 // goes on where it is, unless the keeper is another one than it was made from.
 func (d *Driver) connect(ctx context.Context, s *session, cl *keeper.Client) (*link, error) {
+	// A line the keeper does not read is given up in the time it has to be written
+	// down in (muster #942).
+	cl.SendWait = d.limits.confirm
 	s.mu.Lock()
 	if s.view.Run != cl.Hello.Run {
 		s.view = view{Run: cl.Hello.Run, Session: s.view.Session, Tool: s.view.Tool}
 	}
 	s.up, s.told = false, false
+	s.index = nil // the journal may hold what no view was given
 	var l *link
 	ready := make(chan struct{})
 	l = newLink(cl, func(at *link, f keeper.Frame, body []byte) {
@@ -298,6 +336,7 @@ func (d *Driver) connect(ctx context.Context, s *session, cl *keeper.Client) (*l
 // lock, and announces.
 func (d *Driver) cameUp(s *session) {
 	s.up, s.upAt, s.answered, s.wanted = true, d.now(), s.view.Answered, false
+	d.grew(s, nil)
 	s.moved()
 }
 
@@ -345,7 +384,7 @@ func (d *Driver) drop(s *session, l *link, evidence string) bool {
 		return false
 	}
 	before := d.current(s)
-	s.link, s.up = nil, false
+	s.link, s.up, s.index = nil, false, nil
 	s.state = fleet.UnknownState(fleet.ConfidenceObserved, evidence)
 	if d.current(s).MateriallyDiffers(before) {
 		d.announceNow(s)

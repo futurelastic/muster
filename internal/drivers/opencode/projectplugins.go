@@ -38,9 +38,15 @@ import (
 // Anything unreadable or unparseable is skipped, and a project with nothing found
 // yields no hint and today's message.
 
+// ReadyTimeoutPluginEntry is the entry of `muster guide repair` that the hint
+// names (muster #971): the guide is inside the binary, so it is on every machine
+// that can print the hint. A test holds the guide to this name.
+const ReadyTimeoutPluginEntry = "A create runs out of time in a project with plugins"
+
 // readyTimeoutPluginHint is the sentence added to a readiness timeout when the
 // session's project has plugins the runtime loads, naming them and pointing at
-// the page that explains it. workdir is the project the session runs in.
+// the guide entry that says what to do. workdir is the project the session runs
+// in.
 func readyTimeoutPluginHint(workdir string) string {
 	names := projectPluginNames(workdir)
 	if len(names) == 0 {
@@ -48,7 +54,8 @@ func readyTimeoutPluginHint(workdir string) string {
 	}
 	return "this session's project has plugins the runtime loads before it answers (" +
 		pluginNamesPhrase(names) +
-		"), and loading them can take longer than this budget to become ready; see docs/install.md"
+		"), and loading them can take longer than this budget to become ready; see `muster guide repair`, entry \"" +
+		ReadyTimeoutPluginEntry + "\""
 }
 
 // projectPluginNames is the project's plugin names, as a person would look for

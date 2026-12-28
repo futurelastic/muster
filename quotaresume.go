@@ -73,7 +73,8 @@ const (
 	// QuotaSessionRefused: the session's record shows the limit again.
 	QuotaSessionRefused = "refused"
 	// QuotaSessionAccountDialog: it stands on the "conversation belongs to
-	// another account" dialog, which this service never answers.
+	// another account" dialog, which a resume never answers. A machine set to
+	// accountChanged: "continue" answers it on its own (muster #735).
 	QuotaSessionAccountDialog = "account_changed_dialog"
 )
 

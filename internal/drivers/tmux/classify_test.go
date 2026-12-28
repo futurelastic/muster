@@ -1541,6 +1541,58 @@ func TestAPromptEchoIsNotARefusedTurn(t *testing.T) {
 	})
 }
 
+// muster#883: the two shapes the echo of a prompt takes around its own end. A
+// notice drawn under the result gutter directly below the prompt is the
+// runtime's (testdata/corpus/usage-limit-under-earlier-answer has that shape),
+// although it is indented like a continuation row. A prompt with an empty line
+// in it is drawn with a blank row and goes on below it.
+func TestAPromptEchoEndsAtTheGutterAndCrossesAnEmptyLine(t *testing.T) {
+	const rule = "────────────────────"
+	const foot = rule + "\n❯ \n" + rule + "\n"
+	const notice = "  ⎿  Please run /login · API Error: 401 OAuth access token is invalid.\n"
+
+	// Both readings of an empty composer with no spinner line.
+	read := func(screen string) map[string]fleet.SessionState {
+		now := time.Unix(1785760000, 0)
+		prior := paneMemory{known: true, digest: screenDigest(screen), at: now.Add(-38 * time.Second)}
+		settled, _ := classifyPaneRemembering(screen, true, true, false, prior, now)
+		return map[string]fleet.SessionState{"young": classifyAged(screen, true, true), "settled": settled}
+	}
+
+	refused := map[string]string{
+		"gutter under a one-row prompt": "❯ say hello\n" + notice + foot,
+		"gutter under a wrapped prompt": "❯ please look at the log of the last deploy and tell me what you\n" +
+			"  can see in it\n" + notice + foot,
+		"gutter under a prompt with an empty line": "❯ look at this\n\n  and tell me why\n" + notice + foot,
+		"refusal below a prompt with an empty line": "❯ look at this log\n\n  API Error: 500 here\n  and tell me why\n\n" +
+			"∷ Please run /login · API Error: 401 OAuth access token is invalid.\n" + foot,
+	}
+	for name, screen := range refused {
+		t.Run(name, func(t *testing.T) {
+			for reading, st := range read(screen) {
+				t.Run(reading, func(t *testing.T) { assertRefusedTurn(t, st) })
+			}
+		})
+	}
+
+	echoes := map[string]string{
+		"one empty line":  "❯ look at this\n\n  API Error: 500 here\n" + foot,
+		"two empty lines": "❯ look at this\n\n\n  API Error: 500 here\n" + foot,
+		// A gutter row the user pasted keeps its own two spaces, so it is
+		// drawn deeper than the runtime's gutter and stays part of the echo.
+		"a pasted gutter row": "❯ why does it print\n    ⎿  API Error: 500 here\n" + foot,
+	}
+	for name, screen := range echoes {
+		t.Run(name, func(t *testing.T) {
+			for reading, st := range read(screen) {
+				if st.LastTurn != nil {
+					t.Errorf("%s: a prompt echo was read as a failed turn: %+v", reading, st.LastTurn)
+				}
+			}
+		})
+	}
+}
+
 // A session that finished cleanly must NOT carry the footnote, or every idle
 // session grows one and it stops meaning anything.
 func TestCleanTurnHasNoFootnote(t *testing.T) {
@@ -2137,6 +2189,15 @@ func TestAnUnknownOverflowReasonStillHidesTheDialog(t *testing.T) {
 	}
 }
 
+// A cut row is read past only when what is left of its reason begins a known
+// one (#825). Anything else still stands between the run and its footer.
+func TestACutUnknownOverflowReasonStillHidesTheDialog(t *testing.T) {
+	screen := strings.Replace(fixtureHookFlaggedWrite, "flagged by a hook", "flagged by a pers…", 1)
+	if p, _ := readPrompt(newScreen(screen)); p != nil {
+		t.Errorf("prompt = %+v; a cut reason that begins no known one must not be read past", p)
+	}
+}
+
 // What names the dialog a tool permission is the footer only it paints, not the
 // options alone: the same Yes/No under a select footer is not claimed.
 func TestAYesNoMenuUnderAnotherFooterIsNotAToolPermission(t *testing.T) {
@@ -2181,6 +2242,30 @@ func TestIsDialogOverflowNotice(t *testing.T) {
 		{"↑ 85 more lines · other", false},
 		{"the ↑ 85 more lines row", false},
 		{"", false},
+		// Cut short by a narrow pane (#825). Each form was drawn by the
+		// runtime at some width.
+		{"↑ 48 more lines · flagged by a ho…", true},
+		{"↑ 102 more lines · flagged by a …", true},
+		{"↑ 107 more lines · flagged b…", true},
+		{"↑ 48 more lines · flagged …", true},
+		{"↑ 219 more lines · flagged…", true},
+		{"↑ 232 more lines · fla…", true},
+		{"↑ 233 more lines · f…", true},
+		{"↑ 234 more lines ·…", true},
+		{"↑ 235 more lines …", true},
+		{"↑ 258 more lines…", true},
+		{"↑ 1 more line · Flagged…", true},
+		// What only resembles a cut notice.
+		{"↑ 48 more lines · flagged", false},
+		{"↑ 48 more lines · flagged by a hook…", false},
+		{"↑ 48 more lines · flagged by a pe…", false},
+		{"↑ 48 more lines · other…", false},
+		{"↑ 48 more lines flagged…", false},
+		{"↑ 48 more lines of output…", false},
+		{"↑ 48 more lines · flagged… and then some", false},
+		{"the ↑ 48 more lines · flagged…", false},
+		// A cut into the row's own words is not read.
+		{"↑ 366 more lin…", false},
 	} {
 		if got := isDialogOverflowNotice(tc.line); got != tc.want {
 			t.Errorf("isDialogOverflowNotice(%q) = %v, want %v", tc.line, got, tc.want)

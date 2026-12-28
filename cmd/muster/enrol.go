@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -53,19 +54,6 @@ import (
 // It validates grants BEFORE writing, using the same list the service loads
 // with, so the failure that took the service down cannot be typed here at all.
 
-func usageEnrol() string {
-	return strings.Join([]string{
-		"usage: muster principal add <name> --grants=read[,send,...] [--config PATH] [--token-file PATH]",
-		"       muster principal add <name> --grants=... --public-key=ed25519:... [--config PATH]   (a peer that signs; no token)",
-		"       muster principal list [--config PATH]",
-		"       muster principal grant|revoke <name> <grant>... [--config PATH]   (muster principal grant -h)",
-		"",
-		"grants: " + strings.Join(grantNames(), " · "),
-		"",
-		"A running service picks the new principal up within seconds, with no restart and no dropped connections (SIGHUP applies it now).",
-	}, "\n")
-}
-
 func grantNames() []string {
 	all := service.Grants()
 	out := make([]string, 0, len(all))
@@ -82,85 +70,84 @@ func runPrincipal(args []string) (handled bool, err error) {
 	if len(args) == 0 || args[0] != "principal" {
 		return false, nil
 	}
-	if len(args) < 2 {
-		return true, errors.New(usageEnrol())
+	path, rest, done, err := groupArgs("principal", args[1:], os.Stdout)
+	if done || err != nil {
+		return true, err
 	}
-
-	switch args[1] {
-	case "grant", "revoke":
-		for _, a := range args[2:] {
-			if a == "-h" || a == "--help" {
-				fmt.Println(usageGrants())
-				return true, nil
-			}
-		}
-		return true, runGrantEdit(args[1] == "revoke", args[2:], os.Stdout)
+	switch path {
+	case "principal grant", "principal revoke":
+		return true, runGrantEdit(path == "principal revoke", rest, os.Stdout)
 	}
-
-	cfgPath := os.Getenv("FLEET_CONFIG")
-	tokenFile := ""
-	publicKey := ""
-	var positional []string
-	grants := ""
-	for _, a := range args[2:] {
-		switch {
-		case strings.HasPrefix(a, "--public-key="):
-			publicKey = strings.TrimPrefix(a, "--public-key=")
-		case strings.HasPrefix(a, "--grants="):
-			grants = strings.TrimPrefix(a, "--grants=")
-		case strings.HasPrefix(a, "--config="):
-			cfgPath = strings.TrimPrefix(a, "--config=")
-		case strings.HasPrefix(a, "--token-file="):
-			tokenFile = strings.TrimPrefix(a, "--token-file=")
-		default:
-			positional = append(positional, a)
-		}
+	p, done, err := parseVerb(path, rest, os.Stdout)
+	if done || err != nil {
+		return true, err
+	}
+	cfgPath := p.Config
+	if cfgPath == "" {
+		cfgPath = os.Getenv("FLEET_CONFIG")
+	}
+	if path == "principal list" {
+		err = noArgs(path, p.pos)
+	} else if len(p.pos) != 1 {
+		err = badUsage(path, "name one principal")
+	}
+	if err != nil {
+		return true, err
 	}
 	if cfgPath == "" {
 		return true, errors.New("no config: set FLEET_CONFIG or pass --config=PATH")
 	}
-
-	switch args[1] {
-	case "list":
-		return true, listPrincipals(cfgPath)
-	case "add":
-		if len(positional) != 1 {
-			return true, errors.New(usageEnrol())
-		}
-		if publicKey != "" {
-			if tokenFile != "" {
-				return true, errors.New("--public-key and --token-file are exclusive: a principal that signs has no token")
-			}
-			return true, addKeyPrincipal(cfgPath, positional[0], grants, publicKey)
-		}
-		return true, addPrincipal(cfgPath, positional[0], grants, tokenFile)
-	default:
-		return true, errors.New(usageEnrol())
+	if path == "principal list" {
+		return true, listPrincipals(cfgPath, p.JSON, os.Stdout)
 	}
+	if p.PublicKey != "" {
+		if p.TokenFile != "" {
+			return true, badUsage(path, "--public-key and --token-file are exclusive: a principal that signs has no token")
+		}
+		return true, addKeyPrincipal(cfgPath, p.pos[0], p.Grants, p.PublicKey)
+	}
+	return true, addPrincipal(cfgPath, p.pos[0], p.Grants, p.TokenFile)
 }
 
-func listPrincipals(cfgPath string) error {
+// principalEntry is one row of `muster principal list --json`. A token is
+// never part of it.
+type principalEntry struct {
+	Name        string   `json:"name"`
+	Auth        string   `json:"auth"` // "token" or "key"
+	Fingerprint string   `json:"fingerprint,omitempty"`
+	Grants      []string `json:"grants"`
+	Scope       string   `json:"scope,omitempty"`
+}
+
+func listPrincipals(cfgPath string, asJSON bool, out io.Writer) error {
 	c, err := loadConfig(cfgPath)
 	if err != nil {
 		return err
 	}
+	// Tokens are never printed. An operator asking "who can do what" is
+	// not asking to have every secret on the machine echoed into a
+	// terminal, a screen share, or a scrollback buffer.
+	entries := []principalEntry{}
 	for _, p := range c.Principals {
-		// Tokens are never printed. An operator asking "who can do what" is
-		// not asking to have every secret on the machine echoed into a
-		// terminal, a screen share, or a scrollback buffer.
-		kind := "token"
+		e := principalEntry{Name: p.Name, Auth: "token", Grants: append([]string{}, p.Grants...), Scope: p.Scope}
 		if p.PublicKey != "" {
+			e.Auth = "key"
 			if k, err := peerkey.ParsePublicKey(p.PublicKey); err == nil {
-				kind = "key " + peerkey.Fingerprint(k)
-			} else {
-				kind = "key"
+				e.Fingerprint = peerkey.Fingerprint(k)
 			}
 		}
-		line := fmt.Sprintf("%-20s %-24s %s", p.Name, kind, strings.Join(p.Grants, ","))
-		if p.Scope == string(service.ScopeLocal) {
+		entries = append(entries, e)
+	}
+	if asJSON {
+		return writeJSON(out, map[string]any{"principals": entries})
+	}
+	for _, e := range entries {
+		kind := strings.TrimSpace(e.Auth + " " + e.Fingerprint)
+		line := fmt.Sprintf("%-20s %-24s %s", e.Name, kind, strings.Join(e.Grants, ","))
+		if e.Scope == string(service.ScopeLocal) {
 			line += "  [scope local: this machine only]"
 		}
-		fmt.Println(line)
+		fmt.Fprintln(out, line)
 	}
 	return nil
 }

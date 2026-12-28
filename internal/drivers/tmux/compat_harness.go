@@ -196,6 +196,7 @@ var compatRequest = fleet.Request{Caller: fleet.Caller{Principal: "compat"}}
 //	   so the driver's own seeder — which would write both answers — refuses it
 //	p  trusted, plain, with a scratch HOME of its own so a loopback model can
 //	   be signed in to for the permission-dialog check (F-PERM, #846)
+//	h  as p, for the session whose prompt hooks are checked (F-PROMPTHOOK, #663)
 func compatDirs(scratch string) map[string]string {
 	return map[string]string{
 		"a": filepath.Join(scratch, "t", "c.d_e f", "ñ"),
@@ -210,6 +211,9 @@ func compatDirs(scratch string) map[string]string {
 		// scratch HOME of its own, so a loopback model can be signed in to
 		// without touching the operator's account (F-PERM, #846).
 		"p": filepath.Join(scratch, "t", "p"),
+		// h is the same kind of directory for the session the prompt hooks
+		// are checked in (F-PROMPTHOOK, #663).
+		"h": filepath.Join(scratch, "t", "h"),
 	}
 }
 

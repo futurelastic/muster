@@ -142,6 +142,9 @@ type doctorRow struct {
 	Summary string    `json:"summary"`
 	Detail  string    `json:"detail,omitempty"`
 	Refs    []int     `json:"refs,omitempty"`
+	// Repair is the entry of `muster guide repair` for a failing row
+	// (muster #745). checker.add sets it; no check does.
+	Repair string `json:"repair,omitempty"`
 }
 
 // doctorEnv is everything runChecks reads that is not the filesystem. Getenv
@@ -185,26 +188,6 @@ type doctorEnv struct {
 	Now func() time.Time
 }
 
-func usageDoctor() string {
-	return strings.Join([]string{
-		"usage: muster doctor [--json] [--offline] [--principal=NAME] [--skip=ID[,ID]] [--timeout=3s]",
-		"",
-		"Read-only. One row per dependency of a working installation; exits 1 when any",
-		"row fails, 0 otherwise (warn, unknown and skip never change the exit code), 2 on",
-		"a usage error. Run it under the service unit's environment, not a login shell's.",
-		"",
-		"  --principal=NAME  the supervising client's principal; its grants are checked",
-		"                    against every verb a supervisor performs",
-		"  --offline         do not probe peers",
-		"  --skip=ID         report a row as skipped (e.g. hooks.pre-commit on a machine that",
-		"                    is not a source clone)",
-		"",
-		"hooks.pre-commit is the one row about a source clone rather than the installation:",
-		"it is answered only when run from inside a clone of this repository, and is",
-		"skipped anywhere else.",
-	}, "\n")
-}
-
 // runDoctor handles `muster doctor ...` and reports whether it consumed
 // the invocation, and the exit code to use when it did.
 func runDoctor(args []string, getenv func(string) string, stdout, stderr io.Writer) (handled bool, code int) {
@@ -226,33 +209,29 @@ func runDoctorAt(dir string, args []string, getenv func(string) string, stdout, 
 		LookPath: exec.LookPath,
 		Dir:      dir,
 	}
-	asJSON := false
-	for _, a := range args[1:] {
-		switch {
-		case a == "--json":
-			asJSON = true
-		case a == "--offline":
-			env.Offline = true
-		case strings.HasPrefix(a, "--principal="):
-			env.Principal = strings.TrimPrefix(a, "--principal=")
-		case strings.HasPrefix(a, "--skip="):
-			for _, id := range splitList(strings.TrimPrefix(a, "--skip=")) {
-				env.Skip[id] = true
-			}
-		case strings.HasPrefix(a, "--timeout="):
-			d, err := time.ParseDuration(strings.TrimPrefix(a, "--timeout="))
-			if err != nil || d <= 0 {
-				fmt.Fprintf(stderr, "bad --timeout %q\n%s\n", strings.TrimPrefix(a, "--timeout="), usageDoctor())
-				return true, 2
-			}
+	p, done, err := parseVerb("doctor", args[1:], stdout)
+	if done {
+		return true, 0
+	}
+	if err == nil {
+		err = noArgs("doctor", p.pos)
+	}
+	if _, given := p.set["timeout"]; given && err == nil {
+		d, perr := time.ParseDuration(p.Timeout)
+		if perr != nil || d <= 0 {
+			err = badUsage("doctor", "bad --timeout %q", p.Timeout)
+		} else {
 			env.Timeout = d
-		case a == "-h" || a == "--help":
-			fmt.Fprintln(stdout, usageDoctor())
-			return true, 0
-		default:
-			fmt.Fprintf(stderr, "unknown argument %q\n%s\n", a, usageDoctor())
-			return true, 2
 		}
+	}
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return true, 2
+	}
+	asJSON := p.JSON
+	env.Offline, env.Principal = p.Offline, p.Principal
+	for _, id := range splitList(p.Skip) {
+		env.Skip[id] = true
 	}
 	env.HTTP = &http.Client{Timeout: env.Timeout}
 
@@ -272,7 +251,7 @@ func runDoctorAt(dir string, args []string, getenv func(string) string, stdout, 
 	}
 	if len(unmatched) > 0 {
 		sort.Strings(unmatched)
-		fmt.Fprintf(stderr, "--skip names no row: %s\n", strings.Join(unmatched, ", "))
+		fmt.Fprintln(stderr, badUsage("doctor", "--skip names no row: %s", strings.Join(unmatched, ", ")))
 		return true, 2
 	}
 
@@ -417,7 +396,7 @@ func runChecks(ctx context.Context, env doctorEnv) []doctorRow {
 	default:
 		c.add(doctorRow{ID: "token.source", Status: statusFail,
 			Summary: "no FLEET_TOKEN and no principal table — the service refuses to start",
-			Detail:  "there is no unauthenticated mode (api-http.md §5)"})
+			Detail:  "there is no unauthenticated mode"})
 	}
 
 	// --- bind address -------------------------------------------------------
@@ -536,6 +515,10 @@ func runChecks(ctx context.Context, env doctorEnv) []doctorRow {
 		c.add(doctorRow{ID: "packagecache.policy", Status: statusSkip, Summary: "undecidable until config.load passes", Refs: []int{499}})
 	default:
 		c.add(checkPackageCachePolicy(cfg.createPolicy(), enabledRuntimes(runtime, getenv("FLEET_RUNTIME_OPENCODE") == "1"), measureHost))
+	}
+	// Rules that still name the deprecated marker (#934). No row on a machine with none.
+	if row, ok := checkDeprecatedMarkers(cfg); ok {
+		c.add(row)
 	}
 
 	// --- the service manager's own record (Windows only) -----------------------
@@ -686,7 +669,7 @@ func runChecks(ctx context.Context, env doctorEnv) []doctorRow {
 		if p.machine == self {
 			c.add(doctorRow{ID: prefix + ".url", Status: statusFail,
 				Summary: "this peer is this machine — the service refuses to start",
-				Detail:  "fan-out is one hop and peers never recurse (§13.1)"})
+				Detail:  "fan-out is one hop and peers never recurse"})
 			continue
 		}
 		urlOK := true
@@ -905,6 +888,9 @@ func (c *checker) add(r doctorRow) {
 	if c.skipped(r.ID) {
 		r = doctorRow{ID: r.ID, Status: statusSkip, Summary: "skipped (--skip)", Refs: r.Refs}
 	}
+	if r.Status == statusFail {
+		r.Repair = repairEntry(r.ID)
+	}
 	c.rows = append(c.rows, r)
 }
 
@@ -1095,6 +1081,12 @@ func validateConfigExtras(cfg *fileConfig, getenv func(string) string) error {
 	if mode == fleet.QuotaResumeOn && getenv("FLEET_STATE_DIR") == "" {
 		return errors.New("quota.resumeAfterReset is on but FLEET_STATE_DIR is unset: " +
 			"the resume keeps whom it has sent to in this machine's state directory")
+	}
+	// The automatic answer to the account-changed dialog (muster #735) is given
+	// once per dialog, and the mark of it has to outlive a restart.
+	if cfg.continuesAccountChanged() && getenv("FLEET_STATE_DIR") == "" {
+		return errors.New("accountChanged is \"continue\" but FLEET_STATE_DIR is unset: " +
+			"the record of the dialogs already answered is kept in this machine's state directory")
 	}
 	// Per-session credentials (muster #637) are kept in this machine's state
 	// directory, owner-only, because a token file is how the session reads its
@@ -1461,7 +1453,7 @@ func checkBindWith(raw string, hasAddr func(net.IP) bool) doctorRow {
 		switch host {
 		case "", "0.0.0.0", "::":
 			status = worse(status, statusWarn)
-			notes = append(notes, fmt.Sprintf("entry %d binds every interface — bind a specific one (§6.1)", i+1))
+			notes = append(notes, fmt.Sprintf("entry %d binds every interface — bind a specific one", i+1))
 			routable = true
 			routableNow++
 		case "127.0.0.1", "localhost", "::1":
@@ -1619,7 +1611,7 @@ func checkTmuxVersion(ctx context.Context, runtime, tmuxBin string, env doctorEn
 		row.Summary = fmt.Sprintf("%s cannot report #{bracket_paste_flag} — terminal-path sends go out without that check", out)
 		row.Detail = "that variable first exists in tmux " + tmuxdriver.BracketPasteFlagSince + " (measured: 3.4, 3.5a and 3.6a read it empty). " +
 			"Here the driver pastes with `paste-buffer -p`, which brackets only when the pane asked, and relies on the composer read-back " +
-			"before it presses Enter (muster #334; docs/compat.md, G2). Run `muster compat` against this tmux to prove it for your runtime build, " +
+			"before it presses Enter (muster #334). Run `muster compat` against this tmux to prove it for your runtime build, " +
 			"or use tmux " + tmuxdriver.BracketPasteFlagSince + " or newer via FLEET_TMUX_BIN to restore the check"
 	}
 	return row
@@ -2625,6 +2617,11 @@ func writeDoctorText(w io.Writer, self string, rows []doctorRow) {
 		if r.Detail != "" {
 			fmt.Fprintf(w, "%-7s  %-*s  %s\n", "", width, "", r.Detail)
 		}
+		if r.Repair != "" {
+			// Never starting with FAIL: the release installer collects the rows
+			// by that first word.
+			fmt.Fprintf(w, "%-7s  %-*s  repair: muster guide repair, entry %q\n", "", width, "", r.Repair)
+		}
 	}
 	counts := countRows(rows)
 	parts := make([]string, 0, len(statusOrder))
@@ -2757,11 +2754,13 @@ func checkHumanProof(paths []string) []doctorRow {
 // checkHumanProofPeople is one row for the host's people file (muster #604). The
 // file says how many people share this machine and what each proof person id is
 // called. On a machine whose count is above one a proven turn is named; a file
-// that cannot be read, or that says more than one person yet names none, leaves a
-// proven turn reading `[person: unidentified]` rather than unlabelled — the safe
-// direction, but not what the operator wrote down, and the reason two people's
-// turns read alike. A file that names people but sets count to one labels nothing
-// either: the count, not the list, decides.
+// that says more than one person yet names none leaves a proven turn reading
+// `[person: unidentified]` rather than unlabelled — the safe direction, but not
+// what the operator wrote down, and the reason two people's turns read alike. A
+// file that cannot be read changes nothing that a good read established: the last
+// good content still names turns, and if there was never a good read the count is
+// one and no line is added. A file that names people but sets count to one labels
+// nothing either: the count, not the list, decides.
 //
 // The doctor is its own reader. It reports the file's state now; it cannot know
 // whether a running service has ever read the file well, so it never claims what

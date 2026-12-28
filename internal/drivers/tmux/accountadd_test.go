@@ -124,7 +124,8 @@ func (c *playedCLI) run(ctx context.Context, args []string) ([]byte, error, bool
 	target := func() string {
 		for i := 0; i+1 < len(args); i++ {
 			if args[i] == "-t" || args[i] == "-s" {
-				return strings.TrimPrefix(args[i+1], "%")
+				// A kill names its session exactly, "=name".
+				return strings.TrimPrefix(strings.TrimPrefix(args[i+1], "%"), "=")
 			}
 		}
 		return ""

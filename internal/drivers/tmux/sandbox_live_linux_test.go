@@ -324,6 +324,16 @@ func TestLiveLinuxSandboxedSessionReadsItsTokenFile(t *testing.T) {
 		}
 	}
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	// muster #848: the measurement and the session find the agent through a login
+	// shell, and the machine user's startup files can put another agent CLI ahead
+	// of the stand-in. The shell reads them from the test's own home instead. Set
+	// before privateMux: the multiplexer server's environment is the session's.
+	t.Setenv("HOME", home)
+	t.Setenv("ZDOTDIR", home)
+	// Empty, so an interactive zsh does not start its new-user questions.
+	if err := os.WriteFile(filepath.Join(home, ".zshrc"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
 	wrapper, _ := privateMux(t)
 
 	// The stand-in agent answers the measurement, then reads the credential file

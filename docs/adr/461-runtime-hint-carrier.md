@@ -3,6 +3,10 @@
 **Issue:** #461
 **Status:** decided
 
+> **Superseded in part by #871:** the entry machine no longer answers
+> `GET …/sessions/{id}` from the peer's listing; it forwards the read, and the
+> peer answers it. The decision below, forwarding the hint, still holds.
+
 ## Context
 
 `resolveSessionDriver` returns for a peer before it reads the `runtime` hint,

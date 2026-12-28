@@ -1,19 +1,82 @@
 package service
 
-// Who opened a session, decided by the create's own request (muster #612).
+// Who opened a session, decided by the create's own request (muster #612, #914).
 
 import (
 	"encoding/json"
+	"fmt"
 	"log"
 	"net/http"
 	"time"
 
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/peerkey"
+	"github.com/futurelastic/muster/internal/sessioncred"
 )
 
 // maxMachineIDBytes bounds the machine id an acting session names.
 const maxMachineIDBytes = 128
+
+// sessionProofHeader carries, on a create, the calling session's own credential
+// beside the normal bearer (muster #914, ADR 914). It is proof of which session
+// is calling and grants nothing: the bearer alone decides whether the create is
+// allowed. It is read on the machine that minted it and is never relayed.
+const sessionProofHeader = "Fleet-Session-Proof"
+
+// maxSessionProofBytes bounds the header's value; a credential is far shorter.
+const maxSessionProofBytes = 128
+
+// sessionProofResult is what this service decided about a create's session
+// proof. The zero value means there was none to read. Dropped never holds the
+// header's value.
+type sessionProofResult struct {
+	Session *fleet.ParentSession
+	Dropped string
+}
+
+// resolveSessionProof names the session whose credential a create carries. With
+// sessionCredentials off the header is not read at all.
+func (svc *Service) resolveSessionProof(r *http.Request) sessionProofResult {
+	store := svc.sessionCredentialStore()
+	if store == nil {
+		return sessionProofResult{}
+	}
+	values := r.Header.Values(sessionProofHeader)
+	if len(values) == 0 {
+		return sessionProofResult{}
+	}
+	drop := func(reason string) sessionProofResult { return sessionProofResult{Dropped: reason} }
+	if len(values) != 1 || len(values[0]) > maxSessionProofBytes || !sessioncred.IsToken(values[0]) {
+		return drop("the " + sessionProofHeader + " header is not one session credential")
+	}
+	if svc.relayedCall(r) {
+		return drop("the request was relayed, and a proof is read only from a call made to the session's own machine")
+	}
+	const gone = "it names no live session of this machine: it is unknown here, or its session has ended"
+	found, ok := store.Lookup(values[0])
+	if !ok {
+		return drop(gone)
+	}
+	held, ok := store.Resolve(found.Handle)
+	if !ok {
+		return drop(gone)
+	}
+	parent := &fleet.ParentSession{Machine: svc.self, ID: held.ID, StartedAt: held.StartedAt}
+	// The credential's own start time comes from a complete listing. Before one,
+	// the record of the run says it; while the run's create is still going,
+	// that record may be an earlier session's, so the start is left out.
+	if parent.StartedAt == nil && !held.Open {
+		parent.StartedAt = svc.history.startOfRun(held.Runtime, held.ID)
+	}
+	return sessionProofResult{Session: parent}
+}
+
+// sameSession reports whether two claims name one session. A start time one of
+// them does not give is not a disagreement.
+func sameSession(a, b *fleet.ParentSession) bool {
+	return a.Machine == b.Machine && a.ID == b.ID &&
+		(a.StartedAt == nil || b.StartedAt == nil || a.StartedAt.Equal(*b.StartedAt))
+}
 
 // actingSessionResult is what this service decided about a create's claim to act
 // for a session. The zero value means the request made none.
@@ -54,34 +117,58 @@ func (svc *Service) resolveActingSession(r *http.Request) actingSessionResult {
 	return actingSessionResult{Session: &said}
 }
 
-// createCaller is what a create's request says about who is opening the session.
-type createCaller struct {
+// callerInfo is what a request says about who is asking: who opens a session on
+// a create, who asks for a close (muster #993).
+type callerInfo struct {
 	openedBy *fleet.Opener
-	parent   *fleet.ParentSession
-	// acting and sender are what a create relayed to a peer forwards.
-	acting *fleet.ParentSession
+	// parent is also what a create relayed to a peer forwards as its acting
+	// session, with sender.
+	parent *fleet.ParentSession
 	sender senderFacts
 }
 
-// createCallerOf decides openedBy and parent. First match wins: an honoured
-// acting person; an honoured acting session; the caller's kind, when it is a
-// service or a channel; else unknown. parent is the acting session, so a person
-// acting from a session gives both.
-func (svc *Service) createCallerOf(r *http.Request) createCaller {
-	session := svc.resolveActingSession(r)
-	if session.Dropped != "" {
+// callerOf decides openedBy and parent. First match wins: an honoured
+// acting person; a session (parent); the caller's kind, when it is a service or
+// a channel; else unknown. parent is the session a verified proof names, or the
+// honoured acting session, so a person acting from a session gives both. A proof
+// and a claim that name two different sessions give neither.
+func (svc *Service) callerOf(r *http.Request) callerInfo {
+	claim := svc.resolveActingSession(r)
+	proof := svc.resolveSessionProof(r)
+	dropped := func(what, reason string) {
 		p, _ := principalOf(r)
-		log.Printf("audit: acting-session dropped actor=%q route=%s reason=%q",
-			auditActor(callerFor(p, r).Principal), routeOf(r), session.Dropped)
+		log.Printf("audit: %s dropped actor=%q route=%s reason=%q",
+			what, auditActor(callerFor(p, r).Principal), routeOf(r), reason)
 	}
-	out := createCaller{acting: session.Session, sender: svc.callerFacts(r)}
-	if parent := session.Session; parent != nil {
-		kept := *parent
-		if kept.Machine == svc.self && kept.StartedAt == nil {
-			kept.StartedAt = svc.history.startOf(kept.ID)
+	if claim.Dropped != "" {
+		dropped("acting-session", claim.Dropped)
+	}
+	if proof.Dropped != "" {
+		dropped("session-proof", proof.Dropped)
+	}
+	out := callerInfo{sender: svc.callerFacts(r)}
+	var parent *fleet.ParentSession
+	switch named, proven := claim.Session, proof.Session; {
+	case proven == nil:
+		if named != nil {
+			kept := *named
+			if kept.Machine == svc.self && kept.StartedAt == nil {
+				kept.StartedAt = svc.history.startOf(kept.ID)
+			}
+			parent = &kept
 		}
-		out.parent = &kept
+	case named == nil:
+		parent = proven
+	case sameSession(proven, named):
+		parent = proven
+		if parent.StartedAt == nil {
+			parent.StartedAt = named.StartedAt
+		}
+	default:
+		dropped("parent", fmt.Sprintf("the session proof names %q on %q and the acting-session claim names %q on %q; neither is recorded",
+			proven.ID, proven.Machine, named.ID, named.Machine))
 	}
+	out.parent = parent
 	switch person := actingOf(r).Person; {
 	case person != nil:
 		out.openedBy = &fleet.Opener{Kind: fleet.OpenerPerson, ID: person.ID, Issuer: person.Issuer}
@@ -123,6 +210,19 @@ func (h *historyStore) startOf(id string) *fleet.Timestamp {
 		return nil
 	}
 	at := time.Time(*found)
+	return &at
+}
+
+// startOfRun is the start time of the session this service holds a record of
+// under runtime and id, nil when it holds none or the record has none.
+func (h *historyStore) startOfRun(rt fleet.RuntimeId, id string) *fleet.Timestamp {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	r, ok := h.seen[labelKey{rt, id}]
+	if !ok || r.StartedAt == nil {
+		return nil
+	}
+	at := *r.StartedAt
 	return &at
 }
 

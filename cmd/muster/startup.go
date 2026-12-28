@@ -106,6 +106,9 @@ func finishStartup(ctx context.Context, svc *service.Service, localDriver driver
 	// muster #623: the usage-limit resume, after the reconcile for the same
 	// reason: it sends to sessions.
 	svc.ResumeQuota()
+	// muster #735: continuing past the account-changed dialog, where the machine
+	// is set to. It types into sessions, so it too waits for the reconcile.
+	svc.WatchAccountChanged()
 
 	// Sessions that ended while this service was down are found missing by
 	// one complete local read, and get their closed-session record (#179).
@@ -113,4 +116,7 @@ func finishStartup(ctx context.Context, svc *service.Service, localDriver driver
 	sweepCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	svc.SweepLocal(sweepCtx)
 	cancel()
+	// muster #993: from here each live session's last state is kept no more
+	// than about a minute old.
+	svc.StartStateKeeper()
 }

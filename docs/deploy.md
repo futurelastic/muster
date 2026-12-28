@@ -691,6 +691,14 @@ Nobody repoints it to publish something by hand.
 skipped per package, so naming an already-published tag ends green with every
 package reported as skipped, and re-running a half-finished publish completes it.
 
+**After a final, file its release notes.** With trunk and its tags fetched, run
+`scripts/release-notes-guard.sh --file` and commit what it leaves on trunk: it
+moves the entries the final carries (the files in `docs/release-notes.d/`, and
+any under "Next version (unreleased)") under the final's own heading in
+`docs/release-notes.md`. An entry merged after the tag stays unreleased.
+`release-auto.yml` is red and cuts no further candidate until that is done
+(`scripts/release-notes-guard.sh`).
+
 A `release-npm.yml` dispatch with `dry_run: false` fails at once with a message
 naming the route above — it could only ever fail to authenticate (`ENEEDAUTH`).
 The reconcile only ever considers the newest final, never an older one: publishing

@@ -253,18 +253,25 @@ func TestBypassInASandboxConfiguresOnlyThatSessionsOwnRuntime(t *testing.T) {
 	if err != nil {
 		t.Fatalf("the session's own config was not written: %v", err)
 	}
-	// external_directory is an object of rules (muster #298), the three tool
-	// families are plain actions: decode each entry as it is written.
+	// external_directory (muster #298) and read (muster #882) are objects of
+	// rules, the three tool families are plain actions: decode each entry as it is
+	// written.
 	var cfg struct {
 		Permission map[string]json.RawMessage `json:"permission"`
 	}
 	if err := json.Unmarshal(raw, &cfg); err != nil {
 		t.Fatalf("config is not JSON: %v", err)
 	}
-	for _, tool := range []string{"edit", "bash", "webfetch"} {
+	// doom_loop (muster #966) is the 1.x line's question about a repeated call.
+	for _, tool := range []string{"edit", "bash", "webfetch", "doom_loop"} {
 		if got := string(cfg.Permission[tool]); got != `"allow"` {
 			t.Errorf("permission.%s = %s, want \"allow\"", tool, got)
 		}
+	}
+	// muster #882: the runtime asks before it reads either shape of env file.
+	var reads map[string]string
+	if err := json.Unmarshal(cfg.Permission["read"], &reads); err != nil || reads["*.env"] != "allow" || reads["*.env.*"] != "allow" {
+		t.Errorf("permission.read = %s, want both env-file patterns allowed", cfg.Permission["read"])
 	}
 	if _, ok := cfg.Permission["external_directory"]; !ok {
 		t.Errorf("permission.external_directory is missing, so a path outside the working directory parks the session: %s", raw)
@@ -685,9 +692,9 @@ func TestRespond_SessionThatIsNotParkedIsRefused(t *testing.T) {
 	}
 }
 
-// A runtime question is a different surface. It is never answered with a guessed
-// choice: the caller is told it is unsupported, and why.
-func TestRespond_AQuestionAskStaysUnsupportedWithAReason(t *testing.T) {
+// A question the driver cannot read (no questions in it) is never answered with a
+// guessed choice: the caller is told it is unsupported, and why.
+func TestRespond_AnUnreadableQuestionStaysUnsupportedWithAReason(t *testing.T) {
 	f := newFakeServer(t)
 	d := newTestDriver(t, f)
 	ref := createOne(t, d, "/work/x", "key-1")

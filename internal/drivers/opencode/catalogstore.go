@@ -318,7 +318,8 @@ func (d *Driver) startCatalogRefresh() {
 	done := d.refreshDone
 	go func() {
 		defer close(done)
-		d.refreshCatalog(ctx)
+		// muster #816: a panic costs this read; the stored list goes on being served.
+		d.contained("the start-up read of the model catalog", func() { d.refreshCatalog(ctx) })
 	}()
 }
 

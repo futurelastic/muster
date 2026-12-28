@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -67,6 +68,54 @@ func fetchOpenAPI(t *testing.T, srv *httptest.Server, token string) (openAPIDoc,
 		t.Fatalf("the description is not JSON: %v", err)
 	}
 	return doc, raw
+}
+
+// muster #934: the three places `marker` is published are marked deprecated, each
+// saying what to use instead, and nothing else is.
+func TestOpenAPI_MarkerIsDeprecated(t *testing.T) {
+	_, srv, _ := openAPIRig(t, Config{Token: testToken})
+	_, raw := fetchOpenAPI(t, srv, testToken)
+	var doc any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	marked := map[string]string{}
+	var walk func(v any, at string)
+	walk = func(v any, at string) {
+		switch x := v.(type) {
+		case map[string]any:
+			if x["deprecated"] == true {
+				description, _ := x["description"].(string)
+				marked[at] = description
+			}
+			for k, child := range x {
+				walk(child, at+"/"+k)
+			}
+		case []any:
+			for i, child := range x {
+				walk(child, at+"/"+strconv.Itoa(i))
+			}
+		}
+	}
+	walk(doc, "")
+
+	// SessionLean is the same session under `?detail=`.
+	want := map[string]string{
+		"/components/schemas/CreateSessionInput/properties/marker":  "`name`",
+		"/components/schemas/Session/properties/marker":             "`name`",
+		"/components/schemas/SessionLean/properties/marker":         "`name`",
+		"/components/schemas/RuntimePolicyScope/properties/markers": "`agents`",
+	}
+	for at, instead := range want {
+		if !strings.Contains(marked[at], instead) {
+			t.Errorf("%s: marked deprecated with %q, want it to name %s", at, marked[at], instead)
+		}
+	}
+	for at := range marked {
+		if _, ok := want[at]; !ok {
+			t.Errorf("%s is marked deprecated and is not one of the three", at)
+		}
+	}
 }
 
 // The route set of the description and the router's own, in both directions.

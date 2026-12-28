@@ -7,7 +7,8 @@
 #   scripts/ci-macos-codex.sh driver   sign-in, sessions and the doctor's rows, with a
 #                                      stand-in server
 #   scripts/ci-macos-codex.sh pinned   the pinned server itself, downloaded and checked
-#                                      against its published digest; nobody is signed in
+#                                      against its published digest; nobody is signed in.
+#                                      `muster compat --codex` must pass on it
 #
 # A skipped test fails the part, and so does one that is not there: a proof that went
 # away with a rename or a build tag must not leave the step green.
@@ -16,15 +17,14 @@ set -eu
 cd "$(dirname "$0")/.."
 work="$(mktemp -d)"
 export MUSTER_SANDBOX_REQUIRE=1
+# The processes `driver` runs beside the compat one. The hosted Mac has three cores.
+others=3
 
-# passed <package> <pattern> <test>...: the tests of the pattern pass, none is skipped,
-# and each named one is among them.
-passed() {
-	package="$1"
-	pattern="$2"
-	shift 2
-	code=0
-	go test "$package" -run "$pattern" -count=1 -v -timeout 15m >"$work/log" 2>&1 || code=$?
+# judge <exit code> <test>...: reads $work/log. The run passed, no test was skipped and
+# each named one passed.
+judge() {
+	code="$1"
+	shift
 	grep -v '^=== \| audit: ' "$work/log" || true
 	[ "$code" = 0 ] || exit "$code"
 	if grep -F -- '--- SKIP' "$work/log"; then
@@ -37,6 +37,67 @@ passed() {
 			exit 1
 		fi
 	done
+}
+
+# passed <package> <pattern> <test>...: the tests of the pattern pass, none is skipped,
+# and each named one is among them.
+passed() {
+	package="$1"
+	pattern="$2"
+	shift 2
+	code=0
+	go test "$package" -run "$pattern" -count=1 -v -timeout 15m >"$work/log" 2>&1 || code=$?
+	judge "$code" "$@"
+}
+
+# side_by_side <package> <pattern> <test>...: what `passed` proves, in several processes
+# at once (muster #984). These tests mostly wait, on real processes and on their own
+# deadlines, so one process leaves the machine idle.
+#
+# Processes, not t.Parallel: tests set variables of the environment and count in package
+# variables, and a process shares neither. Each `go test` links a binary of its own, so
+# a test that looks for what it left running finds no other process's. One folder is
+# shared: on macOS a compat run works under /private/tmp, and a test counts the folders
+# there before and after. So every Compat_ and Candidate_ test is in the first process,
+# and a test that runs RunCompat must be named like them.
+#
+# -parallel: the compat tests' own subtests wait too, and the default is one per CPU.
+side_by_side() {
+	package="$1"
+	pattern="$2"
+	shift 2
+	go test "$package" -list "$pattern" >"$work/list" 2>&1 || {
+		cat "$work/list"
+		exit 1
+	}
+	names="$(grep '^Test' "$work/list" || true)"
+	if [ -z "$names" ]; then
+		echo "no test matches $pattern" >&2
+		exit 1
+	fi
+	printf '%s\n' "$names" | grep -E '^Test(Compat|Candidate)_' >"$work/names.0" || true
+	printf '%s\n' "$names" | grep -vE '^Test(Compat|Candidate)_' |
+		awk -v n="$others" -v dir="$work" '{ print > (dir "/names." (NR - 1) % n + 1) }'
+	pids=
+	logs=
+	for list in "$work"/names.*; do
+		[ -s "$list" ] || continue
+		log="$work/log.${list##*.}"
+		logs="$logs $log"
+		go test "$package" -run "^($(paste -sd '|' "$list"))\$" -count=1 -v -parallel 8 -timeout 15m >"$log" 2>&1 &
+		pids="$pids $!"
+	done
+	code=0
+	for pid in $pids; do
+		wait "$pid" || code=$?
+	done
+	# shellcheck disable=SC2086 # one word for each log; mktemp's folder has no space
+	cat $logs >"$work/log"
+	# Every test that is listed ran, whichever process had it.
+	for name in $names; do
+		set -- "$@" "$name"
+	done
+	judge "$code" "$@"
 }
 
 case "${1:-}" in
@@ -57,7 +118,12 @@ label)
 		TestProfile_WithoutASessionIsUnchanged
 	;;
 driver)
-	passed ./internal/drivers/codex '^Test(SignIn_|Session_[^O]|Create_|Close_|Restart_|Resume_|Seat_|Revive_|Rollout_|Switch_|Routes_|Send_|Respond_|Interrupt_|View_|Take_|GiveBack_|Start_|SystemProblem)' \
+	side_by_side ./internal/drivers/codex '^Test(SignIn_|Session_[^O]|Create_|Close_|Restart_|Resume_|Seat_|Revive_|Rollout_|Switch_|Routes_|Send_|Respond_|Interrupt_|View_|Take_|GiveBack_|Start_|SystemProblem|Compat_|Candidate_)' \
+		TestCompat_StandInPasses \
+		TestCompat_EveryCheckCanFail \
+		TestCompat_NothingTriedIsAnError \
+		TestCompat_AnotherVersion \
+		TestCandidate_OnlyTheCheck \
 		TestSignIn_SeatIsEmptyClosedAndServerIsGone \
 		TestSignIn_ServerGetsABuiltEnvironment \
 		TestSignIn_EveryOtherEndLeavesNothing \
@@ -138,25 +204,12 @@ driver)
 	passed ./cmd/muster '^TestCheckCodex' TestCheckCodexRuntime TestCheckCodexGuardAndSandbox TestCheckCodexSeats
 	;;
 pinned)
-	case "$(uname -m)" in
-	arm64)
-		arch=aarch64
-		digest=7ccbc8fe7dee6e607b6c112327a1462c794f4a494eb3ce5f8d8a2b3764c43588
-		;;
-	*)
-		arch=x86_64
-		digest=cc067ea3b7eb44755eb0f1bdfd7181189f2f9982aa189924bd3eca27cf958fff
-		;;
-	esac
-	curl -fsSL -o "$work/package.tar.gz" \
-		"https://github.com/openai/codex/releases/download/rust-v0.180.0/codex-app-server-package-$arch-apple-darwin.tar.gz"
-	echo "$digest  $work/package.tar.gz" | shasum -a 256 -c -
-	mkdir "$work/package"
-	tar -xzf "$work/package.tar.gz" -C "$work/package"
+	./scripts/codex-package.sh "$work/package"
 	export MUSTER_CODEX_PACKAGE="$work/package"
 	passed ./internal/drivers/codex '^(TestPinnedServer_|TestSession_OtherPreferences$)' \
 		TestPinnedServer_StartsAThreadUnderTheProfile \
 		TestSession_OtherPreferences
+	./scripts/ci-codex-compat.sh "$work/package"
 	;;
 *)
 	echo "usage: $0 label|driver|pinned" >&2

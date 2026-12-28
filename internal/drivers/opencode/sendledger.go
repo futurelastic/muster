@@ -110,6 +110,9 @@ type sendEntry struct {
 
 	result fleet.DeliveryReceipt
 	err    error
+	// unsent is the failure of a post that reached none of the wire. err is then
+	// only the post's own view of it; answer says it again for each waiter.
+	unsent error
 
 	createdAt  time.Time
 	acceptedAt time.Time
@@ -380,13 +383,26 @@ func (l *sendLedger) submit(ctx context.Context, id, text, key string, link post
 func (l *sendLedger) await(ctx context.Context, e *sendEntry) (fleet.DeliveryReceipt, error) {
 	select {
 	case <-e.done:
-		l.mu.Lock()
-		rec, err := e.result, e.err
-		l.mu.Unlock()
-		return rec, err
+		return l.answer(ctx, e)
 	case <-ctx.Done():
 		return l.leave(ctx, e)
 	}
+}
+
+// answer is what one waiter is told once the entry has ended.
+//
+// "Nothing was sent" is said again for THIS waiter (muster #740): whether it
+// carries runtime-silent turns on why this caller left, and the post's own
+// context cannot say that — the last caller to leave cancels it, so a deadline
+// would read as a hang-up. A close of the session or a service stop cancelled the
+// post for a reason of its own, and that answer stands.
+func (l *sendLedger) answer(ctx context.Context, e *sendEntry) (fleet.DeliveryReceipt, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if e.unsent != nil && !e.interrupted && !l.closed {
+		return fleet.DeliveryReceipt{}, l.d.nothingSentError(ctx, e.id, e.unsent)
+	}
+	return e.result, e.err
 }
 
 // leave is a waiter giving up. While others remain the send goes on and this
@@ -410,6 +426,7 @@ func (l *sendLedger) leave(ctx context.Context, e *sendEntry) (fleet.DeliveryRec
 		// yet. Mark the entry cancelled so it refuses to post, take it out, and
 		// answer: nothing was sent. The goroutine settles only its own pointer.
 		e.cancelled = true
+		closed := e.interrupted
 		l.removeLocked(e)
 		l.mu.Unlock()
 		// muster #770: a send that gave up while a move was starting its session is
@@ -418,7 +435,11 @@ func (l *sendLedger) leave(ctx context.Context, e *sendEntry) (fleet.DeliveryRec
 		if m := l.d.moveFor(e.id); m != nil {
 			cause = l.d.beingMovedError(m.size)
 		}
-		return fleet.DeliveryReceipt{}, l.d.nothingSentError(ctx, e.id, cause)
+		unsent := l.d.nothingSentError(ctx, e.id, cause)
+		if closed {
+			unsent.Reason = "" // muster #987: as in enterPosting
+		}
+		return fleet.DeliveryReceipt{}, unsent
 	default:
 		if !mayHaveSent {
 			// Past liveFor but before the connection: cancel the post and wait for
@@ -428,10 +449,7 @@ func (l *sendLedger) leave(ctx context.Context, e *sendEntry) (fleet.DeliveryRec
 			}
 			l.mu.Unlock()
 			<-e.done
-			l.mu.Lock()
-			rec, err := e.result, e.err
-			l.mu.Unlock()
-			return rec, err
+			return l.answer(ctx, e)
 		}
 		// On the wire: let the post run to its answer or its bound, and leave with
 		// unknown. The entry stays so a repeat joins it.
@@ -448,12 +466,47 @@ func (l *sendLedger) run(e *sendEntry, text string, post postLink) {
 	defer l.wg.Done()
 	ctx := e.ctx
 
+	release := func() {}
+	// What a panic below has to settle: the delivery link and a create's opening
+	// report, when the post had not yet said how it ended.
+	var linked string
+	var report *openingReport
+	var srv *server
+	// muster #816: a panic costs this send. Its waiters are answered as for any post
+	// that failed — nothing sent, or unknown once the prompt may be on the wire — and
+	// the session is left unlocked.
+	defer func() {
+		p := recover()
+		if p == nil {
+			return
+		}
+		l.d.sayPanic("sending to session "+e.id, p)
+		release()
+		sent := e.probe.mayHaveSent()
+		if linked != "" && !sent {
+			l.d.links.RemoveLink(linked)
+		}
+		if srv != nil {
+			// As for a post that failed: what was read of the runtime may be out of
+			// date, and a prompt on the wire may be running.
+			if sent {
+				l.d.endIdleStretch(e.id)
+			}
+			l.d.invalidateStatus(srv)
+		}
+		if report != nil {
+			l.d.openingPosted(report, errPanicked("the send"), sent)
+		}
+		l.settlePost(e, errPanicked("the send"))
+	}()
+
 	known, unlock, err := l.d.liveFor(ctx, e.id)
 	if err != nil {
 		l.settleStart(e, err)
 		return
 	}
-	release := sync.OnceFunc(unlock)
+	release = sync.OnceFunc(unlock)
+	srv = known.srv
 	// The probe releases the lock the moment the prompt is on the wire. This must
 	// be set after liveFor, while the lock is held.
 	e.probe.onWritten = release
@@ -462,11 +515,13 @@ func (l *sendLedger) run(e *sendEntry, text string, post postLink) {
 		release()
 		return
 	}
+	report = post.opening
 	// muster #749: what waits for this session's next turn is written first, so
 	// the turn this prompt starts reads it.
 	l.d.postNextTurn(ctx, known, e.id)
 	// muster #738: the message's id is chosen and linked before the post.
 	link := l.d.linkMessage(e.id, post.delivery, text, post.labelled)
+	linked = link.ID
 	if post.writing != nil {
 		post.writing() // muster #605
 	}
@@ -479,6 +534,7 @@ func (l *sendLedger) run(e *sendEntry, text string, post postLink) {
 	case isNotFound(perr), isRuntimeRefusal(perr), !e.probe.mayHaveSent():
 		l.d.links.RemoveLink(link.ID) // nothing was written
 	}
+	linked = ""
 	if perr == nil {
 		// A new turn supersedes the one a restart interrupted (muster #282), and is
 		// one a listing will have to read the end of (muster #426).
@@ -490,6 +546,7 @@ func (l *sendLedger) run(e *sendEntry, text string, post postLink) {
 	release()
 	// Before the waiters wake, so a create's answer reads it (muster #751).
 	if post.opening != nil {
+		report = nil // told once: the recover above must not tell it again
 		l.d.openingPosted(post.opening, perr, e.probe.mayHaveSent())
 	}
 	l.settlePost(e, perr)
@@ -503,7 +560,13 @@ func (l *sendLedger) enterPosting(e *sendEntry, opening *openingReport) bool {
 	defer l.mu.Unlock()
 	if e.cancelled || e.interrupted || e.ctx.Err() != nil {
 		if !e.settled {
-			e.err = l.d.nothingSentError(e.ctx, e.id, nil)
+			unsent := l.d.nothingSentError(e.ctx, e.id, nil)
+			if e.interrupted {
+				// muster #987: a close stopped the send, which says nothing of
+				// the runtime, and the post's context was not cancelled to say so.
+				unsent.Reason = ""
+			}
+			e.err = unsent
 			l.removeLocked(e)
 			e.finish()
 		}
@@ -574,6 +637,7 @@ func (l *sendLedger) settlePost(e *sendEntry, err error) {
 		// Nothing reached the wire: a refused or dropped connection, a slot wait, a
 		// 2.x pre-request that failed, or a cancel before the write. Retryable, and
 		// nothing was written; the underlying cause is kept in the message.
+		e.unsent = err
 		e.err = l.d.nothingSentError(e.ctx, e.id, err)
 		l.removeLocked(e)
 	default:

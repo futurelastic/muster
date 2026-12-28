@@ -39,6 +39,10 @@ func (d *Driver) SetDeliveryLinks(l driver.DeliveryLinks) { d.links = l }
 // `enqueue` line it was queued by.
 const linkSendTimeSlack = 50 * time.Millisecond
 
+// linkCommandWait is how long proveLink waits for the line of a slash command
+// that opens a conversation (see proveLink).
+const linkCommandWait = time.Second
+
 // linkText is the hash a link keeps of a text on this runtime: of the form both
 // the submit and the read compare.
 func linkText(text string) string {
@@ -230,9 +234,10 @@ type linkLineProof struct {
 
 // linkCandidates reads a transcript from offset for the lines that could be the
 // one a write produced: a new `enqueue` with its text, or a new `user` line with
-// its text that no such `enqueue` explains. since is the moment before the
-// write: nothing sent earlier is a candidate, so a message somebody queued
-// before the write is not taken for this one.
+// its text that no such `enqueue` explains. A slash command's line is its `user`
+// line or, for one the runtime runs itself, the echo (muster #881). since is
+// the moment before the write: nothing sent earlier is a candidate, so a message
+// somebody queued before the write is not taken for this one.
 func linkCandidates(path string, offset int64, sha string, since time.Time) []linkLineProof {
 	f, err := os.Open(path)
 	if err != nil {
@@ -249,15 +254,21 @@ func linkCandidates(path string, offset int64, sha string, since time.Time) []li
 	var queued []time.Time
 	for sc.Scan() {
 		kind, text, source, ok := extractTranscriptCandidate(sc.Bytes())
-		if !ok || kind == "command" || linkText(text) != sha {
+		if !ok || linkText(text) != sha {
 			continue
 		}
 		var l struct {
 			UUID      json.RawMessage `json:"uuid"`
 			Timestamp json.RawMessage `json:"timestamp"`
 			SentAtMs  json.RawMessage `json:"sentAtMs"`
+			Run       json.RawMessage `json:"commandRun"`
 		}
 		if json.Unmarshal(sc.Bytes(), &l) != nil {
+			continue
+		}
+		// The result of a command the runtime ran names it too, and the record
+		// serves the echo alone: counted, it would be a second fitting line.
+		if kind == "command" && !jsonAbsent(l.Run) {
 			continue
 		}
 		at := rawTime(l.Timestamp)
@@ -317,14 +328,19 @@ func nearAny(t time.Time, all []time.Time) bool {
 // It waits for that line in one case only: the conversation had no file before
 // the write, so a submit confirmed by the screen can be ahead of the file. The
 // wait holds the session's composer lock, so it ends early for a caller waiting
-// with priority, and leaves the receipt time to get back.
+// with priority, and leaves the receipt time to get back. A slash command is
+// waited for more briefly: some write no line at all.
 func (d *Driver) proveLink(ctx context.Context, ref fleet.SessionRef, w linkWrite, text string) {
 	if w.link.ID == "" || w.link.Conversation == "" || w.link.Mixed {
 		return
 	}
 	found := linkCandidates(w.src.path, w.src.offset, w.link.TextSHA256, w.link.Written)
-	if len(found) == 0 && !w.existed && leadingCommand(text) == "" {
-		end := d.now().Add(submitConfirmWindow)
+	if len(found) == 0 && !w.existed {
+		wait := submitConfirmWindow
+		if leadingCommand(text) != "" {
+			wait = linkCommandWait
+		}
+		end := d.now().Add(wait)
 		for len(found) == 0 && d.now().Before(end) && !d.preempted(ref.ID) {
 			if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < confirmReserve {
 				break
@@ -430,10 +446,16 @@ func (ls *recLinks) judge(e *recEnvelope, ts time.Time, entries []recEntry) {
 	switch e.Type {
 	case "user":
 		full, uuid, sent = userText(e.Message.Content), rawString(e.UUID), rawMillis(e.SentAtMs)
+	case "system":
+		full, uuid = rawString(e.Content), rawString(e.UUID)
 	case "attachment":
 		full, sent = e.Attachment.prompt, rawTime(e.Attachment.timestamp)
 	default:
 		return
+	}
+	// A slash command is recorded as markup; what was sent is the command.
+	if line, ok := typedCommand(full); ok {
+		full = line
 	}
 	sha := linkText(full)
 

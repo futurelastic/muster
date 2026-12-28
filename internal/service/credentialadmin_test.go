@@ -2,11 +2,13 @@ package service
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -89,10 +91,25 @@ func (m *managerDriver) CurrentLogin(provider string) (fleet.CredentialLogin, er
 	return fleet.CredentialLogin{State: fleet.LoginApproved}, nil
 }
 
+// muster #628: the saved token files.
+func (m *managerDriver) SavedCredentials(context.Context) (fleet.SavedCredentials, error) {
+	if err := m.note("saved-list"); err != nil {
+		return fleet.SavedCredentials{}, err
+	}
+	return fleet.SavedCredentials{Complete: true}, nil
+}
+func (m *managerDriver) RemoveSavedCredential(_ context.Context, digest string, force bool) (fleet.SavedCredentialRemoval, error) {
+	if err := m.note("saved-remove " + digest + " " + strconv.FormatBool(force)); err != nil {
+		return fleet.SavedCredentialRemoval{}, err
+	}
+	return fleet.SavedCredentialRemoval{Digest: digest, Kind: fleet.SavedLongLivedToken, Removed: true, CopiesRemoved: 1}, nil
+}
+
 var (
-	_ driver.CredentialManager     = (*managerDriver)(nil)
-	_ driver.CredentialLoginCoder  = (*managerDriver)(nil)
-	_ driver.CredentialLoginReader = (*managerDriver)(nil)
+	_ driver.SavedCredentialManager = (*managerDriver)(nil)
+	_ driver.CredentialManager      = (*managerDriver)(nil)
+	_ driver.CredentialLoginCoder   = (*managerDriver)(nil)
+	_ driver.CredentialLoginReader  = (*managerDriver)(nil)
 )
 
 var (
@@ -153,6 +170,8 @@ var credRoutes = []struct{ method, path, body string }{
 	{"GET", "/v1/runtimes/rt/credentials/openai/subscription/login", ""},
 	{"PUT", "/v1/runtimes/rt/credentials/openai/subscription/login/a1", `{"code":"ABCD-1234#WXYZ-5678"}`},
 	{"DELETE", "/v1/runtimes/rt/credentials/openai/subscription", ""},
+	{"GET", "/v1/runtimes/rt/saved-credentials", ""},
+	{"DELETE", "/v1/runtimes/rt/saved-credentials/c-0123456789ab", ""},
 }
 
 // captureCredLog collects the service's log until the test ends and returns a reader
@@ -216,6 +235,7 @@ func TestCredentials_AHolderReachesTheDriverOnEveryRoute(t *testing.T) {
 	want := []string{
 		"link openai " + adminSecret, "unlink openai", "login-start openai", "login-status openai a1",
 		"login-current openai", "login-code openai a1 ABCD-1234#WXYZ-5678", "sign-out openai",
+		"saved-list", "saved-remove c-0123456789ab false",
 	}
 	for i, rt := range credRoutes {
 		code, body := credDo(t, srv, "tok-cred", rt.method, rt.path, rt.body)

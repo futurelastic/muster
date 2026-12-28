@@ -408,6 +408,23 @@ type AccountDefault struct {
 	ID string `json:"id"`
 }
 
+// AccountRemoval is the answer of DELETE /v1/runtimes/{runtime}/accounts/{id}
+// (muster #796): the account's stored sign-in is gone from this machine.
+// Nothing was revoked at the provider.
+type AccountRemoval struct {
+	ID      string `json:"id"`
+	Removed bool   `json:"removed"`
+	// Default is the default account after the remove, absent when the machine
+	// has none.
+	Default string `json:"default,omitempty"`
+	// StillSignedInBy names the variables of the machine's declared environment
+	// that still sign in a session naming no account, after the machine's own
+	// sign-in was removed. No remove touches them.
+	StillSignedInBy []string `json:"stillSignedInBy,omitempty"`
+	// Reason says what the remove could not take away.
+	Reason string `json:"reason,omitempty"`
+}
+
 // PlanWindow is one usage window of a subscription plan.
 type PlanWindow struct {
 	// Window names the window: "5h", "weekly", or "<model>-<window>" for a window
@@ -702,5 +719,57 @@ type CredentialRemoval struct {
 	Kind     CredentialKind `json:"kind"`
 	// Removed is false when there was nothing of that kind to remove: the call is
 	// idempotent, so the caller learns which it was here rather than from an error.
+	// On a revoking sign-out it is also false when the sign-in is still there.
 	Removed bool `json:"removed"`
+
+	// The fields below are set only by a sign-out that revokes the login at the
+	// provider (muster #628). A runtime whose sign-out only forgets a stored
+	// sign-in sets none of them.
+
+	// AccountID is the id, in the account list, of the account signed out.
+	AccountID string `json:"accountId,omitempty"`
+	// Account is the address and plan the runtime reported for it before the
+	// sign-out. Absent when nobody was signed in.
+	Account *RuntimeCredentialAccount `json:"account,omitempty"`
+	// LoginKind is what kind of login was revoked.
+	LoginKind LoginKind `json:"loginKind,omitempty"`
+	// State is where the sign-in stands after the call: signed-out when a new
+	// session proved it, shadowed when something else still signs the runtime
+	// in, failed when the sign-in is still there.
+	State CredentialLoginState `json:"state,omitempty"`
+	// Revocation is whether the runtime said the provider confirmed it. Signed
+	// out on this machine and revoked at the provider are two facts.
+	Revocation RevocationState `json:"revocation,omitempty"`
+	// Sessions is how many live sessions were on the account just before. None
+	// is moved or closed. Absent when they could not be counted, which is not
+	// zero.
+	Sessions *int `json:"sessions,omitempty"`
+	// StillSignedInBy names the variables the machine's declared session
+	// environment hands a session that names no account, so such a session is
+	// still signed in by one of them.
+	StillSignedInBy []string `json:"stillSignedInBy,omitempty"`
+	// Reason says in a sentence anything the fields above do not. It holds no
+	// address, path or value.
+	Reason string `json:"reason,omitempty"`
 }
+
+// LoginKind is what kind of login a revoking sign-out revoked. The set is open.
+type LoginKind string
+
+const (
+	// LoginKindInteractive is a sign-in a person approved, which renews itself.
+	LoginKindInteractive LoginKind = "interactive"
+	// LoginKindLongLivedToken is a long-lived token kept as the stored sign-in.
+	LoginKindLongLivedToken LoginKind = "long-lived-token"
+)
+
+// RevocationState is what is known of a revocation at the provider.
+type RevocationState string
+
+const (
+	// RevocationConfirmed: the runtime reported the sign-out done.
+	RevocationConfirmed RevocationState = "confirmed"
+	// RevocationUnconfirmed: it did not say so, and the login may still work
+	// until it is revoked at the provider.
+	RevocationUnconfirmed RevocationState = "unconfirmed"
+)

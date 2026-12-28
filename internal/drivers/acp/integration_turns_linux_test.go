@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -24,16 +25,20 @@ import (
 // Turns of the real agent, against a model that is a server of this test on
 // loopback: no credential, and nothing is spent. A word of the last message says
 // what the model answers: WAIT holds its answer until released, RUN asks for a
-// shell command (the rest of the line), and CALL for the messaging tool.
+// shell command (the rest of the line), READ for a read of a file, FOUR for the
+// same shell command four times in one answer, and CALL for the messaging tool.
 type stubModel struct {
 	release chan struct{}
 
 	mu   sync.Mutex
 	seen []string // the user messages of each request, joined
+	with []string // the model and the effort level of each, as "m1 high"
 }
 
 func (m *stubModel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var body struct {
+		Model    string `json:"model"`
+		Effort   string `json:"reasoning_effort"`
 		Messages []struct {
 			Role    string `json:"role"`
 			Content any    `json:"content"`
@@ -72,6 +77,7 @@ func (m *stubModel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if turn {
 		m.mu.Lock()
 		m.seen = append(m.seen, strings.Join(users, "\n"))
+		m.with = append(m.with, strings.TrimSpace(body.Model+" "+body.Effort))
 		m.mu.Unlock()
 	}
 	w.Header().Set("Content-Type", "text/event-stream")
@@ -85,14 +91,32 @@ func (m *stubModel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(w, "data: %s\n\n", raw)
 		w.(http.Flusher).Flush()
 	}
-	call := func(name string, arguments map[string]any) {
+	// calls answers with the one call n times over.
+	calls := func(n int, name string, arguments map[string]any) {
 		raw, _ := json.Marshal(arguments)
-		send(map[string]any{"role": "assistant", "tool_calls": []any{map[string]any{"index": 0, "id": "call_1", "type": "function",
-			"function": map[string]any{"name": name, "arguments": string(raw)}}}}, nil)
+		var list []any
+		for i := range n {
+			list = append(list, map[string]any{"index": i, "id": fmt.Sprintf("call_%d", i+1), "type": "function",
+				"function": map[string]any{"name": name, "arguments": string(raw)}})
+		}
+		send(map[string]any{"role": "assistant", "tool_calls": list}, nil)
 		send(map[string]any{}, "tool_calls")
 		fmt.Fprint(w, "data: [DONE]\n\n")
 	}
+	call := func(name string, arguments map[string]any) { calls(1, name, arguments) }
 	if turn && !after {
+		if _, path, ok := strings.Cut(last, "WRITE "); ok {
+			call("write", map[string]any{"filePath": path, "content": "written by the stub\n"})
+			return
+		}
+		if _, path, ok := strings.Cut(last, "READ "); ok {
+			call("read", map[string]any{"filePath": path})
+			return
+		}
+		if _, command, ok := strings.Cut(last, "FOUR "); ok {
+			calls(4, "bash", map[string]any{"command": command, "description": "run it"})
+			return
+		}
 		if _, command, ok := strings.Cut(last, "RUN "); ok {
 			call("bash", map[string]any{"command": command, "description": "run it"})
 			return
@@ -122,6 +146,15 @@ func (m *stubModel) requests() []string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return append([]string(nil), m.seen...)
+}
+
+func (m *stubModel) askedWith() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.with) == 0 {
+		return ""
+	}
+	return m.with[len(m.with)-1]
 }
 
 // toolServer is a tool server with one tool, as far as the agent needs one.
@@ -173,7 +206,10 @@ func realTurns(t *testing.T) (*rig, Config, *stubModel) {
 	inline, err := json.Marshal(map[string]any{"model": "stub/m1", "small_model": "stub/m1",
 		"provider": map[string]any{"stub": map[string]any{"npm": "@ai-sdk/openai-compatible", "name": "stub",
 			"options": map[string]any{"baseURL": llm.URL + "/v1", "apiKey": "x"},
-			"models":  map[string]any{"m1": map[string]any{"name": "m1", "limit": map[string]any{"context": 100000, "output": 4000}}}}}})
+			"models": map[string]any{"m1": map[string]any{"name": "m1", "limit": map[string]any{"context": 100000, "output": 4000}},
+				// A model with effort levels, which the agent lists only while it is chosen.
+				"m2": map[string]any{"name": "m2", "limit": map[string]any{"context": 100000, "output": 4000}, "reasoning": true,
+					"variants": map[string]any{"low": map[string]any{"reasoningEffort": "low"}, "high": map[string]any{"reasoningEffort": "high"}}}}}}})
 	must(t, err)
 	file := filepath.Join(t.TempDir(), "inline.json")
 	must(t, os.WriteFile(file, inline, 0o600))
@@ -239,15 +275,35 @@ func TestRealAgent_TurnsAndAResume(t *testing.T) {
 	if !strings.Contains(last, "first-message") || !strings.Contains(last, "third-message") {
 		t.Errorf("after the resume the model was given %q", last)
 	}
+	// The record has both sides, and each message of the agent once.
+	record := all(t, d, s)
+	for _, want := range []string{"user text WAIT first-message", "assistant text ok", "user text third-message"} {
+		if !slices.Contains(record, want) {
+			t.Errorf("the record has no %q: %q", want, record)
+		}
+	}
+	if !slices.ContainsFunc(record, func(e string) bool {
+		return strings.HasPrefix(e, "assistant tool "+messagingName) && strings.Contains(e, " completed ") && strings.HasSuffix(e, " -> none")
+	}) {
+		t.Errorf("the record has no call of the messaging tool: %q", record)
+	}
 	// And over a restart of the service.
 	mustQueue(t, d, s, "WAIT fourth-message")
 	eventually(t, "the model is asked", func() bool { return len(model.requests()) == 5 })
+	eventually(t, "the message is in the record", func() bool { return slices.Contains(all(t, d, s), "user text WAIT fourth-message") })
+	before := all(t, d, s)
 	must(t, d.Shutdown())
 	d = open(t, cfg)
 	waitStatus(t, d, s, fleet.StatusWorking)
+	if got := all(t, d, s); !slices.Equal(got, before) {
+		t.Errorf("after a restart the record is %q, was %q", got, before)
+	}
 	model.release <- struct{}{}
 	if st := answered(t, d, s, model, 5); st.LastTurn != nil {
 		t.Errorf("the turn over the restart ended %+v", st.LastTurn)
+	}
+	if got := all(t, d, s); !slices.Equal(got, append(before, "assistant text ok")) {
+		t.Errorf("after the turn the record is %q", got)
 	}
 	mustClose(t, d, s)
 	r.nothingLeft(d, "the close")
@@ -293,6 +349,230 @@ export default async () => ({"tool.execute.before": async (input, output) => {
 	}
 	if st := answered(t, d, s, model, before+1); st.LastTurn != nil {
 		t.Errorf("the next turn ended %+v", st.LastTurn)
+	}
+	mustClose(t, d, s)
+	r.nothingLeft(d, "the close")
+}
+
+// asksFirst has the real agent ask before a shell command.
+func asksFirst(t *testing.T, cfg Config) {
+	t.Helper()
+	file := cfg.SessionEnv[0].FromFile
+	raw, err := os.ReadFile(file)
+	must(t, err)
+	var inline map[string]any
+	must(t, json.Unmarshal(raw, &inline))
+	inline["permission"] = map[string]any{"bash": "ask", "edit": "ask"}
+	raw, err = json.Marshal(inline)
+	must(t, err)
+	must(t, os.WriteFile(file, raw, 0o600))
+}
+
+// The real agent's requests: each answer does what it says, one that is pending
+// over a restart of the service can be answered, and after an interrupt with one
+// pending the next message is answered.
+func TestRealAgent_PermissionRequests(t *testing.T) {
+	r, cfg, model := realTurns(t)
+	asksFirst(t, cfg)
+	d := open(t, cfg)
+	cwd := t.TempDir()
+	s := mustCreate(t, d, in(cwd))
+	ran := func(name string) bool { _, err := os.Stat(filepath.Join(cwd, name)); return err == nil }
+	// The agent says a call's input in two notices, one of them sometimes after
+	// its request: the question is read once both are in.
+	ask := func(message string, about ...string) *fleet.SessionPrompt {
+		mustQueue(t, d, s, message)
+		p := asked(t, d, s, about...)
+		t.Logf("the question: %q, options %q", p.QuestionLines, p.Options)
+		return p
+	}
+	answer := func(resp fleet.Response) {
+		before := len(model.requests())
+		if receipt := respond(t, d, s, resp); receipt.Outcome != fleet.OutcomeQueued {
+			t.Fatalf("the answer got %+v", receipt)
+		}
+		eventually(t, "the turn is over", func() bool { return statusOf(t, d, s) == fleet.StatusIdle })
+		t.Logf("after %+v: last turn %+v, %d more requests to the model", resp, stateOf(t, d, s).LastTurn, len(model.requests())-before)
+	}
+
+	p := ask("RUN echo A > allowed.txt", "echo A > allowed.txt", `"cwd"`)
+	if receipt := respond(t, d, s, fleet.Response{Choice: 1, Nonce: "stale"}); receipt.Outcome != fleet.OutcomeRefused {
+		t.Errorf("a stale nonce got %+v", receipt)
+	}
+	if ran("allowed.txt") || p.Options[0] != "Allow once" || p.Options[2] != "Reject" {
+		t.Fatalf("before the answer: ran %v, options %q", ran("allowed.txt"), p.Options)
+	}
+	answer(fleet.Response{Choice: 1, Nonce: p.Nonce})
+	if !ran("allowed.txt") {
+		t.Error("the allowed command did not run")
+	}
+
+	p = ask("RUN echo B > rejected.txt", "rejected.txt", `"cwd"`)
+	answer(fleet.Response{Choice: 3, Nonce: p.Nonce})
+	p = ask("RUN echo C > cancelled.txt", "cancelled.txt", `"cwd"`)
+	answer(fleet.Response{Cancel: true, Nonce: p.Nonce})
+	if ran("rejected.txt") || ran("cancelled.txt") {
+		t.Error("a refused command ran")
+	}
+
+	p = ask("RUN echo D > restarted.txt", "restarted.txt", `"cwd"`)
+	pending := all(t, d, s)
+	t.Logf("the record with the request open:\n%s", strings.Join(pending, "\n"))
+	// The running call holds what the request says of it (muster #954).
+	if call := pending[len(pending)-1]; !strings.Contains(call, "restarted.txt") || !strings.Contains(call, `"cwd"`) {
+		t.Errorf("the call that waits reads %s", call)
+	}
+	must(t, d.Shutdown())
+	d = open(t, cfg)
+	after := asked(t, d, s, "restarted.txt", `"cwd"`)
+	if after.Nonce != p.Nonce {
+		t.Errorf("over a restart the question was %q and is %q", p.QuestionLines, after.QuestionLines)
+	}
+	equal(t, "the record with the request open, after a restart", all(t, d, s), pending)
+	answer(fleet.Response{Choice: 1, Nonce: p.Nonce})
+	if !ran("restarted.txt") {
+		t.Error("the command allowed after the restart did not run")
+	}
+	// The record of the turns asked, allowed, rejected and cancelled so far is
+	// the same after another restart.
+	answeredRecord := all(t, d, s)
+	t.Logf("the record once answered:\n%s", strings.Join(answeredRecord, "\n"))
+	must(t, d.Shutdown())
+	d = open(t, cfg)
+	waitStatus(t, d, s, fleet.StatusIdle)
+	equal(t, "the record after a restart", all(t, d, s), answeredRecord)
+
+	ask("RUN echo E > interrupted.txt", "interrupted.txt")
+	ack, err := d.Interrupt(t.Context(), fleet.Request{}, s.SessionRef)
+	must(t, err)
+	eventually(t, "the turn is over", func() bool { return statusOf(t, d, s) == fleet.StatusIdle })
+	if st := stateOf(t, d, s); !ack.Accepted || ack.Note != "" || turnOf(st) != "interrupted" || ran("interrupted.txt") {
+		t.Errorf("the interrupt answered %+v, the last turn is %+v", ack, st.LastTurn)
+	}
+	before := len(model.requests())
+	mustQueue(t, d, s, "next-message")
+	answered(t, d, s, model, before+1)
+
+	// Another tool than the shell.
+	p = ask("WRITE "+filepath.Join(cwd, "written.txt"), "written.txt", `"content"`, `"diff"`)
+	answer(fleet.Response{Choice: 1, Nonce: p.Nonce})
+	if !ran("written.txt") {
+		t.Error("the allowed write did not happen")
+	}
+	mustClose(t, d, s)
+	r.nothingLeft(d, "the close")
+}
+
+// muster #976: a pre-approved session is asked nothing, neither about a read of
+// a `.env` file nor about one answer holding the same call four times. An
+// ordinary session stopping at both is the control: without it, a runtime that
+// stopped asking would let the pre-approved cases pass for nothing.
+func TestRealAgent_APreApprovedSessionIsAskedNothing(t *testing.T) {
+	for name, mode := range map[string]string{"ordinary": "", "auto": "auto", "bypass": "bypass"} {
+		t.Run(name, func(t *testing.T) {
+			r, cfg, model := realTurns(t)
+			d := open(t, cfg)
+			cwd := t.TempDir()
+			env := filepath.Join(cwd, ".env")
+			must(t, os.WriteFile(env, []byte("MARKER=read-from-the-env-file\n"), 0o600))
+			spec := in(cwd)
+			spec.PermissionMode = mode
+			s := mustCreate(t, d, spec)
+			// ends sends message and waits for the turn to be over or to stop at
+			// a question, and checks which of the two the mode calls for.
+			ends := func(message string) {
+				before := len(model.requests())
+				mustQueue(t, d, s, message)
+				var st fleet.SessionState
+				eventually(t, "the turn is over, or asks", func() bool {
+					st = stateOf(t, d, s)
+					// The second request is the model being given the result.
+					return st.Status == fleet.StatusWaitingInput || len(model.requests()) >= before+2 && st.Status == fleet.StatusIdle
+				})
+				switch {
+				case mode != "" && st.Status != fleet.StatusIdle:
+					t.Fatalf("%q stopped the session: %+v, question %+v", message, st, st.Prompt)
+				case mode != "" && st.LastTurn != nil:
+					t.Fatalf("%q ended the turn %+v", message, st.LastTurn)
+				case mode == "" && (st.Status != fleet.StatusWaitingInput || st.Prompt == nil):
+					t.Fatalf("an ordinary session was not asked about %q: %+v", message, st)
+				case mode == "":
+					t.Logf("%q asks: %q", message, st.Prompt.QuestionLines)
+					if receipt := respond(t, d, s, fleet.Response{Choice: 3, Nonce: st.Prompt.Nonce}); receipt.Outcome != fleet.OutcomeQueued {
+						t.Fatalf("the refusal got %+v", receipt)
+					}
+					eventually(t, "the turn is over", func() bool { return statusOf(t, d, s) == fleet.StatusIdle })
+				}
+			}
+			ran := func() int {
+				raw, _ := os.ReadFile(filepath.Join(cwd, "count.txt"))
+				return strings.Count(string(raw), "x")
+			}
+
+			ends("READ " + env)
+			read := slices.ContainsFunc(all(t, d, s), func(e string) bool { return strings.Contains(e, "read-from-the-env-file") })
+			if read != (mode != "") {
+				t.Errorf("the file was read: %v; the record is %q", read, all(t, d, s))
+			}
+
+			ends("FOUR echo x >> count.txt")
+			if n := ran(); (mode != "" && n != 4) || (mode == "" && n >= 4) {
+				t.Errorf("the command ran %d times", n)
+			}
+			mustClose(t, d, s)
+			r.nothingLeft(d, "the close")
+		})
+	}
+}
+
+// muster #936: a running session is switched to another model and effort level,
+// the model server is asked with them, and an agent that was started again, which
+// comes back on its default, is given them again.
+func TestRealAgent_ASwitchOfModelAndEffort(t *testing.T) {
+	r, cfg, model := realTurns(t)
+	cfg.limits.probe = defaultLimits().probe
+	d := open(t, cfg)
+	got := waitModels(t, d)
+	if !slices.Contains(got.Efforts["stub/m2"], "high") || got.Efforts["stub/m1"] == nil || len(got.Efforts["stub/m1"]) != 0 {
+		t.Fatalf("the efforts read are %v", got.Efforts)
+	}
+	r.nothingLeft(d, "the probe")
+	s := mustCreate(t, d, in(t.TempDir()))
+	mustQueue(t, d, s, "first")
+	answered(t, d, s, model, 1)
+	if got := model.askedWith(); got != "m1" {
+		t.Fatalf("before the switch the model was asked with %q", got)
+	}
+
+	confirmed(t, s, switchModel(t, d, s, "stub/m2"))
+	confirmed(t, s, switchEffort(t, d, s, "high"))
+	mustQueue(t, d, s, "second")
+	answered(t, d, s, model, 2)
+	if got := model.askedWith(); got != "m2 high" {
+		t.Fatalf("after the switch the model was asked with %q", got)
+	}
+
+	pid := d.find(s.ID).record().Server.Pid
+	must(t, syscall.Kill(pid, syscall.SIGKILL))
+	eventually(t, "a new agent is up", func() bool {
+		return d.find(s.ID).record().Server.Pid != pid && statusOf(t, d, s) == fleet.StatusIdle
+	})
+	mustQueue(t, d, s, "third")
+	answered(t, d, s, model, 3)
+	if got := model.askedWith(); got != "m2 high" {
+		t.Errorf("after the agent was started again the model was asked with %q", got)
+	}
+
+	// Back to a model without levels: the level goes, and the session still answers.
+	receipt := switchModel(t, d, s, "stub/m1")
+	confirmed(t, s, receipt)
+	if !receipt.EffortDropped {
+		t.Errorf("the switch answered %+v", receipt)
+	}
+	mustQueue(t, d, s, "fourth")
+	answered(t, d, s, model, 4)
+	if got := model.askedWith(); got != "m1" {
+		t.Errorf("after the second switch the model was asked with %q", got)
 	}
 	mustClose(t, d, s)
 	r.nothingLeft(d, "the close")

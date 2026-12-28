@@ -851,6 +851,8 @@ func (g *plugRig) offered(marker string) []string {
 func autoConfig(extra map[string]any) map[string]any {
 	m := map[string]any{
 		"permission": map[string]any{"edit": "allow", "bash": "allow", "webfetch": "allow",
+			"read":               map[string]any{"*.env": "allow", "*.env.*": "allow"},
+			"doom_loop":          "allow",
 			"external_directory": map[string]any{"*": "allow"}},
 		"permissions": wire2AutoDenyRules(),
 		"automations": false,

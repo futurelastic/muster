@@ -27,6 +27,10 @@ import (
 // into the request, and the sender's machine turns the request into the session
 // as it is called now.
 //
+// A record names its session by that handle for good, with one exception: a paced
+// relaunch moves them to the session that replaces the one it closed (muster #766,
+// move).
+//
 // Nothing is removed because of how a send ended. A refused send, or one whose
 // answer was lost, leaves its record: the message may be in the receiver's
 // hands with the number on it. An unused record costs one slot.
@@ -418,6 +422,76 @@ func (rs *requestStore) answeredInbound(handle string, origin fleet.MachineId, r
 		r.AnsweredAt = &now
 		rs.persistLocked()
 	}
+}
+
+// names reports whether any record holds handle.
+func (rs *requestStore) names(handle string) bool {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	rs.expireLocked()
+	return slices.ContainsFunc(rs.out, func(r *outboundRequest) bool { return r.Handle == handle }) ||
+		slices.ContainsFunc(rs.in, func(r *inboundRequest) bool { return r.Handle == handle || r.Sender == handle })
+}
+
+// numbered returns what a number stands for, in whichever session holds it now. A
+// number is never given twice on a machine.
+func (rs *requestStore) numbered(number int) (inboundRequest, bool) {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	rs.expireLocked()
+	for _, r := range rs.in {
+		if r.Number == number {
+			return *r, true
+		}
+	}
+	return inboundRequest{}, false
+}
+
+// move gives the records of the session from, sent and received, to the session to
+// (muster #766). Only a paced relaunch calls it, for a session it closed itself and
+// the one it has shown to hold the same conversation: no route reaches it. Numbers
+// do not change. Both sides are one document, written once, so a crash leaves all
+// of the move or none; nothing changes when the write fails. With nothing under
+// from it writes nothing, so a repeat is safe.
+func (rs *requestStore) move(from, to string) error {
+	// An empty handle would name every peer's request by its sender.
+	if from == "" || to == "" || from == to {
+		return nil
+	}
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	rs.expireLocked()
+	beforeOut, beforeIn := slices.Clone(rs.out), slices.Clone(rs.in)
+	moved := false
+	for i, r := range rs.out {
+		if r.Handle != from {
+			continue
+		}
+		next := *r
+		next.Handle = to
+		rs.out[i], moved = &next, true
+	}
+	for i, r := range rs.in {
+		if r.Handle != from && r.Sender != from {
+			continue
+		}
+		next := *r
+		if next.Handle == from {
+			next.Handle = to
+		}
+		if next.Sender == from {
+			next.Sender = to
+		}
+		rs.in[i], moved = &next, true
+	}
+	if !moved {
+		return nil
+	}
+	if err := rs.saveLocked(); err != nil {
+		rs.out, rs.in = beforeOut, beforeIn
+		return err
+	}
+	return nil
 }
 
 // newRequestID is 128 random bits: an id a peer cannot guess is part of what

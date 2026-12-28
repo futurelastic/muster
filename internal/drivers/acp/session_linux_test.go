@@ -353,11 +353,11 @@ func TestCreate_RefusedAndNothingIsLeft(t *testing.T) {
 		"a sandbox": spec(fleet.ErrorUnsupported, "#896", func(_ *rig, s *fleet.SessionSpec) {
 			s.Sandbox = &fleet.SandboxSpec{}
 		}),
-		"an account":   spec(fleet.ErrorUnsupported, `"account"`, func(_ *rig, s *fleet.SessionSpec) { s.Account = "work" }),
-		"a resume":     spec(fleet.ErrorUnsupported, `"resume"`, func(_ *rig, s *fleet.SessionSpec) { s.Resume = "ses_x" }),
-		"an agent":     spec(fleet.ErrorUnsupported, `"agent"`, func(_ *rig, s *fleet.SessionSpec) { s.Agent = "writer" }),
-		"an effort":    spec(fleet.ErrorUnsupported, `"effort"`, func(_ *rig, s *fleet.SessionSpec) { s.Effort = "high" }),
-		"another mode": spec(fleet.ErrorUnsupported, "permissionMode", func(_ *rig, s *fleet.SessionSpec) { s.PermissionMode = "plan" }),
+		"an account":              spec(fleet.ErrorUnsupported, `"account"`, func(_ *rig, s *fleet.SessionSpec) { s.Account = "work" }),
+		"a resume":                spec(fleet.ErrorUnsupported, `"resume"`, func(_ *rig, s *fleet.SessionSpec) { s.Resume = "ses_x" }),
+		"an agent":                spec(fleet.ErrorUnsupported, `"agent"`, func(_ *rig, s *fleet.SessionSpec) { s.Agent = "writer" }),
+		"an effort with no model": spec(fleet.ErrorInvalid, `needs a "model"`, func(_ *rig, s *fleet.SessionSpec) { s.Effort = "high" }),
+		"another mode":            spec(fleet.ErrorUnsupported, "permissionMode", func(_ *rig, s *fleet.SessionSpec) { s.PermissionMode = "plan" }),
 		"a reserved variable": spec(fleet.ErrorInvalid, "reserved", func(_ *rig, s *fleet.SessionSpec) {
 			s.Env = map[string]string{"OPENCODE_PURE": "1"}
 		}),
@@ -462,7 +462,8 @@ func TestAgentEnds_TheSessionIsDeadAndClosable(t *testing.T) {
 	r.script(script{NoResume: true, NoLoad: true})
 	d := open(t, cfg)
 	s := mustCreate(t, d, in(t.TempDir()))
-	must(t, syscall.Kill(d.find(s.ID).record().Server.Pid, syscall.SIGKILL))
+	r.refusalRead()
+	kill(t, d, s)
 	eventually(t, "the session is dead", func() bool { return statusOf(t, d, s) == fleet.StatusDead })
 	st, err := d.State(t.Context(), fleet.Request{}, s.SessionRef)
 	must(t, err)
@@ -621,4 +622,40 @@ func statusOf(t *testing.T, d *Driver, s fleet.Session) fleet.Status {
 	got, err := d.State(context.Background(), fleet.Request{}, s.SessionRef)
 	must(t, err)
 	return got.Status
+}
+
+// muster #926: a create whose name the service holds for another session is
+// numbered before the marker.
+func TestCreate_NumbersAHeldName(t *testing.T) {
+	_, cfg := sessionRig(t)
+	d := open(t, cfg)
+	ctx := driver.WithNameClaim(t.Context(), func(name string) bool { return name != "build-w" })
+	spec := in(t.TempDir())
+	spec.Name, spec.Marker = "build", "-w"
+	s, err := d.Create(ctx, fleet.Request{}, "held", spec)
+	must(t, err)
+	if s.Name != "build-w-2" {
+		t.Errorf("the create answered the name %q, want build-w-2", s.Name)
+	}
+	mustClose(t, d, s)
+}
+
+// muster #938: a send bound to one run is written to that run or not at all.
+func TestSend_BoundToARunOfTheName(t *testing.T) {
+	_, cfg := sessionRig(t)
+	d := open(t, cfg)
+	s := mustCreate(t, d, in(t.TempDir()))
+	other := s.StartedAt.Add(-time.Hour)
+	for name, ref := range map[string]fleet.SessionRef{"another run holds the name": s.SessionRef, "nothing holds the name": {ID: "nobody"}} {
+		req := fleet.Request{Expect: fleet.Expectation{StartedAt: &other}}
+		if _, err := d.Send(t.Context(), req, ref, "not for you", driver.SendOptions{Submit: true}); !errors.Is(err, driver.ErrAnotherSession) {
+			t.Errorf("%s: err = %v, want ErrAnotherSession", name, err)
+		}
+	}
+	req := fleet.Request{Expect: fleet.Expectation{StartedAt: s.StartedAt}}
+	got, err := d.Send(t.Context(), req, s.SessionRef, "for you", driver.SendOptions{Submit: true})
+	must(t, err)
+	if got.Outcome != fleet.OutcomeQueued {
+		t.Errorf("a send to the run that was meant = %+v", got)
+	}
 }

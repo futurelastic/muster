@@ -27,6 +27,9 @@ type fakeCtlServer struct {
 	// raw, when set, is written verbatim to the client instead of a block
 	// for the matching command (a forged or unframed reply).
 	raw func(cmd string) (string, bool)
+	// attach, when set, holds the reply to the attach back until it is closed,
+	// as a stopped server does.
+	attach <-chan struct{}
 }
 
 func (f *fakeCtlServer) conn() cmdConn {
@@ -36,6 +39,13 @@ func (f *fakeCtlServer) conn() cmdConn {
 	f.stop = make(chan struct{})
 	go func() {
 		bw := bufio.NewWriter(outW)
+		if f.attach != nil {
+			select {
+			case <-f.attach:
+			case <-f.stop:
+				return
+			}
+		}
 		f.block(bw, []string{}, true)
 		sc := bufio.NewScanner(inR)
 		for sc.Scan() {
@@ -366,7 +376,7 @@ func TestCmdChannelClientDeathMidRequestRetriesOnExec(t *testing.T) {
 	d := New("m", withExec(func(ctx context.Context, name string, args ...string) ([]byte, error) {
 		execs.Add(1)
 		return nil, &exec.ExitError{Stderr: []byte("no server running on /x\n")}
-	}), withCommandDial(dial))
+	}), withRefusalProven(), withCommandDial(dial))
 	defer d.CloseCommandChannel()
 	for i := 0; i < 400 && d.cmdPool.pick() == nil; i++ {
 		d.cmdPool.ensure()
@@ -403,6 +413,156 @@ func TestCmdChannelNoClientFallsBackToExec(t *testing.T) {
 	// A failing dial backs off: twenty calls must not mean twenty attempts.
 	if n := d.counters.Snapshot()[counterCmdDial]; n > 4 {
 		t.Fatalf("%d dial attempts in a burst, want backoff", n)
+	}
+}
+
+// heldRig is a driver whose control clients attach only when attach is closed.
+type heldRig struct {
+	d             *Driver
+	attach        chan struct{}
+	dials, closed atomic.Int32
+}
+
+// newHeldRig builds one. gate, when set, holds every dial until it is closed.
+// A client takes a moment to close, so that a test can tell a close that was
+// waited for from one that was only started.
+func newHeldRig(t *testing.T, gate <-chan struct{}) *heldRig {
+	t.Helper()
+	r := &heldRig{attach: make(chan struct{})}
+	dial := func(string, bool) (cmdConn, error) {
+		r.dials.Add(1)
+		if gate != nil {
+			<-gate
+		}
+		s := &fakeCtlServer{attach: r.attach, handle: func(string) ([]string, bool) { return []string{"row"}, true }}
+		conn := s.conn()
+		end := conn.close
+		conn.close = func() {
+			time.Sleep(50 * time.Millisecond)
+			end()
+			r.closed.Add(1)
+		}
+		return conn, nil
+	}
+	r.d = New("m", withExec(func(context.Context, string, ...string) ([]byte, error) {
+		return []byte("from-exec\n"), nil
+	}), withCommandDial(dial))
+	t.Cleanup(r.d.CloseCommandChannel)
+	return r
+}
+
+func (r *heldRig) read(t *testing.T) string {
+	t.Helper()
+	out, err := r.d.run(context.Background(), r.d.bin, "list-panes", "-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(out)
+}
+
+// muster #982: a client that has not attached is neither closed nor replaced,
+// however long it takes, and it serves reads once it does attach.
+func TestCmdChannelKeepsAClientThatHasNotAttached(t *testing.T) {
+	r := newHeldRig(t, nil)
+	r.d.cmdPool.readyWait = 10 * time.Millisecond
+	// Long enough that a client given up on would have been redialled.
+	for end := time.Now().Add(cmdDialBackoffMin + 300*time.Millisecond); time.Now().Before(end); {
+		if got := r.read(t); got != "from-exec\n" {
+			t.Fatalf("a read with no client attached = %q", got)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if d, c := r.dials.Load(), r.closed.Load(); d != commandChannelPool || c != 0 {
+		t.Fatalf("%d dials and %d closes, want %d and 0", d, c, commandChannelPool)
+	}
+	if n := r.d.counters.Snapshot()[counterCmdAttachLate]; n != commandChannelPool {
+		t.Fatalf("%d late attaches counted, want %d", n, commandChannelPool)
+	}
+	close(r.attach)
+	if !cmdWaitFor(2*time.Second, func() bool { return r.read(t) == "row\n" }) {
+		t.Fatal("a client that attached late was not used")
+	}
+	if d := r.dials.Load(); d != commandChannelPool {
+		t.Fatalf("%d dials after the attach, want %d", d, commandChannelPool)
+	}
+}
+
+// muster #982: no client is started against a server that has not answered a
+// read, so a service started beside a stopped server queues nothing at it.
+func TestCmdChannelStartsNoClientUntilAReadIsAnswered(t *testing.T) {
+	var answers atomic.Bool
+	var dials atomic.Int32
+	d := New("m", withExec(func(context.Context, string, ...string) ([]byte, error) {
+		if !answers.Load() {
+			return nil, context.DeadlineExceeded
+		}
+		return []byte("from-exec\n"), nil
+	}), withCommandDial(func(string, bool) (cmdConn, error) {
+		dials.Add(1)
+		return cmdConn{}, errors.New("not in this test")
+	}))
+	defer d.CloseCommandChannel()
+	for i := 0; i < 10; i++ {
+		if _, err := d.run(context.Background(), d.bin, "list-panes", "-a"); err == nil {
+			t.Fatal("an unanswered read succeeded")
+		}
+	}
+	// The close waits for any dial under way, so none can be counted late.
+	d.cmdPool.dials.Wait()
+	if n := dials.Load(); n != 0 {
+		t.Fatalf("%d clients started against a server that answers nothing", n)
+	}
+	answers.Store(true)
+	if _, err := d.run(context.Background(), d.bin, "list-panes", "-a"); err != nil {
+		t.Fatal(err)
+	}
+	d.cmdPool.dials.Wait()
+	if n := dials.Load(); n != commandChannelPool {
+		t.Fatalf("%d dials after an answered read, want %d", n, commandChannelPool)
+	}
+}
+
+// muster #982: stopping the service ends the clients still waiting to attach,
+// and returns only once they are gone.
+func TestCmdChannelCloseEndsAWaitingClient(t *testing.T) {
+	r := newHeldRig(t, nil)
+	r.read(t)
+	if !cmdWaitFor(2*time.Second, func() bool { return r.dials.Load() == commandChannelPool }) {
+		t.Fatalf("%d dials", r.dials.Load())
+	}
+	r.d.CloseCommandChannel()
+	if n := r.closed.Load(); n != commandChannelPool {
+		t.Fatalf("%d of %d clients were gone when the close returned", n, commandChannelPool)
+	}
+	r.read(t)
+	if d := r.dials.Load(); d != commandChannelPool {
+		t.Fatalf("%d dials, a closed pool started another", d)
+	}
+}
+
+// muster #982: the same for a client whose start is still under way.
+func TestCmdChannelCloseWaitsForADialUnderWay(t *testing.T) {
+	gate := make(chan struct{})
+	r := newHeldRig(t, gate)
+	r.read(t)
+	if !cmdWaitFor(2*time.Second, func() bool { return r.dials.Load() == commandChannelPool }) {
+		t.Fatalf("%d dials", r.dials.Load())
+	}
+	done := make(chan struct{})
+	go func() { r.d.CloseCommandChannel(); close(done) }()
+	select {
+	case <-done:
+		t.Fatal("the close returned with a dial under way")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(gate)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the close did not return")
+	}
+	if n := r.closed.Load(); n != commandChannelPool {
+		t.Fatalf("%d of %d clients were gone when the close returned", n, commandChannelPool)
 	}
 }
 

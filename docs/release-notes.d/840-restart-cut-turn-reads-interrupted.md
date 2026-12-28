@@ -1,0 +1,1 @@
+- **A turn cut by a restart while the runtime was still connecting its tool servers reads `interrupted`** (muster #840, opencode 1.x). With adoption on, the default, such a turn read `failed` with `MessageAbortedError`, not retryable. A clean stop now ends that runtime itself, so the turn reads `interrupted` and retryable. **What to do:** nothing.

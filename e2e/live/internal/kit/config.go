@@ -43,6 +43,8 @@ const (
 	machineOS      = "_OS"
 	machineADDR    = "_ADDR"
 	machineRestart = "_RESTART"
+	machineDenied  = "_DENIED_COMMAND"
+	machineRevoke  = "_REVOKE"
 
 	// DisruptiveOnly restarts a service only when every session it holds is one
 	// this run created. DisruptiveShared restarts it anyway, and adds the D0
@@ -76,6 +78,14 @@ type MachineConfig struct {
 	// its service manager (`MUSTER_E2E_<ID>_RESTART`). Only the disruptive tier
 	// reads it. It is a secret and never reaches the report.
 	Restart string
+	// DeniedCommand is a shell command the guard of that machine refuses, with
+	// `{file}` where the path of a file it would leave goes
+	// (`MUSTER_E2E_<ID>_DENIED_COMMAND`). It is a secret, since it shows what
+	// the guard looks for.
+	DeniedCommand string
+	// Revoke is "1" when a person is there to end a seat's sign-in at the
+	// provider while the run waits (`MUSTER_E2E_<ID>_REVOKE`).
+	Revoke string
 }
 
 // Config is everything the harness was told. It is read once and needs no
@@ -212,6 +222,10 @@ func LoadConfig(environ []string, now time.Time) (*Config, error) {
 			mc.Addr = value
 		case machineRestart:
 			mc.Restart = value
+		case machineDenied:
+			mc.DeniedCommand = value
+		case machineRevoke:
+			mc.Revoke = value
 		}
 		cfg.machines[id] = mc
 	}
@@ -259,7 +273,7 @@ func NormalizeID(id string) string {
 // `_TOKEN_FILE` is not read as `_FILE`.
 func splitMachineKey(key string) (id, suffix string, ok bool) {
 	rest := strings.TrimPrefix(key, envPrefix)
-	for _, s := range []string{machineTOKEN, machineCWD, machineURL, machineSSH, machineOS, machineADDR, machineRestart} {
+	for _, s := range []string{machineTOKEN, machineCWD, machineURL, machineSSH, machineOS, machineADDR, machineRestart, machineDenied, machineRevoke} {
 		if strings.HasSuffix(rest, s) {
 			id = strings.TrimSuffix(rest, s)
 			if id != "" {
@@ -310,6 +324,7 @@ func (c *Config) SensitiveStrings() []string {
 		add(mc.CWD)
 		add(mc.TokenFile)
 		add(mc.Restart)
+		add(mc.DeniedCommand)
 	}
 	out := make([]string, 0, len(seen))
 	for s := range seen {

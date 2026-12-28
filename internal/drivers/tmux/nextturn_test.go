@@ -66,7 +66,8 @@ func TestNextTurn_TheHooksJoinTheOneSettingsFileAndKeepWhatIsThere(t *testing.T)
 				t.Errorf("relay=%v %s: %q", relay, event, cmds)
 			}
 		}
-		if cmds := hookCommands(t, got[0], "Stop"); len(cmds) != 2 || cmds[0] != "their-hook" {
+		// Theirs, the one that drops a finished prompt (#663), and the delivery.
+		if cmds := hookCommands(t, got[0], "Stop"); len(cmds) != 3 || cmds[0] != "their-hook" {
 			t.Errorf("relay=%v: the create's own hook was not kept first: %q", relay, cmds)
 		}
 		if relay && readRelaySettings(t, got[0])["statusLine"] == nil {

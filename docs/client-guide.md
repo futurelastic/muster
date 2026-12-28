@@ -44,6 +44,7 @@ dependencies.
 | Content type | `application/json` |
 
 There is no unauthenticated mode. Not on loopback, not in development.
+`muster guide api` prints the first call and how to read a receipt, offline.
 
 **Get your own principal.** Do not reuse a token that happens to be on the
 machine — the one lying around is rarely the one with the right grants, and
@@ -435,6 +436,9 @@ Two rules that will save you an incident:
   `unsent-input` (the composer holds text nobody submitted — do NOT send more;
   `since` is its age). Empty means the service could not tell, which is "go
   look", not any particular cause.
+- **`idle` does not mean the session is done.** It may be waiting for work it
+  started: check `state.openTasks` on the single-session read, and wait for the
+  kinds you care about. An absent field is "not known", not "none".
 - **`idle` does not mean the last turn succeeded.** Check `state.lastTurn`: a
   session whose turn died on a transient error looks exactly like one that
   finished — same empty composer, same settled status line. If `lastTurn.outcome`
@@ -482,8 +486,20 @@ A client that treats 504 as 404 will confidently report live work as lost.
 and an operator chases a machine that is fine while one session's runtime is
 stuck. When the reason is present the machine is up — say *the session's runtime*
 is not answering, not the machine. It is absent when you hung up (that says
-nothing about the runtime) and on an answer relayed from a peer. The remedy is
-unchanged: still `retryable: true`.
+nothing about the runtime). An answer relayed from a peer carries the peer's
+reason, and it speaks of the peer's runtime; a peer that does not answer at all
+has no reason. The remedy is unchanged: still `retryable: true`.
+
+Two things to do so that you get this answer, and keep getting a useful one:
+
+- **Send `Fleet-Deadline-Ms` below your own client timeout.** If your timeout
+  fires first you have hung up, and the answer that names the runtime never
+  reaches you.
+- **Repeat a read with `?runtime=`**, set from the session's `runtime` field (a
+  direct answer also names it in the `Fleet-Runtime` header; a relayed one does
+  not). On a machine with several runtimes and no default, a bare-id read sent
+  after the session was closed gets `400 invalid` asking for `?runtime=`, not
+  `404 not_found`.
 
 **A session closed while your read of it was waiting is `not_found`, not
 `unreachable` (#673).** If you ask for a session and it is closed — or its
@@ -520,6 +536,8 @@ POST /v1/machines/{machine}/sessions/{id}/respond
   than applied to a different question.
   **Always send it** — it is optional only for a human answering something they
   are looking at this second, and required for a `choice` on a `codex` approval.
+  There `choice` 1 is always `Refuse`, and 2 is `Allow` where the call can be
+  allowed; do not carry that order over to another runtime.
 - `question` is what the screen asks, joined onto one line. Show it to a person;
   do not parse it. On a tabbed dialog the tmux driver reports the whole question,
   however many rows it wraps over, up to 32 — and the rows nearest the options
@@ -751,8 +769,9 @@ you for one session, half of what the session takes; 100 or 512 KiB from you in
 all) is `refused` too.
 
 **Whether a session can message others is in its state:** `messagingTool`
-(`opencode` sessions, muster #639, and `codex` ones, #903), with the reason when
-it cannot. On the opencode 1.x line and on `codex` the reason can be that the
+(terminal sessions, muster #640; `opencode` ones, #639; `codex` ones, #903), with
+the reason when it cannot. A terminal session reads `available: false` for the
+moment between its create and its first connect. On the opencode 1.x line and on `codex` the reason can be that the
 runtime has not answered yet, and a later `session.state` event replaces it. And a session
 takes at most 20 messages an hour from other sessions by default: a send over
 that bound is `deferred` with `limited: true` and a `holdId`, and waits for the
@@ -1023,11 +1042,11 @@ work. Offer it where the runtime's capabilities say `renames: true`.
 Read the event by the keys it has: a `to` means the id moved; `id` with `name` means
 only the name did. Never read `to` as present.
 
-> **Accepted, partly built.** A contract that separates the id from the name — the
+> **The id and the name.** A contract that separates the id from the name — the
 > service mints the id, fixed for the session's life, so a rename changes only
 > the name — is recorded in
 > [ADR 870](adr/870-a-session-has-a-fixed-id-made-by-the-service-and-a-separate-name.md)
-> and built in stages by #871–#873. **#871 has landed**: a call addressed by a
+> and built in stages by #871–#873. **#871**: a call addressed by a
 > name the session used to hold still reaches it, so `close`, `discard`, `keys`,
 > `rename` and `interrupt` through such an old name are refused `409 stale-name`
 > (the rest act, each carrying its own check), a read returns the session with its
@@ -1036,9 +1055,10 @@ only the name did. Never read `to` as present.
 > is percent-encoded UTF-8 (`url.PathEscape`) — a space is `%20`, a `+` is a literal
 > plus — so percent-decode it (not form decoding), or use it as it stands as the
 > `{id}` path segment; it is present exactly when the address resolved through an
-> old name. **#872 has landed** (the fixed-id half above). Still to come: a
-> service-minted fixed id on the terminal runtime (#873). The rest of
-> this guide describes the build today.
+> old name. **#872**: the fixed-id half above. **#873**: on a machine started with
+> `FLEET_TMUX_FIXED_IDS=on`, a new session on the terminal runtime has an id the
+> service made, so read the `id` a create returns and never expect it to equal the
+> name. A session made with the setting off keeps its name as its id.
 
 Read the `202` body's `title` field (muster#222) if you ever reconcile a
 session's name against anything the runtime itself reports — its own title is
@@ -1144,14 +1164,14 @@ Idempotency-Key: 4f1c9e2a-…          ← REQUIRED
   "name": "alpha",                   ← what you want it called; a REQUEST, not a guarantee
   "runtime": "claude-code-tmux",     ← optional; omitted means the machine's only runtime
   "agent": "…", "model": "…", "effort": "…",   ← optional hints (see below)
-  "marker": "…",                     ← optional session-type stamp appended to the name
+  "marker": "…",                     ← DEPRECATED: put the icon at the end of "name" (below)
   "remoteControl": true,             ← optional; OMITTED IS NOT false (see below)
   "prompt": "first instruction",     ← optional, delivered once the agent is ready
   "trustCwd": true,                  ← optional consent to the folder-trust question (see below)
   "consents": ["folder-trust"],      ← optional, the general form of the line above; also "external-imports"
   "env": {"MY_SESSION_ID": "…"},     ← optional, delivered out of band — never argv
   "isolateEnvironment": true,        ← optional REQUIREMENT: only a built environment, nothing from the service; `unsupported` where the runtime cannot (api.md)
-  "isolateConfiguration": true,      ← optional REQUIREMENT: load only the settings, tool servers and context this create names, nothing from the service user's account; an `agent` must then be project-level; `unsupported` where the runtime cannot (api.md)
+  "isolateConfiguration": true,      ← optional REQUIREMENT: load only the settings, tool servers and context this create names (and the service's own messaging tool), nothing from the service user's account; an `agent` must then be project-level; `unsupported` where the runtime cannot (api.md)
   "sandbox": {"network": "open"},    ← optional REQUIREMENT: an OS sandbox (files, unix sockets, system services denied outside the grants); `unsupported` where the runtime cannot (api.md)
   "account": "<account id>",         ← optional: which of the machine's accounts it runs on; omitted means the default (see below)
   "resume": "<conversation id>",     ← optional, continue a prior conversation
@@ -1265,7 +1285,7 @@ its rules.
 this runtime: a client cannot add a tool server. The operator of a machine can define
 some (`opencode.mcp` in the machine's configuration file,
 [`install.md`](install.md#tool-servers-the-operator-gives-opencode-sessions)) and say
-which sessions get each by agent, marker or permission mode; a `bypass` or `auto` session
+which sessions get each by agent, runtime or permission mode (by marker too, deprecated); a `bypass` or `auto` session
 gets one only where the operator named `bypass` for it. You pass nothing on the create. The
 runtime lists such a server's tools like any other, under the posture and the provider
 policy the session already has. A server the machine meant for your session that cannot
@@ -1555,6 +1575,73 @@ request; the chooser asks *which* conversation, and its options are summaries of
 prior sessions with nothing in the text identifying yours. Read `state.prompt`
 and answer that one by index.
 
+### Running a command on the default account, without a session
+
+A create runs on the default account. A program that starts the runtime itself (a scheduled job, a
+terminal, a chat bridge) does not go through a create, so it stays on the machine's original sign-in
+when a person names another default. `muster run-default` puts such a run on the default account too
+(muster #985):
+
+```sh
+muster run-default [--state-dir=DIR] -- <command> [<argument>...]
+```
+
+**A session stays the first choice.** A session is listed, can be read, answered and closed, and is
+kept on its account. A command started this way is none of that: the service does not know it exists.
+Use this only where the program has to start the runtime itself.
+
+What it does:
+
+- **It runs on the terminal runtime's (Claude Code) default account**, on macOS and Linux. Other
+  runtimes' accounts are not covered.
+- **The default is read at each start**, never kept, so a new choice reaches the next run with no
+  restart of anything. Do not write an account folder into the caller instead: that is a second copy
+  of the choice, and it goes stale.
+- **The command is not changed.** It takes the place of the `muster` process: the same process id,
+  arguments, standard streams, signals and exit status.
+- **The caller's environment cannot choose another account.** `ANTHROPIC_API_KEY`,
+  `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN` and `CLAUDE_CONFIG_DIR` are removed, the ones a
+  bound session is denied; `CLAUDE_CONFIG_DIR` is then set where the account needs it. This also
+  holds when no default was chosen: the run is then on the machine's original sign-in. Everything
+  else passes unchanged.
+- **It works while the service is stopped.** It reads the service's state directory and writes
+  nothing. The state directory is `--state-dir`, else `FLEET_STATE_DIR`, else the one the service
+  installer uses. The service has to have started once on that directory, with a version that has
+  this command.
+- **An account at its usage limit is used**, not skipped, as for a create.
+- **It prints no credential and no address.** It prints nothing of its own once the command starts.
+
+Before the command starts, the exit status is one of these, with one line on standard error. After
+it starts, the status is the command's own.
+
+| Status | Meaning |
+|---|---|
+| `2` | bad usage |
+| `125` | refused, nothing started: the default account is gone, a person chose to have none, its folder was never used by a session, the state could not be read, no service has used the state directory, or the platform has no terminal runtime |
+| `126` | the command was found but could not be started |
+| `127` | the command was not found |
+
+**Where a program setting takes one path and no arguments**, write a script and name it there:
+
+```sh
+#!/bin/sh
+exec /path/to/muster run-default --state-dir=/path/to/state -- /path/to/claude "$@"
+```
+
+Make it executable, and write all three paths in full: a script that is itself named `claude` and
+calls plain `claude` would start itself for ever. It holds no account, so it does not go stale when
+the default changes.
+
+Limits:
+
+- Removing an account is not refused while a command started this way runs on it.
+- The machine's `sessionEnv` entries are not applied, and what the shared `settings.json` sets (a
+  token or `apiKeyHelper`) still applies to every account, as for a session.
+- A variable that moves the runtime to another provider is not removed, as for a session.
+- On macOS an account added through the service keeps its sign-in where the service's session server
+  can read it. Whether a program in another context (a login terminal, a scheduled job) can use it
+  has not been measured: try one run from that program before relying on it.
+
 ### Giving the session what it needs to be itself
 
 These fields exist because a session created through this API used to be a
@@ -1607,7 +1694,12 @@ and a guard plugin checks every tool call: send it with an `agentSpec` whose `pl
 the machine's operator configured, and no `access`. It is refused without one, and where none of
 the named plugins checks tool calls. On the 2.x line the session also runs without the script
 tool, automations, the worktree-creating tool and the project's own configuration (its `AGENTS.md`
-is still read), so that the guard sees everything that runs (#798).
+is still read), so that the guard sees everything that runs (#798). In `bypass` and `auto` alike, a
+file named `*.env` or `*.env.*` is read without a question (#882), although the runtime asks about it
+by default; a `deny` for it that the project or an agent writes still wins.
+Nor do they stop when the model repeats a tool call: the 1.x line asks (`doom_loop`) when one answer
+holds the same call three times over, and both modes allow it (#966), so those calls run. Do not count
+on the runtime to stop a model that loops; watch the session and interrupt it.
 Show a refusal to
 the person; do not retry it as `bypass`, which would run the session without the guard. `acceptEdits`, `auto` and `bypass` need the `send` grant
 like a consent does: a session in those modes acts with less asking than a plain
@@ -1674,19 +1766,20 @@ read and check again rather than treating the create response as the final
 word. `remoteControl: false` is the one case that resolves immediately, to a
 settled `known: false`, because there was never anything to wait for.
 
-**`marker` stamps the session type onto the name**, because on some substrates
-the name is the only channel there is — it is what listings, remote clients and
-humans all see. The driver carries a marker and never stacks one: a name that
-already ends in a marker keeps the one it has. What a marker *means* is yours;
-the service has no vocabulary of its own.
+**A session's icon goes at the end of `name`** — on some substrates the name is
+the only channel there is, since it is what listings, remote clients and humans
+all see. A taken name is numbered in front of the icon (`alpha-2💬`), so it stays
+last. What an icon *means* is yours; the service has no vocabulary of its own.
+Read it from the end of `name`, and put a fact that must survive a rename in
+`labels`.
 
-**Group by `marker` on the session, not by the end of `name`.** Every read
-returns `marker` — the marker your create applied — so you never need a suffix
-test that cannot tell a marker from a name that merely ends in the same
-characters. It is read-only, it is not a label, and it survives a rename.
-Absent means the machine holds no record of one (no marker sent, the name kept
-a different marker it already had, or the session predates the field) — not
-that the session has no type.
+**`marker` is deprecated** (muster #934, [ADR 934](adr/934-the-icon-is-part-of-the-name.md)):
+both the field on a create and the field on a session leave in a later version.
+Until then a `marker` you send is appended to the name, never stacked (a name
+that already ends in one keeps it), and reported back as `marker`, which a rename
+does not change. So the two can disagree; the name is the one to believe. Before
+you stop sending it, ask the machine's operator whether a rule there names it: a
+`markers` rule does not match an icon that is only in `name`.
 
 **`name` may be rewritten, and this is when it matters.** The driver sanitises
 it, and numbers it if a session of that name is already live — so asking twice
@@ -1866,6 +1959,32 @@ What you get, and what you do not:
   after the `next` you held when you sent the prompt. A reply still being written
   is not in the page yet — poll `state` for `idle`, then read.
 
+### Reading back what a session sent
+
+For a view of the messages between sessions (muster #739):
+
+```
+GET /v1/machines/{machine}/sessions/{id}/sent?limit=50
+→ 200 { "messages": [ { "id": "1a2b-7", "target": { "machine": "peer", "id": "reviewer" },
+                         "text": "is the branch ready?", "outcome": "delivered",
+                         "request": "6f0c…", "reply": { "state": "waiting" } } ] }
+```
+
+- **Read `outcome`, then `reply`.** `delivered`, `held`, `refused`, `undelivered`,
+  `unconfirmed` or `sending`. Treat `unconfirmed`, and any value you do not know,
+  as "may have arrived": do not show it as failed and do not resend on it alone.
+- **A `held` entry changes** when the hold ends, on a peer too. Read the list
+  again; if the entry has `noUpdate`, it will not change and that is why.
+- **Link the two sides by request.** A record entry's `opensRequest.request` is the
+  sender's `request`; `answersRequest` on a reply's entry names the same one, and
+  `reply.answer.id` is the answer's entry in the answering session's own list.
+- **It needs `record`**, the grant that reads a session's whole record, and follows
+  the record switch. It is not offered to a session's own credential.
+- **It is not an archive.** At most 200 per session for 30 days, and old texts are
+  dropped first. A session resumed or started again under the same name starts
+  with an empty list, except after the service's own paced relaunch, which keeps
+  it: an entry can then be older than the session's `startedAt`.
+
 ## 8. Events — subscribe, do not poll
 
 ```
@@ -1909,7 +2028,7 @@ This is the part to get right before you build a UI on it.
 | happens | event? |
 |---|---|
 | a session appears | `session.created` |
-| a session ends | `session.closed` |
+| a session ends | `session.closed`, with `lastState`, `foundAtStart` and `closedFor` where known (#993), the same as on its record in [`GET /v1/sessions/closed`](api.md#get-v1sessionsclosed) |
 | a session's **status** changes (idle → working, → waiting_input) | `session.state` |
 | a session's prompt, nonce, `waitingOn`, composer digest, quota or `lastTurn` changes | `session.state` |
 | a session's **record** grows (a line is written to what `GET …/record` reads) | `session.record`: a reference and a cursor, never content, at most one per window; pull from the cursor of your own last read ([`api.md`](api.md)) |
@@ -2087,6 +2206,17 @@ fleet was healthy through exactly this kind of transition, and all three were
 wrong, because all three ultimately quote the process's own announcement
 about itself.
 
+**What a change proves depends on the platform** (muster #853). Where the
+runtime keeps its sign-in in a file (Linux), the value is that file's time: a
+sign-in moves it and ordinary use does not. With no sign-in file (a machine
+signed in only by a token in its environment) the field is absent and no event
+fires. Whether renewing tokens also rewrites the file was not measured.
+Elsewhere the value is the time of the runtime's state file, which also changes
+in ordinary use, so `machine.account` can fire, and a session's `startedAt` can
+be older than `generation`, with no new sign-in. Do not restart sessions on that
+alone there. A service run without its record root reads the state file on Linux
+too, and a credential file the operator names is read as it is.
+
 It describes the credential the service itself runs under, the one every
 session started with none of its own shares (`"default"` in `machine.quota`); a
 token a create handed a session is not in that store, and rotating it raises
@@ -2238,7 +2368,10 @@ open; one that does not must not be handed a guess.
 `reason` names a `conflict` more specifically than `kind` alone can, for the
 cases that have one — check it before parsing `message`. On a create, a `504`
 with `reason: "create-outcome-unknown"` is answered by repeating the same call
-with the same key (above).
+with the same key (above). A `504` with `reason: "outcome-unknown"` (muster #828)
+is a `close`, `rename`, `interrupt` or other change the terminal did not answer:
+it may have happened, or may still happen, so **read the session before you
+repeat it**. A send answers it as the `unknown` receipt.
 
 `message` names the grant you were missing, which makes a permissions problem a
 one-line fix rather than a guess.

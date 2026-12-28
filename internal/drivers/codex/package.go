@@ -37,12 +37,15 @@ type PackageFault struct {
 
 // CheckPackage judges the package in dir from its files alone, or returns nil. It
 // runs nothing: what the server says of itself is checked at each start.
-func CheckPackage(dir string) *PackageFault {
+func CheckPackage(dir string) *PackageFault { return checkPackage(dir, PinnedVersion) }
+
+// checkPackage is CheckPackage for a package that has to be of the version want.
+func checkPackage(dir, want string) *PackageFault {
 	raw, err := os.ReadFile(filepath.Join(dir, manifestName))
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
 		return &PackageFault{fleet.CauseNotInstalled, "its server package was not found: `codex.package` must name the folder the " +
-			PackageName + " download of release " + PinnedVersion + " was unpacked in"}
+			PackageName + " download of release " + want + " was unpacked in"}
 	case err != nil:
 		return &PackageFault{fleet.CauseStartFailed, "the description in its server package cannot be read"}
 	}
@@ -52,9 +55,9 @@ func CheckPackage(dir string) *PackageFault {
 	if json.Unmarshal(raw, &manifest) != nil || manifest.Version == "" {
 		return &PackageFault{fleet.CauseStartFailed, "the description in its server package names no version"}
 	}
-	if manifest.Version != PinnedVersion {
+	if manifest.Version != want {
 		return &PackageFault{fleet.CauseUnsupportedVersion, "its server package is version " + clip(manifest.Version, 40) +
-			" and this service runs " + PinnedVersion + " only"}
+			" and this service runs " + want + " only"}
 	}
 	for _, name := range append([]string{serverProgram}, helperPrograms...) {
 		base := filepath.Base(name)

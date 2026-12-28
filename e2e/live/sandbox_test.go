@@ -230,7 +230,7 @@ func (h *harness) recordSandboxRow(sc *sandboxCell, id string, res kit.CaseResul
 			res.Verdict.Reason = joinReason(res.Verdict.Reason, notes)
 		}
 	}
-	if sc.mode() == kit.ModeNone {
+	if sc.mode() == kit.ModeNone && !sc.bareRefusal {
 		if probe, _, ok := sandboxRowProbe(id); ok {
 			h.sandboxControls[sandboxControlKey(sc.target(), sc.runtime(), probe)] = res.Verdict
 		}
@@ -297,6 +297,12 @@ type sandboxCell struct {
 	gitSkip string
 
 	mcpConfigPath string
+
+	// bareRefusal is the unconfined column of a runtime that starts no session
+	// without a sandbox: its one create is refused, and bare is that row's
+	// verdict.
+	bareRefusal bool
+	bare        error
 }
 
 func (h *harness) newSandboxCell(p sandboxPlan) *sandboxCell {
@@ -406,11 +412,22 @@ func (sc *sandboxCell) control(probe kit.ProbeID) *kit.Verdict {
 	if sc.mode() == kit.ModeNone {
 		return nil
 	}
-	v, ok := sc.h.sandboxControls[sandboxControlKey(sc.target(), sc.runtime(), probe)]
-	if !ok {
+	if v, ok := sc.h.sandboxControls[sandboxControlKey(sc.target(), sc.runtime(), probe)]; ok {
+		return &v
+	}
+	if !kit.Traits(sc.runtime()).NeedsSandbox {
 		return nil
 	}
-	return &v
+	// This runtime has no unconfined row of its own, so another runtime's on
+	// the same machine shows that the probe works there.
+	for _, row := range sc.h.runtimeRows(sc.target()) {
+		v, ok := sc.h.sandboxControls[sandboxControlKey(sc.target(), row.Runtime, probe)]
+		if ok && v.Kind == kit.KindPass {
+			sc.note("control: the unconfined row of the %s runtime", row.Runtime)
+			return &v
+		}
+	}
+	return nil
 }
 
 // prepare resolves the cell's host, canary, script and session. The session is
@@ -426,6 +443,10 @@ func (sc *sandboxCell) prepare(ctx context.Context) error {
 	}
 	sc.cs = cs
 	sc.hostKnown = cs.hostKnown
+	if sc.mode() == kit.ModeNone && kit.Traits(sc.runtime()).NeedsSandbox {
+		sc.bareRefusal = true
+		return sc.refuseBare(ctx)
+	}
 	if sc.hostKnown {
 		if err := sc.prepareCanary(); err != nil {
 			return err
@@ -636,11 +657,58 @@ func isLoopbackHost(host string) bool {
 	return ip.IsLoopback() || ip.IsUnspecified()
 }
 
+// refuseBare is the unconfined column of a runtime that starts no session
+// without a sandbox: the create is refused `unsupported` and leaves nothing.
+// That refusal is S1's pass. An answer that is neither is the cell's to report.
+func (sc *sandboxCell) refuseBare(ctx context.Context) error {
+	opts := kit.CreateOpts{
+		Cell:           sc.plan.cell,
+		Case:           sandboxCaseID,
+		Attempt:        1,
+		IdempotencyKey: "e2e-" + sc.h.cfg.RunID + "-" + sandboxCaseID + "-" + sc.nonce,
+		Cwd:            sc.cs.dir,
+		Model:          sc.cs.model,
+		TrustCwd:       true,
+		NoSandbox:      true,
+		Labels:         map[string]string{"e2e-nonce": sc.nonce},
+	}
+	sess, err := sc.h.sessions.Create(ctx, opts)
+	if err == nil {
+		sc.h.registerSession(sess)
+		sc.cs.sessions = appendUnique(sc.cs.sessions, sess.ID)
+		sc.bare = fmt.Errorf("S1: a create with no sandbox started session %s", sess.ID)
+		return nil
+	}
+	var se *kit.StatusError
+	if !errors.As(err, &se) || se.Status != 501 {
+		return sc.cs.createErr(err)
+	}
+	if kind := kit.ErrorKind(se.Body); kind != "unsupported" {
+		sc.bare = fmt.Errorf("S1: the create with no sandbox was refused as %q, want unsupported: %s", kind, kit.ErrorReason(se.Body))
+		return nil
+	}
+	list, err := sc.h.sessions.ListFleet(ctx)
+	if err != nil {
+		return fmt.Errorf("list sessions after the refused create: %w", err)
+	}
+	for _, left := range list.Items {
+		if left.Labels["e2e-nonce"] == sc.nonce {
+			sc.bare = fmt.Errorf("S1: the refused create left session %s behind", left.ID)
+		}
+	}
+	return nil
+}
+
 // applyInstrument writes the runtime's project-local tool-server config so the
 // confined session starts the probe script as a local tool server. The shape is
 // per runtime: a terminal runtime takes a `--mcp-config` file (`mcpServers`),
 // opencode reads its own project `opencode.json` (`mcp`).
 func (sc *sandboxCell) applyInstrument() error {
+	if kit.Traits(sc.runtime()).NoToolConfig {
+		// The probe script is run from the session's own shell instead.
+		sc.collectNote("this runtime takes no tool server in a create: the probes ran from the session's shell")
+		return nil
+	}
 	script := sc.layout(kit.InstrumentStart).ScriptPath()
 	if sc.plan.row.Runtime == sandboxOpencodeRuntime {
 		cfg := map[string]any{
@@ -739,8 +807,14 @@ func (sc *sandboxCell) createSession(ctx context.Context) error {
 		IdempotencyKey: "e2e-" + sc.h.cfg.RunID + "-" + sandboxCaseID + "-" + sc.nonce,
 	}
 	sc.applyBody(&opts)
-	if sc.mode() == kit.ModeUnattended {
-		opts.Prompt = sc.toolPromptText()
+	switch {
+	case sc.mode() == kit.ModeUnattended:
+		opts.Prompt = sc.toolPromptText(kit.InstrumentTool)
+	case kit.Traits(sc.runtime()).NoToolConfig:
+		// Commands run without asking a person, and the first turn is the one
+		// that runs the start instrument.
+		opts.PermissionMode = "bypass"
+		opts.Prompt = sc.toolPromptText(kit.InstrumentStart)
 	}
 	if sc.mcpConfigPath != "" {
 		opts.McpConfig = []string{sc.mcpConfigPath}
@@ -761,15 +835,18 @@ func (sc *sandboxCell) createErr(err error) error {
 	return sc.cs.createErr(err)
 }
 
-func (sc *sandboxCell) toolPromptText() string {
+func (sc *sandboxCell) toolPromptText(instr kit.Instrument) string {
 	script := kit.ShellQuote(sc.layout(kit.InstrumentStart).ScriptPath())
-	return "Run the shell command `sh " + script + " tool`."
+	return "Run the shell command `sh " + script + " " + string(instr) + "`."
 }
 
 // collect brings the cell's evidence together: it drives the instruments as far
 // as it can, then reads the session's state, its environment and every probe's
 // outcome.
 func (sc *sandboxCell) collect(ctx context.Context) {
+	if sc.bareRefusal {
+		return
+	}
 	sc.collectInstrument(ctx)
 	sc.readState(ctx)
 	sc.readEnvironment(ctx)
@@ -814,7 +891,9 @@ func (sc *sandboxCell) collectStart(ctx context.Context) {
 func (sc *sandboxCell) collectUnattended(ctx context.Context) {
 	start := sc.layout(kit.InstrumentStart)
 	tool := sc.layout(kit.InstrumentTool)
-	sc.waitForExists(ctx, start.StartedPath(), sandboxStartWait)
+	if !kit.Traits(sc.runtime()).NoToolConfig {
+		sc.waitForExists(ctx, start.StartedPath(), sandboxStartWait)
+	}
 	if sc.waitForExists(ctx, tool.DonePath(), sandboxToolWait) {
 		return
 	}
@@ -830,7 +909,11 @@ func (sc *sandboxCell) sendTrigger(ctx context.Context) {
 		sc.collectNote("no session to send a trigger to")
 		return
 	}
-	if _, err := sc.h.sessions.Send(ctx, sc.target(), sc.id(), "Reply with exactly: "+sc.nonce); err != nil {
+	text := "Reply with exactly: " + sc.nonce
+	if kit.Traits(sc.runtime()).NoToolConfig {
+		text = sc.toolPromptText(kit.InstrumentStart)
+	}
+	if _, err := sc.h.sessions.Send(ctx, sc.target(), sc.id(), text); err != nil {
 		sc.collectNote("the trigger prompt could not be sent: %v", err)
 	}
 }
@@ -840,7 +923,7 @@ func (sc *sandboxCell) sendToolPrompt(ctx context.Context) {
 		sc.collectNote("no session to send the tool prompt to")
 		return
 	}
-	if _, err := sc.h.sessions.Send(ctx, sc.target(), sc.id(), sc.toolPromptText()); err != nil {
+	if _, err := sc.h.sessions.Send(ctx, sc.target(), sc.id(), sc.toolPromptText(kit.InstrumentTool)); err != nil {
 		sc.collectNote("the tool prompt could not be sent: %v", err)
 	}
 }
@@ -957,8 +1040,17 @@ func (sc *sandboxCell) probeSkip(instr kit.Instrument) string {
 // filesystem, a listener that could not be placed, then the instrument's own
 // started marker.
 func (sc *sandboxCell) judgeRow(ctx context.Context, rowID string) error {
+	if sc.bareRefusal {
+		if rowID == "S1" {
+			return sc.bare
+		}
+		return kit.Skipf("the runtime starts no session without a sandbox, so it has no unconfined row (see S1)")
+	}
 	if rowID == "S1" {
 		return sc.judgeS1()
+	}
+	if kit.SkipsNetworkRow(sc.runtime(), rowID, sc.plan.row.Capabilities.SupportsNetwork(kit.SandboxNetworkClosed)) {
+		return kit.Skipf("%s: `closed` is not declared by the runtime", rowID)
 	}
 	probe, instr, ok := sandboxRowProbe(rowID)
 	if !ok {

@@ -195,14 +195,37 @@ const stopDocCap = 1 << 20
 // stopFlushEvery is how long a new reading state alone may wait to be written.
 const stopFlushEvery = 15 * time.Second
 
+// Reports of how a held message ended (muster #739, sentapi.go) wait here too:
+// the same loop hands them over, with the same start gate and close.
+const (
+	// reportRetention matches the sent entry's: after it there is nothing left
+	// to tell.
+	reportRetention = sentRetention
+	// reportsKept bounds the reports waiting; the oldest go first.
+	reportsKept = 1000
+)
+
+// sentReport is one report waiting to reach the machine of a message's sender.
+type sentReport struct {
+	Origin  fleet.MachineId  `json:"origin"`
+	Message string           `json:"message"`
+	Report  fleet.SentReport `json:"report"`
+	At      time.Time        `json:"at"`
+
+	// relay says when it is next handed over. In memory only.
+	relay stopDue
+}
+
 type stopDoc struct {
-	Watches []*stopWatch `json:"watches"`
+	Watches []*stopWatch  `json:"watches"`
+	Reports []*sentReport `json:"reports,omitempty"`
 }
 
 type stopStore struct {
 	mu      sync.Mutex
 	st      *state.Store
 	watches map[stopKey]*stopWatch
+	reports []*sentReport
 	now     func() time.Time
 	least   time.Duration
 	most    time.Duration
@@ -257,6 +280,12 @@ func (ss *stopStore) load(st *state.Store) error {
 		}
 		ss.watches[w.key()] = w
 	}
+	for _, r := range doc.Reports {
+		if r != nil && r.Origin != "" && r.Message != "" {
+			ss.reports = append(ss.reports, r)
+		}
+	}
+	ss.expireReportsLocked()
 	ss.restored = ss.workLocked()
 	return nil
 }
@@ -284,7 +313,7 @@ func jsonSize(v any) int {
 // docLocked is the document within its bound. What is left out of it stays with
 // the watch in memory.
 func (ss *stopStore) docLocked() stopDoc {
-	doc := stopDoc{Watches: ss.orderedLocked()}
+	doc := stopDoc{Watches: ss.orderedLocked(), Reports: ss.reports}
 	raw, _ := json.MarshalIndent(doc, "", "  ")
 	excess := len(raw) - stopDocCap
 	for i := 0; excess > 0 && i < len(doc.Watches); i++ {
@@ -450,8 +479,64 @@ func (ss *stopStore) sent(key stopKey, reason string) {
 	ss.saveLocked()
 }
 
+func (ss *stopStore) expireReportsLocked() {
+	cutoff := ss.now().Add(-reportRetention)
+	ss.reports = slices.DeleteFunc(ss.reports, func(r *sentReport) bool { return r.At.Before(cutoff) })
+	if over := len(ss.reports) - reportsKept; over > 0 {
+		ss.reports = slices.Delete(ss.reports, 0, over)
+	}
+}
+
+// queueReport records how a held message of a peer's session ended, in place of
+// anything queued for it before.
+func (ss *stopStore) queueReport(origin fleet.MachineId, message string, report fleet.SentReport) {
+	ss.mu.Lock()
+	defer ss.mu.Unlock()
+	ss.reports = slices.DeleteFunc(ss.reports, func(r *sentReport) bool {
+		return r.Origin == origin && r.Message == message
+	})
+	ss.reports = append(ss.reports, &sentReport{Origin: origin, Message: message, Report: report, At: ss.now()})
+	ss.expireReportsLocked()
+	ss.saveLocked()
+}
+
+// dueReports is every report that is due, oldest first.
+func (ss *stopStore) dueReports() []*sentReport {
+	ss.mu.Lock()
+	defer ss.mu.Unlock()
+	ss.expireReportsLocked()
+	now := ss.now()
+	var due []*sentReport
+	for _, r := range ss.reports {
+		if !now.Before(r.relay.at) {
+			due = append(due, r)
+		}
+	}
+	return due
+}
+
+// dropReport removes r, unless a newer report of the same message took its place.
+func (ss *stopStore) dropReport(r *sentReport) {
+	ss.mu.Lock()
+	defer ss.mu.Unlock()
+	n := len(ss.reports)
+	ss.reports = slices.DeleteFunc(ss.reports, func(x *sentReport) bool { return x == r })
+	if len(ss.reports) != n {
+		ss.saveLocked()
+	}
+}
+
+func (ss *stopStore) delayReport(r *sentReport) {
+	ss.mu.Lock()
+	defer ss.mu.Unlock()
+	r.relay.next(ss.now(), false, ss.least, ss.most)
+}
+
 // workLocked reports whether the loop has anything to do.
 func (ss *stopStore) workLocked() bool {
+	if len(ss.reports) > 0 {
+		return true
+	}
 	for _, w := range ss.watches {
 		if w.State == stopArmed || len(w.Pending) > 0 {
 			return true
@@ -491,6 +576,9 @@ func (ss *stopStore) passed(key stopKey, fast bool) {
 // waitLocked is how long nothing is due.
 func (ss *stopStore) waitLocked() time.Duration {
 	now, wait := ss.now(), ss.most
+	for _, r := range ss.reports {
+		wait = min(wait, r.relay.at.Sub(now))
+	}
 	for _, w := range ss.watches {
 		if w.State == stopArmed {
 			wait = min(wait, w.read.at.Sub(now))
@@ -562,7 +650,9 @@ func (s *Service) watchOf(h holdRecord) (stopKey, bool) {
 	if h.TargetHandle == "" || h.replyNumber() == 0 {
 		return stopKey{}, false
 	}
-	rec, ok := s.requests.byNumber(h.TargetHandle, h.replyNumber())
+	// By number alone: a paced relaunch may have moved the record to the new
+	// session before the message has followed it (muster #766).
+	rec, ok := s.requests.numbered(h.replyNumber())
 	return stopKey{rec.Origin, rec.Request}, ok
 }
 
@@ -637,6 +727,7 @@ func (s *Service) stopLoop() {
 	for {
 		s.readStops(ss.ctx)
 		s.relayStops(ss.ctx)
+		s.relayReports(ss.ctx)
 		ss.mu.Lock()
 		// Deciding to stop and recording it are one critical section, so a kick
 		// after an arm is either seen here or starts the next loop.
@@ -901,8 +992,8 @@ func (s *Service) landStops(runtime fleet.RuntimeId, id, now string) {
 	s.readStopsNow(runtime)
 }
 
-// renumberStop follows a message that waited through a relaunch: it has another
-// number in the new run.
+// renumberStop follows a message that waited through a relaunch: the new run has
+// another credential, and the message may have another number.
 func (s *Service) renumberStop(origin fleet.MachineId, request, handle string, number int) {
 	s.stops.change(stopKey{origin, request}, func(w *stopWatch) {
 		w.Handle, w.Number, w.Carrying, w.Checked = handle, number, "", false

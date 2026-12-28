@@ -59,6 +59,8 @@ func TestView_WhatIsAsked(t *testing.T) {
 			"Codex asks to call the tool write of the tool server notes, and Codex did not say with what" + refuseOnly + "Codex did not say with what it would be called."},
 		"a tool call with a message": {askTool, tool + `"tool_name":"write","tool_params":{}},"message":"Allow it\nnow?"`,
 			"Codex asks to call the tool write of the tool server notes with:\n    {}\nThe message that came with it:\n    Allow it\n    now?"},
+		"a tool call without a server": {askTool, strings.Replace(tool, `"serverName":"notes",`, "", 1) + `"tool_name":"write","tool_params":{}}`,
+			"Codex asks to call the tool write of a tool server that Codex did not name with:\n    {}" + refuseOnly + "Codex did not say of which tool server the tool is."},
 		"a tool call without a tool":  {askTool, tool + `"x":1}`, ""},
 		"all calls of a conversation": {askTool, tool + `"tool_name":"write","codex_conversation_grant":true}`, ""},
 		"a tool server's question":    {askTool, `,"serverName":"notes","mode":"form","message":"Your key?","_meta":null`, ""},
@@ -79,7 +81,11 @@ func TestView_WhatIsAsked(t *testing.T) {
 			if tc.want == "" {
 				want = fleet.StatusWorking
 			}
-			if p := v.state().Prompt; p != nil && slices.Contains(p.Options, "Allow") == strings.Contains(tc.want, refuseOnly) {
+			options := []string{"Refuse", "Allow"}
+			if strings.Contains(tc.want, refuseOnly) {
+				options = options[:1]
+			}
+			if p := v.state().Prompt; p != nil && !slices.Equal(p.Options, options) {
 				t.Errorf("it offers %v", p.Options)
 			}
 			if got := v.state().Status; got != want || len(v.Asks) != 1 || v.Asks[0].Shown != (tc.want != "") {
@@ -100,7 +106,7 @@ func TestView_ALongQuestion(t *testing.T) {
 	// The reason is not what is allowed.
 	j = probed()
 	j.ask("1", askCommand, mainThread, "one", fmt.Sprintf(`,"command":"make","cwd":"/work","reason":%q`, strings.Repeat("x", askTextMax)))
-	if p := j.view(nil).state().Prompt; !strings.Contains(p.Question, "are not shown here") || !slices.Equal(p.Options, []string{"Allow", "Refuse"}) {
+	if p := j.view(nil).state().Prompt; !strings.Contains(p.Question, "are not shown here") || !slices.Equal(p.Options, []string{"Refuse", "Allow"}) {
 		t.Errorf("with a long reason it offers %v", p.Options)
 	}
 }
@@ -140,15 +146,19 @@ func TestView_AFileChange(t *testing.T) {
 		changes string
 		says    string // "" when it is all there
 	}{
-		"many files":           {strings.TrimSuffix(strings.Repeat(file(add, "x")+",", askFilesMax+2), ","), "(2 more files are not shown)"},
-		"a long file":          {file(add, "x") + "," + file(add, strings.Repeat("x", askTextMax)), "characters are not shown here"},
-		"one that just fits":   {file(add, "x") + "," + file(add, strings.Repeat("x", askTextMax-1)), ""},
-		"an empty file":        {file(add, ""), ""},
-		"a change of nothing":  {file(update, ""), `did not say all that it would change in "/w/a"`},
-		"a kind not known":     {file(`{"type":"link"}`, "x"), `did not say all that it would change in "/w/a"`},
-		"a file with no name":  {`{"kind":{"type":"add"},"diff":"x"}`, `did not say all that it would change in ""`},
-		"one that is not read": {file(add, "x") + `,{"path":7}`, "did not say which"},
-		"no file":              {"", "did not say which"},
+		"many files":                            {strings.TrimSuffix(strings.Repeat(file(add, "x")+",", askFilesMax+2), ","), "(2 more files are not shown)"},
+		"a long file":                           {file(add, "x") + "," + file(add, strings.Repeat("x", askTextMax)), "characters are not shown here"},
+		"one that just fits":                    {file(add, "x") + "," + file(add, strings.Repeat("x", askTextMax-1)), ""},
+		"an empty file":                         {file(add, ""), ""},
+		"an added file whose text is left out":  {`{"path":"/w/a","kind":{"type":"add"}}`, `did not say all that it would change in "/w/a"`},
+		"a deleted file whose text is left out": {`{"path":"/w/a","kind":{"type":"delete"},"diff":null}`, `did not say all that it would change in "/w/a"`},
+		"a moved file whose text is left out":   {`{"path":"/w/a","kind":{"type":"update","move_path":"/w/b"}}`, `did not say all that it would change in "/w/a"`},
+		"a file that is only moved":             {file(`{"type":"update","move_path":"/w/b"}`, ""), ""},
+		"a change of nothing":                   {file(update, ""), `did not say all that it would change in "/w/a"`},
+		"a kind not known":                      {file(`{"type":"link"}`, "x"), `did not say all that it would change in "/w/a"`},
+		"a file with no name":                   {`{"kind":{"type":"add"},"diff":"x"}`, `did not say all that it would change in ""`},
+		"one that is not read":                  {file(add, "x") + `,{"path":7}`, "did not say which"},
+		"no file":                               {"", "did not say which"},
 	} {
 		j := probed()
 		item(j, "item/started", mainThread, "["+tc.changes+"]")
@@ -157,6 +167,53 @@ func TestView_AFileChange(t *testing.T) {
 		if all := tc.says == ""; slices.Contains(p.Options, "Allow") != all || strings.Contains(p.Question, "It can only be refused here") == all || !strings.Contains(p.Question, tc.says) {
 			t.Errorf("%s: it offers %v and ends %q", name, p.Options, p.Question[max(0, len(p.Question)-200):])
 		}
+	}
+}
+
+// The notice that a patch is another one now counts as the item does, for a change that is
+// known. One that comes before the item can be a part of the patch.
+func TestView_APatchThatChanges(t *testing.T) {
+	const old, other = `[{"path":"/w/a","kind":{"type":"add"},"diff":"old"}]`, `[{"path":"/w/b","kind":{"type":"add"},"diff":"other"}]`
+	started := func(j *aJournal) {
+		j.out(`{"method":"item/started","params":{"threadId":%q,"turnId":"one","item":{"type":"fileChange","id":"item-1","changes":%s}}}`, mainThread, old)
+	}
+	updated := func(j *aJournal, more string) {
+		j.out(`{"method":"item/fileChange/patchUpdated","params":{"threadId":%q,"turnId":"one"%s}}`, mainThread, more)
+	}
+	asked := func(j *aJournal) { j.ask("1", askChange, mainThread, "one", "") }
+	const isOther = "Codex asks to change 1 file(s):\n    add /w/b\nadd /w/b:\n    other"
+	const unknown = "did not say which files it would change"
+	for name, tc := range map[string]struct {
+		more func(j *aJournal)
+		want string
+	}{
+		"while it is asked":          {func(j *aJournal) { started(j); asked(j); updated(j, `,"itemId":"item-1","changes":`+other) }, isOther},
+		"between item and request":   {func(j *aJournal) { started(j); updated(j, `,"itemId":"item-1","changes":`+other); asked(j) }, isOther},
+		"a request without an item":  {func(j *aJournal) { asked(j); updated(j, `,"itemId":"item-1","changes":`+other) }, isOther},
+		"of another change":          {func(j *aJournal) { started(j); asked(j); updated(j, `,"itemId":"item-2","changes":`+other) }, "add /w/a:\n    old"},
+		"before the item":            {func(j *aJournal) { updated(j, `,"itemId":"item-1","changes":`+other); started(j); asked(j) }, "add /w/a:\n    old"},
+		"and the item never came":    {func(j *aJournal) { updated(j, `,"itemId":"item-1","changes":`+other); asked(j) }, unknown},
+		"changes that are not read":  {func(j *aJournal) { started(j); asked(j); updated(j, `,"itemId":"item-1","changes":[{"path":7}]`) }, unknown},
+		"no changes":                 {func(j *aJournal) { started(j); asked(j); updated(j, `,"itemId":"item-1"`) }, unknown},
+		"a change that is not named": {func(j *aJournal) { started(j); asked(j); updated(j, `,"changes":`+other) }, unknown},
+		"a name that is not read":    {func(j *aJournal) { started(j); updated(j, `,"itemId":7,"changes":`+other); asked(j) }, unknown},
+	} {
+		t.Run(name, func(t *testing.T) {
+			j := probed()
+			j.turn("turn/started", mainThread, "one", "inProgress")
+			tc.more(j)
+			v := j.view(nil)
+			p := v.state().Prompt
+			if got := question(v); !strings.Contains(got, tc.want) || slices.Contains(p.Options, "Allow") == (tc.want == unknown) {
+				t.Errorf("it offers %v and asks\n%s\nwant\n%s", p.Options, got, tc.want)
+			}
+			j.turn("turn/completed", mainThread, "one", "completed")
+			// One that comes too late is kept by nobody.
+			updated(j, `,"itemId":"item-1","changes":`+other)
+			if v = j.view(nil); !v.quiet() {
+				t.Errorf("after the turn there is left %+v", v)
+			}
+		})
 	}
 }
 

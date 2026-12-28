@@ -147,6 +147,8 @@ type session struct {
 
 	// What starting the session again needs (resume.go).
 
+	// interrupting is set while an interrupt speaks to the server, which is not left then.
+	interrupting bool
 	// switching is held while a model or an effort is switched (switch.go).
 	switching sync.Mutex
 	// env is the caller's environment, in memory only: nil after a restart of the service.
@@ -185,6 +187,8 @@ func newSession(key string, rec record) *session {
 		changed: make(chan struct{}), followed: map[string]bool{}}
 	if rec.View != nil { // also one of an earlier keeper run: startRun says what of it goes on
 		s.view = *rec.View.atRest()
+		// A record that an earlier build saved says nothing of the sub-agents.
+		s.view.unlisted = !rec.View.Tracked
 	}
 	s.view.Thread = rec.ID
 	return s
@@ -252,7 +256,7 @@ func (d *Driver) describe(s *session) fleet.Session {
 	defer s.mu.Unlock()
 	started := s.rec.StartedAt
 	out := fleet.Session{SessionRef: d.refTo(s.rec), Runtime: DefaultRuntime, Cwd: fleet.AbsolutePath(s.rec.Cwd), StartedAt: &started,
-		State: d.current(s), Pins: pins(s.rec, &s.view), PromptDelivery: s.rec.Prompt,
+		State: d.current(s), Pins: pins(s.rec, &s.view), PromptDelivery: s.rec.Prompt, Account: s.account,
 		Conversation: fleet.ResolvedConversation(s.rec.ID, fleet.ConversationCaptured, "the id of the session's thread, from the server that started it")}
 	if s.rec.Start != nil { // a build that recorded no start took no definition
 		out.Agent = fleet.AgentId(s.rec.Start.Agent)
@@ -334,6 +338,7 @@ func (d *Driver) connect(s *session, cl *keeper.Client, notice func(message)) *l
 		a.given = nil // the journal says whether the last link's answer got through
 	}
 	s.link = newLink(cl, func(l *link, f keeper.Frame, body []byte) { d.fold(s, l, f, body) }, notice)
+	s.link.version = d.candidate.runs()
 	return s.link
 }
 
@@ -394,6 +399,7 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 		return fleet.Session{}, err
 	}
 	out := d.describe(s)
+	out.AccountDigest = out.Account // an account's id is its digest; for the audit line of the bind
 	d.creates.Done(key, driver.Created{ID: out.ID, Digest: req.BodyDigest, At: d.now()})
 	return out, nil
 }
@@ -423,7 +429,6 @@ func (d *Driver) admit(spec fleet.SessionSpec) (admission, error) {
 		field string
 		set   bool
 	}{
-		{"account", spec.Account != ""},
 		{"agent", spec.Agent != ""}, {"resume", spec.Resume != ""},
 		{"conversationId", spec.ConversationId != ""}, {"mcpConfig", len(spec.McpConfig) > 0}, {"settings", len(spec.Settings) > 0},
 		{"isolateConfiguration", spec.IsolateConfiguration},
@@ -444,7 +449,7 @@ func (d *Driver) admit(spec fleet.SessionSpec) (admission, error) {
 	if policies[a.mode] == "" {
 		return a, d.refuse(fleet.ErrorUnsupported, "permissionMode %q is not one the codex runtime has", a.mode)
 	}
-	if f := CheckPackage(d.pkg); f != nil {
+	if f := d.candidate.checkPackage(d.pkg); f != nil {
 		return a, d.unusable(f.Problem)
 	}
 	if why := CheckGuard(d.guard); why != "" {
@@ -546,6 +551,13 @@ func (d *Driver) create(ctx context.Context, spec fleet.SessionSpec, call string
 	if !strings.HasSuffix(name, spec.Marker) {
 		name += spec.Marker
 	}
+	if spec.Name != "" {
+		// muster #926: numbered around a name another session answers to.
+		var free bool
+		if name, free = driver.ClaimNumbered(ctx, name); !free {
+			return nil, d.refuse(fleet.ErrorConflict, "create: too many sessions already answer to %q", spec.Name)
+		}
+	}
 	s := newSession(newSeatID(), record{Version: recordVersion, Cwd: string(spec.Cwd), Name: name,
 		StartedAt: d.now().UTC().Truncate(time.Millisecond), Mode: fleet.PermissionModeState(a.mode), Start: a.startRecord(spec)})
 	s.env = maps.Clone(spec.Env)
@@ -556,7 +568,7 @@ func (d *Driver) create(ctx context.Context, spec fleet.SessionSpec, call string
 	if err := d.records.Save(s.key, s.rec); err != nil {
 		return nil, d.storeFailed(err)
 	}
-	seat, err := d.seats.take(s.key)
+	seat, err := d.seats.take(s.key, spec.Account)
 	if err != nil {
 		d.forgetRecord(s.key)
 		var fe *fleet.Error
@@ -678,7 +690,7 @@ func (d *Driver) folders(ctx context.Context, s *session, seat string, a admissi
 	if err := emptySeat(ctx, seatDir, d.seats.remove); err != nil {
 		return "", err
 	}
-	if err := writeSettings(seatDir, a.grants.cwd); err != nil {
+	if err := writeSettings(seatDir, a.grants.cwd, d.candidate); err != nil {
 		return "", err
 	}
 	if o.again {
@@ -738,6 +750,7 @@ func (d *Driver) start(ctx context.Context, s *session, seat seatRecord, a admis
 		env[k] = v
 	}
 	exemptLoopback(env)
+	d.candidate.addEnv(env)
 	if o.token != "" {
 		env[sessioncred.EnvName] = o.token
 	}
@@ -995,6 +1008,9 @@ func (d *Driver) tend(s *session, l *link) (again time.Duration) {
 	if blind && !d.lookAgain(s, l) {
 		again = d.limits.retry
 	}
+	if !d.lookForSubs(s, l) {
+		again = d.limits.retry
+	}
 	if !d.lookForSignIn(s, l) {
 		again = d.limits.answer
 	}
@@ -1036,17 +1052,10 @@ func (d *Driver) lookAgain(s *session, l *link) bool {
 	switch got.Thread.Status.Type {
 	case "idle", "systemError":
 	case "active":
-		var turns struct {
-			Data []struct {
-				ID     string `json:"id"`
-				Status string `json:"status"`
-			} `json:"data"`
-		}
-		err := l.call(ctx, "thread/turns/list", map[string]any{"threadId": thread, "limit": 1, "sortDirection": "desc", "itemsView": "notLoaded"}, &turns)
-		if err != nil || len(turns.Data) == 0 || turns.Data[0].Status != "inProgress" {
+		var err error
+		if turn, err = runningTurn(ctx, l, thread); err != nil || turn == "" {
 			return false
 		}
-		turn = turns.Data[0].ID
 	default:
 		return false
 	}
@@ -1056,13 +1065,109 @@ func (d *Driver) lookAgain(s *session, l *link) bool {
 	return true
 }
 
+// lookForSubs asks the server which sub-agents work, when the journal cannot say it. It
+// answers false when that is to be asked again.
+func (d *Driver) lookForSubs(s *session, l *link) bool {
+	s.mu.Lock()
+	unlisted, thread, gaps := s.view.unlisted, s.rec.ID, s.view.gaps
+	s.mu.Unlock()
+	if !unlisted {
+		return true
+	}
+	ctx, cancel := context.WithTimeout(d.ctx, d.limits.answer)
+	defer cancel()
+	running, complete, err := workingSubs(ctx, l, thread)
+	if err != nil {
+		return false
+	}
+	d.amend(s, func(v *view) { v.listed(running, complete, gaps, d.now()) })
+	return complete
+}
+
+// workingSubs asks the server which sub-agents of the thread, at any depth, have a turn
+// running. complete is false when one reads active with no turn in progress: its turn is
+// about to start, or has just ended.
+func workingSubs(ctx context.Context, l *link, thread string) (running []turnRef, complete bool, err error) {
+	params := map[string]any{"ancestorThreadId": thread}
+	var active []string
+	for {
+		var page struct {
+			Data []struct {
+				ID     string `json:"id"`
+				Status struct {
+					Type string `json:"type"`
+				} `json:"status"`
+			} `json:"data"`
+			Next *string `json:"nextCursor"`
+		}
+		if err := l.call(ctx, "thread/list", params, &page); err != nil {
+			return nil, false, err
+		}
+		for _, t := range page.Data {
+			if t.Status.Type == "active" && t.ID != thread {
+				active = append(active, t.ID)
+			}
+		}
+		if page.Next == nil || *page.Next == "" {
+			break
+		}
+		params["cursor"] = *page.Next
+	}
+	complete = true
+	for _, id := range active {
+		turn, err := runningTurn(ctx, l, id)
+		if err != nil {
+			return nil, false, err
+		}
+		if turn == "" {
+			complete = false
+			continue
+		}
+		running = append(running, turnRef{id, turn})
+	}
+	return running, complete, nil
+}
+
+// runningTurn is the id of the thread's turn in progress, "" for none.
+func runningTurn(ctx context.Context, l *link, thread string) (string, error) {
+	var turns struct {
+		Data []struct {
+			ID     string `json:"id"`
+			Status string `json:"status"`
+		} `json:"data"`
+	}
+	err := l.call(ctx, "thread/turns/list", map[string]any{"threadId": thread, "limit": 1, "sortDirection": "desc", "itemsView": "notLoaded"}, &turns)
+	if err != nil || len(turns.Data) == 0 || turns.Data[0].Status != "inProgress" {
+		return "", err
+	}
+	return turns.Data[0].ID, nil
+}
+
+// amend changes what the view says by something else than a frame of the journal, and says
+// the new state.
+func (d *Driver) amend(s *session, change func(*view)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	before := d.current(s)
+	change(&s.view)
+	if s.live && s.told && !s.gone && d.current(s).MateriallyDiffers(before) {
+		d.announceNow(s)
+	}
+	close(s.changed)
+	s.changed = make(chan struct{})
+}
+
 // saveAtRest saves the view once a turn has ended and nothing is outstanding, so that a
-// restart reads the journal from there. It also drops the messages nobody asks about.
+// restart reads the journal from there, when what it says of a gap has changed, and once
+// after a gap it has met. It also drops the messages nobody asks about.
 func (d *Driver) saveAtRest(s *session, l *link) {
 	s.mu.Lock()
 	s.view.sent = slices.DeleteFunc(s.view.sent, func(m *sent) bool { return m.settled() && !s.followed[m.id] })
 	last, saved, start := s.view.Last, s.rec.View, s.rec.Start
-	due := s.view.quiet() && last != nil && (saved == nil || saved.Run != s.view.Run || saved.Last == nil || saved.Last.ID != last.ID)
+	due := s.view.quiet() && (last != nil && (saved == nil || saved.Run != s.view.Run || saved.Last == nil || saved.Last.ID != last.ID) ||
+		// An interrupt is not in the journal. And a save from before a gap says nothing of it,
+		// also where an interrupt has ended what the gap made it say before a save was due.
+		saved != nil && saved.Run == s.view.Run && (saved.Torn != s.view.Torn || saved.gaps != s.view.gaps))
 	seat, thread := s.rec.Seat, s.rec.ID
 	s.mu.Unlock()
 	if !due {
@@ -1345,6 +1450,15 @@ func (d *Driver) takeOver() error {
 	known := map[string]bool{}
 	unfinished := map[string]record{}
 	for _, e := range entries {
+		// muster #989: a save that a kill cut short. The entries were listed before
+		// this run saved any record, so none of them is a save under way.
+		if e.Type().IsRegular() && state.IsTemp(e.Name()) {
+			if err := os.Remove(filepath.Join(d.records.Dir(), e.Name())); err != nil {
+				d.logf("codex: a half-saved session record could not be removed; the next start tries again: %s",
+					logtext.Text(bareCause(err), logMax))
+			}
+			continue
+		}
 		key, isRecord := strings.CutSuffix(e.Name(), ".json")
 		if !isRecord || !isSeatID(key) {
 			continue

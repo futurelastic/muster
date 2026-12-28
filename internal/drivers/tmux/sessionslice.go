@@ -48,8 +48,9 @@ func (d *Driver) newSession(ctx context.Context, name string, args []string) ([]
 	// multiplexer binary itself (installServerBase), and this is not one.
 	placed := append(append([]string(nil), prefix[1:]...), d.bin)
 	placed = append(placed, serverArgv(d.server, args)...)
-	out, err := d.run(ctx, prefix[0], placed...)
-	if err == nil || ctx.Err() != nil {
+	// muster #828: marked here, since the marker knows the multiplexer binary only.
+	out, err := d.run(asChange(ctx), prefix[0], placed...)
+	if err == nil || ctx.Err() != nil || isUnanswered(err) {
 		return out, err
 	}
 	_, has := d.run(ctx, d.bin, "has-session", "-t", "="+name)

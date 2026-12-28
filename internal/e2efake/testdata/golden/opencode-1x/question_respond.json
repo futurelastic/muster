@@ -10,13 +10,25 @@
           "kind": "unknown",
           "machine": "owner"
         }
+      },
+      {
+        "at": "present",
+        "kind": "text",
+        "role": "assistant",
+        "text": "thank you",
+        "model": "fake-model"
       }
     ],
     "next": "<cursor1>",
     "format": 1
   },
   "turns": {
-    "turns": [],
+    "turns": [
+      {
+        "at": "present",
+        "text": "thank you"
+      }
+    ],
     "next": "<cursor2>"
   }
 }

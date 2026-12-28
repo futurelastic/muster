@@ -10,6 +10,7 @@ import (
 	"time"
 
 	fleet "github.com/futurelastic/muster"
+	"github.com/futurelastic/muster/internal/driver"
 )
 
 func createWithModel(t *testing.T, d *Driver, model string) (fleet.Session, error) {
@@ -933,5 +934,21 @@ func TestCreate_EffortWithNoUsableCatalogProceedsUnchecked(t *testing.T) {
 				t.Fatalf("Create: %v, want the effort carried unchecked", err)
 			}
 		})
+	}
+}
+
+// muster #926: a create whose name the service holds for another session is
+// numbered in the title the runtime is given.
+func TestCreate_NumbersAHeldName(t *testing.T) {
+	f := newFakeServer(t)
+	d := newTestDriver(t, f)
+	ctx := driver.WithNameClaim(context.Background(), func(name string) bool { return name != "web" })
+
+	s, err := d.Create(ctx, fleet.Request{}, "held", fleet.SessionSpec{Name: "web", Cwd: "/work"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Name != "web-2" {
+		t.Errorf("name = %q, want web-2", s.Name)
 	}
 }

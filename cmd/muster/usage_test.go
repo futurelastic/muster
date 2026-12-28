@@ -44,8 +44,10 @@ func TestRunUsage(t *testing.T) {
 				t.Errorf("stdout = %q, usage wanted: %v", out.String(), tc.wantStdout)
 			}
 			if tc.wantUnknown {
-				if !strings.Contains(errb.String(), "nothing was started") || !strings.Contains(errb.String(), "usage: muster") {
-					t.Errorf("stderr = %q, want an unknown-argument refusal with usage", errb.String())
+				// muster #745: one line that says so and names the next command.
+				got := errb.String()
+				if !strings.Contains(got, "nothing was started") || !strings.Contains(got, "--help") || strings.Count(got, "\n") != 1 {
+					t.Errorf("stderr = %q, want a one-line refusal that names the next command", got)
 				}
 			} else if errb.Len() != 0 {
 				t.Errorf("stderr = %q, want empty", errb.String())

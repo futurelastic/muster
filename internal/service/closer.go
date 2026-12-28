@@ -640,7 +640,7 @@ func (s *Service) closerRequest(cand closerCandidate) fleet.Request {
 // (muster #705).
 func (s *Service) closerRead(ctx context.Context, cand closerCandidate) (fleet.SessionState, bool) {
 	req := s.closerRequest(cand)
-	d, _, via, rerr := s.resolveSessionDriver(ctx, req, s.self, cand.id, cand.runtime, 0)
+	d, runtime, via, rerr := s.resolveSessionDriver(ctx, req, s.self, cand.id, cand.runtime, 0)
 	if rerr != nil || via == resolvedPeer {
 		s.closerBackoff(cand.id)
 		return fleet.SessionState{}, false
@@ -652,6 +652,7 @@ func (s *Service) closerRead(ctx context.Context, cand closerCandidate) (fleet.S
 		s.closerBackoff(cand.id)
 		return fleet.SessionState{}, false
 	}
+	s.history.noteState(runtime, cand.id, st.Status)
 	return st, true
 }
 
@@ -835,7 +836,8 @@ func (s *Service) closerClose(ctx context.Context, cand closerCandidate) {
 		return
 	}
 	defer release()
-	if err := s.closeLocalSession(ctx, s.closerRequest(cand), cand.id, cand.runtime); err != nil {
+	by := fleet.ClosedFor{Kind: fleet.OpenerService, ID: CloserPrincipal, Machine: s.self, Reason: cand.reason}
+	if err := s.closeLocalSession(ctx, s.closerRequest(cand), cand.id, cand.runtime, by); err != nil {
 		c.mu.Lock()
 		delete(c.notes, cand.id)
 		c.mu.Unlock()

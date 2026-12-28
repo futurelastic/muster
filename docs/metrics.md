@@ -55,6 +55,10 @@ answer, a discard or a composer read (#767); and a screen served from the captur
 cache (#449) is not counted. A verb's own capture of one pane outside a pass is
 not a pass and is not counted here.
 
+A record or turns read asks the multiplexer for the one session's row first, and
+that targeted listing is its pass, with no pane (#688). It lists every session
+only when the targeted read did not find it.
+
 On the `stream` row, `panes` over `count` is about the number of sessions that
 printed since the stream's previous pass, plus a slow share of quiet ones read
 again at the age ceiling (muster #877). It does not rise with the number of event
@@ -69,7 +73,7 @@ The set of reasons is closed:
 | `stream` | the event stream: attaching, and every listing it diffs |
 | `hold` | the loop that delivers held messages |
 | `closer` | the auto-closer |
-| `sweep` | the service's own listing for sessions that ended unobserved: once at start-up, and when an event stream reports a session gone. It was counted under `list` before #769 |
+| `sweep` | the service's own listing for sessions that ended unobserved: once at start-up, when an event stream reports a session gone, and about once a minute to keep each session's last state (#993), for a runtime nothing else has just listed. It was counted under `list` before #769 |
 | `probe` | finding which driver, or which process, is a session's. A holder probe that finds the session asks about that one session and reads no screen, so it is no pane pass: this row counts only the probes that missed (answered by a state read) and the process identity checks |
 | `record` | reading a session's conversation record (turns, record, media) |
 | `send` | delivering input, and every read made for that delivery |
@@ -79,6 +83,7 @@ The set of reasons is closed:
 | `reconcile` | the start-up reconcile |
 | `relaunch` | a paced relaunch run (muster #714): the listing that starts it, and every read, close and create it makes |
 | `resume` | a usage-limit resume run |
+| `account` | looking for the account-changed dialog every 15 seconds, on a machine set to `accountChanged: "continue"` (muster #735), and answering it |
 | `other` | a reason this list does not have |
 
 The outermost caller names the pass: a state read made by the hold loop is `hold`,

@@ -11,7 +11,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode"
 	"unicode/utf8"
 
 	fleet "github.com/futurelastic/muster"
@@ -104,7 +103,8 @@ type changedFile struct {
 		Type string `json:"type"`
 		Move string `json:"move_path"`
 	} `json:"kind"`
-	Diff string `json:"diff"`
+	// Diff is nil when the server left it out, which is not an empty one.
+	Diff *string `json:"diff"`
 }
 
 // newAsk reads a request of the server. It is shown only when all it asks for can be said
@@ -147,7 +147,7 @@ func newAsk(m taken, at time.Time) *ask {
 	switch m.Method {
 	case askCommand:
 		if a.Shown = (p.Kind == "" || p.Kind == "command") && p.Command != "" && p.Network == nil && p.More == nil; a.Shown {
-			where := "in " + visible(p.Cwd)
+			where := "in " + driver.Visible(p.Cwd)
 			if p.Cwd == "" {
 				where, a.Partial = "and Codex did not say in which folder", "Codex did not say in which folder it would run"
 			}
@@ -164,7 +164,11 @@ func newAsk(m taken, at time.Time) *ask {
 	case askTool:
 		// A tool server's own request for data is not this, whatever it is marked as.
 		if a.Shown = p.Mode == "form" && p.Meta.Kind == "mcp_tool_call" && !p.Meta.Grant && p.Meta.Tool != "" && len(p.Schema.Properties) == 0; a.Shown {
-			a.Rows = []string{"call the tool " + visible(p.Meta.Tool) + " of the tool server " + visible(p.Server)}
+			server := "the tool server " + driver.Visible(p.Server)
+			if p.Server == "" {
+				server, a.Partial = "a tool server that Codex did not name", "Codex did not say of which tool server the tool is"
+			}
+			a.Rows = []string{"call the tool " + driver.Visible(p.Meta.Tool) + " of " + server}
 			if p.Meta.Params == nil {
 				a.Rows[0] += ", and Codex did not say with what"
 				a.Partial = "Codex did not say with what it would be called"
@@ -194,7 +198,7 @@ func (a *ask) describe(p *patch) {
 	}
 	a.Partial = ""
 	if p == nil || len(p.files) == 0 {
-		a.Rows = []string{"change files, and Codex did not say which (its call " + visible(a.Item) + ")"}
+		a.Rows = []string{"change files, and Codex did not say which (its call " + driver.Visible(a.Item) + ")"}
 		a.Partial = "Codex did not say which files it would change"
 		a.reason(a.Reason)
 		return
@@ -203,7 +207,7 @@ func (a *ask) describe(p *patch) {
 	files, all := p.files[:min(len(p.files), askFilesMax)], 0
 	for _, f := range files {
 		a.Rows = append(a.Rows, indent+f.says())
-		all += utf8.RuneCountInString(f.Diff)
+		all += utf8.RuneCountInString(f.text())
 	}
 	if more := len(p.files) - len(files); more > 0 {
 		a.Rows = append(a.Rows, fmt.Sprintf("(%d more files are not shown)", more))
@@ -214,49 +218,60 @@ func (a *ask) describe(p *patch) {
 		each /= len(files)
 	}
 	for _, f := range files {
-		if f.Diff != "" {
+		if text := f.text(); text != "" {
 			a.Rows = append(a.Rows, f.says()+":")
-			if !a.show(f.Diff, each) {
+			if !a.show(text, each) {
 				a.Partial = "the change is not shown in full"
 			}
 		}
 		if !f.saysAll() {
-			a.Rows = append(a.Rows, "Codex did not say all that it would change in "+strconv.Quote(visible(f.Path)))
+			a.Rows = append(a.Rows, "Codex did not say all that it would change in "+strconv.Quote(driver.Visible(f.Path)))
 			a.Partial = "Codex did not say what it would change in every file"
 		}
 	}
 	a.reason(a.Reason)
 }
 
-// saysAll reports whether a change says all it does. One with no text does for an empty
-// file, or one that is only moved.
+func (f changedFile) text() string {
+	if f.Diff == nil {
+		return ""
+	}
+	return *f.Diff
+}
+
+// saysAll reports whether a change says all it does. One with an empty text does for an
+// empty file, or one that is only moved; one whose text was left out never does.
 func (f changedFile) saysAll() bool {
+	if f.Path == "" || f.Diff == nil {
+		return false
+	}
 	switch f.Kind.Type {
 	case "add", "delete":
-		return f.Path != ""
+		return true
 	case "update":
-		return f.Path != "" && (f.Diff != "" || f.Kind.Move != "")
+		return *f.Diff != "" || f.Kind.Move != ""
 	}
 	return false
 }
 
-// options are the answers to a request, in the order a choice counts them.
+// options are the answers to a request, in the order a choice counts them. The number of
+// an option does not depend on the text: 1 never allows.
 func (a *ask) options() []string {
 	if a.Partial != "" {
 		return []string{optionRefuse}
 	}
-	return []string{optionAllow, optionRefuse}
+	return []string{optionRefuse, optionAllow}
 }
 
 func (f changedFile) says() string {
-	path := visible(f.Path)
+	path := driver.Visible(f.Path)
 	switch {
 	case f.Kind.Type == "add":
 		return "add " + path
 	case f.Kind.Type == "delete":
 		return "delete " + path
 	case f.Kind.Move != "":
-		return "change " + path + " and move it to " + visible(f.Kind.Move)
+		return "change " + path + " and move it to " + driver.Visible(f.Kind.Move)
 	}
 	return "change " + path
 }
@@ -266,27 +281,14 @@ const (
 	// files of a change together, in characters. What is longer can only be refused.
 	askTextMax  = 32000
 	askFilesMax = 200
-	// indent sets the agent's text apart from this service's own.
-	indent = "    "
+	indent      = driver.QuoteIndent
 )
 
-// show adds a text of the agent, and reports whether it is all there. Of one that is too
-// long the middle is left out, and that is said: its end can matter as much as its start.
+// show adds a text of the agent, and reports whether it is all there (driver.Quoted).
 func (a *ask) show(text string, limit int) (whole bool) {
-	add := func(part string) {
-		for _, line := range strings.Split(part, "\n") {
-			a.Rows = append(a.Rows, indent+visible(line))
-		}
-	}
-	all := []rune(text)
-	if len(all) <= limit {
-		add(text)
-		return true
-	}
-	add(string(all[:limit/2]))
-	a.Rows = append(a.Rows, fmt.Sprintf("(%d characters are not shown here)", len(all)-limit/2*2))
-	add(string(all[len(all)-limit/2:]))
-	return false
+	rows, whole := driver.Quoted(text, limit)
+	a.Rows = append(a.Rows, rows...)
+	return whole
 }
 
 // reason adds why the agent asks. It is not what is allowed, so it can be cut.
@@ -295,25 +297,6 @@ func (a *ask) reason(text string) {
 		a.Rows = append(a.Rows, "The reason it gives:")
 		a.show(text, askTextMax/32)
 	}
-}
-
-// blank are characters that count as printable and show nothing, or only change how the one
-// before them looks.
-var blank = []*unicode.RangeTable{unicode.Other_Default_Ignorable_Code_Point, unicode.Variation_Selector,
-	{R16: []unicode.Range16{{Lo: 0x2800, Hi: 0x2800, Stride: 1}}}} // the empty Braille pattern
-
-// visible shows a character that would not be seen, or would change how the rest is read,
-// as its number. A tab stays: it is only a wide space.
-func visible(s string) string {
-	var b strings.Builder
-	for _, r := range s {
-		if strconv.IsPrint(r) && !unicode.In(r, blank...) || r == '\t' || r == '\u3000' { // the space of Japanese and Chinese text
-			b.WriteRune(r)
-		} else {
-			fmt.Fprintf(&b, `\u{%x}`, r)
-		}
-	}
-	return b.String()
 }
 
 // verdict is the server's word for an answer, in the form of the request.
@@ -353,6 +336,46 @@ func (v *view) announced(p *patch, over bool) {
 		if a.Thread == p.thread && a.Item == p.item {
 			a.describe(p)
 		}
+	}
+}
+
+// readPatchUpdate reads item/fileChange/patchUpdated. What of it cannot be read is left out,
+// and so is every file when one is not read.
+func readPatchUpdate(params json.RawMessage) *patch {
+	var p struct {
+		ThreadID string          `json:"threadId"`
+		TurnID   string          `json:"turnId"`
+		ItemID   string          `json:"itemId"`
+		Changes  json.RawMessage `json:"changes"`
+	}
+	_ = json.Unmarshal(params, &p)
+	return newPatch(p.ThreadID, p.TurnID, p.ItemID, p.Changes)
+}
+
+func newPatch(thread, turn, item string, changes json.RawMessage) *patch {
+	p := &patch{thread: thread, turn: turn, item: item}
+	if json.Unmarshal(changes, &p.files) != nil {
+		p.files = nil // what was read of it is not all of it
+	}
+	return p
+}
+
+// rewritten takes a notice that a file change is another one now. The pinned server sends it
+// only while the model still writes the patch, so before the item: it can then be a part of
+// the patch, and the item brings all of it. It counts for a change whose item came, or that
+// a person is asked about.
+func (v *view) rewritten(p *patch) {
+	if p.thread == "" || p.turn == "" || p.item == "" {
+		// It can be about any of them, so none is known any more.
+		v.patches = nil
+		for _, a := range v.Asks {
+			a.describe(nil)
+		}
+		return
+	}
+	asked := func(a *ask) bool { return a.Shown && a.Thread == p.thread && a.Item == p.item }
+	if v.patchOf(p.thread, p.item) != nil || slices.ContainsFunc(v.Asks, asked) {
+		v.announced(p, false)
 	}
 }
 

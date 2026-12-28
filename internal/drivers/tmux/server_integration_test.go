@@ -639,6 +639,34 @@ func TestStoppedDefaultServerStaysUnread(t *testing.T) {
 	}
 }
 
+// fillAcceptQueue fills a stopped server's accept queue with raw connections. A
+// dial that fails (macOS refuses) or times out (Linux waits) is the full signal.
+// The closed clients keep their queue place until the server accepts, so the
+// next connect still finds the queue full -- exactly the state a killed read
+// leaves behind.
+func fillAcceptQueue(t *testing.T, sock string) {
+	t.Helper()
+	conns := make([]net.Conn, 0, 256)
+	const attempts = 512
+	for i := 0; i < attempts; i++ {
+		c, err := net.DialTimeout("unix", sock, 50*time.Millisecond)
+		if err != nil {
+			break
+		}
+		conns = append(conns, c)
+	}
+	t.Logf("the server's accept queue took %d raw connections before refusing or waiting", len(conns))
+	for _, c := range conns {
+		_ = c.Close()
+	}
+	// The queue must have filled: the first dial refused (the socket is gone,
+	// not merely full), or every attempt succeeded (the backlog is too large).
+	// Either makes the test unable to put the server in the state #868 found.
+	if len(conns) == 0 || len(conns) >= attempts {
+		t.Skipf("the accept queue did not fill: %d of %d connections", len(conns), attempts)
+	}
+}
+
 // muster #868: with the default server's accept queue full -- the exact state
 // that produced the false "empty" -- a listing still reads it as unread, never
 // empty, and a restart does not change that. On Linux a full queue makes the
@@ -678,30 +706,7 @@ func TestFullQueueReadsUnread(t *testing.T) {
 	if err := syscall.Kill(pid, syscall.SIGSTOP); err != nil {
 		t.Fatal(err)
 	}
-	// Fill the accept queue with raw connections. A dial that fails (macOS
-	// refuses) or times out (Linux waits) is the full signal. The closed
-	// clients keep their queue place until the server accepts, so the next
-	// connect still finds the queue full -- exactly the state a killed read
-	// leaves behind.
-	conns := make([]net.Conn, 0, 256)
-	const attempts = 512
-	for i := 0; i < attempts; i++ {
-		c, err := net.DialTimeout("unix", sock, 50*time.Millisecond)
-		if err != nil {
-			break
-		}
-		conns = append(conns, c)
-	}
-	t.Logf("the default server's accept queue took %d raw connections before refusing or waiting", len(conns))
-	for _, c := range conns {
-		_ = c.Close()
-	}
-	// The queue must have filled: the first dial refused (the socket is gone,
-	// not merely full), or every attempt succeeded (the backlog is too large).
-	// Either makes this test unable to put the server in the state #868 found.
-	if len(conns) == 0 || len(conns) >= attempts {
-		t.Skipf("the accept queue did not fill: %d of %d connections", len(conns), attempts)
-	}
+	fillAcceptQueue(t, sock)
 
 	// A restart: a new driver, a fresh gate. The listing must read the stopped
 	// server as unread, never empty.
@@ -810,5 +815,394 @@ func TestStopDefaultReadsEndsWaitingClients(t *testing.T) {
 	}
 	if took := time.Since(begun); took > 100*time.Millisecond {
 		t.Errorf("a read after the stop took %s", took.Round(time.Millisecond))
+	}
+}
+
+// muster #828: a change sent to a stopped server answers by its deadline, as
+// unanswered, with the server still stopped. One that the server answers is done.
+func TestChangesToAStoppedServerAnswerByTheirDeadline(t *testing.T) {
+	r := newServerRig(t)
+	if o, err := r.mux("-L", r.name, "new-session", "-d", "-s", "own1", "exec cat"); err != nil {
+		t.Fatalf("server: %v %s", err, o)
+	}
+	o, err := r.mux("-L", r.name, "display-message", "-p", "#{pid} #{socket_path}")
+	f := strings.Fields(o)
+	if err != nil || len(f) < 2 || !strings.Contains(f[1], "fl-srv-") {
+		t.Fatalf("not the private server: %v %q", err, o)
+	}
+	pid, _ := strconv.Atoi(f[0])
+	if pid < 2 {
+		t.Fatalf("not the private server: %q", o)
+	}
+	resume := func() { _ = syscall.Kill(pid, syscall.SIGCONT) }
+	// Registered after the rig's cleanup, so it runs before it: ending a
+	// stopped server would hang.
+	t.Cleanup(resume)
+
+	d := New("testbox", WithBinary(r.wrapper), WithServer(r.name))
+	payload := filepath.Join(t.TempDir(), "payload")
+	if err := os.WriteFile(payload, []byte("text"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	changes := [][]string{
+		{"send-keys", "-t", "=own1:", "x"},
+		{"load-buffer", "-b", "b", payload, ";", "paste-buffer", "-d", "-b", "b", "-t", "=own1:"},
+		{"set-option", "-t", "own1", "@probe", "1"},
+		{"new-session", "-d", "-s", "own2", "exec cat"},
+		{"rename-session", "-t", "=own1", "own3"},
+		{"kill-session", "-t", "=own3"},
+	}
+	const limit = time.Second
+	run := func(args []string) (time.Duration, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), limit)
+		defer cancel()
+		begun := time.Now()
+		_, err := d.run(ctx, d.bin, args...)
+		return time.Since(begun), err
+	}
+
+	// Running, each one that names a session that is there is done.
+	healthy := [][]string{
+		changes[0], changes[1], changes[2],
+		{"new-session", "-d", "-s", "ok1", "exec cat"},
+		{"rename-session", "-t", "=ok1", "ok2"},
+		{"kill-session", "-t", "=ok2"},
+	}
+	for _, args := range healthy {
+		if _, err := run(args); err != nil {
+			t.Fatalf("%s on a running server: %v", args[0], err)
+		}
+	}
+
+	if err := syscall.Kill(pid, syscall.SIGSTOP); err != nil {
+		t.Fatal(err)
+	}
+	watchdog := time.AfterFunc(60*time.Second, resume) // so this test always ends
+	defer watchdog.Stop()
+
+	for _, args := range changes {
+		took, err := run(args)
+		t.Logf("%s: %s: %v", args[0], took.Round(100*time.Millisecond), err)
+		if took > limit+2*time.Second {
+			t.Errorf("%s took %s with a deadline of %s", args[0], took, limit)
+		}
+		var fe *fleet.Error
+		if !isUnanswered(err) || !errors.As(err, &fe) || fe.Reason != fleet.ReasonOutcomeUnknown {
+			t.Errorf("%s: err = %v, want outcome unknown", args[0], err)
+		}
+	}
+	if !watchdog.Stop() {
+		t.Fatal("the server was resumed before every command had answered")
+	}
+
+	// What the killed clients had sent runs once the server does: the answer
+	// was right to say it may still take effect.
+	resume()
+	if !cmdWaitFor(10*time.Second, func() bool {
+		o, _ := r.mux("-L", r.name, "list-sessions", "-F", "#{session_name}")
+		return strings.Contains(o, "own2")
+	}) {
+		o, err := r.mux("-L", r.name, "list-sessions", "-F", "#{session_name}")
+		t.Logf("after the resume: %q %v", o, err)
+	}
+}
+
+// ownServerPidAndSocket reads the pid and socket path of the rig's own server,
+// and insists both are the rig's: a SIGSTOP on any other pid would stop the
+// machine's real multiplexer (muster #545).
+func ownServerPidAndSocket(t *testing.T, r *serverRig) (int, string) {
+	t.Helper()
+	o, err := r.mux("-L", r.name, "display-message", "-p", "#{pid} #{socket_path}")
+	f := strings.Fields(o)
+	if err != nil || len(f) < 2 || !strings.Contains(f[1], "fl-srv-") {
+		t.Fatalf("not the private server: %v %q", err, o)
+	}
+	pid, _ := strconv.Atoi(f[0])
+	if pid < 2 {
+		t.Fatalf("not the private server: %q", o)
+	}
+	return pid, f[1]
+}
+
+// ownServerDriver is a driver over the rig with two sessions on its own server.
+func ownServerDriver(t *testing.T, r *serverRig, opts ...Option) (*Driver, func() *Driver) {
+	t.Helper()
+	st, err := state.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := func() *Driver {
+		all := append([]Option{WithBinary(r.wrapper), WithServer(r.name), WithState(st), WithDeadline(4 * time.Second),
+			WithCommandBuilder(func(fleet.SessionSpec, string) []string { return []string{"sh", "-c", "exec cat"} })}, opts...)
+		d := New("testbox", all...)
+		t.Cleanup(d.StopDefaultReads)
+		t.Cleanup(d.CloseCommandChannel)
+		return d
+	}
+	d := start()
+	for _, n := range []string{"own1", "own2"} {
+		if _, err := d.Create(context.Background(), testCaller, "k-"+n,
+			fleet.SessionSpec{Name: n, Cwd: fleet.AbsolutePath(t.TempDir())}); err != nil {
+			t.Fatalf("create %s: %v", n, err)
+		}
+	}
+	return d, start
+}
+
+// listedUnreadWithin reads the service's own server under a bound, and fails the test
+// unless it came back on time and said it could not read it: never empty-and-ok.
+func listedUnreadWithin(t *testing.T, d *Driver, limit time.Duration) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
+	defer cancel()
+	begun := time.Now()
+	ids, src, err := listOnce(ctx, d)
+	if took := time.Since(begun); took > limit+3*time.Second {
+		t.Fatalf("a listing took %s with a deadline of %s", took.Round(100*time.Millisecond), limit)
+	}
+	if err == nil && (src.Status == fleet.SourceOK || len(ids) != 0) {
+		t.Fatalf("the stopped server read as %v %+v", ids, src)
+	}
+}
+
+// muster #960: a read of the service's own server, sent to a stopped server,
+// returns by its caller's deadline, and however many are made the server is
+// never read as empty. The verbs that read before they change answer on time
+// too, and none says the session is not there.
+func TestStoppedOwnServerStaysUnread(t *testing.T) {
+	for name, opts := range map[string][]Option{
+		"each read its own process": nil,
+		"with the command channel":  {WithCommandChannel()},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newServerRig(t)
+			d, _ := ownServerDriver(t, r, opts...)
+			ctx := context.Background()
+			col, err := d.List(ctx, testCaller, driver.ListFilter{})
+			if err != nil || len(col.Items()) != 2 {
+				t.Fatalf("before: %+v %v", col, err)
+			}
+			started := map[string]fleet.Timestamp{}
+			for _, s := range col.Items() {
+				if s.StartedAt == nil {
+					t.Fatalf("%s has no start time", s.ID)
+				}
+				started[s.ID] = *s.StartedAt
+			}
+
+			pid, _ := ownServerPidAndSocket(t, r)
+			resume := func() { _ = syscall.Kill(pid, syscall.SIGCONT) }
+			// Registered after the rig's cleanup, so it runs before it: ending
+			// a stopped server would hang.
+			t.Cleanup(resume)
+			watchdog := time.AfterFunc(150*time.Second, resume) // so this test always ends
+			defer watchdog.Stop()
+			if err := syscall.Kill(pid, syscall.SIGSTOP); err != nil {
+				t.Fatal(err)
+			}
+
+			// Past the 128 places of the server's accept queue, in turn and at once.
+			const limit = 150 * time.Millisecond
+			for i := 0; i < 140; i++ {
+				listedUnreadWithin(t, d, limit)
+			}
+			var wg sync.WaitGroup
+			var mu sync.Mutex
+			var wrong []string
+			for i := 0; i < 140; i++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					rctx, cancel := context.WithTimeout(ctx, limit)
+					defer cancel()
+					ids, src, err := listOnce(rctx, d)
+					if err == nil && (src.Status == fleet.SourceOK || len(ids) != 0) {
+						mu.Lock()
+						wrong = append(wrong, fmt.Sprintf("the stopped server read as %v %+v", ids, src))
+						mu.Unlock()
+					}
+				}()
+			}
+			wg.Wait()
+			for _, msg := range wrong {
+				t.Error(msg)
+			}
+			if n := d.ownReads.inflightCount(); n > defaultReadCap {
+				t.Errorf("%d reads are in flight, the cap is %d", n, defaultReadCap)
+			}
+
+			onTime := func(verb string, run func(context.Context) error) {
+				t.Helper()
+				vctx, cancel := context.WithTimeout(ctx, time.Second)
+				defer cancel()
+				begun := time.Now()
+				err := run(vctx)
+				took := time.Since(begun)
+				t.Logf("%s: %s: %v", verb, took.Round(100*time.Millisecond), err)
+				if took > 4*time.Second {
+					t.Errorf("%s took %s with a deadline of 1s", verb, took)
+				}
+				if err == nil || errors.Is(err, fleet.ErrNoSuchSession) || namesNoSuchSession(err) {
+					t.Errorf("%s of a session on a stopped server: %v", verb, err)
+				}
+			}
+			ref := fleet.SessionRef{Machine: "testbox", ID: "own1"}
+			at := started["own1"]
+			req := testCaller
+			req.Expect.StartedAt = &at
+			onTime("send", func(c context.Context) error {
+				got, err := d.Send(c, testCaller, ref, "hello", driver.SendOptions{Submit: true, Route: fleet.RouteTerminal})
+				if err == nil && got.Outcome != fleet.OutcomeDelivered && got.Outcome != fleet.OutcomeQueued {
+					return errors.New(string(got.Outcome) + ": " + got.Reason)
+				}
+				return err
+			})
+			onTime("close", func(c context.Context) error { _, err := d.Close(c, req, ref); return err })
+			onTime("rename", func(c context.Context) error { _, err := d.Rename(c, req, ref, "own3"); return err })
+
+			if !watchdog.Stop() {
+				t.Fatal("the server was resumed before every call had answered")
+			}
+			resume()
+			back := func() bool {
+				ids, src, err := listOnce(ctx, d)
+				return err == nil && slices.Equal(ids, []string{"own1", "own2"}) && src.Status == fleet.SourceOK
+			}
+			if !cmdWaitFor(30*time.Second, back) {
+				ids, src, err := listOnce(ctx, d)
+				// Which it is: a server that lost its sessions or died, or a
+				// listing that reads wrong. The multiplexer itself says.
+				alive := syscall.Kill(pid, 0)
+				o, oerr := r.mux("-L", r.name, "list-sessions", "-F", "#{session_name}")
+				t.Fatalf("after resume: ids=%v src=%+v err=%v; server process: %v; its own list-sessions: %q %v",
+					ids, src, err, alive, o, oerr)
+			}
+		})
+	}
+}
+
+// muster #982: a service that stops while its server is stopped leaves no
+// control client behind, neither one that had attached nor one still waiting,
+// and the server holds its sessions once it runs again.
+func TestStoppedOwnServerStaysUnreadAcrossAServiceStop(t *testing.T) {
+	r := newServerRig(t)
+	d, start := ownServerDriver(t, r, WithCommandChannel())
+	up := func() int {
+		d.cmdPool.ensure()
+		d.cmdPool.mu.Lock()
+		defer d.cmdPool.mu.Unlock()
+		n := 0
+		for _, s := range d.cmdPool.slots {
+			if s.client != nil {
+				n++
+			}
+		}
+		return n
+	}
+	if !cmdWaitFor(10*time.Second, func() bool { return up() == commandChannelPool }) {
+		t.Fatalf("%d control clients attached before the stop", up())
+	}
+	// The control clients this rig's server has, as processes on this machine.
+	clients := func() int {
+		out, err := exec.Command("ps", "-A", "-ww", "-o", "args=").Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		n := 0
+		for _, line := range strings.Split(string(out), "\n") {
+			if strings.Contains(line, "-L "+r.name+" ") && strings.Contains(line, " -C attach-session") {
+				n++
+			}
+		}
+		return n
+	}
+
+	pid, _ := ownServerPidAndSocket(t, r)
+	resume := func() { _ = syscall.Kill(pid, syscall.SIGCONT) }
+	t.Cleanup(resume)
+	watchdog := time.AfterFunc(60*time.Second, resume)
+	defer watchdog.Stop()
+	if err := syscall.Kill(pid, syscall.SIGSTOP); err != nil {
+		t.Fatal(err)
+	}
+	d2 := start() // its clients are dialled at a stopped server
+	d2.cmdPool.ensure()
+	if !cmdWaitFor(10*time.Second, func() bool { return clients() == 2*commandChannelPool }) {
+		t.Fatalf("%d control clients on a stopped server, want %d", clients(), 2*commandChannelPool)
+	}
+	d2.CloseCommandChannel()
+	d.CloseCommandChannel()
+	if n := clients(); n != 0 {
+		t.Errorf("%d control clients left behind", n)
+	}
+
+	if !watchdog.Stop() {
+		t.Fatal("the server was resumed before the clients were closed")
+	}
+	resume()
+	if !cmdWaitFor(10*time.Second, func() bool {
+		o, err := r.mux("-L", r.name, "list-sessions", "-F", "#{session_name}")
+		return err == nil && o == "own1\nown2\n"
+	}) {
+		o, err := r.mux("-L", r.name, "list-sessions", "-F", "#{session_name}")
+		t.Fatalf("after the resume: %q %v", o, err)
+	}
+}
+
+// muster #960: with the own server's accept queue full -- where macOS answers
+// `no server running` -- a listing still reads it as unread, never empty, and a
+// restart does not change that.
+func TestFullQueueOwnServerReadsUnread(t *testing.T) {
+	r := newServerRig(t)
+	_, start := ownServerDriver(t, r)
+	pid, sock := ownServerPidAndSocket(t, r)
+	resume := func() { _ = syscall.Kill(pid, syscall.SIGCONT) }
+	t.Cleanup(resume)
+	watchdog := time.AfterFunc(120*time.Second, resume)
+	defer watchdog.Stop()
+	if err := syscall.Kill(pid, syscall.SIGSTOP); err != nil {
+		t.Fatal(err)
+	}
+	fillAcceptQueue(t, sock)
+
+	d := start() // a fresh gate
+	for i := 0; i < 20; i++ {
+		listedUnreadWithin(t, d, 400*time.Millisecond)
+	}
+}
+
+// muster #960: a change the default server refuses because its accept queue is
+// full is not "no such session": it is unanswered.
+func TestFullQueueChangeIsNotNoSuchSession(t *testing.T) {
+	r := newServerRig(t)
+	if o, err := r.mux("new-session", "-d", "-x", "80", "-y", "24", "-s", "legacy", "exec cat"); err != nil {
+		t.Fatalf("default server: %v %s", err, o)
+	}
+	pid, sock := defaultServerPidAndSocket(t, r)
+	resume := func() { _ = syscall.Kill(pid, syscall.SIGCONT) }
+	t.Cleanup(resume)
+	watchdog := time.AfterFunc(60*time.Second, resume)
+	defer watchdog.Stop()
+	if err := syscall.Kill(pid, syscall.SIGSTOP); err != nil {
+		t.Fatal(err)
+	}
+	fillAcceptQueue(t, sock)
+
+	d := New("testbox", WithBinary(r.wrapper), WithServer(r.name))
+	t.Cleanup(d.StopDefaultReads)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	begun := time.Now()
+	_, err := d.run(pinnedToServer(ctx, tagDefault), d.bin, "kill-session", "-t", "=legacy")
+	t.Logf("kill-session: %s: %v", time.Since(begun).Round(100*time.Millisecond), err)
+	if took := time.Since(begun); took > 5*time.Second {
+		t.Errorf("kill-session took %s with a deadline of 2s", took)
+	}
+	var fe *fleet.Error
+	if !isUnanswered(err) || !errors.As(err, &fe) || fe.Reason != fleet.ReasonOutcomeUnknown {
+		t.Errorf("err = %v, want outcome unknown", err)
+	}
+	if noSessionsListed(err) {
+		t.Errorf("a full queue reads as no server: %v", err)
 	}
 }

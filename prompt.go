@@ -229,6 +229,8 @@ const (
 	// conversation's history — including files the agent read — with the new
 	// account, whose organization's administrators may be able to read it, so
 	// which option to pick is a person's decision, not a create-time consent.
+	// A machine's operator may make that decision for the whole machine
+	// (accountChanged: "continue", muster #735); the default is to ask.
 	PromptAccountChanged PromptKind = "account-changed"
 )
 
@@ -279,6 +281,12 @@ func PromptKinds() []PromptKind {
 // installed build, add the needle to classifyPromptKind, and — only if its
 // affirmative option is as unambiguous as folder-trust's — an entry to
 // consentableKinds. Never the reverse order.
+
+// PromptContentSource is where a prompt's words came from when not the screen.
+type PromptContentSource string
+
+// PromptContentHook: the runtime's own hook, at the time it raised the prompt.
+const PromptContentHook PromptContentSource = "hook"
 
 // PromptTabState says where one tab of a tabbed question dialog stands.
 type PromptTabState string
@@ -446,6 +454,16 @@ type SessionPrompt struct {
 	// refused every answer. Fails to absent: omitted on a dialog with no
 	// countdown, and on a peer that predates it. Absent is not "never denied".
 	AutoDenyAt *time.Time `json:"autoDenyAt,omitempty"`
+
+	// ContentSource names where Question, the options' text and their details
+	// came from when it was not the screen (muster #663). "hook": the runtime
+	// handed them to a hook when it raised the prompt, so they are whole where
+	// the screen wraps or cuts them off. The screen still decides that the
+	// dialog is open, which option is highlighted, how many options there are
+	// and the Nonce. Absent means the screen alone.
+	ContentSource PromptContentSource `json:"contentSource,omitempty"`
+	// ContentAt is when the runtime handed over what ContentSource names.
+	ContentAt *time.Time `json:"contentAt,omitempty"`
 
 	// Nonce changes whenever the prompt changes.
 	//
