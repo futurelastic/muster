@@ -5,7 +5,6 @@ package opencode
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -721,51 +720,6 @@ func TestV2Wire_AskIsAnswered(t *testing.T) {
 				t.Fatalf("after the answer, idle -> %+v, want idle on %s", p, sid)
 			}
 		})
-	}
-}
-
-// TestV2Wire_QuestionReadsAsToday: a session parked on a question reads working,
-// with no prompt, and answering it is refused unsupported — as 1.x does today.
-func TestV2Wire_QuestionReadsAsToday(t *testing.T) {
-	bin := requireV2Probe(t)
-	stub := newV2Stub(t)
-	r := startV2(t, stub, v2Opts{bin: bin, env: v2WireEnv})
-	if _, ok := r.ready(60 * time.Second); !ok {
-		t.Fatalf("the 2.x server never became ready; log:\n%s", readLog(r.log))
-	}
-	d := newV2WireDriver(t, r)
-	sid := v2WireCreate(t, r, nil)
-	d.markSeen(sid, knownSession{srv: d.shared, cwd: fleet.AbsolutePath(r.work)})
-	subscribe(t, d, driver.SubscribeFilter{})
-
-	r.must("POST", "/api/session/"+sid+"/prompt", map[string]any{
-		"text": `TOOL:question {"questions":[{"question":"Pick one","header":"H","options":[{"label":"A","description":"a"},{"label":"B","description":"b"}]}]}`,
-	})
-
-	// The runtime parks on a form. The driver keeps reading the session as
-	// working — a question is not a tool-permission ask — and the form is listed
-	// where a question list is read.
-	wire2Poll(t, r, 30*time.Second, func() bool {
-		_, raw, err := r.call("GET", "/api/session/"+sid+"/form", nil)
-		return err == nil && len(jsonList(raw)) > 0
-	})
-
-	ref := fleet.SessionRef{Machine: d.machine, ID: sid}
-	st, err := d.State(context.Background(), testReq, ref)
-	if err != nil {
-		t.Fatalf("State: %v", err)
-	}
-	if st.Status != fleet.StatusWorking {
-		t.Errorf("a session on a question reads %s, want working", st.Status)
-	}
-	if st.Prompt != nil {
-		t.Errorf("a question was mapped onto a prompt: %+v", st.Prompt)
-	}
-
-	_, err = d.Respond(context.Background(), testReq, ref, fleet.Response{Choice: 1})
-	var ferr *fleet.Error
-	if !errors.As(err, &ferr) || ferr.Kind != fleet.ErrorUnsupported {
-		t.Fatalf("Respond on a question = %v, want an unsupported error", err)
 	}
 }
 

@@ -136,13 +136,11 @@
 //
 // # What this driver deliberately does not attempt
 //
-// Discard, Rename and Keys all return driver.ErrUnsupported. Respond answers a
-// tool-permission ask and nothing else: opencode's other blocking surface, a
-// structured "question" reply, is not a safe fit for §2.3's model without real
-// design work of its own (a session-abstraction concept, not a wire mapping
-// exercise), so a session parked on one is answered `unsupported` with the
-// reason. Inventing a mapping to make that case non-empty would be exactly the
-// emulation §5.6 forbids.
+// Discard, Rename and Keys all return driver.ErrUnsupported. Respond answers the
+// two things the runtime stops a turn on: a tool-permission ask (below) and its
+// structured question (question.go, muster #812). A question in a shape the
+// driver cannot read is answered `unsupported`, never mapped onto a guessed
+// choice (§5.6).
 //
 // # Permissions (muster #283, #296)
 //
@@ -679,6 +677,10 @@ type knownSession struct {
 	turn turnRecord
 	// since is what state.since is measured from (muster #733; since.go).
 	since sinceMemo
+	// kept is the answers given to an ask of several questions that has not been
+	// sent to the runtime yet (muster #812; question.go). Written only through
+	// refreshSeen.
+	kept keptAnswers
 
 	// contextRef is the file the create named as the session's context, and
 	// context the text it held when this driver read it (muster #371). The path is
@@ -1390,10 +1392,9 @@ func (d *Driver) Capabilities() fleet.DriverCapabilities {
 		SupportsAgentSpec: fleet.Declared(d.shared == nil),
 		// muster #631: and which optional parts of one.
 		AgentSpecParts: d.agentSpecParts(),
-		// respond: a tool-permission ask only. A runtime question is never
-		// reported as a prompt and respond answers it `unsupported` (permission.go),
-		// and an ask carries a kind, so nothing unclassified is answered.
-		Respond: &fleet.RespondSupport{Kinds: []fleet.PromptKind{fleet.PromptToolPermission}},
+		// respond: a tool-permission ask, and the runtime's own structured
+		// question (muster #812, question.go), which carries no kind.
+		Respond: &fleet.RespondSupport{Kinds: []fleet.PromptKind{fleet.PromptToolPermission}, Unclassified: true},
 		// A running session's mode cannot change: the posture is written into the
 		// session's configuration at create and there are no raw keys to change it
 		// with. CreatePermissionModes above is the only way to choose one.

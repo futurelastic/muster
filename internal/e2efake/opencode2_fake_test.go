@@ -221,6 +221,24 @@ func (oc2x) routes(e *ocEngine) (*http.ServeMux, []string) {
 		}
 		scoped(w, dir, out)
 	})
+	handle("POST /api/session/{id}/form/{form}/reply",
+		known(func(w http.ResponseWriter, r *http.Request, s ocSession) {
+			var body struct {
+				Answer map[string]string `json:"answer"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if len(body.Answer) != 1 {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			asks := e.Asks(s.ID)
+			i := slices.IndexFunc(asks, func(a ocAsk) bool { return a.ID == r.PathValue("form") })
+			if i < 0 || !e.AnswerQuestion(asks[i].ID, body.Answer["q0"]) {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
+		}))
 	handle("POST /api/session/{id}/permission/{request}/reply",
 		known(func(w http.ResponseWriter, r *http.Request, s ocSession) {
 			var body struct {
@@ -475,7 +493,6 @@ var (
 	oc2xNotServed = []string{
 		"GET /api/session/<ses#1>/form",
 		"GET /api/session/<ses#1>/permission",
-		"POST /api/session/<ses#1>/form/<frm#1>/reply",
 	}
 )
 

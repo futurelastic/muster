@@ -431,6 +431,17 @@ func (e *ocEngine) Answer(askID, choice string) bool {
 	return false
 }
 
+// AnswerQuestion answers a question with one of its options, named by its words,
+// and records which one by number. False is an ask or an option that is not held.
+func (e *ocEngine) AnswerQuestion(askID, label string) bool {
+	for _, a := range e.Asks("") {
+		if i := slices.Index(a.Options, label); a.ID == askID && a.Kind == askQuestion && i >= 0 {
+			return e.Answer(askID, strconv.Itoa(i+1))
+		}
+	}
+	return false
+}
+
 // Interrupt cuts the running turn.
 func (e *ocEngine) Interrupt(id string) bool {
 	e.mu.Lock()
@@ -644,6 +655,9 @@ func (b *ocBackend) Answers(t *testing.T) []int {
 	var out []int
 	for _, l := range readLines(t, filepath.Join(b.dir, ocAnswersLog)) {
 		n := map[string]int{"once": 1, "always": 2, "reject": 3}[l]
+		if n == 0 {
+			n, _ = strconv.Atoi(l) // a question's option, by number
+		}
 		if n == 0 {
 			t.Fatalf("the engine was answered %q", l)
 		}
