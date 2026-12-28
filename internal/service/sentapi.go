@@ -134,7 +134,8 @@ func handleSent(svc *Service, refuse bool) http.HandlerFunc {
 
 // sentBy reads what the session now at (runtime, id) of this machine sent. The
 // runtime is listed first, which ends the credentials of sessions that are gone
-// or replaced, so a session never reads what an earlier holder of its name sent.
+// or replaced, so a session never reads what an earlier holder of its name sent,
+// except what a paced relaunch moved to it as the same conversation (muster #978).
 func (s *Service) sentBy(ctx context.Context, req fleet.Request, runtime fleet.RuntimeId, id string, limit int,
 	deadline time.Duration) (fleet.SentPage, *fleet.Error) {
 	rows, complete := s.reconcileRuntime(ctx, req, runtime, deadline)

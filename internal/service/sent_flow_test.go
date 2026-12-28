@@ -4,7 +4,10 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -12,6 +15,7 @@ import (
 
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/peerkey"
+	"github.com/futurelastic/muster/internal/state"
 )
 
 // muster #739: what a session sent, with each send's outcome and answer. The rig
@@ -594,6 +598,133 @@ func TestSentStore_Bounds(t *testing.T) {
 	ss.now = time.Now
 	if got := ss.page("h", 10); len(got.Messages) != 0 {
 		t.Fatalf("an expired entry is read: %+v", got)
+	}
+}
+
+// held is which session holds each entry, in the store's order.
+func (ss *sentStore) held() string {
+	ss.mu.Lock()
+	defer ss.mu.Unlock()
+	out := make([]string, 0, len(ss.recs))
+	for _, r := range ss.recs {
+		out = append(out, r.ID+"="+r.Handle)
+	}
+	return strings.Join(out, " ")
+}
+
+func sentStoreOnDisk(t *testing.T, dir string) *sentStore {
+	t.Helper()
+	st, err := state.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ss := newSentStore()
+	if err := ss.load(st); err != nil {
+		t.Fatal(err)
+	}
+	return ss
+}
+
+// muster #978: what a paced relaunch moves.
+func TestSentStore_Move(t *testing.T) {
+	dir := t.TempDir()
+	ss := sentStoreOnDisk(t, dir)
+	for _, e := range [][2]string{{"1", "old"}, {"2", "bystander"}, {"3", "new"}, {"4", "old"}, {"5", "new"}} {
+		ss.begin(sentRecord{ID: e[0], Handle: e[1], Machine: "one", Request: "r" + e[0]}, "text "+e[0], true)
+	}
+	read := func(ss *sentStore, handle string) []fleet.SentMessage {
+		return ss.page(handle, sentPerSession).Messages
+	}
+	ids := func(got []fleet.SentMessage) (out string) {
+		for _, m := range got {
+			out += m.ID
+		}
+		return out
+	}
+	asJSON := func(v any) string {
+		raw, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(raw)
+	}
+	old, own, other := read(ss, "old"), read(ss, "new"), asJSON(read(ss, "bystander"))
+	want := asJSON([]fleet.SentMessage{old[0], own[0], old[1], own[1]})
+
+	if err := ss.move("old", "new"); err != nil {
+		t.Fatal(err)
+	}
+	for _, got := range []*sentStore{ss, sentStoreOnDisk(t, dir)} {
+		if list := read(got, "new"); ids(list) != "1345" || asJSON(list) != want {
+			t.Fatalf("new reads %s", asJSON(list))
+		}
+		if list := read(got, "old"); len(list) != 0 || asJSON(read(got, "bystander")) != other {
+			t.Fatalf("old reads %+v, bystander %+v", list, read(got, "bystander"))
+		}
+	}
+
+	// A repeat, and a move that names nothing, writes nothing.
+	path := filepath.Join(dir, sentStateName+".json")
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range [][2]string{{"old", "new"}, {"", "new"}, {"new", ""}, {"new", "new"}} {
+		if err := ss.move(m[0], m[1]); err != nil {
+			t.Fatalf("move %q to %q: %v", m[0], m[1], err)
+		}
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("the document was written: %v", err)
+	}
+
+	// What happens later still finds a moved entry.
+	ss.settle("1", sentUpdate{outcome: fleet.SentDelivered})
+	ss.answered("r1", fleet.SentAnswer{Session: "bob"})
+	ss.stopped("r4", "gone")
+	got := read(ss, "new")
+	if got[0].Outcome != fleet.SentDelivered || got[0].Reply == nil || got[0].Reply.State != fleet.SentAnswered ||
+		got[2].Reply == nil || got[2].Reply.State != fleet.SentStopped {
+		t.Fatalf("after the move: %s", asJSON(got))
+	}
+}
+
+// The limit holds for the merged list, and a write that fails leaves both lists
+// as they were.
+func TestSentStore_MoveAtTheLimit(t *testing.T) {
+	dir := t.TempDir()
+	ss := sentStoreOnDisk(t, dir)
+	for i := range sentPerSession {
+		ss.begin(sentRecord{ID: "o" + strconv.Itoa(i), Handle: "old"}, "x", true)
+	}
+	for i := range 3 {
+		ss.begin(sentRecord{ID: "n" + strconv.Itoa(i), Handle: "new"}, "x", true)
+	}
+	before := ss.held()
+
+	path := filepath.Join(dir, sentStateName+".json")
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(path, "in the way"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := ss.move("old", "new"); err == nil {
+		t.Fatal("a move that could not be saved succeeded")
+	}
+	if after := ss.held(); after != before {
+		t.Fatalf("memory changed:\n%s\n%s", before, after)
+	}
+
+	if err := os.RemoveAll(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := ss.move("old", "new"); err != nil {
+		t.Fatal(err)
+	}
+	got := ss.page("new", sentPerSession)
+	if len(got.Messages) != sentPerSession || got.Truncated || got.Messages[0].ID != "o3" ||
+		got.Messages[sentPerSession-1].ID != "n2" || len(ss.recs) != sentPerSession {
+		t.Fatalf("kept %d of %d, from %s", len(got.Messages), len(ss.recs), got.Messages[0].ID)
 	}
 }
 
