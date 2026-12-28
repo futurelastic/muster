@@ -2455,6 +2455,12 @@ const (
 	// Before muster#156 every stall ended in this cause, because
 	// the capture ran under the call's full budget.
 	captureBudgetExhausted = "call-budget-exhausted"
+	// captureDefaultUnanswered: the default server gave this read no answer
+	// while both contexts were still live. Either the read gate refused it and
+	// started no client (muster #868), or a client was refused and nothing bears
+	// the refusal out (defaultgone.go). Neither is the multiplexer's own
+	// answer (muster #884).
+	captureDefaultUnanswered = "default-unanswered"
 	// captureMultiplexerExit: the process exited on its own with an error —
 	// the multiplexer answering, not the clock.
 	captureMultiplexerExit = "multiplexer-exit"
@@ -2540,6 +2546,8 @@ func (d *Driver) captureChunk(ctx context.Context, chunkRows []indexedPaneRow, m
 		att.cause = captureBudgetExhausted
 	case runCtx.Err() != nil:
 		att.cause = captureSliceExpired
+	case isDefaultUnanswered(err) || isDefaultUnread(err):
+		att.cause = captureDefaultUnanswered
 	case err != nil:
 		att.cause = captureMultiplexerExit
 	default:

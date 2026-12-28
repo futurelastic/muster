@@ -891,3 +891,56 @@ func TestFallbackReportsUnread(t *testing.T) {
 		t.Errorf("an unread server's session reads as no such session: %v", err)
 	}
 }
+
+// muster #884: a capture the default server gave no answer to is not logged as
+// the multiplexer's own exit. The other causes keep their meaning.
+func TestCaptureWithNoDefaultAnswerHasItsOwnCause(t *testing.T) {
+	// A default-server pane: its qualified id is what routes the capture there.
+	rows := []indexedPaneRow{{index: 0, paneRow: paneRow{paneID: defaultPanePrefix + "1"}}}
+	cause := func(d *Driver) captureAttempt {
+		_, att := d.captureChunk(withServerTag(context.Background(), tagDefault), rows, "mark-", 1)
+		return att
+	}
+
+	t.Run("the read gate refused it", func(t *testing.T) {
+		m := newTwoServerMux(t)
+		d := m.driver()
+		t.Cleanup(d.StopDefaultReads)
+		d.defaultReads.init()
+		st, ok := d.defaultReads.add()
+		if !ok {
+			t.Fatal("the gate took no read")
+		}
+		d.defaultReads.markAbandoned(st, d.now().Add(-time.Minute))
+		t.Cleanup(func() { d.defaultReads.remove(st) })
+		calls := len(m.def.calls)
+
+		att := cause(d)
+		if att.cause != captureDefaultUnanswered || !isDefaultUnanswered(att.err) {
+			t.Errorf("cause %q with error %v, want %q", att.cause, att.err, captureDefaultUnanswered)
+		}
+		if len(m.def.calls) != calls {
+			t.Errorf("a refused read started a client: %v", m.def.calls[calls:])
+		}
+	})
+
+	answers := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"the default server was not read", &defaultUnreadError{errDefaultNotReadAgain}, captureDefaultUnanswered},
+		{"the multiplexer exited", exitError(t, brokenServerAnswer), captureMultiplexerExit},
+		{"a clean exit with nothing", nil, captureNoOutput},
+	}
+	for _, tc := range answers {
+		t.Run(tc.name, func(t *testing.T) {
+			d := gateDriver(t, withExec(func(context.Context, string, ...string) ([]byte, error) {
+				return nil, tc.err
+			}))
+			if att := cause(d); att.cause != tc.want {
+				t.Errorf("cause %q with error %v, want %q", att.cause, att.err, tc.want)
+			}
+		})
+	}
+}

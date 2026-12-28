@@ -689,15 +689,17 @@ final that carried it; a final that carried no entry has no heading.
   records kept. That holds too for a server that is running but does not answer:
   reading it is now given up, where it used to block the listing and a restart,
   and that holds however long it stays stopped. A default server is given up only
-  once it is really gone — a missing socket file, or an empty listing — or, on
-  macOS, a refusal the kernel's socket table agrees the path has gone. A server
-  that stays stopped is never read as empty, and its sessions stay unknown, not
-  given up, until it answers again (muster #868). At most eight reads of it wait
-  at once, and a service that stops kills the clients still waiting, so no
-  orphaned client is left behind. While a server is unknown a rename is refused,
-  and a new session is not given a name last seen there. **What to do:** upgrade.
-  A machine that reads `unreachable` for this reason recovers on the update; the
-  empty server can be left running.
+  once it is really gone: a missing socket file, an empty listing, or a refused
+  connection. Linux and every other system except macOS believe a refusal
+  outright; macOS believes it only when the kernel's socket table agrees the path
+  has gone. A server that stays stopped is never read as empty, and its sessions
+  stay unknown, not given up, until it answers again (muster #868). At most eight
+  reads of it wait at once, and a service that stops normally kills the clients
+  still waiting, so it leaves no orphaned client; after a crash or a `SIGKILL` of
+  the service, up to eight can stay until the server answers. While a server is
+  unknown a rename is refused, and a new session is not given a name last seen
+  there. **What to do:** upgrade. A machine that reads `unreachable` for this
+  reason recovers on the update; the empty server can be left running.
 
 - **A line break in a session option or a working directory no longer hides
   every session** (muster #830, terminal runtime): the listing was split on line

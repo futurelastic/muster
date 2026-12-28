@@ -36,7 +36,9 @@ had budget (`slice-expired`). It does not fire for:
 - `caller-cancelled`: nobody is waiting for the answer;
 - `call-budget-exhausted`: there is nothing left to spend;
 - `multiplexer-exit`: the process exited with an error, and asking again
-  returns the same answer.
+  returns the same answer;
+- `default-unanswered`: the default server gave no answer while the call still
+  had budget (muster #884). The read gate may have started no client at all.
 
 The failure line keeps #141's prefix word for word, so existing searches of
 the log still match. It now adds the invocation's wall time, its slice, the

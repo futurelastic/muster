@@ -718,11 +718,16 @@ this page that the installed binary carries (muster #745).
        still carry it out once it runs again. That holds however long such a server is stopped: one
        that stays stopped is never read as empty, and its sessions stay unknown,
        not given up, until it answers again (muster #868). A default server is
-       given up only once it is really gone — a missing socket file, or an empty
-       listing — or, on macOS, a refusal that the kernel's socket table agrees
-       the path has gone. At most eight reads of the default server wait at once,
-       and a service that stops kills the clients still waiting, so a stopped
-       server accumulates no orphaned client. The service's own server is read
+       given up only once it is really gone: a missing socket file, an empty
+       listing, or a refused connection. Linux and every other system except
+       macOS believe a refusal outright, because there a stopped server with a
+       full queue makes a client wait and only a server that is gone refuses.
+       macOS refuses on a full queue too, so there a refusal counts only when
+       the kernel's socket table agrees the path has gone. At most eight reads
+       of the default server wait at once, and a service that stops normally
+       kills the clients still waiting, so it leaves no orphaned client. After a
+       crash or a `SIGKILL` of the service, up to eight clients can stay until
+       the server answers. The service's own server is read
        under the same rules (muster #960): a call returns by its deadline, a
        stopped server leaves this machine's source `unreachable` and never
        empty, and a send, close or rename asked of it is refused as not read,
