@@ -6765,13 +6765,23 @@ the only one, which is why the list has no `since=`.
   shown, quoted and cut at 200 bytes (a cut one ends `...`). They come after
   `took=` and any `phase.*`, so a reader of those is unaffected; an error with no
   message prints no `reason`; a request that was not answered with an error
-  carries neither. A `DENIED` line carries them too, naming the principal and the
+  carries no `kind=`, and a `reason=` only as the next item says. A `DENIED` line carries them too, naming the principal and the
   grant it lacks. The `turns`, `composer` and `record` read lines end the same way
   (a `record-off` refusal keeps its bare `reason=record-off`). Two lines keep what
   they had: a `DENIED` for a principal pinned to this machine says `reason=local-only`,
   and a `verb=credentials` line already carries a `kind=` of its own, the
   credential's. A client refused hundreds of times a day no longer has to rebuild
   its request to learn why.
+- **So does a `200` that accepted nothing** (muster #416, #551). The `input`,
+  `respond`, `keys`, `model` and `effort` routes answer such a request with a
+  receipt, not an error. Its line carries the receipt's outcome (`refused`,
+  `unknown`, `stalled`, `ended`, …) as `outcome=` rather than `performed`, and ends
+  with ` reason="<receipt reason>"`, quoted and cut the same way, with no `kind=`.
+  A receipt that was accepted (`submitted`, `queued`, `delivered`, `deferred`)
+  adds neither. One exception: a `respond` that was not refused can name the option
+  it pressed in the prompt's own words, so its line carries the outcome and no
+  `reason`; a `respond` refusal that lists the options a request offers is printed
+  as the caller got it, within the cut.
 
 ## 6. What this API deliberately lacks
 
