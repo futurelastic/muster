@@ -297,6 +297,10 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+      # TEMPORARY probe for #1008, removed before hand-off.
+      - name: probe (#1008, repeated)
+        shell: bash
+        run: go test ./internal/drivers/opencode -run 'TestCatalogFile_|TestCatalogRefresh_AFailedRefresh' -count=50 -v -timeout 15m
       - name: gate (scripts/gate-windows.sh)
         shell: bash
         run: ./scripts/gate-windows.sh
