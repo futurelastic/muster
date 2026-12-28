@@ -10,6 +10,11 @@ first final that carried it; a final that carried no entry has no heading.
 
 ## Next version (unreleased)
 
+- **The record says whether an `opencode` file write created or replaced the file** (muster #530). A completed
+  `write` call carries `tool.fileExisted`: `true` it replaced a file, `false` it created one, absent not
+  reported. Until now both read alike. **What to do:** to label such a row, read the field and say neither
+  word when it is absent. The terminal runtime does not set it; its result text already says which.
+
 - **`muster run-default -- <command>` starts a command on the machine's default account** (muster #985,
   terminal runtime, macOS and Linux), for a program that starts the runtime itself rather than through a
   create. **What to do:** after upgrading, let the service start once, which records where the accounts
@@ -27,6 +32,13 @@ first final that carried it; a final that carried no entry has no heading.
   `opencode` profile asked before a read of a `*.env` or `*.env.*` file and when one model answer held the same
   call three times over, so the session waited at `waiting_input`. Both are now allowed, as on an `opencode`
   session (#882, #966). A `default` session still asks. **What to do:** nothing.
+
+- **A person's slash command is now in the session record** (muster #881, terminal runtime). `GET …/record` left
+  out `/some-skill args`, so a client showed the agent answering a message nobody saw. It is now a `text` entry,
+  role `user`, reading the command as typed, and it carries `sender` like any delivered message. Commands this
+  service types itself (`/rename`, `/remote-control`) show too, and a session holding only commands no longer
+  counts as an empty conversation for a relaunch. **What to do:** a client that assumes every user entry is prose
+  should show one that starts with `/` as a command.
 
 - **A person's own create now delivers a first prompt that is a slash command** (muster #951). `create` with
   `prompt: "/…"` answered `201` and the session then never received it, even with a valid human proof, on the
@@ -186,12 +198,19 @@ first final that carried it; a final that carried no entry has no heading.
   is made writable again. `muster doctor` reports such a directory as a warning, not a failure.
   **What to do:** nothing.
 
+- **A read of a stopped session server answers by its deadline** (muster #960, terminal runtime). A call to a
+  server that was already stopped or wedged could still wait on the read it makes first. It now returns at its
+  deadline, this machine's source reads `unreachable`, and the server is never read as empty. At most eight such
+  reads of one server wait at once. A change a server refuses with `no server running` is now believed only when
+  the server is shown to be gone; otherwise it is `outcome-unknown`, not "no such session".
+  **What to do:** nothing; treat `unreachable` as retryable, as before.
+
 - **A change asked of a stopped session server answers by its deadline** (muster #828, terminal runtime). A
   send, close, rename, key or create sent to a server that was stopped or wedged held its caller until the
   server ran again, past the deadline, and then could read as refused. It now returns about half a second
   after the deadline as not known: the `unknown` receipt for a send, `respond` and `keys`, `504`
   `outcome-unknown` for the others, `create-outcome-unknown` for a create as before. The change may still
-  take effect when the server runs again. A read of the service's own server is unchanged.
+  take effect when the server runs again. Reads of the service's own server are the entry above (muster #960).
   **What to do:** read the session before repeating a call answered `outcome-unknown`.
 
 - **A prompt's words can come from the runtime's own report** (muster #663, ADR 663). A terminal session started

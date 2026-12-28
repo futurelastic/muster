@@ -29,14 +29,15 @@ import (
 //     kernel's socket table whether the path is really gone. An unproven
 //     refusal becomes errDefaultUnanswered, which no reader takes for "empty".
 //
-// The gate below is the cap and the ownership. It is a zero value on Driver
-// (defaultReads), used only beside a named server (installServerRoute).
+// The gate below is the cap and the ownership. Driver holds two, both zero
+// values: defaultReads, used only beside a named server (installServerRoute),
+// and ownReads, for the service's own server (ownreads.go, muster #960).
 
-// defaultReadCap bounds the reads of the default server in flight at once. The
-// stopped server's accept queue is 128, a killed client keeps its place, and
-// the service is installed so child processes outlive it (KillMode=process,
-// AbandonProcessGroup); eight places per service lifetime leave the rest of the
-// queue for people's commands and other changes.
+// defaultReadCap bounds the reads in flight at once on each gate, so on each
+// server. A stopped server's accept queue is 128, a killed client keeps its
+// place, and the service is installed so child processes outlive it
+// (KillMode=process, AbandonProcessGroup); eight places per service lifetime
+// leave the rest of the queue for people's commands and other changes.
 const defaultReadCap = 8
 
 // defaultReadStaleAfter is how long after its caller has left a read may still
@@ -69,9 +70,9 @@ func (st *defaultReadState) stale(now time.Time, after time.Duration) bool {
 	return !st.abandoned.IsZero() && now.Sub(st.abandoned) >= after
 }
 
-// defaultReadGate owns every read of the default server: one place in the cap
-// per read in flight, and the knowledge of which of them their caller has left.
-type defaultReadGate struct {
+// readGate owns every read of one server: one place in the cap per read in
+// flight, and the knowledge of which of them their caller has left.
+type readGate struct {
 	once       sync.Once
 	gateCtx    context.Context
 	cancelGate context.CancelFunc
@@ -84,14 +85,14 @@ type defaultReadGate struct {
 	stopped  bool
 }
 
-func (g *defaultReadGate) init() {
+func (g *readGate) init() {
 	g.once.Do(func() {
 		g.slots = make(chan struct{}, defaultReadCap)
 		g.gateCtx, g.cancelGate = context.WithCancel(context.Background())
 	})
 }
 
-func (g *defaultReadGate) isStopped() bool {
+func (g *readGate) isStopped() bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return g.stopped
@@ -99,7 +100,7 @@ func (g *defaultReadGate) isStopped() bool {
 
 // degraded reports whether a read whose caller has left is still in flight and
 // old enough that new reads should be refused at once.
-func (g *defaultReadGate) degraded(now time.Time) bool {
+func (g *readGate) degraded(now time.Time) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	for _, st := range g.inflight {
@@ -112,7 +113,7 @@ func (g *defaultReadGate) degraded(now time.Time) bool {
 
 // add puts a read in flight, unless the gate has stopped: then a client must
 // not be started, since the service is leaving.
-func (g *defaultReadGate) add() (*defaultReadState, bool) {
+func (g *readGate) add() (*defaultReadState, bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.stopped {
@@ -123,7 +124,7 @@ func (g *defaultReadGate) add() (*defaultReadState, bool) {
 	return st, true
 }
 
-func (g *defaultReadGate) remove(st *defaultReadState) {
+func (g *readGate) remove(st *defaultReadState) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	for i, s := range g.inflight {
@@ -135,7 +136,7 @@ func (g *defaultReadGate) remove(st *defaultReadState) {
 }
 
 // markAbandoned notes that the caller of st stopped waiting.
-func (g *defaultReadGate) markAbandoned(st *defaultReadState, now time.Time) {
+func (g *readGate) markAbandoned(st *defaultReadState, now time.Time) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if st.abandoned.IsZero() {
@@ -143,7 +144,7 @@ func (g *defaultReadGate) markAbandoned(st *defaultReadState, now time.Time) {
 	}
 }
 
-func (g *defaultReadGate) inflightCount() int {
+func (g *readGate) inflightCount() int {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return len(g.inflight)
@@ -151,7 +152,7 @@ func (g *defaultReadGate) inflightCount() int {
 
 // stop refuses further reads as unread, cancels the reads in flight so their
 // clients are killed, and waits up to defaultReadStopWait for them to go.
-func (g *defaultReadGate) stop() {
+func (g *readGate) stop() {
 	g.init()
 	g.mu.Lock()
 	if g.stopped {
@@ -170,10 +171,14 @@ func (g *defaultReadGate) stop() {
 	}
 }
 
-// StopDefaultReads refuses further reads of the default server as unread and
-// kills the clients still waiting on it, so a stopping service leaves no
-// orphaned client (muster #868). Called from the service's stop path.
-func (d *Driver) StopDefaultReads() { d.defaultReads.stop() }
+// StopDefaultReads refuses further reads of the default server, and of the
+// service's own run as their own process, as unread, and kills the clients still
+// waiting on either, so a stopping service leaves no orphaned client (muster
+// #868, #960). Called from the service's stop path.
+func (d *Driver) StopDefaultReads() {
+	d.defaultReads.stop()
+	d.ownReads.stop()
+}
 
 // defaultAnswer is what one read of the default server returned.
 type defaultAnswer struct {
@@ -181,37 +186,41 @@ type defaultAnswer struct {
 	err error
 }
 
-// readDefault runs one read of the default server through the gate. It returns
-// errDefaultUnanswered when the server did not answer within the caller's time,
-// and the answer as it was otherwise. A refusal is judged by judgeDefaultAnswer.
+// read runs one read through the gate, and reports false when the server did not
+// answer within the caller's time or the gate has stopped.
 //
 // The read outlives the caller: it is run under a context without the caller's
 // cancel, so a server that answers late is not a server the caller killed. The
-// caller still returns by its own deadline.
-func (d *Driver) readDefault(ctx context.Context, name string, args ...string) ([]byte, error) {
-	g := &d.defaultReads
+// caller still returns by its own deadline. It is marked so that runExec sets
+// WaitDelay: a stopped server that holds the killed client's pipe cannot keep
+// the goroutine for good (muster #857, #868).
+//
+// With failFast, a read abandoned for defaultReadStaleAfter has new ones
+// answered at once; without it they wait for a place until their own deadline.
+func (g *readGate) read(ctx context.Context, failFast bool, now func() time.Time, args []string,
+	run func(context.Context) ([]byte, error)) (defaultAnswer, bool) {
 	g.init()
-	if g.isStopped() || g.degraded(d.now()) {
-		return nil, errDefaultUnanswered
+	if g.isStopped() || (failFast && g.degraded(now())) {
+		return defaultAnswer{}, false
 	}
 	// One place in the cap, the caller's own time, or the gate closing.
 	select {
 	case g.slots <- struct{}{}:
 	case <-ctx.Done():
-		return nil, errDefaultUnanswered
+		return defaultAnswer{}, false
 	case <-g.gateCtx.Done():
-		return nil, errDefaultUnanswered
+		return defaultAnswer{}, false
 	}
 	// A deadline that passed while we waited for a place, or a stop that raced
 	// the check above: start nothing.
 	if ctx.Err() != nil || g.gateCtx.Err() != nil {
 		<-g.slots
-		return nil, errDefaultUnanswered
+		return defaultAnswer{}, false
 	}
 	st, ok := g.add()
 	if !ok {
 		<-g.slots
-		return nil, errDefaultUnanswered
+		return defaultAnswer{}, false
 	}
 
 	answer := make(chan defaultAnswer, 1)
@@ -225,29 +234,38 @@ func (d *Driver) readDefault(ctx context.Context, name string, args ...string) (
 		defer release()
 		// Without the caller's cancel: the caller leaving must not kill a
 		// client the server may yet answer. The gate's own cancel still does,
-		// so a stopping service leaves nothing behind. The read is marked for
-		// the default server here, not only by the caller, so runExec sets
-		// WaitDelay: a stopped server that holds the killed client's pipe
-		// cannot keep this goroutine for good (muster #857, #868).
+		// so a stopping service leaves nothing behind.
 		runCtx, cancel := context.WithCancel(forDefaultServer(context.WithoutCancel(ctx), args))
 		defer cancel()
 		stop := context.AfterFunc(g.gateCtx, cancel)
 		defer stop()
-		out, err := d.rawRun(runCtx, name, args...)
+		out, err := run(runCtx)
 		release()
 		answer <- defaultAnswer{out: out, err: err}
 	}()
 
 	select {
 	case a := <-answer:
-		return d.judgeDefaultAnswer(ctx, a)
+		return a, true
 	case <-ctx.Done():
-		g.markAbandoned(st, d.now())
-		return nil, errDefaultUnanswered
+		g.markAbandoned(st, now())
+		return defaultAnswer{}, false
 	case <-g.gateCtx.Done():
-		g.markAbandoned(st, d.now())
+		g.markAbandoned(st, now())
+		return defaultAnswer{}, false
+	}
+}
+
+// readDefault runs one read of the default server through its gate. It returns
+// errDefaultUnanswered when the server did not answer within the caller's time,
+// and the answer as it was otherwise. A refusal is judged by judgeDefaultAnswer.
+func (d *Driver) readDefault(ctx context.Context, name string, args ...string) ([]byte, error) {
+	a, answered := d.defaultReads.read(ctx, true, d.now, args,
+		func(runCtx context.Context) ([]byte, error) { return d.rawRun(runCtx, name, args...) })
+	if !answered {
 		return nil, errDefaultUnanswered
 	}
+	return d.judgeDefaultAnswer(ctx, a)
 }
 
 // judgeDefaultAnswer decides what a read's answer means. A success is an
@@ -261,7 +279,7 @@ func (d *Driver) judgeDefaultAnswer(ctx context.Context, a defaultAnswer) ([]byt
 	if path, ok := noServerRunningPath(a.err); ok {
 		rctx, cancel := context.WithTimeout(ctx, defaultRefusalEvidenceTimeout)
 		defer cancel()
-		if !d.defaultServerGone(rctx, path) {
+		if !d.serverGone(rctx, path) {
 			return nil, errDefaultUnanswered
 		}
 	}
@@ -269,13 +287,15 @@ func (d *Driver) judgeDefaultAnswer(ctx context.Context, a defaultAnswer) ([]byt
 }
 
 // runDefault runs one invocation meant for the default server: a read through
-// the gate, a command that changes something straight to the runner. The
-// context keeps forDefaultServer's mark either way, so runExec abandons the
-// output as before (muster #857).
+// the gate, a command that changes something straight to the runner, its refusal
+// judged as a read's is (muster #960). That is done here rather than over the
+// whole chain, so the fallback in installServerRoute sees an unanswered change
+// for what it is.
 func (d *Driver) runDefault(ctx context.Context, name string, args []string) ([]byte, error) {
 	dctx := forDefaultServer(ctx, args)
 	if !onlyReads(args) {
-		return d.rawRun(dctx, name, args...)
+		out, err := d.rawRun(dctx, name, args...)
+		return out, d.judgeRefusedChange(dctx, err)
 	}
 	return d.readDefault(dctx, name, args...)
 }

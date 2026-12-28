@@ -1490,7 +1490,7 @@ One message is `{"at", "kind", "role", "text"?, "tool"?, "parent"?, "model"?, "m
 | `kind` | `text` · `reasoning` · `tool` · `image` · `summary` · `system`. **Skip a kind you do not know**: later work adds kinds under the same `format`. |
 | `role` | `user` or `assistant`. |
 | `text` | For `text`, `reasoning`, `summary` and `system`. |
-| `tool` | `{id, name, input, result, status}`: a call and its result, paired by exact id. `status` is `running`, `completed` or `error`. **A `tool` message whose `tool.id` you already hold replaces it** — see below. |
+| `tool` | `{id, name, input, result, status, fileExisted}`: a call and its result, paired by exact id. `status` is `running`, `completed` or `error`. `fileExisted` is on a completed file write only: `true` it replaced a file, `false` it created one, absent not reported (say neither; the `opencode` runtime sets it, muster #530). **A `tool` message whose `tool.id` you already hold replaces it** — see below. |
 | `parent` | The id of the tool call that started the delegated sub-task this entry was made inside; absent for a top-level entry. |
 | `model` | The model that wrote an assistant entry, when the record says. |
 | `media` | A reference for an `image`, read through `GET …/record/media/{ref}`; image bytes are never inline. Opaque. |
@@ -1516,8 +1516,8 @@ One message is `{"at", "kind", "role", "text"?, "tool"?, "parent"?, "model"?, "m
 message's text or from `from`'s names: a typed `[from: …]` line changes nothing.
 
 - **No `sender` does not mean a person typed it.** It is also what an opening prompt,
-  a slash command, an entry older than the input audit, and an entry that could not
-  be tied to a delivery read as.
+  an entry older than the input audit, and an entry that could not be tied to a
+  delivery read as.
 - **The machine prefers no answer to a wrong one.** Identical texts delivered by two
   senders at nearly the same time, a stuck text that someone else submitted, or a
   message that no longer holds exactly what was delivered read `unknown` or nothing.
@@ -1545,13 +1545,24 @@ same as a conversation with nothing admitted (`200`, `messages: []`).
 **What each runtime emits today** (muster #442; `docs/adr/442-the-record-carries-tool-calls-sub-tasks-summaries-and-images-by-reference.md`).
 The terminal runtime emits: `text` in both directions (the assistant's prose by the
 same predicate `turns` uses, with `model`; what a person typed — a human-origin
-message that is not the runtime's own markup, a slash command or its output, a
-bash-mode line, a reminder or hook output, an interruption note — with or without
-images); `reasoning` when the runtime wrote it out; `tool` for any tool's call, paired
+message that is not the runtime's own markup, a command's output, a bash-mode line,
+a reminder or hook output, an interruption note — with or without images, and a
+slash command a person sent, see *A slash command* below); `reasoning` when the runtime wrote it out; `tool` for any tool's call, paired
 with its result; `summary` for a compaction; `image` for the images a person attached
 and those a tool returned; `system` for the runtime's own refusal — a usage limit or
 API error — carrying the runtime's text and the `error` category (muster #624); and
 `parent` on every entry a delegated sub-task wrote.
+
+**A slash command** (muster #881). A command a person sent is part of the record: a
+`text` entry, role `user`, reading `/name args` as it was typed. The runtime's tags
+around it never reach the client. A command the runtime runs itself (`/rename`,
+`/context`) is served once; its output is not. A command this service types itself
+— `/rename` when a session is renamed, `/remote-control` — is in the record the same
+way, with the `sender` of whoever asked. A skill the model invokes is not a person's
+command and is left out, as is command markup with anything else around it. A command
+the runtime writes no entry for (seen for a `/rename` typed while a turn runs) is
+not in the record.
+
 Left out: meta and hook output, attachments, queued placeholders, a message another
 session sent in, a message that mixes text with a block that is neither text nor an
 image, a synthetic entry that is not an error ("no response requested"), and any entry
@@ -1569,7 +1580,8 @@ for it (`running`, `completed`, or `error` with the runtime's error text as the
 attached and one a completed tool returned. A model round is a message, so a prompt
 that uses a tool reads as two assistant `text` entries with the `tool` between them.
 Left out: an errored message, a message from no model, step, snapshot, patch, agent,
-retry, compaction and subtask parts, a tool's metadata and title, a file that is not an
+retry, compaction and subtask parts, a tool's metadata and title (but for whether a
+completed `write` replaced a file, `tool.fileExisted`, muster #530), a file that is not an
 inline image of the four types (a link, a path, an SVG), and any part the reader cannot
 classify. A delegated sub-task is a session of its own in this runtime; its entries
 are read from that session and arrive **nested under the `task` call that started it**,

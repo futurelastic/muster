@@ -30,7 +30,7 @@ session it asked for, the key it pressed or the text it pasted.
 - **Return early from a read of the service's own server too.** It frees the caller to ask again, each killed client
   keeps a place in the stopped server's accept queue, and a full queue answers `no server running`, which that
   server's listing believes: its sessions would read as gone. muster #868 solved this for the default server with a
-  cap; the service's own server is left to muster #960.
+  cap; the service's own server was left to muster #960, which did the same for it (ADR 960).
 - **Leave a change waiting instead of killing it**, as #868 does for a read. The caller's deadline is what this is
   about, and a command left alive holds nothing that a later read could not tell.
 - **Answer it as not retryable.** A call that ran out of time is already documented as retryable. The reason tells
@@ -41,5 +41,5 @@ session it asked for, the key it pressed or the text it pasted.
 - A caller can be answered `outcome-unknown` for a change that later takes effect. It reads the session first.
 - A rename that lands late can be undone by the pass that re-asserts names, and a late kill of an ended session loses
   its exit status.
-- A verb reads before it changes, so one asked of a server that is already stopped can still wait on that read
-  (muster #960).
+- A verb reads before it changes, so one asked of a server that is already stopped could still wait on that read
+  (closed by muster #960, ADR 960).

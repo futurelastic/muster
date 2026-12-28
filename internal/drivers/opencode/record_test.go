@@ -1013,3 +1013,115 @@ func TestRecordRepeatedID(t *testing.T) {
 		}
 	})
 }
+
+// capturedWrite1x is a `write` call's state as opencode 1.19.6 recorded it (muster
+// #530), captured from a real server driven by a stub model; only the directory is
+// made generic. The result sentence is the same for a new file and a replaced one,
+// so `metadata.exists` is the only place the difference is.
+func capturedWrite1x(existed bool) map[string]any {
+	return map[string]any{
+		"status": "completed",
+		"input":  map[string]any{"content": "a", "filePath": "/work/x/a.txt"},
+		"output": "Wrote file successfully.",
+		"title":  "work/x/a.txt",
+		"metadata": map[string]any{"diagnostics": map[string]any{}, "filepath": "/work/x/a.txt",
+			"exists": existed, "truncated": false},
+		"time": map[string]any{"start": 2, "end": 3},
+	}
+}
+
+// failedWrite1x is the same runtime's failed write: it records no metadata.
+func failedWrite1x() map[string]any {
+	return map[string]any{
+		"status": "error",
+		"input":  map[string]any{"content": "a", "filePath": "/work/x"},
+		"error":  "BadResource: FileSystem.readFile (/work/x)",
+		"time":   map[string]any{"start": 2, "end": 3},
+	}
+}
+
+// fileExisted reads the field in the record's three readings.
+func fileExisted(m fleet.RecordMessage) string {
+	if m.Tool.FileExisted == nil {
+		return "absent"
+	}
+	return fmt.Sprint(*m.Tool.FileExisted)
+}
+
+// A completed write says whether it replaced a file or created one, on the wire
+// too, and leaves the runtime's result text as it was (muster #530). Nothing else
+// of the metadata comes with it.
+func TestRecord_AWriteSaysWhetherTheFileExisted(t *testing.T) {
+	f, d, ref := newRecordSession(t)
+	f.addMessage(ref.ID, tUser("msg_u1", 1, "write it twice"))
+	f.addMessage(ref.ID, tAsst("msg_a1", 2, 3,
+		rTool("call_new", "write", capturedWrite1x(false)),
+		rTool("call_again", "write", capturedWrite1x(true))))
+
+	p := getRecord(t, d, ref, "", 0)
+	if len(p.Messages) != 3 {
+		t.Fatalf("record = %q, want the prompt and two calls", shapes(p))
+	}
+	for i, want := range []string{"false", "true"} {
+		m := p.Messages[i+1]
+		if got := fileExisted(m); got != want {
+			t.Errorf("%s: fileExisted = %s, want %s", m.Tool.ID, got, want)
+		}
+		if m.Tool.Result != "Wrote file successfully." {
+			t.Errorf("%s: result = %q, want the runtime's own text", m.Tool.ID, m.Tool.Result)
+		}
+		if body := mustJSON(t, m); !strings.Contains(body, `"fileExisted":`+want) {
+			t.Errorf("%s on the wire lacks fileExisted=%s: %s", m.Tool.ID, want, body)
+		}
+	}
+	body := mustJSON(t, p)
+	for _, leak := range []string{"diagnostics", `"filepath"`, `"exists"`} {
+		if strings.Contains(body, leak) {
+			t.Errorf("the page carries metadata key %s: %s", leak, body)
+		}
+	}
+}
+
+// Absent is not false (muster #530). The call is in the record either way: a
+// metadata value of another shape must not take its entry with it.
+func TestRecord_AWriteThatReportsNothingCarriesNoFileExisted(t *testing.T) {
+	completed := func(meta map[string]any) map[string]any {
+		st := capturedWrite1x(true)
+		st["metadata"] = meta
+		return st
+	}
+	running := capturedWrite1x(true)
+	running["status"] = "running"
+	cases := []struct {
+		name, tool string
+		state      map[string]any
+		status     string
+	}{
+		{"a failed write", "write", failedWrite1x(), fleet.RecordToolError},
+		{"a running write", "write", running, fleet.RecordToolRunning},
+		{"no exists", "write", completed(map[string]any{"truncated": false}), fleet.RecordToolCompleted},
+		{"a null exists", "write", completed(map[string]any{"exists": nil}), fleet.RecordToolCompleted},
+		{"a text exists", "write", completed(map[string]any{"exists": "yes"}), fleet.RecordToolCompleted},
+		{"an object exists", "write", completed(map[string]any{"exists": map[string]any{"v": true}}), fleet.RecordToolCompleted},
+		{"another tool", "edit", completed(map[string]any{"exists": true}), fleet.RecordToolCompleted},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f, d, ref := newRecordSession(t)
+			f.addMessage(ref.ID, tUser("msg_u1", 1, "write it"))
+			f.addMessage(ref.ID, tAsst("msg_a1", 2, 0, rTool("call_1", tc.tool, tc.state)))
+
+			p := getRecord(t, d, ref, "", 0)
+			want := []string{"text/user:write it", "tool/assistant:call_1:" + tc.status}
+			if got := shapes(p); !eqStrings(got, want) {
+				t.Fatalf("record = %q, want %q", got, want)
+			}
+			if got := fileExisted(p.Messages[1]); got != "absent" {
+				t.Errorf("fileExisted = %s, want absent", got)
+			}
+			if body := mustJSON(t, p); strings.Contains(body, "fileExisted") {
+				t.Errorf("an unreported fact is on the wire: %s", body)
+			}
+		})
+	}
+}

@@ -101,8 +101,9 @@ unless a case documents one. Among them:
   its own `create-outcome-unknown`, and a model or effort switch the `unknown`
   receipt with what was typed. A send whose text got as far as the multiplexer
   is remembered, so `resumeIfStranded` submits it if it turns up in the
-  composer. A change the multiplexer refused keeps its usual answer. A read is
-  not covered by this reason.
+  composer. A change the multiplexer refused keeps its usual answer, except a
+  `no server running` refusal from a server not shown to be gone, which is one
+  of these (muster #960). A read is not covered by this reason.
 - `replay-of-ended-session` on a `conflict` — `create`'s own (§3.3). It also
   carries `session` (the ended session's own ref) and `closedAt` (when this
   machine observed the absence, an upper bound on the true end — the same rule
@@ -3256,7 +3257,11 @@ entry, and never past the send itself; a `session.record` says when it ends (§2
 is read and nowhere downstream. The terminal runtime emits (muster #442, ADR 442):
 `text` in both directions (the assistant's prose by the same predicate as `turns`,
 with `model`; what a person typed, a top-level user entry of human origin that is not
-the runtime's own markup, with or without images); `reasoning` when the runtime wrote
+the runtime's own markup, with or without images); a slash command a person sent, as a
+`text` of role `user` reading `/name args` (muster #881: the runtime's tags are removed
+and never served; a command the runtime runs itself is served once, from its
+`local_command` echo, never its output; a name without a slash is the model invoking a
+skill and is left out); `reasoning` when the runtime wrote
 it out; `tool` for any tool's call, paired by exact id with its result; `summary` for
 a compaction; `image` carrying a `media` reference (the person's attachments and the
 images a tool returned); and `parent`, the id of the call that started a delegated
@@ -3294,6 +3299,14 @@ a page. `status` is `running`, `completed` or `error`. A result is attached only
 the call with exactly its id (the first result only); one that cannot be tied to its
 call is omitted. `input` is the raw JSON the runtime recorded; over 64 KiB it is a JSON
 string of its leading part and the message is `truncated`.
+
+**Whether a written file existed** (muster #530). A `tool` message may carry
+`tool.fileExisted`: `true` when the call replaced a file, `false` when it created one.
+The `opencode` runtime sets it on a completed `write` call it reports the fact for. It
+is absent while the call runs, on a failed call, on every other tool and from a runtime
+that does not set it — the terminal runtime does not; its `result` text already says
+which it was. **Absent is not `false`:** a client says neither "created" nor "updated"
+then. `result` is the runtime's own text either way.
 
 The cursor is opaque, bound to the conversation it was issued against, and its own:
 it is `400` on `turns`, and a `turns` cursor is `400` here. It holds a position in

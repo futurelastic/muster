@@ -778,6 +778,26 @@ func (l nopListener) Accept() (net.Conn, error) { return nil, errors.New("nop") 
 func (l nopListener) Close() error              { return nil }
 func (l nopListener) Addr() net.Addr            { return &net.UnixAddr{Name: l.path, Net: "unix"} }
 
+// socketTable stubs the kernel's unix-socket table: it shows the check's own
+// control listener, and the paths given (muster #960).
+func socketTable(bound ...string) Option {
+	return func(d *Driver) {
+		const control = "/c0ntrol-960"
+		d.socketControl = func() (net.Listener, string, func(), error) {
+			return nopListener{control}, control, nil, nil
+		}
+		text := control + "\n"
+		for _, p := range bound {
+			text += p + "\n"
+		}
+		d.socketTableRun = func(context.Context, string) ([]byte, error) { return []byte(text), nil }
+	}
+}
+
+// withRefusalProven makes a refused server read as gone, so a fake's `no server
+// running` is believed on every platform the tests run on.
+func withRefusalProven() Option { return socketTable() }
+
 // muster #868: a `no server running on <path>` refusal is believed only with
 // evidence the server is gone. On macOS that evidence is the kernel's socket
 // table no longer naming the path, and only when the same table shows a
@@ -823,7 +843,7 @@ func TestRefusalNeedsEvidence(t *testing.T) {
 			}
 			d.socketTableRun = rule(tc.says, tc.fails)
 			ctx := context.Background()
-			if got := d.defaultServerGone(ctx, server); got != tc.wantGone {
+			if got := d.serverGone(ctx, server); got != tc.wantGone {
 				t.Errorf("gone = %v, want %v", got, tc.wantGone)
 			}
 			_, err := d.judgeDefaultAnswer(ctx, defaultAnswer{err: refusal})

@@ -112,6 +112,7 @@ func ctxDriver(m *ctxMux, goos, managerName string, extra ...Option) *Driver {
 		withNonce(func() string { return testNonce }),
 		withClock(func() time.Time { return time.Unix(1785760000, 0) }),
 		withGOOS(goos),
+		withRefusalProven(),
 		withManagerName(func(context.Context) (string, error) {
 			if managerName == "" {
 				return "", errors.New("launchctl: not found")

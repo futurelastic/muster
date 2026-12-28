@@ -48,6 +48,7 @@ func TestListNoServerIsCompleteAndEmpty(t *testing.T) {
 			}
 			d := New("testbox",
 				withExec(failing),
+				withRefusalProven(),
 				withNonce(func() string { return testNonce }),
 				withClock(func() time.Time { return time.Unix(1785760000, 0) }),
 			)

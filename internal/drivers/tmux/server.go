@@ -282,21 +282,22 @@ func (d *Driver) routeArgs(ctx context.Context, args []string) (toDefault bool, 
 }
 
 // installServerBase makes every invocation of the multiplexer binary name the
-// driver's server. Called before the command channel is installed, so the
-// channel's own fallback exec carries it too; the channel's clients attach
-// with it as well (dialCmdReal).
+// driver's server and runs it through runOwn (ownreads.go, muster #960). Called
+// before the command channel is installed, so the channel's own fallback exec
+// carries both; the channel's clients attach with the name as well
+// (dialCmdReal).
 func (d *Driver) installServerBase() {
-	if d.server == "" {
-		return
-	}
 	base := d.run
 	d.rawRun = base
 	server := d.server
 	d.run = func(ctx context.Context, name string, args ...string) ([]byte, error) {
-		if name == d.bin {
+		if name != d.bin {
+			return base(ctx, name, args...)
+		}
+		if server != "" {
 			args = append([]string{"-L", server}, args...)
 		}
-		return base(ctx, name, args...)
+		return d.runOwn(ctx, name, args)
 	}
 }
 
@@ -367,16 +368,17 @@ func (d *Driver) installServerRoute() {
 	}
 }
 
-// abandonOutputAfter is how long after a read of the default server has been
-// killed, or has ended, its output pipes are waited for.
+// abandonOutputAfter is how long after a read has been killed, or has ended, its
+// output pipes are waited for.
 const abandonOutputAfter = 500 * time.Millisecond
 
 type abandonOutputKey struct{}
 
-// forDefaultServer marks a command for the default server that only reads, so
-// that the runner gives up on its output rather than wait on the server. A
-// command that changes something is left alone: the same limit also runs after
-// a normal end, and one that had worked could then read as failed (#828).
+// forDefaultServer marks a command that only reads, so that the runner gives up
+// on its output rather than wait on the server; it began with the default server
+// and covers both (muster #960). A command that changes something is left alone:
+// the same limit also runs after a normal end, and one that had worked could
+// then read as failed (#828).
 func forDefaultServer(ctx context.Context, args []string) context.Context {
 	if !onlyReads(args) {
 		return ctx

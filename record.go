@@ -163,8 +163,8 @@ type RecordMessage struct {
 
 	// Sender says who sent the message behind a user entry that this service
 	// delivered (muster #738). Absent means: not delivered by this service, a
-	// session's opening prompt, a slash command, older than the input audit's
-	// retention, or not linkable. It never means "a person typed it".
+	// session's opening prompt, older than the input audit's retention, or not
+	// linkable. It never means "a person typed it".
 	Sender *RecordSender `json:"sender,omitempty"`
 
 	// LabelLine is the label line this service put into the entry's text, as
@@ -202,6 +202,13 @@ type RecordTool struct {
 	// and RecordToolCompleted or RecordToolError once it does, taken from the
 	// result. A client that does not know a value shows it as it is.
 	Status string `json:"status,omitempty"`
+
+	// FileExisted says whether the file a completed write call wrote was there
+	// before the call (muster #530). Three readings: true, the call replaced a
+	// file; false, it created one; absent, the runtime did not report it. Absent
+	// is not false, so a client says neither. A pointer so that false is written.
+	// Which drivers set it: docs/spec/api-http.md, the record route.
+	FileExisted *bool `json:"fileExisted,omitempty"`
 }
 
 // The Status a tool message carries (muster #442).

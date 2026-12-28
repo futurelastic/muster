@@ -1593,9 +1593,9 @@ func main() {
 }
 
 // stopLocalDriver takes down a local driver's substitute readers and writers
-// before the process exits, in the order they must go: the reads of the default
-// server still waiting on a stopped one are refused and their clients killed
-// first (muster #868), then the clients kept for the multiplexer's command
+// before the process exits, in the order they must go: the reads still waiting on
+// a stopped multiplexer server are refused and their clients killed first (muster
+// #868, #960), then the clients kept for the multiplexer's command
 // channel are detached (#525), and last the delivery modules' stdin is closed
 // so they keep their on-disk state (#185). Anything that does not implement an
 // interface is left alone.

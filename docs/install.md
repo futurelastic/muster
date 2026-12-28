@@ -722,7 +722,11 @@ this page that the installed binary carries (muster #745).
        listing — or, on macOS, a refusal that the kernel's socket table agrees
        the path has gone. At most eight reads of the default server wait at once,
        and a service that stops kills the clients still waiting, so a stopped
-       server accumulates no orphaned client. New sessions go to the
+       server accumulates no orphaned client. The service's own server is read
+       under the same rules (muster #960): a call returns by its deadline, a
+       stopped server leaves this machine's source `unreachable` and never
+       empty, and a send, close or rename asked of it is refused as not read,
+       not as a missing session. New sessions go to the
        named server. Until the last old session ends, a bare
        `kill-server` run from inside an *old* session still ends the old ones: they
        were started with the address in their environment, and a restart cannot take

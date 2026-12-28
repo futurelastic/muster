@@ -383,11 +383,14 @@ type Driver struct {
 	// #868, defaultreads.go). Zero value is ready to use. socketTableRun, when
 	// non-nil, replaces the command that reads the kernel's unix-socket table
 	// (defaultgone.go); tests only.
-	defaultReads   defaultReadGate
+	defaultReads   readGate
 	socketTableRun socketTableRunFunc
 	// socketControl, when non-nil, replaces the control listener the socket
 	// table must be able to name (defaultgone.go); tests only.
 	socketControl socketControlFunc
+	// ownReads does the same for the reads of the service's own server that run
+	// as their own process (ownreads.go, muster #960).
+	ownReads readGate
 	// slice places the multiplexer server this driver starts in the machine's
 	// session slice (sessionslice.go, muster #706). Nil places nothing.
 	slice        *sessionslice.Launcher
