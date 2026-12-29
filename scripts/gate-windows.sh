@@ -27,6 +27,9 @@ ALLOW=(
 	./internal/procgroup
 	./internal/delivery/modclient
 	./internal/drivers/opencode
+	./internal/grant
+	./internal/drivers/opencode
+	./internal/grant
 	./internal/privfs
 	./internal/sessionenv
 	./internal/state
