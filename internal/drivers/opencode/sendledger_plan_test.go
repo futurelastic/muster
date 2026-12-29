@@ -637,3 +637,83 @@ func TestSendLedger_CloseWhileAPostIsHeldBeforeTheWireAnswersNothingSent(t *test
 		}
 	})
 }
+
+// lateCancelTransport holds the prompt before the wire like gatedTransport, but
+// keeps a cancelled request from returning until release is closed, so the post
+// cannot settle before the test says so.
+type lateCancelTransport struct {
+	inner   http.RoundTripper
+	held    chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (h *lateCancelTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if strings.Contains(r.URL.Path, "prompt_async") {
+		h.once.Do(func() { close(h.held) })
+		<-r.Context().Done()
+		<-h.release
+		return nil, r.Context().Err()
+	}
+	inner := h.inner
+	if inner == nil {
+		inner = http.DefaultTransport
+	}
+	return inner.RoundTrip(r)
+}
+
+// muster #1012: a Close cancels a post that is not yet on the wire but does not
+// wait for it to settle, so the session can be forgotten first. The send is
+// answered as when the post settles first: unreachable, nothing sent.
+func TestSendLedger_AClosedSendForgottenBeforeItsPostSettlesAnswersNothingSent(t *testing.T) {
+	check := func(t *testing.T, got sendResult) {
+		t.Helper()
+		var fe *fleet.Error
+		if errors.Is(got.err, fleet.ErrNoSuchSession) || !errors.As(got.err, &fe) ||
+			fe.Kind != fleet.ErrorUnreachable || !fe.Retryable {
+			t.Fatalf("a send the close stopped before the wire: %+v / %v, want a retryable unreachable", got.rec, got.err)
+		}
+		if fe.Reason != "" {
+			t.Errorf("Reason = %q, want empty: the caller's close is not the runtime going silent", fe.Reason)
+		}
+	}
+
+	t.Run("the post is under way", func(t *testing.T) {
+		f := newFakeServer(t)
+		d := newLockingLedgerDriver(t, f)
+		ref := createOne(t, d, "/work/x", "k-1012-a")
+		hold := &lateCancelTransport{inner: d.client.Transport, held: make(chan struct{}), release: make(chan struct{})}
+		d.client.Transport = hold
+		release := sync.OnceFunc(func() { close(hold.release) })
+		t.Cleanup(release)
+
+		a := sendAsync(d, context.Background(), ref, "hello")
+		<-hold.held
+		d.sends.interrupt(ref.ID)
+		d.sends.forget(ref.ID)
+		check(t, <-a)
+		release()
+		if n := len(f.promptsFor(ref.ID)); n != 0 {
+			t.Fatalf("the runtime received %d prompts, want 0: nothing was on the wire", n)
+		}
+	})
+
+	t.Run("the post waits for the session's lock", func(t *testing.T) {
+		f := newFakeServer(t)
+		d := newLockingLedgerDriver(t, f)
+		ref := createOne(t, d, "/work/x", "k-1012-b")
+		unlock := sync.OnceFunc(d.lockSession(ref.ID))
+		t.Cleanup(unlock)
+
+		a := sendAsync(d, context.Background(), ref, "hello")
+		waitFor(t, "the send to be waiting", func() bool { return ledgerWaiters(d, ref.ID) == 1 })
+		d.sends.interrupt(ref.ID)
+		d.sends.forget(ref.ID)
+		check(t, <-a)
+		unlock()
+		d.sends.wg.Wait()
+		if n := len(f.promptsFor(ref.ID)); n != 0 {
+			t.Fatalf("the runtime received %d prompts, want 0: the close stopped the send", n)
+		}
+	})
+}
