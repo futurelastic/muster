@@ -3766,7 +3766,9 @@ of the service the driver opens one scratch session, keeps the list of its `mode
 guarded as any session is, with a folder of its own, no tool and no prompt, and it is never listed or
 announced. No agent is started for it where the guard or the binary cannot be used. A probe that fails
 is tried again, at last every 10 minutes; a create or a resume that works tries it at once, and also
-reads a list that is more than an hour old anew. The list is kept across a restart and served as
+reads a list that is more than an hour old anew. The list is also read anew when it is half a day old;
+after a read that worked, one that fails keeps the list and is made again after an hour, so the list is
+older than a day only when the reads keep failing (muster #1003). The list is kept across a restart and served as
 `stored` until a probe replaces it, for the same profile and binary only. It names no default, since
 a working folder's configuration can choose another model, and its models are a hint: the create
 is checked against its own session's list. Its `efforts` are each model's levels, read by choosing

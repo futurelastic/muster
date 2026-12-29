@@ -278,7 +278,9 @@ returns, so the start-up probe opens one scratch session and records the models.
 **The probe** (muster #919). After a start of the service, one scratch session is opened with the same
 launch and guard check as any other, given no tool and no prompt, never listed, and removed whole. Its
 record never gets a session id, so a start of the service removes what a killed one left. A probe that
-fails is tried again, and a create or a resume has an old list read anew. The list is kept for a
+fails is tried again, and a create or a resume has an old list read anew. A service runs for weeks, so
+the list is also read anew when it is half a day old (muster #1003, the timing of `internal/refresh`);
+such a later read that fails keeps the list and is made again an hour later. The list is kept for a
 restart. A create or a resume records nothing from its own options: the caller's environment and the
 working folder's configuration can change them.
 

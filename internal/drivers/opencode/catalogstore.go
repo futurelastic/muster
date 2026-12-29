@@ -134,7 +134,9 @@ func readCatalogFile(path string) (*catalogSnapshot, error) {
 			if !seen[id] {
 				continue
 			}
-			efforts[id] = append([]string(nil), vals...)
+			// An earlier build wrote an empty list as null; it is read back as
+			// the empty list it stands for (muster #1000).
+			efforts[id] = copyList(vals)
 		}
 	}
 	// Input modalities and context sizes are kept, like efforts, only for ids

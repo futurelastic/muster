@@ -54,8 +54,17 @@ does: with ANTHROPIC_API_KEY set but not listed in the home's
 customApiKeyResponses.approved, it stops on a Yes/No API-key question and never
 reaches a composer; and it paints the permission dialog only for a launch that
 carries --permission-mode default. Other tests set neither, so nothing changes for
-them."""
-import os, sys, tty, termios, codecs, shutil, json, subprocess
+them.
+
+`mcp add -s user <name> -- <command>` (#1002) saves the name into the state file the
+real runtime would use (.claude.json in CLAUDE_CONFIG_DIR, else in HOME), the way it
+saves: it takes the lock directory "<state file>.lock", waiting while another holds it,
+reads the file inside it and renames a new one over what the path leads to.
+FAKE_STATE_LOCK breaks one thing: none (no lock), renamed (another lock name), target
+(the lock beside what a link leads to), read-first (reads before it has the lock),
+quits (fails instead of waiting), stuck (leaves its lock behind), elsewhere (saves
+another file)."""
+import os, sys, tty, termios, codecs, shutil, json, subprocess, time
 SWALLOW = int(os.environ.get("FAKE_SWALLOW", "0"))
 LOG = os.environ.get("FAKE_LOG", "")
 GLYPH = os.environ.get("FAKE_GLYPH", "❯")
@@ -457,4 +466,49 @@ def main():
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, old)
 
-main()
+def mcp_add(name):
+    """Save a server into the state file, as the real runtime saves it (#1002)."""
+    broken = os.environ.get("FAKE_STATE_LOCK", "")
+    folder = os.environ.get("CLAUDE_CONFIG_DIR") or os.environ["HOME"]
+    state = os.path.join(folder, ".claude.json")
+    if broken == "elsewhere":
+        state = os.path.join(folder, "moved-state.json")
+    lock = state + ".lock"
+    if broken == "renamed":
+        lock = state + ".lck"
+    elif broken == "target":
+        lock = os.path.realpath(state) + ".lock"
+
+    def read():
+        try:
+            with open(state) as f:
+                return json.load(f)
+        except FileNotFoundError:
+            return {}
+
+    doc = read() if broken == "read-first" else None
+    if broken != "none":
+        deadline = time.monotonic() + 20
+        while True:
+            try:
+                os.mkdir(lock)
+                break
+            except FileExistsError:
+                if broken == "quits" or time.monotonic() > deadline:
+                    sys.exit("the state file is locked")
+                time.sleep(0.05)
+    if doc is None:
+        doc = read()
+    doc.setdefault("mcpServers", {})[name] = {"type": "stdio", "command": "true"}
+    target = os.path.realpath(state)
+    with open(target + ".tmp", "w") as f:
+        json.dump(doc, f)
+    os.replace(target + ".tmp", target)
+    if broken not in ("none", "stuck"):
+        os.rmdir(lock)
+    print("Added stdio MCP server " + name)
+
+if sys.argv[1:5] == ["mcp", "add", "-s", "user"]:
+    mcp_add(sys.argv[5])
+else:
+    main()

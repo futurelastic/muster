@@ -1373,6 +1373,27 @@ func TestCloneModelsCopiesLabels(t *testing.T) {
 	}
 }
 
+// muster #1000: a peer's empty list, or the null an older peer sends for one,
+// goes out of this machine as an empty list.
+func TestCloneModelsKeepsAnEmptyListOnTheWire(t *testing.T) {
+	for _, sent := range []string{`[]`, `null`} {
+		var in fleet.RuntimeModels
+		row := `{"source":"runtime","ids":["a","b"],"efforts":{"a":` + sent + `},"input":{"a":` + sent + `}}`
+		if err := json.Unmarshal([]byte(row), &in); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := json.Marshal(cloneModels(in))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, want := range []string{`"efforts":{"a":[]}`, `"input":{"a":[]}`} {
+			if !strings.Contains(string(raw), want) {
+				t.Errorf("a peer's %s: %s lacks %s", sent, raw, want)
+			}
+		}
+	}
+}
+
 func TestModelsOfAPeerThatPredatesTheFieldReadNone(t *testing.T) {
 	runtimes := map[string]any{
 		"items": []fleet.RuntimeInfo{{
