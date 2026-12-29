@@ -110,6 +110,23 @@ var permissionModeLabels = []struct {
 	{"don't ask on", fleet.PermissionModeDontAsk},
 }
 
+// opensPermissionMode reports whether a lower-cased row opens as the mode
+// indicator does: one of the two mode glyphs, then a mode's name.
+func opensPermissionMode(row string) bool {
+	for _, glyph := range []string{"⏵⏵ ", "⏸ "} {
+		rest, ok := strings.CutPrefix(row, glyph)
+		if !ok {
+			continue
+		}
+		for _, l := range permissionModeLabels {
+			if strings.HasPrefix(rest, l.label) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // permissionModeOf reads the permission-mode indicator off a screen. See the
 // block comment above for the three things it can return.
 func permissionModeOf(s screen) fleet.PermissionModeState {

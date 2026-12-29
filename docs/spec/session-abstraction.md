@@ -6427,9 +6427,21 @@ so on that frame the upward scan passed the running line and a session with a
 finished turn above it read `idle`. The row is read on its own terms: it opens in
 the first column, where nothing the agent wrote is drawn, and its verb is painted
 in the glyph's own colour. A shimmer repaints a few letters at a time, so one
-letter in that colour is enough. With no colour on the glyph, the elapsed time
-has to follow the ellipsis; the few frames a turn draws before it counts any
-time are then missed.
+letter in that colour is enough. While a tool runs the whole verb flashes another
+colour than its glyph (muster#1011); such a row is read when every letter is
+painted and the elapsed time is in the brackets after the ellipsis, after a note
+if the runtime puts one there. With no colour on the glyph, that time alone
+decides. The few frames a turn draws before it counts any time are then missed,
+with no colour or in a flash.
+
+**While the reply streams there is no status line at all** (muster#1011), for
+seconds at a time: the screen read `unknown`, or `idle` under an earlier finished
+line. The mode indicator under the composer offers `esc to interrupt` while a
+turn runs and drops it when the turn ends, with a background shell or agent still
+running too, so it is a second witness that the turn is running. Only the
+indicator row is read, the one that opens with a mode's glyph and name: the
+transcript, a user's statusline and the background agents' list hold words that
+are not the runtime's.
 
 **While a request is retried, a countdown stands where the status line was**
 (muster#835): `✻ 529 Overloaded · retrying in 3s · attempt 4/10`, or `✻ Waiting

@@ -3130,6 +3130,42 @@ func spinner(s screen) (running bool, found bool) {
 	return false, false
 }
 
+// interruptHint is what the mode indicator under the composer offers while a
+// turn runs, and only then.
+const interruptHint = "esc to interrupt"
+
+// footerOffersInterrupt reports whether the mode indicator under the composer
+// offers to interrupt the turn, `⏵⏵ auto mode on (shift+tab to cycle) · esc to
+// interrupt` (muster#1011, measured on 2.1.358 on Linux).
+//
+// It is the second witness that a turn is running, and the only one while the
+// reply streams: the runtime then draws no status line at all, for seconds at a
+// time, so the screen read `unknown`, or `idle` under an earlier finished line.
+// The hint was gone once the turn ended, with a background shell or a background
+// agent still running too.
+//
+// Only the indicator row is read. It is the row that opens with a mode's glyph
+// and name: a user's own statusline and the list of background agents are drawn
+// under the composer too, and hold words that are not the runtime's.
+func footerOffersInterrupt(s screen) bool {
+	_, closing, found := composerSpan(s)
+	if found != composerFound {
+		return false
+	}
+	for _, line := range s.lines[closing+1:] {
+		segments := strings.Split(strings.ToLower(strings.TrimSpace(line)), " · ")
+		if !opensPermissionMode(segments[0]) {
+			continue
+		}
+		for _, segment := range segments[1:] {
+			if segment == interruptHint {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // statusLine reports whether a line is the TUI's turn-status line, and whether
 // that status is running.
 //
@@ -3208,13 +3244,18 @@ func reducedMotionStatus(s screen, i int) bool {
 // statusLine cannot take this row by admitting one more glyph: ASCII
 // punctuation is how transcript and prose rows open (see hasSpinnerGlyph). Two
 // things tell this one apart. The spinner sits in the first column, where
-// nothing the agent wrote is drawn, and its verb is painted in the glyph's own
-// colour. Not every letter of it: a shimmer runs along the verb and repaints a
-// few letters at a time, so one letter in the glyph's colour is enough.
+// nothing the agent wrote is drawn, and its verb is painted. Usually a letter of
+// it has the glyph's own colour: a shimmer runs along the verb and repaints a
+// few letters at a time, so one letter is enough.
+//
+// While a tool runs the whole verb flashes another colour than its glyph
+// (muster#1011, measured on 2.1.358 on Linux), so no letter shares it. Then
+// every letter has to be painted some colour and the time the runtime counts
+// has to be in the brackets after the ellipsis.
 //
 // With no colour on the glyph (colour switched off, or a redacted capture) the
-// time the runtime counts has to follow the ellipsis. A verb alone is not
-// enough, so the turn's first seconds are missed on this frame in that case.
+// counted time alone decides. A verb alone is not enough, so the turn's first
+// seconds are missed on this frame in that case, and in a flash.
 func asteriskStatus(s screen, i int) bool {
 	rest, ok := strings.CutPrefix(s.lines[i], asteriskFrame+" ")
 	if !ok {
@@ -3233,7 +3274,7 @@ func asteriskStatus(s screen, i int) bool {
 			words++
 		}
 	}
-	seen, shared := 0, false
+	seen, shared, painted := 0, false, true
 	var glyph string
 	paintRows(s.raw, i, func(row int, r rune, p paint) {
 		if row != i || unicode.IsSpace(r) {
@@ -3242,16 +3283,22 @@ func asteriskStatus(s screen, i int) bool {
 		switch {
 		case seen == 0:
 			glyph = p.fg
-		case seen <= words && p.fg == glyph:
-			shared = true
+		case seen <= words:
+			shared = shared || p.fg == glyph
+			painted = painted && p.fg != ""
 		}
 		seen++
 	})
-	if glyph != "" {
-		return shared
+	if glyph != "" && shared {
+		return true
 	}
-	return elapsedMeter.MatchString(meter)
+	return (glyph == "" || painted) && countedMeter.MatchString(meter)
 }
+
+// countedMeter is elapsedMeter with room for what the runtime can put before the
+// time: a note such as `running PostToolUse hook · ` or the running task's own
+// description (muster#1011).
+var countedMeter = regexp.MustCompile(`^ \((?:.*? · )??(?:\d+[dhms] ?)+(?:\)| ·)`)
 
 // asteriskFrame is the one frame of the running spinner that is ASCII.
 const asteriskFrame = "*"
@@ -3897,6 +3944,12 @@ func classifyAgedDetailVisible(raw string, paneHeight int, alive, young bool) (s
 	switch {
 	case foundSpinner && running:
 		return fleet.InferredState(fleet.StatusWorking, "spinner line in running form", nil), ambNone
+
+	case footerOffersInterrupt(s):
+		// muster#1011: before every branch below, each of which reads a
+		// screen with no running status line as a turn that is not running.
+		return fleet.InferredState(fleet.StatusWorking,
+			"the mode indicator offers to interrupt the turn", nil), ambNone
 
 	case foundSpinner && !running && hasComposer && pending != "":
 		// Turn finished, and a human has typed something they have not
