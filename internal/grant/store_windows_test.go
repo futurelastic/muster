@@ -34,6 +34,13 @@ func TestStoreFile_ALoadWaitsForAHandleThatSharesNothing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	f, perr := os.Open(s.Path())
+	if perr == nil {
+		_ = f.Close()
+	}
+	t.Logf("probe: a plain open while held: %v", perr)
+	_, rerr := os.ReadFile(s.Path())
+	t.Logf("probe: a plain read while held: %v", rerr)
 	released := make(chan error, 1)
 	go func() {
 		time.Sleep(100 * time.Millisecond)
