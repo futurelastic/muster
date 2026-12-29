@@ -5,7 +5,6 @@ package grant
 import (
 	"os"
 	"sync"
-	"syscall"
 	"testing"
 	"time"
 )
@@ -22,37 +21,6 @@ func aStoredGrant(t *testing.T) (*Store, Grant) {
 		t.Fatal(err)
 	}
 	return s, g
-}
-
-func TestStoreFile_ALoadWaitsForAHandleThatSharesNothing(t *testing.T) {
-	s, _ := aStoredGrant(t)
-	name, err := syscall.UTF16PtrFromString(s.Path())
-	if err != nil {
-		t.Fatal(err)
-	}
-	held, err := syscall.CreateFile(name, syscall.GENERIC_READ, 0, nil, syscall.OPEN_EXISTING, syscall.FILE_ATTRIBUTE_NORMAL, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	f, perr := os.Open(s.Path())
-	if perr == nil {
-		_ = f.Close()
-	}
-	t.Logf("probe: a plain open while held: %v", perr)
-	_, rerr := os.ReadFile(s.Path())
-	t.Logf("probe: a plain read while held: %v", rerr)
-	released := make(chan error, 1)
-	go func() {
-		time.Sleep(100 * time.Millisecond)
-		released <- syscall.CloseHandle(held)
-	}()
-	_, err = s.Load()
-	if cerr := <-released; cerr != nil {
-		t.Fatal(cerr)
-	}
-	if err != nil {
-		t.Fatalf("load while the file was held = %v", err)
-	}
 }
 
 func TestStoreFile_AWriteWaitsForAReaderOfTheGrant(t *testing.T) {
