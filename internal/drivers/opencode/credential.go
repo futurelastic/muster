@@ -11,6 +11,7 @@ import (
 	"github.com/futurelastic/muster/internal/credrule"
 	"github.com/futurelastic/muster/internal/driver"
 	"github.com/futurelastic/muster/internal/grant"
+	"github.com/futurelastic/muster/internal/privfs"
 )
 
 // Which credential an openai session runs on (muster #458).
@@ -228,7 +229,7 @@ func (d *Driver) applyCredential(dir string, p credentialPlan, wire wireProtocol
 // left alone.
 func removeSessionAuth(dir string) error {
 	path := authPath(dir)
-	raw, err := os.ReadFile(path)
+	raw, err := privfs.ReadFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil

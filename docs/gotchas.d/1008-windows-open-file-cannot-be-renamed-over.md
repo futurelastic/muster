@@ -11,7 +11,7 @@ Measured on a hosted runner with one reader and one writer of a small file in a
 loop (#1008): about half the writes and several hundred reads failed in two
 seconds. Elsewhere neither happens, so only a Windows run shows it.
 
-The stored model list waits it out
-(`internal/drivers/opencode/catalogfile_windows.go`). Other files this repository
-replaces by rename have not been checked. One that another process or goroutine
-can read while it is written needs the same treatment.
+The stored model list waits it out (`privfs.Open` and `privfs.Replace`,
+`internal/privfs/inuse_windows.go`). Other files this repository replaces by
+rename have not been checked. One that another process or goroutine can read
+while it is written needs the same treatment.
