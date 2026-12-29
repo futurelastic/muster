@@ -82,7 +82,7 @@ func catalogFileIn(stateDir string) string {
 // with the reason, which the caller logs and then proceeds as if nothing were
 // stored. The reads of the runtime that follow replace it.
 func readCatalogFile(path string) (*catalogSnapshot, error) {
-	f, err := openCatalogFile(path)
+	f, err := privfs.Open(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, nil
@@ -223,7 +223,7 @@ func writeCatalogFile(path string, snap *catalogSnapshot) error {
 		werr = os.Chmod(name, 0o600)
 	}
 	if werr == nil {
-		werr = replaceCatalogFile(name, path)
+		werr = privfs.Replace(name, path)
 	}
 	if werr != nil {
 		_ = os.Remove(name)
