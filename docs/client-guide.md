@@ -462,7 +462,10 @@ Two rules that will save you an incident:
   session whose turn died on a transient error looks exactly like one that
   finished — same empty composer, same settled status line. If `lastTurn.outcome`
   is `failed` and `retryable` is true, sending anything resumes it; no human is
-  needed. Ignore this and abandoned work sits looking available. A listing carries
+  needed. An `opencode` answer cut at the model's output limit (its message has
+  `finish: "length"`) also reads as `failed`, but with `retryable` false: sending
+  resumes the session, yet the same words can run into the same limit again.
+  Ignore this and abandoned work sits looking available. A listing carries
   it too (since #426), so a provider outage shows as the same failed `reason` on every
   session it hit; a listing taken just after a service restart can still omit it, so
   read the one session before deciding it succeeded.

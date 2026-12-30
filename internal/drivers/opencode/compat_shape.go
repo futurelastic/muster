@@ -254,10 +254,11 @@ var (
 	)
 
 	// shapeMessageInfo is wireMessageInfo (client.go). error is absent on a
-	// message that did not fail; providerID/modelID/agent are absent on a user
-	// message; variant (the reasoning effort a turn ran with, muster #657) is
-	// absent on a message that ran with none; cost and tokens are absent on a
-	// message that spent nothing.
+	// message that did not fail; finish (how the model stopped, muster #1015) is
+	// absent on a message the runtime did not finish; providerID/modelID/agent are
+	// absent on a user message; variant (the reasoning effort a turn ran with,
+	// muster #657) is absent on a message that ran with none; cost and tokens are
+	// absent on a message that spent nothing.
 	shapeMessageInfo = objectShape(
 		field("id", strShape),
 		field("role", strShape),
@@ -267,6 +268,7 @@ var (
 			optField("completed", intShape),
 		)),
 		optField("error", anyObjShape),
+		optField("finish", strShape),
 		optField("providerID", strShape),
 		optField("modelID", strShape),
 		optField("agent", strShape),

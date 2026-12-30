@@ -951,7 +951,8 @@ func (s *subscription) state(ref fleet.SessionRef, srv *server, key string, st f
 
 // idle emits the idle state a turn ends in. Its LastTurn is the failure the
 // runtime reported for that turn, if it did, else what the session's own message
-// record says — the same read State makes.
+// record says — an error or an answer cut at the model's output limit — the same
+// read State makes.
 func (s *subscription) idle(ref fleet.SessionRef, srv *server) {
 	s.d.observeStatus(srv, ref.ID, false, wireStatus{}) // muster #458
 	// muster #733: timed when the end was heard, before the reads below.
