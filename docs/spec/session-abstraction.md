@@ -2121,6 +2121,30 @@ refuses, exactly as above: `known` is false and the evidence names both. `source
 unchanged — the identifier was matched to the session by this service, not dictated —
 and the evidence says which rule answered (muster #182).
 
+**A third witness: the runtime's own hook report** (muster #1020). A session started
+with the service's hooks may write, in its own directory, the conversation identifier the
+runtime reported on `SessionStart` or `Stop` (and the identifiers it has left, with the
+time of the latest report). A driver may use that report when the name-based match and the
+per-process record both give no answer, or to set aside a name-derived answer the report
+says the session has left. Every identifier in the report is accepted only if it is
+UUID-shaped and names one file inside the session's own working-directory record folder;
+the report's directory must come from the session's own start command or its own spool,
+never from the caller. `source` stays `derived` — the identifier was still matched to the
+session by this service — and the evidence names the hook report instead of the
+per-process record. A report that says the session has left a conversation retires it for
+the same process and for a replacement process: after a `/clear` the old conversation is no
+longer reported as the present one, and a resume outcome for a conversation the session
+has since left is `honoured: true` with evidence saying the session started another
+conversation. A replacement process's report naming a retired conversation is believed only
+when its report time is newer than the retirement; where the old process's report time is
+unknown, a leftover report is believed until the new process reports, the same limit as
+below. The box holding the report is writable by the confined session, so the report can
+name any UUID under its own working directory's records; that affects only the address
+lookup listing it as holding another conversation from the same directory, which that
+session can already read and write. The limit: with no report, the create-named identifier
+may still be reported as `known: true` during the first 30 minutes, including after a
+`/clear`; a session whose hooks do not run stays unknown after that window.
+
 **An answer belongs to one run of a process, not to the life of a session** (muster
 #202). The process in a session's pane can be replaced while the session — its name, its
 pane, its creation time — stays as it was: a recovery tool that relaunches the runtime in

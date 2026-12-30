@@ -156,6 +156,18 @@ func conversationCapturedRef(id string) *fleet.ConversationRef {
 // direct knowledge is no longer the freshest thing being asked — see this
 // file's own package doc for why that fallback would itself be the #72
 // defect, arriving from the opposite direction.
+// conversationIntentAfterReport is conversationIntentOutcome except that a hook
+// report saying the session has since left the requested id lets the resolved
+// answer stand instead of overlaying the old request. Without this a `/clear`
+// within the intent's 30 minutes would keep returning the old conversation as
+// known (#1020).
+func conversationIntentAfterReport(requested string, resolved *fleet.ConversationRef, report conversationReport, reported bool) *fleet.ConversationRef {
+	if reported && report.supersedes(requested) {
+		return resolved
+	}
+	return conversationIntentOutcome(requested, resolved)
+}
+
 func conversationIntentOutcome(requested string, resolved *fleet.ConversationRef) *fleet.ConversationRef {
 	if resolved == nil || !resolved.Known {
 		evidence := "the runtime has not yet written a record this driver can read"

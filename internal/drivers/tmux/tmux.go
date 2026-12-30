@@ -1215,6 +1215,7 @@ func New(machine fleet.MachineId, opts ...Option) *Driver {
 	for _, o := range opts {
 		o(d)
 	}
+	d.attachReportedConversation()
 	d.born = d.now() // after the options: the clock is one of them
 	d.installServerBase()
 	d.installCommandChannel()
@@ -3248,12 +3249,22 @@ func (d *Driver) finishListing(ctx context.Context, filter driver.ListFilter, wa
 		sessions[p.index].Conversation = conv
 		// muster #594: a resume of this conversation keeps the relay.
 		d.noteStatusLineOptIn(d.relayedDirs(p.key.pane, p.started, p.pid), conv)
+		// #1020: a report saying the session has left an intent's requested
+		// conversation overrides the 30-minute overlay below. Read once for
+		// either intent that is still live.
+		resumeRequested, hasResume := d.resumeIntentFor(p.name, p.cwd)
+		convRequested, hasConv := d.conversationIntentFor(p.name, p.cwd)
+		var report conversationReport
+		var reported bool
+		if hasResume || hasConv {
+			report, reported = d.reportedConversationFor(p.key, p.cwd, p.name, p.pid)
+		}
 		// #72: a session whose CREATE asked to resume a conversation gets
 		// that intent compared against what actually resolved, so a resume
 		// silently downgraded to a fresh conversation is reported rather
 		// than looking like an ordinary healthy start.
-		if requested, ok := d.resumeIntentFor(p.name, p.cwd); ok {
-			sessions[p.index].ResumeOutcome = resumeOutcomeFor(requested, conv)
+		if hasResume {
+			sessions[p.index].ResumeOutcome = resumeOutcomeAfterReport(resumeRequested, conv, report, reported)
 		}
 		// #224: the mirror check for a create that asked to START a
 		// conversation under a caller-chosen id rather than continue one.
@@ -3262,8 +3273,8 @@ func (d *Driver) finishListing(ctx context.Context, filter driver.ListFilter, wa
 		// 201 already told the caller its captured id, and a plain "nobody
 		// looked yet" here would be a caller-visible regression from what
 		// create already reported, not a new, more honest answer.
-		if requested, ok := d.conversationIntentFor(p.name, p.cwd); ok {
-			sessions[p.index].Conversation = conversationIntentOutcome(requested, conv)
+		if hasConv {
+			sessions[p.index].Conversation = conversationIntentAfterReport(convRequested, conv, report, reported)
 		}
 	}
 

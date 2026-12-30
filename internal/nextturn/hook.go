@@ -117,6 +117,8 @@ type HookInput struct {
 	Event      string `json:"hook_event_name"`
 	Transcript string `json:"transcript_path"`
 	AgentID    string `json:"agent_id"`
+	SessionID  string `json:"session_id"`
+	Source     string `json:"source"`
 	// StopHookActive says this turn is already going on because a `Stop` hook
 	// sent it on.
 	StopHookActive bool `json:"stop_hook_active"`
@@ -232,6 +234,9 @@ func (s Spool) Hook(in HookInput, now time.Time) []byte {
 		return nil
 	}
 	s.markReady()
+	// Whatever the runtime says about its conversation, written before the
+	// Stop-only work below and on SessionStart too (#1020).
+	s.recordConversation(in, now)
 	// A sub-agent's context is not the session's.
 	if in.Event != "Stop" || in.AgentID != "" {
 		return nil

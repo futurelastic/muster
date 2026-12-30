@@ -298,9 +298,20 @@ is the one mistake this field was added to make impossible — so branch on
 *continued* a conversation begun before it (a resumed session), or that has no name to
 match, is identified from the runtime's own record of the running process — the
 evidence begins `per-process record, start time corroborated` — because the name-based
-match cannot answer for either. `source` reads `derived` for both rules. When the two
-name different conversations the answer is `"known": false` and the evidence names
-both; neither is chosen, so do not treat that as "no conversation".
+match cannot answer for either. Where that record is unavailable (inside a sandbox, for
+example), a session started with the service's own hooks reports its conversation in
+the session's own directory; the evidence names that report, and `source` still reads
+`derived` for both rules. When the two name different conversations the answer is
+`"known": false` and the evidence names both; neither is chosen, so do not treat that
+as "no conversation".
+
+The hook report is written by the runtime itself on start, end of turn and `/clear`,
+so it also says when the session has left an earlier conversation. The limit: before the
+first report exists (up to the first 30 minutes after a create that named a
+`conversationId`), a session that named neither a title nor has a usable per-process
+record can still show that create-named id as `"known": true`, including after a
+`/clear`; once a report says the session left it, the old id is no longer returned. A
+session whose hooks do not run at all stays unknown after that window, as before.
 
 `conversation` describes the process running in the session **now**, not the one that
 started it. A session whose runtime is relaunched in place (a recovery that mints a new
