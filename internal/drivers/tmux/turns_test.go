@@ -424,6 +424,52 @@ func TestDriverTurns_ResolvesTheSessionsOwnRecord(t *testing.T) {
 	}
 }
 
+// The driver's rest route reconstructs the conversation from the record it
+// read (the filename), not from the SessionRef id: those differ on tmux
+// (#1019, rework).
+func TestDriverTurns_RestReadsACutTurnToTheEnd(t *testing.T) {
+	d, _, ref, _, conv := titleSyncSession(t)
+	whole := strings.Repeat("é", fleet.MaxTurnTextBytes) + "·tail-visible"
+	appendLine(t, conv, assistant(t, 1, textBlock(whole)))
+
+	ctx := t.Context()
+	page, err := d.Turns(ctx, fleet.Request{}, ref, fleet.TurnsQuery{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Turns) != 1 || !page.Turns[0].Truncated || page.Turns[0].Rest == "" {
+		t.Fatalf("first page = %+v", page)
+	}
+	var got strings.Builder
+	got.WriteString(page.Turns[0].Text)
+	cur := page.Turns[0]
+	offset := len(cur.Text)
+	for guard := 0; cur.Truncated && guard < 10; guard++ {
+		next, err := d.Turns(ctx, fleet.Request{}, ref, fleet.TurnsQuery{Rest: cur.Rest})
+		if err != nil {
+			t.Fatalf("continuation %d: %v", guard, err)
+		}
+		if len(next.Turns) != 1 || next.Next != "" || next.Pending != nil {
+			t.Fatalf("continuation = %+v, want one turn and no next/pending", next)
+		}
+		cur = next.Turns[0]
+		if cur.Offset != offset || len(cur.Text) > fleet.MaxTurnTextBytes {
+			t.Fatalf("offset=%d len=%d, want offset=%d", cur.Offset, len(cur.Text), offset)
+		}
+		got.WriteString(cur.Text)
+		offset += len(cur.Text)
+	}
+	if got.String() != whole || !utf8.ValidString(got.String()) {
+		t.Fatalf("stitched %d bytes, want %d", got.Len(), len(whole))
+	}
+	if _, err := d.Turns(ctx, fleet.Request{}, ref, fleet.TurnsQuery{Rest: page.Next}); err == nil || errors.Is(err, fleet.ErrAmbiguousTarget) {
+		t.Errorf("next as rest: err = %v, want a plain invalid error", err)
+	}
+	if _, err := d.Turns(ctx, fleet.Request{}, ref, fleet.TurnsQuery{Since: page.Turns[0].Rest}); err == nil || errors.Is(err, fleet.ErrAmbiguousTarget) {
+		t.Errorf("rest as since: err = %v, want a plain invalid error", err)
+	}
+}
+
 // A turn cut at MaxTurnTextBytes is read to its end through the rest cursor
 // (#1019), with offsets and chunks on rune boundaries, and no screen pending on
 // a continuation.

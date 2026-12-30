@@ -417,20 +417,25 @@ func (d *Driver) readTurnsRest(ctx context.Context, srv *server, sessionID strin
 	}
 	if parts[1] != sessionID || parts[2] != strconv.FormatInt(createdMs, 10) {
 		return fleet.TurnsPage{}, fmt.Errorf(
-			"%w: the continuation cursor was issued for another conversation; this id now holds a different session. Read without `since` to start again",
+			"%w: the continuation cursor was issued for another conversation; this id now holds a different session. Read turns again to start from a fresh page",
 			fleet.ErrAmbiguousTarget)
 	}
-	var one json.RawMessage
-	path := "/session/" + url.PathEscape(sessionID) + "/message/" + url.PathEscape(parts[3])
-	if err := d.do(ctx, srv, "GET", path, nil, &one); err != nil {
-		if isNotFound(err) {
+	recs, err := d.readTurnRecords(ctx, srv, sessionID, true, parts[3], fleet.MaxTurnsLimit)
+	if err != nil {
+		if errors.Is(err, fleet.ErrAmbiguousTarget) {
 			return fleet.TurnsPage{}, fmt.Errorf(
-				"%w: the continuation cursor names a message this session's record no longer holds (it was deleted or reverted since); read without `since` to start again",
+				"%w: the continuation cursor names a message this session's record no longer holds (it was deleted or reverted since); read turns again to start from a fresh page",
 				fleet.ErrAmbiguousTarget)
 		}
 		return fleet.TurnsPage{}, err
 	}
-	rec := classifyMessage(one)
+	idx := indexOfRec(recs, parts[3])
+	if idx < 0 {
+		return fleet.TurnsPage{}, fmt.Errorf(
+			"%w: the continuation cursor names a message this session's record no longer holds (it was deleted or reverted since); read turns again to start from a fresh page",
+			fleet.ErrAmbiguousTarget)
+	}
+	rec := recs[idx]
 	if rec.turn == nil || rec.whole == "" || driver.TurnDigest(rec.whole) != parts[5] {
 		return fleet.TurnsPage{}, fmt.Errorf(
 			"%w: the turn the continuation cursor names has changed since the cursor was issued",
@@ -470,7 +475,7 @@ func readTurnsCursor(cursor, sessionID string, createdMs int64) (string, error) 
 	}
 	if parts[1] != sessionID || parts[2] != strconv.FormatInt(createdMs, 10) {
 		return "", fmt.Errorf(
-			"%w: the cursor was issued for another conversation; this id now holds a different session. Read without `since` to start again",
+			"%w: the cursor was issued for another conversation; this id now holds a different session. Read the turns again from a fresh page (without `since` or `rest`) to start again",
 			fleet.ErrAmbiguousTarget)
 	}
 	return parts[3], nil

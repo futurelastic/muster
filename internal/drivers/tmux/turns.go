@@ -100,7 +100,7 @@ func (d *Driver) Turns(ctx context.Context, req fleet.Request, ref fleet.Session
 		if q.Since != "" || q.Limit != 0 {
 			return fleet.TurnsPage{}, errors.New("rest reads the rest of one cut turn and cannot be combined with since or limit")
 		}
-		return readTurnsRest(src.path, q.Rest, ref.ID)
+		return readTurnsRest(src.path, q.Rest, strings.TrimSuffix(filepath.Base(src.path), ".jsonl"))
 	}
 	page, err := readTurnsIdx(src.path, q.Since, limit, ref.ID, d.recIndex)
 	if err != nil {
@@ -606,7 +606,7 @@ func readTurnRest(cursor, conv string) (turnRest, error) {
 	}
 	if parts[1] != conv {
 		return turnRest{}, fmt.Errorf(
-			"%w: the continuation cursor was issued for another conversation; this session's record has been replaced since (a /clear or a relaunch). Read without `since` to start again",
+			"%w: the continuation cursor was issued for another conversation; this session's record has been replaced since (a /clear or a relaunch). Read turns again to start from a fresh page",
 			fleet.ErrAmbiguousTarget)
 	}
 	return turnRest{conv: parts[1], lineOffset: lineOffset, textOffset: textOffset, digest: parts[4]}, nil
@@ -692,7 +692,7 @@ func readOffsetCursor(cursor, version, conv string) (int64, error) {
 	}
 	if parts[1] != conv {
 		return 0, fmt.Errorf(
-			"%w: the cursor was issued for another conversation; this session's record has been replaced since (a /clear or a relaunch). Read without `since` to start again",
+			"%w: the cursor was issued for another conversation; this session's record has been replaced since (a /clear or a relaunch). Read the turns again from a fresh page (without `since` or `rest`) to start again",
 			fleet.ErrAmbiguousTarget)
 	}
 	return off, nil

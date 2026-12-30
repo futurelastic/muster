@@ -166,7 +166,7 @@ func parseRecordCursor(cursor, conv string) (recCursor, error) {
 	}
 	if cursorC != conv {
 		return recCursor{}, fmt.Errorf(
-			"%w: the cursor was issued for another conversation; this session's record has been replaced since (a /clear or a relaunch). Read without `since` to start again",
+			"%w: the cursor was issued for another conversation; this session's record has been replaced since (a /clear or a relaunch). Read the turns again from a fresh page (without `since` or `rest`) to start again",
 			fleet.ErrAmbiguousTarget)
 	}
 	return cur, nil

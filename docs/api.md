@@ -1470,17 +1470,20 @@ ended and for how long it was up) is `409` with that fact, never an empty page. 
 whose conversation record cannot be identified yet is `404` with `retryable`,
 which is not the same as an agent that has said nothing (`200`, `turns: []`).
 A turn over 64 KiB is cut and marked `"truncated": true`; the same turn also carries an
-opaque `"rest"` cursor when the runtime can continue it. Send that cursor back as `rest`
-(without `since` or `limit`) to read the next chunk: the answer holds only that turn,
+opaque `"rest"` cursor when the runtime can continue it (#1019). Send that cursor back as
+`rest` (without `since` or `limit`) to read the next chunk: the answer holds only that turn,
 with `"offset"` set to the UTF-8 byte offset where its `text` begins and another `rest`
 while more follows. Concatenating the chunks' `text` in order gives the whole turn.
-A continuation is not a page: it carries no `next` and no `pending`. A rewritten or
-replaced turn, a cursor of another conversation and an unknown cursor are refused
-(`409` for a changed place, `400` for a malformed cursor). An older peer that does not
-know `rest` omits it from cut turns and refuses the query as an unknown parameter.
+A continuation is not a page: `"next"` is present and empty (`""`) and there is no
+`pending`. A rewritten or replaced turn, a cursor of another conversation and an unknown
+cursor are refused (`409` for a changed place, `400` for a malformed cursor; read the
+turns again for a fresh page). An older peer that does not know `rest` ignores it and
+answers its newest page; the relaying machine checks for exactly one continuation turn
+with a positive `offset` and refuses any other answer as `501 unsupported`, so an old
+path never passes off a fresh page as the rest of the turn.
 
 **Which runtimes answer, and what a turn is on each (muster #369).** The terminal
-runtime, `opencode` and `codex` do; any other is `501`. A turn is one assistant entry of
+runtime, `opencode`, `codex` and `acp` do; any other is `501`. A turn is one assistant entry of
 the runtime's own record: a line holding the agent's text on the terminal runtime,
 one assistant *message* on `opencode`, one finished agent message on `codex` (muster #931;
 its plan is in the record and is no turn). On `opencode` a prompt that uses a tool is

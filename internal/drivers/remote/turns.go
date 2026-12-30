@@ -24,12 +24,6 @@ import (
 func (d *Driver) Turns(ctx context.Context, req fleet.Request, ref fleet.SessionRef, q fleet.TurnsQuery) (fleet.TurnsPage, error) {
 	ctx, cancel := d.bounded(ctx)
 	defer cancel()
-	if q.Rest != "" {
-		if err := d.requireTurnRest(ctx, req); err != nil {
-			return fleet.TurnsPage{}, err
-		}
-	}
-
 	path := fmt.Sprintf("/v1/machines/%s/sessions/%s/turns",
 		url.PathEscape(string(d.machine)), url.PathEscape(ref.ID))
 	v := url.Values{}
@@ -59,6 +53,15 @@ func (d *Driver) Turns(ctx context.Context, req fleet.Request, ref fleet.Session
 			}
 		}
 		return fleet.TurnsPage{}, err
+	}
+	if q.Rest != "" {
+		if len(out.Turns) != 1 || out.Turns[0].Offset <= 0 {
+			return fleet.TurnsPage{}, &fleet.Error{
+				Kind:    fleet.ErrorUnsupported,
+				Message: fmt.Sprintf("peer %s cannot continue a cut turn (older build)", d.machine),
+				Machine: d.machine,
+			}
+		}
 	}
 	if out.Turns == nil {
 		out.Turns = []fleet.Turn{}

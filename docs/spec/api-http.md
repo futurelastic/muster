@@ -3299,14 +3299,24 @@ returned. `next` resumes after what was returned — also when `turns` is empty,
 a poller always has a place to resume. A page may be empty while `next` still
 moves forward when a long stretch of the record held no agent text; call again
 until `next` stops moving. A turn longer than 64 KiB is cut and carries
-`"truncated": true`.
+`"truncated": true` and, when the runtime can continue it, an opaque `"rest"`
+cursor (muster #1019; `docs/adr/1019-continuing-a-cut-turn.md`, the continuation of
+`docs/adr/258-assistant-turns-read.md`). Sending that cursor as `rest`, without
+`since` or `limit`, returns one turn: the next UTF-8-rune-safe chunk (at most
+64 KiB) with `offset` the byte offset where its `text` begins, `truncated` and
+another `rest` while more follows. A continuation is not a page: `"next"` is
+present and empty, and `pending` is absent. Concatenating chunks in order gives
+the whole turn. A rewritten or replaced turn is `409`; a malformed cursor is
+`400`; read the turns again for a fresh page. A relaying machine accepts a peer's
+continuation only as exactly one turn with `offset > 0`, and refuses an older
+peer's page as `501 unsupported`.
 
 `startedAt` is corroborated against the live session before anything is read, as
 on `DELETE`; omitted, the read has the weaker id-only guarantee. **Authority:**
 with a principal table the `send` grant — the one `input` and `respond` require —
 and not `relay` for a peer target; the owning machine applies its own table to the
 relaying machine (§5). Each read is audited (caller, session, number of turns
-**in that page**, outcome, whether the read carried a cursor — `from=tail|cursor` — and, for a
+**in that page**, outcome, whether the read carried a cursor — `from=tail|cursor|rest` — and, for a
 cursor read that was answered, whether the cursor moved — `moved=0|1` — and `took`
 in milliseconds), never the text and never the cursor. A read with `since` returns
 only what is new, so `turns=0` on a cursor read means nothing new, not turns lost.

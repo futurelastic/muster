@@ -675,6 +675,14 @@ func TestTurns_RestReadsACutMessageToTheEnd(t *testing.T) {
 		fleet.TurnsQuery{Rest: page.Turns[0].Rest, Limit: 1}); err == nil {
 		t.Error("rest with limit was accepted")
 	}
+	if _, err := d.Turns(context.Background(), fleet.RequestFrom(fleet.Caller{}), ref,
+		fleet.TurnsQuery{Rest: page.Next}); err == nil || errors.Is(err, fleet.ErrAmbiguousTarget) {
+		t.Errorf("next as rest: err = %v, want a plain invalid error", err)
+	}
+	if _, err := d.Turns(context.Background(), fleet.RequestFrom(fleet.Caller{}), ref,
+		fleet.TurnsQuery{Since: page.Turns[0].Rest}); err == nil || errors.Is(err, fleet.ErrAmbiguousTarget) {
+		t.Errorf("rest as since: err = %v, want a plain invalid error", err)
+	}
 
 	// Replace the message's text; the digest no longer matches.
 	f.mu.Lock()

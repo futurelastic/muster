@@ -616,7 +616,7 @@ func readRecordCursor(cursor string, sc recordScope) (recordCursor, error) {
 	}
 	if w.S != sc.session || w.C != sc.created {
 		return recordCursor{}, fmt.Errorf(
-			"%w: the cursor was issued for another conversation; this id now holds a different session. Read without `since` to start again",
+			"%w: the cursor was issued for another conversation; this id now holds a different session. Read the turns again from a fresh page (without `since` or `rest`) to start again",
 			fleet.ErrAmbiguousTarget)
 	}
 	return c, nil

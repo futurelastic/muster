@@ -821,3 +821,41 @@ func TestSend_ALinkThatHasEnded(t *testing.T) {
 		t.Errorf("ready answered %+v, %v", receipt, err)
 	}
 }
+
+// The ACP continuation cursor binds the agent session, its start, the exact
+// frame/stamp and the byte offset (#1019 rework).
+func TestRestCursor_BindsTheSessionAndTheFrame(t *testing.T) {
+	at := time.Date(2026, 10, 4, 10, 0, 4, 0, time.UTC)
+	rec := record{ID: "session-1", StartedAt: at}
+	m := mark{place: place{seq: 7, n: 2}, stamp: at.Add(time.Second), at: at.Add(2 * time.Second)}
+	rest := restCursor(rec, m, 65536)
+	got, err := readCursor("rest", tagRest, rest, rec)
+	if err != nil {
+		t.Fatalf("readCursor(rest): %v", err)
+	}
+	if got.Session != "session-1" || got.Started != at.UnixMilli() || got.Seq != 7 || got.N != 2 || got.O != 65536 || got.At != m.stamp.UnixNano() {
+		t.Fatalf("cursor = %+v", got)
+	}
+	if _, err := readCursor("rest", tagRest, rest, record{ID: "session-2", StartedAt: at}); !errors.Is(err, fleet.ErrAmbiguousTarget) {
+		t.Errorf("other session: err = %v, want ErrAmbiguousTarget", err)
+	}
+	if _, err := readCursor("rest", tagRest, rest, record{ID: "session-1", StartedAt: at.Add(time.Hour)}); !errors.Is(err, fleet.ErrAmbiguousTarget) {
+		t.Errorf("other startedAt: err = %v, want ErrAmbiguousTarget", err)
+	}
+	// At the floor find reports "no mark before" with no error: the caller
+	// must treat after == 0 as the conflict, not as a fresh place.
+	if after, _, err := got.find(nil, got.Seq); err != nil || after != 0 {
+		t.Errorf("dropped frame at floor: after=%d err=%v, want after=0 with no error", after, err)
+	}
+	m.stamp = m.stamp.Add(time.Second)
+	if _, _, err := got.find([]mark{m}, 0); !errors.Is(err, fleet.ErrAmbiguousTarget) {
+		t.Errorf("rewritten frame: err = %v, want ErrAmbiguousTarget", err)
+	}
+	turns := cursorAt(tagTurns, rec, mark{place: place{seq: 8, n: 0}, stamp: at}, 0)
+	if _, err := readCursor("rest", tagRest, turns, rec); err == nil {
+		t.Error("next as rest was accepted")
+	}
+	if _, err := readCursor("since", tagTurns, rest, rec); err == nil {
+		t.Error("rest as since was accepted")
+	}
+}
