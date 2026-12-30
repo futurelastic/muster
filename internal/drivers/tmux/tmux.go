@@ -3082,7 +3082,9 @@ func (d *Driver) finishListing(ctx context.Context, filter driver.ListFilter, wa
 		d.noteRunLocked(r.session, r.created, r.cwd) // muster #771
 		raw, digest := classifyCaptureRemembering(c, captured, !r.dead, young, d.memoryLocked(r.session), now)
 		st, carried := d.stampSinceLocked(r.session, r.created, raw, now, captured)
-		st.CredentialGeneration = gens[r.paneID]
+		gen := gens[r.paneID]
+		st.CredentialGeneration = gen.at
+		st.CredentialGenerationSignIn = gen.signIn
 		st.Sandbox = confined[r.paneID]
 		st.MessagingTool = tools[r.paneID]
 		// Published so a caller can quote it back on a raw key (keys.go). It
@@ -3564,7 +3566,8 @@ func (d *Driver) State(ctx context.Context, req fleet.Request, ref fleet.Session
 		raw, digest := classifyCaptureRemembering(c, captured, !r.dead,
 			now.Sub(r.created) < startingWindow, d.memoryLocked(r.session), now)
 		st, carried := d.stampSinceLocked(r.session, r.created, raw, now, captured)
-		st.CredentialGeneration = gen                 // #12, #833, same as List's per-session stamp
+		st.CredentialGeneration = gen.at              // #12, #833, same as List's per-session stamp
+		st.CredentialGenerationSignIn = gen.signIn    // #1017: where that stamp came from
 		st.ScreenDigest = digest                      // see List's stamp of the same field
 		if st.WaitingOn == fleet.WaitingUnsentInput { // #240, same as List
 			st.StrandedDelivery = d.ownDeliveryLocked(r.session, r.cwd, c, captured)
@@ -9164,9 +9167,12 @@ func (d *Driver) machineSignInFile() (file string, signInFile bool) {
 	return d.credentialPath, false
 }
 
-// credentialGeneration reads the modification time of the machine's own
+// machineCredentialGeneration reads the modification time of the machine's own
 // sign-in (machineSignInFile) — the "generation" identifier #12 needs — or nil
-// when unconfigured or the stat fails, a missing sign-in file included.
+// when unconfigured or the stat fails, a missing sign-in file included. The
+// second result says whether the value was read from a sign-in file (muster
+// #1017): a state file's mtime moves in ordinary use, so a change there is not
+// announced on its own.
 //
 // One stat call, every read. No lock and no field on Driver remembers a
 // value across calls, unlike quotaBlock: a file's mtime does not evaporate
@@ -9179,17 +9185,24 @@ func (d *Driver) machineSignInFile() (file string, signInFile bool) {
 // It answers "which generation is in force right now", never "is a session
 // still bound to it" — see SessionState.CredentialGeneration for the
 // distinction this return value must not blur.
-func (d *Driver) credentialGeneration() *fleet.Timestamp {
-	file, _ := d.machineSignInFile()
+func (d *Driver) machineCredentialGeneration() (*fleet.Timestamp, bool) {
+	file, signInFile := d.machineSignInFile()
 	if file == "" {
-		return nil
+		return nil, false
 	}
 	info, err := os.Stat(file)
 	if err != nil {
-		return nil
+		return nil, signInFile
 	}
 	t := info.ModTime()
-	return &t
+	return &t, signInFile
+}
+
+// credentialGeneration is machineCredentialGeneration without its provenance,
+// for callers that only need the value.
+func (d *Driver) credentialGeneration() *fleet.Timestamp {
+	t, _ := d.machineCredentialGeneration()
+	return t
 }
 
 // quotaPersisted is what this driver writes to the "quota" key of the state

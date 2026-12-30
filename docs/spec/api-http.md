@@ -6205,7 +6205,7 @@ resumption needs no client code. The server honours that header when no
 | `session.resumed` | `{ "ref", "startedAt"?, "credential", "cutOffAt", "runId", "role": "probe"\|"paced", "trigger": "auto"\|"manual", "outcome" }` — a usage-limit resume sent to a session, or may have (muster #623, §3.6): one per send. `cutOffAt` is the refusal it answers. **Never the text** |
 | `source.status` | a machine's reachability changed |
 | `machine.quota` | `{ "machine", "credential", "blocked": bool, "quota"?, "quotas": [...] }` — one **credential** on this machine started or stopped refusing work (muster #490); `quota` is that credential's block while it is blocked, and `quotas` is every credential blocked once this change is applied (empty, never absent, when none is) |
-| `machine.account` | `{ "machine", "generation" }` — the local **credential material** of this machine's own sign-in changed (an account folder's sign-in raises nothing, muster #833) |
+| `machine.account` | `{ "machine", "generation" }` — the local **credential material** of this machine's own sign-in changed where read from a sign-in file (an account folder's sign-in raises nothing, muster #833; a state-file write raises nothing alone, muster #1017) |
 | `control.resync` | `{ "reason": "epoch_changed" \| "cursor_expired" \| "feed_gap" }` |
 
 **`session.record` says a record grew, with a cursor and never content** (muster #444;
@@ -6242,7 +6242,7 @@ from silence is the failure mode this whole specification is organised against.
 **`session.state` fires on any material change**, which is every structured
 field a caller branches on: `status`, `confidence`, `waitingOn`, `ambiguity` (muster #582),
 `composerDigest`, `strandedDelivery`, the prompt (its options, highlight, **nonce** and `contentSource`, muster #663), `quota`,
-`lastTurn`, `stalled` (muster #391; by `since`, so a stall that continues is silent), `turns`, `usage` (muster #285; once per completed request, and its `asOf` alone is not a change), `credentialGeneration`. It began firing on `status` alone, and
+`lastTurn`, `stalled` (muster #391; by `since`, so a stall that continues is silent), `turns`, `usage` (muster #285; once per completed request, and its `asOf` alone is not a change), `credentialGeneration` (material only when read from a sign-in file; a state-file change alone is silent, though the field still travels on every event that fires, muster #1017). It began firing on `status` alone, and
 everything else then moved underneath a silent feed — including the nonce,
 whose entire job is to make an answer submitted against a replaced question
 refusable. A feed that under-reports does not merely go stale; it manufactures
@@ -6340,13 +6340,18 @@ reports none. Whether the runtime also rewrites the sign-in file when it renews
 its own tokens was not measured, so a move may be a renewal.
 
 Everywhere else the value is the time of the state file, which the runtime also
-writes in ordinary use: it moves, and `machine.account` fires, with no new
-sign-in, and `startedAt < credentialGeneration` does not show that there was one.
-That is so on a platform where the sign-in may be kept in the system's own store,
-and on any platform where the service knows no default configuration folder (the
-record root is off, or is not a folder named `projects`). A credential file the
-operator names that is not that folder's state file (`FLEET_CREDENTIAL_PATH`) is
-read as it is.
+writes in ordinary use: it moves with no new sign-in, so
+`startedAt < credentialGeneration` does not show that there was one. Because the
+value was not read from a sign-in file, a change there alone raises neither
+`machine.account` nor `session.state` (muster #1017); the new value still
+travels on every event that does fire. That is so on a platform where the
+sign-in may be kept in the system's own store, and on any platform where the
+service knows no default configuration folder (the record root is off, or is not
+a folder named `projects`). A credential file the operator names that is not
+that folder's state file (`FLEET_CREDENTIAL_PATH`) is read as it is and is not
+treated as a sign-in file for announcements. An account folder follows the same
+rule by which file its value came from: its state file alone is silent, its
+sign-in file is material.
 
 `generation` is an identity marker, not a health claim: it says which
 credential this machine now has, never that any particular session's binding
