@@ -28,6 +28,89 @@ func okReply() wireMessage { return wireMessage{Info: wireMessageInfo{Role: "ass
 
 func userPrompt() wireMessage { return wireMessage{Info: wireMessageInfo{Role: "user"}} }
 
+// replyWithFinish scripts a stored assistant reply as the runtime sends it: the
+// production wire types deliberately cannot carry a part's text, so a test that
+// needs text scripts the raw JSON.
+func replyWithFinish(finish, text string) map[string]any {
+	info := map[string]any{
+		"id": "msg_reply", "role": "assistant", "finish": finish,
+		"time": map[string]any{"created": 1000, "completed": 2000},
+	}
+	parts := []any{}
+	if text != "" {
+		parts = append(parts, map[string]any{"type": "text", "text": text})
+	}
+	return map[string]any{"info": info, "parts": parts}
+}
+
+// muster #1015: the message record's finish value decides whether a reply was
+// cut at the model's output limit. The same stored turn must read that way in
+// the single-session read and in a listing, with text or without it; normal and
+// unknown finish values must stay as they were.
+func TestTurn_OutputLimitReadsAsCutInStateAndListing(t *testing.T) {
+	const wantReason = "the answer was cut at the model's output limit"
+	cases := []struct {
+		name   string
+		finish string
+		text   string
+		cut    bool
+	}{
+		{"length with no text", "length", "", true},
+		{"length with some text", "length", "partial answer", true},
+		{"stop", "stop", "done", false},
+		{"tool-calls", "tool-calls", "", false},
+		{"unknown finish", "something-new", "maybe", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, surface := range []string{"state", "listing"} {
+				t.Run(surface, func(t *testing.T) {
+					f := newFakeServer(t)
+					d, clk := uncachedDriver(t, f)
+					ref := createOne(t, d, "/work/x", "k1")
+					msg := replyWithFinish(tc.finish, tc.text)
+					var st fleet.SessionState
+					if surface == "state" {
+						f.addMessage(ref.ID, msg)
+						var err error
+						st, err = d.State(context.Background(), testReq, ref)
+						if err != nil {
+							t.Fatalf("State: %v", err)
+						}
+					} else {
+						sendInput(t, d, ref)
+						f.addMessage(ref.ID, msg)
+						clk.advance(writeSettle + time.Second)
+						st = rowOf(t, d, ref)
+					}
+					if st.Status != fleet.StatusIdle {
+						t.Errorf("Status = %q, want idle", st.Status)
+					}
+					lt := st.LastTurn
+					if !tc.cut {
+						if lt != nil {
+							t.Fatalf("LastTurn = %+v for finish %q, want none", lt, tc.finish)
+						}
+						return
+					}
+					if lt == nil {
+						t.Fatal("LastTurn = nil, want the output-limit cut")
+					}
+					if lt.Outcome != "failed" {
+						t.Errorf("Outcome = %q, want failed", lt.Outcome)
+					}
+					if lt.Retryable {
+						t.Error("Retryable = true, want false: the same prompt can hit the limit again")
+					}
+					if lt.Reason != wantReason {
+						t.Errorf("Reason = %q, want %q", lt.Reason, wantReason)
+					}
+				})
+			}
+		})
+	}
+}
+
 // messageReadsOf counts GET /session/{id}/message requests the fake received.
 func messageReadsOf(f *fakeServer, id string) int {
 	return readsOf(f, "GET", "/session/"+id+"/message", true)

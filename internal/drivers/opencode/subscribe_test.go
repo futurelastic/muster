@@ -342,6 +342,23 @@ func TestSubscribe_AFailureBeforeAnyTurnIsReportedAtOnce(t *testing.T) {
 	}
 }
 
+func TestSubscribe_TheIdleStateReportsATurnCutAtTheOutputLimit(t *testing.T) {
+	f := newFakeServer(t)
+	d := newTestDriver(t, f)
+	ref := createOne(t, d, "/work/x", "k1")
+	f.addMessage(ref.ID, replyWithFinish("length", ""))
+	s := subscribe(t, d, driver.SubscribeFilter{})
+	waitFor(t, "the bus connection", func() bool { return f.busConns() == 1 })
+
+	f.emit("session.status", status(ref.ID, "idle"))
+	p := statePayload(t, next(t, s))
+	lt := p.State.LastTurn
+	if p.State.Status != fleet.StatusIdle || lt == nil || lt.Outcome != "failed" || lt.Retryable ||
+		lt.Reason != "the answer was cut at the model's output limit" {
+		t.Errorf("state = %+v (lastTurn %+v), want idle with the output-limit cut", p.State, lt)
+	}
+}
+
 func TestSubscribe_TheIdleStateReadsTheMessageRecordWhenNoFailureWasReported(t *testing.T) {
 	f := newFakeServer(t)
 	d := newTestDriver(t, f)

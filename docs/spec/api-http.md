@@ -4854,6 +4854,14 @@ succeeded (§5.7). `retryable` is the runtime's own word for the failure, not
 our judgement of its error code: when true, sending anything resumes the
 session and no human is required.
 
+On an `opencode` runtime, an answer cut at the model's output limit (the
+assistant message's `finish: "length"`) is reported here too: `outcome` is
+`failed`, `retryable` is false, and `reason` says the answer was cut at the
+model's output limit. Sending resumes the session, but the same words can run
+into the same limit again. The cut was measured on the 1.x line; on 2.x the
+same `finish` field is carried through the message translation, but the cut
+has not been measured against a live 2.x server.
+
 `state.controlChannel` — when present — is what the RUNTIME says about its own
 remote-control connection: `active`, `connecting`, `reconnecting`, `failed` or
 `off`. `off` (muster #269) means the driver has positive evidence the session has

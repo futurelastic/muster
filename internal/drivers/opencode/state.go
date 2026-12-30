@@ -77,17 +77,19 @@ type turnRead struct {
 }
 
 // lastTurnFailure asks the runtime's own message record whether the most
-// recent turn ended in a provider-side error that GET /session/status never
-// carries (muster #77). Measured live: a turn the provider refused
-// with HTTP 402 recorded the refusal on its own assistant-message record
-// and then simply left the status map — the session reads idle, at
-// `confidence: observed`, forever after, indistinguishable from one that
-// finished normally.
+// recent turn ended in a provider-side error, or was cut at the model's output
+// limit, that GET /session/status never carries (muster #77, #1015). Measured
+// live: a turn the provider refused with HTTP 402 recorded the refusal on its
+// own assistant-message record and then simply left the status map — the
+// session reads idle, at `confidence: observed`, forever after, indistinguishable
+// from one that finished normally. A turn cut at the model's output limit leaves
+// the same idle with no error, only `finish: "length"` on that record.
 //
 // Returns nil whenever there is nothing to report: no message history
 // yet, the newest message is not an assistant reply (a user message with
-// no reply is #55's own "busy" territory, not this function's job), or
-// that reply carries no error. A read failure here also returns nil
+// no reply is #55's own "busy" territory, not this function's job), that reply
+// carries no error, or it ended with a finish other than "length". A read
+// failure here also returns nil
 // rather than propagating — the same best-effort-enrichment shape the tmux
 // driver's own upgradeLastTurnFromRecord already takes: the status read
 // that got this driver to "absent, therefore idle" already succeeded, and
@@ -136,6 +138,14 @@ func (d *Driver) turnVerdict(ctx context.Context, srv *server, id string) turnRe
 		return r
 	}
 	if info.Error == nil {
+		// muster #1015: a reasoning model can spend its whole output budget on
+		// reasoning and end the turn with `finish: "length"` and no stored error.
+		// The session then reads idle, so the message is the only record that the
+		// answer was cut. Sending resumes the session, but the same prompt can hit
+		// the same limit again, so it is reported failed and not retryable.
+		if info.Finish == outputLimitFinish {
+			r.turn = outputLimitTurnEnd()
+		}
 		return r
 	}
 	// muster #992: the abort a runtime wrote because the service ended under it,
@@ -153,6 +163,21 @@ func (d *Driver) turnVerdict(ctx context.Context, srv *server, id string) turnRe
 	}
 	r.turn = d.turnFailure(ctx, srv, info.Error, at, false)
 	return r
+}
+
+// outputLimitFinish is the finish value the runtime records when the model
+// stopped at its output limit. Values this driver does not know are not treated
+// as failures.
+const outputLimitFinish = "length"
+
+// outputLimitTurnEnd is how a turn whose answer was cut at the model's output
+// limit reads (muster #1015).
+func outputLimitTurnEnd() *fleet.TurnEnd {
+	return &fleet.TurnEnd{
+		Outcome:   "failed",
+		Reason:    "the answer was cut at the model's output limit",
+		Retryable: false,
+	}
 }
 
 // offPolicyTurn reports whether a turn ran on a provider or model the policy

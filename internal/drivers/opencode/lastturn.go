@@ -9,8 +9,9 @@ import (
 
 // What a listing shows of the last turn (muster #426).
 //
-// A session whose newest turn ended on a provider error leaves the runtime's
-// status map and reads idle. The only place the failure is written down is the
+// A session whose newest turn ended on a provider error, or was cut at the
+// model's output limit, leaves the runtime's status map and reads idle. The only
+// place the failure is written down is the
 // session's own message record, and asking for it costs one request per session:
 // the single-session read pays that (muster #363), a listing cannot. Measured when
 // a provider ran out of credit: for about thirteen hours most of a machine's

@@ -255,6 +255,28 @@ func TestWire2Message_AssistantInfoAndParts(t *testing.T) {
 	}
 }
 
+// muster #1015: 2.x records how the model ended the reply as `finish`, and the
+// 1.x turn reader must get it through the translation so a cut at the output
+// limit reads as cut on 2.x too.
+func TestWire2Message_FinishIsCarriedThrough(t *testing.T) {
+	for _, finish := range []string{"length", "stop", "tool-calls", "future-finish"} {
+		raw := wire2Assistant("msg_a", []any{map[string]any{"type": "text", "text": "answer"}})
+		raw["finish"] = finish
+		msgs := wire2List(t, "/session/ses_1/message", []any{raw})
+		if len(msgs) != 1 {
+			t.Fatalf("finish %q: messages = %d, want 1", finish, len(msgs))
+		}
+		if got := msgs[0].Info.Finish; got != finish {
+			t.Errorf("finish %q translated to %q, want it carried unchanged", finish, got)
+		}
+	}
+	missing := wire2Assistant("msg_b", []any{})
+	msgs := wire2List(t, "/session/ses_1/message", []any{missing})
+	if len(msgs) != 1 || msgs[0].Info.Finish != "" {
+		t.Errorf("a message with no finish read as %+v, want empty", msgs)
+	}
+}
+
 // muster #710: 2.x records the variant a turn ran with under the model
 // (`model.variant`), where 1.x puts it at the top level. The driver maps it to
 // the message's `variant` — the only record an effort pin can resolve from on

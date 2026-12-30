@@ -3863,10 +3863,12 @@ arrive. Not a material change: it moves with every allocation, so it does not fi
 `session.state`.
 
 **`lastTurn` in a listing** (#426) — on an `opencode` runtime a session whose newest
-turn ended on a provider error reads `idle` with `state.lastTurn: {"outcome": "failed",
-"reason": …}`, in `GET /v1/sessions` and the machine listing as in a read of the one
-session. The service has learned of the failure when a turn ends on the event stream, when
-a read of the session finds it, or when a listing finds the session idle after it was seen
+turn ended on a provider error or was cut at the model's output limit (`finish:
+"length"`) reads `idle` with `state.lastTurn: {"outcome": "failed", "reason": …}`
+(with `"retryable": false` for an output-limit cut), in `GET /v1/sessions` and the
+machine listing as in a read of the one session. The service has learned of the failure
+when a turn ends on the event stream, when a read of the session finds it, or when a
+listing finds the session idle after it was seen
 working or sent input; it does not read each idle session on every listing, so a listing
 costs no more than before. It is gone from the row once the session is working again, and a
 turn that then ends well leaves none. **After a service restart a listing may omit it**
