@@ -189,6 +189,22 @@ func (a *aTurn) trim() (through uint64) {
 	return through
 }
 
+// trimThrough drops every frame up to and including through while the service is down.
+func (a *aTurn) trimThrough(through uint64) {
+	a.t.Helper()
+	cl, err := keeper.Attach(filepath.Join(a.d.sessionDir(a.d.find(a.s.ID).key), keeperName), 0)
+	must(a.t, err)
+	must(a.t, cl.Trim(through))
+	for {
+		f, _, err := cl.Next()
+		must(a.t, err)
+		if f.K == "trimmed" {
+			break
+		}
+	}
+	must(a.t, cl.Close())
+}
+
 // states collects the session.state events of a session from now on.
 func (a *aTurn) states() func() []fleet.SessionState {
 	a.t.Helper()
@@ -1215,5 +1231,53 @@ func TestTurns_RealAgentContinuesACutTurn(t *testing.T) {
 	}
 	if got.String() != whole {
 		t.Fatalf("stitched %d bytes, want %d", got.Len(), len(whole))
+	}
+}
+
+// A frame dropped at the cursor's exact place is a conflict, never a fresh
+// continuation, and the cursor survives a restart otherwise.
+func TestTurns_ADroppedFrameRefusesTheCursor(t *testing.T) {
+	a := turnRig(t)
+	whole := strings.Repeat("a", 2) + strings.Repeat("😀", 52_000) + "·tail-visible"
+	a.sent("show answer "+whole, fleet.OutcomeSubmitted)
+	a.reads(fleet.StatusIdle)
+	page, err := a.d.Turns(a.t.Context(), fleet.Request{}, a.s.SessionRef, fleet.TurnsQuery{})
+	must(a.t, err)
+	if len(page.Turns) != 1 || !page.Turns[0].Truncated || page.Turns[0].Rest == "" {
+		a.t.Fatalf("first page = %+v", page)
+	}
+	cur, err := readCursor("rest", tagRest, page.Turns[0].Rest, a.held().record())
+	must(a.t, err)
+	a.down()
+	a.trimThrough(cur.Seq)
+	a.up()
+	a.reads(fleet.StatusIdle)
+	_, err = a.d.Turns(a.t.Context(), fleet.Request{}, a.s.SessionRef, fleet.TurnsQuery{Rest: page.Turns[0].Rest})
+	if !errors.Is(err, fleet.ErrAmbiguousTarget) {
+		a.t.Fatalf("dropped frame at floor %d answered %v, want ErrAmbiguousTarget", cur.Seq, err)
+	}
+}
+
+// Old next as rest and rest as since are both refused through Driver.Turns.
+func TestTurns_OldNextAndRestAreNotInterchangeable(t *testing.T) {
+	a := turnRig(t)
+	whole := strings.Repeat("a", 2) + strings.Repeat("😀", 52_000) + "·tail-visible"
+	a.sent("show answer "+whole, fleet.OutcomeSubmitted)
+	a.reads(fleet.StatusIdle)
+	page, err := a.d.Turns(a.t.Context(), fleet.Request{}, a.s.SessionRef, fleet.TurnsQuery{})
+	must(a.t, err)
+	first := page.Turns[0]
+	a.sent("show answer after", fleet.OutcomeSubmitted)
+	a.reads(fleet.StatusIdle)
+	later, err := a.d.Turns(a.t.Context(), fleet.Request{}, a.s.SessionRef, fleet.TurnsQuery{Limit: 1})
+	must(a.t, err)
+	if later.Next == "" {
+		a.t.Fatalf("a page of one turn has no next: %+v", later)
+	}
+	if _, err := a.d.Turns(a.t.Context(), fleet.Request{}, a.s.SessionRef, fleet.TurnsQuery{Rest: later.Next}); err == nil {
+		a.t.Error("next as rest was accepted")
+	}
+	if _, err := a.d.Turns(a.t.Context(), fleet.Request{}, a.s.SessionRef, fleet.TurnsQuery{Since: first.Rest}); err == nil {
+		a.t.Error("rest as since was accepted")
 	}
 }

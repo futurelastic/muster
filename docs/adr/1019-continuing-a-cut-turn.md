@@ -43,6 +43,8 @@ more existed. Every runtime already holds or can fetch the whole turn.
 - The service validates the query before reaching a driver, audits the read as
   a content read with `from=rest`, and never logs the cursor or text. The
   existing `send` grant and `startedAt` corroboration are unchanged.
+- Incremental reading is only for continuing a cut turn where `rest` is
+  allowed; the page size and every other turn read are unchanged.
 
 ## Consequences
 

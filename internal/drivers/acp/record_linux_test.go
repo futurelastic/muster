@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/driver"
@@ -462,4 +463,107 @@ func TestRecord_OfADeadSession(t *testing.T) {
 	mustQueue(t, d, s, "DIE")
 	waitStatus(t, d, s, fleet.StatusDead)
 	equal(t, "the record", all(t, d, s), []string{"user text DIE", "assistant system " + reasonLost})
+}
+
+func trimTo(t *testing.T, d *Driver, s fleet.Session, through uint64) {
+	t.Helper()
+	cl, err := keeper.Attach(d.journalOf(d.find(s.ID)), 0)
+	must(t, err)
+	must(t, cl.Trim(through))
+	for {
+		f, _, err := cl.Next()
+		must(t, err)
+		if f.K == "trimmed" {
+			break
+		}
+	}
+	must(t, cl.Close())
+}
+
+// A cut answer reaches its last character through the stand-in's one long
+// message, for each prefix 0..3 bytes, and the cursor survives a restart.
+func TestTurns_ACutAnswerThroughTheStandIn(t *testing.T) {
+	for prefix := 0; prefix < 4; prefix++ {
+		t.Run(fmt.Sprintf("prefix %d", prefix), func(t *testing.T) {
+			_, cfg := sessionRig(t)
+			d := open(t, cfg)
+			s := mustCreate(t, d, in(t.TempDir()))
+			whole := strings.Repeat("a", prefix) + strings.Repeat("😀", 52_000) + "·tail-visible"
+			turn(t, d, s, fmt.Sprintf("LONG %d", prefix))
+
+			page, err := d.Turns(t.Context(), fleet.Request{}, s.SessionRef, fleet.TurnsQuery{})
+			must(t, err)
+			if len(page.Turns) != 1 || !page.Turns[0].Truncated || page.Turns[0].Rest == "" {
+				t.Fatalf("first page = %+v", page)
+			}
+			first := page.Turns[0]
+			// The journal and the cursor stay valid across a service restart.
+			must(t, d.Shutdown())
+			d = open(t, cfg)
+			waitStatus(t, d, s, fleet.StatusIdle)
+
+			cur := first
+			var got strings.Builder
+			got.WriteString(cur.Text)
+			offset := len(cur.Text)
+			if cur.Offset != 0 || !utf8.ValidString(cur.Text) || len(cur.Text) > fleet.MaxTurnTextBytes {
+				t.Fatalf("first chunk offset=%d bytes=%d valid=%v", cur.Offset, len(cur.Text), utf8.ValidString(cur.Text))
+			}
+			for guard := 0; cur.Truncated && guard < 10; guard++ {
+				next, err := d.Turns(t.Context(), fleet.Request{}, s.SessionRef, fleet.TurnsQuery{Rest: cur.Rest})
+				must(t, err)
+				if len(next.Turns) != 1 || next.Next != "" {
+					t.Fatalf("continuation = %+v", next)
+				}
+				cur = next.Turns[0]
+				if cur.Offset != offset {
+					t.Fatalf("offset = %d, want %d", cur.Offset, offset)
+				}
+				if !utf8.ValidString(cur.Text) || len(cur.Text) > fleet.MaxTurnTextBytes ||
+					offset+len(cur.Text) > len(whole) || whole[offset:offset+len(cur.Text)] != cur.Text {
+					t.Fatalf("chunk at %d differs (bytes=%d valid=%v)", offset, len(cur.Text), utf8.ValidString(cur.Text))
+				}
+				got.WriteString(cur.Text)
+				offset += len(cur.Text)
+			}
+			if got.String() != whole {
+				t.Fatalf("stitched %d bytes, want %d", got.Len(), len(whole))
+			}
+
+			// Old next as rest and rest as since are both refused on this route.
+			turn(t, d, s, "after")
+			later, err := d.Turns(t.Context(), fleet.Request{}, s.SessionRef, fleet.TurnsQuery{Limit: 1})
+			must(t, err)
+			if later.Next == "" {
+				t.Fatalf("a page of one turn has no next: %+v", later)
+			}
+			if _, err := d.Turns(t.Context(), fleet.Request{}, s.SessionRef, fleet.TurnsQuery{Rest: later.Next}); err == nil {
+				t.Error("next as rest was accepted")
+			}
+			if _, err := d.Turns(t.Context(), fleet.Request{}, s.SessionRef, fleet.TurnsQuery{Since: first.Rest}); err == nil {
+				t.Error("rest as since was accepted")
+			}
+		})
+	}
+}
+
+// A frame dropped at the cursor's exact place is a conflict, never a fresh
+// continuation.
+func TestTurns_ADroppedFrameRefusesTheCursor(t *testing.T) {
+	_, cfg := sessionRig(t)
+	d := open(t, cfg)
+	s := mustCreate(t, d, in(t.TempDir()))
+	turn(t, d, s, "LONG 2")
+	page, err := d.Turns(t.Context(), fleet.Request{}, s.SessionRef, fleet.TurnsQuery{})
+	must(t, err)
+	cur, err := readCursor("rest", tagRest, page.Turns[0].Rest, d.find(s.ID).record())
+	must(t, err)
+	must(t, d.Shutdown())
+	trimTo(t, d, s, cur.Seq)
+	d = open(t, cfg)
+	waitStatus(t, d, s, fleet.StatusIdle)
+	_, err = d.Turns(t.Context(), fleet.Request{}, s.SessionRef, fleet.TurnsQuery{Rest: page.Turns[0].Rest})
+	if !errors.Is(err, fleet.ErrAmbiguousTarget) {
+		t.Fatalf("dropped frame at floor %d answered %v, want ErrAmbiguousTarget", cur.Seq, err)
+	}
 }

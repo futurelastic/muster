@@ -630,7 +630,7 @@ func readTurnsRest(path, rest, conv string) (fleet.TurnsPage, error) {
 	}
 	if cur.lineOffset >= info.Size() {
 		return fleet.TurnsPage{}, fmt.Errorf(
-			"%w: the continuation cursor points past the end of this session's record (it was truncated or replaced since); read without `since` to start again",
+			"%w: the continuation cursor points past the end of this session's record (it was truncated or replaced since); read the turns again from a fresh page (without `since` or `rest`)",
 			fleet.ErrAmbiguousTarget)
 	}
 	r := bufio.NewReaderSize(io.NewSectionReader(f, cur.lineOffset, info.Size()-cur.lineOffset), 64<<10)

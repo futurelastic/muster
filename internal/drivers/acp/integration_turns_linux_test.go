@@ -139,9 +139,6 @@ func (m *stubModel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	answer := "ok"
-	if turn && strings.Contains(last, "LONG") {
-		answer = strings.Repeat("é", fleet.MaxTurnTextBytes) + "·tail-visible"
-	}
 	send(map[string]any{"role": "assistant", "content": answer}, nil)
 	send(map[string]any{}, "stop")
 	fmt.Fprint(w, "data: [DONE]\n\n")
@@ -631,44 +628,4 @@ func TestRealAgent_ATurnUnderTheSandbox(t *testing.T) {
 		t.Errorf("after a call of the messaging tool the state is %+v, the tool %+v", st.Sandbox, st.MessagingTool)
 	}
 	mustClose(t, d, s)
-}
-
-// The real agent over its journal: a cut answer is continued from the rest
-// cursor to its last character (#1019).
-func TestRealAgent_TurnsContinueACutAnswer(t *testing.T) {
-	_, cfg, model := realTurns(t)
-	d := open(t, cfg)
-	s := mustCreate(t, d, in(t.TempDir()))
-	whole := strings.Repeat("a", 2) + strings.Repeat("😀", 52_000) + "·tail-visible"
-	mustQueue(t, d, s, "LONG answer")
-	answered(t, d, s, model, 1)
-
-	page, err := d.Turns(t.Context(), fleet.Request{}, s.SessionRef, fleet.TurnsQuery{})
-	must(t, err)
-	if len(page.Turns) != 1 || !page.Turns[0].Truncated || page.Turns[0].Rest == "" {
-		t.Fatalf("first page = %+v", page)
-	}
-	// The journal and the cursor stay valid across a service restart.
-	must(t, d.Shutdown())
-	d = open(t, cfg)
-	var got strings.Builder
-	cur := page.Turns[0]
-	got.WriteString(cur.Text)
-	offset := len(cur.Text)
-	for guard := 0; cur.Truncated && guard < 10; guard++ {
-		next, err := d.Turns(t.Context(), fleet.Request{}, s.SessionRef, fleet.TurnsQuery{Rest: cur.Rest})
-		must(t, err)
-		if len(next.Turns) != 1 || next.Next != "" {
-			t.Fatalf("continuation = %+v", next)
-		}
-		cur = next.Turns[0]
-		if cur.Offset != offset {
-			t.Fatalf("offset = %d, want %d", cur.Offset, offset)
-		}
-		got.WriteString(cur.Text)
-		offset += len(cur.Text)
-	}
-	if got.String() != whole {
-		t.Fatalf("stitched %d bytes, want %d", got.Len(), len(whole))
-	}
 }
