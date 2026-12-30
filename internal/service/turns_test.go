@@ -369,3 +369,47 @@ func TestTurns_ConversationIdAddressNamesTheSessionIds(t *testing.T) {
 		t.Errorf("message = %q, want it to name the session id", env.Error.Message)
 	}
 }
+
+// A rest query is a continuation, not a page: it reaches the driver alone, is
+// audited as from=rest, and its errors are refusals before the driver (#1019).
+func TestTurns_RestIsForwardedAuditedAndValidated(t *testing.T) {
+	at := time.Date(2026, 10, 4, 10, 0, 4, 0, time.UTC)
+	d := &turnsDriver{Driver: stub.Driver{DeadlineMs: 500}, page: fleet.TurnsPage{Turns: []fleet.Turn{
+		{At: at, Text: "second chunk", Truncated: false, Offset: 65536}}}}
+	srv := turnsServer(t, d, Config{})
+	logs := captureLog(t)
+	resp, body := getTurns(t, srv, testToken, "?rest=cursor-value")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d: %s", resp.StatusCode, body)
+	}
+	var page fleet.TurnsPage
+	if err := json.Unmarshal(body, &page); err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Turns) != 1 || page.Turns[0].Offset != 65536 || page.Turns[0].Text != "second chunk" {
+		t.Fatalf("page = %+v", page)
+	}
+	if len(d.got) != 1 || d.got[0].Rest != "cursor-value" || d.got[0].Since != "" || d.got[0].Limit != 0 {
+		t.Errorf("driver saw %+v", d.got)
+	}
+	line := logs.String()
+	for _, want := range []string{"from=rest", "verb=read-turns", "turns=1"} {
+		if !strings.Contains(line, want) {
+			t.Errorf("audit line lacks %q:\n%s", want, line)
+		}
+	}
+	if strings.Contains(line, "cursor-value") || strings.Contains(line, "second chunk") {
+		t.Errorf("audit line carries cursor or text:\n%s", line)
+	}
+
+	for _, q := range []string{"?rest=", "?rest=c&since=x", "?rest=c&limit=2"} {
+		d.got = nil
+		resp, _ := getTurns(t, srv, testToken, q)
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Errorf("%s: status = %d, want 400", q, resp.StatusCode)
+		}
+		if len(d.got) != 0 {
+			t.Errorf("%s reached the driver", q)
+		}
+	}
+}

@@ -9,6 +9,7 @@ import (
 	"slices"
 
 	fleet "github.com/futurelastic/muster"
+	"github.com/futurelastic/muster/internal/driver"
 	"github.com/futurelastic/muster/internal/keeper"
 )
 
@@ -22,6 +23,7 @@ const (
 	tagRecord = "record"
 	tagBefore = "before"
 	tagTurns  = "turns"
+	tagRest   = "rest"
 )
 
 // cursor names a place in a session's journal. A frame's number can be given
@@ -32,6 +34,10 @@ type cursor struct {
 	Started int64  `json:"s"`
 	Seq     uint64 `json:"q"`
 	N       int    `json:"n,omitempty"`
+	// O and D are on a continuation cursor only (#1019): the UTF-8 byte offset
+	// into the turn's whole text and its digest.
+	O int    `json:"o,omitempty"`
+	D string `json:"d,omitempty"`
 	// At is 0 when the place is no entry's: there was none, and all up to Seq was
 	// gone.
 	At int64 `json:"a,omitempty"`
@@ -218,6 +224,7 @@ func (s *session) known(x *index, turns bool) (marks []mark, floor uint64) {
 // aPage is one read of either route.
 type aPage struct {
 	entries []entry
+	marks   []mark
 	next    string
 	prev    string
 	older   bool
@@ -323,6 +330,9 @@ func (d *Driver) page(ctx context.Context, req fleet.Request, ref fleet.SessionR
 				Role: fleet.RecordRoleAssistant, Text: droppedText}})
 		}
 		out.entries = entries
+		if !gap {
+			out.marks = picks
+		}
 		return out, nil
 	}
 }
@@ -364,6 +374,12 @@ func (d *Driver) Record(ctx context.Context, req fleet.Request, ref fleet.Sessio
 
 // Turns implements driver.TurnReader.
 func (d *Driver) Turns(ctx context.Context, req fleet.Request, ref fleet.SessionRef, q fleet.TurnsQuery) (fleet.TurnsPage, error) {
+	if q.Rest != "" && (q.Since != "" || q.Limit != 0) {
+		return fleet.TurnsPage{}, errors.New("rest reads the rest of one cut turn and cannot be combined with since or limit")
+	}
+	if q.Rest != "" {
+		return d.turnsRest(ctx, req, ref, q.Rest)
+	}
 	limit, err := pageLimit(q.Limit, fleet.DefaultTurnsLimit, fleet.MaxTurnsLimit)
 	if err != nil {
 		return fleet.TurnsPage{}, err
@@ -373,9 +389,94 @@ func (d *Driver) Turns(ctx context.Context, req fleet.Request, ref fleet.Session
 		return fleet.TurnsPage{}, err
 	}
 	out := fleet.TurnsPage{Turns: []fleet.Turn{}, Next: got.next}
-	for _, e := range got.entries {
-		text, short := shorten(e.msg.Text)
-		out.Turns = append(out.Turns, fleet.Turn{At: e.msg.At, Text: text, Truncated: short})
+	for i, e := range got.entries {
+		whole := e.msg.Text
+		text, short := shorten(whole)
+		t := fleet.Turn{At: e.msg.At, Text: text, Truncated: short}
+		if short && i < len(got.marks) {
+			t.Rest = restCursor(got.marks[i], len(text), whole)
+		}
+		out.Turns = append(out.Turns, t)
 	}
 	return out, nil
+}
+
+func restCursor(m mark, offset int, whole string) string {
+	c := cursor{Tag: tagRest, Seq: m.seq, N: m.n, At: m.stamp.UnixNano(), O: offset, D: driver.TurnDigest(whole)}
+	raw, _ := json.Marshal(c)
+	return base64.RawURLEncoding.EncodeToString(raw)
+}
+
+// turnsRest reads the next chunk of the cut agent message a continuation cursor
+// names (muster #1019). The mark and its time are checked, then the frame's text
+// digest, so a rewritten journal is refused rather than continued as another turn.
+func (d *Driver) turnsRest(ctx context.Context, req fleet.Request, ref fleet.SessionRef, rest string) (fleet.TurnsPage, error) {
+	var none fleet.TurnsPage
+	s := d.find(ref.ID)
+	if s == nil {
+		return none, d.noSession(ref)
+	}
+	rec := s.record()
+	if want := req.Expect.StartedAt; want != nil && !rec.StartedAt.Equal(*want) {
+		return none, fmt.Errorf("%w: id %q holds a session started at %s; the caller meant the one started at %s",
+			fleet.ErrAmbiguousTarget, ref.ID, rec.StartedAt.Format(timeInWords), want.Format(timeInWords))
+	}
+	c, err := readCursor("rest", tagRest, rest, rec)
+	if err != nil {
+		return none, err
+	}
+	if c.O <= 0 || c.D == "" {
+		return none, errors.New("rest is not a cursor this route issued")
+	}
+	x, err := d.indexed(ctx, s)
+	if err != nil && ctx.Err() != nil {
+		return none, ctx.Err()
+	}
+	if err != nil {
+		return none, d.journalFailed(s, ref, err)
+	}
+	for {
+		if err := ctx.Err(); err != nil {
+			return none, err
+		}
+		marks, floor := s.known(x, true)
+		after, idx, err := c.find(marks, floor)
+		if err != nil {
+			return none, err
+		}
+		if after == 0 || marks[idx].kind != markText {
+			return none, fmt.Errorf("%w: the session's journal does not hold the turn the continuation cursor names; read without a cursor to start again", fleet.ErrAmbiguousTarget)
+		}
+		picks := []mark{marks[idx]}
+		entries, gone, err := d.read(ctx, s, rec.ID, picks)
+		if err != nil && ctx.Err() != nil {
+			return none, ctx.Err()
+		}
+		if err != nil {
+			return none, d.journalFailed(s, ref, err)
+		}
+		if gone > floor {
+			s.mu.Lock()
+			x.drop(gone)
+			s.mu.Unlock()
+			continue
+		}
+		if len(entries) == 0 {
+			return none, fmt.Errorf("%w: the session's journal does not hold the turn the continuation cursor names; read without a cursor to start again", fleet.ErrAmbiguousTarget)
+		}
+		whole := entries[0].msg.Text
+		if driver.TurnDigest(whole) != c.D {
+			return none, fmt.Errorf("%w: the turn the continuation cursor names has changed since the cursor was issued", fleet.ErrAmbiguousTarget)
+		}
+		chunk, end, ok := driver.TurnChunk(whole, c.O)
+		if !ok {
+			return none, errors.New("rest is not a cursor this route issued")
+		}
+		more := end < len(whole)
+		t := fleet.Turn{At: entries[0].msg.At, Text: chunk, Truncated: more, Offset: c.O}
+		if more {
+			t.Rest = restCursor(marks[idx], end, whole)
+		}
+		return fleet.TurnsPage{Turns: []fleet.Turn{t}}, nil
+	}
 }

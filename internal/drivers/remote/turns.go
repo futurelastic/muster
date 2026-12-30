@@ -24,6 +24,11 @@ import (
 func (d *Driver) Turns(ctx context.Context, req fleet.Request, ref fleet.SessionRef, q fleet.TurnsQuery) (fleet.TurnsPage, error) {
 	ctx, cancel := d.bounded(ctx)
 	defer cancel()
+	if q.Rest != "" {
+		if err := d.requireTurnRest(ctx, req); err != nil {
+			return fleet.TurnsPage{}, err
+		}
+	}
 
 	path := fmt.Sprintf("/v1/machines/%s/sessions/%s/turns",
 		url.PathEscape(string(d.machine)), url.PathEscape(ref.ID))
@@ -33,6 +38,9 @@ func (d *Driver) Turns(ctx context.Context, req fleet.Request, ref fleet.Session
 	}
 	if q.Limit != 0 {
 		v.Set("limit", strconv.Itoa(q.Limit))
+	}
+	if q.Rest != "" {
+		v.Set("rest", q.Rest)
 	}
 	if want := req.Expect.StartedAt; want != nil {
 		v.Set("startedAt", want.UTC().Format(time.RFC3339Nano))

@@ -96,6 +96,12 @@ func (d *Driver) Turns(ctx context.Context, req fleet.Request, ref fleet.Session
 	if err != nil {
 		return fleet.TurnsPage{}, err
 	}
+	if q.Rest != "" {
+		if q.Since != "" || q.Limit != 0 {
+			return fleet.TurnsPage{}, errors.New("rest reads the rest of one cut turn and cannot be combined with since or limit")
+		}
+		return readTurnsRest(src.path, q.Rest, ref.ID)
+	}
 	page, err := readTurnsIdx(src.path, q.Since, limit, ref.ID, d.recIndex)
 	if err != nil {
 		return page, err
@@ -183,7 +189,9 @@ func readTurns(path, since string, limit int) (fleet.TurnsPage, error) {
 // session names it and ix, when non-nil, answers which uuids occurred before the
 // read's window without scanning the file back.
 func readTurnsIdx(path, since string, limit int, session string, ix *recIndexStore) (fleet.TurnsPage, error) {
-	turns, next, err := readOffsetEntries(path, since, turnsCursorVersion, limit, assistantTurn, assistantIDsBefore, session, ix)
+	conv := strings.TrimSuffix(filepath.Base(path), ".jsonl")
+	keep := func(line []byte, off int64) (fleet.Turn, string, bool) { return assistantTurn(line, conv, off) }
+	turns, next, err := readOffsetEntries(path, since, turnsCursorVersion, limit, keep, assistantIDsBefore, session, ix)
 	if err != nil {
 		return fleet.TurnsPage{}, err
 	}
@@ -210,12 +218,17 @@ func assistantIDsBefore(f *os.File, before int64, ids []string) (map[string]bool
 // no kind, no model — Turn's boundary (docs/adr/258-assistant-turns-read.md) is
 // the whole of its shape. The second result is the line's uuid, which one turn
 // is keyed by (muster #851).
-func assistantTurn(line []byte) (fleet.Turn, string, bool) {
-	at, text, _, truncated, id, ok := assistantEntry(line)
+func assistantTurn(line []byte, conv string, lineOffset int64) (fleet.Turn, string, bool) {
+	at, whole, _, id, ok := assistantEntryFull(line)
 	if !ok {
 		return fleet.Turn{}, "", false
 	}
-	return fleet.Turn{At: at, Text: text, Truncated: truncated}, id, true
+	text, truncated := capText(whole, fleet.MaxTurnTextBytes)
+	t := fleet.Turn{At: at, Text: text, Truncated: truncated}
+	if truncated {
+		t.Rest = turnRestCursor(conv, lineOffset, len(text), whole)
+	}
+	return t, id, true
 }
 
 // readOffsetEntries answers one query against one append-only record file for any
@@ -227,7 +240,7 @@ func assistantTurn(line []byte) (fleet.Turn, string, bool) {
 //
 // cursorVersion names the cursor shape: a cursor issued for another route has
 // another version and is refused as not a cursor this route issued.
-func readOffsetEntries[T any](path, since, cursorVersion string, limit int, keep func([]byte) (T, string, bool), before func(*os.File, int64, []string) (map[string]bool, error), session string, ix *recIndexStore) (entries []T, next string, err error) {
+func readOffsetEntries[T any](path, since, cursorVersion string, limit int, keep func([]byte, int64) (T, string, bool), before func(*os.File, int64, []string) (map[string]bool, error), session string, ix *recIndexStore) (entries []T, next string, err error) {
 	conv := strings.TrimSuffix(filepath.Base(path), ".jsonl")
 
 	f, err := os.Open(path)
@@ -366,7 +379,7 @@ func dropSeenBefore[T any](f *os.File, from int64, found []T, keys []string, bef
 // for the next read, never half-parsed. When max > 0 it stops after that many
 // entries and consumed is the end of the last one, so the next page resumes
 // exactly after it.
-func scanEntries[T any](f *os.File, from, to int64, max int, keep func([]byte) (T, string, bool)) (found []T, keys []string, consumed int64, err error) {
+func scanEntries[T any](f *os.File, from, to int64, max int, keep func([]byte, int64) (T, string, bool)) (found []T, keys []string, consumed int64, err error) {
 	consumed = from
 	if to <= from {
 		return nil, nil, consumed, nil
@@ -383,10 +396,11 @@ func scanEntries[T any](f *os.File, from, to int64, max int, keep func([]byte) (
 			}
 			return found, keys, consumed, nil
 		}
+		lineAt := pos
 		pos += int64(n)
 		consumed = pos
 		if line != nil {
-			if entry, key, ok := keep(line); ok {
+			if entry, key, ok := keep(line, lineAt); ok {
 				if key != "" {
 					if j, dup := seen[key]; dup {
 						found[j] = entry
@@ -482,6 +496,17 @@ func assistantTurnText(line []byte) (at time.Time, text string, truncated, ok bo
 // assistant half of record (docs/adr/441-…) from one predicate, so the two
 // cannot disagree about what the agent said.
 func assistantEntry(line []byte) (at time.Time, text, model string, truncated bool, id string, ok bool) {
+	at, whole, model, id, ok := assistantEntryFull(line)
+	if !ok {
+		return time.Time{}, "", "", false, "", false
+	}
+	text, truncated = capText(whole, fleet.MaxTurnTextBytes)
+	return at, text, model, truncated, id, true
+}
+
+// assistantEntryFull is assistantEntry without the MaxTurnTextBytes cut: the
+// whole joined text, for continuing a cut turn (muster #1019).
+func assistantEntryFull(line []byte) (at time.Time, text, model, id string, ok bool) {
 	var e struct {
 		Type              string          `json:"type"`
 		Timestamp         string          `json:"timestamp"`
@@ -496,21 +521,21 @@ func assistantEntry(line []byte) (at time.Time, text, model string, truncated bo
 		} `json:"message"`
 	}
 	if err := json.Unmarshal(line, &e); err != nil {
-		return time.Time{}, "", "", false, "", false
+		return time.Time{}, "", "", "", false
 	}
 	if e.Type != "assistant" || e.Message.Role != "assistant" {
-		return time.Time{}, "", "", false, "", false
+		return time.Time{}, "", "", "", false
 	}
 	// A sub-agent's entries share the file's shape and are not this session's
 	// agent speaking; the runtime's synthetic notices (an API error, a
 	// placeholder) carry the model name "<synthetic>" and are the runtime
 	// speaking. Neither is in the ruling.
 	if e.IsSidechain || e.IsMeta || e.IsAPIErrorMessage || e.Message.Model == "" || e.Message.Model == "<synthetic>" {
-		return time.Time{}, "", "", false, "", false
+		return time.Time{}, "", "", "", false
 	}
 	ts, err := time.Parse(time.RFC3339Nano, e.Timestamp)
 	if err != nil {
-		return time.Time{}, "", "", false, "", false
+		return time.Time{}, "", "", "", false
 	}
 	var blocks []struct {
 		Type string `json:"type"`
@@ -519,7 +544,7 @@ func assistantEntry(line []byte) (at time.Time, text, model string, truncated bo
 	if err := json.Unmarshal(e.Message.Content, &blocks); err != nil {
 		// A plain-string content, or any shape not a list of blocks, is not
 		// something this reader has verified as agent text.
-		return time.Time{}, "", "", false, "", false
+		return time.Time{}, "", "", "", false
 	}
 	var parts []string
 	for _, b := range blocks {
@@ -528,10 +553,10 @@ func assistantEntry(line []byte) (at time.Time, text, model string, truncated bo
 		}
 	}
 	if len(parts) == 0 {
-		return time.Time{}, "", "", false, "", false
+		return time.Time{}, "", "", "", false
 	}
-	text, truncated = capText(strings.Join(parts, "\n\n"), fleet.MaxTurnTextBytes)
-	return ts.UTC(), text, e.Message.Model, truncated, rawString(e.UUID), true
+	text = strings.Join(parts, "\n\n")
+	return ts.UTC(), text, e.Message.Model, rawString(e.UUID), true
 }
 
 // capText cuts s to at most max bytes on a rune boundary and says whether it cut.
@@ -544,6 +569,93 @@ func capText(s string, max int) (string, bool) {
 		cut--
 	}
 	return s[:cut], true
+}
+
+const turnRestVersion = "turns-rest-1"
+
+// turnRestCursor names one cut turn's continuation (muster #1019): the
+// conversation, the record line it came from, the UTF-8 byte offset where the
+// client stopped and a digest of the whole joined text, so a rewritten or
+// replaced line is refused rather than read as a different turn.
+func turnRestCursor(conv string, lineOffset int64, textOffset int, whole string) string {
+	raw := turnRestVersion + "|" + conv + "|" + strconv.FormatInt(lineOffset, 10) + "|" +
+		strconv.Itoa(textOffset) + "|" + driver.TurnDigest(whole)
+	return base64.RawURLEncoding.EncodeToString([]byte(raw))
+}
+
+type turnRest struct {
+	conv       string
+	lineOffset int64
+	textOffset int
+	digest     string
+}
+
+func readTurnRest(cursor, conv string) (turnRest, error) {
+	raw, err := base64.RawURLEncoding.DecodeString(cursor)
+	if err != nil {
+		return turnRest{}, errors.New("rest is not a continuation cursor this API issued")
+	}
+	parts := strings.Split(string(raw), "|")
+	if len(parts) != 5 || parts[0] != turnRestVersion {
+		return turnRest{}, errors.New("rest is not a continuation cursor this API issued")
+	}
+	lineOffset, err1 := strconv.ParseInt(parts[2], 10, 64)
+	textOffset, err2 := strconv.Atoi(parts[3])
+	if err1 != nil || err2 != nil || lineOffset < 0 || textOffset <= 0 || parts[4] == "" {
+		return turnRest{}, errors.New("rest is not a continuation cursor this API issued")
+	}
+	if parts[1] != conv {
+		return turnRest{}, fmt.Errorf(
+			"%w: the continuation cursor was issued for another conversation; this session's record has been replaced since (a /clear or a relaunch). Read without `since` to start again",
+			fleet.ErrAmbiguousTarget)
+	}
+	return turnRest{conv: parts[1], lineOffset: lineOffset, textOffset: textOffset, digest: parts[4]}, nil
+}
+
+// readTurnsRest reads the next chunk of the record line a continuation cursor
+// names, refusing a line that no longer holds the text the cursor was cut from.
+func readTurnsRest(path, rest, conv string) (fleet.TurnsPage, error) {
+	cur, err := readTurnRest(rest, conv)
+	if err != nil {
+		return fleet.TurnsPage{}, err
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return fleet.TurnsPage{}, fmt.Errorf("%w: %v", fleet.ErrNoTurnRecord, err)
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return fleet.TurnsPage{}, fmt.Errorf("%w: %v", fleet.ErrNoTurnRecord, err)
+	}
+	if cur.lineOffset >= info.Size() {
+		return fleet.TurnsPage{}, fmt.Errorf(
+			"%w: the continuation cursor points past the end of this session's record (it was truncated or replaced since); read without `since` to start again",
+			fleet.ErrAmbiguousTarget)
+	}
+	r := bufio.NewReaderSize(io.NewSectionReader(f, cur.lineOffset, info.Size()-cur.lineOffset), 64<<10)
+	line, _, complete, rerr := readBoundedLine(r, recordLineLimit)
+	if !complete || (rerr != nil && !errors.Is(rerr, io.EOF)) {
+		return fleet.TurnsPage{}, fmt.Errorf(
+			"%w: the line the continuation cursor names is no longer complete",
+			fleet.ErrAmbiguousTarget)
+	}
+	at, whole, _, _, ok := assistantEntryFull(line)
+	if !ok || driver.TurnDigest(whole) != cur.digest {
+		return fleet.TurnsPage{}, fmt.Errorf(
+			"%w: the turn the continuation cursor names has changed since the cursor was issued",
+			fleet.ErrAmbiguousTarget)
+	}
+	chunk, end, ok := driver.TurnChunk(whole, cur.textOffset)
+	if !ok {
+		return fleet.TurnsPage{}, errors.New("rest is not a continuation cursor this API issued")
+	}
+	more := end < len(whole)
+	t := fleet.Turn{At: at, Text: chunk, Truncated: more, Offset: cur.textOffset}
+	if more {
+		t.Rest = turnRestCursor(conv, cur.lineOffset, end, whole)
+	}
+	return fleet.TurnsPage{Turns: []fleet.Turn{t}}, nil
 }
 
 func turnsCursor(conv string, offset int64) string {

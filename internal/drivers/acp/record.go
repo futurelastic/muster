@@ -399,11 +399,11 @@ type building struct {
 	asked bool
 }
 
-// add appends a piece to the text, and stops once there is more than a page shows.
+// add appends a piece to the text. It is not cut here: a page shows only
+// MaxRecordFieldBytes, and a client continuing a cut turn (muster #1019) needs
+// the whole message to read the rest and to check its digest.
 func (b *building) add(piece string) {
-	if b.text.Len() <= fleet.MaxRecordFieldBytes {
-		b.text.WriteString(piece)
-	}
+	b.text.WriteString(piece)
 }
 
 // line is what a page needs of a line of the journal.

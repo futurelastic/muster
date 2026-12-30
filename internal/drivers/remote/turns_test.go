@@ -121,3 +121,25 @@ func TestFederatedTurnsAbsentOnThePeerIsUnsupported(t *testing.T) {
 		t.Errorf("runtime without turns: %s", body)
 	}
 }
+
+// A rest query and the continuation fields survive the hop to the owning peer (#1019).
+func TestFederatedTurnsCarryRestAndContinuationFields(t *testing.T) {
+	const token = "federation-token"
+	pd := &peerTurnsDriver{Driver: stub.Driver{DeadlineMs: 2000},
+		page: fleet.TurnsPage{Turns: []fleet.Turn{{Text: "next chunk", Offset: 65536, Truncated: true, Rest: "more"}}}}
+	srv := entryService(t, token, New("peerbox", peerService(t, "peerbox", "stub", pd, token, false)))
+	status, body := readTurnsVia(t, srv, token, "?rest=r1")
+	if status != http.StatusOK {
+		t.Fatalf("status = %d: %s", status, body)
+	}
+	var page fleet.TurnsPage
+	if err := json.Unmarshal(body, &page); err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Turns) != 1 || page.Turns[0].Offset != 65536 || page.Turns[0].Rest != "more" {
+		t.Fatalf("page = %+v", page)
+	}
+	if pd.q.Rest != "r1" {
+		t.Errorf("peer driver saw %+v, want Rest=r1", pd.q)
+	}
+}

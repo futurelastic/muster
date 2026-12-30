@@ -39,6 +39,19 @@ type Turn struct {
 	// Truncated is true when Text was cut at MaxTurnTextBytes. Absent
 	// otherwise, so the common turn carries no extra field.
 	Truncated bool `json:"truncated,omitempty"`
+
+	// Rest (muster #1019) is an opaque cursor for reading the rest of a cut
+	// turn: pass it back as `rest` on the same route. Present exactly when
+	// Truncated is true and this service can continue the turn; absent when
+	// the turn is whole or when this path (an older relay, a driver that cannot
+	// continue) cannot read further. Do not parse it.
+	Rest string `json:"rest,omitempty"`
+
+	// Offset (muster #1019) is where Text begins in the whole turn, in bytes of
+	// UTF-8. It is present only on a continuation answer, where it is always
+	// above 0, and equals the UTF-8 byte length of the text the client already
+	// holds for this turn.
+	Offset int `json:"offset,omitempty"`
 }
 
 // TurnsPage is one read of a session's assistant turns, oldest first.
@@ -111,8 +124,14 @@ const PendingSourceScreen = "screen"
 // TurnsQuery is what a caller asks of a session's assistant turns.
 type TurnsQuery struct {
 	// Since is a cursor from a previous TurnsPage.Next. Empty means "the most
-	// recent Limit turns".
+	// recent Limit turns". Never given together with Rest.
 	Since string
+
+	// Rest (muster #1019) is a cursor from Turn.Rest: it asks for the next chunk
+	// of the same cut turn rather than for turns after a place. It is never
+	// given together with Since or Limit; a driver that does not see a cursor
+	// of its own refuses it rather than answering a page.
+	Rest string
 
 	// Limit bounds the page. Zero means DefaultTurnsLimit; more than
 	// MaxTurnsLimit is refused rather than silently clamped, because a caller

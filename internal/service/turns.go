@@ -77,6 +77,9 @@ func handleTurns(svc *Service) http.HandlerFunc {
 		if query.Get("since") != "" {
 			from = "cursor"
 		}
+		if query.Get("rest") != "" {
+			from = "rest"
+		}
 		moved := ""
 		aw := &auditWriter{ResponseWriter: w}
 		w = aw
@@ -88,7 +91,18 @@ func handleTurns(svc *Service) http.HandlerFunc {
 				from, moved, tookSuffix(r), aw.refusal.fields())
 		}()
 
-		q := fleet.TurnsQuery{Since: query.Get("since")}
+		rest := query.Get("rest")
+		if query.Has("rest") && rest == "" {
+			writeError(w, &fleet.Error{Kind: fleet.ErrorInvalid, Machine: machine,
+				Message: "rest must be a non-empty continuation cursor from a cut turn"})
+			return
+		}
+		if rest != "" && (query.Get("since") != "" || query.Get("limit") != "") {
+			writeError(w, &fleet.Error{Kind: fleet.ErrorInvalid, Machine: machine,
+				Message: "rest reads the rest of one cut turn and cannot be combined with since or limit"})
+			return
+		}
+		q := fleet.TurnsQuery{Since: query.Get("since"), Rest: rest}
 		if raw := query.Get("limit"); raw != "" {
 			n, err := strconv.Atoi(raw)
 			if err != nil || n < 1 || n > fleet.MaxTurnsLimit {

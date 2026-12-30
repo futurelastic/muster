@@ -10,11 +10,14 @@ package driver
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	fleet "github.com/futurelastic/muster"
 )
@@ -1826,3 +1829,31 @@ const (
 	// screen moved or another writer held the session. It is tried again.
 	AccountChangeRefused AccountChangeReason = "refused"
 )
+
+// TurnChunk (muster #1019) validates a continuation offset into the whole joined
+// UTF-8 text of one turn and returns the next chunk of at most
+// fleet.MaxTurnTextBytes bytes, cut on a rune start. offset is the byte offset
+// the continuation cursor names. ok is false when offset is not a valid place
+// in whole: 0 or below, at or past its end, or inside a character. end is the
+// offset where the next chunk, if any, begins; end < len(whole) means more
+// follows.
+func TurnChunk(whole string, offset int) (chunk string, end int, ok bool) {
+	if offset <= 0 || offset >= len(whole) || !utf8.RuneStart(whole[offset]) {
+		return "", 0, false
+	}
+	end = offset + fleet.MaxTurnTextBytes
+	if end >= len(whole) {
+		return whole[offset:], len(whole), true
+	}
+	for end > offset && !utf8.RuneStart(whole[end]) {
+		end--
+	}
+	return whole[offset:end], end, true
+}
+
+// TurnDigest is the identity of a turn's whole joined text in a continuation
+// cursor (muster #1019): the first 16 bytes of the SHA-256, in hex.
+func TurnDigest(whole string) string {
+	sum := sha256.Sum256([]byte(whole))
+	return hex.EncodeToString(sum[:16])
+}

@@ -1,0 +1,1 @@
+- **A cut turn can be read to its end** (muster #1019, all runtimes). A turn over 64 KiB was marked `truncated` and its remainder could not be read; it now also carries `rest`, sent back on the turns route to read the next chunk with its `offset` and another `rest`. **What to do:** nothing; existing pages and pollers are unchanged.

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	fleet "github.com/futurelastic/muster"
 )
@@ -420,5 +421,67 @@ func TestDriverTurns_ResolvesTheSessionsOwnRecord(t *testing.T) {
 	}
 	if _, err := d.Turns(ctx, fleet.Request{}, ref, fleet.TurnsQuery{Limit: fleet.MaxTurnsLimit + 1}); err == nil {
 		t.Error("an over-cap limit was accepted")
+	}
+}
+
+// A turn cut at MaxTurnTextBytes is read to its end through the rest cursor
+// (#1019), with offsets and chunks on rune boundaries, and no screen pending on
+// a continuation.
+func TestReadTurns_RestReadsACutTurnToTheEnd(t *testing.T) {
+	whole := strings.Repeat("é", fleet.MaxTurnTextBytes) + "·tail-visible"
+	p := writeTurnsRecord(t, assistant(t, 1, textBlock(whole)))
+	page, err := readTurns(p, "", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Turns) != 1 || !page.Turns[0].Truncated || page.Turns[0].Rest == "" || page.Turns[0].Offset != 0 {
+		t.Fatalf("first page = %+v", page)
+	}
+	var got strings.Builder
+	cur := page.Turns[0]
+	got.WriteString(cur.Text)
+	offset := len(cur.Text)
+	for guard := 0; cur.Truncated && guard < 10; guard++ {
+		if cur.Rest == "" {
+			t.Fatal("truncated turn has no rest cursor")
+		}
+		next, err := readTurnsRest(p, cur.Rest, "conv-1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(next.Turns) != 1 || next.Next != "" || next.Pending != nil {
+			t.Fatalf("continuation page = %+v, want one turn and no next/pending", next)
+		}
+		cur = next.Turns[0]
+		if cur.Offset != offset || len(cur.Text) > fleet.MaxTurnTextBytes {
+			t.Fatalf("continuation offset=%d len=%d, want offset=%d and <= %d", cur.Offset, len(cur.Text), offset, fleet.MaxTurnTextBytes)
+		}
+		got.WriteString(cur.Text)
+		offset += len(cur.Text)
+	}
+	if got.String() != whole {
+		t.Fatalf("stitched %d bytes, want %d", got.Len(), len(whole))
+	}
+	if !strings.HasSuffix(got.String(), "tail-visible") || !utf8.ValidString(got.String()) {
+		t.Fatal("the end of the turn is missing or split a character")
+	}
+
+	// A rewritten line no longer has the digest the cursor was cut from.
+	writeTurnsRecordAt(t, p, assistant(t, 1, textBlock(strings.Replace(whole, "tail", "HEAD", 1))))
+	if _, err := readTurnsRest(p, page.Turns[0].Rest, "conv-1"); !errors.Is(err, fleet.ErrAmbiguousTarget) {
+		t.Errorf("rewritten turn: err = %v, want ErrAmbiguousTarget", err)
+	}
+	if _, err := readTurnsRest(p, page.Turns[0].Rest, "another-conv"); !errors.Is(err, fleet.ErrAmbiguousTarget) {
+		t.Errorf("other conversation: err = %v, want ErrAmbiguousTarget", err)
+	}
+	if _, err := readTurnsRest(p, "not-a-cursor", "conv-1"); err == nil || errors.Is(err, fleet.ErrAmbiguousTarget) {
+		t.Errorf("malformed rest: err = %v, want a plain invalid error", err)
+	}
+}
+
+func writeTurnsRecordAt(t *testing.T, path, line string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(line+"\n"), 0o600); err != nil {
+		t.Fatal(err)
 	}
 }

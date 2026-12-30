@@ -1454,6 +1454,7 @@ finished is `state`. Not to be confused with `state.turns`, the liveness count.
 | Query | |
 |---|---|
 | `since` | A `next` from an earlier page. Omit it for the most recent `limit` turns. |
+| `rest` | A `rest` from a cut turn (#1019): read the next chunk of that same turn. Not with `since` or `limit`. |
 | `limit` | 1–100, default 20. Over 100 is refused, not clamped. |
 | `startedAt` | The `startedAt` you saw. A session replaced since you looked is `409` instead of someone else's words. |
 
@@ -1468,7 +1469,15 @@ whose `opencode` process has exited (it reads `dead`, and its `evidence` says ho
 ended and for how long it was up) is `409` with that fact, never an empty page. A session
 whose conversation record cannot be identified yet is `404` with `retryable`,
 which is not the same as an agent that has said nothing (`200`, `turns: []`).
-A turn over 64 KiB is cut and marked `"truncated": true`.
+A turn over 64 KiB is cut and marked `"truncated": true`; the same turn also carries an
+opaque `"rest"` cursor when the runtime can continue it. Send that cursor back as `rest`
+(without `since` or `limit`) to read the next chunk: the answer holds only that turn,
+with `"offset"` set to the UTF-8 byte offset where its `text` begins and another `rest`
+while more follows. Concatenating the chunks' `text` in order gives the whole turn.
+A continuation is not a page: it carries no `next` and no `pending`. A rewritten or
+replaced turn, a cursor of another conversation and an unknown cursor are refused
+(`409` for a changed place, `400` for a malformed cursor). An older peer that does not
+know `rest` omits it from cut turns and refuses the query as an unknown parameter.
 
 **Which runtimes answer, and what a turn is on each (muster #369).** The terminal
 runtime, `opencode` and `codex` do; any other is `501`. A turn is one assistant entry of
@@ -1518,7 +1527,7 @@ Needs the `send` grant under a principal table (the one `input` and `respond`
 use; there is no separate grant) and not `relay` for a peer target. Each read is
 audited — who, which session, how many turns *that page* held (`turns=`), whether
 a `pending` entry left (`pending=0|1`), whether the read carried a cursor
-(`from=tail|cursor`), for one that did and was answered whether the cursor moved
+(`from=tail|cursor|rest`), for one that did and was answered whether the cursor moved
 (`moved=0|1`), and how long it took (`took=<ms>`) — never the text and never the
 cursor. `turns=` is the size of the page, not of the conversation: a poller that
 sends `since` is told only what is new, so a run of `turns=0 from=cursor moved=0`

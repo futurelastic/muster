@@ -819,7 +819,11 @@ type healthAnswer struct {
 	// SupportsAccount says the create endpoint understands `account` (muster
 	// #795). A peer asks before it relays one, so a create is never handed to a
 	// build that would drop the field and start it on another account.
-	SupportsAccount             bool                                 `json:"supportsAccount"`
+	SupportsAccount bool `json:"supportsAccount"`
+	// SupportsTurnRest says the turns route understands `rest` (muster #1019).
+	// A relaying peer asks before forwarding one, so an older build is never
+	// handed a query it would ignore and answer as a tail page.
+	SupportsTurnRest            bool                                 `json:"supportsTurnRest"`
 	LaunchSettingsOutsideBypass []string                             `json:"launchSettingsOutsideBypass"`
 	Drivers                     []driverSummary                      `json:"drivers"`
 	QuotaResume                 fleet.QuotaResumeHealth              `json:"quotaResume"`
@@ -900,6 +904,7 @@ func handleHealth(svc *Service) http.HandlerFunc {
 			SupportsStatusLinePlanLimits: true,
 			SupportsNextTurn:             true,
 			SupportsAccount:              true,
+			SupportsTurnRest:             true,
 			// The keys a session NOT in bypass mode may carry in `settings`
 			// (muster #254). Absent on a peer that carries only #247, whose
 			// `settings` is bypass-only, so a relaying peer reads absence as

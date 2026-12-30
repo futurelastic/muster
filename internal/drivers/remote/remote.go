@@ -272,6 +272,9 @@ type Driver struct {
 	// supportsNextTurn is what the peer's /v1/health said about a send's
 	// `turn: "next"` (muster #749) — see requireNextTurn.
 	supportsNextTurn *bool
+	// supportsTurnRest is what the peer's /v1/health said about the turns
+	// route's continuation cursor (muster #1019).
+	supportsTurnRest *bool
 	// launchSettingsOutsideBypass is the key list the peer's /v1/health
 	// advertised for `settings` on a session NOT in bypass mode (muster #254).
 	// Nil means the peer has not answered or predates #254 — whose `settings`
@@ -777,6 +780,9 @@ type peerHealthBody struct {
 	// SupportsAccount is absent on a peer that predates the `account` create
 	// field (muster #795). Not cached: see requireAccount.
 	SupportsAccount *bool `json:"supportsAccount"`
+	// SupportsTurnRest is absent on a peer that predates the turns route's
+	// `rest` continuation cursor (muster #1019).
+	SupportsTurnRest *bool `json:"supportsTurnRest"`
 }
 
 // learnHealthLocked stores everything a health answer says that this driver
@@ -807,6 +813,7 @@ func (d *Driver) learnHealthLocked(h peerHealthBody) {
 	d.supportsLaunchSettings = h.SupportsLaunchSettings
 	d.supportsStatusLinePlanLimits = h.SupportsStatusLinePlanLimits
 	d.supportsNextTurn = h.SupportsNextTurn
+	d.supportsTurnRest = h.SupportsTurnRest
 	d.launchSettingsOutsideBypass = h.LaunchSettingsOutsideBypass
 }
 
@@ -1022,8 +1029,31 @@ func (d *Driver) requireStatusLinePlanLimits(ctx context.Context, req fleet.Requ
 func (d *Driver) RequireNextTurn(ctx context.Context, req fleet.Request) error {
 	d.mu.Lock()
 	d.supportsNextTurn = nil
+	d.supportsTurnRest = nil
 	d.mu.Unlock()
 	return d.requireNextTurn(ctx, req)
+}
+
+// requireTurnRest refuses relaying a `rest` query to a peer that would ignore
+// the unknown parameter and answer a tail page from the start of the
+// conversation (muster #1019). Only a positive health answer is trusted.
+func (d *Driver) requireTurnRest(ctx context.Context, req fleet.Request) error {
+	h, err := d.peerHealth(ctx, req)
+	if err != nil {
+		return fmt.Errorf("remote: could not confirm %s carries the turns route's rest cursor, so nothing was read from it: %w", d.machine, err)
+	}
+	d.mu.Lock()
+	d.learnHealthLocked(h)
+	d.mu.Unlock()
+	if h.SupportsTurnRest == nil || !*h.SupportsTurnRest {
+		return &fleet.Error{
+			Kind: fleet.ErrorUnsupported,
+			Message: fmt.Sprintf("peer %s does not carry the turns route's rest cursor (older build); the continuation was not read, "+
+				"because it would silently answer from the start of the conversation", d.machine),
+			Machine: d.machine,
+		}
+	}
+	return nil
 }
 
 // requireNextTurn refuses relaying a message that must not start a turn to a

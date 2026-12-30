@@ -98,6 +98,9 @@ var _ driver.TurnReader = (*Driver)(nil)
 
 // Turns implements driver.TurnReader.
 func (d *Driver) Turns(ctx context.Context, req fleet.Request, ref fleet.SessionRef, q fleet.TurnsQuery) (page fleet.TurnsPage, err error) {
+	if q.Rest != "" && (q.Since != "" || q.Limit != 0) {
+		return fleet.TurnsPage{}, errors.New("rest reads the rest of one cut turn and cannot be combined with since or limit")
+	}
 	limit := q.Limit
 	if limit == 0 {
 		limit = fleet.DefaultTurnsLimit
@@ -117,6 +120,10 @@ func (d *Driver) Turns(ctx context.Context, req fleet.Request, ref fleet.Session
 	srv, created, err := d.openRead(ctx, req, ref, "turns")
 	if err != nil {
 		return fleet.TurnsPage{}, err
+	}
+
+	if q.Rest != "" {
+		return d.readTurnsRest(ctx, srv, ref.ID, created.UnixMilli(), q.Rest)
 	}
 
 	var anchor string
@@ -140,9 +147,9 @@ func (d *Driver) Turns(ctx context.Context, req fleet.Request, ref fleet.Session
 		if anchor != "" {
 			from = indexOfRec(recs, anchor) + 1
 		}
-		turns, next = scanTurns(recs, from, limit, anchor)
+		turns, next = scanTurnsWithRest(recs, from, limit, anchor, ref.ID, created.UnixMilli())
 	} else {
-		turns, next = scanTurns(recs, 0, 0, "")
+		turns, next = scanTurnsWithRest(recs, 0, 0, "", ref.ID, created.UnixMilli())
 		if len(turns) > limit {
 			turns = turns[len(turns)-limit:]
 		}
@@ -228,6 +235,7 @@ type turnRec struct {
 	assistant bool
 	held      bool // an assistant message the runtime has not finished
 	turn      *fleet.Turn
+	whole     string // the joined text before the MaxTurnTextBytes cut (#1019)
 }
 
 func (r *turnRec) messageID() string { return r.id }
@@ -242,6 +250,10 @@ func (r *turnRec) finished() bool { return !r.held }
 // last one so the following page resumes exactly after it. A message still being
 // written stops the walk before it (see the package comment).
 func scanTurns(recs []turnRec, from, max int, anchor string) (turns []fleet.Turn, next string) {
+	return scanTurnsWithRest(recs, from, max, anchor, "", 0)
+}
+
+func scanTurnsWithRest(recs []turnRec, from, max int, anchor, sessionID string, createdMs int64) (turns []fleet.Turn, next string) {
 	next = anchor
 	lastAssistant := -1
 	for i := range recs {
@@ -258,7 +270,11 @@ func scanTurns(recs []turnRec, from, max int, anchor string) (turns []fleet.Turn
 			next = r.id
 		}
 		if r.turn != nil {
-			turns = append(turns, *r.turn)
+			t := *r.turn
+			if t.Truncated && r.whole != "" && sessionID != "" {
+				t.Rest = turnRestCursor(sessionID, createdMs, r.id, len(t.Text), r.whole)
+			}
+			turns = append(turns, t)
 			if max > 0 && len(turns) >= max {
 				return turns, next
 			}
@@ -351,7 +367,9 @@ func classifyMessage(raw json.RawMessage) turnRec {
 	if len(texts) == 0 {
 		return rec
 	}
-	text, truncated := cutTurnText(strings.Join(texts, "\n\n"))
+	whole := strings.Join(texts, "\n\n")
+	text, truncated := cutTurnText(whole)
+	rec.whole = whole
 	rec.turn = &fleet.Turn{At: time.UnixMilli(m.Info.Time.Completed).UTC(), Text: text, Truncated: truncated}
 	return rec
 }
@@ -367,6 +385,67 @@ func cutTurnText(text string) (string, bool) {
 		cut--
 	}
 	return text[:cut], true
+}
+
+const turnRestVersion = "turns-rest-1"
+
+func turnRestCursor(sessionID string, createdMs int64, messageID string, offset int, whole string) string {
+	raw := turnRestVersion + "|" + sessionID + "|" + strconv.FormatInt(createdMs, 10) + "|" +
+		messageID + "|" + strconv.Itoa(offset) + "|" + driver.TurnDigest(whole)
+	return base64.RawURLEncoding.EncodeToString([]byte(raw))
+}
+
+// readTurnsRest reads the next chunk of the cut assistant message a continuation
+// cursor names (muster #1019), binding it to the same session start and to the
+// text the cursor was cut from.
+func (d *Driver) readTurnsRest(ctx context.Context, srv *server, sessionID string, createdMs int64, rest string) (fleet.TurnsPage, error) {
+	invalid := errors.New("rest is not a continuation cursor this API issued")
+	raw, err := base64.RawURLEncoding.DecodeString(rest)
+	if err != nil {
+		return fleet.TurnsPage{}, invalid
+	}
+	parts := strings.Split(string(raw), "|")
+	if len(parts) != 6 || parts[0] != turnRestVersion {
+		return fleet.TurnsPage{}, invalid
+	}
+	offset, err1 := strconv.Atoi(parts[4])
+	if err1 != nil || offset <= 0 || parts[3] == "" || parts[5] == "" {
+		return fleet.TurnsPage{}, invalid
+	}
+	if _, err := strconv.ParseInt(parts[2], 10, 64); err != nil {
+		return fleet.TurnsPage{}, invalid
+	}
+	if parts[1] != sessionID || parts[2] != strconv.FormatInt(createdMs, 10) {
+		return fleet.TurnsPage{}, fmt.Errorf(
+			"%w: the continuation cursor was issued for another conversation; this id now holds a different session. Read without `since` to start again",
+			fleet.ErrAmbiguousTarget)
+	}
+	var one json.RawMessage
+	path := "/session/" + url.PathEscape(sessionID) + "/message/" + url.PathEscape(parts[3])
+	if err := d.do(ctx, srv, "GET", path, nil, &one); err != nil {
+		if isNotFound(err) {
+			return fleet.TurnsPage{}, fmt.Errorf(
+				"%w: the continuation cursor names a message this session's record no longer holds (it was deleted or reverted since); read without `since` to start again",
+				fleet.ErrAmbiguousTarget)
+		}
+		return fleet.TurnsPage{}, err
+	}
+	rec := classifyMessage(one)
+	if rec.turn == nil || rec.whole == "" || driver.TurnDigest(rec.whole) != parts[5] {
+		return fleet.TurnsPage{}, fmt.Errorf(
+			"%w: the turn the continuation cursor names has changed since the cursor was issued",
+			fleet.ErrAmbiguousTarget)
+	}
+	chunk, end, ok := driver.TurnChunk(rec.whole, offset)
+	if !ok {
+		return fleet.TurnsPage{}, invalid
+	}
+	more := end < len(rec.whole)
+	t := fleet.Turn{At: rec.turn.At, Text: chunk, Truncated: more, Offset: offset}
+	if more {
+		t.Rest = turnRestCursor(sessionID, createdMs, parts[3], end, rec.whole)
+	}
+	return fleet.TurnsPage{Turns: []fleet.Turn{t}}, nil
 }
 
 func turnsCursor(sessionID string, createdMs int64, anchor string) string {

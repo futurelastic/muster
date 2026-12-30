@@ -2,6 +2,7 @@ package opencode
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -633,4 +634,59 @@ func TestTurns_RepeatedID(t *testing.T) {
 			t.Fatalf("since the first copy = %q, want %q", got, want)
 		}
 	})
+}
+
+// A long assistant message is read to its end through rest (#1019), and a
+// changed message is refused rather than stitched from two texts.
+func TestTurns_RestReadsACutMessageToTheEnd(t *testing.T) {
+	f := newFakeServer(t)
+	d := newTestDriver(t, f)
+	ref := createOne(t, d, "/work/x", "k1")
+	whole := strings.Repeat("é", fleet.MaxTurnTextBytes) + "·end-marker"
+	f.addMessage(ref.ID, tAsst("msg_a1", 2, 3, tText(whole)))
+
+	page := getTurns(t, d, ref, "", 0)
+	if len(page.Turns) != 1 || !page.Turns[0].Truncated || page.Turns[0].Rest == "" {
+		t.Fatalf("first page = %+v", page)
+	}
+	var got strings.Builder
+	got.WriteString(page.Turns[0].Text)
+	cur := page.Turns[0]
+	offset := len(cur.Text)
+	for guard := 0; cur.Truncated && guard < 10; guard++ {
+		next, err := d.Turns(context.Background(), fleet.RequestFrom(fleet.Caller{}), ref, fleet.TurnsQuery{Rest: cur.Rest})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(next.Turns) != 1 || next.Next != "" {
+			t.Fatalf("continuation = %+v", next)
+		}
+		cur = next.Turns[0]
+		if cur.Offset != offset {
+			t.Fatalf("offset = %d, want %d", cur.Offset, offset)
+		}
+		got.WriteString(cur.Text)
+		offset += len(cur.Text)
+	}
+	if got.String() != whole {
+		t.Fatalf("stitched %d bytes, want %d", got.Len(), len(whole))
+	}
+	if _, err := d.Turns(context.Background(), fleet.RequestFrom(fleet.Caller{}), ref,
+		fleet.TurnsQuery{Rest: page.Turns[0].Rest, Limit: 1}); err == nil {
+		t.Error("rest with limit was accepted")
+	}
+
+	// Replace the message's text; the digest no longer matches.
+	f.mu.Lock()
+	for i, raw := range f.messages[ref.ID] {
+		if strings.Contains(string(raw), "msg_a1") {
+			b, _ := json.Marshal(tAsst("msg_a1", 2, 3, tText(strings.Replace(whole, "end-marker", "changed", 1))))
+			f.messages[ref.ID][i] = b
+		}
+	}
+	f.mu.Unlock()
+	if _, err := d.Turns(context.Background(), fleet.RequestFrom(fleet.Caller{}), ref,
+		fleet.TurnsQuery{Rest: page.Turns[0].Rest}); !errors.Is(err, fleet.ErrAmbiguousTarget) {
+		t.Errorf("changed message: err = %v, want ErrAmbiguousTarget", err)
+	}
 }
