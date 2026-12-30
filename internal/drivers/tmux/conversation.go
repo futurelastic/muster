@@ -226,17 +226,21 @@ type conversationMemo struct {
 	// previous run's answer, not this one's, and reading it back would re-serve
 	// the very id the memo was just dropped for, one listing later.
 	retired []string
-	// retiredAt is the time a report naming that conversation would have to
-	// be newer than to bring it back for a replacement process. An id with no
-	// entry has no known retirement moment and a report for it is believed;
-	// that is the same stated limit as a process replaced while the service
-	// was down.
-	retiredAt map[string]time.Time
-	// reportedAt is the time of the hook report last believed for ref. It is
-	// the baseline a replacement process's retirement is set against, so a
-	// report the new process wrote at start is not refused for arriving
-	// before the read that noticed the replacement.
-	reportedAt time.Time
+	// retiredAt says how a conversation in retired was left. For a replaced
+	// process it records when the replacement was noticed; for a same-process
+	// move it records the report time (or the clock when a peek noticed it).
+	// A replacement's report is judged against the current process's start
+	// time when that can be measured, and against the notice time otherwise.
+	retiredAt map[string]conversationRetirement
+}
+
+// conversationRetirement is one retired conversation's provenance. replaced is
+// true when retirement happened because the pane's process changed, so a
+// report naming it may belong to the process now running rather than the one
+// that just exited (#1020).
+type conversationRetirement struct {
+	at       time.Time
+	replaced bool
 }
 
 // recordFingerprint is what an incomplete read is remembered against: the size
@@ -319,6 +323,10 @@ type conversationStore struct {
 	// outside the lock because locating the session's spool may run the
 	// multiplexer.
 	reported func(key conversationKey, cwd, name string, pid int) (nextturn.ConversationReport, bool)
+	// processStarted reads the start time of the process now in a pane. It is
+	// consulted only when a report names a retired conversation from a replaced
+	// process, never on the ordinary lookup path (#1020).
+	processStarted func(pid int) (time.Time, error)
 	// now is the clock retirement times are recorded from; nil is time.Now.
 	now func() time.Time
 
@@ -386,14 +394,13 @@ func (s *conversationStore) lookup(key conversationKey, cwd, name string, starte
 			served, servedProcess = memo.ref, memo.process
 		} else {
 			// Established against a process that is no longer the pane's.
-			retireLocked(&memo, memo.ref.ID, memo.reportedAt, time.Time{})
+			retireLocked(&memo, memo.ref.ID, time.Time{}, s.clock(), true)
 			memo.ref = nil
-			memo.reportedAt = time.Time{}
 			s.memo[key] = memo
 		}
 	}
 	retired := cloneStrings(memo.retired)
-	retiredAt := copyTimes(memo.retiredAt)
+	retiredAt := copyRetirements(memo.retiredAt)
 	s.mu.Unlock()
 
 	var report conversationReport
@@ -404,7 +411,7 @@ func (s *conversationStore) lookup(key conversationKey, cwd, name string, starte
 		}
 		reportTried = true
 		report, reportOK = s.readConversationReport(key, cwd, name, process.pid)
-		if reportOK && !reportAllowed(report, retired, retiredAt) {
+		if reportOK && !s.reportAllowed(report, retired, retiredAt, process) {
 			reportOK = false
 		}
 	}
@@ -429,8 +436,6 @@ func (s *conversationStore) lookup(key conversationKey, cwd, name string, starte
 				if report.supersedes(served.ID) {
 					drop = true
 					dropAt = report.at
-				} else if report.current == served.ID {
-					s.noteReported(key, served, report.at)
 				}
 			}
 		}
@@ -450,15 +455,14 @@ func (s *conversationStore) lookup(key conversationKey, cwd, name string, starte
 			return newer
 		}
 		if cur.ref == served {
-			retireLocked(&cur, served.ID, dropAt, s.clock())
+			retireLocked(&cur, served.ID, dropAt, s.clock(), false)
 			cur.ref = nil
-			cur.reportedAt = time.Time{}
 			s.memo[key] = cur
 		}
 		retired = cloneStrings(cur.retired)
-		retiredAt = copyTimes(cur.retiredAt)
+		retiredAt = copyRetirements(cur.retiredAt)
 		s.mu.Unlock()
-		if reportOK && !reportAllowed(report, retired, retiredAt) {
+		if reportOK && !s.reportAllowed(report, retired, retiredAt, process) {
 			reportOK = false
 		}
 	}
@@ -509,9 +513,7 @@ func (s *conversationStore) lookup(key conversationKey, cwd, name string, starte
 		s.mu.Lock()
 		cur := s.memo[key]
 		cur.process, cur.ref = process, ref
-		cur.reportedAt = time.Time{}
 		if reportOK && report.current == ref.ID {
-			cur.reportedAt = report.at
 			cur.retired = removeString(cur.retired, ref.ID)
 			delete(cur.retiredAt, ref.ID)
 		}
@@ -529,27 +531,11 @@ func (s *conversationStore) clock() time.Time {
 	return time.Now()
 }
 
-// noteReported keeps the time of a report that agreed with a served answer, so
-// a later replacement is judged against the report the replaced process had
-// already given, not against the moment the replacement was noticed.
-func (s *conversationStore) noteReported(key conversationKey, ref *fleet.ConversationRef, at time.Time) {
-	if at.IsZero() {
-		return
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	cur := s.memo[key]
-	if cur.ref != ref || !at.After(cur.reportedAt) {
-		return
-	}
-	cur.reportedAt = at
-	s.memo[key] = cur
-}
-
 // retireLocked records that id is no longer the current conversation. at is
-// the report time that retired it; fallback is used when there is none.
+// the event time that retired it; fallback is used when there is none. replaced
+// says the pane's process changed rather than the same process moving on.
 // Caller holds s.mu.
-func retireLocked(m *conversationMemo, id string, at, fallback time.Time) {
+func retireLocked(m *conversationMemo, id string, at, fallback time.Time, replaced bool) {
 	m.retired = appendUnique(m.retired, id)
 	if at.IsZero() {
 		at = fallback
@@ -558,10 +544,10 @@ func retireLocked(m *conversationMemo, id string, at, fallback time.Time) {
 		return
 	}
 	if m.retiredAt == nil {
-		m.retiredAt = map[string]time.Time{}
+		m.retiredAt = map[string]conversationRetirement{}
 	}
-	if old, ok := m.retiredAt[id]; !ok || at.After(old) {
-		m.retiredAt[id] = at
+	if old, ok := m.retiredAt[id]; !ok || at.After(old.at) {
+		m.retiredAt[id] = conversationRetirement{at: at, replaced: replaced}
 	}
 }
 
@@ -572,11 +558,11 @@ func cloneStrings(in []string) []string {
 	return append([]string(nil), in...)
 }
 
-func copyTimes(in map[string]time.Time) map[string]time.Time {
+func copyRetirements(in map[string]conversationRetirement) map[string]conversationRetirement {
 	if len(in) == 0 {
 		return nil
 	}
-	out := make(map[string]time.Time, len(in))
+	out := make(map[string]conversationRetirement, len(in))
 	for k, v := range in {
 		out[k] = v
 	}

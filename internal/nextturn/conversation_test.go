@@ -17,7 +17,7 @@ func TestConversationHookReportFollowsClearAndResume(t *testing.T) {
 		a = "0a0b0c0d-0000-4000-8000-00000000abc1"
 		b = "1b1c1d1e-1111-4111-8111-11111111def2"
 	)
-	r.hook(HookInput{Event: "SessionStart", SessionID: a, Source: "startup"})
+	r.hook(HookInput{Event: "SessionStart", SessionID: a})
 	rep, ok := r.s.Conversation()
 	if !ok || rep.First != a || rep.Current != a || len(rep.Ended) != 0 || !rep.At.Equal(now.UTC()) {
 		t.Fatalf("startup report = %+v, ok=%v", rep, ok)
@@ -39,7 +39,7 @@ func TestConversationHookReportFollowsClearAndResume(t *testing.T) {
 	}
 
 	cleared := later.Add(3 * time.Second)
-	r.s.Hook(HookInput{Event: "SessionStart", SessionID: b, Source: "clear"}, cleared)
+	r.s.Hook(HookInput{Event: "SessionStart", SessionID: b}, cleared)
 	rep, _ = r.s.Conversation()
 	if rep.First != a || rep.Current != b || len(rep.Ended) != 1 || rep.Ended[0] != a || !rep.At.Equal(cleared.UTC()) {
 		t.Fatalf("clear report = %+v", rep)
@@ -54,7 +54,7 @@ func TestConversationHookReportFollowsClearAndResume(t *testing.T) {
 
 	// Resuming a moves it out of ended and back to current, keeping first.
 	resumed := cleared.Add(2 * time.Second)
-	r.s.Hook(HookInput{Event: "SessionStart", SessionID: a, Source: "resume"}, resumed)
+	r.s.Hook(HookInput{Event: "SessionStart", SessionID: a}, resumed)
 	rep, _ = r.s.Conversation()
 	if rep.First != a || rep.Current != a || len(rep.Ended) != 1 || rep.Ended[0] != b {
 		t.Fatalf("resume report = %+v", rep)

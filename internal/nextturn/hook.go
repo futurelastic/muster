@@ -118,7 +118,6 @@ type HookInput struct {
 	Transcript string `json:"transcript_path"`
 	AgentID    string `json:"agent_id"`
 	SessionID  string `json:"session_id"`
-	Source     string `json:"source"`
 	// StopHookActive says this turn is already going on because a `Stop` hook
 	// sent it on.
 	StopHookActive bool `json:"stop_hook_active"`

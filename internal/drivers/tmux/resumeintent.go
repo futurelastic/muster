@@ -125,17 +125,6 @@ func (d *Driver) loadResumeIntents() {
 // Conversation into a fleet.ResumeOutcome. conv may be nil (nobody looked)
 // or Known false (looked, could not tell yet) — both are "too early to
 // say", never read as a "no" (§5.7).
-// resumeOutcomeAfterReport is resumeOutcomeFor except that a hook report saying
-// the session has since left the requested id keeps the resume honoured with
-// that reason, instead of calling the move to another conversation a downgrade
-// (#1020).
-func resumeOutcomeAfterReport(requested string, conv *fleet.ConversationRef, report conversationReport, reported bool) *fleet.ResumeOutcome {
-	if reported && report.supersedes(requested) {
-		return fleet.ResumeResolved(requested, true, "honoured; the session has since started another conversation")
-	}
-	return resumeOutcomeFor(requested, conv)
-}
-
 func resumeOutcomeFor(requested string, conv *fleet.ConversationRef) *fleet.ResumeOutcome {
 	if conv == nil || !conv.Known {
 		evidence := "the session's own conversation has not resolved yet"
@@ -151,4 +140,15 @@ func resumeOutcomeFor(requested string, conv *fleet.ConversationRef) *fleet.Resu
 	return fleet.ResumeResolved(requested, false, "creation asked to resume "+requested+
 		"; the session's own conversation record is "+conv.ID+" instead — the runtime "+
 		"started a fresh conversation rather than honouring the request")
+}
+
+// resumeOutcomeAfterReport is resumeOutcomeFor except that a hook report saying
+// the session has since left the requested id keeps the resume honoured with
+// that reason, instead of calling the move to another conversation a downgrade
+// (#1020).
+func resumeOutcomeAfterReport(requested string, conv *fleet.ConversationRef, report conversationReport, reported bool) *fleet.ResumeOutcome {
+	if reported && report.supersedes(requested) {
+		return fleet.ResumeResolved(requested, true, "honoured; the session has since started another conversation")
+	}
+	return resumeOutcomeFor(requested, conv)
 }

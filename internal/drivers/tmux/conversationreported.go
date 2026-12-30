@@ -51,20 +51,43 @@ func (r conversationReport) supersedes(id string) bool {
 }
 
 // reportAllowed reports whether a validated report may be believed for a
-// retired conversation id. A retirement with no recorded time (the replaced
-// process had given no report this store had read) believes the report, the
-// same stated limit as a process replaced while the service was down; a
-// recorded time refuses a report at or before it, which is the old process's
-// report, and accepts one the new process wrote afterwards.
-func reportAllowed(r conversationReport, retired []string, retiredAt map[string]time.Time) bool {
+// retired conversation id. For a conversation retired when the pane's process
+// was replaced, the report belongs to the process now running only when its
+// time is not before that process's start time; when the start time cannot be
+// measured, the report is refused until it is newer than the moment the
+// replacement was noticed. A same-process move refuses a report at or before
+// the event that retired the conversation.
+func (s *conversationStore) reportAllowed(r conversationReport, retired []string, retiredAt map[string]conversationRetirement, process processGeneration) bool {
 	if !containsString(retired, r.current) {
 		return true
 	}
-	at, known := retiredAt[r.current]
-	if !known || at.IsZero() {
+	ret, known := retiredAt[r.current]
+	if !known || ret.at.IsZero() {
 		return true
 	}
-	return r.at.After(at)
+	if ret.replaced {
+		if start, ok := s.currentProcessStart(process); ok {
+			return !r.at.Before(start)
+		}
+	}
+	return r.at.After(ret.at)
+}
+
+// currentProcessStart is the start time of the process now in the pane, using
+// one already measured or asking the OS only now, when a report names a retired
+// conversation (#1020). ok is false when no start time can be measured.
+func (s *conversationStore) currentProcessStart(process processGeneration) (time.Time, bool) {
+	if !process.startedAt.IsZero() {
+		return process.startedAt, true
+	}
+	if s.processStarted == nil || process.pid <= 0 {
+		return time.Time{}, false
+	}
+	at, err := s.processStarted(process.pid)
+	if err != nil || at.IsZero() {
+		return time.Time{}, false
+	}
+	return at, true
 }
 
 // readConversationReport reads the session's own hook report and validates
@@ -140,6 +163,11 @@ func (d *Driver) attachReportedConversation() {
 		return
 	}
 	d.conversations.now = d.now
+	d.conversations.processStarted = func(pid int) (time.Time, error) {
+		ctx, cancel := d.bounded(context.Background())
+		defer cancel()
+		return d.processStartedAt(ctx, pid)
+	}
 	d.conversations.reported = func(key conversationKey, cwd, name string, pid int) (nextturn.ConversationReport, bool) {
 		ctx, cancel := d.bounded(context.Background())
 		defer cancel()

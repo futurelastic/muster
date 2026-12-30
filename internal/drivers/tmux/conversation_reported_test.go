@@ -1,6 +1,7 @@
 package tmux
 
 import (
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -192,45 +193,164 @@ func uuidForTest(i int) string {
 
 func TestConversationReportRelaunchBeforeReadAcceptsNewReportAndRefusesStale(t *testing.T) {
 	root := t.TempDir()
-	t1 := reportNow
+	t1 := reportNow.Add(-10 * time.Minute)
+	oldStart := t1.Add(-time.Minute)
+	newStart := t1.Add(time.Minute)
 	box := &reportBox{ok: true, rep: reportAt(resumedConv, resumedConv, nil, t1)}
 	s := newReportStore(t, root, box)
 	key := conversationKey{pane: "%1", created: sessionStart}
-	oldStart := time.Unix(1785600000, 0)
-	newStart := oldStart.Add(time.Minute)
 
-	// Establish the old process's answer with a report read, so its last
-	// observed report time is t1.
+	// Establish the old process's answer.
 	first := s.lookup(key, "/work/alpha", "alpha💬", sessionStart,
 		processGeneration{pid: 100, startedAt: oldStart}, liveAnswering(resumedConv, oldStart))
 	if first == nil || !first.Known || first.ID != resumedConv {
 		t.Fatalf("precondition: %+v", first)
 	}
 
-	// The process is replaced and its startup report, written after t1, is
-	// already on disk when the replacement is first noticed.
-	box.rep = reportAt(resumedConv, resumedConv, nil, t1.Add(time.Second))
+	// The process is replaced by one that started after t1 and whose startup
+	// report was already written before this first read of the replacement.
+	box.rep = reportAt(resumedConv, resumedConv, nil, newStart.Add(time.Second))
 	got := s.lookup(key, "/work/alpha", "alpha💬", sessionStart,
-		processGeneration{pid: 200, startedAt: newStart}, liveConversationSource{})
+		processGeneration{pid: 200, startedAt: newStart}, liveUnable("no usable per-process record"))
 	if got == nil || !got.Known || got.ID != resumedConv {
-		t.Fatalf("a report newer than the retirement must bring the conversation back, got %+v", got)
+		t.Fatalf("a report not before the new process's start must bring the conversation back, got %+v", got)
 	}
 
-	// A stale report left by the replaced process is refused after a
-	// replacement when the old answer's report time is known.
-	oldStart2 := oldStart.Add(2 * time.Minute)
-	newStart2 := oldStart.Add(3 * time.Minute)
-	box.rep = reportAt(otherConv, otherConv, nil, t1)
-	s2 := newReportStore(t, root, box)
+	// A stale report written by the replaced process is before the new
+	// process's start and must not revive its conversation.
+	s2 := newReportStore(t, root, &reportBox{ok: true, rep: reportAt(otherConv, otherConv, nil, t1)})
 	pre := s2.lookup(key, "/work/alpha", "alpha💬", sessionStart,
-		processGeneration{pid: 300, startedAt: oldStart2}, liveAnswering(otherConv, oldStart2))
+		processGeneration{pid: 300, startedAt: oldStart}, liveAnswering(otherConv, oldStart))
 	if pre == nil || !pre.Known {
 		t.Fatalf("precondition: %+v", pre)
 	}
-	// Same report time as the old answer: not newer, so refused.
 	got = s2.lookup(key, "/work/alpha", "alpha💬", sessionStart,
-		processGeneration{pid: 400, startedAt: newStart2}, liveConversationSource{})
+		processGeneration{pid: 400, startedAt: t1.Add(5 * time.Minute)}, liveUnable("no usable per-process record"))
 	if got != nil && got.Known && got.ID == otherConv {
 		t.Fatalf("a stale report must not revive the replaced process's conversation: %+v", got)
+	}
+}
+
+// #1020 rework: a replaced process's last Stop report is not a report from the
+// process now in the pane, with or without a peek that keeps a hit from reading
+// the report in between.
+func TestConversationReportReplacedProcessLastTurnIsRefused(t *testing.T) {
+	for _, withPeek := range []bool{false, true} {
+		t.Run("with peek="+strings.ToLower(strconv.FormatBool(withPeek)), func(t *testing.T) {
+			t1 := reportNow.Add(-10 * time.Minute)
+			oldStart := t1.Add(-time.Minute)
+			newStart := t1.Add(5 * time.Minute)
+			box := &reportBox{ok: true, rep: reportAt(resumedConv, resumedConv, nil, t1)}
+			s := newReportStore(t, t.TempDir(), box)
+			key := conversationKey{pane: "%1", created: sessionStart}
+
+			live100 := liveAnswering(resumedConv, oldStart)
+			if withPeek {
+				live100.peek = func() (recordedConversation, bool) {
+					return recordedConversation{id: resumedConv, startedAt: oldStart}, true
+				}
+			}
+			first := s.lookup(key, "/work/alpha", "alpha💬", sessionStart,
+				processGeneration{pid: 100, startedAt: oldStart}, live100)
+			if first == nil || !first.Known || first.ID != resumedConv {
+				t.Fatalf("step 1: %+v", first)
+			}
+
+			// The old process ends another turn after the first listing.
+			box.rep = reportAt(resumedConv, resumedConv, nil, t1.Add(time.Minute))
+			again := s.lookup(key, "/work/alpha", "alpha💬", sessionStart,
+				processGeneration{pid: 100, startedAt: oldStart}, live100)
+			if again == nil || !again.Known || again.ID != resumedConv {
+				t.Fatalf("step 2: %+v", again)
+			}
+			if withPeek && box.reads != 1 {
+				t.Fatalf("the peeked hit read the report %d times, want 1 total", box.reads)
+			}
+
+			// The pane now holds a process started after that last report, with no
+			// usable per-process record.
+			got := s.lookup(key, "/work/alpha", "alpha💬", sessionStart,
+				processGeneration{pid: 200, startedAt: newStart}, liveUnable("no usable per-process record"))
+			if got != nil && got.Known && got.ID == resumedConv {
+				t.Fatalf("step 3: the replaced process's last report revived %s: %+v", resumedConv, got)
+			}
+		})
+	}
+}
+
+// When the new process's start time cannot be measured, a report is refused
+// until one arrives after the moment the replacement was noticed.
+func TestConversationReportWithoutProcessStartUsesNoticeTime(t *testing.T) {
+	t1 := reportNow.Add(-10 * time.Minute)
+	box := &reportBox{ok: true, rep: reportAt(resumedConv, resumedConv, nil, t1)}
+	s := newReportStore(t, t.TempDir(), box)
+	s.now = func() time.Time { return reportNow }
+	key := conversationKey{pane: "%1", created: sessionStart}
+	oldStart := t1.Add(-time.Minute)
+
+	if got := s.lookup(key, "/work/alpha", "alpha💬", sessionStart,
+		processGeneration{pid: 100, startedAt: oldStart}, liveAnswering(resumedConv, oldStart)); got == nil || !got.Known {
+		t.Fatalf("precondition: %+v", got)
+	}
+
+	// The replacement is noticed at reportNow; its last report is before that.
+	box.rep = reportAt(resumedConv, resumedConv, nil, reportNow.Add(-time.Minute))
+	got := s.lookup(key, "/work/alpha", "alpha💬", sessionStart,
+		processGeneration{pid: 200}, liveUnable("no usable per-process record"))
+	if got != nil && got.Known && got.ID == resumedConv {
+		t.Fatalf("a report before the replacement was noticed revived %s: %+v", resumedConv, got)
+	}
+
+	// A report written after the replacement was noticed is accepted.
+	box.rep = reportAt(resumedConv, resumedConv, nil, reportNow.Add(time.Minute))
+	got = s.lookup(key, "/work/alpha", "alpha💬", sessionStart,
+		processGeneration{pid: 200}, liveUnable("no usable per-process record"))
+	if got == nil || !got.Known || got.ID != resumedConv {
+		t.Fatalf("a report newer than the replacement notice must be accepted, got %+v", got)
+	}
+}
+
+// The OS start-time read is consulted only when a report names a retired
+// conversation from a replaced process, and it decides that report the same way
+// a measured generation does.
+func TestConversationReportProcessStartReadOnlyForRetiredReplacement(t *testing.T) {
+	t1 := reportNow.Add(-10 * time.Minute)
+	box := &reportBox{ok: true, rep: reportAt(resumedConv, resumedConv, nil, t1)}
+	s := newReportStore(t, t.TempDir(), box)
+	key := conversationKey{pane: "%1", created: sessionStart}
+	calls := 0
+	s.processStarted = func(pid int) (time.Time, error) {
+		calls++
+		if pid != 200 {
+			t.Errorf("processStarted called for pid %d, want 200", pid)
+		}
+		return t1.Add(5 * time.Minute), nil
+	}
+
+	if got := s.lookup(key, "/work/alpha", "alpha💬", sessionStart,
+		processGeneration{pid: 100, startedAt: t1.Add(-time.Minute)}, liveAnswering(resumedConv, t1.Add(-time.Minute))); got == nil || !got.Known {
+		t.Fatalf("precondition: %+v", got)
+	}
+	if calls != 0 {
+		t.Fatalf("ordinary lookup consulted processStarted %d times", calls)
+	}
+
+	// The old process's last report is before pid 200's measured start.
+	box.rep = reportAt(resumedConv, resumedConv, nil, t1.Add(time.Minute))
+	got := s.lookup(key, "/work/alpha", "alpha💬", sessionStart,
+		processGeneration{pid: 200}, liveUnable("no usable per-process record"))
+	if got != nil && got.Known && got.ID == resumedConv {
+		t.Fatalf("a report before the measured start revived %s: %+v", resumedConv, got)
+	}
+	if calls != 1 {
+		t.Fatalf("processStarted calls = %d, want 1", calls)
+	}
+
+	// A report at or after the measured start is accepted.
+	box.rep = reportAt(resumedConv, resumedConv, nil, t1.Add(6*time.Minute))
+	got = s.lookup(key, "/work/alpha", "alpha💬", sessionStart,
+		processGeneration{pid: 200}, liveUnable("no usable per-process record"))
+	if got == nil || !got.Known || got.ID != resumedConv {
+		t.Fatalf("a report after the measured start must be accepted, got %+v", got)
 	}
 }
