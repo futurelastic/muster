@@ -43,13 +43,15 @@ more existed. Every runtime already holds or can fetch the whole turn.
 - The service validates the query before reaching a driver, audits the read as
   a content read with `from=rest`, and never logs the cursor or text. The
   existing `send` grant and `startedAt` corroboration are unchanged.
-- Incremental reading is only for continuing a cut turn where `rest` is
-  allowed; the page size and every other turn read are unchanged.
+- One limit is not lifted. On the terminal runtime a turn whose record line is
+  over 1 MiB (`recordLineLimit`; the runtime's whole entry, JSON included) is not
+  served at all, not even cut: the reader skips the line, so there is no turn, no
+  `truncated` and no `rest`.
 
 ## Consequences
 
-A client can read an arbitrarily long agent answer in bounded chunks, and a
-turn that changes between chunks is refused rather than stitched from two
-different texts. Memory in the ACP reader is bounded by the open message
+A client can read a long agent answer in bounded chunks (on the terminal
+runtime, up to the record-line limit above), and a turn that changes between
+chunks is refused rather than stitched from two different texts. Memory in the ACP reader is bounded by the open message
 itself, as the runtime has already written it; a turn still in flight stays
 held as before. Reason it is allowed, and what it can expose, remains ADR 258.

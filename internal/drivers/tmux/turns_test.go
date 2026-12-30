@@ -531,3 +531,102 @@ func writeTurnsRecordAt(t *testing.T, path, line string) {
 		t.Fatal(err)
 	}
 }
+
+// A continuation reads the turn it was cut from or is refused (#1019): what the
+// runtime appends afterwards changes nothing, and a record that no longer holds
+// that line where the cursor says is 409. Every read goes through Driver.Turns.
+func TestTurnsRest_TerminalIdentity(t *testing.T) {
+	whole := strings.Repeat("é", fleet.MaxTurnTextBytes) + "·tail-visible"
+
+	// cut appends the long turn to a fresh session and reads its first page.
+	// lineAt is where the turn's line starts in the record.
+	cut := func(t *testing.T) (read func(rest string) (fleet.TurnsPage, error), first fleet.Turn, conv string, lineAt int64) {
+		t.Helper()
+		d, _, ref, _, conv := titleSyncSession(t)
+		info, err := os.Stat(conv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		appendLine(t, conv, assistantID(t, 1, "a1", textBlock(whole)))
+		read = func(rest string) (fleet.TurnsPage, error) {
+			return d.Turns(t.Context(), fleet.Request{}, ref, fleet.TurnsQuery{Rest: rest})
+		}
+		page, err := read("")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(page.Turns) != 1 || !page.Turns[0].Truncated || page.Turns[0].Rest == "" {
+			t.Fatalf("first page = %+v", page)
+		}
+		return read, page.Turns[0], conv, info.Size()
+	}
+	toEnd := func(t *testing.T, read func(string) (fleet.TurnsPage, error), cur fleet.Turn) string {
+		t.Helper()
+		got := cur.Text
+		for guard := 0; cur.Truncated && guard < 10; guard++ {
+			next, err := read(cur.Rest)
+			if err != nil {
+				t.Fatalf("continuation at %d: %v", len(got), err)
+			}
+			cur = next.Turns[0]
+			got += cur.Text
+		}
+		return got
+	}
+	conflict := func(t *testing.T, read func(string) (fleet.TurnsPage, error), rest string) {
+		t.Helper()
+		if page, err := read(rest); !errors.Is(err, fleet.ErrAmbiguousTarget) {
+			t.Fatalf("answered %d turns, err = %v, want ErrAmbiguousTarget", len(page.Turns), err)
+		}
+	}
+
+	t.Run("later turns appended between reads", func(t *testing.T) {
+		read, first, conv, _ := cut(t)
+		appendLine(t, conv, assistantID(t, 2, "a2", textBlock("a later answer")))
+		appendLine(t, conv, assistantID(t, 3, "a3", textBlock(strings.Repeat("z", fleet.MaxTurnTextBytes+1))))
+		if got := toEnd(t, read, first); got != whole {
+			t.Fatalf("stitched %d bytes, want %d", len(got), len(whole))
+		}
+	})
+
+	t.Run("a second copy of the uuid with other text", func(t *testing.T) {
+		read, first, conv, _ := cut(t)
+		other := strings.Repeat("o", fleet.MaxTurnTextBytes+100)
+		appendLine(t, conv, assistantID(t, 1, "a1", textBlock(other)))
+		// The fixture means something: a fresh page now shows the second copy.
+		page, err := read("")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(page.Turns) != 1 || !strings.HasPrefix(page.Turns[0].Text, "ooo") {
+			t.Fatalf("fresh page holds %d turns, want the one second copy", len(page.Turns))
+		}
+		if got := toEnd(t, read, first); got != whole {
+			t.Fatalf("stitched %d bytes, want the %d first served", len(got), len(whole))
+		}
+	})
+
+	t.Run("a shrunk file", func(t *testing.T) {
+		for name, keep := range map[string]int64{"to before the line": 0, "to inside the line": 1000} {
+			t.Run(name, func(t *testing.T) {
+				read, first, conv, lineAt := cut(t)
+				if err := os.Truncate(conv, lineAt+keep); err != nil {
+					t.Fatal(err)
+				}
+				conflict(t, read, first.Rest)
+			})
+		}
+	})
+
+	t.Run("an offset inside a line", func(t *testing.T) {
+		read, first, _, lineAt := cut(t)
+		cur, err := readTurnRest(first.Rest, "conv-1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cur.lineOffset != lineAt {
+			t.Fatalf("cursor line offset = %d, want %d", cur.lineOffset, lineAt)
+		}
+		conflict(t, read, turnRestCursor(cur.conv, cur.lineOffset+1, cur.textOffset, whole))
+	})
+}

@@ -1474,6 +1474,9 @@ opaque `"rest"` cursor when the runtime can continue it (#1019). Send that curso
 `rest` (without `since` or `limit`) to read the next chunk: the answer holds only that turn,
 with `"offset"` set to the UTF-8 byte offset where its `text` begins and another `rest`
 while more follows. Concatenating the chunks' `text` in order gives the whole turn.
+One limit stays, on the terminal runtime: a turn whose record line — the runtime's whole
+entry, JSON included — is over 1 MiB is not served at all, not even cut. It is missing
+from the page, so there is no `truncated` and no `rest` to follow.
 A continuation is not a page: `"next"` is present and empty (`""`) and there is no
 `pending`. A rewritten or replaced turn, a cursor of another conversation and an unknown
 cursor are refused (`409` for a changed place, `400` for a malformed cursor; read the

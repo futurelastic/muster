@@ -56,3 +56,24 @@ func TestTurnChunk_RefusesAnOffsetThatIsNotACharacterStart(t *testing.T) {
 		t.Fatalf("valid offset: chunk=%q end=%d ok=%v", chunk, end, ok)
 	}
 }
+
+// The size boundary: exactly MaxTurnTextBytes left is one whole last chunk, and
+// one byte more leaves that byte for the next one.
+func TestTurnChunk_SizeBoundary(t *testing.T) {
+	const at = 1
+	exact := "a" + strings.Repeat("b", fleet.MaxTurnTextBytes)
+	chunk, end, ok := TurnChunk(exact, at)
+	if !ok || len(chunk) != fleet.MaxTurnTextBytes || end != len(exact) {
+		t.Fatalf("exactly one chunk left: len=%d end=%d of %d ok=%v", len(chunk), end, len(exact), ok)
+	}
+
+	over := exact + "c"
+	chunk, end, ok = TurnChunk(over, at)
+	if !ok || len(chunk) != fleet.MaxTurnTextBytes || end != len(over)-1 {
+		t.Fatalf("one byte over: len=%d end=%d of %d ok=%v", len(chunk), end, len(over), ok)
+	}
+	chunk, end, ok = TurnChunk(over, end)
+	if !ok || chunk != "c" || end != len(over) {
+		t.Fatalf("the byte left: chunk=%q end=%d ok=%v", chunk, end, ok)
+	}
+}

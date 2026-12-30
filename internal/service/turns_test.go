@@ -289,9 +289,11 @@ func TestTurns_RequiresTheSendGrantUnderAPrincipalTable(t *testing.T) {
 	logs := captureLog(t)
 
 	for _, tok := range []string{"tok-watch", "tok-none"} {
-		resp, _ := getTurns(t, srv, tok, "")
-		if resp.StatusCode != http.StatusUnauthorized {
-			t.Errorf("%s: status = %d, want 401", tok, resp.StatusCode)
+		for _, q := range []string{"", "?rest=c"} {
+			resp, _ := getTurns(t, srv, tok, q)
+			if resp.StatusCode != http.StatusUnauthorized {
+				t.Errorf("%s %q: status = %d, want 401", tok, q, resp.StatusCode)
+			}
 		}
 	}
 	if len(d.got) != 0 {
@@ -405,6 +407,10 @@ func TestTurns_RestIsForwardedAuditedAndValidated(t *testing.T) {
 		t.Errorf("audit line carries cursor or text:\n%s", line)
 	}
 
+	if strings.Contains(line, "moved=") {
+		t.Errorf("a continuation has no moved=:\n%s", line)
+	}
+
 	for _, q := range []string{"?rest=", "?rest=c&since=x", "?rest=c&limit=2"} {
 		d.got = nil
 		resp, _ := getTurns(t, srv, testToken, q)
@@ -431,5 +437,22 @@ func TestTurns_OldClientAnswerIsUnchanged(t *testing.T) {
 	want := "{\"turns\":[{\"at\":\"2026-10-04T10:00:04Z\",\"text\":\"hello\"}],\"next\":\"cursor-2\"}\n"
 	if string(body) != want {
 		t.Fatalf("wire = %s\nwant   %s", body, want)
+	}
+
+	// A cut turn differs from today's answer by `rest` and nothing else.
+	d.mu.Lock()
+	d.page = fleet.TurnsPage{Turns: []fleet.Turn{{At: at, Text: "hel", Truncated: true, Rest: "rest-cursor"}}, Next: "cursor-2"}
+	d.mu.Unlock()
+	resp, body = getTurns(t, srv, testToken, "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d: %s", resp.StatusCode, body)
+	}
+	const rest = `,"rest":"rest-cursor"`
+	if strings.Count(string(body), rest) != 1 {
+		t.Fatalf("a cut turn carries no rest: %s", body)
+	}
+	want = "{\"turns\":[{\"at\":\"2026-10-04T10:00:04Z\",\"text\":\"hel\",\"truncated\":true}],\"next\":\"cursor-2\"}\n"
+	if got := strings.Replace(string(body), rest, "", 1); got != want {
+		t.Fatalf("without rest = %s\nwant   %s", got, want)
 	}
 }
