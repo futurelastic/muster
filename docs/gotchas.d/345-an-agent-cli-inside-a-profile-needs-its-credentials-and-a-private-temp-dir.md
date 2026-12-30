@@ -54,10 +54,12 @@ These are consequences of denying; none stops the session.
   are unreadable until the caller names their targets in `readPaths`.
 - **A linked worktree** needs its git common directory in `writePaths` (git
   cannot read `.git/worktrees/<name>` otherwise).
-- **The process registry** (`~/.claude/sessions/<pid>.json`) is not written, so
-  a session created *without* remote control (and so without `-n <name>`) has a
-  transcript the service cannot attach to a session. With the default
-  (remote control on) the name finds it.
+- **The process registry** (`~/.claude/sessions/<pid>.json`) is not written.
+  A session created *without* remote control (and so without `-n <name>`) has no
+  per-process record for the service to read; since muster #1020 the session's own
+  hooks report its conversation in the session's own directory, so the transcript
+  is still attached to the session through that report. With remote control on
+  the name still finds it as before.
 - Denied and harmless: writes to `~/.claude.json`, `session-env/`, `cache/`,
   `plugins/`, the CLI's own cache and update locks, browser native-messaging
   manifests; mach lookups for the keychain and a preferences agent. One visible

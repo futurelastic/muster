@@ -80,7 +80,8 @@ So the handover is a `Stop` hook that exits 2, and nothing else. Replacing a too
 #### How it works
 
 The session is started with `SessionStart` and `Stop` hooks that run this service's binary with the
-session's directory. `SessionStart` only records that the hooks run. At the end of a turn the `Stop` hook
+session's directory. `SessionStart` records that the hooks run and writes the conversation identifier
+the runtime reported, in the session's own box (muster #1020). At the end of a turn the `Stop` hook
 takes what waits, writes it to standard error and exits 2; the engine gives it to the model as a `user`
 message, inside its own words saying that what a hook relays is data, and the turn goes on for one more
 step. Nothing is typed.
