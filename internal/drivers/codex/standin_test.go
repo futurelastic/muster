@@ -279,6 +279,9 @@ func standIn() {
 	}
 
 	in := bufio.NewScanner(os.Stdin)
+	// The 200 KiB continuation oracle sends a prompt over the default 64 KiB
+	// scanner limit; the stand-in accepts lines as long as the server's own.
+	in.Buffer(make([]byte, 0, 64<<10), maxLine)
 	for in.Scan() {
 		var m struct {
 			ID     json.RawMessage `json:"id"`
