@@ -931,6 +931,17 @@ type SessionState struct {
 	// sign-in to stat or cannot be read, never the machine's own generation.
 	CredentialGeneration *Timestamp `json:"credentialGeneration,omitempty"`
 
+	// CredentialGenerationSignIn says whether CredentialGeneration was read from
+	// a sign-in file rather than from the runtime's state file (muster #1017).
+	// It is driver-internal and never travels on the wire: MateriallyDiffers
+	// uses it to decide whether a change of CredentialGeneration alone is worth
+	// an event. Ordinary writes of a state file move its modification time, so
+	// where the value came from there a change alone announces nothing; the
+	// field still rides on every event that does fire. Where the value came from
+	// a sign-in file (Linux, or an account folder's sign-in file newer than its
+	// state file) a move is material, as before.
+	CredentialGenerationSignIn bool `json:"-"`
+
 	// MessageLimit is present only while this session is being kept from
 	// starting turns too often by messages from other sessions (muster #750).
 	// It is stamped by the service, not reported by a driver, and describes
@@ -1114,7 +1125,17 @@ func (s SessionState) MateriallyDiffers(other SessionState) bool {
 	if !sameWarnings(s.Warnings, other.Warnings) {
 		return true
 	}
-	return !sameStamp(s.CredentialGeneration, other.CredentialGeneration)
+	// The receiver is the newer reading. A credentialGeneration that moved
+	// because a state file was written in ordinary use is not material
+	// (muster #1017): a client must not act on it, and re-announcing every
+	// session on the machine for each write made the feed storm. It still
+	// travels with every event that does fire, because the comparison skips
+	// only a change of this field alone. Where the value was read from a
+	// sign-in file it remains material.
+	if s.CredentialGenerationSignIn {
+		return !sameStamp(s.CredentialGeneration, other.CredentialGeneration)
+	}
+	return false
 }
 
 // MessagingTool says whether a session has the service's messaging tool, the

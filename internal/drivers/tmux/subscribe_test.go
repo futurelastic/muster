@@ -5,7 +5,6 @@ import (
 	"errors"
 	"io"
 	"os"
-	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -796,23 +795,9 @@ func awaitQuota(t *testing.T, s driver.EventStream) (fleet.MachineQuotaPayload, 
 func TestSubscribeAnnouncesACredentialTransitionOnlyOnce(t *testing.T) {
 	f := twoSessions()
 	r := &ctlRegistry{}
-
-	credPath := filepath.Join(t.TempDir(), "credentials.json")
-	if err := os.WriteFile(credPath, []byte("{}"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	d, _, signInPath := credentialSubDriver(t, f, r, true)
 	baseline := time.Unix(1785600500, 0)
-	if err := os.Chtimes(credPath, baseline, baseline); err != nil {
-		t.Fatal(err)
-	}
-
-	d := New("testbox",
-		withExec(f.exec),
-		withCtlDialer(r.dial),
-		withNonce(func() string { return testNonce }),
-		withClock(func() time.Time { return time.Unix(1785760000, 0) }),
-		WithCredentialPath(credPath),
-	)
+	writeCredentialFile(t, signInPath, baseline)
 
 	s, err := d.Subscribe(context.Background(), testCaller, driver.SubscribeFilter{})
 	if err != nil {
@@ -831,7 +816,7 @@ func TestSubscribeAnnouncesACredentialTransitionOnlyOnce(t *testing.T) {
 
 	// The actual transition.
 	rotated := time.Unix(1785700000, 0)
-	if err := os.Chtimes(credPath, rotated, rotated); err != nil {
+	if err := os.Chtimes(signInPath, rotated, rotated); err != nil {
 		t.Fatal(err)
 	}
 	f.setCapture("%1", fixtureWorking)

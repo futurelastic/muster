@@ -1301,8 +1301,13 @@ func (s *eventStream) run(ctx context.Context, trigger <-chan struct{}, known ma
 		// This is a report, not a repair (#12.c, ruled report-only,
 		// consistent with #10.c's identical question): nothing here touches
 		// session status or attempts to rebind anything.
-		if g := s.d.credentialGeneration(); s.credentialKnown {
-			if g != nil && (s.credentialGen == nil || !g.Equal(*s.credentialGen)) {
+		//
+		// Where the value was read from a state file (not a sign-in file), a
+		// move is an ordinary write of that file and is not announced on its
+		// own (muster #1017); the new value is still remembered so a later
+		// sign-in-file change compares against what was last seen.
+		if g, signIn := s.d.machineCredentialGeneration(); s.credentialKnown {
+			if g != nil && signIn && (s.credentialGen == nil || !g.Equal(*s.credentialGen)) {
 				s.emit(ctx, fleet.Event{
 					Machine: s.d.machine,
 					Kind:    fleet.EventMachineAccount,
