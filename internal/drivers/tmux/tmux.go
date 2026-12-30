@@ -9154,15 +9154,20 @@ func (d *Driver) quotaBlocks() []fleet.QuotaBlock {
 // The credential path names the runtime's state file, which the runtime
 // rewrites in ordinary use (muster #853). Where the runtime keeps its sign-in
 // in a file, that file of the default configuration folder is read instead. A
-// credential path that is not that folder's state file was named by the
-// operator, and is read as it is.
+// credential path that names that folder's sign-in file directly is a sign-in
+// file on every platform (muster #1018). Any other credential path was named
+// by the operator, and is read as it is.
 func (d *Driver) machineSignInFile() (file string, signInFile bool) {
 	if d.credentialPath == "" {
 		return "", false
 	}
-	if dir := d.accounts.ConfigDir(); d.signInInFile && dir != "" &&
-		filepath.Clean(d.credentialPath) == stateFileFor(dir) {
-		return accountfolder.SignInFileIn(dir), true
+	if dir := d.accounts.ConfigDir(); dir != "" {
+		if d.signInInFile && filepath.Clean(d.credentialPath) == stateFileFor(dir) {
+			return accountfolder.SignInFileIn(dir), true
+		}
+		if filepath.Clean(d.credentialPath) == accountfolder.SignInFileIn(dir) {
+			return d.credentialPath, true
+		}
 	}
 	return d.credentialPath, false
 }
