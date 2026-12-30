@@ -64,9 +64,10 @@ case "$1" in
 esac
 for step in start stop; do
   while [ ! -f "$PWD/$step.cmd" ]; do sleep 0.1; done
-  printf '{"hook_event_name":"%s"}' "$(cat "$PWD/$step.event")" | sh -c "$(cat "$PWD/$step.cmd")" 2>"$PWD/$step.err"
+  printf '{"hook_event_name":"%s","session_id":"%s"}' "$(cat "$PWD/$step.event")" "$(cat "$PWD/session")" | sh -c "$(cat "$PWD/$step.cmd")" 2>"$PWD/$step.err"
   echo $? > "$PWD/$step.exit"
 done
+cat "$PWD/transcript.body" > "$(cat "$PWD/transcript.path")"
 d="$(cat "$PWD/dir")"
 if ( echo x > "$d/run" ) 2>/dev/null; then echo wrote > "$PWD/owner"; else echo denied > "$PWD/owner"; fi
 if ( echo x > "$d/settings.json" ) 2>/dev/null; then echo wrote > "$PWD/settings"; else echo denied > "$PWD/settings"; fi
@@ -127,7 +128,12 @@ sleep 60
 		return ""
 	}
 	command := nextTurnCommand(hookExe, dir)
+	const convID = "7f3a1c22-0b9e-4d51-9f2a-8e6b1d4c5a70"
+	transcript := filepath.Join(cfg, agentProjectsDir, recordDirFor(work), convID+".jsonl")
 	put("dir", dir)
+	put("session", convID)
+	put("transcript.path", transcript)
+	put("transcript.body", assistant(t, 1, textBlock("confined agent turn"))+"\n")
 	put("start.event", "SessionStart")
 	put("start.cmd", command)
 	if got := wait("start.exit"); got != "0" {
@@ -155,5 +161,35 @@ sleep 60
 		if got := wait(name); got != want {
 			t.Errorf("%s = %q, want %q", name, got, want)
 		}
+	}
+
+	// The confined agent wrote its transcript and ran the hook with the
+	// runtime's session id; the listing and Turns see that conversation and
+	// its turn.
+	listed, err := d.List(ctx, testCaller, driver.ListFilter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var known string
+	for _, s := range listed.Items() {
+		if s.ID == ref.ID && s.Conversation != nil && s.Conversation.Known {
+			known = s.Conversation.ID
+		}
+	}
+	if known != convID {
+		t.Errorf("listing conversation = %q, want %q", known, convID)
+	}
+	page, err := d.Turns(ctx, testCaller, ref.SessionRef, fleet.TurnsQuery{Limit: 10})
+	if err != nil {
+		t.Fatalf("turns: %v", err)
+	}
+	gotTurn := ""
+	for _, tr := range page.Turns {
+		if tr.Text != "" {
+			gotTurn = tr.Text
+		}
+	}
+	if gotTurn != "confined agent turn" {
+		t.Errorf("turns = %+v, want the confined agent's turn", textsOf(page))
 	}
 }

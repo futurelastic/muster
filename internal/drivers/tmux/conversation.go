@@ -11,6 +11,7 @@ import (
 	"time"
 
 	fleet "github.com/futurelastic/muster"
+	"github.com/futurelastic/muster/internal/nextturn"
 )
 
 // Locating the runtime's own record of a conversation.
@@ -225,6 +226,21 @@ type conversationMemo struct {
 	// previous run's answer, not this one's, and reading it back would re-serve
 	// the very id the memo was just dropped for, one listing later.
 	retired []string
+	// retiredAt says how a conversation in retired was left. For a replaced
+	// process it records when the replacement was noticed; for a same-process
+	// move it records the report time (or the clock when a peek noticed it).
+	// A replacement's report is judged against the current process's start
+	// time when that can be measured, and against the notice time otherwise.
+	retiredAt map[string]conversationRetirement
+}
+
+// conversationRetirement is one retired conversation's provenance. replaced is
+// true when retirement happened because the pane's process changed, so a
+// report naming it may belong to the process now running rather than the one
+// that just exited (#1020).
+type conversationRetirement struct {
+	at       time.Time
+	replaced bool
 }
 
 // recordFingerprint is what an incomplete read is remembered against: the size
@@ -302,6 +318,18 @@ func recordDirFor(cwd string) string {
 type conversationStore struct {
 	root string
 
+	// reported is the session's own hook report (#1020), optional like the
+	// other sources. Set by the driver; nil is "no such source". It is called
+	// outside the lock because locating the session's spool may run the
+	// multiplexer.
+	reported func(key conversationKey, cwd, name string, pid int) (nextturn.ConversationReport, bool)
+	// processStarted reads the start time of the process now in a pane. It is
+	// consulted only when a report names a retired conversation from a replaced
+	// process, never on the ordinary lookup path (#1020).
+	processStarted func(pid int) (time.Time, error)
+	// now is the clock retirement times are recorded from; nil is time.Now.
+	now func() time.Time
+
 	mu sync.Mutex
 	// entries remembers per FILE what its top lines said and how final that
 	// answer is — see cachedEntry. A read that found the identifier, the title
@@ -366,22 +394,59 @@ func (s *conversationStore) lookup(key conversationKey, cwd, name string, starte
 			served, servedProcess = memo.ref, memo.process
 		} else {
 			// Established against a process that is no longer the pane's.
-			memo.retired = appendUnique(memo.retired, memo.ref.ID)
+			retireLocked(&memo, memo.ref.ID, time.Time{}, s.clock(), true)
 			memo.ref = nil
 			s.memo[key] = memo
 		}
 	}
-	retired := memo.retired
+	retired := cloneStrings(memo.retired)
+	retiredAt := copyRetirements(memo.retiredAt)
 	s.mu.Unlock()
 
+	var report conversationReport
+	var reportOK, reportTried bool
+	loadReport := func() {
+		if reportTried {
+			return
+		}
+		reportTried = true
+		report, reportOK = s.readConversationReport(key, cwd, name, process.pid)
+		if reportOK && !s.reportAllowed(report, retired, retiredAt, process) {
+			reportOK = false
+		}
+	}
+
 	if served != nil {
-		if !s.regeneratedUnderSameProcess(served, servedProcess, live) {
+		drop := false
+		var dropAt time.Time
+		peekedSame := false
+		if live.peek != nil && !servedProcess.startedAt.IsZero() {
+			if rec, ok := live.peek(); ok && rec.id != "" && rec.startedAt.Equal(servedProcess.startedAt) {
+				if rec.id != served.ID {
+					drop = true
+					dropAt = s.clock()
+				} else {
+					peekedSame = true
+				}
+			}
+		}
+		if !drop && !peekedSame {
+			loadReport()
+			if reportOK {
+				if report.supersedes(served.ID) {
+					drop = true
+					dropAt = report.at
+				}
+			}
+		}
+		if !drop {
 			return served
 		}
 		// The process is the one the answer was established against and it has
-		// moved to another conversation (#203). Drop the answer exactly as a
-		// replaced process would, unless a concurrent lookup already has: what is
-		// dropped is the answer this call saw, never a newer one.
+		// moved to another conversation (#203), or the session's own report says
+		// it has (#1020). Drop the answer exactly as a replaced process would,
+		// unless a concurrent lookup already has: what is dropped is the answer
+		// this call saw, never a newer one.
 		s.mu.Lock()
 		cur := s.memo[key]
 		if cur.ref != nil && cur.ref != served {
@@ -390,12 +455,16 @@ func (s *conversationStore) lookup(key conversationKey, cwd, name string, starte
 			return newer
 		}
 		if cur.ref == served {
-			cur.retired = appendUnique(cur.retired, served.ID)
+			retireLocked(&cur, served.ID, dropAt, s.clock(), false)
 			cur.ref = nil
 			s.memo[key] = cur
 		}
-		retired = cur.retired
+		retired = cloneStrings(cur.retired)
+		retiredAt = copyRetirements(cur.retiredAt)
 		s.mu.Unlock()
+		if reportOK && !s.reportAllowed(report, retired, retiredAt, process) {
+			reportOK = false
+		}
 	}
 
 	ref := s.derive(cwd, name, started)
@@ -404,8 +473,15 @@ func (s *conversationStore) lookup(key conversationKey, cwd, name string, starte
 			"the record carrying this session's name is conversation %s, which a process since replaced in this session held; "+
 				"it is no evidence about the process running now", ref.ID))
 	}
+	loadReport()
+	if ref.Known && reportOK && report.supersedes(ref.ID) {
+		ref = fleet.UnresolvedConversation(fmt.Sprintf(
+			"the record carrying this session's name is conversation %s, which the session's own hook reports it has since left for %s",
+			ref.ID, report.current))
+	}
 	var lv liveConversation
-	if live.ask != nil {
+	liveAsked := live.ask != nil
+	if liveAsked {
 		lv = live.ask()
 		if lv.id != "" {
 			// #180 L5, applied at the point the per-process id is first
@@ -417,6 +493,17 @@ func (s *conversationStore) lookup(key conversationKey, cwd, name string, starte
 				lv = liveConversation{evidence: "the per-process record's conversation id would resolve to a file outside the record root"}
 			}
 		}
+	}
+	reportUsed := false
+	if lv.id == "" && reportOK {
+		ev := "the session's own hooks last reported this conversation"
+		if liveAsked && lv.evidence != "" {
+			ev += "; the per-process record was not used: " + lv.evidence
+		}
+		lv = liveConversation{id: report.current, evidence: ev, source: hookReportSource}
+		reportUsed = true
+	}
+	if liveAsked || reportUsed {
 		ref = reconcileConversation(ref, lv)
 	}
 	if ref != nil && ref.Known {
@@ -426,10 +513,70 @@ func (s *conversationStore) lookup(key conversationKey, cwd, name string, starte
 		s.mu.Lock()
 		cur := s.memo[key]
 		cur.process, cur.ref = process, ref
+		if reportOK && report.current == ref.ID {
+			cur.retired = removeString(cur.retired, ref.ID)
+			delete(cur.retiredAt, ref.ID)
+		}
 		s.memo[key] = cur
 		s.mu.Unlock()
 	}
 	return ref
+}
+
+// clock is the store's retirement-time clock.
+func (s *conversationStore) clock() time.Time {
+	if s.now != nil {
+		return s.now()
+	}
+	return time.Now()
+}
+
+// retireLocked records that id is no longer the current conversation. at is
+// the event time that retired it; fallback is used when there is none. replaced
+// says the pane's process changed rather than the same process moving on.
+// Caller holds s.mu.
+func retireLocked(m *conversationMemo, id string, at, fallback time.Time, replaced bool) {
+	m.retired = appendUnique(m.retired, id)
+	if at.IsZero() {
+		at = fallback
+	}
+	if at.IsZero() {
+		return
+	}
+	if m.retiredAt == nil {
+		m.retiredAt = map[string]conversationRetirement{}
+	}
+	if old, ok := m.retiredAt[id]; !ok || at.After(old.at) {
+		m.retiredAt[id] = conversationRetirement{at: at, replaced: replaced}
+	}
+}
+
+func cloneStrings(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	return append([]string(nil), in...)
+}
+
+func copyRetirements(in map[string]conversationRetirement) map[string]conversationRetirement {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]conversationRetirement, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
+func removeString(list []string, v string) []string {
+	out := list[:0]
+	for _, x := range list {
+		if x != v {
+			out = append(out, x)
+		}
+	}
+	return out
 }
 
 // remembered returns the conversation held for key and the start time of the

@@ -34,15 +34,21 @@ func (d *Driver) sessionsHoldingConversation(ctx context.Context, rows []paneRow
 	if d.conversations == nil || !uuidShaped(id) {
 		return nil
 	}
+	// Warm the start-command map once for the whole pass (#593): locating a
+	// hook report on a run not seen before reads the multiplexer, and this
+	// call must not pay that once per row.
+	d.sessionDirsFor(ctx, rows, func(r paneRow) bool { return !r.dead })
 	var out []string
 	for _, r := range rows {
 		if r.dead {
 			continue
 		}
-		conv := d.conversations.lookup(conversationKey{pane: r.paneID, created: r.created}, r.cwd, r.muxName(), r.created,
+		key := conversationKey{pane: r.paneID, created: r.created}
+		conv := d.conversations.lookup(key, r.cwd, r.muxName(), r.created,
 			processGeneration{pid: r.pid}, d.liveConversationSource(ctx, r.pid, r.cwd))
 		if requested, ok := d.conversationIntentFor(r.session, r.cwd); ok {
-			conv = conversationIntentOutcome(requested, conv)
+			report, reported := d.reportedConversationFor(key, r.cwd, r.muxName(), r.pid)
+			conv = conversationIntentAfterReport(requested, conv, report, reported)
 		}
 		if conv != nil && conv.Known && strings.EqualFold(conv.ID, id) {
 			out = append(out, r.session)
