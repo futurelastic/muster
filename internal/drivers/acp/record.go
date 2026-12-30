@@ -397,11 +397,16 @@ type building struct {
 	input, every                     json.RawMessage
 	// asked: a permission was asked for the call, in the entry's frames.
 	asked bool
+	// extra is how much more than a page a continuation read needs to keep
+	// collecting (muster #1019); zero is today's bound.
+	extra int
 }
 
-// add appends a piece to the text, and stops once there is more than a page shows.
+// add appends a piece to the text, and stops once there is more than a page
+// shows, or more than a continuation read needs past the page (muster #1019).
 func (b *building) add(piece string) {
-	if b.text.Len() <= fleet.MaxRecordFieldBytes {
+	limit := fleet.MaxRecordFieldBytes + b.extra
+	if b.text.Len() <= limit {
 		b.text.WriteString(piece)
 	}
 }

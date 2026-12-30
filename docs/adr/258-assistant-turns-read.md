@@ -8,6 +8,10 @@
 > The full-record route (`GET …/record`) has its own boundary and its own grant
 > (`record`), and may carry what this ADR kept out. Everything below still governs
 > `turns`, unchanged.
+>
+> **Continued by [1019](1019-continuing-a-cut-turn.md).** A turn cut at 64 KiB can be
+> read to its end through the same route and the same allow-list with `rest`; the
+> continuation adds no content class, grant or status.
 
 ## Context
 

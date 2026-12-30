@@ -189,6 +189,22 @@ func (a *aTurn) trim() (through uint64) {
 	return through
 }
 
+// trimThrough drops every frame up to and including through while the service is down.
+func (a *aTurn) trimThrough(through uint64) {
+	a.t.Helper()
+	cl, err := keeper.Attach(filepath.Join(a.d.sessionDir(a.d.find(a.s.ID).key), keeperName), 0)
+	must(a.t, err)
+	must(a.t, cl.Trim(through))
+	for {
+		f, _, err := cl.Next()
+		must(a.t, err)
+		if f.K == "trimmed" {
+			break
+		}
+	}
+	must(a.t, cl.Close())
+}
+
 // states collects the session.state events of a session from now on.
 func (a *aTurn) states() func() []fleet.SessionState {
 	a.t.Helper()
@@ -1130,5 +1146,138 @@ func TestSend_BoundToARunOfTheName(t *testing.T) {
 	must(t, err)
 	if got.Outcome != fleet.OutcomeSubmitted {
 		t.Errorf("a send to the run that was meant = %+v", got)
+	}
+}
+
+// A continuation cursor names the thread, its start and the exact frame/time it
+// was cut from, and carries the byte offset (#1019 rework): readCursor must accept
+// it first use and refuse another session's.
+func TestRestCursor_BindsTheSessionAndTheFrame(t *testing.T) {
+	at := time.Date(2026, 10, 4, 10, 0, 4, 0, time.UTC)
+	rec := record{ID: "thread-1", StartedAt: at}
+	m := mark{place: place{seq: 7, n: 2}, at: at.Add(time.Second)}
+	rest := restCursor(rec, m, 65536)
+	got, err := readCursor("rest", tagRest, rest, rec)
+	if err != nil {
+		t.Fatalf("readCursor(rest): %v", err)
+	}
+	if got.Thread != "thread-1" || got.Started != at.UnixMilli() || got.Seq != 7 || got.N != 2 || got.O != 65536 || got.At != m.at.UnixNano() {
+		t.Fatalf("cursor = %+v", got)
+	}
+	if _, err := readCursor("rest", tagRest, rest, record{ID: "thread-2", StartedAt: at}); !errors.Is(err, fleet.ErrAmbiguousTarget) {
+		t.Errorf("other session: err = %v, want ErrAmbiguousTarget", err)
+	}
+	if _, err := readCursor("rest", tagRest, rest, record{ID: "thread-1", StartedAt: at.Add(time.Hour)}); !errors.Is(err, fleet.ErrAmbiguousTarget) {
+		t.Errorf("other startedAt: err = %v, want ErrAmbiguousTarget", err)
+	}
+	// Dropped frame at the cursor's place and a rewritten frame with the same
+	// place both refuse with conflict, never as a fresh continuation.
+	// At the floor find reports "no mark before" with no error: the caller
+	// must treat after == 0 as the conflict, not as a fresh place.
+	if after, _, err := got.find(nil, got.Seq); err != nil || after != 0 {
+		t.Errorf("dropped frame at floor: after=%d err=%v, want after=0 with no error", after, err)
+	}
+	m.at = m.at.Add(time.Second)
+	if _, _, err := got.find([]mark{m}, 0); !errors.Is(err, fleet.ErrAmbiguousTarget) {
+		t.Errorf("rewritten frame: err = %v, want ErrAmbiguousTarget", err)
+	}
+	// A page's next names tagTurns, never tagRest, and the reverse.
+	turns := cursorAt(tagTurns, rec, mark{place: place{seq: 8, n: 0}, at: at}, 0)
+	if _, err := readCursor("rest", tagRest, turns, rec); err == nil {
+		t.Error("next as rest was accepted")
+	}
+	if _, err := readCursor("since", tagTurns, rest, rec); err == nil {
+		t.Error("rest as since was accepted")
+	}
+}
+
+// The real runtime over its journal: a cut answer is continued from the rest
+// cursor to its last character (#1019). Runs where the sandbox is supported.
+func TestTurns_RealAgentContinuesACutTurn(t *testing.T) {
+	a := turnRig(t)
+	whole := strings.Repeat("a", 2) + strings.Repeat("😀", 52_000) + "·tail-visible"
+	a.sent("show answer "+whole, fleet.OutcomeSubmitted)
+	a.reads(fleet.StatusIdle)
+
+	page, err := a.d.Turns(a.t.Context(), fleet.Request{}, a.s.SessionRef, fleet.TurnsQuery{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Turns) != 1 || !page.Turns[0].Truncated || page.Turns[0].Rest == "" {
+		t.Fatalf("first page = %+v", page)
+	}
+	// The journal and the cursor stay valid across a service restart.
+	a.down()
+	a.up()
+	a.reads(fleet.StatusIdle)
+	var got strings.Builder
+	cur := page.Turns[0]
+	got.WriteString(cur.Text)
+	offset := len(cur.Text)
+	for guard := 0; cur.Truncated && guard < 10; guard++ {
+		next, err := a.d.Turns(a.t.Context(), fleet.Request{}, a.s.SessionRef, fleet.TurnsQuery{Rest: cur.Rest})
+		if err != nil {
+			t.Fatalf("continuation %d: %v", guard, err)
+		}
+		if len(next.Turns) != 1 || next.Next != "" {
+			t.Fatalf("continuation = %+v", next)
+		}
+		cur = next.Turns[0]
+		if cur.Offset != offset {
+			t.Fatalf("offset = %d, want %d", cur.Offset, offset)
+		}
+		got.WriteString(cur.Text)
+		offset += len(cur.Text)
+	}
+	if got.String() != whole {
+		t.Fatalf("stitched %d bytes, want %d", got.Len(), len(whole))
+	}
+}
+
+// A frame dropped at the cursor's exact place is a conflict, never a fresh
+// continuation, and the cursor survives a restart otherwise.
+func TestTurns_ADroppedFrameRefusesTheCursor(t *testing.T) {
+	a := turnRig(t)
+	whole := strings.Repeat("a", 2) + strings.Repeat("😀", 52_000) + "·tail-visible"
+	a.sent("show answer "+whole, fleet.OutcomeSubmitted)
+	a.reads(fleet.StatusIdle)
+	page, err := a.d.Turns(a.t.Context(), fleet.Request{}, a.s.SessionRef, fleet.TurnsQuery{})
+	must(a.t, err)
+	if len(page.Turns) != 1 || !page.Turns[0].Truncated || page.Turns[0].Rest == "" {
+		a.t.Fatalf("first page = %+v", page)
+	}
+	cur, err := readCursor("rest", tagRest, page.Turns[0].Rest, a.held().record())
+	must(a.t, err)
+	a.down()
+	a.trimThrough(cur.Seq)
+	a.up()
+	a.reads(fleet.StatusIdle)
+	_, err = a.d.Turns(a.t.Context(), fleet.Request{}, a.s.SessionRef, fleet.TurnsQuery{Rest: page.Turns[0].Rest})
+	if !errors.Is(err, fleet.ErrAmbiguousTarget) {
+		a.t.Fatalf("dropped frame at floor %d answered %v, want ErrAmbiguousTarget", cur.Seq, err)
+	}
+}
+
+// Old next as rest and rest as since are both refused through Driver.Turns.
+func TestTurns_OldNextAndRestAreNotInterchangeable(t *testing.T) {
+	a := turnRig(t)
+	whole := strings.Repeat("a", 2) + strings.Repeat("😀", 52_000) + "·tail-visible"
+	a.sent("show answer "+whole, fleet.OutcomeSubmitted)
+	a.reads(fleet.StatusIdle)
+	page, err := a.d.Turns(a.t.Context(), fleet.Request{}, a.s.SessionRef, fleet.TurnsQuery{})
+	must(a.t, err)
+	first := page.Turns[0]
+	a.sent("show answer after", fleet.OutcomeSubmitted)
+	a.reads(fleet.StatusIdle)
+	later, err := a.d.Turns(a.t.Context(), fleet.Request{}, a.s.SessionRef, fleet.TurnsQuery{Limit: 1})
+	must(a.t, err)
+	if later.Next == "" {
+		a.t.Fatalf("a page of one turn has no next: %+v", later)
+	}
+	if _, err := a.d.Turns(a.t.Context(), fleet.Request{}, a.s.SessionRef, fleet.TurnsQuery{Rest: later.Next}); err == nil {
+		a.t.Error("next as rest was accepted")
+	}
+	if _, err := a.d.Turns(a.t.Context(), fleet.Request{}, a.s.SessionRef, fleet.TurnsQuery{Since: first.Rest}); err == nil {
+		a.t.Error("rest as since was accepted")
 	}
 }

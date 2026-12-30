@@ -4242,9 +4242,12 @@ failure to observe will report its ignorance as the world's.*
 > reports about itself. The premises below were not outweighed; the thing they
 > were applied to was narrowed. Full argument and what it costs:
 > `docs/adr/258-assistant-turns-read.md`. The route is implemented per driver
-> (`driver.TurnReader`): the terminal runtime, `opencode` (muster #369) and `codex` (#931) do, each
+> (`driver.TurnReader`): the terminal runtime, `opencode` (muster #369), `codex` (#931) and `acp` do, each
 > enforcing the allow-list at the point it reads its own record, and a driver that
-> does not answers `unsupported` (§5.6).
+> does not answers `unsupported` (§5.6). A cut turn's `rest` continuation (#1019,
+> `docs/adr/1019-continuing-a-cut-turn.md`) is the same read and the same allow-list,
+> just the next bounded chunk of one already-returned turn; it adds no new content
+> class or grant.
 >
 > **Narrowed again, on its own route (muster #441, 2026-11-11).** The owner ruled
 > that a session's **full record** may be read through `GET …/{id}/record`
