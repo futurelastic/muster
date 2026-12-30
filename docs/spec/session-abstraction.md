@@ -2135,10 +2135,15 @@ per-process record. A report that says the session has left a conversation retir
 the same process and for a replacement process: after a `/clear` the old conversation is no
 longer reported as the present one, and a resume outcome for a conversation the session
 has since left is `honoured: true` with evidence saying the session started another
-conversation. A replacement process's report naming a retired conversation is believed only
-when its report time is newer than the retirement; where the old process's report time is
-unknown, a leftover report is believed until the new process reports, the same limit as
-below. The box holding the report is writable by the confined session, so the report can
+conversation. A replacement process's report naming a retired conversation is believed
+when its report time is not before the start of the process now in the pane, so a report
+written after that start but before the replacement was noticed is believed; when that
+start time cannot be measured, the report is believed only when it is newer than the
+moment the replacement was noticed. After a move within the same process (a `/clear`), the
+report is believed only when it is newer than the event that retired the conversation.
+Where this service holds no memory of the retirement — for example after its own restart —
+a leftover report is believed until the new process reports, the same limit as below. The
+box holding the report is writable by the confined session, so the report can
 name any UUID under its own working directory's records; that affects only the address
 lookup listing it as holding another conversation from the same directory, which that
 session can already read and write. The limit: with no report, the create-named identifier
