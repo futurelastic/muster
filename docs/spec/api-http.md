@@ -6347,11 +6347,15 @@ value was not read from a sign-in file, a change there alone raises neither
 travels on every event that does fire. That is so on a platform where the
 sign-in may be kept in the system's own store, and on any platform where the
 service knows no default configuration folder (the record root is off, or is not
-a folder named `projects`). A credential file the operator names that is not
-that folder's state file (`FLEET_CREDENTIAL_PATH`) is read as it is and is not
-treated as a sign-in file for announcements. An account folder follows the same
-rule by which file its value came from: its state file alone is silent, its
-sign-in file is material.
+a folder named `projects`). A credential file the operator names
+(`FLEET_CREDENTIAL_PATH`) is read as it is: naming the default configuration
+folder's sign-in file makes it a sign-in file on every platform (muster #1018),
+so a change there raises `machine.account` and `session.state`; naming that
+folder's state file where the runtime keeps its sign-in in a file (Linux) reads
+the sign-in file as usual; any other named file is not treated as a sign-in
+file for announcements. An account folder follows the same rule by which file
+its value came from: its state file alone is silent, its sign-in file is
+material.
 
 `generation` is an identity marker, not a health claim: it says which
 credential this machine now has, never that any particular session's binding

@@ -76,12 +76,10 @@ func awaitSessionState(t *testing.T, s driver.EventStream, id string, status fle
 	return fleet.SessionStatePayload{}
 }
 
-func TestAStateFileWriteAnnouncesNoSessionsAndNoMachineAccount(t *testing.T) {
-	f := twoSessions()
-	r := &ctlRegistry{}
-	d, statePath, _ := credentialSubDriver(t, f, r, false)
+func assertCredentialFileWriteAnnouncesNoSessionsAndNoMachineAccount(t *testing.T, f *fakeMux, r *ctlRegistry, d *Driver, path, what string) {
+	t.Helper()
 	baseline := time.Unix(1785600500, 0)
-	if err := os.Chtimes(statePath, baseline, baseline); err != nil {
+	if err := os.Chtimes(path, baseline, baseline); err != nil {
 		t.Fatal(err)
 	}
 
@@ -92,13 +90,13 @@ func TestAStateFileWriteAnnouncesNoSessionsAndNoMachineAccount(t *testing.T) {
 	defer s.Close()
 
 	// Seed the credential comparison and prove the stream is fully running
-	// before touching the state file.
+	// before touching the credential file.
 	f.setCapture("%1", fixtureWorking)
 	fire(r.contentFor("alpha💬"), "output")
 	awaitSessionState(t, s, "alpha💬", fleet.StatusWorking)
 
 	rotated := baseline.Add(time.Hour)
-	if err := os.Chtimes(statePath, rotated, rotated); err != nil {
+	if err := os.Chtimes(path, rotated, rotated); err != nil {
 		t.Fatal(err)
 	}
 
@@ -123,7 +121,7 @@ func TestAStateFileWriteAnnouncesNoSessionsAndNoMachineAccount(t *testing.T) {
 			t.Fatal("no sentinel session.state for beta")
 		}
 		if ev.Kind == fleet.EventMachineAccount {
-			t.Fatal("machine.account fired on an ordinary state-file write")
+			t.Fatalf("machine.account fired on an ordinary %s write", what)
 		}
 		if ev.Kind != fleet.EventSessionState {
 			t.Fatalf("unexpected event %q", ev.Kind)
@@ -133,7 +131,7 @@ func TestAStateFileWriteAnnouncesNoSessionsAndNoMachineAccount(t *testing.T) {
 			t.Fatalf("payload type %T, want SessionStatePayload", ev.Payload)
 		}
 		if p.Ref.ID != "beta" {
-			t.Fatalf("unexpected session.state for %s after the state-file write", p.Ref.ID)
+			t.Fatalf("unexpected session.state for %s after the %s write", p.Ref.ID, what)
 		}
 		if p.State.Status != fleet.StatusWorking {
 			t.Fatalf("beta was announced with unchanged status %q (credential-only event)", p.State.Status)
@@ -145,10 +143,37 @@ func TestAStateFileWriteAnnouncesNoSessionsAndNoMachineAccount(t *testing.T) {
 	}
 }
 
-func TestASignInFileWriteStillAnnouncesMachineAccountAndSessions(t *testing.T) {
+func TestAStateFileWriteAnnouncesNoSessionsAndNoMachineAccount(t *testing.T) {
 	f := twoSessions()
 	r := &ctlRegistry{}
-	d, _, signInPath := credentialSubDriver(t, f, r, true)
+	d, statePath, _ := credentialSubDriver(t, f, r, false)
+	assertCredentialFileWriteAnnouncesNoSessionsAndNoMachineAccount(t, f, r, d, statePath, "state-file")
+}
+
+// muster #1018: a credential path that names another file the operator chose
+// is still read as it is and not treated as a sign-in file.
+func TestANamedCredentialFileThatIsNotTheDefaultSignInFileAnnouncesNothing(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		signInInFile bool
+	}{
+		{"sign-in in file", true},
+		{"no sign-in file", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := twoSessions()
+			r := &ctlRegistry{}
+			d, statePath, _ := credentialSubDriver(t, f, r, tc.signInInFile)
+			named := filepath.Join(filepath.Dir(statePath), "named-credentials")
+			writeCredentialFile(t, named, time.Unix(1785600000, 0))
+			d.credentialPath = named
+			assertCredentialFileWriteAnnouncesNoSessionsAndNoMachineAccount(t, f, r, d, named, "named credential-file")
+		})
+	}
+}
+
+func assertSignInFileWriteAnnouncesMachineAccountAndSessions(t *testing.T, f *fakeMux, r *ctlRegistry, d *Driver, signInPath string) {
+	t.Helper()
 	baseline := time.Unix(1785600500, 0)
 	writeCredentialFile(t, signInPath, baseline)
 
@@ -205,6 +230,33 @@ func TestASignInFileWriteStillAnnouncesMachineAccountAndSessions(t *testing.T) {
 		default:
 			t.Fatalf("unexpected event %q", ev.Kind)
 		}
+	}
+}
+
+func TestASignInFileWriteStillAnnouncesMachineAccountAndSessions(t *testing.T) {
+	f := twoSessions()
+	r := &ctlRegistry{}
+	d, _, signInPath := credentialSubDriver(t, f, r, true)
+	assertSignInFileWriteAnnouncesMachineAccountAndSessions(t, f, r, d, signInPath)
+}
+
+// muster #1018: the default configuration folder's sign-in file named directly
+// as the credential path is still a sign-in file, on every platform.
+func TestASignInFileNamedAsTheCredentialPathAnnouncesMachineAccountAndSessions(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		signInInFile bool
+	}{
+		{"sign-in in file", true},
+		{"no sign-in file", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := twoSessions()
+			r := &ctlRegistry{}
+			d, _, signInPath := credentialSubDriver(t, f, r, tc.signInInFile)
+			d.credentialPath = signInPath
+			assertSignInFileWriteAnnouncesMachineAccountAndSessions(t, f, r, d, signInPath)
+		})
 	}
 }
 

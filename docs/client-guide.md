@@ -2088,7 +2088,9 @@ started by the session appearing, not a timer on the fleet: a quiet fleet of
 settled sessions still produces no reads.
 
 **A burst of `session.state` after a `machine.account` event is expected.**
-Where the machine's generation is read from a sign-in file (Linux),
+Where the machine's generation is read from a sign-in file (Linux, or the
+default configuration folder's sign-in file named directly as
+`FLEET_CREDENTIAL_PATH` on any platform),
 `credentialGeneration` is part of every session's state and is re-stamped from
 the sign-in the session runs on at each read, so when that sign-in changes, the
 state of every session on it differs at once and each one is announced. A
@@ -2250,9 +2252,13 @@ no new sign-in. Because that value was not read from a sign-in file, a move
 there alone raises neither `machine.account` nor `session.state` (muster #1017);
 the new value still travels on any event that does fire. Do not restart sessions
 on `startedAt < generation` alone there. A service run without its record root
-reads the state file on Linux too, and a credential file the operator names
-(`FLEET_CREDENTIAL_PATH`) is read as it is and is not treated as a sign-in file
-for announcements.
+reads the state file on Linux too. A credential file the operator names
+(`FLEET_CREDENTIAL_PATH`) is read as it is: naming the default configuration
+folder's sign-in file makes it a sign-in file on every platform (muster #1018),
+so a change there raises `machine.account` and `session.state`; naming that
+folder's state file where the runtime keeps its sign-in in a file (Linux) reads
+the sign-in file as usual; any other named file is not treated as a sign-in
+file for announcements.
 
 It describes the credential the service itself runs under, the one every
 session started with none of its own shares (`"default"` in `machine.quota`); a
