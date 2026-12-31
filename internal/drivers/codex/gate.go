@@ -251,29 +251,33 @@ func waitToolServers(ctx context.Context, l *link, box *inbox, thread string, na
 	if len(names) == 0 {
 		return nil
 	}
+	wanted := make(map[string]bool, len(names))
+	for _, name := range names {
+		wanted[name] = true
+	}
 	ready := map[string]bool{}
-	for len(ready) < len(names) {
+	for len(ready) < len(wanted) {
 		for _, m := range box.take() {
 			if m.Method != "mcpServer/startupStatus/updated" {
 				continue
 			}
 			var u struct {
 				ThreadID string `json:"threadId"`
-				Server   string `json:"server"`
+				Name     string `json:"name"`
 				Status   string `json:"status"`
 			}
-			if json.Unmarshal(m.Params, &u) != nil || (u.ThreadID != "" && u.ThreadID != thread) {
+			if json.Unmarshal(m.Params, &u) != nil || !wanted[u.Name] || (u.ThreadID != "" && u.ThreadID != thread) {
 				continue
 			}
 			switch u.Status {
 			case "ready":
-				ready[u.Server] = true
+				ready[u.Name] = true
 			case "failed", "error", "cancelled":
 				return &gateError{kind: fleet.ErrorUnreachable, again: true,
-					text: "one of this machine's codex tool servers did not start (" + u.Server + "); try again"}
+					text: "one of this machine's codex tool servers did not start (" + u.Name + "); try again"}
 			}
 		}
-		if len(ready) == len(names) {
+		if len(ready) == len(wanted) {
 			break
 		}
 		select {

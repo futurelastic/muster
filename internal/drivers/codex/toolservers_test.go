@@ -1,10 +1,14 @@
 package codex
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
 
+	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/keeper"
 	"github.com/futurelastic/muster/internal/toolserver"
 )
@@ -58,5 +62,40 @@ func TestCodexNamedServers(t *testing.T) {
 	}
 	if _, err := ParseCodexToolServers([]byte(`{"codex_apps":{"type":"remote","url":"https://x.test"}}`)); err == nil {
 		t.Error("reserved codex_apps was accepted")
+	}
+}
+
+func TestWaitToolServersReadsNamesAndThread(t *testing.T) {
+	box := newInbox()
+	l := &link{conn: &conn{done: make(chan struct{})}}
+	notice := func(name, status, thread string) message {
+		raw, _ := json.Marshal(map[string]any{"name": name, "status": status, "threadId": thread})
+		return message{Method: "mcpServer/startupStatus/updated", Params: raw}
+	}
+	box.put(notice("other", "ready", "thread-1"))
+	box.put(notice("cards", "ready", "thread-2"))
+	box.put(notice("cards", "ready", "thread-1"))
+	box.put(notice("search", "ready", ""))
+	if err := waitToolServers(context.Background(), l, box, "thread-1", []string{"cards", "search"}); err != nil {
+		t.Fatalf("named servers did not report ready: %v", err)
+	}
+
+	box = newInbox()
+	box.put(notice("cards", "failed", "thread-1"))
+	err := waitToolServers(context.Background(), l, box, "thread-1", []string{"cards"})
+	var refused *gateError
+	if !errors.As(err, &refused) || !refused.again || refused.kind != fleet.ErrorUnreachable {
+		t.Fatalf("failed server: %v", err)
+	}
+}
+
+func TestNewSessionRestoresToolApprovalMode(t *testing.T) {
+	rec := record{ID: "thread", Mode: fleet.PermissionModeDefault, View: &view{}}
+	if s := newSession("key", rec); !s.view.asksTools {
+		t.Error("a restored default session lost the tool approval mode")
+	}
+	rec.Mode = fleet.PermissionModeAuto
+	if s := newSession("key", rec); s.view.asksTools {
+		t.Error("an auto session asks a person")
 	}
 }

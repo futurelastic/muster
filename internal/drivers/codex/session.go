@@ -193,12 +193,12 @@ type session struct {
 func newSession(key string, rec record) *session {
 	s := &session{key: key, rec: rec, writing: make(chan struct{}, 1), kick: make(chan struct{}, 1),
 		changed: make(chan struct{}), followed: map[string]bool{}}
-	s.view.asksTools = rec.Mode == fleet.PermissionModeDefault
 	if rec.View != nil { // also one of an earlier keeper run: startRun says what of it goes on
 		s.view = *rec.View.atRest()
 		// A record that an earlier build saved says nothing of the sub-agents.
 		s.view.unlisted = !rec.View.Tracked
 	}
+	s.view.asksTools = rec.Mode == fleet.PermissionModeDefault
 	s.view.Thread = rec.ID
 	return s
 }
