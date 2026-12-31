@@ -429,6 +429,20 @@ func (d *Driver) sandboxGate(ctx context.Context, spec fleet.SessionSpec) (prog,
 	return prog, planMechanism(sup.Mechanism), nil
 }
 
+// deliveryLaneBlockedBySandbox says why a session under this sandbox cannot
+// hold a delivery module's lane, or "" when one may still come up. The Linux
+// mechanism denies creating a unix socket in the session, where a module's lane
+// is one; offering it would leave a lane that never leaves prepared and hold the
+// create prompt for the whole attach window (muster #1043). macOS denies
+// connecting to a socket, not creating it, so a lane can still come up there and
+// keeps the wait.
+func deliveryLaneBlockedBySandbox(spec fleet.SessionSpec, mechanism string) string {
+	if spec.Sandbox == nil || mechanism != sandbox.MechanismLinux {
+		return ""
+	}
+	return "this session's Linux sandbox denies creating a unix socket, so a delivery lane cannot come up"
+}
+
 // planMechanism is the Plan.Mechanism a measured mechanism names: the Linux one
 // by name, and empty for macOS's, whose plans have never said (muster #439).
 func planMechanism(measured string) string {
