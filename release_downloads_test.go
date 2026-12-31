@@ -1673,13 +1673,58 @@ func TestPublishDownloadsWorkflowKeepsTheKeyAndTheRunnerWhereTheyBelong(t *testi
 		t.Fatal("no publish job")
 	}
 	build, publish := jobs[0], jobs[1]
-	if strings.Contains(build, "${{ secrets.") || strings.Contains(build, "id-token: write") {
-		t.Error("the build job runs on a hosted runner and must hold no secret and no OIDC permission")
+	// The build job hands the files to the artifact store (#315), so it holds the five store secrets and nothing
+	// that can sign: no signing key, no OIDC permission, no other secret.
+	scrubbed := build
+	for _, name := range []string{
+		"CI_ARTIFACTS_ENDPOINT",
+		"CI_ARTIFACTS_BUCKET",
+		"CI_ARTIFACTS_ACCESS_KEY",
+		"CI_ARTIFACTS_SECRET_KEY",
+		"CI_ARTIFACTS_REGION",
+	} {
+		ref := "${{ secrets." + name + " }}"
+		if !strings.Contains(build, ref) {
+			t.Errorf("the build job must pass %s to the artifact store", name)
+		}
+		scrubbed = strings.ReplaceAll(scrubbed, ref, "")
+	}
+	if strings.Contains(scrubbed, "${{ secrets.") || strings.Contains(build, "id-token: write") || strings.Contains(build, "secrets.PUBLISH_SIGNING_KEY") {
+		t.Error("the build job runs on a hosted runner and must hold only the artifact-store secrets: no signing key and no OIDC permission")
 	}
 	for _, want := range []string{"environment: release", "id-token: write", "secrets.PUBLISH_SIGNING_KEY"} {
 		if strings.Count(wf, want) != 1 || !strings.Contains(publish, want) {
 			t.Errorf("%q must appear exactly once, in the publish job", want)
 		}
+	}
+	for _, name := range []string{
+		"CI_ARTIFACTS_ENDPOINT",
+		"CI_ARTIFACTS_BUCKET",
+		"CI_ARTIFACTS_ACCESS_KEY",
+		"CI_ARTIFACTS_SECRET_KEY",
+		"CI_ARTIFACTS_REGION",
+	} {
+		if !strings.Contains(publish, "${{ secrets."+name+" }}") {
+			t.Errorf("the publish job must read %s for the artifact store download", name)
+		}
+	}
+	// The checksums come from the build job's output, and every file is checked before anything is signed or sent.
+	checksum := checksumScriptIndex(build, "write")
+	upload := strings.Index(build, "artifact-store/upload@v1.28.0")
+	if checksum < 0 || upload < 0 || checksum > upload {
+		t.Error("the build job must record the staged files' checksums in a job output before uploading them")
+	}
+	if !strings.Contains(build, "checksums: ${{ steps.checksums.outputs.checksums }}") {
+		t.Error("the build job must expose the checksums as a job output")
+	}
+	download := strings.Index(publish, "artifact-store/download@v1.28.0")
+	verify := checksumScriptIndex(publish, "verify")
+	sign := strings.Index(publish, "- name: Sign and publish")
+	if download < 0 || verify < 0 || sign < 0 || !(download < verify && verify < sign) {
+		t.Error("the publish job must download, verify the build's checksums, and only then sign and publish")
+	}
+	if !strings.Contains(publish, "EXPECTED_CHECKSUMS: ${{ needs.build.outputs.checksums }}") {
+		t.Error("the publish job must verify against the build job's checksum output, not a file from the store")
 	}
 	// Caller-controlled text goes through env, never into a script.
 	if strings.Contains(wf, "run: node") && strings.Contains(wf, "${{ inputs.tag }}\"") {
