@@ -619,6 +619,14 @@ func (d *Driver) tryPark(id string, srv *server) bool {
 	if k.srv != srv || d.phaseOf(srv) != phaseRunning || !srv.persisted.Load() {
 		return false
 	}
+	// muster #1026: a session whose create asked for `never` is not stopped for
+	// being idle. Returned here, before the idle read, because a session marked as
+	// watched is looked at on every pass and would otherwise cost runtime reads
+	// each time for nothing. A memory stop (memguard.go) goes another way and is
+	// unchanged.
+	if k.sleepNever {
+		return false
+	}
 	rec := d.store.load(id)
 	if rec == nil || rec.recreateReason() != "" {
 		return false // it could not be started again as it was: never stop it

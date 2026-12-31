@@ -272,6 +272,11 @@ type Service struct {
 	// (muster #509), set once at startup by SetCreatePolicy (agentspec.go).
 	createPolicy createpolicy.Policy
 
+	// sleepPolicy is the operator's machine-wide sleep bounds (muster #1026),
+	// set once at startup by SetSleepPolicy (sleeppolicy.go). The zero value is
+	// the shipped behaviour: no default, no shortest, no longest.
+	sleepPolicy createpolicy.SleepPolicy
+
 	// deliveryModuleRoutes is the set of names a caller may write as a send's
 	// `route` to force an external delivery module (#185): exactly the modules
 	// this machine's operator enabled, whether or not their executables are

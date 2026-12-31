@@ -2379,6 +2379,7 @@ Idempotency-Key: <caller-supplied, required>
               "network": "closed", "isolatedEnvironment": true,
               "configuration": "given"},   ← instead of the fields above (#344, #392)
   "account": "<account id>",                                ← optional: the account the session runs on (#795, below)
+  "sleepAfter": "never",                                    ← a duration or "never", held to the machine's bounds (#1026, below)
   "resume": "<conversation id>", "conversationId": "<caller-chosen uuid>",
   "permissionMode": "bypass", "consents": ["folder-trust"],
   "mcpConfig": ["/abs/servers.json"],
@@ -4282,6 +4283,54 @@ command is not subject to the setting. A relayed `input` carries the fact that
 the original caller held `remote-control` as an assertion the owning machine
 honours only from a configured peer that itself holds `remote-control`; the
 peer's own grant never stands in for the caller's.
+
+```
+POST /v1/machines/{machine}/sessions/{id}/sleep?runtime=
+{ "sleepAfter": "never" | "30m" | "0s" }
+→ 202 { "accepted": true }
+→ 400 if "sleepAfter" is missing, over 32 bytes, negative, or unparsable
+→ 400 invalid, reason "sleep-out-of-bounds": a well-formed value outside the
+      machine's sleep bounds, the message naming both
+→ 501 unsupported, reason "sleep-unsupported": the runtime (or the peer that
+      owns the session) cannot stop and start its engine for idleness, for
+      EVERY value, "never" included
+```
+
+**Sets how long a session's engine may stay idle before it stops** (muster
+#1026; docs/adr/engine-sleep.md), and **the create's `sleepAfter` is the same
+value set at start**. `202` is intent only, like `interrupt`: the confirmation is
+`state.engine.status` changing (§2.3), which fires `session.state`. The wire
+carries one concept in two places — `sleepAfter` at create and on every read, and
+this verb — and they agree.
+
+`sleepAfter` is a Go duration of zero or more (`"0s"` stops the engine as soon as
+a turn ends), or `"never"` (the engine is never stopped for idleness; a stop for
+memory can still stop such a session). It is **kept as the caller spelled it**.
+Empty is "nobody said": at create the machine's configured default applies (or
+the runtime's own default when none is configured), and on this route empty is
+`400`.
+
+The value a session is held to is reported as `sleepAfter` (`"never"` or the
+duration; absent means the runtime's own default), and its engine as
+`state.engine` (§2.3, `{ "status": "awake"|"waking"|"asleep", "since": "..." }`).
+A read never wakes a sleeping session, and neither does a rename or an
+interrupt; a message wakes it (`waking`, then `awake`) and is delivered then. A
+create that names a sleep time on a runtime that cannot sleep is
+`501 sleep-unsupported` before the driver is asked; `never` is accepted on such a
+runtime and kept, and a create that names no value is left to the runtime's own
+default.
+
+Values are held to the operator's machine-wide bounds (`sleep` in the config
+file; decision 8 of the ADR): `default` is what a create that names none is
+given, and `shortest`/`longest` bound every value a caller names, on a create and
+on this route alike. A value outside them is `400 sleep-out-of-bounds`. The
+bounds are read once at start, so an edit needs a restart, and `muster doctor`
+prints the `sleep.policy` row.
+
+It needs the **`send` grant** (§5), the grant an input needs: setting a session's
+sleep time does not change what it may be given or who may drive it. A call to a
+peer additionally needs `relay`, and the peer judges the value against its OWN
+bounds and applies its own `sleep` declaration.
 
 ```
 POST /v1/machines/{machine}/sessions/{id}/model?runtime=

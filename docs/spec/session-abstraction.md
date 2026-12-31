@@ -83,6 +83,7 @@ SessionSpec {
   marker?    : string             // DEPRECATED (muster #934): session-type stamp appended to the name; the icon belongs at the end of `name`
   labels?    : map<string,string> // caller facts about the session, opaque; bounded (see below)
   remoteControl?: boolean         // reachable by remote clients; absent ≠ false
+  sleepAfter? : SleepAfter        // how long this session's engine may stay idle before it is stopped, keeping the session (muster #1026): "never", empty, or a duration of zero or more; absent takes the machine's default (which is "never"), a driver's own default where it has one; a value outside the operator's bounds is refused `sleep-out-of-bounds`, and a sleep time on a runtime that declares no `sleep` is refused `sleep-unsupported`
   prompt?    : string             // initial input
   contextRef?: AbsolutePath       // see §5.3 — never inline, never argv
   env?       : map<string,string> // out of band only, never argv (§5.3)
@@ -649,6 +650,12 @@ SessionState {
   openTasks?     : OpenTask[]      // background work the session started and has not heard back from (#963); on the single-session read only; `[]` = none, absent = not known; never changes `status`
   messagingTool? : MessagingTool   // whether the session was started with the service's messaging tool (#639); absent = the driver does not say, never "it has none"
   messageLimit?  : MessageLimitState // the open occurrence of the per-session message bound (#750); absent = no occurrence is open, never "nothing has arrived"
+  engine?        : EngineState    // where this session's engine is — waking | awake | asleep (#1026); additive: a sleeping session still reads status `idle`; absent = the driver does not report engine state, never "awake"
+}
+
+EngineState {
+  status : "waking" | "awake" | "asleep"  // waking: being started to take a message; awake: running; asleep: stopped, session stays
+  since? : Timestamp                       // when the engine last entered this status, when the driver knows
 }
 
 OpenTask {
@@ -3229,6 +3236,7 @@ DriverCapabilities {
   confirmsDelivery: boolean   // can distinguish submitted from queued
   deliversNextTurn?: boolean  // can give a session a message inside a turn something else starts, never starting one (api-http.md §3.3 `turn: "next"`, muster #749); absent = cannot, and such a send is refused `unsupported`, never delivered as an ordinary one
   supportsResume  : boolean   // sessions survive a service restart
+  sleep?          : boolean   // can stop this runtime's engine when the session is idle and start it again on the next message (#1026); a tri-state like `readsTurns`: absent = NOT DECLARED, never "cannot"; false = this driver does not sleep, so a create naming a sleep time is refused `sleep-unsupported`; true = it does
   supportsPin     : { model: boolean, effort: boolean, agent: boolean }
   validatesModel  : boolean   // checks `model` against the runtime's own list at create and refuses an unknown id `invalid` (§4.3, muster #287)
   remoteControl?  : { toggle: boolean, off: boolean }   // can turn a RUNNING session's remote control on (and off); absent = cannot (muster #269)

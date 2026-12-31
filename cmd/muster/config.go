@@ -233,6 +233,29 @@ type fileConfig struct {
 		} `json:"appliesTo,omitempty"`
 	} `json:"createPolicy,omitempty"`
 
+	// Sleep is the operator's machine-wide bounds on how long a session's engine
+	// may stay idle before it is stopped, keeping the session (muster #1026;
+	// docs/adr/engine-sleep.md, decision 8).
+	//
+	//   "sleep": { "default": "30m", "shortest": "5m", "longest": "2h" }
+	//
+	// `default` is what a create that names no `sleepAfter` is given; absent, a
+	// create is left to its driver's own default (which is `never`, unless the
+	// driver has one, such as opencode's idle stop). `shortest` and `longest` are
+	// durations only and bound every value a caller names: with `longest` set,
+	// `"never"` is out of bounds, so `default` must name a duration then, or the
+	// start fails saying why. `shortest` absent is zero. A default outside the
+	// bounds, or a `shortest` above `longest`, stops the start.
+	//
+	// Config-file-only and per machine, like CreatePolicy and SessionEnv, and read
+	// at start: changing it needs a restart (the loader refuses the unknown key on
+	// an older binary, so removing `sleep` first is how an operator goes back).
+	Sleep *struct {
+		Default  string `json:"default,omitempty"`
+		Shortest string `json:"shortest,omitempty"`
+		Longest  string `json:"longest,omitempty"`
+	} `json:"sleep,omitempty"`
+
 	// Opencode holds this machine's settings for the opencode runtime that are
 	// not environment variables: Agents (muster #396), the path of a JSON file of
 	// agents every isolated opencode session on this machine receives, so an agent
@@ -938,6 +961,21 @@ func (c *fileConfig) createPolicy() createpolicy.Policy {
 		out = append(out, r)
 	}
 	return out
+}
+
+// sleepPolicy converts the `sleep` key into internal/createpolicy's own type,
+// the same division createPolicy() keeps: this file knows the JSON shape,
+// the package owns what a valid policy means (createpolicy.SleepPolicy.Validate
+// is called by the caller).
+func (c *fileConfig) sleepPolicy() createpolicy.SleepPolicy {
+	if c == nil || c.Sleep == nil {
+		return createpolicy.SleepPolicy{}
+	}
+	return createpolicy.SleepPolicy{
+		Default:  fleet.SleepAfter(c.Sleep.Default),
+		Shortest: fleet.SleepAfter(c.Sleep.Shortest),
+		Longest:  fleet.SleepAfter(c.Sleep.Longest),
+	}
 }
 
 // knownRuntimeIDs is every runtime id this build can register on a machine —

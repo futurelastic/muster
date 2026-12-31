@@ -443,6 +443,22 @@ type DriverCapabilities struct {
 	// SupportsResume reports whether sessions survive a service restart.
 	SupportsResume bool `json:"supportsResume"`
 
+	// Sleep reports whether this runtime can stop its engine when the session is
+	// idle and start it again on the next message (muster #1026, the `sleep`
+	// capability of docs/adr/engine-sleep.md decision 7).
+	//
+	// It is a tri-state like the #379 flags below: absent means NOT DECLARED (an
+	// older peer, or a machine not reached), declared false means the driver says
+	// it cannot, declared true means it can. A create that names a sleep time on a
+	// runtime that has not declared true is refused `sleep-unsupported`; `never`
+	// and an absent value are not tested against it, because a driver that never
+	// stops an idle engine keeps `never` by doing nothing.
+	//
+	// A driver may stop idle engines by a setting of its own without declaring
+	// `sleep` (opencode's idle stop, driver.IdleStopper); such a driver declares
+	// false here and still honours a `never` it is handed.
+	Sleep *bool `json:"sleep,omitempty"`
+
 	SupportsPin PinSupport `json:"supportsPin"`
 
 	// ValidatesModel reports whether the driver checks SessionSpec.Model

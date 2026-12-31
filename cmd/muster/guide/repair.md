@@ -301,6 +301,13 @@ enforce. Change the rule, or run those creates elsewhere.
 A default package cache cannot be used. Fix the seed path the row names, or
 remove the `packageCache` key.
 
+### sleep.policy
+
+The `sleep` object in the config file is in force. A create that names a
+`sleepAfter` outside its bounds is refused `400 sleep-out-of-bounds`. Widen the
+bounds, or remove the `sleep` key to go back to each runtime's own default, and
+restart: `sleep` is read once at startup.
+
 ### delivery.modules
 
 A module named in `FLEET_DELIVERY_MODULES` cannot be found or run. Install it,

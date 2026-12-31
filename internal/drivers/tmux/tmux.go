@@ -1509,6 +1509,9 @@ func (d *Driver) Capabilities() fleet.DriverCapabilities {
 		DeliversNextTurn: d.nextTurnRoot() != "",
 		ConfirmsDelivery: false,
 		SupportsResume:   true,
+		// muster #1026: the terminal runtime does not sleep its engine (ADR
+		// decision 7), and stops no engine for being idle either.
+		Sleep: fleet.Declared(false),
 		SupportsPin: fleet.PinSupport{
 			Model:  true,
 			Effort: true,

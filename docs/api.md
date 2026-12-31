@@ -180,6 +180,7 @@ the same on every machine running one build.
 | `POST` | `…/{id}/rename` | Change the session's name, and the runtime's own title if it keeps one (on the terminal runtime the id moves with it — see the section) | `rename` | yes |
 | `POST` | `…/{id}/labels` | Set or delete caller-supplied labels | `label` | yes |
 | `POST` | `…/{id}/remote-control` | Turn a running session's remote control on or off | `remote-control` ⚠️ | yes |
+| `POST` | `…/{id}/sleep` | Set how long a running session's engine may stay idle before it stops, or `"never"` | `send` | yes |
 | `POST` | `…/{id}/model` | Switch a running session's model, to a value the runtime advertises | `model` | yes |
 | `POST` | `…/{id}/effort` | Switch a running session's effort level, to a value the runtime advertises | `effort` | yes |
 | `POST` | `…/{id}/revive` | Bring a session a restart left `unknown` back, handing over the environment it was created with | `create` and `send` ⚠️ | yes |

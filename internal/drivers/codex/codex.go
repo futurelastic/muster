@@ -376,6 +376,7 @@ func (d *Driver) Capabilities() fleet.DriverCapabilities {
 	d.mu.Unlock()
 	return fleet.DriverCapabilities{
 		SupportsResume:         true,
+		Sleep:                  fleet.Declared(false), // muster #1026: no idle sleep, no idle stop
 		Switch:                 switches(d.Models()),
 		ObservesState:          true,
 		ConfirmsDelivery:       true,

@@ -697,6 +697,11 @@ type knownSession struct {
 	// interrupted is set on a relaunched session whose last turn did not finish
 	// before the service stopped. A new turn (Send) clears it.
 	interrupted *fleet.TurnEnd
+	// sleepNever is true when the create asked for `sleepAfter: "never"` (muster
+	// #1026), kept across a restart in the session's record: FLEET_OPENCODE_IDLE_STOP
+	// leaves such a session running, and every fleet.Session this driver reports for
+	// it carries sleepAfter "never".
+	sleepNever bool
 	// turn is what this driver has learned of how the session's newest turn ended
 	// (muster #426; lastturn.go), kept so a listing can say so without asking.
 	turn turnRecord
@@ -1359,6 +1364,11 @@ func (d *Driver) Capabilities() fleet.DriverCapabilities {
 		// remembered, relaunched at start and confirmed by id, and one that cannot
 		// be relaunched faithfully is listed unknown with the reason.
 		SupportsResume: d.store != nil,
+		// muster #1026: this driver does not declare `sleep` — it stops idle
+		// engines by FLEET_OPENCODE_IDLE_STOP instead, and keeps a `never` it is
+		// handed (park.go). IdleStopper, below, is how the service knows it stops
+		// idle engines at all.
+		Sleep: fleet.Declared(false),
 		// muster #714: not a relaunch: closing one of these sessions drops the
 		// conversation with it, so there is nothing a resume could continue.
 		Relaunches: fleet.Declared(false),
@@ -1447,6 +1457,15 @@ func (d *Driver) Capabilities() fleet.DriverCapabilities {
 		// Capabilities).
 		Source: fleet.CapabilitiesObserved,
 	}
+}
+
+// StopsIdleEngines reports whether this driver stops an idle engine by a setting
+// of its own, rather than by the `sleep` capability (muster #1026).
+// Implements driver.IdleStopper. It is the idle stop with a state directory, in
+// isolated mode — shared mode has one server for every session and cannot stop
+// one of them.
+func (d *Driver) StopsIdleEngines() bool {
+	return d.idleStop > 0 && d.store != nil && d.shared == nil
 }
 
 // bounded applies this driver's declared deadline, or the caller's if

@@ -272,6 +272,12 @@ type Driver struct {
 	// supportsNextTurn is what the peer's /v1/health said about a send's
 	// `turn: "next"` (muster #749) — see requireNextTurn.
 	supportsNextTurn *bool
+	// supportsSleepAfter is what the peer's /v1/health said about the `sleepAfter`
+	// create field and the sleep route (muster #1026). It is not trusted from the
+	// cache: a create that names a sleep time asks each time (requireSleepAfter),
+	// like requireAccount, because a yes from a build the peer has since been moved
+	// off would let a session be parked that the caller asked to keep running.
+	supportsSleepAfter *bool
 	// launchSettingsOutsideBypass is the key list the peer's /v1/health
 	// advertised for `settings` on a session NOT in bypass mode (muster #254).
 	// Nil means the peer has not answered or predates #254 — whose `settings`
@@ -777,6 +783,10 @@ type peerHealthBody struct {
 	// SupportsAccount is absent on a peer that predates the `account` create
 	// field (muster #795). Not cached: see requireAccount.
 	SupportsAccount *bool `json:"supportsAccount"`
+	// SupportsSleepAfter is absent on a peer that predates the `sleepAfter` create
+	// field and the sleep route (muster #1026). Not trusted from the cache: see
+	// requireSleepAfter.
+	SupportsSleepAfter *bool `json:"supportsSleepAfter"`
 }
 
 // learnHealthLocked stores everything a health answer says that this driver
@@ -807,6 +817,7 @@ func (d *Driver) learnHealthLocked(h peerHealthBody) {
 	d.supportsLaunchSettings = h.SupportsLaunchSettings
 	d.supportsStatusLinePlanLimits = h.SupportsStatusLinePlanLimits
 	d.supportsNextTurn = h.SupportsNextTurn
+	d.supportsSleepAfter = h.SupportsSleepAfter
 	d.launchSettingsOutsideBypass = h.LaunchSettingsOutsideBypass
 }
 
@@ -1073,6 +1084,31 @@ func (d *Driver) requireAccount(ctx context.Context, req fleet.Request) error {
 			Kind: fleet.ErrorUnsupported,
 			Message: fmt.Sprintf("peer %s does not carry \"account\" (older build); no session was started, because it "+
 				"could only be started there on another account", d.machine),
+			Machine: d.machine,
+		}
+	}
+	return nil
+}
+
+// requireSleepAfter refuses relaying to a peer that would drop a `sleepAfter`
+// the caller named, `never` included (muster #1026). The peer is asked EACH time,
+// like requireAccount: a cached yes from a build the peer has since been moved
+// off would let a session be parked that the caller asked to keep running (or,
+// for `never`, the reverse). The check runs before anything crosses, so no
+// session is started on the wrong promise.
+func (d *Driver) requireSleepAfter(ctx context.Context, req fleet.Request) error {
+	h, err := d.peerHealth(ctx, req)
+	if err != nil {
+		return fmt.Errorf("remote: could not confirm %s carries \"sleepAfter\", so no session was started on it: %w", d.machine, err)
+	}
+	d.mu.Lock()
+	d.learnHealthLocked(h)
+	d.mu.Unlock()
+	if h.SupportsSleepAfter == nil || !*h.SupportsSleepAfter {
+		return &fleet.Error{
+			Kind:    fleet.ErrorUnsupported,
+			Reason:  fleet.ReasonSleepUnsupported,
+			Message: fmt.Sprintf("peer %s does not carry \"sleepAfter\" or the sleep route (older build); leave sleepAfter out of the create", d.machine),
 			Machine: d.machine,
 		}
 	}
@@ -2068,6 +2104,12 @@ type createBody struct {
 	// that would drop them rather than send them there to be ignored.
 	Labels map[string]string `json:"labels,omitempty"`
 
+	// SleepAfter travels with the create (muster #1026). Create refuses a peer that
+	// has not confirmed it carries the field — see requireSleepAfter — for ANY named
+	// value, `never` included: an older peer would drop it, answer 201, and park the
+	// session it was asked to keep running. `never` is not sent as a missing field.
+	SleepAfter fleet.SleepAfter `json:"sleepAfter,omitempty"`
+
 	// Marker is the session-type stamp (fleet.SessionSpec.Marker) — dropping
 	// it does not fail the create, it just leaves the peer's copy invisible
 	// to whatever tooling on THAT machine groups sessions by type.
@@ -2135,6 +2177,12 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 		Sandbox:              spec.Sandbox,
 		StatusLinePlanLimits: spec.StatusLinePlanLimits,
 		Account:              spec.Account,
+		SleepAfter:           spec.SleepAfter,
+	}
+	if spec.SleepAfter != "" {
+		if err := d.requireSleepAfter(ctx, req); err != nil {
+			return fleet.Session{}, err
+		}
 	}
 	if spec.Account != "" {
 		if err := d.requireAccount(ctx, req); err != nil {
@@ -2900,6 +2948,46 @@ func (d *Driver) SetRemoteControl(ctx context.Context, req fleet.Request, ref fl
 }
 
 var _ driver.RemoteControlSetter = (*Driver)(nil)
+
+// SetSleep asks the peer to change a session's idle sleep time (POST …/sleep,
+// muster #1026). The peer applies its own grant and its own operator bounds; a
+// refusal arrives as the peer's own typed error, including `sleep-out-of-bounds`
+// judged with the peer's configuration. A peer that predates the route answers
+// with its router's 404, reported as unsupported for the same reason
+// SetRemoteControl does — "older build", and the caller is told it was not
+// changed.
+func (d *Driver) SetSleep(ctx context.Context, req fleet.Request, ref fleet.SessionRef, after fleet.SleepAfter) (fleet.Ack, error) {
+	ctx, cancel := d.bounded(ctx)
+	defer cancel()
+
+	path := fmt.Sprintf("/v1/machines/%s/sessions/%s/sleep",
+		url.PathEscape(string(d.machine)), url.PathEscape(ref.ID))
+	if want := req.Expect.StartedAt; want != nil {
+		path += "?startedAt=" + url.QueryEscape(want.UTC().Format(time.RFC3339Nano))
+	}
+	var out fleet.Ack
+	path = withRuntimeHint(req, path)
+	if err := d.do(ctx, req, http.MethodPost, path, sleepRequest{SleepAfter: after}, &out); err != nil {
+		if routeMissing(err) {
+			return fleet.Ack{}, &fleet.Error{
+				Kind:    fleet.ErrorUnsupported,
+				Reason:  fleet.ReasonSleepUnsupported,
+				Message: fmt.Sprintf("peer %s has no sleep route (older build)", d.machine),
+				Machine: d.machine,
+			}
+		}
+		return fleet.Ack{}, err
+	}
+	return out, nil
+}
+
+var _ driver.Sleeper = (*Driver)(nil)
+
+// sleepRequest is the body of the sleep route as relayed to a peer; the peer's
+// own handler (handleSleep) decodes the same shape.
+type sleepRequest struct {
+	SleepAfter fleet.SleepAfter `json:"sleepAfter"`
+}
 
 // SwitchModel asks the peer to switch a session's model (POST …/model, muster
 // #526). The peer applies its own grant and checks the value against its own

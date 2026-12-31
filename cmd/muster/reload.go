@@ -357,6 +357,10 @@ func restartOnly(running, next *fileConfig) []string {
 	// The create policy (#509) is handed to the service once, at start, so a live edit
 	// would read as applied while every create kept the old decision.
 	check("createPolicy", running.CreatePolicy, next.CreatePolicy)
+	// The machine-wide sleep bounds (#1026) are handed to the service once, at
+	// start, so a live edit would read as applied while every create and the
+	// sleep route kept the old bounds.
+	check("sleep", running.Sleep, next.Sleep)
 	check("opencode", running.Opencode, next.Opencode)
 	// The codex runtime (#911) is built once, at start.
 	check("codex", running.Codex, next.Codex)

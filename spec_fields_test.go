@@ -99,6 +99,9 @@ var specFieldTypes = map[string]any{
 	"ClosedFor":     ClosedFor{},
 	"ParentSession": ParentSession{},
 
+	// #1026: where a session's engine is — waking, awake or asleep.
+	"EngineState": EngineState{},
+
 	// #509: the portable agent definition a create carries.
 	"AgentSpec":      AgentSpec{},
 	"AgentKnowledge": AgentKnowledge{},
