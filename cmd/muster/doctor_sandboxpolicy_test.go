@@ -50,6 +50,7 @@ func TestCheckSandboxPolicy(t *testing.T) {
 		want    rowStatus
 		summary []string
 		detail  []string
+		absent  []string
 	}{
 		{
 			name: "no policy passes without measuring the host", policy: nil, enabled: both, host: neverMeasured,
@@ -106,6 +107,25 @@ func TestCheckSandboxPolicy(t *testing.T) {
 			policy: createpolicy.Policy{sandboxRuleOf(createpolicy.SandboxRequired, sessionenv.Scope{Runtimes: []string{string(codex.DefaultRuntime)}})},
 			want:   statusPass, detail: []string{"reaches no runtime this machine enables"},
 		},
+		{
+			// The gap the first cut of #1039 left: on a host that offers the
+			// sandbox, codex still cannot close the network, so a required
+			// `closed` rule refuses every create in its scope.
+			name: "codex cannot close the network, so a required closed rule fails", enabled: append(both, codex.DefaultRuntime), host: hostThatOffers,
+			policy: createpolicy.Policy{sandboxRuleOf(createpolicy.SandboxRequired, sessionenv.Scope{Runtimes: []string{string(codex.DefaultRuntime)}})},
+			want:   statusFail, summary: []string{string(codex.DefaultRuntime), "open"},
+		},
+		{
+			name: "a default closed rule on codex warns that a create naming no sandbox is refused", enabled: append(both, codex.DefaultRuntime), host: hostThatOffers,
+			policy: createpolicy.Policy{sandboxRuleOf(createpolicy.SandboxDefault, sessionenv.Scope{Runtimes: []string{string(codex.DefaultRuntime)}})},
+			want:   statusWarn, summary: []string{"default sandbox is not applied", "refused unless it names a sandbox of its own"}, absent: []string{"runs unconfined"},
+		},
+		{
+			name: "an open rule on codex passes", enabled: append(both, codex.DefaultRuntime), host: hostThatOffers,
+			policy: createpolicy.Policy{{AppliesTo: sessionenv.Scope{Runtimes: []string{string(codex.DefaultRuntime)}},
+				Sandbox: &createpolicy.SandboxRule{Mode: createpolicy.SandboxDefault, Spec: fleet.SandboxSpec{Network: fleet.SandboxNetworkOpen}}}},
+			want: statusPass, summary: []string{"can enforce"},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			row := checkSandboxPolicy(tc.policy, tc.enabled, tc.off, tc.host)
@@ -120,6 +140,11 @@ func TestCheckSandboxPolicy(t *testing.T) {
 			for _, s := range tc.detail {
 				if !strings.Contains(row.Detail, s) {
 					t.Errorf("detail %q lacks %q", row.Detail, s)
+				}
+			}
+			for _, s := range tc.absent {
+				if strings.Contains(row.Summary, s) {
+					t.Errorf("summary %q has %q", row.Summary, s)
 				}
 			}
 		})
@@ -141,26 +166,53 @@ func TestDoctor_ReportsTheSandboxPolicyRow(t *testing.T) {
 	}
 
 	// muster #1039: a rule that names codex is judged where the file turns the
-	// runtime on, and reads as reaching no runtime where it does not.
-	codexRule := map[string]any{
-		"appliesTo": map[string]any{"runtimes": []any{string(codex.DefaultRuntime)}},
-		"sandbox":   map[string]any{"mode": "required", "network": "closed"},
+	// runtime on, and reads as reaching no runtime where it does not. The host here
+	// OFFERS the sandbox, so the runtime's own `open`-only network is what decides
+	// the row — a host that refuses would fail the row for another reason and hide
+	// the gap.
+	doctorSandboxHost = func() *sandbox.HostReport { return hostThatOffers() }
+	codexRule := func(mode, network string) map[string]any {
+		return map[string]any{
+			"appliesTo": map[string]any{"runtimes": []any{string(codex.DefaultRuntime)}},
+			"sandbox":   map[string]any{"mode": mode, "network": network},
+		}
 	}
-	on := filepath.Join(t.TempDir(), "fleet.json")
-	putCfg(t, on, startupDoc(map[string]any{
-		"codex":        map[string]any{"package": t.TempDir()},
-		"createPolicy": []any{codexRule},
-	}))
-	row = rowByID(t, runChecks(context.Background(), testDoctorEnv(map[string]string{"FLEET_CONFIG": on, "FLEET_RUNTIME": "none"})), "sandbox.policy")
-	if row.Status != statusFail || !strings.Contains(row.Summary, string(codex.DefaultRuntime)) {
-		t.Fatalf("sandbox.policy with the codex runtime on = %+v, want the codex rule judged", row)
-	}
-	if strings.Contains(row.Detail, "reaches no runtime") {
-		t.Fatalf("sandbox.policy with the codex runtime on judged the rule unreached: %+v", row)
+	withCodex := func(rule map[string]any) map[string]string {
+		path := filepath.Join(t.TempDir(), "fleet.json")
+		putCfg(t, path, startupDoc(map[string]any{
+			"codex":        map[string]any{"package": t.TempDir()},
+			"createPolicy": []any{rule},
+		}))
+		return map[string]string{"FLEET_CONFIG": path, "FLEET_RUNTIME": "none"}
 	}
 
+	// required + closed: every create in its scope is refused.
+	row = rowByID(t, runChecks(context.Background(), testDoctorEnv(withCodex(codexRule("required", "closed")))), "sandbox.policy")
+	if row.Status != statusFail || !strings.Contains(row.Summary, string(codex.DefaultRuntime)) || !strings.Contains(row.Summary, "open") {
+		t.Fatalf("sandbox.policy codex required+closed = %+v, want a fail naming the open-only runtime", row)
+	}
+	if strings.Contains(row.Detail, "reaches no runtime") {
+		t.Fatalf("sandbox.policy judged the codex rule unreached: %+v", row)
+	}
+
+	// default + closed: warned, and the words are the refusal, not "unconfined".
+	row = rowByID(t, runChecks(context.Background(), testDoctorEnv(withCodex(codexRule("default", "closed")))), "sandbox.policy")
+	if row.Status != statusWarn || !strings.Contains(row.Summary, "refused unless it names a sandbox of its own") {
+		t.Fatalf("sandbox.policy codex default+closed = %+v, want a warn that names the refusal", row)
+	}
+	if strings.Contains(row.Summary, "runs unconfined") {
+		t.Fatalf("sandbox.policy codex default+closed still says unconfined: %+v", row)
+	}
+
+	// open: the runtime can enforce it, so the rule passes.
+	row = rowByID(t, runChecks(context.Background(), testDoctorEnv(withCodex(codexRule("default", "open")))), "sandbox.policy")
+	if row.Status != statusPass {
+		t.Fatalf("sandbox.policy codex open = %+v, want pass", row)
+	}
+
+	// No "codex" object: the runtime is off, so the same rule reaches nothing.
 	off := filepath.Join(t.TempDir(), "fleet.json")
-	putCfg(t, off, startupDoc(map[string]any{"createPolicy": []any{codexRule}}))
+	putCfg(t, off, startupDoc(map[string]any{"createPolicy": []any{codexRule("required", "closed")}}))
 	row = rowByID(t, runChecks(context.Background(), testDoctorEnv(map[string]string{"FLEET_CONFIG": off, "FLEET_RUNTIME": "none"})), "sandbox.policy")
 	if row.Status != statusPass || !strings.Contains(row.Detail, "reaches no runtime this machine enables") {
 		t.Fatalf("sandbox.policy with the codex runtime off = %+v, want reaches-no-runtime", row)
