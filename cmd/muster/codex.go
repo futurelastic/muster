@@ -22,6 +22,7 @@ import (
 // The returned stop ends a sign-in or a create in progress; the sessions go on.
 func startCodex(svc *service.Service, cfg codex.Config) (stop func()) {
 	cfg.Logf = func(format string, args ...any) { log.Printf("muster: "+format, args...) }
+	cfg.Logf("codex: %d operator tool server(s) configured", cfg.ToolServers.Len())
 	var built atomic.Pointer[codex.Driver]
 	stopStart := svc.StartOptionalRuntime(context.Background(), service.OptionalRuntime{
 		Runtime:    codex.DefaultRuntime,
@@ -142,6 +143,37 @@ func checkCodexGuard(cfg *fileConfig, goos string) doctorRow {
 // runtime starts on a host that cannot confine it, nor on a macOS where the end of a
 // session cannot be shown or its certificates cannot be read (muster #906). host and
 // problem (codex.SystemProblem) are asked only when it matters.
+// checkCodexMCP names the operator's Codex tool servers without printing any
+// credential: the parser already validated every name and shape at config.load.
+func checkCodexMCP(cfg *fileConfig, cfgFailed bool) doctorRow {
+	row := doctorRow{ID: "runtime.codex.mcp", Refs: []int{1038}}
+	if cfgFailed {
+		row.Status, row.Summary = statusSkip, "undecidable until config.load passes"
+		return row
+	}
+	if cfg == nil || cfg.Codex == nil || len(cfg.Codex.MCP) == 0 {
+		row.Status, row.Summary = statusPass, "no operator tool servers configured"
+		return row
+	}
+	set, err := codex.ParseCodexToolServers(cfg.Codex.MCP)
+	if err != nil {
+		row.Status, row.Summary = statusFail, "codex.mcp: "+err.Error()
+		return row
+	}
+	names := make([]string, 0, set.Len())
+	for _, srv := range set.Servers() {
+		names = append(names, srv.Name)
+	}
+	row.Status = statusPass
+	if set.Len() == 0 {
+		row.Summary = "no operator tool servers configured"
+	} else {
+		row.Summary = strings.Join(names, ", ")
+		row.Summary = fmt.Sprintf("%d operator tool server(s): %s", len(names), row.Summary)
+	}
+	return row
+}
+
 func checkCodexSandbox(cfg *fileConfig, goos string, host func() *sandbox.HostReport, problem func() string) doctorRow {
 	row := doctorRow{ID: "runtime.codex.sandbox", Refs: []int{902, 906}}
 	if _, on := cfg.codexPackage(); !on {

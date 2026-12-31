@@ -1815,6 +1815,33 @@ authority than starting a session).
 - The service logs only how many servers are configured, never a name, a command or an
   address. Claude sessions are unchanged.
 
+### Tool servers the operator gives Codex sessions
+
+A `codex` session gets no tool server from the service user's Codex home. The operator defines them once in `codex.mcp` in the file `FLEET_CONFIG` names, with the same `local`/`remote` shape, `{env:NAME}` credential references, `appliesTo` selectors, and `agentSpec.mcpServers` rule as [`opencode.mcp`](#tool-servers-the-operator-gives-opencode-sessions):
+
+```json
+{
+  "codex": {
+    "mcp": {
+      "cards": {
+        "type": "local",
+        "command": ["/usr/local/bin/cards-mcp", "--stdio"],
+        "environment": { "CARDS_KEY": "{env:CARDS_KEY}" }
+      },
+      "search": {
+        "type": "remote",
+        "url": "https://tools.example/mcp",
+        "headers": { "Authorization": "Bearer {env:SEARCH_TOKEN}" },
+        "timeout": 10000,
+        "appliesTo": { "permissionModes": ["default", "bypass"] }
+      }
+    }
+  }
+}
+```
+
+Codex names are 1 to 32 letters, digits, `-` and `_`, may not contain `__`, may not start with `muster-sessions`, and may not be `codex_apps`. A local `command` must resolve inside the session's granted folders; its server environment is the operator's `environment`, the seat's `HOME` and `TMPDIR`, and the session's `PATH` and `LANG`. Codex always gets `startup_timeout_sec` (the configured timeout, default 10 seconds, at most 20). Approval mode is `prompt` under `default` and `approve` under `auto`/`bypass`. Changing `codex.mcp` is a restart-only edit; `muster doctor` reports the row `runtime.codex.mcp` without values.
+
 ### Plugins an agent definition may name: `opencode.plugins`
 
 A runtime plugin is code the runtime runs inside itself, with a say over every tool call: a guard that

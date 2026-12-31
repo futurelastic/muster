@@ -284,3 +284,50 @@ func TestView_ANonceIsOfOneRequest(t *testing.T) {
 		t.Error("two requests have one nonce")
 	}
 }
+
+// A matching item authorises the form, and the shown values come from the item.
+func TestView_ToolApprovalIsBoundToItsItem(t *testing.T) {
+	const req = `,"serverName":"notes","mode":"form","requestedSchema":{"type":"object","properties":{}},"_meta":{"codex_approval_kind":"mcp_tool_call","tool_name":"write","tool_params":{"n":9007199254740993}}`
+	run := func(mutate func(*aJournal), asks bool, thread string) *view {
+		j := probed()
+		j.turn("turn/started", thread, "one", "inProgress")
+		j.out(`{"method":"item/started","params":{"threadId":%q,"turnId":"one","item":{"type":"mcpToolCall","id":"call-1","server":"notes","tool":"write","arguments":{"n":9007199254740993}}}}`, thread)
+		if mutate != nil {
+			mutate(j)
+		}
+		j.ask("1", askTool, thread, "one", req+`,"message":"untrusted words"`)
+		return j.view(&view{Run: "run", Thread: mainThread, asksTools: asks})
+	}
+	v := run(nil, true, mainThread)
+	if len(v.Asks) != 1 || !v.Asks[0].Shown {
+		t.Fatalf("a matching item did not show the form: %+v", v.Asks)
+	}
+	if q := question(v); !strings.Contains(q, "call the tool write of the tool server notes") ||
+		!strings.Contains(q, `"n": 9007199254740993`) || strings.Contains(q, "untrusted words") {
+		t.Errorf("shown values did not come from the item: %q", q)
+	}
+	if v := run(nil, false, mainThread); question(v) != "" || v.Asks[0].Shown {
+		t.Errorf("a non-default mode asked a person: %+v", v.Asks)
+	}
+	if v := run(nil, true, otherThread); len(v.Asks) != 1 || !v.Asks[0].Shown {
+		t.Errorf("a sub-agent thread's call was not tracked: %+v", v.Asks)
+	}
+	// A different argument (the large number rounded) does not match.
+	wrong := `,"serverName":"notes","mode":"form","requestedSchema":{"type":"object","properties":{}},"_meta":{"codex_approval_kind":"mcp_tool_call","tool_name":"write","tool_params":{"n":9007199254740992}}`
+	j := probed()
+	j.turn("turn/started", mainThread, "one", "inProgress")
+	j.out(`{"method":"item/started","params":{"threadId":%q,"turnId":"one","item":{"type":"mcpToolCall","id":"call-1","server":"notes","tool":"write","arguments":{"n":9007199254740993}}}}`, mainThread)
+	j.ask("1", askTool, mainThread, "one", wrong)
+	if v := j.view(&view{Run: "run", Thread: mainThread, asksTools: true}); question(v) != "" {
+		t.Errorf("a forged argument matched: %+v", v.Asks)
+	}
+	// Completing the item removes its authority.
+	j = probed()
+	j.turn("turn/started", mainThread, "one", "inProgress")
+	j.out(`{"method":"item/started","params":{"threadId":%q,"turnId":"one","item":{"type":"mcpToolCall","id":"call-1","server":"notes","tool":"write","arguments":{"n":9007199254740993}}}}`, mainThread)
+	j.out(`{"method":"item/completed","params":{"threadId":%q,"turnId":"one","item":{"type":"mcpToolCall","id":"call-1","server":"notes","tool":"write","arguments":{"n":9007199254740993}}}}`, mainThread)
+	j.ask("1", askTool, mainThread, "one", req)
+	if v := j.view(&view{Run: "run", Thread: mainThread, asksTools: true}); question(v) != "" {
+		t.Errorf("a completed item still authorised the form: %+v", v.Asks)
+	}
+}

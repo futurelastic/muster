@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -91,7 +92,7 @@ const (
 	askLost            // the records that would say it are gone
 )
 
-// mcpCall is a running mcpToolCall item of this thread. It is the authority for what a
+// mcpCall is a running mcpToolCall item of a thread. It is the authority for what a
 // tool-call approval asks: the request's message and _meta are never shown.
 type mcpCall struct {
 	thread, turn, id, server, tool string
@@ -100,8 +101,9 @@ type mcpCall struct {
 }
 
 func (v *view) runningToolCall(thread, turn, item, server, tool string, arguments json.RawMessage) {
+	arguments = normalizeToolArgs(arguments)
 	v.mcpCalls = append(v.mcpCalls, mcpCall{thread: thread, turn: turn, id: item,
-		server: server, tool: tool, arguments: slices.Clone(arguments)})
+		server: server, tool: tool, arguments: arguments})
 }
 
 func (v *view) endToolCall(thread, turn, item string) {
@@ -110,11 +112,50 @@ func (v *view) endToolCall(thread, turn, item string) {
 	})
 }
 
-// claimToolCall matches all identifying fields and canonical arguments of one open
-// item; an item can be claimed by one approval request only.
-func (v *view) claimToolCall(thread, turn, server, tool string, arguments json.RawMessage) *mcpCall {
-	var want any
-	if json.Unmarshal(arguments, &want) != nil {
+func (v *view) endToolCalls(which func(mcpCall) bool) {
+	v.mcpCalls = slices.DeleteFunc(v.mcpCalls, which)
+}
+
+// normalizeToolArgs treats absent, null and {} as the same empty object.
+func normalizeToolArgs(raw json.RawMessage) json.RawMessage {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var val any
+	if len(bytes.TrimSpace(raw)) == 0 || dec.Decode(&val) != nil || val == nil {
+		return json.RawMessage(`{}`)
+	}
+	if m, ok := val.(map[string]any); ok && len(m) == 0 {
+		return json.RawMessage(`{}`)
+	}
+	b, err := json.Marshal(val)
+	if err != nil {
+		return json.RawMessage(`{}`)
+	}
+	return b
+}
+
+// decodeJSONNumber decodes one JSON value with UseNumber, preserving large numbers.
+func decodeJSONNumber(raw json.RawMessage) (any, bool) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var val any
+	if err := dec.Decode(&val); err != nil {
+		return nil, false
+	}
+	if dec.More() {
+		return nil, false
+	}
+	return val, true
+}
+
+// matchToolCall finds an unclaimed open item matching every identifying field and
+// the decoded arguments. If claim is true that item is marked used.
+func (v *view) matchToolCall(thread, turn, server, tool string, arguments json.RawMessage, claim bool) *mcpCall {
+	if !v.asksTools {
+		return nil
+	}
+	want, ok := decodeJSONNumber(normalizeToolArgs(arguments))
+	if !ok {
 		return nil
 	}
 	for i := range v.mcpCalls {
@@ -122,21 +163,45 @@ func (v *view) claimToolCall(thread, turn, server, tool string, arguments json.R
 		if c.claimed || c.thread != thread || c.turn != turn || c.server != server || c.tool != tool {
 			continue
 		}
-		var got any
-		if json.Unmarshal(c.arguments, &got) != nil || !jsonEqual(got, want) {
+		got, ok := decodeJSONNumber(c.arguments)
+		if !ok || !reflect.DeepEqual(got, want) {
 			continue
 		}
-		c.claimed = true
+		if claim {
+			c.claimed = true
+		}
 		return c
 	}
 	return nil
 }
 
-// jsonEqual compares decoded JSON values, independent of object key order.
-func jsonEqual(a, b any) bool {
-	ja, _ := json.Marshal(a)
-	jb, _ := json.Marshal(b)
-	return bytes.Equal(ja, jb)
+func (v *view) claimToolCall(thread, turn, server, tool string, arguments json.RawMessage) *mcpCall {
+	return v.matchToolCall(thread, turn, server, tool, arguments, true)
+}
+
+// wouldShowToolApproval is the link's early check: the view has already folded the
+// request, and only a matching open item lets it reach the session.
+func (v *view) wouldShowToolApproval(m taken) bool {
+	var p struct {
+		ThreadID string `json:"threadId"`
+		TurnID   string `json:"turnId"`
+		Server   string `json:"serverName"`
+		Mode     string `json:"mode"`
+		Schema   struct {
+			Properties map[string]json.RawMessage `json:"properties"`
+		} `json:"requestedSchema"`
+		Meta struct {
+			Kind   string           `json:"codex_approval_kind"`
+			Grant  bool             `json:"codex_conversation_grant"`
+			Tool   string           `json:"tool_name"`
+			Params *json.RawMessage `json:"tool_params"`
+		} `json:"_meta"`
+	}
+	if json.Unmarshal(m.Params, &p) != nil || p.Mode != "form" || p.Meta.Kind != "mcp_tool_call" ||
+		p.Meta.Grant || p.Meta.Tool == "" || len(p.Schema.Properties) != 0 || p.Meta.Params == nil {
+		return false
+	}
+	return v.matchToolCall(p.ThreadID, p.TurnID, p.Server, p.Meta.Tool, *p.Meta.Params, false) != nil
 }
 
 // patch is a file change that was announced and has not ended.
@@ -428,6 +493,7 @@ func (v *view) rewritten(p *patch) {
 // turnOver: what a turn of any thread asked for falls away with it.
 func (v *view) turnOver(thread, turn string) {
 	v.patches = slices.DeleteFunc(v.patches, func(p *patch) bool { return p.thread == thread && p.turn == turn })
+	v.endToolCalls(func(c mcpCall) bool { return turn != "" && c.thread == thread && c.turn == turn })
 	v.endAsks(askTurnOver, func(a *ask) bool { return turn != "" && a.Thread == thread && a.Turn == turn })
 }
 
@@ -443,6 +509,7 @@ func (v *view) endAsks(how askEnd, which func(*ask) bool) {
 
 func (v *view) endAllAsks(how askEnd) {
 	v.patches = nil
+	v.mcpCalls = nil
 	v.endAsks(how, func(*ask) bool { return true })
 }
 

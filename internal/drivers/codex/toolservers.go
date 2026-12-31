@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -162,14 +161,16 @@ func (t toolServersStart) withSeatEnv(dir string) toolServersStart {
 				env["HOME"] = filepath.Join(dir, homeName)
 				env["TMPDIR"] = filepath.Join(dir, tmpName)
 			}
-			env["PATH"] = systemPath()
-			if lang := os.Getenv("LANG"); lang != "" {
+			if path := t.env["PATH"]; path != "" {
+				env["PATH"] = path
+			}
+			if lang := t.env["LANG"]; lang != "" {
 				env["LANG"] = lang
 			}
 		}
 	}
 	upd(t.rendered, true)
-	upd(t.shown, false)
+	upd(t.shown, true)
 	return t
 }
 
@@ -231,20 +232,8 @@ func renderToolServer(s toolserver.Server, env map[string]string, mode string) (
 			realEnv[k] = env[name]
 			shownEnv[k] = masked(name)
 		}
-		// The local server runs in the session's own environment. HOME and TMPDIR
-		// are the seat's when the session environment carries them, never the service's.
-		if h, ok := env["HOME"]; ok && h != "" {
-			realEnv["HOME"], shownEnv["HOME"] = h, h
-		}
-		if t, ok := env["TMPDIR"]; ok && t != "" {
-			realEnv["TMPDIR"], shownEnv["TMPDIR"] = t, t
-		}
-		if path := os.Getenv("PATH"); path != "" {
-			realEnv["PATH"], shownEnv["PATH"] = path, path
-		}
-		if lang := os.Getenv("LANG"); lang != "" {
-			realEnv["LANG"], shownEnv["LANG"] = lang, lang
-		}
+		// HOME, TMPDIR, PATH and LANG are added from the session environment or
+		// the seat by withSeatEnv; renderToolServer only carries credentials.
 		if len(realEnv) > 0 {
 			real["env"], shown["env"] = realEnv, shownEnv
 		}

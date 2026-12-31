@@ -72,6 +72,9 @@ type view struct {
 	Asks []*ask `json:"asks,omitempty"`
 	// mcpCalls are running mcpToolCall items, not saved: an approval request is live.
 	mcpCalls []mcpCall `json:"-"`
+	// asksTools: this session's records are from permission mode default, the only
+	// mode in which a tool-call approval may ask a person. Not saved; set from rec.Mode.
+	asksTools bool
 
 	// Tool is what the server last said of the messaging tool.
 	Tool string `json:"tool,omitempty"`
@@ -448,6 +451,21 @@ func (v *view) told(method string, params json.RawMessage, at time.Time) {
 		}
 		return
 	}
+	if p.Item.Type == "mcpToolCall" && (method == "item/started" || method == "item/completed") {
+		var call struct {
+			ID        string          `json:"id"`
+			Server    string          `json:"server"`
+			Tool      string          `json:"tool"`
+			Arguments json.RawMessage `json:"arguments"`
+		}
+		if json.Unmarshal(readItem(params), &call) == nil && call.ID != "" {
+			if method == "item/started" {
+				v.runningToolCall(p.ThreadID, p.TurnID, call.ID, call.Server, call.Tool, call.Arguments)
+			} else {
+				v.endToolCall(p.ThreadID, p.TurnID, call.ID)
+			}
+		}
+	}
 	switch {
 	case method == "turn/completed":
 		v.turnOver(p.ThreadID, p.Turn.ID)
@@ -493,21 +511,6 @@ func (v *view) told(method string, params json.RawMessage, at time.Time) {
 		v.spentTurn(true, e.Cause, at)
 	case "item/started", "item/completed":
 		switch {
-		case p.Item.Type == "mcpToolCall":
-			var call struct {
-				ID        string          `json:"id"`
-				Server    string          `json:"server"`
-				Tool      string          `json:"tool"`
-				Arguments json.RawMessage `json:"arguments"`
-			}
-			if json.Unmarshal(readItem(params), &call) == nil && call.ID != "" {
-				// The item shape is read from the frame; readItem is defined below.
-				if method == "item/started" {
-					v.runningToolCall(p.ThreadID, p.TurnID, call.ID, call.Server, call.Tool, call.Arguments)
-				} else {
-					v.endToolCall(p.ThreadID, p.TurnID, call.ID)
-				}
-			}
 		case p.Item.Type == "userMessage" && p.Item.ClientID != "":
 			if s := v.message(p.Item.ClientID); s != nil {
 				s.seen = true
@@ -705,7 +708,7 @@ func (v *view) found(turn string, at time.Time) {
 // read again.
 func (v *view) quiet() bool {
 	_, subs := v.subsAtWork()
-	return v.Turn == "" && subs == 0 && !v.unlisted && !v.Blind && !v.Exited && v.ProbeCall == 0 && len(v.Asks) == 0 && len(v.patches) == 0 &&
+	return v.Turn == "" && subs == 0 && !v.unlisted && !v.Blind && !v.Exited && v.ProbeCall == 0 && len(v.Asks) == 0 && len(v.mcpCalls) == 0 && len(v.patches) == 0 &&
 		!slices.ContainsFunc(v.sent, func(m *sent) bool { return !m.settled() })
 }
 
@@ -714,6 +717,7 @@ func (v *view) atRest() *view {
 	c := *v
 	c.sent, c.patches, c.Commands, c.Calls, c.Asks = nil, nil, slices.Clone(v.Commands), slices.Clone(v.Calls), nil
 	c.mcpCalls, c.subs, c.Tracked = nil, nil, true
+	c.asksTools = false
 	for _, a := range v.Asks {
 		kept := *a
 		c.Asks = append(c.Asks, &kept)

@@ -73,7 +73,7 @@ func pinnedServer(t *testing.T, cwd string) (run func(command string) string) {
 	})
 	cl, err := attach(keeperDir, "", 0)
 	must(t, err)
-	l := newLink(cl, func(*link, keeper.Frame, []byte) {}, func(message) {})
+	l := newLink(cl, func(*link, keeper.Frame, []byte) {}, func(message) {}, func(message) bool { return false })
 	t.Cleanup(l.close)
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	t.Cleanup(cancel)

@@ -97,6 +97,9 @@ type startRecord struct {
 	Marker   string   `json:"marker"`
 	// Agent is the name of the create's definition, "" for none (agentspec.go).
 	Agent string `json:"agent"`
+	// McpServers are the tool servers the create's definition named, kept so a resume
+	// that no longer finds every one of them waits for it instead of starting without.
+	McpServers []string `json:"mcpServers,omitempty"`
 	// ContextRef is the create's, or definitionOnly, or instructionsOnly. ContextDigest is
 	// of the developer instructions, which are kept in the session's folder; both are ""
 	// when there are none.
@@ -190,6 +193,7 @@ type session struct {
 func newSession(key string, rec record) *session {
 	s := &session{key: key, rec: rec, writing: make(chan struct{}, 1), kick: make(chan struct{}, 1),
 		changed: make(chan struct{}), followed: map[string]bool{}}
+	s.view.asksTools = rec.Mode == fleet.PermissionModeDefault
 	if rec.View != nil { // also one of an earlier keeper run: startRun says what of it goes on
 		s.view = *rec.View.atRest()
 		// A record that an earlier build saved says nothing of the sub-agents.
@@ -342,7 +346,16 @@ func (d *Driver) connect(s *session, cl *keeper.Client, notice func(message)) *l
 	for _, a := range s.view.Asks {
 		a.given = nil // the journal says whether the last link's answer got through
 	}
-	s.link = newLink(cl, func(l *link, f keeper.Frame, body []byte) { d.fold(s, l, f, body) }, notice)
+	person := func(m message) bool {
+		if m.Method == askTool {
+			s.mu.Lock()
+			ok := s.view.wouldShowToolApproval(taken{ID: m.ID, Method: m.Method, Params: m.Params})
+			s.mu.Unlock()
+			return ok
+		}
+		return newAsk(taken{ID: m.ID, Method: m.Method, Params: m.Params}, time.Time{}, nil).Shown
+	}
+	s.link = newLink(cl, func(l *link, f keeper.Frame, body []byte) { d.fold(s, l, f, body) }, notice, person)
 	s.link.version = d.candidate.runs()
 	return s.link
 }
@@ -664,6 +677,7 @@ func (a admission) startRecord(spec fleet.SessionSpec) *startRecord {
 	}
 	slices.Sort(r.EnvNames)
 	if spec.AgentSpec != nil {
+		r.McpServers = slices.Clone(spec.AgentSpec.McpServers)
 		if r.Agent = spec.AgentSpec.Name; r.ContextRef == "" {
 			r.ContextRef = definitionOnly
 		}

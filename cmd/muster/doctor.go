@@ -498,6 +498,11 @@ func runChecks(ctx context.Context, env doctorEnv) []doctorRow {
 	} else {
 		c.add(checkCodexSandbox(cfg, hostOS(), measureHost, codex.SystemProblem))
 	}
+	if c.skipped("runtime.codex.mcp") {
+		c.add(doctorRow{ID: "runtime.codex.mcp"})
+	} else {
+		c.add(checkCodexMCP(cfg, cfgFailed))
+	}
 	// The operator's sandbox policy (#438), judged against the same host report. Only
 	// decidable once the file loads; a machine with no sandbox rule measures nothing.
 	switch {
