@@ -1,9 +1,11 @@
 package tmux
 
 import (
+	"strconv"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 // muster#353: recent runtime versions add an unattended-session countdown to a
@@ -182,5 +184,193 @@ func TestTheCountdownIsMatchedLooselyAroundItsAnchor(t *testing.T) {
 		if _, ok := autoDenyCountdown(row); ok {
 			t.Errorf("%q read as a countdown", row)
 		}
+	}
+}
+
+// countdownSentence is the countdown as the runtime draws it, one row.
+func countdownSentence(w countdownWording, countdown string) string {
+	return "⚠ Claude Code will automatically " + w.verb + " this request in " + countdown + w.tail
+}
+
+// countdownDialogRows is countdownDialogWith for a sentence drawn on the given
+// rows, each without its leading space.
+func countdownDialogRows(rows []string) string {
+	d := permissionDialog("touch /tmp/probe && echo done", "1")
+	var block []string
+	for _, r := range rows {
+		block = append(block, " "+r)
+	}
+	return strings.Replace(d, " Do you want to proceed?", strings.Join(block, "\n")+"\n Do you want to proceed?", 1)
+}
+
+// wrapWords breaks s into rows of at most width runes, at spaces, the way a
+// terminal wraps a sentence. width <= 0 leaves s on one row.
+func wrapWords(s string, width int) []string {
+	if width <= 0 {
+		return []string{s}
+	}
+	var rows []string
+	line := ""
+	for _, word := range strings.Fields(s) {
+		switch {
+		case line == "":
+			line = word
+		case utf8.RuneCountInString(line)+1+utf8.RuneCountInString(word) <= width:
+			line += " " + word
+		default:
+			rows = append(rows, line)
+			line = word
+		}
+	}
+	if line != "" {
+		rows = append(rows, line)
+	}
+	return rows
+}
+
+// splitAtSpaces is s split in two at every space, the way a terminal may break
+// a sentence at any word boundary.
+func splitAtSpaces(s string) [][2]string {
+	var out [][2]string
+	runes := []rune(s)
+	for i, r := range runes {
+		if r == ' ' {
+			out = append(out, [2]string{string(runes[:i]), string(runes[i+1:])})
+		}
+	}
+	return out
+}
+
+// muster#1035: on a narrow pane the runtime wraps the countdown sentence over
+// several rows. Dropping only the row that carries the clock left the rest of
+// the sentence in the question, where it took a row the command needed and
+// moved the nonce. The whole sentence is dropped now, whatever row it breaks
+// on, and the clock still sets autoDenyAt.
+func TestAWrappedCountdownIsDroppedWhole(t *testing.T) {
+	now := time.Date(2026, 12, 31, 9, 0, 0, 0, time.UTC)
+	freezeClock(t, now)
+	plain := parsePrompt(newScreen(countdownDialog("")))
+	if plain == nil {
+		t.Fatal("the dialog was not recognised as a prompt")
+	}
+	// The two real wordings; the third is a verb nobody has seen and is
+	// covered by TestARewordedWrappedCountdownKeepsTheNonceStill.
+	for _, w := range countdownWordings[:2] {
+		sentence := countdownSentence(w, "1:08")
+		check := func(t *testing.T, rows []string) {
+			t.Helper()
+			a := parsePrompt(newScreen(countdownDialogRows(rows)))
+			b := parsePrompt(newScreen(countdownDialogRows(rowsWithClock(rows, "1:06"))))
+			if a == nil || b == nil {
+				t.Fatal("the dialog was not recognised as a prompt")
+			}
+			if a.Nonce != b.Nonce {
+				t.Errorf("nonce moved with the countdown: %s vs %s", a.Nonce, b.Nonce)
+			}
+			if a.Nonce != plain.Nonce || a.Question != plain.Question {
+				t.Errorf("a dialog with a countdown differs from the same one without: %q/%s vs %q/%s",
+					a.Question, a.Nonce, plain.Question, plain.Nonce)
+			}
+			for _, row := range a.QuestionLines {
+				if strings.Contains(row, "automatically") || strings.Contains(row, "unattended") ||
+					strings.Contains(row, "1:08") {
+					t.Errorf("questionLines carries the countdown: %q", a.QuestionLines)
+				}
+			}
+			if a.AutoDenyAt == nil || !a.AutoDenyAt.Equal(now.Add(68*time.Second)) {
+				t.Errorf("autoDenyAt = %v, want %v", a.AutoDenyAt, now.Add(68*time.Second))
+			}
+		}
+		for _, width := range []int{60, 80, 120} {
+			t.Run(w.name+"/width="+strconv.Itoa(width), func(t *testing.T) {
+				check(t, wrapWords(sentence, width))
+			})
+		}
+		for i, pair := range splitAtSpaces(sentence) {
+			t.Run(w.name+"/split="+strconv.Itoa(i), func(t *testing.T) {
+				check(t, pair[:])
+			})
+		}
+	}
+}
+
+// rowsWithClock is rows with the first "1:08" replaced by another clock. The
+// wrapping is the same because the clock has the same width.
+func rowsWithClock(rows []string, clock string) []string {
+	out := make([]string, len(rows))
+	for i, row := range rows {
+		out[i] = strings.Replace(row, "1:08", clock, 1)
+	}
+	return out
+}
+
+// muster#1035: a reworded tail is not matched by the sentence's end anchor, so
+// only the rows through the clock are dropped. The rest of the sentence is left
+// as the screen drew it, but the nonce still holds from tick to tick.
+func TestARewordedWrappedCountdownKeepsTheNonceStill(t *testing.T) {
+	w := countdownWording{"reworded", "cancel", ", so an unattended session is not held up"}
+	sentence := countdownSentence(w, "1:08")
+	for _, width := range []int{60, 80} {
+		t.Run("width="+strconv.Itoa(width), func(t *testing.T) {
+			rows := wrapWords(sentence, width)
+			a := parsePrompt(newScreen(countdownDialogRows(rows)))
+			b := parsePrompt(newScreen(countdownDialogRows(rowsWithClock(rows, "1:06"))))
+			if a == nil || b == nil {
+				t.Fatal("the dialog was not recognised as a prompt")
+			}
+			if a.Nonce != b.Nonce {
+				t.Errorf("nonce moved with the countdown: %s vs %s", a.Nonce, b.Nonce)
+			}
+			if a.AutoDenyAt == nil {
+				t.Error("no deadline reported")
+			}
+		})
+	}
+}
+
+// muster#1035: the wrapped reader joins rows only below the dialog's divider.
+// A command that quotes the sentence, split between "in" and the clock so
+// neither row matches alone, is above it and keeps both rows.
+func TestACommandQuotingTheCountdownKeepsItsRows(t *testing.T) {
+	command := "echo \"⚠ Claude Code will automatically block this request in\"\n" +
+		"echo \"1:08, to avoid holding up an unattended session\""
+	screen := strings.Replace(permissionDialog("PLACEHOLDER", "1"), "   PLACEHOLDER",
+		"   "+strings.ReplaceAll(command, "\n", "\n   "), 1)
+	p := parsePrompt(newScreen(screen))
+	if p == nil {
+		t.Fatal("not recognised")
+	}
+	for _, want := range []string{"this request in", "1:08, to avoid holding up an unattended session"} {
+		if !strings.Contains(p.Question, want) {
+			t.Errorf("question %q lost the command row %q", p.Question, want)
+		}
+	}
+	if p.AutoDenyAt != nil {
+		t.Errorf("a command quoting the sentence set a deadline: %s", p.AutoDenyAt)
+	}
+}
+
+// muster#1035: a warning notice directly above the countdown is its own row.
+// The wrapped reader stops at a row that opens with the warning glyph, so the
+// warning stays in the question and only the countdown sentence is dropped.
+func TestAWarningAboveTheCountdownStays(t *testing.T) {
+	warning := "⚠ Claude Code can't be sure it read this command the way the shell will, " +
+		"so it can't rule out a dangerous removal. Read the command, and don't go ahead " +
+		"if you can't tell what it does."
+	rows := append(wrapWords(warning, 80), wrapWords(countdownSentence(countdownWordings[1], "1:08"), 80)...)
+	p := parsePrompt(newScreen(countdownDialogRows(rows)))
+	if p == nil {
+		t.Fatal("not recognised")
+	}
+	if !strings.Contains(p.Question, "can't tell what it does") {
+		t.Errorf("question %q lost the warning", p.Question)
+	}
+	for _, row := range p.QuestionLines {
+		if strings.Contains(row, "automatically") || strings.Contains(row, "unattended") {
+			t.Errorf("questionLines carries the countdown: %q", p.QuestionLines)
+		}
+	}
+	if p.AutoDenyAt == nil {
+		t.Error("no deadline reported")
 	}
 }

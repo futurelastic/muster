@@ -69,15 +69,38 @@ func TestAQuestionPastTheCapKeepsItsLastRows(t *testing.T) {
 
 // Without a header the start is not known: the rows above a permission dialog
 // are the transcript it was drawn under, and only the last few are its ask.
+//
+// muster#1035: the tool-permission footer ("Tab to amend") is the exception —
+// with no rule anywhere in a short capture it anchors the question from the top
+// of the capture and marks it partial, so the command is not cut off. The
+// three-row bound is pinned here with the other footer.
 func TestAQuestionWithNoHeaderKeepsOnlyItsLastRows(t *testing.T) {
 	screen := "  transcript 1\n  transcript 2\n  transcript 3\n  transcript 4\n  Do you want to proceed?\n" +
-		"  ❯ 1. Yes\n    2. No\n\n  Esc to cancel · Tab to amend"
+		"  ❯ 1. Yes\n    2. No\n\n  Esc to cancel"
 	p := parsePrompt(newScreen(screen))
 	if p == nil {
 		t.Fatal("not recognised as a prompt at all")
 	}
 	if want := "transcript 3 transcript 4 Do you want to proceed?"; p.Question != want {
 		t.Errorf("question = %q, want %q", p.Question, want)
+	}
+}
+
+// The same short capture under the tool-permission footer is anchored from the
+// top and partial: nothing says the rows above the ask are transcript, and the
+// command the dialog asks about may be among them (muster#1035).
+func TestAShortToolPermissionCaptureKeepsEveryRow(t *testing.T) {
+	screen := "  transcript 1\n  transcript 2\n  transcript 3\n  transcript 4\n  Do you want to proceed?\n" +
+		"  ❯ 1. Yes\n    2. No\n\n  Esc to cancel · Tab to amend"
+	p := parsePrompt(newScreen(screen))
+	if p == nil {
+		t.Fatal("not recognised as a prompt at all")
+	}
+	if want := "transcript 1 transcript 2 transcript 3 transcript 4 Do you want to proceed?"; p.Question != want {
+		t.Errorf("question = %q, want %q", p.Question, want)
+	}
+	if !p.QuestionPartial {
+		t.Error("QuestionPartial = false, want true when the footer anchors a short capture")
 	}
 }
 
@@ -133,7 +156,7 @@ func TestQuestionPartialOnUnanchoredBound(t *testing.T) {
 		screen := "  transcript row 1\n  transcript row 2\n  transcript row 3\n  transcript row 4\n" +
 			"  transcript row 5\n  transcript row 6\n  transcript row 7\n" +
 			"  question row 1\n  question row 2\n  question row 3\n  question row 4\n  question row 5\n" +
-			"  ❯ 1. Yes\n    2. No\n\n  Esc to cancel · Tab to amend"
+			"  ❯ 1. Yes\n    2. No\n\n  Esc to cancel"
 		p := parsePrompt(newScreen(screen))
 		if p == nil {
 			t.Fatal("expected prompt")
@@ -151,15 +174,52 @@ func TestQuestionPartialOnUnanchoredBound(t *testing.T) {
 		}
 	})
 
+	t.Run("the tool-permission footer anchors the same short capture from the top", func(t *testing.T) {
+		// muster#1035: the same screen under the tool-permission footer keeps
+		// every row — the command may be among the rows the bound would drop —
+		// and says the question is partial.
+		screen := "  transcript row 1\n  transcript row 2\n  transcript row 3\n  transcript row 4\n" +
+			"  transcript row 5\n  transcript row 6\n  transcript row 7\n" +
+			"  question row 1\n  question row 2\n  question row 3\n  question row 4\n  question row 5\n" +
+			"  ❯ 1. Yes\n    2. No\n\n  Esc to cancel · Tab to amend"
+		p := parsePrompt(newScreen(screen))
+		if p == nil {
+			t.Fatal("expected prompt")
+		}
+		if !p.QuestionPartial {
+			t.Errorf("QuestionPartial = false, want true when the footer anchors a short capture")
+		}
+		want := "transcript row 1 transcript row 2 transcript row 3 transcript row 4 transcript row 5 " +
+			"transcript row 6 transcript row 7 question row 1 question row 2 question row 3 question row 4 question row 5"
+		if p.Question != want {
+			t.Errorf("question = %q\nwant       %q", p.Question, want)
+		}
+	})
+
 	t.Run("does not set questionPartial when unanchored rows fit within the bound", func(t *testing.T) {
 		screen := "  Line one\n  Do you want to proceed?\n" +
-			"  ❯ 1. Yes\n    2. No\n\n  Esc to cancel · Tab to amend"
+			"  ❯ 1. Yes\n    2. No\n\n  Esc to cancel"
 		p := parsePrompt(newScreen(screen))
 		if p == nil {
 			t.Fatal("expected prompt")
 		}
 		if p.QuestionPartial {
 			t.Errorf("QuestionPartial = true, want false when all rows fit within unanchored bound")
+		}
+	})
+
+	t.Run("the tool-permission footer marks the same short capture partial", func(t *testing.T) {
+		screen := "  Line one\n  Do you want to proceed?\n" +
+			"  ❯ 1. Yes\n    2. No\n\n  Esc to cancel · Tab to amend"
+		p := parsePrompt(newScreen(screen))
+		if p == nil {
+			t.Fatal("expected prompt")
+		}
+		if !p.QuestionPartial {
+			t.Errorf("QuestionPartial = false, want true when the footer anchors a short capture")
+		}
+		if want := "Line one Do you want to proceed?"; p.Question != want {
+			t.Errorf("question = %q, want %q", p.Question, want)
 		}
 	})
 
