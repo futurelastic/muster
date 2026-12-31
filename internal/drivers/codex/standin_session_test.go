@@ -622,7 +622,21 @@ func (s *standInThreads) run(t *standInTurn, first standInMessage) {
 		return
 	case sayTool:
 		// Also a cancel drops the call only, and the turn goes on (source).
-		appendTo(calledFile, s.askTool(t, "notes", rest))
+		var call struct {
+			Name      string
+			Arguments json.RawMessage
+		}
+		_ = json.Unmarshal([]byte(rest), &call)
+		if len(call.Arguments) == 0 {
+			call.Arguments = json.RawMessage(`{}`)
+		}
+		id := "call-" + call.Name
+		s.out(`{"method":"item/started","params":{"item":{"type":"mcpToolCall","id":%q,"server":"notes","tool":%q,"status":"inProgress","arguments":%s},"threadId":%q,"turnId":%q},"emittedAtMs":1}`,
+			id, call.Name, call.Arguments, s.id, t.id)
+		word := s.askTool(t, "notes", rest)
+		s.out(`{"method":"item/completed","params":{"item":{"type":"mcpToolCall","id":%q,"server":"notes","tool":%q,"status":"completed","arguments":%s},"threadId":%q,"turnId":%q},"emittedAtMs":2}`,
+			id, call.Name, call.Arguments, s.id, t.id)
+		appendTo(calledFile, word)
 		end("completed", "null")
 		return
 	case sayBoth:
