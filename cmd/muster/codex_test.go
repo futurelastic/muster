@@ -349,3 +349,97 @@ func TestCheckCodexSeats(t *testing.T) {
 		t.Errorf("register damaged: %+v", row)
 	}
 }
+
+// muster #1038: codex.mcp is the operator's tool servers for codex sessions, read by
+// the driver's own parser at start, so the start, doctor and reload agree.
+func TestValidateConfig_CodexToolServers(t *testing.T) {
+	env := testGetenv(map[string]string{"FLEET_RUNTIME": "none"})
+	pkg := filepath.Join(t.TempDir(), "codex")
+	exe := filepath.Join(t.TempDir(), "cards")
+	load := func(mcp string) *fileConfig {
+		t.Helper()
+		cfg, err := parseConfig("c.json", []byte(`{"principals":[{"name":"a","token":"tok-a","grants":["read"]}],
+			"codex":{"package":`+quoteJSON(pkg)+`,"mcp":`+mcp+`}}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cfg
+	}
+	valid := `{"cards":{"type":"local","command":[` + quoteJSON(exe) + `],"environment":{"CARDS_KEY":"{env:CARDS_KEY}"}},` +
+		`"issues":{"type":"remote","url":"https://tools.example/mcp","headers":{"Authorization":"Bearer {env:ISSUES_TOKEN}"}}}`
+	if err := validateConfigExtras(load(valid), env); err != nil {
+		t.Errorf("a whole setting was refused: %v", err)
+	}
+	if err := validateConfigExtras(load(`{}`), env); err != nil {
+		t.Errorf("an empty object was refused: %v", err)
+	}
+	for name, tc := range map[string]struct{ mcp, say string }{
+		"not an object":        {`[]`, `codex.mcp`},
+		"unknown type":         {`{"cards":{"type":"sse"}}`, `codex.mcp "cards": "type"`},
+		"permission key":       {`{"cards":{"type":"local","command":[` + quoteJSON(exe) + `],"permission":{}}}`, `"permission" is not accepted`},
+		"literal header":       {`{"issues":{"type":"remote","url":"https://x.example/mcp","headers":{"Authorization":"Bearer abc123"}}}`, `"headers" "Authorization" is not a reference`},
+		"relative executable":  {`{"cards":{"type":"local","command":["cards"]}}`, `"command"[0]`},
+		"markers refused":      {`{"cards":{"type":"local","command":[` + quoteJSON(exe) + `],"appliesTo":{"markers":["m"]}}}`, `"markers" is not accepted here`},
+		"muster-sessions name": {`{"muster-sessions-x":{"type":"local","command":[` + quoteJSON(exe) + `]}}`, `muster-sessions or muster_sessions`},
+		"muster_sessions name": {`{"muster_sessions_x":{"type":"local","command":[` + quoteJSON(exe) + `]}}`, `muster-sessions or muster_sessions`},
+		"codex_apps name":      {`{"codex_apps":{"type":"local","command":[` + quoteJSON(exe) + `]}}`, `belongs to Codex`},
+		"double underscore":    {`{"a__b":{"type":"local","command":[` + quoteJSON(exe) + `]}}`, `may not contain __`},
+		"long name":            {`{"` + strings.Repeat("a", 33) + `":{"type":"local","command":[` + quoteJSON(exe) + `]}}`, `1 to 32`},
+		"timeout too long":     {`{"cards":{"type":"local","command":[` + quoteJSON(exe) + `],"timeout":20001}}`, `"timeout"`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := validateConfigExtras(load(tc.mcp), env)
+			if err == nil || !strings.Contains(err.Error(), tc.say) {
+				t.Errorf("validateConfigExtras = %v, want %q", err, tc.say)
+			}
+			if strings.Contains(errString(err), "abc123") {
+				t.Errorf("the refusal quotes a credential: %v", err)
+			}
+		})
+	}
+}
+
+// TestDoctor_CodexToolServers is the runtime.codex.mcp row: it names servers, never
+// values, and reports a bad setting as a failure.
+func TestDoctor_CodexToolServers(t *testing.T) {
+	with := func(raw string) *fileConfig {
+		return &fileConfig{Codex: &codexConfig{MCP: json.RawMessage(raw)}}
+	}
+	exe, _ := json.Marshal(filepath.Join(t.TempDir(), "cards"))
+	good := `{"cards":{"type":"local","command":[` + string(exe) + `],"environment":{"K":"{env:K}"}},"issues":{"type":"remote","url":"https://tools.example/mcp","headers":{"Authorization":"Bearer {env:T}"}}}`
+	row := checkCodexMCP(with(good), false)
+	if row.ID != "runtime.codex.mcp" || row.Status != statusPass || !strings.Contains(row.Summary, "2 operator tool server(s)") ||
+		!strings.Contains(row.Summary, "cards") || !strings.Contains(row.Summary, "issues") {
+		t.Errorf("row = %+v", row)
+	}
+	if row := checkCodexMCP(&fileConfig{Codex: &codexConfig{}}, false); row.Status != statusPass || !strings.Contains(row.Summary, "no operator tool servers") {
+		t.Errorf("no servers row = %+v", row)
+	}
+	if row := checkCodexMCP(nil, false); row.Status != statusPass || !strings.Contains(row.Summary, "no operator tool servers") {
+		t.Errorf("no config row = %+v", row)
+	}
+	if row := checkCodexMCP(with(good), true); row.Status != statusSkip {
+		t.Errorf("config failed row = %+v", row)
+	}
+	bad := `{"cards":{"type":"local","command":[` + string(exe) + `],"environment":{"K":"literal-secret-value"}}}`
+	row = checkCodexMCP(with(bad), false)
+	if row.Status != statusFail || !strings.Contains(row.Summary, "codex.mcp") || strings.Contains(row.Summary, "literal-secret-value") {
+		t.Errorf("bad setting row = %+v", row)
+	}
+	if !slices.Contains(row.Refs, 1038) {
+		t.Errorf("row refs = %v", row.Refs)
+	}
+}
+
+// quoteJSON is a JSON string for a setting built as text.
+func quoteJSON(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
+}
+
+func errString(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}

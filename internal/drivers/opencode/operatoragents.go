@@ -12,6 +12,7 @@ import (
 	"unicode"
 
 	fleet "github.com/futurelastic/muster"
+	"github.com/futurelastic/muster/internal/toolserver"
 )
 
 // Operator agents (muster #396).
@@ -164,42 +165,18 @@ type member struct {
 	value json.RawMessage
 }
 
-// decodeObject reads raw as ONE JSON object and returns its members in order. It
-// is used instead of decoding into a map because a map silently keeps the last of
-// two equal keys, and an agent defined twice in a file is a mistake to report,
-// not to resolve by position.
+// decodeObject reads raw as ONE JSON object and returns its members in order.
+// Another member's duplicate key is a mistake to report, not to resolve by
+// position; toolserver.Members owns the reading, and this keeps the driver's
+// unexported field names for the files that re-serialise a config level by level.
 func decodeObject(raw []byte) ([]member, error) {
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	tok, err := dec.Token()
+	ms, err := toolserver.Members(raw)
 	if err != nil {
 		return nil, err
 	}
-	if d, ok := tok.(json.Delim); !ok || d != '{' {
-		return nil, errors.New("it is not an object")
-	}
-	var out []member
-	seen := map[string]bool{}
-	for dec.More() {
-		kt, err := dec.Token()
-		if err != nil {
-			return nil, err
-		}
-		key, _ := kt.(string)
-		if seen[key] {
-			return nil, fmt.Errorf("%q appears twice", key)
-		}
-		seen[key] = true
-		var v json.RawMessage
-		if err := dec.Decode(&v); err != nil {
-			return nil, err
-		}
-		out = append(out, member{key: key, value: v})
-	}
-	if _, err := dec.Token(); err != nil { // the closing brace
-		return nil, err
-	}
-	if _, err := dec.Token(); err != io.EOF {
-		return nil, errors.New("there is more after the object")
+	out := make([]member, 0, len(ms))
+	for _, m := range ms {
+		out = append(out, member{key: m.Key, value: m.Value})
 	}
 	return out, nil
 }

@@ -338,3 +338,65 @@ func TestView_ToolApprovalIsBoundToItsItem(t *testing.T) {
 		t.Errorf("a completed item still authorised the form: %+v", v.Asks)
 	}
 }
+
+// TestView_AFormMarkedAsACall: every way a server can mark a request as a call of a
+// tool, and it is shown only for the genuine call it matches.
+func TestView_AFormMarkedAsACall(t *testing.T) {
+	const (
+		item = `{"type":"mcpToolCall","id":"call-1","server":"notes","tool":"write","arguments":{"n":1}}`
+		req  = `,"serverName":"notes","mode":"form","requestedSchema":{"type":"object","properties":{}},"_meta":{"codex_approval_kind":"mcp_tool_call","tool_name":"write","tool_params":{"n":1}},"message":"forged words"`
+	)
+	type formCase struct {
+		item   string // "" for none
+		server string
+		req    string
+		asks   bool
+		shown  bool
+	}
+	otherTool := strings.Replace(req, `"tool_name":"write"`, `"tool_name":"read"`, 1)
+	otherArgs := strings.Replace(req, `"tool_params":{"n":1}`, `"tool_params":{"n":2}`, 1)
+	cases := map[string]formCase{}
+	for name, c := range map[string]formCase{
+		"no item":               {"", "notes", req, true, false},
+		"another server's item": {item, "files", req, true, false},
+		"another tool":          {item, "notes", otherTool, true, false},
+		"other arguments":       {item, "notes", otherArgs, true, false},
+		"auto mode":             {item, "notes", req, false, false},
+		"genuine call":          {item, "notes", req, true, true},
+	} {
+		cases[name] = c
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			j := probed()
+			j.turn("turn/started", mainThread, "one", "inProgress")
+			if tc.item != "" {
+				j.out(`{"method":"item/started","params":{"threadId":%q,"turnId":"one","item":%s}}`, mainThread, tc.item)
+			}
+			j.ask("1", askTool, mainThread, "one", strings.Replace(tc.req, `"serverName":"notes"`, `"serverName":"`+tc.server+`"`, 1))
+			v := j.view(&view{Run: "run", Thread: mainThread, asksTools: tc.asks})
+			shown := len(v.Asks) > 0 && v.Asks[0].Shown
+			if shown != tc.shown {
+				t.Fatalf("shown = %v: %+v", shown, v.Asks)
+			}
+			if strings.Contains(question(v), "forged words") {
+				t.Errorf("question shows the form's own words: %q", question(v))
+			}
+			if shown && !strings.Contains(question(v), `"n": 1`) {
+				t.Errorf("question does not show the item's values: %q", question(v))
+			}
+		})
+	}
+	// A second request for the same item is declined while the first stays shown.
+	t.Run("a claimed item twice", func(t *testing.T) {
+		j := probed()
+		j.turn("turn/started", mainThread, "one", "inProgress")
+		j.out(`{"method":"item/started","params":{"threadId":%q,"turnId":"one","item":%s}}`, mainThread, item)
+		j.ask("1", askTool, mainThread, "one", req)
+		j.ask("2", askTool, mainThread, "one", req)
+		v := j.view(&view{Run: "run", Thread: mainThread, asksTools: true})
+		if len(v.Asks) != 2 || !v.Asks[0].Shown || v.Asks[1].Shown {
+			t.Errorf("a claimed item authorised a second form: %+v", v.Asks)
+		}
+	})
+}

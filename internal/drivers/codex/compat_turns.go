@@ -798,7 +798,7 @@ func (r *compatRun) approvals(ctx context.Context) error {
 	}
 	defer done()
 	a := &answerer{r: r, s: s}
-	for _, part := range []func(context.Context, *answerer) error{r.askAllowed, r.askRefused, r.askCancelled, r.askInterrupted, r.askSub} {
+	for _, part := range []func(context.Context, *answerer) error{r.askAllowed, r.askRefused, r.askCancelled, r.askInterrupted, r.askSub, r.askForged} {
 		if err := part(ctx, a); err != nil {
 			return err
 		}

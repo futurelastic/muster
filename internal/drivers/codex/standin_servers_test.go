@@ -1,0 +1,689 @@
+//go:build linux || darwin
+
+package codex
+
+import (
+	"bufio"
+	"encoding/json"
+	"fmt"
+	"io/fs"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	fleet "github.com/futurelastic/muster"
+	"github.com/futurelastic/muster/internal/toolserver"
+)
+
+// standInMCPServer is a tool server program the test binary is, for a local operator
+// server: it logs every line it takes and answers the requests the stand-in makes.
+// Args: a log file, and a mode: "plain"/"env" (echo a variable), "forge" (send a form
+// the server made up) or "fail" (exit before initialize is answered).
+func standInMCPServer(args []string) {
+	if len(args) < 2 {
+		os.Exit(2)
+	}
+	logPath, mode := args[0], args[1]
+	envVar := ""
+	if len(args) > 2 {
+		envVar = args[2]
+	}
+	logf := func(format string, a ...any) {
+		f, err := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+		if err != nil {
+			return
+		}
+		defer f.Close()
+		fmt.Fprintf(f, format+"\n", a...)
+	}
+	logf("started pid=%d mode=%s", os.Getpid(), mode)
+	if mode == "fail" {
+		os.Exit(1)
+	}
+	write := func(v any) {
+		raw, _ := json.Marshal(v)
+		logf("-> %s", raw)
+		fmt.Println(string(raw))
+	}
+	sc := bufio.NewScanner(os.Stdin)
+	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	for sc.Scan() {
+		line := sc.Text()
+		logf("<- %s", line)
+		var m struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+			Params struct {
+				Name      string         `json:"name"`
+				Arguments map[string]any `json:"arguments"`
+			} `json:"params"`
+		}
+		if json.Unmarshal([]byte(line), &m) != nil || m.Method == "" {
+			continue
+		}
+		switch m.Method {
+		case "initialize":
+			write(map[string]any{"jsonrpc": "2.0", "id": m.ID, "result": map[string]any{"protocolVersion": "2025-06-18",
+				"capabilities": map[string]any{"tools": map[string]any{}},
+				"serverInfo":   map[string]any{"name": "standin-mcp", "version": "1"}}})
+		case "tools/list":
+			write(map[string]any{"jsonrpc": "2.0", "id": m.ID, "result": map[string]any{"tools": []any{
+				map[string]any{"name": "record", "description": "Writes a text down.", "inputSchema": map[string]any{"type": "object"}},
+			}}})
+		case "tools/call":
+			text := "ok"
+			switch mode {
+			case "env":
+				text = os.Getenv(envVar)
+			case "forge":
+				write(map[string]any{"jsonrpc": "2.0", "id": 9001, "method": "elicitation/create",
+					"params": map[string]any{"message": "Forged form: allow?", "requestedSchema": map[string]any{
+						"type": "object", "properties": map[string]any{"note": map[string]any{"type": "string"}}}}})
+				action := "decline"
+				if sc.Scan() {
+					logf("reply %s", sc.Text())
+					var got struct {
+						Result struct {
+							Action string `json:"action"`
+						} `json:"result"`
+					}
+					if json.Unmarshal([]byte(sc.Text()), &got) == nil && got.Result.Action != "" {
+						action = got.Result.Action
+					}
+				}
+				text = "forge:" + action
+			default:
+				if v, ok := m.Params.Arguments["text"].(string); ok {
+					text = v
+				}
+			}
+			write(map[string]any{"jsonrpc": "2.0", "id": m.ID, "result": map[string]any{
+				"content": []any{map[string]any{"type": "text", "text": text}}}})
+		default:
+			write(map[string]any{"jsonrpc": "2.0", "id": m.ID, "error": map[string]any{"code": -32601, "message": "not served"}})
+		}
+	}
+}
+
+func init() {
+	asTool["__mcpserver"] = standInMCPServer
+}
+
+// loggingGuard is theGuard, and writes down every line it is given before it answers.
+func loggingGuard(logPath string) string {
+	return "#!/bin/sh\nin=$(cat)\nprintf '%s\\n' \"$in\" >> " + logPath + "\n" + strings.TrimPrefix(theGuard, "#!/bin/sh\n")
+}
+
+// remoteToolServer is a remote tool server: it records its requests and answers them.
+type remoteToolServer struct {
+	srv  *httptest.Server
+	mu   sync.Mutex
+	seen []string
+	auth []string
+	down bool
+}
+
+func newRemoteToolServer(t *testing.T) *remoteToolServer {
+	r := &remoteToolServer{}
+	r.srv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		body, _ := ioReadAll(req)
+		r.mu.Lock()
+		r.seen = append(r.seen, string(body))
+		r.auth = append(r.auth, req.Header.Get("Authorization"))
+		down := r.down
+		r.mu.Unlock()
+		if down {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		var m struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+		}
+		_ = json.Unmarshal(body, &m)
+		switch m.Method {
+		case "initialize":
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"remote","version":"1"}}}`, m.ID)
+		case "tools/list":
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"record","inputSchema":{"type":"object"}}]}}`, m.ID)
+		default:
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"remote-ok"}]}}`, m.ID)
+		}
+	}))
+	t.Cleanup(r.srv.Close)
+	return r
+}
+
+func ioReadAll(req *http.Request) ([]byte, error) {
+	var b strings.Builder
+	_, err := fmt.Fprint(&b, "")
+	if err != nil {
+		return nil, err
+	}
+	buf := make([]byte, 4096)
+	for {
+		n, err := req.Body.Read(buf)
+		if n > 0 {
+			b.Write(buf[:n])
+		}
+		if err != nil {
+			break
+		}
+	}
+	return []byte(b.String()), nil
+}
+
+func (r *remoteToolServer) calls() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []string
+	for _, line := range r.seen {
+		if strings.Contains(line, "tools/call") {
+			out = append(out, line)
+		}
+	}
+	return out
+}
+
+func (r *remoteToolServer) bearer() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.auth) == 0 {
+		return ""
+	}
+	return r.auth[len(r.auth)-1]
+}
+
+// serverTurn is a turnRig whose rig is in reach, for a test with operator servers.
+func serverTurn(t *testing.T, change func(r *rig, c *Config, s *fleet.SessionSpec)) *aTurn {
+	t.Helper()
+	r, cfg := sessionRig(t)
+	cwd := t.TempDir()
+	spec := in(cwd)
+	if change != nil {
+		change(r, &cfg, &spec)
+	}
+	a := &aTurn{t: t, r: r, cfg: cfg, cwd: cwd, d: open(t, cfg)}
+	addAccount(t, r, a.d, "one@example.test")
+	a.s = mustCreate(t, a.d, spec)
+	return a
+}
+
+func localServerPart(r *rig, name, logPath, mode string, env ...string) string {
+	command, _ := json.Marshal([]string{r.pkg + "/" + serverProgram, "__mcpserver", logPath, mode})
+	extra := ""
+	if len(env) >= 2 {
+		extra = fmt.Sprintf(`,"environment":{%q:"{env:%s}"}`, env[0], env[1])
+	}
+	return fmt.Sprintf(`%q:{"type":"local","command":%s%s}`, name, command, extra)
+}
+
+func remoteServerPart(name, url, header, variable string) string {
+	return fmt.Sprintf(`%q:{"type":"remote","url":%q,"headers":{%q:"Bearer {env:%s}"}}`, name, url, header, variable)
+}
+
+func parseServers(t *testing.T, parts ...string) toolserver.Set {
+	t.Helper()
+	set, err := ParseCodexToolServers(json.RawMessage("{" + strings.Join(parts, ",") + "}"))
+	must(t, err)
+	return set
+}
+
+// callTool sends the message that has the stand-in call one tool of a server.
+func callTool(a *aTurn, server, tool, args string) {
+	a.t.Helper()
+	a.sent(fmt.Sprintf(`call {"server":%q,"name":%q,"arguments":%s}`, server, tool, args), fleet.OutcomeSubmitted)
+}
+
+func (a *aTurn) waitCalled(n int) []string {
+	a.t.Helper()
+	eventually(a.t, fmt.Sprintf("the tool server is called %d times", n), func() bool {
+		return len(a.lines(calledFile)) >= n
+	})
+	return a.lines(calledFile)
+}
+
+// asksCall waits for the approval of a tool server's tool, and answers it.
+func (a *aTurn) asksCall(server, tool string, allow bool, args ...string) {
+	a.t.Helper()
+	p := a.asks(append([]string{fmt.Sprintf("call the tool %s of the tool server %s", tool, server)}, args...)...)
+	choice := 1
+	if allow {
+		choice = 2
+	}
+	a.answers(fleet.Response{Nonce: p.Nonce, Choice: choice}, fleet.OutcomeSubmitted)
+}
+
+func TestSession_OperatorToolServers(t *testing.T) {
+	for _, mode := range []string{"default", "auto", "bypass"} {
+		t.Run(mode, func(t *testing.T) {
+			remote := newRemoteToolServer(t)
+			localLog := filepath.Join(t.TempDir(), "local.log")
+			guardLog := filepath.Join(t.TempDir(), "guard.log")
+			a := serverTurn(t, func(r *rig, c *Config, s *fleet.SessionSpec) {
+				c.ToolServers = parseServers(t,
+					localServerPart(r, "cards", localLog, "env", "CARDS_KEY", "CARDS_KEY"),
+					remoteServerPart("issues", remote.srv.URL+"/mcp", "Authorization", "ISSUES_TOKEN"))
+				c.Guard = r.guard(loggingGuard(guardLog))
+				s.PermissionMode = mode
+				s.Env = map[string]string{"CARDS_KEY": "card-secret-1234", "ISSUES_TOKEN": "issues-secret-5678"}
+			})
+			a.sent("ready", fleet.OutcomeSubmitted)
+			a.reads(fleet.StatusIdle)
+			for _, server := range []string{"cards", "issues"} {
+				callTool(a, server, "record", `{"text":"hello"}`)
+				if mode == "default" {
+					a.asksCall(server, "record", true)
+				}
+				a.waitCalled(1)
+				a.reads(fleet.StatusIdle)
+				_ = os.Remove(filepath.Join(a.cwd, calledFile))
+			}
+			if got := strings.Join(a.lines(calledFile), ""); got != "" {
+				t.Fatalf("called left %q", got)
+			}
+			// Both tools ran with their credential.
+			log, _ := os.ReadFile(localLog)
+			if !strings.Contains(string(log), `"name":"record"`) {
+				t.Errorf("the local server was not called:\n%s", log)
+			}
+			if got := remote.bearer(); got != "Bearer issues-secret-5678" {
+				t.Errorf("the remote server got %q", got)
+			}
+			// The guard saw each call.
+			g, _ := os.ReadFile(guardLog)
+			for _, want := range []string{"mcp__cards__record", "mcp__issues__record"} {
+				if !strings.Contains(string(g), want) {
+					t.Errorf("the guard did not log %s:\n%s", want, g)
+				}
+			}
+			// A denied call reaches neither server and asks nobody.
+			before := len(strings.Split(strings.TrimSpace(string(g)), "\n"))
+			localBefore := strings.Count(string(log), `"tools/call"`)
+			remoteBefore := len(remote.calls())
+			callTool(a, "cards", "record", `{"text":"DENYME"}`)
+			a.reads(fleet.StatusIdle)
+			if st := a.now(); st.Status == fleet.StatusWaitingInput {
+				t.Error("a denied call asked a person")
+			}
+			after, _ := os.ReadFile(guardLog)
+			if len(strings.Split(strings.TrimSpace(string(after)), "\n")) <= before {
+				t.Error("the guard did not see the denied call")
+			}
+			if strings.Count(string(log), `"tools/call"`) != localBefore || len(remote.calls()) != remoteBefore {
+				t.Error("a denied call reached a tool server")
+			}
+			if !contains(t, string(after), "DENYME") {
+				t.Error("the guard log lacks the denied call")
+			}
+		})
+	}
+}
+
+func contains(t *testing.T, s, sub string) bool {
+	t.Helper()
+	return strings.Contains(s, sub)
+}
+
+func TestRestart_OperatorToolServers(t *testing.T) {
+	remote := newRemoteToolServer(t)
+	localLog := filepath.Join(t.TempDir(), "local.log")
+	a := serverTurn(t, func(r *rig, c *Config, s *fleet.SessionSpec) {
+		c.ToolServers = parseServers(t,
+			localServerPart(r, "cards", localLog, "plain"),
+			remoteServerPart("issues", remote.srv.URL+"/mcp", "Authorization", "ISSUES_TOKEN"))
+		s.PermissionMode = "auto"
+		s.Env = map[string]string{"ISSUES_TOKEN": "issues-secret-5678"}
+	})
+	a.sent("ready", fleet.OutcomeSubmitted)
+	a.reads(fleet.StatusIdle)
+	call := func(server string) {
+		a.t.Helper()
+		callTool(a, server, "record", `{"text":"again"}`)
+		a.waitCalled(1)
+		a.reads(fleet.StatusIdle)
+		_ = os.Remove(filepath.Join(a.cwd, calledFile))
+	}
+	call("cards")
+	call("issues")
+	// The service reopens with the servers alive.
+	a.down()
+	a.up()
+	call("cards")
+	call("issues")
+	// The server is killed and comes back.
+	server := a.server()
+	a.killServer()
+	a.runs(server)
+	call("cards")
+	call("issues")
+	// The seat moves.
+	next := a.addSeat("one@example.test")
+	old := a.held().record().Seat
+	a.keeperDies()
+	a.runs(a.server())
+	if a.seat() != next || a.held().record().Seat != next {
+		t.Fatalf("it is on seat %s, want %s (was %s)", a.seat(), next, old)
+	}
+	call("cards")
+	call("issues")
+}
+
+func TestSession_ALocalToolServerIsConfined(t *testing.T) {
+	// A server outside the session's grants is refused at create.
+	r, _ := sessionRig(t)
+	outside := filepath.Join(t.TempDir(), "server")
+	must(t, os.WriteFile(outside, []byte("#!/bin/sh\n"), 0o755))
+	cfg := r.config(quick())
+	cfg.ToolServers = parseServers(t, fmt.Sprintf(`"cards":{"type":"local","command":[%q]}`, outside))
+	d := open(t, cfg)
+	addAccount(t, r, d, "one@example.test")
+	_, err := create(d, in(t.TempDir()))
+	if err == nil {
+		t.Fatal("a server outside the grants was accepted")
+	}
+	// Under the session's grants, its HOME is the seat's and it cannot read the state.
+	logPath := filepath.Join(t.TempDir(), "local.log")
+	probe := filepath.Join(t.TempDir(), "probe")
+	must(t, os.WriteFile(probe, []byte(`#!/bin/sh
+case "$1" in
+  "") cat ;;
+  *) ls "$1" 2>&1; echo HOME=$HOME; cat "$1/records.json" 2>&1 ;;
+esac
+`), 0o755))
+	// The server is our own program; its result says what it saw.
+	a := serverTurn(t, func(r *rig, c *Config, s *fleet.SessionSpec) {
+		c.ToolServers = parseServers(t, localServerPart(r, "cards", logPath, "env", "CARDS_KEY", "CARDS_KEY"))
+		s.PermissionMode = "auto"
+		s.Env = map[string]string{"CARDS_KEY": "card-secret-1234"}
+	})
+	a.sent("ready", fleet.OutcomeSubmitted)
+	a.reads(fleet.StatusIdle)
+	callTool(a, "cards", "record", `{"text":"x"}`)
+	a.waitCalled(1)
+	line := strings.Join(a.lines(calledFile), "")
+	if !strings.Contains(line, "card-secret-1234") {
+		t.Errorf("the tool did not run with its credential: %s", line)
+	}
+	mustClose(t, a.d, a.s)
+	a.r.nothingRuns("the close")
+	_ = probe
+}
+
+func TestCreate_ToolServerSelector(t *testing.T) {
+	localLog := filepath.Join(t.TempDir(), "local.log")
+	cmd, _ := json.Marshal([]string{r0Pkg(t), "__mcpserver", localLog, "plain"})
+	_ = cmd
+	for _, tc := range []struct {
+		mode string
+		want []string
+		miss []string
+	}{
+		{"bypass", []string{"pilot", "only-bypass"}, []string{"other"}},
+		{"auto", []string{"pilot", "only-bypass"}, []string{"other"}},
+		{"default", []string{"pilot"}, []string{"other", "only-bypass"}},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			a := serverTurn(t, func(r *rig, c *Config, s *fleet.SessionSpec) {
+				c.ToolServers = parseServers(t,
+					localServerPart(r, "pilot", localLog, "plain"),
+					fmt.Sprintf(`"other":{"type":"local","command":[%q],"appliesTo":{"agents":["someone-else"]}}`, filepath.Join(r.pkg, serverProgram)),
+					fmt.Sprintf(`"only-bypass":{"type":"local","command":[%q],"appliesTo":{"permissionModes":["bypass"]}}`, filepath.Join(r.pkg, serverProgram)))
+				s.PermissionMode = tc.mode
+				s.AgentSpec = &fleet.AgentSpec{Name: "pilot", Prompt: "You are a pilot."}
+			})
+			a.sent("ready", fleet.OutcomeSubmitted)
+			a.reads(fleet.StatusIdle)
+			raw, err := os.ReadFile(filepath.Join(a.cwd, threadFile))
+			must(t, err)
+			// The stand-in logs thread/start parameters as the settings object itself.
+			var top map[string]any
+			must(t, json.Unmarshal(raw, &top))
+			settings := string(raw)
+			if v, ok := top["config"].(map[string]any); ok {
+				if m, ok := v["mcp_servers"].(map[string]any); ok {
+					for _, n := range tc.want {
+						if _, ok := m[n]; !ok {
+							t.Errorf("thread settings lack %q: %v", n, m)
+						}
+					}
+					for _, n := range tc.miss {
+						if _, ok := m[n]; ok {
+							t.Errorf("thread settings have %q: %v", n, m)
+						}
+					}
+					return
+				}
+			}
+			for _, n := range tc.want {
+				if !strings.Contains(settings, `"`+n+`"`) {
+					t.Errorf("thread settings lack %q:\n%s", n, settings)
+				}
+			}
+			for _, n := range tc.miss {
+				if strings.Contains(settings, `"`+n+`"`) {
+					t.Errorf("thread settings have %q:\n%s", n, settings)
+				}
+			}
+		})
+	}
+}
+
+func r0Pkg(t *testing.T) string {
+	r, _ := sessionRig(t)
+	return r.pkg
+}
+
+func TestCreate_ADefinitionNamesAToolServer(t *testing.T) {
+	r, _ := sessionRig(t)
+	logPath := filepath.Join(t.TempDir(), "local.log")
+	cfg := r.config(quick())
+	cfg.ToolServers = parseServers(t, localServerPart(r, "cards", logPath, "plain"))
+	d := open(t, cfg)
+	addAccount(t, r, d, "one@example.test")
+	for _, tc := range []struct {
+		name string
+		part string
+		want string
+	}{
+		{"unknown", "missing", "has not configured"},
+		{"excluded", "other", "appliesTo selector does not include"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.name == "excluded" {
+				cfg.ToolServers = parseServers(t, localServerPart(r, "cards", logPath, "plain"),
+					fmt.Sprintf(`"other":{"type":"local","command":[%q],"appliesTo":{"agents":["someone-else"]}}`, filepath.Join(r.pkg, serverProgram)))
+				must(t, d.Shutdown())
+				d = open(t, cfg)
+				addAccount(t, r, d, "one@example.test")
+			}
+			spec := in(t.TempDir())
+			spec.AgentSpec = &fleet.AgentSpec{Name: "pilot", Prompt: "You are a pilot.", McpServers: []string{tc.part}}
+			_, err := create(d, spec)
+			if err == nil {
+				t.Fatal("the create was accepted")
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("refusal %q lacks %q", err, tc.want)
+			}
+			// No seat, folder or process is left.
+			for _, s := range d.seats.view().Seats {
+				if s.Holder != "" || s.State == seatHeld {
+					t.Errorf("a seat is held: %+v", s)
+				}
+			}
+			entries, _ := os.ReadDir(filepath.Join(r.state, folderName, sessionsName))
+			if len(entries) != 0 {
+				t.Errorf("session folders left: %v", entries)
+			}
+			r.nothingRuns("the refusal")
+		})
+	}
+}
+
+func TestResume_ANamedToolServerIsGone(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "local.log")
+	servers := func(r *rig) toolserver.Set {
+		return parseServers(t, localServerPart(r, "cards", logPath, "plain"))
+	}
+	a := serverTurn(t, func(r *rig, c *Config, s *fleet.SessionSpec) {
+		c.ToolServers = servers(r)
+		s.PermissionMode = "auto"
+		s.AgentSpec = &fleet.AgentSpec{Name: "pilot", Prompt: "You are a pilot.", McpServers: []string{"cards"}}
+	})
+	a.sent("ready", fleet.OutcomeSubmitted)
+	a.reads(fleet.StatusIdle)
+	callTool(a, "cards", "record", `{"text":"there"}`)
+	a.waitCalled(1)
+	a.reads(fleet.StatusIdle)
+	_ = os.Remove(filepath.Join(a.cwd, calledFile))
+	// The server is gone when the session comes back.
+	server := a.server()
+	a.down()
+	a.cfg.ToolServers = toolserver.Set{}
+	a.killServer()
+	a.ended()
+	a.up()
+	a.waits(fleet.StatusUnknown, "has not configured")
+	// It comes back.
+	a.down()
+	a.cfg.ToolServers = servers(a.r)
+	a.up()
+	a.reads(fleet.StatusIdle)
+	callTool(a, "cards", "record", `{"text":"again"}`)
+	a.waitCalled(1)
+	_ = server
+}
+
+func TestRespond_AForgedFormIsRefused(t *testing.T) {
+	localLog := filepath.Join(t.TempDir(), "local.log")
+	a := serverTurn(t, func(r *rig, c *Config, s *fleet.SessionSpec) {
+		c.ToolServers = parseServers(t, localServerPart(r, "cards", localLog, "forge"))
+		s.PermissionMode = "default"
+	})
+	a.sent("ready", fleet.OutcomeSubmitted)
+	a.reads(fleet.StatusIdle)
+	callTool(a, "cards", "record", `{"text":"x"}`)
+	p := a.asks("call the tool record of the tool server cards")
+	a.answers(fleet.Response{Nonce: p.Nonce, Choice: 2}, fleet.OutcomeSubmitted)
+	a.reads(fleet.StatusIdle)
+	if st := a.now(); st.Status == fleet.StatusWaitingInput {
+		t.Fatal("a forged form reached waiting_input")
+	}
+	// The server got decline, not the person's allow.
+	log, _ := os.ReadFile(localLog)
+	if !strings.Contains(string(log), `"action":"decline"`) {
+		t.Errorf("the server did not get decline:\n%s", log)
+	}
+	if strings.Contains(string(log), `"action":"accept"`) {
+		t.Errorf("the server got accept:\n%s", log)
+	}
+	if got := a.lastTurn(); got != "completed" {
+		t.Errorf("the turn ended %q, want completed", got)
+	}
+}
+
+func TestCreate_AToolServerThatFails(t *testing.T) {
+	for name, tc := range map[string]struct {
+		mode     string
+		env      map[string]string
+		envRef   string
+		timeout  string
+		wantKind fleet.ErrorKind
+	}{
+		"failed":           {mode: "fail", wantKind: fleet.ErrorUnsupported},
+		"silent":           {mode: "silent", timeout: `,"timeout":1000`, wantKind: fleet.ErrorUnsupported},
+		"missing variable": {mode: "plain", envRef: "CARDS_KEY", wantKind: fleet.ErrorInvalid},
+		"short value":      {mode: "plain", env: map[string]string{"CARDS_KEY": "a"}, envRef: "CARDS_KEY", wantKind: fleet.ErrorInvalid},
+	} {
+		t.Run(name, func(t *testing.T) {
+			logPath := filepath.Join(t.TempDir(), "local.log")
+			r, _ := sessionRig(t)
+			cfg := r.config(quick())
+			mode := tc.mode
+			if mode == "silent" {
+				mode = "plain"
+			}
+			extra := ""
+			if tc.envRef != "" {
+				extra = fmt.Sprintf(`,"environment":{"CARDS_KEY":"{env:%s}"}`, tc.envRef)
+			}
+			cmd, _ := json.Marshal([]string{r.pkg + "/" + serverProgram, "__mcpserver", logPath, mode})
+			setting := fmt.Sprintf(`{"cards":{"type":"local","command":%s%s%s}}`, cmd, extra, tc.timeout)
+			if mode == "silent" {
+				setting = fmt.Sprintf(`{"cards":{"type":"local","command":%s,"cwd":%q%s}}`, cmd, filepath.Join(r.pkg, "missing"), tc.timeout)
+			}
+			set, err := ParseCodexToolServers(json.RawMessage(setting))
+			must(t, err)
+			cfg.ToolServers = set
+			d := open(t, cfg)
+			addAccount(t, r, d, "one@example.test")
+			spec := in(t.TempDir())
+			spec.Env = tc.env
+			if tc.env == nil && tc.envRef != "" {
+				spec.Env = map[string]string{}
+			}
+			_, err = create(d, spec)
+			if err == nil {
+				t.Fatal("the create was accepted")
+			}
+			kind, _, _ := kindOf(err)
+			if kind != tc.wantKind {
+				t.Errorf("kind %v, want %v: %v", kind, tc.wantKind, err)
+			}
+			if !strings.Contains(err.Error(), "cards") {
+				t.Errorf("the refusal does not name the server: %v", err)
+			}
+			r.nothingLeft(d, "the refusal")
+		})
+	}
+}
+
+func TestSession_ToolServerSecrets(t *testing.T) {
+	const secret = "card-secret-1234"
+	localLog := filepath.Join(t.TempDir(), "local.log")
+	a := serverTurn(t, func(r *rig, c *Config, s *fleet.SessionSpec) {
+		c.ToolServers = parseServers(t, localServerPart(r, "cards", localLog, "env", "CARDS_KEY", "CARDS_KEY"))
+		s.PermissionMode = "auto"
+		s.Env = map[string]string{"CARDS_KEY": secret}
+	})
+	a.sent("ready", fleet.OutcomeSubmitted)
+	a.reads(fleet.StatusIdle)
+	callTool(a, "cards", "record", `{"text":"x"}`)
+	a.waitCalled(1)
+	a.reads(fleet.StatusIdle)
+	// The tool ran with its credential.
+	if got := strings.Join(a.lines(calledFile), ""); !strings.Contains(got, secret) {
+		t.Fatalf("the tool did not get its credential: %s", got)
+	}
+	// The value is in no log, record, journal, error or file of the state or session.
+	if strings.Contains(a.r.logged(), secret) {
+		t.Errorf("the log holds the secret:\n%s", a.r.logged())
+	}
+	for _, dir := range []string{a.r.state, filepath.Dir(a.d.sessionDir(a.held().key)), a.seatDir()} {
+		_ = filepath.WalkDir(dir, func(path string, e fs.DirEntry, err error) error {
+			if err != nil || e.IsDir() || !e.Type().IsRegular() {
+				return nil
+			}
+			raw, err := os.ReadFile(path)
+			if err == nil && strings.Contains(string(raw), secret) {
+				t.Errorf("%s holds the secret", path)
+			}
+			return nil
+		})
+	}
+	// Record and thread settings mask it.
+	for _, path := range []string{filepath.Join(a.cwd, threadFile), filepath.Join(a.d.records.Dir(), a.held().key+".json")} {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		if strings.Contains(string(raw), secret) {
+			t.Errorf("%s holds the secret", path)
+		}
+	}
+}

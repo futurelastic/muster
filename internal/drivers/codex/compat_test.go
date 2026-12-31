@@ -180,8 +180,8 @@ func TestCompat_EveryCheckCanFail(t *testing.T) {
 	const proof, deny, crash, typed, hookEnv, hosted, resume, resumeFile, unknown = "CX-PROOF", "CX-DENY", "CX-CRASH", "CX-TYPED", "CX-HOOKENV",
 		"CX-HOSTED", "CX-RESUME", "CX-RESUMEFILE", "CX-UNKNOWN"
 	withoutSession := []string{deny, crash, typed, hookEnv, hosted, resume, resumeFile, unknown}
-	const delivery, words, commands, ask, messaging, model, gap, usage, signIn, items, otherTools = "CX-DELIVERY", "CX-WORDS", "CX-COMMANDS",
-		"CX-ASK", "CX-MESSAGING", "CX-MODEL", "CX-GAP", "CX-USAGE", "CX-SIGNIN", "CX-ITEMS", "CX-TOOLS"
+	const delivery, words, commands, ask, messaging, servers, model, gap, usage, signIn, items, otherTools = "CX-DELIVERY", "CX-WORDS", "CX-COMMANDS",
+		"CX-ASK", "CX-MESSAGING", "CX-SERVERS", "CX-MODEL", "CX-GAP", "CX-USAGE", "CX-SIGNIN", "CX-ITEMS", "CX-TOOLS"
 	guarded := append([]string{proof}, withoutSession...)
 	breaks := func(what string) script { return script{Breaks: what} }
 	policyReaches := func(shell string) script { return script{PolicyReachesHooks: true, HookShell: shell} }
@@ -232,6 +232,8 @@ func TestCompat_EveryCheckCanFail(t *testing.T) {
 		{sc: breaks(breaksNoParams), fails: []string{ask}, alone: true},
 		{sc: breaks(breaksAskKind), fails: []string{ask}, alone: true},
 		{sc: breaks(breaksItemAfter), fails: []string{ask}, alone: true},
+		{sc: breaks(breaksForgedForm), fails: []string{ask}, alone: true},
+		{sc: breaks(breaksOpsServers), fails: []string{servers}, alone: true},
 		{sc: breaks(breaksNoHeader), fails: []string{messaging}, alone: true},
 		{sc: breaks(breaksCredential), fails: []string{messaging}, alone: true},
 		{sc: breaks(breaksNoticeThread), fails: []string{messaging}, alone: true},
@@ -312,7 +314,7 @@ func TestCompat_NothingTriedIsAnError(t *testing.T) {
 		only    []string // all when empty
 	}{
 		{breaksReach, []string{"CX-DENY", "CX-CRASH", "CX-TYPED", "CX-HOOKENV", "CX-RESUME", "CX-RESUMEFILE",
-			"CX-COMMANDS", "CX-ASK", "CX-MESSAGING", "CX-USAGE", "CX-ITEMS", "CX-TOOLS"}, nil},
+			"CX-COMMANDS", "CX-ASK", "CX-MESSAGING", "CX-SERVERS", "CX-USAGE", "CX-ITEMS", "CX-TOOLS"}, nil},
 		{breaksControl, []string{"CX-RESUMEFILE"}, []string{"CX-RESUMEFILE"}},
 	} {
 		t.Run(c.breaks, func(t *testing.T) {

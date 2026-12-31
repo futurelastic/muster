@@ -23,6 +23,7 @@ const (
 	defaultStartupTimeoutSec = 10
 	maxStartupTimeoutSec     = 20
 	operatorServerPrefix     = "muster-sessions"
+	operatorServerPrefixUS   = "muster_sessions"
 	codexAppsName            = "codex_apps"
 )
 
@@ -47,8 +48,8 @@ func checkOperatorServerName(name string) error {
 	if strings.Contains(name, "__") {
 		return errors.New("a name may not contain __")
 	}
-	if strings.HasPrefix(name, operatorServerPrefix) {
-		return errors.New("a name may not start with muster-sessions, which belongs to the service's messaging tool")
+	if strings.HasPrefix(name, operatorServerPrefix) || strings.HasPrefix(name, operatorServerPrefixUS) {
+		return errors.New("a name may not start with muster-sessions or muster_sessions, which belong to the service's messaging tool")
 	}
 	if name == codexAppsName {
 		return errors.New("the name codex_apps belongs to Codex")
@@ -177,10 +178,25 @@ func (t toolServersStart) withSeatEnv(dir string) toolServersStart {
 // masks are the credential values the journal must never carry.
 func (t toolServersStart) masks(env map[string]string) []keeper.Mask {
 	var out []keeper.Mask
+	fold := func(s string) string {
+		if runtime.GOOS == "windows" {
+			return strings.ToUpper(s)
+		}
+		return s
+	}
 	for _, s := range t.servers {
 		for _, name := range s.Creds {
-			if v := env[name]; v != "" {
-				out = append(out, keeper.Mask{Name: tokenMask, Value: v})
+			v, ok := env[name]
+			if !ok {
+				for k, val := range env {
+					if fold(k) == fold(name) {
+						v, ok = val, true
+						break
+					}
+				}
+			}
+			if ok {
+				out = appendMask(out, name, v)
 			}
 		}
 	}

@@ -159,6 +159,7 @@ type compatModel struct {
 const (
 	toolPath    = "/tools"
 	notesPath   = "/notes"
+	serversPath = "/servers/remote"
 	notesServer = "muster-compat-notes"
 	compatTool  = "note"
 	compatBare  = "ping"
@@ -278,7 +279,7 @@ func (m *compatModel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/v1/responses":
 		m.answer(w, r, body)
 		return
-	case toolPath, notesPath:
+	case toolPath, notesPath, serversPath:
 		m.tool(w, r, body)
 		return
 	}

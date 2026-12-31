@@ -245,8 +245,10 @@ func (d *Driver) pass(ctx context.Context, l *link, box *inbox, g gateRequest) (
 	return startedThread{id: made.Thread.ID, file: made.Thread.Path}, nil
 }
 
-// waitToolServers waits until each operator tool server reports ready; a failed
-// server is retryable because it may be a temporary connection.
+// waitToolServers waits until each operator tool server reports ready. A server
+// that reports failed or cancelled did so after connecting; retrying the create
+// will not help until the operator repairs it. Not reporting ready within the
+// gate's time stays retryable.
 func waitToolServers(ctx context.Context, l *link, box *inbox, thread string, names []string) error {
 	if len(names) == 0 {
 		return nil
@@ -273,8 +275,7 @@ func waitToolServers(ctx context.Context, l *link, box *inbox, thread string, na
 			case "ready":
 				ready[u.Name] = true
 			case "failed", "error", "cancelled":
-				return &gateError{kind: fleet.ErrorUnreachable, again: true,
-					text: "one of this machine's codex tool servers did not start (" + u.Name + "); try again"}
+				return gateRefusal("this machine's codex tool server " + u.Name + " did not start (" + u.Status + "); an operator must repair it")
 			}
 		}
 		if len(ready) == len(wanted) {

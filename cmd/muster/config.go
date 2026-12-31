@@ -799,8 +799,6 @@ type codexGuardConfig struct {
 	Files   []string `json:"files,omitempty"`
 }
 
-// codexGuard is the guard the file names, the zero value for none. Safe on a nil
-// receiver.
 // codexToolServers is the operator's codex tool-server setting as written, or
 // nil when none is configured. Safe on a nil receiver.
 func (c *fileConfig) codexToolServers() json.RawMessage {
@@ -810,6 +808,8 @@ func (c *fileConfig) codexToolServers() json.RawMessage {
 	return c.Codex.MCP
 }
 
+// codexGuard is the guard the file names, the zero value for none. Safe on a nil
+// receiver.
 func (c *fileConfig) codexGuard() codex.Guard {
 	if c == nil || c.Codex == nil || c.Codex.Guard == nil {
 		return codex.Guard{}

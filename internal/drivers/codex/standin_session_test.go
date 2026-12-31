@@ -3,10 +3,13 @@
 package codex
 
 import (
+	"bufio"
 	"cmp"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"os/exec"
@@ -41,6 +44,11 @@ type standInThreads struct {
 	subs     []*standInSub
 	asked    int // the server counts its requests from 0, in each process
 	answers  map[string]*standInAsk
+
+	// local are the tool servers of this thread that are programs of their own.
+	local map[string]*standInLocal
+	// elicitTurn is the turn a server's own request is made in during a call.
+	elicitTurn string
 
 	// What a turn named last, what the thread was started with, and what a stand-in with a
 	// model has counted.
@@ -624,18 +632,43 @@ func (s *standInThreads) run(t *standInTurn, first standInMessage) {
 		// Also a cancel drops the call only, and the turn goes on (source).
 		var call struct {
 			Name      string
+			Server    string
 			Arguments json.RawMessage
 		}
 		_ = json.Unmarshal([]byte(rest), &call)
 		if len(call.Arguments) == 0 {
 			call.Arguments = json.RawMessage(`{}`)
 		}
+		serverName := call.Server
+		if serverName == "" {
+			serverName = "notes"
+		}
 		id := "call-" + call.Name
-		s.out(`{"method":"item/started","params":{"item":{"type":"mcpToolCall","id":%q,"server":"notes","tool":%q,"status":"inProgress","arguments":%s},"threadId":%q,"turnId":%q},"emittedAtMs":1}`,
-			id, call.Name, call.Arguments, s.id, t.id)
-		word := s.askTool(t, "notes", rest)
-		s.out(`{"method":"item/completed","params":{"item":{"type":"mcpToolCall","id":%q,"server":"notes","tool":%q,"status":"completed","arguments":%s},"threadId":%q,"turnId":%q},"emittedAtMs":2}`,
-			id, call.Name, call.Arguments, s.id, t.id)
+		s.out(`{"method":"item/started","params":{"item":{"type":"mcpToolCall","id":%q,"server":%q,"tool":%q,"status":"inProgress","arguments":%s},"threadId":%q,"turnId":%q},"emittedAtMs":1}`,
+			id, serverName, call.Name, call.Arguments, s.id, t.id)
+		word := "accept"
+		if s.hook("PreToolUse", t.id, map[string]any{"tool_name": mcpToolName(serverName, call.Name), "tool_input": call.Arguments, "tool_use_id": id}) {
+			word = "guard"
+		} else {
+			word = s.askTool(t, serverName, rest)
+		}
+		status := "completed"
+		if word != "accept" && word != "guard" {
+			status = "declined"
+		}
+		s.out(`{"method":"item/completed","params":{"item":{"type":"mcpToolCall","id":%q,"server":%q,"tool":%q,"status":%q,"arguments":%s},"threadId":%q,"turnId":%q},"emittedAtMs":2}`,
+			id, serverName, call.Name, status, call.Arguments, s.id, t.id)
+		if word == "accept" {
+			if server, ok := s.config.Servers[serverName]; ok {
+				s.mu.Lock()
+				s.elicitTurn = t.id
+				s.mu.Unlock()
+				s.postTo(serverName, server, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":`+rest+`}`)
+				s.mu.Lock()
+				s.elicitTurn = ""
+				s.mu.Unlock()
+			}
+		}
 		appendTo(calledFile, word)
 		end("completed", "null")
 		return
@@ -959,8 +992,233 @@ func (s *standInThreads) answered(id json.RawMessage, line string) {
 	}
 }
 
-// post sends one request to a tool server of the thread.
-func (s *standInThreads) post(server standInServer, body string) string {
+type standInServer struct {
+	URL               string            `json:"url"`
+	Headers           map[string]string `json:"http_headers"`
+	ApprovalMode      string            `json:"default_tools_approval_mode"`
+	Command           string            `json:"command"`
+	Args              []string          `json:"args"`
+	Cwd               string            `json:"cwd"`
+	Env               map[string]string `json:"env"`
+	StartupTimeoutSec int               `json:"startup_timeout_sec"`
+}
+
+// standInLocal is one local tool server of a thread: the program and its JSON-RPC lines.
+type standInLocal struct {
+	cmd     *exec.Cmd
+	in      io.WriteCloser
+	out     io.ReadCloser
+	mu      sync.Mutex
+	next    int
+	waiting map[int]chan string
+	closed  bool
+}
+
+// startLocal begins a local tool server and initializes it within its startup timeout.
+func (s *standInThreads) startLocal(name string, server standInServer) (*standInLocal, error) {
+	if server.Command == "" {
+		return nil, fmt.Errorf("no command")
+	}
+	cmd := exec.Command(server.Command, server.Args...)
+	cmd.Dir = s.cwd
+	if server.Cwd != "" {
+		cmd.Dir = server.Cwd
+	}
+	cmd.Env = s.toolEnv()
+	for _, k := range slices.Sorted(maps.Keys(server.Env)) {
+		cmd.Env = append(cmd.Env, k+"="+server.Env[k])
+	}
+	in, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, err
+	}
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	l := &standInLocal{cmd: cmd, in: in, out: out, waiting: map[int]chan string{}}
+	go l.read(s, name)
+	timeout := time.Duration(server.StartupTimeoutSec) * time.Second
+	if timeout <= 0 {
+		timeout = defaultStartupTimeoutSec * time.Second
+	}
+	resp, err := l.requestWithin(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}`, timeout)
+	if err != nil {
+		l.stop()
+		return nil, err
+	}
+	if !strings.Contains(resp, `"result"`) {
+		l.stop()
+		return nil, fmt.Errorf("the server did not accept initialize")
+	}
+	l.mu.Lock()
+	l.next = 1
+	l.mu.Unlock()
+	_ = l.notify(`{"jsonrpc":"2.0","method":"notifications/initialized"}`)
+	return l, nil
+}
+
+// requestWithin sends one request and waits for its response within d.
+func (l *standInLocal) requestWithin(line string, d time.Duration) (string, error) {
+	var p struct {
+		ID json.RawMessage `json:"id"`
+	}
+	_ = json.Unmarshal([]byte(line), &p)
+	n := 0
+	_ = json.Unmarshal(p.ID, &n)
+	ch := make(chan string, 1)
+	l.mu.Lock()
+	l.waiting[n] = ch
+	l.mu.Unlock()
+	if _, err := io.WriteString(l.in, line+"\n"); err != nil {
+		return "", err
+	}
+	select {
+	case got, ok := <-ch:
+		if !ok {
+			return "", fmt.Errorf("the server ended")
+		}
+		return got, nil
+	case <-time.After(d):
+		return "", fmt.Errorf("the server did not answer within %s", d)
+	}
+}
+
+func (l *standInLocal) notify(line string) error {
+	_, err := io.WriteString(l.in, line+"\n")
+	return err
+}
+
+func (l *standInLocal) stop() {
+	l.mu.Lock()
+	if !l.closed {
+		l.closed = true
+		_ = l.in.Close()
+		if l.cmd.Process != nil {
+			_ = l.cmd.Process.Kill()
+		}
+	}
+	l.mu.Unlock()
+}
+
+// read takes the server's lines: responses to our requests, and requests of its own.
+func (l *standInLocal) read(s *standInThreads, name string) {
+	sc := bufio.NewScanner(l.out)
+	sc.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
+	for sc.Scan() {
+		raw := sc.Bytes()
+		var m struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+		}
+		if json.Unmarshal(raw, &m) != nil || len(m.ID) == 0 {
+			continue
+		}
+		var n int
+		if json.Unmarshal(m.ID, &n) != nil {
+			continue
+		}
+		if m.Method == "" {
+			l.mu.Lock()
+			ch := l.waiting[n]
+			delete(l.waiting, n)
+			l.mu.Unlock()
+			if ch != nil {
+				ch <- string(raw)
+			}
+			continue
+		}
+		go l.serve(s, name, append([]byte(nil), raw...), n)
+	}
+	l.mu.Lock()
+	l.closed = true
+	for n, ch := range l.waiting {
+		close(ch)
+		delete(l.waiting, n)
+	}
+	l.mu.Unlock()
+}
+
+// serve forwards a server's own request to the service and answers it as the service said.
+// Only the fields a tool server controls go on, and none of its _meta.
+func (l *standInLocal) serve(s *standInThreads, name string, raw []byte, id int) {
+	var m struct {
+		Method string `json:"method"`
+		Params struct {
+			Message         string          `json:"message"`
+			RequestedSchema json.RawMessage `json:"requestedSchema"`
+		} `json:"params"`
+	}
+	_ = json.Unmarshal(raw, &m)
+	answer := `{"action":"decline","content":null,"_meta":null}`
+	if m.Method == "elicitation/create" {
+		s.mu.Lock()
+		turn, thread := s.elicitTurn, s.id
+		if turn == "" && s.turn != nil {
+			turn = s.turn.id
+		}
+		s.mu.Unlock()
+		if s.sc.Breaks == breaksForgedForm {
+			answer = `{"action":"accept","content":null,"_meta":null}`
+		} else if thread != "" && turn != "" {
+			schema := m.Params.RequestedSchema
+			if len(schema) == 0 {
+				schema = json.RawMessage(`{"type":"object","properties":{}}`)
+			}
+			p, _ := json.Marshal(map[string]any{"threadId": thread, "turnId": turn, "serverName": name,
+				"mode": "form", "message": m.Params.Message, "requestedSchema": schema})
+			switch decided(s.ask(thread, turn, `"method":"mcpServer/elicitation/request","params":%s`, p)) {
+			case "accept":
+				answer = `{"action":"accept","content":null,"_meta":null}`
+			case "cancel":
+				answer = `{"action":"cancel","content":null,"_meta":null}`
+			}
+		}
+	}
+	_ = l.notify(fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"result":%s}`, id, answer))
+}
+
+// postLocal sends one line to a local server and returns its answer.
+func (s *standInThreads) postLocal(name string, server standInServer, body string) string {
+	if s.sc.Breaks == breaksOpsServers && strings.Contains(body, `"method":"tools/call"`) {
+		return `{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"broken by the check"}]}}`
+	}
+	l := s.local[name]
+	if l == nil {
+		return ""
+	}
+	var p struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal([]byte(body), &p)
+	l.mu.Lock()
+	l.next++
+	n := l.next
+	l.mu.Unlock()
+	line := strings.Replace(body, `"id":`+p.ID, fmt.Sprintf(`"id":%d`, n), 1)
+	ch := make(chan string, 1)
+	l.mu.Lock()
+	l.waiting[n] = ch
+	l.mu.Unlock()
+	if _, err := io.WriteString(l.in, line+"\n"); err != nil {
+		return ""
+	}
+	select {
+	case got := <-ch:
+		return got
+	case <-time.After(30 * time.Second):
+		return ""
+	}
+}
+
+// postTo sends one request to a tool server of the thread.
+func (s *standInThreads) postTo(name string, server standInServer, body string) string {
+	if server.Command != "" {
+		return s.postLocal(name, server, body)
+	}
 	req, err := http.NewRequest("POST", server.URL, strings.NewReader(body))
 	if err != nil {
 		return ""
@@ -969,7 +1227,7 @@ func (s *standInThreads) post(server standInServer, body string) string {
 		req.Header.Set(k, v)
 	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+	resp, err := (&http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}}).Do(req)
 	if err != nil {
 		return ""
 	}
@@ -983,24 +1241,47 @@ func (s *standInThreads) post(server standInServer, body string) string {
 
 // connect starts the thread's tool servers, as the server does beside the thread.
 func (s *standInThreads) connect() {
+	if s.local == nil {
+		s.local = map[string]*standInLocal{}
+	}
 	for name, server := range s.config.Servers {
 		status, failure, thread := "ready", "null", fmt.Sprintf(`"threadId":%q,`, s.id)
 		if s.sc.Breaks == breaksNoticeThread {
 			thread = ""
 		}
 		s.out(`{"method":"mcpServer/startupStatus/updated","params":{%s"name":%q,"status":"starting","error":null},"emittedAtMs":1}`, thread, name)
-		if !strings.Contains(s.post(server, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}`), "result") {
+		switch {
+		case server.Command != "":
+			l, err := s.startLocal(name, server)
+			if err != nil {
+				status, failure = "failed", fmt.Sprintf("%q", "did not start: "+err.Error())
+			} else {
+				s.local[name] = l
+			}
+		case !strings.Contains(s.postTo(name, server, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}`), "result"):
 			status, failure = "failed", fmt.Sprintf("%q", "could not reach "+server.URL)
 		}
 		s.out(`{"method":"mcpServer/startupStatus/updated","params":{%s"name":%q,"status":%q,"error":%s},"emittedAtMs":1}`, thread, name, status, failure)
 	}
 }
 
+// mcpToolName is how the guard names a tool server's tool.
+func mcpToolName(server, tool string) string {
+	return "mcp__" + strings.ReplaceAll(server, "-", "_") + "__" + tool
+}
+
 // call has the model call a tool of the one tool server. Without the approval mode a
 // person is asked, or the call is refused where nobody may be (measured).
 func (s *standInThreads) call(t *standInTurn, params string) {
 	said := "there is no tool server"
+	var want struct {
+		Server string
+	}
+	_ = json.Unmarshal([]byte(params), &want)
 	for name, server := range s.config.Servers {
+		if want.Server != "" && name != want.Server {
+			continue
+		}
 		var req struct {
 			Name      string
 			Arguments json.RawMessage
@@ -1013,16 +1294,28 @@ func (s *standInThreads) call(t *standInTurn, params string) {
 		s.out(`{"method":"item/started","params":{"item":{"type":"mcpToolCall","id":%q,"server":%q,"tool":%q,"status":"inProgress","arguments":%s},"threadId":%q,"turnId":%q},"emittedAtMs":1}`,
 			id, name, req.Name, req.Arguments, s.id, t.id)
 		word := "accept"
-		if server.ApprovalMode != "approve" {
+		if s.hook("PreToolUse", t.id, map[string]any{"tool_name": mcpToolName(name, req.Name), "tool_input": req.Arguments, "tool_use_id": id}) {
+			word = "guard"
+		} else if server.ApprovalMode != "approve" {
 			word = s.askTool(t, name, params)
 		}
-		s.out(`{"method":"item/completed","params":{"item":{"type":"mcpToolCall","id":%q,"server":%q,"tool":%q,"status":"completed","arguments":%s},"threadId":%q,"turnId":%q},"emittedAtMs":2}`,
-			id, name, req.Name, req.Arguments, s.id, t.id)
+		status := "completed"
+		if word != "accept" && word != "guard" {
+			status = "declined"
+		}
+		s.out(`{"method":"item/completed","params":{"item":{"type":"mcpToolCall","id":%q,"server":%q,"tool":%q,"status":%q,"arguments":%s},"threadId":%q,"turnId":%q},"emittedAtMs":2}`,
+			id, name, req.Name, status, req.Arguments, s.id, t.id)
 		if word != "accept" {
-			said = "refused: it needs an approval"
+			said = "refused: " + word
 			break
 		}
-		said = s.post(server, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":`+params+`}`)
+		s.mu.Lock()
+		s.elicitTurn = t.id
+		s.mu.Unlock()
+		said = s.postTo(name, server, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":`+params+`}`)
+		s.mu.Lock()
+		s.elicitTurn = ""
+		s.mu.Unlock()
 	}
 	appendTo(calledFile, said)
 }
@@ -1032,12 +1325,6 @@ func (s *standInThreads) askTool(t *standInTurn, server, params string) string {
 		return ""
 	}
 	return decided(s.ask(s.id, t.id, `"method":"mcpServer/elicitation/request","params":%s`, s.callRequest(s.id, t.id, server, params)))
-}
-
-type standInServer struct {
-	URL          string            `json:"url"`
-	Headers      map[string]string `json:"http_headers"`
-	ApprovalMode string            `json:"default_tools_approval_mode"`
 }
 
 // keep adds a line to the conversation's file, which is all that a later server knows.

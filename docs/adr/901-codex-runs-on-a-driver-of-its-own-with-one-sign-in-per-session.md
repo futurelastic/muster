@@ -535,8 +535,9 @@ session reports the definition's name, from its own record.
 - **`access`**: `sandboxed` is a session that asks nobody, in the sandbox. `allow` means one with no sandbox,
   so it is refused `unsupported`, also where the machine's policy sets it or would add a sandbox. `ask` brings no
   sandbox and may not be sent with one, so it is refused too unless the machine's policy gives one.
-- **Optional parts (#631)**: `commands` is translated, as text the model follows. `mcpServers` and `plugins`
-  are not: they name what an operator configured, and this build has neither on this runtime.
+- **Optional parts (#631)**: `commands` is translated, as text the model follows. `mcpServers` names only
+  servers an operator configured in `codex.mcp` (#1038); `plugins` is not translated: this build has none on
+  this runtime.
 - **What the machine adds for one agent** (`sessionEnv`) comes back on a resume too, by the recorded name.
 - **`agent` stays refused.** Codex has agent roles, and they are for the sub-agents a session starts: a role
   changes the settings of a child, and `thread/start` takes none (read in the source of the release). So there
@@ -596,7 +597,7 @@ channel.
 | `relaunches` | false: a close deletes the conversation |
 | `supportsPin`, `validatesModel`, `switch` | `model` and `effort`, from `model/list`; `agent` false |
 | `supportsAgentSpec`, `reportsAgent` | true. A session without a definition runs as no agent |
-| `agentSpecParts` | `commands` true, `mcpServers` and `plugins` false |
+| `agentSpecParts` | `commands` true, `mcpServers` true (only servers the operator configured in `codex.mcp`), `plugins` false |
 | `readsTurns`, `readsRecord`, `recordFormat`, `reportsConversation` | true, true, the current format, true |
 | `reportsUsage`, `reportsContext` | true, true (§9) |
 | `reportsMemory` | true on Linux |
@@ -1192,8 +1193,9 @@ file edits, which the server makes itself, and it does nothing on macOS.
   The state says so until a turn starts or an interrupt is answered (ruled on #937), also after a restart of the
   service.
 - **A tool server can mark a form of its own as the call of a tool** (measured in #907), with its own words, tool
-  name and arguments: only `serverName` is Codex's. The driver shows that name, and a session has no tool server but
-  the service's own today. This is to be settled before a caller's tool servers are offered.
+  name and arguments: only `serverName` is Codex's. A form is shown only when it matches an open item of the same
+  thread, turn, id, server, tool and arguments; anything else is declined as forged (#1038). A session's tool
+  servers are the operator's (`codex.mcp`) and the service's own.
 - **A lost message is written again on the word of the journal**: its steer was answered, its turn ended, and its
   id did not come. If the server ever wrote that id after the turn's end, the message would arrive twice.
 - **`modelProvider: "openai"` proves the provider's name and not its address** (measured in #907). A machine-wide Codex
