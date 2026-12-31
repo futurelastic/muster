@@ -23,15 +23,19 @@ import (
 // standInMCPServer is a tool server program the test binary is, for a local operator
 // server: it logs every line it takes and answers the requests the stand-in makes.
 // Args: a log file, and a mode: "plain"/"env" (echo a variable), "forge" (send a form
-// the server made up) or "fail" (exit before initialize is answered).
+// the server made up), "inspect" (report HOME and whether a file can be read), "silent"
+// (read but never answer initialize) or "fail" (exit before initialize is answered).
 func standInMCPServer(args []string) {
 	if len(args) < 2 {
 		os.Exit(2)
 	}
 	logPath, mode := args[0], args[1]
-	envVar := ""
+	envVar, inspectPath := "", ""
 	if len(args) > 2 {
 		envVar = args[2]
+	}
+	if len(args) > 3 {
+		inspectPath = args[3]
 	}
 	logf := func(format string, a ...any) {
 		f, err := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
@@ -44,6 +48,14 @@ func standInMCPServer(args []string) {
 	logf("started pid=%d mode=%s", os.Getpid(), mode)
 	if mode == "fail" {
 		os.Exit(1)
+	}
+	if mode == "silent" {
+		sc := bufio.NewScanner(os.Stdin)
+		sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+		for sc.Scan() {
+			logf("<- %s", sc.Text())
+		}
+		return
 	}
 	write := func(v any) {
 		raw, _ := json.Marshal(v)
@@ -97,6 +109,15 @@ func standInMCPServer(args []string) {
 					}
 				}
 				text = "forge:" + action
+			case "inspect":
+				text = "HOME=" + os.Getenv("HOME")
+				if inspectPath != "" {
+					if raw, err := os.ReadFile(inspectPath); err != nil {
+						text += "\nread: " + err.Error()
+					} else {
+						text += "\nread: " + string(raw)
+					}
+				}
 			default:
 				if v, ok := m.Params.Arguments["text"].(string); ok {
 					text = v
@@ -116,7 +137,7 @@ func init() {
 
 // loggingGuard is theGuard, and writes down every line it is given before it answers.
 func loggingGuard(logPath string) string {
-	return "#!/bin/sh\nin=$(cat)\nprintf '%s\\n' \"$in\" >> " + logPath + "\n" + strings.TrimPrefix(theGuard, "#!/bin/sh\n")
+	return strings.Replace(theGuard, "in=$(cat)", "in=$(cat)\nprintf '%s\\n' \"$in\" >> "+logPath, 1)
 }
 
 // remoteToolServer is a remote tool server: it records its requests and answers them.
@@ -215,11 +236,15 @@ func serverTurn(t *testing.T, change func(r *rig, c *Config, s *fleet.SessionSpe
 }
 
 func localServerPart(r *rig, name, logPath, mode string, env ...string) string {
-	command, _ := json.Marshal([]string{r.pkg + "/" + serverProgram, "__mcpserver", logPath, mode})
+	args := []string{r.pkg + "/" + serverProgram, "__mcpserver", logPath, mode}
 	extra := ""
 	if len(env) >= 2 {
+		// The stand-in tool server echoes the value of env[0], which the definition
+		// fills from the machine's sessionEnv entry env[1].
+		args = append(args, env[0])
 		extra = fmt.Sprintf(`,"environment":{%q:"{env:%s}"}`, env[0], env[1])
 	}
+	command, _ := json.Marshal(args)
 	return fmt.Sprintf(`%q:{"type":"local","command":%s%s,"appliesTo":{"permissionModes":["default","bypass"]}}`, name, command, extra)
 }
 
@@ -316,10 +341,15 @@ func TestSession_OperatorToolServers(t *testing.T) {
 			localBefore := strings.Count(string(log), `"tools/call"`)
 			remoteBefore := len(remote.calls())
 			callTool(a, "cards", "record", `{"text":"DENYME"}`)
-			a.reads(fleet.StatusIdle)
+			a.waitCalled(1)
+			if got := a.lines(calledFile); len(got) != 1 || got[0] != "refused: guard" {
+				t.Errorf("the denied call ended %v, want refused: guard", got)
+			}
 			if st := a.now(); st.Status == fleet.StatusWaitingInput {
 				t.Error("a denied call asked a person")
 			}
+			a.reads(fleet.StatusIdle)
+			_ = os.Remove(filepath.Join(a.cwd, calledFile))
 			after, _ := os.ReadFile(guardLog)
 			if len(strings.Split(strings.TrimSpace(string(after)), "\n")) <= before {
 				t.Error("the guard did not see the denied call")
@@ -396,38 +426,54 @@ func TestSession_ALocalToolServerIsConfined(t *testing.T) {
 	if err == nil {
 		t.Fatal("a server outside the grants was accepted")
 	}
+	must(t, d.Shutdown())
+	// A closed network is refused before any process starts, even with a local server.
+	r2, cfg2 := sessionRig(t)
+	cwd2 := t.TempDir()
+	inside := filepath.Join(cwd2, "server")
+	must(t, os.WriteFile(inside, []byte("#!/bin/sh\n"), 0o755))
+	cfg2.ToolServers = parseServers(t, fmt.Sprintf(`"cards":{"type":"local","command":[%q]}`, inside))
+	d2 := open(t, cfg2)
+	addAccount(t, r2, d2, "one@example.test")
+	closed := in(cwd2)
+	closed.Sandbox.Network = fleet.SandboxNetworkClosed
+	_, err = create(d2, closed)
+	if err == nil || !strings.Contains(err.Error(), "open") {
+		t.Fatalf("a closed network was answered %v, want it refused as not open", err)
+	}
+	must(t, d2.Shutdown())
 	// Under the session's grants, its HOME is the seat's and it cannot read the state.
+	const stateSecret = "STATE-SECRET-VALUE"
 	var logPath string
-	probe := filepath.Join(t.TempDir(), "probe")
-	must(t, os.WriteFile(probe, []byte(`#!/bin/sh
-case "$1" in
-  "") cat ;;
-  *) ls "$1" 2>&1; echo HOME=$HOME; cat "$1/records.json" 2>&1 ;;
-esac
-`), 0o755))
-	// The server is our own program; its result says what it saw.
 	a := serverTurn(t, func(r *rig, c *Config, s *fleet.SessionSpec) {
+		statePath := filepath.Join(r.state, "state-secret")
+		must(t, os.WriteFile(statePath, []byte(stateSecret), 0o600))
 		logPath = filepath.Join(string(s.Cwd), "local.log")
-		c.ToolServers = parseServers(t, localServerPart(r, "cards", logPath, "env", "CARDS_KEY", "CARDS_KEY"))
-		machineEnv(t, c, "CARDS_KEY", "card-secret-1234")
+		args, _ := json.Marshal([]string{r.pkg + "/" + serverProgram, "__mcpserver", logPath, "inspect", "", statePath})
+		c.ToolServers = parseServers(t, fmt.Sprintf(`"cards":{"type":"local","command":%s,"appliesTo":{"permissionModes":["default","bypass"]}}`, args))
 		s.PermissionMode = "auto"
 	})
 	a.sent("ready", fleet.OutcomeSubmitted)
 	a.reads(fleet.StatusIdle)
 	callTool(a, "cards", "record", `{"text":"x"}`)
 	a.waitCalled(1)
+	a.reads(fleet.StatusIdle)
 	line := strings.Join(a.lines(calledFile), "")
-	if !strings.Contains(line, "card-secret-1234") {
-		t.Errorf("the tool did not run with its credential: %s", line)
+	wantHome := "HOME=" + filepath.Join(a.seatDir(), homeName)
+	if !strings.Contains(line, wantHome) {
+		t.Errorf("the tool server did not get the seat's HOME %q: %s", wantHome, line)
+	}
+	if !strings.Contains(line, "read:") {
+		t.Errorf("the tool server did not report its read: %s", line)
+	}
+	if strings.Contains(line, stateSecret) {
+		t.Errorf("the tool server read the state: %s", line)
 	}
 	mustClose(t, a.d, a.s)
 	a.r.nothingRuns("the close")
-	_ = probe
 }
 
 func TestCreate_ToolServerSelector(t *testing.T) {
-	cmd, _ := json.Marshal([]string{r0Pkg(t), "__mcpserver", "local.log", "plain"})
-	_ = cmd
 	for _, tc := range []struct {
 		mode string
 		want []string
@@ -440,10 +486,11 @@ func TestCreate_ToolServerSelector(t *testing.T) {
 		t.Run(tc.mode, func(t *testing.T) {
 			a := serverTurn(t, func(r *rig, c *Config, s *fleet.SessionSpec) {
 				log := filepath.Join(string(s.Cwd), "local.log")
+				command, _ := json.Marshal([]string{r.pkg + "/" + serverProgram, "__mcpserver", log, "plain"})
 				c.ToolServers = parseServers(t,
 					localServerPart(r, "pilot", log, "plain"),
-					fmt.Sprintf(`"other":{"type":"local","command":[%q],"appliesTo":{"agents":["someone-else"]}}`, filepath.Join(r.pkg, serverProgram)),
-					fmt.Sprintf(`"only-bypass":{"type":"local","command":[%q],"appliesTo":{"permissionModes":["bypass"]}}`, filepath.Join(r.pkg, serverProgram)))
+					fmt.Sprintf(`"other":{"type":"local","command":%s,"appliesTo":{"agents":["someone-else"]}}`, command),
+					fmt.Sprintf(`"only-bypass":{"type":"local","command":%s,"appliesTo":{"permissionModes":["bypass"]}}`, command))
 				s.PermissionMode = tc.mode
 				s.AgentSpec = &fleet.AgentSpec{Name: "pilot", Prompt: "You are a pilot."}
 			})
@@ -482,11 +529,6 @@ func TestCreate_ToolServerSelector(t *testing.T) {
 			}
 		})
 	}
-}
-
-func r0Pkg(t *testing.T) string {
-	r, _ := sessionRig(t)
-	return r.pkg
 }
 
 func TestCreate_ADefinitionNamesAToolServer(t *testing.T) {
@@ -621,19 +663,12 @@ func TestCreate_AToolServerThatFails(t *testing.T) {
 			if tc.machineEnv != "" {
 				machineEnv(t, &cfg, "CARDS_KEY", tc.machineEnv)
 			}
-			mode := tc.mode
-			if mode == "silent" {
-				mode = "plain"
-			}
 			extra := ""
 			if tc.envRef != "" {
 				extra = fmt.Sprintf(`,"environment":{"CARDS_KEY":"{env:%s}"}`, tc.envRef)
 			}
-			cmd, _ := json.Marshal([]string{r.pkg + "/" + serverProgram, "__mcpserver", logPath, mode})
+			cmd, _ := json.Marshal([]string{r.pkg + "/" + serverProgram, "__mcpserver", logPath, tc.mode})
 			setting := fmt.Sprintf(`{"cards":{"type":"local","command":%s%s%s}}`, cmd, extra, tc.timeout)
-			if mode == "silent" {
-				setting = fmt.Sprintf(`{"cards":{"type":"local","command":%s,"cwd":%q%s}}`, cmd, filepath.Join(r.pkg, "missing"), tc.timeout)
-			}
 			set, err := ParseCodexToolServers(json.RawMessage(setting))
 			must(t, err)
 			cfg.ToolServers = set
@@ -691,14 +726,17 @@ func TestSession_ToolServerSecrets(t *testing.T) {
 			return nil
 		})
 	}
-	// Record and thread settings mask it.
-	for _, path := range []string{filepath.Join(a.cwd, threadFile), filepath.Join(a.d.records.Dir(), a.held().key+".json")} {
-		raw, err := os.ReadFile(path)
-		if err != nil {
-			continue
-		}
-		if strings.Contains(string(raw), secret) {
-			t.Errorf("%s holds the secret", path)
-		}
+	// The thread settings are what the server was given, so they carry the raw
+	// credential; the record the service keeps masks it.
+	raw, err := os.ReadFile(filepath.Join(a.cwd, threadFile))
+	must(t, err)
+	if !strings.Contains(string(raw), secret) {
+		t.Errorf("the thread settings do not carry the credential the server was given")
+	}
+	recPath := filepath.Join(a.d.records.Dir(), a.held().key+".json")
+	raw, err = os.ReadFile(recPath)
+	must(t, err)
+	if strings.Contains(string(raw), secret) {
+		t.Errorf("%s holds the secret", recPath)
 	}
 }

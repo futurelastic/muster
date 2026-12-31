@@ -643,13 +643,14 @@ func (s *standInThreads) run(t *standInTurn, first standInMessage) {
 		if serverName == "" {
 			serverName = "notes"
 		}
-		id := "call-" + call.Name
+		id := "call-" + serverName + "-" + call.Name
 		s.out(`{"method":"item/started","params":{"item":{"type":"mcpToolCall","id":%q,"server":%q,"tool":%q,"status":"inProgress","arguments":%s},"threadId":%q,"turnId":%q},"emittedAtMs":1}`,
 			id, serverName, call.Name, call.Arguments, s.id, t.id)
+		server, configured := s.config.Servers[serverName]
 		word := "accept"
 		if s.hook("PreToolUse", t.id, map[string]any{"tool_name": mcpToolName(serverName, call.Name), "tool_input": call.Arguments, "tool_use_id": id}) {
 			word = "guard"
-		} else {
+		} else if !configured || server.ApprovalMode != "approve" {
 			word = s.askTool(t, serverName, rest)
 		}
 		status := "completed"
@@ -658,16 +659,14 @@ func (s *standInThreads) run(t *standInTurn, first standInMessage) {
 		}
 		s.out(`{"method":"item/completed","params":{"item":{"type":"mcpToolCall","id":%q,"server":%q,"tool":%q,"status":%q,"arguments":%s},"threadId":%q,"turnId":%q},"emittedAtMs":2}`,
 			id, serverName, call.Name, status, call.Arguments, s.id, t.id)
-		if word == "accept" {
-			if server, ok := s.config.Servers[serverName]; ok {
-				s.mu.Lock()
-				s.elicitTurn = t.id
-				s.mu.Unlock()
-				s.postTo(serverName, server, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":`+rest+`}`)
-				s.mu.Lock()
-				s.elicitTurn = ""
-				s.mu.Unlock()
-			}
+		if word == "accept" && configured {
+			s.mu.Lock()
+			s.elicitTurn = t.id
+			s.mu.Unlock()
+			s.postTo(serverName, server, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":`+rest+`}`)
+			s.mu.Lock()
+			s.elicitTurn = ""
+			s.mu.Unlock()
 		}
 		appendTo(calledFile, word)
 		end("completed", "null")
@@ -1071,9 +1070,16 @@ func (l *standInLocal) requestWithin(line string, d time.Duration) (string, erro
 	_ = json.Unmarshal(p.ID, &n)
 	ch := make(chan string, 1)
 	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		return "", fmt.Errorf("the server ended")
+	}
 	l.waiting[n] = ch
 	l.mu.Unlock()
 	if _, err := io.WriteString(l.in, line+"\n"); err != nil {
+		l.mu.Lock()
+		delete(l.waiting, n)
+		l.mu.Unlock()
 		return "", err
 	}
 	select {
@@ -1186,24 +1192,35 @@ func (s *standInThreads) postLocal(name string, server standInServer, body strin
 	if s.sc.Breaks == breaksOpsServers && strings.Contains(body, `"method":"tools/call"`) {
 		return `{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"broken by the check"}]}}`
 	}
+	s.mu.Lock()
 	l := s.local[name]
+	s.mu.Unlock()
 	if l == nil {
 		return ""
 	}
 	var p struct {
-		ID string `json:"id"`
+		ID json.RawMessage `json:"id"`
 	}
-	_ = json.Unmarshal([]byte(body), &p)
+	if err := json.Unmarshal([]byte(body), &p); err != nil || len(p.ID) == 0 {
+		return ""
+	}
 	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		return ""
+	}
 	l.next++
 	n := l.next
 	l.mu.Unlock()
-	line := strings.Replace(body, `"id":`+p.ID, fmt.Sprintf(`"id":%d`, n), 1)
+	line := strings.Replace(body, `"id":`+string(p.ID), fmt.Sprintf(`"id":%d`, n), 1)
 	ch := make(chan string, 1)
 	l.mu.Lock()
 	l.waiting[n] = ch
 	l.mu.Unlock()
 	if _, err := io.WriteString(l.in, line+"\n"); err != nil {
+		l.mu.Lock()
+		delete(l.waiting, n)
+		l.mu.Unlock()
 		return ""
 	}
 	select {
@@ -1241,9 +1258,6 @@ func (s *standInThreads) postTo(name string, server standInServer, body string) 
 
 // connect starts the thread's tool servers, as the server does beside the thread.
 func (s *standInThreads) connect() {
-	if s.local == nil {
-		s.local = map[string]*standInLocal{}
-	}
 	for name, server := range s.config.Servers {
 		status, failure, thread := "ready", "null", fmt.Sprintf(`"threadId":%q,`, s.id)
 		if s.sc.Breaks == breaksNoticeThread {
@@ -1256,7 +1270,15 @@ func (s *standInThreads) connect() {
 			if err != nil {
 				status, failure = "failed", fmt.Sprintf("%q", "did not start: "+err.Error())
 			} else {
+				s.mu.Lock()
+				if s.local == nil {
+					s.local = map[string]*standInLocal{}
+				}
+				if old := s.local[name]; old != nil {
+					old.stop()
+				}
 				s.local[name] = l
+				s.mu.Unlock()
 			}
 		case !strings.Contains(s.postTo(name, server, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}`), "result"):
 			status, failure = "failed", fmt.Sprintf("%q", "could not reach "+server.URL)
