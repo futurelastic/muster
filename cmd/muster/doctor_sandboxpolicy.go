@@ -7,6 +7,7 @@ import (
 
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/createpolicy"
+	"github.com/futurelastic/muster/internal/drivers/codex"
 	"github.com/futurelastic/muster/internal/drivers/opencode"
 	"github.com/futurelastic/muster/internal/drivers/tmux"
 	"github.com/futurelastic/muster/internal/sandbox"
@@ -44,14 +45,17 @@ func enabledRuntimes(runtime string, opencodeOn bool) []fleet.RuntimeId {
 //   - `fail` when a REQUIRED rule reaches a runtime that cannot: every create in its
 //     scope on that runtime is refused `unsupported`, so the machine cannot start the
 //     sessions it was told to.
-//   - `warn` when only a DEFAULT rule does: the default is not applied there and a
-//     create that names no sandbox runs unconfined, which is not what the rule says
-//     and is not a refusal either. `required` is the spelling that refuses.
+//   - `warn` when only a DEFAULT rule does: the default is not applied there. A create
+//     that names no sandbox then runs unconfined, except on the codex runtime, which
+//     starts no session outside the service's sandbox and refuses one that named none;
+//     `required` is the spelling that refuses everywhere.
 //
 // host is called only when a sandbox rule exists, so a machine with none measures
 // nothing; the Linux host check starts a child. loopbackAgents names enabled
 // runtimes whose agent calls its own server over loopback: they cannot close the
-// network on Linux, where a closed one refuses loopback too.
+// network on Linux, where a closed one refuses loopback too. The codex runtime
+// cannot close the network on any platform, because its model is outside the
+// machine (ADR 901), so a `closed` rule it reaches is never enforceable there.
 func checkSandboxPolicy(policy createpolicy.Policy, enabled []fleet.RuntimeId, multiplexerOff bool, host func() *sandbox.HostReport,
 	loopbackAgents ...fleet.RuntimeId) doctorRow {
 	row := doctorRow{ID: "sandbox.policy", Refs: []int{438}}
@@ -79,6 +83,8 @@ func checkSandboxPolicy(policy createpolicy.Policy, enabled []fleet.RuntimeId, m
 			return false, "this platform has no sandbox mechanism"
 		case rep.Support == nil:
 			return false, "this host is not offered the sandbox — " + rep.Reason
+		case rt == codex.DefaultRuntime && spec.EffectiveNetwork() == fleet.SandboxNetworkClosed:
+			return false, "the codex runtime declares `open` only: its model is outside this machine"
 		case slices.Contains(loopbackAgents, rt) && rep.Support.Mechanism == sandbox.MechanismLinux &&
 			spec.EffectiveNetwork() == fleet.SandboxNetworkClosed:
 			return false, "on Linux this runtime cannot close the network: its agent calls its own server over loopback"
@@ -96,13 +102,20 @@ func checkSandboxPolicy(policy createpolicy.Policy, enabled []fleet.RuntimeId, m
 		}
 		desc := fmt.Sprintf("rule %d (%s, %s)", i+1, r.Sandbox.Mode, describeRuleScope(r.AppliesTo))
 		for _, rt := range reach {
-			if good, why := offered(rt, r.Sandbox.Spec); !good {
-				line := fmt.Sprintf("%s on %s: %s", desc, rt, why)
-				if r.Sandbox.Mode == createpolicy.SandboxRequired {
-					failing = append(failing, line)
-				} else {
-					warning = append(warning, line)
-				}
+			good, why := offered(rt, r.Sandbox.Spec)
+			if good {
+				continue
+			}
+			line := fmt.Sprintf("%s on %s: %s", desc, rt, why)
+			switch {
+			case r.Sandbox.Mode == createpolicy.SandboxRequired:
+				failing = append(failing, line)
+			case needsOwnSandbox(rt):
+				// The default is not applied, and this runtime starts no session
+				// without one: the create is refused unless it names its own.
+				warning = append(warning, line+" — a create that names no sandbox is refused unless it names a sandbox of its own")
+			default:
+				warning = append(warning, line+" — a create that names no sandbox runs unconfined")
 			}
 		}
 		if len(reach) == 0 {
@@ -116,7 +129,7 @@ func checkSandboxPolicy(policy createpolicy.Policy, enabled []fleet.RuntimeId, m
 		row.Summary = "a required sandbox cannot be enforced — every create in its scope is refused: " + strings.Join(failing, "; ")
 	case len(warning) > 0:
 		row.Status = statusWarn
-		row.Summary = "a default sandbox is not applied where it cannot be enforced (the create runs unconfined; write `required` to refuse instead): " +
+		row.Summary = "a default sandbox is not applied where it cannot be enforced (write `required` to refuse instead): " +
 			strings.Join(warning, "; ")
 	default:
 		row.Status = statusPass
@@ -127,6 +140,12 @@ func checkSandboxPolicy(policy createpolicy.Policy, enabled []fleet.RuntimeId, m
 	}
 	return row
 }
+
+// needsOwnSandbox reports whether a runtime starts no session at all without a
+// sandbox the create named: the codex runtime runs only inside the service's
+// sandbox, so a default it cannot enforce leaves a create that named none refused
+// rather than unconfined (internal/drivers/codex/confine.go, checkSandbox).
+func needsOwnSandbox(rt fleet.RuntimeId) bool { return rt == codex.DefaultRuntime }
 
 // policyDetail is every sandbox rule in words, in the order they are tried.
 func policyDetail(rules []createpolicy.Rule) string {
