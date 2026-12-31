@@ -505,14 +505,27 @@ func runChecks(ctx context.Context, env doctorEnv) []doctorRow {
 	case cfgFailed:
 		c.add(doctorRow{ID: "sandbox.policy", Status: statusSkip, Summary: "undecidable until config.load passes", Refs: []int{438}})
 	default:
-		// The Agent Client Protocol runtimes are enabled by the file. The agent of
-		// their one profile needs loopback, so on Linux they cannot keep a closed rule.
+		// The Agent Client Protocol runtimes and the codex runtime are enabled by the
+		// file (muster #1039), so the sandbox.policy row judges a rule that names
+		// codex exactly where the file turns the runtime on. The agent of an ACP
+		// profile needs loopback, so on Linux they cannot keep a closed rule.
 		enabled := append(enabledRuntimes(runtime, getenv("FLEET_RUNTIME_OPENCODE") == "1"), cfg.acpRuntimes()...)
+		if _, on := cfg.codexPackage(); on {
+			enabled = append(enabled, codex.DefaultRuntime)
+		}
 		c.add(checkSandboxPolicy(cfg.createPolicy(), enabled,
 			strings.ToLower(getenv("FLEET_TMUX_SANDBOX")) == "off", measureHost, cfg.acpRuntimes()...))
 	}
 	// The operator's default package cache (#499): usable seed, and a runtime that can
 	// start from it. A machine with no packageCache rule measures nothing.
+	//
+	// muster #1039 records the choice: this row deliberately does NOT count codex,
+	// nor an ACP runtime, the way the sandbox.policy row above now does. Only opencode
+	// starts a session from a package cache, and codex refuses `sandbox.packageCache`
+	// outright; counting it would turn a scoped rule's "reaches no runtime" into a
+	// warning about a runtime that was never able to use a cache, on a rule whose
+	// scope never meant to include it. The seed is still judged (usable or not) for
+	// every rule; only the "can this runtime start from it" half stays opencode's.
 	switch {
 	case c.skipped("packagecache.policy"):
 		c.add(doctorRow{ID: "packagecache.policy"})

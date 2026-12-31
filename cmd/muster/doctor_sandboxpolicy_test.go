@@ -8,6 +8,7 @@ import (
 
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/createpolicy"
+	"github.com/futurelastic/muster/internal/drivers/codex"
 	"github.com/futurelastic/muster/internal/drivers/opencode"
 	"github.com/futurelastic/muster/internal/drivers/tmux"
 	"github.com/futurelastic/muster/internal/sandbox"
@@ -95,6 +96,16 @@ func TestCheckSandboxPolicy(t *testing.T) {
 			policy: createpolicy.Policy{sandboxRuleOf(createpolicy.SandboxRequired, sessionenv.Scope{Runtimes: []string{string(opencode.DefaultRuntime)}})},
 			want:   statusPass, detail: []string{"reaches no runtime this machine enables"},
 		},
+		{
+			name: "a rule scoped to codex is judged where the file enables the runtime", enabled: append(both, codex.DefaultRuntime), host: hostThatRefuses,
+			policy: createpolicy.Policy{sandboxRuleOf(createpolicy.SandboxRequired, sessionenv.Scope{Runtimes: []string{string(codex.DefaultRuntime)}})},
+			want:   statusFail, summary: []string{string(codex.DefaultRuntime), "Landlock ABI 5"},
+		},
+		{
+			name: "a rule scoped to codex reaches no runtime where the file does not enable it", enabled: both, host: hostThatRefuses,
+			policy: createpolicy.Policy{sandboxRuleOf(createpolicy.SandboxRequired, sessionenv.Scope{Runtimes: []string{string(codex.DefaultRuntime)}})},
+			want:   statusPass, detail: []string{"reaches no runtime this machine enables"},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			row := checkSandboxPolicy(tc.policy, tc.enabled, tc.off, tc.host)
@@ -127,6 +138,32 @@ func TestDoctor_ReportsTheSandboxPolicyRow(t *testing.T) {
 	row := rowByID(t, runChecks(context.Background(), testDoctorEnv(env)), "sandbox.policy")
 	if row.Status != statusFail || !strings.Contains(row.Summary, "required sandbox cannot be enforced") {
 		t.Fatalf("sandbox.policy = %+v, want a fail for a required sandbox the host refuses", row)
+	}
+
+	// muster #1039: a rule that names codex is judged where the file turns the
+	// runtime on, and reads as reaching no runtime where it does not.
+	codexRule := map[string]any{
+		"appliesTo": map[string]any{"runtimes": []any{string(codex.DefaultRuntime)}},
+		"sandbox":   map[string]any{"mode": "required", "network": "closed"},
+	}
+	on := filepath.Join(t.TempDir(), "fleet.json")
+	putCfg(t, on, startupDoc(map[string]any{
+		"codex":        map[string]any{"package": t.TempDir()},
+		"createPolicy": []any{codexRule},
+	}))
+	row = rowByID(t, runChecks(context.Background(), testDoctorEnv(map[string]string{"FLEET_CONFIG": on, "FLEET_RUNTIME": "none"})), "sandbox.policy")
+	if row.Status != statusFail || !strings.Contains(row.Summary, string(codex.DefaultRuntime)) {
+		t.Fatalf("sandbox.policy with the codex runtime on = %+v, want the codex rule judged", row)
+	}
+	if strings.Contains(row.Detail, "reaches no runtime") {
+		t.Fatalf("sandbox.policy with the codex runtime on judged the rule unreached: %+v", row)
+	}
+
+	off := filepath.Join(t.TempDir(), "fleet.json")
+	putCfg(t, off, startupDoc(map[string]any{"createPolicy": []any{codexRule}}))
+	row = rowByID(t, runChecks(context.Background(), testDoctorEnv(map[string]string{"FLEET_CONFIG": off, "FLEET_RUNTIME": "none"})), "sandbox.policy")
+	if row.Status != statusPass || !strings.Contains(row.Detail, "reaches no runtime this machine enables") {
+		t.Fatalf("sandbox.policy with the codex runtime off = %+v, want reaches-no-runtime", row)
 	}
 
 	// A file that does not load makes the policy undecidable, not a pass.
