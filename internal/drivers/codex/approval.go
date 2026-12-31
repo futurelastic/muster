@@ -180,28 +180,15 @@ func (v *view) claimToolCall(thread, turn, server, tool string, arguments json.R
 }
 
 // wouldShowToolApproval is the link's early check: the view has already folded the
-// request, and only a matching open item lets it reach the session.
+// request, so it answers from the ask that fold made. A request the view did not show,
+// including one whose matching item was already claimed, is refused at once.
 func (v *view) wouldShowToolApproval(m taken) bool {
-	var p struct {
-		ThreadID string `json:"threadId"`
-		TurnID   string `json:"turnId"`
-		Server   string `json:"serverName"`
-		Mode     string `json:"mode"`
-		Schema   struct {
-			Properties map[string]json.RawMessage `json:"properties"`
-		} `json:"requestedSchema"`
-		Meta struct {
-			Kind   string           `json:"codex_approval_kind"`
-			Grant  bool             `json:"codex_conversation_grant"`
-			Tool   string           `json:"tool_name"`
-			Params *json.RawMessage `json:"tool_params"`
-		} `json:"_meta"`
+	for _, a := range v.Asks {
+		if a.Method == askTool && bytes.Equal(a.ID, m.ID) {
+			return a.Shown
+		}
 	}
-	if json.Unmarshal(m.Params, &p) != nil || p.Mode != "form" || p.Meta.Kind != "mcp_tool_call" ||
-		p.Meta.Grant || p.Meta.Tool == "" || len(p.Schema.Properties) != 0 || p.Meta.Params == nil {
-		return false
-	}
-	return v.matchToolCall(p.ThreadID, p.TurnID, p.Server, p.Meta.Tool, *p.Meta.Params, false) != nil
+	return false
 }
 
 // patch is a file change that was announced and has not ended.

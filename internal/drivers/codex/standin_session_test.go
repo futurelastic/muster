@@ -1001,7 +1001,24 @@ func (s *standInThreads) connect() {
 func (s *standInThreads) call(t *standInTurn, params string) {
 	said := "there is no tool server"
 	for name, server := range s.config.Servers {
-		if server.ApprovalMode != "approve" && s.askTool(t, name, params) != "accept" {
+		var req struct {
+			Name      string
+			Arguments json.RawMessage
+		}
+		_ = json.Unmarshal([]byte(params), &req)
+		if len(req.Arguments) == 0 {
+			req.Arguments = json.RawMessage(`{}`)
+		}
+		id := "call-" + name + "-" + req.Name
+		s.out(`{"method":"item/started","params":{"item":{"type":"mcpToolCall","id":%q,"server":%q,"tool":%q,"status":"inProgress","arguments":%s},"threadId":%q,"turnId":%q},"emittedAtMs":1}`,
+			id, name, req.Name, req.Arguments, s.id, t.id)
+		word := "accept"
+		if server.ApprovalMode != "approve" {
+			word = s.askTool(t, name, params)
+		}
+		s.out(`{"method":"item/completed","params":{"item":{"type":"mcpToolCall","id":%q,"server":%q,"tool":%q,"status":"completed","arguments":%s},"threadId":%q,"turnId":%q},"emittedAtMs":2}`,
+			id, name, req.Name, req.Arguments, s.id, t.id)
+		if word != "accept" {
 			said = "refused: it needs an approval"
 			break
 		}

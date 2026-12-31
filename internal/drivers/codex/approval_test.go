@@ -1,6 +1,7 @@
 package codex
 
 import (
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
@@ -302,6 +303,9 @@ func TestView_ToolApprovalIsBoundToItsItem(t *testing.T) {
 	if len(v.Asks) != 1 || !v.Asks[0].Shown {
 		t.Fatalf("a matching item did not show the form: %+v", v.Asks)
 	}
+	if !v.wouldShowToolApproval(taken{ID: json.RawMessage("1"), Method: askTool}) {
+		t.Error("the link's check refused a form the view showed")
+	}
 	if q := question(v); !strings.Contains(q, "call the tool write of the tool server notes") ||
 		!strings.Contains(q, `"n": 9007199254740993`) || strings.Contains(q, "untrusted words") {
 		t.Errorf("shown values did not come from the item: %q", q)
@@ -311,6 +315,9 @@ func TestView_ToolApprovalIsBoundToItsItem(t *testing.T) {
 	}
 	if v := run(nil, true, otherThread); len(v.Asks) != 1 || !v.Asks[0].Shown {
 		t.Errorf("a sub-agent thread's call was not tracked: %+v", v.Asks)
+	}
+	if v := run(nil, false, mainThread); v.wouldShowToolApproval(taken{ID: json.RawMessage("1"), Method: askTool}) {
+		t.Error("the link's check passed a form the view did not show")
 	}
 	// A different argument (the large number rounded) does not match.
 	wrong := `,"serverName":"notes","mode":"form","requestedSchema":{"type":"object","properties":{}},"_meta":{"codex_approval_kind":"mcp_tool_call","tool_name":"write","tool_params":{"n":9007199254740992}}`

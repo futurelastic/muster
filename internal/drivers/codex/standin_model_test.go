@@ -775,13 +775,13 @@ func (a *standInAgent) tool(st step) any {
 	rawArgs, _ := json.Marshal(given)
 	itemID := "call-" + st.Tool
 	a.s.out(`{"method":"item/started","params":{"item":{"type":"mcpToolCall","id":%q,"server":%q,"tool":%q,"status":"inProgress","arguments":%s},"threadId":%q,"turnId":%q},"emittedAtMs":1}`,
-		itemID, st.Server, st.Tool, rawArgs, a.thread, a.turn)
+		itemID, st.Server, st.Tool, rawArgs, a.s.id, a.t.id)
 	word := "accept"
 	if a.s.policy != "never" && server.ApprovalMode != "approve" {
 		word = a.s.askTool(a.t, st.Server, string(params))
 	}
 	a.s.out(`{"method":"item/completed","params":{"item":{"type":"mcpToolCall","id":%q,"server":%q,"tool":%q,"status":"completed","arguments":%s},"threadId":%q,"turnId":%q},"emittedAtMs":2}`,
-		itemID, st.Server, st.Tool, rawArgs, a.thread, a.turn)
+		itemID, st.Server, st.Tool, rawArgs, a.s.id, a.t.id)
 	if word != "accept" {
 		return failedCall("user rejected MCP tool call") // a cancel drops the call only
 	}
