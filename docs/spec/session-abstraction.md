@@ -4031,6 +4031,14 @@ changes neither the guard nor the sandbox: `access` `allow` is refused `unsuppor
 sets it, and so is `ask` unless the machine's policy gives the session a sandbox. `agent` is refused
 `unsupported`: the runtime has no agents a name could point to.
 
+**The operator's own rules reach every session** (`codex.instructions`, muster #1037). The absolute paths are
+fixed at start; the files are read on every create and their text is joined into the one developer text, in front
+of the definition and the `contextRef`, kept with the session and sent again as it was on every start. A file
+that cannot be used refuses the create `unsupported`, naming the file and never its content. The rules, the
+definition with its memory index and the `contextRef` are one message, so their limits are stated together and
+the whole is bounded. `muster doctor` (`runtime.codex.instructions`) names a file that cannot be used. This is
+the codex form of `opencode.instructions` (muster #504); the other runtimes are unchanged.
+
 **What the runtime may declare:**
 
 - `observesState` true, `quota_blocked` included; `observesStall` false.

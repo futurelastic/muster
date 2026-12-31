@@ -41,9 +41,13 @@ const (
 	recordVersion = 1
 	// contextMaxBytes bounds a create's contextRef, as on the other runtimes.
 	contextMaxBytes = 1 << 20
-	// keptMaxBytes bounds what is kept of it with a definition: a little more than all of
-	// its parts, for what is written around them.
-	keptMaxBytes = contextMaxBytes + fleet.AgentSpecMaxTotalBytes + fleet.AgentKnowledgeMaxIndexBytes + 64<<10
+	// keptMaxBytes bounds the developer text of one start, which is kept in the session's
+	// folder and read back on a resume: the operator's instruction files, the definition
+	// with its memory index, and the contextRef together. Each part has its own bound;
+	// this states them together, because they now share the one text, with room for what
+	// is written around them (muster #1037).
+	keptMaxBytes = contextMaxBytes + fleet.AgentSpecMaxTotalBytes + fleet.AgentKnowledgeMaxIndexBytes +
+		instructionsMaxTotalBytes + 64<<10
 )
 
 // record is what is kept of a session on disk. It holds no environment value and no
@@ -93,8 +97,9 @@ type startRecord struct {
 	Marker   string   `json:"marker"`
 	// Agent is the name of the create's definition, "" for none (agentspec.go).
 	Agent string `json:"agent"`
-	// ContextRef is the create's, or definitionOnly. ContextDigest is of the developer
-	// instructions, which are kept in the session's folder; both are "" when there are none.
+	// ContextRef is the create's, or definitionOnly, or instructionsOnly. ContextDigest is
+	// of the developer instructions, which are kept in the session's folder; both are ""
+	// when there are none.
 	ContextRef    string `json:"contextRef"`
 	ContextDigest string `json:"contextDigest"`
 	Model         string `json:"model"`
@@ -657,6 +662,11 @@ func (a admission) startRecord(spec fleet.SessionSpec) *startRecord {
 		if r.Agent = spec.AgentSpec.Name; r.ContextRef == "" {
 			r.ContextRef = definitionOnly
 		}
+	}
+	// The operator's instruction files alone leave no contextRef, but their text is kept
+	// and sent again like the definition's (muster #1037): mark it so a resume finds it.
+	if r.ContextRef == "" && a.developer != "" {
+		r.ContextRef = instructionsOnly
 	}
 	if r.ContextRef != "" {
 		sum := sha256.Sum256([]byte(a.developer))

@@ -459,6 +459,7 @@ func runChecks(ctx context.Context, env doctorEnv) []doctorRow {
 
 	c.add(checkCodexRuntime(cfg, hostOS()))
 	c.add(checkCodexGuard(cfg, hostOS()))
+	c.add(checkCodexInstructions(cfg, hostOS()))
 	c.add(checkCodexSeats(cfg, getenv("FLEET_STATE_DIR")))
 	checkACP(ctx, c, cfg, getenv("FLEET_STATE_DIR"), hostOS())
 
@@ -1046,6 +1047,22 @@ func validateConfigExtras(cfg *fileConfig, getenv func(string) string) error {
 				return fmt.Errorf("codex.guard: %q must be an absolute path (`program` names the guard, `files` what it needs beside it)", p)
 			}
 		}
+	}
+	// The operator's codex instruction files (muster #1037): only the paths are judged
+	// here, for the same reason as opencode.instructions. Whether a file can be used is
+	// read on every create, and named by the runtime.codex.instructions doctor row.
+	seenCodexInstruction := map[string]bool{}
+	for i, p := range cfg.codexInstructions() {
+		if p == "" {
+			return fmt.Errorf("codex.instructions[%d] is empty: each entry is the absolute path of an instruction file", i)
+		}
+		if !filepath.IsAbs(p) {
+			return fmt.Errorf("codex.instructions[%d] %q must be an absolute path", i, p)
+		}
+		if seenCodexInstruction[filepath.Clean(p)] {
+			return fmt.Errorf("codex.instructions lists %q twice", p)
+		}
+		seenCodexInstruction[filepath.Clean(p)] = true
 	}
 	// The Agent Client Protocol runtimes (muster #892): shape only, as for codex.
 	if err := validateACPConfig(cfg); err != nil {

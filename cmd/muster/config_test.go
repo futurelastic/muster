@@ -358,6 +358,42 @@ func TestLoadConfigReadsOpencodeInstructions(t *testing.T) {
 	}
 }
 
+// muster #1037: codex.instructions is a list of paths on the codex object, and reads
+// as "none" through the accessor whether the list, the object or the file is absent.
+func TestLoadConfigReadsCodexInstructions(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	body := `{"principals": [{"name": "op", "token": "tok"}],
+  "codex": {"package": "/package", "instructions": ["/etc/fleet/rules.md", "/etc/fleet/more.md"]}}`
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := loadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.codexInstructions(); len(got) != 2 || got[0] != "/etc/fleet/rules.md" || got[1] != "/etc/fleet/more.md" {
+		t.Errorf("codexInstructions() = %v, want the two configured paths, in order", got)
+	}
+	if dir, on := cfg.codexPackage(); !on || dir != "/package" {
+		t.Errorf("codexPackage() = %q, %v, want it unchanged beside the instruction files", dir, on)
+	}
+
+	if err := os.WriteFile(path, []byte(`{"principals": [{"name": "op", "token": "tok"}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err = loadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.codexInstructions(); len(got) != 0 {
+		t.Errorf("codexInstructions() = %v with no codex object, want none", got)
+	}
+	var none *fileConfig
+	if got := none.codexInstructions(); len(got) != 0 {
+		t.Errorf("codexInstructions() on no config file = %v, want none", got)
+	}
+}
+
 // A path given as one string where the list is expected fails the load: a single
 // file must not silently define none.
 func TestLoadConfigRejectsInstructionsThatAreNotAList(t *testing.T) {

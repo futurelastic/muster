@@ -85,8 +85,10 @@ func TestCodexDriverConfig(t *testing.T) {
 	}
 	cfg := codexCfg("/package")
 	cfg.Codex.Guard = &codexGuardConfig{Program: "/guard/run"}
+	cfg.Codex.Instructions = []string{"/rules.md"}
 	got, on := codexDriverConfig(cfg, testGetenv(map[string]string{"FLEET_CONFIG": "muster.json", "FLEET_STATE_DIR": "/state"}))
-	if !on || got.Package != "/package" || got.StateDir != "/state" || got.Guard.Program != "/guard/run" {
+	if !on || got.Package != "/package" || got.StateDir != "/state" || got.Guard.Program != "/guard/run" ||
+		!reflect.DeepEqual(got.Instructions, []string{"/rules.md"}) {
 		t.Errorf("the driver is given %+v, %v", got, on)
 	}
 	abs, err := filepath.Abs("muster.json")
@@ -116,6 +118,79 @@ func TestServiceBinaryNamesTheLinkItWasStartedBy(t *testing.T) {
 	os.Args[0] = link
 	if got := serviceBinary(); !slices.Contains(got, exe) || !slices.Contains(got, link) {
 		t.Errorf("the binary is %q", got)
+	}
+}
+
+// muster #1037: the "codex" object's instruction files are judged by their shape at
+// start, as opencode.instructions is.
+func TestCodexInstructionsSetting(t *testing.T) {
+	env := testGetenv(map[string]string{"FLEET_RUNTIME": "none"})
+	// The package must be absolute on every system, as "/x" is not on Windows.
+	pkg := t.TempDir()
+	abs := filepath.Join(t.TempDir(), "rules.md")
+	with := func(paths ...string) *fileConfig {
+		cfg := codexCfg(pkg)
+		cfg.Codex.Instructions = paths
+		return cfg
+	}
+	for name, tc := range map[string]struct {
+		paths []string
+		say   string
+	}{
+		"listed twice": {[]string{abs, abs}, "twice"},
+		"relative":     {[]string{"rules.md"}, "absolute"},
+		"empty":        {[]string{""}, "empty"},
+	} {
+		if err := validateConfigExtras(with(tc.paths...), env); err == nil || !strings.Contains(err.Error(), tc.say) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	if err := validateConfigExtras(with(abs), env); err != nil {
+		t.Errorf("a whole setting was refused: %v", err)
+	}
+}
+
+// muster #1037: the runtime.codex.instructions row reads the files the way a create
+// does and names the one that cannot be used.
+func TestCheckCodexInstructions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the runtime is not offered on Windows")
+	}
+	dir := t.TempDir()
+	rules := filepath.Join(dir, "rules.md")
+	if err := os.WriteFile(rules, []byte("be careful"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	empty := filepath.Join(dir, "empty")
+	if err := os.WriteFile(empty, []byte("  "), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gone := filepath.Join(dir, "gone")
+	with := func(paths ...string) *fileConfig {
+		cfg := codexCfg("/package")
+		cfg.Codex.Instructions = paths
+		return cfg
+	}
+	for name, tc := range map[string]struct {
+		cfg  *fileConfig
+		goos string
+		want rowStatus
+		say  string
+	}{
+		"off":     {nil, "linux", statusSkip, "not enabled"},
+		"Windows": {with(rules), "windows", statusSkip, "Linux and macOS only"},
+		"none":    {with(), "linux", statusPass, "no instruction files"},
+		"good":    {with(rules), "linux", statusPass, "can be used"},
+		"missing": {with(gone), "linux", statusFail, "cannot be read"},
+		"empty":   {with(empty), "linux", statusFail, "empty"},
+	} {
+		row := checkCodexInstructions(tc.cfg, tc.goos)
+		if row.Status != tc.want || !strings.Contains(row.Summary, tc.say) {
+			t.Errorf("%s: %+v", name, row)
+		}
+	}
+	if row := checkCodexInstructions(with(gone), "linux"); !strings.Contains(row.Summary, gone) {
+		t.Errorf("the row does not name the file it cannot use: %+v", row)
 	}
 }
 

@@ -511,7 +511,9 @@ A create serves `cwd`, `name`, `marker`, `labels`, `prompt`, `model`, `effort`, 
 instructions, which are not a person's words, and sent again on every resume) and `agentSpec`
 (below). It refuses `unsupported`, before a seat is taken: `agent`, `resume`, `conversationId`,
 `mcpConfig`, `settings`, `isolateConfiguration`, `remoteControl: true`,
-`statusLinePlanLimits: true`, and a create that ends up with no sandbox (§8).
+`statusLinePlanLimits: true`, and a create that ends up with no sandbox (§8). Every session, a
+definition or not, also receives this machine's `codex.instructions` (§3, *The operator's
+instruction files*).
 
 ### An agent definition
 
@@ -544,6 +546,21 @@ Rejected: **the base instructions**, which replace Codex's own and with them wha
 tools. Rejected: **an `AGENTS.md` in the seat**, which reaches the model as a user's words (measured), and which
 the session's tools can rewrite. Shown by `TestSession_AnAgentDefinition`, `TestResume_ADefinitionThatIsGone`,
 `TestCreate_TheIndexOfADefinition` and `TestRoutes_AnAgentDefinition`.
+
+### The operator's instruction files
+
+As built in #1037. A codex session's home belongs to its seat, so it reads none of the service user's instruction
+files, and Codex has no setting that names one. `codex.instructions` closes the gap, exactly as
+`opencode.instructions` does for the other runtime (#504): a list of absolute paths, fixed at start, whose
+content is read on every create. A file that cannot be used refuses the create `unsupported`, naming the file and
+never its content. The text is joined into the **developer instructions**, in front of the definition and the
+`contextRef`, and is kept with the session and sent again as it was on every start, like the definition: a
+session keeps what it started with, so the files are not read again on a resume. A session created with the files
+and no `contextRef` records that it has a kept text (like `definitionOnly`), so a resume finds it. The rules, the
+definition with its memory index and the `contextRef` are one message, so their limits are stated together and
+the whole is bounded. `muster doctor` (`runtime.codex.instructions`) names a file that cannot be used. It is
+instruction files only: no tool server, permission or provider rides this setting, and the text is not a secret
+channel.
 
 ### Optional interfaces
 

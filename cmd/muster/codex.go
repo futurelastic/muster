@@ -53,7 +53,8 @@ func codexDriverConfig(cfg *fileConfig, getenv func(string) string) (out codex.C
 	if !on {
 		return codex.Config{}, false
 	}
-	return codex.Config{Package: dir, StateDir: getenv("FLEET_STATE_DIR"), Guard: cfg.codexGuard(), ServiceFiles: serviceFiles(getenv)}, true
+	return codex.Config{Package: dir, StateDir: getenv("FLEET_STATE_DIR"), Guard: cfg.codexGuard(),
+		Instructions: cfg.codexInstructions(), ServiceFiles: serviceFiles(getenv)}, true
 }
 
 // serviceFiles are the service's own, which no sandboxed session may reach: its
@@ -168,6 +169,37 @@ func checkCodexSandbox(cfg *fileConfig, goos string, host func() *sandbox.HostRe
 	if goos == "darwin" {
 		row.Detail = "the end of a session can be shown here, and the system's certificate file can be read"
 	}
+	return row
+}
+
+// checkCodexInstructions is the runtime.codex.instructions row (muster #1037): whether
+// every instruction file the operator named can be used. Only the paths are declared at
+// start; what a file holds is read on every create, so this reads them the same way the
+// driver does and names the first one that cannot be used. It reads and reports, and
+// changes nothing.
+func checkCodexInstructions(cfg *fileConfig, goos string) doctorRow {
+	row := doctorRow{ID: "runtime.codex.instructions", Refs: []int{1037}}
+	if _, on := cfg.codexPackage(); !on {
+		row.Status, row.Summary = statusSkip, codexOff
+		return row
+	}
+	if !codex.RunsOn(goos) {
+		row.Status, row.Summary = statusSkip, codex.OtherSystem
+		return row
+	}
+	paths := cfg.codexInstructions()
+	if len(paths) == 0 {
+		row.Status, row.Summary = statusPass, "codex runtime enabled; no instruction files are configured"
+		return row
+	}
+	if _, err := codex.ReadInstructions(paths); err != nil {
+		row.Status = statusFail
+		row.Summary = "codex runtime enabled, and a create would not start: " + err.Error()
+		row.Detail = "codex.instructions names the files every codex session receives as developer instructions; repair the file it names, or remove it from the setting"
+		return row
+	}
+	row.Status = statusPass
+	row.Summary = fmt.Sprintf("codex runtime enabled; %d instruction file(s) every session receives can be used", len(paths))
 	return row
 }
 
