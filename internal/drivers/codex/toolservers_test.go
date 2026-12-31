@@ -93,9 +93,19 @@ func TestNewSessionRestoresToolApprovalMode(t *testing.T) {
 	rec := record{ID: "thread", Mode: fleet.PermissionModeDefault, View: &view{}}
 	if s := newSession("key", rec); !s.view.asksTools {
 		t.Error("a restored default session lost the tool approval mode")
+	} else {
+		s.view.startRun("the first keeper run")
+		if !s.view.asksTools {
+			t.Error("connecting to the keeper lost the tool approval mode")
+		}
 	}
 	rec.Mode = fleet.PermissionModeAuto
 	if s := newSession("key", rec); s.view.asksTools {
 		t.Error("an auto session asks a person")
+	} else {
+		s.view.startRun("another keeper run")
+		if s.view.asksTools {
+			t.Error("an auto session asks a person after connecting to the keeper")
+		}
 	}
 }

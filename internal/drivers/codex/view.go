@@ -204,7 +204,7 @@ type taken struct {
 // for a journal whose oldest part is gone, and so is what the session spent.
 func (v *view) startRun(run string) {
 	if v.Run != run {
-		*v = view{Run: run, Thread: v.Thread, Last: v.Last, Spent: v.Spent, Refused: v.Refused, Said: v.Said}
+		*v = view{Run: run, Thread: v.Thread, Last: v.Last, Spent: v.Spent, Refused: v.Refused, Said: v.Said, asksTools: v.asksTools}
 	}
 }
 
