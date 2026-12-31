@@ -1220,6 +1220,51 @@ On Linux the sandbox does not keep a session from changing the **mode** of a fil
 folders right again by itself, with one exception: if it does not start because it may not open
 `FLEET_STATE_DIR`, run `chmod 700` on that folder.
 
+### Codex: instruction files every session on this machine receives
+
+A codex session's home belongs to its seat, so it never reads the service user's own
+instruction files, and Codex has no setting that names one: the operator's rules do not
+reach the model. An `opencode` session on the same machine gets them through
+[`opencode.instructions`](#instruction-files-every-opencode-session-on-this-machine-receives);
+a `codex` session gets them through `codex.instructions`. List the files, absolute paths,
+in the file `FLEET_CONFIG` names:
+
+```json
+{ "codex": { "package": "/opt/codex-app-server-0.180.0",
+             "instructions": ["/etc/muster/rules.md"] } }
+```
+
+One combined rules file the operator keeps current is the usual shape; several are read in
+the order listed and joined into one text. Each file is plain text (Markdown, as Codex
+expects), at most 1 MiB, and all of them together at most 1 MiB, because the rules, the
+agent definition and the memory index reach the model as one developer message.
+
+- **The paths are declared at start; the content is read on every create.** Editing a file,
+  or creating one after the service started, needs no restart. Changing *which files* are
+  listed is a restart-only edit. A path must be absolute and may be listed once; whether the
+  file exists is not checked at start.
+- **A session keeps what it started with.** The text is kept with the session, like the
+  agent definition, and sent again as it was on every start, also after a restart of the
+  service: the files are not read again for a session that is already created. An edit, or
+  the file being removed, never reaches a session that is already running; a session created
+  after the edit gets the new text.
+- **A file that cannot be used refuses the create with the reason** (`unsupported`: an
+  operator must repair it). That covers a file that is missing or cannot be read, a path
+  that is a directory or not a regular file, an empty file (or one with only whitespace),
+  a file over 1 MiB, one that is not UTF-8 text, and the files together over 1 MiB. One
+  bad file among several refuses the create. The reason names the file and what is wrong
+  with it, never what it holds. A session that was already created is not affected: it
+  keeps the text it was created with.
+- **`muster doctor` names a file that cannot be used**, in the row
+  `runtime.codex.instructions`, reading each file the same way a create does.
+- **It is instruction files only.** The text reaches the model as the thread's developer
+  instructions, in front of the agent definition and the `contextRef`, and never as a
+  person's words: an `AGENTS.md` in the seat was rejected (ADR 901 §3), because the
+  session's own tools can rewrite it. The text is visible to the session, like any
+  instruction file, and is not a secret channel: no secret belongs in it, and it is never
+  logged. The service logs only how many files are configured.
+- The other runtimes are unchanged.
+
 ### Agent Client Protocol runtimes
 
 Agents that speak the Agent Client Protocol run through one driver (ADR 805). Sessions on it are

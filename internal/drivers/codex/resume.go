@@ -476,7 +476,7 @@ func (d *Driver) keptContext(key string, start *startRecord) (string, error) {
 	if start.ContextRef == "" {
 		return "", nil
 	}
-	const gone = final("the text it was created with (contextRef, agentSpec) is gone or has been changed")
+	const gone = final("the text it was created with (contextRef, agentSpec, instructions) is gone or has been changed")
 	f, err := os.Open(filepath.Join(d.sessionDir(key), contextName))
 	if errors.Is(err, fs.ErrNotExist) {
 		return "", gone

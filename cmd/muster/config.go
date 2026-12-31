@@ -251,7 +251,10 @@ type fileConfig struct {
 	// Codex turns the codex runtime on, by being there (muster #911), and says where
 	// its server package is. Read at start; changing it needs a restart. The package
 	// is judged by the driver, not here: one that cannot be used leaves the runtime
-	// listed as unavailable with the reason, and the service starts.
+	// listed as unavailable with the reason, and the service starts. Instructions
+	// (muster #1037) names the files every codex session receives as developer
+	// instructions: the paths are read at start, the files on every create, and a file
+	// that cannot be used refuses that create.
 	Codex *codexConfig `json:"codex,omitempty"`
 
 	// ACP turns on the runtimes that speak the Agent Client Protocol (muster #892,
@@ -779,6 +782,13 @@ type codexConfig struct {
 	// Guard is the program that judges every tool call of a session, with the files it
 	// needs (muster #902). Without it accounts can be signed in and no session starts.
 	Guard *codexGuardConfig `json:"guard,omitempty"`
+	// Instructions are absolute paths of instruction files every codex session on this
+	// machine receives (muster #1037). Declared like the opencode setting (muster
+	// #504): the paths are read at start (a change needs a restart), what the files
+	// hold is read on every create, and a file that cannot be used refuses that create.
+	// The text reaches the model as developer instructions, in front of the definition
+	// and the contextRef, and is kept with the session and sent again on every start.
+	Instructions []string `json:"instructions,omitempty"`
 }
 
 type codexGuardConfig struct {
@@ -802,6 +812,15 @@ func (c *fileConfig) codexPackage() (dir string, on bool) {
 		return "", false
 	}
 	return c.Codex.Package, true
+}
+
+// codexInstructions are the paths of the operator's codex instruction files, or nil
+// when none is configured. Safe on a nil receiver (no config file at all).
+func (c *fileConfig) codexInstructions() []string {
+	if c == nil || c.Codex == nil {
+		return nil
+	}
+	return c.Codex.Instructions
 }
 
 // operatorAgentsFile is the path of the operator's opencode agent file, or "" when

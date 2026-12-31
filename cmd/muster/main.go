@@ -175,6 +175,11 @@
 //	                       and codex.guard (muster issue #902: the program that
 //	                       judges every tool call of its sessions, with the
 //	                       files it needs; without one no session starts), and
+//	                       codex.instructions (muster issue #1037: the absolute
+//	                       paths of instruction files every codex session
+//	                       receives as developer instructions, in front of its
+//	                       definition and contextRef; read again on every
+//	                       create), and
 //	                       acp (muster issue #892: the runtimes that speak the
 //	                       Agent Client Protocol, each with its profile, binary
 //	                       and guard; Linux and macOS, needs FLEET_STATE_DIR).
@@ -1234,6 +1239,11 @@ func main() {
 		})
 	}
 	if codexOn {
+		// muster #1037: the count only, as for opencode above. The paths are fixed at
+		// start; the files are read on every create.
+		if n := len(cfgFile.codexInstructions()); n > 0 {
+			log.Printf("muster: codex operator instruction files configured: %d (#1037)", n)
+		}
 		codexCfg.Machine, codexCfg.SessionEnv, codexCfg.Slice = self, sessionEnvEntries, sessionSlice
 		codexCfg.Credentials, codexCfg.MessagingURL = sessionCreds, messagingURL
 		stopCodex = startCodex(svc, codexCfg)
