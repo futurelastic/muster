@@ -1475,12 +1475,37 @@ type ModelsReporter interface {
 	Models() fleet.RuntimeModels
 }
 
+// EngineReporter is another OPTIONAL capability, same shape: a driver that can
+// name the engine (agent program) its runtime runs (muster #1025), from what it
+// already holds and without a network call. GET /v1/runtimes calls it for every
+// local row, so an implementation must be as cheap as Capabilities(), and the
+// value must be stable — an engine's name does not change with the state of the
+// machine.
+//
+// Engine is coarser than the runtime id: two drivers may run the same engine
+// ("claude-code" for both the terminal and the pipe Claude Code runtimes, ADR
+// claude-code-pipe), and a client groups runtimes by engine instead of reading
+// the runtime's name.
+//
+// Optional rather than part of Driver because a driver fronting a peer has no
+// engine of its own — the peer names one per runtime it reports — and the stub
+// runtime, which runs no agent program at all, has none to name. A driver
+// without it, or one that cannot say, leaves the row without an engine: "nobody
+// said" (§5.7), never a made-up name.
+type EngineReporter interface {
+	Engine() fleet.EngineId
+}
+
 // PeerRuntime is one runtime a peer reported for itself: its id, and what the
 // peer said about it, each as a Driver reports its own (muster #459).
 type PeerRuntime struct {
 	Runtime      fleet.RuntimeId
 	Capabilities fleet.DriverCapabilities
 	Models       fleet.RuntimeModels
+	// Engine is the agent program the peer's row named for this runtime (muster
+	// #1025), empty when the peer's row carried none — an older peer, or one
+	// whose driver cannot say. It is passed on exactly as read, never guessed.
+	Engine fleet.EngineId
 }
 
 // PeerRuntimesReporter is another OPTIONAL capability, same shape: a driver that

@@ -26,6 +26,8 @@ func startCodex(svc *service.Service, cfg codex.Config) (stop func()) {
 	stopStart := svc.StartOptionalRuntime(context.Background(), service.OptionalRuntime{
 		Runtime:    codex.DefaultRuntime,
 		DeadlineMs: codex.DefaultDeadlineMs,
+		// muster #1025: a runtime enabled but not up yet still names its engine.
+		Engine: codex.Engine,
 		Build: func(context.Context, int) (driver.Driver, error) {
 			d, err := codex.New(cfg)
 			if err != nil {
