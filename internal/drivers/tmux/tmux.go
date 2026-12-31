@@ -6990,7 +6990,7 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	// #185: an enabled delivery module may add environment of its own here —
 	// the ONLY way a name it reserves gets set. It can only add a lane, never
 	// stop a create: on any refusal the session simply launches without one.
-	launchEnv, _ := d.mods.offerLane(ctx, id, string(spec.Cwd), spec.Env, !d.bareExec)
+	launchEnv, _ := d.mods.offerLane(ctx, id, string(spec.Cwd), spec.Env, !d.bareExec, deliveryLaneBlockedBySandbox(spec, sandboxMech))
 	if credential != nil {
 		// muster #637: hand the session the PATH of its token file through the
 		// staged environment. A clone, so spec.Env — and credentialIdentity over
