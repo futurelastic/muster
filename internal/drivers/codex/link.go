@@ -71,7 +71,12 @@ func newLink(cl *keeper.Client, fold func(*link, keeper.Frame, []byte), notice f
 	l := &link{cl: cl, tag: hex.EncodeToString(tag[:]), live: make(chan struct{})}
 	l.conn = newConn(l.send, notice)
 	l.person = func(m message) bool {
-		return newAsk(taken{ID: m.ID, Method: m.Method, Params: m.Params}, time.Time{}).Shown
+		// A tool approval is authenticated against the running item by the view (fold
+		// runs before this); it must reach the view, which refuses one with no match.
+		if m.Method == askTool {
+			return true
+		}
+		return newAsk(taken{ID: m.ID, Method: m.Method, Params: m.Params}, time.Time{}, nil).Shown
 	}
 	go l.read(fold)
 	return l

@@ -30,7 +30,7 @@ func newInbox() *inbox { return &inbox{more: make(chan struct{}, 1)} }
 func (b *inbox) put(m message) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.closed || (m.Method != "hook/completed" && m.Method != "turn/completed") {
+	if b.closed || (m.Method != "hook/completed" && m.Method != "turn/completed" && m.Method != "mcpServer/startupStatus/updated") {
 		return
 	}
 	b.kept = append(b.kept, m)
@@ -68,6 +68,7 @@ type gateRequest struct {
 	model     string // "" for the server's own choice, as effort
 	effort    string
 	messaging messagingStart
+	servers   toolServersStart
 }
 
 // startedThread is the thread the gate made, or went on with. file is its conversation's, as the server names it.
@@ -102,8 +103,23 @@ const (
 // here (ADR 901 § 5): so each setting that decides who judges, what is confined or where
 // requests go is named.
 func threadParams(g gateRequest, shown bool) map[string]any {
+	servers := g.messaging.servers(shown)
+	extra := g.servers.rendered
+	if shown {
+		extra = g.servers.shown
+	}
+	if len(extra) > 0 {
+		merged := make(map[string]any, len(servers)+len(extra))
+		for k, v := range servers {
+			merged[k] = v
+		}
+		for k, v := range extra {
+			merged[k] = v
+		}
+		servers = merged
+	}
 	p := map[string]any{"cwd": g.cwd, "approvalPolicy": g.policy, "approvalsReviewer": askAPerson, "sandbox": "danger-full-access",
-		"modelProvider": seatProvider, "config": threadConfig(g.program, g.home, g.messaging.servers(shown))}
+		"modelProvider": seatProvider, "config": threadConfig(g.program, g.home, servers)}
 	if g.developer != "" {
 		p["developerInstructions"] = g.developer
 	}
@@ -194,7 +210,8 @@ func (d *Driver) pass(ctx context.Context, l *link, box *inbox, g gateRequest) (
 		method, doing = "thread/resume", "its conversation was taken up again"
 	}
 	var made madeThread
-	if err := l.callAs(ctx, method, params(false), params(true), g.messaging.masks(), &made); err != nil {
+	masks := append(g.messaging.masks(), g.servers.masks(g.servers.env)...)
+	if err := l.callAs(ctx, method, params(false), params(true), masks, &made); err != nil {
 		var refused *rpcError
 		if g.thread != "" && errors.As(err, &refused) && strings.HasPrefix(refused.Message, threadUnknown) {
 			return thread, final("Codex no longer knows its conversation")
@@ -211,6 +228,13 @@ func (d *Driver) pass(ctx context.Context, l *link, box *inbox, g gateRequest) (
 		// conversation's file says.
 		return thread, gateRefusal("the codex server started the thread with other approval or sandbox settings, or another provider, than it was given")
 	}
+	if err := waitToolServers(ctx, l, box, made.Thread.ID, g.servers.names); err != nil {
+		var refused *gateError
+		if errors.As(err, &refused) {
+			return thread, refused
+		}
+		return thread, step(err, "its tool servers started")
+	}
 	if err := d.probe(ctx, l, box, made.Thread.ID); err != nil {
 		var refused *gateError
 		if errors.As(err, &refused) {
@@ -219,6 +243,49 @@ func (d *Driver) pass(ctx context.Context, l *link, box *inbox, g gateRequest) (
 		return thread, step(err, "the guard was asked to prove itself")
 	}
 	return startedThread{id: made.Thread.ID, file: made.Thread.Path}, nil
+}
+
+// waitToolServers waits until each operator tool server reports ready; a failed
+// server is retryable because it may be a temporary connection.
+func waitToolServers(ctx context.Context, l *link, box *inbox, thread string, names []string) error {
+	if len(names) == 0 {
+		return nil
+	}
+	ready := map[string]bool{}
+	for len(ready) < len(names) {
+		for _, m := range box.take() {
+			if m.Method != "mcpServer/startupStatus/updated" {
+				continue
+			}
+			var u struct {
+				ThreadID string `json:"threadId"`
+				Server   string `json:"server"`
+				Status   string `json:"status"`
+			}
+			if json.Unmarshal(m.Params, &u) != nil || (u.ThreadID != "" && u.ThreadID != thread) {
+				continue
+			}
+			switch u.Status {
+			case "ready":
+				ready[u.Server] = true
+			case "failed", "error", "cancelled":
+				return &gateError{kind: fleet.ErrorUnreachable, again: true,
+					text: "one of this machine's codex tool servers did not start (" + u.Server + "); try again"}
+			}
+		}
+		if len(ready) == len(names) {
+			break
+		}
+		select {
+		case <-box.more:
+		case <-l.done:
+			return errServerGone
+		case <-ctx.Done():
+			return &gateError{kind: fleet.ErrorUnreachable, again: true,
+				text: "this machine's codex tool servers did not report ready before the start timed out; try again"}
+		}
+	}
+	return nil
 }
 
 // checkAccount refuses a server whose sign-in is not the seat's: a tool of an earlier

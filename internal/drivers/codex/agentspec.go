@@ -31,7 +31,9 @@ const instructionsOnly = "instructions"
 
 // definitionParts is which optional parts of a definition this driver translates. A tool
 // server or a plugin would be one the operator configured, and there are none here.
-func definitionParts() *fleet.AgentSpecParts { return &fleet.AgentSpecParts{Commands: true} }
+func definitionParts() *fleet.AgentSpecParts {
+	return &fleet.AgentSpecParts{Commands: true, McpServers: true}
+}
 
 // checkDefinition refuses a definition this runtime must not or cannot follow. The service
 // refuses most of it first; a driver's Create is a public method.

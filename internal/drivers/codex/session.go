@@ -416,6 +416,7 @@ type admission struct {
 	env       map[string]string
 	developer string
 	mode      string
+	servers   toolServersStart
 }
 
 // admit refuses what can be refused before anything of the session exists. The seat
@@ -468,6 +469,10 @@ func (d *Driver) admit(spec fleet.SessionSpec) (admission, error) {
 		return a, err
 	}
 	a.developer, err = d.developerText(spec, a.grants)
+	if err != nil {
+		return a, err
+	}
+	a.servers, err = d.selectToolServers(spec, a.env, a.mode, a.grants)
 	return a, err
 }
 
@@ -816,10 +821,11 @@ func (d *Driver) start(ctx context.Context, s *session, seat seatRecord, a admis
 	if err != nil {
 		return gateRefusal("the codex server's keeper did not answer")
 	}
+	a.servers = a.servers.withSeatEnv(seatDir)
 	box := newInbox()
 	thread, err := d.pass(ctx, d.connect(s, cl, box.put), box, gateRequest{seat: seat.ID, account: seat.Account, thread: was.ID, cwd: a.grants.cwd, policy: policies[a.mode],
 		developer: a.developer, program: program, home: filepath.Join(seatDir, homeName),
-		model: was.Start.Model, effort: was.Start.Effort, messaging: tool})
+		model: was.Start.Model, effort: was.Start.Effort, messaging: tool, servers: a.servers})
 	if err != nil {
 		return err
 	}

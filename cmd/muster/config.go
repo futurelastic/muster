@@ -789,6 +789,9 @@ type codexConfig struct {
 	// The text reaches the model as developer instructions, in front of the definition
 	// and the contextRef, and is kept with the session and sent again on every start.
 	Instructions []string `json:"instructions,omitempty"`
+	// MCP is the operator's tool-server setting for codex sessions (muster #1038),
+	// the same shape as opencode.mcp.
+	MCP json.RawMessage `json:"mcp,omitempty"`
 }
 
 type codexGuardConfig struct {
@@ -798,6 +801,15 @@ type codexGuardConfig struct {
 
 // codexGuard is the guard the file names, the zero value for none. Safe on a nil
 // receiver.
+// codexToolServers is the operator's codex tool-server setting as written, or
+// nil when none is configured. Safe on a nil receiver.
+func (c *fileConfig) codexToolServers() json.RawMessage {
+	if c == nil || c.Codex == nil {
+		return nil
+	}
+	return c.Codex.MCP
+}
+
 func (c *fileConfig) codexGuard() codex.Guard {
 	if c == nil || c.Codex == nil || c.Codex.Guard == nil {
 		return codex.Guard{}

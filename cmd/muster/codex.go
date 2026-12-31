@@ -53,8 +53,9 @@ func codexDriverConfig(cfg *fileConfig, getenv func(string) string) (out codex.C
 	if !on {
 		return codex.Config{}, false
 	}
+	toolServers, _ := codex.ParseCodexToolServers(cfg.codexToolServers())
 	return codex.Config{Package: dir, StateDir: getenv("FLEET_STATE_DIR"), Guard: cfg.codexGuard(),
-		Instructions: cfg.codexInstructions(), ServiceFiles: serviceFiles(getenv)}, true
+		Instructions: cfg.codexInstructions(), ServiceFiles: serviceFiles(getenv), ToolServers: toolServers}, true
 }
 
 // serviceFiles are the service's own, which no sandboxed session may reach: its

@@ -38,6 +38,7 @@ import (
 	"github.com/futurelastic/muster/internal/sessionenv"
 	"github.com/futurelastic/muster/internal/sessionslice"
 	"github.com/futurelastic/muster/internal/state"
+	"github.com/futurelastic/muster/internal/toolserver"
 )
 
 // DefaultRuntime is the runtime id this driver registers under.
@@ -117,9 +118,10 @@ type Driver struct {
 	limits    limits
 	seats     *register
 	// stateDir is the service's state directory, resolved; records are the sessions'.
-	stateDir   string
-	records    *state.Store
-	sessionEnv []sessionenv.Entry
+	stateDir    string
+	records     *state.Store
+	sessionEnv  []sessionenv.Entry
+	toolServers toolserver.Set
 	// instructionFiles are the operator's instruction files (muster #1037): absolute
 	// paths, fixed at start. What they hold is read on every create (operatorinstructions.go).
 	instructionFiles []string
@@ -226,6 +228,7 @@ type Config struct {
 	// Slice places a session outside the service's own control group; nil does not.
 	Slice *sessionslice.Launcher
 	// Credentials mints a credential for each session (muster #637); nil mints none.
+	ToolServers toolserver.Set
 	Credentials *sessioncred.Store
 	// MessagingURL is the messaging tool's address on this machine's loopback, "" when the
 	// service has none (muster #639).
@@ -271,7 +274,7 @@ func New(cfg Config) (*Driver, error) {
 	}
 	d := &Driver{machine: cfg.Machine, pkg: cfg.Package, candidate: cfg.candidate, guard: cfg.Guard, logf: cfg.Logf, now: time.Now, limits: defaultLimits(),
 		sessionEnv: cfg.SessionEnv, instructionFiles: append([]string(nil), cfg.Instructions...), service: cfg.ServiceFiles, slice: cfg.Slice, host: cfg.host, sessions: map[string]*session{},
-		credentials: cfg.Credentials, messagingURL: cfg.MessagingURL,
+		toolServers: cfg.ToolServers, credentials: cfg.Credentials, messagingURL: cfg.MessagingURL,
 		removeAll: privfs.RemoveAll, openRollout: openRollout, starting: make(chan struct{}, 2),
 		quotaSaid: map[string]*fleet.QuotaBlock{}, quotaDue: map[string]*time.Timer{}, askings: map[string]*asking{},
 		labels: goos == "darwin", endLabelled: cfg.endLabelled, problem: cfg.problem}

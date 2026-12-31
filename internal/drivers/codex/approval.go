@@ -91,6 +91,54 @@ const (
 	askLost            // the records that would say it are gone
 )
 
+// mcpCall is a running mcpToolCall item of this thread. It is the authority for what a
+// tool-call approval asks: the request's message and _meta are never shown.
+type mcpCall struct {
+	thread, turn, id, server, tool string
+	arguments                      json.RawMessage
+	claimed                        bool
+}
+
+func (v *view) runningToolCall(thread, turn, item, server, tool string, arguments json.RawMessage) {
+	v.mcpCalls = append(v.mcpCalls, mcpCall{thread: thread, turn: turn, id: item,
+		server: server, tool: tool, arguments: slices.Clone(arguments)})
+}
+
+func (v *view) endToolCall(thread, turn, item string) {
+	v.mcpCalls = slices.DeleteFunc(v.mcpCalls, func(c mcpCall) bool {
+		return c.thread == thread && c.turn == turn && c.id == item
+	})
+}
+
+// claimToolCall matches all identifying fields and canonical arguments of one open
+// item; an item can be claimed by one approval request only.
+func (v *view) claimToolCall(thread, turn, server, tool string, arguments json.RawMessage) *mcpCall {
+	var want any
+	if json.Unmarshal(arguments, &want) != nil {
+		return nil
+	}
+	for i := range v.mcpCalls {
+		c := &v.mcpCalls[i]
+		if c.claimed || c.thread != thread || c.turn != turn || c.server != server || c.tool != tool {
+			continue
+		}
+		var got any
+		if json.Unmarshal(c.arguments, &got) != nil || !jsonEqual(got, want) {
+			continue
+		}
+		c.claimed = true
+		return c
+	}
+	return nil
+}
+
+// jsonEqual compares decoded JSON values, independent of object key order.
+func jsonEqual(a, b any) bool {
+	ja, _ := json.Marshal(a)
+	jb, _ := json.Marshal(b)
+	return bytes.Equal(ja, jb)
+}
+
 // patch is a file change that was announced and has not ended.
 type patch struct {
 	thread, turn, item string
@@ -109,7 +157,7 @@ type changedFile struct {
 
 // newAsk reads a request of the server. It is shown only when all it asks for can be said
 // and an answer allows no more than that.
-func newAsk(m taken, at time.Time) *ask {
+func newAsk(m taken, at time.Time, v *view) *ask {
 	a := &ask{ID: slices.Clone(m.ID), Method: m.Method, At: at}
 	var p struct {
 		ThreadID string `json:"threadId"`
@@ -163,29 +211,27 @@ func newAsk(m taken, at time.Time) *ask {
 		}
 	case askTool:
 		// A tool server's own request for data is not this, whatever it is marked as.
-		if a.Shown = p.Mode == "form" && p.Meta.Kind == "mcp_tool_call" && !p.Meta.Grant && p.Meta.Tool != "" && len(p.Schema.Properties) == 0; a.Shown {
-			server := "the tool server " + driver.Visible(p.Server)
-			if p.Server == "" {
-				server, a.Partial = "a tool server that Codex did not name", "Codex did not say of which tool server the tool is"
-			}
-			a.Rows = []string{"call the tool " + driver.Visible(p.Meta.Tool) + " of " + server}
-			if p.Meta.Params == nil {
-				a.Rows[0] += ", and Codex did not say with what"
-				a.Partial = "Codex did not say with what it would be called"
-			} else {
-				a.Rows[0] += " with:"
-				var b bytes.Buffer
-				_ = json.Indent(&b, *p.Meta.Params, "", "  ") // it was read as JSON just now
-				if !a.show(b.String(), askTextMax) {
-					a.Partial = "what it would be called with is not shown in full"
-				}
-			}
-			if p.Message != "" {
-				a.Rows = append(a.Rows, "The message that came with it:")
-				if !a.show(p.Message, askTextMax/8) {
-					a.Partial = "the message that came with it is not shown in full"
-				}
-			}
+		// The _meta fields only identify an open mcpToolCall item; what a person sees
+		// comes from that item, never from the request's untrusted fields.
+		if p.Mode != "form" || p.Meta.Kind != "mcp_tool_call" || p.Meta.Grant || p.Meta.Tool == "" ||
+			len(p.Schema.Properties) != 0 || p.Meta.Params == nil || v == nil {
+			break
+		}
+		call := v.claimToolCall(p.ThreadID, p.TurnID, p.Server, p.Meta.Tool, *p.Meta.Params)
+		if call == nil {
+			break
+		}
+		a.Shown = true
+		server := "the tool server " + driver.Visible(call.server)
+		if call.server == "" {
+			server, a.Partial = "a tool server that Codex did not name", "Codex did not say of which tool server the tool is"
+		}
+		a.Rows = []string{"call the tool " + driver.Visible(call.tool) + " of " + server + " with:"}
+		var raw bytes.Buffer
+		if json.Indent(&raw, call.arguments, "", "  ") != nil {
+			a.Partial = "what it would be called with is not shown in full"
+		} else if !a.show(raw.String(), askTextMax) {
+			a.Partial = "what it would be called with is not shown in full"
 		}
 	}
 	return a
@@ -310,7 +356,7 @@ func (a *ask) verdict(word string) json.RawMessage {
 // ---- in the view ----------------------------------------------------------------
 
 func (v *view) opened(m taken, at time.Time) {
-	a := newAsk(m, at)
+	a := newAsk(m, at, v)
 	a.Seq = v.Seq
 	a.describe(v.patchOf(a.Thread, a.Item))
 	v.Asks = append(v.Asks, a)

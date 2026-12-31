@@ -70,6 +70,8 @@ type view struct {
 
 	// Asks are the server's requests that have no answer yet, by their raw id.
 	Asks []*ask `json:"asks,omitempty"`
+	// mcpCalls are running mcpToolCall items, not saved: an approval request is live.
+	mcpCalls []mcpCall `json:"-"`
 
 	// Tool is what the server last said of the messaging tool.
 	Tool string `json:"tool,omitempty"`
@@ -491,6 +493,21 @@ func (v *view) told(method string, params json.RawMessage, at time.Time) {
 		v.spentTurn(true, e.Cause, at)
 	case "item/started", "item/completed":
 		switch {
+		case p.Item.Type == "mcpToolCall":
+			var call struct {
+				ID        string          `json:"id"`
+				Server    string          `json:"server"`
+				Tool      string          `json:"tool"`
+				Arguments json.RawMessage `json:"arguments"`
+			}
+			if json.Unmarshal(readItem(params), &call) == nil && call.ID != "" {
+				// The item shape is read from the frame; readItem is defined below.
+				if method == "item/started" {
+					v.runningToolCall(p.ThreadID, p.TurnID, call.ID, call.Server, call.Tool, call.Arguments)
+				} else {
+					v.endToolCall(p.ThreadID, p.TurnID, call.ID)
+				}
+			}
 		case p.Item.Type == "userMessage" && p.Item.ClientID != "":
 			if s := v.message(p.Item.ClientID); s != nil {
 				s.seen = true
@@ -506,6 +523,17 @@ func (v *view) told(method string, params json.RawMessage, at time.Time) {
 	case "thread/settings/updated":
 		v.Model, v.Effort = p.Settings.Model, p.Settings.Effort
 	}
+}
+
+// readItem returns the item object of an item/started or item/completed frame.
+func readItem(params json.RawMessage) json.RawMessage {
+	var p struct {
+		Item json.RawMessage `json:"item"`
+	}
+	if json.Unmarshal(params, &p) != nil {
+		return nil
+	}
+	return p.Item
 }
 
 func (v *view) begin(turn string, at time.Time) {
@@ -685,7 +713,7 @@ func (v *view) quiet() bool {
 func (v *view) atRest() *view {
 	c := *v
 	c.sent, c.patches, c.Commands, c.Calls, c.Asks = nil, nil, slices.Clone(v.Commands), slices.Clone(v.Calls), nil
-	c.subs, c.Tracked = nil, true
+	c.mcpCalls, c.subs, c.Tracked = nil, nil, true
 	for _, a := range v.Asks {
 		kept := *a
 		c.Asks = append(c.Asks, &kept)

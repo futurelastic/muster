@@ -467,6 +467,10 @@ func (d *Driver) admitAgain(key string, rec record, env map[string]string) (admi
 		return a, err
 	}
 	a.grants, err = d.savedGrants(rec.Start, sup)
+	if err != nil {
+		return a, err
+	}
+	a.servers, err = d.selectToolServers(spec, a.env, a.mode, a.grants)
 	return a, err
 }
 
