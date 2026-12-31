@@ -125,9 +125,11 @@ func TestServiceBinaryNamesTheLinkItWasStartedBy(t *testing.T) {
 // start, as opencode.instructions is.
 func TestCodexInstructionsSetting(t *testing.T) {
 	env := testGetenv(map[string]string{"FLEET_RUNTIME": "none"})
+	// The package must be absolute on every system, as "/x" is not on Windows.
+	pkg := t.TempDir()
 	abs := filepath.Join(t.TempDir(), "rules.md")
 	with := func(paths ...string) *fileConfig {
-		cfg := codexCfg("/package")
+		cfg := codexCfg(pkg)
 		cfg.Codex.Instructions = paths
 		return cfg
 	}

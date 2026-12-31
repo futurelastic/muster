@@ -262,6 +262,8 @@ func TestValidateConfigExtras_MachineList(t *testing.T) {
 // config.load row fails with the function's own error, and a restart-only reload
 // refusal says "a restart would fail" with the same words.
 func TestStartupChecks_DoctorAndReloadAgreeWithTheStart(t *testing.T) {
+	// The package must be absolute on every system, as "/x" is not on Windows.
+	pkg := filepath.ToSlash(t.TempDir())
 	cases := []struct {
 		name  string
 		extra map[string]any
@@ -276,7 +278,7 @@ func TestStartupChecks_DoctorAndReloadAgreeWithTheStart(t *testing.T) {
 			"closedRetentionDays must be positive, got -1"},
 		{"inputAuditRetentionDays", map[string]any{"inputAuditRetentionDays": -1}, "inputAuditRetentionDays",
 			"inputAuditRetentionDays must be positive, got -1"},
-		{"codex instructions", map[string]any{"codex": map[string]any{"package": "/package", "instructions": []string{"rules.md"}}}, "codex",
+		{"codex instructions", map[string]any{"codex": map[string]any{"package": pkg, "instructions": []string{"rules.md"}}}, "codex",
 			`codex.instructions[0] "rules.md" must be an absolute path`},
 	}
 	for _, c := range cases {
