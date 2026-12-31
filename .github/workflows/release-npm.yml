@@ -89,6 +89,17 @@ on:
         required: false
         type: boolean
         default: false
+    secrets:
+      CI_ARTIFACTS_ENDPOINT:
+        required: true
+      CI_ARTIFACTS_BUCKET:
+        required: true
+      CI_ARTIFACTS_ACCESS_KEY:
+        required: true
+      CI_ARTIFACTS_SECRET_KEY:
+        required: true
+      CI_ARTIFACTS_REGION:
+        required: true
   workflow_dispatch:
     inputs:
       tag:
@@ -118,6 +129,10 @@ jobs:
       # empty for a tag whose source cannot build windows, #316). The two Windows
       # jobs read it; it is the one place that question is answered.
       windows: ${{ steps.windows.outputs.built }}
+      # The SHA-256 of every file handed to the consumers. It travels in the job
+      # output, not through the artifact store, so a changed file in the store
+      # cannot be published.
+      checksums: ${{ steps.checksums.outputs.checksums }}
     steps:
       # A manual dispatch cannot authenticate to npm: the trusted publisher names
       # release-auto.yml. Say so now, before any build, instead of failing late
@@ -184,25 +199,32 @@ jobs:
             echo "::notice::$TAG has no windows binary (its source predates the Windows work); the windows packages are not published for it"
           fi
 
-      # Workflow artifacts, not release assets: the consumer is the npm job
-      # below. The name carries the tag: one run can publish two tags (a
-      # candidate and a final) and upload-artifact refuses a second artifact of
-      # the same name in a run.
+      # The files travel through the self-hosted artifact store (#315), not
+      # GitHub Actions artifacts. The name carries the tag: one run can publish
+      # two tags (a candidate and a final) and the store refuses a second set
+      # of the same name in a run.
       #
-      # Retention follows the tag's shape (#503). The org is on a plan with a
-      # small artifact storage quota shared by every repository, and every
-      # trunk head cuts a candidate, so candidates piled up superseded and a
-      # full quota failed `upload-artifact` org-wide. A candidate (a `-` in the
-      # tag, the same test the npm job uses for its dist-tag) is replaced by
-      # the next one and needed only until this run's own `npm` and Windows
-      # jobs have read it: one day. A final keeps a week. A file anyone needs
-      # for longer belongs on a release, which does not count against the quota.
-      - uses: actions/upload-artifact@v4
+      # The checksums go into a job output, never into the store: a consumer
+      # verifies every file against what this job built before it runs or
+      # publishes anything (#315). `muster-*` matches the files this step
+      # uploads, not SHA256SUMS, which stays local to the build.
+      - name: Checksums of the files handed to consumers
+        id: checksums
+        working-directory: ${{ runner.temp }}/dist
+        run: |
+          set -euo pipefail
+          echo "checksums=$(node "$GITHUB_WORKSPACE/tooling/scripts/artifact-checksums.mjs" write . 'muster-*')" >> "$GITHUB_OUTPUT"
+
+      - uses: futurelastic/colab-handbook/.github/actions/artifact-store/upload@v1.28.0
         with:
           name: muster-binaries-${{ inputs.tag }}
           path: ${{ runner.temp }}/dist/muster-*
           if-no-files-found: error
-          retention-days: ${{ contains(inputs.tag, '-') && 1 || 7 }}
+          endpoint: ${{ secrets.CI_ARTIFACTS_ENDPOINT }}
+          bucket: ${{ secrets.CI_ARTIFACTS_BUCKET }}
+          access-key: ${{ secrets.CI_ARTIFACTS_ACCESS_KEY }}
+          secret-key: ${{ secrets.CI_ARTIFACTS_SECRET_KEY }}
+          region: ${{ secrets.CI_ARTIFACTS_REGION }}
 
   # Each windows binary the tag built, run once on the hardware it is for (#309).
   # The job always runs, and its steps skip for a tag without windows binaries:
@@ -215,7 +237,8 @@ jobs:
     needs: binaries
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 15
-    permissions: {} # nothing here reads the repository or the API
+    permissions:
+      contents: read # fetch the checksum verifier; nothing here reads the API
     strategy:
       fail-fast: false
       matrix:
@@ -243,11 +266,29 @@ jobs:
             Write-Host "::notice::$env:TAG has no windows-$env:ARCH binary; nothing to run"
           }
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v4
+        if: steps.has.outputs.present == 'true'
+        with:
+          persist-credentials: false
+
+      - uses: futurelastic/colab-handbook/.github/actions/artifact-store/download@v1.28.0
         if: steps.has.outputs.present == 'true'
         with:
           name: muster-binaries-${{ inputs.tag }}
           path: ${{ runner.temp }}/dist
+          endpoint: ${{ secrets.CI_ARTIFACTS_ENDPOINT }}
+          bucket: ${{ secrets.CI_ARTIFACTS_BUCKET }}
+          access-key: ${{ secrets.CI_ARTIFACTS_ACCESS_KEY }}
+          secret-key: ${{ secrets.CI_ARTIFACTS_SECRET_KEY }}
+          region: ${{ secrets.CI_ARTIFACTS_REGION }}
+
+      - name: Verify the downloaded binaries against the build's checksums
+        if: steps.has.outputs.present == 'true'
+        env:
+          EXPECTED_CHECKSUMS: ${{ needs.binaries.outputs.checksums }}
+        run: |
+          node scripts/artifact-checksums.mjs verify "$env:RUNNER_TEMP\dist" "$env:EXPECTED_CHECKSUMS"
+          if ($LASTEXITCODE -ne 0) { throw "the downloaded files do not match the build's checksums" }
 
       - name: Run the binary and read its version
         if: steps.has.outputs.present == 'true'
@@ -320,10 +361,20 @@ jobs:
           fi
           npm --version
 
-      - uses: actions/download-artifact@v4
+      - uses: futurelastic/colab-handbook/.github/actions/artifact-store/download@v1.28.0
         with:
           name: muster-binaries-${{ inputs.tag }}
           path: ${{ runner.temp }}/dist
+          endpoint: ${{ secrets.CI_ARTIFACTS_ENDPOINT }}
+          bucket: ${{ secrets.CI_ARTIFACTS_BUCKET }}
+          access-key: ${{ secrets.CI_ARTIFACTS_ACCESS_KEY }}
+          secret-key: ${{ secrets.CI_ARTIFACTS_SECRET_KEY }}
+          region: ${{ secrets.CI_ARTIFACTS_REGION }}
+
+      - name: Verify the downloaded binaries against the build's checksums
+        env:
+          EXPECTED_CHECKSUMS: ${{ needs.binaries.outputs.checksums }}
+        run: node scripts/artifact-checksums.mjs verify "$RUNNER_TEMP/dist" "$EXPECTED_CHECKSUMS"
 
       # The assembly script and the packaging tests come from the checkout at the
       # top of this job (the ref that started this run) — not the tag, so a tag

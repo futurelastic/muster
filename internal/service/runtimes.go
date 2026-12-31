@@ -33,7 +33,11 @@ const (
 
 // unavailableRuntime is one enabled runtime with no working driver.
 type unavailableRuntime struct {
-	caps   fleet.DriverCapabilities
+	caps fleet.DriverCapabilities
+	// engine is the agent program this runtime runs, as the operator's
+	// registration stated it (OptionalRuntime.Engine): a runtime that is enabled
+	// but not up still names its engine on its row (muster #1025).
+	engine fleet.EngineId
 	cause  fleet.UnavailableCause
 	reason string
 	// retrying is true while a background retry is running; only then does a
@@ -48,6 +52,13 @@ type OptionalRuntime struct {
 	// DeadlineMs is the deadline the runtime's driver will declare. It goes on
 	// the row listed while there is no driver; zero uses a default.
 	DeadlineMs int64
+	// Engine is the agent program this runtime runs (muster #1025). A runtime
+	// the operator enabled but whose driver is not up yet still has to name its
+	// engine, and no driver object exists to ask, so the registration states it
+	// here. It appears on the unavailable row until a driver registers; after
+	// that the driver's own Engine() is what the row reports. Empty leaves the
+	// row without an engine, as a driver that cannot say does.
+	Engine fleet.EngineId
 	// Build constructs the driver. attempt is 0 for the synchronous first try
 	// and counts up. An error that is (or wraps) *driver.UnavailableError says
 	// why; any other error is a refusal no retry can fix. Build must honour
@@ -192,6 +203,7 @@ func (s *Service) recordUnavailable(o OptionalRuntime, cause fleet.UnavailableCa
 	}
 	u := unavailableRuntime{
 		caps:     fleet.DriverCapabilities{DeadlineMs: o.DeadlineMs}.Assumed(),
+		engine:   o.Engine,
 		cause:    cause,
 		reason:   reason,
 		retrying: retrying,
@@ -246,6 +258,7 @@ func (s *Service) unavailableRowsLocked() []fleet.RuntimeInfo {
 		out = append(out, fleet.RuntimeInfo{
 			Machine:      s.self,
 			Runtime:      fleet.RuntimeId(id),
+			Engine:       u.engine,
 			Capabilities: u.caps,
 			Status:       fleet.RuntimeUnavailable,
 			Cause:        u.cause,
@@ -400,7 +413,7 @@ func (s *Service) localRuntimeRows(ctx context.Context) []fleet.RuntimeInfo {
 		d := local[rt]
 		if u, bad := s.registeredRuntimeDown(ctx, rt, d); bad {
 			down = append(down, fleet.RuntimeInfo{
-				Machine: s.self, Runtime: rt, Capabilities: u.caps,
+				Machine: s.self, Runtime: rt, Engine: engineOf(d), Capabilities: u.caps,
 				Status: fleet.RuntimeUnavailable, Cause: u.cause, Reason: u.reason,
 				Models: noModels(),
 			})
@@ -410,11 +423,23 @@ func (s *Service) localRuntimeRows(ctx context.Context) []fleet.RuntimeInfo {
 		// of a posture; a row that is unavailable or has no driver carries none.
 		caps := d.Capabilities()
 		ps := fleet.PostureSupportFrom(caps)
-		up = append(up, fleet.RuntimeInfo{Machine: s.self, Runtime: rt, Capabilities: caps, Status: fleet.RuntimeAvailable, Posture: &ps,
+		up = append(up, fleet.RuntimeInfo{Machine: s.self, Runtime: rt, Engine: engineOf(d), Capabilities: caps, Status: fleet.RuntimeAvailable, Posture: &ps,
 			Models: modelsOf(d), Grants: grantsOf(d), Credentials: credentialsOf(d),
 			SandboxPolicy: s.sandboxPolicyOf(rt, caps), PackageCachePolicy: s.packageCachePolicyOf(rt, caps)})
 	}
 	return append(append(up, down...), noDriver...)
+}
+
+// engineOf is a driver's own account of the engine (agent program) it runs
+// (muster #1025), from what it already holds and without a network call. A
+// driver that cannot say leaves the row without one — "nobody said" (§5.7),
+// never a made-up name.
+func engineOf(d driver.Driver) fleet.EngineId {
+	r, ok := d.(driver.EngineReporter)
+	if !ok {
+		return ""
+	}
+	return r.Engine()
 }
 
 // noModels is a pointer to the empty answer, for the row of a runtime that

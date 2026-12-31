@@ -1,6 +1,7 @@
 package tmux
 
 import (
+	"strings"
 	"testing"
 
 	fleet "github.com/futurelastic/muster"
@@ -22,6 +23,9 @@ const (
 	// A row of a code block in the agent's answer, in the syntax colour.
 	starCodeRow  = "  \x1b[38;5;153m* Contemplating… (13s · ↓ 5 tokens)\x1b[39m"
 	starFinished = "\x1b[38;5;248m✻\x1b[39m \x1b[38;5;248mBaked for 0s · done 2:29 PM\x1b[39m"
+	// While a tool runs the whole verb flashes another colour than the glyph
+	// (muster#1011), and the space after it can be painted a third.
+	starFlash = "\x1b[38;5;174m* \x1b[38;5;216mCooking…\x1b[38;5;180m \x1b[38;5;248m(13s · ↓ 472 tokens)\x1b[39m"
 )
 
 func TestAsteriskStatusLine(t *testing.T) {
@@ -36,6 +40,14 @@ func TestAsteriskStatusLine(t *testing.T) {
 		{"shimmer at the start of the verb", starShimmerStart, true},
 		{"shimmer under the ANSI theme", starShimmerStartAI, true},
 		{"painted, no time counted yet", "\x1b[38;5;174m*\x1b[39m \x1b[38;5;174mJulienning…\x1b[39m", true},
+		{"a flash while a tool runs", starFlash, true},
+		{"a flash, a hook's note before the time", "\x1b[38;5;174m* \x1b[38;5;216mSprouting…\x1b[39m \x1b[38;5;248m(running PostToolUse hook · 13s · ↓ 598 tokens)\x1b[39m", true},
+		{"a flash, the task's description before the time", "\x1b[38;5;174m* \x1b[38;5;216mSprouting…\x1b[39m \x1b[38;5;248m(Run the two commands (in order) · 2s)\x1b[39m", true},
+		{"plain verb, a note before the time", "* Sprouting… (running PreToolUse hooks… 1/2 · 6s · ↓ 367 tokens)", true},
+		// Known gap: a flash in the turn's first seconds has no time to show.
+		{"a flash with no time counted", "\x1b[38;5;174m* \x1b[38;5;216mCooking…\x1b[39m", false},
+		{"other colours and no time in the brackets", "\x1b[38;5;174m* \x1b[38;5;216mChecking…\x1b[39m \x1b[38;5;248m(5 files)\x1b[39m", false},
+		{"one word of the phrase unpainted", "\x1b[38;5;174m* \x1b[38;5;216mChecking\x1b[39m logs… (13s)", false},
 		// Colour off, as recorded, or a redacted capture: the time counted.
 		{"plain verb and meter", "* Gusting… (3s · ↓ 6 tokens)", true},
 		{"plain compaction", "* Compacting conversation… (1m 2s)", true},
@@ -81,6 +93,51 @@ func TestAsteriskStatusSessionState(t *testing.T) {
 	}
 }
 
+// While the reply streams there is no status line, and the mode indicator is
+// what says a turn is running (muster#1011). Only that row says it: the agent's
+// own words, a user's statusline and the background agents' list are on the
+// same screen.
+func TestFooterInterruptHint(t *testing.T) {
+	rule := strings.Repeat("─", 80)
+	screen := func(above string, below ...string) string {
+		return above + "\n" + rule + "\n❯ \n" + rule + "\n" + strings.Join(below, "\n")
+	}
+	const auto = "  ⏵⏵ auto mode on (shift+tab to cycle)"
+	finished := "● ok\n✻ Worked for 2m 7s\n❯ and again\n● Rivers are"
+	for _, tc := range []struct {
+		name string
+		raw  string
+		want fleet.Status
+	}{
+		{"streaming", screen("● Rivers are", auto+" · esc to interrupt"), fleet.StatusWorking},
+		{"streaming under a finished turn", screen(finished, auto+" · esc to interrupt · ← for agents"), fleet.StatusWorking},
+		{"streaming, manual mode", screen(finished, "  ⏸ manual mode on · esc to interrupt"), fleet.StatusWorking},
+		{"streaming, under a statusline", screen(finished, "  main · 3 files", auto+" · esc to interrupt"), fleet.StatusWorking},
+		{"the turn ended", screen(finished, auto+" · ← for agents"), fleet.StatusIdle},
+		{"the words in the transcript", screen("✻ Worked for 2m 7s\n  ⏵⏵ auto mode on · esc to interrupt", auto), fleet.StatusIdle},
+		{"the words in a statusline", screen(finished, "  press esc · esc to interrupt", auto), fleet.StatusIdle},
+		{"the words in an agent's description", screen(finished, auto+" · ↓ to manage", "  ◯ general-purpose  auto mode on · esc to interrupt"), fleet.StatusIdle},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := classify(tc.raw, true); got.Status != tc.want {
+				t.Errorf("status = %s (%s), want %s", got.Status, got.Evidence, tc.want)
+			}
+		})
+	}
+}
+
+// A redacted corpus case replays the colour rule only if the colour is kept, and
+// keeps nothing else.
+func TestAsteriskStatusRedactionKeepsPaint(t *testing.T) {
+	if got := redactLine(starFlash); got != starFlash {
+		t.Errorf("redactLine = %q, want the painted row kept", got)
+	}
+	linked := "\x1b]8;;https://example.invalid/x\x1b\\" + starFlash
+	if got := redactLine(linked); strings.Contains(got, "example.invalid") {
+		t.Errorf("redactLine = %q, kept a hyperlink's address", got)
+	}
+}
+
 // A list the agent wrote, with no finished line under it, must not read as a
 // running turn.
 func TestStarredRowsAreNotARunningTurn(t *testing.T) {
@@ -110,6 +167,9 @@ func TestAsteriskStatusRedaction(t *testing.T) {
 		"* Julienning… (4s · ↓ 6 tokens)",
 		"* Compacting conversation… (15s)",
 		"* Twisting… (15s · ↓ 130 tokens · still thinking)",
+		"* Sprouting… (5s · ↓ 589 tokens · thought for 4s)",
+		"* Sprouting… (9s · ↓ 1.2k tokens · thinking with medium effort)",
+		"* Sprouting… (running PostToolUse hook · 13s · ↓ 598 tokens)",
 	} {
 		if got := redactLine(row); got != row {
 			t.Errorf("redactLine(%q) = %q, want it kept", row, got)
@@ -119,6 +179,7 @@ func TestAsteriskStatusRedaction(t *testing.T) {
 		"* Checking…",
 		"* Fixing the billing export… (4s)",
 		"* Deploying… (the north region)",
+		"* Sprouting… (Run the billing export · 2s · ↓ 179 tokens)",
 	} {
 		if got := redactLine(row); got == row {
 			t.Errorf("redactLine(%q) kept words the runtime did not write", row)

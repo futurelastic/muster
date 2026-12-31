@@ -178,3 +178,15 @@ func conversationIntentOutcome(requested string, resolved *fleet.ConversationRef
 			"the runtime's own record instead names %s, so the request was not honoured",
 		requested, resolved.ID))
 }
+
+// conversationIntentAfterReport is conversationIntentOutcome except that a hook
+// report saying the session has since left the requested id lets the resolved
+// answer stand instead of overlaying the old request. Without this a `/clear`
+// within the intent's 30 minutes would keep returning the old conversation as
+// known (#1020).
+func conversationIntentAfterReport(requested string, resolved *fleet.ConversationRef, report conversationReport, reported bool) *fleet.ConversationRef {
+	if reported && report.supersedes(requested) {
+		return resolved
+	}
+	return conversationIntentOutcome(requested, resolved)
+}

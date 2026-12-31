@@ -161,6 +161,14 @@ type RuntimeInfo struct {
 	Machine      MachineId          `json:"machine"`
 	Runtime      RuntimeId          `json:"runtime"`
 	Capabilities DriverCapabilities `json:"capabilities"`
+	// Engine names the agent program this runtime runs (muster #1025): a
+	// runtime names a driver, and its engine is the agent program that driver
+	// runs (ADR engine-sleep). Two runtimes may name the same engine, so a
+	// client groups by it rather than reading the runtime's name. This build
+	// sets it on every row of its own runtimes; a runtime whose driver cannot
+	// say carries none, and a peer's row carries whatever that peer reported —
+	// absent says nobody said, never "no engine".
+	Engine EngineId `json:"engine,omitempty"`
 	// Status is "available" or "unavailable". This build sets it on every row
 	// it emits.
 	Status RuntimeStatus `json:"status,omitempty"`

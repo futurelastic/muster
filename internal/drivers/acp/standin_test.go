@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -96,6 +97,7 @@ const (
 	// What a turn holds, for the record.
 	saySpeak = "SPEAK" // a thought, messages in pieces, a call, a plan
 	sayWhole = "WHOLE" // whole messages, as an agent with no deltas sends them
+	sayLong  = "LONG"  // one 204 KiB message in many pieces, after a prefix of 0..3 bytes
 	sayOpen  = "OPEN"  // a call that the turn ends before
 	sayLimit = "LIMIT" // end at the model's limit of output
 )
@@ -512,6 +514,20 @@ func (a *agentStandIn) run(turn *standInTurn, id json.RawMessage, sessionID, tex
 		a.update(sessionID, map[string]any{"sessionUpdate": "tool_call", "toolCallId": "t4", "title": "read", "status": "completed",
 			"rawInput": map[string]any{"filePath": "a"},
 			"content":  []any{map[string]any{"type": "content", "content": map[string]any{"type": "text", "text": "alpha"}}}})
+	case says(sayLong):
+		prefix := 0
+		for i, w := range words {
+			if w == sayLong && i+1 < len(words) {
+				prefix, _ = strconv.Atoi(words[i+1])
+			}
+		}
+		whole := strings.Repeat("a", prefix) + strings.Repeat("😀", 52_000) + "·tail-visible"
+		runes := []rune(whole)
+		for i := 0; i < len(runes); i += 3000 {
+			a.piece(sessionID, "agent_message_chunk", "long1", string(runes[i:min(i+3000, len(runes))]))
+		}
+		end("end_turn")
+		return
 	case says(sayOpen):
 		a.update(sessionID, map[string]any{"sessionUpdate": "tool_call", "toolCallId": "t5", "title": "bash", "status": "in_progress",
 			"rawInput": map[string]any{"command": "sleep"}})

@@ -1,6 +1,8 @@
 package fleet_test
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -803,6 +805,14 @@ func jobBlock(t *testing.T, wf, name string) string {
 	return rest
 }
 
+func checksumScriptIndex(text, action string) int {
+	t := regexp.MustCompile(`artifact-checksums\.mjs"? ` + regexp.QuoteMeta(action) + `\b`).FindStringIndex(text)
+	if t == nil {
+		return -1
+	}
+	return t[0]
+}
+
 func releaseNpmWorkflow(t *testing.T) string {
 	t.Helper()
 	b, err := os.ReadFile(".github/workflows/release-npm.yml")
@@ -812,34 +822,223 @@ func releaseNpmWorkflow(t *testing.T) string {
 	return string(b)
 }
 
-// The binaries artifact outlives its run only by what its consumers need: the
-// publish and Windows jobs read it minutes after it is written. The org's
-// artifact quota is shared by every repository and a candidate is cut for every
-// green trunk head, so a candidate's copy is kept for one day and only a final's
-// for a week (#503). The condition is the one the publish job uses to pick the
-// dist-tag, so what is `next` there is short-lived here.
-func TestReleaseNpmBinariesRetentionFollowsTheTagShape(t *testing.T) {
-	binaries := jobBlock(t, releaseNpmWorkflow(t), "binaries")
-	i := strings.Index(binaries, "actions/upload-artifact@")
-	if i < 0 {
-		t.Fatal("the binaries job no longer uploads an artifact; update this test with the new consumer")
+// The binaries travel through the self-hosted artifact store (#315), never
+// GitHub Actions artifacts. The building job records every handed-on file's
+// SHA-256 in a job output; each consumer downloads from the store and checks
+// that output before running, assembling or publishing anything.
+func TestReleaseNpmBinariesUseTheStoreAndRecordChecksums(t *testing.T) {
+	wf := releaseNpmWorkflow(t)
+	binaries := jobBlock(t, wf, "binaries")
+	if strings.Contains(wf, "actions/upload-artifact") || strings.Contains(wf, "actions/download-artifact") {
+		t.Error("release-npm.yml still uses GitHub Actions artifacts; every artifact step must use the artifact store")
 	}
-	step := binaries[i:]
-	if next := strings.Index(step, "\n      - "); next >= 0 {
-		step = step[:next]
+	if strings.Contains(wf, "secrets: inherit") || strings.Contains(wf, "backend: github") {
+		t.Error("the store secrets must be passed by name and the files must not fall back to GitHub storage")
 	}
-	m := regexp.MustCompile(`(?m)^\s+retention-days:\s*(.+?)\s*$`).FindStringSubmatch(step)
-	if m == nil {
-		t.Fatal("the binaries artifact sets no retention-days: it would fall back to the repository default")
+	const upload = "futurelastic/colab-handbook/.github/actions/artifact-store/upload@v1.28.0"
+	const download = "futurelastic/colab-handbook/.github/actions/artifact-store/download@v1.28.0"
+	if strings.Count(binaries, upload) != 1 {
+		t.Errorf("the binaries job must upload through %s exactly once", upload)
 	}
-	const want = "${{ contains(inputs.tag, '-') && 1 || 7 }}"
-	if m[1] != want {
-		t.Errorf("retention-days = %q, want %q: a candidate (a tag with a prerelease suffix) keeps 1 day, a final 7", m[1], want)
+	checksum := checksumScriptIndex(binaries, "write")
+	uploaded := strings.Index(binaries, upload)
+	if checksum < 0 || uploaded < 0 || checksum > uploaded {
+		t.Error("the binaries job must write the checksums to a job output before uploading the files")
 	}
-	// The pair of branches is the whole rule: the candidate side must be the
-	// short one and must not be 0 (falsy: `x && 0 || 7` would answer 7).
-	if !strings.Contains(m[1], "&& 1 ||") {
-		t.Error("the candidate retention must be 1 day, and never 0, which is falsy in an expression")
+	if !strings.Contains(binaries, "checksums: ${{ steps.checksums.outputs.checksums }}") {
+		t.Error("the binaries job must expose the checksums as a job output")
+	}
+	for _, name := range storeSecretNames {
+		decl := "      " + name + ":\n        required: true"
+		if !strings.Contains(wf, decl) {
+			t.Errorf("release-npm.yml's workflow_call must declare the required secret %s", name)
+		}
+		if !strings.Contains(binaries, "${{ secrets."+name+" }}") {
+			t.Errorf("the binaries job must pass %s to the artifact store", name)
+		}
+	}
+	for _, job := range []struct {
+		name string
+		use  string
+	}{
+		{"verify-windows", "Run the binary and read its version"},
+		{"npm", "Check the binaries, assemble the packages"},
+	} {
+		block := jobBlock(t, wf, job.name)
+		downloadAt := strings.Index(block, download)
+		verifyAt := checksumScriptIndex(block, "verify")
+		useAt := strings.Index(block, job.use)
+		if downloadAt < 0 || verifyAt < 0 || useAt < 0 || !(downloadAt < verifyAt && verifyAt < useAt) {
+			t.Errorf("%s must download through the store, verify the checksums, and only then use the files", job.name)
+		}
+		if !strings.Contains(block, "EXPECTED_CHECKSUMS: ${{ needs.binaries.outputs.checksums }}") {
+			t.Errorf("%s must verify against the binaries job's checksum output", job.name)
+		}
+		for _, name := range storeSecretNames {
+			if !strings.Contains(block, "${{ secrets."+name+" }}") {
+				t.Errorf("%s must pass %s to the artifact store", job.name, name)
+			}
+		}
+	}
+	// The install job does not touch the files, so it must not receive the store credentials.
+	if install := jobBlock(t, wf, "install-windows"); strings.Contains(install, "${{ secrets.") {
+		t.Error("install-windows does not read the artifact store and must not receive its secrets")
+	}
+}
+
+var storeSecretNames = []string{
+	"CI_ARTIFACTS_ENDPOINT",
+	"CI_ARTIFACTS_BUCKET",
+	"CI_ARTIFACTS_ACCESS_KEY",
+	"CI_ARTIFACTS_SECRET_KEY",
+	"CI_ARTIFACTS_REGION",
+}
+
+// release-auto.yml calls the reusable release workflow three times, and each
+// call must pass the five store secrets explicitly by name (#315): `inherit`
+// would hand every secret the caller has to a workflow that has no business
+// seeing them.
+func TestReleaseAutoPassesTheStoreSecretsByName(t *testing.T) {
+	b, err := os.ReadFile(".github/workflows/release-auto.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wf := string(b)
+	if strings.Contains(wf, "secrets: inherit") {
+		t.Error("release-auto.yml must not use `secrets: inherit`")
+	}
+	const call = "uses: ./.github/workflows/release-npm.yml"
+	if got := strings.Count(wf, call); got != 3 {
+		t.Fatalf("release-auto.yml calls release-npm.yml %d times, want 3", got)
+	}
+	for _, name := range storeSecretNames {
+		want := name + ": ${{ secrets." + name + " }}"
+		if got := strings.Count(wf, want); got != 3 {
+			t.Errorf("release-auto.yml maps %s in %d call sites, want 3", name, got)
+		}
+	}
+}
+
+func requireNode(t *testing.T) {
+	t.Helper()
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node not available")
+	}
+}
+
+func runChecksums(t *testing.T, args ...string) (string, int) {
+	t.Helper()
+	cmd := exec.Command("node", append([]string{"scripts/artifact-checksums.mjs"}, args...)...)
+	out, err := cmd.CombinedOutput()
+	code := 0
+	if ee, ok := err.(*exec.ExitError); ok {
+		code = ee.ExitCode()
+	} else if err != nil {
+		t.Fatal(err)
+	}
+	return string(out), code
+}
+
+func writeArtifactSet(t *testing.T, dir string, files map[string]string) {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func copyArtifactSet(t *testing.T, dst string, files map[string]string) {
+	t.Helper()
+	writeArtifactSet(t, dst, files)
+}
+
+// The checksum output is a real SHA-256 list, and the same verifier the three
+// consuming jobs run rejects a changed file, a missing file and an extra file.
+func TestArtifactChecksumsStopChangedMissingAndExtraFiles(t *testing.T) {
+	requireNode(t)
+	sets := []struct {
+		name    string
+		pattern string
+		files   map[string]string
+	}{
+		{
+			name:    "binaries downloaded by verify-windows and npm",
+			pattern: "muster-*",
+			files: map[string]string{
+				"muster-v1.2.3-linux-amd64":       "linux bytes\n",
+				"muster-v1.2.3-windows-amd64.exe": "windows bytes\n",
+			},
+		},
+		{
+			name:    "staged files downloaded by publish",
+			pattern: "*",
+			files: map[string]string{
+				"muster-v1.2.3-linux-amd64": "linux bytes\n",
+				"SHA256SUMS":                "sums bytes\n",
+			},
+		},
+	}
+	for _, set := range sets {
+		t.Run(set.name, func(t *testing.T) {
+			built := t.TempDir()
+			writeArtifactSet(t, built, set.files)
+			expected, code := runChecksums(t, "write", built, set.pattern)
+			if code != 0 {
+				t.Fatalf("write failed, exit %d:\n%s", code, expected)
+			}
+			if strings.Contains(expected, "\n") || strings.TrimSpace(expected) == "" {
+				t.Fatalf("the job output must be one non-empty line, got %q", expected)
+			}
+			for name, body := range set.files {
+				sum := sha256.Sum256([]byte(body))
+				entry := name + "=" + hex.EncodeToString(sum[:])
+				if !strings.Contains(expected, entry) {
+					t.Errorf("the checksum output lacks %s (got %q)", entry, expected)
+				}
+			}
+
+			good := t.TempDir()
+			copyArtifactSet(t, good, set.files)
+			if out, code := runChecksums(t, "verify", good, strings.TrimSpace(expected)); code != 0 {
+				t.Fatalf("an unchanged download must verify, exit %d:\n%s", code, out)
+			}
+
+			var changedName string
+			for name := range set.files {
+				changedName = name
+				break
+			}
+			changed := t.TempDir()
+			copyArtifactSet(t, changed, set.files)
+			if err := os.WriteFile(filepath.Join(changed, changedName), []byte("tampered bytes\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if out, code := runChecksums(t, "verify", changed, strings.TrimSpace(expected)); code == 0 || !strings.Contains(out, "changed file "+changedName) {
+				t.Errorf("a changed file must stop the job, exit %d:\n%s", code, out)
+			}
+
+			missing := t.TempDir()
+			copyArtifactSet(t, missing, set.files)
+			if err := os.Remove(filepath.Join(missing, changedName)); err != nil {
+				t.Fatal(err)
+			}
+			if out, code := runChecksums(t, "verify", missing, strings.TrimSpace(expected)); code == 0 || !strings.Contains(out, "missing file "+changedName) {
+				t.Errorf("a missing file must stop the job, exit %d:\n%s", code, out)
+			}
+
+			extra := t.TempDir()
+			copyArtifactSet(t, extra, set.files)
+			if err := os.WriteFile(filepath.Join(extra, "unexpected.bin"), []byte("extra\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if out, code := runChecksums(t, "verify", extra, strings.TrimSpace(expected)); code == 0 || !strings.Contains(out, "extra file unexpected.bin") {
+				t.Errorf("an extra file must stop the job, exit %d:\n%s", code, out)
+			}
+		})
 	}
 }
 

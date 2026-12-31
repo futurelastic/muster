@@ -28,9 +28,10 @@ type openAPIDoc struct {
 
 type openAPIOperation struct {
 	Parameters []struct {
-		Name   string         `json:"name"`
-		In     string         `json:"in"`
-		Schema map[string]any `json:"schema"`
+		Name        string         `json:"name"`
+		In          string         `json:"in"`
+		Description string         `json:"description"`
+		Schema      map[string]any `json:"schema"`
 	} `json:"parameters"`
 	RequestBody struct {
 		Content map[string]struct {
@@ -437,4 +438,26 @@ func matches(doc openAPIDoc, schema map[string]any, value any, at string) error 
 		}
 	}
 	return nil
+}
+
+func TestOpenAPI_TurnsDeclaresRest(t *testing.T) {
+	_, srv, _ := openAPIRig(t, Config{Token: testToken})
+	doc, _ := fetchOpenAPI(t, srv, testToken)
+	op, ok := doc.Paths["/v1/machines/{machine}/sessions/{id}/turns"]["get"]
+	if !ok {
+		t.Fatal("turns GET is not described")
+	}
+	var rest *string
+	for i := range op.Parameters {
+		if op.Parameters[i].Name == "rest" && op.Parameters[i].In == "query" {
+			d := op.Parameters[i].Description
+			rest = &d
+		}
+	}
+	if rest == nil {
+		t.Fatal("turns GET does not declare the rest query parameter")
+	}
+	if !strings.Contains(*rest, "since") || !strings.Contains(*rest, "limit") {
+		t.Errorf("rest description = %q, want it to say not with since or limit", *rest)
+	}
 }

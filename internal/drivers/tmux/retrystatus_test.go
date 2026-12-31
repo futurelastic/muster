@@ -11,11 +11,17 @@ import (
 // its spinner line (muster#835). The rows are as 2.1.358 drew them on Linux,
 // except where a case says otherwise.
 
-// retryScreen puts transcript rows above an empty composer.
-func retryScreen(rows ...string) string {
+// retryScreen puts transcript rows above an empty composer. The mode indicator
+// offers to interrupt while a turn runs and not after it (muster#1011), so a
+// screen says which it is.
+func retryScreen(running bool, rows ...string) string {
 	rule := strings.Repeat("─", 80)
+	footer := "  ⏸ manual mode on · ? for shortcuts"
+	if running {
+		footer = "  ⏸ manual mode on · esc to interrupt"
+	}
 	return "❯ please carry on\n\n" + strings.Join(rows, "\n") + "\n" +
-		rule + "\n❯ \n" + rule + "\n  ⏸ manual mode on · esc to interrupt"
+		rule + "\n❯ \n" + rule + "\n" + footer
 }
 
 func TestRetryStatusReadsAsWorking(t *testing.T) {
@@ -80,7 +86,7 @@ func TestRetryStatusReadsAsWorking(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			st := classify(retryScreen(tc.rows...), true)
+			st := classify(retryScreen(tc.want == fleet.StatusWorking, tc.rows...), true)
 			if st.Status != tc.want {
 				t.Errorf("status = %s (%s), want %s", st.Status, st.Evidence, tc.want)
 			}

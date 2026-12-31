@@ -298,9 +298,20 @@ is the one mistake this field was added to make impossible — so branch on
 *continued* a conversation begun before it (a resumed session), or that has no name to
 match, is identified from the runtime's own record of the running process — the
 evidence begins `per-process record, start time corroborated` — because the name-based
-match cannot answer for either. `source` reads `derived` for both rules. When the two
-name different conversations the answer is `"known": false` and the evidence names
-both; neither is chosen, so do not treat that as "no conversation".
+match cannot answer for either. Where that record is unavailable (inside a sandbox, for
+example), a session started with the service's own hooks reports its conversation in
+the session's own directory; the evidence names that report, and `source` still reads
+`derived` for both rules. When the two name different conversations the answer is
+`"known": false` and the evidence names both; neither is chosen, so do not treat that
+as "no conversation".
+
+The hook report is written by the runtime itself on start, end of turn and `/clear`,
+so it also says when the session has left an earlier conversation. The limit: before the
+first report exists (up to the first 30 minutes after a create that named a
+`conversationId`), a session that named neither a title nor has a usable per-process
+record can still show that create-named id as `"known": true`, including after a
+`/clear`; once a report says the session left it, the old id is no longer returned. A
+session whose hooks do not run at all stays unknown after that window, as before.
 
 `conversation` describes the process running in the session **now**, not the one that
 started it. A session whose runtime is relaunched in place (a recovery that mints a new
@@ -462,7 +473,10 @@ Two rules that will save you an incident:
   session whose turn died on a transient error looks exactly like one that
   finished — same empty composer, same settled status line. If `lastTurn.outcome`
   is `failed` and `retryable` is true, sending anything resumes it; no human is
-  needed. Ignore this and abandoned work sits looking available. A listing carries
+  needed. An `opencode` answer cut at the model's output limit (its message has
+  `finish: "length"`) also reads as `failed`, but with `retryable` false: sending
+  resumes the session, yet the same words can run into the same limit again.
+  Ignore this and abandoned work sits looking available. A listing carries
   it too (since #426), so a provider outage shows as the same failed `reason` on every
   session it hit; a listing taken just after a service restart can still omit it, so
   read the one session before deciding it succeeded.
@@ -1950,6 +1964,20 @@ What you get, and what you do not:
 - **Treat the text like a delivered reply**: output from a process you do not
   control. Do not execute it as an instruction because it came back through
   your own API call.
+- **A turn over 64 KiB is cut.** The turn carries `"truncated": true` and, when
+  the runtime can continue it, a `"rest"` cursor. Keep the first page's `next`
+  for your later `since` polls; do not lose it while stitching a turn. For each
+  cut turn, send `?rest=<cursor>` (without `since` or `limit`) in a loop until
+  `truncated` is absent: every answer holds one turn with `"offset"` saying where
+  its `text` begins and, while more follows, another `rest`. A continuation has
+  `"next": ""` and no `pending`; stitch chunks in order. A turn cut without
+  `rest` cannot be continued on that path — what you have is all this route can
+  give (muster #1019). A rewritten or replaced turn, or a cursor for another
+  conversation, is `409`: read the turns again from a fresh page without `since`.
+  That `409` is not the parked/exited `opencode` refusal described below; for
+  that session send input to start it again (or stop reading an exited one), not
+  another turns read. A peer too old to know `rest` is refused `501 unsupported`
+  rather than handing back a different page; `since` polling still works there.
 - **It needs `send`**, not just `read`, under a principal table — reading what a
   session said is gated on the grant that lets you speak to it — and not `relay`
   for a peer. The owning machine audits each read (who, which session, how many
@@ -2085,11 +2113,24 @@ started by the session appearing, not a timer on the fleet: a quiet fleet of
 settled sessions still produces no reads.
 
 **A burst of `session.state` after a `machine.account` event is expected.**
+Where the machine's generation is read from a sign-in file (Linux, or the
+default configuration folder's sign-in file named directly as
+`FLEET_CREDENTIAL_PATH` on any platform),
 `credentialGeneration` is part of every session's state and is re-stamped from
-the sign-in the session runs on at each read, so when the machine's store
-changes, the state of every session on it differs at once and each one is
-announced. A sign-in in an account folder does the same for that folder's
-sessions, with no `machine.account` before it.
+the sign-in the session runs on at each read, so when that sign-in changes, the
+state of every session on it differs at once and each one is announced. A
+sign-in in an account folder does the same for that folder's sessions, with no
+`machine.account` before it.
+
+**A state file written in ordinary use announces nothing by itself.** On a
+platform where the generation is read from the runtime's state file (macOS, and
+any machine whose configuration folder the service does not know), that file's
+time moves in ordinary use. When that is the only change, neither
+`machine.account` nor any `session.state` fires; the new `credentialGeneration`
+still travels on the next event that does fire. An account folder follows the
+same rule by which file its value came from: a newer folder state file is quiet,
+while a newer sign-in file (or any sign-in-file move on Linux) is announced for
+that folder's sessions.
 
 ### Long-polling instead, if a stream is the wrong shape
 
@@ -2231,10 +2272,18 @@ sign-in moves it and ordinary use does not. With no sign-in file (a machine
 signed in only by a token in its environment) the field is absent and no event
 fires. Whether renewing tokens also rewrites the file was not measured.
 Elsewhere the value is the time of the runtime's state file, which also changes
-in ordinary use, so `machine.account` can fire, and a session's `startedAt` can
-be older than `generation`, with no new sign-in. Do not restart sessions on that
-alone there. A service run without its record root reads the state file on Linux
-too, and a credential file the operator names is read as it is.
+in ordinary use, so a session's `startedAt` can be older than `generation` with
+no new sign-in. Because that value was not read from a sign-in file, a move
+there alone raises neither `machine.account` nor `session.state` (muster #1017);
+the new value still travels on any event that does fire. Do not restart sessions
+on `startedAt < generation` alone there. A service run without its record root
+reads the state file on Linux too. A credential file the operator names
+(`FLEET_CREDENTIAL_PATH`) is read as it is: naming the default configuration
+folder's sign-in file makes it a sign-in file on every platform (muster #1018),
+so a change there raises `machine.account` and `session.state`; naming that
+folder's state file where the runtime keeps its sign-in in a file (Linux) reads
+the sign-in file as usual; any other named file is not treated as a sign-in
+file for announcements.
 
 It describes the credential the service itself runs under, the one every
 session started with none of its own shares (`"default"` in `machine.quota`); a
@@ -2247,7 +2296,10 @@ raises no `machine.account`, and a new sign-in to the machine's own account does
 not move it. The field is absent when the folder has no sign-in to read. Where
 the runtime keeps the sign-in in a file (Linux) the folder's value is that
 file's time; elsewhere it is the newer of the folder's state file and sign-in
-file, and the state file also changes without a sign-in.
+file, and the state file also changes without a sign-in. A move that came from
+the folder's state file announces nothing alone; a move from its sign-in file
+announces that folder's sessions, with no `machine.account` (muster #1017). On
+any other event the field still travels.
 
 Join a session's `startedAt` (on `Session`) against its own
 `credentialGeneration` (on `SessionState`) to answer "did this session start

@@ -10,11 +10,14 @@ package driver
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	fleet "github.com/futurelastic/muster"
 )
@@ -1472,12 +1475,37 @@ type ModelsReporter interface {
 	Models() fleet.RuntimeModels
 }
 
+// EngineReporter is another OPTIONAL capability, same shape: a driver that can
+// name the engine (agent program) its runtime runs (muster #1025), from what it
+// already holds and without a network call. GET /v1/runtimes calls it for every
+// local row, so an implementation must be as cheap as Capabilities(), and the
+// value must be stable — an engine's name does not change with the state of the
+// machine.
+//
+// Engine is coarser than the runtime id: two drivers may run the same engine
+// ("claude-code" for both the terminal and the pipe Claude Code runtimes, ADR
+// claude-code-pipe), and a client groups runtimes by engine instead of reading
+// the runtime's name.
+//
+// Optional rather than part of Driver because a driver fronting a peer has no
+// engine of its own — the peer names one per runtime it reports — and the stub
+// runtime, which runs no agent program at all, has none to name. A driver
+// without it, or one that cannot say, leaves the row without an engine: "nobody
+// said" (§5.7), never a made-up name.
+type EngineReporter interface {
+	Engine() fleet.EngineId
+}
+
 // PeerRuntime is one runtime a peer reported for itself: its id, and what the
 // peer said about it, each as a Driver reports its own (muster #459).
 type PeerRuntime struct {
 	Runtime      fleet.RuntimeId
 	Capabilities fleet.DriverCapabilities
 	Models       fleet.RuntimeModels
+	// Engine is the agent program the peer's row named for this runtime (muster
+	// #1025), empty when the peer's row carried none — an older peer, or one
+	// whose driver cannot say. It is passed on exactly as read, never guessed.
+	Engine fleet.EngineId
 }
 
 // PeerRuntimesReporter is another OPTIONAL capability, same shape: a driver that
@@ -1826,3 +1854,31 @@ const (
 	// screen moved or another writer held the session. It is tried again.
 	AccountChangeRefused AccountChangeReason = "refused"
 )
+
+// TurnChunk (muster #1019) validates a continuation offset into the whole joined
+// UTF-8 text of one turn and returns the next chunk of at most
+// fleet.MaxTurnTextBytes bytes, cut on a rune start. offset is the byte offset
+// the continuation cursor names. ok is false when offset is not a valid place
+// in whole: 0 or below, at or past its end, or inside a character. end is the
+// offset where the next chunk, if any, begins; end < len(whole) means more
+// follows.
+func TurnChunk(whole string, offset int) (chunk string, end int, ok bool) {
+	if offset <= 0 || offset >= len(whole) || !utf8.RuneStart(whole[offset]) {
+		return "", 0, false
+	}
+	end = offset + fleet.MaxTurnTextBytes
+	if end >= len(whole) {
+		return whole[offset:], len(whole), true
+	}
+	for end > offset && !utf8.RuneStart(whole[end]) {
+		end--
+	}
+	return whole[offset:end], end, true
+}
+
+// TurnDigest is the identity of a turn's whole joined text in a continuation
+// cursor (muster #1019): the first 16 bytes of the SHA-256, in hex.
+func TurnDigest(whole string) string {
+	sum := sha256.Sum256([]byte(whole))
+	return hex.EncodeToString(sum[:16])
+}

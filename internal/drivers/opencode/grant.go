@@ -106,7 +106,7 @@ func writeSessionAuth(dir string, a grant.Access, create bool) error {
 		return nil // the session's directory is gone; there is nothing to update
 	}
 	entries := map[string]json.RawMessage{}
-	if raw, err := os.ReadFile(path); err == nil {
+	if raw, err := privfs.ReadFile(path); err == nil {
 		if json.Unmarshal(raw, &entries) != nil || entries == nil {
 			entries = map[string]json.RawMessage{}
 		}
@@ -149,7 +149,7 @@ func writeAuthFile(path string, entries map[string]json.RawMessage) error {
 			return fmt.Errorf("opencode: writing the session's auth file: %w", e)
 		}
 	}
-	if err := os.Rename(name, path); err != nil {
+	if err := privfs.Replace(name, path); err != nil {
 		_ = os.Remove(name)
 		return fmt.Errorf("opencode: replacing the session's auth file: %w", err)
 	}
@@ -231,7 +231,7 @@ func (d *Driver) catchUpGrant(ctx context.Context, dir string) {
 
 // readSessionAccess is the access token in the session's auth file, if it has one.
 func readSessionAccess(dir string) (string, bool) {
-	raw, err := os.ReadFile(authPath(dir))
+	raw, err := privfs.ReadFile(authPath(dir))
 	if err != nil {
 		return "", false
 	}

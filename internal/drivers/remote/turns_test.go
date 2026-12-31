@@ -121,3 +121,58 @@ func TestFederatedTurnsAbsentOnThePeerIsUnsupported(t *testing.T) {
 		t.Errorf("runtime without turns: %s", body)
 	}
 }
+
+// A rest query and the continuation fields survive the hop to the owning peer (#1019).
+func TestFederatedTurnsCarryRestAndContinuationFields(t *testing.T) {
+	const token = "federation-token"
+	pd := &peerTurnsDriver{Driver: stub.Driver{DeadlineMs: 2000},
+		page: fleet.TurnsPage{Turns: []fleet.Turn{{Text: "next chunk", Offset: 65536, Truncated: true, Rest: "more"}}}}
+	srv := entryService(t, token, New("peerbox", peerService(t, "peerbox", "stub", pd, token, false)))
+	status, body := readTurnsVia(t, srv, token, "?rest=r1")
+	if status != http.StatusOK {
+		t.Fatalf("status = %d: %s", status, body)
+	}
+	var page fleet.TurnsPage
+	if err := json.Unmarshal(body, &page); err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Turns) != 1 || page.Turns[0].Offset != 65536 || page.Turns[0].Rest != "more" {
+		t.Fatalf("page = %+v", page)
+	}
+	if pd.q.Rest != "r1" {
+		t.Errorf("peer driver saw %+v, want Rest=r1", pd.q)
+	}
+}
+
+// An older peer that ignores rest answers its newest page (offset 0, next set):
+// the relay must refuse it as unsupported/501, not hand it over as a continuation
+// (#1019 rework).
+func TestFederatedTurnsOldPeerRefusesContinuation(t *testing.T) {
+	const token = "federation-token"
+	for name, page := range map[string]fleet.TurnsPage{
+		"newest page": {Turns: []fleet.Turn{{Text: "not the rest", Offset: 0}}, Next: "there"},
+		"empty page":  {Turns: nil, Next: "there"},
+		"two turns":   {Turns: []fleet.Turn{{Text: "a", Offset: 1}, {Text: "b", Offset: 2}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			pd := &peerTurnsDriver{Driver: stub.Driver{DeadlineMs: 2000}, page: page}
+			srv := entryService(t, token, New("peerbox", peerService(t, "peerbox", "stub", pd, token, false)))
+			status, body := readTurnsVia(t, srv, token, "?rest=r1")
+			if status != http.StatusNotImplemented || !strings.Contains(string(body), `"unsupported"`) {
+				t.Fatalf("status = %d, body = %s; want 501 unsupported", status, body)
+			}
+			if strings.Contains(string(body), `"turns"`) {
+				t.Errorf("refusal carries a turns field: %s", body)
+			}
+		})
+	}
+	t.Run("since still works", func(t *testing.T) {
+		pd := &peerTurnsDriver{Driver: stub.Driver{DeadlineMs: 2000},
+			page: fleet.TurnsPage{Turns: []fleet.Turn{{At: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), Text: "whole"}}, Next: "c2"}}
+		srv := entryService(t, token, New("peerbox", peerService(t, "peerbox", "stub", pd, token, false)))
+		status, body := readTurnsVia(t, srv, token, "?since=c1")
+		if status != http.StatusOK || !strings.Contains(string(body), `"whole"`) || !strings.Contains(string(body), `"next":"c2"`) {
+			t.Fatalf("status = %d, body = %s; want since page", status, body)
+		}
+	})
+}

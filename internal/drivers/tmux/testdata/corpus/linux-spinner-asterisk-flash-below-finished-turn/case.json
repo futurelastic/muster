@@ -1,0 +1,19 @@
+{
+  "name": "linux-spinner-asterisk-flash-below-finished-turn",
+  "for": "The same flash under an earlier turn's finished line. The row was passed over, the finished line was found and the session read idle, which invites a send into a running turn (#1011).",
+  "source": "#1011",
+  "redactedFrom": "real capture of runtime 2.1.358 on Linux with a real model, run on a private multiplexer server, redacted by corpus-redact",
+  "alive": true,
+  "observations": [
+    {
+      "afterSeconds": 0,
+      "young": false,
+      "want": "working"
+    },
+    {
+      "afterSeconds": 5,
+      "young": false,
+      "want": "working"
+    }
+  ]
+}

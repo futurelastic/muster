@@ -638,7 +638,7 @@ SessionState {
   lastTurn?       : TurnEnd       // how the most recent turn ended, if the driver knows
   stalled?        : Stall         // status is `working` and nothing has been drawn for the whole stall bound (#391); only from a driver declaring observesStall (§4.3); absent = not judged stalled, never "healthy"
   turns?          : integer       // agent turns completed since the most recent prompt delivery (#111); 0 is a finding, absent means the driver could not count
-  credentialGeneration?: Timestamp // when the local sign-in THIS session runs on was last written, read at read time (#12): its account folder's own for a session on one (#833), else the machine's (its sign-in file where the runtime keeps one, else a state file that also moves without a sign-in, #853); absent = could not tell
+  credentialGeneration?: Timestamp // when the local sign-in THIS session runs on was last written, read at read time (#12): its account folder's own for a session on one (#833), else the machine's (its sign-in file where the runtime keeps one, else a state file that also moves without a sign-in, #853); a change alone is material only when read from a sign-in file, and a state-file change still travels on other events (#1017); absent = could not tell
   controlChannel?: ControlChannel  // what the RUNTIME says about its own remote-control channel (#48)
   permissionMode?: PermissionMode  // the permission mode the runtime shows the session to be in, when the driver can read it (#194); absent = nothing was read
   sandbox?       : SandboxState    // the profile the session runs under (#281): mechanism, denied classes, network, granted paths (defaults included), package cache; absent = not sandboxed
@@ -2121,6 +2121,35 @@ refuses, exactly as above: `known` is false and the evidence names both. `source
 unchanged — the identifier was matched to the session by this service, not dictated —
 and the evidence says which rule answered (muster #182).
 
+**A third witness: the runtime's own hook report** (muster #1020). A session started
+with the service's hooks may write, in its own directory, the conversation identifier the
+runtime reported on `SessionStart` or `Stop` (and the identifiers it has left, with the
+time of the latest report). A driver may use that report when the name-based match and the
+per-process record both give no answer, or to set aside a name-derived answer the report
+says the session has left. Every identifier in the report is accepted only if it is
+UUID-shaped and names one file inside the session's own working-directory record folder;
+the report's directory must come from the session's own start command or its own spool,
+never from the caller. `source` stays `derived` — the identifier was still matched to the
+session by this service — and the evidence names the hook report instead of the
+per-process record. A report that says the session has left a conversation retires it for
+the same process and for a replacement process: after a `/clear` the old conversation is no
+longer reported as the present one, and a resume outcome for a conversation the session
+has since left is `honoured: true` with evidence saying the session started another
+conversation. A replacement process's report naming a retired conversation is believed
+when its report time is not before the start of the process now in the pane, so a report
+written after that start but before the replacement was noticed is believed; when that
+start time cannot be measured, the report is believed only when it is newer than the
+moment the replacement was noticed. After a move within the same process (a `/clear`), the
+report is believed only when it is newer than the event that retired the conversation.
+Where this service holds no memory of the retirement — for example after its own restart —
+a leftover report is believed until the new process reports, the same limit as below. The
+box holding the report is writable by the confined session, so the report can
+name any UUID under its own working directory's records; that affects only the address
+lookup listing it as holding another conversation from the same directory, which that
+session can already read and write. The limit: with no report, the create-named identifier
+may still be reported as `known: true` during the first 30 minutes, including after a
+`/clear`; a session whose hooks do not run stays unknown after that window.
+
 **An answer belongs to one run of a process, not to the life of a session** (muster
 #202). The process in a session's pane can be replaced while the session — its name, its
 pane, its creation time — stays as it was: a recovery tool that relaunches the runtime in
@@ -3158,6 +3187,16 @@ about state changes without polling — see §5.5.
 ## 4. Drivers
 
 A driver implements the operations above for one runtime on one machine.
+
+A **runtime** is one driver on one machine, and its `RuntimeId` names that driver
+(§2.1). The **engine** is the agent program that runtime runs (ADR engine-sleep):
+a runtime therefore says which engine it runs, and two runtimes may name the same
+engine — the terminal and the pipe Claude Code runtimes both run `claude-code`
+(ADR claude-code-pipe). A client groups runtimes by engine rather than by
+comparing runtime names, and `GET /v1/runtimes` reports it as `engine` on every
+row (api-http.md §3.1, muster #1025). A runtime whose driver cannot name its
+engine, and a peer's row that carried none, leave it absent — "nobody said", never
+"no engine".
 
 ### 4.1 Local drivers
 
@@ -4213,9 +4252,12 @@ failure to observe will report its ignorance as the world's.*
 > reports about itself. The premises below were not outweighed; the thing they
 > were applied to was narrowed. Full argument and what it costs:
 > `docs/adr/258-assistant-turns-read.md`. The route is implemented per driver
-> (`driver.TurnReader`): the terminal runtime, `opencode` (muster #369) and `codex` (#931) do, each
+> (`driver.TurnReader`): the terminal runtime, `opencode` (muster #369), `codex` (#931) and `acp` do, each
 > enforcing the allow-list at the point it reads its own record, and a driver that
-> does not answers `unsupported` (§5.6).
+> does not answers `unsupported` (§5.6). A cut turn's `rest` continuation (#1019,
+> `docs/adr/1019-continuing-a-cut-turn.md`) is the same read and the same allow-list,
+> just the next bounded chunk of one already-returned turn; it adds no new content
+> class or grant.
 >
 > **Narrowed again, on its own route (muster #441, 2026-11-11).** The owner ruled
 > that a session's **full record** may be read through `GET …/{id}/record`
@@ -6427,9 +6469,21 @@ so on that frame the upward scan passed the running line and a session with a
 finished turn above it read `idle`. The row is read on its own terms: it opens in
 the first column, where nothing the agent wrote is drawn, and its verb is painted
 in the glyph's own colour. A shimmer repaints a few letters at a time, so one
-letter in that colour is enough. With no colour on the glyph, the elapsed time
-has to follow the ellipsis; the few frames a turn draws before it counts any
-time are then missed.
+letter in that colour is enough. While a tool runs the whole verb flashes another
+colour than its glyph (muster#1011); such a row is read when every letter is
+painted and the elapsed time is in the brackets after the ellipsis, after a note
+if the runtime puts one there. With no colour on the glyph, that time alone
+decides. The few frames a turn draws before it counts any time are then missed,
+with no colour or in a flash.
+
+**While the reply streams there is no status line at all** (muster#1011), for
+seconds at a time: the screen read `unknown`, or `idle` under an earlier finished
+line. The mode indicator under the composer offers `esc to interrupt` while a
+turn runs and drops it when the turn ends, with a background shell or agent still
+running too, so it is a second witness that the turn is running. Only the
+indicator row is read, the one that opens with a mode's glyph and name: the
+transcript, a user's statusline and the background agents' list hold words that
+are not the runtime's.
 
 **While a request is retried, a countdown stands where the status line was**
 (muster#835): `✻ 529 Overloaded · retrying in 3s · attempt 4/10`, or `✻ Waiting

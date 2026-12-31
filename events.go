@@ -249,8 +249,10 @@ type ControlResyncPayload struct {
 
 // MachineAccountPayload is machine.account's payload (#12).
 //
-// Where the runtime keeps no sign-in file, the store is a file it also writes
-// in ordinary use, and the event then fires with no new sign-in (muster #853).
+// It fires only where the generation is read from a sign-in file. Where the
+// runtime keeps no sign-in file, the store is a state file it also writes in
+// ordinary use; its time still travels as CredentialGeneration, but a move
+// there alone raises neither machine.account nor session.state (muster #1017).
 //
 // Generation is the credential store's new modification time — an identity
 // marker, not a willingness or health claim. It names WHICH generation is

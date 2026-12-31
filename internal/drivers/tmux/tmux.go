@@ -1215,6 +1215,7 @@ func New(machine fleet.MachineId, opts ...Option) *Driver {
 	for _, o := range opts {
 		o(d)
 	}
+	d.attachReportedConversation()
 	d.born = d.now() // after the options: the clock is one of them
 	d.installServerBase()
 	d.installCommandChannel()
@@ -3082,7 +3083,9 @@ func (d *Driver) finishListing(ctx context.Context, filter driver.ListFilter, wa
 		d.noteRunLocked(r.session, r.created, r.cwd) // muster #771
 		raw, digest := classifyCaptureRemembering(c, captured, !r.dead, young, d.memoryLocked(r.session), now)
 		st, carried := d.stampSinceLocked(r.session, r.created, raw, now, captured)
-		st.CredentialGeneration = gens[r.paneID]
+		gen := gens[r.paneID]
+		st.CredentialGeneration = gen.at
+		st.CredentialGenerationSignIn = gen.signIn
 		st.Sandbox = confined[r.paneID]
 		st.MessagingTool = tools[r.paneID]
 		// Published so a caller can quote it back on a raw key (keys.go). It
@@ -3246,12 +3249,22 @@ func (d *Driver) finishListing(ctx context.Context, filter driver.ListFilter, wa
 		sessions[p.index].Conversation = conv
 		// muster #594: a resume of this conversation keeps the relay.
 		d.noteStatusLineOptIn(d.relayedDirs(p.key.pane, p.started, p.pid), conv)
+		// #1020: a report saying the session has left an intent's requested
+		// conversation overrides the 30-minute overlay below. Read once for
+		// either intent that is still live.
+		resumeRequested, hasResume := d.resumeIntentFor(p.name, p.cwd)
+		convRequested, hasConv := d.conversationIntentFor(p.name, p.cwd)
+		var report conversationReport
+		var reported bool
+		if hasResume || hasConv {
+			report, reported = d.reportedConversationFor(p.key, p.cwd, p.name, p.pid)
+		}
 		// #72: a session whose CREATE asked to resume a conversation gets
 		// that intent compared against what actually resolved, so a resume
 		// silently downgraded to a fresh conversation is reported rather
 		// than looking like an ordinary healthy start.
-		if requested, ok := d.resumeIntentFor(p.name, p.cwd); ok {
-			sessions[p.index].ResumeOutcome = resumeOutcomeFor(requested, conv)
+		if hasResume {
+			sessions[p.index].ResumeOutcome = resumeOutcomeAfterReport(resumeRequested, conv, report, reported)
 		}
 		// #224: the mirror check for a create that asked to START a
 		// conversation under a caller-chosen id rather than continue one.
@@ -3260,8 +3273,8 @@ func (d *Driver) finishListing(ctx context.Context, filter driver.ListFilter, wa
 		// 201 already told the caller its captured id, and a plain "nobody
 		// looked yet" here would be a caller-visible regression from what
 		// create already reported, not a new, more honest answer.
-		if requested, ok := d.conversationIntentFor(p.name, p.cwd); ok {
-			sessions[p.index].Conversation = conversationIntentOutcome(requested, conv)
+		if hasConv {
+			sessions[p.index].Conversation = conversationIntentAfterReport(convRequested, conv, report, reported)
 		}
 	}
 
@@ -3564,7 +3577,8 @@ func (d *Driver) State(ctx context.Context, req fleet.Request, ref fleet.Session
 		raw, digest := classifyCaptureRemembering(c, captured, !r.dead,
 			now.Sub(r.created) < startingWindow, d.memoryLocked(r.session), now)
 		st, carried := d.stampSinceLocked(r.session, r.created, raw, now, captured)
-		st.CredentialGeneration = gen                 // #12, #833, same as List's per-session stamp
+		st.CredentialGeneration = gen.at              // #12, #833, same as List's per-session stamp
+		st.CredentialGenerationSignIn = gen.signIn    // #1017: where that stamp came from
 		st.ScreenDigest = digest                      // see List's stamp of the same field
 		if st.WaitingOn == fleet.WaitingUnsentInput { // #240, same as List
 			st.StrandedDelivery = d.ownDeliveryLocked(r.session, r.cwd, c, captured)
@@ -9151,22 +9165,30 @@ func (d *Driver) quotaBlocks() []fleet.QuotaBlock {
 // The credential path names the runtime's state file, which the runtime
 // rewrites in ordinary use (muster #853). Where the runtime keeps its sign-in
 // in a file, that file of the default configuration folder is read instead. A
-// credential path that is not that folder's state file was named by the
-// operator, and is read as it is.
+// credential path that names that folder's sign-in file directly is a sign-in
+// file on every platform (muster #1018). Any other credential path was named
+// by the operator, and is read as it is.
 func (d *Driver) machineSignInFile() (file string, signInFile bool) {
 	if d.credentialPath == "" {
 		return "", false
 	}
-	if dir := d.accounts.ConfigDir(); d.signInInFile && dir != "" &&
-		filepath.Clean(d.credentialPath) == stateFileFor(dir) {
-		return accountfolder.SignInFileIn(dir), true
+	if dir := d.accounts.ConfigDir(); dir != "" {
+		if d.signInInFile && filepath.Clean(d.credentialPath) == stateFileFor(dir) {
+			return accountfolder.SignInFileIn(dir), true
+		}
+		if filepath.Clean(d.credentialPath) == accountfolder.SignInFileIn(dir) {
+			return d.credentialPath, true
+		}
 	}
 	return d.credentialPath, false
 }
 
-// credentialGeneration reads the modification time of the machine's own
+// machineCredentialGeneration reads the modification time of the machine's own
 // sign-in (machineSignInFile) — the "generation" identifier #12 needs — or nil
-// when unconfigured or the stat fails, a missing sign-in file included.
+// when unconfigured or the stat fails, a missing sign-in file included. The
+// second result says whether the value was read from a sign-in file (muster
+// #1017): a state file's mtime moves in ordinary use, so a change there is not
+// announced on its own.
 //
 // One stat call, every read. No lock and no field on Driver remembers a
 // value across calls, unlike quotaBlock: a file's mtime does not evaporate
@@ -9179,17 +9201,24 @@ func (d *Driver) machineSignInFile() (file string, signInFile bool) {
 // It answers "which generation is in force right now", never "is a session
 // still bound to it" — see SessionState.CredentialGeneration for the
 // distinction this return value must not blur.
-func (d *Driver) credentialGeneration() *fleet.Timestamp {
-	file, _ := d.machineSignInFile()
+func (d *Driver) machineCredentialGeneration() (*fleet.Timestamp, bool) {
+	file, signInFile := d.machineSignInFile()
 	if file == "" {
-		return nil
+		return nil, false
 	}
 	info, err := os.Stat(file)
 	if err != nil {
-		return nil
+		return nil, signInFile
 	}
 	t := info.ModTime()
-	return &t
+	return &t, signInFile
+}
+
+// credentialGeneration is machineCredentialGeneration without its provenance,
+// for callers that only need the value.
+func (d *Driver) credentialGeneration() *fleet.Timestamp {
+	t, _ := d.machineCredentialGeneration()
+	return t
 }
 
 // quotaPersisted is what this driver writes to the "quota" key of the state

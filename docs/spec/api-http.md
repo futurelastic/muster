@@ -260,6 +260,8 @@ GET /v1/machines[?verify=1]
 
 GET /v1/runtimes
 → 200 { "items": [ { "machine": "...", "runtime": "...",
+                     "engine": "claude-code",   ← the agent program this runtime runs (#1025);
+                                                  absent when nobody said
                      "status": "available",
                      "capabilities": { "observesState": true,
                                        "deliversRawKeys": true,
@@ -335,6 +337,8 @@ GET /v1/runtimes
                                                "appliesTo": { "agents": ["…"] },
                                                "enforceable": true } ] },
                    { "machine": "...", "runtime": "...",         ← enabled, no working driver
+                     "engine": "claude-code",   ← named even while the runtime has no
+                                                   driver, from its registration (#1025)
                      "status": "unavailable",
                      "cause": "probe-timeout",
                      "reason": "the ... runtime is enabled, but its version check did not answer in time; retrying in the background (attempt 3 failed)",
@@ -409,6 +413,16 @@ all, only its `degraded` source — a client never sees a runtime nobody named.
 What is true of the machine rather than of a runtime — whether it answers, which
 build it runs, what this machine may do there — is reported once, in
 `/v1/machines`.
+
+**`engine` is the agent program the runtime runs** (muster #1025): the
+`runtime` id names the driver, and `engine` names the agent program behind it,
+so a client groups runtimes by engine instead of comparing runtime names. Two
+runtimes may name the same engine — the terminal and the pipe Claude Code
+runtimes both run `claude-code`. It is set on every row this machine emits for a
+runtime whose driver can say, an enabled runtime with no working driver included;
+a driver that cannot say, and a peer's row that carried none, leave it absent,
+which reads as "nobody said", never as "no engine". A peer's row is passed on
+exactly as that peer sent it.
 
 **`models` is which models a create on that runtime may name** (muster #400), so a
 client can offer a picker instead of a free-text box.
@@ -3299,14 +3313,24 @@ returned. `next` resumes after what was returned — also when `turns` is empty,
 a poller always has a place to resume. A page may be empty while `next` still
 moves forward when a long stretch of the record held no agent text; call again
 until `next` stops moving. A turn longer than 64 KiB is cut and carries
-`"truncated": true`.
+`"truncated": true` and, when the runtime can continue it, an opaque `"rest"`
+cursor (muster #1019; `docs/adr/1019-continuing-a-cut-turn.md`, the continuation of
+`docs/adr/258-assistant-turns-read.md`). Sending that cursor as `rest`, without
+`since` or `limit`, returns one turn: the next UTF-8-rune-safe chunk (at most
+64 KiB) with `offset` the byte offset where its `text` begins, `truncated` and
+another `rest` while more follows. A continuation is not a page: `"next"` is
+present and empty, and `pending` is absent. Concatenating chunks in order gives
+the whole turn. A rewritten or replaced turn is `409`; a malformed cursor is
+`400`; read the turns again for a fresh page. A relaying machine accepts a peer's
+continuation only as exactly one turn with `offset > 0`, and refuses an older
+peer's page as `501 unsupported`.
 
 `startedAt` is corroborated against the live session before anything is read, as
 on `DELETE`; omitted, the read has the weaker id-only guarantee. **Authority:**
 with a principal table the `send` grant — the one `input` and `respond` require —
 and not `relay` for a peer target; the owning machine applies its own table to the
 relaying machine (§5). Each read is audited (caller, session, number of turns
-**in that page**, outcome, whether the read carried a cursor — `from=tail|cursor` — and, for a
+**in that page**, outcome, whether the read carried a cursor — `from=tail|cursor|rest` — and, for a
 cursor read that was answered, whether the cursor moved — `moved=0|1` — and `took`
 in milliseconds), never the text and never the cursor. A read with `since` returns
 only what is new, so `turns=0` on a cursor read means nothing new, not turns lost.
@@ -4854,6 +4878,14 @@ succeeded (§5.7). `retryable` is the runtime's own word for the failure, not
 our judgement of its error code: when true, sending anything resumes the
 session and no human is required.
 
+On an `opencode` runtime, an answer cut at the model's output limit (the
+assistant message's `finish: "length"`) is reported here too: `outcome` is
+`failed`, `retryable` is false, and `reason` says the answer was cut at the
+model's output limit. Sending resumes the session, but the same words can run
+into the same limit again. The cut was measured on the 1.x line; on 2.x the
+same `finish` field is carried through the message translation, but the cut
+has not been measured against a live 2.x server.
+
 `state.controlChannel` — when present — is what the RUNTIME says about its own
 remote-control connection: `active`, `connecting`, `reconnecting`, `failed` or
 `off`. `off` (muster #269) means the driver has positive evidence the session has
@@ -6197,7 +6229,7 @@ resumption needs no client code. The server honours that header when no
 | `session.resumed` | `{ "ref", "startedAt"?, "credential", "cutOffAt", "runId", "role": "probe"\|"paced", "trigger": "auto"\|"manual", "outcome" }` — a usage-limit resume sent to a session, or may have (muster #623, §3.6): one per send. `cutOffAt` is the refusal it answers. **Never the text** |
 | `source.status` | a machine's reachability changed |
 | `machine.quota` | `{ "machine", "credential", "blocked": bool, "quota"?, "quotas": [...] }` — one **credential** on this machine started or stopped refusing work (muster #490); `quota` is that credential's block while it is blocked, and `quotas` is every credential blocked once this change is applied (empty, never absent, when none is) |
-| `machine.account` | `{ "machine", "generation" }` — the local **credential material** of this machine's own sign-in changed (an account folder's sign-in raises nothing, muster #833) |
+| `machine.account` | `{ "machine", "generation" }` — the local **credential material** of this machine's own sign-in changed where read from a sign-in file (an account folder's sign-in raises nothing, muster #833; a state-file write raises nothing alone, muster #1017) |
 | `control.resync` | `{ "reason": "epoch_changed" \| "cursor_expired" \| "feed_gap" }` |
 
 **`session.record` says a record grew, with a cursor and never content** (muster #444;
@@ -6234,7 +6266,7 @@ from silence is the failure mode this whole specification is organised against.
 **`session.state` fires on any material change**, which is every structured
 field a caller branches on: `status`, `confidence`, `waitingOn`, `ambiguity` (muster #582),
 `composerDigest`, `strandedDelivery`, the prompt (its options, highlight, **nonce** and `contentSource`, muster #663), `quota`,
-`lastTurn`, `stalled` (muster #391; by `since`, so a stall that continues is silent), `turns`, `usage` (muster #285; once per completed request, and its `asOf` alone is not a change), `credentialGeneration`. It began firing on `status` alone, and
+`lastTurn`, `stalled` (muster #391; by `since`, so a stall that continues is silent), `turns`, `usage` (muster #285; once per completed request, and its `asOf` alone is not a change), `credentialGeneration` (material only when read from a sign-in file; a state-file change alone is silent, though the field still travels on every event that fires, muster #1017). It began firing on `status` alone, and
 everything else then moved underneath a silent feed — including the nonce,
 whose entire job is to make an answer submitted against a replaced question
 refusable. A feed that under-reports does not merely go stale; it manufactures
@@ -6332,13 +6364,22 @@ reports none. Whether the runtime also rewrites the sign-in file when it renews
 its own tokens was not measured, so a move may be a renewal.
 
 Everywhere else the value is the time of the state file, which the runtime also
-writes in ordinary use: it moves, and `machine.account` fires, with no new
-sign-in, and `startedAt < credentialGeneration` does not show that there was one.
-That is so on a platform where the sign-in may be kept in the system's own store,
-and on any platform where the service knows no default configuration folder (the
-record root is off, or is not a folder named `projects`). A credential file the
-operator names that is not that folder's state file (`FLEET_CREDENTIAL_PATH`) is
-read as it is.
+writes in ordinary use: it moves with no new sign-in, so
+`startedAt < credentialGeneration` does not show that there was one. Because the
+value was not read from a sign-in file, a change there alone raises neither
+`machine.account` nor `session.state` (muster #1017); the new value still
+travels on every event that does fire. That is so on a platform where the
+sign-in may be kept in the system's own store, and on any platform where the
+service knows no default configuration folder (the record root is off, or is not
+a folder named `projects`). A credential file the operator names
+(`FLEET_CREDENTIAL_PATH`) is read as it is: naming the default configuration
+folder's sign-in file makes it a sign-in file on every platform (muster #1018),
+so a change there raises `machine.account` and `session.state`; naming that
+folder's state file where the runtime keeps its sign-in in a file (Linux) reads
+the sign-in file as usual; any other named file is not treated as a sign-in
+file for announcements. An account folder follows the same rule by which file
+its value came from: its state file alone is silent, its sign-in file is
+material.
 
 `generation` is an identity marker, not a health claim: it says which
 credential this machine now has, never that any particular session's binding

@@ -48,6 +48,7 @@ var (
 		field("model", objectShape(field("id", strShape), field("providerID", strShape), optField("variant", strShape))),
 		field("time", objectShape(field("created", intShape), field("completed", intShape))),
 		optField("error", objectShape(field("type", strShape), field("message", strShape))),
+		optField("finish", strShape),
 		field("cost", numShape),
 		field("tokens", shapeTokens),
 		field("content", arrayShape(objectShape(field("type", strShape)))),
