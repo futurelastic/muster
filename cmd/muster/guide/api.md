@@ -97,6 +97,10 @@ Read the value a session is held to as `sleepAfter`, and its engine as
 | `waking` | a message arrived and the engine is starting |
 | `asleep` | the engine is stopped; the next message starts it |
 
+An absent `sleepAfter` means the driver keeps none — nobody named one, or an older
+build — and is **not** a promise the engine stays: a runtime with its own idle
+stop reports none while it stops the engine.
+
 A read never wakes a sleeping session, and neither does a rename or an interrupt.
 Naming a sleep time (a duration like `30m`, or `0s`) on a runtime that cannot
 sleep is refused `501 sleep-unsupported` before the driver is asked. `"never"` is

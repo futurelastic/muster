@@ -4325,10 +4325,13 @@ the runtime's own default when none is configured), and on this route empty is
 `400`.
 
 The value a session is held to is reported as `sleepAfter` (`"never"` or the
-duration; absent means the runtime's own default), and its engine as
+duration; absent means the driver keeps none — nobody named one, or an older
+build), and its engine as
 `state.engine` (§2.3, `{ "status": "awake"|"waking"|"asleep", "since": "..." }`).
 A read never wakes a sleeping session, and neither does a rename or an
-interrupt; a message wakes it (`waking`, then `awake`) and is delivered then. A
+interrupt; a message wakes it (`waking`, then `awake`) and is delivered then.
+**Absent `sleepAfter` is not a promise the engine stays**: a runtime that stops
+its engine by a setting of its own reports none while it does. A
 create that names a sleep time on a runtime that cannot sleep is
 `501 sleep-unsupported` before the driver is asked; `never` is accepted on such a
 runtime and kept, and a create that names no value is left to the runtime's own
