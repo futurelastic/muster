@@ -528,7 +528,7 @@ func TestCreate_RefusedAndNothingIsLeft(t *testing.T) {
 		}, kind: unsupported, say: "`allow`"},
 		"a definition with a tool server": {spec: func(_ *rig, s *fleet.SessionSpec) {
 			s.AgentSpec = &fleet.AgentSpec{Name: "pilot", McpServers: []string{"notes"}}
-		}, kind: unsupported, reason: fleet.ReasonAgentSpecUnsupported, say: "agentSpec.mcpServers"},
+		}, kind: fleet.ErrorInvalid, say: "agentSpec.mcpServers"},
 		"a definition whose home holds the sign-ins": {spec: func(r *rig, s *fleet.SessionSpec) {
 			s.AgentSpec = &fleet.AgentSpec{Name: "pilot", Knowledge: knows(r.state, filepath.Join(r.state, "x"))}
 		}, kind: fleet.ErrorInvalid, say: "state directory"},

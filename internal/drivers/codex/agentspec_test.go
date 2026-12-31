@@ -208,7 +208,7 @@ func TestRoutes_AnAgentDefinition(t *testing.T) {
 	c := serveAs(t, cfg, svc)
 	c.signIn(r, "one@example.test")
 	caps := c.row().Capabilities
-	if caps.SupportsAgentSpec == nil || !*caps.SupportsAgentSpec || caps.AgentSpecParts == nil || *caps.AgentSpecParts != (fleet.AgentSpecParts{Commands: true}) ||
+	if caps.SupportsAgentSpec == nil || !*caps.SupportsAgentSpec || caps.AgentSpecParts == nil || *caps.AgentSpecParts != (fleet.AgentSpecParts{Commands: true, McpServers: true}) ||
 		!caps.ReportsAgent || caps.SupportsPin.Agent {
 		t.Errorf("the row declares %+v, parts %+v", caps, caps.AgentSpecParts)
 	}
@@ -220,7 +220,7 @@ func TestRoutes_AnAgentDefinition(t *testing.T) {
 		reason string
 		say    string
 	}{
-		"a tool server": {`"sandbox":{},"agentSpec":{"name":"pilot","mcpServers":["notes"]}`, 501, fleet.ReasonAgentSpecUnsupported, "agentSpec.mcpServers"},
+		"a tool server": {`"sandbox":{},"agentSpec":{"name":"pilot","mcpServers":["notes"]}`, 400, "", "agentSpec.mcpServers"},
 		"a plugin":      {`"sandbox":{},"agentSpec":{"name":"pilot","plugins":["notes"]}`, 501, "", "agentSpec.plugins"},
 		"no sandbox":    {`"agentSpec":{"name":"pilot"}`, 501, "", "sandbox"},
 		"access allow":  {`"agentSpec":{"name":"pilot","access":"allow"}`, 501, "", "`allow`"},
