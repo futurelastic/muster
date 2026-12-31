@@ -1119,6 +1119,9 @@ func main() {
 		stopOpencode = svc.StartOptionalRuntime(context.Background(), service.OptionalRuntime{
 			Runtime:    opencode.DefaultRuntime,
 			DeadlineMs: opencode.DefaultDeadlineMs,
+			// muster #1025: a runtime enabled but not up yet still names the
+			// engine it would run.
+			Engine: opencode.Engine,
 			Build: func(ctx context.Context, attempt int) (driver.Driver, error) {
 				opts := []opencode.Option{
 					opencode.WithBinary(bin),

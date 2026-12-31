@@ -116,6 +116,9 @@ func startACP(svc *service.Service, cfg acp.Config) (stop func()) {
 	stopStart := svc.StartOptionalRuntime(context.Background(), service.OptionalRuntime{
 		Runtime:    cfg.Runtime,
 		DeadlineMs: acp.DefaultDeadlineMs,
+		// muster #1025: an ACP runtime's engine is the profile the operator
+		// configured, not the runtime id they chose for it.
+		Engine: fleet.EngineId(cfg.Profile),
 		Build: func(context.Context, int) (driver.Driver, error) {
 			d, err := acp.New(cfg)
 			if err != nil {

@@ -260,3 +260,40 @@ func TestPeerRuntimesEachRefreshReplacesTheTable(t *testing.T) {
 		t.Errorf("Runtime() = %q, want the single value to follow", d.Runtime())
 	}
 }
+
+// engineRow is an available peer row that names (or does not name) an engine.
+func engineRow(rt fleet.RuntimeId, engine fleet.EngineId) fleet.RuntimeInfo {
+	r := availableRuntime(rt, fleet.DriverCapabilities{DeadlineMs: 5000, SupportsResume: true}, nil)
+	r.Engine = engine
+	return r
+}
+
+// muster #1025: the engine a peer named on a runtime's row is passed on as
+// read, and a row the peer sent without one stays without one. Unlike
+// capabilities and models it does not degrade with the cache: an engine's name
+// is a stable fact of the runtime, not a reading that goes stale.
+func TestPeerRuntimesCarryThePeersEngineEvenPastStaleness(t *testing.T) {
+	now := time.Now()
+	body := peerRuntimesBody(engineRow("claude-code-tmux", "claude-code"), engineRow("opencode", ""))
+	d := New("peerbox", peerServing(t, 200, body, nil).URL, withClock(func() time.Time { return now }))
+	if err := d.RefreshCapabilities(context.Background(), caller); err != nil {
+		t.Fatal(err)
+	}
+
+	check := func(when string) {
+		rows := d.PeerRuntimes()
+		if len(rows) != 2 {
+			t.Fatalf("%s: PeerRuntimes = %+v, want two entries", when, rows)
+		}
+		if rows[0].Engine != "claude-code" {
+			t.Errorf("%s: claude-code-tmux engine = %q, want the peer's own", when, rows[0].Engine)
+		}
+		if rows[1].Engine != "" {
+			t.Errorf("%s: opencode engine = %q, want absent, never invented", when, rows[1].Engine)
+		}
+	}
+	check("before staleness")
+
+	now = now.Add(capabilityStaleness + time.Second)
+	check("past staleness")
+}
