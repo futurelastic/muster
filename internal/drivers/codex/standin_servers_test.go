@@ -16,6 +16,7 @@ import (
 	"testing"
 
 	fleet "github.com/futurelastic/muster"
+	"github.com/futurelastic/muster/internal/sessionenv"
 	"github.com/futurelastic/muster/internal/toolserver"
 )
 
@@ -219,11 +220,11 @@ func localServerPart(r *rig, name, logPath, mode string, env ...string) string {
 	if len(env) >= 2 {
 		extra = fmt.Sprintf(`,"environment":{%q:"{env:%s}"}`, env[0], env[1])
 	}
-	return fmt.Sprintf(`%q:{"type":"local","command":%s%s}`, name, command, extra)
+	return fmt.Sprintf(`%q:{"type":"local","command":%s%s,"appliesTo":{"permissionModes":["default","bypass"]}}`, name, command, extra)
 }
 
 func remoteServerPart(name, url, header, variable string) string {
-	return fmt.Sprintf(`%q:{"type":"remote","url":%q,"headers":{%q:"Bearer {env:%s}"}}`, name, url, header, variable)
+	return fmt.Sprintf(`%q:{"type":"remote","url":%q,"headers":{%q:"Bearer {env:%s}"},"appliesTo":{"permissionModes":["default","bypass"]}}`, name, url, header, variable)
 }
 
 func parseServers(t *testing.T, parts ...string) toolserver.Set {
@@ -231,6 +232,13 @@ func parseServers(t *testing.T, parts ...string) toolserver.Set {
 	set, err := ParseCodexToolServers(json.RawMessage("{" + strings.Join(parts, ",") + "}"))
 	must(t, err)
 	return set
+}
+
+// machineEnv supplies a credential the way an operator does: from this machine's
+// sessionEnv, never from the create's request.
+func machineEnv(t *testing.T, c *Config, name, value string) {
+	t.Helper()
+	c.SessionEnv = append(c.SessionEnv, sessionenv.Entry{Name: name, FromFile: write(t, value)})
 }
 
 // callTool sends the message that has the stand-in call one tool of a server.
@@ -262,15 +270,17 @@ func TestSession_OperatorToolServers(t *testing.T) {
 	for _, mode := range []string{"default", "auto", "bypass"} {
 		t.Run(mode, func(t *testing.T) {
 			remote := newRemoteToolServer(t)
-			localLog := filepath.Join(t.TempDir(), "local.log")
-			guardLog := filepath.Join(t.TempDir(), "guard.log")
+			var localLog, guardLog string
 			a := serverTurn(t, func(r *rig, c *Config, s *fleet.SessionSpec) {
+				localLog = filepath.Join(string(s.Cwd), "local.log")
+				guardLog = filepath.Join(string(s.Cwd), "guard.log")
 				c.ToolServers = parseServers(t,
 					localServerPart(r, "cards", localLog, "env", "CARDS_KEY", "CARDS_KEY"),
 					remoteServerPart("issues", remote.srv.URL+"/mcp", "Authorization", "ISSUES_TOKEN"))
 				c.Guard = r.guard(loggingGuard(guardLog))
+				machineEnv(t, c, "CARDS_KEY", "card-secret-1234")
+				machineEnv(t, c, "ISSUES_TOKEN", "issues-secret-5678")
 				s.PermissionMode = mode
-				s.Env = map[string]string{"CARDS_KEY": "card-secret-1234", "ISSUES_TOKEN": "issues-secret-5678"}
 			})
 			a.sent("ready", fleet.OutcomeSubmitted)
 			a.reads(fleet.StatusIdle)
@@ -331,13 +341,14 @@ func contains(t *testing.T, s, sub string) bool {
 
 func TestRestart_OperatorToolServers(t *testing.T) {
 	remote := newRemoteToolServer(t)
-	localLog := filepath.Join(t.TempDir(), "local.log")
+	var localLog string
 	a := serverTurn(t, func(r *rig, c *Config, s *fleet.SessionSpec) {
+		localLog = filepath.Join(string(s.Cwd), "local.log")
 		c.ToolServers = parseServers(t,
 			localServerPart(r, "cards", localLog, "plain"),
 			remoteServerPart("issues", remote.srv.URL+"/mcp", "Authorization", "ISSUES_TOKEN"))
+		machineEnv(t, c, "ISSUES_TOKEN", "issues-secret-5678")
 		s.PermissionMode = "auto"
-		s.Env = map[string]string{"ISSUES_TOKEN": "issues-secret-5678"}
 	})
 	a.sent("ready", fleet.OutcomeSubmitted)
 	a.reads(fleet.StatusIdle)
@@ -375,10 +386,9 @@ func TestRestart_OperatorToolServers(t *testing.T) {
 
 func TestSession_ALocalToolServerIsConfined(t *testing.T) {
 	// A server outside the session's grants is refused at create.
-	r, _ := sessionRig(t)
+	r, cfg := sessionRig(t)
 	outside := filepath.Join(t.TempDir(), "server")
 	must(t, os.WriteFile(outside, []byte("#!/bin/sh\n"), 0o755))
-	cfg := r.config(quick())
 	cfg.ToolServers = parseServers(t, fmt.Sprintf(`"cards":{"type":"local","command":[%q]}`, outside))
 	d := open(t, cfg)
 	addAccount(t, r, d, "one@example.test")
@@ -387,7 +397,7 @@ func TestSession_ALocalToolServerIsConfined(t *testing.T) {
 		t.Fatal("a server outside the grants was accepted")
 	}
 	// Under the session's grants, its HOME is the seat's and it cannot read the state.
-	logPath := filepath.Join(t.TempDir(), "local.log")
+	var logPath string
 	probe := filepath.Join(t.TempDir(), "probe")
 	must(t, os.WriteFile(probe, []byte(`#!/bin/sh
 case "$1" in
@@ -397,9 +407,10 @@ esac
 `), 0o755))
 	// The server is our own program; its result says what it saw.
 	a := serverTurn(t, func(r *rig, c *Config, s *fleet.SessionSpec) {
+		logPath = filepath.Join(string(s.Cwd), "local.log")
 		c.ToolServers = parseServers(t, localServerPart(r, "cards", logPath, "env", "CARDS_KEY", "CARDS_KEY"))
+		machineEnv(t, c, "CARDS_KEY", "card-secret-1234")
 		s.PermissionMode = "auto"
-		s.Env = map[string]string{"CARDS_KEY": "card-secret-1234"}
 	})
 	a.sent("ready", fleet.OutcomeSubmitted)
 	a.reads(fleet.StatusIdle)
@@ -415,8 +426,7 @@ esac
 }
 
 func TestCreate_ToolServerSelector(t *testing.T) {
-	localLog := filepath.Join(t.TempDir(), "local.log")
-	cmd, _ := json.Marshal([]string{r0Pkg(t), "__mcpserver", localLog, "plain"})
+	cmd, _ := json.Marshal([]string{r0Pkg(t), "__mcpserver", "local.log", "plain"})
 	_ = cmd
 	for _, tc := range []struct {
 		mode string
@@ -429,8 +439,9 @@ func TestCreate_ToolServerSelector(t *testing.T) {
 	} {
 		t.Run(tc.mode, func(t *testing.T) {
 			a := serverTurn(t, func(r *rig, c *Config, s *fleet.SessionSpec) {
+				log := filepath.Join(string(s.Cwd), "local.log")
 				c.ToolServers = parseServers(t,
-					localServerPart(r, "pilot", localLog, "plain"),
+					localServerPart(r, "pilot", log, "plain"),
 					fmt.Sprintf(`"other":{"type":"local","command":[%q],"appliesTo":{"agents":["someone-else"]}}`, filepath.Join(r.pkg, serverProgram)),
 					fmt.Sprintf(`"only-bypass":{"type":"local","command":[%q],"appliesTo":{"permissionModes":["bypass"]}}`, filepath.Join(r.pkg, serverProgram)))
 				s.PermissionMode = tc.mode
@@ -479,9 +490,8 @@ func r0Pkg(t *testing.T) string {
 }
 
 func TestCreate_ADefinitionNamesAToolServer(t *testing.T) {
-	r, _ := sessionRig(t)
+	r, cfg := sessionRig(t)
 	logPath := filepath.Join(t.TempDir(), "local.log")
-	cfg := r.config(quick())
 	cfg.ToolServers = parseServers(t, localServerPart(r, "cards", logPath, "plain"))
 	d := open(t, cfg)
 	addAccount(t, r, d, "one@example.test")
@@ -526,11 +536,12 @@ func TestCreate_ADefinitionNamesAToolServer(t *testing.T) {
 }
 
 func TestResume_ANamedToolServerIsGone(t *testing.T) {
-	logPath := filepath.Join(t.TempDir(), "local.log")
+	var logPath string
 	servers := func(r *rig) toolserver.Set {
 		return parseServers(t, localServerPart(r, "cards", logPath, "plain"))
 	}
 	a := serverTurn(t, func(r *rig, c *Config, s *fleet.SessionSpec) {
+		logPath = filepath.Join(string(s.Cwd), "local.log")
 		c.ToolServers = servers(r)
 		s.PermissionMode = "auto"
 		s.AgentSpec = &fleet.AgentSpec{Name: "pilot", Prompt: "You are a pilot.", McpServers: []string{"cards"}}
@@ -560,8 +571,9 @@ func TestResume_ANamedToolServerIsGone(t *testing.T) {
 }
 
 func TestRespond_AForgedFormIsRefused(t *testing.T) {
-	localLog := filepath.Join(t.TempDir(), "local.log")
+	var localLog string
 	a := serverTurn(t, func(r *rig, c *Config, s *fleet.SessionSpec) {
+		localLog = filepath.Join(string(s.Cwd), "local.log")
 		c.ToolServers = parseServers(t, localServerPart(r, "cards", localLog, "forge"))
 		s.PermissionMode = "default"
 	})
@@ -589,21 +601,26 @@ func TestRespond_AForgedFormIsRefused(t *testing.T) {
 
 func TestCreate_AToolServerThatFails(t *testing.T) {
 	for name, tc := range map[string]struct {
-		mode     string
-		env      map[string]string
-		envRef   string
-		timeout  string
-		wantKind fleet.ErrorKind
+		mode       string
+		machineEnv string
+		callerEnv  map[string]string
+		envRef     string
+		timeout    string
+		wantKind   fleet.ErrorKind
 	}{
-		"failed":           {mode: "fail", wantKind: fleet.ErrorUnsupported},
-		"silent":           {mode: "silent", timeout: `,"timeout":1000`, wantKind: fleet.ErrorUnsupported},
-		"missing variable": {mode: "plain", envRef: "CARDS_KEY", wantKind: fleet.ErrorInvalid},
-		"short value":      {mode: "plain", env: map[string]string{"CARDS_KEY": "a"}, envRef: "CARDS_KEY", wantKind: fleet.ErrorInvalid},
+		"failed":                   {mode: "fail", wantKind: fleet.ErrorUnsupported},
+		"silent":                   {mode: "silent", timeout: `,"timeout":1000`, wantKind: fleet.ErrorUnsupported},
+		"missing variable":         {mode: "plain", envRef: "CARDS_KEY", wantKind: fleet.ErrorUnsupported},
+		"caller supplied variable": {mode: "plain", callerEnv: map[string]string{"CARDS_KEY": "caller-secret-1234"}, envRef: "CARDS_KEY", wantKind: fleet.ErrorUnsupported},
+		"short value":              {mode: "plain", machineEnv: "a", envRef: "CARDS_KEY", wantKind: fleet.ErrorUnsupported},
 	} {
 		t.Run(name, func(t *testing.T) {
-			logPath := filepath.Join(t.TempDir(), "local.log")
-			r, _ := sessionRig(t)
-			cfg := r.config(quick())
+			cwd := t.TempDir()
+			logPath := filepath.Join(cwd, "local.log")
+			r, cfg := sessionRig(t)
+			if tc.machineEnv != "" {
+				machineEnv(t, &cfg, "CARDS_KEY", tc.machineEnv)
+			}
 			mode := tc.mode
 			if mode == "silent" {
 				mode = "plain"
@@ -622,11 +639,8 @@ func TestCreate_AToolServerThatFails(t *testing.T) {
 			cfg.ToolServers = set
 			d := open(t, cfg)
 			addAccount(t, r, d, "one@example.test")
-			spec := in(t.TempDir())
-			spec.Env = tc.env
-			if tc.env == nil && tc.envRef != "" {
-				spec.Env = map[string]string{}
-			}
+			spec := in(cwd)
+			spec.Env = tc.callerEnv
 			_, err = create(d, spec)
 			if err == nil {
 				t.Fatal("the create was accepted")
@@ -645,11 +659,12 @@ func TestCreate_AToolServerThatFails(t *testing.T) {
 
 func TestSession_ToolServerSecrets(t *testing.T) {
 	const secret = "card-secret-1234"
-	localLog := filepath.Join(t.TempDir(), "local.log")
+	var localLog string
 	a := serverTurn(t, func(r *rig, c *Config, s *fleet.SessionSpec) {
+		localLog = filepath.Join(string(s.Cwd), "local.log")
 		c.ToolServers = parseServers(t, localServerPart(r, "cards", localLog, "env", "CARDS_KEY", "CARDS_KEY"))
+		machineEnv(t, c, "CARDS_KEY", secret)
 		s.PermissionMode = "auto"
-		s.Env = map[string]string{"CARDS_KEY": secret}
 	})
 	a.sent("ready", fleet.OutcomeSubmitted)
 	a.reads(fleet.StatusIdle)

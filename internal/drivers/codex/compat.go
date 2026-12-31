@@ -27,6 +27,7 @@ import (
 	"github.com/futurelastic/muster/internal/privfs"
 	"github.com/futurelastic/muster/internal/sandbox"
 	"github.com/futurelastic/muster/internal/sessioncred"
+	"github.com/futurelastic/muster/internal/sessionenv"
 	"github.com/futurelastic/muster/internal/state"
 )
 
@@ -249,6 +250,12 @@ func (r *compatRun) open(c compat.Candidate) error {
 	if err := r.makeOperatorServers(logs); err != nil {
 		return err
 	}
+	localKey, remoteToken := filepath.Join(guardDir, "operator-local.key"), filepath.Join(guardDir, "operator-remote.token")
+	for path, value := range map[string]string{localKey: compatLocalSecret, remoteToken: compatRemoteSecret} {
+		if err := os.WriteFile(path, []byte(value), 0o600); err != nil {
+			return err
+		}
+	}
 	kept, err := state.Open(filepath.Join(r.dir, "credentials"))
 	if err != nil {
 		return err
@@ -258,6 +265,7 @@ func (r *compatRun) open(c compat.Candidate) error {
 		return err
 	}
 	r.d, err = New(Config{Machine: "compat", Package: c.Resolved, StateDir: stateDir, Guard: guard, Credentials: credentials,
+		SessionEnv:   []sessionenv.Entry{{Name: compatLocalKey, FromFile: localKey}, {Name: compatRemoteToken, FromFile: remoteToken}},
 		MessagingURL: "http://" + r.model.addr + toolPath, ToolServers: r.operatorToolServers(), limits: compatLimits(),
 		Logf: func(format string, args ...any) { r.say(format, args...) },
 		candidate: &candidate{version: c.Version, env: r.env(),

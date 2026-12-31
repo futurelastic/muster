@@ -83,9 +83,9 @@ func (r *compatRun) makeOperatorServers(logs string) error {
 // operatorToolServers is what the driver is configured with.
 func (r *compatRun) operatorToolServers() toolserver.Set {
 	setting := fmt.Sprintf(`{
-		%q:{"type":"local","command":[%q],"environment":{%q:"{env:%s}"},"appliesTo":{"agents":[%q]}},
-		%q:{"type":"remote","url":%q,"headers":{"Authorization":"Bearer {env:%s}"},"appliesTo":{"agents":[%q]}},
-		%q:{"type":"local","command":[%q],"timeout":5000,"appliesTo":{"agents":[%q]}}
+		%q:{"type":"local","command":[%q],"environment":{%q:"{env:%s}"},"appliesTo":{"agents":[%q],"permissionModes":["default","bypass"]}},
+		%q:{"type":"remote","url":%q,"headers":{"Authorization":"Bearer {env:%s}"},"appliesTo":{"agents":[%q],"permissionModes":["default","bypass"]}},
+		%q:{"type":"local","command":[%q],"timeout":5000,"appliesTo":{"agents":[%q],"permissionModes":["default","bypass"]}}
 	}`, compatLocalServer, r.localServer, compatLocalKey, compatLocalKey, compatServersAgent,
 		compatRemoteServer, "http://"+r.model.addr+serversPath, compatRemoteToken, compatServersAgent,
 		compatForgeServer, r.forgeServer, compatForgeAgent)
@@ -104,7 +104,6 @@ func (r *compatRun) serversCheck(ctx context.Context) error {
 	const id = "CX-SERVERS"
 	s, done, err := r.another(ctx, autoMode, func(spec *fleet.SessionSpec) {
 		spec.AgentSpec = &fleet.AgentSpec{Name: compatServersAgent, Prompt: "You are a compat agent.", McpServers: []string{compatLocalServer, compatRemoteServer}}
-		spec.Env = map[string]string{compatLocalKey: compatLocalSecret, compatRemoteToken: compatRemoteSecret}
 	})
 	if err != nil {
 		return err

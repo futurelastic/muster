@@ -775,7 +775,7 @@ func (a *standInAgent) tool(st step) any {
 	}
 	params, _ := json.Marshal(map[string]any{"name": st.Tool, "arguments": given})
 	rawArgs, _ := json.Marshal(given)
-	itemID := "call-" + st.Tool
+	itemID := "call-" + st.Server + "-" + st.Tool
 	a.s.out(`{"method":"item/started","params":{"item":{"type":"mcpToolCall","id":%q,"server":%q,"tool":%q,"status":"inProgress","arguments":%s},"threadId":%q,"turnId":%q},"emittedAtMs":1}`,
 		itemID, st.Server, st.Tool, rawArgs, a.s.id, a.t.id)
 	word := "accept"
