@@ -12,6 +12,53 @@ final that carried it; a final that carried no entry has no heading.
 
 ## Next version (unreleased)
 
+## v0.42.1
+
+- **Ordinary state-file writes on macOS no longer re-announce every session**
+  (muster #1017, #1018, claude-code). A credential generation read from the
+  runtime's state file moved whenever the runtime wrote that file, so each write
+  fired `machine.account` and re-announced every session as `session.state`; a
+  change of `credentialGeneration` alone now announces neither where the value
+  came from a state file, and the field still travels on every event that does
+  fire. Account folders follow the same rule by which file their value came
+  from, and Linux sign-in-file behavior is unchanged. A credential file the
+  operator names (`FLEET_CREDENTIAL_PATH`) is read as it is: the default
+  configuration folder's sign-in file is a sign-in file on every platform
+  (muster #1018), so a change there still announces, while any other named file
+  is not treated as a sign-in file for announcements. **What to do:** nothing; a
+  client reading `credentialGeneration` off an event still sees the latest
+  value.
+
+- **An opencode answer cut at the model's output limit now reads as a failed turn**
+  (muster #1015, opencode). A turn whose newest assistant message ended with
+  `finish: "length"` and no stored error left the session `idle` with no
+  `state.lastTurn`, so a client took the cut answer for finished work; it now reads
+  `{"outcome": "failed", "reason": "the answer was cut at the model's output limit",
+  "retryable": false}` in the single-session read, in listings and in the session
+  state event. `finish: "stop"` and `"tool-calls"` read as before, and an unknown
+  `finish` is not treated as a failure. **What to do:** nothing; a client that checks
+  `state.lastTurn` now sees the cut turn. The cut was measured on the 1.x line; on
+  2.x the field is carried through the translation, but the cut has not been
+  measured against a live 2.x server.
+
+- **A running Claude Code session no longer flickers to `unknown` or `idle`**
+  (muster #1011, claude-code). While a tool ran, one frame of the spinner was
+  passed over because its verb flashes another colour, and while the reply
+  streamed the runtime draws no status line at all. Both now read `working`; for
+  the second the evidence is `the mode indicator offers to interrupt the turn`.
+  **What to do:** nothing.
+
+- **A send that a close stopped before it was written is always answered the
+  same way** (muster #1012, opencode). Depending on timing it was answered
+  `unreachable` (nothing sent) or "no such session". It is now always the
+  retryable `unreachable`, with no `reason`. **What to do:** nothing.
+
+- **On Windows, a renewed sign-in is no longer lost or misread while another handle has the file**
+  (muster #1009, opencode 1.x and `muster grant`). While a session's server was reading its sign-in
+  file, the replacement could be refused, and the session kept the old token until the next renewal.
+  A read of the stored grant made while it was being replaced could report it as unreadable. Reads and
+  replacements of both files are now tried again for up to half a second. **What to do:** nothing.
+
 ## v0.42.0
 
 - **On Windows, reading or storing the model list no longer fails while another handle has the file**
