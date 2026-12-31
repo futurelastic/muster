@@ -1602,7 +1602,7 @@ func (s *Service) listRuntimes(ctx context.Context, withPeers bool) (fleet.Colle
 				// muster #400: a peer's list comes from the cache its capabilities
 				// came from, so no network call is made here either.
 				models := pr.Models.Normalized()
-				row := fleet.RuntimeInfo{Machine: m, Runtime: rt, Capabilities: caps, Status: fleet.RuntimeAvailable, Models: &models}
+				row := fleet.RuntimeInfo{Machine: m, Runtime: rt, Engine: pr.Engine, Capabilities: caps, Status: fleet.RuntimeAvailable, Models: &models}
 				if caps.Source != fleet.CapabilitiesAssumed {
 					ps := fleet.PostureSupportFrom(caps)
 					row.Posture = &ps
@@ -1634,7 +1634,7 @@ func peerRuntimesOf(d driver.Driver) []driver.PeerRuntime {
 	if r, ok := d.(interface{ Runtime() fleet.RuntimeId }); ok {
 		rt = r.Runtime()
 	}
-	return []driver.PeerRuntime{{Runtime: rt, Capabilities: d.Capabilities(), Models: *modelsOf(d)}}
+	return []driver.PeerRuntime{{Runtime: rt, Capabilities: d.Capabilities(), Models: *modelsOf(d), Engine: engineOf(d)}}
 }
 
 // peerRuntimeCapabilities is what a peer driver holds about the ONE runtime a

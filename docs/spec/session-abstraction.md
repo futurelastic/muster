@@ -3195,6 +3195,16 @@ about state changes without polling — see §5.5.
 
 A driver implements the operations above for one runtime on one machine.
 
+A **runtime** is one driver on one machine, and its `RuntimeId` names that driver
+(§2.1). The **engine** is the agent program that runtime runs (ADR engine-sleep):
+a runtime therefore says which engine it runs, and two runtimes may name the same
+engine — the terminal and the pipe Claude Code runtimes both run `claude-code`
+(ADR claude-code-pipe). A client groups runtimes by engine rather than by
+comparing runtime names, and `GET /v1/runtimes` reports it as `engine` on every
+row (api-http.md §3.1, muster #1025). A runtime whose driver cannot name its
+engine, and a peer's row that carried none, leave it absent — "nobody said", never
+"no engine".
+
 ### 4.1 Local drivers
 
 Wrap whatever actually runs an agent: a terminal multiplexer session, a managed

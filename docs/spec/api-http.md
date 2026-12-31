@@ -260,6 +260,8 @@ GET /v1/machines[?verify=1]
 
 GET /v1/runtimes
 → 200 { "items": [ { "machine": "...", "runtime": "...",
+                     "engine": "claude-code",   ← the agent program this runtime runs (#1025);
+                                                  absent when nobody said
                      "status": "available",
                      "capabilities": { "observesState": true,
                                        "deliversRawKeys": true,
@@ -335,6 +337,8 @@ GET /v1/runtimes
                                                "appliesTo": { "agents": ["…"] },
                                                "enforceable": true } ] },
                    { "machine": "...", "runtime": "...",         ← enabled, no working driver
+                     "engine": "claude-code",   ← named even while the runtime has no
+                                                   driver, from its registration (#1025)
                      "status": "unavailable",
                      "cause": "probe-timeout",
                      "reason": "the ... runtime is enabled, but its version check did not answer in time; retrying in the background (attempt 3 failed)",
@@ -409,6 +413,16 @@ all, only its `degraded` source — a client never sees a runtime nobody named.
 What is true of the machine rather than of a runtime — whether it answers, which
 build it runs, what this machine may do there — is reported once, in
 `/v1/machines`.
+
+**`engine` is the agent program the runtime runs** (muster #1025): the
+`runtime` id names the driver, and `engine` names the agent program behind it,
+so a client groups runtimes by engine instead of comparing runtime names. Two
+runtimes may name the same engine — the terminal and the pipe Claude Code
+runtimes both run `claude-code`. It is set on every row this machine emits for a
+runtime whose driver can say, an enabled runtime with no working driver included;
+a driver that cannot say, and a peer's row that carried none, leave it absent,
+which reads as "nobody said", never as "no engine". A peer's row is passed on
+exactly as that peer sent it.
 
 **`models` is which models a create on that runtime may name** (muster #400), so a
 client can offer a picker instead of a free-text box.
@@ -4332,6 +4346,14 @@ sleep time does not change what it may be given or who may drive it. A call to a
 peer additionally needs `relay`, and the peer judges the value against its OWN
 bounds and applies its own `sleep` declaration.
 
+A CARRIED value is the exception to every refusal above. A relaunch does not call
+this route: it reads the sleep time the closed session was held to from the driver
+and puts it in the create that replaces it, marked as carried (§3.5, "The paced
+relaunch"). A value a caller NAMED is refused as above; a value the run CARRIED,
+which the machine or runtime can no longer honour, is dropped to the default and
+logged instead — 501 or 400 for a carried value would cost a session its restart,
+and a sleep time must not do that.
+
 ```
 POST /v1/machines/{machine}/sessions/{id}/model?runtime=
 { "model": "sonnet" }
@@ -6012,6 +6034,14 @@ field. A runtime that gives it another id ends the row `failed` `name-taken`,
 naming the new one. If the conversation is already running as another session when
 the create is due, none is made: the row ends `failed` `conversation-live`, with
 that id in `newSession`.
+
+**A sleep time comes back with it** (muster #1026). The value the closed session
+was held to is recorded on the run's row and given to the create that replaces it,
+marked as carried — the run does not call the session's sleep route. A value the
+machine or runtime can no longer honour (the bounds tightened, or the runtime
+stopped declaring `sleep`) is dropped to the default and logged, never refused: it
+is the exception to the `501`/`400` refusals of §3.2, because a sleep time must not
+cost a session its restart.
 
 The new session has a **new credential**, and the run moves to it what the old
 one's credential held: its request records (§3.4) and its list of sent messages

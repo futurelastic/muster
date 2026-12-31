@@ -130,3 +130,73 @@ func TestSetSleepRelaysAndReportsAnOlderPeerAsUnsupported(t *testing.T) {
 		t.Fatalf("sleep route on an older peer = %v, want unsupported %s", err, fleet.ReasonSleepUnsupported)
 	}
 }
+
+// muster #1026: learning what the peer can do must not forget whether it carries
+// the `sleepAfter` create field. RefreshCapabilities reads /v1/runtimes, and the
+// answer about the field lives on /v1/health — re-asked at each create — so this
+// pins that a refresh neither loses the field's support nor invents it.
+func TestSleepSurvivesRefreshCapabilities(t *testing.T) {
+	var carries atomic.Bool
+	carries.Store(true)
+	var creates atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/v1/health":
+			h := map[string]any{"build": fleet.Build{}, "maxInputBytes": 1024}
+			if carries.Load() {
+				h["supportsSleepAfter"] = true
+			}
+			_ = json.NewEncoder(w).Encode(h)
+		case r.URL.Path == "/v1/runtimes":
+			_ = json.NewEncoder(w).Encode(peerRuntimesBody(
+				availableRuntime("agent", fleet.DriverCapabilities{DeadlineMs: 5000, Sleep: fleet.Declared(true)}, nil)))
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/sessions"):
+			creates.Add(1)
+			_ = json.NewEncoder(w).Encode(fleet.Session{
+				SessionRef: fleet.SessionRef{Machine: "peerbox", ID: "s1"},
+				State:      fleet.ObservedState(fleet.StatusIdle, "fixture", nil),
+				SleepAfter: "5m",
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	d := New("peerbox", srv.URL)
+	n := 0
+	create := func(after fleet.SleepAfter) (fleet.Session, error) {
+		n++
+		return d.Create(context.Background(), caller, "k"+strings.Repeat("x", n),
+			fleet.SessionSpec{Machine: "peerbox", Cwd: "/work/x", SleepAfter: after})
+	}
+
+	if err := d.RefreshCapabilities(context.Background(), caller); err != nil {
+		t.Fatal(err)
+	}
+	if caps := d.Capabilities().Sleep; caps == nil || !*caps {
+		t.Errorf("after a refresh, Capabilities().Sleep = %v, want declared true", caps)
+	}
+	if _, err := create("5m"); err != nil {
+		t.Fatalf("a sleep time across a peer known to carry it: %v", err)
+	}
+	if creates.Load() != 1 {
+		t.Fatalf("the peer was handed %d creates, want 1", creates.Load())
+	}
+
+	// The peer moves back to a build without the field: a refresh must not claim
+	// the support it no longer has.
+	carries.Store(false)
+	if err := d.RefreshCapabilities(context.Background(), caller); err != nil {
+		t.Fatal(err)
+	}
+	_, err := create("5m")
+	var fe *fleet.Error
+	if !errors.As(err, &fe) || fe.Kind != fleet.ErrorUnsupported || fe.Reason != fleet.ReasonSleepUnsupported {
+		t.Fatalf("a sleep time after the peer dropped the field = %v, want unsupported %s", err, fleet.ReasonSleepUnsupported)
+	}
+	if creates.Load() != 1 {
+		t.Errorf("a create the peer would drop still reached it (%d creates)", creates.Load())
+	}
+}

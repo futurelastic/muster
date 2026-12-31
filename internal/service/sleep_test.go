@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/createpolicy"
@@ -134,6 +135,28 @@ func TestSleep_ACreateOutsideTheBoundsIsRefused(t *testing.T) {
 	status, _, raw = postCreateProof(t, srv, "test-machine", testToken, "b2", nil, sleepCreateBody("1m"))
 	if status != http.StatusBadRequest {
 		t.Fatalf("create with 1m under shortest 5m = %d, want 400: %s", status, raw)
+	}
+}
+
+// A malformed sleepAfter is refused 400 at the HTTP boundary, whatever the
+// machine's bounds and whatever the runtime can do: it is the caller's shape
+// error, caught before any driver or bound is consulted (muster #1026).
+func TestSleep_AMalformedValueIsRefusedAtTheBoundary(t *testing.T) {
+	for _, bad := range []string{"soon", "300", "-5m", strings.Repeat("1ms", 11)} {
+		t.Run(bad, func(t *testing.T) {
+			d := &stub.SleepingDriver{}
+			_, srv := sleepServer(t, d, createpolicy.SleepPolicy{Default: "30m", Shortest: "5m", Longest: "1h"})
+			status, _, raw := postCreateProof(t, srv, "test-machine", testToken, "m1", nil, sleepCreateBody(bad))
+			if status != http.StatusBadRequest {
+				t.Fatalf("create with %q = %d, want 400: %s", bad, status, raw)
+			}
+			if !strings.Contains(raw, string(fleet.ErrorInvalid)) {
+				t.Errorf("refusal = %s, want kind %q", raw, fleet.ErrorInvalid)
+			}
+			if d.Creates() != 0 {
+				t.Errorf("the driver was asked for a create with the malformed %q", bad)
+			}
+		})
 	}
 }
 
@@ -287,4 +310,225 @@ func TestSleep_AReadReportsASleepingEngineAndAMessageWakesIt(t *testing.T) {
 	if got := d.Engine(sess.ID); got != fleet.EngineWaking {
 		t.Fatalf("engine after a send = %q, want waking", got)
 	}
+}
+
+// A sleeping engine is woken by a message and by nothing else: every other reader
+// over HTTP — a read, a subscription, an interrupt, a respond, a rename, a change
+// of its sleep time — leaves it asleep, with no turn started and the session
+// reading idle (muster #1026).
+func TestSleep_NothingButAMessageWakesASleepingEngine(t *testing.T) {
+	d := &stub.SleepingDriver{}
+	svc, srv := sleepServer(t, d, createpolicy.SleepPolicy{Default: "10m", Longest: "1h"})
+	status, sess, raw := postCreateProof(t, srv, "test-machine", testToken, "quiet", nil, sleepCreateBody("0s"))
+	mustCreated(t, status, raw)
+	d.FinishAnswer(sess.ID) // "0s": the engine stops as soon as the answer is done
+
+	base := srv.URL + "/v1/machines/test-machine/sessions/" + sess.ID
+	assertAsleep := func(step string) {
+		t.Helper()
+		if w := d.Wakes(sess.ID); w != 0 {
+			t.Fatalf("%s woke the engine %d times, want 0", step, w)
+		}
+		if e := d.Engine(sess.ID); e != fleet.EngineAsleep {
+			t.Fatalf("engine after %s = %q, want asleep", step, e)
+		}
+		code, body := labelCall(t, http.MethodGet, base, testToken, nil, nil)
+		if code != http.StatusOK {
+			t.Fatalf("GET after %s = %d, want 200: %s", step, code, body)
+		}
+		var read fleet.Session
+		if err := json.Unmarshal(body, &read); err != nil {
+			t.Fatal(err)
+		}
+		if read.State.Status != fleet.StatusIdle || read.State.Engine == nil || read.State.Engine.Status != fleet.EngineAsleep {
+			t.Fatalf("after %s the session reads %s engine=%+v, want idle and asleep", step, read.State.Status, read.State.Engine)
+		}
+	}
+
+	// A read.
+	assertAsleep("a read")
+
+	// A subscription: open the event stream, let the service attach its pump, close.
+	req, _ := http.NewRequest(http.MethodGet, srv.URL+"/v1/events", nil)
+	req.Header.Set("Authorization", "Bearer "+testToken)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for svc.events.subscriberCount() == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if svc.events.subscriberCount() == 0 {
+		t.Fatal("the events subscription never attached")
+	}
+	_ = resp.Body.Close()
+	assertAsleep("a subscription")
+
+	// An interrupt.
+	code, body := labelCall(t, http.MethodPost, base+"/interrupt", testToken, nil, nil)
+	if code >= 300 {
+		t.Fatalf("interrupt = %d, want a success: %s", code, body)
+	}
+	assertAsleep("an interrupt")
+
+	// A respond.
+	code, body = labelCall(t, http.MethodPost, base+"/respond", testToken, map[string]any{"text": "yes"}, nil)
+	if code >= 300 {
+		t.Fatalf("respond = %d, want a success: %s", code, body)
+	}
+	if e := d.Engine(sess.ID); e != fleet.EngineAsleep {
+		t.Fatalf("engine after a respond = %q, want asleep: answering never starts a turn", e)
+	}
+	assertAsleep("a respond")
+
+	// A rename.
+	code, body = labelCall(t, http.MethodPost, base+"/rename", testToken, map[string]any{"name": "renamed"}, nil)
+	if code >= 300 {
+		t.Fatalf("rename = %d, want a success: %s", code, body)
+	}
+	assertAsleep("a rename")
+	if got := d.SleepAfterOf(sess.ID); got != "0s" {
+		t.Errorf("a rename changed the sleep time to %q, want 0s kept with the session", got)
+	}
+
+	// A change of its sleep time.
+	code, body = labelCall(t, http.MethodPost, base+"/sleep", testToken, map[string]any{"sleepAfter": "30m"}, nil)
+	if code != http.StatusAccepted {
+		t.Fatalf("sleep route = %d, want 202: %s", code, body)
+	}
+	assertAsleep("a sleep-time change")
+
+	// Only a message wakes it, and it comes back through waking to awake.
+	code, raw = postSleep(t, srv, "/v1/machines/test-machine/sessions/"+sess.ID+"/input", map[string]any{"text": "wake up"})
+	if code != http.StatusOK {
+		t.Fatalf("send to a sleeping session = %d, want 200: %s", code, raw)
+	}
+	if w := d.Wakes(sess.ID); w != 1 {
+		t.Fatalf("the send woke the engine %d times, want exactly 1", w)
+	}
+	if e := d.Engine(sess.ID); e != fleet.EngineWaking {
+		t.Fatalf("engine right after the send = %q, want waking", e)
+	}
+	if !d.FinishWake(sess.ID) {
+		t.Fatal("FinishWake: the session was not waking")
+	}
+	if e := d.Engine(sess.ID); e != fleet.EngineAwake {
+		t.Fatalf("engine after the wake completes = %q, want awake", e)
+	}
+	code, body = labelCall(t, http.MethodGet, base, testToken, nil, nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET after the wake = %d, want 200: %s", code, body)
+	}
+	var read fleet.Session
+	if err := json.Unmarshal(body, &read); err != nil {
+		t.Fatal(err)
+	}
+	if read.State.Engine == nil || read.State.Engine.Status != fleet.EngineAwake {
+		t.Errorf("after the wake the session reads engine=%+v, want awake", read.State.Engine)
+	}
+}
+
+// A rename does not cost a session its sleep time: the time stays with the
+// session, readable under its new name as under its id (muster #1026).
+func TestSleep_ARenameKeepsTheSleepTime(t *testing.T) {
+	d := &stub.SleepingDriver{}
+	_, srv := sleepServer(t, d, createpolicy.SleepPolicy{Default: "10m", Longest: "1h"})
+	status, sess, raw := postCreateProof(t, srv, "test-machine", testToken, "named", nil, sleepCreateBody("30m"))
+	mustCreated(t, status, raw)
+	base := srv.URL + "/v1/machines/test-machine/sessions/" + sess.ID
+
+	// Change it through the route, then rename.
+	code, body := postSleep(t, srv, "/v1/machines/test-machine/sessions/"+sess.ID+"/sleep", map[string]any{"sleepAfter": "1h"})
+	if code != http.StatusAccepted {
+		t.Fatalf("sleep route = %d, want 202: %s", code, body)
+	}
+	code, rawB := labelCall(t, http.MethodPost, base+"/rename", testToken, map[string]any{"name": "after"}, nil)
+	if code >= 300 {
+		t.Fatalf("rename = %d, want a success: %s", code, rawB)
+	}
+
+	if got := d.SleepAfterOf(sess.ID); got != "1h" {
+		t.Errorf("after a rename the sleep time in effect = %q, want 1h", got)
+	}
+	// Read by the new name: the session is still the same one with the same time.
+	code, rawB = labelCall(t, http.MethodGet, srv.URL+"/v1/machines/test-machine/sessions/after", testToken, nil, nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET by the new name = %d, want 200: %s", code, rawB)
+	}
+	var read fleet.Session
+	if err := json.Unmarshal(rawB, &read); err != nil {
+		t.Fatal(err)
+	}
+	if read.ID != sess.ID || read.Name != "after" {
+		t.Errorf("after the rename the session is %s %q, want id %s name after", read.ID, read.Name, sess.ID)
+	}
+	if read.SleepAfter != "1h" {
+		t.Errorf("read by the new name: sleepAfter = %q, want 1h", read.SleepAfter)
+	}
+}
+
+// Oracle 7 (muster #1026): a relaunch records the session's sleep time on the
+// run's row, saves it with the run, and carries it into the create that replaces
+// the session. A value the machine can no longer honour is dropped to the
+// default — the session still comes back, because a sleep time must not cost one.
+func TestSleep_ARelaunchCarriesTheSleepTime(t *testing.T) {
+	t.Run("across a service restart", func(t *testing.T) {
+		r := newRlRig(t, tokenCfg())
+		r.d.canSleep = true
+		r.create("work", `"sleepAfter":"30m"`)
+		r.d.reset()
+
+		// The row is recorded and saved when the run starts, before anything is closed.
+		run := r.start(`{}`)
+		dir, left := pictureOf(t, r)
+		r2 := bootRlRig(t, dir, left, r.clock, r.cwd, tokenCfg())
+
+		done := r2.finish(run.ID)
+		if row := rowOf(t, done, "work"); row.State != fleet.RelaunchRowResumed {
+			t.Fatalf("row = %+v, want the session resumed", row)
+		}
+		specs := r2.d.createdSpecs()
+		if len(specs) != 1 || specs[0].spec.SleepAfter != "30m" {
+			t.Fatalf("creates = %+v, want exactly one carrying the saved sleepAfter 30m", specs)
+		}
+	})
+
+	t.Run("under tightened bounds the value is dropped, not refused", func(t *testing.T) {
+		r := newRlRig(t, tokenCfg())
+		r.d.canSleep = true
+		r.create("work", `"sleepAfter":"30m"`)
+		r.d.reset()
+		// The bounds tighten between the create and the relaunch: 30m is now outside.
+		if err := r.svc.SetSleepPolicy(createpolicy.SleepPolicy{Default: "5m", Longest: "10m"}); err != nil {
+			t.Fatal(err)
+		}
+
+		done := r.finish(r.start(`{}`).ID)
+		if row := rowOf(t, done, "work"); row.State != fleet.RelaunchRowResumed {
+			t.Fatalf("row = %+v, want the session resumed despite the carried value", row)
+		}
+		specs := r.d.createdSpecs()
+		if len(specs) != 1 || specs[0].spec.SleepAfter != "5m" {
+			t.Fatalf("creates = %+v, want exactly one with the default 5m", specs)
+		}
+	})
+
+	t.Run("on a runtime that cannot sleep the value is dropped", func(t *testing.T) {
+		r := newRlRig(t, tokenCfg())
+		r.d.canSleep = true
+		r.create("work", `"sleepAfter":"30m"`)
+		r.d.reset()
+		// The runtime no longer declares sleep when the relaunch runs.
+		r.d.canSleep = false
+
+		done := r.finish(r.start(`{}`).ID)
+		if row := rowOf(t, done, "work"); row.State != fleet.RelaunchRowResumed {
+			t.Fatalf("row = %+v, want the session resumed despite the carried value", row)
+		}
+		specs := r.d.createdSpecs()
+		if len(specs) != 1 || specs[0].spec.SleepAfter != "" {
+			t.Fatalf("creates = %+v, want exactly one with no sleep time", specs)
+		}
+	})
 }

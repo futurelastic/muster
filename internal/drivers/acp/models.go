@@ -111,15 +111,16 @@ func modelNames(choices []configChoice, names map[string]string) {
 	}
 }
 
-// keepModels makes what a new session offers the list. No default is named: a
-// working folder's own configuration may choose another model than the scratch
-// session's.
-func (d *Driver) keepModels(options []configOption, efforts map[string][]string) {
+// keepModels makes what a new session offers the list, read at at. No default is
+// named: a working folder's own configuration may choose another model than the
+// scratch session's. at is the caller's stamp, so that the time the list carries
+// and the time nextRead waits from are one read of the clock, not two.
+func (d *Driver) keepModels(options []configOption, efforts map[string][]string, at time.Time) {
 	got := fleet.NoModels()
 	o, _ := modelSetting(options)
 	ids, masked := listed(o.Options, nil, 0)
 	if len(ids) > 0 {
-		at := d.now().UTC()
+		readAt := at.UTC()
 		names, makers := map[string]string{}, map[string]string{}
 		modelNames(o.Options, names)
 		if maker := profiles[d.profileName].maker; maker != nil {
@@ -127,7 +128,7 @@ func (d *Driver) keepModels(options []configOption, efforts map[string][]string)
 				makers[id] = maker(id)
 			}
 		}
-		got = fleet.RuntimeModels{Source: fleet.ModelsFromRuntime, ReadAt: &at, IDs: ids, Efforts: efforts,
+		got = fleet.RuntimeModels{Source: fleet.ModelsFromRuntime, ReadAt: &readAt, IDs: ids, Efforts: efforts,
 			Labels: names, Makers: makers}.Normalized()
 	}
 	if masked > 0 {
@@ -165,10 +166,17 @@ func (d *Driver) probeModels() {
 			return
 		}
 		if err == nil {
+			// The clock is read once, and before the list is kept, so that a
+			// reader that can see the list (a create that asks for a read, a test
+			// that then moves the clock) can trust it is no older than at. Taken
+			// after the keep, a clock moved in between dates the list a whole
+			// interval late, and if the clock is not moved again the next read is
+			// never due: the daily read stops happening.
+			at := d.now().Round(0)
 			// Only now, so that a list that is there says nothing is left of its read.
-			d.keepModels(options, efforts)
+			d.keepModels(options, efforts, at)
 			failed, said = 0, ""
-			read = d.now().Round(0)
+			read = at
 			if !d.nextRead(read) {
 				return
 			}

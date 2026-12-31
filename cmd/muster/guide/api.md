@@ -98,11 +98,12 @@ Read the value a session is held to as `sleepAfter`, and its engine as
 | `asleep` | the engine is stopped; the next message starts it |
 
 A read never wakes a sleeping session, and neither does a rename or an interrupt.
-Naming a sleep time on a runtime that cannot sleep is refused
-`501 sleep-unsupported`, `never` included; `never` is still accepted on such a
-runtime and is kept. A value outside the machine's bounds is refused
-`400 sleep-out-of-bounds`, the message naming both. Undo a sleep time with
-`sleepAfter: "never"`.
+Naming a sleep time (a duration like `30m`, or `0s`) on a runtime that cannot
+sleep is refused `501 sleep-unsupported` before the driver is asked. `"never"` is
+not a sleep time: it is accepted on such a runtime and kept, and a create that
+names no value is left to the runtime's own default. A value outside the
+machine's bounds is refused `400 sleep-out-of-bounds`, the message naming both.
+Undo a sleep time with `sleepAfter: "never"`.
 
 ## Errors
 

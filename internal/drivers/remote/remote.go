@@ -627,7 +627,7 @@ func (d *Driver) RefreshCapabilities(ctx context.Context, req fleet.Request) err
 			continue
 		}
 		learned = append(learned, learnedRuntime{
-			runtime: ri.Runtime, caps: ri.Capabilities, models: ri.Models,
+			runtime: ri.Runtime, caps: ri.Capabilities, models: ri.Models, engine: ri.Engine,
 		})
 	}
 	if len(learned) == 0 {
@@ -674,6 +674,9 @@ type learnedRuntime struct {
 	runtime fleet.RuntimeId
 	caps    fleet.DriverCapabilities
 	models  *fleet.RuntimeModels
+	// engine is the agent program the peer named on this row (muster #1025),
+	// empty when the peer's row carried none — passed on exactly as read.
+	engine fleet.EngineId
 }
 
 // peerRuntimeRow is one runtime of the peer as this driver caches it: what the
@@ -682,6 +685,7 @@ type peerRuntimeRow struct {
 	runtime fleet.RuntimeId
 	caps    fleet.DriverCapabilities // Source observed, ObservedAt the local read time
 	models  *fleet.RuntimeModels
+	engine  fleet.EngineId
 }
 
 // peerRuntimeRows is the table for one read: runtime-id order, the first row
@@ -695,7 +699,7 @@ func peerRuntimeRows(learned []learnedRuntime, observedAt time.Time) []peerRunti
 			continue
 		}
 		seen[l.runtime] = true
-		row := peerRuntimeRow{runtime: l.runtime, caps: l.caps.Observed(observedAt)}
+		row := peerRuntimeRow{runtime: l.runtime, caps: l.caps.Observed(observedAt), engine: l.engine}
 		if l.models != nil {
 			m := cloneModels(*l.models)
 			row.models = &m
@@ -716,6 +720,10 @@ func peerRuntimeRows(learned []learnedRuntime, observedAt time.Time) []peerRunti
 // older than capabilityStaleness, decided on every read, so all of a peer's rows
 // degrade together and none can outlive the cache it came from. Empty until the
 // peer has answered.
+//
+// Engine (muster #1025) is the one field that does not degrade: an engine's name
+// is a stable fact of the runtime, not a reading that goes stale, so it is
+// passed on exactly as the peer's row carried it — empty when that row had none.
 func (d *Driver) PeerRuntimes() []driver.PeerRuntime {
 	d.mu.RLock()
 	rows := d.rows
@@ -727,7 +735,7 @@ func (d *Driver) PeerRuntimes() []driver.PeerRuntime {
 		if row.models != nil && d.capsFresh(row.caps) {
 			models = cloneModels(*row.models)
 		}
-		out = append(out, driver.PeerRuntime{Runtime: row.runtime, Capabilities: caps, Models: models})
+		out = append(out, driver.PeerRuntime{Runtime: row.runtime, Capabilities: caps, Models: models, Engine: row.engine})
 	}
 	return out
 }
