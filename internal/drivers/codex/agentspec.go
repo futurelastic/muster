@@ -23,9 +23,18 @@ import (
 // by it, and does not start the session again without one.
 const definitionOnly = "agentSpec"
 
-// definitionParts is which optional parts of a definition this driver translates. A tool
-// server or a plugin would be one the operator configured, and there are none here.
-func definitionParts() *fleet.AgentSpecParts { return &fleet.AgentSpecParts{Commands: true} }
+// instructionsOnly is the record's contextRef of a session created with the operator's
+// instruction files (muster #1037) and neither a definition nor a contextRef. Like
+// definitionOnly it is no path: the kept developer text is found by it, so the rules are
+// sent again as they were on every start.
+const instructionsOnly = "instructions"
+
+// definitionParts is which optional parts of a definition this driver translates: commands,
+// and a named tool server, which is one the operator configured in `codex.mcp` (#631, #1038).
+// A plugin is not translated here.
+func definitionParts() *fleet.AgentSpecParts {
+	return &fleet.AgentSpecParts{Commands: true, McpServers: true}
+}
 
 // checkDefinition refuses a definition this runtime must not or cannot follow. The service
 // refuses most of it first; a driver's Create is a public method.
@@ -76,35 +85,53 @@ func withHome(sb fleet.SandboxSpec, a *fleet.AgentSpec) *fleet.SandboxSpec {
 }
 
 // developerText is what the thread of a create gets as developer instructions: the
-// definition, and then the text of its contextRef.
+// operator's own rules (operatorinstructions.go, muster #1037), then the definition, and
+// then the text of its contextRef. It is one message, so the parts' limits are stated
+// together (keptMaxBytes) and checked here.
 func (d *Driver) developerText(spec fleet.SessionSpec, g grants) (string, error) {
+	rules, err := d.operatorInstructionsFor()
+	if err != nil {
+		return "", err
+	}
 	context, err := d.readText("contextRef", spec.ContextRef, contextMaxBytes, nil)
-	a := spec.AgentSpec
-	if err != nil || a == nil {
-		return context, err
+	if err != nil {
+		return "", err
 	}
-	about := "You are the agent `" + a.Name + "`."
-	if a.Description != "" {
-		about += " " + a.Description
+	var parts []string
+	if strings.TrimSpace(rules) != "" {
+		parts = append(parts, rules)
 	}
-	parts := append([]string{about, a.Prompt}, a.Instructions...)
-	if len(a.Commands) > 0 {
-		parts = append(parts, agentdef.CommandsNote(a.Commands))
-	}
-	if k := a.Knowledge; k != nil {
-		// A session that may write in its home can put a link in the index's place, and this
-		// service is not confined: so it reads only what the session itself may read.
-		index, err := d.readText("agentSpec.knowledge.index", k.Index, fleet.AgentKnowledgeMaxIndexBytes, slices.Concat(g.read, g.write))
-		if err != nil {
-			return "", err
+	if a := spec.AgentSpec; a != nil {
+		about := "You are the agent `" + a.Name + "`."
+		if a.Description != "" {
+			about += " " + a.Description
 		}
-		parts = append(parts, agentdef.Note(*k, []byte(index)))
+		parts = append(parts, about, a.Prompt)
+		parts = append(parts, a.Instructions...)
+		if len(a.Commands) > 0 {
+			parts = append(parts, agentdef.CommandsNote(a.Commands))
+		}
+		if k := a.Knowledge; k != nil {
+			// A session that may write in its home can put a link in the index's place,
+			// and this service is not confined: so it reads only what the session itself
+			// may read.
+			index, err := d.readText("agentSpec.knowledge.index", k.Index, fleet.AgentKnowledgeMaxIndexBytes, slices.Concat(g.read, g.write))
+			if err != nil {
+				return "", err
+			}
+			parts = append(parts, agentdef.Note(*k, []byte(index)))
+		}
 	}
+	parts = append(parts, context)
 	var out []string
-	for _, p := range append(parts, context) {
+	for _, p := range parts {
 		if strings.TrimSpace(p) != "" {
 			out = append(out, strings.TrimRight(p, "\n"))
 		}
 	}
-	return strings.Join(out, "\n\n"), nil
+	text := strings.Join(out, "\n\n")
+	if len(text) > keptMaxBytes {
+		return "", d.refuse(fleet.ErrorInvalid, "the developer instructions (the operator's instruction files, the definition and its memory index, and the contextRef together) are %d bytes; the limit is %d", len(text), keptMaxBytes)
+	}
+	return text, nil
 }

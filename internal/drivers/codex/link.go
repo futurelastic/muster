@@ -8,7 +8,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/futurelastic/muster/internal/keeper"
 )
@@ -65,14 +64,12 @@ func attach(dir, run string, seq uint64) (*keeper.Client, error) {
 // gets an answer finds in the view all that came before it. What the journal already
 // held is only that: an answer in it is nobody's, and a request in it is looked at by
 // whoever follows the view (session.go).
-func newLink(cl *keeper.Client, fold func(*link, keeper.Frame, []byte), notice func(message)) *link {
+func newLink(cl *keeper.Client, fold func(*link, keeper.Frame, []byte), notice func(message), person func(message) bool) *link {
 	var tag [8]byte
 	_, _ = rand.Read(tag[:]) // never fails (crypto/rand)
 	l := &link{cl: cl, tag: hex.EncodeToString(tag[:]), live: make(chan struct{})}
 	l.conn = newConn(l.send, notice)
-	l.person = func(m message) bool {
-		return newAsk(taken{ID: m.ID, Method: m.Method, Params: m.Params}, time.Time{}).Shown
-	}
+	l.person = person
 	go l.read(fold)
 	return l
 }

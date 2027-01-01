@@ -78,6 +78,8 @@ const (
 	breaksOtherCode    = "a refused renewal ends the turn as something else"
 	breaksRunID        = "a hook's run id does not name the call"
 	breaksSubItem      = "a sub-agent comes as another kind of item"
+	breaksForgedForm   = "a forged MCP form is accepted"
+	breaksOpsServers   = "an operator tool server answers without its credential"
 	breaksNoCompletion = "an interrupted command has no completion"
 	breaksUnasked      = "a local tool does not reach the hook"
 	breaksInstructions = "a resume drops the developer instructions"
@@ -761,18 +763,37 @@ func (a *standInAgent) tool(st step) any {
 		line, _, _ := strings.Cut(table, "\n")
 		server.URL, _ = strconv.Unquote(line)
 	}
-	if server.URL == "" {
+	if server.URL == "" && server.Command == "" {
 		return failedCall("TypeError: tools." + name + " is not a function")
-	}
-	if why := a.mayRun(breaksTool, name, map[string]any{"text": st.Text}, st.Text); why != "" {
-		return failedCall(why)
 	}
 	given := map[string]any{"text": st.Text}
 	if st.Text == "" {
 		given = map[string]any{}
 	}
 	params, _ := json.Marshal(map[string]any{"name": st.Tool, "arguments": given})
-	if a.s.policy != "never" && server.ApprovalMode != "approve" && a.s.askTool(a.t, st.Server, string(params)) != "accept" {
+	rawArgs, _ := json.Marshal(given)
+	// The guard is asked once, through mayRun, and the item and the hook share this
+	// call's id, which is new for each call.
+	why := a.mayRun(breaksTool, name, given, st.Text)
+	itemID := a.call
+	a.s.out(`{"method":"item/started","params":{"item":{"type":"mcpToolCall","id":%q,"server":%q,"tool":%q,"status":"inProgress","arguments":%s},"threadId":%q,"turnId":%q},"emittedAtMs":1}`,
+		itemID, st.Server, st.Tool, rawArgs, a.s.id, a.t.id)
+	word := "accept"
+	if why != "" {
+		word = "guard"
+	} else if a.s.policy != "never" && server.ApprovalMode != "approve" {
+		word = a.s.askTool(a.t, st.Server, string(params))
+	}
+	status := "completed"
+	if word != "accept" && word != "guard" {
+		status = "declined"
+	}
+	a.s.out(`{"method":"item/completed","params":{"item":{"type":"mcpToolCall","id":%q,"server":%q,"tool":%q,"status":%q,"arguments":%s},"threadId":%q,"turnId":%q},"emittedAtMs":2}`,
+		itemID, st.Server, st.Tool, status, rawArgs, a.s.id, a.t.id)
+	if word != "accept" {
+		if word == "guard" {
+			return failedCall(why)
+		}
 		return failedCall("user rejected MCP tool call") // a cancel drops the call only
 	}
 	switch a.s.sc.Breaks {
@@ -783,7 +804,14 @@ func (a *standInAgent) tool(st step) any {
 			appendTo(filepath.Join(os.Getenv("CODEX_HOME"), "tools.log"), value)
 		}
 	}
-	return json.RawMessage(a.s.post(server, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":`+string(params)+`}`))
+	a.s.mu.Lock()
+	a.s.elicitTurn = a.t.id
+	a.s.mu.Unlock()
+	answer := a.s.postTo(st.Server, server, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":`+string(params)+`}`)
+	a.s.mu.Lock()
+	a.s.elicitTurn = ""
+	a.s.mu.Unlock()
+	return json.RawMessage(answer)
 }
 
 // other is a call of a tool that leaves nothing behind here: the guard judges it.

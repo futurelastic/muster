@@ -233,10 +233,12 @@ jobs:
 
           gitleaks detect --source . --no-banner --log-opts="$scope"
 
-  # The gate, in parts side by side (#880): the terminal driver's package takes
-  # longer under the race detector than all the others, and in one job it set the
-  # length of every run. scripts/gate.sh stays the one file that says what the
-  # gate is; ci_gate_parts_test.go holds the parts listed here to the whole of it.
+  # The gate, in parts side by side (#880, #1049): the terminal driver's package
+  # takes longer under the race detector than all the others, and in one job it
+  # set the length of every run. scripts/gate.sh stays the one file that says
+  # what the gate is; ci_gate_parts_test.go holds the parts listed here to the
+  # whole of it. The driver's tests are divided between race-tmux-1 and
+  # race-tmux-2 by a rule in gate.sh, not a hand-kept list (#1049).
   go:
     name: Build, vet and test (${{ matrix.part }})
     needs: dedupe
@@ -245,15 +247,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [checks, race-tmux, race-rest]
+        part: [checks, race-tmux-1, race-tmux-2, race-rest]
     steps:
       - uses: actions/checkout@v4
       # setup-go names its cache after the files it is given. This module has no
       # go.sum, so given none it cached nothing (#880). The part's name goes in
       # too: the parts compile different things, and a cache is written once, by
-      # whichever job finishes first under its name.
+      # whichever job finishes first under its name. scripts/ci-cache-part.sh
+      # (label + UTC date) keeps a key from going stale once written (#1048).
       - name: Name this part's Go cache
-        run: echo "${{ matrix.part }}" > .gocache-part
+        run: ./scripts/ci-cache-part.sh ${{ matrix.part }}
       - uses: actions/setup-go@v5
         with:
           # Tracks go.mod rather than pinning a duplicate version here, so
@@ -281,8 +284,11 @@ jobs:
   # packages that have a Windows implementation, because a Job Object that
   # compiles and does not contain its tree is the failure this exists to catch.
   # scripts/gate-windows.sh owns the allowlist, the SKIP summary and the
-  # must-pass list, as scripts/gate.sh does for the Linux job; and
-  # scripts/e2e-windows.ps1 then runs the installed service end to end (#307).
+  # must-pass list, as scripts/gate.sh does for the Linux job.
+  #
+  # The end-to-end check is its own job beside this one (#1049): it builds its
+  # own release and uses nothing from the gate, so running the two in sequence
+  # only added waiting.
   windows:
     name: Windows platform layer
     needs: dedupe
@@ -294,19 +300,44 @@ jobs:
       - name: Keep line endings as committed
         run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
+      # Keyed the same way as every other cached Go job (#1048): label + date.
+      - name: Name this job's Go cache
+        shell: bash
+        run: ./scripts/ci-cache-part.sh windows
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+          cache-dependency-path: |
+            go.mod
+            .gocache-part
       - name: gate (scripts/gate-windows.sh)
         shell: bash
         run: ./scripts/gate-windows.sh
 
-      # The pieces together (#307): build the windows release, assemble and
-      # install the npm packages, enrol a principal, run doctor, start the
-      # service (through its scheduled task when the runner allows it, and the
-      # output says which), then create / get / close a session and assert
-      # nothing is left running. The script owns what it asserts; its Done-when
-      # is in #307. The unit-level Windows behaviour is the gate above.
+  # The pieces together (#307): build the windows release, assemble and install
+  # the npm packages, enrol a principal, run doctor, start the service (through
+  # its scheduled task when the runner allows it, and the output says which),
+  # then create / get / close a session and assert nothing is left running. The
+  # script owns what it asserts; its Done-when is in #307. The unit-level
+  # Windows behaviour is the gate above.
+  windows-e2e:
+    name: Windows end to end
+    needs: dedupe
+    if: ${{ !cancelled() && needs.dedupe.outputs.tested != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository) }}
+    runs-on: windows-latest
+    steps:
+      - name: Keep line endings as committed
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - name: Name this job's Go cache
+        shell: bash
+        run: ./scripts/ci-cache-part.sh windows-e2e
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: |
+            go.mod
+            .gocache-part
       - name: end to end (scripts/e2e-windows.ps1)
         shell: pwsh
         timeout-minutes: 25
@@ -325,9 +356,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Name this job's Go cache
+        run: ./scripts/ci-cache-part.sh service-linux
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+          cache-dependency-path: |
+            go.mod
+            .gocache-part
       - name: Build
         run: go build -o "$RUNNER_TEMP/muster" ./cmd/muster
       - name: Start a user manager
@@ -373,9 +409,14 @@ jobs:
       MUSTER_SANDBOX_REQUIRE: "1"
     steps:
       - uses: actions/checkout@v4
+      - name: Name this job's Go cache
+        run: ./scripts/ci-cache-part.sh sandbox-linux
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+          cache-dependency-path: |
+            go.mod
+            .gocache-part
       - name: What this kernel offers
         run: |
           echo "uname -r: $(uname -r)"
@@ -389,7 +430,7 @@ jobs:
         # The guard's hook and the create wrapper are each run under it too (muster #917, #836).
         run: sudo apt-get install -y zsh
       - name: the codex driver starts, confines, writes to, starts again and closes a session under the mechanism
-        run: go test ./internal/drivers/codex -run 'TestSession|TestCreate|TestClose|TestRestart|TestRoutes|TestSend|TestRespond|TestInterrupt|TestView|TestResume|TestSeat|TestRevive|TestSwitch|TestRollout|TestCompat|TestCandidate' -count=1 -v
+        run: go test ./internal/drivers/codex -run 'TestSession|TestCreate|TestClose|TestRestart|TestRoutes|TestSend|TestRespond|TestInterrupt|TestView|TestResume|TestSeat|TestRevive|TestSwitch|TestRollout|TestInstructions|TestRemoveAccount|TestModels|TestLoadModels|TestTurns|TestSettle|TestSpeakerWrite|TestCompat|TestCandidate' -count=1 -v
       # muster #907: what the driver relies on, on the pinned server itself. No account and no
       # model is involved. The macOS half is in scripts/ci-macos-codex.sh.
       - name: muster compat --codex passes on the pinned server
@@ -444,9 +485,14 @@ jobs:
         tmux: ["3.6a", "3.7c"]
     steps:
       - uses: actions/checkout@v4
+      - name: Name this job's Go cache
+        run: ./scripts/ci-cache-part.sh tmux-versions
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+          cache-dependency-path: |
+            go.mod
+            .gocache-part
       - name: Build tmux ${{ matrix.tmux }} from its release tarball
         run: |
           sudo apt-get update
@@ -577,9 +623,14 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+      - name: Name this job's Go cache
+        run: ./scripts/ci-cache-part.sh runtime-contract
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+          cache-dependency-path: |
+            go.mod
+            .gocache-part
       - run: sudo apt-get update && sudo apt-get install -y tmux
       - name: every contract case, over the terminal driver
         env:
@@ -614,9 +665,14 @@ jobs:
       FLEET_TMUX_INTEGRATION: "1"
     steps:
       - uses: actions/checkout@v4
+      - name: Name this job's Go cache
+        run: ./scripts/ci-cache-part.sh private-mux
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+          cache-dependency-path: |
+            go.mod
+            .gocache-part
       - run: sudo apt-get update && sudo apt-get install -y tmux
       - name: the driver and the federation path, on servers the tests start
         run: |

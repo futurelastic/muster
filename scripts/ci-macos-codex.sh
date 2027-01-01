@@ -118,7 +118,7 @@ label)
 		TestProfile_WithoutASessionIsUnchanged
 	;;
 driver)
-	side_by_side ./internal/drivers/codex '^Test(SignIn_|Session_[^O]|Create_|Close_|Restart_|Resume_|Seat_|Revive_|Rollout_|Switch_|Routes_|Send_|Respond_|Interrupt_|View_|Take_|GiveBack_|Start_|SystemProblem|Compat_|Candidate_)' \
+	side_by_side ./internal/drivers/codex '^Test(SignIn_|Session_[^O]|Session_OperatorToolServers|Create_|Close_|Restart_|Resume_|Seat_|Revive_|Rollout_|Switch_|Routes_|Send_|Respond_|Interrupt_|View_|Take_|GiveBack_|Start_|SystemProblem|Instructions_|RemoveAccount_|Models_|LoadModels_|Turns_|Settle_|SpeakerWrite|Compat_|Candidate_)' \
 		TestCompat_StandInPasses \
 		TestCompat_EveryCheckCanFail \
 		TestCompat_NothingTriedIsAnError \
@@ -135,6 +135,7 @@ driver)
 		TestSession_AToolIsKeptIn \
 		TestSession_CreatedAndClosed \
 		TestSession_AnAgentDefinition \
+		TestInstructions_ReachTheModelWithoutADefinition \
 		TestCreate_RefusedAndNothingIsLeft \
 		TestCreate_TheIndexOfADefinition \
 		TestRoutes_AnAgentDefinition \

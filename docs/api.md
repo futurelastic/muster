@@ -804,8 +804,8 @@ advises leaving something out, because the session would then start without its 
 **Absent means a build that predates the parts**, and such a build does not refuse a part: it ignores
 the field and starts the session without it. So send a part only where it is declared `true`.
 `opencode` (not in shared mode) declares `commands`, `mcpServers` and `plugins` on both runtime lines
-(their shape differs by line, docs/install.md); `codex` declares `commands` only (#910); the terminal
-runtime declares all three `false`.
+(their shape differs by line, docs/install.md); `codex` declares `commands` and `mcpServers` (#910,
+#1038); the terminal runtime declares all three `false`.
 
 The terminal runtime, with its record root configured, declares all four yes
 (`respond` lists every kind and `unclassified: true`; `permissionModeChange` is
@@ -2175,11 +2175,12 @@ and model the person picks:
   `contextRef`.
 - **`model`** is a hint like `model`, checked where the runtime checks models; send one of the two.
 - **`mcpServers`** (#631) **names** tool servers this machine's operator has configured
-  (`opencode.mcp`, docs/install.md); it cannot define one. A name is a requirement: the session starts
-  only if it is one of the servers the operator's `appliesTo` selector gives it, else `400` saying
-  whether the name is not configured or the selector does not include this session. It grants nothing
-  the selector does not, and a server the selector gives a session is there whether or not it is named.
-  At most 32 names (letters, digits, `-` and `_`, 1 to 64), none twice.
+  (`opencode.mcp`, `codex.mcp`, docs/install.md); it cannot define one. A name is a requirement:
+  the session starts only if it is one of the servers the operator's `appliesTo` selector gives
+  it, else `400` saying whether the name is not configured or the selector does not include this
+  session. It grants nothing the selector does not, and a server the selector gives a session is
+  there whether or not it is named.
+  At most 32 names (letters, digits, `-` and `_`, 1 to 64; on `codex` 1 to 32, #1038), none twice.
 - **`commands`** (#631) are `{"name": …, "prompt": …}`: text the agent follows when a message starts
   with `/<name>`; the rest of the message is its argument. The name is 1 to 64 lower-case letters,
   digits and hyphens, not starting or ending with a hyphen — not the shape of a server's or a plugin's.

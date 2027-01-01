@@ -84,7 +84,7 @@ func (d *Driver) Revive(ctx context.Context, req fleet.Request, ref fleet.Sessio
 		return no(fleet.ErrorInvalid, "", "%s", err.Error())
 	}
 	switch {
-	case spec.ContextRef != "" && (rec.Start.ContextRef == "" || rec.Start.ContextRef == definitionOnly):
+	case spec.ContextRef != "" && (rec.Start.ContextRef == "" || rec.Start.ContextRef == definitionOnly || rec.Start.ContextRef == instructionsOnly):
 		return no(fleet.ErrorInvalid, "", "contextRef is set but this session was created without one")
 	case spec.ContextRef != "" && string(spec.ContextRef) != rec.Start.ContextRef:
 		return no(fleet.ErrorInvalid, "", "contextRef does not name the file this session was created with")

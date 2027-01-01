@@ -110,3 +110,8 @@ id_rsa*
 
 # ─── Built binary from `go build ./cmd/muster` at the repo root ───
 /muster
+
+# ─── setup-go cache key label and date (#1048) ───
+# Written by scripts/ci-cache-part.sh; it must stay untracked or
+# scripts/build-release.sh refuses the dirty tree.
+.gocache-part

@@ -281,7 +281,7 @@ func TestSession_CreatedAndClosed(t *testing.T) {
 	if len(want) != 0 {
 		t.Errorf("the session's environment lacks %v", want)
 	}
-	for _, line := range []string{"web_search = \"disabled\"", "plugins = false", "apps = false", "image_generation = false",
+	for _, line := range []string{"web_search = \"disabled\"", "plugins = false", "apps = false", "image_generation = false", "shell_snapshot = false",
 		"[projects.\"" + cwd + "\"]\ntrust_level = \"untrusted\""} {
 		if !strings.Contains(start.Settings, line) {
 			t.Errorf("the settings lack %q:\n%s", line, start.Settings)
@@ -528,7 +528,7 @@ func TestCreate_RefusedAndNothingIsLeft(t *testing.T) {
 		}, kind: unsupported, say: "`allow`"},
 		"a definition with a tool server": {spec: func(_ *rig, s *fleet.SessionSpec) {
 			s.AgentSpec = &fleet.AgentSpec{Name: "pilot", McpServers: []string{"notes"}}
-		}, kind: unsupported, reason: fleet.ReasonAgentSpecUnsupported, say: "agentSpec.mcpServers"},
+		}, kind: fleet.ErrorInvalid, say: "agentSpec.mcpServers"},
 		"a definition whose home holds the sign-ins": {spec: func(r *rig, s *fleet.SessionSpec) {
 			s.AgentSpec = &fleet.AgentSpec{Name: "pilot", Knowledge: knows(r.state, filepath.Join(r.state, "x"))}
 		}, kind: fleet.ErrorInvalid, say: "state directory"},

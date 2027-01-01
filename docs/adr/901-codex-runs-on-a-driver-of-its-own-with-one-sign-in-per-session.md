@@ -85,6 +85,8 @@ sign-in rows used made-up tokens and a local stand-in for the renewal server).
 | Sign-in that cannot be renewed | the turn fails `unauthorized` and `account/read` then names no account | #907 |
 | Items | the id of a hook's run ends with the call's, also for a refused call; a command that an interrupt ended completes; a sub-agent is a `subAgentActivity` item | #907 |
 | Other local tools | the tools that sleep, tell the time, list models, message a sub-agent, read tool-server resources, view an image, set a goal and ask the user reach the hook. Reading a goal and the script tool's wait do not. In the mode the driver uses the server answers the question tool itself and sends the service nothing | #907 |
+| An operator tool server's call under `default` | the `mcpToolCall` item comes before the request, with the same server, tool and arguments, also for a call without arguments; `"prompt"` is taken and asks a person, also for a tool the server marks `readOnlyHint` | #1038 |
+| The shell snapshot | Codex writes the session's shell environment to `CODEX_HOME/shell_snapshots/<id>.sh`, credentials and every other `sessionEnv` value included; `features.shell_snapshot = false` stops it | #1038 |
 
 Rows marked #907 are what `muster compat --codex` asks of the pinned server again (§ 10): the service's own driver and
 sandbox, a scripted model on loopback and no account. They were measured on Linux; CI runs the checks on both systems.
@@ -511,7 +513,9 @@ A create serves `cwd`, `name`, `marker`, `labels`, `prompt`, `model`, `effort`, 
 instructions, which are not a person's words, and sent again on every resume) and `agentSpec`
 (below). It refuses `unsupported`, before a seat is taken: `agent`, `resume`, `conversationId`,
 `mcpConfig`, `settings`, `isolateConfiguration`, `remoteControl: true`,
-`statusLinePlanLimits: true`, and a create that ends up with no sandbox (§8).
+`statusLinePlanLimits: true`, and a create that ends up with no sandbox (§8). Every session, a
+definition or not, also receives this machine's `codex.instructions` (§3, *The operator's
+instruction files*).
 
 ### An agent definition
 
@@ -533,8 +537,9 @@ session reports the definition's name, from its own record.
 - **`access`**: `sandboxed` is a session that asks nobody, in the sandbox. `allow` means one with no sandbox,
   so it is refused `unsupported`, also where the machine's policy sets it or would add a sandbox. `ask` brings no
   sandbox and may not be sent with one, so it is refused too unless the machine's policy gives one.
-- **Optional parts (#631)**: `commands` is translated, as text the model follows. `mcpServers` and `plugins`
-  are not: they name what an operator configured, and this build has neither on this runtime.
+- **Optional parts (#631)**: `commands` is translated, as text the model follows. `mcpServers` names only
+  servers an operator configured in `codex.mcp` (#1038); `plugins` is not translated: this build has none on
+  this runtime.
 - **What the machine adds for one agent** (`sessionEnv`) comes back on a resume too, by the recorded name.
 - **`agent` stays refused.** Codex has agent roles, and they are for the sub-agents a session starts: a role
   changes the settings of a child, and `thread/start` takes none (read in the source of the release). So there
@@ -544,6 +549,21 @@ Rejected: **the base instructions**, which replace Codex's own and with them wha
 tools. Rejected: **an `AGENTS.md` in the seat**, which reaches the model as a user's words (measured), and which
 the session's tools can rewrite. Shown by `TestSession_AnAgentDefinition`, `TestResume_ADefinitionThatIsGone`,
 `TestCreate_TheIndexOfADefinition` and `TestRoutes_AnAgentDefinition`.
+
+### The operator's instruction files
+
+As built in #1037. A codex session's home belongs to its seat, so it reads none of the service user's instruction
+files, and Codex has no setting that names one. `codex.instructions` closes the gap, exactly as
+`opencode.instructions` does for the other runtime (#504): a list of absolute paths, fixed at start, whose
+content is read on every create. A file that cannot be used refuses the create `unsupported`, naming the file and
+never its content. The text is joined into the **developer instructions**, in front of the definition and the
+`contextRef`, and is kept with the session and sent again as it was on every start, like the definition: a
+session keeps what it started with, so the files are not read again on a resume. A session created with the files
+and no `contextRef` records that it has a kept text (like `definitionOnly`), so a resume finds it. The rules, the
+definition with its memory index and the `contextRef` are one message, so their limits are stated together and
+the whole is bounded. `muster doctor` (`runtime.codex.instructions`) names a file that cannot be used. It is
+instruction files only: no tool server, permission or provider rides this setting, and the text is not a secret
+channel.
 
 ### Optional interfaces
 
@@ -579,7 +599,7 @@ the session's tools can rewrite. Shown by `TestSession_AnAgentDefinition`, `Test
 | `relaunches` | false: a close deletes the conversation |
 | `supportsPin`, `validatesModel`, `switch` | `model` and `effort`, from `model/list`; `agent` false |
 | `supportsAgentSpec`, `reportsAgent` | true. A session without a definition runs as no agent |
-| `agentSpecParts` | `commands` true, `mcpServers` and `plugins` false |
+| `agentSpecParts` | `commands` true, `mcpServers` true (only servers the operator configured in `codex.mcp`), `plugins` false |
 | `readsTurns`, `readsRecord`, `recordFormat`, `reportsConversation` | true, true, the current format, true |
 | `reportsUsage`, `reportsContext` | true, true (§9) |
 | `reportsMemory` | true on Linux |
@@ -628,9 +648,19 @@ the listed models and their efforts. A model that does not take the session's ef
 model does not take, is refused, and nothing is changed.
 
 **Tool servers** are the operator's, as in ADR 805, and the service's messaging tool is one
-more (ADR 639). Under `auto` and `bypass` each is given
-`default_tools_approval_mode = "approve"`; without it Codex refuses the call. Under
-`default` only the messaging tool is. All are passed again on every resume.
+more (ADR 639). What a mode gives an operator's server:
+
+| Mode | `default_tools_approval_mode` | A call of it |
+|---|---|---|
+| `default` | `"prompt"` | every call the guard lets through is asked of a person, a tool the server marks `readOnlyHint` included |
+| `auto`, `bypass` | `"approve"` | nobody is asked; the guard is the only gate, and a form is declined |
+
+The service's own messaging tool is given `"approve"` in every mode: it can only list
+sessions and write to them, so it is never a question for a person (`messaging.go`).
+Without a value under `auto` and `bypass` Codex refuses an operator server's call. The
+pinned release takes both values, and `"prompt"` asks a person about a tool a server marks
+`readOnlyHint` (measured on 0.180.0, `CX-ASK`, § 10). All are passed again on every
+resume.
 
 The messaging tool's server gets the session's own credential as a header in the settings of
 `thread/start`. Its name ends in a digest of that credential, so that no project setting written
@@ -1030,7 +1060,8 @@ It also fails when:
 - a refusal of a steer or an interrupt comes in other words (`CX-WORDS`);
 - an interrupted turn's commands cannot be listed under their items and ended, an earlier turn's is ended too, or a
   sub-agent that works is not stopped with its command (`CX-COMMANDS`);
-- an approval request is not of the form the driver reads, or an answer does something else than §6 says (`CX-ASK`);
+- an approval request is not of the form the driver reads, a tool a server marks `readOnlyHint` is not asked about, a
+  forged form is shown or not told `decline`, or an answer does something else than §6 says (`CX-ASK`);
 - the messaging tool is not connected or not called with the session's credential, or that credential is in a file
   (`CX-MESSAGING`);
 - a model or an effort of a turn does not reach the model, also after a resume (`CX-MODEL`);
@@ -1175,8 +1206,10 @@ file edits, which the server makes itself, and it does nothing on macOS.
   The state says so until a turn starts or an interrupt is answered (ruled on #937), also after a restart of the
   service.
 - **A tool server can mark a form of its own as the call of a tool** (measured in #907), with its own words, tool
-  name and arguments: only `serverName` is Codex's. The driver shows that name, and a session has no tool server but
-  the service's own today. This is to be settled before a caller's tool servers are offered.
+  name and arguments: only `serverName` is Codex's. A form is shown only when it matches an open item of the same
+  thread, turn, server, tool and arguments — the item's own id is not compared — and a request that carries no
+  `tool_params` is declined, not read as an empty call; anything else is declined as forged (#1038). A session's tool
+  servers are the operator's (`codex.mcp`) and the service's own.
 - **A lost message is written again on the word of the journal**: its steer was answered, its turn ended, and its
   id did not come. If the server ever wrote that id after the turn's end, the message would arrive twice.
 - **`modelProvider: "openai"` proves the provider's name and not its address** (measured in #907). A machine-wide Codex

@@ -33,7 +33,10 @@ gate:
 # leave queued and then cancel: a cancelled job ends its run `failure`. Its own run is set
 # aside here; the `muster service plist` job of `CI` reads it (scripts/ci-macos-verdict.sh)
 # and fails when the job RAN and failed, so a broken plist still turns the gating run red.
-ship-ignore-workflows: ["CI macOS"]
+# `CI cache` (ci-cache.yml, #1048) only fills setup-go caches and verifies nothing, so a
+# run that is queued, running, cancelled or red says nothing about trunk; it is set aside
+# too, not gated on.
+ship-ignore-workflows: ["CI macOS", "CI cache"]
 
 release:
   # (2026-10-02, #250) public-tool: every green trunk head gets a candidate (rc -> npm `next`).

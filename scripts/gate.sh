@@ -22,27 +22,75 @@
 # Windows cross-compile (#303), then the -race test suite (slowest, so it
 # fails last, and the same order every session's own gate run trains muscle
 # memory for).
-# PARTS (#880)
+# PARTS (#880, #1049)
 #
 # The race run of one package, the terminal driver, takes longer than that of
 # all the others, and in one job it set the length of every CI run. So the gate
 # can be run a part at a time, and CI runs the parts side by side:
 #
-#   gate.sh             the whole gate, as a person runs it
-#   gate.sh checks      gofmt, build, vet and the cross-compiles
-#   gate.sh race-tmux   the race tests of the terminal driver's package
-#   gate.sh race-rest   the race tests of every other package
+#   gate.sh                 the whole gate, as a person runs it
+#   gate.sh checks          gofmt, build, vet and the cross-compiles
+#   gate.sh race-tmux-1     the first part of the terminal driver's race tests
+#   gate.sh race-tmux-2     the second part of the terminal driver's race tests
+#   gate.sh race-rest       the race tests of every other package
 #
-# `gate.sh parts` names the parts and `gate.sh packages <part>` what a race part
-# tests; both run nothing. ci_gate_parts_test.go holds the parts to the whole:
-# every package in exactly one race part, and ci.yml running every part.
+# The terminal driver's package is one package, so its tests are divided by a
+# rule instead of a list kept by hand (#1049): a test belongs to the part named
+# by the cksum of its name modulo the number of tmux parts. A new test therefore
+# lands in a part the day it is written.
+#
+# `gate.sh parts` names the parts, `gate.sh packages <part>` what a race part
+# tests, and `gate.sh tests <part>` which tests a split race part runs; none of
+# them runs a test. ci_gate_parts_test.go holds the parts to the whole: every
+# package's tests in exactly one race part and ci.yml running every part.
 set -eu
 
 cd "$(dirname "$0")/.."
 
-# The package with a part of its own.
+# The package whose race tests are split into parts (#880, #1049).
 slow=./internal/drivers/tmux
-parts="checks race-tmux race-rest"
+tmux_parts="race-tmux-1 race-tmux-2"
+parts="checks $tmux_parts race-rest"
+
+# The index of a tmux part, counted from 0. Also the success check for a part
+# name: an unknown one fails.
+tmux_part_index() {
+	_want="$1"
+	_i=0
+	for _p in $tmux_parts; do
+		if [ "$_p" = "$_want" ]; then
+			printf '%s\n' "$_i"
+			return 0
+		fi
+		_i=$((_i + 1))
+	done
+	return 1
+}
+
+tmux_part_count() {
+	set -- $tmux_parts
+	printf '%s\n' "$#"
+}
+
+# The tests a tmux part runs: every kind a plain `go test` runs — Test, Example
+# and Fuzz (#1052) — so `-run` selects them all and none falls outside every
+# part. The rule is the cksum of the test name modulo the number of tmux parts,
+# so every test lands in exactly one part and a new one needs no edit here.
+# Options after the part name are handed to `go test` before `-list`: a race
+# part lists with `-race` so the compile it pays for is the one its run reuses.
+tmux_tests() {
+	_idx="$(tmux_part_index "$1")" || return 1
+	shift
+	_count="$(tmux_part_count)"
+	_listed="$(go test "$@" -list '^(Test|Example|Fuzz)' "$slow")" || return 1
+	printf '%s\n' "$_listed" | grep -qE '^(Test|Example|Fuzz)' || return 1
+	printf '%s\n' "$_listed" | grep -E '^(Test|Example|Fuzz)' | while IFS= read -r _name; do
+		_cksum="$(printf '%s' "$_name" | cksum | cut -d' ' -f1)"
+		if [ $((_cksum % _count)) -eq "$_idx" ]; then
+			printf '%s\n' "$_name"
+		fi
+	done
+}
 
 # The import paths a race part tests. A list that could not be made, or is
 # empty, fails: `go test` with no package tests the current directory alone,
@@ -51,7 +99,10 @@ race_packages() {
 	every="$(go list ./...)" || return 1
 	alone="$(go list "$slow")" || return 1
 	case "$1" in
-	race-tmux) printf '%s\n' "$alone" ;;
+	race-tmux-*)
+		tmux_part_index "$1" >/dev/null || return 1
+		printf '%s\n' "$alone"
+		;;
 	race-rest) printf '%s\n' "$every" | grep -vxF "$alone" ;;
 	*) return 1 ;;
 	esac
@@ -138,9 +189,23 @@ checks)
 	checks
 	echo "PASS: gofmt clean, build/vet/windows-cross/darwin+linux-vet green (no tests: see the race parts)."
 	;;
-race-tmux | race-rest)
-	pkgs="$(race_packages "$1")"
-	if [ -z "$pkgs" ]; then
+race-tmux-*)
+	if ! pkgs="$(race_packages "$1")" || [ -z "$pkgs" ]; then
+		echo "gate.sh: no package for part $1" >&2
+		exit 1
+	fi
+	if ! tests="$(tmux_tests "$1" -race)" || [ -z "$tests" ]; then
+		echo "gate.sh: no tests for part $1" >&2
+		exit 1
+	fi
+	pattern="$(printf '%s\n' "$tests" | awk 'NR == 1 { p = $0; next } { p = p "|" $0 } END { printf "^(%s)$", p }')"
+	# Import paths hold no spaces; one argument each is what is wanted.
+	# shellcheck disable=SC2086
+	race "$1" -run "$pattern" $pkgs
+	echo "PASS: test -race green for part $1 (not the whole gate)."
+	;;
+race-rest)
+	if ! pkgs="$(race_packages "$1")" || [ -z "$pkgs" ]; then
 		echo "gate.sh: no package for part $1" >&2
 		exit 1
 	fi
@@ -154,6 +219,12 @@ parts)
 	;;
 packages)
 	race_packages "${2:-}"
+	;;
+tests)
+	if ! tmux_tests "${2:-}"; then
+		echo "gate.sh: could not list tests for part '${2:-}' (test-split parts: $tmux_parts)" >&2
+		exit 1
+	fi
 	;;
 *)
 	echo "gate.sh: unknown part '$1' (parts: $parts)" >&2

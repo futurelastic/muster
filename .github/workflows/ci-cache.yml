@@ -1,0 +1,113 @@
+name: CI cache
+
+# Fills the Go build cache each `setup-go` job in ci.yml and ci-macos.yml
+# keys on (#1048). The key is go.mod plus `.gocache-part` (label + UTC date),
+# and setup-go only saves a cache on a miss — so without this the date would
+# change each day and every job would compile from nothing again.
+#
+# Each leg compiles exactly what its label maps to, with tests not run
+# (`-exec true` or `-run '^$'`), and runs on the same runner as the job whose
+# cache it fills. `CI cache` is ignored by the ship gate (project.yml
+# `ship-ignore-workflows`): it verifies nothing and must not be waited on.
+on:
+  push:
+    branches:
+      - main
+  schedule:
+    # After the trunk day has rolled over in UTC, so the new date's keys exist
+    # before the first push of the day asks for them.
+    - cron: "5 0 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-cache-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  fill:
+    name: Compile ${{ matrix.label }}
+    runs-on: ${{ matrix.runner == 'sandbox' && (vars.MUSTER_LINUX_SANDBOX_RUNNER || 'ubuntu-latest') || matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: checks
+            runner: ubuntu-latest
+            command: ./scripts/gate.sh checks
+          - label: race-tmux
+            runner: ubuntu-latest
+            command: |
+              set -euo pipefail
+              go test -race -count=1 -exec true $(./scripts/gate.sh packages race-tmux-1)
+          - label: race-rest
+            runner: ubuntu-latest
+            command: |
+              set -euo pipefail
+              go test -race -count=1 -exec true $(./scripts/gate.sh packages race-rest)
+          - label: service-linux
+            runner: ubuntu-latest
+            command: |
+              set -euo pipefail
+              go build ./cmd/muster
+              go build -trimpath ./cmd/muster
+          - label: sandbox-linux
+            # Same runner variable as the job this cache is for; `sandbox` is
+            # only a marker here, the runs-on expression resolves it.
+            runner: sandbox
+            command: |
+              set -euo pipefail
+              go test -count=1 -exec true ./internal/sandbox ./internal/drivers/opencode ./internal/drivers/codex ./internal/drivers/tmux ./internal/drivers/acp ./e2e/live/internal/acpprobe
+              go build ./cmd/muster
+          - label: tmux-versions
+            runner: ubuntu-latest
+            command: |
+              set -euo pipefail
+              go test -count=1 -exec true ./internal/drivers/tmux
+              go build ./cmd/muster
+          - label: runtime-contract
+            runner: ubuntu-latest
+            command: |
+              set -euo pipefail
+              go test -race -count=1 -exec true ./internal/e2efake
+          - label: private-mux
+            runner: ubuntu-latest
+            command: |
+              set -euo pipefail
+              go test -count=1 -exec true ./internal/drivers/tmux ./internal/drivers/remote
+          - label: windows
+            runner: windows-latest
+            windows: true
+            command: ./scripts/gate-windows.sh compile
+          - label: windows-e2e
+            runner: windows-latest
+            windows: true
+            command: |
+              set -euo pipefail
+              tmp="$(mktemp -d)"
+              scripts/build-release.sh "$tmp/dist" v0.0.1-fill
+              go test -c -o "$tmp/opencode.exe" ./internal/drivers/opencode
+    steps:
+      # Before checkout, so the tree is not rewritten to CRLF (as in ci.yml).
+      - name: Keep line endings as committed
+        if: matrix.windows == true
+        shell: bash
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - name: Stamp the cache key this job fills
+        shell: bash
+        run: ./scripts/ci-cache-part.sh ${{ matrix.label }}
+      - uses: actions/setup-go@v5
+        id: go
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: |
+            go.mod
+            .gocache-part
+      - name: Compile what the label stands for
+        if: steps.go.outputs.cache-hit != 'true'
+        shell: bash
+        run: ${{ matrix.command }}

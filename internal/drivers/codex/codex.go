@@ -9,7 +9,8 @@
 // one (resume.go, muster #929). Its approval requests are questions a person answers
 // (approval.go, muster #904). It says what a session spent (usage.go), and how much of its
 // plan an account has used and whether it refuses work (limits.go, muster #905). A create
-// can carry an agent definition (agentspec.go, muster #910).
+// can carry an agent definition (agentspec.go, muster #910), and the operator's own rules
+// reach every session as developer instructions (operatorinstructions.go, muster #1037).
 //
 // # What the service knows of a sign-in
 //
@@ -37,6 +38,7 @@ import (
 	"github.com/futurelastic/muster/internal/sessionenv"
 	"github.com/futurelastic/muster/internal/sessionslice"
 	"github.com/futurelastic/muster/internal/state"
+	"github.com/futurelastic/muster/internal/toolserver"
 )
 
 // DefaultRuntime is the runtime id this driver registers under.
@@ -116,12 +118,16 @@ type Driver struct {
 	limits    limits
 	seats     *register
 	// stateDir is the service's state directory, resolved; records are the sessions'.
-	stateDir   string
-	records    *state.Store
-	sessionEnv []sessionenv.Entry
-	service    []string
-	slice      *sessionslice.Launcher
-	host       func() (*fleet.SandboxSupport, string)
+	stateDir    string
+	records     *state.Store
+	sessionEnv  []sessionenv.Entry
+	toolServers toolserver.Set
+	// instructionFiles are the operator's instruction files (muster #1037): absolute
+	// paths, fixed at start. What they hold is read on every create (operatorinstructions.go).
+	instructionFiles []string
+	service          []string
+	slice            *sessionslice.Launcher
+	host             func() (*fleet.SandboxSupport, string)
 	// labels: a session's processes carry a label, and its end is shown by it. That is
 	// macOS; elsewhere the keeper shows it (ADR 901 § 2a). endLabelled and problem are
 	// sandbox.EndLabelled and SystemProblem; a test has its own.
@@ -211,11 +217,19 @@ type Config struct {
 	Guard Guard
 	// SessionEnv is what this machine gives its sessions (muster #94).
 	SessionEnv []sessionenv.Entry
+	// Instructions are the operator's instruction files (muster #1037): absolute
+	// paths every codex session on this machine receives as developer instructions,
+	// in front of the definition and the contextRef. Fixed at start; the files are
+	// read on every create and a file that cannot be used refuses that create.
+	Instructions []string
 	// ServiceFiles are the service's own: its configuration file and its binary. No
 	// create may grant a folder they are reached through, or have one read as its context.
 	ServiceFiles []string
 	// Slice places a session outside the service's own control group; nil does not.
 	Slice *sessionslice.Launcher
+	// ToolServers are the tool servers the operator configured for this machine's
+	// codex sessions (muster #1038); the zero Set starts none.
+	ToolServers toolserver.Set
 	// Credentials mints a credential for each session (muster #637); nil mints none.
 	Credentials *sessioncred.Store
 	// MessagingURL is the messaging tool's address on this machine's loopback, "" when the
@@ -261,8 +275,8 @@ func New(cfg Config) (*Driver, error) {
 		return nil, unavailable(f.Cause, "the codex runtime is enabled, but "+f.Problem)
 	}
 	d := &Driver{machine: cfg.Machine, pkg: cfg.Package, candidate: cfg.candidate, guard: cfg.Guard, logf: cfg.Logf, now: time.Now, limits: defaultLimits(),
-		sessionEnv: cfg.SessionEnv, service: cfg.ServiceFiles, slice: cfg.Slice, host: cfg.host, sessions: map[string]*session{},
-		credentials: cfg.Credentials, messagingURL: cfg.MessagingURL,
+		sessionEnv: cfg.SessionEnv, instructionFiles: append([]string(nil), cfg.Instructions...), service: cfg.ServiceFiles, slice: cfg.Slice, host: cfg.host, sessions: map[string]*session{},
+		toolServers: cfg.ToolServers, credentials: cfg.Credentials, messagingURL: cfg.MessagingURL,
 		removeAll: privfs.RemoveAll, openRollout: openRollout, starting: make(chan struct{}, 2),
 		quotaSaid: map[string]*fleet.QuotaBlock{}, quotaDue: map[string]*time.Timer{}, askings: map[string]*asking{},
 		labels: goos == "darwin", endLabelled: cfg.endLabelled, problem: cfg.problem}

@@ -432,7 +432,7 @@ var catalogue = []Spec{
 		ID:       "CX-ASK",
 		Runtime:  RuntimeCodex,
 		Gate:     GateMust,
-		Asserts:  "The three approval requests come as the driver reads them, a tool call without arguments and a sub-agent's request among them, and the item of a change of a file before its request. Allowing is for one call; a refusal and a cancel do what the driver says they do; an interrupt takes the request back, a sub-agent's too, and the next message is read.",
+		Asserts:  "The three approval requests come as the driver reads them, a tool call without arguments, a tool the server marks `readOnlyHint` and a sub-agent's request among them, and the item of a change of a file before its request. Allowing is for one call; a refusal and a cancel do what the driver says they do; an interrupt takes the request back, a sub-agent's too, and the next message is read. A form marked as a call of another tool of its own server is declined without being shown and no person is asked about it.",
 		ReliedOn: []string{"internal/drivers/codex/approval.go#newAsk", "internal/drivers/codex/approval.go#askChange"},
 	},
 	{
@@ -441,6 +441,13 @@ var catalogue = []Spec{
 		Gate:     GateMust,
 		Asserts:  "The session's tool server is called with the session's credential in its header, the notice of it names the thread and the server, nobody is asked about its tools where everything else is asked about, and the credential is written in no file of the session.",
 		ReliedOn: []string{"internal/drivers/codex/messaging.go#messagingRecord"},
+	},
+	{
+		ID:       "CX-SERVERS",
+		Runtime:  RuntimeCodex,
+		Gate:     GateMust,
+		Asserts:  "A local stdin/stdout operator tool server and a remote one run in the mode that asks nobody, each with its own credential; the guard sees each call; a call the guard denies reaches neither server; both are called again after the server is killed and restarted; and neither credential is in a file of the seat or the session.",
+		ReliedOn: []string{"internal/drivers/codex/toolservers.go#toolServersStart", "internal/drivers/codex/toolservers.go#renderToolServer", "internal/drivers/codex/gate.go#waitToolServers"},
 	},
 	{
 		ID:       "CX-MODEL",

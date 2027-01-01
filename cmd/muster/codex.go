@@ -22,6 +22,7 @@ import (
 // The returned stop ends a sign-in or a create in progress; the sessions go on.
 func startCodex(svc *service.Service, cfg codex.Config) (stop func()) {
 	cfg.Logf = func(format string, args ...any) { log.Printf("muster: "+format, args...) }
+	cfg.Logf("codex: %d operator tool server(s) configured", cfg.ToolServers.Len())
 	var built atomic.Pointer[codex.Driver]
 	stopStart := svc.StartOptionalRuntime(context.Background(), service.OptionalRuntime{
 		Runtime:    codex.DefaultRuntime,
@@ -53,7 +54,9 @@ func codexDriverConfig(cfg *fileConfig, getenv func(string) string) (out codex.C
 	if !on {
 		return codex.Config{}, false
 	}
-	return codex.Config{Package: dir, StateDir: getenv("FLEET_STATE_DIR"), Guard: cfg.codexGuard(), ServiceFiles: serviceFiles(getenv)}, true
+	toolServers, _ := codex.ParseCodexToolServers(cfg.codexToolServers())
+	return codex.Config{Package: dir, StateDir: getenv("FLEET_STATE_DIR"), Guard: cfg.codexGuard(),
+		Instructions: cfg.codexInstructions(), ServiceFiles: serviceFiles(getenv), ToolServers: toolServers}, true
 }
 
 // serviceFiles are the service's own, which no sandboxed session may reach: its
@@ -168,6 +171,68 @@ func checkCodexSandbox(cfg *fileConfig, goos string, host func() *sandbox.HostRe
 	if goos == "darwin" {
 		row.Detail = "the end of a session can be shown here, and the system's certificate file can be read"
 	}
+	return row
+}
+
+// checkCodexMCP names the operator's Codex tool servers without printing any
+// credential: the parser already validated every name and shape at config.load.
+func checkCodexMCP(cfg *fileConfig, cfgFailed bool) doctorRow {
+	row := doctorRow{ID: "runtime.codex.mcp", Refs: []int{1038}}
+	if cfgFailed {
+		row.Status, row.Summary = statusSkip, "undecidable until config.load passes"
+		return row
+	}
+	if cfg == nil || cfg.Codex == nil || len(cfg.Codex.MCP) == 0 {
+		row.Status, row.Summary = statusPass, "no operator tool servers configured"
+		return row
+	}
+	set, err := codex.ParseCodexToolServers(cfg.Codex.MCP)
+	if err != nil {
+		row.Status, row.Summary = statusFail, "codex.mcp: "+err.Error()
+		return row
+	}
+	names := make([]string, 0, set.Len())
+	for _, srv := range set.Servers() {
+		names = append(names, srv.Name)
+	}
+	row.Status = statusPass
+	if set.Len() == 0 {
+		row.Summary = "no operator tool servers configured"
+	} else {
+		row.Summary = strings.Join(names, ", ")
+		row.Summary = fmt.Sprintf("%d operator tool server(s): %s", len(names), row.Summary)
+	}
+	return row
+}
+
+// checkCodexInstructions is the runtime.codex.instructions row (muster #1037): whether
+// every instruction file the operator named can be used. Only the paths are declared at
+// start; what a file holds is read on every create, so this reads them the same way the
+// driver does and names the first one that cannot be used. It reads and reports, and
+// changes nothing.
+func checkCodexInstructions(cfg *fileConfig, goos string) doctorRow {
+	row := doctorRow{ID: "runtime.codex.instructions", Refs: []int{1037}}
+	if _, on := cfg.codexPackage(); !on {
+		row.Status, row.Summary = statusSkip, codexOff
+		return row
+	}
+	if !codex.RunsOn(goos) {
+		row.Status, row.Summary = statusSkip, codex.OtherSystem
+		return row
+	}
+	paths := cfg.codexInstructions()
+	if len(paths) == 0 {
+		row.Status, row.Summary = statusPass, "codex runtime enabled; no instruction files are configured"
+		return row
+	}
+	if _, err := codex.ReadInstructions(paths); err != nil {
+		row.Status = statusFail
+		row.Summary = "codex runtime enabled, and a create would not start: " + err.Error()
+		row.Detail = "codex.instructions names the files every codex session receives as developer instructions; repair the file it names, or remove it from the setting"
+		return row
+	}
+	row.Status = statusPass
+	row.Summary = fmt.Sprintf("codex runtime enabled; %d instruction file(s) every session receives can be used", len(paths))
 	return row
 }
 

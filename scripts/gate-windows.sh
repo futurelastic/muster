@@ -77,6 +77,34 @@ MUST_PASS=(
 	TestIsConnRefusedMatchesARealRefusal
 )
 
+# The compile-only mode (#1048): CI cache's windows leg runs this to fill the
+# job's Go cache without running a test. It does the same build, vet and
+# -race probe the gate does, then compiles every allowed package's test binary
+# with a pattern that matches no test.
+if [ "${1:-}" = "compile" ]; then
+	echo "== go build =="
+	go build ./...
+
+	echo "== go vet =="
+	go vet ./...
+
+	RACE="-race"
+	if ! go test -race -count=1 -run '^$' ./internal/procgroup >/dev/null 2>&1; then
+		echo "NOTE: -race is unavailable on this runner (no cgo toolchain); compiling without it"
+		RACE=""
+	fi
+
+	echo "== go test ${RACE} -count=1 -run '^$' (allowlist: ${ALLOW[*]}) =="
+	# shellcheck disable=SC2086
+	go test $RACE -count=1 -run '^$' "${ALLOW[@]}"
+	echo "PASS: windows gate compile (no test ran)."
+	exit 0
+fi
+if [ "$#" -gt 0 ]; then
+	echo "usage: $0 [compile]" >&2
+	exit 2
+fi
+
 echo "== go build =="
 go build ./...
 

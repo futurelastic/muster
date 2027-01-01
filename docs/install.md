@@ -954,6 +954,62 @@ muster human-proof untrust /etc/muster/human-proof-keys.json --config=$cfg
   shows the file as applied.
 - `muster doctor` then has one row per file (`humanProof.<n>`).
 
+### One command brings a client's principal up to date: `muster principal ensure`
+
+A client's needs change between its releases: a new grant, a `kind`, a trusted
+proof key list. An install made earlier keeps its old principal, and the commands
+that exist each do part of it — `principal add` only makes a new principal,
+`principal grant` handles grants only, and nothing sets `kind`, so most installs
+leave it empty and every message that client sends on its own reads
+`sender.kind: unknown`. Point the command at a file of what the client needs
+(muster #1045):
+
+```sh
+muster principal ensure --from=client.json --config=$cfg
+muster principal ensure --from=client.json --config=$cfg --dry-run
+muster principal ensure --from=client.json --config=$cfg --json
+```
+
+`--config` may be left out where `FLEET_CONFIG` is set.
+
+The needs file is JSON. `version` is required and must be `1`; `principals` list
+the `name`, the `kind` and the `grants` a client must have; `trust` is the
+absolute paths of the proof key lists this machine should believe — the same
+lists `muster human-proof trust` writes to `humanProof.trust`.
+
+```json
+{
+  "version": 1,
+  "principals": [
+    { "name": "supervisor", "kind": "service", "grants": ["read", "create", "send", "remote-control"] }
+  ],
+  "trust": ["/etc/muster/human-proof-keys.json"]
+}
+```
+
+- **It only adds.** Extra grants already on a principal stay, and the needs file
+  may not ask for `human-relay` — only `muster principal grant
+  --allow-human-relay` adds that. `kind` is set only when the config has none; a
+  **different** kind already there is kept and reported. A listed principal the
+  config does not have is **skipped and reported**, because making one mints a
+  token and that is `muster principal add`'s job. A principal that already holds
+  `human-relay` or names `humanRelayFor` is **reported and left alone**: it speaks
+  as a person, and grants or a kind written under it would be decided by this file
+  rather than by the operator.
+- Every refusal happens before the file is touched: an unknown grant, a bad
+  `kind`, a `version` this build does not read, an unreadable or empty key list,
+  a relative path in `trust`, or a name listed twice. Nothing is written, and no
+  backup is started.
+- **One atomic write with one dated backup**, like `muster principal grant`
+  (`config.json.<YYYYMMDD-HHMMSS>.bak`, `0600`), and **no write when nothing is
+  missing**. A principal edit is applied within seconds; which key files are
+  trusted is read at start, so a run that adds one says to restart, and until
+  that restart the service refuses the config file as a whole.
+- `--dry-run` writes nothing and names what it would change. `--json` gives an
+  installer the same facts: `changed`, `written`, `restartNeeded`, the `backup`,
+  one row per principal (`updated` / `unchanged` / `skipped`, with the grants
+  added and the kind set or kept) and one row per key list (`added` / `present`).
+
 ### Trust roots: which folders a session's first questions are answered under
 
 The terminal runtime asks two questions the first time it is pointed at a
@@ -1219,6 +1275,51 @@ in. Closing it deletes the conversation and ends everything it started.
 On Linux the sandbox does not keep a session from changing the **mode** of a file you own. The service puts its own
 folders right again by itself, with one exception: if it does not start because it may not open
 `FLEET_STATE_DIR`, run `chmod 700` on that folder.
+
+### Codex: instruction files every session on this machine receives
+
+A codex session's home belongs to its seat, so it never reads the service user's own
+instruction files, and Codex has no setting that names one: the operator's rules do not
+reach the model. An `opencode` session on the same machine gets them through
+[`opencode.instructions`](#instruction-files-every-opencode-session-on-this-machine-receives);
+a `codex` session gets them through `codex.instructions`. List the files, absolute paths,
+in the file `FLEET_CONFIG` names:
+
+```json
+{ "codex": { "package": "/opt/codex-app-server-0.180.0",
+             "instructions": ["/etc/muster/rules.md"] } }
+```
+
+One combined rules file the operator keeps current is the usual shape; several are read in
+the order listed and joined into one text. Each file is plain text (Markdown, as Codex
+expects), at most 1 MiB, and all of them together at most 1 MiB, because the rules, the
+agent definition and the memory index reach the model as one developer message.
+
+- **The paths are declared at start; the content is read on every create.** Editing a file,
+  or creating one after the service started, needs no restart. Changing *which files* are
+  listed is a restart-only edit. A path must be absolute and may be listed once; whether the
+  file exists is not checked at start.
+- **A session keeps what it started with.** The text is kept with the session, like the
+  agent definition, and sent again as it was on every start, also after a restart of the
+  service: the files are not read again for a session that is already created. An edit, or
+  the file being removed, never reaches a session that is already running; a session created
+  after the edit gets the new text.
+- **A file that cannot be used refuses the create with the reason** (`unsupported`: an
+  operator must repair it). That covers a file that is missing or cannot be read, a path
+  that is a directory or not a regular file, an empty file (or one with only whitespace),
+  a file over 1 MiB, one that is not UTF-8 text, and the files together over 1 MiB. One
+  bad file among several refuses the create. The reason names the file and what is wrong
+  with it, never what it holds. A session that was already created is not affected: it
+  keeps the text it was created with.
+- **`muster doctor` names a file that cannot be used**, in the row
+  `runtime.codex.instructions`, reading each file the same way a create does.
+- **It is instruction files only.** The text reaches the model as the thread's developer
+  instructions, in front of the agent definition and the `contextRef`, and never as a
+  person's words: an `AGENTS.md` in the seat was rejected (ADR 901 §3), because the
+  session's own tools can rewrite it. The text is visible to the session, like any
+  instruction file, and is not a secret channel: no secret belongs in it, and it is never
+  logged. The service logs only how many files are configured.
+- The other runtimes are unchanged.
 
 ### Agent Client Protocol runtimes
 
@@ -1769,6 +1870,49 @@ authority than starting a session).
   authority.
 - The service logs only how many servers are configured, never a name, a command or an
   address. Claude sessions are unchanged.
+
+### Tool servers the operator gives Codex sessions
+
+A `codex` session gets no tool server from the service user's Codex home. The operator defines them once in `codex.mcp` in the file `FLEET_CONFIG` names, with the same `local`/`remote` shape, `{env:NAME}` credential references, `appliesTo` selectors, and `agentSpec.mcpServers` rule as [`opencode.mcp`](#tool-servers-the-operator-gives-opencode-sessions):
+
+```json
+{
+  "codex": {
+    "mcp": {
+      "cards": {
+        "type": "local",
+        "command": ["/usr/local/bin/cards-mcp", "--stdio"],
+        "environment": { "CARDS_KEY": "{env:CARDS_KEY}" }
+      },
+      "search": {
+        "type": "remote",
+        "url": "https://tools.example/mcp",
+        "headers": { "Authorization": "Bearer {env:SEARCH_TOKEN}" },
+        "timeout": 10000,
+        "appliesTo": { "permissionModes": ["default", "bypass"] }
+      }
+    }
+  }
+}
+```
+
+Codex names are 1 to 32 letters, digits, `-` and `_`, may not contain `__`, may not start with `muster-sessions` or `muster_sessions`, and may not be `codex_apps`. A local `command` must resolve inside the session's working folder or one of its read or write grants (so the example's `/usr/local/bin/cards-mcp` needs `/usr/local/bin` among them); its server environment is the operator's `environment`, the seat's `HOME` and `TMPDIR`, and the session's `PATH` and `LANG`. Codex always gets `startup_timeout_sec` (the configured timeout, default 10 seconds, at most 20). Approval mode is `prompt` under `default` and `approve` under `auto`/`bypass`. Changing `codex.mcp` is a restart-only edit; `muster doctor` reports the row `runtime.codex.mcp` without values.
+
+- **A remote server runs outside the session's sandbox.** Its URL and headers are sent to Codex, which makes the
+  request with the session's credential; the sandbox sees the session's own processes only, not what the server
+  does. Prefer a local server when the tool must be confined.
+- **A session's own tools can read the server's environment.** The `environment` map reaches the server process
+  beside the session's tools; a command or patch the session itself runs can read any credential there unless the
+  guard or sandbox stops it.
+- **The guard sees calls, not forms or server actions.** The pre-tool hook is asked about every call of a tool
+  server, but not about what the server does on its own, and a form is not a tool call. A form a server sends is
+  shown only when it matches an open call of that server, tool and arguments; any other form is declined as forged
+  and no person is asked.
+- **`markers` is refused here.** A server definition's `markers` list is not supported on this runtime; a
+  definition that sets it refuses the start (the `opencode.mcp` section's `markers` does not apply).
+- **Reserved names are refused.** A server name containing `__`, or starting with `muster-sessions` or `muster_sessions`, cannot be
+  configured; Codex builds the guard's tool name as `mcp__<server>__<tool>` and the service's own sessions use the
+  reserved prefix.
 
 ### Plugins an agent definition may name: `opencode.plugins`
 

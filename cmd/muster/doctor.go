@@ -459,6 +459,7 @@ func runChecks(ctx context.Context, env doctorEnv) []doctorRow {
 
 	c.add(checkCodexRuntime(cfg, hostOS()))
 	c.add(checkCodexGuard(cfg, hostOS()))
+	c.add(checkCodexInstructions(cfg, hostOS()))
 	c.add(checkCodexSeats(cfg, getenv("FLEET_STATE_DIR")))
 	checkACP(ctx, c, cfg, getenv("FLEET_STATE_DIR"), hostOS())
 
@@ -497,6 +498,11 @@ func runChecks(ctx context.Context, env doctorEnv) []doctorRow {
 	} else {
 		c.add(checkCodexSandbox(cfg, hostOS(), measureHost, codex.SystemProblem))
 	}
+	if c.skipped("runtime.codex.mcp") {
+		c.add(doctorRow{ID: "runtime.codex.mcp"})
+	} else {
+		c.add(checkCodexMCP(cfg, cfgFailed))
+	}
 	// The operator's sandbox policy (#438), judged against the same host report. Only
 	// decidable once the file loads; a machine with no sandbox rule measures nothing.
 	switch {
@@ -505,14 +511,27 @@ func runChecks(ctx context.Context, env doctorEnv) []doctorRow {
 	case cfgFailed:
 		c.add(doctorRow{ID: "sandbox.policy", Status: statusSkip, Summary: "undecidable until config.load passes", Refs: []int{438}})
 	default:
-		// The Agent Client Protocol runtimes are enabled by the file. The agent of
-		// their one profile needs loopback, so on Linux they cannot keep a closed rule.
+		// The Agent Client Protocol runtimes and the codex runtime are enabled by the
+		// file (muster #1039), so the sandbox.policy row judges a rule that names
+		// codex exactly where the file turns the runtime on. The agent of an ACP
+		// profile needs loopback, so on Linux they cannot keep a closed rule.
 		enabled := append(enabledRuntimes(runtime, getenv("FLEET_RUNTIME_OPENCODE") == "1"), cfg.acpRuntimes()...)
+		if _, on := cfg.codexPackage(); on {
+			enabled = append(enabled, codex.DefaultRuntime)
+		}
 		c.add(checkSandboxPolicy(cfg.createPolicy(), enabled,
 			strings.ToLower(getenv("FLEET_TMUX_SANDBOX")) == "off", measureHost, cfg.acpRuntimes()...))
 	}
 	// The operator's default package cache (#499): usable seed, and a runtime that can
 	// start from it. A machine with no packageCache rule measures nothing.
+	//
+	// muster #1039 records the choice: this row deliberately does NOT count codex,
+	// nor an ACP runtime, the way the sandbox.policy row above now does. Only opencode
+	// starts a session from a package cache, and codex refuses `sandbox.packageCache`
+	// outright; counting it would turn a scoped rule's "reaches no runtime" into a
+	// warning about a runtime that was never able to use a cache, on a rule whose
+	// scope never meant to include it. The seed is still judged (usable or not) for
+	// every rule; only the "can this runtime start from it" half stays opencode's.
 	switch {
 	case c.skipped("packagecache.policy"):
 		c.add(doctorRow{ID: "packagecache.policy"})
@@ -1023,6 +1042,9 @@ func validateConfigExtras(cfg *fileConfig, getenv func(string) string) error {
 	// The codex runtime (muster #911): only the setting's shape is judged here. The
 	// package it names is judged by the driver, which leaves the runtime unavailable
 	// and never stops the service.
+	if _, err := codex.ParseCodexToolServers(cfg.codexToolServers()); err != nil {
+		return err
+	}
 	if dir, on := cfg.codexPackage(); on && !filepath.IsAbs(dir) {
 		return fmt.Errorf("codex.package %q must be the absolute path of the folder the codex server package was unpacked in", dir)
 	}
@@ -1033,6 +1055,22 @@ func validateConfigExtras(cfg *fileConfig, getenv func(string) string) error {
 				return fmt.Errorf("codex.guard: %q must be an absolute path (`program` names the guard, `files` what it needs beside it)", p)
 			}
 		}
+	}
+	// The operator's codex instruction files (muster #1037): only the paths are judged
+	// here, for the same reason as opencode.instructions. Whether a file can be used is
+	// read on every create, and named by the runtime.codex.instructions doctor row.
+	seenCodexInstruction := map[string]bool{}
+	for i, p := range cfg.codexInstructions() {
+		if p == "" {
+			return fmt.Errorf("codex.instructions[%d] is empty: each entry is the absolute path of an instruction file", i)
+		}
+		if !filepath.IsAbs(p) {
+			return fmt.Errorf("codex.instructions[%d] %q must be an absolute path", i, p)
+		}
+		if seenCodexInstruction[filepath.Clean(p)] {
+			return fmt.Errorf("codex.instructions lists %q twice", p)
+		}
+		seenCodexInstruction[filepath.Clean(p)] = true
 	}
 	// The Agent Client Protocol runtimes (muster #892): shape only, as for codex.
 	if err := validateACPConfig(cfg); err != nil {

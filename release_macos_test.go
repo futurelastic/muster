@@ -2,6 +2,7 @@ package fleet_test
 
 import (
 	"bytes"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -152,6 +153,66 @@ const (
 	// A pull request from this repository: the whole job is skipped.
 	jobSkippedWhole = `{"name":"muster service plist (macOS)","status":"completed","conclusion":"skipped","runner_name":"","steps":[]}`
 )
+
+// #1050: a run that skipped any group's steps — not only the Codex steps — is
+// no macOS result.
+func TestReleaseMacOSGuardRefusesARunThatLeftTheKeeperOut(t *testing.T) {
+	job := `{"name":"muster service plist (macOS)","status":"completed","conclusion":"success","runner_name":"GitHub Actions 5","steps":[{"name":"Build","status":"completed","conclusion":"success"},{"name":"keeper and file lock (race, macOS identity)","status":"completed","conclusion":"skipped"}]}`
+	dir := t.TempDir()
+	fakeTool(t, dir, "gh", releaseRunsOne, jobsJSON(job), "0|")
+	stdout, stderr, code := runReleaseMacOSGuard(t, dir, "abc")
+	if code != 0 || strings.TrimSpace(stdout) != "missing" {
+		t.Fatalf("a skipped keeper step must not let a release through; exit %d, stdout %q, stderr %q", code, stdout, stderr)
+	}
+	if b, _ := os.ReadFile(filepath.Join(dir, "gh.args")); !strings.Contains(string(b), "workflow run ci-macos.yml --ref main") {
+		t.Errorf("a partial run must dispatch a full one:\n%s", b)
+	}
+}
+
+// #1050: for every group the workflow asks about, a successful job that skipped
+// just that group's steps is no macOS result and gets a full run dispatched.
+func TestReleaseMacOSGuardRefusesEveryGroupLeftOut(t *testing.T) {
+	steps := macOSWorkflowSteps(t)
+	for _, group := range macOSGroups {
+		payload := make([]map[string]string, 0, len(steps))
+		skipped := 0
+		for _, step := range steps {
+			if step.name == "" {
+				continue
+			}
+			conclusion := "success"
+			if g, ok := neededGroup(step.ifLine); ok && g == group {
+				conclusion = "skipped"
+				skipped++
+			}
+			payload = append(payload, map[string]string{
+				"name": step.name, "status": "completed", "conclusion": conclusion,
+			})
+		}
+		if skipped == 0 {
+			t.Fatalf("the workflow has no step for group %s", group)
+		}
+		raw, err := json.Marshal(map[string]any{
+			"name":        "muster service plist (macOS)",
+			"status":      "completed",
+			"conclusion":  "success",
+			"runner_name": "GitHub Actions 5",
+			"steps":       payload,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		dir := t.TempDir()
+		fakeTool(t, dir, "gh", releaseRunsOne, jobsJSON(string(raw)), "0|")
+		stdout, stderr, code := runReleaseMacOSGuard(t, dir, "abc")
+		if code != 0 || strings.TrimSpace(stdout) != "missing" {
+			t.Fatalf("%s left out must not let a release through; exit %d, stdout %q, stderr %q", group, code, stdout, stderr)
+		}
+		if b, _ := os.ReadFile(filepath.Join(dir, "gh.args")); !strings.Contains(string(b), "workflow run ci-macos.yml --ref main") {
+			t.Errorf("%s left out: want a full run dispatched:\n%s", group, b)
+		}
+	}
+}
 
 // #984: a run that left the Codex steps out is no macOS result. Starting it again
 // would leave them out again, so a full run is dispatched at trunk.

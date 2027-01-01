@@ -160,6 +160,18 @@ func TestValidateConfigExtras_StartupSettings(t *testing.T) {
 			map[string]any{"opencode": map[string]any{"plugins": map[string]any{"a/b": "/etc/fleet/guard.js"}}},
 			map[string]string{"FLEET_RUNTIME": "none"}, `opencode.plugins: the name "a/b" is not`},
 
+		// muster #1037: the codex runtime's instruction files, judged by path at start
+		// like opencode.instructions. Whether a file exists and holds text is judged on
+		// every create, and named by the runtime.codex.instructions doctor row.
+		{"codex instructions, absolute", map[string]any{"codex": map[string]any{"package": "/package", "instructions": []string{"/etc/fleet/rules.md"}}}, tmux_, ""},
+		{"codex instructions, a file that does not exist yet", map[string]any{"codex": map[string]any{"package": "/package", "instructions": []string{"/nonexistent/rules.md"}}}, tmux_, ""},
+		{"codex instructions, relative", map[string]any{"codex": map[string]any{"package": "/package", "instructions": []string{"rules.md"}}}, tmux_,
+			`codex.instructions[0] "rules.md" must be an absolute path`},
+		{"codex instructions, an empty entry", map[string]any{"codex": map[string]any{"package": "/package", "instructions": []string{""}}}, tmux_,
+			`codex.instructions[0] is empty`},
+		{"codex instructions, one path twice", map[string]any{"codex": map[string]any{"package": "/package", "instructions": []string{"/etc/fleet/rules.md", "/etc/fleet//rules.md"}}}, tmux_,
+			`codex.instructions lists "/etc/fleet//rules.md" twice`},
+
 		// muster #400: a declared model list is the Claude Code runtime's alone.
 		{"models, the terminal runtime", map[string]any{"models": map[string]any{string(tmux.DefaultRuntime): []string{"opus", "sonnet"}}}, tmux_, ""},
 		{"models, an empty list", map[string]any{"models": map[string]any{string(tmux.DefaultRuntime): []string{}}}, tmux_, ""},
@@ -250,6 +262,8 @@ func TestValidateConfigExtras_MachineList(t *testing.T) {
 // config.load row fails with the function's own error, and a restart-only reload
 // refusal says "a restart would fail" with the same words.
 func TestStartupChecks_DoctorAndReloadAgreeWithTheStart(t *testing.T) {
+	// The package must be absolute on every system, as "/x" is not on Windows.
+	pkg := filepath.ToSlash(t.TempDir())
 	cases := []struct {
 		name  string
 		extra map[string]any
@@ -264,6 +278,8 @@ func TestStartupChecks_DoctorAndReloadAgreeWithTheStart(t *testing.T) {
 			"closedRetentionDays must be positive, got -1"},
 		{"inputAuditRetentionDays", map[string]any{"inputAuditRetentionDays": -1}, "inputAuditRetentionDays",
 			"inputAuditRetentionDays must be positive, got -1"},
+		{"codex instructions", map[string]any{"codex": map[string]any{"package": pkg, "instructions": []string{"rules.md"}}}, "codex",
+			`codex.instructions[0] "rules.md" must be an absolute path`},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

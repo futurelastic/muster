@@ -27,6 +27,7 @@ import (
 	"github.com/futurelastic/muster/internal/privfs"
 	"github.com/futurelastic/muster/internal/sandbox"
 	"github.com/futurelastic/muster/internal/sessioncred"
+	"github.com/futurelastic/muster/internal/sessionenv"
 	"github.com/futurelastic/muster/internal/state"
 )
 
@@ -172,9 +173,13 @@ type compatRun struct {
 	dir      string // everything the run writes is in it
 	guardLog string // what the guard was asked
 	shellLog string // which commands the tools' shells ran
-	model    *compatModel
-	proxy    *refusingProxy
-	d        *Driver
+	// The local operator tool servers' scripts and what they took.
+	localLog, forgeLog string
+	localServer        string
+	forgeServer        string
+	model              *compatModel
+	proxy              *refusingProxy
+	d                  *Driver
 	// reached is set once a server was started: what goes wrong from there on is the
 	// candidate's doing, and before it the host's.
 	reached atomic.Bool
@@ -242,6 +247,15 @@ func (r *compatRun) open(c compat.Candidate) error {
 	if r.proxy, err = startRefusingProxy(); err != nil {
 		return err
 	}
+	if err := r.makeOperatorServers(logs); err != nil {
+		return err
+	}
+	localKey, remoteToken := filepath.Join(guardDir, "operator-local.key"), filepath.Join(guardDir, "operator-remote.token")
+	for path, value := range map[string]string{localKey: compatLocalSecret, remoteToken: compatRemoteSecret} {
+		if err := os.WriteFile(path, []byte(value), 0o600); err != nil {
+			return err
+		}
+	}
 	kept, err := state.Open(filepath.Join(r.dir, "credentials"))
 	if err != nil {
 		return err
@@ -251,7 +265,8 @@ func (r *compatRun) open(c compat.Candidate) error {
 		return err
 	}
 	r.d, err = New(Config{Machine: "compat", Package: c.Resolved, StateDir: stateDir, Guard: guard, Credentials: credentials,
-		MessagingURL: "http://" + r.model.addr + toolPath, limits: compatLimits(),
+		SessionEnv:   []sessionenv.Entry{{Name: compatLocalKey, FromFile: localKey}, {Name: compatRemoteToken, FromFile: remoteToken}},
+		MessagingURL: "http://" + r.model.addr + toolPath, ToolServers: r.operatorToolServers(), limits: compatLimits(),
 		Logf: func(format string, args ...any) { r.say(format, args...) },
 		candidate: &candidate{version: c.Version, env: r.env(),
 			settings: func(text string) string { return r.model.settings(text) + policy }}})
@@ -381,6 +396,7 @@ func (r *compatRun) suite() compat.Suite {
 			probe("refusals", r.refusalWords, "session"),
 			probe("commands", r.commandEnds, "a call"),
 			probe("approvals", r.approvals, "a call"),
+			probe("operator servers", r.serversCheck, "a call"),
 			probe("messaging", r.messaging, "a call"),
 			probe("models", r.models, "session"),
 			probe("running turn", r.gap, "session"),
@@ -406,6 +422,7 @@ func (r *compatRun) suite() compat.Suite {
 			check("CX-COMMANDS", "commands"),
 			check("CX-ASK", "approvals"),
 			check("CX-MESSAGING", "messaging"),
+			check("CX-SERVERS", "operator servers"),
 			check("CX-MODEL", "models"),
 			check("CX-GAP", "running turn"),
 			check("CX-USAGE", "usage"),
