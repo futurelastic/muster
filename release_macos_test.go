@@ -154,6 +154,171 @@ const (
 	jobSkippedWhole = `{"name":"muster service plist (macOS)","status":"completed","conclusion":"skipped","runner_name":"","steps":[]}`
 )
 
+const (
+	guardRunsURL = "actions/workflows/ci-macos.yml/runs?head_sha=abc&per_page=50"
+	sameRunsURL  = "actions/workflows/ci-macos.yml/runs?head_sha=abc&status=success&per_page=50"
+	allRunsURL   = "actions/workflows/ci-macos.yml/runs?status=success&per_page=100"
+)
+
+func treeOuted(sha string) ghRoute {
+	return ghRoute{when: "git/commits/" + sha, out: `{"tree":{"sha":"tree-1"}}`}
+}
+
+// #1051: a skipped or partial run at the commit may rest on a complete run of
+// the same tree at another commit. The guard asks scripts/ci-macos-relied-on.sh,
+// re-checking that run itself; it passes only on a complete source, and every
+// other source falls back to one dispatch. A failed run at the commit refuses
+// even when a complete source exists, and a running job is waited for.
+func TestReleaseMacOSGuardFollowsTheTree(t *testing.T) {
+	skippedAtCommit := ghRoute{when: "actions/runs/200/jobs?per_page=100", out: jobsWith(gateJobSucceeded, jobSkippedWhole)}
+	treeRoutes := []ghRoute{
+		treeOuted("abc"),
+		treeOuted("def"),
+		{when: sameRunsURL, out: runsJSON(fakeRun{id: 200, sha: "abc", tree: "tree-1"})},
+		{when: allRunsURL, out: runsJSON(fakeRun{id: 201, sha: "def", tree: "tree-1"})},
+	}
+	source := func(jobs string) []ghRoute {
+		return append([]ghRoute{
+			{when: guardRunsURL, out: runsJSON(fakeRun{id: 200, sha: "abc", tree: "tree-1", status: "completed"})},
+			skippedAtCommit,
+		}, append(append([]ghRoute{}, treeRoutes...), ghRoute{when: "actions/runs/201/jobs?per_page=100", out: jobs})...)
+	}
+	cases := []struct {
+		name     string
+		routes   []ghRoute
+		wantOut  string
+		wantCode int
+		want     []string
+		never    []string
+	}{
+		{
+			name:    "a complete run on the same tree passes",
+			routes:  source(jobsWith(jobSucceeded)),
+			wantOut: "pass",
+			want:    []string{"actions/runs/201/jobs"},
+			never:   []string{"run rerun", "workflow run"},
+		},
+		{
+			name:    "an incomplete source dispatches once",
+			routes:  source(jobsWith(jobLeftCodexOut)),
+			wantOut: "missing",
+			want:    []string{"workflow run ci-macos.yml --ref main"},
+			never:   []string{"run rerun"},
+		},
+		{
+			name:    "a failed source dispatches once",
+			routes:  source(jobsWith(jobPlistBroken)),
+			wantOut: "missing",
+			want:    []string{"workflow run ci-macos.yml --ref main"},
+			never:   []string{"run rerun"},
+		},
+		{
+			name: "an unreadable source dispatches once",
+			routes: append([]ghRoute{
+				{when: guardRunsURL, out: runsJSON(fakeRun{id: 200, sha: "abc", tree: "tree-1", status: "completed"})},
+				skippedAtCommit,
+			}, treeRoutes...),
+			wantOut: "missing",
+			want:    []string{"workflow run ci-macos.yml --ref main"},
+			never:   []string{"run rerun"},
+		},
+		{
+			name: "a failed run at the commit refuses even with a complete source",
+			routes: append([]ghRoute{
+				{when: guardRunsURL, out: runsJSON(fakeRun{id: 200, sha: "abc", tree: "tree-1", status: "completed"})},
+				{when: "actions/runs/200/jobs?per_page=100", out: jobsWith(jobPlistBroken)},
+			}, append([]ghRoute{{when: "actions/runs/201/jobs?per_page=100", out: jobsWith(jobSucceeded)}}, treeRoutes...)...),
+			wantOut:  "",
+			wantCode: 1,
+			never:    []string{"run rerun", "workflow run", "status=success"},
+		},
+		{
+			name: "a running job at the commit waits",
+			routes: []ghRoute{
+				{when: guardRunsURL, out: runsJSON(fakeRun{id: 200, sha: "abc", tree: "tree-1", status: "in_progress"})},
+				{when: "actions/runs/200/jobs?per_page=100", out: jobsWith(jobRunning)},
+			},
+			wantOut: "missing",
+			never:   []string{"run rerun", "workflow run", "status=success"},
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			dir := t.TempDir()
+			fakeGHByArg(t, dir, c.routes...)
+			stdout, stderr, code := runReleaseMacOSGuard(t, dir, "abc")
+			if code != c.wantCode || strings.TrimSpace(stdout) != c.wantOut {
+				t.Fatalf("exit %d, stdout %q (want %d, %q), stderr %q", code, stdout, c.wantCode, c.wantOut, stderr)
+			}
+			args := ghArgs(t, dir)
+			for _, w := range c.want {
+				if !strings.Contains(args, w) {
+					t.Errorf("gh was never asked %q:\n%s", w, args)
+				}
+			}
+			for _, n := range c.never {
+				if strings.Contains(args, n) {
+					t.Errorf("gh was asked %q, which it must not be:\n%s", n, args)
+				}
+			}
+		})
+	}
+}
+
+// #1051: the guard judges the macOS job by name, so the gate job cannot decide
+// the verdict; a pull_request run never counts as evidence about this tree.
+func TestReleaseMacOSGuardJudgesTheMacOSJob(t *testing.T) {
+	t.Run("a skipped gate with a full macOS job passes", func(t *testing.T) {
+		dir := t.TempDir()
+		fakeGHByArg(t, dir,
+			ghRoute{when: guardRunsURL, out: runsJSON(fakeRun{id: 200, sha: "abc", tree: "tree-1", status: "completed"})},
+			ghRoute{when: "actions/runs/200/jobs?per_page=100", out: jobsWith(gateJobSkipped, jobSucceeded)},
+		)
+		stdout, stderr, code := runReleaseMacOSGuard(t, dir, "abc")
+		if code != 0 || strings.TrimSpace(stdout) != "pass" {
+			t.Fatalf("exit %d, stdout %q, stderr %q", code, stdout, stderr)
+		}
+		if args := ghArgs(t, dir); strings.Contains(args, "status=success") {
+			t.Errorf("a full macOS job at the commit must not need the same-tree search:\n%s", args)
+		}
+	})
+	t.Run("a running gate with no macOS job listed waits", func(t *testing.T) {
+		dir := t.TempDir()
+		fakeGHByArg(t, dir,
+			ghRoute{when: guardRunsURL, out: runsJSON(fakeRun{id: 200, sha: "abc", tree: "tree-1", status: "in_progress"})},
+			ghRoute{when: "actions/runs/200/jobs?per_page=100", out: jobsWith(gateJobRunning)},
+		)
+		stdout, stderr, code := runReleaseMacOSGuard(t, dir, "abc")
+		if code != 0 || strings.TrimSpace(stdout) != "missing" {
+			t.Fatalf("exit %d, stdout %q, stderr %q", code, stdout, stderr)
+		}
+		if args := ghArgs(t, dir); strings.Contains(args, "run rerun") || strings.Contains(args, "workflow run") {
+			t.Errorf("a running gate must not start anything:\n%s", args)
+		}
+	})
+	t.Run("a pull_request run alone does not pass", func(t *testing.T) {
+		dir := t.TempDir()
+		pr := runsJSON(fakeRun{id: 200, sha: "abc", tree: "tree-1", event: "pull_request"})
+		fakeGHByArg(t, dir,
+			ghRoute{when: guardRunsURL, out: pr},
+			treeOuted("abc"),
+			ghRoute{when: sameRunsURL, out: pr},
+			ghRoute{when: allRunsURL, out: runsJSON()},
+		)
+		stdout, stderr, code := runReleaseMacOSGuard(t, dir, "abc")
+		if code != 0 || strings.TrimSpace(stdout) != "missing" {
+			t.Fatalf("exit %d, stdout %q, stderr %q", code, stdout, stderr)
+		}
+		args := ghArgs(t, dir)
+		if strings.Contains(args, "actions/runs/200/jobs") {
+			t.Errorf("a pull_request run must not be read for jobs:\n%s", args)
+		}
+		if !strings.Contains(args, "workflow run ci-macos.yml --ref main") {
+			t.Errorf("with only a pull_request run, one full run is dispatched:\n%s", args)
+		}
+	})
+}
+
 // #1050: a run that skipped any group's steps — not only the Codex steps — is
 // no macOS result.
 func TestReleaseMacOSGuardRefusesARunThatLeftTheKeeperOut(t *testing.T) {

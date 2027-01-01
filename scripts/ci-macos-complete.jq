@@ -23,3 +23,11 @@ def kind:
     elif .conclusion == "cancelled" and unacquired then "unacquired"
     else "bad" end
   else "running" end;
+
+# The one job that is the macOS result (#1051): judged by name, so the gate job
+# (skipped on a branch, on a pull request or when it already passed) cannot
+# make a run partial or complete by itself.
+def mac_jobs: .jobs[] | select(.name == "muster service plist (macOS)");
+
+# A run is complete when its macOS job is listed and every step of it ran.
+def complete: [mac_jobs] | length > 0 and all(.[]; kind == "ok");

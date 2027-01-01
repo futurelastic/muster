@@ -55,6 +55,17 @@
 # the TIP of trunk, which may have moved past $SHA: no run for THIS commit is a
 # missing result, not an error.
 #
+# THE GATE JOB (#1051)
+#
+# ci-macos.yml has a `gate` job ahead of the macOS job on a push to trunk: it
+# skips the macOS job when a complete run already passed on the same tree. This
+# script judges the macOS job by name (mac_jobs in scripts/ci-macos-complete.jq),
+# so a failed or skipped gate never makes `CI` red and a skipped macOS job still
+# passes. While the gate runs, the run is in_progress and the macOS job is not
+# listed yet; once a branch's grace has passed, wait_run reads the jobs and only
+# gives up when the macOS job is queued with no runner. No listed macOS job on a
+# completed run is a missing result, not a pass.
+#
 # FEWER JOBS FOR THE FEW MACS (#865)
 #
 # ci-macos.yml cancels the older pending run of a branch when a newer push
@@ -93,6 +104,7 @@ TRUNK="${TRUNK:-main}"
 REF="${REF:-}"
 ATTEMPTS="${ATTEMPTS:-2}"
 POLL="${POLL:-20}"
+script_dir="$(dirname "$0")"
 
 # Trunk keeps the full wait. Everything else — a session branch, a pull request,
 # a ship batch — gets the 3-minute grace. A release is cut from trunk, so this
@@ -109,11 +121,12 @@ fi
 
 now() { date +%s; }
 
-# Reads the jobs of one run (the jobs API's JSON) on stdin; prints
-# "<pass|neutral|fail>\t<one line saying why>".
+# Reads the jobs of one run (the jobs API's JSON) on stdin and the run's status
+# as $1; prints "<pass|neutral|fail>\t<one line saying why>". Only the macOS job
+# counts (mac_jobs), so the gate job (#1051) cannot make the run red.
 classify() {
-	jq -r '
-	  def unacquired: (.steps | length) == 0 and ((.runner_name // "") == "");
+	jq -L "$script_dir" -r --arg rstatus "${1:-}" '
+	  include "ci-macos-complete";
 	  def kind:
 	    if .status == "completed" then
 	      if .conclusion == "success" or .conclusion == "skipped" or .conclusion == "neutral" then "ok"
@@ -121,10 +134,13 @@ classify() {
 	      else "bad" end
 	    elif (.status == "queued" or .status == "waiting" or .status == "pending") and unacquired then "unacquired"
 	    else "bad" end;
-	  def names(k): [.jobs[] | select(kind == k) | "\(.name) (\(.status)/\(.conclusion // "-"))"] | join(", ");
+	  def names(k): [mac_jobs | select(kind == k) | "\(.name) (\(.status)/\(.conclusion // "-"))"] | join(", ");
 	  if (.jobs | length) == 0 then "fail\tthe macOS workflow run has no jobs"
-	  elif ([.jobs[] | select(kind == "bad")] | length) > 0 then "fail\tdid not succeed: \(names("bad"))"
-	  elif ([.jobs[] | select(kind == "unacquired")] | length) > 0 then "neutral\tnever got a macOS runner: \(names("unacquired"))"
+	  elif ([mac_jobs] | length) == 0 then
+	    if $rstatus == "completed" then "fail\tthe macOS workflow run has no macOS job"
+	    else "neutral\tthe macOS job has not started yet" end
+	  elif ([mac_jobs | select(kind == "bad")] | length) > 0 then "fail\tdid not succeed: \(names("bad"))"
+	  elif ([mac_jobs | select(kind == "unacquired")] | length) > 0 then "neutral\tnever got a macOS runner: \(names("unacquired"))"
 	  else "pass\tevery macOS job succeeded or was skipped" end'
 }
 
@@ -188,13 +204,43 @@ wait_run() {
 			sleep "$POLL"
 			continue
 		fi
-		deadline="$acquire_deadline"
-		[ "$RUN_STATUS" = in_progress ] && deadline="$run_deadline"
-		if [ "$RUN_STATUS" = completed ] || [ "$(now)" -ge "$deadline" ]; then
+		if [ "$RUN_STATUS" = completed ]; then
 			if JOBS="$(gh api "repos/$REPO/actions/runs/$RUN_ID/jobs?per_page=100" 2>/dev/null)"; then
 				return 0
 			fi
-			if [ "$(now)" -ge "$deadline" ]; then
+			if [ "$(now)" -ge "$run_deadline" ]; then
+				return 1
+			fi
+			sleep "$POLL"
+			continue
+		fi
+		if [ "$RUN_STATUS" = in_progress ]; then
+			# The gate job (#1051) can leave the run in_progress while the macOS
+			# job waits for a runner. Past the grace, the jobs are read once: a
+			# macOS job queued with no runner is the capacity case (today's
+			# neutral). Anything else keeps waiting up to RUN_WAIT.
+			if [ "$(now)" -ge "$acquire_deadline" ] && [ "$(now)" -lt "$run_deadline" ]; then
+				if JOBS="$(gh api "repos/$REPO/actions/runs/$RUN_ID/jobs?per_page=100" 2>/dev/null)" &&
+					printf '%s' "$JOBS" | jq -e -L "$script_dir" 'include "ci-macos-complete";
+					  [mac_jobs | select((.status == "queued" or .status == "waiting" or .status == "pending") and unacquired)] | length > 0' >/dev/null 2>&1; then
+					return 0
+				fi
+			fi
+			if [ "$(now)" -ge "$run_deadline" ]; then
+				if JOBS="$(gh api "repos/$REPO/actions/runs/$RUN_ID/jobs?per_page=100" 2>/dev/null)"; then
+					return 0
+				fi
+				return 1
+			fi
+			sleep "$POLL"
+			continue
+		fi
+		# queued, waiting or no status yet: the acquisition deadline.
+		if [ "$(now)" -ge "$acquire_deadline" ]; then
+			if JOBS="$(gh api "repos/$REPO/actions/runs/$RUN_ID/jobs?per_page=100" 2>/dev/null)"; then
+				return 0
+			fi
+			if [ "$(now)" -ge "$run_deadline" ]; then
 				return 1
 			fi
 		fi
@@ -285,7 +331,7 @@ while :; do
 	fi
 
 	url="https://github.com/$REPO/actions/runs/$RUN_ID"
-	verdict="$(printf '%s' "$JOBS" | classify)"
+	verdict="$(printf '%s' "$JOBS" | classify "$RUN_STATUS")"
 	kind="${verdict%%	*}"
 	why="${verdict#*	}"
 
