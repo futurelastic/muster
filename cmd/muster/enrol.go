@@ -77,6 +77,8 @@ func runPrincipal(args []string) (handled bool, err error) {
 	switch path {
 	case "principal grant", "principal revoke":
 		return true, runGrantEdit(path == "principal revoke", rest, os.Stdout)
+	case "principal ensure":
+		return true, runPrincipalEnsure(rest, os.Stdout)
 	}
 	p, done, err := parseVerb(path, rest, os.Stdout)
 	if done || err != nil {

@@ -264,7 +264,7 @@ across the hop) is [`docs/driving-a-machine.md`](docs/driving-a-machine.md).
 | `muster guide [setup \| repair \| api]` | How to set up, repair and call the service, from the binary alone |
 | `muster run-default -- <command>` | Start a command on the machine's default account, for a program that is not a session (macOS and Linux) |
 | `muster doctor` | A read-only check of an installation; exits 1 on any failing row |
-| `muster principal add \| list \| grant \| revoke` | Enrol a client and change its grants; a running service picks the change up |
+| `muster principal add \| list \| grant \| revoke \| ensure` | Enrol a client, change its grants, or add what its needs file asks for; a running service picks a principal change up |
 | `muster human-proof trust \| untrust \| list` | The key lists whose signed proofs that a person asked are believed |
 | `muster key init \| show \| rotate` | This machine's key for signed requests to peers |
 | `muster machine-list …` | The owner-signed list of machines, peers and grants |
