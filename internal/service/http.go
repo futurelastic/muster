@@ -1458,12 +1458,11 @@ type createSessionBody struct {
 	// fleet.SessionSpec.Account.
 	Account string `json:"account"`
 
-	// Marker and RemoteControl close the gap that made an API-created
-	// session a different KIND of session from a launcher-created one. See
-	// fleet.SessionSpec for both. RemoteControl is a pointer because
-	// "absent" and "false" must not be the same request.
-	Marker        string `json:"marker"`
-	RemoteControl *bool  `json:"remoteControl"`
+	// RemoteControl closes the gap that made an API-created session a
+	// different KIND of session from a launcher-created one. See
+	// fleet.SessionSpec for it. RemoteControl is a pointer because "absent"
+	// and "false" must not be the same request.
+	RemoteControl *bool `json:"remoteControl"`
 
 	// TrustCwd is the caller's consent to the runtime's folder-trust question
 	// about Cwd. See fleet.SessionSpec.TrustCwd for what it means, and
@@ -1546,8 +1545,8 @@ type createSessionBody struct {
 	Settings json.RawMessage `json:"settings"`
 
 	// Labels are stored by the service against the created session
-	// (muster #153). Only create is needed to send them, as for name
-	// and marker: they describe the session, they grant it nothing.
+	// (muster #153). Only create is needed to send them, as for name:
+	// they describe the session, they grant it nothing.
 	Labels map[string]string `json:"labels"`
 }
 
@@ -1680,11 +1679,23 @@ func handleCreateSession(svc *Service) http.HandlerFunc {
 			return
 		}
 
-		var body createSessionBody
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		// muster #935: `marker` was removed from the create body; the decode
+		// here is lenient, so a body that still carries the key is refused by
+		// name rather than silently dropping it.
+		var createReq struct {
+			createSessionBody
+			Marker json.RawMessage `json:"marker"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&createReq); err != nil {
 			writeError(w, &fleet.Error{Kind: fleet.ErrorInvalid, Message: "malformed JSON body", Machine: machine})
 			return
 		}
+		if len(createReq.Marker) > 0 {
+			writeError(w, &fleet.Error{Kind: fleet.ErrorInvalid,
+				Message: "`marker` was removed: put the icon at the end of `name`, for example `Name🎨` (#935)", Machine: machine})
+			return
+		}
+		body := createReq.createSessionBody
 		// muster #758: taken here, before the posture lowering and this
 		// machine's policies rewrite the body, so an exact repeat reads the
 		// same even when a policy changed between the two calls.

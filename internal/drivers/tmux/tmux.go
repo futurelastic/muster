@@ -3012,7 +3012,7 @@ func (d *Driver) finishListing(ctx context.Context, filter driver.ListFilter, wa
 	// reassertNames rename it back. `before` remains noteSessionSet's input
 	// (it alone can tell a Create's mid-read write from a record this read
 	// could have seen); this later load is
-	// identityDrift/identityAssertionFor/markerFor's.
+	// identityDrift/identityAssertionFor's.
 	priorRecords := before
 	if d.store != nil {
 		priorRecords = d.loadRecords()
@@ -3136,10 +3136,6 @@ func (d *Driver) finishListing(ctx context.Context, filter driver.ListFilter, wa
 		// repair below, which runs after this response is built and lands
 		// on the caller's NEXT poll, not this one.
 		s.IdentityAssertion = identityAssertionFor(r, priorRecords, assertedByRun)
-		// muster #165: the marker this run's create applied, from the
-		// same prior records and matched the same way — so a rename, ours or
-		// a second actor's, leaves it on the session it describes.
-		s.Marker = markerFor(r, priorRecords, assertedByRun)
 		// #185: which delivery lane this session's input takes, when an
 		// external module is enabled here. Nil for a session with no lane
 		// record — absent is "not stated", never "terminal".
@@ -6512,15 +6508,15 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	// builder handed the REQUESTED name would bind remote control to a name
 	// the session does not have — which fails exactly the way this whole area
 	// fails: silently, later, and somewhere else.
-	requested, marker := spec.Name, spec.Marker
+	requested := spec.Name
 	if requested == "" {
 		requested = "fleet-" + d.nonce()
 	}
 	if prior != nil {
 		// muster #757: the first attempt's name, exactly: the multiplexer then
 		// refuses this call if that attempt's session arrives first. It is
-		// already resolved, so no marker is applied to it again.
-		requested, marker = prior.Attempts[0].Name, ""
+		// already resolved.
+		requested = prior.Attempts[0].Name
 	}
 	// muster #617: the reserved sign-in prefix is the service's own, never a
 	// caller's. Refused before resolveName so the refusal is specific rather
@@ -6528,7 +6524,7 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	if reservedSignInName(sanitizeName(requested)) {
 		return fleet.Session{}, fmt.Errorf("create: %q is reserved for the service's own sign-in sessions", requested)
 	}
-	claim, releaseName, ok := d.claimName(ctx, requested, marker)
+	claim, releaseName, ok := d.claimName(ctx, requested)
 	if !ok {
 		return fleet.Session{}, fmt.Errorf(
 			"create: could not derive a free session name from %q; either it sanitizes "+
@@ -6537,7 +6533,7 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	// Deferred first, so it runs last: every cleanup below removes by this name
 	// and must run while it is still this create's (muster #717).
 	defer releaseName()
-	name, markerApplied := claim.name, claim.markerApplied
+	name := claim.name
 	// muster #873: the session's address. sessionID is the fixed id it is to
 	// have, empty when its id is its name: a retry keeps the first attempt's
 	// answer, whatever the setting is now.
@@ -6563,7 +6559,6 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 		}
 	}()
 	if prior != nil {
-		markerApplied = name == requested && prior.Attempts[0].MarkerApplied
 		// The recorded name is taken: it may be the late session.
 		if name != requested {
 			hit, err := d.lookForStarted(ctx, *prior)
@@ -7069,7 +7064,6 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 		Delivery:         req.DeliveryID,
 		PromptCarried:    spec.Prompt != "",
 		Resume:           spec.Resume, ConversationId: spec.ConversationId,
-		Marker: sanitizeName(spec.Marker), MarkerApplied: markerApplied,
 		PermissionMode: spec.PermissionMode, TrustCwd: spec.TrustCwd, Consents: spec.Consents,
 		LaunchRemoteControl: launchRC, Credential: credentialIdentity(spec.Env),
 		Confined: spec.Sandbox != nil,
@@ -7256,7 +7250,6 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 		Pins: pins, RuntimeSurface: surface, PromptDelivery: prompt,
 		Conversation:      conversationCapturedRef(spec.ConversationId),
 		IdentityAssertion: d.identityAssertionForCreate(id),
-		Marker:            d.markerForCreate(id),
 	}, nil
 }
 

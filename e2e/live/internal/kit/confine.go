@@ -584,8 +584,8 @@ func RefusalsFor(in RefusalInputs) []Refusal {
 	switch {
 	case rule == nil:
 		s12.Skip = "no enforceable required sandbox policy rule reaches this runtime"
-	case rule.AppliesTo != nil && len(rule.AppliesTo.Agents) > 0:
-		s12.Skip = "the required rule applies only to named agents, so a plain create is not refused"
+	case rule.AppliesTo != nil:
+		s12.Skip = "the required rule is scoped, so a plain create is not refused"
 	case in.Canary == "":
 		s12.Skip = "no canary directory to widen the rule's paths with"
 	case pathWithin(rule.ReadPaths, in.Canary) || pathWithin(rule.WritePaths, in.Canary):
@@ -598,9 +598,6 @@ func RefusalsFor(in RefusalInputs) []Refusal {
 			sandbox["readPaths"] = []string{in.Canary}
 		}
 		s12.Body = map[string]any{"sandbox": sandbox}
-		if rule.AppliesTo != nil && len(rule.AppliesTo.Markers) > 0 {
-			s12.Body["marker"] = rule.AppliesTo.Markers[0]
-		}
 	}
 	out = append(out, s12)
 

@@ -249,7 +249,7 @@ func (p Policy) PackageCacheRulesFor(runtime fleet.RuntimeId) []Rule {
 
 // SandboxRulesFor lists, in the order they are tried, the sandbox rules that can
 // reach a create on runtime: those whose scope names the runtime or names none. A
-// rule scoped by agent or marker is in the list with its scope, because whether it
+// rule scoped by agent is in the list with its scope, because whether it
 // applies is the create's, not the runtime's.
 func (p Policy) SandboxRulesFor(runtime fleet.RuntimeId) []Rule {
 	var out []Rule
@@ -289,7 +289,7 @@ func describeManagers(ms []fleet.PackageManager) string {
 }
 
 func describeScope(s sessionenv.Scope) string {
-	if len(s.Runtimes) == 0 && len(s.Agents) == 0 && len(s.Markers) == 0 {
+	if len(s.Runtimes) == 0 && len(s.Agents) == 0 {
 		return "every create"
 	}
 	var parts []string
@@ -299,18 +299,15 @@ func describeScope(s sessionenv.Scope) string {
 	if len(s.Agents) > 0 {
 		parts = append(parts, "agents "+strings.Join(s.Agents, ", "))
 	}
-	if len(s.Markers) > 0 {
-		parts = append(parts, "markers "+strings.Join(s.Markers, ", "))
-	}
 	return strings.Join(parts, " and ")
 }
 
 // covers reports whether every create that later can match is already matched by
 // earlier, so a rule written after it is unreachable. Only a scope naming no agent
-// and no marker covers anything: it matches every create on its runtimes (or on
-// every runtime when it names none).
+// covers anything: it matches every create on its runtimes (or on every runtime
+// when it names none).
 func covers(earlier, later sessionenv.Scope) bool {
-	if len(earlier.Agents) > 0 || len(earlier.Markers) > 0 {
+	if len(earlier.Agents) > 0 {
 		return false
 	}
 	if len(earlier.Runtimes) == 0 {

@@ -107,7 +107,7 @@ const (
 	// its work would otherwise need the power to rename every session on the
 	// machine, and a consumer that keeps cross-machine renames switched off
 	// would have to switch them on to bind sessions to work. Labels sent IN a
-	// create body need only create, the same as name and marker.
+	// create body need only create, the same as name.
 	//
 	// Absent means denied, like every other grant, so no existing principal
 	// gains this by upgrading.

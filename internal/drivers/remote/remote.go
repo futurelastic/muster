@@ -2118,11 +2118,6 @@ type createBody struct {
 	// session it was asked to keep running. `never` is not sent as a missing field.
 	SleepAfter fleet.SleepAfter `json:"sleepAfter,omitempty"`
 
-	// Marker is the session-type stamp (fleet.SessionSpec.Marker) — dropping
-	// it does not fail the create, it just leaves the peer's copy invisible
-	// to whatever tooling on THAT machine groups sessions by type.
-	Marker string `json:"marker,omitempty"`
-
 	// Account travels with the create (muster #795). Create refuses a peer that
 	// has not confirmed it carries the field — see requireAccount — because an
 	// older peer would drop it and start the session on another account.
@@ -2178,7 +2173,7 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 		TrustCwd: spec.TrustCwd, Env: spec.Env, Resume: spec.Resume,
 		PermissionMode: spec.PermissionMode, Consents: spec.Consents,
 		McpConfig: spec.McpConfig, Settings: spec.Settings,
-		Marker: spec.Marker, RemoteControl: spec.RemoteControl,
+		RemoteControl:  spec.RemoteControl,
 		Labels:         spec.Labels,
 		ConversationId: spec.ConversationId, IsolateEnvironment: spec.IsolateEnvironment,
 		IsolateConfiguration: spec.IsolateConfiguration,

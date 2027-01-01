@@ -346,12 +346,11 @@ func (d *Driver) noteStartFacts(id, name, cwd string, a idemAttempt, promptCarri
 		rec.LaunchName = a.Name // muster #873
 	}
 	d.putCreateRecord(id, rec)
-	// muster #96/#97: the marker decision, and the identity List and
-	// reassertNames put back if the runtime ever disagrees with it.
-	// Cwd/Pane/Created are filled in by noteSessionSet on this session's
-	// first List.
+	// muster #96/#97: the identity List and reassertNames put back if the
+	// runtime ever disagrees with it. Cwd/Pane/Created are filled in by
+	// noteSessionSet on this session's first List.
 	if !renamed {
-		d.noteAssertedName(id, cwd, name, a.Marker, a.MarkerApplied, run)
+		d.noteAssertedName(id, cwd, name, run)
 	}
 }
 
@@ -383,7 +382,6 @@ func (d *Driver) replayOf(ref fleet.SessionRef, rec idemRecord, spec fleet.Sessi
 		PromptDelivery:    replayPrompt(rec, cr, found, spec),
 		Conversation:      conversationCapturedRef(conversationID),
 		IdentityAssertion: d.identityAssertionForCreate(ref.ID),
-		Marker:            d.markerForCreate(ref.ID),
 		// muster #743: this call started nothing and delivered nothing, so its
 		// prompt and proof must not be attributed to this session.
 		Replayed: true,

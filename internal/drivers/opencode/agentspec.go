@@ -250,7 +250,7 @@ func (d *Driver) checkNamedToolServers(def fleet.AgentSpec, chosen toolServerCon
 			return d.agentSpecInvalid("agentSpec.mcpServers names %q, which this machine's operator has not configured", name)
 		default:
 			return d.agentSpecInvalid("agentSpec.mcpServers names %q, whose appliesTo selector does not include this session "+
-				"(its runtime, agent, marker or permission mode)", name)
+				"(its runtime, agent or permission mode)", name)
 		}
 	}
 	return nil

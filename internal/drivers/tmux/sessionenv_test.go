@@ -314,28 +314,6 @@ func TestAppliesToIncludesASessionMatchingItsScope(t *testing.T) {
 	}
 }
 
-// A marker matches exactly like an agent — the issue states appliesTo
-// "matches on agent name or marker", not on agent alone.
-func TestAppliesToMatchesOnMarkerToo(t *testing.T) {
-	dir := t.TempDir()
-	credFile := filepath.Join(dir, "cred")
-	writeFile(t, credFile, "machine-identity")
-
-	d := New("testbox", WithSessionEnv([]SessionEnvEntry{
-		{
-			Name: "FLEET_IDENTITY", FromFile: credFile, Required: true,
-			AppliesTo: SessionEnvScope{Markers: []string{"filing"}},
-		},
-	}))
-	got, err := d.provisionSessionEnv(fleet.SessionSpec{Cwd: "/work/x", Marker: "filing"}, "", false)
-	if err != nil {
-		t.Fatalf("provisionSessionEnv: %v", err)
-	}
-	if got["FLEET_IDENTITY"] != "machine-identity" {
-		t.Errorf("FLEET_IDENTITY = %q, want it applied for the matching marker", got["FLEET_IDENTITY"])
-	}
-}
-
 // A scope naming neither axis is the common case — an operator declaring an
 // identity for the whole machine, not carving out one agent.
 func TestAnEmptyScopeMatchesEverySession(t *testing.T) {

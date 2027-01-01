@@ -161,17 +161,17 @@ func TestCredential_WithNoRuleAndNoSignInTheKeyIsUsed(t *testing.T) {
 	}
 }
 
-func TestCredential_TheRuleIsPerMarkerAndTheDefaultCoversTheRest(t *testing.T) {
+func TestCredential_TheRuleIsPerAgentAndTheDefaultCoversTheRest(t *testing.T) {
 	skipOnWindows(t, "starts the stand-in runtime as a real child process")
 	g := newFakeGrants("ACCESS-ONE")
 	d, _ := newIsolatedDriver(t, WithGrant(g), WithProviders([]string{"openai"}),
 		WithSessionEnv([]sessionenv.Entry{keyEntry(t)}),
-		WithCredentialRules(credrule.Rules{rule(fleet.CredentialAPIKey, sessionenv.Scope{Markers: []string{"metered"}})}))
+		WithCredentialRules(credrule.Rules{rule(fleet.CredentialAPIKey, sessionenv.Scope{Agents: []string{"metered"}})}))
 
-	keyA, signA, idA := runsOn(t, d, "k1", fleet.SessionSpec{Marker: "metered"})
-	keyB, signB, idB := runsOn(t, d, "k2", fleet.SessionSpec{Marker: "other"})
+	keyA, signA, idA := runsOn(t, d, "k1", fleet.SessionSpec{Agent: "metered"})
+	keyB, signB, idB := runsOn(t, d, "k2", fleet.SessionSpec{Agent: "other"})
 	if !keyA || signA || d.credentialOf(idA) != fleet.CredentialAPIKey {
-		t.Fatalf("the marked session: key %v sign-in %v kind %q; want the key alone", keyA, signA, d.credentialOf(idA))
+		t.Fatalf("the scoped session: key %v sign-in %v kind %q; want the key alone", keyA, signA, d.credentialOf(idA))
 	}
 	if keyB || !signB || d.credentialOf(idB) != fleet.CredentialSubscription {
 		t.Fatalf("the other session: key %v sign-in %v kind %q; want the sign-in alone", keyB, signB, d.credentialOf(idB))
@@ -385,8 +385,8 @@ func TestCredential_ARenewalReachesOnlySessionsOnTheSubscription(t *testing.T) {
 	g := newFakeGrants("ACCESS-ONE")
 	d, _ := newIsolatedDriver(t, WithGrant(g), WithProviders([]string{"openai"}),
 		WithSessionEnv([]sessionenv.Entry{keyEntry(t)}),
-		WithCredentialRules(credrule.Rules{rule(fleet.CredentialAPIKey, sessionenv.Scope{Markers: []string{"metered"}})}))
-	_, _, onKey := runsOn(t, d, "k1", fleet.SessionSpec{Marker: "metered"})
+		WithCredentialRules(credrule.Rules{rule(fleet.CredentialAPIKey, sessionenv.Scope{Agents: []string{"metered"}})}))
+	_, _, onKey := runsOn(t, d, "k1", fleet.SessionSpec{Agent: "metered"})
 	_, _, onSub := runsOn(t, d, "k2", fleet.SessionSpec{})
 
 	g.rotate("ACCESS-TWO")
@@ -656,8 +656,8 @@ func TestQuota_ASessionNobodyHasSeenForALongTimeNoLongerHoldsTheEpisodeOpen(t *t
 }
 
 func TestCredential_ARelaunchJudgesBoundnessByTheModelTheCreateAskedFor(t *testing.T) {
-	rec := &sessionRecord{Cwd: "/work", SpecModel: "openai/gpt-5", SpecMarker: "m"}
-	if got := rec.spec(); got.Model != "openai/gpt-5" || got.Marker != "m" {
+	rec := &sessionRecord{Cwd: "/work", SpecModel: "openai/gpt-5"}
+	if got := rec.spec(); got.Model != "openai/gpt-5" {
 		t.Fatalf("spec = %+v, want the pinned model carried so a relaunch refuses as the create did", got)
 	}
 }

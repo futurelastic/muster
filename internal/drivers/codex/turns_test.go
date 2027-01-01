@@ -932,7 +932,7 @@ func TestCreate_TheRecordSaysWhatItWasStartedWith(t *testing.T) {
 	addAccount(t, r, d, "one@example.test")
 	notes, readable, writable := write(t, "Answer in one line."), t.TempDir(), t.TempDir()
 	spec := in(t.TempDir())
-	spec.Name, spec.Marker, spec.ContextRef = "build", "+m", fleet.AbsolutePath(notes)
+	spec.Name, spec.ContextRef = "build", fleet.AbsolutePath(notes)
 	spec.Env = map[string]string{"TICKET": "a caller's value", "AREA": "another value"}
 	spec.Model, spec.Effort = "gpt-6-luna", "high"
 	spec.Sandbox.ReadPaths = []fleet.AbsolutePath{fleet.AbsolutePath(readable)}
@@ -943,7 +943,7 @@ func TestCreate_TheRecordSaysWhatItWasStartedWith(t *testing.T) {
 	must(t, err)
 	var rec record
 	must(t, json.Unmarshal(raw, &rec))
-	want := startRecord{Cwd: string(spec.Cwd), Read: []string{readable}, Write: []string{writable}, EnvNames: []string{"AREA", "TICKET"}, Marker: "+m",
+	want := startRecord{Cwd: string(spec.Cwd), Read: []string{readable}, Write: []string{writable}, EnvNames: []string{"AREA", "TICKET"},
 		ContextRef: notes, ContextDigest: "0d3f2ae7a4dd9d2dd3e0d1c1a40a5a9a", Model: "gpt-6-luna", Effort: "high"}
 	got := *rec.Start
 	if !strings.HasPrefix(got.Rollout, "codex/sessions/") || !strings.Contains(got.Rollout, s.ID) || len(got.ContextDigest) != 64 {
@@ -966,7 +966,10 @@ func TestCreate_TheRecordSaysWhatItWasStartedWith(t *testing.T) {
 	s = mustCreate(t, d, in(t.TempDir()))
 	raw, err = os.ReadFile(d.sessionDir(d.find(s.ID).key) + ".json")
 	must(t, err)
-	for _, field := range []string{`"read": []`, `"write": []`, `"envNames": []`, `"marker": ""`, `"agent": ""`, `"contextRef": ""`, `"contextDigest": ""`, `"model": ""`, `"effort": ""`} {
+	for _, field := range []string{`"read": []`, `"write": []`, `"envNames": []`, `"agent": ""`, `"contextRef": ""`, `"contextDigest": ""`, `"model": ""`, `"effort": ""`} {
+		if strings.Contains(string(raw), `"marker"`) {
+			t.Errorf("the record still writes a marker: %s", raw)
+		}
 		if !strings.Contains(string(raw), field) && !strings.Contains(string(raw), strings.ReplaceAll(field, ": ", ":")) {
 			t.Errorf("with nothing asked for the record lacks %s: %s", field, raw)
 		}

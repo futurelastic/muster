@@ -231,7 +231,7 @@ func TestWireRuntimePostureAndSandboxPolicy(t *testing.T) {
 				{
 					Mode:      "required",
 					Network:   fleet.SandboxNetworkClosed,
-					AppliesTo: &fleet.RuntimePolicyScope{Agents: []string{"claude-code"}, Markers: []string{"m1"}},
+					AppliesTo: &fleet.RuntimePolicyScope{Agents: []string{"claude-code"}},
 					ReadPaths: []fleet.AbsolutePath{"/w"},
 					WritePaths: []fleet.AbsolutePath{
 						"/w",
@@ -272,7 +272,7 @@ func TestWireRuntimePostureAndSandboxPolicy(t *testing.T) {
 	if !req.SandboxRequired() || req.Mode != "required" || !req.Enforceable {
 		t.Errorf("rule[0] = %+v", req)
 	}
-	if req.AppliesTo == nil || len(req.AppliesTo.Agents) != 1 || len(req.AppliesTo.Markers) != 1 {
+	if req.AppliesTo == nil || len(req.AppliesTo.Agents) != 1 {
 		t.Errorf("rule[0] appliesTo = %+v (an object decoded as a list would fail here)", req.AppliesTo)
 	}
 	if len(req.WritePaths) != 1 || req.WritePaths[0] != "/w" || req.Network != "closed" {

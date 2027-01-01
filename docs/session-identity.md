@@ -47,7 +47,7 @@ A list under `sessionEnv` in the same JSON file `principals`, `peers`,
 | `fromFile` | An absolute path this machine reads **fresh on every create** — see "Restart enables it; rotation needs nothing" below. "Absolute" follows the host's own rule: a leading `/` on Unix; a drive or UNC path on Windows (`C:\\ProgramData\\…\\token` once JSON-escaped). A relative path is refused on every host. It may carry the `{agent}` placeholder, so one entry reads a different file per agent — see "One entry, a file per agent". |
 | `fromSession` | The other source: the created session's own identity, `"ref"` (`<machine>/<id>`) or `"id"` (the bare id). Exactly one of `fromFile` / `fromSession` per entry — see "Exporting the session's own identity" below. |
 | `required` | Fail closed (`true`) or omit the variable (`false`) when the file cannot be used. An omission is quiet only when the file does not exist; a file that is there and unusable is reported — see "A `fromFile` value is one line". Per entry, not machine-wide — see "Fail-closed, per entry". |
-| `appliesTo` | Optional. `runtimes`, `agents` and/or `markers`: `runtimes` is matched against the runtime the session is created on, `agents` / `markers` against `SessionSpec.Agent` / `SessionSpec.Marker`. Absent or all-empty matches every session on every runtime the machine registers. `markers` is **deprecated** — see *`markers` is deprecated*. `exceptUnder` takes sessions out again by their working folder — see "Scoping: `appliesTo`". |
+| `appliesTo` | Optional. `runtimes` and/or `agents`: `runtimes` is matched against the runtime the session is created on, `agents` against `SessionSpec.Agent`. Absent or all-empty matches every session on every runtime the machine registers. `exceptUnder` takes sessions out again by their working folder — see "Scoping: `appliesTo`". |
 
 Nothing here is optional to *validate*: every entry is checked once, at daemon
 start, against the same rule set a Go test exercises directly
@@ -266,52 +266,51 @@ and `appliesTo` is the escape hatch when one genuinely needs to differ
 
 ## Scoping: `appliesTo`
 
-`appliesTo.agents` and `appliesTo.markers` match `SessionSpec.Agent` and
-`SessionSpec.Marker`; `appliesTo.runtimes` matches the runtime the session is
-created on. A scope naming none of them is the common case — an operator
-declaring an identity for the whole machine — and a session outside a scoped
-entry's reach never meets that entry at all: not provisioned, not required,
-not compared against.
+`appliesTo.agents` matches `SessionSpec.Agent`; `appliesTo.runtimes` matches the
+runtime the session is created on. A scope naming neither is the common case — an
+operator declaring an identity for the whole machine — and a session outside a
+scoped entry's reach never meets that entry at all: not provisioned, not
+required, not compared against.
 
 This exists so the first session that must deliberately act as something
 other than the configured identity costs a configuration edit, not a code
 change and a deploy on the exact path where a bug means every new session on
 the machine refuses.
 
-### `markers` is deprecated
+### `markers` was removed (muster #935)
 
-A session's icon belongs at the end of its `name`, and `marker` leaves in a later
-version (muster #934, [ADR 934](adr/934-the-icon-is-part-of-the-name.md)). So does `markers`
-in every `appliesTo`: a `sessionEnv` entry's, a `providerCredentials` entry's, a
-`createPolicy` rule's and a tool server's. **Scope a rule by `agents` or
-`runtimes` instead.**
+A session's icon belongs at the end of its `name`, so `marker` left the create
+body and the session and `markers` left every `appliesTo` (muster #934,
+[ADR 934](adr/934-the-icon-is-part-of-the-name.md)): a `sessionEnv` entry's, a
+`providerCredentials` entry's, a `createPolicy` rule's and a tool server's.
+**Scope a rule by `agents` or `runtimes` instead.**
 
-Move the rules first. `markers` matches the `marker` a create sends and nothing in
-the name, so a create that puts its icon only in `name` already falls outside a
-rule that names it. `muster doctor` lists every rule that names a marker, by its
-place in the file (row `config.markers`).
+A configuration that still names `markers` is refused when it loads (at start,
+by `muster doctor` and by a reload, which keeps the running config), and the
+refusal names every such rule by its place in the file; see
+[`install.md`](install.md#markers-was-removed-muster-935). A session opened
+before the upgrade is matched at its next start by its runtime and agent only,
+so rewrite each marker rule rather than deleting it; where unsure, scope by
+`runtimes`, or close and reopen the session.
 
-### How the three selectors combine
+### How the two selectors combine
 
-`runtimes` is a gate in front of `agents`/`markers`, not a third alternative
-beside them:
+`runtimes` is a gate in front of `agents`, not an alternative beside it:
 
 ```
-runtimes  AND  ( agents  OR  markers )
+runtimes  AND  agents
 ```
 
-An empty list on any axis means "any" for that axis. So:
+An empty list on either axis means "any" for that axis. So:
 
 | `appliesTo` | Reaches |
 |---|---|
 | *(absent)* | every session on every runtime |
-| `{"runtimes": ["opencode"]}` | every session on that runtime, whatever its agent or marker |
+| `{"runtimes": ["opencode"]}` | every session on that runtime, whatever its agent |
 | `{"agents": ["sid"]}` | sessions of that agent, on every runtime — unchanged from before `runtimes` existed |
 | `{"runtimes": ["opencode"], "agents": ["sid"]}` | that agent's sessions on that runtime only |
-| `{"runtimes": ["opencode"], "agents": ["sid"], "markers": ["filing"]}` | on that runtime, sessions of that agent **or** carrying that marker (deprecated) |
 
-`agents` and `markers` alternate with each other exactly as they always did;
-adding `runtimes` narrows what they reach and never widens it.
+Adding `runtimes` narrows what `agents` reaches and never widens it.
 
 The runtime matched is **the one serving the create** — the driver's own id —
 not the `runtime` a caller put in the request, which is empty whenever the
@@ -331,7 +330,7 @@ credential out of the second kind without taking the agent off the entry:
 ```
 
 - A session whose working folder (`cwd`) is one of these folders, or anywhere
-  below one, is outside the entry's reach, whatever its runtime, agent or marker.
+  below one, is outside the entry's reach, whatever its runtime or agent.
   **The exclusion wins over the selectors that include.** For that session the
   entry does not exist: not provisioned, not required, not compared against.
 - It is judged at every start of the session: the create, a resume, and a
@@ -415,9 +414,9 @@ row) with the message it always had, `"<name>" is declared more than once`, so
 | both name `runtimes` and the lists share no id | accepted |
 | the lists share any id | refused |
 | either entry has no `runtimes` (it reaches every runtime, so it overlaps the other) | refused |
-| they differ only by `agents` or `markers` | refused — an agent or marker can run on either runtime, so one session could match both |
+| they differ only by `agents` | refused — an agent can run on either runtime, so one session could match both |
 
-Narrowing by `agents` or `markers` on top of disjoint `runtimes` is allowed; it
+Narrowing by `agents` on top of disjoint `runtimes` is allowed; it
 only narrows an entry further.
 
 ## Exporting the session's own identity
@@ -590,7 +589,7 @@ Checklist for enabling an entry on a machine:
 2. Create a session that falls inside the entry's `appliesTo` scope (or the
    whole machine, if unscoped). From inside it, run the tool the credential
    authenticates and read back the identity it reports.
-3. Create a session **outside** the scope (a different `agent`/`marker`, or a
+3. Create a session **outside** the scope (a different `agent`, or a
    session on a different runtime when the entry names `runtimes`) and
    confirm the variable is genuinely absent — the negative case, and the one
    `appliesTo` exists to make possible.

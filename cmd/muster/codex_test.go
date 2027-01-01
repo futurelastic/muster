@@ -379,7 +379,6 @@ func TestValidateConfig_CodexToolServers(t *testing.T) {
 		"permission key":       {`{"cards":{"type":"local","command":[` + quoteJSON(exe) + `],"permission":{}}}`, `"permission" is not accepted`},
 		"literal header":       {`{"issues":{"type":"remote","url":"https://x.example/mcp","headers":{"Authorization":"Bearer abc123"}}}`, `"headers" "Authorization" is not a reference`},
 		"relative executable":  {`{"cards":{"type":"local","command":["cards"]}}`, `"command"[0]`},
-		"markers refused":      {`{"cards":{"type":"local","command":[` + quoteJSON(exe) + `],"appliesTo":{"markers":["m"]}}}`, `"markers" is not accepted here`},
 		"muster-sessions name": {`{"muster-sessions-x":{"type":"local","command":[` + quoteJSON(exe) + `]}}`, `muster-sessions or muster_sessions`},
 		"muster_sessions name": {`{"muster_sessions_x":{"type":"local","command":[` + quoteJSON(exe) + `]}}`, `muster-sessions or muster_sessions`},
 		"codex_apps name":      {`{"codex_apps":{"type":"local","command":[` + quoteJSON(exe) + `]}}`, `belongs to Codex`},

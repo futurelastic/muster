@@ -508,7 +508,7 @@ held seats after every refusal, `TestCreate_CutShort`, `TestRestart_FinishesACre
 is not the name. It stayed the same in another home, so it also survives a move to another
 seat. This is the exception of ADR 870 for a runtime with a fixed id of its own.
 
-A create serves `cwd`, `name`, `marker`, `labels`, `prompt`, `model`, `effort`, `env`,
+A create serves `cwd`, `name`, `labels`, `prompt`, `model`, `effort`, `env`,
 `isolateEnvironment`, `sandbox` (§8), `permissionMode`, `contextRef` (sent as developer
 instructions, which are not a person's words, and sent again on every resume) and `agentSpec`
 (below). It refuses `unsupported`, before a seat is taken: `agent`, `resume`, `conversationId`,
@@ -582,7 +582,7 @@ channel.
 | `SwitchSettler` | unsupported: no command is typed, so nothing is left to settle |
 | `NextTurnDeliverer`, `QuotaResumer`, `RecordMediaReader` | unsupported in the first build; the protocol allows all three later |
 | `KeySender`, `ComposerReader`, `RemoteControlSetter`, `TitleSyncer`, `StrandFinisher` | unsupported: no screen, composer or control channel, and nobody else reads the thread's title |
-| `SessionProber`, `ExitReporter`, `CounterReporter`, `AgentProgramReporter`, `MarkerEnvironment`, `ReservedEnvPrefixReporter` | not implemented, for the reasons of ADR 805 |
+| `SessionProber`, `ExitReporter`, `CounterReporter`, `AgentProgramReporter`, `ReservedEnvPrefixReporter` | not implemented, for the reasons of ADR 805 |
 | `ClosedLister`, `LabelRelayer`, `HoldRelayer`, `NextTurnRelayer`, `BuildReporter`, `PeerDownReporter`, `MaxInputBytesReporter`, `PeerStandingReporter`, `AddressReporter`, `PeerRuntimesReporter`, `CapabilityRefresher` | a peer driver's; not applicable |
 
 ### What is declared
@@ -868,7 +868,7 @@ not, on Linux: that the keeper be the reaper of what its agent starts (§ 2a, AD
 - A request of the server that nobody answered, because the service was down, is asked when the journal
   has been read, or refused if it is not one that is shown (§6). Without that its turn would wait for ever.
 - **The record says what the session was started with**, and it is started again with that: the
-  folders the create named, the names of the caller's variables and never their values, the marker, the
+  folders the create named, the names of the caller's variables and never their values, the
   context file, the agent's name, a digest of the developer instructions (§ 3), the model, the effort, and where
   the conversation's file is. The text of the instructions is kept beside it. A session made before #903 has none of this and cannot be started again.
 - **Recorded form:** `thread/start` and `thread/resume` hold the tool servers' environment and

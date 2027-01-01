@@ -23,6 +23,7 @@ import (
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/driver"
 	"github.com/futurelastic/muster/internal/logtext"
+	"github.com/futurelastic/muster/internal/sandbox"
 	"github.com/futurelastic/muster/internal/state"
 )
 
@@ -172,11 +173,14 @@ type relaunchRow struct {
 	// a prompt it shows ends the row held, unanswered.
 	NoAnswer bool `json:"noAnswer,omitempty"`
 
-	// Marker is the session-type marker the listing reports, used where no
-	// recipe records one. Sandboxed is that the closed session ran in a sandbox:
-	// it is never created without one. Mode is the permission mode the new
-	// session is asked for.
-	Marker    string `json:"marker,omitempty"`
+	// Ran is the profile the listed session reported running under when this row
+	// was recorded (muster #935), saved before the close. A relaunch of a session
+	// opened by a build that had marker rules is never wider than it (confinementLost).
+	Ran *fleet.SandboxState `json:"ran,omitempty"`
+
+	// Sandboxed is that the closed session ran in a sandbox: it is never
+	// created without one. Mode is the permission mode the new session is
+	// asked for.
 	Sandboxed bool   `json:"sandboxed,omitempty"`
 	Mode      string `json:"mode,omitempty"`
 }
@@ -867,10 +871,14 @@ func (s *Service) recordRow(rt fleet.RuntimeId, row *relaunchRow, sess fleet.Ses
 	}
 	row.StartedAt = sess.StartedAt
 	row.Account = sess.Account
-	row.Marker = sess.Marker
 	// muster #1026: the sleep time in effect, so a session a route put to sleep
 	// differently is brought back the same way.
 	row.SleepAfter = sess.SleepAfter
+	// muster #935: what the session ran under, before the close deletes the
+	// listing; a later read that says nothing keeps what was recorded.
+	if sess.State.Sandbox != nil {
+		row.Ran = cloneSandboxState(sess.State.Sandbox)
+	}
 	row.Sandboxed = row.Sandboxed || sess.State.Sandbox != nil
 	row.Labels = fleet.CopyLabels(s.labels.get(rt, sess.ID, sess.StartedAt))
 	if c := conversationID(sess); c != "" {
@@ -1135,8 +1143,8 @@ func openTasksText(tasks []fleet.OpenTask) string {
 // would be accepted today and would be no less confined: no other session holds
 // its conversation, the runtime is up, the folder and every file the launch names
 // are there, the permission mode to ask for is known, this machine's policies and
-// the authority carried forward accept the request, and the new session keeps the
-// sandbox and the marker-scoped environment of the old one. It sets row.Mode.
+// the authority carried forward accept the request, and the new session is no
+// less confined than the one that ran (confinementLost). It sets row.Mode.
 func (s *Service) preflight(ctx context.Context, run *relaunchRun, d driver.Driver, i int, sess fleet.Session, items []fleet.Session) (reason, errText string) {
 	row := run.Rows[i]
 	cctx, cancel := s.driverCtx(ctx, d)
@@ -1181,7 +1189,7 @@ func (s *Service) preflight(ctx context.Context, run *relaunchRun, d driver.Driv
 	// muster #795: an account that can no longer be used is found before the
 	// close, not after the session is gone.
 	if ac, ok := d.(driver.AccountChecker); ok {
-		if err := ac.CheckAccount(driverSpec(s.self, row, body)); err != nil {
+		if err := ac.CheckAccount(localSpec(s.self, body)); err != nil {
 			return fleet.RelaunchCreateRefused, err.Error()
 		}
 	}
@@ -1189,18 +1197,77 @@ func (s *Service) preflight(ctx context.Context, run *relaunchRun, d driver.Driv
 }
 
 // confinementLost is what a create of body would no longer give the session that
-// the one it replaces had: its sandbox, or the machine environment its marker
-// selects.
+// the one it replaces had: its sandbox.
+//
+// A session opened by a build that had marker rules (the recipe carries one), or
+// with no recipe at all, is also held to the profile it actually ran under when
+// the row was recorded (muster #935): the create may narrow it or keep it, never
+// widen it.
 func (s *Service) confinementLost(d driver.Driver, row *relaunchRow, body *createSessionBody) (reason, errText string) {
 	if row.Sandboxed && body.Sandbox == nil {
 		return fleet.RelaunchSandboxLost, "the session runs in a sandbox and a create of it today would have none"
 	}
-	if me, ok := d.(driver.MarkerEnvironment); ok && body.Marker != "" && !strings.HasSuffix(row.Name, body.Marker) &&
-		me.EnvironmentNeedsMarker(localSpec(s.self, body)) {
-		return fleet.RelaunchMarkerEnvironment, "this machine's environment for the session depends on the marker " +
-			body.Marker + ", which its name no longer ends with; a create would add it back to the name"
+	if row.Recipe == nil || row.Recipe.LegacyMarker != "" {
+		if row.Sandboxed && row.Ran == nil {
+			return fleet.RelaunchSandboxLost, "the session ran in a sandbox opened by a build that did not record its profile, so a create of it today cannot be shown to stay within what ran"
+		}
+		if row.Ran != nil && body.Sandbox != nil {
+			if err := resolvedSandbox(*body.Sandbox).Within(ranSandbox(row.Ran)); err != nil {
+				return fleet.RelaunchSandboxLost, "the session ran in a sandbox and a create of it today would grant more than it ran with: " + err.Error()
+			}
+		}
 	}
 	return "", ""
+}
+
+// cloneSandboxState copies a reported sandbox profile, so the row never aliases
+// what a driver returned.
+func cloneSandboxState(st *fleet.SandboxState) *fleet.SandboxState {
+	if st == nil {
+		return nil
+	}
+	c := *st
+	c.Denies = slices.Clone(st.Denies)
+	c.ReadPaths = slices.Clone(st.ReadPaths)
+	c.WritePaths = slices.Clone(st.WritePaths)
+	if st.PackageCache != nil {
+		pc := *st.PackageCache
+		pc.Managers = slices.Clone(pc.Managers)
+		c.PackageCache = &pc
+	}
+	return &c
+}
+
+// resolvedSandbox resolves the links in a create's requested paths, so they
+// compare with a running sandbox's report, whose paths are resolved.
+func resolvedSandbox(sb fleet.SandboxSpec) fleet.SandboxSpec {
+	sb = cloneSandbox(sb)
+	for i, p := range sb.ReadPaths {
+		sb.ReadPaths[i] = fleet.AbsolutePath(sandbox.ResolvePath(string(p)))
+	}
+	for i, p := range sb.WritePaths {
+		sb.WritePaths[i] = fleet.AbsolutePath(sandbox.ResolvePath(string(p)))
+	}
+	if sb.PackageCache != nil {
+		sb.PackageCache.Path = fleet.AbsolutePath(sandbox.ResolvePath(string(sb.PackageCache.Path)))
+	}
+	return sb
+}
+
+// ranSandbox is the limit a running session's report stands for: the network and
+// granted paths it ran with, and a shared package cache (a private cache is the
+// session's own copy; its seed is not in the report).
+func ranSandbox(st *fleet.SandboxState) fleet.SandboxSpec {
+	sb := fleet.SandboxSpec{
+		Network:    st.Network,
+		ReadPaths:  slices.Clone(st.ReadPaths),
+		WritePaths: slices.Clone(st.WritePaths),
+	}
+	if pc := st.PackageCache; pc != nil && pc.Mode == fleet.PackageCacheShared {
+		sb.PackageCache = &fleet.SandboxPackageCache{Path: pc.Path, Mode: pc.Mode}
+		sb.WritePaths = append(sb.WritePaths, pc.Path)
+	}
+	return sb
 }
 
 // relaunchMode is the permission mode to ask for, so that the new session does
@@ -1388,7 +1455,7 @@ func (s *Service) relaunchBody(run *relaunchRun, i int) *createSessionBody {
 	rr.mu.Unlock()
 	rec := row.Recipe
 	if rec == nil {
-		rec = &launchRecipe{Agent: row.Agent, Marker: row.Marker}
+		rec = &launchRecipe{Agent: row.Agent}
 	}
 	body := &createSessionBody{
 		Runtime: run.Runtime,
@@ -1415,9 +1482,6 @@ func (s *Service) relaunchBody(run *relaunchRun, i int) *createSessionBody {
 		Resume:               row.Conversation,
 		Labels:               fleet.CopyLabels(row.Labels),
 		PermissionMode:       row.Mode,
-		// The policies and the recipe see the marker the session was created
-		// with, whatever it has been renamed to; driverSpec takes it away.
-		Marker: rec.Marker,
 		// muster #1026: the sleep time the closed session was held to, carried so
 		// the replacement is not parked against the caller's wish. Marked carried
 		// so a value this machine can no longer honour is dropped to the default
@@ -1426,16 +1490,6 @@ func (s *Service) relaunchBody(run *relaunchRun, i int) *createSessionBody {
 		sleepCarried: row.SleepAfter != "",
 	}
 	return body
-}
-
-// driverSpec is what the driver is asked to create: body, without a marker the
-// name no longer ends with, which the create would append to it.
-func driverSpec(machine fleet.MachineId, row *relaunchRow, body *createSessionBody) fleet.SessionSpec {
-	spec := localSpec(machine, body)
-	if !strings.HasSuffix(row.Name, spec.Marker) {
-		spec.Marker = ""
-	}
-	return spec
 }
 
 // relaunchRequest is the request context a run's own calls are made in: the
@@ -1538,7 +1592,7 @@ func (s *Service) createRow(ctx context.Context, run *relaunchRun, d driver.Driv
 			return
 		}
 	}
-	spec := driverSpec(s.self, row, body)
+	spec := localSpec(s.self, body)
 	endName := func(error) {}
 	defer func() { endName(nil) }()
 	if ferr != nil {
@@ -1610,7 +1664,7 @@ func (s *Service) adoptRow(ctx context.Context, run *relaunchRun, d driver.Drive
 	if sess.Account == "" {
 		sess.Account = run.Rows[i].Account
 	}
-	s.completeCreate(cctx, r, d, &sess, driverSpec(s.self, run.Rows[i], body), run.Runtime, true, launch, made)
+	s.completeCreate(cctx, r, d, &sess, localSpec(s.self, body), run.Runtime, true, launch, made)
 	rr.update(func() {
 		row := run.Rows[i]
 		row.State, row.NewID, row.Progress, row.Error = fleet.RelaunchRowSettling, sess.ID, rr.now(), ""
@@ -1639,8 +1693,8 @@ func localSpec(machine fleet.MachineId, body *createSessionBody) fleet.SessionSp
 		Machine: machine, Runtime: body.Runtime, Cwd: body.Cwd,
 		Agent: body.Agent, AgentSpec: body.AgentSpec, Model: body.Model, Effort: body.Effort,
 		Name: body.Name, Prompt: body.Prompt, ContextRef: body.ContextRef,
-		Marker: body.Marker, RemoteControl: body.RemoteControl,
-		Account: body.Account, KeepUnboundAccount: body.keepUnboundAccount,
+		RemoteControl: body.RemoteControl,
+		Account:       body.Account, KeepUnboundAccount: body.keepUnboundAccount,
 		TrustCwd: body.TrustCwd, Env: body.Env, Resume: body.Resume,
 		ConversationId: body.ConversationId, IsolateEnvironment: body.IsolateEnvironment,
 		IsolateConfiguration: body.IsolateConfiguration,

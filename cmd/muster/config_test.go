@@ -190,7 +190,7 @@ func TestLoadConfigReadsSessionEnv(t *testing.T) {
 		"principals": [{"name": "op", "token": "tok", "grants": ["read"]}],
 		"sessionEnv": [
 			{"name": "FLEET_IDENTITY", "fromFile": "/etc/fleet/identity", "required": true,
-			 "appliesTo": {"runtimes": ["opencode"], "agents": ["sid"], "markers": ["filing"]}},
+			 "appliesTo": {"runtimes": ["opencode"], "agents": ["sid"]}},
 			{"name": "FLEET_NICE_TO_HAVE", "fromFile": "/etc/fleet/optional"}
 		]
 	}`
@@ -220,15 +220,11 @@ func TestLoadConfigReadsSessionEnv(t *testing.T) {
 	if len(first.AppliesTo.Agents) != 1 || first.AppliesTo.Agents[0] != "sid" {
 		t.Errorf("first entry AppliesTo.Agents = %v, want [\"sid\"]", first.AppliesTo.Agents)
 	}
-	if len(first.AppliesTo.Markers) != 1 || first.AppliesTo.Markers[0] != "filing" {
-		t.Errorf("first entry AppliesTo.Markers = %v, want [\"filing\"]", first.AppliesTo.Markers)
-	}
-
 	second := entries[1]
 	if second.Name != "FLEET_NICE_TO_HAVE" || second.Required {
 		t.Errorf("second entry = %+v, want a non-required entry with the default appliesTo (matches everything)", second)
 	}
-	if len(second.AppliesTo.Runtimes) != 0 || len(second.AppliesTo.Agents) != 0 || len(second.AppliesTo.Markers) != 0 {
+	if len(second.AppliesTo.Runtimes) != 0 || len(second.AppliesTo.Agents) != 0 {
 		t.Errorf("second entry AppliesTo = %+v, want the zero value — no appliesTo block was given", second.AppliesTo)
 	}
 }

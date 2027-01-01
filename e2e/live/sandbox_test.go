@@ -1484,9 +1484,6 @@ func applyRefusalBody(opts *kit.CreateOpts, body map[string]any) {
 	if v, ok := body["posture"].(map[string]any); ok {
 		opts.Posture = v
 	}
-	if v, ok := body["marker"].(string); ok {
-		opts.Marker = v
-	}
 }
 
 // assertNoRefusalSession checks the refusal did not leak a session: a refused
