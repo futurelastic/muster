@@ -49,3 +49,8 @@
   (global-name "com.apple.trustd.agent")
   (global-name "com.apple.bsd.dirhelper")
   (global-name "com.apple.FSEvents"))
+
+;; other processes: no signal but to the same sandbox, so a command can still
+;; end a child it started (measured).
+(deny signal)
+(allow signal (target same-sandbox))

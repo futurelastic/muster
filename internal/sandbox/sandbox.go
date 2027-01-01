@@ -57,6 +57,11 @@
 //     can add to it. The keychain's services are not on it: allowing them would
 //     open every item the user has to the session.
 //
+// Outside those three, a confined process cannot signal a process outside its
+// sandbox (muster #1054): the profile denies signal and allows it only to the
+// same sandbox, so a command can still end a child it started. Linux scopes
+// signals the same way through Landlock ABI 6.
+//
 // A platform where the host cannot deny all three does not declare the
 // capability rather than offering a weaker profile under the same name.
 //
@@ -206,7 +211,7 @@ type Plan struct {
 
 // SessionRules are what a macOS session gets on top of the profile (muster #906).
 // Without them a tool of the session reads and writes other applications'
-// preferences, signals any process of this user, and reads the environment of any.
+// preferences and reads the environment of any.
 type SessionRules struct {
 	// Label is NewLabel's, and no other session's.
 	Label string
@@ -231,9 +236,8 @@ func (r *SessionRules) rules(b *strings.Builder) error {
 	b.WriteString("(allow mach-lookup (global-name \"com.apple.cfprefsd.agent\"))\n")
 	b.WriteString("(deny user-preference-read user-preference-write)\n")
 	b.WriteString("(allow user-preference-read (preference-domain " + domain + "))\n")
-	b.WriteString("\n;; other processes: no signal, and nothing of their arguments and environment. It\n")
-	b.WriteString(";; takes both the last two rules to close the environment (measured).\n")
-	b.WriteString("(deny signal)\n(allow signal (target same-sandbox))\n")
+	b.WriteString("\n;; other processes: nothing of their arguments and environment. It takes\n")
+	b.WriteString(";; both the last two rules to close the environment (measured).\n")
 	b.WriteString("(deny process-info*)\n(allow process-info* (target same-sandbox))\n")
 	b.WriteString("(deny sysctl-read (sysctl-name-prefix \"kern.procargs\"))\n")
 	return nil
@@ -330,6 +334,9 @@ func (p *Plan) Profile() (string, error) {
 		b.WriteString("\n  (global-name " + q + ")")
 	}
 	b.WriteString(")\n")
+	b.WriteString("\n;; other processes: no signal but to the same sandbox, so a command can still\n")
+	b.WriteString(";; end a child it started (measured).\n")
+	b.WriteString("(deny signal)\n(allow signal (target same-sandbox))\n")
 	if p.Session != nil {
 		if err := p.Session.rules(&b); err != nil {
 			return "", err

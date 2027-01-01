@@ -1268,7 +1268,8 @@ nothing is left of it. Whether the rules are good is yours to know: the proof sa
 program runs on that session.
 
 **What a session can reach:** its working folder, what `sandbox` names, and its own seat, with the
-sign-in in it. Not another seat, the register, the journal or the guard. A create that names a folder with
+sign-in in it. Not another seat, the register, the journal or the guard. It cannot signal a process
+outside its sandbox, on either platform (muster #1054). A create that names a folder with
 this service's configuration file or binary in it is refused, so keep both out of the folders sessions work
 in. Closing it deletes the conversation and ends everything it started.
 
@@ -1382,7 +1383,9 @@ configuration and plugins in the working folder load too.
 everything it starts inside the service's sandbox. It writes its working folder, `writePaths`, its
 own home and the folder of the guard's receipt. It reads the system's program folders, the agent's
 install, the folders in `path`, `readPaths`, its copy of the guard and its own credential. It cannot
-change the guard, the journal or the keeper's socket. A create whose folders are or hold a home,
+change the guard, the journal or the keeper's socket. It cannot signal a process outside its
+sandbox, on either platform: macOS denies `signal` except to the same sandbox and Linux Landlock
+ABI 6 scopes signals to the sandbox (muster #1054). A create whose folders are or hold a home,
 touch `FLEET_STATE_DIR` or the service's own files, or could write your guard or the agent's install
 is refused. Keep the agent, the guard and the service's configuration out of the folders sessions work
 in.
@@ -2668,7 +2671,8 @@ thing that is not:
   each get their own reason;
 - a child process confined by the same mechanism was seen unable to read outside its grants,
   create a unix or UDP socket, connect to loopback under a closed network, touch shared memory,
-  read another process's environment or signal the service. This is run once when the service
+  read another process's environment or signal a process outside its sandbox (the service included;
+  the macOS profile denies it the same way). This is run once when the service
   starts, through the service's own executable, so that executable must be the file the service
   was started from;
 - for the terminal runtime, the agent CLI, run through the same launch builder a create uses,

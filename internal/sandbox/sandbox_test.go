@@ -20,6 +20,8 @@ func TestProfileDeniesTheThreeClassesAndGrantsOnlyWhatItIsGiven(t *testing.T) {
 		"(deny mach-lookup)",
 		`(subpath "/work")`,
 		`(allow network-outbound (literal "` + ResolverSocket + `"))`,
+		"(deny signal)",
+		"(allow signal (target same-sandbox))",
 	} {
 		if !strings.Contains(p, want) {
 			t.Errorf("profile lacks %q:\n%s", want, p)
@@ -44,6 +46,29 @@ func TestProfileClosedNetworkIsLoopbackOnlyAndDropsTheResolver(t *testing.T) {
 	}
 	if !strings.Contains(p, `(allow network-outbound (remote ip "localhost:*"))`) {
 		t.Errorf("closed network lacks loopback:\n%s", p)
+	}
+}
+
+// muster #1054: a confined process cannot signal one outside its sandbox, on either
+// network posture, and does keep the right to signal its own children.
+func TestProfileDeniesSignalOutsideTheSandboxOnBothPostures(t *testing.T) {
+	for _, network := range []fleet.SandboxNetwork{fleet.SandboxNetworkOpen, fleet.SandboxNetworkClosed} {
+		p, err := (&Plan{Network: network, Read: []string{"/usr"}}).Profile()
+		if err != nil {
+			t.Fatal(err)
+		}
+		deny := strings.Index(p, "(deny signal)\n")
+		allow := strings.Index(p, "(allow signal (target same-sandbox))\n")
+		if deny < 0 || allow < 0 {
+			t.Errorf("the %s profile lacks the signal rules:\n%s", network, p)
+			continue
+		}
+		if allow < deny {
+			t.Errorf("the %s profile allows signal before denying it, so the deny wins:\n%s", network, p)
+		}
+		if strings.Index(p, "(allow default)") > deny {
+			t.Errorf("the %s profile denies signal before its catch-all allow:\n%s", network, p)
+		}
 	}
 }
 
@@ -121,7 +146,7 @@ func TestHostSupportIsDeclaredOnlyWhereItCanBeEnforced(t *testing.T) {
 }
 
 // The rules of a session whose end has to be shown are its alone: every other caller
-// gets the profile there was before them (testdata, written by the build before #906).
+// gets the shared profile without them (testdata).
 func TestProfile_WithoutASessionIsUnchanged(t *testing.T) {
 	for _, network := range []fleet.SandboxNetwork{fleet.SandboxNetworkOpen, fleet.SandboxNetworkClosed} {
 		plan := &Plan{Network: network, Read: []string{"/usr", "/work"}, Write: []string{"/work"}}
@@ -148,7 +173,7 @@ func TestProfile_WithoutASessionIsUnchanged(t *testing.T) {
 		}
 		for _, rule := range []string{plan.Session.Label, `(allow mach-lookup (global-name "com.apple.cfprefsd.agent"))`,
 			`(deny user-preference-read user-preference-write)`, `(preference-domain "com.example.own")`,
-			"(deny signal)", "(deny process-info*)", `(deny sysctl-read (sysctl-name-prefix "kern.procargs"))`} {
+			"(deny process-info*)", `(deny sysctl-read (sysctl-name-prefix "kern.procargs"))`} {
 			if !strings.Contains(more, rule) {
 				t.Errorf("a session's rules lack %s:\n%s", rule, more)
 			}
