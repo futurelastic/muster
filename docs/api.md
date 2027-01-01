@@ -860,7 +860,10 @@ runs, the service keeps `name`, `access`, `mcpServers` and `plugins` and drops
 the rest before judging or relaying, so no prompt, instructions, knowledge or
 model crosses to a peer. A misspelt `permissionMode`, a bad `sandbox` or
 `posture`, the mutually exclusive combinations a create refuses, and a bad
-definition are each a `400` with the **create's own message**. An unknown
+definition are each a `400` with the **create's own message**. On Codex a
+`sandbox` is required: without one the create refuses the session, so every row
+reads `create-refused`. An empty object is enough, unless the request's `access`
+or `posture`, or the machine's own policy, already brings a sandbox. An unknown
 field — `marker`, `sleepAfter`, `handler` included — is a `400`, and the body
 is limited to 1 MiB (`413`).
 
@@ -893,9 +896,10 @@ Answer:
   owning machine did not answer** (any `machine-*` reason). A `reachable`
   judgement may carry its own `checkedAt`: a remote result may be served from a
   30-second cache.
-- A row whose `available` is `not-known` never carries a `reachable` answer
-  that knows more; `reachable` then reads `not-available` or the same not-known
-  reason.
+- `not-available` is the reachability of a server whose `available` is `no`:
+  there is nothing to reach. A row whose `available` is `not-known` never
+  carries a `reachable` answer that knows more; `reachable` then repeats the
+  same not-known reason.
 
 | Field | State | Reasons |
 |---|---|---|
@@ -951,8 +955,8 @@ above. **Reachability**:
 - `check-not-made` means the check could not be made now: a proxy variable in
   the session's `sessionEnv` (the check has no proxy, as sessions do not inherit
   one), no free slot, or a cached result that is too old to serve.
-- `not-available` is the reachability of a server whose availability is already
-  `not-known` (for example `not-configured`).
+- `not-available` is the reachability of a server whose availability is `no`
+  (for example `not-configured`): there is nothing to reach.
 - `other` is any reason this build does not know, which only a newer peer can
   send; its state is still trustworthy.
 
@@ -991,7 +995,7 @@ never `no`. A kept host answer can be old: a host that stopped confining since
 it was last looked at reads as before until a create looks again, and
 `GET /v1/runtimes` has the same property. **On Codex, reachability is not
 measured at all**: `reachable` reads `not-known` with `runtime-cannot-tell`
-(or `not-available` when availability is not `yes`), because Codex makes no
+(or `not-available` when `available` is `no`), because Codex makes no
 start-less probe of its servers.
 
 ### `GET /v1/sessions`

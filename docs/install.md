@@ -1923,11 +1923,10 @@ Codex names are 1 to 32 letters, digits, `-` and `_`, may not contain `__`, may 
   and no person is asked.
 - **`markers` is refused.** A server definition's `markers` list was removed (muster #935); a
   definition that sets it refuses the configuration when it loads, naming `codex.mcp "name"`.
-- **The tool server check may contact a remote server** (muster #1040), as for
-  [`opencode.mcp`](#tool-servers-the-operator-gives-opencode-sessions): it makes one
-  credential-less `GET` to an applicable remote server's URL and never starts a local
-  server. On Codex the check answers availability only; reachability is always
-  `not-known`.
+- **The tool server check starts nothing and sends nothing** (muster #1040). On
+  Codex it answers availability only: whether each named server is defined and its
+  `appliesTo` selector includes the session. It never starts a local server and
+  makes no request to a remote one; reachability is always `not-known`.
 - **Reserved names are refused.** A server name containing `__`, or starting with `muster-sessions` or `muster_sessions`, cannot be
   configured; Codex builds the guard's tool name as `mcp__<server>__<tool>` and the service's own sessions use the
   reserved prefix.
