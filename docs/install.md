@@ -954,6 +954,62 @@ muster human-proof untrust /etc/muster/human-proof-keys.json --config=$cfg
   shows the file as applied.
 - `muster doctor` then has one row per file (`humanProof.<n>`).
 
+### One command brings a client's principal up to date: `muster principal ensure`
+
+A client's needs change between its releases: a new grant, a `kind`, a trusted
+proof key list. An install made earlier keeps its old principal, and the commands
+that exist each do part of it — `principal add` only makes a new principal,
+`principal grant` handles grants only, and nothing sets `kind`, so most installs
+leave it empty and every message that client sends on its own reads
+`sender.kind: unknown`. Point the command at a file of what the client needs
+(muster #1045):
+
+```sh
+muster principal ensure --from=client.json --config=$cfg
+muster principal ensure --from=client.json --config=$cfg --dry-run
+muster principal ensure --from=client.json --config=$cfg --json
+```
+
+`--config` may be left out where `FLEET_CONFIG` is set.
+
+The needs file is JSON. `version` is required and must be `1`; `principals` list
+the `name`, the `kind` and the `grants` a client must have; `trust` is the
+absolute paths of the proof key lists this machine should believe — the same
+lists `muster human-proof trust` writes to `humanProof.trust`.
+
+```json
+{
+  "version": 1,
+  "principals": [
+    { "name": "supervisor", "kind": "service", "grants": ["read", "create", "send", "remote-control"] }
+  ],
+  "trust": ["/etc/muster/human-proof-keys.json"]
+}
+```
+
+- **It only adds.** Extra grants already on a principal stay, and the needs file
+  may not ask for `human-relay` — only `muster principal grant
+  --allow-human-relay` adds that. `kind` is set only when the config has none; a
+  **different** kind already there is kept and reported. A listed principal the
+  config does not have is **skipped and reported**, because making one mints a
+  token and that is `muster principal add`'s job. A principal that already holds
+  `human-relay` or names `humanRelayFor` is **reported and left alone**: it speaks
+  as a person, and grants or a kind written under it would be decided by this file
+  rather than by the operator.
+- Every refusal happens before the file is touched: an unknown grant, a bad
+  `kind`, a `version` this build does not read, an unreadable or empty key list,
+  a relative path in `trust`, or a name listed twice. Nothing is written, and no
+  backup is started.
+- **One atomic write with one dated backup**, like `muster principal grant`
+  (`config.json.<YYYYMMDD-HHMMSS>.bak`, `0600`), and **no write when nothing is
+  missing**. A principal edit is applied within seconds; which key files are
+  trusted is read at start, so a run that adds one says to restart, and until
+  that restart the service refuses the config file as a whole.
+- `--dry-run` writes nothing and names what it would change. `--json` gives an
+  installer the same facts: `changed`, `written`, `restartNeeded`, the `backup`,
+  one row per principal (`updated` / `unchanged` / `skipped`, with the grants
+  added and the kind set or kept) and one row per key list (`added` / `present`).
+
 ### Trust roots: which folders a session's first questions are answered under
 
 The terminal runtime asks two questions the first time it is pointed at a

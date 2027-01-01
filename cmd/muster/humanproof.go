@@ -108,6 +108,41 @@ func editTrust(e trustEdit, out io.Writer) error {
 	if err != nil {
 		return err
 	}
+	if !e.remove {
+		return editTrustAdd(e, keys, raw, doc, out)
+	}
+	return editTrustRemove(e, raw, doc, out)
+}
+
+// editTrustAdd trusts e.path in doc and writes it. The doc edit is trustAddOnce,
+// shared with `muster principal ensure`, so both go through the same code; the
+// write stays here so `principal ensure` can land this and a principal edit in
+// one write.
+func editTrustAdd(e trustEdit, keys int, raw []byte, doc map[string]any, out io.Writer) error {
+	added, err := trustAddOnce(e.cfgPath, doc, e.path)
+	if err != nil {
+		return err
+	}
+	if !added {
+		fmt.Fprintf(out, "no change: %s is already trusted (%d key(s))\n", e.path, keys)
+		fmt.Fprint(out, trustServiceLine(e.stateDir, raw, false))
+		return nil
+	}
+	backup, err := replaceConfig(e.cfgPath, raw, doc, e.now)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "trusted %s, %d key(s) (backup: %s)\n", e.path, keys, backup)
+	written, err := os.ReadFile(e.cfgPath)
+	if err != nil {
+		return fmt.Errorf("the change is written, but %s cannot be read back: %w", e.cfgPath, err)
+	}
+	fmt.Fprint(out, trustServiceLine(e.stateDir, written, true))
+	return nil
+}
+
+// editTrustRemove takes e.path out of humanProof.trust in doc and writes it.
+func editTrustRemove(e trustEdit, raw []byte, doc map[string]any, out io.Writer) error {
 	blockKey, err := foldKey(doc, "humanProof")
 	if err != nil {
 		return err
@@ -117,7 +152,9 @@ func editTrust(e trustEdit, out io.Writer) error {
 		return fmt.Errorf("%s: humanProof is not an object; fix that by hand first", e.cfgPath)
 	}
 	if block == nil {
-		block = map[string]any{}
+		fmt.Fprintf(out, "no change: %s is not in humanProof.trust\n", e.path)
+		fmt.Fprint(out, trustServiceLine(e.stateDir, raw, false))
+		return nil
 	}
 	trustKey, err := foldKey(block, "trust")
 	if err != nil {
@@ -143,17 +180,10 @@ func editTrust(e trustEdit, out io.Writer) error {
 	}
 
 	switch {
-	case !e.remove && listed:
-		fmt.Fprintf(out, "no change: %s is already trusted (%d key(s))\n", e.path, keys)
-		fmt.Fprint(out, trustServiceLine(e.stateDir, raw, false))
-		return nil
-	case e.remove && !listed:
+	case !listed:
 		fmt.Fprintf(out, "no change: %s is not in humanProof.trust\n", e.path)
 		fmt.Fprint(out, trustServiceLine(e.stateDir, raw, false))
 		return nil
-	case !e.remove:
-		block[trustKey] = append(list, e.path)
-		doc[blockKey] = block
 	case len(kept) > 0:
 		block[trustKey] = kept
 	default:
@@ -182,17 +212,52 @@ func editTrust(e trustEdit, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if e.remove {
-		fmt.Fprintf(out, "removed %s from humanProof.trust (backup: %s)\n", e.path, backup)
-	} else {
-		fmt.Fprintf(out, "trusted %s, %d key(s) (backup: %s)\n", e.path, keys, backup)
-	}
+	fmt.Fprintf(out, "removed %s from humanProof.trust (backup: %s)\n", e.path, backup)
 	written, err := os.ReadFile(e.cfgPath)
 	if err != nil {
 		return fmt.Errorf("the change is written, but %s cannot be read back: %w", e.cfgPath, err)
 	}
 	fmt.Fprint(out, trustServiceLine(e.stateDir, written, true))
 	return nil
+}
+
+// trustAddOnce leaves doc's humanProof.trust holding path, and reports whether
+// that added it (false means path was already listed). It reads and writes no
+// file: the caller owns the write, so one command can put this and a principal
+// edit in a single atomic replace. It refuses the same shapes editTrustAdd always
+// refused, and holds the case-folding rule the config loader uses.
+func trustAddOnce(cfgPath string, doc map[string]any, path string) (bool, error) {
+	blockKey, err := foldKey(doc, "humanProof")
+	if err != nil {
+		return false, err
+	}
+	block, ok := doc[blockKey].(map[string]any)
+	if !ok && doc[blockKey] != nil {
+		return false, fmt.Errorf("%s: humanProof is not an object; fix that by hand first", cfgPath)
+	}
+	if block == nil {
+		block = map[string]any{}
+	}
+	trustKey, err := foldKey(block, "trust")
+	if err != nil {
+		return false, err
+	}
+	list, ok := block[trustKey].([]any)
+	if !ok && block[trustKey] != nil {
+		return false, fmt.Errorf("%s: humanProof.trust is not a list; fix that by hand first", cfgPath)
+	}
+	for _, entry := range list {
+		p, ok := entry.(string)
+		if !ok {
+			return false, fmt.Errorf("%s: humanProof.trust holds an entry that is not a string; fix that by hand first", cfgPath)
+		}
+		if filepath.Clean(p) == filepath.Clean(path) {
+			return false, nil
+		}
+	}
+	block[trustKey] = append(list, path)
+	doc[blockKey] = block
+	return true, nil
 }
 
 // foldKey is the key of m that the config loader would read as name. The loader
