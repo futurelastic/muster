@@ -29,6 +29,9 @@ Then:
 - `GET /v1/whoami`: what this token may do.
 - `GET /v1/machines`: this machine and its peers. `self` marks this one.
 - `GET /v1/runtimes`: what each runtime can do.
+- `POST /v1/machines/{machine}/runtimes/{runtime}/tool-servers/check`: before a
+  create, whether the named tool servers an agent definition needs are available
+  and reachable there. It needs only `read` and starts nothing.
 - `GET /v1/sessions`: the live sessions. Read `complete` and `sources`: a list
   with `complete: false` is partial, never "no sessions".
 

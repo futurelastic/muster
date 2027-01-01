@@ -260,6 +260,17 @@ func apiRoutes() []apiRoute {
 		{pattern: "POST /v1/posture/dry-run", summary: "What a posture would become on each runtime",
 			body: strictBody[postureDryRunBody]("posture"), answers: okJSON[postureDryRunAnswer]()},
 
+		{pattern: "POST " + machinePath + "/runtimes/{runtime}/tool-servers/check",
+			summary: "Whether the tool servers an agent definition names are available and reachable",
+			description: "Takes the `read` grant. One row per named server, in request order, with fixed states " +
+				"(`yes`, `no`, `not-known`) and reason codes. Starts no process and takes no measurement beyond " +
+				"what GET /v1/runtimes asks; it may send one credential-less request to a remote server the " +
+				"operator configured. A runtime or peer that cannot answer reads `not-known`. No credential, " +
+				"address, command or error text appears in the answer.",
+			params:  []apiParam{pDeadline},
+			body:    strictBody[fleet.ToolServerCheckRequest]("agentSpec"),
+			answers: okJSON[fleet.ToolServerCheck]()},
+
 		{pattern: "GET /v1/sessions", summary: "The live sessions",
 			params: []apiParam{pScope, inQuery("status", "Only sessions with this status."),
 				inQuery("agent", "Only sessions running this agent."),

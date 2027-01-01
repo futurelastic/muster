@@ -1872,6 +1872,16 @@ authority than starting a session).
   does: the operator's definition is the session's global one. A project can already
   define any server and name any variable in the session's environment, so this adds no
   authority.
+- **The tool server check may contact a remote server** (muster #1040).
+  `POST /v1/machines/{machine}/runtimes/{runtime}/tool-servers/check`, needing only the
+  `read` grant, lets a client ask whether the servers an agent definition names are
+  available on a runtime and can be reached, without starting a session or a local
+  server. For an applicable remote server the check makes one `GET` to its configured
+  URL without credentials — no header and no `environment` reference is sent — at most
+  once per server every 30 seconds and at most four at once on a driver. A local server
+  is only looked at (its program exists as a regular executable file), never started.
+  Answers carry fixed reason codes and no URL, command, header or error text. The check
+  covers the named servers only; the create stays the authority.
 - The service logs only how many servers are configured, never a name, a command or an
   address. Claude sessions are unchanged.
 
@@ -1914,6 +1924,11 @@ Codex names are 1 to 32 letters, digits, `-` and `_`, may not contain `__`, may 
   and no person is asked.
 - **`markers` is refused here.** A server definition's `markers` list is not supported on this runtime; a
   definition that sets it refuses the start (the `opencode.mcp` section's `markers` does not apply).
+- **The tool server check may contact a remote server** (muster #1040), as for
+  [`opencode.mcp`](#tool-servers-the-operator-gives-opencode-sessions): it makes one
+  credential-less `GET` to an applicable remote server's URL and never starts a local
+  server. On Codex the check answers availability only; reachability is always
+  `not-known`.
 - **Reserved names are refused.** A server name containing `__`, or starting with `muster-sessions` or `muster_sessions`, cannot be
   configured; Codex builds the guard's tool name as `mcp__<server>__<tool>` and the service's own sessions use the
   reserved prefix.

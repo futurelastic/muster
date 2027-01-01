@@ -204,6 +204,59 @@ func TestCheckNamed(t *testing.T) {
 	}
 }
 
+func TestJudge(t *testing.T) {
+	cases := []struct {
+		name, want string
+		got        Judgement
+	}{
+		{"cards", "given", Judge("cards", []string{"cards", "search"}, []string{"cards", "search", "wiki"})},
+		{"search", "given", Judge("search", []string{"cards", "search"}, []string{"cards", "search", "wiki"})},
+		{"wiki", "outside-selector", Judge("wiki", []string{"cards", "search"}, []string{"cards", "search", "wiki"})},
+		{"ghost", "not-configured", Judge("ghost", []string{"cards", "search"}, []string{"cards", "search", "wiki"})},
+	}
+	for _, tc := range cases {
+		got := "not-configured"
+		switch tc.got {
+		case JudgedGiven:
+			got = "given"
+		case JudgedOutsideSelector:
+			got = "outside-selector"
+		}
+		if got != tc.want {
+			t.Errorf("Judge(%q) = %s, want %s", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestProgramProblem(t *testing.T) {
+	dir := t.TempDir()
+	regular := filepath.Join(dir, "srv")
+	if err := os.WriteFile(regular, []byte("x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if reason, err := ProgramProblem(regular); reason != "" || err != nil {
+		t.Errorf("executable: (%q, %v), want none", reason, err)
+	}
+	if reason, err := ProgramProblem(filepath.Join(dir, "missing")); reason != fleet.ReasonToolServerProgramMissing ||
+		err == nil || !strings.Contains(err.Error(), "executable cannot be read") {
+		t.Errorf("missing: (%q, %v)", reason, err)
+	}
+	if runtime.GOOS != "windows" {
+		notExec := filepath.Join(dir, "plain")
+		if err := os.WriteFile(notExec, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if reason, err := ProgramProblem(notExec); reason != fleet.ReasonToolServerProgramNotExecutable ||
+			err == nil || !strings.Contains(err.Error(), "not executable") {
+			t.Errorf("not executable: (%q, %v)", reason, err)
+		}
+	}
+	if reason, err := ProgramProblem(dir); reason != fleet.ReasonToolServerProgramNotExecutable ||
+		err == nil || !strings.Contains(err.Error(), "not a regular file") {
+		t.Errorf("directory: (%q, %v)", reason, err)
+	}
+}
+
 func TestParseScopeKeepsSelectorAxes(t *testing.T) {
 	set, err := Parse(json.RawMessage(`{"cards":{"type":"local","command":[`+jsonString(filepath.Join(t.TempDir(), "x"))+`],"appliesTo":{"agents":["reviewer"],"markers":["m"],"runtimes":["opencode"]}}}`), options())
 	if err != nil {
