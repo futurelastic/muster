@@ -6,8 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
-	"os"
-	"runtime"
 	"time"
 
 	fleet "github.com/futurelastic/muster"
@@ -290,14 +288,8 @@ func (d *Driver) checkToolServer(s toolServer, spec fleet.SessionSpec, extra map
 		}
 	}
 	if s.local {
-		info, err := os.Stat(s.command[0])
-		switch {
-		case err != nil:
-			return fmt.Errorf("its executable cannot be read: %v", errors.Unwrap(err))
-		case !info.Mode().IsRegular():
-			return errors.New("its executable is not a regular file")
-		case runtime.GOOS != "windows" && info.Mode().Perm()&0o111 == 0:
-			return errors.New("its executable is not executable")
+		if _, err := toolserver.ProgramProblem(s.command[0]); err != nil {
+			return err
 		}
 	}
 	return nil

@@ -153,6 +153,10 @@ func buildMux(svc *Service, cfg Config) *timedMux {
 	// A read in every sense but the verb: it carries a body and changes nothing,
 	// so it needs only the read grant (grantForVerb, #344).
 	mux.HandleFunc("POST /v1/posture/dry-run", withAuth(svc, cfg, reading(handlePostureDryRun(svc))))
+	// muster #1040: whether the tool servers an agent definition names are
+	// available on a runtime and can be reached. It changes nothing, so it needs
+	// only the read grant (grantForVerb, #344), like the posture dry run.
+	mux.HandleFunc("POST /v1/machines/{machine}/runtimes/{runtime}/tool-servers/check", withAuth(svc, cfg, reading(handleToolServerCheck(svc))))
 	mux.HandleFunc("GET /v1/sessions", withAuth(svc, cfg, reading(handleListSessions(svc))))
 	mux.HandleFunc("GET /v1/sessions/closed", withAuth(svc, cfg, reading(handleListClosedSessions(svc))))
 	mux.HandleFunc("GET /v1/sessions/watch", withAuth(svc, cfg, reading(handleWatchSessions(svc))))
@@ -1666,6 +1670,39 @@ func rejectOverLength(field, text string, machine fleet.MachineId, limit int) *f
 	}
 }
 
+// checkCreatePermissionMode is the create's #329 check, shared with the tool
+// server check (muster #1040) so both answer the same message for the same
+// field in the same place.
+func checkCreatePermissionMode(body createSessionBody, machine fleet.MachineId) *fleet.Error {
+	if body.PermissionMode != "" && !fleet.ValidCreatePermissionMode(body.PermissionMode) {
+		return &fleet.Error{Kind: fleet.ErrorInvalid, Message: fmt.Sprintf(
+			"unknown permissionMode %q (accepted values: %s) (#329)",
+			body.PermissionMode, strings.Join(fleet.CreatePermissionModes(), ", ")), Machine: machine}
+	}
+	return nil
+}
+
+// checkSandboxAndPosture is the create's #281 and #344 checks, in the create's
+// order, shared with the tool server check (muster #1040) so both answer the
+// same 400 with the same message.
+func checkSandboxAndPosture(body createSessionBody, machine fleet.MachineId) *fleet.Error {
+	if body.Sandbox != nil {
+		if err := body.Sandbox.Validate(); err != nil {
+			return &fleet.Error{Kind: fleet.ErrorInvalid, Message: err.Error() + " (#281)", Machine: machine}
+		}
+	}
+	if body.Posture != nil {
+		if body.Sandbox != nil || body.PermissionMode != "" || body.IsolateEnvironment || body.IsolateConfiguration {
+			return &fleet.Error{Kind: fleet.ErrorInvalid, Message: "posture cannot be combined with sandbox, " +
+				"permissionMode, isolateEnvironment or isolateConfiguration: it is the engine-neutral spelling of those; send one of the two (#344, #392)", Machine: machine}
+		}
+		if err := body.Posture.Validate(); err != nil {
+			return &fleet.Error{Kind: fleet.ErrorInvalid, Message: err.Error() + " (#344)", Machine: machine}
+		}
+	}
+	return nil
+}
+
 func handleCreateSession(svc *Service) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		machine := fleet.MachineId(r.PathValue("machine"))
@@ -1734,10 +1771,8 @@ func handleCreateSession(svc *Service) http.HandlerFunc {
 		// muster #329: a value outside the create set is refused here whatever
 		// the runtime. Which of the members a runtime accepts is its own answer
 		// (DriverCapabilities.CreatePermissionModes), given by the driver.
-		if body.PermissionMode != "" && !fleet.ValidCreatePermissionMode(body.PermissionMode) {
-			writeError(w, &fleet.Error{Kind: fleet.ErrorInvalid, Message: fmt.Sprintf(
-				"unknown permissionMode %q (accepted values: %s) (#329)",
-				body.PermissionMode, strings.Join(fleet.CreatePermissionModes(), ", ")), Machine: machine})
+		if ferr := checkCreatePermissionMode(body, machine); ferr != nil {
+			writeError(w, ferr)
 			return
 		}
 		// muster #224: checked here, before any driver is resolved —
@@ -1805,26 +1840,12 @@ func handleCreateSession(svc *Service) http.HandlerFunc {
 
 		// muster #281: a malformed sandbox is a 400 on any machine; whether a
 		// driver can enforce a well-formed one is the driver's answer.
-		if body.Sandbox != nil {
-			if err := body.Sandbox.Validate(); err != nil {
-				writeError(w, &fleet.Error{Kind: fleet.ErrorInvalid, Message: err.Error() + " (#281)", Machine: machine})
-				return
-			}
-		}
-
 		// muster #344: a posture is a second spelling of three fields this body
 		// can also carry. Both at once would have two sources of truth for one
 		// session, so the request is refused rather than one silently winning.
-		if body.Posture != nil {
-			if body.Sandbox != nil || body.PermissionMode != "" || body.IsolateEnvironment || body.IsolateConfiguration {
-				writeError(w, &fleet.Error{Kind: fleet.ErrorInvalid, Message: "posture cannot be combined with sandbox, " +
-					"permissionMode, isolateEnvironment or isolateConfiguration: it is the engine-neutral spelling of those; send one of the two (#344, #392)", Machine: machine})
-				return
-			}
-			if err := body.Posture.Validate(); err != nil {
-				writeError(w, &fleet.Error{Kind: fleet.ErrorInvalid, Message: err.Error() + " (#344)", Machine: machine})
-				return
-			}
+		if ferr := checkSandboxAndPosture(body, machine); ferr != nil {
+			writeError(w, ferr)
+			return
 		}
 
 		// muster #1026: a malformed sleepAfter — over-long, negative or

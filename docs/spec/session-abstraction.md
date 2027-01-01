@@ -3692,6 +3692,23 @@ table above, **absent meaning "as its runtime says"**.
   that uses a part is served or relayed only where that part is declared `true`, because a build that
   predates the parts ignores the field and would start a session without it.
 
+**The tool server check (muster #1040) is an optional driver interface, not a capability field.**
+The service gates it on the declarations above: a runtime that has not declared `supportsAgentSpec`
+true, or lacks a part the definition uses, answers `available: no`, `runtime-takes-none` (a create is
+certain to refuse); one that declares true without implementing `driver.ToolServerChecker` answers
+`not-known`, `runtime-cannot-tell`. The checker answers typed rows or that the create would refuse
+the session, **never an error or a free string**: the service asks it once, for the one session a
+create would build for the request, and `CheckToolServers(ctx, sessions)` starts no process and takes
+no measurement a create has not already asked of a read. A peer is reached through the optional
+`ToolServerCheckRelayer`; a remote driver without it answers `machine-predates-check`, and a peer's
+answer is rebuilt and validated against the request before any of it reaches the caller — closed
+states and evidence, parsed times, unknown reasons mapped to `other`, missing or repeated rows
+rejected. The create stays the authority: availability is judged by the create's own rules before a
+session exists, reachability only as far as each runtime can tell without starting anything (opencode
+judges both fields; Codex judges availability only and reads reachability `not-known`,
+`runtime-cannot-tell`), and no credential, address, command, header or error text can reach an answer.
+Rules and limits are in api-http.md §3.1.5.
+
 **`deliversToInbox` was removed (muster #600).** The field was always `false`
 since the peer-message route was retired (muster #599). A reader that still
 sends or stores it is unaffected: an unknown capability field is ignored, and a
@@ -3791,6 +3808,12 @@ produce is not a guarantee — it is a hope. Hence:
 - Every driver declares `deadlineMs` and honours it.
 - Exceeding it produces `unreachable` with the elapsed time as evidence.
 - A caller may supply a shorter deadline; never a longer one.
+
+A tool server check (§4.3, api-http.md §3.1.5) composes deadlines the same way: the request's deadline —
+the driver's own default when the caller names none, 3 seconds for a relayed check — bounds the whole
+request; an opencode outbound probe runs on the driver's own 10-second context so its answer is cached
+for the next ask, while the request waits no longer than 5 seconds and 90% of what its deadline leaves,
+answering `timed-out` (not-known) for a server still pending. A timeout is never a `no`.
 
 ### 4.5 The Agent Client Protocol runtime (turns, permission requests, record and sandbox built)
 
@@ -4044,6 +4067,15 @@ that cannot be used refuses the create `unsupported`, naming the file and never 
 definition with its memory index and the `contextRef` are one message, so their limits are stated together and
 the whole is bounded. `muster doctor` (`runtime.codex.instructions`) names a file that cannot be used. This is
 the codex form of `opencode.instructions` (muster #504); the other runtimes are unchanged.
+
+**The tool server check answers availability only** (muster #1040). A create this build would refuse
+before a process starts (the definition's access rule, the sandbox request, an unknown permission mode)
+refuses the check too; otherwise each named server is judged `not-configured`, `outside-selector`, or
+available, with reachability always `not-known` and `runtime-cannot-tell` (or `not-available` when
+availability is not `yes`). Codex makes no start-less probe of its servers, and its per-server rules — a
+credential of eight bytes or more, a program inside a folder the session may use — need the session's
+folders, which the check does not carry. The check starts nothing and measures no host: it never calls
+`checkSandbox`, `mustConfine` or `lookAtHost`.
 
 **What the runtime may declare:**
 

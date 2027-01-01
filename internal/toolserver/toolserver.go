@@ -516,17 +516,27 @@ func (s Server) Check(callerEnv, env map[string]string, fold func(string) string
 		}
 	}
 	if s.Local {
-		info, err := os.Stat(s.Command[0])
-		switch {
-		case err != nil:
-			return fmt.Errorf("its executable cannot be read: %v", errors.Unwrap(err))
-		case !info.Mode().IsRegular():
-			return errors.New("its executable is not a regular file")
-		case runtime.GOOS != "windows" && info.Mode().Perm()&0o111 == 0:
-			return errors.New("its executable is not executable")
+		if _, err := ProgramProblem(s.Command[0]); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+// ProgramProblem judges a local server's program without starting it: it exists,
+// is a regular file and is executable. It returns the fixed reason and the text a
+// create uses for the refusal, and "" and nil when the program can be run.
+func ProgramProblem(path string) (fleet.ToolServerReason, error) {
+	info, err := os.Stat(path)
+	switch {
+	case err != nil:
+		return fleet.ReasonToolServerProgramMissing, fmt.Errorf("its executable cannot be read: %v", errors.Unwrap(err))
+	case !info.Mode().IsRegular():
+		return fleet.ReasonToolServerProgramNotExecutable, errors.New("its executable is not a regular file")
+	case runtime.GOOS != "windows" && info.Mode().Perm()&0o111 == 0:
+		return fleet.ReasonToolServerProgramNotExecutable, errors.New("its executable is not executable")
+	}
+	return "", nil
 }
 
 func callerSupplies(env map[string]string, name string, fold func(string) string) bool {
@@ -541,23 +551,42 @@ func callerSupplies(env map[string]string, name string, fold func(string) string
 	return false
 }
 
+// Judgement is what the operator's setting says about one named server.
+type Judgement int
+
+const (
+	// JudgedGiven: the server is configured and its selector includes the session.
+	JudgedGiven Judgement = iota
+	// JudgedNotConfigured: no server of that name is configured on this machine.
+	JudgedNotConfigured
+	// JudgedOutsideSelector: a server of that name is configured, and its
+	// selector does not include this session.
+	JudgedOutsideSelector
+)
+
+// Judge says whether a named server is given to the session, not configured on
+// this machine, or configured and outside its selector. chosen are the names the
+// selectors picked for the session; all are every configured name.
+func Judge(name string, chosen, all []string) Judgement {
+	for _, n := range chosen {
+		if n == name {
+			return JudgedGiven
+		}
+	}
+	for _, n := range all {
+		if n == name {
+			return JudgedOutsideSelector
+		}
+	}
+	return JudgedNotConfigured
+}
+
 // CheckNamed refuses a definition naming a server this session is not given.
 func CheckNamed(names, chosen, all []string) error {
-	if len(names) == 0 {
-		return nil
-	}
-	given := map[string]bool{}
-	for _, n := range chosen {
-		given[n] = true
-	}
-	configured := map[string]bool{}
-	for _, n := range all {
-		configured[n] = true
-	}
 	for _, name := range names {
-		switch {
-		case given[name]:
-		case !configured[name]:
+		switch Judge(name, chosen, all) {
+		case JudgedGiven:
+		case JudgedNotConfigured:
 			return fmt.Errorf("agentSpec.mcpServers names %q, which this machine's operator has not configured", name)
 		default:
 			return fmt.Errorf("agentSpec.mcpServers names %q, whose appliesTo selector does not include this session "+

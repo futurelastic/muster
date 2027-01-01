@@ -203,6 +203,30 @@ session without it. On the 1.x line the first start of a session with a plugin a
 runtime's support package, so it takes longer than the rest; on the 2.x line the runtime supplies it,
 and the start instead holds until the runtime lists every named plugin `active`.
 
+**Before moving an agent to a machine or runtime, ask whether the tool servers its definition names are there:**
+`POST /v1/machines/{machine}/runtimes/{runtime}/tool-servers/check` (#1040) with the definition's
+`agentSpec` (and optionally `permissionMode`, `posture`, `sandbox`). It needs `read`, starts nothing, and answers
+one row per named server: `available` (would a create accept it here) and `reachable` (can it be reached now).
+Each is `yes`, `no` or `not-known` — **show three separate displays, never two**:
+
+| Your display | When | What to show |
+|---|---|---|
+| **Ready** | `available: yes` and `reachable: yes` | the server is ready; `evidence` says what the yes rests on: `program-found` (a local program exists; it was not started) or `answered` |
+| **Will be missing** | `available: no` | which named servers a create would refuse here, with the reason (`not-configured`, `outside-selector`, `runtime-takes-none`) |
+| **Not known** | `not-known` on either field | say it is **not known** — neither ready nor failing; never render it as a red cross or as `false` |
+
+Keep the `not-known` reasons visible: `runtime-cannot-tell`, `runtime-unavailable`, `create-refused`, the `machine-*` reasons
+(`machine-unreachable`, `machine-predates-check`, `machine-refused`, `machine-answer-unusable`), and the
+reachability reasons (`timed-out`, `unclear-answer`, `check-not-made`, `credential-depends-on-folder`,
+`not-available` — the last only restates that availability is not `yes`). A reachability `no` means a specific
+obstacle (`cannot-connect`, `server-unavailable`, `program-missing`, `program-not-executable`,
+`credential-missing`, `network-closed`), not a timeout. The create stays the authority: the check covers the
+named servers only and cannot promise a create will succeed (a required sandbox policy and `knowledge.home`, a
+built-in or operator agent name, a missing plugin, Codex's short credential or out-of-folder program, or reasons
+unrelated to tool servers). **On Codex `reachable` is always `not-known`** — availability only. An answer with
+no top-level `checkedAt` came from a machine that did not answer, so nothing on it was checked. Full reason
+table and limits: `docs/api.md`.
+
 **A viewer that lets a person type into a session reads four more**, and they
 behave differently from the booleans above: each is **absent when the runtime did
 not declare it**, and absent is *not* `false`. `readsTurns` (does `…/turns`

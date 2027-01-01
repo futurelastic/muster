@@ -323,8 +323,12 @@ type Driver struct {
 	// settlePause is the pause between two tool-server status reads
 	// (checkToolServers); a test seam, time.After when nil.
 	settlePause func(time.Duration) <-chan time.Time
-	username    string
-	client      *http.Client
+	// toolChecks is the tool server check's short-lived remote result cache,
+	// shared in-flight checks and outbound slots (muster #1040;
+	// toolservercheck.go). The zero value is ready.
+	toolChecks toolServerCheckState
+	username   string
+	client     *http.Client
 
 	// busKeep is how long a server's event bus connection is kept with nobody
 	// following it (bus.go, muster #563); zero closes it with the last follower.
@@ -1270,8 +1274,9 @@ func (d *Driver) Shutdown() error {
 		}(s)
 	}
 	wg.Wait()
-	d.trailWG.Wait()      // muster #913: no list is still being written
-	d.stopMessagingAsks() // muster #639: their servers are gone or let go
+	d.trailWG.Wait()         // muster #913: no list is still being written
+	d.stopMessagingAsks()    // muster #639: their servers are gone or let go
+	d.stopToolServerChecks() // muster #1040: no outbound check outlives the driver
 	return nil
 }
 

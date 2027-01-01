@@ -357,6 +357,16 @@ POST /v1/posture/dry-run                                        ← needs only `
                       { "machine": "...", "runtime": "...", "enforceable": false, "known": true,
                         "reason": "create: posture cannot be enforced by this runtime: ..." } ] }
 
+POST /v1/machines/{machine}/runtimes/{runtime}/tool-servers/check      ← needs only `read` (#1040)
+{ "agentSpec": { "name": "reviewer", "mcpServers": ["docs", "search"] } }
+→ 200 { "machine": "...", "runtime": "...", "checkedAt": "...",
+        "servers": [ { "name": "docs",
+                       "available": { "state": "yes" },
+                       "reachable": { "state": "yes", "evidence": "program-found", "checkedAt": "..." } },
+                     { "name": "search",
+                       "available": { "state": "yes" },
+                       "reachable": { "state": "no", "reason": "cannot-connect", "checkedAt": "..." } } ] }
+
 GET /v1/whoami[?machine=<id>][&peer=<id>]
 → 200 { "principal": "...", "machine": "...", "grants": ["read", "send"],
         "source": "observed", "scope": "fleet", "listsYou": null,
@@ -1712,6 +1722,168 @@ The fields — `rows`, `process`, `engines`, the two windows, how `p50`/`p95` ar
 read, the closed set of reasons a pane pass is filed under and the `panes` figure
 those rows carry — are defined in [`metrics.md`](../metrics.md); this
 specification repeats none of them.
+
+### 3.1.5 The tool server check (muster #1040)
+
+A client about to move an agent to a machine asks whether the tool servers the
+agent definition names are available on a runtime there and can be reached,
+**without starting a session or any process**:
+
+```
+POST /v1/machines/{machine}/runtimes/{runtime}/tool-servers/check
+{ "agentSpec": { "name": "reviewer", "access": "ask",
+                 "mcpServers": ["docs", "search", "wiki", "cards"] },
+  "permissionMode": "default", "posture": {}, "sandbox": {} }
+→ 200 { "machine": "...", "runtime": "...", "checkedAt": "...",
+        "servers": [ { "name": "docs",
+                       "available": { "state": "yes" },
+                       "reachable": { "state": "yes", "evidence": "program-found", "checkedAt": "..." } },
+                     { "name": "search",
+                       "available": { "state": "yes" },
+                       "reachable": { "state": "no", "reason": "cannot-connect", "checkedAt": "..." } },
+                     { "name": "wiki",
+                       "available": { "state": "no", "reason": "not-configured" },
+                       "reachable": { "state": "not-known", "reason": "not-available" } } ] }
+→ 400 invalid      — malformed or unknown field, missing agentSpec or mcpServers, or the create's own request refusal
+→ 413 invalid      — body over 1 MiB
+→ 401 unauthorized — no credential, or the principal lacks `read`
+→ 404 not_found    — unknown machine or runtime
+```
+
+It needs only the **`read`** grant (§5), like `POST /v1/posture/dry-run`: it
+changes nothing, starts no process, and picks no address for the caller. The
+only work it adds beyond a read of `GET /v1/runtimes` is a bounded,
+credential-less request to a server the operator already configured.
+
+**Request.** The body holds `agentSpec`, `permissionMode`, `posture` and
+`sandbox`, and no other field: a field this endpoint does not define — `marker`,
+`sleepAfter`, `handler` included — is `400`, never ignored. `agentSpec` is
+required, `agentSpec.name` is required, and `agentSpec.mcpServers` must name at
+least one server. Each shape check a create runs against these fields — the
+permission mode, the definition's shape, the posture/sandbox combination — runs
+here in the create's order and answers with the create's own `400` message.
+Only then is the definition trimmed to `name`, `access`, `mcpServers` and
+`plugins`: no prompt, instructions, knowledge, model or other field is judged or
+forwarded to a peer.
+
+**Answer.** One row per requested name, in request order, every requested name
+present. Each of `available` (would a create accept this server on this runtime)
+and `reachable` (can it be reached now) is a `ToolServerJudgement`:
+
+```
+{ "state": "yes" | "no" | "not-known",
+  "reason": "<fixed code>",          // present unless state is yes
+  "evidence": "answered" | "program-found",  // only on reachable: yes
+  "checkedAt": "<rfc3339>" }         // reachable only; omitted on machine-* rows
+```
+
+`state` is a string, so **not known can never be read as `false`** — §5.2 and
+§5.7. `reason` is a fixed code; no credential, URL, command, header or error
+text appears anywhere in an answer. `evidence` says what a `reachable: yes`
+rests on: `answered` (a remote server answered a request) or `program-found` (a
+local server's program exists as a regular executable file; it was not started).
+A row whose `available` is `not-known` never knows more about `reachable`: that
+field reads `not-available` or the same not-known reason. The top-level
+`checkedAt` is how old the whole answer is, and is **absent when the owning
+machine did not answer** (any `machine-*` reason).
+
+The closed sets of reasons (exact spellings in [`../api.md`](../api.md)):
+
+| Field | State | Reasons |
+|---|---|---|
+| `available` | `no` | `not-configured`, `outside-selector`, `runtime-takes-none` |
+| `available` | `not-known` | `runtime-unavailable`, `runtime-cannot-tell`, `create-refused`, the four `machine-*` codes |
+| `reachable` | `no` | `cannot-connect`, `server-unavailable`, `program-missing`, `program-not-executable`, `credential-missing`, `network-closed` |
+| `reachable` | `not-known` | `not-available`, `timed-out`, `unclear-answer`, `check-not-made`, `credential-depends-on-folder`, any `available` not-known reason |
+| either | any | `other`: a reason a newer peer sent that this build does not know |
+
+The `machine-*` codes are `machine-unreachable`, `machine-predates-check`,
+`machine-refused` and `machine-answer-unusable`.
+
+**The create stays the authority.** The check builds the one session a create
+would build for this request — the operator's `createPolicy` access rule,
+`posture` lowering and sandbox policy — and asks the runtime's own decision,
+mirroring the create rather than copying its refusal text:
+
+- `not-configured` / `outside-selector`: the server is not defined on the
+  machine, or its `appliesTo` selector does not include this session.
+- `runtime-takes-none`: the runtime does not declare `supportsAgentSpec` or
+  does not translate a part the definition uses — the create is certain to
+  refuse.
+- `runtime-cannot-tell`: the runtime declares that it translates definitions,
+  but this build cannot check tool servers for it.
+- `runtime-unavailable`: the runtime is enabled but down, starting, retrying, or
+  its kept host answer is that it cannot confine.
+- `create-refused`: the create would refuse the session (its posture, sandbox
+  policy, a missing plugin, a name the runtime will not accept, and so on); the
+  check starts nothing, so it reports `not-known` rather than the refusal text.
+
+When the built session would be refused as `invalid`, the route answers `400`
+with the create's own error; any other refusal answers every row
+`create-refused`.
+
+**Reachability rules.**
+
+- A **local** server is looked at, never started: `program-found` means its
+  program exists as a regular executable file; `program-missing` or
+  `program-not-executable` say it does not.
+- A **remote** server gets one `GET` to its configured URL **without
+  credentials**, on the driver's own context with its own transport (no proxy,
+  no keep-alive reuse, redirects not followed, TLS verification on). A 2xx, or a
+  4xx other than 404/407/408/410 (including **401**, a wrong credential shows
+  only at the create), is `yes` with `answered`. 502/503/504 are
+  `server-unavailable`; a refused connection, no route, an unknown name or the
+  network down are `cannot-connect`; a timeout is `timed-out` (never a negative
+  answer — late is not failed); a redirect, 404, 407, 408, 410, another 5xx, a
+  TLS or malformed-HTTP failure is `unclear-answer`.
+- `credential-missing`: a referenced `{env:…}` value is not supplied to this
+  session; no request is made. `credential-depends-on-folder`: only a
+  `sessionEnv` entry scoped by a folder could supply it, and the check accepts no
+  `cwd` (accepting one would let a `read` caller learn which folders exist).
+- `network-closed`: the session's sandbox would close the network (from the
+  request or the operator's policy), so a remote server cannot be reached.
+- `check-not-made`: the check could not be made now — a proxy variable in the
+  session's environment (the check has no proxy, as sessions do not inherit
+  one), no free slot, or a cached answer too old to serve.
+- `not-available`: reachability of a server whose availability is already
+  `not-known`.
+
+Remote answers are cached per server name for 30 seconds; one check is in
+flight per server and at most four run at once on a driver. An outbound check
+may run for 10 seconds on its own context; the request waits for the shorter of
+5 seconds and 90% of its own deadline, and a late answer serves the next ask.
+`Shutdown` cancels checks in flight. A check sends no credential, logs no URL or
+value, and names no server the caller did not name.
+
+**Peers.** A runtime that resolves to a peer is forwarded only the trimmed
+request, with the peer judged by the `read` grant it gives the relaying
+machine. The peer's answer is read with a 64 KiB limit and rebuilt from the
+request: machine, runtime and names come from the request; states and evidence
+must be in the closed sets and times must parse; an unknown reason with a valid
+state becomes `other`; a missing, repeated or contradictory row, an oversized or
+malformed body, or any other error is `machine-answer-unusable`. A peer that
+does not answer at all is `machine-unreachable`; a peer whose build predates
+this route is `machine-predates-check`; a peer that refuses the relaying
+credential is `machine-refused`; a peer's `404` that is not a missing route is
+this service's own `404` (`"unknown runtime"`). A relayed call's default
+deadline is 3 seconds.
+
+**What the check does not promise.** It covers the named servers only, and only
+the availability and reachability those rules can see. A create can still fail
+for another reason: another applicable server the operator's selector gives the
+session that it cannot be given; on Codex a named server with a short credential
+or a program outside the session's folders; a definition named like a built-in
+or operator agent (`plan`, `build`); a plugin that is not configured; under a
+required sandbox policy, `knowledge.home` outside the allowed folders (the check
+drops `knowledge`); or any refusal unrelated to tool servers. A local program
+that exists but exits at once, or cannot run inside the session's sandbox, reads
+`program-found` and `yes`; only the create sees that. A host that silently drops
+packets reads `timed-out`, never `no`. A kept host answer can be old: a host
+that stopped confining since it was last looked at reads as before until a
+create looks again, as `GET /v1/runtimes` does. **On Codex `reachable` is not
+measured at all**: it reads `not-known` with `runtime-cannot-tell` (or
+`not-available` when availability is not `yes`), because Codex makes no
+start-less probe of its servers.
 
 ### 3.2 Sessions
 

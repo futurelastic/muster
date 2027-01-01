@@ -154,6 +154,7 @@ the same on every machine running one build.
 | `GET` | `/v1/machines` | Known machines and whether they answered | — ⚠️ | always |
 | `GET` | `/v1/whoami` | What the presented credential may do | none — authentication only | no |
 | `GET` | `/v1/runtimes` | Drivers present (and enabled runtimes that are not usable, with why) and the capabilities they declare | — ⚠️ | always |
+| `POST` | `/v1/machines/{machine}/runtimes/{runtime}/tool-servers/check` | Which named tool servers are available and reachable on a machine and runtime, without starting a session (#1040) | `read` | yes |
 | `GET` | `/v1/sessions` | List sessions, filtered | — ⚠️ | `scope` |
 | `GET` | `/v1/sessions/closed` | Sessions that ended within the retention window | — ⚠️ | `scope` |
 | `GET` | `/v1/sessions/watch` | Long-poll the event feed | — ⚠️ | `scope` |
@@ -835,6 +836,163 @@ are open sets: compare strings, and ignore a value you do not know.
 own on the terminal runtime's default account, on the machine it runs on. It is a subcommand, not a
 route: it reads the state directory and calls nothing. See
 [client-guide.md](client-guide.md#running-a-command-on-the-default-account-without-a-session).
+
+### `POST /v1/machines/{machine}/runtimes/{runtime}/tool-servers/check`
+
+Ask which of the tool servers an agent definition names are available on a
+machine and runtime, and whether they can be reached, **without starting a
+session** (muster #1040). It needs only the **`read`** grant, like
+`POST /v1/posture/dry-run`: it starts nothing, changes nothing, and the caller
+picks no address. On a peer, the peer judges the relaying machine by the
+`read` grant it gives it; a `401` from the peer reads `machine-refused`.
+
+Body:
+
+```json
+{ "agentSpec": { "name": "reviewer", "access": "ask",
+                 "mcpServers": ["docs", "search", "wiki", "cards"] },
+  "permissionMode": "…", "posture": {}, "sandbox": {} }
+```
+
+Only `agentSpec.name` and a non-empty `agentSpec.mcpServers` are required. A
+client may send its whole definition; after the same request checks a create
+runs, the service keeps `name`, `access`, `mcpServers` and `plugins` and drops
+the rest before judging or relaying, so no prompt, instructions, knowledge or
+model crosses to a peer. A misspelt `permissionMode`, a bad `sandbox` or
+`posture`, the mutually exclusive combinations a create refuses, and a bad
+definition are each a `400` with the **create's own message**. An unknown
+field — `marker`, `sleepAfter`, `handler` included — is a `400`, and the body
+is limited to 1 MiB (`413`).
+
+Answer:
+
+```json
+{ "machine": "m", "runtime": "opencode", "checkedAt": "2026-12-31T10:00:00Z",
+  "servers": [
+    { "name": "docs",   "available": {"state": "yes"},
+      "reachable": {"state": "yes", "evidence": "answered", "checkedAt": "…"} },
+    { "name": "search", "available": {"state": "yes"},
+      "reachable": {"state": "no", "reason": "cannot-connect", "checkedAt": "…"} },
+    { "name": "wiki",   "available": {"state": "no", "reason": "not-configured"},
+      "reachable": {"state": "not-known", "reason": "not-available"} },
+    { "name": "cards",  "available": {"state": "no", "reason": "outside-selector"},
+      "reachable": {"state": "not-known", "reason": "not-available"} } ] }
+```
+
+- One row per requested name, in request order, and every requested name gets a
+  row.
+- `state` is `yes`, `no` or `not-known`. It is a string, so **not known can
+  never be read as `false`**: the runtime could not tell, the machine did not
+  answer, or the check ran out of time.
+- `reason` is present unless the state is `yes`. It is a fixed code; no
+  credential, URL, command, header or error text appears in an answer.
+- `evidence` is present only on `reachable: yes`: `answered` (a remote server
+  answered a request) or `program-found` (a local server's program exists as a
+  regular executable file; it was not started).
+- The top-level `checkedAt` is how old the answer is, and is **absent when the
+  owning machine did not answer** (any `machine-*` reason). A `reachable`
+  judgement may carry its own `checkedAt`: a remote result may be served from a
+  30-second cache.
+- A row whose `available` is `not-known` never carries a `reachable` answer
+  that knows more; `reachable` then reads `not-available` or the same not-known
+  reason.
+
+| Field | State | Reasons |
+|---|---|---|
+| `available` | `no` | `not-configured`, `outside-selector`, `runtime-takes-none` |
+| `available` | `not-known` | `runtime-unavailable`, `runtime-cannot-tell`, `create-refused`, the four `machine-*` codes |
+| `reachable` | `no` | `cannot-connect`, `server-unavailable`, `program-missing`, `program-not-executable`, `credential-missing`, `network-closed` |
+| `reachable` | `not-known` | `not-available`, `timed-out`, `unclear-answer`, `check-not-made`, `credential-depends-on-folder`, any `available` not-known reason |
+| either | any | `other`: a peer sent a reason this build does not know |
+
+The `machine-*` codes are `machine-unreachable`, `machine-predates-check`,
+`machine-refused` and `machine-answer-unusable`.
+
+**Matching a create.** The create stays the authority. The service builds the
+session a create would build for this request — the operator's `createPolicy`
+access rule, `posture` lowering, and sandbox policy — and runs the runtime's
+own decision:
+
+- `not-configured`: the machine's operator has defined no such server.
+- `outside-selector`: the server exists, but its `appliesTo` selector does not
+  include this session.
+- `runtime-takes-none`: the runtime does not translate `agentSpec.mcpServers`
+  (or another part the definition uses) — the create is certain to refuse.
+- `runtime-cannot-tell`: the runtime declares that it translates definitions,
+  but this build cannot check tool servers for it.
+- `runtime-unavailable`: the runtime is enabled but down, starting or retrying.
+- `create-refused`: the request would be refused at create (its posture,
+  sandbox policy, a missing plugin, a name the runtime will not accept, and so
+  on). The check starts nothing, so it reports `not-known` rather than copying
+  the refusal's text.
+
+For a runtime that takes the definition, **availability is judged on every
+request**, with `not-configured`, `outside-selector` and policy refusals as
+above. **Reachability**:
+
+- A **local** server is looked at, never started: `yes` with `evidence:
+  "program-found"` says only that its program exists as a regular executable
+  file (`program-missing` or `program-not-executable` say it does not).
+- A **remote** server gets one `GET` to its configured URL, **without
+  credentials**. `server-unavailable` covers 502/503/504; `cannot-connect`
+  covers a refused connection, no route, an unknown name or the network being
+  down; `timed-out` covers a timeout (never a negative answer — late is never
+  `no`); `unclear-answer` covers a redirect (not followed), a 404/407/408/410 or
+  other 5xx, and TLS/HTTP failures. A `401` means the server is up and reads
+  `yes` with `evidence: "answered"`. Redirects are not followed and TLS
+  verification stays on.
+- `credential-missing` means a referenced `{env:…}` value is not supplied to
+  this session; no request is made. `credential-depends-on-folder` means only a
+  `sessionEnv` entry scoped by a folder could supply it, and `cwd` is not part
+  of this check (accepting one would let a `read` caller learn which folders
+  exist).
+- `network-closed` means the session's sandbox would close the network (from
+  the request or the operator's policy), so a remote server cannot be reached.
+- `check-not-made` means the check could not be made now: a proxy variable in
+  the session's `sessionEnv` (the check has no proxy, as sessions do not inherit
+  one), no free slot, or a cached result that is too old to serve.
+- `not-available` is the reachability of a server whose availability is already
+  `not-known` (for example `not-configured`).
+- `other` is any reason this build does not know, which only a newer peer can
+  send; its state is still trustworthy.
+
+Remote results are cached per server name for 30 seconds. One check is in
+flight per server and at most four run at once; a check may run for 10 seconds
+on its own context, and the request waits for the shorter of 5 seconds and 90%
+of its deadline. A result that arrives after the request stopped waiting serves
+the next ask. `Shutdown` cancels checks in flight. **A check sends no
+credential, logs no URL or value, and names no server the caller did not
+name.**
+
+**Peers.** When the runtime resolves to a peer, the relay forwards only the
+trimmed request. The peer's answer is read with a 64 KiB limit and rebuilt:
+machine, runtime and names come from the request; states and evidence must be
+in the closed sets and times must parse; an unknown reason with a valid state
+becomes `other`; a missing, repeated or contradictory row, an oversized or
+malformed body, or any other error is `machine-answer-unusable`. A peer that
+does not answer at all (connection failure, deadline, marked down) is
+`machine-unreachable`; a peer whose build predates this route is
+`machine-predates-check`; a peer that refuses the relaying machine's credential
+is `machine-refused`; and a peer's `404` that is not a missing route is this
+service's own `404` (`not_found`, `"unknown runtime"`). A relayed call's default
+deadline is 3 seconds.
+
+**What the check does not promise.** It covers the named servers only. A
+create can still fail for another reason: a server the operator's selector
+gives the session that it cannot be given; a named server on Codex with a
+short credential or a program outside the session's folders; a definition
+named like a built-in or operator agent (`plan`, `build`); a plugin that is not
+configured; **under a required sandbox policy, `knowledge.home` outside the
+allowed folders** (the check drops `knowledge`); or any refusal unrelated to
+tool servers. A local program that exists but exits at once, or cannot run
+inside the session's sandbox, reads `program-found` (and `yes`): only the
+create sees that. A host that silently drops packets always reads `timed-out`,
+never `no`. A kept host answer can be old: a host that stopped confining since
+it was last looked at reads as before until a create looks again, and
+`GET /v1/runtimes` has the same property. **On Codex, reachability is not
+measured at all**: `reachable` reads `not-known` with `runtime-cannot-tell`
+(or `not-available` when availability is not `yes`), because Codex makes no
+start-less probe of its servers.
 
 ### `GET /v1/sessions`
 

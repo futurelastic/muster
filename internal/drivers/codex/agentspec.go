@@ -54,13 +54,20 @@ func (d *Driver) checkDefinition(spec fleet.SessionSpec) error {
 		return &fleet.Error{Kind: fleet.ErrorUnsupported, Reason: reason, Machine: d.machine,
 			Message: "create: the codex runtime does not translate " + strings.Join(missing, ", ") + "; " + then}
 	}
+	return d.checkDefinitionAccess(a, spec.Sandbox)
+}
+
+// checkDefinitionAccess is the part of checkDefinition that judges the
+// definition's access against the create's sandbox, before anything of the
+// session exists.
+func (d *Driver) checkDefinitionAccess(a *fleet.AgentSpec, sb *fleet.SandboxSpec) error {
 	switch {
 	case a.Access == fleet.AgentAccessAllow:
 		// Also where the machine's policy adds a sandbox: that would be another access than
 		// the one asked for.
 		return d.refuse(fleet.ErrorUnsupported, "agentSpec.access `allow`, sent or set by this machine's createPolicy, asks for a session with no sandbox, "+
 			"and the codex runtime starts none; `sandboxed` acts without asking inside the sandbox")
-	case a.Access == fleet.AgentAccessAsk && spec.Sandbox == nil:
+	case a.Access == fleet.AgentAccessAsk && sb == nil:
 		return d.refuse(fleet.ErrorUnsupported, "a session of the codex runtime runs only inside this service's sandbox, and agentSpec.access `ask` brings none: "+
 			"send the definition without `access` and with `sandbox` (an empty object is enough)")
 	}

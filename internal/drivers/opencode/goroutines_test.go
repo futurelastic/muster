@@ -77,6 +77,8 @@ var goroutineStarts = map[string][]goroutineStart{
 	"subscribe.go:attachOrRetry": {{test: "TestRecover_ALateAttachThatPanickedEndsTheStreamAsAGap"}},
 	"subscribe.go:openBus":       {{reason: "a timer that cancels a connection attempt; reads nothing"}},
 
+	"toolservercheck.go:remoteCheck": {{test: "TestRecover_ARemoteToolCheckThatPanickedAnswersItsWaitersNotKnown"}},
+
 	"trail.go:turnOverTrail": {{reason: "reads the process table"}},
 
 	"wedge.go:startReplace": {{test: "TestRecover_AReplacementThatPanickedIsNotLeftRestarting"}},
