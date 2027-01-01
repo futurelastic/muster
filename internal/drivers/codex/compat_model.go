@@ -155,14 +155,17 @@ type compatModel struct {
 
 // toolPath is where the tool server is, which the sessions get as their messaging tool,
 // and notesPath another one of the settings, whose calls a person is asked about. Both have
-// the one tool compatTool, and the other also compatBare, which takes nothing.
+// the one tool compatTool, and the notes one also compatBare, which takes nothing, and
+// compatReadOnly, which Codex is told is read-only (the driver's `"prompt"` must still ask
+// about it).
 const (
-	toolPath    = "/tools"
-	notesPath   = "/notes"
-	serversPath = "/servers/remote"
-	notesServer = "muster-compat-notes"
-	compatTool  = "note"
-	compatBare  = "ping"
+	toolPath       = "/tools"
+	notesPath      = "/notes"
+	serversPath    = "/servers/remote"
+	notesServer    = "muster-compat-notes"
+	compatTool     = "note"
+	compatBare     = "ping"
+	compatReadOnly = "peek"
 )
 
 func startCompatModel() (*compatModel, error) {
@@ -205,11 +208,13 @@ func (m *compatModel) release(name string) {
 }
 
 // settings are the lines that send the built-in provider here. A body is otherwise zstd,
-// which the standard library does not read.
+// which the standard library does not read. The notes server is written with the same
+// `default_tools_approval_mode = "prompt"` the driver gives an operator server under
+// `default`, so the checks prove that value on the real server (muster #1038).
 func (m *compatModel) settings(text string) string {
 	return fmt.Sprintf("openai_base_url = \"http://%s/v1\"\nchatgpt_base_url = \"http://%s/backend-api\"\n", m.addr, m.addr) +
 		strings.Replace(text, "[features]\n", "[features]\nenable_request_compression = false\n", 1) +
-		fmt.Sprintf("\n[mcp_servers.%s]\nurl = \"http://%s%s\"\n", notesServer, m.addr, notesPath)
+		fmt.Sprintf("\n[mcp_servers.%s]\nurl = \"http://%s%s\"\ndefault_tools_approval_mode = \"prompt\"\n", notesServer, m.addr, notesPath)
 }
 
 func (m *compatModel) teach(name string, steps ...step) {
@@ -432,8 +437,12 @@ func (m *compatModel) tool(w http.ResponseWriter, r *http.Request, body []byte) 
 		all := []any{map[string]any{"name": compatTool, "description": "Writes a text down.",
 			"inputSchema": map[string]any{"type": "object", "properties": map[string]any{"text": map[string]any{"type": "string"}}}}}
 		if r.URL.Path == notesPath {
-			all = append(all, map[string]any{"name": compatBare, "description": "Says that it is there.",
-				"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}}})
+			all = append(all,
+				map[string]any{"name": compatBare, "description": "Says that it is there.",
+					"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}}},
+				map[string]any{"name": compatReadOnly, "description": "Only looks.",
+					"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}},
+					"annotations": map[string]any{"readOnlyHint": true}})
 		}
 		result = map[string]any{"tools": all}
 	case "tools/call":

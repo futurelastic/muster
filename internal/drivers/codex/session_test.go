@@ -281,7 +281,7 @@ func TestSession_CreatedAndClosed(t *testing.T) {
 	if len(want) != 0 {
 		t.Errorf("the session's environment lacks %v", want)
 	}
-	for _, line := range []string{"web_search = \"disabled\"", "plugins = false", "apps = false", "image_generation = false",
+	for _, line := range []string{"web_search = \"disabled\"", "plugins = false", "apps = false", "image_generation = false", "shell_snapshot = false",
 		"[projects.\"" + cwd + "\"]\ntrust_level = \"untrusted\""} {
 		if !strings.Contains(start.Settings, line) {
 			t.Errorf("the settings lack %q:\n%s", line, start.Settings)

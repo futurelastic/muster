@@ -432,7 +432,7 @@ var catalogue = []Spec{
 		ID:       "CX-ASK",
 		Runtime:  RuntimeCodex,
 		Gate:     GateMust,
-		Asserts:  "The three approval requests come as the driver reads them, a tool call without arguments and a sub-agent's request among them, and the item of a change of a file before its request. Allowing is for one call; a refusal and a cancel do what the driver says they do; an interrupt takes the request back, a sub-agent's too, and the next message is read. A forged MCP form is declined without being shown and no person is asked about it.",
+		Asserts:  "The three approval requests come as the driver reads them, a tool call without arguments, a tool the server marks `readOnlyHint` and a sub-agent's request among them, and the item of a change of a file before its request. Allowing is for one call; a refusal and a cancel do what the driver says they do; an interrupt takes the request back, a sub-agent's too, and the next message is read. A form marked as a call of another tool of its own server is declined without being shown and no person is asked about it.",
 		ReliedOn: []string{"internal/drivers/codex/approval.go#newAsk", "internal/drivers/codex/approval.go#askChange"},
 	},
 	{

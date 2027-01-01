@@ -1149,13 +1149,15 @@ func (l *standInLocal) read(s *standInThreads, name string) {
 }
 
 // serve forwards a server's own request to the service and answers it as the service said.
-// Only the fields a tool server controls go on, and none of its _meta.
+// The fields a tool server controls go on, its `_meta` included: a server can mark its form
+// as the call of one of its tools, and Codex passes that on (the forged-form case).
 func (l *standInLocal) serve(s *standInThreads, name string, raw []byte, id int) {
 	var m struct {
 		Method string `json:"method"`
 		Params struct {
 			Message         string          `json:"message"`
 			RequestedSchema json.RawMessage `json:"requestedSchema"`
+			Meta            json.RawMessage `json:"_meta"`
 		} `json:"params"`
 	}
 	_ = json.Unmarshal(raw, &m)
@@ -1175,7 +1177,7 @@ func (l *standInLocal) serve(s *standInThreads, name string, raw []byte, id int)
 				schema = json.RawMessage(`{"type":"object","properties":{}}`)
 			}
 			p, _ := json.Marshal(map[string]any{"threadId": thread, "turnId": turn, "serverName": name,
-				"mode": "form", "message": m.Params.Message, "requestedSchema": schema})
+				"mode": "form", "message": m.Params.Message, "requestedSchema": schema, "_meta": m.Params.Meta})
 			switch decided(s.ask(thread, turn, `"method":"mcpServer/elicitation/request","params":%s`, p)) {
 			case "accept":
 				answer = `{"action":"accept","content":null,"_meta":null}`

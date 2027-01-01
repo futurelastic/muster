@@ -397,6 +397,7 @@ web_search = "disabled"
 plugins = false
 apps = false
 image_generation = false
+shell_snapshot = false
 
 [projects."/work"]
 trust_level = "untrusted"

@@ -31,6 +31,12 @@ const (
 // tool that runs on the provider's side, where no guard here can refuse it. Without
 // `apps = false` the server connects to the provider's tool server, and without
 // `plugins = false` it syncs plugins into the home (both measured on 0.180.0).
+//
+// `shell_snapshot = false` stops the server writing a snapshot of the session's shell
+// environment, credentials and every other `sessionEnv` value included, to
+// `CODEX_HOME/shell_snapshots/<id>.sh`. A seat outlives a session, so a later one could
+// read it. The scan in `CX-SERVERS` and `TestSession_ToolServerSecrets` looks for it
+// (measured on 0.180.0; the file was there before this line was).
 const seatSettings = `cli_auth_credentials_store = "file"
 check_for_update_on_startup = false
 web_search = "disabled"
@@ -39,6 +45,7 @@ web_search = "disabled"
 plugins = false
 apps = false
 image_generation = false
+shell_snapshot = false
 `
 
 // newSeatID is random and says nothing of the account.

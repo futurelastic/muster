@@ -1840,7 +1840,7 @@ A `codex` session gets no tool server from the service user's Codex home. The op
 }
 ```
 
-Codex names are 1 to 32 letters, digits, `-` and `_`, may not contain `__`, may not start with `muster-sessions`, and may not be `codex_apps`. A local `command` must resolve inside the session's granted folders; its server environment is the operator's `environment`, the seat's `HOME` and `TMPDIR`, and the session's `PATH` and `LANG`. Codex always gets `startup_timeout_sec` (the configured timeout, default 10 seconds, at most 20). Approval mode is `prompt` under `default` and `approve` under `auto`/`bypass`. Changing `codex.mcp` is a restart-only edit; `muster doctor` reports the row `runtime.codex.mcp` without values.
+Codex names are 1 to 32 letters, digits, `-` and `_`, may not contain `__`, may not start with `muster-sessions` or `muster_sessions`, and may not be `codex_apps`. A local `command` must resolve inside the session's working folder or one of its read or write grants (so the example's `/usr/local/bin/cards-mcp` needs `/usr/local/bin` among them); its server environment is the operator's `environment`, the seat's `HOME` and `TMPDIR`, and the session's `PATH` and `LANG`. Codex always gets `startup_timeout_sec` (the configured timeout, default 10 seconds, at most 20). Approval mode is `prompt` under `default` and `approve` under `auto`/`bypass`. Changing `codex.mcp` is a restart-only edit; `muster doctor` reports the row `runtime.codex.mcp` without values.
 
 - **A remote server runs outside the session's sandbox.** Its URL and headers are sent to Codex, which makes the
   request with the session's credential; the sandbox sees the session's own processes only, not what the server
@@ -1854,7 +1854,7 @@ Codex names are 1 to 32 letters, digits, `-` and `_`, may not contain `__`, may 
   and no person is asked.
 - **`markers` is refused here.** A server definition's `markers` list is not supported on this runtime; a
   definition that sets it refuses the start (the `opencode.mcp` section's `markers` does not apply).
-- **Reserved names are refused.** A server name containing `__`, or starting with `muster-sessions`, cannot be
+- **Reserved names are refused.** A server name containing `__`, or starting with `muster-sessions` or `muster_sessions`, cannot be
   configured; Codex builds the guard's tool name as `mcp__<server>__<tool>` and the service's own sessions use the
   reserved prefix.
 

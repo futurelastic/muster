@@ -85,6 +85,8 @@ sign-in rows used made-up tokens and a local stand-in for the renewal server).
 | Sign-in that cannot be renewed | the turn fails `unauthorized` and `account/read` then names no account | #907 |
 | Items | the id of a hook's run ends with the call's, also for a refused call; a command that an interrupt ended completes; a sub-agent is a `subAgentActivity` item | #907 |
 | Other local tools | the tools that sleep, tell the time, list models, message a sub-agent, read tool-server resources, view an image, set a goal and ask the user reach the hook. Reading a goal and the script tool's wait do not. In the mode the driver uses the server answers the question tool itself and sends the service nothing | #907 |
+| An operator tool server's call under `default` | the `mcpToolCall` item comes before the request, with the same server, tool and arguments, also for a call without arguments; `"prompt"` is taken and asks a person, also for a tool the server marks `readOnlyHint` | #1038 |
+| The shell snapshot | Codex writes the session's shell environment to `CODEX_HOME/shell_snapshots/<id>.sh`, credentials and every other `sessionEnv` value included; `features.shell_snapshot = false` stops it | #1038 |
 
 Rows marked #907 are what `muster compat --codex` asks of the pinned server again (§ 10): the service's own driver and
 sandbox, a scripted model on loopback and no account. They were measured on Linux; CI runs the checks on both systems.
@@ -646,9 +648,19 @@ the listed models and their efforts. A model that does not take the session's ef
 model does not take, is refused, and nothing is changed.
 
 **Tool servers** are the operator's, as in ADR 805, and the service's messaging tool is one
-more (ADR 639). Under `auto` and `bypass` each is given
-`default_tools_approval_mode = "approve"`; without it Codex refuses the call. Under
-`default` only the messaging tool is. All are passed again on every resume.
+more (ADR 639). What a mode gives an operator's server:
+
+| Mode | `default_tools_approval_mode` | A call of it |
+|---|---|---|
+| `default` | `"prompt"` | every call the guard lets through is asked of a person, a tool the server marks `readOnlyHint` included |
+| `auto`, `bypass` | `"approve"` | nobody is asked; the guard is the only gate, and a form is declined |
+
+The service's own messaging tool is given `"approve"` in every mode: it can only list
+sessions and write to them, so it is never a question for a person (`messaging.go`).
+Without a value under `auto` and `bypass` Codex refuses an operator server's call. The
+pinned release takes both values, and `"prompt"` asks a person about a tool a server marks
+`readOnlyHint` (measured on 0.180.0, `CX-ASK`, § 10). All are passed again on every
+resume.
 
 The messaging tool's server gets the session's own credential as a header in the settings of
 `thread/start`. Its name ends in a digest of that credential, so that no project setting written
@@ -1048,7 +1060,8 @@ It also fails when:
 - a refusal of a steer or an interrupt comes in other words (`CX-WORDS`);
 - an interrupted turn's commands cannot be listed under their items and ended, an earlier turn's is ended too, or a
   sub-agent that works is not stopped with its command (`CX-COMMANDS`);
-- an approval request is not of the form the driver reads, or an answer does something else than §6 says (`CX-ASK`);
+- an approval request is not of the form the driver reads, a tool a server marks `readOnlyHint` is not asked about, a
+  forged form is shown or not told `decline`, or an answer does something else than §6 says (`CX-ASK`);
 - the messaging tool is not connected or not called with the session's credential, or that credential is in a file
   (`CX-MESSAGING`);
 - a model or an effort of a turn does not reach the model, also after a resume (`CX-MODEL`);
