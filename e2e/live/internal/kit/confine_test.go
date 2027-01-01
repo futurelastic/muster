@@ -597,6 +597,31 @@ func runProbeScript(t *testing.T, l Layout, targets ProbeTargets, arg string, en
 	}
 }
 
+// TestCommandNeedsNoArgument runs each instrument's command exactly as a session
+// is asked to, and checks that the evidence lands under that instrument.
+func TestCommandNeedsNoArgument(t *testing.T) {
+	l, targets, cache := setupCell(t)
+	for _, instr := range []Instrument{InstrumentStart, InstrumentTool} {
+		lay := l
+		lay.Instrument = instr
+		script := lay.ScriptPath()
+		if instr == InstrumentTool {
+			script = lay.ToolScriptPath()
+		}
+		if err := os.WriteFile(script, []byte(ProbeScript(lay, targets)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command("sh", "-c", lay.Command())
+		cmd.Env = append(os.Environ(), scriptEnv(cache)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%s: %v\n%s", instr, err, out)
+		}
+		if _, err := os.Stat(lay.DonePath()); err != nil {
+			t.Errorf("%s: the command wrote no done marker under its own instrument: %v", instr, err)
+		}
+	}
+}
+
 // TestProbeScriptShape checks the rendered script's text without running it, so
 // the parts a host cannot exercise (a unix socket, the package-cache variable)
 // are still asserted.

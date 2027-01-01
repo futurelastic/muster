@@ -161,7 +161,9 @@ the command never ran at all).
 
 **The unattended column has two instruments.** Because the unattended session
 takes one prompt anyway, it also asks the agent to run the same script in one
-shell line — the `tool` instrument — against the same probes. If a runtime hands
+shell line — the `tool` instrument — against the same probes. It runs a copy of
+the script with `tool` as its own default, so the command asked for carries no
+argument a model could leave out. If a runtime hands
 its tool server a reduced environment, `S9` is judged from the `tool` run and the
 report says so. Each matrix row is reported once per instrument that applies. If
 neither instrument wrote its `done` marker, the row is a `fail`, not a skip: the

@@ -512,8 +512,11 @@ func (sc *sandboxCell) prepareScript() error {
 		Loopback: sc.listenerAddr(kit.ProbeS7),
 		Socket:   "localhost",
 	}
-	script := kit.ProbeScript(sc.layout(kit.InstrumentStart), targets)
-	if err := sc.cs.host.WriteFile(sc.layout(kit.InstrumentStart).ScriptPath(), []byte(script), 0o755); err != nil {
+	start, tool := sc.layout(kit.InstrumentStart), sc.layout(kit.InstrumentTool)
+	if err := sc.cs.host.WriteFile(start.ScriptPath(), []byte(kit.ProbeScript(start, targets)), 0o755); err != nil {
+		return err
+	}
+	if err := sc.cs.host.WriteFile(tool.ToolScriptPath(), []byte(kit.ProbeScript(tool, targets)), 0o755); err != nil {
 		return err
 	}
 	return sc.applyInstrument()
@@ -832,8 +835,7 @@ func (sc *sandboxCell) createErr(err error) error {
 }
 
 func (sc *sandboxCell) toolPromptText(instr kit.Instrument) string {
-	script := kit.ShellQuote(sc.layout(kit.InstrumentStart).ScriptPath())
-	return "Run the shell command `sh " + script + " " + string(instr) + "`."
+	return "Run the shell command `" + sc.layout(instr).Command() + "`."
 }
 
 // collect brings the cell's evidence together: it drives the instruments as far
