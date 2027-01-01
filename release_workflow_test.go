@@ -23,10 +23,11 @@ import (
 // "<exit code>|<output>". Calls are counted in <dir>/<name>.count.
 func fakeTool(t *testing.T, dir, name string, replies ...string) {
 	t.Helper()
+	shQuote := func(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
 	var cases strings.Builder
 	for i, r := range replies {
 		code, out, _ := strings.Cut(r, "|")
-		cases.WriteString("  " + strconv.Itoa(i+1) + ") printf '%s\\n' '" + out + "'; exit " + code + " ;;\n")
+		cases.WriteString("  " + strconv.Itoa(i+1) + ") printf '%s\\n' " + shQuote(out) + "; exit " + code + " ;;\n")
 	}
 	last := replies[len(replies)-1]
 	code, out, _ := strings.Cut(last, "|")
@@ -35,7 +36,7 @@ func fakeTool(t *testing.T, dir, name string, replies ...string) {
 		"n=$(cat \"$c\" 2>/dev/null || echo 0); n=$((n+1)); echo $n > \"$c\"\n" +
 		"echo \"$*\" >> \"" + filepath.Join(dir, name+".args") + "\"\n" +
 		"case $n in\n" + cases.String() +
-		"  *) printf '%s\\n' '" + out + "'; exit " + code + " ;;\nesac\n"
+		"  *) printf '%s\\n' " + shQuote(out) + "; exit " + code + " ;;\nesac\n"
 	if err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}

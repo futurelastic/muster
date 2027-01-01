@@ -43,21 +43,13 @@ TRUNK="${TRUNK:-main}"
 
 # The definition of "really ran and succeeded" — the verdict script's classify()
 # with two additions: a job that has not finished is `running` (a missing result),
-# not `bad` (#865); and a job that was skipped, or left a Codex step out, is
-# `partial` — a session branch's run that did not need them (#984,
-# scripts/ci-macos-codex-needed.sh), which must not count here.
+# not `bad` (#865); and a job that was skipped, or left any step out, is `partial`
+# — a session branch's run that did not need a group of steps (#984, #1050,
+# scripts/ci-macos-needed.sh), which must not count here. The shared jq
+# definitions live in scripts/ci-macos-complete.jq (#1050, #1051).
 classify() {
-	jq -r '
-	  def unacquired: (.steps | length) == 0 and ((.runner_name // "") == "");
-	  def left_out: any(.steps[]?; (.name | startswith("the codex runtime")) and .conclusion == "skipped");
-	  def kind:
-	    if .status == "completed" then
-	      if .conclusion == "skipped" then "partial"
-	      elif .conclusion == "success" or .conclusion == "neutral" then
-	        if left_out then "partial" else "ok" end
-	      elif .conclusion == "cancelled" and unacquired then "unacquired"
-	      else "bad" end
-	    else "running" end;
+	jq -L "$(dirname "$0")" -r '
+	  include "ci-macos-complete";
 	  def names(k): [.jobs[] | select(kind == k) | "\(.name) (\(.status)/\(.conclusion // "-"))"] | join(", ");
 	  if (.jobs | length) == 0 then "fail\tthe macOS workflow run has no jobs"
 	  elif ([.jobs[] | select(kind == "bad")] | length) > 0 then "fail\tdid not succeed: \(names("bad"))"
