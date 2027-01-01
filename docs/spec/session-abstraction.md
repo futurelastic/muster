@@ -374,6 +374,12 @@ profile under the same name:
   Service lookups are denied except a short allow-list a process needs to resolve users and names
   and write a log line.
 
+**A confined session cannot signal a process outside it, on either platform** (muster #1054). On
+macOS the profile denies `signal` and allows it only to processes in the same sandbox
+(`(allow signal (target same-sandbox))`); on Linux Landlock ABI 6 scopes signals to the sandbox.
+A process the session starts can still be signalled, so its runtime can stop a command it started;
+the session can no longer end another session, the service, or any other process of the service user.
+
 **The temporary directory is the session's own.** Each session has a private `TMPDIR` inside its own
 directory (§4.3, `isolatesEnvironment`); writes to the shared system temporary directories are
 denied, because concurrent sessions would otherwise share a writable directory — a cross-session
@@ -3307,7 +3313,8 @@ half-offered, where the platform cannot deny all three classes. For the opencode
 present on macOS, enforced with the system's `sandbox-exec` and a profile the driver generates, and on
 Linux 6.12 or newer, enforced with Landlock and a seccomp filter applied by the service's own binary
 (`linux-landlock-seccomp`, muster #439, with the same three classes and the stricter closed network
-§2.1 describes); on any other platform or kernel, in the test-only shared mode (one server cannot confine one of its sessions),
+§2.1 describes). Under either mechanism a confined session cannot signal a process outside its
+sandbox, and can still signal one it started (muster #1054); on any other platform or kernel, in the test-only shared mode (one server cannot confine one of its sessions),
 or when the service itself already runs inside a sandbox (a profile cannot be nested), it is absent
 and the reason is in the refusal. On a host that can confine, the opencode driver also declares it
 **only where the runtime was measured to start under the policy** (muster #456): the runtime's own

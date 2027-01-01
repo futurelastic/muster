@@ -115,7 +115,8 @@ label)
 		TestEndLabelled_TouchesNoOther \
 		TestLabel_CannotBeLeft \
 		TestLabel_AnUnrelatedProcessThatEnds \
-		TestProfile_WithoutASessionIsUnchanged
+		TestProfile_WithoutASessionIsUnchanged \
+		TestProfile_DeniesSignalOutsideAndAllowsAChildInside
 	;;
 driver)
 	side_by_side ./internal/drivers/codex '^Test(SignIn_|Session_[^O]|Session_OperatorToolServers|Create_|Close_|Restart_|Resume_|Seat_|Revive_|Rollout_|Switch_|Routes_|Send_|Respond_|Interrupt_|View_|Take_|GiveBack_|Start_|SystemProblem|Instructions_|RemoveAccount_|Models_|LoadModels_|Turns_|Settle_|SpeakerWrite|Compat_|Candidate_)' \
