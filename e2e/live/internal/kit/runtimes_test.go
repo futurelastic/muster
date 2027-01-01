@@ -19,8 +19,8 @@ func TestSeatlessRuntimesLeadThePairs(t *testing.T) {
 }
 
 func TestOnlyASeatRuntimeHasTraits(t *testing.T) {
-	if Traits("opencode") != (RuntimeTraits{}) {
-		t.Error("opencode has traits")
+	if Traits("claude-code-tmux") != (RuntimeTraits{}) {
+		t.Error("claude-code-tmux has traits")
 	}
 	if c := Traits(RuntimeCodex); !c.NeedsSandbox || !c.Seats || c.ServerProgram == "" {
 		t.Errorf("codex traits = %+v", c)
@@ -57,5 +57,34 @@ func TestSkipsNetworkRow(t *testing.T) {
 		if got := SkipsNetworkRow(c.rt, c.row, c.closed); got != c.want {
 			t.Errorf("SkipsNetworkRow(%q, %q, %v) = %v", c.rt, c.row, c.closed, got)
 		}
+	}
+}
+
+func TestDeclareACP(t *testing.T) {
+	t.Cleanup(func() { DeclareACP(nil) })
+	if Traits("my-agent") != (RuntimeTraits{}) {
+		t.Fatal("an undeclared id has traits")
+	}
+	DeclareACP([]RuntimeID{"my-agent"})
+	got := Traits("my-agent")
+	if !got.ProjectToolConfig || !got.GuardCells || !got.HoldsSends || got.GuardByAgentSpec || got.NoToolConfig {
+		t.Errorf("acp traits: %+v", got)
+	}
+	if !IsServer("/opt/agent/opencode acp --hostname 127.0.0.1 --port 0", got.ServerProgram) {
+		t.Error("the agent in its protocol mode is not found as the server")
+	}
+	if !got.RestartsItself {
+		t.Error("an acp runtime starts an ended agent again, so D2 has to hold it")
+	}
+	if IsServer("/opt/agent/opencode serve --port 4096", got.ServerProgram) {
+		t.Error("a native server is taken for an acp one")
+	}
+	native := Traits(RuntimeOpencode)
+	if !native.GuardByAgentSpec || native.HoldsSends || native.ServerProgram != "" {
+		t.Errorf("native traits: %+v", native)
+	}
+	DeclareACP(nil)
+	if Traits("my-agent") != (RuntimeTraits{}) {
+		t.Error("a new declaration keeps the old ids")
 	}
 }

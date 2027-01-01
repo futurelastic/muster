@@ -284,3 +284,19 @@ func TestDeniedCommandAndRevoke(t *testing.T) {
 		t.Error("the denied command is not scrubbed from the report")
 	}
 }
+
+func TestLoadConfigGuardedRuntimes(t *testing.T) {
+	cfg, err := LoadConfig([]string{
+		EnvACPRuntimes + "=my-agent, other-agent",
+		"MUSTER_E2E_MACHINE_A_TEST_GUARD=e2eguard",
+	}, time.Unix(0, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(cfg.ACPRuntimes, "|"); got != "my-agent|other-agent" {
+		t.Errorf("acp runtimes = %q", got)
+	}
+	if got := cfg.Machine("machine-a").TestGuard; got != "e2eguard" {
+		t.Errorf("test guard = %q", got)
+	}
+}

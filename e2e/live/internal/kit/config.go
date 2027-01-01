@@ -26,6 +26,10 @@ const (
 	EnvDisruptive  = "MUSTER_E2E_DISRUPTIVE"
 	EnvRestartWait = "MUSTER_E2E_RESTART_WAIT"
 
+	// EnvACPRuntimes lists the runtime ids that are `acp` runtimes with the
+	// opencode profile. No route says which driver serves a runtime.
+	EnvACPRuntimes = "MUSTER_E2E_ACP_RUNTIMES"
+
 	envPrefix    = "MUSTER_E2E_"
 	envModel_    = envPrefix + "MODEL_"
 	envVersion_  = envPrefix + "VERSION_"
@@ -45,6 +49,7 @@ const (
 	machineRestart = "_RESTART"
 	machineDenied  = "_DENIED_COMMAND"
 	machineRevoke  = "_REVOKE"
+	machineGuard   = "_TEST_GUARD"
 
 	// DisruptiveOnly restarts a service only when every session it holds is one
 	// this run created. DisruptiveShared restarts it anyway, and adds the D0
@@ -86,6 +91,10 @@ type MachineConfig struct {
 	// Revoke is "1" when a person is there to end a seat's sign-in at the
 	// provider while the run waits (`MUSTER_E2E_<ID>_REVOKE`).
 	Revoke string
+	// TestGuard says that machine's guarded runtimes use the suite's test guard
+	// (e2e/live/testdata/guard.js), and is the name `opencode.plugins` gives it
+	// there (`MUSTER_E2E_<ID>_TEST_GUARD`).
+	TestGuard string
 }
 
 // Config is everything the harness was told. It is read once and needs no
@@ -103,6 +112,8 @@ type Config struct {
 	// and empty in every other one.
 	Disruptive  string
 	RestartWait time.Duration
+	// ACPRuntimes are the runtime ids of EnvACPRuntimes.
+	ACPRuntimes []string
 
 	machines map[string]MachineConfig // keyed by NormalizeID(machine id)
 	models   map[string]string        // keyed by NormalizeID(runtime id)
@@ -156,6 +167,7 @@ func LoadConfig(environ []string, now time.Time) (*Config, error) {
 		cfg.TokenFile = "~/" + defaultToken
 	}
 	cfg.Expect = splitCSV(env[EnvExpect])
+	cfg.ACPRuntimes = splitCSV(env[EnvACPRuntimes])
 
 	age := env[EnvSweepAge]
 	if age == "" {
@@ -226,6 +238,8 @@ func LoadConfig(environ []string, now time.Time) (*Config, error) {
 			mc.DeniedCommand = value
 		case machineRevoke:
 			mc.Revoke = value
+		case machineGuard:
+			mc.TestGuard = value
 		}
 		cfg.machines[id] = mc
 	}
@@ -273,7 +287,7 @@ func NormalizeID(id string) string {
 // `_TOKEN_FILE` is not read as `_FILE`.
 func splitMachineKey(key string) (id, suffix string, ok bool) {
 	rest := strings.TrimPrefix(key, envPrefix)
-	for _, s := range []string{machineTOKEN, machineCWD, machineURL, machineSSH, machineOS, machineADDR, machineRestart, machineDenied, machineRevoke} {
+	for _, s := range []string{machineTOKEN, machineCWD, machineURL, machineSSH, machineOS, machineADDR, machineRestart, machineDenied, machineRevoke, machineGuard} {
 		if strings.HasSuffix(rest, s) {
 			id = strings.TrimSuffix(rest, s)
 			if id != "" {

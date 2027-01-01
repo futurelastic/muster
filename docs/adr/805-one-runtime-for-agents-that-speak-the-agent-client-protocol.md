@@ -1,13 +1,14 @@
 # 805 — one runtime for agents that speak the Agent Client Protocol
 
-Status: **accepted, partly built** (muster #805, first child of #817). The driver creates and
+Status: **accepted; built and proven on Linux for the `opencode` profile** (muster #805, first child of
+#817; proof in §9, one known failure there, muster #1055). The driver creates and
 closes sessions with the `opencode` profile (muster #892), runs their turns, with resume
 after a restart (muster #893), lists their models (muster #919), shows and answers their
 permission requests (muster #894), serves their record and turns (muster #895), switches a
 running session's model and effort, reports its environment and credentials (muster #936), and
 puts the service's sandbox around a session that asks for one (muster #896).
-Every other statement about what the runtime does is a decision to be built. Statements under
-*What was measured* are things an agent did.
+§9 says what the proof run showed. A statement neither listed here nor measured is a decision, not
+a report. Statements under *What was measured* are things an agent did.
 
 Measured while building the first part (opencode 1.19.6, Linux x64): with the configuration
 folder read-only the runtime installs no packages into the home, and a first `session/new`
@@ -402,6 +403,13 @@ A second process is never started on a session while the first is not confirmed 
 one lock per agent home, held by its keeper, because the agent itself may not refuse
 (measured).
 
+**`session/load` against the agent** (muster #897, 1.19.6, a stand-in model server). The
+measured agent declares `resume`, so a build made to pass `resume` over was run for this.
+After the agent was killed the next send loaded the session: the agent gave back a token
+from before, the record held the earlier entries unchanged and gained the two new ones,
+and nothing the replay held was served again. The replay itself sends each message as one
+piece, with tool calls, before the load is answered.
+
 Rejected: **the service holding the pipes itself.** It is the smaller build, and it ends
 every running turn at every update. Rejected: **relying on the agent to keep the record** — one of the two
 measured restores without replay, and `load` replay carries none of the service's own
@@ -635,6 +643,44 @@ give this runtime one.
    and is answered. The process never holds two prompts.
 6. Interrupt with a permission request pending: the next send is answered.
 7. A killed agent process: the session is resumed with its history, or reads `dead`.
+
+**Results** (muster #897, 2026-12-31 and 2027-01-01): opencode 1.19.6 on Linux x64, one free hosted
+model and the same test guard for both runtimes. The two "machines" were two services on one host,
+each with a state directory of its own, so no cell crossed a real network, and macOS was not run.
+
+| Cells | `acp` | native (control) |
+|---|---|---|
+| `P1`–`P7` | pass | pass |
+| `L1`–`L4`, `L5a`, `L5b`, `L7`, `L8`, `L10`, `FX1` | pass | pass |
+| `L6` | pass; the effort switch was not exercised, the model takes no level | skip: nothing to switch |
+| `L9` | skip: no resume | skip: no resume |
+| `F1`–`F8`, both directions | pass | pass |
+| `F9`, both directions | **fail** (muster #1055) | **fail**, for the same reason |
+| `F10` | skip: no machine list is served | same |
+| `X2`–`X6` | pass | `X2`, `X3` pass; `X4` and `X5` run once, from the `acp` runtime; `X6` skips: no environment report |
+| `X1`, `X7` | skip: no agent spec, no usage | pass |
+| `S1`–`S7`, `S10`, `none`, `open`, `unattended` (with `S2t`–`S10t`) | pass | pass |
+| `S1`–`S8`, `S10`, `closed` | skip: a closed network is not declared | pass |
+| `S8` | pass on the entry; skips through a peer, where the suite places no unix listener | same |
+| `S9` | skip: no package cache | pass; skips in the `none` column, which asks for none |
+| `S11`, `S12`, `S14` | skip: confinement and `unattended` can be enforced, and no required rule reaches the runtime | same |
+| `S13` | pass | pass |
+| `G1`–`G7` | pass | pass |
+| `D1`, `D1t`, `D2` | pass (`D2` on the entry) | pass |
+| `D3` | pass | no row: it runs once per peer, from the `acp` runtime |
+| `D0` (`shared`, both services) | pass, against a stand-in model server | pass, the same |
+
+`D0` judges which sessions a restart leaves, and the free model's allowance had run out, so that one
+run used a stand-in model server. `D1`–`D3` passed against the hosted model before it.
+
+`F9` is a fault of the service, not of the runtime's work: a bare id that no runtime holds, such as
+one just closed, answers 400 where 404 is due, because the `acp` driver's "no such session" is read as
+"could not be asked". No capability is declared unsupported for it. `?runtime=` answers 404.
+
+Two things the run taught about the suite, both fixed in it: a model may run the probe script without
+its argument, so the tool run has a script of its own; and the service resumes an ended `acp` agent,
+so `D2` has to keep it from starting. A refused model call shows as a turn that keeps retrying, so
+in a report it reads as "no reply".
 
 ## Build issues that follow
 

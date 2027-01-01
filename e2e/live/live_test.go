@@ -244,6 +244,9 @@ func TestLive(t *testing.T) {
 	// The cells only one runtime has run after the shared ones, one at a time:
 	// some of them need every free seat.
 	h.runCodex()
+	// The guard cells end an agent's process and hold its calls, so they too
+	// run one at a time.
+	h.runGuarded()
 	if h.cfg.Tier == tierFull {
 		h.runFixtures()
 	}
@@ -256,6 +259,12 @@ func newHarness(ctx context.Context, cfg *kit.Config) (*harness, error) {
 	if err != nil {
 		return nil, err
 	}
+
+	acp := make([]kit.RuntimeID, 0, len(cfg.ACPRuntimes))
+	for _, id := range cfg.ACPRuntimes {
+		acp = append(acp, kit.RuntimeID(id))
+	}
+	kit.DeclareACP(acp)
 
 	ledger, err := loadLedger()
 	if err != nil {
@@ -399,6 +408,7 @@ func (h *harness) skipEverything(reason string) {
 	// so smoke's report stays free of S rows.
 	h.skipSandbox(reason)
 	h.skipCodex(reason)
+	h.skipGuarded(reason)
 	// The cross pass runs only in the full tier; skipCrossPlan is a no-op
 	// otherwise, so smoke's report stays free of X rows.
 	for _, p := range h.crossPlans() {

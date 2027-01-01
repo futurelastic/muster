@@ -895,6 +895,9 @@ func (st *cellState) l5b(ctx context.Context) error {
 	if err := labelsVerdict(resp, st.relayed()); err != nil {
 		return err
 	}
+	// A fresh value: a second decode into the first one keeps its map entries,
+	// and would read the deleted label back.
+	sess = kit.Session{}
 	if err := resp.Decode(&sess); err != nil {
 		return err
 	}
