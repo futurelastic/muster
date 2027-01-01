@@ -73,6 +73,9 @@ func TestDeclareACP(t *testing.T) {
 	if !IsServer("/opt/agent/opencode acp --hostname 127.0.0.1 --port 0", got.ServerProgram) {
 		t.Error("the agent in its protocol mode is not found as the server")
 	}
+	if !got.RestartsItself {
+		t.Error("an acp runtime starts an ended agent again, so D2 has to hold it")
+	}
 	if IsServer("/opt/agent/opencode serve --port 4096", got.ServerProgram) {
 		t.Error("a native server is taken for an acp one")
 	}

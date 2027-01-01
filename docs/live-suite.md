@@ -304,6 +304,9 @@ MUSTER_E2E_ACP_RUNTIMES=<RUNTIME>[,<RUNTIME>…]
 An id named there also gets its tool server through the working folder's
 `opencode.json` (which is how the `S` cells give it their probe: a create takes
 no `mcpConfig`), and `D2` finds its server by the `acp` on its command line.
+The service resumes an ended agent by itself, so `D2` holds the session down as it
+does a Codex one: it grants a folder, turns it into a link before it ends the
+agent, and puts it back before the revive.
 
 | Cell | What it proves |
 |---|---|

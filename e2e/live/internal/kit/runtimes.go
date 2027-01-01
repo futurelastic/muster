@@ -83,7 +83,10 @@ func Traits(rt RuntimeID) RuntimeTraits {
 	case rt == RuntimeOpencode:
 		return RuntimeTraits{ProjectToolConfig: true, GuardCells: true, GuardByAgentSpec: true}
 	case acpRuntimes[rt]:
-		return RuntimeTraits{ProjectToolConfig: true, GuardCells: true, HoldsSends: true, ServerProgram: "acp"}
+		// The driver resumes an agent that ended (the `G7` cell), so D2 has to
+		// keep it from starting, as it does on Codex.
+		return RuntimeTraits{ProjectToolConfig: true, GuardCells: true, HoldsSends: true, ServerProgram: "acp",
+			RestartsItself: true}
 	}
 	return RuntimeTraits{}
 }
