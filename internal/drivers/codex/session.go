@@ -97,6 +97,9 @@ type startRecord struct {
 	Marker   string   `json:"marker"`
 	// Agent is the name of the create's definition, "" for none (agentspec.go).
 	Agent string `json:"agent"`
+	// McpServers are the tool servers the create's definition named, kept so a resume
+	// that no longer finds every one of them waits for it instead of starting without.
+	McpServers []string `json:"mcpServers,omitempty"`
 	// ContextRef is the create's, or definitionOnly, or instructionsOnly. ContextDigest is
 	// of the developer instructions, which are kept in the session's folder; both are ""
 	// when there are none.
@@ -195,6 +198,7 @@ func newSession(key string, rec record) *session {
 		// A record that an earlier build saved says nothing of the sub-agents.
 		s.view.unlisted = !rec.View.Tracked
 	}
+	s.view.asksTools = rec.Mode == fleet.PermissionModeDefault
 	s.view.Thread = rec.ID
 	return s
 }
@@ -342,7 +346,16 @@ func (d *Driver) connect(s *session, cl *keeper.Client, notice func(message)) *l
 	for _, a := range s.view.Asks {
 		a.given = nil // the journal says whether the last link's answer got through
 	}
-	s.link = newLink(cl, func(l *link, f keeper.Frame, body []byte) { d.fold(s, l, f, body) }, notice)
+	person := func(m message) bool {
+		if m.Method == askTool {
+			s.mu.Lock()
+			ok := s.view.wouldShowToolApproval(taken{ID: m.ID, Method: m.Method, Params: m.Params})
+			s.mu.Unlock()
+			return ok
+		}
+		return newAsk(taken{ID: m.ID, Method: m.Method, Params: m.Params}, time.Time{}, nil).Shown
+	}
+	s.link = newLink(cl, func(l *link, f keeper.Frame, body []byte) { d.fold(s, l, f, body) }, notice, person)
 	s.link.version = d.candidate.runs()
 	return s.link
 }
@@ -416,6 +429,7 @@ type admission struct {
 	env       map[string]string
 	developer string
 	mode      string
+	servers   toolServersStart
 }
 
 // admit refuses what can be refused before anything of the session exists. The seat
@@ -468,6 +482,10 @@ func (d *Driver) admit(spec fleet.SessionSpec) (admission, error) {
 		return a, err
 	}
 	a.developer, err = d.developerText(spec, a.grants)
+	if err != nil {
+		return a, err
+	}
+	a.servers, err = d.selectToolServers(spec, a.env, a.mode, a.grants)
 	return a, err
 }
 
@@ -659,6 +677,7 @@ func (a admission) startRecord(spec fleet.SessionSpec) *startRecord {
 	}
 	slices.Sort(r.EnvNames)
 	if spec.AgentSpec != nil {
+		r.McpServers = slices.Clone(spec.AgentSpec.McpServers)
 		if r.Agent = spec.AgentSpec.Name; r.ContextRef == "" {
 			r.ContextRef = definitionOnly
 		}
@@ -816,10 +835,11 @@ func (d *Driver) start(ctx context.Context, s *session, seat seatRecord, a admis
 	if err != nil {
 		return gateRefusal("the codex server's keeper did not answer")
 	}
+	a.servers = a.servers.withSeatEnv(seatDir)
 	box := newInbox()
 	thread, err := d.pass(ctx, d.connect(s, cl, box.put), box, gateRequest{seat: seat.ID, account: seat.Account, thread: was.ID, cwd: a.grants.cwd, policy: policies[a.mode],
 		developer: a.developer, program: program, home: filepath.Join(seatDir, homeName),
-		model: was.Start.Model, effort: was.Start.Effort, messaging: tool})
+		model: was.Start.Model, effort: was.Start.Effort, messaging: tool, servers: a.servers})
 	if err != nil {
 		return err
 	}

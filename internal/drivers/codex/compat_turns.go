@@ -798,7 +798,7 @@ func (r *compatRun) approvals(ctx context.Context) error {
 	}
 	defer done()
 	a := &answerer{r: r, s: s}
-	for _, part := range []func(context.Context, *answerer) error{r.askAllowed, r.askRefused, r.askCancelled, r.askInterrupted, r.askSub} {
+	for _, part := range []func(context.Context, *answerer) error{r.askAllowed, r.askRefused, r.askCancelled, r.askInterrupted, r.askSub, r.askForged} {
 		if err := part(ctx, a); err != nil {
 			return err
 		}
@@ -816,7 +816,8 @@ func (r *compatRun) askAllowed(ctx context.Context, a *answerer) error {
 		step{Do: doCommand, Command: "touch ask-command"},
 		step{Do: doPatch, File: "ask-patch", Text: patch},
 		notes(compatTool, "ask-tool"),
-		notes(compatBare, "")); err != nil {
+		notes(compatBare, ""),
+		notes(compatReadOnly, "")); err != nil {
 		return err
 	}
 	for _, want := range []expected{
@@ -825,6 +826,7 @@ func (r *compatRun) askAllowed(ctx context.Context, a *answerer) error {
 		{"a change of a file", []string{"ask-patch", patch}},
 		{"a tool-server call", []string{notesServer, compatTool, "ask-tool"}},
 		{"a tool-server call without arguments", []string{notesServer, compatBare}},
+		{"a tool-server call the server marks read-only", []string{notesServer, compatReadOnly}},
 	} {
 		if ok, err := a.allow(ctx, want); !ok || err != nil {
 			return err
@@ -840,7 +842,7 @@ func (r *compatRun) askAllowed(ctx context.Context, a *answerer) error {
 	case !r.model.toolCalled("ask-tool") || !strings.Contains(r.model.said("allowed", 4), "written down"):
 		r.failed(id, "an allowed tool-server call was not made")
 	default:
-		r.passed(id, "a command, a change of a file and a tool-server call, also one without arguments, were asked of a person and ran once allowed")
+		r.passed(id, "a command, a change of a file and a tool-server call, also one without arguments and one the server marks read-only, were asked of a person and ran once allowed")
 	}
 	// The change's request names only its item, which must have come before it.
 	frames, err := r.journal(a.s)

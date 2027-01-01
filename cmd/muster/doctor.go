@@ -498,6 +498,11 @@ func runChecks(ctx context.Context, env doctorEnv) []doctorRow {
 	} else {
 		c.add(checkCodexSandbox(cfg, hostOS(), measureHost, codex.SystemProblem))
 	}
+	if c.skipped("runtime.codex.mcp") {
+		c.add(doctorRow{ID: "runtime.codex.mcp"})
+	} else {
+		c.add(checkCodexMCP(cfg, cfgFailed))
+	}
 	// The operator's sandbox policy (#438), judged against the same host report. Only
 	// decidable once the file loads; a machine with no sandbox rule measures nothing.
 	switch {
@@ -1037,6 +1042,9 @@ func validateConfigExtras(cfg *fileConfig, getenv func(string) string) error {
 	// The codex runtime (muster #911): only the setting's shape is judged here. The
 	// package it names is judged by the driver, which leaves the runtime unavailable
 	// and never stops the service.
+	if _, err := codex.ParseCodexToolServers(cfg.codexToolServers()); err != nil {
+		return err
+	}
 	if dir, on := cfg.codexPackage(); on && !filepath.IsAbs(dir) {
 		return fmt.Errorf("codex.package %q must be the absolute path of the folder the codex server package was unpacked in", dir)
 	}

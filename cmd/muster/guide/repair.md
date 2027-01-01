@@ -259,6 +259,12 @@ An instruction file the operator named for every Codex session cannot be read,
 is empty, or is too large. Repair the file the row names, or remove it from
 `codex.instructions`, then restart.
 
+### runtime.codex.mcp
+
+The `codex.mcp` operator tool-server declaration is invalid. Read the problem
+the row names, fix `codex.mcp` in the config file, then restart. No credential
+value is shown.
+
 ### runtime.codex.sandbox
 
 This machine cannot enforce the sandbox every Codex session runs in. Read the

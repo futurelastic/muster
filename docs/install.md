@@ -1871,6 +1871,49 @@ authority than starting a session).
 - The service logs only how many servers are configured, never a name, a command or an
   address. Claude sessions are unchanged.
 
+### Tool servers the operator gives Codex sessions
+
+A `codex` session gets no tool server from the service user's Codex home. The operator defines them once in `codex.mcp` in the file `FLEET_CONFIG` names, with the same `local`/`remote` shape, `{env:NAME}` credential references, `appliesTo` selectors, and `agentSpec.mcpServers` rule as [`opencode.mcp`](#tool-servers-the-operator-gives-opencode-sessions):
+
+```json
+{
+  "codex": {
+    "mcp": {
+      "cards": {
+        "type": "local",
+        "command": ["/usr/local/bin/cards-mcp", "--stdio"],
+        "environment": { "CARDS_KEY": "{env:CARDS_KEY}" }
+      },
+      "search": {
+        "type": "remote",
+        "url": "https://tools.example/mcp",
+        "headers": { "Authorization": "Bearer {env:SEARCH_TOKEN}" },
+        "timeout": 10000,
+        "appliesTo": { "permissionModes": ["default", "bypass"] }
+      }
+    }
+  }
+}
+```
+
+Codex names are 1 to 32 letters, digits, `-` and `_`, may not contain `__`, may not start with `muster-sessions` or `muster_sessions`, and may not be `codex_apps`. A local `command` must resolve inside the session's working folder or one of its read or write grants (so the example's `/usr/local/bin/cards-mcp` needs `/usr/local/bin` among them); its server environment is the operator's `environment`, the seat's `HOME` and `TMPDIR`, and the session's `PATH` and `LANG`. Codex always gets `startup_timeout_sec` (the configured timeout, default 10 seconds, at most 20). Approval mode is `prompt` under `default` and `approve` under `auto`/`bypass`. Changing `codex.mcp` is a restart-only edit; `muster doctor` reports the row `runtime.codex.mcp` without values.
+
+- **A remote server runs outside the session's sandbox.** Its URL and headers are sent to Codex, which makes the
+  request with the session's credential; the sandbox sees the session's own processes only, not what the server
+  does. Prefer a local server when the tool must be confined.
+- **A session's own tools can read the server's environment.** The `environment` map reaches the server process
+  beside the session's tools; a command or patch the session itself runs can read any credential there unless the
+  guard or sandbox stops it.
+- **The guard sees calls, not forms or server actions.** The pre-tool hook is asked about every call of a tool
+  server, but not about what the server does on its own, and a form is not a tool call. A form a server sends is
+  shown only when it matches an open call of that server, tool and arguments; any other form is declined as forged
+  and no person is asked.
+- **`markers` is refused here.** A server definition's `markers` list is not supported on this runtime; a
+  definition that sets it refuses the start (the `opencode.mcp` section's `markers` does not apply).
+- **Reserved names are refused.** A server name containing `__`, or starting with `muster-sessions` or `muster_sessions`, cannot be
+  configured; Codex builds the guard's tool name as `mcp__<server>__<tool>` and the service's own sessions use the
+  reserved prefix.
+
 ### Plugins an agent definition may name: `opencode.plugins`
 
 A runtime plugin is code the runtime runs inside itself, with a say over every tool call: a guard that

@@ -22,6 +22,7 @@ import (
 // The returned stop ends a sign-in or a create in progress; the sessions go on.
 func startCodex(svc *service.Service, cfg codex.Config) (stop func()) {
 	cfg.Logf = func(format string, args ...any) { log.Printf("muster: "+format, args...) }
+	cfg.Logf("codex: %d operator tool server(s) configured", cfg.ToolServers.Len())
 	var built atomic.Pointer[codex.Driver]
 	stopStart := svc.StartOptionalRuntime(context.Background(), service.OptionalRuntime{
 		Runtime:    codex.DefaultRuntime,
@@ -53,8 +54,9 @@ func codexDriverConfig(cfg *fileConfig, getenv func(string) string) (out codex.C
 	if !on {
 		return codex.Config{}, false
 	}
+	toolServers, _ := codex.ParseCodexToolServers(cfg.codexToolServers())
 	return codex.Config{Package: dir, StateDir: getenv("FLEET_STATE_DIR"), Guard: cfg.codexGuard(),
-		Instructions: cfg.codexInstructions(), ServiceFiles: serviceFiles(getenv)}, true
+		Instructions: cfg.codexInstructions(), ServiceFiles: serviceFiles(getenv), ToolServers: toolServers}, true
 }
 
 // serviceFiles are the service's own, which no sandboxed session may reach: its
@@ -168,6 +170,37 @@ func checkCodexSandbox(cfg *fileConfig, goos string, host func() *sandbox.HostRe
 	row.Summary = "this machine can enforce the sandbox every codex session runs in (" + rep.Support.Mechanism + ")"
 	if goos == "darwin" {
 		row.Detail = "the end of a session can be shown here, and the system's certificate file can be read"
+	}
+	return row
+}
+
+// checkCodexMCP names the operator's Codex tool servers without printing any
+// credential: the parser already validated every name and shape at config.load.
+func checkCodexMCP(cfg *fileConfig, cfgFailed bool) doctorRow {
+	row := doctorRow{ID: "runtime.codex.mcp", Refs: []int{1038}}
+	if cfgFailed {
+		row.Status, row.Summary = statusSkip, "undecidable until config.load passes"
+		return row
+	}
+	if cfg == nil || cfg.Codex == nil || len(cfg.Codex.MCP) == 0 {
+		row.Status, row.Summary = statusPass, "no operator tool servers configured"
+		return row
+	}
+	set, err := codex.ParseCodexToolServers(cfg.Codex.MCP)
+	if err != nil {
+		row.Status, row.Summary = statusFail, "codex.mcp: "+err.Error()
+		return row
+	}
+	names := make([]string, 0, set.Len())
+	for _, srv := range set.Servers() {
+		names = append(names, srv.Name)
+	}
+	row.Status = statusPass
+	if set.Len() == 0 {
+		row.Summary = "no operator tool servers configured"
+	} else {
+		row.Summary = strings.Join(names, ", ")
+		row.Summary = fmt.Sprintf("%d operator tool server(s): %s", len(names), row.Summary)
 	}
 	return row
 }

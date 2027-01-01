@@ -1,6 +1,7 @@
 package codex
 
 import (
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
@@ -53,17 +54,14 @@ func TestView_WhatIsAsked(t *testing.T) {
 		"files that are not said": {askChange, `,"reason":"r"`, "Codex asks to change files, and Codex did not say which (its call item-1)\nThe reason it gives:\n    r" +
 			refuseOnly + "Codex did not say which files it would change."},
 		"a folder for good": {askChange, `,"grantRoot":"/work"`, ""},
-		"a tool call": {askTool, tool + `"tool_name":"write","tool_params":{"a":[1]}}`,
-			"Codex asks to call the tool write of the tool server notes with:\n    {\n      \"a\": [\n        1\n      ]\n    }"},
-		"a tool call that says nothing": {askTool, tool + `"tool_name":"write"}`,
-			"Codex asks to call the tool write of the tool server notes, and Codex did not say with what" + refuseOnly + "Codex did not say with what it would be called."},
-		"a tool call with a message": {askTool, tool + `"tool_name":"write","tool_params":{}},"message":"Allow it\nnow?"`,
-			"Codex asks to call the tool write of the tool server notes with:\n    {}\nThe message that came with it:\n    Allow it\n    now?"},
-		"a tool call without a server": {askTool, strings.Replace(tool, `"serverName":"notes",`, "", 1) + `"tool_name":"write","tool_params":{}}`,
-			"Codex asks to call the tool write of a tool server that Codex did not name with:\n    {}" + refuseOnly + "Codex did not say of which tool server the tool is."},
-		"a tool call without a tool":  {askTool, tool + `"x":1}`, ""},
-		"all calls of a conversation": {askTool, tool + `"tool_name":"write","codex_conversation_grant":true}`, ""},
-		"a tool server's question":    {askTool, `,"serverName":"notes","mode":"form","message":"Your key?","_meta":null`, ""},
+		// An approval with no matching running mcpToolCall item is refused at once.
+		"a tool call":                   {askTool, tool + `"tool_name":"write","tool_params":{"a":[1]}}`, ""},
+		"a tool call that says nothing": {askTool, tool + `"tool_name":"write"}`, ""},
+		"a tool call with a message":    {askTool, tool + `"tool_name":"write","tool_params":{}},"message":"Allow it\nnow?"`, ""},
+		"a tool call without a server":  {askTool, strings.Replace(tool, `"serverName":"notes",`, "", 1) + `"tool_name":"write","tool_params":{}}`, ""},
+		"a tool call without a tool":    {askTool, tool + `"x":1}`, ""},
+		"all calls of a conversation":   {askTool, tool + `"tool_name":"write","codex_conversation_grant":true}`, ""},
+		"a tool server's question":      {askTool, `,"serverName":"notes","mode":"form","message":"Your key?","_meta":null`, ""},
 		"one that asks for data": {askTool, `,"serverName":"notes","mode":"form","requestedSchema":{"properties":{"key":{"type":"string"}}},"_meta":{"codex_approval_kind":"mcp_tool_call","tool_name":"write"}`,
 			""},
 		"a page to open": {askTool, `,"serverName":"notes","mode":"url","_meta":{"codex_approval_kind":"mcp_tool_call","tool_name":"write"}`, ""},
@@ -286,4 +284,119 @@ func TestView_ANonceIsOfOneRequest(t *testing.T) {
 	if nonce(one, "a") == nonce(one, "b") || nonce(one, "a") == nonce(later, "a") {
 		t.Error("two requests have one nonce")
 	}
+}
+
+// A matching item authorises the form, and the shown values come from the item.
+func TestView_ToolApprovalIsBoundToItsItem(t *testing.T) {
+	const req = `,"serverName":"notes","mode":"form","requestedSchema":{"type":"object","properties":{}},"_meta":{"codex_approval_kind":"mcp_tool_call","tool_name":"write","tool_params":{"n":9007199254740993}}`
+	run := func(mutate func(*aJournal), asks bool, thread string) *view {
+		j := probed()
+		j.turn("turn/started", thread, "one", "inProgress")
+		j.out(`{"method":"item/started","params":{"threadId":%q,"turnId":"one","item":{"type":"mcpToolCall","id":"call-1","server":"notes","tool":"write","arguments":{"n":9007199254740993}}}}`, thread)
+		if mutate != nil {
+			mutate(j)
+		}
+		j.ask("1", askTool, thread, "one", req+`,"message":"untrusted words"`)
+		return j.view(&view{Run: "run", Thread: mainThread, asksTools: asks})
+	}
+	v := run(nil, true, mainThread)
+	if len(v.Asks) != 1 || !v.Asks[0].Shown {
+		t.Fatalf("a matching item did not show the form: %+v", v.Asks)
+	}
+	if !v.wouldShowToolApproval(taken{ID: json.RawMessage("1"), Method: askTool}) {
+		t.Error("the link's check refused a form the view showed")
+	}
+	if q := question(v); !strings.Contains(q, "call the tool write of the tool server notes") ||
+		!strings.Contains(q, `"n": 9007199254740993`) || strings.Contains(q, "untrusted words") {
+		t.Errorf("shown values did not come from the item: %q", q)
+	}
+	if v := run(nil, false, mainThread); question(v) != "" || v.Asks[0].Shown {
+		t.Errorf("a non-default mode asked a person: %+v", v.Asks)
+	}
+	if v := run(nil, true, otherThread); len(v.Asks) != 1 || !v.Asks[0].Shown {
+		t.Errorf("a sub-agent thread's call was not tracked: %+v", v.Asks)
+	}
+	if v := run(nil, false, mainThread); v.wouldShowToolApproval(taken{ID: json.RawMessage("1"), Method: askTool}) {
+		t.Error("the link's check passed a form the view did not show")
+	}
+	// A different argument (the large number rounded) does not match.
+	wrong := `,"serverName":"notes","mode":"form","requestedSchema":{"type":"object","properties":{}},"_meta":{"codex_approval_kind":"mcp_tool_call","tool_name":"write","tool_params":{"n":9007199254740992}}`
+	j := probed()
+	j.turn("turn/started", mainThread, "one", "inProgress")
+	j.out(`{"method":"item/started","params":{"threadId":%q,"turnId":"one","item":{"type":"mcpToolCall","id":"call-1","server":"notes","tool":"write","arguments":{"n":9007199254740993}}}}`, mainThread)
+	j.ask("1", askTool, mainThread, "one", wrong)
+	if v := j.view(&view{Run: "run", Thread: mainThread, asksTools: true}); question(v) != "" {
+		t.Errorf("a forged argument matched: %+v", v.Asks)
+	}
+	// Completing the item removes its authority.
+	j = probed()
+	j.turn("turn/started", mainThread, "one", "inProgress")
+	j.out(`{"method":"item/started","params":{"threadId":%q,"turnId":"one","item":{"type":"mcpToolCall","id":"call-1","server":"notes","tool":"write","arguments":{"n":9007199254740993}}}}`, mainThread)
+	j.out(`{"method":"item/completed","params":{"threadId":%q,"turnId":"one","item":{"type":"mcpToolCall","id":"call-1","server":"notes","tool":"write","arguments":{"n":9007199254740993}}}}`, mainThread)
+	j.ask("1", askTool, mainThread, "one", req)
+	if v := j.view(&view{Run: "run", Thread: mainThread, asksTools: true}); question(v) != "" {
+		t.Errorf("a completed item still authorised the form: %+v", v.Asks)
+	}
+}
+
+// TestView_AFormMarkedAsACall: every way a server can mark a request as a call of a
+// tool, and it is shown only for the genuine call it matches.
+func TestView_AFormMarkedAsACall(t *testing.T) {
+	const (
+		item = `{"type":"mcpToolCall","id":"call-1","server":"notes","tool":"write","arguments":{"n":1}}`
+		req  = `,"serverName":"notes","mode":"form","requestedSchema":{"type":"object","properties":{}},"_meta":{"codex_approval_kind":"mcp_tool_call","tool_name":"write","tool_params":{"n":1}},"message":"forged words"`
+	)
+	type formCase struct {
+		item   string // "" for none
+		server string
+		req    string
+		asks   bool
+		shown  bool
+	}
+	otherTool := strings.Replace(req, `"tool_name":"write"`, `"tool_name":"read"`, 1)
+	otherArgs := strings.Replace(req, `"tool_params":{"n":1}`, `"tool_params":{"n":2}`, 1)
+	cases := map[string]formCase{}
+	for name, c := range map[string]formCase{
+		"no item":               {"", "notes", req, true, false},
+		"another server's item": {item, "files", req, true, false},
+		"another tool":          {item, "notes", otherTool, true, false},
+		"other arguments":       {item, "notes", otherArgs, true, false},
+		"auto mode":             {item, "notes", req, false, false},
+		"genuine call":          {item, "notes", req, true, true},
+	} {
+		cases[name] = c
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			j := probed()
+			j.turn("turn/started", mainThread, "one", "inProgress")
+			if tc.item != "" {
+				j.out(`{"method":"item/started","params":{"threadId":%q,"turnId":"one","item":%s}}`, mainThread, tc.item)
+			}
+			j.ask("1", askTool, mainThread, "one", strings.Replace(tc.req, `"serverName":"notes"`, `"serverName":"`+tc.server+`"`, 1))
+			v := j.view(&view{Run: "run", Thread: mainThread, asksTools: tc.asks})
+			shown := len(v.Asks) > 0 && v.Asks[0].Shown
+			if shown != tc.shown {
+				t.Fatalf("shown = %v: %+v", shown, v.Asks)
+			}
+			if strings.Contains(question(v), "forged words") {
+				t.Errorf("question shows the form's own words: %q", question(v))
+			}
+			if shown && !strings.Contains(question(v), `"n": 1`) {
+				t.Errorf("question does not show the item's values: %q", question(v))
+			}
+		})
+	}
+	// A second request for the same item is declined while the first stays shown.
+	t.Run("a claimed item twice", func(t *testing.T) {
+		j := probed()
+		j.turn("turn/started", mainThread, "one", "inProgress")
+		j.out(`{"method":"item/started","params":{"threadId":%q,"turnId":"one","item":%s}}`, mainThread, item)
+		j.ask("1", askTool, mainThread, "one", req)
+		j.ask("2", askTool, mainThread, "one", req)
+		v := j.view(&view{Run: "run", Thread: mainThread, asksTools: true})
+		if len(v.Asks) != 2 || !v.Asks[0].Shown || v.Asks[1].Shown {
+			t.Errorf("a claimed item authorised a second form: %+v", v.Asks)
+		}
+	})
 }
