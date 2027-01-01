@@ -98,16 +98,19 @@ func TestGateRacePartsCoverEveryPackageOnce(t *testing.T) {
 	}
 }
 
+// The names a plain `go test` runs: Test, Example and Fuzz (#1052). A filter
+// that names only Test would miss an Example or Fuzz function that gate.sh's
+// split leaves in no part.
 func packageTestNames(t *testing.T, pkg string) []string {
 	t.Helper()
-	out, err := exec.Command("go", "test", "-list", "^Test", pkg).CombinedOutput()
+	out, err := exec.Command("go", "test", "-list", "^(Test|Example|Fuzz)", pkg).CombinedOutput()
 	if err != nil {
 		t.Fatalf("go test -list %s: %v\n%s", pkg, err, out)
 	}
 	var names []string
 	for _, line := range strings.Split(string(out), "\n") {
 		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, "Test") {
+		if strings.HasPrefix(line, "Test") || strings.HasPrefix(line, "Example") || strings.HasPrefix(line, "Fuzz") {
 			names = append(names, line)
 		}
 	}
