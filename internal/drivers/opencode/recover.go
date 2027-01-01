@@ -53,9 +53,10 @@ func (d *Driver) gapAfterPanic(what string) *fleet.Error {
 
 // The places reached is called from.
 const (
-	reachedListing      = "listing"
-	reachedListingTurns = "listing turns"
-	reachedDispatch     = "bus event"
+	reachedListing        = "listing"
+	reachedListingTurns   = "listing turns"
+	reachedDispatch       = "bus event"
+	reachedToolCheckProbe = "tool server check"
 )
 
 // reached is called where a goroutine is about to use what an engine sent, on the

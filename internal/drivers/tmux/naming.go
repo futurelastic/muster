@@ -78,67 +78,6 @@ func sanitizeName(raw string) string {
 // not part of a name's body.
 func decoration(name string) string { return driver.NameDecoration(name) }
 
-// markerState is muster #96's answer to "does name already carry
-// marker" — exact when a session record is available to answer from,
-// honest about not knowing when one is not.
-//
-// # Why a tri-state, not a bool
-//
-// The question has three real answers, not two. applyMarker used to
-// collapse "confirmed absent" and "no idea, guess from the string" into one
-// path, because a string is all it had. A session record (reconcile.go's
-// sessionRecord) can now say which of the two it actually is, for any
-// session THIS driver resolved a name for — and for one it did not (an
-// adopted session, a foreign one, a cold store), markerUnknown falls back
-// to exactly the string heuristic this driver already had.
-type markerState int
-
-const (
-	// markerUnknown means no record answers the question: fall back to the
-	// suffix heuristic (decoration/HasSuffix) — today's behaviour,
-	// unchanged, for a name this driver has no record of having resolved
-	// itself.
-	markerUnknown markerState = iota
-	// markerApplied means a session record says THIS driver already
-	// appended marker to name. Exact for any alphabet — no string
-	// comparison needed or made.
-	markerApplied
-	// markerAbsent means a session record says THIS driver resolved name
-	// WITHOUT appending marker. Also exact: append unconditionally, even
-	// if name happens to end in the same characters as marker — the
-	// record, not the string, is what answers "already applied" now.
-	markerAbsent
-)
-
-// applyMarker appends the caller's session-type marker, deciding whether it
-// is already there the way known says to.
-//
-// known == markerUnknown reproduces the original heuristic byte-for-byte:
-// unless the name already ends in that marker OR already carries any
-// trailing decoration from an earlier type. Both conditions are "carry,
-// never stack": the first catches a marker drawn only from the same
-// alphabet as the name body, which decoration() alone cannot see; the
-// second preserves the older rule that a name already ending in decoration
-// is left alone. This is the ambiguous case #90 could not close
-// from the string alone (see numberedName's own comment) — a record
-// resolves it exactly instead; see markerState.
-func applyMarker(name, marker string, known markerState) string {
-	if marker == "" {
-		return name
-	}
-	switch known {
-	case markerApplied:
-		return name
-	case markerAbsent:
-		return name + marker
-	default: // markerUnknown
-		if decoration(name) != "" || strings.HasSuffix(name, marker) {
-			return name
-		}
-		return name + marker
-	}
-}
-
 // numberedName is driver.NumberedName: the n-th candidate for a colliding name,
 // with the counter BEFORE any trailing decoration.
 func numberedName(name string, n int) string { return driver.NumberedName(name, n) }
@@ -231,18 +170,11 @@ func dropReservedRows(rows []paneRow) []paneRow {
 // resolveName turns a requested name into the one canonical string this
 // session will carry everywhere.
 //
-// Order matters and is not arbitrary: sanitize, then mark, then number. A
-// number applied before the marker would be swallowed by the marker guard, and
-// a marker applied after numbering would sit behind the counter where nothing
-// keying on a trailing marker can see it.
-//
-// The second return, applied, reports whether THIS call appended marker —
-// muster #96/#97's fact for the caller (Create) to hand to
-// noteAssertedName, so the NEXT resolveName for this same string can answer
-// markerStateFor exactly instead of guessing again.
-func (d *Driver) resolveName(ctx context.Context, requested, marker string) (name string, applied bool, ok bool) {
+// Order matters and is not arbitrary: sanitize, then number, with the counter
+// ahead of any trailing decoration the name already carries.
+func (d *Driver) resolveName(ctx context.Context, requested string) (name string, ok bool) {
 	live, _ := d.liveNames(ctx)
-	return d.pickName(requested, marker, live, nil, nil)
+	return d.pickName(requested, live, nil, nil)
 }
 
 // pickName is resolveName's decision over names already read: live is what the
@@ -251,28 +183,23 @@ func (d *Driver) resolveName(ctx context.Context, requested, marker string) (nam
 // name that is free by those two, and a name it refuses is taken too: it is one
 // another session on the machine answers to (muster #926). A name it grants is
 // held for the caller, so it is asked last.
-func (d *Driver) pickName(requested, marker string, live, held map[string]bool, claim func(string) bool) (name string, applied bool, ok bool) {
-	marker = sanitizeName(marker)
-	sanitized := sanitizeName(requested)
-	known := d.markerStateFor(sanitized, marker)
-	name = applyMarker(sanitized, marker, known)
-	applied = marker != "" && name != sanitized
+func (d *Driver) pickName(requested string, live, held map[string]bool, claim func(string) bool) (name string, ok bool) {
+	name = sanitizeName(requested)
 	if name == "" {
-		return "", false, false
+		return "", false
 	}
 	for n := 1; n <= maxNameAttempts; n++ {
 		candidate := numberedName(name, n)
 		if !live[candidate] && !held[candidate] && (claim == nil || claim(candidate)) {
-			return candidate, applied, true
+			return candidate, true
 		}
 	}
-	return "", false, false
+	return "", false
 }
 
 // nameClaim is the name one create holds until it ends.
 type nameClaim struct {
-	name          string
-	markerApplied bool
+	name string
 	// listed is whether the live names were read. When false, nothing says the
 	// name is free.
 	listed bool
@@ -292,7 +219,7 @@ type nameClaim struct {
 // not answer one create must not make another wait past its own deadline. A name
 // let go during a read stays taken for that read instead, because the listing
 // may be from before its session started.
-func (d *Driver) claimName(ctx context.Context, requested, marker string) (claim nameClaim, release func(), ok bool) {
+func (d *Driver) claimName(ctx context.Context, requested string) (claim nameClaim, release func(), ok bool) {
 	letGo := &nameRead{names: map[string]bool{}}
 	d.nameMu.Lock()
 	if d.nameReads == nil {
@@ -311,7 +238,7 @@ func (d *Driver) claimName(ctx context.Context, requested, marker string) (claim
 		taken[held] = true
 	}
 	d.idsTaken(taken) // muster #873: no session takes another's id as its name
-	name, applied, ok := d.pickName(requested, marker, live, taken,
+	name, ok := d.pickName(requested, live, taken,
 		func(n string) bool { return driver.ClaimName(ctx, n) })
 	if !ok {
 		return nameClaim{}, nil, false
@@ -328,7 +255,7 @@ func (d *Driver) claimName(ctx context.Context, requested, marker string) (claim
 			r.names[name] = true
 		}
 	}
-	return nameClaim{name: name, markerApplied: applied, listed: listed}, release, true
+	return nameClaim{name: name, listed: listed}, release, true
 }
 
 // nameRead is one listing of the live names in progress: what was let go while

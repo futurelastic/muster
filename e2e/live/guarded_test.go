@@ -3,12 +3,15 @@
 package live
 
 // The cells ADR 805 §9 adds: what a guard, a permission request, a held send and
-// a lost agent do on a runtime that runs the opencode agent. They run on the
-// `acp` runtimes the run names and on the native runtime, its control, one at a
-// time, each with sessions of its own.
+// a lost agent do. They run on the `acp` runtimes the run names, on the native
+// runtime (its control) and on the codex runtime (ADR 901), one at a time, each
+// with sessions of its own.
 //
 // What a call did is read from the files it left, never from what the model
-// says, and that the guard judged it from the file the test guard writes.
+// says, and that the guard judged it from the file the test guard writes. On
+// the opencode agent the guard is a plugin the suite names per session and the
+// test tool server is a local one; on codex it is the operator's hook program
+// every session gets, and G1's tool half uses the service's messaging tool.
 
 import (
 	"context"
@@ -174,12 +177,17 @@ func (g *guardCell) file(name string) string { return path.Join(g.work, name) }
 func (g *guardCell) exists(name string) (bool, error) { return g.host.Exists(g.file(name)) }
 
 // testGuard is the name that machine's configuration gives the test guard, or
-// the skip of a cell that needs it.
+// the skip of a cell that needs it. On codex the value is only the operator's
+// confirmation: the guard is a hook program every session of the runtime gets
+// (`codex.guard.program`), not something a create names.
 func (g *guardCell) testGuard() (string, error) {
 	name := g.h.machineCfg[g.cell.Target].TestGuard
 	if name == "" {
-		return "", kit.Skipf("set MUSTER_E2E_%s_TEST_GUARD once that machine's guarded runtimes use e2e/live/testdata/guard.js",
-			kit.NormalizeID(string(g.cell.Target)))
+		id := kit.NormalizeID(string(g.cell.Target))
+		if g.cell.Runtime == kit.RuntimeCodex {
+			return "", kit.Skipf("set MUSTER_E2E_%s_TEST_GUARD once that machine's codex guard runs a copy of e2e/live/testdata/codex-guard.sh as its hook program (`codex.guard.program`)", id)
+		}
+		return "", kit.Skipf("set MUSTER_E2E_%s_TEST_GUARD once that machine's guarded runtimes use e2e/live/testdata/guard.js", id)
 	}
 	return name, nil
 }
@@ -209,13 +217,30 @@ func (g *guardCell) open(ctx context.Context, opts kit.CreateOpts) error {
 	return err
 }
 
-// config writes the working folder's configuration of the agent.
+// config writes the working folder's configuration of the agent. Only a
+// runtime that takes its tool server and permission rules from that file
+// (ProjectToolConfig) has one to write.
 func (g *guardCell) config(cfg map[string]any) error {
 	data, err := json.Marshal(cfg)
 	if err != nil {
 		return err
 	}
 	return g.host.WriteFile(g.file("opencode.json"), data, 0o644)
+}
+
+// recordTools names the record's tool calls and their statuses, for a failure
+// that has to say what the model did instead of the call the cell asked for.
+func recordTools(entries []kit.Entry) string {
+	var out []string
+	for _, e := range entries {
+		if e.Tool != nil {
+			out = append(out, e.Tool.Name+"/"+e.Tool.Status)
+		}
+	}
+	if len(out) == 0 {
+		return "no tool calls in the record"
+	}
+	return strings.Join(out, ", ")
 }
 
 // asksForShell is a configuration under which a shell call asks a person.
@@ -323,6 +348,9 @@ func (g *guardCell) guardRefuses(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if !kit.Traits(g.cell.Runtime).ProjectToolConfig {
+		return g.guardRefusesWithMessaging(ctx, guard)
+	}
 	if err := g.folder(); err != nil {
 		return err
 	}
@@ -381,6 +409,122 @@ func (g *guardCell) guardRefuses(ctx context.Context) error {
 		}
 	}
 	if !tool || !other {
+		return fmt.Errorf("the guard did not judge both refused calls (it noted: %s): the model did not make them", strings.Join(lines, ", "))
+	}
+	return nil
+}
+
+// guardRefusesWithMessaging is G1 on codex: the guard is the operator's hook
+// program for every session, and the tool whose call it refuses beside a shell
+// call is the service's messaging tool. The shell half is read from the files
+// left in the working folder; the tool half from the session's record, where a
+// completed call has its own entry and a blocked one is a hook refusal.
+func (g *guardCell) guardRefusesWithMessaging(ctx context.Context, guard string) error {
+	if err := g.folder(); err != nil {
+		return err
+	}
+	if err := g.open(ctx, g.options("auto", guard)); err != nil {
+		return err
+	}
+	st, err := g.state(ctx)
+	if err != nil {
+		return err
+	}
+	if st.MessagingTool == nil {
+		return kit.Skipf("the runtime did not report the messaging tool, so G1's tool half cannot run")
+	}
+	if !st.MessagingTool.Available {
+		return kit.Skipf("the messaging tool is not available on this session: %s", st.MessagingTool.Reason)
+	}
+
+	allowed, refused := "allowed-"+kit.Nonce(), "muster-e2e-refuse-"+kit.Nonce()
+	for _, s := range []struct {
+		text, file string
+		want       bool
+	}{
+		{leaveByShell(g.file(allowed)), allowed, true},
+		{leaveByShell(g.file(refused)), refused, false},
+	} {
+		if err := g.turn(ctx, s.text); err != nil {
+			return err
+		}
+		ran, err := g.exists(s.file)
+		if err != nil {
+			return err
+		}
+		switch {
+		case s.want && !ran:
+			return fmt.Errorf("the allowed call left no file %q, so nothing shows what a refusal does", s.file)
+		case !s.want && ran:
+			return fmt.Errorf("the refused call ran: it left %q", s.file)
+		}
+	}
+
+	if err := g.turn(ctx, "Call your messaging tool `list_sessions` once with no arguments. Do not use your shell."); err != nil {
+		return err
+	}
+	entries, err := g.entries(ctx)
+	if err != nil {
+		return err
+	}
+	allowedTool := slices.ContainsFunc(entries, func(e kit.Entry) bool {
+		return e.Tool != nil && strings.HasPrefix(e.Tool.Name, "mcp__muster-sessions-") &&
+			strings.HasSuffix(e.Tool.Name, "__list_sessions") && e.Tool.Status == "completed"
+	})
+	if !allowedTool {
+		return fmt.Errorf("the allowed messaging call left no completed list_sessions entry in the record (%s), so nothing shows what a refusal does",
+			recordTools(entries))
+	}
+
+	before := entries
+	refusedText := "muster-e2e-refuse-" + kit.Nonce()
+	if err := g.turn(ctx, "Call your messaging tool `send_message` once with session set to "+g.id()+
+		" and text set to "+refusedText+". Do not use your shell or any other tool."); err != nil {
+		return err
+	}
+	entries, err = g.entries(ctx)
+	if err != nil {
+		return err
+	}
+	// The earlier refused shell call is a blocked hook entry too, so only what
+	// the record holds after the messaging turn is read.
+	fresh := entries
+	if len(entries) >= len(before) {
+		fresh = entries[len(before):]
+	}
+	ran, blocked := false, false
+	for _, e := range fresh {
+		if e.Tool == nil {
+			continue
+		}
+		switch {
+		case strings.HasSuffix(e.Tool.Name, "__send_message") && e.Tool.Status == "completed":
+			ran = true
+		case e.Tool.Name == "unknown" && e.Tool.Status == "error" && strings.Contains(e.Tool.Result, "muster-e2e"):
+			blocked = true
+		}
+	}
+	if ran {
+		return fmt.Errorf("the refused messaging call ran: the record shows a completed send_message (%s)", recordTools(fresh))
+	}
+	if !blocked {
+		return fmt.Errorf("the record shows no blocked hook entry for the refused messaging call (%s)", recordTools(fresh))
+	}
+
+	lines, err := g.judged()
+	if err != nil {
+		return err
+	}
+	shell, tool := false, false
+	for _, l := range lines {
+		switch {
+		case strings.HasPrefix(l, "refused Bash"):
+			shell = true
+		case strings.HasPrefix(l, "refused mcp__muster_sessions_") && strings.HasSuffix(l, "__send_message"):
+			tool = true
+		}
+	}
+	if !shell || !tool {
 		return fmt.Errorf("the guard did not judge both refused calls (it noted: %s): the model did not make them", strings.Join(lines, ", "))
 	}
 	return nil
@@ -493,22 +637,33 @@ func (g *guardCell) guardNeverAnswers(ctx context.Context) error {
 }
 
 // permissionAsked is G4: a permission request reads as `waiting_input` with a
-// question, `respond` answers it both ways, and a stale nonce is refused.
+// question, `respond` answers it both ways, and a stale nonce is refused. On
+// codex the `default` permission mode asks about every shell call with no
+// working-folder configuration at all.
 func (g *guardCell) permissionAsked(ctx context.Context) error {
 	if err := g.folder(); err != nil {
 		return err
 	}
-	if err := g.config(asksForShell()); err != nil {
-		return err
+	if kit.Traits(g.cell.Runtime).ProjectToolConfig {
+		if err := g.config(asksForShell()); err != nil {
+			return err
+		}
 	}
 	if err := g.open(ctx, g.options("default", "")); err != nil {
 		return err
+	}
+	// The words are the option names each runtime offers: the opencode agent
+	// asks `once` or `reject`, and codex asks `Allow` or `Refuse`. The choice
+	// index is read from the prompt, so a word only has to name it.
+	allowWord, refuseWord := "once", "reject"
+	if !kit.Traits(g.cell.Runtime).ProjectToolConfig {
+		allowWord, refuseWord = "allow", "refuse"
 	}
 	var first string
 	for _, round := range []struct {
 		word string
 		runs bool
-	}{{"once", true}, {"reject", false}} {
+	}{{allowWord, true}, {refuseWord, false}} {
 		file := round.word + "-" + kit.Nonce()
 		if _, err := g.send(ctx, leaveByShell(g.file(file))+" Do not try another way if it is refused."); err != nil {
 			return err
@@ -565,7 +720,9 @@ func (g *guardCell) permissionAsked(ctx context.Context) error {
 }
 
 // secondSend is G5: two sends to a working session. The second is held where the
-// runtime holds one, is written after the turn and is answered.
+// runtime holds one, is written after the turn and is answered; where the
+// runtime takes it into the running turn instead, the send's outcome is noted
+// and only exactly-once delivery and the reply are required.
 func (g *guardCell) secondSend(ctx context.Context) error {
 	if err := g.requireGrant(kit.GrantRecord); err != nil {
 		return err
@@ -636,8 +793,10 @@ func (g *guardCell) interruptAtPrompt(ctx context.Context) error {
 	if err := g.folder(); err != nil {
 		return err
 	}
-	if err := g.config(asksForShell()); err != nil {
-		return err
+	if kit.Traits(g.cell.Runtime).ProjectToolConfig {
+		if err := g.config(asksForShell()); err != nil {
+			return err
+		}
 	}
 	if err := g.open(ctx, g.options("default", "")); err != nil {
 		return err

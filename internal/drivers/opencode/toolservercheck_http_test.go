@@ -54,7 +54,7 @@ func TestToolServerCheck_JudgesLocalAndRemoteServers(t *testing.T) {
 	entries := []sessionenv.Entry{{Name: "ISSUES_TOKEN", FromFile: checkValueFile(t, "secret")}}
 	d := newCheckDriver(t, clock, servers, WithSessionEnv(entries))
 
-	got := d.CheckToolServers(context.Background(), []fleet.SessionSpec{reviewerSpec("", "cards", "issues", "wiki", "other", "missing")})
+	got := d.CheckToolServers(context.Background(), []fleet.SessionSpec{reviewerSpec("cards", "issues", "wiki", "other", "missing")})
 	if len(got) != 1 || got[0].Refused {
 		t.Fatalf("result = %+v", got)
 	}
@@ -190,25 +190,6 @@ func TestToolServerCheck_CredentialSupply(t *testing.T) {
 			wantIssues: judgement{state: fleet.ToolServerStateYes, evidence: fleet.ToolServerEvidenceAnswered}, wantHits: 1,
 		},
 		{
-			name: "marker scoped present", entries: func() []sessionenv.Entry {
-				card := usable("CARDS_KEY")
-				card.AppliesTo = sessionenv.Scope{Markers: []string{"blue"}}
-				return []sessionenv.Entry{card, usable("ISSUES_TOKEN")}
-			},
-			spec:       func() fleet.SessionSpec { return reviewerSpec("blue", "cards", "issues") },
-			wantCards:  judgement{state: fleet.ToolServerStateYes, evidence: fleet.ToolServerEvidenceProgramFound},
-			wantIssues: judgement{state: fleet.ToolServerStateYes, evidence: fleet.ToolServerEvidenceAnswered}, wantHits: 1,
-		},
-		{
-			name: "marker scoped absent", entries: func() []sessionenv.Entry {
-				card := usable("CARDS_KEY")
-				card.AppliesTo = sessionenv.Scope{Markers: []string{"blue"}}
-				return []sessionenv.Entry{card, usable("ISSUES_TOKEN")}
-			},
-			wantCards:  judgement{state: fleet.ToolServerStateNo, reason: fleet.ReasonToolServerCredentialMissing},
-			wantIssues: judgement{state: fleet.ToolServerStateYes, evidence: fleet.ToolServerEvidenceAnswered}, wantHits: 1,
-		},
-		{
 			name: "another runtime", entries: func() []sessionenv.Entry {
 				card := usable("CARDS_KEY")
 				card.AppliesTo = sessionenv.Scope{Runtimes: []string{"codex"}}
@@ -244,7 +225,7 @@ func TestToolServerCheck_CredentialSupply(t *testing.T) {
 				opts = append(opts, WithLinkedEnv(link))
 			}
 			d := newCheckDriver(t, nil, servers, opts...)
-			spec := reviewerSpec("", "cards", "issues")
+			spec := reviewerSpec("cards", "issues")
 			if tc.spec != nil {
 				spec = tc.spec()
 			}
@@ -296,7 +277,7 @@ func TestToolServerCheck_ClosedNetworkAndProxy(t *testing.T) {
 		hits.Store(0)
 		d := newCheckDriver(t, clock, servers, WithSessionEnv([]sessionenv.Entry{baseToken}))
 		declareSandbox(d, true)
-		spec := reviewerSpec("", "cards", "issues")
+		spec := reviewerSpec("cards", "issues")
 		spec.Sandbox = &fleet.SandboxSpec{Network: fleet.SandboxNetworkClosed}
 		got := d.CheckToolServers(context.Background(), []fleet.SessionSpec{spec})
 		if len(got) != 1 || got[0].Refused {
@@ -319,7 +300,7 @@ func TestToolServerCheck_ClosedNetworkAndProxy(t *testing.T) {
 		hits.Store(0)
 		entries := []sessionenv.Entry{baseToken, proxyEntry(sessionenv.Scope{}, checkValueFile(t, "http://proxy"))}
 		d := newCheckDriver(t, clock, servers, WithSessionEnv(entries))
-		got := d.CheckToolServers(context.Background(), []fleet.SessionSpec{reviewerSpec("", "cards", "issues")})
+		got := d.CheckToolServers(context.Background(), []fleet.SessionSpec{reviewerSpec("cards", "issues")})
 		if len(got) != 1 || got[0].Refused {
 			t.Fatalf("result = %+v", got)
 		}
@@ -340,7 +321,7 @@ func TestToolServerCheck_ClosedNetworkAndProxy(t *testing.T) {
 		scope := sessionenv.Scope{ExceptUnder: []string{portablePath("/workspace")}}
 		entries := []sessionenv.Entry{baseToken, proxyEntry(scope, checkValueFile(t, "http://proxy"))}
 		d := newCheckDriver(t, clock, servers, WithSessionEnv(entries))
-		got := d.CheckToolServers(context.Background(), []fleet.SessionSpec{reviewerSpec("", "cards", "issues")})
+		got := d.CheckToolServers(context.Background(), []fleet.SessionSpec{reviewerSpec("cards", "issues")})
 		issues := got[0].Rows[1].Reachable
 		if issues.State != fleet.ToolServerStateNotKnown || issues.Reason != fleet.ReasonToolServerCheckNotMade {
 			t.Errorf("issues reachable = %+v, want not-known/check-not-made", issues)
@@ -355,7 +336,7 @@ func TestToolServerCheck_ClosedNetworkAndProxy(t *testing.T) {
 		scope := sessionenv.Scope{Agents: []string{"someone-else"}}
 		entries := []sessionenv.Entry{baseToken, proxyEntry(scope, checkValueFile(t, "http://proxy"))}
 		d := newCheckDriver(t, clock, servers, WithSessionEnv(entries))
-		got := d.CheckToolServers(context.Background(), []fleet.SessionSpec{reviewerSpec("", "cards", "issues")})
+		got := d.CheckToolServers(context.Background(), []fleet.SessionSpec{reviewerSpec("cards", "issues")})
 		issues := got[0].Rows[1].Reachable
 		if issues.State != fleet.ToolServerStateYes || issues.Evidence != fleet.ToolServerEvidenceAnswered {
 			t.Errorf("issues reachable = %+v, want yes/answered", issues)
@@ -369,7 +350,7 @@ func TestToolServerCheck_ClosedNetworkAndProxy(t *testing.T) {
 		hits.Store(0)
 		entries := []sessionenv.Entry{baseToken, proxyEntry(sessionenv.Scope{}, filepath.Join(t.TempDir(), "absent"))}
 		d := newCheckDriver(t, clock, servers, WithSessionEnv(entries))
-		got := d.CheckToolServers(context.Background(), []fleet.SessionSpec{reviewerSpec("", "cards", "issues")})
+		got := d.CheckToolServers(context.Background(), []fleet.SessionSpec{reviewerSpec("cards", "issues")})
 		issues := got[0].Rows[1].Reachable
 		if issues.State != fleet.ToolServerStateYes || issues.Evidence != fleet.ToolServerEvidenceAnswered {
 			t.Errorf("issues reachable = %+v, want yes/answered", issues)
@@ -405,7 +386,7 @@ func TestToolServerCheck_LateIsNotFailed(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	results := make(chan []driver.ToolServerCheckResult, 1)
 	go func() {
-		results <- d.CheckToolServers(ctx, []fleet.SessionSpec{reviewerSpec("", "issues")})
+		results <- d.CheckToolServers(ctx, []fleet.SessionSpec{reviewerSpec("issues")})
 	}()
 	<-started
 	cancel()
@@ -424,7 +405,7 @@ func TestToolServerCheck_LateIsNotFailed(t *testing.T) {
 	// The late result is still cached for the next ask.
 	close(release)
 	waitCheckDone(t, d, "issues")
-	next := d.CheckToolServers(context.Background(), []fleet.SessionSpec{reviewerSpec("", "issues")})
+	next := d.CheckToolServers(context.Background(), []fleet.SessionSpec{reviewerSpec("issues")})
 	if len(next) != 1 || len(next[0].Rows) != 1 {
 		t.Fatalf("next result = %+v", next)
 	}
@@ -443,7 +424,7 @@ func TestToolServerCheck_LateIsNotFailed(t *testing.T) {
 
 	// An expired result is never served.
 	clock.Advance(toolCheckTTL)
-	expired := d.CheckToolServers(context.Background(), []fleet.SessionSpec{reviewerSpec("", "issues")})
+	expired := d.CheckToolServers(context.Background(), []fleet.SessionSpec{reviewerSpec("issues")})
 	if len(expired) != 1 || len(expired[0].Rows) != 1 || expired[0].Rows[0].Reachable.State != fleet.ToolServerStateYes {
 		t.Fatalf("ask past TTL = %+v, want a fresh yes", expired)
 	}
@@ -455,7 +436,7 @@ func TestToolServerCheck_LateIsNotFailed(t *testing.T) {
 }
 
 func TestToolServerCheck_BoundsOutboundRequests(t *testing.T) {
-	t.Run("one request per server across callers and markers", func(t *testing.T) {
+	t.Run("one request per server across callers", func(t *testing.T) {
 		var mu sync.Mutex
 		hits := map[string]int{}
 		var active, maxActive int
@@ -491,12 +472,12 @@ func TestToolServerCheck_BoundsOutboundRequests(t *testing.T) {
 		}
 		d := newCheckDriver(t, &checkClock{now: time.Unix(1_800_000_000, 0)}, checkServers(t, defs))
 		sessions := []fleet.SessionSpec{
-			reviewerSpec("", names...),
-			reviewerSpec("m1", names...),
-			reviewerSpec("m2", names...),
-			reviewerSpec("m3", names...),
-			reviewerSpec("m4", names...),
-			reviewerSpec("m5", names...),
+			reviewerSpec(names...),
+			reviewerSpec(names...),
+			reviewerSpec(names...),
+			reviewerSpec(names...),
+			reviewerSpec(names...),
+			reviewerSpec(names...),
 		}
 		results := make(chan []driver.ToolServerCheckResult, 100)
 		for i := 0; i < 100; i++ {
@@ -586,7 +567,7 @@ func TestToolServerCheck_BoundsOutboundRequests(t *testing.T) {
 		d := newCheckDriver(t, &checkClock{now: time.Unix(1_800_000_000, 0)}, checkServers(t, defs))
 		first := make(chan []driver.ToolServerCheckResult, 1)
 		go func() {
-			first <- d.CheckToolServers(context.Background(), []fleet.SessionSpec{reviewerSpec("", names...)})
+			first <- d.CheckToolServers(context.Background(), []fleet.SessionSpec{reviewerSpec(names...)})
 		}()
 		for i := 0; i < toolCheckSlots; i++ {
 			<-started
@@ -606,7 +587,7 @@ func TestToolServerCheck_BoundsOutboundRequests(t *testing.T) {
 		}
 		// The remaining servers are checked by the next ask; no server is ever
 		// contacted more than once.
-		second := d.CheckToolServers(context.Background(), []fleet.SessionSpec{reviewerSpec("", names...)})
+		second := d.CheckToolServers(context.Background(), []fleet.SessionSpec{reviewerSpec(names...)})
 		if len(second) != 1 || len(second[0].Rows) != len(names) {
 			t.Fatalf("second result = %+v", second)
 		}
@@ -648,7 +629,7 @@ func TestToolServerCheck_BoundsOutboundRequests(t *testing.T) {
 		for i := 0; i < toolCheckSlots; i++ {
 			d.toolChecks.slots <- struct{}{}
 		}
-		got := d.CheckToolServers(context.Background(), []fleet.SessionSpec{reviewerSpec("", "solo")})
+		got := d.CheckToolServers(context.Background(), []fleet.SessionSpec{reviewerSpec("solo")})
 		if len(got) != 1 || len(got[0].Rows) != 1 {
 			t.Fatalf("result = %+v", got)
 		}
@@ -784,7 +765,7 @@ func TestToolServerCheck_ProbeSendsNoCredential(t *testing.T) {
 			"X-Key":         "{env:ISSUES_TOKEN}",
 		}),
 	}), WithSessionEnv(entries))
-	got := d.CheckToolServers(context.Background(), []fleet.SessionSpec{reviewerSpec("", "issues")})
+	got := d.CheckToolServers(context.Background(), []fleet.SessionSpec{reviewerSpec("issues")})
 	if len(got) != 1 || len(got[0].Rows) != 1 || got[0].Rows[0].Reachable.State != fleet.ToolServerStateYes {
 		t.Fatalf("result = %+v", got)
 	}
@@ -823,7 +804,7 @@ func TestToolServerCheck_ShutdownEndsChecks(t *testing.T) {
 	}))
 	results := make(chan []driver.ToolServerCheckResult, 1)
 	go func() {
-		results <- d.CheckToolServers(context.Background(), []fleet.SessionSpec{reviewerSpec("", "issues")})
+		results <- d.CheckToolServers(context.Background(), []fleet.SessionSpec{reviewerSpec("issues")})
 	}()
 	<-started
 	if err := d.Shutdown(); err != nil {
@@ -838,7 +819,7 @@ func TestToolServerCheck_ShutdownEndsChecks(t *testing.T) {
 		t.Errorf("a check ended by shutdown read yes: %+v", got[0].Rows[0])
 	}
 	// No check starts after shutdown.
-	after := d.CheckToolServers(context.Background(), []fleet.SessionSpec{reviewerSpec("", "issues")})
+	after := d.CheckToolServers(context.Background(), []fleet.SessionSpec{reviewerSpec("issues")})
 	if len(after) != 1 || len(after[0].Rows) != 1 || after[0].Rows[0].Reachable.Reason != fleet.ReasonToolServerCheckNotMade {
 		t.Fatalf("after shutdown = %+v, want check-not-made", after)
 	}
@@ -981,7 +962,7 @@ func TestToolServerCheck_FourServersThroughAPeer(t *testing.T) {
 }
 
 // muster #1040 oracle: the check agrees with the create, over agent, mode,
-// access, posture, sandbox and operator policy, with no marker. available yes
+// access, posture, sandbox and operator policy. available yes
 // means the create accepts the name; no means it refuses that name for that
 // cause; create-refused means it refuses the request.
 func TestToolServerCheck_AgreesWithTheCreate(t *testing.T) {
@@ -1259,159 +1240,6 @@ func TestToolServerCheck_AgreesWithTheCreate(t *testing.T) {
 			}
 		})
 	}
-}
-
-// muster #1040 oracle: only a marker can make these rules take effect, so each
-// affected row reads depends-on-marker and the rows no marker can change keep
-// yes or no.
-func TestToolServerCheck_MarkerOnlyRules(t *testing.T) {
-	exe := checkProgram(t)
-	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
-	t.Cleanup(up.Close)
-
-	postCheck := func(t *testing.T, srv *httptest.Server, names []string) fleet.ToolServerCheck {
-		t.Helper()
-		raw, _ := json.Marshal(map[string]any{
-			"agentSpec": map[string]any{"name": "pilot", "mcpServers": names},
-		})
-		req, err := http.NewRequest(http.MethodPost,
-			srv.URL+"/v1/machines/test-machine/runtimes/"+string(DefaultRuntime)+"/tool-servers/check",
-			strings.NewReader(string(raw)))
-		if err != nil {
-			t.Fatal(err)
-		}
-		req.Header.Set("Authorization", "Bearer t")
-		req.Header.Set("Content-Type", "application/json")
-		resp, err := srv.Client().Do(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer resp.Body.Close()
-		answer, _ := io.ReadAll(resp.Body)
-		if resp.StatusCode != http.StatusOK {
-			t.Fatalf("status = %d %s", resp.StatusCode, answer)
-		}
-		var got fleet.ToolServerCheck
-		if err := json.Unmarshal(answer, &got); err != nil {
-			t.Fatalf("answer %s: %v", answer, err)
-		}
-		return got
-	}
-	rowOf := func(t *testing.T, got fleet.ToolServerCheck, name string) fleet.ToolServerRow {
-		t.Helper()
-		for _, row := range got.Servers {
-			if row.Name == name {
-				return row
-			}
-		}
-		t.Fatalf("answer has no row %q: %+v", name, got.Servers)
-		return fleet.ToolServerRow{}
-	}
-	depends := fleet.ToolServerJudgement{State: fleet.ToolServerStateNotKnown, Reason: fleet.ReasonToolServerDependsOnMarker}
-
-	t.Run("server selectors and credential entries", func(t *testing.T) {
-		clock := &checkClock{now: time.Unix(1_800_000_000, 0)}
-		servers := checkServers(t, map[string]any{
-			"markerOnly":     localServerDef(exe, map[string]any{"markers": []string{"m1"}}, nil),
-			"agentAndMarker": localServerDef(exe, map[string]any{"agents": []string{"someone-else"}, "markers": []string{"m1"}}, nil),
-			"gated": remoteServerDef(up.URL+"/mcp", map[string]any{"agents": []string{"pilot"}},
-				map[string]string{"Authorization": "Bearer {env:GATED_TOKEN}"}),
-			"plain": localServerDef(exe, map[string]any{"agents": []string{"pilot"}}, nil),
-		})
-		entries := []sessionenv.Entry{{
-			Name: "GATED_TOKEN", FromFile: checkValueFile(t, "usable"),
-			AppliesTo: sessionenv.Scope{Markers: []string{"m2"}},
-		}}
-		d := newCheckDriver(t, clock, servers, WithSessionEnv(entries))
-		d.baseURL = "http://127.0.0.1:1"
-		d.deadline = 2 * time.Second
-		svc := service.New("test-machine")
-		if err := svc.RegisterLocalDriver(DefaultRuntime, d); err != nil {
-			t.Fatal(err)
-		}
-		srv := httptest.NewServer(service.NewMux(svc, service.Config{Token: "t"}))
-		t.Cleanup(srv.Close)
-
-		got := postCheck(t, srv, []string{"markerOnly", "agentAndMarker", "gated", "plain", "wiki"})
-
-		for _, name := range []string{"markerOnly", "agentAndMarker"} {
-			row := rowOf(t, got, name)
-			if row.Available != depends {
-				t.Errorf("%s available = %+v, want depends-on-marker", name, row.Available)
-			}
-			if row.Reachable != depends {
-				t.Errorf("%s reachable = %+v, want depends-on-marker", name, row.Reachable)
-			}
-		}
-		gated := rowOf(t, got, "gated")
-		if gated.Available.State != fleet.ToolServerStateYes {
-			t.Errorf("gated available = %+v, want yes (the server applies with or without a marker)", gated.Available)
-		}
-		if gated.Reachable != depends {
-			t.Errorf("gated reachable = %+v, want depends-on-marker", gated.Reachable)
-		}
-		plain := rowOf(t, got, "plain")
-		if plain.Available.State != fleet.ToolServerStateYes {
-			t.Errorf("plain available = %+v, want yes", plain.Available)
-		}
-		if plain.Reachable.State != fleet.ToolServerStateYes || plain.Reachable.Evidence != fleet.ToolServerEvidenceProgramFound {
-			t.Errorf("plain reachable = %+v, want yes/program-found", plain.Reachable)
-		}
-		wiki := rowOf(t, got, "wiki")
-		if wiki.Available.State != fleet.ToolServerStateNo || wiki.Available.Reason != fleet.ReasonToolServerNotConfigured {
-			t.Errorf("wiki available = %+v, want no/not-configured", wiki.Available)
-		}
-		if wiki.Reachable.State != fleet.ToolServerStateNotKnown || wiki.Reachable.Reason != fleet.ReasonToolServerNotAvailable {
-			t.Errorf("wiki reachable = %+v, want not-known/not-available", wiki.Reachable)
-		}
-	})
-
-	policyCheck := func(t *testing.T, policy createpolicy.Policy) fleet.ToolServerCheck {
-		t.Helper()
-		servers := checkServers(t, map[string]any{
-			"cards": localServerDef(exe, map[string]any{"agents": []string{"pilot"}}, nil),
-		})
-		d := newCheckDriver(t, nil, servers)
-		d.baseURL = "http://127.0.0.1:1"
-		d.deadline = 2 * time.Second
-		svc := service.New("test-machine")
-		if err := svc.RegisterLocalDriver(DefaultRuntime, d); err != nil {
-			t.Fatal(err)
-		}
-		if err := svc.SetCreatePolicy(policy); err != nil {
-			t.Fatal(err)
-		}
-		srv := httptest.NewServer(service.NewMux(svc, service.Config{Token: "t"}))
-		t.Cleanup(srv.Close)
-		return postCheck(t, srv, []string{"cards"})
-	}
-
-	t.Run("operator access rule scoped by markers", func(t *testing.T) {
-		got := policyCheck(t, createpolicy.Policy{{
-			AppliesTo: sessionenv.Scope{Markers: []string{"m"}},
-			Access:    fleet.AgentAccessSandboxed,
-		}})
-		row := rowOf(t, got, "cards")
-		if row.Available != depends || row.Reachable != depends {
-			t.Errorf("row = %+v, want depends-on-marker on both fields", row)
-		}
-	})
-
-	t.Run("operator sandbox rule scoped by markers", func(t *testing.T) {
-		got := policyCheck(t, createpolicy.Policy{{
-			AppliesTo: sessionenv.Scope{Markers: []string{"m"}},
-			Sandbox: &createpolicy.SandboxRule{
-				Mode: createpolicy.SandboxRequired,
-				Spec: fleet.SandboxSpec{Network: fleet.SandboxNetworkClosed},
-			},
-		}})
-		row := rowOf(t, got, "cards")
-		if row.Available != depends || row.Reachable != depends {
-			t.Errorf("row = %+v, want depends-on-marker on both fields", row)
-		}
-	})
 }
 
 // muster #1040 oracle: a marked secret is in no answer, log line, event or

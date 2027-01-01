@@ -282,11 +282,11 @@ func TestSandboxPolicy_APostureIsTheCreatesOwnSandbox(t *testing.T) {
 }
 
 // The selector is the sessionEnv one: a rule scoped to an agent matches only that
-// agent, by `agent` or by an agentSpec's name, and a marker only that marker.
+// agent, by `agent` or by an agentSpec's name.
 func TestSandboxPolicy_ASelectorMatchesOnlyWhatItNames(t *testing.T) {
 	r := newPolicyRig(t, createpolicy.Policy{
 		sandboxRule(createpolicy.SandboxRequired, sessionenv.Scope{Agents: []string{"untrusted"}}, workProfile),
-		sandboxRule(createpolicy.SandboxDefault, sessionenv.Scope{Markers: []string{"batch"}}, fleet.SandboxSpec{Network: fleet.SandboxNetworkOpen}),
+		sandboxRule(createpolicy.SandboxDefault, sessionenv.Scope{Agents: []string{"batch"}}, fleet.SandboxSpec{Network: fleet.SandboxNetworkOpen}),
 	})
 	type want struct {
 		extra   string
@@ -298,8 +298,8 @@ func TestSandboxPolicy_ASelectorMatchesOnlyWhatItNames(t *testing.T) {
 		"an agentSpec by name": {`"agentSpec":{"name":"untrusted","prompt":"p"}`, true, fleet.SandboxNetworkClosed},
 		"another agent":        {`"agent":"trusted"`, false, ""},
 		"no agent":             {``, false, ""},
-		"the marker":           {`"marker":"batch"`, true, fleet.SandboxNetworkOpen},
-		"another marker":       {`"marker":"interactive"`, false, ""},
+		"the default agent":    {`"agent":"batch"`, true, fleet.SandboxNetworkOpen},
+		"another default":      {`"agent":"interactive"`, false, ""},
 	} {
 		if code, _, raw := r.create(t, "spec", w.extra); code != http.StatusCreated {
 			t.Fatalf("%s: status = %d: %s", name, code, raw)

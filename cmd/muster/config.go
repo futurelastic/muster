@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	fleet "github.com/futurelastic/muster"
@@ -154,7 +155,6 @@ type fileConfig struct {
 		AppliesTo   *struct {
 			Runtimes []string `json:"runtimes,omitempty"`
 			Agents   []string `json:"agents,omitempty"`
-			Markers  []string `json:"markers,omitempty"`
 			// ExceptUnder leaves out sessions by working folder (#885). Only
 			// here: the other appliesTo objects refuse the key.
 			ExceptUnder []string `json:"exceptUnder,omitempty"`
@@ -182,7 +182,6 @@ type fileConfig struct {
 		AppliesTo *struct {
 			Runtimes []string `json:"runtimes,omitempty"`
 			Agents   []string `json:"agents,omitempty"`
-			Markers  []string `json:"markers,omitempty"`
 		} `json:"appliesTo,omitempty"`
 	} `json:"providerCredentials,omitempty"`
 
@@ -229,7 +228,6 @@ type fileConfig struct {
 		AppliesTo *struct {
 			Runtimes []string `json:"runtimes,omitempty"`
 			Agents   []string `json:"agents,omitempty"`
-			Markers  []string `json:"markers,omitempty"`
 		} `json:"appliesTo,omitempty"`
 	} `json:"createPolicy,omitempty"`
 
@@ -623,6 +621,9 @@ func (c *fileConfig) quotaResume() (mode fleet.QuotaResumeMode, text string) {
 }
 
 func parseConfig(path string, raw []byte) (*fileConfig, error) {
+	if err := refuseMarkers(raw); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
 	var c fileConfig
 	dec := json.NewDecoder(newTrimReader(raw))
 	dec.DisallowUnknownFields()
@@ -706,6 +707,122 @@ func parseConfig(path string, raw []byte) (*fileConfig, error) {
 		}
 	}
 	return &c, nil
+}
+
+// jsonPathSeg is one step from the config's root: a member key or an array
+// index, for naming an appliesTo that has no shorter label (muster #935).
+type jsonPathSeg struct {
+	key   string
+	index int
+	isIdx bool
+}
+
+// refuseMarkers refuses a file that still names markers in an `appliesTo`
+// (muster #935). The strict decode would report the removed key as unknown
+// without naming the rule it sits in or saying what to do instead, so every
+// such rule is collected first and named at once. A syntax error is left for
+// the strict decode. Both keys are compared ignoring case, as the decoder
+// matches field names. An empty `markers` list is refused too.
+func refuseMarkers(raw []byte) error {
+	var root any
+	if err := json.NewDecoder(newTrimReader(raw)).Decode(&root); err != nil {
+		return nil
+	}
+	var labels []string
+	seen := map[string]bool{}
+	record := func(label string) {
+		if !seen[label] {
+			seen[label] = true
+			labels = append(labels, label)
+		}
+	}
+	var walk func(v any, path []jsonPathSeg)
+	walk = func(v any, path []jsonPathSeg) {
+		switch x := v.(type) {
+		case map[string]any:
+			for k, child := range x {
+				if strings.EqualFold(k, "appliesTo") {
+					if scope, ok := child.(map[string]any); ok {
+						for sk := range scope {
+							if strings.EqualFold(sk, "markers") {
+								record(markerRuleLabel(x, path))
+								break
+							}
+						}
+					}
+				}
+				walk(child, append(append([]jsonPathSeg{}, path...), jsonPathSeg{key: k}))
+			}
+		case []any:
+			for i, child := range x {
+				walk(child, append(append([]jsonPathSeg{}, path...), jsonPathSeg{index: i, isIdx: true}))
+			}
+		}
+	}
+	walk(root, nil)
+	if len(labels) == 0 {
+		return nil
+	}
+	sort.Strings(labels)
+	return fmt.Errorf("`appliesTo.markers` was removed in muster #935, and these rules still name one: %s. "+
+		"Scope each rule by `agents` or `runtimes` instead. "+
+		"A session opened before the upgrade is matched at its next start by its runtime and agent only: "+
+		"rewrite each rule, do not delete it, so it still covers the sessions already open; "+
+		"where unsure, scope by `runtimes`, or close and reopen the session",
+		strings.Join(labels, "; "))
+}
+
+// markerRuleLabel names the object holding an appliesTo.markers as the entry
+// operator wrote it: the sessionEnv entry, credential rule, create policy rule
+// or tool server by its usual label, and anything else by its JSON path.
+func markerRuleLabel(obj map[string]any, path []jsonPathSeg) string {
+	if len(path) == 2 && !path[0].isIdx && path[1].isIdx {
+		switch {
+		case strings.EqualFold(path[0].key, "sessionEnv"):
+			return fmt.Sprintf("sessionEnv[%d] (%s)", path[1].index, stringMember(obj, "name"))
+		case strings.EqualFold(path[0].key, "providerCredentials"):
+			return fmt.Sprintf("providerCredentials[%d] (%s)", path[1].index, stringMember(obj, "provider"))
+		case strings.EqualFold(path[0].key, "createPolicy"):
+			return fmt.Sprintf("createPolicy[%d]", path[1].index)
+		}
+	}
+	if len(path) == 3 && !path[0].isIdx && !path[1].isIdx && !path[2].isIdx &&
+		strings.EqualFold(path[1].key, "mcp") {
+		switch {
+		case strings.EqualFold(path[0].key, "opencode"):
+			return fmt.Sprintf("opencode.mcp %q", path[2].key)
+		case strings.EqualFold(path[0].key, "codex"):
+			return fmt.Sprintf("codex.mcp %q", path[2].key)
+		}
+	}
+	var b strings.Builder
+	for _, s := range path {
+		if s.isIdx {
+			fmt.Fprintf(&b, "[%d]", s.index)
+			continue
+		}
+		if b.Len() > 0 {
+			b.WriteByte('.')
+		}
+		b.WriteString(s.key)
+	}
+	if b.Len() == 0 {
+		return "the top-level object"
+	}
+	return b.String()
+}
+
+// stringMember reads a string member of a decoded JSON object, ignoring the
+// key's case as the decoder does. Empty when absent or not a string.
+func stringMember(m map[string]any, key string) string {
+	for k, v := range m {
+		if strings.EqualFold(k, key) {
+			if s, ok := v.(string); ok {
+				return s
+			}
+		}
+	}
+	return ""
 }
 
 // validPrincipalScope accepts the two scopes a principal can carry (muster
@@ -929,7 +1046,6 @@ func (c *fileConfig) sessionEnv() []sessionenv.Entry {
 			entry.AppliesTo = sessionenv.Scope{
 				Runtimes:    e.AppliesTo.Runtimes,
 				Agents:      e.AppliesTo.Agents,
-				Markers:     e.AppliesTo.Markers,
 				ExceptUnder: e.AppliesTo.ExceptUnder,
 			}
 		}
@@ -949,7 +1065,7 @@ func (c *fileConfig) credentialRules() credrule.Rules {
 	for _, e := range c.ProviderCredentials {
 		r := credrule.Rule{Provider: e.Provider, Use: fleet.CredentialKind(e.Use)}
 		if e.AppliesTo != nil {
-			r.AppliesTo = sessionenv.Scope{Runtimes: e.AppliesTo.Runtimes, Agents: e.AppliesTo.Agents, Markers: e.AppliesTo.Markers}
+			r.AppliesTo = sessionenv.Scope{Runtimes: e.AppliesTo.Runtimes, Agents: e.AppliesTo.Agents}
 		}
 		out = append(out, r)
 	}
@@ -987,7 +1103,7 @@ func (c *fileConfig) createPolicy() createpolicy.Policy {
 			r.PackageCache = &pc
 		}
 		if e.AppliesTo != nil {
-			r.AppliesTo = sessionenv.Scope{Runtimes: e.AppliesTo.Runtimes, Agents: e.AppliesTo.Agents, Markers: e.AppliesTo.Markers}
+			r.AppliesTo = sessionenv.Scope{Runtimes: e.AppliesTo.Runtimes, Agents: e.AppliesTo.Agents}
 		}
 		out = append(out, r)
 	}

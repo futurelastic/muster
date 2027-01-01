@@ -176,8 +176,8 @@ func TestOperatorToolServers_PlainHTTPIsAcceptedToLoopbackOnly(t *testing.T) {
 }
 
 func TestOperatorToolServers_TheSelectorExcludesBypassUnlessItNamesIt(t *testing.T) {
-	bypass := fleet.SessionSpec{PermissionMode: fleet.PermissionModeBypass, Agent: "reviewer", Marker: "m"}
-	plain := fleet.SessionSpec{Agent: "reviewer", Marker: "m"}
+	bypass := fleet.SessionSpec{PermissionMode: fleet.PermissionModeBypass, Agent: "reviewer"}
+	plain := fleet.SessionSpec{Agent: "reviewer"}
 	other := fleet.SessionSpec{Agent: "other"}
 	otherBypass := fleet.SessionSpec{Agent: "other", PermissionMode: fleet.PermissionModeBypass}
 	for _, tc := range []struct {
@@ -191,7 +191,6 @@ func TestOperatorToolServers_TheSelectorExcludesBypassUnlessItNamesIt(t *testing
 		{"agents, a plain match", ToolServerScope{Scope: sessionenv.Scope{Agents: []string{"reviewer"}}}, plain, true},
 		{"agents, the same agent in bypass: naming the agent is not naming bypass", ToolServerScope{Scope: sessionenv.Scope{Agents: []string{"reviewer"}}}, bypass, false},
 		{"agents, no match", ToolServerScope{Scope: sessionenv.Scope{Agents: []string{"reviewer"}}}, other, false},
-		{"markers", ToolServerScope{Scope: sessionenv.Scope{Markers: []string{"m"}}}, plain, true},
 		{"runtimes naming opencode", ToolServerScope{Scope: sessionenv.Scope{Runtimes: []string{"opencode"}}}, plain, true},
 		{"runtimes naming another", ToolServerScope{Scope: sessionenv.Scope{Runtimes: []string{"claude"}}}, plain, false},
 		{"default only", ToolServerScope{PermissionModes: []string{"default"}}, plain, true},

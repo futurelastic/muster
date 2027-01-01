@@ -57,9 +57,8 @@ func openCheckDriver(t *testing.T, r *rig, mutate func(*Config)) (*Driver, *atom
 	return d, &hostCalls, &problemCalls
 }
 
-func checkSpec(marker string, names ...string) fleet.SessionSpec {
+func checkSpec(names ...string) fleet.SessionSpec {
 	return fleet.SessionSpec{
-		Marker:  marker,
 		Sandbox: &fleet.SandboxSpec{},
 		AgentSpec: &fleet.AgentSpec{
 			Name:       "pilot",
@@ -92,7 +91,7 @@ func TestToolServerCheck_CodexAnswersAvailabilityOnly(t *testing.T) {
 	)
 	d, _, _ := openCheckDriver(t, r, func(c *Config) { c.ToolServers = cfgServers })
 
-	spec := checkSpec("", "cards", "issues", "wiki", "other")
+	spec := checkSpec("cards", "issues", "wiki", "other")
 	got := d.CheckToolServers(context.Background(), []fleet.SessionSpec{spec})
 	if len(got) != 1 || got[0].Refused {
 		t.Fatalf("result = %+v, want one answered session", got)
@@ -124,10 +123,8 @@ func TestToolServerCheck_CodexAnswersAvailabilityOnly(t *testing.T) {
 	if len(r.starts()) != 0 {
 		t.Errorf("the check started %d processes, want none", len(r.starts()))
 	}
-	for _, s := range []fleet.SessionSpec{spec, checkSpec("anything-else", "cards")} {
-		if got := d.CheckToolServers(context.Background(), []fleet.SessionSpec{s}); len(got) != 1 || got[0].Refused {
-			t.Errorf("a marker %q changed the answer: %+v", s.Marker, got)
-		}
+	if got := d.CheckToolServers(context.Background(), []fleet.SessionSpec{checkSpec("cards")}); len(got) != 1 || got[0].Refused {
+		t.Errorf("the answer changed between sessions: %+v", got)
 	}
 
 	t.Run("through a peer", func(t *testing.T) {
@@ -229,20 +226,20 @@ func TestToolServerCheck_TakesNoHostMeasurement(t *testing.T) {
 		r := newRig(t)
 		d, hostCalls, problemCalls := openCheckDriver(t, r, func(c *Config) {
 			c.SessionEnv = []sessionenv.Entry{
-				{Name: "ONE", FromFile: write(t, "one"), AppliesTo: sessionenv.Scope{Markers: []string{"m1"}}},
-				{Name: "TWO", FromFile: write(t, "two"), AppliesTo: sessionenv.Scope{Markers: []string{"m2"}}},
+				{Name: "ONE", FromFile: write(t, "one"), AppliesTo: sessionenv.Scope{Agents: []string{"pilot"}}},
+				{Name: "TWO", FromFile: write(t, "two"), AppliesTo: sessionenv.Scope{Agents: []string{"other"}}},
 			}
 		})
 		if hostCalls.Load() != 1 || problemCalls.Load() != 1 {
 			t.Fatalf("start counted host=%d problem=%d, want one each", hostCalls.Load(), problemCalls.Load())
 		}
-		without := checkSpec("m1", "cards")
+		without := checkSpec("cards")
 		without.Sandbox = nil
 		sessions := []fleet.SessionSpec{
-			checkSpec("", "cards"),
-			checkSpec("m1", "cards"),
-			checkSpec("m2", "cards"),
-			checkSpec("m1", "cards"),
+			checkSpec("cards"),
+			checkSpec("cards"),
+			checkSpec("cards"),
+			checkSpec("cards"),
 			without,
 		}
 		_ = d.CheckToolServers(context.Background(), sessions)
@@ -279,7 +276,7 @@ func TestToolServerCheck_TakesNoHostMeasurement(t *testing.T) {
 		if hostCalls.Load() != 1 {
 			t.Fatalf("start counted %d host calls, want 1", hostCalls.Load())
 		}
-		_ = d.CheckToolServers(context.Background(), []fleet.SessionSpec{checkSpec("", "cards")})
+		_ = d.CheckToolServers(context.Background(), []fleet.SessionSpec{checkSpec("cards")})
 		_, why, refused := d.RuntimeRefusal(context.Background())
 		if !refused || !strings.Contains(why, "no sandbox here") {
 			t.Fatalf("RuntimeRefusal = %q refused=%v, want a refusal with the host's reason", why, refused)

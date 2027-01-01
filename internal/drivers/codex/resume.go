@@ -466,7 +466,7 @@ func (d *Driver) admitAgain(key string, rec record, env map[string]string) (admi
 	if policies[a.mode] == "" {
 		return a, final("its permission mode is not one this build has")
 	}
-	spec := fleet.SessionSpec{Cwd: fleet.AbsolutePath(rec.Cwd), Marker: rec.Start.Marker, PermissionMode: a.mode, Env: env}
+	spec := fleet.SessionSpec{Cwd: fleet.AbsolutePath(rec.Cwd), PermissionMode: a.mode, Env: env}
 	if rec.Start.Agent != "" { // what the machine adds can be for this agent only
 		spec.AgentSpec = &fleet.AgentSpec{Name: rec.Start.Agent, McpServers: slices.Clone(rec.Start.McpServers)}
 	}

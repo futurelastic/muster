@@ -41,7 +41,6 @@ const (
 type Options struct {
 	Setting      string
 	Runtime      fleet.RuntimeId
-	Markers      bool
 	MaxTimeoutMs int
 	Owned        func(string) bool
 	CheckName    func(string) error
@@ -475,11 +474,6 @@ func parseScope(raw json.RawMessage, opt Options) (Scope, error) {
 			s.Runtimes = list
 		case "agents":
 			s.Agents = list
-		case "markers":
-			if !opt.Markers {
-				return s, errors.New(`"markers" is not accepted here; use "agents" or "runtimes"`)
-			}
-			s.Markers = list
 		case "permissionModes":
 			for _, m := range list {
 				if m != ModeDefault && m != ModeBypass {
@@ -488,7 +482,7 @@ func parseScope(raw json.RawMessage, opt Options) (Scope, error) {
 			}
 			s.PermissionModes = list
 		default:
-			return s, fmt.Errorf("%q is not a key of appliesTo (runtimes, agents, markers, permissionModes)", kv.Key)
+			return s, fmt.Errorf("%q is not a key of appliesTo (runtimes, agents, permissionModes)", kv.Key)
 		}
 	}
 	if len(s.Runtimes) > 0 {
@@ -596,7 +590,7 @@ func CheckNamed(names, chosen, all []string) error {
 			return fmt.Errorf("agentSpec.mcpServers names %q, which this machine's operator has not configured", name)
 		default:
 			return fmt.Errorf("agentSpec.mcpServers names %q, whose appliesTo selector does not include this session "+
-				"(its runtime, agent, marker or permission mode)", name)
+				"(its runtime, agent or permission mode)", name)
 		}
 	}
 	return nil

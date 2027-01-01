@@ -23,7 +23,6 @@ func options() Options {
 	return Options{
 		Setting:      "test.mcp",
 		Runtime:      fleet.RuntimeId("opencode"),
-		Markers:      true,
 		MaxTimeoutMs: 600000,
 	}
 }
@@ -116,7 +115,7 @@ func TestParseRefusals(t *testing.T) {
 		{"literal environment", `{"cards":{"type":"local","command":[` + exe + `],"environment":{"K":"literal"}}}`, "not a reference", nil},
 		{"owned variable", `{"cards":{"type":"local","command":[` + exe + `],"environment":{"K":"{env:HOME}"}}}`, "a variable", func(o *Options) { o.Owned = func(s string) bool { return s == "HOME" } }},
 		{"timeout bounds", `{"cards":{"type":"local","command":[` + exe + `],"timeout":0}}`, `"timeout"`, nil},
-		{"markers refused when off", `{"cards":{"type":"local","command":[` + exe + `],"appliesTo":{"markers":["m"]}}}`, `"markers" is not accepted here`, func(o *Options) { o.Markers = false }},
+		{"markers refused", `{"cards":{"type":"local","command":[` + exe + `],"appliesTo":{"markers":["m"]}}}`, "is not a key of appliesTo", nil},
 		{"unknown scope key", `{"cards":{"type":"local","command":[` + exe + `],"appliesTo":{"hosts":["a"]}}}`, "is not a key of appliesTo", nil},
 		{"scope runtime does not reach", `{"cards":{"type":"local","command":[` + exe + `],"appliesTo":{"runtimes":["codex"]}}}`, "could never apply", nil},
 		{"bad permission mode", `{"cards":{"type":"local","command":[` + exe + `],"appliesTo":{"permissionModes":["plan"]}}}`, `not "default" or "bypass"`, nil},
@@ -258,19 +257,19 @@ func TestProgramProblem(t *testing.T) {
 }
 
 func TestParseScopeKeepsSelectorAxes(t *testing.T) {
-	set, err := Parse(json.RawMessage(`{"cards":{"type":"local","command":[`+jsonString(filepath.Join(t.TempDir(), "x"))+`],"appliesTo":{"agents":["reviewer"],"markers":["m"],"runtimes":["opencode"]}}}`), options())
+	set, err := Parse(json.RawMessage(`{"cards":{"type":"local","command":[`+jsonString(filepath.Join(t.TempDir(), "x"))+`],"appliesTo":{"agents":["reviewer"],"runtimes":["opencode"]}}}`), options())
 	if err != nil {
 		t.Fatal(err)
 	}
 	if set.Len() != 1 {
 		t.Fatalf("servers = %d, want 1", set.Len())
 	}
-	scope, err := parseScope(json.RawMessage(`{"agents":["reviewer"],"markers":["m"],"runtimes":["opencode"],"permissionModes":["default"]}`), options())
+	scope, err := parseScope(json.RawMessage(`{"agents":["reviewer"],"runtimes":["opencode"],"permissionModes":["default"]}`), options())
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !reflect.DeepEqual(scope, Scope{
-		Scope:           sessionenv.Scope{Agents: []string{"reviewer"}, Markers: []string{"m"}, Runtimes: []string{"opencode"}},
+		Scope:           sessionenv.Scope{Agents: []string{"reviewer"}, Runtimes: []string{"opencode"}},
 		PermissionModes: []string{"default"},
 	}) {
 		t.Errorf("scope = %+v", scope)

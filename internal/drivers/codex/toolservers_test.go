@@ -139,7 +139,7 @@ func TestParse_Refusals(t *testing.T) {
 		{"substitution in command", `{"cards":{"type":"local","command":["/bin/x","{env:T}"]}}`, "command line"},
 		{"literal environment", local("cards", `,"environment":{"K":"literal-value"}`), "not a reference"},
 		{"timeout bounds", local("cards", `,"timeout":0`), `"timeout"`},
-		{"markers refused", local("cards", `,"appliesTo":{"markers":["m"]}`), `"markers" is not accepted here`},
+		{"markers refused", local("cards", `,"appliesTo":{"markers":["m"]}`), `"markers" is not a key of appliesTo`},
 		{"unknown scope key", local("cards", `,"appliesTo":{"hosts":["a"]}`), "is not a key of appliesTo"},
 		{"scope runtime does not reach", local("cards", `,"appliesTo":{"runtimes":["opencode"]}`), "could never apply"},
 		{"bad permission mode", local("cards", `,"appliesTo":{"permissionModes":["plan"]}`), `not "default" or "bypass"`},

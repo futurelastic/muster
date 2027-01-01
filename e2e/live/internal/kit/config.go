@@ -92,8 +92,10 @@ type MachineConfig struct {
 	// provider while the run waits (`MUSTER_E2E_<ID>_REVOKE`).
 	Revoke string
 	// TestGuard says that machine's guarded runtimes use the suite's test guard
-	// (e2e/live/testdata/guard.js), and is the name `opencode.plugins` gives it
-	// there (`MUSTER_E2E_<ID>_TEST_GUARD`).
+	// (e2e/live/testdata/guard.js for the opencode agent, or a copy of
+	// e2e/live/testdata/codex-guard.sh named by `codex.guard.program`), and is
+	// the name the runtime's configuration gives it there
+	// (`MUSTER_E2E_<ID>_TEST_GUARD`).
 	TestGuard string
 }
 

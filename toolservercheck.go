@@ -44,7 +44,6 @@ const (
 	ReasonToolServerRuntimeUnavailable    ToolServerReason = "runtime-unavailable"
 	ReasonToolServerRuntimeCannotTell     ToolServerReason = "runtime-cannot-tell"
 	ReasonToolServerCreateRefused         ToolServerReason = "create-refused"
-	ReasonToolServerDependsOnMarker       ToolServerReason = "depends-on-marker"
 	ReasonToolServerMachineUnreachable    ToolServerReason = "machine-unreachable"
 	ReasonToolServerMachinePredatesCheck  ToolServerReason = "machine-predates-check"
 	ReasonToolServerMachineRefused        ToolServerReason = "machine-refused"
@@ -121,7 +120,6 @@ var toolServerAvailableNotKnownReasons = []ToolServerReason{
 	ReasonToolServerRuntimeUnavailable,
 	ReasonToolServerRuntimeCannotTell,
 	ReasonToolServerCreateRefused,
-	ReasonToolServerDependsOnMarker,
 	ReasonToolServerMachineUnreachable,
 	ReasonToolServerMachinePredatesCheck,
 	ReasonToolServerMachineRefused,
@@ -146,7 +144,6 @@ var toolServerReachableNotKnownReasons = []ToolServerReason{
 	ReasonToolServerRuntimeUnavailable,
 	ReasonToolServerRuntimeCannotTell,
 	ReasonToolServerCreateRefused,
-	ReasonToolServerDependsOnMarker,
 	ReasonToolServerMachineUnreachable,
 	ReasonToolServerMachinePredatesCheck,
 	ReasonToolServerMachineRefused,

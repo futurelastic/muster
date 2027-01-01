@@ -8,7 +8,6 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"reflect"
 	"runtime"
 	"strings"
 	"sync"
@@ -19,7 +18,6 @@ import (
 
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/sandbox"
-	"github.com/futurelastic/muster/internal/sessionenv"
 )
 
 // muster #1040: the opencode tool server check. Availability, credentials and
@@ -136,9 +134,8 @@ func checkValueFile(t *testing.T, content string) string {
 	return path
 }
 
-func reviewerSpec(marker string, names ...string) fleet.SessionSpec {
+func reviewerSpec(names ...string) fleet.SessionSpec {
 	return fleet.SessionSpec{
-		Marker:    marker,
 		AgentSpec: &fleet.AgentSpec{Name: "reviewer", McpServers: names},
 	}
 }
@@ -184,7 +181,7 @@ func TestToolServerCheck_RefusesWhatCreateRefuses(t *testing.T) {
 			{"auto without a guard", string(fleet.PermissionModeAuto), true},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				spec := reviewerSpec("", "cards")
+				spec := reviewerSpec("cards")
 				spec.PermissionMode = tc.mode
 				got := d.CheckToolServers(context.Background(), []fleet.SessionSpec{spec})
 				if len(got) != 1 || got[0].Refused != tc.refused {
@@ -203,12 +200,12 @@ func TestToolServerCheck_RefusesWhatCreateRefuses(t *testing.T) {
 	t.Run("sandbox where none is declared", func(t *testing.T) {
 		d := newCheckDriver(t, nil, servers) // sandbox nil: none declared
 
-		withSandbox := reviewerSpec("", "cards")
+		withSandbox := reviewerSpec("cards")
 		withSandbox.Sandbox = &fleet.SandboxSpec{}
 		if got := d.CheckToolServers(context.Background(), []fleet.SessionSpec{withSandbox}); len(got) != 1 || !got[0].Refused {
 			t.Fatalf("a sandbox on a host declaring none was not refused: %+v", got)
 		}
-		if got := d.CheckToolServers(context.Background(), []fleet.SessionSpec{reviewerSpec("", "cards")}); len(got) != 1 || got[0].Refused {
+		if got := d.CheckToolServers(context.Background(), []fleet.SessionSpec{reviewerSpec("cards")}); len(got) != 1 || got[0].Refused {
 			t.Fatalf("a session without a sandbox was refused: %+v", got)
 		}
 
@@ -218,73 +215,6 @@ func TestToolServerCheck_RefusesWhatCreateRefuses(t *testing.T) {
 			t.Fatalf("a sandbox on a host declaring one was refused: %+v", got)
 		}
 	})
-}
-
-func TestToolServerCheck_Markers(t *testing.T) {
-	exe := checkProgram(t)
-	servers := checkServers(t, map[string]any{
-		"byMarker": localServerDef(exe, map[string]any{"markers": []string{"blue"}}, nil),
-		"byBoth":   localServerDef(exe, map[string]any{"agents": []string{"reviewer"}, "markers": []string{"blue"}}, nil),
-		"byAgent":  localServerDef(exe, map[string]any{"agents": []string{"reviewer"}}, nil),
-		"byOther":  localServerDef(exe, map[string]any{"agents": []string{"someone-else"}}, nil),
-	})
-	entries := []sessionenv.Entry{
-		{Name: "A", FromFile: checkValueFile(t, "v"), AppliesTo: sessionenv.Scope{Markers: []string{"green"}}},
-		{Name: "B", FromFile: checkValueFile(t, "v"), AppliesTo: sessionenv.Scope{Markers: []string{"blue"}}},
-		{Name: "C", FromFile: checkValueFile(t, "v"), AppliesTo: sessionenv.Scope{Markers: []string{"blue"}}},
-		{Name: "D", FromFile: checkValueFile(t, "v"), AppliesTo: sessionenv.Scope{Runtimes: []string{string(DefaultRuntime)}, Markers: []string{"amber"}}},
-		{Name: "E", FromFile: checkValueFile(t, "v"), AppliesTo: sessionenv.Scope{Runtimes: []string{"codex"}, Markers: []string{"not-this-runtime"}}},
-	}
-	d := newCheckDriver(t, nil, servers, WithSessionEnv(entries))
-
-	got := d.ToolServerCheckMarkers()
-	want := []string{"amber", "blue", "green"}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("markers = %v, want %v", got, want)
-	}
-	if empty := newCheckDriver(t, nil, checkServers(t, map[string]any{})).ToolServerCheckMarkers(); len(empty) != 0 {
-		t.Errorf("markers without settings = %v, want none", empty)
-	}
-
-	names := []string{"byOther", "byAgent", "byBoth", "byMarker"}
-	type rowKey struct{ name, state, reason string }
-	answer := func(marker string, agent string) []rowKey {
-		spec := fleet.SessionSpec{Marker: marker, AgentSpec: &fleet.AgentSpec{Name: agent, McpServers: names}}
-		res := d.CheckToolServers(context.Background(), []fleet.SessionSpec{spec})
-		if len(res) != 1 || res[0].Refused {
-			t.Fatalf("marker=%q agent=%q result = %+v", marker, agent, res)
-		}
-		out := make([]rowKey, len(res[0].Rows))
-		for i, row := range res[0].Rows {
-			if row.Name != names[i] {
-				t.Fatalf("row %d name = %q, want request order %q", i, row.Name, names[i])
-			}
-			out[i] = rowKey{row.Name, string(row.Available.State), string(row.Available.Reason)}
-		}
-		return out
-	}
-
-	noMarker := answer("", "reviewer")
-	wantNoMarker := []rowKey{
-		{"byOther", "no", "outside-selector"},
-		{"byAgent", "yes", ""},
-		{"byBoth", "yes", ""},
-		{"byMarker", "no", "outside-selector"},
-	}
-	if !reflect.DeepEqual(noMarker, wantNoMarker) {
-		t.Errorf("no marker = %v, want %v", noMarker, wantNoMarker)
-	}
-
-	marker := answer("blue", "someone-else")
-	wantMarker := []rowKey{
-		{"byOther", "yes", ""},
-		{"byAgent", "no", "outside-selector"},
-		{"byBoth", "yes", ""},
-		{"byMarker", "yes", ""},
-	}
-	if !reflect.DeepEqual(marker, wantMarker) {
-		t.Errorf("marker blue = %v, want %v", marker, wantMarker)
-	}
 }
 
 func TestToolServerCheck_ClassifiesStatus(t *testing.T) {
@@ -399,7 +329,7 @@ func TestToolServerCheck_TakesNoSandboxMeasurement(t *testing.T) {
 		t.Fatalf("read inside the backoff: sandbox=%v probes=%d->%d, want unchanged", caps.Sandbox, before, probes.Load())
 	}
 
-	withSandbox := reviewerSpec("", "cards")
+	withSandbox := reviewerSpec("cards")
 	withSandbox.Sandbox = &fleet.SandboxSpec{}
 	got := d.CheckToolServers(context.Background(), []fleet.SessionSpec{withSandbox})
 	if len(got) != 1 || !got[0].Refused {
@@ -408,7 +338,7 @@ func TestToolServerCheck_TakesNoSandboxMeasurement(t *testing.T) {
 	if probes.Load() != before {
 		t.Fatalf("a check with a sandbox measured the runtime: probes=%d, want %d", probes.Load(), before)
 	}
-	clear := d.CheckToolServers(context.Background(), []fleet.SessionSpec{reviewerSpec("", "cards")})
+	clear := d.CheckToolServers(context.Background(), []fleet.SessionSpec{reviewerSpec("cards")})
 	if len(clear) != 1 || clear[0].Refused || len(clear[0].Rows) != 1 || clear[0].Rows[0].Reachable.State != fleet.ToolServerStateYes {
 		t.Fatalf("a check without a sandbox = %+v", clear)
 	}
@@ -435,7 +365,7 @@ func TestToolServerCheck_StartsNothing(t *testing.T) {
 	d := newCheckDriver(t, nil, checkServers(t, map[string]any{
 		"cards": localServerDef(program, nil, nil),
 	}))
-	got := d.CheckToolServers(context.Background(), []fleet.SessionSpec{reviewerSpec("", "cards")})
+	got := d.CheckToolServers(context.Background(), []fleet.SessionSpec{reviewerSpec("cards")})
 	if len(got) != 1 || got[0].Refused || len(got[0].Rows) != 1 {
 		t.Fatalf("result = %+v", got)
 	}

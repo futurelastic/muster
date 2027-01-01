@@ -439,7 +439,7 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 		// can see but a restart cannot find would make SupportsResume a lie.
 		rec := &sessionRecord{
 			ID: sess.ID, Cwd: string(cwd), RuntimeDir: runtimeDir, Name: sess.Title, Agent: sess.Agent,
-			SpecAgent: string(spec.Agent), SpecMarker: spec.Marker, SpecModel: spec.Model, SpecEffort: spec.Effort,
+			SpecAgent: string(spec.Agent), SpecModel: spec.Model, SpecEffort: spec.Effort,
 			SpecEffortChecked: effortChecked,
 			StartedAtMs:       sess.Time.Created, Dir: srv.dir, EnvNames: callerEnvNames,
 			Sandbox: spec.Sandbox, PermissionMode: recordedPermissionMode(spec.PermissionMode),

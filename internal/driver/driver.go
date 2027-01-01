@@ -1274,15 +1274,6 @@ type UnaskedWriter interface {
 	SetUnaskedWrites(func(sessionID string))
 }
 
-// MarkerEnvironment is an OPTIONAL capability (muster #714): a driver whose
-// machine environment can be scoped to a session marker says whether spec would
-// be started with a different set of it without that marker. A paced relaunch
-// cannot pass a marker the session's name no longer ends with — the create would
-// append it — so it leaves such a session alone instead.
-type MarkerEnvironment interface {
-	EnvironmentNeedsMarker(spec fleet.SessionSpec) bool
-}
-
 // ReservedEnvReporter is an OPTIONAL capability: a driver whose delivery
 // module needs to be the sole setter of some environment variables for a
 // session's agent process (#180). Session create refuses caller-supplied env

@@ -426,7 +426,7 @@ func (r *sessionRecord) runtimeDir() fleet.AbsolutePath {
 // the session's environment, sandbox and permission posture again.
 func (r *sessionRecord) spec() fleet.SessionSpec {
 	s := fleet.SessionSpec{
-		Cwd: r.runtimeDir(), Agent: fleet.AgentId(r.SpecAgent), Marker: r.SpecMarker,
+		Cwd: r.runtimeDir(), Agent: fleet.AgentId(r.SpecAgent),
 		Model:   r.SpecModel,  // muster #458: a relaunch judges "is this session bound for the provider" as the create did
 		Effort:  r.SpecEffort, // muster #657: and carries the effort the create asked for
 		Sandbox: r.Sandbox, PermissionMode: r.PermissionMode,

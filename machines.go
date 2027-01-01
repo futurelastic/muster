@@ -201,8 +201,8 @@ type RuntimeInfo struct {
 	// SandboxPolicy is the operator's sandbox policy as it reaches this runtime
 	// (muster #438): every rule of the machine's `createPolicy` that sets a
 	// `sandbox` and whose scope names this runtime or none, in the order they are
-	// tried. Whether one applies to a given create is the create's agent and
-	// marker, which is what each entry's AppliesTo says. Present only on a runtime
+	// tried. Whether one applies to a given create is the create's agent, which
+	// is what each entry's AppliesTo says. Present only on a runtime
 	// that has at least one such rule and only on this machine's own rows (a peer's
 	// row carries what that peer reports); absent says no rule reaches it — or a
 	// build that predates the field — and a create is then confined only when it
@@ -219,7 +219,7 @@ type RuntimeInfo struct {
 
 // RuntimePackageCachePolicy is one entry of RuntimeInfo.PackageCachePolicy (muster #499).
 type RuntimePackageCachePolicy struct {
-	// AppliesTo narrows the rule to creates naming one of these agents or markers.
+	// AppliesTo narrows the rule to creates naming one of these agents.
 	// Absent: it applies to every create on this runtime.
 	AppliesTo *RuntimePolicyScope `json:"appliesTo,omitempty"`
 	// Seed is the operator's seed directory. The session gets a private copy of it,
@@ -243,7 +243,7 @@ type RuntimeSandboxPolicy struct {
 	// narrower profile, or is refused). The set is open on read: a client must
 	// treat a mode it does not know as required.
 	Mode string `json:"mode"`
-	// AppliesTo narrows the rule to creates naming one of these agents or markers.
+	// AppliesTo narrows the rule to creates naming one of these agents.
 	// Absent: it applies to every create on this runtime.
 	AppliesTo *RuntimePolicyScope `json:"appliesTo,omitempty"`
 	// ReadPaths and WritePaths are the directories the profile grants in addition
@@ -260,11 +260,10 @@ type RuntimeSandboxPolicy struct {
 	Enforceable bool `json:"enforceable"`
 }
 
-// RuntimePolicyScope is the agent and marker axes of a policy rule's scope; the
-// runtime axis is the row it sits on.
+// RuntimePolicyScope is the agent axis of a policy rule's scope; the runtime
+// axis is the row it sits on.
 type RuntimePolicyScope struct {
-	Agents  []string `json:"agents,omitempty"`
-	Markers []string `json:"markers,omitempty"`
+	Agents []string `json:"agents,omitempty"`
 }
 
 // CredentialSource says where a credential the service holds comes from. The set

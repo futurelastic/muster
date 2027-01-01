@@ -150,9 +150,9 @@ func TestCheckEnv(t *testing.T) {
 
 // --- appliesTo.runtimes (#294) --------------------------------------------
 
-func TestScopeMatchesCombinesRuntimesAsAGateInFrontOfAgentsOrMarkers(t *testing.T) {
-	spec := func(agent, marker string) fleet.SessionSpec {
-		return fleet.SessionSpec{Agent: fleet.AgentId(agent), Marker: marker}
+func TestScopeMatchesCombinesRuntimesAsAGateInFrontOfAgents(t *testing.T) {
+	spec := func(agent string) fleet.SessionSpec {
+		return fleet.SessionSpec{Agent: fleet.AgentId(agent)}
 	}
 	for name, c := range map[string]struct {
 		scope   Scope
@@ -160,18 +160,16 @@ func TestScopeMatchesCombinesRuntimesAsAGateInFrontOfAgentsOrMarkers(t *testing.
 		spec    fleet.SessionSpec
 		want    bool
 	}{
-		"zero scope matches every runtime":             {Scope{}, "alpha", spec("", ""), true},
-		"zero scope matches an unknown runtime":        {Scope{}, "", spec("", ""), true},
-		"runtimes alone, runtime listed":               {Scope{Runtimes: []string{"alpha"}}, "alpha", spec("x", ""), true},
-		"runtimes alone, another runtime":              {Scope{Runtimes: []string{"alpha"}}, "beta", spec("x", ""), false},
-		"runtimes alone, runtime not known":            {Scope{Runtimes: []string{"alpha"}}, "", spec("x", ""), false},
-		"several runtimes, second one":                 {Scope{Runtimes: []string{"alpha", "beta"}}, "beta", spec("", ""), true},
-		"runtime matches, agent does not":              {Scope{Runtimes: []string{"alpha"}, Agents: []string{"sid"}}, "alpha", spec("alex", ""), false},
-		"agent matches, runtime does not":              {Scope{Runtimes: []string{"alpha"}, Agents: []string{"sid"}}, "beta", spec("sid", ""), false},
-		"runtime and agent both match":                 {Scope{Runtimes: []string{"alpha"}, Agents: []string{"sid"}}, "alpha", spec("sid", ""), true},
-		"runtime matches, marker is the OR branch":     {Scope{Runtimes: []string{"alpha"}, Agents: []string{"sid"}, Markers: []string{"filing"}}, "alpha", spec("alex", "filing"), true},
-		"runtime fails, marker would have matched":     {Scope{Runtimes: []string{"alpha"}, Agents: []string{"sid"}, Markers: []string{"filing"}}, "beta", spec("alex", "filing"), false},
-		"agents-or-markers unchanged without runtimes": {Scope{Agents: []string{"sid"}, Markers: []string{"filing"}}, "beta", spec("alex", "filing"), true},
+		"zero scope matches every runtime":      {Scope{}, "alpha", spec(""), true},
+		"zero scope matches an unknown runtime": {Scope{}, "", spec(""), true},
+		"runtimes alone, runtime listed":        {Scope{Runtimes: []string{"alpha"}}, "alpha", spec("x"), true},
+		"runtimes alone, another runtime":       {Scope{Runtimes: []string{"alpha"}}, "beta", spec("x"), false},
+		"runtimes alone, runtime not known":     {Scope{Runtimes: []string{"alpha"}}, "", spec("x"), false},
+		"several runtimes, second one":          {Scope{Runtimes: []string{"alpha", "beta"}}, "beta", spec(""), true},
+		"runtime matches, agent does not":       {Scope{Runtimes: []string{"alpha"}, Agents: []string{"sid"}}, "alpha", spec("alex"), false},
+		"agent matches, runtime does not":       {Scope{Runtimes: []string{"alpha"}, Agents: []string{"sid"}}, "beta", spec("sid"), false},
+		"runtime and agent both match":          {Scope{Runtimes: []string{"alpha"}, Agents: []string{"sid"}}, "alpha", spec("sid"), true},
+		"agents alone without runtimes":         {Scope{Agents: []string{"sid"}}, "beta", spec("sid"), true},
 	} {
 		if got := c.scope.Matches(c.runtime, c.spec); got != c.want {
 			t.Errorf("%s: Matches = %v, want %v", name, got, c.want)
@@ -371,7 +369,6 @@ func TestValidateSameNameNeedsDisjointRuntimeLists(t *testing.T) {
 		"second unscoped":                 {[]Entry{at("alpha"), {Name: "GH_TOKEN", FromFile: x}}, true},
 		"both unscoped":                   {[]Entry{{Name: "GH_TOKEN", FromFile: x}, {Name: "GH_TOKEN", FromFile: y}}, true},
 		"agents alone separate them":      {[]Entry{{Name: "GH_TOKEN", FromFile: x, AppliesTo: Scope{Agents: []string{"sid"}}}, {Name: "GH_TOKEN", FromFile: y, AppliesTo: Scope{Agents: []string{"may"}}}}, true},
-		"markers alone separate them":     {[]Entry{{Name: "GH_TOKEN", FromFile: x, AppliesTo: Scope{Markers: []string{"a"}}}, {Name: "GH_TOKEN", FromFile: y, AppliesTo: Scope{Markers: []string{"b"}}}}, true},
 		"agents differ, runtime shared":   {[]Entry{withAgents(at("alpha"), "sid"), withAgents(at("alpha"), "may")}, true},
 		"agents scoped vs runtime scoped": {[]Entry{{Name: "GH_TOKEN", FromFile: x, AppliesTo: Scope{Agents: []string{"sid"}}}, at("beta")}, true},
 	} {
@@ -426,7 +423,7 @@ func TestValidateSameNameRuntimeIdsStillCheckedAgainstTheKnownSet(t *testing.T) 
 }
 
 // The acceptance rule is only worth having if it is sound: whatever pair
-// Validate lets through, no session — on any runtime, with any agent or marker,
+// Validate lets through, no session — on any runtime, with any agent,
 // including the runtime-unknown "" — is in scope of both. Enumerates every pair
 // of scopes over a small universe rather than sampling it.
 func TestValidateAcceptedDuplicatesNeverBothMatchASession(t *testing.T) {
@@ -444,9 +441,9 @@ func TestValidateAcceptedDuplicatesNeverBothMatchASession(t *testing.T) {
 		}
 		subsets = append(subsets, s)
 	}
-	otherAxes := []Scope{{}, {Agents: []string{"x"}}, {Markers: []string{"m"}}, {Agents: []string{"x"}, Markers: []string{"m"}}}
+	otherAxes := []Scope{{}, {Agents: []string{"x"}}}
 	runtimes := []fleet.RuntimeId{"a", "b", "c", "d", ""}
-	specs := []fleet.SessionSpec{{}, {Agent: "x"}, {Marker: "m"}, {Agent: "x", Marker: "m"}, {Agent: "y"}}
+	specs := []fleet.SessionSpec{{}, {Agent: "x"}, {Agent: "y"}}
 
 	accepted := 0
 	for _, ra := range subsets {
@@ -670,7 +667,7 @@ func TestCheckFileAgreesWithProvision(t *testing.T) {
 }
 
 // muster #497: a per-runtime listing asks whether an entry reaches a runtime at
-// all, whatever the agent or marker, and must agree with Matches about it.
+// all, whatever the agent, and must agree with Matches about it.
 func TestScope_ReachesRuntimeIsTheRuntimeAxisAlone(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -683,7 +680,7 @@ func TestScope_ReachesRuntimeIsTheRuntimeAxisAlone(t *testing.T) {
 		{"a named runtime", Scope{Runtimes: []string{"rt"}}, "rt", true},
 		{"another runtime", Scope{Runtimes: []string{"other"}}, "rt", false},
 		{"an unnamed runtime is never reached by a runtime axis", Scope{Runtimes: []string{"rt"}}, "", false},
-		{"agents and markers narrow sessions, not the runtime", Scope{Agents: []string{"a"}, Markers: []string{"m"}}, "rt", true},
+		{"agents narrow sessions, not the runtime", Scope{Agents: []string{"a"}}, "rt", true},
 		{"agents do not widen a runtime axis", Scope{Runtimes: []string{"other"}, Agents: []string{"a"}}, "rt", false},
 	}
 	for _, tc := range cases {
@@ -692,7 +689,7 @@ func TestScope_ReachesRuntimeIsTheRuntimeAxisAlone(t *testing.T) {
 				t.Fatalf("ReachesRuntime = %v, want %v", got, tc.want)
 			}
 			// A session that matches the scope is always on a runtime it reaches.
-			if tc.scope.Matches(tc.runtime, fleet.SessionSpec{Agent: "a", Marker: "m"}) && !tc.scope.ReachesRuntime(tc.runtime) {
+			if tc.scope.Matches(tc.runtime, fleet.SessionSpec{Agent: "a"}) && !tc.scope.ReachesRuntime(tc.runtime) {
 				t.Fatal("Matches accepts a runtime ReachesRuntime refuses")
 			}
 		})
@@ -913,7 +910,7 @@ func TestAgentFilesListsTheFolderWithoutThePath(t *testing.T) {
 }
 
 // muster #885: appliesTo.exceptUnder takes a session out of an entry's reach by
-// its working folder, whatever its agent or marker.
+// its working folder, whatever its agent.
 func TestScopeExceptUnderLeavesOutAFolderAndWhatIsUnderIt(t *testing.T) {
 	root := t.TempDir()
 	mkdir := func(parts ...string) string {
@@ -928,7 +925,7 @@ func TestScopeExceptUnderLeavesOutAFolderAndWhatIsUnderIt(t *testing.T) {
 	sibling := mkdir("chat-archive")
 	work := mkdir("work")
 
-	s := Scope{Agents: []string{"sid"}, Markers: []string{"-bot"}, ExceptUnder: []string{chat}}
+	s := Scope{Agents: []string{"sid"}, ExceptUnder: []string{chat}}
 	matches := func(cwd string) bool {
 		return s.Matches("r", fleet.SessionSpec{Agent: "sid", Cwd: fleet.AbsolutePath(cwd)})
 	}
@@ -951,9 +948,9 @@ func TestScopeExceptUnderLeavesOutAFolderAndWhatIsUnderIt(t *testing.T) {
 		}
 	}
 
-	// The exclusion wins over a marker too, and over a scope that names no axis.
-	if s.Matches("r", fleet.SessionSpec{Marker: "-bot", Cwd: fleet.AbsolutePath(under)}) {
-		t.Error("a session selected by its marker kept the entry under an excluded folder")
+	// The exclusion wins over the agent match too, and over a scope that names no axis.
+	if s.Matches("r", fleet.SessionSpec{Agent: "sid", Cwd: fleet.AbsolutePath(under)}) {
+		t.Error("a session selected by its agent kept the entry under an excluded folder")
 	}
 	everyone := Scope{ExceptUnder: []string{chat}}
 	if everyone.Matches("r", fleet.SessionSpec{Cwd: fleet.AbsolutePath(under)}) {

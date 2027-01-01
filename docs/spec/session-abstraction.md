@@ -80,7 +80,6 @@ SessionSpec {
   effort?    : string
   account?   : string             // the account the session runs on, an id from the runtime's account list; absent means the machine's default; a driver that cannot put a session on a named account refuses `unsupported` (muster #795)
   name?      : string             // human-facing label
-  marker?    : string             // DEPRECATED (muster #934): session-type stamp appended to the name; the icon belongs at the end of `name`
   labels?    : map<string,string> // caller facts about the session, opaque; bounded (see below)
   remoteControl?: boolean         // reachable by remote clients; absent ≠ false
   sleepAfter? : SleepAfter        // how long this session's engine may stay idle before it is stopped, keeping the session (muster #1026): "never", empty, or a duration of zero or more; absent takes the machine's default (which is "never"), a driver's own default where it has one; a value outside the operator's bounds is refused `sleep-out-of-bounds`, and a sleep time on a runtime that declares no `sleep` is refused `sleep-unsupported`
@@ -236,7 +235,7 @@ agent by name; the operator's value wins over the create's, and a value neither 
 the create with the reason.
 
 **A machine may make a sandbox the default, or require one** (muster #438). The operator's `createPolicy`
-(docs/install.md) may carry a `sandbox` rule for a runtime, agent or marker (deprecated, §2.1): a profile given to a create that
+(docs/install.md) may carry a `sandbox` rule for a runtime or agent: a profile given to a create that
 names none (`default`), or one every create is held to (`required`). The same rule as everywhere in this
 section holds: a `required` profile a runtime cannot enforce refuses the create `unsupported` and is never
 started weaker, and a create's own profile is accepted under it only when it grants nothing the required one
@@ -467,10 +466,10 @@ Either way the session finds the directory it should use in `MUSTER_PACKAGE_CACH
 **`labels` are caller facts, not hints and not configuration** (muster #153). A caller
 attaches what IT knows about a session — the unit of work it serves, the working tree it uses, what
 kind of session it is — and the service stores them, returns them on every read of that session,
-filters on them, and assigns them no meaning, exactly as it assigns none to `marker`. They exist so
+filters on them, and assigns them no meaning, exactly as it assigns none to a session's icon. They exist so
 "is any machine already working on X" is answered by reading a fact rather than by pattern-matching
-names, which are mutable, collide across machines (#19) and cannot carry a session's type once a
-marker is creative. Labels are **not** a lock, a claim or a lease: two sessions may carry the same
+names, which are mutable, collide across machines (#19) and cannot carry a session's type once the
+icon is part of the name. Labels are **not** a lock, a claim or a lease: two sessions may carry the same
 pair and the service says nothing about it. Bounded to 16 pairs, keys of 1–128 bytes that do not
 contain `:`, values of at most 128 bytes; a map outside those bounds is refused `invalid` naming the
 limit, never truncated. Labels may also be changed after creation (api-http.md §3.3, `labels`).
@@ -518,23 +517,15 @@ input clears `done` and restarts the clock. The close is announced as `session.c
 (`done` or `idle-lease`) and `principal: "muster"` (api-http.md §4). It is on by default and cheap
 while there is nothing to close: it runs only while some session carries one of these labels.
 
-**`marker` is deprecated** (muster #934, [ADR 934](../adr/934-the-icon-is-part-of-the-name.md)). A session's
-icon MUST be carried at the end of `name`, and a driver that numbers a taken name MUST number in front
-of the icon. `marker` on a create, `marker` on `Session` and `markers` in a rule's `appliesTo` leave in
-a later version; until then they behave as this section says. A caller SHOULD put the icon at the end of
-`name`, read it there, and scope a rule by `agents` or `runtimes`. `markers` matches only the `marker` a
-create sends, never an icon in `name`.
-
-**`marker` is also reported back, read-only, as `marker` on `Session`** (muster #165). It is
-the marker this session's create carried **and** the resolved name ended in, recorded by the driver
-at the instant it applied it, so a consumer grouping sessions by type reads a fact instead of running
-a suffix test on the name — the test #90 and #96 found ambiguous whenever a marker shares the name
-body's alphabet. No operation writes it. It is **not a label**: the label namespace stays entirely
-the caller's, and a label keyed `marker` is only a label. It survives a rename, because a rename
-changes what a session is called and not what kind of session it is. Absent means this machine has
-no such record — no marker was asked for, the name kept a *different* marker it already carried, the
-driver does not record markers, or the session predates the field. It is never a claim that the
-session is untyped.
+**`marker` and `markers` are gone** (muster #935, [ADR 934](../adr/934-the-icon-is-part-of-the-name.md), step two
+of the same ruling). A session's icon MUST be carried at the end of `name`, and a driver that numbers
+a taken name MUST number in front of the icon. A create body that carries `marker` (any value) is
+refused `invalid`; a rule scope that carries `markers` refuses the configuration when it loads;
+`Session` has no `marker` field; and a rule is scoped by `agents` or `runtimes`. A reader that meets
+an `appliesTo` with no key it knows MUST treat the rule as scoped, never as one for everyone: the
+service emits `appliesTo` only for a scoped rule. A session opened before the upgrade keeps its name;
+at its next start it is matched by its runtime and agent only, so a rule that named a marker must be
+rewritten, not deleted, to keep covering the sessions already open.
 
 **A created session must be the same KIND of session the substrate's own
 launcher produces.** This is normative, and it is the rule the three fields
@@ -3706,10 +3697,9 @@ The service gates it on the declarations above: a runtime that has not declared 
 true, or lacks a part the definition uses, answers `available: no`, `runtime-takes-none` (a create is
 certain to refuse); one that declares true without implementing `driver.ToolServerChecker` answers
 `not-known`, `runtime-cannot-tell`. The checker answers typed rows or that the create would refuse
-the session, **never an error or a free string**: `ToolServerCheckMarkers()` names the marker values
-that can change its answers (the service adds its policy markers and asks once per candidate, merging
-where candidates agree), and `CheckToolServers(ctx, sessions)` starts no process and takes no
-measurement a create has not already asked of a read. A peer is reached through the optional
+the session, **never an error or a free string**: the service asks it once, for the one session a
+create would build for the request, and `CheckToolServers(ctx, sessions)` starts no process and takes
+no measurement a create has not already asked of a read. A peer is reached through the optional
 `ToolServerCheckRelayer`; a remote driver without it answers `machine-predates-check`, and a peer's
 answer is rebuilt and validated against the request before any of it reaches the caller — closed
 states and evidence, parsed times, unknown reasons mapped to `other`, missing or repeated rows

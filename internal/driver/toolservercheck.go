@@ -32,19 +32,12 @@ type ToolServerCheckResult struct {
 // A driver that does not declare it is answered `runtime-cannot-tell` by the
 // service when its capabilities claim the runtime takes agent tool servers.
 type ToolServerChecker interface {
-	// ToolServerCheckMarkers returns the marker values that can change what
-	// this driver answers for a tool server check: every marker named by a tool
-	// server selector or a sessionEnv entry of this machine. The service adds
-	// the markers named by create policy rules and builds one session per
-	// candidate, so a row no marker can change keeps its answer.
-	ToolServerCheckMarkers() []string
-
 	// CheckToolServers judges each session in sessions and answers one result
 	// per session, in the same order. It does no create: it starts no process
 	// and takes no measurement beyond what the service already asks of a create
 	// before that (see docs/spec/session-abstraction.md). Network checks are
-	// shared across sessions, so several marker candidates do not multiply one
-	// server's outbound request.
+	// shared across sessions, so repeat callers do not multiply one server's
+	// outbound request.
 	CheckToolServers(ctx context.Context, sessions []fleet.SessionSpec) []ToolServerCheckResult
 }
 

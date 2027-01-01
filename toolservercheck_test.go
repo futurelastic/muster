@@ -32,7 +32,7 @@ func TestToolServerClosedSets(t *testing.T) {
 		ReasonToolServerNotConfigured: true, ReasonToolServerOutsideSelector: true,
 		ReasonToolServerRuntimeTakesNone: true, ReasonToolServerRuntimeUnavailable: true,
 		ReasonToolServerRuntimeCannotTell: true, ReasonToolServerCreateRefused: true,
-		ReasonToolServerDependsOnMarker: true, ReasonToolServerMachineUnreachable: true,
+		ReasonToolServerMachineUnreachable:   true,
 		ReasonToolServerMachinePredatesCheck: true, ReasonToolServerMachineRefused: true,
 		ReasonToolServerMachineAnswerUnusable: true, ReasonToolServerCannotConnect: true,
 		ReasonToolServerServerUnavailable: true, ReasonToolServerProgramMissing: true,

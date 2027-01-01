@@ -94,7 +94,6 @@ type startRecord struct {
 	Write []string `json:"write"`
 	// EnvNames are the caller's variables, by name only.
 	EnvNames []string `json:"envNames"`
-	Marker   string   `json:"marker"`
 	// Agent is the name of the create's definition, "" for none (agentspec.go).
 	Agent string `json:"agent"`
 	// McpServers are the tool servers the create's definition named, kept so a resume
@@ -571,9 +570,6 @@ func (d *Driver) create(ctx context.Context, spec fleet.SessionSpec, call string
 		return nil, err
 	}
 	name := spec.Name
-	if !strings.HasSuffix(name, spec.Marker) {
-		name += spec.Marker
-	}
 	if spec.Name != "" {
 		// muster #926: numbered around a name another session answers to.
 		var free bool
@@ -671,7 +667,7 @@ func (d *Driver) openWith(s *session, prompt string, release func()) {
 
 func (a admission) startRecord(spec fleet.SessionSpec) *startRecord {
 	r := &startRecord{Cwd: a.grants.cwd, Read: a.grants.askedRead, Write: a.grants.askedWrite, EnvNames: []string{},
-		Marker: spec.Marker, ContextRef: string(spec.ContextRef), Model: spec.Model, Effort: spec.Effort}
+		ContextRef: string(spec.ContextRef), Model: spec.Model, Effort: spec.Effort}
 	for name := range spec.Env {
 		r.EnvNames = append(r.EnvNames, name)
 	}

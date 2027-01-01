@@ -11,7 +11,7 @@ import (
 //
 // A label is an opaque key/value pair a caller attaches to a session. The
 // service stores them, returns them on every read, filters on them, and
-// otherwise attaches no meaning at all — the same stance it takes on Marker.
+// otherwise attaches no meaning at all.
 //
 // # Why bounded, and why these bounds
 //

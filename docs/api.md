@@ -653,10 +653,9 @@ operator's declaration, so restart-only. See `docs/install.md`, *What a create m
 `createPolicy` that sets a `sandbox` and whose scope names this runtime or none, **in the order they
 are tried** (the first that matches a create decides). `mode` is `default` (given to a create that names
 no `sandbox`, which may keep its own) or `required` (every create runs under this profile or a narrower one);
-treat a mode you do not know as `required`. `appliesTo` is `{agents?, markers?}` (`markers` is deprecated,
-[ADR 934](adr/934-the-icon-is-part-of-the-name.md)) and is absent for a rule
+treat a mode you do not know as `required`. `appliesTo` is `{agents?}` and is absent for a rule
 that applies to every create on the runtime; whether one applies to a given create is that create's agent
-(by `agent`, or an `agentSpec`'s name) and `marker`. `readPaths` and `writePaths` are the grants in
+(by `agent`, or an `agentSpec`'s name). `readPaths` and `writePaths` are the grants in
 addition to the working directory and the session's own directory, `network` is `open` or `closed`, and
 `enforceable` says whether **this runtime can enforce the profile now**: a `required` rule that is not is
 a create refused `501` `unsupported` (`reason: "sandbox-required"`), and a `default` that is not is not
@@ -901,7 +900,7 @@ Answer:
 | Field | State | Reasons |
 |---|---|---|
 | `available` | `no` | `not-configured`, `outside-selector`, `runtime-takes-none` |
-| `available` | `not-known` | `runtime-unavailable`, `runtime-cannot-tell`, `create-refused`, `depends-on-marker`, the four `machine-*` codes |
+| `available` | `not-known` | `runtime-unavailable`, `runtime-cannot-tell`, `create-refused`, the four `machine-*` codes |
 | `reachable` | `no` | `cannot-connect`, `server-unavailable`, `program-missing`, `program-not-executable`, `credential-missing`, `network-closed` |
 | `reachable` | `not-known` | `not-available`, `timed-out`, `unclear-answer`, `check-not-made`, `credential-depends-on-folder`, any `available` not-known reason |
 | either | any | `other`: a peer sent a reason this build does not know |
@@ -926,10 +925,6 @@ own decision:
   sandbox policy, a missing plugin, a name the runtime will not accept, and so
   on). The check starts nothing, so it reports `not-known` rather than copying
   the refusal's text.
-- `depends-on-marker`: availability differs between the candidate markers no
-  marker of the request pins down (a server, credential or policy rule scoped by
-  a marker). Send the marker as part of the create's name (the marker is part
-  of the name), and check that name, to get a definite answer.
 
 For a runtime that takes the definition, **availability is judged on every
 request**, with `not-configured`, `outside-selector` and policy refusals as
@@ -2095,7 +2090,7 @@ carries `Cache-Control: no-store`.
 ```json
 {
   "runtime": "", "cwd": "/abs/path", "agent": "", "agentSpec": null, "model": "", "effort": "",
-  "name": "", "prompt": "", "contextRef": "/abs/path", "marker": "",
+  "name": "", "prompt": "", "contextRef": "/abs/path",
   "remoteControl": true, "trustCwd": false, "env": {}, "isolateEnvironment": false, "isolateConfiguration": false, "sandbox": null,
   "resume": "", "conversationId": "", "permissionMode": "", "consents": [], "account": "",
   "mcpConfig": [], "settings": {}, "labels": {}, "sleepAfter": "30m"
@@ -2108,8 +2103,10 @@ stopped — a duration like `"30m"`, `"0s"`, or `"never"` (muster #1026; see
 applies, or the runtime's own. A create needs only the `create` grant for it;
 changing the value on a running session needs `send`.
 
-**`marker` is deprecated** (muster #934, [ADR 934](adr/934-the-icon-is-part-of-the-name.md)): put the
-session's icon at the end of `name`. It still works, and leaves in a later version.
+**`marker` was removed** (muster #935, [ADR 934](adr/934-the-icon-is-part-of-the-name.md)): put the
+session's icon at the end of `name`. A create body that carries `marker` — any value, `""` and `null`
+included — is refused `400 invalid`, telling you to put the icon at the end of `name`; the refusal
+comes before the driver or any peer is reached. A session no longer reports a `marker` field.
 
 `account` is the id of one of the runtime's accounts (muster #795). Omitted, the session starts
 on the default account once one has been chosen. The session keeps it through a resume and a
@@ -2655,10 +2652,10 @@ session configuration, so there the helper model is the runtime's own.
 **Which runtime a machine-declared variable reaches** (#294) is the operator's decision, in the
 configuration file's `sessionEnv`, not a field of the create. An entry's `appliesTo.runtimes` lists
 runtime ids (the `runtime` values of `GET /v1/runtimes`); the entry is provisioned only for sessions
-created on one of them. It combines with the other selectors as `runtimes` AND (`agents` OR
-`markers`), and an empty selector means "any". **`markers` is deprecated** (muster #934): name
-`agents` or `runtimes` instead. It matches only the `marker` a create sends, never an icon in
-`name`. `appliesTo.exceptUnder` (#885) lists absolute folders:
+created on one of them. It combines with the other selector as `runtimes` AND `agents`, and an
+empty selector means "any". A configuration that still names `markers` is refused when it loads; a
+session opened before muster #935 is matched at its next start by its runtime and agent only.
+`appliesTo.exceptUnder` (#885) lists absolute folders:
 a session whose `cwd` is one of them or below it is outside the entry's reach whatever the other
 selectors say, on create, resume and relaunch. **An entry with no `appliesTo.runtimes` reaches
 every runtime the machine registers, including one registered later** — scope a credential that
@@ -3742,7 +3739,8 @@ Needs `close`, `create` and `send`. A session is closed only when it can be
 brought back and closing it loses nothing: idle or blocked on quota, no prompt, no
 unsent text, no held send, a conversation with something in it that no other
 session holds, a launch this service can repeat, and a new session that would be
-no less confined (same permission mode, sandbox and marker-scoped environment).
+no less confined (same permission mode and sandbox; a session opened before muster #935 is never
+relaunched into a wider sandbox than it was listed under).
 No session is closed unless the run that can bring it back is saved to disk. Every other row says why it was left alone. **A session with
 background work still open (`state.openTasks`) is left too** (#973): the row is
 `skipped` with `open-tasks`, or under `"when":"at-idle"` waits for the work to
@@ -3856,7 +3854,6 @@ honour, is dropped to the default rather than refused, so the session still come
   "machine": "machine-b", "id": "s42", "name": "…",
   "runtime": "tmux", "cwd": "/abs/path", "agent": "…", "model": "…",
   "startedAt": "…", "attach": {…}, "conversation": {…}, "resumeOutcome": {…},
-  "marker": "…",
   "labels": { "issue": "153" },
   "sleepAfter": "30m",
   "delivery": { "lane": "terminal", "clientConnected": false, "evidence": "…", "since": "…" },
@@ -3889,9 +3886,9 @@ honour, is dropped to the default rather than refused, so the session still come
 }
 ```
 
-**`marker` is deprecated** (muster #934, [ADR 934](adr/934-the-icon-is-part-of-the-name.md)): the icon is at
-the end of `name`, so read it there. The field still reports what a create's `marker` applied, and
-leaves in a later version.
+**`marker` is gone from the session** (muster #935, [ADR 934](adr/934-the-icon-is-part-of-the-name.md)):
+the icon is at the end of `name`, so read it there. A peer built before the removal may still send a
+`marker`; the relay drops it. A label keyed `marker` is an ordinary label.
 
 **`sleepAfter`** and **`state.engine`** (muster #1026) are how long the session's
 engine may stay idle before it stops, and where the engine is now — `awake`,

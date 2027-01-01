@@ -80,8 +80,7 @@ type record struct {
 // field is written, also an empty one.
 type startRecord struct {
 	// Cwd is the working folder, resolved.
-	Cwd    string `json:"cwd"`
-	Marker string `json:"marker"`
+	Cwd string `json:"cwd"`
 	// Model and Effort are what a start of the agent sets: what the create named,
 	// and from then on what the session was last switched to.
 	Model  string `json:"model"`

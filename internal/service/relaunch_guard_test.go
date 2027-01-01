@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"os"
@@ -111,31 +112,31 @@ func TestRelaunch_ACancelThatCannotBeSavedSaysSo(t *testing.T) {
 	}
 }
 
-// A required sandbox scoped to a marker still applies to a session renamed
-// without it, and the name it comes back under is the one it has.
-func TestRelaunch_AMarkerScopedSandboxSurvivesARename(t *testing.T) {
+// A required sandbox scoped to an agent still applies to a renamed session,
+// and the name it comes back under is the one it has.
+func TestRelaunch_AnAgentScopedSandboxSurvivesARename(t *testing.T) {
 	r := newRlRig(t, tokenCfg())
 	if err := r.svc.SetCreatePolicy(createpolicy.Policy{
-		sandboxRule(createpolicy.SandboxRequired, sessionenv.Scope{Markers: []string{"+"}}, workProfile)}); err != nil {
+		sandboxRule(createpolicy.SandboxRequired, sessionenv.Scope{Agents: []string{"builder"}}, workProfile)}); err != nil {
 		t.Fatal(err)
 	}
-	r.create("work", `"marker":"+"`)
+	r.create("work", `"agent":"builder"`)
 	if r.d.createdSpecs()[0].spec.Sandbox == nil {
 		t.Fatal("the rule did not apply to the first create")
 	}
 	r.d.reset()
-	r.renameIn("work+", "plain")
-	r.svc.history.renamed(rlKind, "work+", "plain", r.svc.history.now())
+	r.renameIn("work", "plain")
+	r.svc.history.renamed(rlKind, "work", "plain", r.svc.history.now())
 	run := r.finish(r.start(`{}`).ID)
 	if row := rowOf(t, run, "plain"); row.State != fleet.RelaunchRowResumed {
 		t.Fatalf("row = %+v", row)
 	}
 	spec := r.d.createdSpecs()[0].spec
-	if spec.Sandbox == nil || spec.Name != "plain" || spec.Marker != "" {
-		t.Fatalf("sandbox=%+v name=%q marker=%q", spec.Sandbox, spec.Name, spec.Marker)
+	if spec.Sandbox == nil || spec.Name != "plain" || spec.Agent != "builder" {
+		t.Fatalf("sandbox=%+v name=%q agent=%q", spec.Sandbox, spec.Name, spec.Agent)
 	}
-	if rec, ok := r.svc.history.seenRecipe(rlKind, "plain"); !ok || rec.Launch.Recipe.Marker != "+" {
-		t.Fatalf("the recipe lost the marker: %+v", rec)
+	if rec, ok := r.svc.history.seenRecipe(rlKind, "plain"); !ok || rec.Launch.Recipe.Agent != "builder" {
+		t.Fatalf("the recipe lost the agent: %+v", rec)
 	}
 }
 
@@ -189,34 +190,6 @@ func TestRelaunch_ACreateThatWouldDropTheSandboxIsNotMade(t *testing.T) {
 	}
 	if len(left.names()) != 0 {
 		t.Fatalf("started %v without its sandbox", left.names())
-	}
-}
-
-func TestRelaunch_AMarkerScopedEnvironmentIsNotLost(t *testing.T) {
-	for name, renamed := range map[string]bool{"renamed without the marker": true, "name keeps the marker": false} {
-		t.Run(name, func(t *testing.T) {
-			r := newRlRig(t, tokenCfg())
-			r.d.envMarker = "+"
-			r.create("work", `"marker":"+"`)
-			r.d.reset()
-			id := "work+"
-			if renamed {
-				r.renameIn("work+", "plain")
-				r.svc.history.renamed(rlKind, "work+", "plain", r.svc.history.now())
-				id = "plain"
-			}
-			run := r.finish(r.start(`{}`).ID)
-			row := rowOf(t, run, id)
-			if renamed {
-				if row.Reason != fleet.RelaunchMarkerEnvironment || len(r.d.closedNames()) != 0 {
-					t.Fatalf("row = %+v closed=%v", row, r.d.closedNames())
-				}
-				return
-			}
-			if row.State != fleet.RelaunchRowResumed || r.d.createdSpecs()[0].spec.Marker != "+" {
-				t.Fatalf("row = %+v", row)
-			}
-		})
 	}
 }
 
@@ -802,4 +775,209 @@ func TestRelaunch_ARowQuotesABoundedPartOfItsTasks(t *testing.T) {
 	if !strings.HasSuffix(got, ", and 3 more") || strings.Contains(got, "\n") || len(got) > 1000 {
 		t.Fatalf("len=%d text=%q", len(got), got)
 	}
+}
+
+// The profile a session reports running under (SandboxState), as a session state.
+func withRan(sb fleet.SandboxState) fleet.SessionState {
+	st := idleState()
+	st.Sandbox = &sb
+	return st
+}
+
+var ranClosed = fleet.SandboxState{
+	Mechanism:  "test",
+	Network:    fleet.SandboxNetworkClosed,
+	ReadPaths:  []fleet.AbsolutePath{"/srv/data"},
+	WritePaths: []fleet.AbsolutePath{"/srv/work"},
+}
+
+var openFallback = fleet.SandboxSpec{
+	ReadPaths:  []fleet.AbsolutePath{"/srv/data"},
+	WritePaths: []fleet.AbsolutePath{"/srv/work"},
+	Network:    fleet.SandboxNetworkOpen,
+}
+
+// stripRan removes the saved profile from a run document's row, as a row closed
+// by a build that did not record one (muster #935).
+func stripRan(t *testing.T, dir, id string) {
+	t.Helper()
+	path := filepath.Join(dir, relaunchStateName+".json")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	rows, _ := doc["runs"].([]any)
+	found := false
+	for _, run := range rows {
+		r, _ := run.(map[string]any)
+		list, _ := r["rows"].([]any)
+		for _, row := range list {
+			m, _ := row.(map[string]any)
+			if m["session"] == id {
+				delete(m, "ran")
+				found = true
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("no row %q in %s", id, raw)
+	}
+	out, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, out, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// markLegacyRecipe marks a session's stored launch recipe as one written by a
+// build that had marker rules (muster #935).
+func markLegacyRecipe(t *testing.T, r *rlRig, id string) {
+	t.Helper()
+	h := r.svc.history
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	rec, ok := h.seen[labelKey{rlKind, id}]
+	if !ok || rec.Launch == nil || rec.Launch.Recipe == nil {
+		t.Fatalf("no launch recipe recorded for %q", id)
+	}
+	rec.Launch.Recipe.LegacyMarker = "+"
+}
+
+// A session opened by a build that had marker rules is never brought back wider
+// than the profile it actually ran under, silently or otherwise (muster #935).
+func TestRelaunch_ALegacySessionIsNeverWiderThanWhatRan(t *testing.T) {
+	legacyRig := func(t *testing.T, extra string) *rlRig {
+		t.Helper()
+		r := newRlRig(t, tokenCfg())
+		if err := r.svc.SetCreatePolicy(createpolicy.Policy{
+			sandboxRule(createpolicy.SandboxRequired, sessionenv.Scope{}, workProfile),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		r.create("work+", extra)
+		markLegacyRecipe(t, r, "work+")
+		return r
+	}
+	t.Run("legacy recipe, ran closed, an open fallback rule", func(t *testing.T) {
+		r := legacyRig(t, "")
+		r.d.setState("work+", withRan(ranClosed))
+		if err := r.svc.SetCreatePolicy(createpolicy.Policy{
+			sandboxRule(createpolicy.SandboxDefault, sessionenv.Scope{}, openFallback),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		r.d.reset()
+		run := r.finish(r.start(`{}`).ID)
+		row := rowOf(t, run, "work+")
+		if row.State != fleet.RelaunchRowSkipped || row.Reason != fleet.RelaunchSandboxLost || row.Closed || len(r.d.closedNames()) != 0 {
+			t.Fatalf("row=%+v closed=%v", row, r.d.closedNames())
+		}
+		if !strings.Contains(row.Error, "network") {
+			t.Fatalf("the wider grant is not named: %q", row.Error)
+		}
+	})
+	t.Run("legacy recipe whose own sandbox named no network", func(t *testing.T) {
+		r := legacyRig(t, `"sandbox":{}`)
+		r.d.setState("work+", withRan(ranClosed))
+		if err := r.svc.SetCreatePolicy(createpolicy.Policy{
+			sandboxRule(createpolicy.SandboxDefault, sessionenv.Scope{}, openFallback),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		r.d.reset()
+		run := r.finish(r.start(`{}`).ID)
+		row := rowOf(t, run, "work+")
+		if row.State != fleet.RelaunchRowSkipped || row.Reason != fleet.RelaunchSandboxLost || row.Closed || len(r.d.closedNames()) != 0 {
+			t.Fatalf("row=%+v closed=%v", row, r.d.closedNames())
+		}
+	})
+	t.Run("equal profile resumes", func(t *testing.T) {
+		r := legacyRig(t, "")
+		r.d.setState("work+", withRan(ranClosed))
+		r.d.reset()
+		run := r.finish(r.start(`{}`).ID)
+		if row := rowOf(t, run, "work+"); row.State != fleet.RelaunchRowResumed {
+			t.Fatalf("row=%+v", row)
+		}
+		if specs := r.d.createdSpecs(); len(specs) == 0 || specs[0].spec.Sandbox == nil ||
+			specs[0].spec.Sandbox.Network != fleet.SandboxNetworkClosed {
+			t.Fatalf("created %+v", specs)
+		}
+	})
+	t.Run("narrower profile resumes", func(t *testing.T) {
+		r := legacyRig(t, "")
+		r.d.setState("work+", withRan(ranClosed))
+		narrow := fleet.SandboxSpec{
+			ReadPaths:  []fleet.AbsolutePath{"/srv/data/sub"},
+			WritePaths: []fleet.AbsolutePath{"/srv/work/sub"},
+			Network:    fleet.SandboxNetworkClosed,
+		}
+		if err := r.svc.SetCreatePolicy(createpolicy.Policy{
+			sandboxRule(createpolicy.SandboxRequired, sessionenv.Scope{}, narrow),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		r.d.reset()
+		run := r.finish(r.start(`{}`).ID)
+		if row := rowOf(t, run, "work+"); row.State != fleet.RelaunchRowResumed {
+			t.Fatalf("row=%+v", row)
+		}
+		if specs := r.d.createdSpecs(); len(specs) == 0 || specs[0].spec.Sandbox == nil ||
+			slices.Equal(specs[0].spec.Sandbox.WritePaths, ranClosed.WritePaths) {
+			t.Fatalf("created %+v", specs)
+		}
+	})
+	t.Run("no legacy marker and a loosened rule resumes", func(t *testing.T) {
+		r := newRlRig(t, tokenCfg())
+		if err := r.svc.SetCreatePolicy(createpolicy.Policy{
+			sandboxRule(createpolicy.SandboxRequired, sessionenv.Scope{}, workProfile),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		r.create("work", "")
+		r.d.setState("work", withRan(ranClosed))
+		if err := r.svc.SetCreatePolicy(createpolicy.Policy{
+			sandboxRule(createpolicy.SandboxDefault, sessionenv.Scope{}, openFallback),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		r.d.reset()
+		run := r.finish(r.start(`{}`).ID)
+		if row := rowOf(t, run, "work"); row.State != fleet.RelaunchRowResumed {
+			t.Fatalf("row=%+v", row)
+		}
+		specs := r.d.createdSpecs()
+		if len(specs) == 0 || specs[0].spec.Sandbox == nil || specs[0].spec.Sandbox.EffectiveNetwork() != fleet.SandboxNetworkOpen {
+			t.Fatalf("created %+v", specs)
+		}
+	})
+	t.Run("closed by the old build, sandboxed, no recorded profile", func(t *testing.T) {
+		r := legacyRig(t, `"sandbox":{"network":"closed","readPaths":["/srv/data"],"writePaths":["/srv/work"]}`)
+		r.d.setState("work+", withRan(ranClosed))
+		r.d.reset()
+		var dir string
+		var left *rlDriver
+		r.d.afterClose = func(string) { dir, left = pictureOf(t, r) }
+		id := r.start(`{}`).ID
+		r.finish(id)
+		if left.names() != nil {
+			t.Fatalf("the old build's close left %v", left.names())
+		}
+		stripRan(t, dir, "work+")
+		r2 := bootRlRig(t, dir, left, r.clock, r.cwd, tokenCfg())
+		run := r2.finish(id)
+		row := rowOf(t, run, "work+")
+		if row.State != fleet.RelaunchRowFailed || row.Reason != fleet.RelaunchSandboxLost || run.Counts.Lost != 1 {
+			t.Fatalf("row=%+v counts=%+v", row, run.Counts)
+		}
+		if got := left.names(); len(got) != 0 {
+			t.Fatalf("started %v with no recorded profile", got)
+		}
+	})
 }

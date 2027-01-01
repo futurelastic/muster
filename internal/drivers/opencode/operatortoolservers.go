@@ -30,7 +30,7 @@ import (
 //     "Why it cannot widen" below). The permission posture and the provider policy
 //     apply on top, unchanged.
 //   - It is SCOPED. Each server carries an `appliesTo` selector shaped like a
-//     sessionEnv entry's (runtimes, agents, markers) plus one axis of its own,
+//     sessionEnv entry's (runtimes, agents) plus one axis of its own,
 //     `permissionModes`. A bypass session (#283) is excluded unless that list names
 //     "bypass" explicitly. See ToolServerScope.
 //   - CREDENTIALS reach a server only through the machine's sessionEnv path. The
@@ -91,7 +91,7 @@ const toolServerConnectedStatus = "connected"
 var toolServerNameRe = toolserver.ServerNameRe
 
 // ToolServerScope is the selector of one operator tool server: sessionenv's scope
-// (runtimes AND (agents OR markers)) plus the permission modes the server applies
+// (runtimes AND agents) plus the permission modes the server applies
 // to. It is the shared selector from internal/toolserver; PermissionModes is the
 // bypass axis (auto counts as bypass).
 type ToolServerScope = toolserver.Scope
@@ -133,7 +133,6 @@ func ParseOperatorToolServers(raw json.RawMessage) (OperatorToolServers, error) 
 	set, err := toolserver.Parse(raw, toolserver.Options{
 		Setting:      "opencode.mcp",
 		Runtime:      DefaultRuntime,
-		Markers:      true,
 		MaxTimeoutMs: toolServerMaxTimeoutMs,
 		Owned:        ownedName,
 	})

@@ -21,7 +21,6 @@ func TestSupplies(t *testing.T) {
 	rt := fleet.RuntimeId("opencode")
 	spec := fleet.SessionSpec{
 		AgentSpec: &fleet.AgentSpec{Name: "reviewer"},
-		Marker:    "blue",
 	}
 
 	for name, c := range map[string]struct {
@@ -71,17 +70,13 @@ func TestSupplies(t *testing.T) {
 			entries: []Entry{{Name: "KEY", FromFile: usable, AppliesTo: Scope{Agents: []string{"builder"}}}},
 			query:   "KEY", spec: spec, runtime: rt, want: SupplyMissing,
 		},
-		"marker list matches": {
-			entries: []Entry{{Name: "KEY", FromFile: usable, AppliesTo: Scope{Markers: []string{"blue"}}}},
+		"runtime and agent together match": {
+			entries: []Entry{{Name: "KEY", FromFile: usable, AppliesTo: Scope{Agents: []string{"reviewer"}, Runtimes: []string{"opencode"}}}},
 			query:   "KEY", spec: spec, runtime: rt, want: SupplySupplied,
 		},
-		"marker list differs": {
-			entries: []Entry{{Name: "KEY", FromFile: usable, AppliesTo: Scope{Markers: []string{"green"}}}},
+		"runtime and agent is AND": {
+			entries: []Entry{{Name: "KEY", FromFile: usable, AppliesTo: Scope{Agents: []string{"other"}, Runtimes: []string{"opencode"}}}},
 			query:   "KEY", spec: spec, runtime: rt, want: SupplyMissing,
-		},
-		"agents and markers is OR": {
-			entries: []Entry{{Name: "KEY", FromFile: usable, AppliesTo: Scope{Agents: []string{"other"}, Markers: []string{"blue"}}}},
-			query:   "KEY", spec: spec, runtime: rt, want: SupplySupplied,
 		},
 		"templated file present for agent": {
 			entries: []Entry{{Name: "KEY", FromFile: templated}},

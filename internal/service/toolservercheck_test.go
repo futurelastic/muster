@@ -20,7 +20,6 @@ import (
 	"github.com/futurelastic/muster/internal/driver"
 	"github.com/futurelastic/muster/internal/drivers/remote"
 	"github.com/futurelastic/muster/internal/drivers/stub"
-	"github.com/futurelastic/muster/internal/sessionenv"
 )
 
 // muster #1040: POST /v1/machines/{machine}/runtimes/{runtime}/tool-servers/check
@@ -28,11 +27,10 @@ import (
 // check; the remote driver and a second service stand in for a peer.
 
 // tscDriver is a runtime that translates a portable definition, optionally
-// confines, and answers tool server checks. Its markers and per-session results
-// are the test's to set.
+// confines, and answers tool server checks. Its per-session results are the
+// test's to set.
 type tscDriver struct {
 	confinedDriver
-	markers  []string
 	parts    *fleet.AgentSpecParts // nil: every optional part declared
 	weak     bool                  // cannot confine a session
 	mu       sync.Mutex
@@ -61,8 +59,6 @@ func (d *tscDriver) Capabilities() fleet.DriverCapabilities {
 	}
 	return c
 }
-
-func (d *tscDriver) ToolServerCheckMarkers() []string { return d.markers }
 
 func (d *tscDriver) CheckToolServers(_ context.Context, sessions []fleet.SessionSpec) []driver.ToolServerCheckResult {
 	d.mu.Lock()
@@ -489,108 +485,18 @@ func TestToolServerCheck_RuntimesThatCannotAnswer(t *testing.T) {
 	})
 }
 
-func TestToolServerCheck_MarkerCandidatesMerge(t *testing.T) {
-	t.Run("a marker the driver names changes one row", func(t *testing.T) {
+func TestToolServerCheck_OneSessionPerRequest(t *testing.T) {
+	t.Run("latest reachable check is kept for a single session", func(t *testing.T) {
 		svc := New("testbox")
 		d := newTSCDriver()
-		d.markers = []string{"m"}
+		t3 := time.Date(2027, 1, 1, 10, 2, 0, 0, time.UTC)
 		d.results = func(sessions []fleet.SessionSpec) []driver.ToolServerCheckResult {
 			out := make([]driver.ToolServerCheckResult, len(sessions))
-			for i, s := range sessions {
-				avail := fleet.ToolServerJudgement{State: fleet.ToolServerStateNo, Reason: fleet.ReasonToolServerNotConfigured}
-				if s.Marker == "m" {
-					avail = fleet.ToolServerJudgement{State: fleet.ToolServerStateYes}
-				}
-				reach := fleet.ToolServerJudgement{State: fleet.ToolServerStateYes, Evidence: fleet.ToolServerEvidenceAnswered}
-				out[i] = driver.ToolServerCheckResult{Rows: []fleet.ToolServerRow{
-					{Name: "cards", Available: avail, Reachable: reach},
-					{Name: "stable", Available: fleet.ToolServerJudgement{State: fleet.ToolServerStateYes}, Reachable: reach},
-				}}
-			}
-			return out
-		}
-		if err := svc.RegisterLocalDriver("confined", d); err != nil {
-			t.Fatal(err)
-		}
-		srv := tscStart(t, svc, nil, nil)
-
-		code, raw := tscPost(t, srv, testToken, "testbox", "confined",
-			`{"agentSpec":{"name":"pilot","mcpServers":["cards","stable"]}}`, nil)
-		if code != http.StatusOK {
-			t.Fatalf("status = %d %s", code, raw)
-		}
-		c := tscAnswer(t, raw)
-		cards := tscRow(t, c, "cards")
-		if cards.Available.State != fleet.ToolServerStateNotKnown || cards.Available.Reason != fleet.ReasonToolServerDependsOnMarker {
-			t.Errorf("cards available = %+v, want depends-on-marker", cards.Available)
-		}
-		if cards.Reachable.State != fleet.ToolServerStateNotKnown || cards.Reachable.Reason != fleet.ReasonToolServerDependsOnMarker {
-			t.Errorf("cards reachable = %+v, want depends-on-marker even though reachable agreed", cards.Reachable)
-		}
-		stable := tscRow(t, c, "stable")
-		if stable.Available.State != fleet.ToolServerStateYes || stable.Reachable.State != fleet.ToolServerStateYes {
-			t.Errorf("stable = %+v, want yes on both fields", stable)
-		}
-		if _, sessions := d.recorded(); len(sessions) != 3 {
-			t.Fatalf("checker got %d sessions, want 3 (none, stand-in, m)", len(sessions))
-		}
-	})
-
-	t.Run("a createPolicy rule scoped by marker changes one row", func(t *testing.T) {
-		svc := New("testbox")
-		d := newTSCDriver()
-		d.weak = true
-		if err := svc.RegisterLocalDriver("plain", d); err != nil {
-			t.Fatal(err)
-		}
-		policy := createpolicy.Policy{{
-			AppliesTo: sessionenv.Scope{Markers: []string{"m"}},
-			Sandbox: &createpolicy.SandboxRule{
-				Mode: createpolicy.SandboxRequired,
-				Spec: fleet.SandboxSpec{Network: fleet.SandboxNetworkClosed},
-			},
-		}}
-		srv := tscStart(t, svc, nil, policy)
-
-		code, raw := tscPost(t, srv, testToken, "testbox", "plain",
-			`{"agentSpec":{"name":"pilot","mcpServers":["cards"]}}`, nil)
-		if code != http.StatusOK {
-			t.Fatalf("status = %d %s", code, raw)
-		}
-		c := tscAnswer(t, raw)
-		row := tscRow(t, c, "cards")
-		if row.Available.State != fleet.ToolServerStateNotKnown || row.Available.Reason != fleet.ReasonToolServerDependsOnMarker {
-			t.Errorf("available = %+v, want depends-on-marker", row.Available)
-		}
-		if row.Reachable.State != fleet.ToolServerStateNotKnown || row.Reachable.Reason != fleet.ReasonToolServerDependsOnMarker {
-			t.Errorf("reachable = %+v, want depends-on-marker", row.Reachable)
-		}
-		_, sessions := d.recorded()
-		if len(sessions) != 2 {
-			t.Fatalf("checker got %d sessions, want 2 (the marker session was refused)", len(sessions))
-		}
-		for _, s := range sessions {
-			if s.Marker == "m" {
-				t.Fatalf("a refused candidate reached the checker: %+v", s)
-			}
-		}
-	})
-
-	t.Run("latest reachable check wins when all candidates agree", func(t *testing.T) {
-		svc := New("testbox")
-		d := newTSCDriver()
-		d.markers = []string{"m"}
-		t1 := time.Date(2027, 1, 1, 10, 0, 0, 0, time.UTC)
-		t2 := t1.Add(time.Minute)
-		t3 := t1.Add(2 * time.Minute)
-		at := map[string]*time.Time{"": &t1, "muster-tool-server-check-stand-in": &t2, "m": &t3}
-		d.results = func(sessions []fleet.SessionSpec) []driver.ToolServerCheckResult {
-			out := make([]driver.ToolServerCheckResult, len(sessions))
-			for i, s := range sessions {
+			for i := range sessions {
 				yes := fleet.ToolServerJudgement{State: fleet.ToolServerStateYes}
 				out[i] = driver.ToolServerCheckResult{Rows: []fleet.ToolServerRow{
 					{Name: "cards", Available: yes, Reachable: fleet.ToolServerJudgement{
-						State: fleet.ToolServerStateYes, Evidence: fleet.ToolServerEvidenceAnswered, CheckedAt: at[s.Marker],
+						State: fleet.ToolServerStateYes, Evidence: fleet.ToolServerEvidenceAnswered, CheckedAt: &t3,
 					}},
 					{Name: "silent", Available: yes, Reachable: fleet.ToolServerJudgement{
 						State: fleet.ToolServerStateNotKnown, Reason: fleet.ReasonToolServerTimedOut,
@@ -612,11 +518,14 @@ func TestToolServerCheck_MarkerCandidatesMerge(t *testing.T) {
 		c := tscAnswer(t, raw)
 		cards := tscRow(t, c, "cards")
 		if cards.Reachable.CheckedAt == nil || !cards.Reachable.CheckedAt.Equal(t3) {
-			t.Errorf("reachable checkedAt = %v, want the latest %v", cards.Reachable.CheckedAt, t3)
+			t.Errorf("reachable checkedAt = %v, want %v", cards.Reachable.CheckedAt, t3)
 		}
 		silent := tscRow(t, c, "silent")
 		if silent.Reachable.Reason != fleet.ReasonToolServerTimedOut || silent.Reachable.CheckedAt != nil {
 			t.Errorf("silent reachable = %+v, want not-known/timed-out without checkedAt", silent.Reachable)
+		}
+		if _, sessions := d.recorded(); len(sessions) != 1 {
+			t.Fatalf("checker got %d sessions, want 1", len(sessions))
 		}
 	})
 

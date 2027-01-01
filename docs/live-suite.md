@@ -36,7 +36,7 @@ Two layers, both reported:
   open session holds a sign-in of its own. See
   [The Codex runtime](#the-codex-runtime-full-only) below.
 - **Guarded runtimes** (`G1`–`G7`) — what a guard, a permission request, a held
-  send and a lost agent do on a runtime of the opencode agent. See
+  send and a lost agent do on the opencode agent and on the Codex runtime. See
   [Guarded-runtime cells](#guarded-runtime-cells-full-only) below.
 - **Disruptive** (`D0`–`D4`) — restarts an installed service and shows what
   survives. It runs in a tier of its own, never beside the cells above. See
@@ -47,7 +47,7 @@ Tiers:
 | Tier | Cells |
 |---|---|
 | `smoke` (default) | `L1` `L2` `L3` `L8` for each runtime on the entry machine and through each peer |
-| `full` | all of the lifecycle cells, plus `FX1`, the federation cells `F1`–`F10`, the cross-runtime cells `X1`–`X7`, the sandbox matrix `S1`–`S14`, `C1`–`C12` on a machine that serves the Codex runtime, and `G1`–`G7` on a runtime of the opencode agent |
+| `full` | all of the lifecycle cells, plus `FX1`, the federation cells `F1`–`F10`, the cross-runtime cells `X1`–`X7`, the sandbox matrix `S1`–`S14`, `C1`–`C12` on a machine that serves the Codex runtime, and `G1`–`G7` on a guarded runtime of the opencode agent or Codex |
 | `disruptive` | preflight and `D0`–`D4` only. It **restarts services**, so it also needs `MUSTER_E2E_DISRUPTIVE` |
 
 ## Federation (full only)
@@ -283,9 +283,11 @@ read files and processes there, so a peer needs `MUSTER_E2E_<ID>_SSH`.
 | macOS with System Integrity Protection on, and macOS 14 | no machine of the run can be assumed to be either |
 
 The guard cells that ADR 901 §10 takes from the other new runtime are the
-[guarded-runtime cells](#guarded-runtime-cells-full-only). They **do not run on
-this runtime yet**: their test guard is a plugin of the opencode agent, and the
-suite has none of this runtime's kind.
+[guarded-runtime cells](#guarded-runtime-cells-full-only). On this runtime the
+test guard is a copy of
+[`e2e/live/testdata/codex-guard.sh`](../e2e/live/testdata/codex-guard.sh) named
+as the runtime's hook program (`codex.guard.program`), and G1's tool half calls
+the service's messaging tool, so it needs session credentials on that service.
 
 ## Guarded-runtime cells (full only)
 
@@ -294,6 +296,8 @@ suite has none of this runtime's kind.
 shared cells; these are the ones the suite did not have. They run on every `acp`
 runtime the run names with the `opencode` profile, and on the native `opencode`
 runtime, which is the control: run both with the same model and the same guard.
+They also run on the Codex runtime (ADR 901), whose guard is a hook program and
+whose G1 tool half uses the service's messaging tool.
 
 No route says which driver serves a runtime id, so name the `acp` ones:
 
@@ -310,11 +314,11 @@ agent, and puts it back before the revive.
 
 | Cell | What it proves |
 |---|---|
-| `G1` | A guard refuses a shell call and a tool-server call, and neither ran. Each is shown beside a call of the same kind that did. Needs the test guard. |
+| `G1` | A guard refuses a shell call and a tool call, and neither ran. Each is shown beside a call of the same kind that did. The tool half is the suite's local tool server on the opencode agent, and the service's messaging tool on Codex (it skips when that tool is not available). Needs the test guard. |
 | `G2` | A create whose guard does not load is refused `unsupported` and leaves no session; the same create where it loads succeeds. Needs the test guard. |
 | `G3` | A call the guard never answers about does not run, `interrupt` ends the turn and the next send is answered. Needs the test guard. |
 | `G4` | A permission request reads as `waiting_input` with a question, `respond` answers it both ways, and a stale nonce is refused. |
-| `G5` | Two sends to a working session: the second is answered and is in the record once. On an `acp` runtime it is `deferred` and written after the running turn; the native driver's outcome is noted. |
+| `G5` | Two sends to a working session: the second is answered and is in the record once. On an `acp` runtime it is `deferred` and written after the running turn; on the native driver and on Codex the outcome is noted. |
 | `G6` | After `interrupt` with a permission request pending, the next send is answered. |
 | `G7` | The agent's process is ended: the session is resumed with its history, or reads `dead`. |
 
@@ -322,12 +326,16 @@ They read a machine's files and processes, so a peer needs `MUSTER_E2E_<ID>_SSH`
 
 ### The test guard
 
-`G1`–`G3` need a guard the suite can steer:
-[`e2e/live/testdata/guard.js`](../e2e/live/testdata/guard.js). It lets every
-call run except one that carries the suite's marker, so it **is no guard at
-all** for anything else: never leave it configured where a person works.
+`G1`–`G3` need a guard the suite can steer. It lets every call run except one
+that carries the suite's marker, so it **is no guard at all** for anything
+else: never leave it configured where a person works. The opencode agent needs
+[`e2e/live/testdata/guard.js`](../e2e/live/testdata/guard.js); Codex needs
+[`e2e/live/testdata/codex-guard.sh`](../e2e/live/testdata/codex-guard.sh), a
+hook program.
 
-1. Copy it to a place that meets
+For the opencode agent:
+
+1. Copy `guard.js` to a place that meets
    [what the guard has to be](install.md#agent-client-protocol-runtimes).
 2. Give the native runtime the copy under a name of its own:
    `"opencode": {"plugins": {"<name>": "<copy>"}}`. Only a session whose create
@@ -336,9 +344,19 @@ all** for anything else: never leave it configured where a person works.
    and name that entry's id in `MUSTER_E2E_ACP_RUNTIMES`. An entry's guard
    judges every session of the entry, so do not swap the guard of one that is in
    use.
-4. Set `MUSTER_E2E_<ID>_TEST_GUARD=<name>` for the machine. Without it `G1`–`G3`
-   **skip**.
-5. After the run, take both out again.
+
+For Codex:
+
+4. Copy `codex-guard.sh` to a place that meets
+   [what the guard has to answer](install.md#codex-the-guard-and-the-first-session) —
+   executable, and outside every folder a session works in — and configure
+   `"codex": {"guard": {"program": "<copy>"}}` in that machine's runtime
+   configuration. It judges every session of the runtime, so do not swap the
+   guard of one that is in use.
+5. Set `MUSTER_E2E_<ID>_TEST_GUARD=<name>` for the machine: the plugin name on
+   the opencode agent, and any non-empty value on Codex as confirmation. Without
+   it `G1`–`G3` **skip**.
+6. After the run, take both out again.
 
 ## Disruptive (its own tier)
 
@@ -471,7 +489,7 @@ machine:
 | `MUSTER_E2E_<ID>_DENIED_COMMAND` | A shell command that machine's guard refuses, with `{file}` where the file it would leave goes (`C5`) | unset |
 | `MUSTER_E2E_<ID>_REVOKE` | `1` when a person is there to sign a seat out at the provider during the run (`C11`) | unset |
 | `MUSTER_E2E_ACP_RUNTIMES` | Comma-separated ids of the `acp` runtimes with the `opencode` profile | empty |
-| `MUSTER_E2E_<ID>_TEST_GUARD` | The name of the [test guard](#the-test-guard) in that machine's `opencode.plugins` (`G1`–`G3`) | unset |
+| `MUSTER_E2E_<ID>_TEST_GUARD` | The [test guard](#the-test-guard): its name in that machine's `opencode.plugins`, or any non-empty value confirming that Codex's `codex.guard.program` runs a copy of `codex-guard.sh` (`G1`–`G3`) | unset |
 | `MUSTER_E2E_MODEL_<RUNTIME>` | The model id to use for that runtime | the cheapest usable alias |
 | `MUSTER_E2E_VERSION_<ID>_<RUNTIME>` | The runtime version, for a fixture filename | `unknown` |
 

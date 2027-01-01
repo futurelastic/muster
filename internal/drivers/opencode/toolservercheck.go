@@ -3,7 +3,7 @@ package opencode
 import (
 	"context"
 	"net/http"
-	"sort"
+	"runtime/debug"
 	"sync"
 	"time"
 
@@ -18,7 +18,7 @@ import (
 // here and whether they can be reached. Availability, credentials and local
 // files are judged on every call; only a remote server's answer is cached, per
 // server name, for a short while, and one outbound request per server is shared
-// by every caller and every marker candidate.
+// by every caller.
 //
 // The check starts no process and takes no measurement. It asks the same kept
 // questions a read of GET /v1/runtimes asks (Capabilities, the permission-mode
@@ -86,37 +86,6 @@ func (d *Driver) checkNow() time.Time {
 		return d.now()
 	}
 	return time.Now()
-}
-
-// ToolServerCheckMarkers returns every marker this machine's tool server
-// selectors and sessionEnv entries name. The service adds the markers named by
-// its create policy rules and asks once per candidate, so a row no marker can
-// change keeps its answer.
-func (d *Driver) ToolServerCheckMarkers() []string {
-	seen := map[string]bool{}
-	add := func(markers []string) {
-		for _, m := range markers {
-			if m != "" {
-				seen[m] = true
-			}
-		}
-	}
-	for _, s := range d.toolServers.servers {
-		add(s.scope.Markers)
-	}
-	entries, _ := d.effectiveSessionEnv()
-	for _, e := range entries {
-		if !e.AppliesTo.ReachesRuntime(d.runtime) {
-			continue
-		}
-		add(e.AppliesTo.Markers)
-	}
-	out := make([]string, 0, len(seen))
-	for m := range seen {
-		out = append(out, m)
-	}
-	sort.Strings(out)
-	return out
 }
 
 // CheckToolServers judges each session in sessions and answers one result per
@@ -398,10 +367,10 @@ func (d *Driver) remoteCheck(srv toolServer, now time.Time) (fleet.ToolServerJud
 	st.wg.Add(1)
 	go func() {
 		defer st.wg.Done()
-		j := d.probeRemoteServer(base, srv)
+		j, cacheable := d.probeRemoteServerContained(base, srv)
 		st.mu.Lock()
 		e.j = j
-		if !st.stopped {
+		if cacheable && !st.stopped && j.CheckedAt != nil {
 			st.results[srv.name] = toolCheckAnswer{at: *j.CheckedAt, j: j}
 		}
 		delete(st.inflight, srv.name)
@@ -410,6 +379,26 @@ func (d *Driver) remoteCheck(srv toolServer, now time.Time) (fleet.ToolServerJud
 		st.mu.Unlock()
 	}()
 	return fleet.ToolServerJudgement{}, e, true
+}
+
+// probeRemoteServerContained runs probeRemoteServer with the recovery every
+// goroutine this driver starts needs (muster #816): a panic answers its waiters
+// not-known instead of ending the service, and the goroutine's own cleanup still
+// removes the in-flight entry, closes done and frees the slot. The panic value
+// is not logged because it can quote the address; the stack is.
+func (d *Driver) probeRemoteServerContained(base context.Context, srv toolServer) (j fleet.ToolServerJudgement, cacheable bool) {
+	defer func() {
+		if p := recover(); p != nil {
+			d.say("opencode: %s panicked and was recovered\n%s", reachedToolCheckProbe, debug.Stack())
+			j = fleet.ToolServerJudgement{
+				State: fleet.ToolServerStateNotKnown, Reason: fleet.ReasonToolServerUnclearAnswer,
+				CheckedAt: timePtr(d.checkNow()),
+			}
+			cacheable = false
+		}
+	}()
+	d.reached(reachedToolCheckProbe)
+	return d.probeRemoteServer(base, srv), true
 }
 
 // stopToolServerChecks cancels every check in flight and waits for them.

@@ -3,7 +3,6 @@ package tmux
 import (
 	"context"
 	"fmt"
-	"strings"
 	"time"
 
 	fleet "github.com/futurelastic/muster"
@@ -91,24 +90,9 @@ type sessionRecord struct {
 	// asking for it, no longer holds).
 	Name string `json:"name,omitempty"`
 
-	// Marker and MarkerApplied are muster #96's fact: whether THIS
-	// driver appended marker to Name, recorded at the instant it decided
-	// so rather than guessed afterwards from the string. Both empty/false
-	// together means either no marker was ever asked for, or this record
-	// predates the field — markerStateFor treats that the same as no
-	// record at all (markerUnknown), never as a claim of "confirmed
-	// absent".
-	Marker        string `json:"marker,omitempty"`
-	MarkerApplied bool   `json:"markerApplied,omitempty"`
-
-	// SessionMarker is muster #165's published fact: the marker the
-	// create that started this run carried AND the resolved name ended in —
-	// what fleet.Session.Marker reports. Distinct from Marker/MarkerApplied
-	// on purpose. Those answer a naming question about ONE string ("did this
-	// driver append it to Name?") and are cleared by a rename, because the
-	// caller dictated the new string. This answers what KIND of session the
-	// run is, which a rename does not change — so noteRenamed carries it.
-	SessionMarker string `json:"sessionMarker,omitempty"`
+	// Older builds recorded `marker`, `markerApplied` and `sessionMarker`
+	// here (muster #96, #165). Those fields are gone (muster #935): unknown
+	// keys are ignored on load and dropped at the next save.
 
 	// Reasserts counts how many times a List has already put Name back
 	// after finding the runtime disagreeing with it (muster #97).
@@ -400,7 +384,6 @@ func vanishedSession(machine fleet.MachineId, id string, rec sessionRecord, why 
 		SessionRef: fleet.SessionRef{Machine: machine, ID: id, Name: id},
 		Cwd:        fleet.AbsolutePath(rec.Cwd),
 		StartedAt:  &started,
-		Marker:     rec.publishedMarker(),
 		State: fleet.InferredState(fleet.StatusDead,
 			"disappeared while unobserved: "+why, nil),
 	}
@@ -426,7 +409,7 @@ func (d *Driver) saveRecords(recs map[string]sessionRecord) {
 // it leaves the record as it is and the next listing settles it (muster #855).
 //
 // A stub a Create wrote before this session was ever enumerated (zero Created,
-// Name/Marker already known — muster #96/#97) is one such record: only a stub
+// Name already known — muster #96/#97) is one such record: only a stub
 // that stood before the read may be completed from a row. A stub written
 // mid-listing names a DIFFERENT run than the row this read matched, and
 // stamping it with that row's start time is the recycled-name corruption
@@ -490,8 +473,8 @@ func (d *Driver) noteSessionSet(rows []paneRow, before map[string]sessionRecord,
 		switch {
 		case had && rec.Created.IsZero() && stoodBefore(before, r.session, rec):
 			// A stub a Create wrote before this session was ever
-			// enumerated (muster #96/#97: Name/Marker/MarkerApplied
-			// were already known then; Created/Pane were not). Fill in
+			// enumerated (muster #96/#97: Name was already known then;
+			// Created/Pane were not). Fill in
 			// what only a live read can supply; keep what Create already
 			// asserted.
 			rec.Created = r.created
@@ -709,98 +692,6 @@ func identityAssertionFor(r paneRow, prior map[string]sessionRecord, byRun map[p
 	return nil
 }
 
-// carriedMarker is the value SessionMarker records for a create that asked
-// for marker and resolved to name: the marker itself when the name ends in
-// it — whether this call appended it or the name already carried it, since
-// "carried, never stacked" makes those the same outcome for the caller —
-// and empty otherwise. Otherwise means no marker was asked for, or the name
-// kept a DIFFERENT marker it already carried (applyMarker never stacks), in
-// which case this create applied nothing and must not claim it did.
-//
-// The suffix test is safe here where #90 found it unsafe: that defect was
-// deciding whether to APPEND from the string alone. By now the decision is
-// made, and the question is only whether the string the session carries
-// ends in the marker this create asked for.
-func carriedMarker(name, marker string) string {
-	if marker == "" || !strings.HasSuffix(name, marker) {
-		return ""
-	}
-	return marker
-}
-
-// publishedMarker is what a record publishes as fleet.Session.Marker. A
-// record written before SessionMarker existed still answers when it can do
-// so exactly: MarkerApplied is only ever true on a record no rename has
-// touched (noteRenamed clears it), so its Marker is on the name for certain.
-func (rec sessionRecord) publishedMarker() string {
-	if rec.SessionMarker != "" {
-		return rec.SessionMarker
-	}
-	if rec.MarkerApplied {
-		return rec.Marker
-	}
-	return ""
-}
-
-// markerFor finds the record describing the live run r and returns its
-// published marker. Matched the way identityAssertionFor matches — by run
-// first, so a rename (ours, or a second actor reverting it) still finds it —
-// then by name for a record not yet corroborated against a live read. That
-// name match refuses a record whose Created disagrees with r's: the id was
-// recycled by a different run, and the old run's type is not this one's.
-func markerFor(r paneRow, prior map[string]sessionRecord, byRun map[paneCreated]sessionRecord) string {
-	if rec, ok := byRun[paneCreatedOf(r.paneID, r.created)]; ok {
-		return rec.publishedMarker()
-	}
-	if rec, ok := prior[r.session]; ok && rec.Pane == "" &&
-		(rec.Created.IsZero() || rec.Created.Equal(r.created)) {
-		return rec.publishedMarker()
-	}
-	return ""
-}
-
-// markerForCreate is markerFor for the Create-family returns, which have no
-// live row to match: the record Create itself just wrote (or wrote on the
-// original call a replay is answering), read back so the 201 and every later
-// read report one fact rather than two that can drift.
-func (d *Driver) markerForCreate(name string) string {
-	if d.store == nil {
-		return ""
-	}
-	return d.loadRecords()[name].publishedMarker()
-}
-
-// markerStateFor answers muster #96 exactly, when this driver has a
-// record to answer from: whether the marker resolveName would apply to
-// name is already there because THIS driver put it there — never guessed
-// from the string. markerUnknown (naming.go's zero value) is the honest
-// answer whenever there is nothing to go on: no state store, no marker
-// asked for, no record under this exact string, or a record made for a
-// different marker.
-func (d *Driver) markerStateFor(name, marker string) markerState {
-	if d.store == nil || marker == "" {
-		return markerUnknown
-	}
-	recs := d.loadRecords()
-	rec, ok := recs[name]
-	if !ok {
-		// muster #873: a session with a fixed id is recorded under it.
-		for id, r := range recs {
-			if _, fixed := d.HandleName(id); fixed && r.Name == name {
-				rec, ok = r, true
-				break
-			}
-		}
-	}
-	if !ok || rec.Marker != marker {
-		return markerUnknown
-	}
-	if rec.MarkerApplied {
-		return markerApplied
-	}
-	return markerAbsent
-}
-
 // identityAssertionForCreate answers muster #102 for every Create-family
 // return — a fresh create, an idempotent replay of one already completed, or
 // an adopted pending recovery. None of the three enumerate the runtime live,
@@ -847,14 +738,14 @@ func (c createRun) owns(rec sessionRecord) bool {
 	}
 }
 
-// noteAssertedName records the identity a Create just resolved — muster
-// #96's marker fact, and the first half of #97's durable record (the second
-// half is a Rename actually changing it; see noteRenamed). Merged into what the
-// store holds under key when that is this run's, so a later List's own
-// Created/Pane/LastSeen fields (noteSessionSet, above) never race this and
-// clobber it, or vice versa. Another run's record is replaced: kept, its start
-// time would make the next listing drop what is asserted here (muster #843).
-func (d *Driver) noteAssertedName(key, cwd, name, marker string, applied bool, run createRun) {
+// noteAssertedName records the identity a Create just resolved — the first
+// half of #97's durable record (the second half is a Rename actually changing
+// it; see noteRenamed). Merged into what the store holds under key when that is
+// this run's, so a later List's own Created/Pane/LastSeen fields
+// (noteSessionSet, above) never race this and clobber it, or vice versa.
+// Another run's record is replaced: kept, its start time would make the next
+// listing drop what is asserted here (muster #843).
+func (d *Driver) noteAssertedName(key, cwd, name string, run createRun) {
 	if d.store == nil {
 		return
 	}
@@ -868,9 +759,6 @@ func (d *Driver) noteAssertedName(key, cwd, name, marker string, applied bool, r
 	now := d.now()
 	rec.Cwd = cwd
 	rec.Name = name
-	rec.Marker = marker
-	rec.MarkerApplied = applied
-	rec.SessionMarker = carriedMarker(name, marker)
 	rec.Reasserts = 0
 	rec.NameAssertedAt = now
 	if rec.FirstSeen.IsZero() {
@@ -891,10 +779,7 @@ func (d *Driver) noteAssertedName(key, cwd, name, marker string, applied bool, r
 // identityDrift's (pane, created) match if a second actor on the machine
 // put the old name back.
 //
-// Marker/MarkerApplied are cleared rather than carried across: the caller
-// dictated the whole new string, so whatever this driver knew about the OLD
-// name's marker is not a fact about this one. SessionMarker is carried: it
-// describes the run, not the string (muster #165).
+// Older builds' marker fields are dropped with their fields (muster #935).
 func (d *Driver) noteRenamed(from, to, cwd, pane string, created time.Time) {
 	d.noteRenamedAs(from, to, to, cwd, pane, created)
 }
@@ -915,8 +800,6 @@ func (d *Driver) noteRenamedAs(from, to, name, cwd, pane string, created time.Ti
 	rec.Pane = pane
 	rec.Created = created
 	rec.Name = name
-	rec.Marker = ""
-	rec.MarkerApplied = false
 	rec.Reasserts = 0
 	rec.NameAssertedAt = now
 	if rec.FirstSeen.IsZero() {

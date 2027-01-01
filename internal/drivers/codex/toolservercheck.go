@@ -2,7 +2,6 @@ package codex
 
 import (
 	"context"
-	"sort"
 
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/driver"
@@ -22,35 +21,6 @@ import (
 // or lookAtHost.
 
 var _ driver.ToolServerChecker = (*Driver)(nil)
-
-// ToolServerCheckMarkers returns every marker named by this machine's tool
-// server selectors and sessionEnv entries. The service adds the markers named by
-// its create policy rules and asks once per candidate.
-func (d *Driver) ToolServerCheckMarkers() []string {
-	seen := map[string]bool{}
-	add := func(markers []string) {
-		for _, m := range markers {
-			if m != "" {
-				seen[m] = true
-			}
-		}
-	}
-	for _, s := range d.toolServers.Servers() {
-		add(s.Scope.Markers)
-	}
-	for _, e := range d.sessionEnv {
-		if !e.AppliesTo.ReachesRuntime(DefaultRuntime) {
-			continue
-		}
-		add(e.AppliesTo.Markers)
-	}
-	out := make([]string, 0, len(seen))
-	for m := range seen {
-		out = append(out, m)
-	}
-	sort.Strings(out)
-	return out
-}
 
 // CheckToolServers answers one result per session in sessions, in the same
 // order. A session a create would refuse before any process exists (the

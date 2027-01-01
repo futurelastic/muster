@@ -31,9 +31,24 @@ func checkRequest() fleet.ToolServerCheckRequest {
 	}
 }
 
+// relayDriver is a peer that answers its own capability probe separately from h:
+// a successful check triggers a background GET /v1/runtimes, and a stand-in
+// that records every request would let that read overwrite the check's.
 func relayDriver(t *testing.T, h http.HandlerFunc) *Driver {
 	t.Helper()
-	srv := httptest.NewServer(h)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/v1/runtimes" && r.Method == http.MethodGet:
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(peerRuntimesBody(
+				availableRuntime("opencode", fleet.DriverCapabilities{DeadlineMs: 5000}, nil)))
+		case r.URL.Path == "/v1/health" && r.Method == http.MethodGet:
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"build": fleet.Build{}, "maxInputBytes": 1024})
+		default:
+			h(w, r)
+		}
+	}))
 	t.Cleanup(srv.Close)
 	return New("peerbox", srv.URL, WithIdentity("peer-token"), WithDeadline(2*time.Second))
 }
@@ -44,9 +59,10 @@ func TestRelayToolServerCheck_SendsTheTrimmedRequestAndRebuildsTheAnswer(t *test
 	var mu sync.Mutex
 	d := relayDriver(t, func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
-		_ = json.Unmarshal(raw, &gotBody)
+		var body map[string]any
+		_ = json.Unmarshal(raw, &body)
 		mu.Lock()
-		gotPath, gotMethod = r.URL.Path, r.Method
+		gotBody, gotPath, gotMethod = body, r.URL.Path, r.Method
 		mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{
@@ -61,14 +77,14 @@ func TestRelayToolServerCheck_SendsTheTrimmedRequestAndRebuildsTheAnswer(t *test
 		t.Fatalf("outcome = %+v, want a rebuilt answer", out)
 	}
 	mu.Lock()
-	path, method := gotPath, gotMethod
+	path, method, body := gotPath, gotMethod, gotBody
 	mu.Unlock()
 	if method != http.MethodPost || path != "/v1/machines/peerbox/runtimes/opencode/tool-servers/check" {
 		t.Fatalf("request went to %s %s", method, path)
 	}
-	spec, _ := gotBody["agentSpec"].(map[string]any)
+	spec, _ := body["agentSpec"].(map[string]any)
 	if spec == nil || spec["name"] != "reviewer" || spec["access"] != "ask" {
-		t.Fatalf("agentSpec forwarded = %v", gotBody["agentSpec"])
+		t.Fatalf("agentSpec forwarded = %v", body["agentSpec"])
 	}
 	if _, has := spec["prompt"]; has {
 		t.Fatalf("a dropped field crossed the wire: %v", spec)

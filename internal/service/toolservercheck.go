@@ -4,9 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net/http"
-	"sort"
 	"time"
 
 	fleet "github.com/futurelastic/muster"
@@ -50,8 +48,8 @@ func handleToolServerCheck(svc *Service) http.HandlerFunc {
 				})
 				return
 			}
-			// A field this endpoint does not define — handler, marker,
-			// sleepAfter included — is a caller error, never ignored.
+			// A field this endpoint does not define — handler, sleepAfter
+			// included — is a caller error, never ignored.
 			writeError(w, &fleet.Error{
 				Kind:    fleet.ErrorInvalid,
 				Message: "malformed JSON body: send agentSpec, permissionMode, posture and sandbox only (#1040)",
@@ -190,179 +188,63 @@ func handleToolServerCheck(svc *Service) http.HandlerFunc {
 			return
 		}
 
-		candidates := svc.toolServerCheckCandidates(r, machine, runtime, caps, relayReq, checker)
-		active := make([]int, 0, len(candidates))
-		sessions := make([]fleet.SessionSpec, 0, len(candidates))
-		for i := range candidates {
-			if candidates[i].refused != nil {
-				continue
-			}
-			active = append(active, i)
-			sessions = append(sessions, candidates[i].spec)
+		sessionBody := createSessionBody{
+			Runtime:        runtime,
+			AgentSpec:      cloneTrimmedAgentSpec(trimmed),
+			PermissionMode: req.PermissionMode,
+			Posture:        clonePosture(req.Posture),
+			Sandbox:        cloneSandboxPtr(req.Sandbox),
 		}
-		if len(active) == 0 {
-			// Every candidate was refused. If all were invalid the create
-			// would answer 400 and so does this route; otherwise every row is
+		if ferr, ok := svc.toolServerCheckSession(r, machine, runtime, caps, &sessionBody); !ok {
+			// The create would refuse this session. An invalid request is the
+			// create's own 400; any other refusal answers every row
 			// `create-refused`.
-			if candidates[0].invalidAll {
-				writeError(w, candidates[0].refused)
+			if ferr.Kind == fleet.ErrorInvalid {
+				writeError(w, ferr)
 				return
 			}
 			writeToolServerCheckRows(w, machine, runtime, toolServerRefusedRows(names))
 			return
 		}
 
-		results := checker.CheckToolServers(ctx, sessions)
-		// Map driver results back onto every candidate, including refused ones
-		// (a refused candidate contributes `create-refused` rows to the merge).
-		candidateRows := make([][]fleet.ToolServerRow, len(candidates))
-		ri := 0
-		for i := range candidates {
-			if candidates[i].refused != nil {
-				candidateRows[i] = toolServerRefusedRows(names)
-				continue
-			}
-			var res driver.ToolServerCheckResult
-			if ri < len(results) {
-				res = results[ri]
-			} else {
-				res = driver.ToolServerCheckResult{Rows: toolServerCannotTellRows(names)}
-			}
-			ri++
-			candidateRows[i] = toolServerRowsFromResult(res, names)
+		results := checker.CheckToolServers(ctx, []fleet.SessionSpec{localSpec(machine, &sessionBody)})
+		res := driver.ToolServerCheckResult{Rows: toolServerCannotTellRows(names)}
+		if len(results) > 0 {
+			res = results[0]
 		}
-
-		merged := mergeToolServerRows(names, candidateRows)
-		writeToolServerCheckRows(w, machine, runtime, merged)
+		writeToolServerCheckRows(w, machine, runtime, toolServerRowsFromResult(res, names))
 	}
 }
 
-// toolServerCheckCandidate is one session the service builds the way a create
-// would, for one marker value. refused is set when the create would refuse the
-// session; invalidAll marks a candidate refused as `invalid` (the whole request
-// is a 400 only when every candidate is invalid).
-type toolServerCheckCandidate struct {
-	spec       fleet.SessionSpec
-	refused    *fleet.Error
-	invalidAll bool
-}
-
-// toolServerCheckCandidates builds one session per marker candidate: no
-// marker, one stand-in no rule names, and each marker named by a createPolicy
-// rule, a tool server selector or a sessionEnv entry (#935 still leaves marker
-// rules in place). A refusal here is the create's own: `invalid` is stored as
-// the create's error and otherwise every row reads `create-refused`.
-func (s *Service) toolServerCheckCandidates(r *http.Request, machine fleet.MachineId, runtime fleet.RuntimeId, caps fleet.DriverCapabilities, req fleet.ToolServerCheckRequest, checker driver.ToolServerChecker) []toolServerCheckCandidate {
-	markers := s.toolServerCheckMarkers(checker)
-	named := make(map[string]bool, len(markers))
-	for _, m := range markers {
-		named[m] = true
+// toolServerCheckSession builds the session a create would from the trimmed
+// request: operator policy, posture lowering and sandbox policy. A refusal is
+// returned as the create's own error; ok is false when the create would refuse.
+func (s *Service) toolServerCheckSession(r *http.Request, machine fleet.MachineId, runtime fleet.RuntimeId, caps fleet.DriverCapabilities, body *createSessionBody) (ferr *fleet.Error, ok bool) {
+	access, _, ferr := s.agentSpecAccess(r, machine, runtime, caps, body)
+	if ferr != nil {
+		return ferr, false
 	}
-	standIn := "muster-tool-server-check-stand-in"
-	for i := 0; named[standIn]; i++ {
-		standIn = fmt.Sprintf("muster-tool-server-check-stand-in-%d", i)
+	if ferr := lowerAgentSpecAccess(machine, body, access); ferr != nil {
+		return ferr, false
 	}
-	values := make([]string, 0, len(markers)+2)
-	values = append(values, "", standIn)
-	values = append(values, markers...)
-
-	out := make([]toolServerCheckCandidate, 0, len(values))
-	allInvalid := true
-	for _, marker := range values {
-		body := createSessionBody{
-			Runtime:        runtime,
-			AgentSpec:      cloneTrimmedAgentSpec(req.AgentSpec),
-			PermissionMode: req.PermissionMode,
-			Posture:        clonePosture(req.Posture),
-			Sandbox:        cloneSandboxPtr(req.Sandbox),
-			Marker:         marker,
-		}
-		cand := toolServerCheckCandidate{}
-		access, _, ferr := s.agentSpecAccess(r, machine, runtime, caps, &body)
-		if ferr != nil {
-			cand.refused = ferr
-			cand.invalidAll = ferr.Kind == fleet.ErrorInvalid
-			if !cand.invalidAll {
-				allInvalid = false
+	if body.Posture != nil {
+		mapped, perr := body.Posture.Lower(caps)
+		if perr != nil {
+			var fe *fleet.Error
+			if errors.As(perr, &fe) {
+				fe.Machine = machine
+				return fe, false
 			}
-			out = append(out, cand)
-			continue
+			return &fleet.Error{Kind: fleet.ErrorInvalid, Message: perr.Error(), Machine: machine}, false
 		}
-		if ferr := lowerAgentSpecAccess(machine, &body, access); ferr != nil {
-			cand.refused = ferr
-			cand.invalidAll = ferr.Kind == fleet.ErrorInvalid
-			if !cand.invalidAll {
-				allInvalid = false
-			}
-			out = append(out, cand)
-			continue
-		}
-		if body.Posture != nil {
-			mapped, perr := body.Posture.Lower(caps)
-			if perr != nil {
-				var fe *fleet.Error
-				if errors.As(perr, &fe) {
-					fe.Machine = machine
-					ferr = fe
-				} else {
-					ferr = &fleet.Error{Kind: fleet.ErrorInvalid, Message: perr.Error(), Machine: machine}
-				}
-				cand.refused = ferr
-				cand.invalidAll = ferr.Kind == fleet.ErrorInvalid
-				if !cand.invalidAll {
-					allInvalid = false
-				}
-				out = append(out, cand)
-				continue
-			}
-			body.PermissionMode, body.Sandbox, body.IsolateEnvironment = mapped.PermissionMode, mapped.Sandbox, mapped.IsolateEnvironment
-			body.IsolateConfiguration = mapped.IsolateConfiguration
-			body.noPackageCache = mapped.NoPackageCache
-		}
-		if ferr := s.applySandboxPolicy(machine, runtime, caps, &body); ferr != nil {
-			cand.refused = ferr
-			cand.invalidAll = ferr.Kind == fleet.ErrorInvalid
-			if !cand.invalidAll {
-				allInvalid = false
-			}
-			out = append(out, cand)
-			continue
-		}
-		allInvalid = false
-		cand.spec = localSpec(machine, &body)
-		out = append(out, cand)
+		body.PermissionMode, body.Sandbox, body.IsolateEnvironment = mapped.PermissionMode, mapped.Sandbox, mapped.IsolateEnvironment
+		body.IsolateConfiguration = mapped.IsolateConfiguration
+		body.noPackageCache = mapped.NoPackageCache
 	}
-	// Every candidate invalid: the first error is the create's answer. Mark
-	// every candidate only when ALL were invalid; one invalid candidate beside
-	// an unsupported one counts as `create-refused`, not as a 400.
-	for i := range out {
-		out[i].invalidAll = allInvalid && len(out) > 0
+	if ferr := s.applySandboxPolicy(machine, runtime, caps, body); ferr != nil {
+		return ferr, false
 	}
-	return out
-}
-
-// toolServerCheckMarkers returns every marker that can change what the check
-// answers: those named by createPolicy rules and those the driver reports for
-// its own selectors and sessionEnv entries, sorted.
-func (s *Service) toolServerCheckMarkers(checker driver.ToolServerChecker) []string {
-	seen := map[string]bool{}
-	add := func(markers []string) {
-		for _, m := range markers {
-			if m != "" {
-				seen[m] = true
-			}
-		}
-	}
-	for _, rule := range s.createPolicySnapshot() {
-		add(rule.AppliesTo.Markers)
-	}
-	add(checker.ToolServerCheckMarkers())
-	out := make([]string, 0, len(seen))
-	for m := range seen {
-		out = append(out, m)
-	}
-	sort.Strings(out)
-	return out
+	return nil, true
 }
 
 func cloneTrimmedAgentSpec(spec *fleet.AgentSpec) *fleet.AgentSpec {
@@ -485,58 +367,6 @@ func toolServerRowsFromResult(res driver.ToolServerCheckResult, names []string) 
 		}
 	}
 	return out
-}
-
-// mergeToolServerRows combines the per-candidate rows of one request: per row
-// and per field, all candidates agreeing yields that answer; a difference is
-// `not-known` with `depends-on-marker`. If `available` differs, `reachable`
-// reads the same, even when the reachable answers happened to agree.
-func mergeToolServerRows(names []string, perCandidate [][]fleet.ToolServerRow) []fleet.ToolServerRow {
-	out := make([]fleet.ToolServerRow, len(names))
-	for i, name := range names {
-		row := fleet.ToolServerRow{Name: name}
-		first := perCandidate[0][i]
-		availSame, reachSame := true, true
-		for c := 1; c < len(perCandidate); c++ {
-			other := perCandidate[c][i]
-			if !sameJudgement(first.Available, other.Available) {
-				availSame = false
-			}
-			if !sameJudgement(first.Reachable, other.Reachable) {
-				reachSame = false
-			}
-		}
-		if availSame {
-			row.Available = first.Available
-		} else {
-			row.Available = toolServerJudgement(fleet.ToolServerStateNotKnown, fleet.ReasonToolServerDependsOnMarker)
-		}
-		if availSame && reachSame {
-			row.Reachable = latestCheckedReach(first.Reachable, perCandidate, i)
-		} else {
-			row.Reachable = toolServerJudgement(fleet.ToolServerStateNotKnown, fleet.ReasonToolServerDependsOnMarker)
-		}
-		out[i] = row
-	}
-	return out
-}
-
-func sameJudgement(a, b fleet.ToolServerJudgement) bool {
-	return a.State == b.State && a.Reason == b.Reason && a.Evidence == b.Evidence
-}
-
-func latestCheckedReach(first fleet.ToolServerJudgement, perCandidate [][]fleet.ToolServerRow, i int) fleet.ToolServerJudgement {
-	best := first
-	for c := 1; c < len(perCandidate); c++ {
-		j := perCandidate[c][i].Reachable
-		if j.CheckedAt == nil {
-			continue
-		}
-		if best.CheckedAt == nil || j.CheckedAt.After(*best.CheckedAt) {
-			best = j
-		}
-	}
-	return best
 }
 
 // rebuildPeerToolServerCheck rebuilds a peer's answer from the request's own

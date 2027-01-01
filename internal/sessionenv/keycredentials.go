@@ -56,8 +56,8 @@ type KeyRows struct {
 }
 
 // Credentials is one row per provider whose API key one of entries supplies to
-// the runtime, in no order. An entry scoped to particular agents or markers
-// still counts: the view is of the runtime, and a session in that scope gets it.
+// the runtime, in no order. An entry scoped to particular agents still counts:
+// the view is of the runtime, and a session in that scope gets it.
 //
 // Where two entries serve one provider (the names an agent accepts for it), the
 // row says the better of the two: a provider is usable when any of them is.
