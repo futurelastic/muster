@@ -70,6 +70,19 @@ type (
 		// LastTurn says how the last turn ended, only when it did not simply
 		// work: D1 reads `interrupted`.
 		LastTurn *TurnEnd `json:"lastTurn"`
+		// MessagingTool says whether the session has the service's messaging
+		// tool, absent when the driver does not say. G1's tool half needs it
+		// available; a runtime that reports it unavailable says why.
+		MessagingTool *MessagingTool `json:"messagingTool,omitempty"`
+	}
+
+	// MessagingTool says whether a session was started with the service's
+	// messaging tool (list_sessions, send_message, reply, read_answer).
+	MessagingTool struct {
+		// Available is true when the tool connected.
+		Available bool `json:"available"`
+		// Reason says why the tool is not available, empty when it is.
+		Reason string `json:"reason,omitempty"`
 	}
 
 	// TurnEnd is how a turn ended.

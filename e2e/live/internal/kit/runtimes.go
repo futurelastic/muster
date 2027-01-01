@@ -78,6 +78,7 @@ func Traits(rt RuntimeID) RuntimeTraits {
 			ServerProgram: "codex-app-server",
 			NoModelOK:     true,
 
+			GuardCells:     true,
 			RestartsItself: true,
 		}
 	case rt == RuntimeOpencode:

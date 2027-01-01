@@ -22,7 +22,8 @@ func TestOnlyASeatRuntimeHasTraits(t *testing.T) {
 	if Traits("claude-code-tmux") != (RuntimeTraits{}) {
 		t.Error("claude-code-tmux has traits")
 	}
-	if c := Traits(RuntimeCodex); !c.NeedsSandbox || !c.Seats || c.ServerProgram == "" {
+	if c := Traits(RuntimeCodex); !c.NeedsSandbox || !c.Seats || c.ServerProgram == "" ||
+		!c.GuardCells || c.GuardByAgentSpec || c.ProjectToolConfig || c.HoldsSends {
 		t.Errorf("codex traits = %+v", c)
 	}
 }

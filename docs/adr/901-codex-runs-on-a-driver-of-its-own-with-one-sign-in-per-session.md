@@ -1091,8 +1091,11 @@ side and nothing of a new release. Shown by `TestCandidate_OnlyTheCheck` and the
 | `F1`–`F9`, `X4`–`X6` | need two seats at once |
 | `D1`, `D1t` | run with the keeper |
 
-**Cells to add**, beside the guard cells of #897, which are used as they are. Cell *n* below
-is `C`*n* of the live suite ([live-suite.md](../live-suite.md#the-codex-runtime-full-only)):
+**Cells to add**, beside the guard cells of #897, which are used as they are: on this runtime the
+test guard is its hook program (a copy of `e2e/live/testdata/codex-guard.sh` named by
+`codex.guard.program`), and G1's tool half is the service's messaging tool, since a session of this
+runtime has no operator tool server of the suite's. Cell *n* below is `C`*n* of the live suite
+([live-suite.md](../live-suite.md#the-codex-runtime-full-only)):
 
 1. A steer into a running turn is confirmed by its id, and the turn is one turn.
 2. A steer followed at once by an interrupt is delivered exactly once.
@@ -1255,6 +1258,8 @@ a model's habits. What is left needs signed-in seats at a run, and is a cell of 
   when several windows are used up, and that `account/read` names the provider's id under `workspaceRouting` for
   every kind of plan (`C12` asks for the figures; what they say of several used-up windows stays open).
 - `X7`, the record's cells, how fast a long session fills the journal, and everything above with a real model.
+- The guarded-runtime cells `G1`–`G7` on signed-in seats, with the hook test guard and the service's messaging tool
+  as G1's tool half (ADR 805 §9).
 
 **Stays open:**
 

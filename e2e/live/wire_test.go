@@ -380,10 +380,11 @@ func TestWireSession(t *testing.T) {
 		Model:      "claude-sonnet",
 		Labels:     map[string]string{"e2e-run": "r1"},
 		State: fleet.SessionState{
-			Status:     fleet.StatusWaitingInput,
-			Confidence: fleet.ConfidenceObserved,
-			Prompt:     &fleet.SessionPrompt{Question: "Proceed?", Options: []string{"yes", "no"}},
-			Usage:      &fleet.Usage{Input: new(int64(10)), Output: new(int64(20)), Source: fleet.ConfidenceObserved},
+			Status:        fleet.StatusWaitingInput,
+			Confidence:    fleet.ConfidenceObserved,
+			Prompt:        &fleet.SessionPrompt{Question: "Proceed?", Options: []string{"yes", "no"}},
+			Usage:         &fleet.Usage{Input: new(int64(10)), Output: new(int64(20)), Source: fleet.ConfidenceObserved},
+			MessagingTool: &fleet.MessagingTool{Available: true},
 		},
 	}
 
@@ -407,6 +408,20 @@ func TestWireSession(t *testing.T) {
 	}
 	if got.Labels["e2e-run"] != "r1" {
 		t.Errorf("labels = %v", got.Labels)
+	}
+	if mt := got.State.MessagingTool; mt == nil || !mt.Available || mt.Reason != "" {
+		t.Errorf("messagingTool = %+v", got.State.MessagingTool)
+	}
+
+	// A session the driver says has no tool carries the reason with it.
+	var unavail kit.Session
+	wireDecode(t, wireJSON(t, fleet.Session{
+		SessionRef: fleet.SessionRef{Machine: "peer", ID: "s2"},
+		State: fleet.SessionState{Status: fleet.StatusIdle, Confidence: fleet.ConfidenceObserved,
+			MessagingTool: &fleet.MessagingTool{Available: false, Reason: "the service has no session credentials"}},
+	}), &unavail)
+	if mt := unavail.State.MessagingTool; mt == nil || mt.Available || mt.Reason != "the service has no session credentials" {
+		t.Errorf("unavailable messagingTool = %+v", unavail.State.MessagingTool)
 	}
 }
 
