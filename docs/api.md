@@ -180,6 +180,7 @@ the same on every machine running one build.
 | `POST` | `…/{id}/rename` | Change the session's name, and the runtime's own title if it keeps one (on the terminal runtime the id moves with it — see the section) | `rename` | yes |
 | `POST` | `…/{id}/labels` | Set or delete caller-supplied labels | `label` | yes |
 | `POST` | `…/{id}/remote-control` | Turn a running session's remote control on or off | `remote-control` ⚠️ | yes |
+| `POST` | `…/{id}/sleep` | Set how long a running session's engine may stay idle before it stops, or `"never"` | `send` | yes |
 | `POST` | `…/{id}/model` | Switch a running session's model, to a value the runtime advertises | `model` | yes |
 | `POST` | `…/{id}/effort` | Switch a running session's effort level, to a value the runtime advertises | `effort` | yes |
 | `POST` | `…/{id}/revive` | Bring a session a restart left `unknown` back, handing over the environment it was created with | `create` and `send` ⚠️ | yes |
@@ -1935,9 +1936,15 @@ carries `Cache-Control: no-store`.
   "name": "", "prompt": "", "contextRef": "/abs/path", "marker": "",
   "remoteControl": true, "trustCwd": false, "env": {}, "isolateEnvironment": false, "isolateConfiguration": false, "sandbox": null,
   "resume": "", "conversationId": "", "permissionMode": "", "consents": [], "account": "",
-  "mcpConfig": [], "settings": {}, "labels": {}
+  "mcpConfig": [], "settings": {}, "labels": {}, "sleepAfter": "30m"
 }
 ```
+
+`sleepAfter` sets how long the new session's engine may stay idle before it is
+stopped — a duration like `"30m"`, `"0s"`, or `"never"` (muster #1026; see
+*Sleep and engine state*, below). Omitted, the machine's configured default
+applies, or the runtime's own. A create needs only the `create` grant for it;
+changing the value on a running session needs `send`.
 
 **`marker` is deprecated** (muster #934, [ADR 934](adr/934-the-icon-is-part-of-the-name.md)): put the
 session's icon at the end of `name`. It still works, and leaves in a later version.
@@ -3633,6 +3640,51 @@ the process is stopped and the record dropped, and the `202` body says so in an 
 says does not exist is `404`. Without `?runtime=` the id is resolved to the runtime
 whose own record holds it, even when that runtime cannot be read.
 
+### Sleep and engine state
+
+A session can stop its own engine when it is idle, and start it again on the next
+message (muster #1026; [ADR engine-sleep](adr/engine-sleep.md)). Set the time with
+the create's `sleepAfter` (above) or change it on a running session:
+
+```json
+POST /v1/machines/{machine}/sessions/{id}/sleep?runtime=
+{ "sleepAfter": "never" | "30m" | "0s" }
+# 202 {"accepted": true}
+```
+
+`sleepAfter` is a Go duration of zero or more — `"0s"` stops the engine as soon as a
+turn ends — or the word `"never"` to never stop it for idleness. It is **kept as the
+caller spelled it**. `202` is intent only, like `interrupt`: the confirmation is
+`state.engine.status` changing on the events stream.
+
+A session reports the value it is held to as `sleepAfter` (`"never"` or the duration;
+absent means the driver keeps none — nobody named one, an older build, or a runtime
+that never stops an idle engine), and its engine as `state.engine` —
+`{ "status": "awake" | "waking" | "asleep", "since": "…" }`. A read never wakes a
+sleeping session, and neither does a rename or an interrupt; only a message does
+(`waking`, then `awake`), and it is delivered then. A sleeping session still reads
+`state.status: "idle"` and stays addressable. **Absent is not a promise the engine
+stays**: a runtime that stops its engine by a setting of its own reports no
+`sleepAfter` while it does.
+
+A runtime that cannot stop and start its engine **refuses every value on this route**
+`501 sleep-unsupported`, and refuses a create that names a sleep time (a duration)
+before the driver is asked. `"never"` is not a sleep time: it is accepted on such a
+create, as a create that names no value is left to the runtime's own default. A
+runtime that never stops an idle engine honours `never` without storing it, so the
+session lists no `sleepAfter`. Example: a `tmux` session created with
+`"sleepAfter": "never"` reads back without the field, and its engine is not stopped
+for idleness.
+
+The verb needs the `send` grant, the grant an input needs (setting a sleep time does
+not change what the session may be given or who may drive it). A value outside the
+operator's machine-wide bounds (`sleep` in the config file) is refused
+`400 sleep-out-of-bounds`, the message naming both.
+
+A sleep time the caller did not name is never a reason a session dies. A value a
+**relaunch carries** from the session it replaces, which the machine can no longer
+honour, is dropped to the default rather than refused, so the session still comes back.
+
 ---
 
 ## The session object
@@ -3644,12 +3696,14 @@ whose own record holds it, even when that runtime cannot be read.
   "startedAt": "…", "attach": {…}, "conversation": {…}, "resumeOutcome": {…},
   "marker": "…",
   "labels": { "issue": "153" },
+  "sleepAfter": "30m",
   "delivery": { "lane": "terminal", "clientConnected": false, "evidence": "…", "since": "…" },
   "state": {
     "status": "waiting_input",
     "confidence": "observed",
     "evidence": "prose — display it, never parse it",
     "since": "…",
+    "engine": { "status": "awake", "since": "…" },
     "prompt": { "question": "…", "options": ["…"], "selected": 1, "kind": "tool-permission", "nonce": "…" },
     "waitingOn": "prompt",
     "ambiguity": "no-spinner-composer-empty",
@@ -3676,6 +3730,19 @@ whose own record holds it, even when that runtime cannot be read.
 **`marker` is deprecated** (muster #934, [ADR 934](adr/934-the-icon-is-part-of-the-name.md)): the icon is at
 the end of `name`, so read it there. The field still reports what a create's `marker` applied, and
 leaves in a later version.
+
+**`sleepAfter`** and **`state.engine`** (muster #1026) are how long the session's
+engine may stay idle before it stops, and where the engine is now — `awake`,
+`waking` or `asleep`; see *Sleep and engine state*, above. A session whose engine is
+`asleep` still reads `state.status: "idle"`: it is addressable, and the next message
+starts the engine. `state.engine` is absent on a runtime that has no engine to stop
+(or an older peer); `sleepAfter` is absent when the driver keeps none — nobody named
+one, an older build, or a runtime that never stops an idle engine — which is **not**
+a promise the engine stays: a runtime with its own idle stop reports no `sleepAfter`
+while it stops the engine. A runtime that never stops an idle engine honours `never`
+without storing it, so the session lists no `sleepAfter`. Example: a `tmux` session
+created with `"sleepAfter": "never"` reads back without the field, and its engine is
+not stopped for idleness.
 
 **`openTasks`** (#963) — the background work the session started and has not
 heard back from. **A session can be `idle` and still be waiting**: the runtime

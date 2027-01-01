@@ -68,6 +68,10 @@ var sessionOps = []struct {
 		_, err := d.SetRemoteControl(context.Background(), req, fleet.SessionRef{ID: "s1"}, true)
 		return err
 	}},
+	{"SetSleep", func(d *Driver, req fleet.Request) error {
+		_, err := d.SetSleep(context.Background(), req, fleet.SessionRef{ID: "s1"}, "5m")
+		return err
+	}},
 	{"SwitchModel", func(d *Driver, req fleet.Request) error {
 		_, err := d.SwitchModel(context.Background(), req, fleet.SessionRef{ID: "s1"}, "opus")
 		return err

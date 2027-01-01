@@ -867,6 +867,7 @@ to it.
   doctor — and `config.reload` says that principal and peer edits are frozen
   until the file is fixed or the service restarts.
 - Only the two tables move. `trustRoots`, `defaultRuntime`, `sessionEnv`, `providerCredentials`, `createPolicy`,
+  `sleep` ([the sleep bounds](#sleep-how-long-an-idle-sessions-engine-may-stay-idle)),
   `codex` ([the Codex runtime](#codex-signing-accounts-in)), `opencode` (which file holds [the machine's opencode agents](#agents-every-opencode-session-on-this-machine-receives), and which files are
   [its instruction files](#instruction-files-every-opencode-session-on-this-machine-receives), and which
   [tool servers](#tool-servers-the-operator-gives-opencode-sessions) it defines),
@@ -2285,6 +2286,44 @@ that does not gets none. A `packageCache` rule key makes a seed the machine's ow
   each now), and by `muster doctor` as `packagecache.policy`: `fail` when a seed is not a directory that
   exists or lacks a manager's directory, `warn` when a runtime a rule reaches cannot start from it, `pass`
   otherwise; its detail says when no `sandbox` rule exists to give the unconfined creates a profile.
+
+### Sleep: how long an idle session's engine may stay idle
+
+A session's engine can stop when it is idle and start again on the next message
+(`docs/adr/engine-sleep.md`; `docs/api.md`, "Sleep and engine state"). A create
+may name `sleepAfter` — a duration like `"30m"`, or `"never"` — and
+`POST /v1/machines/{machine}/sessions/{id}/sleep` changes it on a running
+session. One config key bounds what any caller may name:
+
+```json
+{ "sleep": { "default": "30m", "shortest": "5m", "longest": "2h" } }
+```
+
+- **`default`** is what a create that names no `sleepAfter` is given. Omit it and
+  a create that names none is left to the runtime's own default (which is
+  `never`, unless the runtime stops idle engines by a setting of its own).
+- **`shortest`** and **`longest`** are durations, and bound every value a caller
+  names, on a create and on the sleep route alike. A value outside them is `400`,
+  `reason: "sleep-out-of-bounds"`, the message naming both. A bound means the
+  bound: with `longest` set, `"never"` is out of bounds; with `shortest` above
+  zero, so is `"0s"`.
+- The object is **validated at start**, like `createPolicy`: a bound that is not a
+  duration, a `shortest` above `longest`, a `default` outside its own bounds, or a
+  `longest` with no `default` (the built-in `never` would be outside it) stops the
+  start with the reason an operator reads once, instead of refusing every later
+  create.
+- It is **read at start**, so a live edit is **restart-only**: a reload refuses the
+  edit whole, naming `sleep`. `muster doctor` prints the `sleep.policy` row.
+- **A runtime that cannot sleep is not refused out of the machine's default.** A
+  create that NAMES a sleep time on such a runtime is `501 sleep-unsupported`;
+  `never` is accepted, and a create that names nothing is left to the
+  runtime's own default. A runtime that never stops an idle engine honours
+  `never` without storing it, so the session lists no `sleepAfter`. Example: a
+  `tmux` session created with `"sleepAfter": "never"` reads back without the
+  field, and its engine is not stopped for idleness. The configured `default`
+  is not materialised where it cannot be honoured.
+
+To go back to the shipped behaviour, remove the `sleep` key and restart.
 
 ### `markers` is deprecated
 

@@ -256,6 +256,8 @@ func (d *Driver) Revive(ctx context.Context, req fleet.Request, ref fleet.Sessio
 	return fleet.Session{
 		SessionRef: ref, StartedAt: &started, Runtime: d.runtime, Cwd: cur.cwd, Agent: fleet.AgentId(cur.agent),
 		State: st, Conversation: cur.conversationRef(),
+		// muster #1026: a revived session that asked for `never` still reports it.
+		SleepAfter: sleepAfterOf(cur),
 	}, nil
 }
 
@@ -382,6 +384,8 @@ func (d *Driver) reviveAnswer(ctx context.Context, req fleet.Request, ref fleet.
 	return fleet.Session{
 		SessionRef: ref, StartedAt: &started, Runtime: d.runtime, Cwd: cur.cwd, Agent: fleet.AgentId(cur.agent),
 		State: st, Conversation: cur.conversationRef(),
+		// muster #1026: a revived session that asked for `never` still reports it.
+		SleepAfter: sleepAfterOf(cur),
 	}, nil
 }
 
