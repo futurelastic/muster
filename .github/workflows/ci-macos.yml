@@ -70,7 +70,7 @@ jobs:
     # A job that gets a runner finishes well inside this; the queue is not counted.
     timeout-minutes: 30
     steps:
-      # The history, for the step that asks what this change touches (#984).
+      # The history, for the step that asks what this change touches (#984, #1050).
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
@@ -79,6 +79,18 @@ jobs:
           go-version-file: go.mod
       - name: Build
         run: go build -o "$RUNNER_TEMP/muster" ./cmd/muster
+      # muster #1050: the job is grouped by what a step tests; a session branch or
+      # a fork's pull request runs only the groups its change touches. The script
+      # has the rule and its tests (ci_macos_needed_test.go). An answer that is
+      # not `skip`, an empty one too, runs the step. A run that skipped any group
+      # is no macOS result for a release (scripts/release-macos-guard.sh, through
+      # scripts/ci-macos-complete.jq).
+      - name: which macOS step groups this change needs
+        id: needed
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: ./scripts/ci-macos-needed.sh >>"$GITHUB_OUTPUT"
       # The keeper (#890) starts a real agent, holds its pipes over a unix socket
       # in an owner-only directory, and journals both ways. Its process-identity
       # branch (kern.bootsessionuuid, ps -o lstart=) and its shorter socket-path
@@ -88,6 +100,7 @@ jobs:
       # MUSTER_KEEPER_INTEGRATION makes the tests fail, not skip, when the host
       # refuses a socket.
       - name: keeper and file lock (race, macOS identity)
+        if: steps.needed.outputs.keeper != 'skip'
         env:
           MUSTER_KEEPER_INTEGRATION: "1"
         run: |
@@ -100,6 +113,7 @@ jobs:
       # macos-latest is arm64, the architecture a developer machine cannot prove;
       # these tests fail, not skip, when the host answers EINVAL or ENOSYS to it.
       - name: package-cache clone (clonefileat by number)
+        if: steps.needed.outputs.opencode != 'skip'
         run: go test ./internal/drivers/opencode -run 'CloneDirectory|CopyTree' -count=1 -v
       # The record file-change backend (#650) is kqueue here, and no Linux job
       # can run it. The tests are named narrowly so a failure elsewhere in the
@@ -109,9 +123,17 @@ jobs:
       # instance a failure: a step that cannot run the backend must not pass by
       # skipping it (#685).
       - name: record file-change watch (kqueue, race)
+        if: steps.needed.outputs.records != 'skip'
         run: go test -race ./internal/drivers/tmux -run '^(TestSubscribe(EmitsRecordEventFromTheWatch|ServesTheWatch|CoalescesRecordGrowth|AddsNoWatch|FallsBackToThePassWhenTheWatch|RewatchesARecord|RetriesTheWatch|LogsAFailedWatch|ForgetsAFailedWatch)|TestWatchHub|TestRecordWatcher)' -count=1 -v
         env:
           MUSTER_TMUX_WATCH_REQUIRE: "1"
+      # The multiplexer the tmux tests need, installed for the job rather than
+      # inside a group, so a group that skips still leaves the next step with it.
+      - name: install tmux
+        run: |
+          set -eo pipefail
+          command -v tmux >/dev/null || brew install tmux
+          tmux -V
       # muster #868: on macOS a full accept queue refuses a connect, so a
       # `no server running on <path>` refusal is believed gone only if the
       # kernel's unix-socket table no longer shows the path. No Linux job can
@@ -119,10 +141,9 @@ jobs:
       # stopped server with a full queue stays unread, a killed one whose socket
       # file is left behind drains. A skip is not a pass.
       - name: a default server that stays stopped (socket table)
+        if: steps.needed.outputs.records != 'skip'
         run: |
           set -o pipefail
-          command -v tmux >/dev/null || brew install tmux
-          tmux -V
           echo "unix sockets in the kernel's table: $(/usr/sbin/netstat -an -f unix | grep -c / || true)"
           FLEET_TMUX_INTEGRATION=1 go test ./internal/drivers/tmux -run 'TestStoppedDefaultServerStaysUnread|TestFullQueueReadsUnread|TestStaleSocketReadsEmpty|TestStopDefaultReadsEndsWaitingClients|TestStoppedOwnServerStaysUnread|TestFullQueueOwnServerReadsUnread|TestFullQueueChangeIsNotNoSuchSession' -count=1 -v -timeout 8m | tee "$RUNNER_TEMP/unread-macos.log"
           # A skip is not a pass: every one of these must have actually run.
@@ -144,6 +165,7 @@ jobs:
       # job can see a withdrawal that loses to a take. Repeated, because one run
       # of that race can pass by luck.
       - name: waiting message handover (a withdrawal is final)
+        if: steps.needed.outputs.handover != 'skip'
         run: go test ./internal/nextturn -count=50
       # Account folders (#790) are links, a state file and a sandbox grant made
       # on resolved paths, and macOS resolves paths differently (a temporary
@@ -154,14 +176,18 @@ jobs:
       # directory, ps -E for the environment. These tests start real children,
       # and the ordinary jobs run them on Linux only.
       - name: live suite kit (process table, engine stop, restart command)
+        if: steps.needed.outputs.accounts != 'skip'
         run: go test ./e2e/live/internal/kit -run '^(TestRuntimeProcs|TestSameRoots|TestStopOwnEngine|TestEnvHolds|TestRunRestart|TestRestart|TestCheckRestartCommand|TestIsServer|TestReplaceWithLink)' -count=1 -v
 
       - name: account folders (links, state file, sandbox grant)
+        if: steps.needed.outputs.accounts != 'skip'
         run: |
           go test ./internal/accountfolder ./internal/trustseed -count=1 -v
           go test ./internal/drivers/tmux -run '^(TestCreateOnAnAccountFolder|TestProcessRecordWrittenThroughAnAccountFolder|TestCreateRefusesAnUnusableAccountFolder|TestCreateGivesOneAccountOnePath|TestCreateCarriesTheAnswers|TestSandbox(GrantCannotReachAnotherAccount|DefaultAccountOwnsNoAccountFolder|NarrowsItsOwnGrant|NarrowedGrant|GrantsLessWhere|ChecksTheFinishedPlan|GrantsNoAccountFolder|DoesNotFollowALink)|TestAConfigurationFolderOutsideTheAccountFolders|TestAccount|TestSetDefaultAccount|TestARefusedAccountFolder|TestAFolderRefused|TestTheMachinesOwnSignIn|TestTwoAccountsFigures|TestAFoldersFigures|TestABlockBelongs)' -count=1 -v
-          # muster #985: the command itself, which replaces its process here too.
-          go test ./cmd/muster -run '^TestRunDefault' -count=1 -v
+      # muster #985: the command itself, which replaces its process here too.
+      # It is not about accounts, so it runs without asking.
+      - name: the default command (replaces its process)
+        run: go test ./cmd/muster -run '^TestRunDefault' -count=1 -v
       # muster #639: a session sends a message to another through the service's
       # messaging tool, with a real runtime, unsandboxed and sandboxed. The
       # sandbox differs per platform (a closed network keeps loopback here and
@@ -186,6 +212,7 @@ jobs:
       # this branch. Reuses both binaries downloaded above. A skip is not a
       # pass: every test and both runtime lines must have run.
       - name: a dead engine's tool servers are stopped (1.19.6, 2.6.6)
+        if: steps.needed.outputs.opencode != 'skip'
         run: |
           set -eo pipefail
           log="$RUNNER_TEMP/dead-engine-913.log"
@@ -214,6 +241,7 @@ jobs:
       # v1.19.6 binary the step above downloaded and digest-checked. A skip is not a
       # pass: both postures must have run.
       - name: an Agent Client Protocol session inside the sandbox (opencode 1.19.6)
+        if: steps.needed.outputs.opencode != 'skip'
         run: |
           set -eo pipefail
           log="$RUNNER_TEMP/acp-sandbox.log"
@@ -237,6 +265,7 @@ jobs:
       # environment for a real shell either, the protected-binary case was not
       # measured here and that is said, not reported as a macOS pass.
       - name: a tool server that ignores its input (2.6.6)
+        if: steps.needed.outputs.opencode != 'skip'
         run: |
           set -eo pipefail
           bin="$RUNNER_TEMP/opencode-v2.6.6/opencode"
@@ -284,29 +313,19 @@ jobs:
               echo "hidden environment: not measured on this runner"
             } >> "$GITHUB_STEP_SUMMARY"
           fi
-      # muster #984: the three Codex steps below are about half of this job, so a
-      # session branch or a fork's pull request runs them only when it changes what
-      # they are built or run from. The script has the rule and its tests
-      # (ci_macos_codex_test.go). An answer that is not `skip`, an empty one too, runs
-      # them. A run that skipped them is no macOS result for a release
-      # (scripts/release-macos-guard.sh, which knows these steps by the start of
-      # their names).
-      - name: does this change need the Codex steps
-        id: codex
-        env:
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: echo "answer=$(./scripts/ci-macos-codex-needed.sh)" >>"$GITHUB_OUTPUT"
+      # muster #984, #1050: the three Codex steps below are about half of this job,
+      # so they are one group asked about at the top of the job. A run that skipped
+      # them is no macOS result for a release (scripts/release-macos-guard.sh).
       # muster #906: a Codex session's end is shown on macOS by a label its processes
       # carry, asked of the kernel through calls nothing documents, so real processes on
       # a real macOS are the only proof. The script fails on a skipped or missing test.
       # This runner is arm64; the same three commands are run by hand on an Intel Mac.
       - name: the codex runtime, the label of a session
-        if: steps.codex.outputs.answer != 'skip'
+        if: steps.needed.outputs.codex != 'skip'
         run: ./scripts/ci-macos-codex.sh label
       - name: the codex runtime, sign-in, sessions and turns
-        if: steps.codex.outputs.answer != 'skip'
+        if: steps.needed.outputs.codex != 'skip'
         run: ./scripts/ci-macos-codex.sh driver
       - name: the codex runtime, the pinned server (0.180.0)
-        if: steps.codex.outputs.answer != 'skip'
+        if: steps.needed.outputs.codex != 'skip'
         run: ./scripts/ci-macos-codex.sh pinned
