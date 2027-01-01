@@ -168,6 +168,14 @@ func newSpeakRig(t *testing.T, dir string, iss *proofIssuer, creds *sessioncred.
 	return &speakRig{t: t, svc: svc, srv: srv, d: d, creds: creds, iss: iss}
 }
 
+// manualHolds keeps the release loop from starting, so the test says when a
+// pass runs. Call it before the first hold (muster #1053).
+func (r *speakRig) manualHolds() {
+	r.svc.holds.mu.Lock()
+	r.svc.holds.running = true
+	r.svc.holds.mu.Unlock()
+}
+
 func (r *speakRig) create(prompt, person string) (fleet.Session, string) {
 	r.t.Helper()
 	r.seq++
@@ -341,29 +349,37 @@ func TestSpeaker_DirectReplyHeldReplyAndStagedTextNameNobody(t *testing.T) {
 	r.want(asker.ID, "", "after a reply")
 
 	// The same for a reply that waits first: nothing is written while it is
-	// held, and its release names nobody.
+	// held, and its release names nobody. The release pass runs only when the
+	// test says so: a background pass whose Send is in flight reads nobody,
+	// which is what the speaker promises while a send is in flight (muster
+	// #1053).
 	request = ask("second question")
 	r.mustInput(asker.ID, "typed again", "alice")
+	r.manualHolds()
 	var ready atomic.Bool
-	released := make(chan struct{})
+	var during string
+	released := false
 	r.d.answer(func(_ string, opts driver.SendOptions) (fleet.DeliveryReceipt, error) {
 		if !ready.Load() {
 			return fleet.DeliveryReceipt{}, driver.ErrSessionNotReady
 		}
-		defer close(released)
+		during = r.person(asker.ID)
+		released = true
 		return queued(opts)
 	})
 	reply(request, "the later answer", fleet.OutcomeDeferred)
 	r.want(asker.ID, "alice", "while the reply is held")
 	ready.Store(true)
-	r.svc.StartHolds()
-	r.svc.kickHolds()
-	select {
-	case <-released:
-	case <-time.After(5 * time.Second):
+	r.svc.releaseHolds()
+	if !released {
 		t.Fatal("the held reply was never released")
 	}
-	waitFor(t, func() bool { return !r.svc.holds.openFor(asker.ID) }, "the released hold ends")
+	if during != "" {
+		t.Errorf("while the release was in flight: person = %q, want none", during)
+	}
+	if r.svc.holds.openFor(asker.ID) {
+		t.Fatal("the released hold stays open")
+	}
 	r.want(asker.ID, "", "after the release of a held reply")
 
 	r.d.answer(nil)
