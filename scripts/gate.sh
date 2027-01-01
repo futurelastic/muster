@@ -72,18 +72,19 @@ tmux_part_count() {
 	printf '%s\n' "$#"
 }
 
-# The tests a tmux part runs. The rule is the cksum of the test name modulo the
-# number of tmux parts, so every test lands in exactly one part and a new one
-# needs no edit here. Options after the part name are handed to `go test` before
-# `-list`: a race part lists with `-race` so the compile it pays for is the one
-# its run reuses.
+# The tests a tmux part runs: every kind a plain `go test` runs — Test, Example
+# and Fuzz (#1052) — so `-run` selects them all and none falls outside every
+# part. The rule is the cksum of the test name modulo the number of tmux parts,
+# so every test lands in exactly one part and a new one needs no edit here.
+# Options after the part name are handed to `go test` before `-list`: a race
+# part lists with `-race` so the compile it pays for is the one its run reuses.
 tmux_tests() {
 	_idx="$(tmux_part_index "$1")" || return 1
 	shift
 	_count="$(tmux_part_count)"
-	_listed="$(go test "$@" -list '^Test' "$slow")" || return 1
-	printf '%s\n' "$_listed" | grep -q '^Test' || return 1
-	printf '%s\n' "$_listed" | grep '^Test' | while IFS= read -r _name; do
+	_listed="$(go test "$@" -list '^(Test|Example|Fuzz)' "$slow")" || return 1
+	printf '%s\n' "$_listed" | grep -qE '^(Test|Example|Fuzz)' || return 1
+	printf '%s\n' "$_listed" | grep -E '^(Test|Example|Fuzz)' | while IFS= read -r _name; do
 		_cksum="$(printf '%s' "$_name" | cksum | cut -d' ' -f1)"
 		if [ $((_cksum % _count)) -eq "$_idx" ]; then
 			printf '%s\n' "$_name"
