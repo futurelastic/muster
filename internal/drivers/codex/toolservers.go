@@ -34,7 +34,6 @@ func ParseCodexToolServers(raw json.RawMessage) (toolserver.Set, error) {
 	return toolserver.Parse(raw, toolserver.Options{
 		Setting:      "codex.mcp",
 		Runtime:      DefaultRuntime,
-		Markers:      false,
 		MaxTimeoutMs: 20000,
 		Owned:        reserved,
 		CheckName:    checkOperatorServerName,

@@ -545,11 +545,6 @@ func runChecks(ctx context.Context, env doctorEnv) []doctorRow {
 	if row, ok := checkSleepPolicy(cfg); ok {
 		c.add(row)
 	}
-	// Rules that still name the deprecated marker (#934). No row on a machine with none.
-	if row, ok := checkDeprecatedMarkers(cfg); ok {
-		c.add(row)
-	}
-
 	// --- the service manager's own record (Windows only) -----------------------
 	// muster installs no service manager; where the supported one is a scheduled
 	// task, this row reads what that task says. No row elsewhere, so a Unix
@@ -1988,7 +1983,7 @@ func checkOpencodeCredentials(enabled bool, stateDir, providers string, rules cr
 		row.Status = statusWarn
 		row.Summary = "a ChatGPT sign-in and an OPENAI_API_KEY both reach sessions and no providerCredentials rule chooses"
 		row.Detail = "with no rule the sign-in is used and the key is withheld, so the subscription pays; " +
-			"name the credential per machine, agent or marker in providerCredentials to decide it"
+			"name the credential per machine or agent in providerCredentials to decide it"
 		return row
 	case len(rules) == 0:
 		row.Status = statusSkip

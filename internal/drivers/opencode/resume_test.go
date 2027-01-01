@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -14,6 +15,7 @@ import (
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/driver"
 	"github.com/futurelastic/muster/internal/privfs"
+	"github.com/futurelastic/muster/internal/sandbox"
 )
 
 // muster #282: sessions are found again after the service restarts.
@@ -563,5 +565,86 @@ func TestResume_NoGapAfterASessionThatStartsNoProcess(t *testing.T) {
 	t.Cleanup(func() { _ = d2.Shutdown() })
 	if waited != 0 {
 		t.Errorf("waited %d times for a session that started no process; want none", waited)
+	}
+}
+
+// launcherForSandbox names this test binary as the sandbox launcher on Linux,
+// where the mechanism starts a session through one (sandbox_linux_test.go). On
+// macOS the host's own sandbox is used and there is nothing to name.
+func launcherForSandbox(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS != "linux" {
+		return
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	prev := sandbox.Launcher()
+	sandbox.SetLauncher(exe)
+	t.Cleanup(func() { sandbox.SetLauncher(prev) })
+}
+
+// muster #935: a record an older build wrote carries the removed marker key
+// beside the name that already had its icon at the end. It restarts with its
+// name and recorded sandbox, no marker is on the session, and the record it
+// writes again has dropped the old key.
+func TestResume_AnUpgradedMarkerRecordLoadsWithItsName(t *testing.T) {
+	launcherForSandbox(t)
+	state := t.TempDir()
+	d1 := newStateDriver(t, state)
+	requireSandboxHost(t, d1)
+	cwd := t.TempDir()
+	sess := mustCreate(t, d1, "k1", fleet.SessionSpec{
+		Name:    "work💬",
+		Cwd:     fleet.AbsolutePath(cwd),
+		Sandbox: &fleet.SandboxSpec{},
+	})
+	if err := d1.Shutdown(); err != nil {
+		t.Fatal(err)
+	}
+	storeDir, _ := stateLayout(state)
+	path := filepath.Join(storeDir, sess.ID+".json")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	doc["specMarker"] = "💬"
+	if raw, err = json.Marshal(doc); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	d2 := newStateDriver(t, state)
+	t.Cleanup(func() { _ = d2.Shutdown() })
+	got, ok := listed(t, d2)[sess.ID]
+	if !ok {
+		t.Fatal("the upgraded session is not listed after the restart")
+	}
+	if got.Name != "work💬" {
+		t.Errorf("name = %q, want work💬 unchanged", got.Name)
+	}
+	if got.State.Sandbox == nil {
+		t.Errorf("the restarted session lost its recorded sandbox: %+v", got.State)
+	}
+	wire, err := json.Marshal(got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(wire), `"marker"`) || strings.Contains(string(wire), `"specMarker"`) {
+		t.Errorf("a marker key was written on the session: %s", wire)
+	}
+	saved, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(saved), `"specMarker"`) || strings.Contains(string(saved), `"marker"`) {
+		t.Errorf("the saved record still carries a marker key: %s", saved)
 	}
 }

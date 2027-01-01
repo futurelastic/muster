@@ -51,19 +51,17 @@ import (
 // Scope narrows which sessions one Entry applies to.
 //
 // The zero value matches every session on this machine, on every runtime this
-// machine registers — including a runtime registered later. Agents and Markers
-// are the escape hatch for the session that must deliberately act as something
-// other than the configured identity, so that exception costs an operator a
+// machine registers — including a runtime registered later. Agents is the
+// escape hatch for the session that must deliberately act as something other
+// than the configured identity, so that exception costs an operator a
 // configuration edit rather than a code change and a deploy. Runtimes is the
 // other kind of narrowing: it says which runtime's sessions may carry the
 // variable at all, which an operator needs for a credential that belongs to one
 // runtime and must not reach another.
 //
-// The axes combine as Runtimes AND (Agents OR Markers). An empty axis means
-// "any". The agents-or-markers pair kept the meaning it had before Runtimes
-// existed; Runtimes is a gate in front of it, never a third alternative.
-// ExceptUnder is the one axis that takes sessions away, and it wins over all
-// three (muster #885).
+// The axes combine as Runtimes AND Agents. An empty axis means "any". Runtimes
+// is a gate in front of Agents, never a third alternative. ExceptUnder is the
+// one axis that takes sessions away, and it wins over both (muster #885).
 type Scope struct {
 	// Runtimes matches the runtime the session is created on — the id of the
 	// driver serving the create, not a hint the caller sent (a caller that
@@ -73,8 +71,6 @@ type Scope struct {
 	// (muster #509): a portable definition names the persona the same way a
 	// named agent does, so a scope written for one reaches the other.
 	Agents []string
-	// Markers matches SessionSpec.Marker.
-	Markers []string
 	// ExceptUnder takes out of the scope every session whose working folder is
 	// one of these folders or below it (muster #885). The paths are absolute
 	// (Validate) and compared as folders, after symbolic links are resolved.
@@ -99,9 +95,9 @@ func (s Scope) Matches(runtime fleet.RuntimeId, spec fleet.SessionSpec) bool {
 	return s.ReachesRuntime(runtime) && s.selects(spec) && !s.excludes(spec.Cwd)
 }
 
-// selects is the agents-or-markers pair.
+// selects reports whether the session's agent is named by the scope.
 func (s Scope) selects(spec fleet.SessionSpec) bool {
-	if len(s.Agents) == 0 && len(s.Markers) == 0 {
+	if len(s.Agents) == 0 {
 		return true
 	}
 	for _, a := range s.Agents {
@@ -109,11 +105,6 @@ func (s Scope) selects(spec fleet.SessionSpec) bool {
 			return true
 		}
 		if spec.AgentSpec != nil && spec.AgentSpec.Name == a {
-			return true
-		}
-	}
-	for _, m := range s.Markers {
-		if spec.Marker == m {
 			return true
 		}
 	}
@@ -156,7 +147,7 @@ func (s Scope) excludes(cwd fleet.AbsolutePath) bool {
 }
 
 // ReachesRuntime reports whether the scope lets a session on runtime carry the
-// entry at all, whatever the agent or marker: the Runtimes axis alone, which is
+// entry at all, whatever the agent: the Runtimes axis alone, which is
 // the part of the scope a per-runtime listing can answer (muster #497). The same
 // rule Matches applies first: a scope naming no runtime reaches every one, and a
 // scope naming some never reaches an empty runtime id.
@@ -400,9 +391,9 @@ func Validate(entries []Entry, knownRuntimes []fleet.RuntimeId) error {
 // wins" has no second candidate, and no order of the file can matter.
 //
 // Anything weaker is refused. An entry with no runtime list reaches every
-// runtime, so it overlaps every other. Separating the entries by agents or
-// markers alone proves nothing: an agent or a marker can be carried by a
-// session on either runtime, so one session could match both.
+// runtime, so it overlaps every other. Separating the entries by agents alone
+// proves nothing: an agent can be carried by a session on either runtime, so
+// one session could match both.
 func runtimesDisjoint(a, b []string) bool {
 	if len(a) == 0 || len(b) == 0 {
 		return false

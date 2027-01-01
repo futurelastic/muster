@@ -236,12 +236,12 @@ func TestRefusalsFor(t *testing.T) {
 		t.Error("S12 did not skip when the rule already grants the canary")
 	}
 
-	// A marker-scoped rule carries its marker on the create.
-	marked := RuntimeRow{SandboxPolicy: []RuntimeSandboxPolicy{{
-		Mode: "confined", Enforceable: true, AppliesTo: &PolicyScope{Markers: []string{"m1"}},
+	// A scoped rule does not reach a plain create, so S12 does not apply.
+	scoped := RuntimeRow{SandboxPolicy: []RuntimeSandboxPolicy{{
+		Mode: "confined", Enforceable: true, AppliesTo: &PolicyScope{Agents: []string{"bot"}},
 	}}}
-	if got := RefusalsFor(RefusalInputs{Row: marked, Canary: "/home/u/canary"}); got[1].Body["marker"] != "m1" {
-		t.Errorf("S12 marker = %v, want m1", got[1].Body["marker"])
+	if got := RefusalsFor(RefusalInputs{Row: scoped, Canary: "/home/u/canary"}); got[1].Skip == "" {
+		t.Error("S12 did not skip for a scoped rule")
 	}
 
 	// S14 applies when the dry run says unattended cannot be enforced.

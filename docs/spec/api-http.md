@@ -329,8 +329,8 @@ GET /v1/runtimes
                                           "appliesTo": { "agents": ["…"] },   runtime, in the order tried (#438);
                                           "readPaths": ["/abs"],              absent when none; appliesTo
                                           "writePaths": ["/abs"],             absent for a rule on every create
-                                          "network": "closed",                ← `appliesTo.markers` is DEPRECATED (#934),
-                                          "enforceable": true } ],            in this list and the next
+                                          "network": "closed",                ← appliesTo is absent for a rule on every create
+                                          "enforceable": true } ],
                      "packageCachePolicy": [ { "seed": "/abs",  ← the operator's default package-cache seeds
                                                "managers": ["go"],   that reach this runtime, in the order
                                                "allowFullCopy": false,   tried (#499); absent when none
@@ -676,8 +676,7 @@ PlanWindow {
   service does not know the provider of is **not listed**, never guessed, and one name
   that several providers read (two providers share one name) is not listed either. An
   entry whose `appliesTo` names other runtimes does not appear on this row; one that
-  narrows by agent or marker (`markers`,
-  deprecated, muster #934) does, because the row is of the runtime and a session in
+  narrows by agent does, because the row is of the runtime and a session in
   that scope gets the key. A key file that is missing, unreadable, empty or malformed
   reads `degraded` with a reason, whether the entry is required or not — the reason says
   which of the two it is for a create — and a key file the service can read reads
@@ -2383,7 +2382,7 @@ Idempotency-Key: <caller-supplied, required>
                 "model": "...", "access": "ask",    ← instead of `agent` (#509)
                 "mcpServers": ["name"], "plugins": ["name"],        ← names the operator configured (#631)
                 "commands": [{"name": "...", "prompt": "..."}]},
-  "effort": "...", "name": "...", "marker": "...", "remoteControl": true,   ← `marker` is DEPRECATED (#934)
+  "effort": "...", "name": "...", "remoteControl": true,
   "prompt": "...", "contextRef": "/abs/path", "trustCwd": false,
   "env": {"NAME": "value"}, "isolateEnvironment": true, "isolateConfiguration": true,
   "statusLinePlanLimits": false,                            ← opt in/out of the status line relay (#577)
@@ -2400,7 +2399,6 @@ Idempotency-Key: <caller-supplied, required>
   "settings": {"crossSessionInbound": "accept"}, "labels": {"issue": "153"} }
 
 → 201 { "machine": "...", "id": "...", "name": "...", "runtime": "...",
-        "marker": "...",
         "runtimeSurface": {"known": null, "evidence": "..."},
         "promptDelivery": {"outcome": null, "evidence": "..."},
         "identityAssertion": {"asserted": "...", "drifted": null, "evidence": "..."},
@@ -2849,13 +2847,15 @@ honour it refuses `unsupported`. A path that is not absolute is refused
 itself (the opencode driver, session-abstraction.md §5.3) cannot use.
 
 **`name` is a request, not the id.** The driver owns the naming rules
-(session-abstraction.md §2.1) and may sanitize the name, number it against
-sessions already live, or append `marker` (**deprecated**, muster #934: put the
-icon at the end of `name`; numbering goes in front of it). A marker is carried, never
-stacked, whatever alphabet it is drawn from — a name that already ends in
-the one sent keeps the one it has, so a caller resuming an already-marked
-name may send the same `marker` again without growing it (muster #88).
-The resolved string is the session's **`name`**, its human-facing handle. **As
+(session-abstraction.md §2.1) and may sanitize the name or number it against
+sessions already live, with the counter in front of any trailing icon (`Name🎨`
+taken twice becomes `Name-2🎨`). **`marker` was removed** (muster #935,
+[ADR 934](../adr/934-the-icon-is-part-of-the-name.md)): the icon belongs at the
+end of `name`, and a create body that carries `marker` — any value, `""` and
+`null` included — is refused `invalid` with a message saying to put the icon at
+the end of `name`. The refusal comes before the body digest, the driver and any
+relay, so a local and a relayed create answer the same. The resolved string is
+the session's **`name`**, its human-facing handle. **As
 built today it is also the id** — a caller reads the returned `id`, and a rename
 moves it, so it can be taken again by a later session.
 
@@ -2863,7 +2863,7 @@ moves it, so it can be taken again by a later session.
 its own runtime's: a name another live session answers to, as its id or as its
 current name, is taken, as is one that a create or rename still in progress has
 claimed. The new session gets the next free number (`web-2`, the number before a
-marker); it is not refused for the name. A create whose outcome is unknown
+trailing icon); it is not refused for the name. A create whose outcome is unknown
 (`create-outcome-unknown`) keeps its name for ten minutes, so that the retry
 under the same `Idempotency-Key` gets it; another create numbers past it. The
 claim is in memory: it does not survive a restart of the service. A session the
@@ -3589,7 +3589,6 @@ GET /v1/machines/{machine}/sessions/{id}?runtime=
                            "evidence": "..." },
         "identityAssertion": { "asserted": "...", "drifted": false,
                                "evidence": "..." },
-        "marker": "...",
         "state": { "status": "working", "confidence": "inferred",
                    "evidence": "...", "since": "..." } }
 ```
@@ -3630,14 +3629,10 @@ means the runtime carries it as of this read; `drifted: true` carries
 attempts one, lands on the *next* read, not this one — a single
 `drifted: true` is not a permanent condition.
 
-`marker` (session-abstraction.md §2.1, **deprecated**, muster #934: the icon is
-at the end of `name`, read it there) is the marker the session's `create`
-applied — sent as `marker` and ending the resolved name — so a caller groups
-sessions by type without a suffix test on `name` (muster #165). It is
-read-only: no route writes it, and `POST …/labels` cannot touch it, because it
-is not a label. A rename keeps it. It travels through a peer relay like every
-other field on the session. Absent means this machine holds no such record,
-never that the session is untyped.
+**`marker` is gone from the session** (muster #935, ADR 934). The icon is at the
+end of `name`; read it there. A peer built before the removal may still send a
+`marker` field: the relay drops it and the name keeps its icon. A label keyed
+`marker` is an ordinary label and stays.
 
 ```
 POST /v1/machines/{machine}/sessions/{id}/input
@@ -4241,7 +4236,7 @@ It needs the **`label` grant** (§5), not `rename`. Rename changes the handle
 every other caller addresses a session by; a label changes nothing anyone
 addresses anything by, and a session labelling *itself* once it knows its work
 must not need the power to rename every session on its machine. Labels sent in
-a **create** body need only `create`, like `name` and `marker`.
+a **create** body need only `create`, like `name`.
 
 Subscribers receive `session.labels` with the complete map after every change,
 and after a create that carried labels. A peer on a build without this route
@@ -5974,12 +5969,17 @@ before the close, or the row keeps its session and says why:
   session was created with; a session for which neither is known, or whose mode
   a create cannot name, is left (`permission-mode-unknown`). A session listed
   as sandboxed is left when a create of it today would have no sandbox
-  (`sandbox-lost`), whatever `assumeOrdinaryLaunch` says. Policies are applied
-  with the marker the session was created with, even after a rename took it off
-  the name; where this machine's environment for the session depends on that
-  marker, which a create would have to put back on the name, the session is left
-  (`marker-environment`). `sandbox-lost` and `marker-environment` are checked
-  once more before the create, and end a closed row `failed` there.
+  (`sandbox-lost`), whatever `assumeOrdinaryLaunch` says. Today's policies apply
+  to the session. A session opened by a build that had marker rules, or one with
+  no recorded recipe, is held to what ran: the policy-applied create must not
+  widen the sandbox the session was listed under (network, read/write paths,
+  shared package cache), else the row is left `sandbox-lost` — before the close
+  and once more before the create, which ends a closed row `failed` there. A row
+  a previous build closed without recording what ran, if it was sandboxed, ends
+  `failed` with `sandbox-lost`. `marker-environment` is still a known reason for
+  rows stored by an older build, and this build no longer produces it.
+  A session opened before the upgrade is matched at its next start by its runtime
+  and agent only; a rule that named a marker does not cover it.
 - no other changing call is in progress (`input-pending`), and two state reads at
   least 2 s apart both find it `idle` or `quota_blocked` with no prompt, no unsent
   text and no held send (`working`, `unsent-input`, `prompt`, `input-pending`,
@@ -6035,8 +6035,7 @@ is launched the way it was first launched; a model or effort switched since then
 wins (and, the conversation being the same, a record entry reads the same `sender`
 and `labelLine` as before the run, muster #738; its `sender.session` stays the id at
 delivery), and it is asked for the permission mode above (the rest of the resume carry,
-§3.3, applies). One renamed without its marker comes back without the `marker`
-field. A runtime that gives it another id ends the row `failed` `name-taken`,
+§3.3, applies). A runtime that gives it another id ends the row `failed` `name-taken`,
 naming the new one. If the conversation is already running as another session when
 the create is due, none is made: the row ends `failed` `conversation-live`, with
 that id in `newSession`.
@@ -6111,7 +6110,7 @@ id, and counts as `lost`.
 
 A stop of the service closes no further session, even in the middle of a batch.
 `counts.lost` is the rows that were closed and are not running: `create-failed`,
-`environment-lost`, `exited`, `sandbox-lost`, `marker-environment`.
+`environment-lost`, `exited`, `sandbox-lost` (and `marker-environment`, a reason older rows may carry and this build no longer produces).
 
 **A restart** continues the run from what is on disk: a row caught mid-step is
 looked for before anything is closed or created, the latch and the gap are kept,

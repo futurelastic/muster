@@ -63,10 +63,14 @@ import (
 // reader then answers unrecorded rather than guess. The two are mutually
 // exclusive.
 type launchRecipe struct {
-	Agent         fleet.AgentId        `json:"agent,omitempty"`
-	Model         string               `json:"model,omitempty"`
-	Effort        string               `json:"effort,omitempty"`
-	Marker        string               `json:"marker,omitempty"`
+	Agent  fleet.AgentId `json:"agent,omitempty"`
+	Model  string        `json:"model,omitempty"`
+	Effort string        `json:"effort,omitempty"`
+	// LegacyMarker is the session-type marker a create carried before muster
+	// #935 removed the field. The JSON key is unchanged so a stored recipe
+	// still decodes; non-empty means "opened by a build that had marker rules"
+	// and nothing writes it anew.
+	LegacyMarker  string               `json:"marker,omitempty"`
 	RemoteControl *bool                `json:"remoteControl,omitempty"`
 	ContextRef    fleet.AbsolutePath   `json:"contextRef,omitempty"`
 	McpConfig     []fleet.AbsolutePath `json:"mcpConfig,omitempty"`
@@ -156,7 +160,6 @@ func (s *Service) buildRecipe(r *http.Request, rt fleet.RuntimeId, body *createS
 		Agent:                body.Agent,
 		Model:                body.Model,
 		Effort:               body.Effort,
-		Marker:               body.Marker,
 		RemoteControl:        body.RemoteControl,
 		ContextRef:           body.ContextRef,
 		McpConfig:            slices.Clone(body.McpConfig),
@@ -191,7 +194,7 @@ func (s *Service) recipeSandbox(r *http.Request, rt fleet.RuntimeId, body *creat
 	// rule may have replaced or reshaped the body's sandbox, so what the create
 	// asked for is not knowable here. A package-cache rule counts as a match too:
 	// it is applied to a sandbox the create already has.
-	match := fleet.SessionSpec{Agent: body.Agent, Marker: body.Marker, AgentSpec: body.AgentSpec}
+	match := fleet.SessionSpec{Agent: body.Agent, AgentSpec: body.AgentSpec}
 	pol := s.createPolicySnapshot()
 	if _, ok := pol.SandboxFor(rt, match); ok {
 		return nil, true

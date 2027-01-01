@@ -478,14 +478,6 @@ func buildOpenAPI(routes []apiRoute) ([]byte, error) {
 		return map[string]any{"anyOf": shapes, "description": eventPayloadNote()}
 	}
 
-	// muster #934: `marker` leaves in two steps; this one only says so.
-	g.deprecated[fieldKey{reflect.TypeFor[createSessionBody](), "marker"}] = "Deprecated: " +
-		"put the icon at the end of `name`."
-	g.deprecated[fieldKey{reflect.TypeFor[fleet.Session](), "marker"}] = "Deprecated: " +
-		"read the icon from the end of `name`."
-	g.deprecated[fieldKey{reflect.TypeFor[fleet.RuntimePolicyScope](), "markers"}] = "Deprecated: " +
-		"scope a rule by `agents`, or by runtime."
-
 	// The envelope every failure answers, and the event both transports carry.
 	errorRef := g.of(reflect.TypeFor[fleet.ErrorEnvelope](), useAnswer)
 	eventRef := g.of(reflect.TypeFor[eventEnvelope](), useAnswer)

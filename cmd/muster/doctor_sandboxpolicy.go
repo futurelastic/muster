@@ -178,9 +178,6 @@ func describeRuleScope(s sessionenv.Scope) string {
 	if len(s.Agents) > 0 {
 		parts = append(parts, "agents "+strings.Join(s.Agents, ", "))
 	}
-	if len(s.Markers) > 0 {
-		parts = append(parts, "markers "+strings.Join(s.Markers, ", "))
-	}
 	if len(parts) == 0 {
 		return "every create"
 	}

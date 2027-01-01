@@ -64,11 +64,10 @@ type sessionRecord struct {
 	// Name and Agent are the title and agent the runtime reported at create.
 	Name  string `json:"name,omitempty"`
 	Agent string `json:"agent,omitempty"`
-	// SpecAgent and SpecMarker are what the create asked for, kept because a
-	// sessionEnv entry is scoped by them: rebuilding the environment needs the
-	// same answers the create got.
-	SpecAgent  string `json:"specAgent,omitempty"`
-	SpecMarker string `json:"specMarker,omitempty"`
+	// SpecAgent is what the create asked for, kept because a sessionEnv entry
+	// is scoped by it: rebuilding the environment needs the same answer the
+	// create got.
+	SpecAgent string `json:"specAgent,omitempty"`
 	// SpecModel is the model the create asked for, "provider/model" (muster #437),
 	// kept so a read after a restart can still say what the pin requested. Optional,
 	// so a record from before it existed reads as "no model pin recorded" and the

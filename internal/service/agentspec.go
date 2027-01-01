@@ -118,7 +118,7 @@ func (s *Service) applyAgentSpec(r *http.Request, machine fleet.MachineId, runti
 	// The effective access: the operator's rule for this runtime and agent name if
 	// one matches, else the create's own.
 	access, byOperator := spec.Access, false
-	match := fleet.SessionSpec{Marker: body.Marker, AgentSpec: spec}
+	match := fleet.SessionSpec{Agent: body.Agent, AgentSpec: spec}
 	if op, ok := s.createPolicySnapshot().AccessFor(runtime, match); ok {
 		access, byOperator = op, true
 	}

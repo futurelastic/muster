@@ -262,7 +262,7 @@ func richRow() fleet.Session {
 	row := leanTestFleet(1, "testbox")[0]
 	row.ID, row.Name = "rich", "rich"
 	row.Attach.Shared = true
-	row.Agent, row.Model, row.Effort, row.Marker = "agent-a", "model-a", "high", "m"
+	row.Agent, row.Model, row.Effort = "agent-a", "model-a", "high"
 	pin := func(v string) *fleet.PinResult {
 		return &fleet.PinResult{Requested: v, Honoured: &yes, Applied: v, Source: fleet.PinObserved, Evidence: "pin read back"}
 	}

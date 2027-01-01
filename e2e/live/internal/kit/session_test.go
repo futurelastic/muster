@@ -173,7 +173,7 @@ func TestCreateSendsPosture(t *testing.T) {
 	}
 }
 
-func TestCreateSendsSandboxMcpConfigAndMarker(t *testing.T) {
+func TestCreateSendsSandboxAndMcpConfig(t *testing.T) {
 	var body map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewDecoder(r.Body).Decode(&body)
@@ -186,7 +186,6 @@ func TestCreateSendsSandboxMcpConfigAndMarker(t *testing.T) {
 		Cell:      localCell(),
 		Sandbox:   map[string]any{"network": "closed"},
 		McpConfig: []string{"/w/probe-mcp.json"},
-		Marker:    "m1",
 	}); err != nil {
 		t.Fatalf("Create: %v", err)
 	}
@@ -197,9 +196,6 @@ func TestCreateSendsSandboxMcpConfigAndMarker(t *testing.T) {
 	mcp, ok := body["mcpConfig"].([]any)
 	if !ok || len(mcp) != 1 || mcp[0] != "/w/probe-mcp.json" {
 		t.Fatalf("create body mcpConfig = %v", body["mcpConfig"])
-	}
-	if body["marker"] != "m1" {
-		t.Fatalf("create body marker = %v", body["marker"])
 	}
 }
 

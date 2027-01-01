@@ -109,7 +109,6 @@ func TestLaunchRecipe_EveryKeptFieldSurvivesReloadAndRename(t *testing.T) {
 		Agent:                "builder",
 		Model:                "provider/model",
 		Effort:               "high",
-		Marker:               "m1",
 		RemoteControl:        &remote,
 		ContextRef:           "/srv/ctx/brief.md",
 		McpConfig:            []fleet.AbsolutePath{"/srv/mcp/a.json", "/srv/mcp/b.json"},
@@ -177,8 +176,11 @@ func assertFullRecipe(t *testing.T, r *launchRecipe) {
 	if r == nil {
 		t.Fatal("recipe is nil")
 	}
-	if r.Agent != "builder" || r.Model != "provider/model" || r.Effort != "high" || r.Marker != "m1" {
-		t.Errorf("agent/model/effort/marker = %q/%q/%q/%q", r.Agent, r.Model, r.Effort, r.Marker)
+	if r.Agent != "builder" || r.Model != "provider/model" || r.Effort != "high" {
+		t.Errorf("agent/model/effort = %q/%q/%q", r.Agent, r.Model, r.Effort)
+	}
+	if r.LegacyMarker != "" {
+		t.Errorf("a recipe built from a create carries a legacy marker %q (muster #935)", r.LegacyMarker)
 	}
 	if r.RemoteControl == nil || !*r.RemoteControl {
 		t.Errorf("remoteControl = %v, want true", r.RemoteControl)

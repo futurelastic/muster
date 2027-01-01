@@ -89,10 +89,11 @@ type (
 		PackageCache        []string `json:"packageCache"`
 	}
 
-	// PolicyScope is the agent and marker axes of a sandbox policy rule's scope.
+	// PolicyScope is the agent axis of a sandbox policy rule's scope. An
+	// `appliesTo` with no key this suite knows still means scoped, never
+	// everyone (muster #935).
 	PolicyScope struct {
-		Agents  []string `json:"agents,omitempty"`
-		Markers []string `json:"markers,omitempty"`
+		Agents []string `json:"agents,omitempty"`
 	}
 
 	// RuntimeSandboxPolicy is one entry of a runtime row's `sandboxPolicy`
@@ -290,16 +291,18 @@ func (p *PostureSupport) UnattendedEnforceable() bool { return p != nil && p.Una
 func (p RuntimeSandboxPolicy) SandboxRequired() bool { return p.Mode != "" && p.Mode != "default" }
 
 // UnscopedSandboxPolicy returns the first entry of a runtime row's
-// `sandboxPolicy` that reaches a plain create — one naming no agent and no
-// marker — and would confine it, or nil. That is the entry that makes an N
-// session sandboxed and so turns its negative rows into skips: an unscoped rule
-// that is enforceable or required applies to every create on the runtime. An
+// `sandboxPolicy` that reaches a plain create — one with no `appliesTo` at all
+// — and would confine it, or nil. The service sends `appliesTo` only for a
+// scoped rule, so any present scope means scoped, even one with keys this
+// suite does not know (muster #935). That is the entry that makes an N session
+// sandboxed and so turns its negative rows into skips: an unscoped rule that is
+// enforceable or required applies to every create on the runtime. An
 // unenforceable `default` rule is NOT returned: a default is not applied to a
 // caller who did not ask, so N still runs unconfined.
 func UnscopedSandboxPolicy(policies []RuntimeSandboxPolicy) *RuntimeSandboxPolicy {
 	for i := range policies {
 		p := &policies[i]
-		if p.AppliesTo != nil && (len(p.AppliesTo.Agents) > 0 || len(p.AppliesTo.Markers) > 0) {
+		if p.AppliesTo != nil {
 			continue
 		}
 		if p.Enforceable || p.SandboxRequired() {

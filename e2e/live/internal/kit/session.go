@@ -297,10 +297,6 @@ type CreateOpts struct {
 	// process, so it runs inside the profile without a model turn. Empty omits
 	// the field.
 	McpConfig []string
-	// Marker names the marker a sandbox policy rule may be scoped to (the
-	// `marker` field), so a create can be subject to a rule that only applies
-	// to that marker. Empty omits it.
-	Marker string
 }
 
 // Sessions is the create/get/wait/send/close helper for one entry client. It
@@ -449,9 +445,6 @@ func (s *Sessions) Create(ctx context.Context, opts CreateOpts) (*Session, error
 	}
 	if len(opts.McpConfig) > 0 {
 		body["mcpConfig"] = opts.McpConfig
-	}
-	if opts.Marker != "" {
-		body["marker"] = opts.Marker
 	}
 	labels := map[string]string{"e2e-run": s.RunID}
 	if opts.Case != "" {

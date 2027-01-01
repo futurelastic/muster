@@ -80,19 +80,6 @@ func (d *Driver) ValidateSessionEnvReserved() error {
 	return nil
 }
 
-// EnvironmentNeedsMarker reports whether some declared entry applies to spec
-// with its marker and not without it, or the other way (muster #714).
-func (d *Driver) EnvironmentNeedsMarker(spec fleet.SessionSpec) bool {
-	bare := spec
-	bare.Marker = ""
-	for _, e := range d.sessionEnv {
-		if e.AppliesTo.Matches(d.runtime, spec) != e.AppliesTo.Matches(d.runtime, bare) {
-			return true
-		}
-	}
-	return false
-}
-
 // provisionSessionEnv merges this machine's declared identity into spec.Env —
 // the precedence table of muster issue #94, implemented once in
 // sessionenv.Provision. The only part that is this driver's own is the

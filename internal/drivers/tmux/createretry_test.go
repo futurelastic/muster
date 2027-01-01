@@ -809,10 +809,9 @@ func TestAdoptionKeepsTheSavedStatusAgeOfItsOwnRun(t *testing.T) {
 	r := newRetryEnv(t)
 	r.plans = []startPlan{startLostKilled}
 	spec := plainSpec(r, "gamma")
-	spec.Marker = "💬"
 	_, err := r.create("k", spec)
 	unknownOutcome(t, err)
-	first := r.listed("gamma💬")
+	first := r.listed("gamma")
 	if first.State.Since == nil {
 		t.Fatalf("setup: no since: %+v", first.State)
 	}
@@ -820,15 +819,12 @@ func TestAdoptionKeepsTheSavedStatusAgeOfItsOwnRun(t *testing.T) {
 	r.advance(5 * time.Minute)
 	r.restart()
 	got, err := r.create("k", spec)
-	if err != nil || got.ID != "gamma💬" || got.Adopted == nil {
-		t.Fatalf("retry = %+v, %v; want gamma💬 adopted", got, err)
+	if err != nil || got.ID != "gamma" || got.Adopted == nil {
+		t.Fatalf("retry = %+v, %v; want gamma adopted", got, err)
 	}
-	s := r.listed("gamma💬")
+	s := r.listed("gamma")
 	if s.State.Since == nil || !s.State.Since.Equal(*first.State.Since) {
 		t.Errorf("since = %v, want the saved %v (evidence: %s)", s.State.Since, first.State.Since, s.State.Evidence)
-	}
-	if s.Marker != "💬" {
-		t.Errorf("marker = %q, want 💬", s.Marker)
 	}
 }
 
@@ -838,26 +834,22 @@ func TestAdoptionDoesNotInheritAnEarlierRunsRecord(t *testing.T) {
 	r := newRetryEnv(t)
 	r.plans = []startPlan{startOK, startLostKilled}
 	spec := plainSpec(r, "gamma")
-	spec.Marker = "💬"
 	if _, err := r.create("old", spec); err != nil {
 		t.Fatal(err)
 	}
-	r.listed("gamma💬")
-	r.remove("gamma💬")
+	r.listed("gamma")
+	r.remove("gamma")
 	r.advance(5 * time.Minute)
 
 	_, err := r.create("k", spec)
 	unknownOutcome(t, err)
 	got, err := r.create("k", spec)
-	if err != nil || got.ID != "gamma💬" || got.Adopted == nil {
-		t.Fatalf("retry = %+v, %v; want gamma💬 adopted", got, err)
+	if err != nil || got.ID != "gamma" || got.Adopted == nil {
+		t.Fatalf("retry = %+v, %v; want gamma adopted", got, err)
 	}
-	s := r.listed("gamma💬")
-	if s.Marker != "💬" {
-		t.Errorf("marker = %q, want 💬", s.Marker)
-	}
-	if a := s.IdentityAssertion; a == nil || a.Asserted != "gamma💬" {
-		t.Errorf("identity assertion = %+v, want gamma💬 asserted", a)
+	s := r.listed("gamma")
+	if a := s.IdentityAssertion; a == nil || a.Asserted != "gamma" {
+		t.Errorf("identity assertion = %+v, want gamma asserted", a)
 	}
 }
 
@@ -1031,13 +1023,13 @@ func TestAReleasedNameStaysTakenForAListingUnderWay(t *testing.T) {
 		}
 		return f.exec(ctx, name, args...)
 	}))
-	first, release, ok := d.claimName(context.Background(), "gamma", "")
+	first, release, ok := d.claimName(context.Background(), "gamma")
 	if !ok || first.name != "gamma" {
 		t.Fatalf("setup: %+v %v", first, ok)
 	}
 	second := make(chan string, 1)
 	go func() {
-		claim, releaseSecond, ok := d.claimName(context.Background(), "gamma", "")
+		claim, releaseSecond, ok := d.claimName(context.Background(), "gamma")
 		if ok {
 			defer releaseSecond()
 		}

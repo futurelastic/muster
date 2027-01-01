@@ -172,9 +172,9 @@ func TestSession_CreatedAndClosed(t *testing.T) {
 
 	cwd := t.TempDir()
 	spec := in(cwd)
-	spec.Name, spec.Marker, spec.Env = "build", "-w", map[string]string{"TASK": "value-of-the-task"}
+	spec.Name, spec.Env = "build", map[string]string{"TASK": "value-of-the-task"}
 	s := mustCreate(t, d, spec)
-	if !strings.HasPrefix(s.ID, "ses_") || s.Name != "build-w" || s.Runtime != "agent" || s.State.Status != fleet.StatusIdle ||
+	if !strings.HasPrefix(s.ID, "ses_") || s.Name != "build" || s.Runtime != "agent" || s.State.Status != fleet.StatusIdle ||
 		s.State.PermissionMode != "default" || s.StartedAt == nil {
 		t.Errorf("the create answered %+v", s)
 	}
@@ -622,19 +622,80 @@ func statusOf(t *testing.T, d *Driver, s fleet.Session) fleet.Status {
 }
 
 // muster #926: a create whose name the service holds for another session is
-// numbered before the marker.
+// numbered.
 func TestCreate_NumbersAHeldName(t *testing.T) {
 	_, cfg := sessionRig(t)
 	d := open(t, cfg)
-	ctx := driver.WithNameClaim(t.Context(), func(name string) bool { return name != "build-w" })
+	ctx := driver.WithNameClaim(t.Context(), func(name string) bool { return name != "build" })
 	spec := in(t.TempDir())
-	spec.Name, spec.Marker = "build", "-w"
+	spec.Name = "build"
 	s, err := d.Create(ctx, fleet.Request{}, "held", spec)
 	must(t, err)
-	if s.Name != "build-w-2" {
-		t.Errorf("the create answered the name %q, want build-w-2", s.Name)
+	if s.Name != "build-2" {
+		t.Errorf("the create answered the name %q, want build-2", s.Name)
 	}
 	mustClose(t, d, s)
+}
+
+// muster #935: the icon lives at the end of the name, so numbering a held
+// decorated name puts the counter before the decoration.
+func TestCreate_NumbersAHeldDecoratedName(t *testing.T) {
+	_, cfg := sessionRig(t)
+	d := open(t, cfg)
+	ctx := driver.WithNameClaim(t.Context(), func(name string) bool { return name != "Name🎨" })
+	spec := in(t.TempDir())
+	spec.Name = "Name🎨"
+	s, err := d.Create(ctx, fleet.Request{}, "held", spec)
+	must(t, err)
+	if s.Name != "Name-2🎨" {
+		t.Errorf("the create answered the name %q, want Name-2🎨", s.Name)
+	}
+	mustClose(t, d, s)
+}
+
+// addOldStartMarker writes `marker` into a record's start block, as a build
+// before #935 did (muster #935).
+func addOldStartMarker(t *testing.T, path string) {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	must(t, err)
+	var doc map[string]any
+	must(t, json.Unmarshal(raw, &doc))
+	start, _ := doc["start"].(map[string]any)
+	if start == nil {
+		t.Fatalf("the record has no start: %s", raw)
+	}
+	start["marker"] = "💬"
+	out, err := json.Marshal(doc)
+	must(t, err)
+	must(t, os.WriteFile(path, out, 0o600))
+}
+
+// muster #935: a record an older build wrote carries the removed marker. It
+// restarts with the name and sandbox it had, and no marker is on the session.
+func TestRestart_AnUpgradedMarkerRecordLoadsWithItsName(t *testing.T) {
+	r, cfg := sandboxRig(t)
+	d := open(t, cfg)
+	cwd := resolved(t, t.TempDir())
+	spec := r.confined(cwd)
+	spec.Name = "work💬"
+	s := mustCreate(t, d, spec)
+	key := d.find(s.ID).key
+	must(t, d.Shutdown())
+	addOldStartMarker(t, filepath.Join(d.records.Dir(), key+".json"))
+	d = open(t, cfg)
+	waitStatus(t, d, s, fleet.StatusIdle)
+	got := sessions(t, d)
+	if len(got) != 1 || got[0].Name != "work💬" || got[0].State.Sandbox == nil {
+		t.Fatalf("the upgraded session reads %+v", got)
+	}
+	raw, err := json.Marshal(got[0])
+	must(t, err)
+	if strings.Contains(string(raw), `"marker"`) {
+		t.Errorf("a marker key was written on the session: %s", raw)
+	}
+	mustClose(t, d, s)
+	r.nothingLeft(d, "the close")
 }
 
 // muster #938: a send bound to one run is written to that run or not at all.

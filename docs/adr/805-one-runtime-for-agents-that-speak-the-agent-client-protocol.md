@@ -168,7 +168,7 @@ is set where it has one. The driver's `Rename` stays `unsupported` because there
 is nothing at the substrate to rename; that does not stop the service's rename.
 The driver never reports the runtime's own session id as the name.
 
-A create serves `cwd`, `name`, `marker`, `labels`, `prompt`, `model`, `effort` (where
+A create serves `cwd`, `name`, `labels`, `prompt`, `model`, `effort` (where
 listed), `env`, `isolateEnvironment`, `sandbox` and `permissionMode`. It refuses
 `unsupported`, before anything is started: `agent`, `agentSpec`, `resume`,
 `conversationId`, `mcpConfig`, `settings`, `isolateConfiguration`, `remoteControl:
@@ -194,7 +194,7 @@ like any other.
 | `KeySender`, `ComposerReader`, `RemoteControlSetter`, `TitleSyncer`, `StrandFinisher` | unsupported: no screen, composer, control channel or title. A prompt is a request, so nothing is ever stranded |
 | `GrantReporter` | reports nothing: the runtime holds no provider sign-in |
 | `RecordMediaReader`, `CredentialManager`, `CredentialLoginCoder`, `CredentialLoginReader`, `AccountManager`, `AccountAdder`, `QuotaResumer` | unsupported in this design. ACP's `authenticate` is never driven, and it has no quota signal |
-| `SessionProber`, `ExitReporter`, `CounterReporter`, `AgentProgramReporter`, `MarkerEnvironment`, `ReservedEnvPrefixReporter` | not implemented: `RecordHolder`, the kept `dead` session and the start-up probe cover them |
+| `SessionProber`, `ExitReporter`, `CounterReporter`, `AgentProgramReporter`, `ReservedEnvPrefixReporter` | not implemented: `RecordHolder`, the kept `dead` session and the start-up probe cover them |
 | `ClosedLister`, `LabelRelayer`, `HoldRelayer`, `BuildReporter`, `PeerDownReporter`, `MaxInputBytesReporter`, `PeerStandingReporter`, `AddressReporter`, `PeerRuntimesReporter`, `CapabilityRefresher` | a peer driver's; not applicable |
 
 **As built** (muster #936), over the rows above for `Switcher`, `EnvironmentReporter` and
