@@ -316,6 +316,7 @@ Which of these you are building decides where to start in
 | Understand the design | [`docs/spec/session-abstraction.md`](docs/spec/session-abstraction.md) — the domain model. If you read one section, read §5.7 |
 | Know the wire protocol exactly | [`docs/spec/api-http.md`](docs/spec/api-http.md) — normative |
 | Design a setting | [`docs/adr/settings-without-screens.md`](docs/adr/settings-without-screens.md) — a setting gets a command, not a screen; a screen only where an agent cannot or must not act for the person |
+| Know what Muster owns among its callers | [`docs/adr/place-among-its-callers.md`](docs/adr/place-among-its-callers.md) — Muster is the hands; a caller keeps no second copy of what Muster owns |
 | Adopt this in an existing system | [`docs/adoption.md`](docs/adoption.md) — staged so each step is reversible; §2 is the precondition that surprised us |
 | Work on the service | [`docs/internals.md`](docs/internals.md) — measurements, decided questions, known gaps |
 | Check a runtime build before the fleet takes it | [`docs/compat.md`](docs/compat.md) — `muster compat`: a versioned report of whether a candidate build still behaves as this service assumes |
