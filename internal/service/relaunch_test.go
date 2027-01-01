@@ -115,6 +115,10 @@ type rlDriver struct {
 	tasks map[string][]fleet.OpenTask
 	// cannotTellTasks declares a runtime that never tells them.
 	cannotTellTasks bool
+	// canSleep declares `sleep` true (muster #1026), so a create naming a sleep
+	// time is accepted and the session reports it. The default false is every
+	// present runtime's answer.
+	canSleep bool
 	// taskReadFails, when set, is what a single-session read answers.
 	taskReadFails error
 	// taskRead runs after each single-session read, and taskReads counts them.
@@ -132,6 +136,7 @@ func (d *rlDriver) Capabilities() fleet.DriverCapabilities {
 	c.Source = fleet.CapabilitiesObserved
 	c.SupportsResume = true
 	c.Relaunches = fleet.Declared(!d.noRelaunch)
+	c.Sleep = fleet.Declared(d.canSleep)
 	c.ReportsOpenTasks = !d.cannotTellTasks
 	c.IsolatesEnvironment = true
 	c.IsolatesConfiguration = true
@@ -231,6 +236,7 @@ func (d *rlDriver) Create(ctx context.Context, _ fleet.Request, key string, spec
 		Cwd:          spec.Cwd,
 		Agent:        spec.Agent,
 		StartedAt:    &started,
+		SleepAfter:   spec.SleepAfter, // muster #1026: kept with the session, so a listing reports it
 		Conversation: &fleet.ConversationRef{Known: true, ID: conv, Source: fleet.ConversationCaptured, Evidence: "rlDriver fixture"},
 	}
 	if spec.Resume != "" {
@@ -424,6 +430,7 @@ func (d *rlDriver) clone() *rlDriver {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	out := newRlDriver(d.clock)
+	out.canSleep = d.canSleep
 	for k, v := range d.sessions {
 		cp := *v
 		out.sessions[k] = &cp

@@ -318,7 +318,8 @@ func (d *Driver) Capabilities() fleet.DriverCapabilities {
 		CreatePermissionModes: []string{string(fleet.PermissionModeDefault), string(fleet.PermissionModeAuto),
 			string(fleet.PermissionModeBypass)},
 		SupportsResume:      true,
-		ReportsContext:      true, // the size of the newest request, and no sums
+		Sleep:               fleet.Declared(false), // muster #1026: no idle sleep, no idle stop
+		ReportsContext:      true,                  // the size of the newest request, and no sums
 		IsolatesEnvironment: true,
 		Sandbox:             sup,
 		SandboxUnavailable:  why,

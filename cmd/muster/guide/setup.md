@@ -131,6 +131,32 @@ that matches a create decides each key, and it is read at start.
 say whether this machine can do what you wrote. On Linux a sandbox needs kernel
 6.12 or newer with Landlock.
 
+## Sleep
+
+A session can stop its engine when it is idle and start it again on the next
+message. Set the machine-wide bounds with one `sleep` key in the config file:
+
+```json
+{ "sleep": { "default": "30m", "shortest": "5m", "longest": "2h" } }
+```
+
+`default` is what a create that names no `sleepAfter` is given. `shortest` and
+`longest` bound every value a caller names, on a create and on the sleep route
+alike; a value outside them is refused `400 sleep-out-of-bounds`, the message
+naming both. With `longest` set, `default` must name a duration, because the
+built-in `never` would be outside the bound. An invalid `sleep` object stops the
+start once, with its reason, rather than refusing every later create.
+
+Read it back with `muster doctor`: the `sleep.policy` row prints the default and
+the bounds, and it has a `muster guide repair` entry. The key is read once at
+start, so a change needs a restart — a live reload refuses an edit to it whole,
+naming `sleep` as restart-only.
+
+To go back to the shipped behaviour, remove the `sleep` key and restart: each
+runtime applies its own default, and a create is never handed a value nobody
+named. A runtime that cannot sleep stops nothing and answers a create that asks
+for a sleep time with `501 sleep-unsupported`.
+
 ## Peers
 
 Run the same steps on each machine first. Then, on each, make its signing key and

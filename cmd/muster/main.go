@@ -378,6 +378,7 @@ import (
 	"time"
 
 	fleet "github.com/futurelastic/muster"
+	"github.com/futurelastic/muster/internal/createpolicy"
 	"github.com/futurelastic/muster/internal/driver"
 	"github.com/futurelastic/muster/internal/drivers/acp"
 	"github.com/futurelastic/muster/internal/drivers/opencode"
@@ -1295,6 +1296,15 @@ func main() {
 			log.Fatalf("muster: %v", err)
 		}
 		log.Printf("muster: createPolicy configured (%d rules: %s) (#509)", len(policy), policy.Describe())
+	}
+	// #1026: the operator's machine-wide sleep bounds (docs/adr/engine-sleep.md,
+	// decision 8). Validated by validateConfigExtras above, so a bad object has
+	// already stopped the start; read once, so changing it needs a restart.
+	if sleep := cfgFile.sleepPolicy(); sleep != (createpolicy.SleepPolicy{}) {
+		if err := svc.SetSleepPolicy(sleep); err != nil {
+			log.Fatalf("muster: %v", err)
+		}
+		log.Printf("muster: sleep configured (%s) (#1026)", sleep.Describe())
 	}
 	// #185: the names a caller may force with `route`. The service checks them
 	// in its request-shape switch, before any driver is resolved, so this is

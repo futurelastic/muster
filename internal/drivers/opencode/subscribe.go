@@ -1093,6 +1093,8 @@ func (d *Driver) announceCreated(srv *server, info knownSession, ref fleet.Sessi
 		State: d.stampSince(ref.ID, classify(false, wireStatus{})),
 		// muster #378.
 		Conversation: info.conversationRef(),
+		// muster #1026: the announcement agrees with the create response.
+		SleepAfter: sleepAfterOf(info),
 	}
 	sess.State.Sandbox = srv.sandbox
 	sess.State.MessagingTool = srv.messagingTool()

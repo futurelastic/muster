@@ -40,6 +40,7 @@ func (d *Driver) Capabilities() fleet.DriverCapabilities {
 		SupportsResume:   false,
 		Relaunches:       fleet.Declared(false),
 		Renames:          fleet.Declared(false),
+		Sleep:            fleet.Declared(false), // muster #1026: no operation at all, so no sleep either
 		SupportsPin:      fleet.PinSupport{},
 		// muster #379: this driver supports no operation, and says so — the
 		// declared "cannot" form of each person-facing capability.

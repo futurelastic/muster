@@ -302,6 +302,16 @@ with no bound, or a lower one, the parked ones too. A session left parked report
 caller-supplied environment is never stopped, since it could not be started again as
 it was created.
 
+This runtime declares `sleep` **false** (muster #1026): the create field and the
+sleep route are not how an opencode session is stopped — this setting is — so a
+create that names a sleep time here is refused `501 sleep-unsupported`. `"never"`
+is not a sleep time and is accepted and kept: a session created with
+`sleepAfter: "never"` is never stopped by this setting, whatever the bound. This
+setting is also why the runtime is counted as **stopping idle engines of its own**:
+with a machine-wide `sleep.longest` set, `"never"` on a create here is outside the
+bound and refused `400 sleep-out-of-bounds`, because `"never"` cannot be promised
+for longer than the longest the operator allows.
+
 `FLEET_OPENCODE_RESUME_GAP` and `FLEET_OPENCODE_RESUME_PARALLEL` (#554) pace the
 relaunch of recorded opencode sessions when the service starts. A restart ends every
 runtime, and starting them all again as fast as the machine allows loaded one machine

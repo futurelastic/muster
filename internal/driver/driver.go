@@ -585,6 +585,55 @@ type RemoteControlSetter interface {
 	SetRemoteControl(ctx context.Context, req fleet.Request, ref fleet.SessionRef, enabled bool) (fleet.Ack, error)
 }
 
+// Sleeper is an OPTIONAL capability: a driver whose runtime can stop its engine
+// when the session is idle and start it again on the next message (muster
+// #1026; the contract in docs/adr/engine-sleep.md). A driver that cannot stop an
+// idle engine declares no DriverCapabilities.Sleep and is never asked.
+//
+// SetSleep changes how long the session's engine may stay idle before it is
+// stopped: fleet.SleepNever to never stop it for idleness, or a finite duration.
+// Empty means the caller named none. It is the route POST …/sleep and the carry
+// a relaunch hands back; a create's value reaches Create as SessionSpec.SleepAfter.
+//
+// # What an implementation must do (the doc #1029 and #1033 implement)
+//
+//   - spec.SleepAfter == "" means nobody said: the driver applies ITS OWN default
+//     (`never`, unless it has one such as opencode's FLEET_OPENCODE_IDLE_STOP).
+//     The service never fills in `"never"` when the machine's configuration names
+//     no default.
+//   - The value persists with the session: through a rename, a service restart
+//     and a revive.
+//   - State.Engine is reported on every state read and listing; a change
+//     publishes session.state. A sleeping session reads `idle`, never `dead` or
+//     `unknown`, and announces no close.
+//   - A message wakes the engine. A read never does, nor does SetSleep, rename,
+//     close, or a held `turn: "next"` message.
+//   - Interrupt, respond and keys. A sleeping session has no turn, question or
+//     approval open (ADR decision 4), so these have nothing to act on: none may
+//     start a turn or send a message. Whether the driver starts the engine to
+//     answer is the driver's choice — the outcome is the same, only the cost
+//     differs. A new driver should not: accept the interrupt with a note that no
+//     turn runs, refuse the respond as for a request already answered. opencode
+//     keeps starting its server, however the time was set.
+//   - The clock starts when an answer is finished. A shorter time that has
+//     already passed applies at once.
+type Sleeper interface {
+	SetSleep(ctx context.Context, req fleet.Request, ref fleet.SessionRef, after fleet.SleepAfter) (fleet.Ack, error)
+}
+
+// IdleStopper is an OPTIONAL marker beside Sleeper (muster #1026): a driver that
+// does not declare DriverCapabilities.Sleep but stops idle engines by a setting
+// of its own. opencode reports true when FLEET_OPENCODE_IDLE_STOP is set and the
+// driver is not in shared mode.
+//
+// It exists so a create carrying `"never"` can be judged against the operator's
+// bounds even though the runtime does not declare `sleep`: with a `longest` set,
+// `never` is out of bounds (nothing bounds a driver that never stops on its own,
+// but one that DOES stop must let the operator cap it).
+type IdleStopper interface {
+	StopsIdleEngines() bool
+}
+
 // Switcher is an OPTIONAL capability: a driver whose runtime can change a
 // RUNNING session's model or effort level (POST …/model, POST …/effort, muster
 // #526). A driver that cannot answers unsupported at the service and declares
