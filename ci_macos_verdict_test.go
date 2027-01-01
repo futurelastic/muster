@@ -497,7 +497,7 @@ func TestMacOSVerdictWorkflowWiring(t *testing.T) {
 	if !strings.Contains(mac, "go test ./internal/nextturn -count=") {
 		t.Error("ci-macos.yml must run the waiting-message handover tests, repeated (#749)")
 	}
-	if !strings.Contains(project, `ship-ignore-workflows: ["CI macOS"]`) {
-		t.Error(`project.yml must set "CI macOS" aside for the ship gate; its own run can be cancelled by a queue`)
+	if !strings.Contains(project, `ship-ignore-workflows: ["CI macOS", "CI cache"]`) {
+		t.Error(`project.yml must set "CI macOS" and "CI cache" aside for the ship gate; one run can be cancelled by a queue and the other verifies nothing (#1048)`)
 	}
 }
