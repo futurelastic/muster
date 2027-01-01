@@ -399,9 +399,12 @@ func TestRestart_OperatorToolServers(t *testing.T) {
 	}
 	call("cards")
 	call("issues")
-	// The service reopens with the servers alive.
+	// The service reopens with the servers alive. Wait until it is up again
+	// before sending: straight after the reopen it refuses a send with "the
+	// session's server is not reached yet … send again in a moment".
 	a.down()
 	a.up()
+	a.reads(fleet.StatusIdle)
 	call("cards")
 	call("issues")
 	// The server is killed and comes back.

@@ -4058,7 +4058,7 @@ the codex form of `opencode.instructions` (muster #504); the other runtimes are 
 - `deliversRawKeys`, `observesControlChannel`, `reportsRuntimeSurface`, `isolatesConfiguration`,
   `deliversNextTurn`, `relaunches` false. `composerDigest`, `discard`, `keys` and
   `rename` do not exist on it.
-- `supportsAgentSpec` and `reportsAgent` true; `agentSpecParts` `commands` true, `mcpServers` and `plugins` false.
+- `supportsAgentSpec` and `reportsAgent` true; `agentSpecParts` `commands` and `mcpServers` true, `plugins` false.
 - `isolatesEnvironment` true. `HOME`, `CODEX_*`, `TMPDIR`, `OPENAI_*` and the variables a shell or the
   loader reads before a program runs are reserved: a create that sets one is refused `invalid`.
 - `createPermissionModes` `default`, `auto`, `bypass`, of which the last two start the same session.

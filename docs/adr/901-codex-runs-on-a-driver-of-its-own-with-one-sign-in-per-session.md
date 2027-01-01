@@ -1207,7 +1207,8 @@ file edits, which the server makes itself, and it does nothing on macOS.
   service.
 - **A tool server can mark a form of its own as the call of a tool** (measured in #907), with its own words, tool
   name and arguments: only `serverName` is Codex's. A form is shown only when it matches an open item of the same
-  thread, turn, id, server, tool and arguments; anything else is declined as forged (#1038). A session's tool
+  thread, turn, server, tool and arguments — the item's own id is not compared — and a request that carries no
+  `tool_params` is declined, not read as an empty call; anything else is declined as forged (#1038). A session's tool
   servers are the operator's (`codex.mcp`) and the service's own.
 - **A lost message is written again on the word of the journal**: its steer was answered, its turn ended, and its
   id did not come. If the server ever wrote that id after the turn's end, the message would arrive twice.

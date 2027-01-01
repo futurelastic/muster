@@ -29,8 +29,9 @@ const definitionOnly = "agentSpec"
 // sent again as they were on every start.
 const instructionsOnly = "instructions"
 
-// definitionParts is which optional parts of a definition this driver translates. A tool
-// server or a plugin would be one the operator configured, and there are none here.
+// definitionParts is which optional parts of a definition this driver translates: commands,
+// and a named tool server, which is one the operator configured in `codex.mcp` (#631, #1038).
+// A plugin is not translated here.
 func definitionParts() *fleet.AgentSpecParts {
 	return &fleet.AgentSpecParts{Commands: true, McpServers: true}
 }

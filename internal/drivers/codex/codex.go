@@ -227,8 +227,10 @@ type Config struct {
 	ServiceFiles []string
 	// Slice places a session outside the service's own control group; nil does not.
 	Slice *sessionslice.Launcher
-	// Credentials mints a credential for each session (muster #637); nil mints none.
+	// ToolServers are the tool servers the operator configured for this machine's
+	// codex sessions (muster #1038); the zero Set starts none.
 	ToolServers toolserver.Set
+	// Credentials mints a credential for each session (muster #637); nil mints none.
 	Credentials *sessioncred.Store
 	// MessagingURL is the messaging tool's address on this machine's loopback, "" when the
 	// service has none (muster #639).
