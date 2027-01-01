@@ -2,6 +2,10 @@ package fleet_test
 
 import (
 	"bytes"
+	"go/ast"
+	"go/build/constraint"
+	"go/parser"
+	"go/token"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -398,4 +402,165 @@ func TestCodexDriverPartFails(t *testing.T) {
 			t.Errorf("%s: exit %d\n%s", what, code, out)
 		}
 	}
+}
+
+// A test that reaches sessionRig needs a confined session, so it has to run in the
+// sandbox-linux Codex step and in the macOS driver step, not only in the full suite
+// (muster #1041). A new test whose name no pattern lists turns this red. The pinned
+// tests need the unpacked server package and are selected by the macOS pinned step.
+func TestCodexSessionRigTestsAreSelected(t *testing.T) {
+	linux := regexp.MustCompile(patternIn(t, ".github/workflows/ci.yml",
+		`go test \./internal/drivers/codex -run '([^']+)'`))
+	driver := regexp.MustCompile(patternIn(t, "scripts/ci-macos-codex.sh",
+		`side_by_side \./internal/drivers/codex '([^']+)'`))
+	pinned := regexp.MustCompile(patternIn(t, "scripts/ci-macos-codex.sh",
+		`passed \./internal/drivers/codex '([^']+)'`))
+
+	tests := sessionRigTests(t)
+	if len(tests) == 0 {
+		t.Fatal("found no test that reaches sessionRig")
+	}
+	found := false
+	for _, tc := range tests {
+		if tc.name == "TestInstructions_ReachTheModelWithoutADefinition" {
+			found = true
+		}
+		if compilesForGoos(tc.file, tc.source, "linux") &&
+			!pinned.MatchString(tc.name) && !linux.MatchString(tc.name) {
+			t.Errorf("the sandbox-linux Codex step does not select %s (%s)", tc.name, tc.file)
+		}
+		if compilesForGoos(tc.file, tc.source, "darwin") &&
+			!pinned.MatchString(tc.name) && !driver.MatchString(tc.name) {
+			t.Errorf("the macOS driver step does not select %s (%s)", tc.name, tc.file)
+		}
+	}
+	if !found {
+		t.Error("TestInstructions_ReachTheModelWithoutADefinition no longer reaches sessionRig; this check does not cover it")
+	}
+}
+
+func patternIn(t *testing.T, file, expr string) string {
+	t.Helper()
+	b, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := regexp.MustCompile(expr).FindAllStringSubmatch(string(b), -1)
+	if len(m) != 1 {
+		t.Fatalf("%s: %d matches for %s, want 1", file, len(m), expr)
+	}
+	return m[0][1]
+}
+
+type codexSessionTest struct {
+	name, file, source string
+}
+
+// sessionRigTests parses the Codex driver's test functions and returns every test
+// that calls sessionRig, directly or through a helper such as turnRig.
+func sessionRigTests(t *testing.T) []codexSessionTest {
+	t.Helper()
+	dir := filepath.Join("internal", "drivers", "codex")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fset := token.NewFileSet()
+	type function struct {
+		decl *ast.FuncDecl
+		file string
+	}
+	funcs := map[string]function{}
+	sources := map[string]string{}
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), "_test.go") {
+			continue
+		}
+		path := filepath.Join(dir, e.Name())
+		src, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f, err := parser.ParseFile(fset, path, src, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sources[e.Name()] = string(src)
+		for _, d := range f.Decls {
+			fn, ok := d.(*ast.FuncDecl)
+			if !ok || fn.Recv != nil || fn.Body == nil {
+				continue
+			}
+			funcs[fn.Name.Name] = function{decl: fn, file: e.Name()}
+		}
+	}
+	calls := map[string][]string{}
+	for name, fn := range funcs {
+		seen := map[string]bool{}
+		ast.Inspect(fn.decl.Body, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			if id, ok := call.Fun.(*ast.Ident); ok && !seen[id.Name] {
+				seen[id.Name] = true
+				calls[name] = append(calls[name], id.Name)
+			}
+			return true
+		})
+	}
+	reaches := map[string]bool{"sessionRig": true}
+	for changed := true; changed; {
+		changed = false
+		for from, tos := range calls {
+			if reaches[from] {
+				continue
+			}
+			for _, to := range tos {
+				if reaches[to] {
+					reaches[from] = true
+					changed = true
+					break
+				}
+			}
+		}
+	}
+	var tests []codexSessionTest
+	for name, fn := range funcs {
+		if !strings.HasPrefix(name, "Test") || name == "TestMain" || !reaches[name] {
+			continue
+		}
+		tests = append(tests, codexSessionTest{name: name, file: fn.file, source: sources[fn.file]})
+	}
+	slices.SortFunc(tests, func(a, b codexSessionTest) int { return strings.Compare(a.name, b.name) })
+	return tests
+}
+
+func compilesForGoos(file, source, goos string) bool {
+	switch {
+	case strings.HasSuffix(file, "_linux_test.go"):
+		return goos == "linux"
+	case strings.HasSuffix(file, "_darwin_test.go"):
+		return goos == "darwin"
+	case strings.HasSuffix(file, "_windows_test.go"):
+		return goos == "windows"
+	}
+	for _, line := range strings.Split(source, "\n") {
+		if expr, err := constraint.Parse(line); err == nil {
+			return expr.Eval(func(tag string) bool {
+				switch tag {
+				case goos:
+					return true
+				case "unix":
+					return goos == "linux" || goos == "darwin"
+				default:
+					return false
+				}
+			})
+		}
+		if strings.HasPrefix(strings.TrimSpace(line), "package ") {
+			break
+		}
+	}
+	return true
 }
