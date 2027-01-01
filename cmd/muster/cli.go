@@ -37,7 +37,7 @@ const (
 // cliFlags is every flag any verb takes. A verb declares the ones it has; the
 // others stay at their zero value.
 type cliFlags struct {
-	JSON, Offline, NoStart, ServesPeers, Purge, AllowHumanRelay bool
+	JSON, Offline, NoStart, ServesPeers, Purge, AllowHumanRelay, DryRun bool
 
 	Principal, Skip, Timeout                    string
 	Claude, Opencode, Codex, Pack, Only         string
@@ -45,6 +45,7 @@ type cliFlags struct {
 	Config, TokenFile, PublicKey, Grants        string
 	StateDir, Out, Key, Signer, NextSigner, Seq string
 	Fleet, MinSeq, In, File, Self               string
+	From                                        string
 
 	// Repeatable flags.
 	Machines, Issuers []string
@@ -80,7 +81,7 @@ var cliGroups = []cliGroup{
 	},
 	{
 		name:    "principal",
-		summary: "enrol, list or re-grant clients",
+		summary: "enrol, list, re-grant or bring clients up to date",
 		long: []string{
 			"A running service picks a change up within seconds, with no restart and no dropped connections",
 			"(SIGHUP applies it now).",
@@ -299,6 +300,26 @@ var cliVerbs = []cliVerb{
 		},
 		example: "muster principal revoke viewer send",
 		flags:   flagConfig,
+	},
+	{
+		path: "principal ensure", kind: cliWrites, summary: "bring a client's principal up to date from a needs file",
+		long: []string{
+			"Compares the config with the needs file and adds what the config is missing: grants on a principal,",
+			"a principal's kind, and trusted proof key lists. It only adds — extra grants stay, and the needs file",
+			"may not ask for human-relay. A listed principal the config does not have is skipped and said, because",
+			"making one mints a token and that is muster principal add. A principal that holds human-relay or names",
+			"humanRelayFor is said, not changed. Everything lands in one atomic write with one dated backup, and",
+			"nothing is written when nothing is missing. --dry-run writes nothing; --json gives the same facts.",
+			"The file is JSON: version 1, principals with name / kind / grants, and trust, the absolute paths of",
+			"proof key lists (the same lists muster human-proof trust adds to humanProof.trust).",
+		},
+		example: "muster principal ensure --from=client.json",
+		flags: func(fs *flag.FlagSet, o *cliFlags) {
+			flagConfig(fs, o)
+			fs.BoolVar(&o.DryRun, "dry-run", false, "report what would change; write nothing")
+			fs.StringVar(&o.From, "from", "", "the needs `FILE` to apply (required)")
+			flagJSON(fs, o)
+		},
 	},
 	{
 		path: "human-proof trust", args: "<absolute path>", kind: cliWrites, summary: "trust the signed proofs of a key list",

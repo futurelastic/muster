@@ -328,7 +328,8 @@
 //
 // Operator subcommands run and exit without starting the service:
 //
-//	muster principal add|list|grant|revoke   enrol a client, change its grants (enrol.go, grants.go)
+//	muster principal add|list|grant|revoke  enrol a client, change its grants (enrol.go, grants.go)
+//	muster principal ensure --from=FILE     add what a client's needs file asks and the config lacks (ensure.go)
 //	muster doctor [--json]      read-only check that this installation is
 //	                                  complete — token, config, grants, state
 //	                                  directory, peers (doctor.go,
@@ -1858,7 +1859,7 @@ func usageTop() string {
 		"       muster doctor [--json] ...      read-only installation check (muster doctor --help)",
 		"       muster compat --claude|--opencode|--codex PATH   check a candidate runtime build (muster compat --help)",
 		"       muster service " + strings.Join(svcSubcommands, "|") + "  set up this binary as a per-user service (muster service -h)",
-		"       muster principal add|list|grant|revoke   enrol, list or re-grant clients (muster principal -h)",
+		"       muster principal add|list|grant|revoke|ensure   enrol, list, re-grant or bring clients up to date (muster principal -h)",
 		"       muster human-proof trust|untrust|list    the key lists whose signed human proofs are believed (muster human-proof -h)",
 		"       muster key init|show|rotate     this machine's signing key for peers that authenticate by key (muster key -h)",
 		"       muster machine-list keygen|create|sign|verify|show|push|fetch   the owner-signed machine list (muster machine-list -h)",
