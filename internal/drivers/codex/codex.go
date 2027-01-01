@@ -23,6 +23,7 @@ package codex
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -423,9 +424,14 @@ func (d *Driver) Capabilities() fleet.DriverCapabilities {
 
 // noSession answers a call about a session this driver does not hold. It is "not
 // found" and not "unsupported", so an id another runtime holds still resolves.
+// It also wraps fleet.ErrNoSuchSession: the service's existence probe counts a
+// runtime as not holding an id only when its error matches that sentinel, and
+// the typed *fleet.Error stays in the chain so the wire answer keeps its kind,
+// message and session (muster #1055).
 func (d *Driver) noSession(ref fleet.SessionRef) error {
-	return &fleet.Error{Kind: fleet.ErrorNotFound, Machine: d.machine, Session: &ref,
-		Message: "the codex runtime has no session with this id"}
+	return fmt.Errorf("%w: %w", fleet.ErrNoSuchSession, &fleet.Error{
+		Kind: fleet.ErrorNotFound, Machine: d.machine, Session: &ref,
+		Message: "the codex runtime has no session with this id"})
 }
 
 // SetPromptOutcomes implements driver.PromptOutcomeReporter. It is called before the

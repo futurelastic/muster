@@ -1741,7 +1741,7 @@ func (d *Driver) doWithHeaders(ctx context.Context, req fleet.Request, method, p
 	if rb, ok := out.(bodyReader); ok {
 		return rb.readBody(resp, d.machine)
 	}
-	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxPeerAnswerBytes)).Decode(out); err != nil {
 		return fmt.Errorf("remote: decoding response from %s: %w", d.machine, err)
 	}
 	return nil
@@ -1780,12 +1780,33 @@ func routeMissing(err error) bool {
 // Retry-After header.
 const maxPeerRetryAfter = 3600
 
+// maxPeerErrorBytes bounds how much of a peer's error answer is read (muster
+// #1061). A fleet.ErrorEnvelope with a kind and a message fits easily in 64
+// KiB. A longer body is treated like one that cannot be read: the kind is
+// mapped from the HTTP status and none of the peer's text is passed on.
+const maxPeerErrorBytes = 64 << 10
+
+// maxPeerAnswerBytes bounds the success answer decoded by do and doWithKey
+// (muster #1061). It is far above an error envelope: a record page holds at
+// most fleet.MaxRecordLimit messages whose text, or tool input and result, are
+// each bounded by fleet.MaxRecordFieldBytes (64 KiB), and JSON may escape a
+// byte as up to six — a worst case of about 75 MiB, plus room for the rest of
+// the page or a large session list — while still stopping a peer that never
+// ends its answer. The event stream has a per-line limit of its own
+// (subscribe.go); the record image, close note and health reads are already
+// limited.
+const maxPeerAnswerBytes = 128 << 20
+
 // decodeError turns a peer's error envelope back into a typed error,
 // preserving the kind rather than flattening every failure into "something
 // went wrong". The 404/504 distinction in particular must survive the trip.
 func decodeError(resp *http.Response, machine fleet.MachineId) error {
+	// Read at most one byte past the limit, so a longer body is recognised as
+	// unreadable without reading the rest (muster #1061).
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxPeerErrorBytes+1))
 	var env fleet.ErrorEnvelope
-	if err := json.NewDecoder(resp.Body).Decode(&env); err == nil && env.Error.Kind != "" {
+	if readErr == nil && len(body) <= maxPeerErrorBytes &&
+		json.NewDecoder(bytes.NewReader(body)).Decode(&env) == nil && env.Error.Kind != "" {
 		e := env.Error
 		if e.Machine == "" {
 			e.Machine = machine
@@ -2498,7 +2519,7 @@ func (d *Driver) doWithKey(ctx context.Context, req fleet.Request, method, path 
 	if out == nil {
 		return resp.Header, nil
 	}
-	return resp.Header, json.NewDecoder(resp.Body).Decode(out)
+	return resp.Header, json.NewDecoder(io.LimitReader(resp.Body, maxPeerAnswerBytes)).Decode(out)
 }
 
 // Send delivers input to a session on the peer.
