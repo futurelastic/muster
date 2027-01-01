@@ -207,25 +207,28 @@ and the start instead holds until the runtime lists every named plugin `active`.
 `POST /v1/machines/{machine}/runtimes/{runtime}/tool-servers/check` (#1040) with the definition's
 `agentSpec` (and optionally `permissionMode`, `posture`, `sandbox`). It needs `read`, starts nothing, and answers
 one row per named server: `available` (would a create accept it here) and `reachable` (can it be reached now).
-Each is `yes`, `no` or `not-known` — **show three separate displays, never two**:
+Each is `yes`, `no` or `not-known` — **show four separate displays, never two**:
 
 | Your display | When | What to show |
 |---|---|---|
 | **Ready** | `available: yes` and `reachable: yes` | the server is ready; `evidence` says what the yes rests on: `program-found` (a local program exists; it was not started) or `answered` |
+| **Not reachable** | `available: yes` and `reachable: no` | the server is configured and a create would accept it, but it cannot be reached now; show the obstacle (`cannot-connect`, `server-unavailable`, `program-missing`, `program-not-executable`, `credential-missing`, `network-closed`) |
 | **Will be missing** | `available: no` | which named servers a create would refuse here, with the reason (`not-configured`, `outside-selector`, `runtime-takes-none`) |
-| **Not known** | `not-known` on either field | say it is **not known** — neither ready nor failing; never render it as a red cross or as `false` |
+| **Not known** | `available: not-known`, or `available: yes` and `reachable: not-known` | say it is **not known** — neither ready nor failing; never render it as a red cross or as `false` |
 
 Keep the `not-known` reasons visible: `runtime-cannot-tell`, `runtime-unavailable`, `create-refused`, the `machine-*` reasons
 (`machine-unreachable`, `machine-predates-check`, `machine-refused`, `machine-answer-unusable`), and the
 reachability reasons (`timed-out`, `unclear-answer`, `check-not-made`, `credential-depends-on-folder`,
-`not-available` — the last only restates that availability is not `yes`). A reachability `no` means a specific
+`not-available` — the last only restates that availability is `no`). A reachability `no` means a specific
 obstacle (`cannot-connect`, `server-unavailable`, `program-missing`, `program-not-executable`,
 `credential-missing`, `network-closed`), not a timeout. The create stays the authority: the check covers the
 named servers only and cannot promise a create will succeed (a required sandbox policy and `knowledge.home`, a
 built-in or operator agent name, a missing plugin, Codex's short credential or out-of-folder program, or reasons
-unrelated to tool servers). **On Codex `reachable` is always `not-known`** — availability only. An answer with
-no top-level `checkedAt` came from a machine that did not answer, so nothing on it was checked. Full reason
-table and limits: `docs/api.md`.
+unrelated to tool servers). **On Codex `reachable` is always `not-known`** — availability only. A Codex check
+also needs a `sandbox`: without one the create refuses the session and every row reads `create-refused`; an
+empty object is enough, unless the request's `access` or `posture`, or the machine's own policy, already
+brings a sandbox. An answer with no top-level `checkedAt` came from a machine that did not answer, so nothing
+on it was checked. Full reason table and limits: `docs/api.md`.
 
 **A viewer that lets a person type into a session reads four more**, and they
 behave differently from the booleans above: each is **absent when the runtime did

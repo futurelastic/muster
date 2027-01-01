@@ -3706,7 +3706,8 @@ states and evidence, parsed times, unknown reasons mapped to `other`, missing or
 rejected. The create stays the authority: availability is judged by the create's own rules before a
 session exists, reachability only as far as each runtime can tell without starting anything (opencode
 judges both fields; Codex judges availability only and reads reachability `not-known`,
-`runtime-cannot-tell`), and no credential, address, command, header or error text can reach an answer.
+`runtime-cannot-tell` when availability is `yes`, `not-available` when it is `no`, and the same not-known
+reason when availability is `not-known`), and no credential, address, command, header or error text can reach an answer.
 Rules and limits are in api-http.md §3.1.5.
 
 **`deliversToInbox` was removed (muster #600).** The field was always `false`
@@ -4071,8 +4072,9 @@ the codex form of `opencode.instructions` (muster #504); the other runtimes are 
 **The tool server check answers availability only** (muster #1040). A create this build would refuse
 before a process starts (the definition's access rule, the sandbox request, an unknown permission mode)
 refuses the check too; otherwise each named server is judged `not-configured`, `outside-selector`, or
-available, with reachability always `not-known` and `runtime-cannot-tell` (or `not-available` when
-availability is not `yes`). Codex makes no start-less probe of its servers, and its per-server rules — a
+available, with reachability always `not-known` and `runtime-cannot-tell` when availability is `yes`,
+`not-available` when it is `no`, and the same reason when availability is `not-known`. Codex makes no
+start-less probe of its servers, and its per-server rules — a
 credential of eight bytes or more, a program inside a folder the session may use — need the session's
 folders, which the check does not carry. The check starts nothing and measures no host: it never calls
 `checkSandbox`, `mustConfine` or `lookAtHost`.

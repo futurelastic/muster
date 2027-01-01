@@ -1782,8 +1782,9 @@ and `reachable` (can it be reached now) is a `ToolServerJudgement`:
 text appears anywhere in an answer. `evidence` says what a `reachable: yes`
 rests on: `answered` (a remote server answered a request) or `program-found` (a
 local server's program exists as a regular executable file; it was not started).
-A row whose `available` is `not-known` never knows more about `reachable`: that
-field reads `not-available` or the same not-known reason. The top-level
+`not-available` is the `reachable` reason of a row whose `available` is `no`:
+there is nothing to reach. A row whose `available` is `not-known` never knows
+more about `reachable`: that field repeats the same not-known reason. The top-level
 `checkedAt` is how old the whole answer is, and is **absent when the owning
 machine did not answer** (any `machine-*` reason).
 
@@ -1845,8 +1846,8 @@ with the create's own error; any other refusal answers every row
 - `check-not-made`: the check could not be made now — a proxy variable in the
   session's environment (the check has no proxy, as sessions do not inherit
   one), no free slot, or a cached answer too old to serve.
-- `not-available`: reachability of a server whose availability is already
-  `not-known`.
+- `not-available`: reachability of a server whose availability is `no` (for
+  example `not-configured`): there is nothing to reach.
 
 Remote answers are cached per server name for 30 seconds; one check is in
 flight per server and at most four run at once on a driver. An outbound check
@@ -1882,7 +1883,7 @@ packets reads `timed-out`, never `no`. A kept host answer can be old: a host
 that stopped confining since it was last looked at reads as before until a
 create looks again, as `GET /v1/runtimes` does. **On Codex `reachable` is not
 measured at all**: it reads `not-known` with `runtime-cannot-tell` (or
-`not-available` when availability is not `yes`), because Codex makes no
+`not-available` when `available` is `no`), because Codex makes no
 start-less probe of its servers.
 
 ### 3.2 Sessions
