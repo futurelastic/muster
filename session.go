@@ -108,6 +108,34 @@ type SessionSpec struct {
 	Name   string `json:"name,omitempty"`
 	Prompt string `json:"prompt,omitempty"`
 
+	// SleepAfter asks how long this session's engine may stay idle before it is
+	// stopped, keeping the session and its conversation (muster #1026; see
+	// SleepAfter and docs/adr/engine-sleep.md). It is `"never"`, empty, or a Go
+	// duration of zero or more.
+	//
+	// # What each value asks for, and what a driver does with it
+	//
+	// Empty means nobody said: the driver applies its OWN default (`never`, unless
+	// it has one such as opencode's idle stop), and the service never fills in
+	// `"never"` when the machine's configuration names no default. `"never"` asks
+	// that the engine not be stopped for being idle; a driver keeps it through a
+	// restart, or REFUSES the create `unsupported` — it never drops it. A sleep
+	// time reaches only a driver that declares `sleep` true.
+	//
+	// # It is not the whole story
+	//
+	// `never` is about the idle clock. A stop for memory (muster #534) can still
+	// stop such a session. And a driver that does not declare `sleep` but stops
+	// idle engines by a setting of its own (opencode's FLEET_OPENCODE_IDLE_STOP) is
+	// told the value too, so it can honour it.
+	//
+	// # A time outside the operator's bounds
+	//
+	// The operator's default, shortest and longest time bound this value
+	// (internal/createpolicy). A create outside them is refused
+	// `sleep-out-of-bounds` before any driver is asked.
+	SleepAfter SleepAfter `json:"sleepAfter,omitempty"`
+
 	// Account is the account this session is to run on (muster #795): an id from
 	// the runtime's account list. Empty means the machine's default account. A
 	// driver that cannot put a session on a named account refuses a create that
@@ -613,6 +641,18 @@ type Session struct {
 	// AccountDigest is the account's opaque credential digest, set on the answer
 	// of a create that bound it, for the audit line. Never on the wire.
 	AccountDigest string `json:"-"`
+
+	// SleepAfter is the sleep time the driver keeps for this session (muster
+	// #1026). It is the value in effect, reported by the party that acts on it
+	// after a restart: the driver, from its own record.
+	//
+	// Empty means none is kept: a runtime that does not sleep and never stops an
+	// idle engine (so there is nothing to report), or an older build that does
+	// not carry the field. Absent is NOT a promise that the engine stays — an
+	// opencode session under the idle stop that named nothing reports none. Once
+	// a sleep time is set through the API it is reported back; `"never"` is
+	// reported as `"never"`, not as absence.
+	SleepAfter SleepAfter `json:"sleepAfter,omitempty"`
 
 	// Model and Effort are the last values SET THROUGH THIS SERVICE (muster
 	// #611): the create's, or a confirmed switch's. They are kept for the

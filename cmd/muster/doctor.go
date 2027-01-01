@@ -540,6 +540,11 @@ func runChecks(ctx context.Context, env doctorEnv) []doctorRow {
 	default:
 		c.add(checkPackageCachePolicy(cfg.createPolicy(), enabledRuntimes(runtime, getenv("FLEET_RUNTIME_OPENCODE") == "1"), measureHost))
 	}
+	// The operator's machine-wide sleep bounds (#1026): the values a create and
+	// the sleep route are held to. A machine with no `sleep` key gets no row.
+	if row, ok := checkSleepPolicy(cfg); ok {
+		c.add(row)
+	}
 	// Rules that still name the deprecated marker (#934). No row on a machine with none.
 	if row, ok := checkDeprecatedMarkers(cfg); ok {
 		c.add(row)
@@ -1001,6 +1006,13 @@ func validateConfigExtras(cfg *fileConfig, getenv func(string) string) error {
 	// never apply, stops the start naming it, and shows in the doctor and a reload's
 	// refusal.
 	if err := createpolicy.Validate(cfg.createPolicy(), knownRuntimeIDs(cfg.acpRuntimes()...)); err != nil {
+		return err
+	}
+	// The operator's machine-wide sleep bounds (muster #1026; docs/adr/engine-sleep.md,
+	// decision 8): a bound that is not a duration, or a default outside its own
+	// bounds, stops the start naming it, and shows in the doctor and a reload's
+	// refusal.
+	if err := cfg.sleepPolicy().Validate(); err != nil {
 		return err
 	}
 	// The operator's opencode agent file (muster #396): only the path is judged

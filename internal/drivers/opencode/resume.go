@@ -141,6 +141,9 @@ func (d *Driver) resumeOne(ctx context.Context, it loaded) bool {
 		cwd: fleet.AbsolutePath(rec.Cwd), name: rec.Name, agent: rec.Agent, specAgent: rec.SpecAgent, specModel: rec.SpecModel,
 		specEffort: rec.SpecEffort, specEffortChecked: rec.SpecEffortChecked,
 		startedAt: time.UnixMilli(rec.StartedAtMs),
+		// muster #1026: a create that asked for `never` keeps it across a restart,
+		// so the idle stop does not park the session and reads report `never`.
+		sleepNever: rec.SleepNever,
 	}
 	if d.ownsDir(rec.Dir) {
 		base.dir = rec.Dir
@@ -427,6 +430,11 @@ func (r *sessionRecord) spec() fleet.SessionSpec {
 		Model:   r.SpecModel,  // muster #458: a relaunch judges "is this session bound for the provider" as the create did
 		Effort:  r.SpecEffort, // muster #657: and carries the effort the create asked for
 		Sandbox: r.Sandbox, PermissionMode: r.PermissionMode,
+	}
+	// muster #1026: a `never` the create asked for is rebuilt onto the relaunch,
+	// so the idle stop still does not park the session after a restart.
+	if r.SleepNever {
+		s.SleepAfter = fleet.SleepNever
 	}
 	if r.AgentSpec != nil {
 		// muster #509: the name and the access, which an operator rule is scoped and

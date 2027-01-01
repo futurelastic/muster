@@ -298,3 +298,29 @@ func TestGrantForVerb_AReplyIsASend(t *testing.T) {
 		t.Errorf("the reply route needs %s, want send", g)
 	}
 }
+
+// muster #1026: changing a session's sleep time decides when its engine wakes
+// and stays busy, so it takes the send grant — and no less.
+func TestGrantForVerb_SetSleepIsASend(t *testing.T) {
+	r := httptest.NewRequest(http.MethodPost, "/v1/machines/m/sessions/s1/sleep", nil)
+	if g := grantForVerb(r); g != GrantSend {
+		t.Errorf("the sleep route needs %s, want send", g)
+	}
+}
+
+func TestGrants_SetSleepNeedsSend(t *testing.T) {
+	srv := principalSrv(t, []Principal{
+		{Name: "watcher", Token: "tok-watch", Grants: []Grant{GrantRead}},
+		{Name: "operator", Token: "tok-op", Grants: []Grant{GrantRead, GrantSend}},
+	})
+	denied := func(c int) bool { return c == 401 || c == 403 }
+	path := "/v1/machines/testbox/sessions/s1/sleep"
+
+	if !denied(call(t, srv, http.MethodPost, path, "tok-watch")) {
+		t.Error("watcher holds read but not send and was allowed to set a session's sleep time")
+	}
+	// The send holder gets past the grant check to the session lookup.
+	if denied(call(t, srv, http.MethodPost, path, "tok-op")) {
+		t.Error("operator holds send and was refused the sleep route before a session was looked up")
+	}
+}

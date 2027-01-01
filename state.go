@@ -954,6 +954,14 @@ type SessionState struct {
 	// kept while an occurrence is open keeps the SAME field rather than
 	// moving ReachedAt.
 	MessageLimit *MessageLimitState `json:"messageLimit,omitempty"`
+
+	// Engine is where this session's engine is — `waking`, `awake` or `asleep`
+	// (muster #1026; see EngineState). It is additive: a client that reads only
+	// Status sees a sleeping session as `idle`, which it is.
+	//
+	// Nil means the driver does not report engine state: a runtime with no engine
+	// to stop, or an older peer. It is never a claim that the engine is awake.
+	Engine *EngineState `json:"engine,omitempty"`
 }
 
 // MessageLimitState is the operator-set bound on how often messages from
@@ -1125,6 +1133,14 @@ func (s SessionState) MateriallyDiffers(other SessionState) bool {
 	if !sameWarnings(s.Warnings, other.Warnings) {
 		return true
 	}
+	// The engine changing — asleep, waking, awake — is a fact a client acts on
+	// (a sleeping session needs a message to wake it), so it is material (muster
+	// #1026). Compared by Status and Since, both of which a subscriber branches
+	// on; a driver that stamps a fresh Since on every read would not fire here,
+	// which is why a driver only moves it when the status changes.
+	if !sameEngine(s.Engine, other.Engine) {
+		return true
+	}
 	// The receiver is the newer reading. A credentialGeneration that moved
 	// because a state file was written in ordinary use is not material
 	// (muster #1017): a client must not act on it, and re-announcing every
@@ -1174,6 +1190,26 @@ func sameTurns(a, b *int) bool {
 		return a == b
 	}
 	return *a == *b
+}
+
+// sameEngine compares #1026's engine state. The status is what a client acts on;
+// a change between awake, waking and asleep is an event. Since is compared so a
+// new asleep or waking also fires, but a driver that restamps an unchanged status
+// must not: it moves only when the status does.
+func sameEngine(a, b *EngineState) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	if a.Status != b.Status {
+		return false
+	}
+	if (a.Since == nil) != (b.Since == nil) {
+		return false
+	}
+	if a.Since != nil && !a.Since.Equal(*b.Since) {
+		return false
+	}
+	return true
 }
 
 // samePrompt compares the parts of a prompt a caller answers by.

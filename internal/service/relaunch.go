@@ -140,6 +140,11 @@ type relaunchRow struct {
 	Model  string            `json:"model,omitempty"`
 	Effort string            `json:"effort,omitempty"`
 	Labels map[string]string `json:"labels,omitempty"`
+	// SleepAfter is the sleep time the session was held to when the run closed it
+	// (muster #1026): the driver's report, saved so the session that replaces it
+	// is given the same. Empty when none was reported. A carried value the machine
+	// can no longer honour is dropped to the default, not refused.
+	SleepAfter fleet.SleepAfter `json:"sleepAfter,omitempty"`
 	// OpenedBy and Parent are the closed session's, for the one that replaces it
 	// (muster #612). Saved with the run: the close deletes the seen record.
 	OpenedBy *fleet.Opener        `json:"openedBy,omitempty"`
@@ -863,6 +868,9 @@ func (s *Service) recordRow(rt fleet.RuntimeId, row *relaunchRow, sess fleet.Ses
 	row.StartedAt = sess.StartedAt
 	row.Account = sess.Account
 	row.Marker = sess.Marker
+	// muster #1026: the sleep time in effect, so a session a route put to sleep
+	// differently is brought back the same way.
+	row.SleepAfter = sess.SleepAfter
 	row.Sandboxed = row.Sandboxed || sess.State.Sandbox != nil
 	row.Labels = fleet.CopyLabels(s.labels.get(rt, sess.ID, sess.StartedAt))
 	if c := conversationID(sess); c != "" {
@@ -1410,6 +1418,12 @@ func (s *Service) relaunchBody(run *relaunchRun, i int) *createSessionBody {
 		// The policies and the recipe see the marker the session was created
 		// with, whatever it has been renamed to; driverSpec takes it away.
 		Marker: rec.Marker,
+		// muster #1026: the sleep time the closed session was held to, carried so
+		// the replacement is not parked against the caller's wish. Marked carried
+		// so a value this machine can no longer honour is dropped to the default
+		// (applySleepPolicy), never refused: a sleep time must not cost a session.
+		SleepAfter:   row.SleepAfter,
+		sleepCarried: row.SleepAfter != "",
 	}
 	return body
 }
@@ -1635,6 +1649,8 @@ func localSpec(machine fleet.MachineId, body *createSessionBody) fleet.SessionSp
 		PermissionMode:       body.PermissionMode, Consents: body.Consents,
 		McpConfig: body.McpConfig, Labels: body.Labels,
 		Settings: body.Settings,
+		// muster #1026: the sleep time in effect, resolved by applySleepPolicy.
+		SleepAfter: body.SleepAfter,
 	}
 }
 
