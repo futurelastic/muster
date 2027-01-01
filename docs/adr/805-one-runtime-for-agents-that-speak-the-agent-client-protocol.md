@@ -1,7 +1,8 @@
 # 805 — one runtime for agents that speak the Agent Client Protocol
 
 Status: **accepted; built and proven on Linux for the `opencode` profile** (muster #805, first child of
-#817; proof in §9, one known failure there, muster #1055). The driver creates and
+#817; proof in §9; the `F9` failure recorded there was fixed in muster #1055, and on 2027-01-02 `F9`
+passed in both directions on both the `acp` runtime and the native driver). The driver creates and
 closes sessions with the `opencode` profile (muster #892), runs their turns, with resume
 after a restart (muster #893), lists their models (muster #919), shows and answers their
 permission requests (muster #894), serves their record and turns (muster #895), switches a
@@ -655,7 +656,7 @@ each with a state directory of its own, so no cell crossed a real network, and m
 | `L6` | pass; the effort switch was not exercised, the model takes no level | skip: nothing to switch |
 | `L9` | skip: no resume | skip: no resume |
 | `F1`–`F8`, both directions | pass | pass |
-| `F9`, both directions | **fail** (muster #1055) | **fail**, for the same reason |
+| `F9`, both directions | **pass** (2027-01-02, after muster #1055) | **pass** (2027-01-02, after muster #1055) |
 | `F10` | skip: no machine list is served | same |
 | `X2`–`X6` | pass | `X2`, `X3` pass; `X4` and `X5` run once, from the `acp` runtime; `X6` skips: no environment report |
 | `X1`, `X7` | skip: no agent spec, no usage | pass |
@@ -673,9 +674,11 @@ each with a state directory of its own, so no cell crossed a real network, and m
 `D0` judges which sessions a restart leaves, and the free model's allowance had run out, so that one
 run used a stand-in model server. `D1`–`D3` passed against the hosted model before it.
 
-`F9` is a fault of the service, not of the runtime's work: a bare id that no runtime holds, such as
-one just closed, answers 400 where 404 is due, because the `acp` driver's "no such session" is read as
-"could not be asked". No capability is declared unsupported for it. `?runtime=` answers 404.
+`F9` was a fault of the service, not of the runtime's work: a bare id that no runtime holds, such as
+one just closed, answered 400 where 404 is due, because the `acp` driver's "no such session" was read
+as "could not be asked"; muster #1055 fixed it. On 2027-01-02 `F9` passed in both directions on both
+the `acp` runtime and the native driver, on a build containing that fix. No capability is declared
+unsupported for it. `?runtime=` answers 404.
 
 Two things the run taught about the suite, both fixed in it: a model may run the probe script without
 its argument, so the tool run has a script of its own; and the service resumes an ended `acp` agent,
