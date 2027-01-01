@@ -172,6 +172,19 @@ func TestCompat_StandInPasses(t *testing.T) {
 	}
 }
 
+// The local server proves it has its credential with the POSIX checksum of it, so the
+// value itself is written in no file. `cksum` prints this for the fixed secret, and the
+// script's answer and the check's comparison must agree on it (muster #1038).
+func TestCompat_LocalProofIsTheCredentialChecksum(t *testing.T) {
+	const want = 3974568886 // printf '%s' compat-local-secret-1 | cksum
+	if got := posixCksum([]byte(compatLocalSecret)); got != want {
+		t.Errorf("posixCksum(%q) = %d, want %d", compatLocalSecret, got, want)
+	}
+	if proof := localProof(); proof != "local:cksum:3974568886" || strings.Contains(proof, compatLocalSecret) {
+		t.Errorf("localProof() = %q, and it must not carry the credential", proof)
+	}
+}
+
 // Each row breaks one thing. A check nobody can make fail proves nothing, so each one of
 // the catalogue is in the fails of a row. The rows about the start, the guard and the resume
 // run those checks, and no other of them fails with the row's. The rows about turns run the

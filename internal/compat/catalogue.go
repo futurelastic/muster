@@ -447,7 +447,7 @@ var catalogue = []Spec{
 		Runtime:  RuntimeCodex,
 		Gate:     GateMust,
 		Asserts:  "A local stdin/stdout operator tool server and a remote one run in the mode that asks nobody, each with its own credential; the guard sees each call; a call the guard denies reaches neither server; both are called again after the server is killed and restarted; and neither credential is in a file of the seat or the session.",
-		ReliedOn: []string{"internal/drivers/codex/toolservers.go#selectToolServers", "internal/drivers/codex/toolservers.go#renderToolServer", "internal/drivers/codex/gate.go#waitToolServers"},
+		ReliedOn: []string{"internal/drivers/codex/toolservers.go#toolServersStart", "internal/drivers/codex/toolservers.go#renderToolServer", "internal/drivers/codex/gate.go#waitToolServers"},
 	},
 	{
 		ID:       "CX-MODEL",

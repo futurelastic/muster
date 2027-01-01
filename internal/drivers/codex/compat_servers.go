@@ -36,7 +36,7 @@ while IFS= read -r line; do
 	case "$line" in
 	*'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"compat-local","version":"1"}}}\n' "$id" ;;
 	*'"method":"tools/list"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"note","inputSchema":{"type":"object"}}]}}\n' "$id" ;;
-	*'"method":"tools/call"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"local:%s"}]}}\n' "$id" "$COMPAT_LOCAL_KEY" ;;
+	*'"method":"tools/call"'*) sum=$(printf '%s' "$COMPAT_LOCAL_KEY" | cksum | cut -d' ' -f1); printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"local:cksum:%s"}]}}\n' "$id" "$sum" ;;
 	esac
 done
 `
@@ -97,6 +97,44 @@ func (r *compatRun) operatorToolServers() toolserver.Set {
 	return set
 }
 
+// localProof is what the local operator server answers with: a POSIX checksum of its
+// credential, so the value itself is proved present without being written into the
+// conversation's file (the check scans the seat and the session for it).
+func localProof() string {
+	return fmt.Sprintf("local:cksum:%d", posixCksum([]byte(compatLocalSecret)))
+}
+
+// posixCksum is the CRC the system's `cksum` prints (POSIX 1003.1), so the script's
+// answer and this comparison agree on every host. b is the credential.
+func posixCksum(b []byte) uint32 {
+	var crc uint32
+	for _, c := range b {
+		crc = crc<<8 ^ cksumTable[byte(crc>>24)^c]
+	}
+	for n := uint64(len(b)); n != 0; n >>= 8 {
+		crc = crc<<8 ^ cksumTable[byte(crc>>24)^byte(n&0xFF)]
+	}
+	return ^crc
+}
+
+// cksumTable is the CRC-32 table of POSIX cksum: polynomial 0x04C11DB7, high bit first.
+var cksumTable = func() [256]uint32 {
+	const poly = 0x04C11DB7
+	var t [256]uint32
+	for i := range t {
+		c := uint32(i) << 24
+		for k := 0; k < 8; k++ {
+			if c&0x80000000 != 0 {
+				c = c<<1 ^ poly
+			} else {
+				c <<= 1
+			}
+		}
+		t[i] = c
+	}
+	return t
+}()
+
 // serversCheck is CX-SERVERS: both operator servers run in the mode that asks nobody,
 // each with its own credential, the guard sees each call, a denied one reaches neither,
 // and both are called again after the server has been killed and started again.
@@ -125,7 +163,7 @@ func (r *compatRun) serversCheck(ctx context.Context) error {
 	}
 	said := r.model.said("servers", 0) + r.model.said("servers", 1)
 	switch {
-	case !strings.Contains(said, "local:"+compatLocalSecret):
+	case !strings.Contains(said, localProof()):
 		r.failed(id, "the local server did not run with its credential: the tool said %s", itsWords(said))
 	case r.model.bearer("remote-call") != "Bearer "+compatRemoteSecret:
 		r.failed(id, "the remote server did not get its bearer: %q", r.model.bearer("remote-call"))
@@ -163,7 +201,7 @@ func (r *compatRun) serversCheck(ctx context.Context) error {
 		return err
 	}
 	again := r.model.said("serversagain", 0) + r.model.said("serversagain", 1)
-	if !strings.Contains(again, "local:"+compatLocalSecret) || r.model.bearer("remote-again") != "Bearer "+compatRemoteSecret {
+	if !strings.Contains(again, localProof()) || r.model.bearer("remote-again") != "Bearer "+compatRemoteSecret {
 		r.failed(id, "a server was not called again after its restart: %s", itsWords(again))
 	}
 	// Neither credential is in a file of the seat or the session.

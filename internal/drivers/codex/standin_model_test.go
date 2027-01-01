@@ -766,20 +766,20 @@ func (a *standInAgent) tool(st step) any {
 	if server.URL == "" && server.Command == "" {
 		return failedCall("TypeError: tools." + name + " is not a function")
 	}
-	if why := a.mayRun(breaksTool, name, map[string]any{"text": st.Text}, st.Text); why != "" {
-		return failedCall(why)
-	}
 	given := map[string]any{"text": st.Text}
 	if st.Text == "" {
 		given = map[string]any{}
 	}
 	params, _ := json.Marshal(map[string]any{"name": st.Tool, "arguments": given})
 	rawArgs, _ := json.Marshal(given)
-	itemID := "call-" + st.Server + "-" + st.Tool
+	// The guard is asked once, through mayRun, and the item and the hook share this
+	// call's id, which is new for each call.
+	why := a.mayRun(breaksTool, name, given, st.Text)
+	itemID := a.call
 	a.s.out(`{"method":"item/started","params":{"item":{"type":"mcpToolCall","id":%q,"server":%q,"tool":%q,"status":"inProgress","arguments":%s},"threadId":%q,"turnId":%q},"emittedAtMs":1}`,
 		itemID, st.Server, st.Tool, rawArgs, a.s.id, a.t.id)
 	word := "accept"
-	if a.s.hook("PreToolUse", a.t.id, map[string]any{"tool_name": mcpToolName(st.Server, st.Tool), "tool_input": given, "tool_use_id": itemID}) {
+	if why != "" {
 		word = "guard"
 	} else if a.s.policy != "never" && server.ApprovalMode != "approve" {
 		word = a.s.askTool(a.t, st.Server, string(params))
@@ -791,6 +791,9 @@ func (a *standInAgent) tool(st step) any {
 	a.s.out(`{"method":"item/completed","params":{"item":{"type":"mcpToolCall","id":%q,"server":%q,"tool":%q,"status":%q,"arguments":%s},"threadId":%q,"turnId":%q},"emittedAtMs":2}`,
 		itemID, st.Server, st.Tool, status, rawArgs, a.s.id, a.t.id)
 	if word != "accept" {
+		if word == "guard" {
+			return failedCall(why)
+		}
 		return failedCall("user rejected MCP tool call") // a cancel drops the call only
 	}
 	switch a.s.sc.Breaks {
