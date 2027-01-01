@@ -985,7 +985,8 @@ not named is in § 5.
   `unsupported` where that file cannot be read. Two rules keep a session from the others, as the
   Linux sandbox does: a signal reaches only processes of the same sandbox, and so does a look at
   another process, its environment included (that takes a deny on `process-info*` and one on the
-  `kern.procargs` names; either alone leaves a way). The other runtimes' profile is unchanged.
+  `kern.procargs` names; either alone leaves a way). The other runtimes' profile is unchanged
+  (signals: since muster #1054, every runtime has the rule).
   Shown by `TestSession_AToolIsKeptIn`, `TestSession_OtherPreferences` and
   `TestPinnedServer_StartsAThreadUnderTheProfile`.
 - **`network` is declared `open` only.** The model is always outside the machine, so a session

@@ -13,6 +13,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	fleet "github.com/futurelastic/muster"
 )
 
 // The label on a real macOS: what label.go's rule stands on, with real processes.
@@ -133,6 +135,58 @@ func TestCheckLabel(t *testing.T) {
 	needLabel(t)
 	if err := checkLabel(); err != nil { // and not the answer that was kept
 		t.Fatal(err)
+	}
+}
+
+// muster #1054: a confined process cannot signal one outside its sandbox, on either
+// network posture, and can still end a child it started inside that sandbox.
+func TestProfile_DeniesSignalOutsideAndAllowsAChildInside(t *testing.T) {
+	needLabel(t)
+	outside := exec.Command("/bin/sleep", "300")
+	if err := outside.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = outside.Process.Kill(); _ = outside.Wait() })
+	pid := strconv.Itoa(outside.Process.Pid)
+
+	for _, network := range []fleet.SandboxNetwork{fleet.SandboxNetworkOpen, fleet.SandboxNetworkClosed} {
+		t.Run(string(network), func(t *testing.T) {
+			dir := ResolvePath(t.TempDir())
+			selfExe, err := os.Executable()
+			if err != nil {
+				t.Fatal(err)
+			}
+			plan := &Plan{
+				Network: network,
+				Read:    append([]string{dir, ResolvePath(filepath.Dir(selfExe))}, SystemReadRoots...),
+				Write:   []string{dir},
+			}
+			run := func(argv ...string) (string, error) {
+				argv, err := plan.WrapInline(argv)
+				if err != nil {
+					t.Fatal(err)
+				}
+				cmd := exec.Command(argv[0], argv[1:]...)
+				cmd.Dir = dir
+				out, err := cmd.CombinedOutput()
+				return string(out), err
+			}
+
+			out, err := run("/bin/kill", pid)
+			if err == nil {
+				t.Errorf("/bin/kill %s from inside the %s sandbox succeeded: %q", pid, network, out)
+			} else if !strings.Contains(strings.ToLower(out), "not permitted") {
+				t.Errorf("/bin/kill %s failed without the sandbox's refusal: %v, %q", pid, err, out)
+			}
+			if err := syscall.Kill(outside.Process.Pid, 0); err != nil {
+				t.Fatalf("the process outside the sandbox was ended: %v", err)
+			}
+
+			out, err = run("/bin/sh", "-c", `sleep 60 & p=$!; /bin/kill -TERM "$p" || exit 2; wait "$p"; [ $? -ne 0 ]`)
+			if err != nil {
+				t.Errorf("a confined process could not end its own child: %v, %q", err, out)
+			}
+		})
 	}
 }
 
