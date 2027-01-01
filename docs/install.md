@@ -2710,8 +2710,7 @@ thing that is not:
   each get their own reason;
 - a child process confined by the same mechanism was seen unable to read outside its grants,
   create a unix or UDP socket, connect to loopback under a closed network, touch shared memory,
-  read another process's environment or signal a process outside its sandbox (the service included;
-  the macOS profile denies it the same way). This is run once when the service
+  read another process's environment or signal the service. This is run once when the service
   starts, through the service's own executable, so that executable must be the file the service
   was started from;
 - for the terminal runtime, the agent CLI, run through the same launch builder a create uses,
