@@ -536,7 +536,8 @@ func TestSleep_ARelaunchCarriesTheSleepTime(t *testing.T) {
 // A listing shows a sleeping session as the session it is: idle and addressable,
 // with its engine asleep and the sleep time it is held to (muster #1026). This is
 // the list case: a caller that only lists sessions must still see that one is
-// asleep, or it cannot tell an idle engine from a stopped one.
+// asleep, or it cannot tell an idle engine from a stopped one. Every detail
+// value carries the same three facts and wakes nothing.
 func TestSleep_TheListingShowsASleepingSession(t *testing.T) {
 	d := &stub.SleepingDriver{}
 	_, srv := sleepServer(t, d, createpolicy.SleepPolicy{})
@@ -545,31 +546,40 @@ func TestSleep_TheListingShowsASleepingSession(t *testing.T) {
 	d.FinishAnswer(sess.ID)     // the answer is done: the idle clock starts
 	d.Advance(11 * time.Minute) // past the sleep time: the engine stops
 
-	before := d.Wakes(sess.ID)
-	code, items, rawB := listLocal(t, srv, "")
-	if code != http.StatusOK {
-		t.Fatalf("list = %d, want 200: %s", code, rawB)
-	}
-	var got *fleet.Session
-	for i := range items {
-		if items[i].ID == sess.ID {
-			got = &items[i]
-			break
-		}
-	}
-	if got == nil {
-		t.Fatalf("the sleeping session is not in the listing: %s", rawB)
-	}
-	if got.State.Status != fleet.StatusIdle {
-		t.Errorf("listed status = %q, want idle: a sleeping session is addressable", got.State.Status)
-	}
-	if got.State.Engine == nil || got.State.Engine.Status != fleet.EngineAsleep {
-		t.Errorf("listed engine = %+v, want asleep", got.State.Engine)
-	}
-	if got.SleepAfter != "10m" {
-		t.Errorf("listed sleepAfter = %q, want 10m", got.SleepAfter)
-	}
-	if after := d.Wakes(sess.ID); after != before {
-		t.Errorf("the listing woke the engine (%d → %d), want none", before, after)
+	for _, tc := range []struct{ name, query string }{
+		{"default", ""},
+		{"full", "&detail=full"},
+		{"summary", "&detail=summary"},
+		{"list", "&detail=list"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := d.Wakes(sess.ID)
+			code, items, rawB := listLocal(t, srv, tc.query)
+			if code != http.StatusOK {
+				t.Fatalf("list = %d, want 200: %s", code, rawB)
+			}
+			var got *fleet.Session
+			for i := range items {
+				if items[i].ID == sess.ID {
+					got = &items[i]
+					break
+				}
+			}
+			if got == nil {
+				t.Fatalf("the sleeping session is not in the listing: %s", rawB)
+			}
+			if got.State.Status != fleet.StatusIdle {
+				t.Errorf("listed status = %q, want idle: a sleeping session is addressable", got.State.Status)
+			}
+			if got.State.Engine == nil || got.State.Engine.Status != fleet.EngineAsleep {
+				t.Errorf("listed engine = %+v, want asleep", got.State.Engine)
+			}
+			if got.SleepAfter != "10m" {
+				t.Errorf("listed sleepAfter = %q, want 10m", got.SleepAfter)
+			}
+			if after := d.Wakes(sess.ID); after != before {
+				t.Errorf("the listing woke the engine (%d → %d), want none", before, after)
+			}
+		})
 	}
 }

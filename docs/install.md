@@ -2172,9 +2172,12 @@ session. One config key bounds what any caller may name:
   edit whole, naming `sleep`. `muster doctor` prints the `sleep.policy` row.
 - **A runtime that cannot sleep is not refused out of the machine's default.** A
   create that NAMES a sleep time on such a runtime is `501 sleep-unsupported`;
-  `never` is accepted and kept, and a create that names nothing is left to the
-  runtime's own default. The configured `default` is not materialised where it
-  cannot be honoured.
+  `never` is accepted, and a create that names nothing is left to the
+  runtime's own default. A runtime that never stops an idle engine honours
+  `never` without storing it, so the session lists no `sleepAfter`. Example: a
+  `tmux` session created with `"sleepAfter": "never"` reads back without the
+  field, and its engine is not stopped for idleness. The configured `default`
+  is not materialised where it cannot be honoured.
 
 To go back to the shipped behaviour, remove the `sleep` key and restart.
 

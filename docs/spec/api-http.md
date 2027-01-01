@@ -4325,8 +4325,8 @@ the runtime's own default when none is configured), and on this route empty is
 `400`.
 
 The value a session is held to is reported as `sleepAfter` (`"never"` or the
-duration; absent means the driver keeps none — nobody named one, or an older
-build), and its engine as
+duration; absent means the driver keeps none — nobody named one, an older build,
+or a runtime that never stops an idle engine), and its engine as
 `state.engine` (§2.3, `{ "status": "awake"|"waking"|"asleep", "since": "..." }`).
 A read never wakes a sleeping session, and neither does a rename or an
 interrupt; a message wakes it (`waking`, then `awake`) and is delivered then.
@@ -4334,8 +4334,11 @@ interrupt; a message wakes it (`waking`, then `awake`) and is delivered then.
 its engine by a setting of its own reports none while it does. A
 create that names a sleep time on a runtime that cannot sleep is
 `501 sleep-unsupported` before the driver is asked; `never` is accepted on such a
-runtime and kept, and a create that names no value is left to the runtime's own
-default.
+create, and a create that names no value is left to the runtime's own
+default. A runtime that never stops an idle engine honours `never` without
+storing it, so the session lists no `sleepAfter`. Example: a `tmux` session
+created with `"sleepAfter": "never"` reads back without the field, and its engine
+is not stopped for idleness.
 
 Values are held to the operator's machine-wide bounds (`sleep` in the config
 file; decision 8 of the ADR): `default` is what a create that names none is

@@ -3657,8 +3657,8 @@ caller spelled it**. `202` is intent only, like `interrupt`: the confirmation is
 `state.engine.status` changing on the events stream.
 
 A session reports the value it is held to as `sleepAfter` (`"never"` or the duration;
-absent means the driver keeps none — nobody named one, or an older build), and its
-engine as `state.engine` —
+absent means the driver keeps none — nobody named one, an older build, or a runtime
+that never stops an idle engine), and its engine as `state.engine` —
 `{ "status": "awake" | "waking" | "asleep", "since": "…" }`. A read never wakes a
 sleeping session, and neither does a rename or an interrupt; only a message does
 (`waking`, then `awake`), and it is delivered then. A sleeping session still reads
@@ -3669,7 +3669,11 @@ stays**: a runtime that stops its engine by a setting of its own reports no
 A runtime that cannot stop and start its engine **refuses every value on this route**
 `501 sleep-unsupported`, and refuses a create that names a sleep time (a duration)
 before the driver is asked. `"never"` is not a sleep time: it is accepted on such a
-runtime and kept, as a create that names no value is left to the runtime's own default.
+create, as a create that names no value is left to the runtime's own default. A
+runtime that never stops an idle engine honours `never` without storing it, so the
+session lists no `sleepAfter`. Example: a `tmux` session created with
+`"sleepAfter": "never"` reads back without the field, and its engine is not stopped
+for idleness.
 
 The verb needs the `send` grant, the grant an input needs (setting a sleep time does
 not change what the session may be given or who may drive it). A value outside the
@@ -3732,8 +3736,12 @@ engine may stay idle before it stops, and where the engine is now — `awake`,
 `asleep` still reads `state.status: "idle"`: it is addressable, and the next message
 starts the engine. `state.engine` is absent on a runtime that has no engine to stop
 (or an older peer); `sleepAfter` is absent when the driver keeps none — nobody named
-one, or an older build — which is **not** a promise the engine stays: a runtime with
-its own idle stop reports no `sleepAfter` while it stops the engine.
+one, an older build, or a runtime that never stops an idle engine — which is **not**
+a promise the engine stays: a runtime with its own idle stop reports no `sleepAfter`
+while it stops the engine. A runtime that never stops an idle engine honours `never`
+without storing it, so the session lists no `sleepAfter`. Example: a `tmux` session
+created with `"sleepAfter": "never"` reads back without the field, and its engine is
+not stopped for idleness.
 
 **`openTasks`** (#963) — the background work the session started and has not
 heard back from. **A session can be `idle` and still be waiting**: the runtime

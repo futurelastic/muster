@@ -97,15 +97,19 @@ Read the value a session is held to as `sleepAfter`, and its engine as
 | `waking` | a message arrived and the engine is starting |
 | `asleep` | the engine is stopped; the next message starts it |
 
-An absent `sleepAfter` means the driver keeps none — nobody named one, or an older
-build — and is **not** a promise the engine stays: a runtime with its own idle
-stop reports none while it stops the engine.
+An absent `sleepAfter` means the driver keeps none — nobody named one, an older
+build, or a runtime that never stops an idle engine — and is **not** a promise the
+engine stays: a runtime with its own idle stop reports none while it stops the
+engine.
 
 A read never wakes a sleeping session, and neither does a rename or an interrupt.
 Naming a sleep time (a duration like `30m`, or `0s`) on a runtime that cannot
 sleep is refused `501 sleep-unsupported` before the driver is asked. `"never"` is
-not a sleep time: it is accepted on such a runtime and kept, and a create that
-names no value is left to the runtime's own default. A value outside the
+not a sleep time: it is accepted on such a create, and a create that names no
+value is left to the runtime's own default. A runtime that never stops an idle
+engine honours `never` without storing it, so the session lists no `sleepAfter`.
+Example: a `tmux` session created with `"sleepAfter": "never"` reads back without
+the field, and its engine is not stopped for idleness. A value outside the
 machine's bounds is refused `400 sleep-out-of-bounds`, the message naming both.
 Undo a sleep time with `sleepAfter: "never"`.
 
