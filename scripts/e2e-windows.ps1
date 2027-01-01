@@ -5,10 +5,11 @@
   subprocess driver (#307, part of #303).
 
 .DESCRIPTION
-  Run by CI's `windows` job, after scripts/gate-windows.sh. It is the only place
-  the PIECES are exercised together: the release build for windows, the npm
-  packages assembled from it (--all, so a windows binary that was not built is
-  an error here and not a skipped package), the launcher, enrolment, `doctor`,
+  Run by CI's `windows-e2e` job, beside scripts/gate-windows.sh (the `windows`
+  job). It is the only place the PIECES are exercised together: the release
+  build for windows, the npm packages assembled from it (--all, so a windows
+  binary that was not built is an error here and not a skipped package), the
+  launcher, enrolment, `doctor`,
   the service started through its scheduled task, the HTTP API, and the process
   tree the subprocess driver leaves behind.
 
