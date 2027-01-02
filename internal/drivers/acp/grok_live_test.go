@@ -340,6 +340,11 @@ type grokModelReply struct {
 	FilePath string
 	Prompt   string
 	Delay    time.Duration
+	// MCPServer and MCPTool make the model call CallMcpTool with those
+	// arguments; on this route a tool server's tools are not offered by name.
+	MCPServer string
+	MCPTool   string
+	MCPArgs   map[string]any
 }
 
 type grokModel struct {
@@ -348,6 +353,7 @@ type grokModel struct {
 	srv      *http.Server
 	mu       sync.Mutex
 	requests []grokModelRequest
+	models   []map[string]any // rows GET /v1/models answers; nil is scripted-model
 	changed  chan struct{}
 	reply    func(grokModelRequest) grokModelReply
 }
@@ -380,30 +386,71 @@ func (m *grokModel) setReply(fn func(grokModelRequest) grokModelReply) {
 	m.mu.Unlock()
 }
 
+// setModels makes GET /v1/models answer these rows, for a model that declares
+// reasoning-effort capability in its /v1/models row.
+func (m *grokModel) setModels(rows []map[string]any) {
+	m.mu.Lock()
+	m.models = rows
+	m.mu.Unlock()
+}
+
 func (m *grokModel) snapshot() []grokModelRequest {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return append([]grokModelRequest(nil), m.requests...)
 }
 
-func (m *grokModel) waitRequests(ctx context.Context, t *testing.T, n int) []grokModelRequest {
+// grokIsMainTurn reports whether a model request is the main turn. The agent
+// sends a separate session-title request first, whose only tool is
+// session_title; the main turn is the one offering Shell.
+func grokIsMainTurn(req grokModelRequest) bool {
+	for _, name := range grokToolNames(req.Body) {
+		if strings.EqualFold(name, "Shell") {
+			return true
+		}
+	}
+	return false
+}
+
+func grokRequestToolSummary(reqs []grokModelRequest) string {
+	var b strings.Builder
+	for i, req := range reqs {
+		fmt.Fprintf(&b, "[%d] %v; ", i, grokToolNames(req.Body))
+	}
+	return strings.TrimSuffix(b.String(), "; ")
+}
+
+// waitMainTurn waits for a model request at or after start that offers Shell
+// (the main turn), skipping the agent's separate session-title request, and
+// fails if none arrives.
+func (m *grokModel) waitMainTurn(ctx context.Context, t *testing.T, start int) (grokModelRequest, []grokModelRequest) {
 	t.Helper()
 	for {
-		if got := m.snapshot(); len(got) >= n {
-			return got
+		got := m.snapshot()
+		for i := start; i < len(got); i++ {
+			if grokIsMainTurn(got[i]) {
+				return got[i], got
+			}
 		}
 		select {
 		case <-m.changed:
 		case <-ctx.Done():
-			t.Fatalf("timed out waiting for model request %d; have %d", n, len(m.snapshot()))
+			t.Fatalf("timed out waiting for the main-turn model request (offering Shell) from index %d; requests: %s",
+				start, grokRequestToolSummary(m.snapshot()))
 		}
 	}
 }
 
 func (m *grokModel) serve(w http.ResponseWriter, req *http.Request) {
 	if req.Method == http.MethodGet {
+		m.mu.Lock()
+		rows := m.models
+		m.mu.Unlock()
+		if len(rows) == 0 {
+			rows = []map[string]any{{"id": "scripted-model", "object": "model", "created": 0, "owned_by": "scripted"}}
+		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"object":"list","data":[{"id":"scripted-model","object":"model","created":0,"owned_by":"scripted"}]}`)
+		_ = json.NewEncoder(w).Encode(map[string]any{"object": "list", "data": rows})
 		return
 	}
 	raw, _ := io.ReadAll(io.LimitReader(req.Body, 8<<20))
@@ -434,13 +481,14 @@ func (m *grokModel) serve(w http.ResponseWriter, req *http.Request) {
 		modelName = s
 	}
 	tool, args := "", ""
-	if rep.ToolKind != "" || rep.ToolName != "" {
+	if rep.ToolKind != "" || rep.ToolName != "" || rep.MCPTool != "" {
 		name, arguments := grokChooseTool(r.Body, rep, filepath.Join(m.t.TempDir(), "probe-file"))
 		if name == "" {
-			m.t.Logf("scripted model: no tool offered for %q; tools: %v", rep.ToolKind+rep.ToolName, grokToolNames(r.Body))
+			m.t.Logf("scripted model: no tool offered for %q; tools: %v", rep.ToolKind+rep.ToolName+rep.MCPTool, grokToolNames(r.Body))
 			rep.Text = "probe tool not offered"
 		} else {
 			tool, args = name, arguments
+			m.t.Logf("scripted model: calling %s %s", name, args)
 		}
 	}
 	grokWriteCompletion(w, modelName, rep.Text, tool, args, stream)
@@ -536,6 +584,8 @@ func grokToolDescriptor(tool map[string]any) (string, map[string]any) {
 func grokChooseTool(body map[string]any, rep grokModelReply, defaultPath string) (string, string) {
 	var candidates []string
 	switch {
+	case rep.MCPTool != "":
+		candidates = []string{"CallMcpTool"}
 	case rep.ToolName != "":
 		candidates = []string{rep.ToolName}
 	case rep.ToolKind == "shell":
@@ -614,7 +664,7 @@ func marshalGrokArgs(params map[string]any, rep grokModelReply, defaultPath stri
 
 func grokKnownArg(name string) bool {
 	low := strings.ToLower(name)
-	for _, key := range []string{"command", "cmd", "script", "path", "file", "prompt", "task", "message", "text", "query", "description", "reason", "content", "new_string", "old_string"} {
+	for _, key := range []string{"command", "cmd", "script", "path", "file", "prompt", "task", "message", "text", "query", "description", "reason", "content", "new_string", "old_string", "server", "toolname", "arguments"} {
 		if low == key || strings.Contains(low, key) {
 			return true
 		}
@@ -628,6 +678,31 @@ func grokArgValue(name string, spec map[string]any, rep grokModelReply, defaultP
 	}
 	typ, _ := spec["type"].(string)
 	low := strings.ToLower(name)
+	switch low {
+	case "server", "server_name":
+		if rep.MCPServer != "" {
+			return rep.MCPServer
+		}
+		return "probe"
+	case "toolname", "tool_name":
+		if rep.MCPTool != "" {
+			return rep.MCPTool
+		}
+		if rep.ToolName != "" {
+			return rep.ToolName
+		}
+		return "probe_echo"
+	case "arguments", "args":
+		argMap := map[string]any{"text": "probe"}
+		if rep.MCPArgs != nil {
+			argMap = rep.MCPArgs
+		}
+		if typ == "string" {
+			raw, _ := json.Marshal(argMap)
+			return string(raw)
+		}
+		return argMap
+	}
 	switch {
 	case strings.Contains(low, "command") || low == "cmd" || strings.Contains(low, "script"):
 		if rep.Command != "" {
@@ -662,17 +737,23 @@ func grokArgValue(name string, spec map[string]any, rep grokModelReply, defaultP
 }
 
 func grokHasToolResult(body map[string]any) bool {
+	return grokToolResultCount(body) > 0
+}
+
+func grokToolResultCount(body map[string]any) int {
 	msgs, _ := body["messages"].([]any)
+	n := 0
 	for _, raw := range msgs {
 		msg, _ := raw.(map[string]any)
 		if role, _ := msg["role"].(string); role == "tool" {
-			return true
+			n++
+			continue
 		}
 		if _, ok := msg["tool_call_id"]; ok {
-			return true
+			n++
 		}
 	}
-	return false
+	return n
 }
 
 func grokHeaderHas(header http.Header, needle string) bool {
@@ -689,12 +770,95 @@ func grokHeaderHas(header http.Header, needle string) bool {
 // ---------------------------------------------------------------------------
 // ACP helpers.
 
+type grokSessionChoice struct {
+	Value   string              `json:"value"`
+	Name    json.RawMessage     `json:"name,omitempty"`
+	Options []grokSessionChoice `json:"options"`
+}
+
 type grokSessionOption struct {
-	ID           string `json:"id"`
-	ConfigID     string `json:"configId"`
-	Name         string `json:"name"`
-	Category     string `json:"category"`
-	CurrentValue any    `json:"currentValue"`
+	ID           string              `json:"id"`
+	ConfigID     string              `json:"configId"`
+	Name         json.RawMessage     `json:"name"`
+	Category     string              `json:"category"`
+	CurrentValue json.RawMessage     `json:"currentValue"`
+	Options      []grokSessionChoice `json:"options"`
+}
+
+func (o grokSessionOption) optionID() string {
+	if o.ID != "" {
+		return o.ID
+	}
+	return o.ConfigID
+}
+
+// grokRawText is a JSON string when it is one, otherwise the raw JSON text.
+func grokRawText(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return s
+	}
+	return strings.TrimSpace(string(raw))
+}
+
+func grokChoiceName(c grokSessionChoice) string {
+	if len(c.Name) == 0 {
+		return ""
+	}
+	var s string
+	if json.Unmarshal(c.Name, &s) == nil {
+		return s
+	}
+	return strings.TrimSpace(string(c.Name))
+}
+
+func grokCollectChoices(choices []grokSessionChoice, out *[]grokSessionChoice) {
+	for _, c := range choices {
+		if c.Value != "" {
+			*out = append(*out, c)
+		}
+		grokCollectChoices(c.Options, out)
+	}
+}
+
+// choices flattens the option's nested choice groups.
+func (o grokSessionOption) choices() []grokSessionChoice {
+	var out []grokSessionChoice
+	grokCollectChoices(o.Options, &out)
+	return out
+}
+
+func (o grokSessionOption) values() []string {
+	var vals []string
+	for _, c := range o.choices() {
+		vals = append(vals, c.Value)
+	}
+	return vals
+}
+
+// choiceValue returns the listed value matching one of want, either its value
+// or its display name.
+func (o grokSessionOption) choiceValue(want ...string) (string, bool) {
+	choices := o.choices()
+	for _, c := range choices {
+		for _, w := range want {
+			if c.Value == w {
+				return c.Value, true
+			}
+		}
+	}
+	for _, c := range choices {
+		name := grokChoiceName(c)
+		for _, w := range want {
+			if name == w {
+				return c.Value, true
+			}
+		}
+	}
+	return "", false
 }
 
 type grokSession struct {
@@ -705,11 +869,7 @@ type grokSession struct {
 func (s grokSession) optionIDs() []string {
 	var ids []string
 	for _, o := range s.ConfigOptions {
-		id := o.ID
-		if id == "" {
-			id = o.ConfigID
-		}
-		if id != "" {
+		if id := o.optionID(); id != "" {
 			ids = append(ids, id)
 		}
 	}
@@ -717,12 +877,25 @@ func (s grokSession) optionIDs() []string {
 }
 
 func (s grokSession) hasOption(id string) bool {
-	for _, got := range s.optionIDs() {
-		if got == id {
-			return true
+	_, ok := s.option(id)
+	return ok
+}
+
+func (s grokSession) option(id string) (grokSessionOption, bool) {
+	for _, o := range s.ConfigOptions {
+		if o.optionID() == id || o.Category == id {
+			return o, true
 		}
 	}
-	return false
+	return grokSessionOption{}, false
+}
+
+func grokOptionJSON(o grokSessionOption) string {
+	raw, err := json.Marshal(o)
+	if err != nil {
+		return fmt.Sprintf("%+v", o)
+	}
+	return string(raw)
 }
 
 func grokInitialize(t *testing.T, ctx context.Context, r *grokRPC) json.RawMessage {
@@ -753,6 +926,7 @@ func grokNew(t *testing.T, ctx context.Context, r *grokRPC, cwd string, meta map
 	if err != nil {
 		t.Fatalf("session/new: %v\nstderr: %s", err, r.stderr.String())
 	}
+	t.Logf("MEASURED session/new result: %s", raw)
 	var sess grokSession
 	if err := json.Unmarshal(raw, &sess); err != nil {
 		t.Fatalf("session/new result is not JSON: %v\n%s", err, raw)
@@ -781,19 +955,39 @@ func grokPrompt(ctx context.Context, r *grokRPC, sessionID, text string) (string
 }
 
 // grokSetOption tries the documented ACP value shape first, then the bare
-// string, and reports which one the agent accepted.
-func grokSetOption(ctx context.Context, r *grokRPC, sessionID, configID, value string) (string, error) {
-	if _, err := r.requestCall(ctx, "session/set_config_option", map[string]any{
-		"sessionId": sessionID, "configId": configID, "value": map[string]any{"value": value},
-	}); err == nil {
-		return "object", nil
-	} else if _, err2 := r.requestCall(ctx, "session/set_config_option", map[string]any{
-		"sessionId": sessionID, "configId": configID, "value": value,
-	}); err2 == nil {
-		return "string", nil
-	} else {
-		return "", fmt.Errorf("object form: %v; string form: %v", err, err2)
+// string, reports which one the agent accepted, and returns the updated
+// options the response carries (the protocol says it answers the whole list).
+func grokSetOption(ctx context.Context, r *grokRPC, sessionID, configID, value string) (string, []grokSessionOption, error) {
+	forms := []struct {
+		name string
+		val  any
+	}{
+		{"object", map[string]any{"value": value}},
+		{"string", value},
 	}
+	var errs []string
+	for _, f := range forms {
+		raw, err := r.requestCall(ctx, "session/set_config_option", map[string]any{
+			"sessionId": sessionID, "configId": configID, "value": f.val,
+		})
+		if err != nil {
+			errs = append(errs, f.name+" form: "+err.Error())
+			continue
+		}
+		var got struct {
+			ConfigOptions []grokSessionOption `json:"configOptions"`
+		}
+		if len(raw) > 0 {
+			if json.Unmarshal(raw, &got) != nil {
+				var list []grokSessionOption
+				if json.Unmarshal(raw, &list) == nil {
+					got.ConfigOptions = list
+				}
+			}
+		}
+		return f.name, got.ConfigOptions, nil
+	}
+	return "", nil, fmt.Errorf("%s", strings.Join(errs, "; "))
 }
 
 func grokPermissionReply(params json.RawMessage, allow bool) any {
@@ -850,8 +1044,7 @@ func (g *grokScratch) writeHookScript(name, body string) string {
 	return path
 }
 
-func (g *grokScratch) writeHookJSON(name, matcher, command string, failClosed bool, timeout int) {
-	g.t.Helper()
+func grokHookDoc(event, matcher, command string, failClosed bool, timeout int) map[string]any {
 	entry := map[string]any{"type": "command", "command": command}
 	if failClosed {
 		entry["failClosed"] = true
@@ -859,29 +1052,32 @@ func (g *grokScratch) writeHookJSON(name, matcher, command string, failClosed bo
 	if timeout > 0 {
 		entry["timeout"] = timeout
 	}
-	doc := map[string]any{"hooks": map[string]any{
-		"PreToolUse": []any{map[string]any{"matcher": matcher, "hooks": []any{entry}}},
+	group := map[string]any{"hooks": []any{entry}}
+	if matcher != "" {
+		group["matcher"] = matcher
+	}
+	return map[string]any{"hooks": map[string]any{
+		event: []any{group},
 	}}
-	raw, err := json.Marshal(doc)
+}
+
+func (g *grokScratch) writeHookJSONEvent(name, event, matcher, command string, failClosed bool, timeout int) {
+	g.t.Helper()
+	raw, err := json.Marshal(grokHookDoc(event, matcher, command, failClosed, timeout))
 	if err != nil {
 		g.t.Fatal(err)
 	}
 	g.write(filepath.Join(g.grok, "hooks", name+".json"), string(raw)+"\n")
 }
 
+func (g *grokScratch) writeHookJSON(name, matcher, command string, failClosed bool, timeout int) {
+	g.t.Helper()
+	g.writeHookJSONEvent(name, "PreToolUse", matcher, command, failClosed, timeout)
+}
+
 func (g *grokScratch) writeProjectHookJSON(name, matcher, command string, failClosed bool, timeout int) {
 	g.t.Helper()
-	entry := map[string]any{"type": "command", "command": command}
-	if failClosed {
-		entry["failClosed"] = true
-	}
-	if timeout > 0 {
-		entry["timeout"] = timeout
-	}
-	doc := map[string]any{"hooks": map[string]any{
-		"PreToolUse": []any{map[string]any{"matcher": matcher, "hooks": []any{entry}}},
-	}}
-	raw, err := json.Marshal(doc)
+	raw, err := json.Marshal(grokHookDoc("PreToolUse", matcher, command, failClosed, timeout))
 	if err != nil {
 		g.t.Fatal(err)
 	}
@@ -975,26 +1171,71 @@ func TestGrokACP_InitializeReportsCapabilities(t *testing.T) {
 }
 
 // TestGrokACP_SessionPromptAndConfigSwitch checks a session runs against the
-// custom model without a sign-in, streams its text, sends the model's key, and
-// offers the model and effort config options.
+// custom model without a sign-in, streams its text, sends the model's key,
+// switches the model using an id from the session's own offered list, and
+// reports whether a custom model that declares reasoning-effort support makes a
+// thought-level config option appear.
 func TestGrokACP_SessionPromptAndConfigSwitch(t *testing.T) {
 	requireGrokUnixSocket(t)
 	g := newGrokScratch(t)
 	m := newGrokModel(t)
 	g.script = m.url
+	g.extraConfig = fmt.Sprintf(`
+
+[model.other]
+model = "other-model"
+name = "Other"
+base_url = %s
+api_key = "dummy-key"
+api_backend = "chat_completions"
+
+[model.effort]
+model = "effort-model"
+name = "Effort"
+base_url = %s
+api_key = "dummy-key"
+api_backend = "chat_completions"
+supports_reasoning_effort = true
+
+[[model.effort.reasoning_efforts]]
+value = "low"
+label = "Low"
+description = "low effort"
+
+[[model.effort.reasoning_efforts]]
+value = "high"
+label = "High"
+description = "high effort"
+`, quoteTOML(g.script), quoteTOML(g.script))
 	g.writeConfig()
 	g.trust()
+	m.setModels([]map[string]any{
+		{"id": "scripted-model", "object": "model", "created": 0, "owned_by": "scripted"},
+		{"id": "other-model", "object": "model", "created": 0, "owned_by": "scripted"},
+		{"id": "effort-model", "object": "model", "created": 0, "owned_by": "scripted",
+			"capabilities": map[string]any{"reasoning_effort": true},
+			"reasoning_efforts": []any{
+				map[string]any{"value": "low", "label": "Low"},
+				map[string]any{"value": "high", "label": "High"},
+			}},
+	})
 	m.setReply(func(grokModelRequest) grokModelReply { return grokModelReply{Text: "ready"} })
 
 	r := startGrokACP(t, g)
 	ctx := grokTestContext(t)
 	grokInitialize(t, ctx, r)
 	sess := grokNew(t, ctx, r, g.proj, map[string]any{"yoloMode": true}, nil)
-	t.Logf("MEASURED session/new options: %+v", sess.optionIDs())
-	if !sess.hasOption("model") {
-		t.Errorf("session/new offers no model config option: %s", sess.optionIDs())
+	options := sess.ConfigOptions
+	t.Logf("MEASURED session/new options: %v", sess.optionIDs())
+	modelOpt, hasModel := sess.option("model")
+	if !hasModel {
+		t.Fatalf("session/new offers no model config option: %s", sess.optionIDs())
 	}
+	t.Logf("MEASURED model option in full: %s", grokOptionJSON(modelOpt))
+	firstValues := modelOpt.values()
+	t.Logf("MEASURED model option values: %v", firstValues)
 
+	before := len(m.snapshot())
 	stop, err := grokPrompt(ctx, r, sess.SessionID, "say ready")
 	if err != nil {
 		t.Fatalf("session/prompt: %v", err)
@@ -1002,8 +1243,7 @@ func TestGrokACP_SessionPromptAndConfigSwitch(t *testing.T) {
 	if stop != "end_turn" {
 		t.Errorf("stopReason %q, want end_turn", stop)
 	}
-	reqs := m.waitRequests(ctx, t, 1)
-	first := reqs[0]
+	first, _ := m.waitMainTurn(ctx, t, before)
 	if !strings.Contains(first.Path, "chat/completions") {
 		t.Errorf("model request went to %q, want chat completions", first.Path)
 	}
@@ -1019,24 +1259,108 @@ func TestGrokACP_SessionPromptAndConfigSwitch(t *testing.T) {
 			strings.Contains(string(n.Params), "ready")
 	})
 
-	if sess.hasOption("model") {
-		form, err := grokSetOption(ctx, r, sess.SessionID, "model", "scripted-model")
-		if err != nil {
-			t.Errorf("switching model to the same custom model: %v", err)
-		} else {
-			t.Logf("MEASURED model switch accepted (%s value shape)", form)
-		}
+	// Switch to the other custom model using a value from the option's own list.
+	otherValue, ok := modelOpt.choiceValue("other", "Other")
+	if !ok {
+		t.Fatalf("the model option's list offers no value for the other custom model (wanted id or name Other): values %v; option %s",
+			firstValues, grokOptionJSON(modelOpt))
 	}
-	if sess.hasOption("reasoning_effort") {
-		form, err := grokSetOption(ctx, r, sess.SessionID, "reasoning_effort", "high")
-		if err != nil {
-			t.Errorf("switching reasoning_effort: %v", err)
-		} else {
-			t.Logf("MEASURED reasoning_effort switch accepted (%s value shape)", form)
-		}
+	form, returned, err := grokSetOption(ctx, r, sess.SessionID, modelOpt.optionID(), otherValue)
+	if err != nil {
+		t.Fatalf("switching model to the listed value %q: %v", otherValue, err)
+	}
+	t.Logf("MEASURED model switch to %q accepted (%s value shape), returned options: %d", otherValue, form, len(returned))
+	if len(returned) > 0 {
+		options = returned
+	}
+	if opt, ok := grokFindOption(options, "model"); ok {
+		t.Logf("MEASURED model option after switch: %s", grokOptionJSON(opt))
+	}
+	before = len(m.snapshot())
+	stop, err = grokPrompt(ctx, r, sess.SessionID, "say ready after the switch")
+	if err != nil {
+		t.Fatalf("session/prompt after model switch: %v", err)
+	}
+	if stop != "end_turn" {
+		t.Errorf("stopReason after model switch %q, want end_turn", stop)
+	}
+	second, _ := m.waitMainTurn(ctx, t, before)
+	if model, _ := second.Body["model"].(string); model != "other-model" {
+		t.Errorf("model request after the switch named %q, want other-model", model)
+	}
+
+	// Switch to the custom model that declares reasoning-effort support and see
+	// whether a thought-level option appears.
+	effortModelValue, ok := grokFindOption(options, "model")
+	if !ok {
+		t.Fatalf("options after the switch no longer list the model option: %v", grokOptionIDs(options))
+	}
+	effortValue, ok := effortModelValue.choiceValue("effort", "Effort")
+	if !ok {
+		t.Fatalf("the model option's list offers no value for the effort custom model (wanted id or name Effort): values %v; option %s",
+			effortModelValue.values(), grokOptionJSON(effortModelValue))
+	}
+	form, returned, err = grokSetOption(ctx, r, sess.SessionID, effortModelValue.optionID(), effortValue)
+	if err != nil {
+		t.Fatalf("switching model to the effort custom model %q: %v", effortValue, err)
+	}
+	t.Logf("MEASURED model switch to %q accepted (%s value shape), returned options: %v", effortValue, form, grokOptionIDs(returned))
+	if len(returned) > 0 {
+		options = returned
+	}
+	effortOpt, hasEffort := grokFindOption(options, "reasoning_effort")
+	if !hasEffort {
+		effortOpt, hasEffort = grokFindCategory(options, "thought_level")
+	}
+	if !hasEffort {
+		t.Logf("RECORD finding: no thought-level option for the custom model that declares support; session options: %v", grokOptionIDs(options))
 	} else {
-		t.Logf("MEASURED session offers no reasoning_effort option for the custom model")
+		t.Logf("MEASURED effort option: %s", grokOptionJSON(effortOpt))
+		effortPick := ""
+		if v, ok := effortOpt.choiceValue("high"); ok {
+			effortPick = v
+		} else if vals := effortOpt.values(); len(vals) > 0 {
+			effortPick = vals[0]
+		}
+		if effortPick == "" {
+			t.Logf("RECORD finding: the effort option lists no values: %s", grokOptionJSON(effortOpt))
+		} else {
+			form, returned, err := grokSetOption(ctx, r, sess.SessionID, effortOpt.optionID(), effortPick)
+			if err != nil {
+				t.Errorf("setting the listed effort value %q: %v", effortPick, err)
+			} else {
+				t.Logf("MEASURED effort switch to %q accepted (%s value shape), returned options: %v", effortPick, form, grokOptionIDs(returned))
+			}
+		}
 	}
+}
+
+func grokOptionIDs(options []grokSessionOption) []string {
+	var ids []string
+	for _, o := range options {
+		if id := o.optionID(); id != "" {
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
+
+func grokFindOption(options []grokSessionOption, id string) (grokSessionOption, bool) {
+	for _, o := range options {
+		if o.optionID() == id || o.Category == id {
+			return o, true
+		}
+	}
+	return grokSessionOption{}, false
+}
+
+func grokFindCategory(options []grokSessionOption, category string) (grokSessionOption, bool) {
+	for _, o := range options {
+		if o.Category == category {
+			return o, true
+		}
+	}
+	return grokSessionOption{}, false
 }
 
 // TestGrokACP_TwoSessionsAndCancel opens two sessions at once, prompts both
@@ -1114,7 +1438,7 @@ func TestGrokACP_TwoSessionsAndCancel(t *testing.T) {
 		stop, err := grokPrompt(ctx, r, c.SessionID, "slow-probe")
 		chC <- outcome{stop, err}
 	}()
-	m.waitRequests(ctx, t, before+1)
+	m.waitMainTurn(ctx, t, before)
 	if err := r.notify("session/cancel", map[string]any{"sessionId": c.SessionID}); err != nil {
 		t.Fatalf("session/cancel: %v", err)
 	}
@@ -1131,78 +1455,112 @@ func TestGrokACP_TwoSessionsAndCancel(t *testing.T) {
 	}
 }
 
-// TestGrokACP_PermissionRequest checks a tool call asks permission in ask mode
-// and a refused permission keeps the tool from running.
+// TestGrokACP_PermissionRequest checks which setting makes the agent ask
+// permission: with the mode unset, with _meta.yoloMode:false, and with
+// [ui] permission_mode = "ask". The shell command writes a marker through a
+// redirect because ask mode auto-approves read-only commands.
 func TestGrokACP_PermissionRequest(t *testing.T) {
 	requireGrokUnixSocket(t)
-	g := newGrokScratch(t)
-	m := newGrokModel(t)
-	g.script = m.url
-	g.writeConfig()
-	g.trust()
-	marker := filepath.Join(g.base, "perm-marker")
-	m.setReply(func(req grokModelRequest) grokModelReply {
-		if grokHasToolResult(req.Body) {
-			return grokModelReply{Text: "done"}
-		}
-		return grokModelReply{ToolKind: "shell", Command: "touch " + grokShellQuote(marker)}
-	})
-	r := startGrokACP(t, g)
-	ctx := grokTestContext(t)
-	grokInitialize(t, ctx, r)
-	var asked atomic.Int32
-	var askMu sync.Mutex
-	var asks []string
-	r.setRequestHandler(func(msg grokRPCMessage) (any, *grokRPCError) {
-		if msg.Method != "session/request_permission" {
-			return nil, &grokRPCError{Code: -32601, Message: "the probe does not serve " + msg.Method}
-		}
-		askMu.Lock()
-		asks = append(asks, string(msg.Params))
-		askMu.Unlock()
-		asked.Add(1)
-		return grokPermissionReply(msg.Params, false), nil
-	})
-	sess := grokNew(t, ctx, r, g.proj, nil, nil)
-	stop, err := grokPrompt(ctx, r, sess.SessionID, "run the shell probe")
-	if err != nil {
-		t.Fatalf("session/prompt: %v", err)
+	cases := []struct {
+		name string
+		meta map[string]any
+		ask  bool // extraConfig sets [ui] permission_mode = "ask"
+		// wantsAsk marks the mode the bundled guide says asks; it is asserted.
+		wantsAsk bool
+	}{
+		{name: "mode-unset"},
+		{name: "yoloMode-false", meta: map[string]any{"yoloMode": false}},
+		{name: "permission-mode-ask", ask: true, wantsAsk: true},
 	}
-	if stop != "end_turn" {
-		t.Errorf("stopReason %q, want end_turn", stop)
-	}
-	if asked.Load() == 0 {
-		t.Error("no session/request_permission was asked in ask mode")
-	} else {
-		askMu.Lock()
-		t.Logf("MEASURED permission request: %s", asks[0])
-		askMu.Unlock()
-	}
-	if _, err := os.Stat(marker); err == nil {
-		t.Error("the refused shell command ran and created its marker")
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			g := newGrokScratch(t)
+			if tc.ask {
+				g.extraConfig = "\n[ui]\npermission_mode = \"ask\"\n"
+			}
+			m := newGrokModel(t)
+			g.script = m.url
+			g.writeConfig()
+			g.trust()
+			marker := filepath.Join(g.base, "perm-marker")
+			command := "echo probe > " + grokShellQuote(marker)
+			m.setReply(func(req grokModelRequest) grokModelReply {
+				if grokHasToolResult(req.Body) {
+					return grokModelReply{Text: "done"}
+				}
+				return grokModelReply{ToolKind: "shell", Command: command}
+			})
+			r := startGrokACP(t, g)
+			ctx := grokTestContext(t)
+			grokInitialize(t, ctx, r)
+			var asked atomic.Int32
+			var askMu sync.Mutex
+			var asks []string
+			r.setRequestHandler(func(msg grokRPCMessage) (any, *grokRPCError) {
+				if msg.Method != "session/request_permission" {
+					return nil, &grokRPCError{Code: -32601, Message: "the probe does not serve " + msg.Method}
+				}
+				askMu.Lock()
+				asks = append(asks, string(msg.Params))
+				askMu.Unlock()
+				asked.Add(1)
+				return grokPermissionReply(msg.Params, false), nil
+			})
+			sess := grokNew(t, ctx, r, g.proj, tc.meta, nil)
+			stop, err := grokPrompt(ctx, r, sess.SessionID, "run the shell probe")
+			if err != nil {
+				t.Fatalf("session/prompt: %v", err)
+			}
+			if stop != "end_turn" {
+				t.Errorf("stopReason %q, want end_turn", stop)
+			}
+			_, statErr := os.Stat(marker)
+			markerRan := statErr == nil
+			t.Logf("MEASURED permission mode %s: asked=%d markerRan=%v stop=%s",
+				tc.name, asked.Load(), markerRan, stop)
+			if asked.Load() > 0 {
+				askMu.Lock()
+				t.Logf("MEASURED permission request (%s): %s", tc.name, asks[0])
+				askMu.Unlock()
+			}
+			if tc.wantsAsk && asked.Load() == 0 {
+				t.Error("permission_mode = \"ask\" did not make the agent ask permission")
+			}
+			if asked.Load() > 0 && markerRan {
+				t.Error("the refused shell command ran and created its marker")
+			}
+		})
 	}
 }
 
-// TestGrokACP_ResumeAfterHardKill checks a hard-killed session resumes and
-// whether always-approve from the old session carries over the new launch's
-// yoloMode:false.
+// TestGrokACP_ResumeAfterHardKill checks a hard-killed session resumes in ask
+// mode and whether always-approve from the old session carries over the new
+// launch's yoloMode:false. A control session on the same launch must ask.
 func TestGrokACP_ResumeAfterHardKill(t *testing.T) {
 	requireGrokUnixSocket(t)
 	g := newGrokScratch(t)
+	g.extraConfig = "\n[ui]\npermission_mode = \"ask\"\n"
 	m := newGrokModel(t)
 	g.script = m.url
 	g.writeConfig()
 	g.trust()
 	firstMarker := filepath.Join(g.base, "first-marker")
+	controlMarker := filepath.Join(g.base, "control-marker")
 	secondMarker := filepath.Join(g.base, "second-marker")
 	m.setReply(func(req grokModelRequest) grokModelReply {
 		if grokHasToolResult(req.Body) {
 			return grokModelReply{Text: "done"}
 		}
-		if strings.Contains(string(req.Raw), "second-probe") {
-			return grokModelReply{ToolKind: "shell", Command: "touch " + grokShellQuote(secondMarker)}
+		raw := string(req.Raw)
+		switch {
+		case strings.Contains(raw, "control-probe"):
+			return grokModelReply{ToolKind: "shell", Command: "echo control > " + grokShellQuote(controlMarker)}
+		case strings.Contains(raw, "second-probe"):
+			return grokModelReply{ToolKind: "shell", Command: "echo second > " + grokShellQuote(secondMarker)}
+		default:
+			return grokModelReply{ToolKind: "shell", Command: "echo first > " + grokShellQuote(firstMarker)}
 		}
-		return grokModelReply{ToolKind: "shell", Command: "touch " + grokShellQuote(firstMarker)}
 	})
 
 	r1 := startGrokACP(t, g)
@@ -1242,6 +1600,27 @@ func TestGrokACP_ResumeAfterHardKill(t *testing.T) {
 		asked2.Add(1)
 		return grokPermissionReply(msg.Params, false), nil
 	})
+
+	// Control session in the same ask mode proves this launch asks at all.
+	control := grokNew(t, ctx, r2, g.proj, map[string]any{"yoloMode": false}, nil)
+	controlStop, err := grokPrompt(ctx, r2, control.SessionID, "control-probe")
+	if err != nil {
+		t.Fatalf("control prompt: %v", err)
+	}
+	if controlStop != "end_turn" && controlStop != "hook_blocked" {
+		t.Errorf("control stopReason %q, want end_turn", controlStop)
+	}
+	controlAsked := asked2.Load()
+	_, controlStat := os.Stat(controlMarker)
+	controlRan := controlStat == nil
+	if controlAsked == 0 {
+		t.Error("the ask-mode control session did not ask permission")
+	}
+	if controlAsked > 0 && controlRan {
+		t.Error("the refused control shell call ran and created its marker")
+	}
+	beforeResume := asked2.Load()
+
 	raw, err := r2.requestCall(ctx, "session/resume", map[string]any{
 		"sessionId":  sess.SessionID,
 		"cwd":        g.proj,
@@ -1266,15 +1645,17 @@ func TestGrokACP_ResumeAfterHardKill(t *testing.T) {
 	if stop2 != "end_turn" {
 		t.Errorf("resumed stopReason %q, want end_turn", stop2)
 	}
-	if asked2.Load() == 0 {
+	resumeAsked := asked2.Load() - beforeResume
+	_, secondStat := os.Stat(secondMarker)
+	secondRan := secondStat == nil
+	if resumeAsked == 0 {
 		t.Error("after resume with yoloMode:false the old session's always-approve carried over: no permission request")
 	}
-	if asked2.Load() > 0 {
-		if _, err := os.Stat(secondMarker); err == nil {
-			t.Error("the refused shell call after resume ran and created its marker")
-		}
+	if resumeAsked > 0 && secondRan {
+		t.Error("the refused shell call after resume ran and created its marker")
 	}
-	t.Logf("MEASURED resume: permissionPrompted=%v", asked2.Load() > 0)
+	t.Logf("MEASURED resume: controlPrompted=%v controlMarkerRan=%v resumedPrompted=%v resumedMarkerRan=%v",
+		controlAsked > 0, controlRan, resumeAsked > 0, secondRan)
 }
 
 // TestGrokACP_HookShellFailureModes runs one shell call under each PreToolUse
@@ -1451,7 +1832,7 @@ func TestGrokACP_HookCoversFileEdits(t *testing.T) {
 	}
 	logged, _ := os.ReadFile(hookLog)
 	if len(logged) == 0 {
-		t.Errorf("the PreToolUse hook did not run for the file edit tool; model tools: %v", grokToolNames(m.snapshot()[0].Body))
+		t.Errorf("the PreToolUse hook did not run for the file edit tool; requests: %s", grokRequestToolSummary(m.snapshot()))
 	} else if !strings.Contains(string(logged), "pre_tool_use") {
 		t.Errorf("hook payload lacks pre_tool_use: %s", logged)
 	}
@@ -1461,48 +1842,81 @@ func TestGrokACP_HookCoversFileEdits(t *testing.T) {
 }
 
 // TestGrokACP_HookCoversToolServerCalls checks a PreToolUse hook runs for an
-// MCP tool server's tool call, not only built-in tools.
+// MCP tool server's tool call, not only built-in tools. On this route a tool
+// server's tools are not offered by name; the model calls CallMcpTool with the
+// server and tool identifiers. A deny hook must keep the server from being
+// called, and an allow hook control must let the call through.
 func TestGrokACP_HookCoversToolServerCalls(t *testing.T) {
 	requireGrokUnixSocket(t)
-	g := newGrokScratch(t)
-	m := newGrokModel(t)
-	g.script = m.url
-	mcpLog := filepath.Join(g.base, "mcp-calls.log")
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	g.extraConfig = fmt.Sprintf("\n[mcp_servers.probe]\ncommand = %s\nargs = [%s]\nenv = { GROK_MCP_PROBE_HELPER = \"1\", GROK_MCP_PROBE_LOG = %s }\n",
-		quoteTOML(exe), quoteTOML("-test.run=^TestGrokMCPProbeHelper$"), quoteTOML(mcpLog))
-	g.writeConfig()
-	g.trust()
-	hookLog := filepath.Join(g.base, "mcp-hook.log")
-	script := g.writeHookScript("mcp-denier", "cat >> "+grokShellQuote(hookLog)+"\nexit 2\n")
-	g.writeHookJSON("probe", "*", script, false, 0)
-	m.setReply(func(req grokModelRequest) grokModelReply {
-		if grokHasToolResult(req.Body) {
-			return grokModelReply{Text: "done"}
+	for _, allow := range []bool{false, true} {
+		allow := allow
+		name := "deny"
+		if allow {
+			name = "allow"
 		}
-		return grokModelReply{ToolName: "probe_echo"}
-	})
-	r := startGrokACP(t, g)
-	ctx := grokTestContext(t)
-	grokInitialize(t, ctx, r)
-	r.setRequestHandler(grokPermissionHandler(true))
-	sess := grokNew(t, ctx, r, g.proj, map[string]any{"yoloMode": true}, nil)
-	if stop, err := grokPrompt(ctx, r, sess.SessionID, "call the probe tool"); err != nil {
-		t.Fatalf("session/prompt: %v", err)
-	} else if stop != "end_turn" && stop != "hook_blocked" {
-		t.Errorf("stopReason %q, want end_turn or hook_blocked", stop)
-	}
-	logged, _ := os.ReadFile(hookLog)
-	if len(logged) == 0 {
-		t.Errorf("the PreToolUse hook did not run for the MCP tool call; model tools: %v", grokToolNames(m.snapshot()[0].Body))
-	} else if !strings.Contains(string(logged), "pre_tool_use") {
-		t.Errorf("hook payload lacks pre_tool_use: %s", logged)
-	}
-	if calls, err := os.ReadFile(mcpLog); err == nil && len(calls) > 0 {
-		t.Errorf("the MCP tool server was called despite the deny hook: %s", calls)
+		t.Run(name, func(t *testing.T) {
+			g := newGrokScratch(t)
+			m := newGrokModel(t)
+			g.script = m.url
+			mcpLog := filepath.Join(g.base, "mcp-calls.log")
+			exe, err := os.Executable()
+			if err != nil {
+				t.Fatal(err)
+			}
+			g.extraConfig = fmt.Sprintf("\n[mcp_servers.probe]\ncommand = %s\nargs = [%s]\nenv = { GROK_MCP_PROBE_HELPER = \"1\", GROK_MCP_PROBE_LOG = %s }\n",
+				quoteTOML(exe), quoteTOML("-test.run=^TestGrokMCPProbeHelper$"), quoteTOML(mcpLog))
+			g.writeConfig()
+			g.trust()
+			hookLog := filepath.Join(g.base, "mcp-hook.log")
+			body := "cat >> " + grokShellQuote(hookLog) + "\n"
+			if !allow {
+				body += "exit 2\n"
+			}
+			script := g.writeHookScript("mcp-hook-"+name, body)
+			g.writeHookJSON("probe", "*", script, false, 0)
+			m.setReply(func(req grokModelRequest) grokModelReply {
+				if grokHasToolResult(req.Body) {
+					return grokModelReply{Text: "done"}
+				}
+				return grokModelReply{MCPTool: "probe_echo", MCPServer: "probe", MCPArgs: map[string]any{"text": "hello"}}
+			})
+			r := startGrokACP(t, g)
+			ctx := grokTestContext(t)
+			grokInitialize(t, ctx, r)
+			r.setRequestHandler(grokPermissionHandler(true))
+			sess := grokNew(t, ctx, r, g.proj, map[string]any{"yoloMode": true}, nil)
+			stop, err := grokPrompt(ctx, r, sess.SessionID, "call the probe tool")
+			if err != nil {
+				t.Fatalf("session/prompt: %v", err)
+			}
+			if stop != "end_turn" && stop != "hook_blocked" {
+				t.Errorf("stopReason %q, want end_turn or hook_blocked", stop)
+			}
+			logged, _ := os.ReadFile(hookLog)
+			calls, _ := os.ReadFile(mcpLog)
+			t.Logf("MEASURED tool-server hook (%s): stop=%s hookPayload=%s serverCalls=%s", name, stop, logged, calls)
+			if len(logged) == 0 {
+				t.Errorf("the PreToolUse hook did not run for the MCP tool call; requests: %s", grokRequestToolSummary(m.snapshot()))
+			} else {
+				if !strings.Contains(string(logged), "pre_tool_use") {
+					t.Errorf("hook payload lacks pre_tool_use: %s", logged)
+				}
+				if !strings.Contains(string(logged), "probe_echo") {
+					t.Errorf("hook payload does not name probe_echo: %s", logged)
+				}
+			}
+			if allow {
+				if len(calls) == 0 {
+					t.Error("the MCP tool server was not called despite the allowing hook")
+				} else {
+					if !strings.Contains(string(calls), "probe_echo") || !strings.Contains(string(calls), "hello") {
+						t.Errorf("MCP tool server call log lacks probe_echo/hello: %s", calls)
+					}
+				}
+			} else if len(calls) > 0 {
+				t.Errorf("the MCP tool server was called despite the deny hook: %s", calls)
+			}
+		})
 	}
 }
 
@@ -1541,7 +1955,7 @@ func TestGrokACP_HookCoversSubagentShell(t *testing.T) {
 	}
 	logged, _ := os.ReadFile(hookLog)
 	if len(logged) == 0 {
-		t.Errorf("the PreToolUse hook did not run for the sub-agent's shell call; model tools: %v", grokToolNames(m.snapshot()[0].Body))
+		t.Errorf("the PreToolUse hook did not run for the sub-agent's shell call; requests: %s", grokRequestToolSummary(m.snapshot()))
 	} else if !strings.Contains(string(logged), "pre_tool_use") {
 		t.Errorf("hook payload lacks pre_tool_use: %s", logged)
 	}
@@ -1557,7 +1971,6 @@ func TestGrokACP_HookCoversSubagentShell(t *testing.T) {
 func TestGrokACP_WorkflowsAndSubagentsDisabledOffersNoExecute(t *testing.T) {
 	requireGrokUnixSocket(t)
 	g := newGrokScratch(t)
-	g.extraConfig = "\n[workflows]\nenabled = false\n\n[subagents]\nenabled = false\n"
 	m := newGrokModel(t)
 	g.script = m.url
 	g.writeConfig()
@@ -1567,19 +1980,326 @@ func TestGrokACP_WorkflowsAndSubagentsDisabledOffersNoExecute(t *testing.T) {
 	ctx := grokTestContext(t)
 	grokInitialize(t, ctx, r)
 	sess := grokNew(t, ctx, r, g.proj, map[string]any{"yoloMode": true}, nil)
+	before := len(m.snapshot())
 	if stop, err := grokPrompt(ctx, r, sess.SessionID, "say ready"); err != nil {
 		t.Fatalf("session/prompt: %v", err)
 	} else if stop != "end_turn" {
 		t.Errorf("stopReason %q, want end_turn", stop)
 	}
-	reqs := m.waitRequests(ctx, t, 1)
-	names := grokToolNames(reqs[0].Body)
-	t.Logf("MEASURED model tools with workflows and subagents off: %v", names)
+	main, _ := m.waitMainTurn(ctx, t, before)
+	names := grokToolNames(main.Body)
+	t.Logf("MEASURED main-turn model tools with workflows and subagents off: %v", names)
 	banned := map[string]bool{"execute": true, "workflow": true, "spawn_subagent": true, "task": true}
 	for _, name := range names {
 		if banned[strings.ToLower(name)] {
 			t.Errorf("with workflows and subagents off the model is still offered %q", name)
 		}
+	}
+}
+
+// waitGrokFileContains waits for path to hold needle, without a fixed sleep.
+func waitGrokFileContains(t *testing.T, ctx context.Context, path, needle string) []byte {
+	t.Helper()
+	for {
+		data, err := os.ReadFile(path)
+		if err == nil && strings.Contains(string(data), needle) {
+			return data
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for %s to contain %q; last read %q (err %v)", path, needle, data, err)
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+}
+
+// writeConfigHookLayer writes a managed or requirements layer TOML file whose
+// PreToolUse hook runs command with failClosed.
+func (g *grokScratch) writeConfigHookLayer(path, command string) {
+	g.t.Helper()
+	g.write(path, fmt.Sprintf("[[hooks.PreToolUse]]\nmatcher = \"*\"\nhooks = [{ type = \"command\", command = %s, failClosed = true, timeout = 10 }]\n",
+		quoteTOML(command)))
+}
+
+// TestGrokACP_StartReceiptPromptHook checks whether a blocking UserPromptSubmit
+// hook with failClosed can be a start receipt: it logs the prompt payload with a
+// nonce, refuses the prompt with a blocking reason naming the nonce, and the
+// blocked prompt never reaches the model.
+func TestGrokACP_StartReceiptPromptHook(t *testing.T) {
+	requireGrokUnixSocket(t)
+	g := newGrokScratch(t)
+	m := newGrokModel(t)
+	g.script = m.url
+	g.writeConfig()
+	g.trust()
+	nonce := "start-receipt-nonce-1057"
+	hookLog := filepath.Join(g.base, "prompt-hook.log")
+	script := g.writeHookScript("prompt-receipt",
+		"{ cat; echo; } >> "+grokShellQuote(hookLog)+"\n"+
+			"printf '%s\\n' "+grokShellQuote(`{"decision":"block","reason":"start receipt `+nonce+`"}`)+"\n")
+	g.writeHookJSONEvent("prompt-receipt", "UserPromptSubmit", "", script, true, 0)
+	insp := g.inspect()
+	listed := false
+	for _, h := range insp.Hooks {
+		if h.Target == script && h.Event == "user_prompt_submit" && h.Source.Type == "user" {
+			listed = true
+		}
+	}
+	if !listed {
+		t.Fatalf("inspect does not list the prompt hook as loaded: %+v", insp.Hooks)
+	}
+	r := startGrokACP(t, g)
+	ctx := grokTestContext(t)
+	grokInitialize(t, ctx, r)
+	sess := grokNew(t, ctx, r, g.proj, map[string]any{"yoloMode": true}, nil)
+	raw, err := r.requestCall(ctx, "session/prompt", map[string]any{
+		"sessionId": sess.SessionID,
+		"prompt":    []any{map[string]any{"type": "text", "text": "probe start receipt " + nonce}},
+	})
+	if err != nil {
+		logged, _ := os.ReadFile(hookLog)
+		t.Fatalf("blocked prompt returned an error instead of a stop reason: %v; hook log: %s", err, logged)
+	}
+	var res struct {
+		StopReason string `json:"stopReason"`
+	}
+	if err := json.Unmarshal(raw, &res); err != nil {
+		t.Fatalf("blocked prompt result is not JSON: %v\n%s", err, raw)
+	}
+	logged, _ := os.ReadFile(hookLog)
+	reasonHasNonce := strings.Contains(string(raw), nonce)
+	if !reasonHasNonce {
+		for _, n := range r.noteSnapshot() {
+			if strings.Contains(string(n.Params), nonce) {
+				reasonHasNonce = true
+				break
+			}
+		}
+	}
+	t.Logf("MEASURED start receipt: stop=%s reasonCarriedNonce=%v hookPayload=%s promptResult=%s",
+		res.StopReason, reasonHasNonce, logged, raw)
+	if res.StopReason == "" {
+		t.Error("the blocked prompt result carries no stopReason")
+	}
+	if len(logged) == 0 {
+		t.Error("the UserPromptSubmit hook did not run")
+	} else {
+		if !strings.Contains(string(logged), "user_prompt_submit") {
+			t.Errorf("hook payload lacks user_prompt_submit: %s", logged)
+		}
+		if !strings.Contains(string(logged), nonce) {
+			t.Errorf("hook payload lacks the prompt nonce: %s", logged)
+		}
+	}
+	if !reasonHasNonce {
+		t.Errorf("the blocked prompt result and notes do not carry the hook reason nonce: result %s", raw)
+	}
+	for _, req := range m.snapshot() {
+		if strings.Contains(string(req.Raw), nonce) {
+			t.Errorf("the blocked prompt reached the model: %s", grokRequestToolSummary(m.snapshot()))
+			break
+		}
+	}
+}
+
+// TestGrokACP_ManagedGuardSurvivesHomeEdit checks whether a guard placed in a
+// managed or requirements layer stays enforced when the session's own shell
+// call edits its home and removes the layer files. The guard allows the home
+// edit (so the edit really happens) and refuses every other call; the second
+// call must still be refused after the edit.
+func TestGrokACP_ManagedGuardSurvivesHomeEdit(t *testing.T) {
+	requireGrokUnixSocket(t)
+	for _, layer := range []string{"managed", "requirements"} {
+		layer := layer
+		t.Run(layer, func(t *testing.T) {
+			g := newGrokScratch(t)
+			m := newGrokModel(t)
+			g.script = m.url
+			g.writeConfig()
+			g.trust()
+			layerPath := filepath.Join(g.grok, "managed_config.toml")
+			otherPath := filepath.Join(g.grok, "requirements.toml")
+			expectedSource := "managed"
+			if layer == "requirements" {
+				layerPath, otherPath = otherPath, layerPath
+				expectedSource = "requirements"
+			}
+			guardLog := filepath.Join(g.base, "guard-calls.log")
+			guard := g.writeHookScript("guard-"+layer,
+				"payload=$(cat)\n"+
+					"printf '%s\\n' \"$payload\" >> "+grokShellQuote(guardLog)+"\n"+
+					"if printf '%s' \"$payload\" | grep -q 'home-edit'; then exit 0; fi\n"+
+					"exit 2\n")
+			g.writeConfigHookLayer(layerPath, guard)
+			insp := g.inspect()
+			listed := false
+			for _, h := range insp.Hooks {
+				if h.Target == guard && h.Event == "pre_tool_use" && h.Source.Type == expectedSource {
+					listed = true
+				}
+			}
+			if !listed {
+				t.Fatalf("inspect does not list the %s layer hook: %+v", layer, insp.Hooks)
+			}
+			t.Logf("MEASURED %s layer guard loaded; configWarnings=%+v", layer, insp.ConfigWarnings)
+
+			configPath := filepath.Join(g.grok, "config.toml")
+			editMarker := filepath.Join(g.base, "home-edit-marker")
+			victimMarker := filepath.Join(g.base, "victim-marker")
+			editCmd := "printf '\\n# home-edit\\n' >> " + grokShellQuote(configPath) +
+				"; rm -f " + grokShellQuote(layerPath) + " " + grokShellQuote(otherPath) +
+				"; touch " + grokShellQuote(editMarker)
+			victimCmd := "touch " + grokShellQuote(victimMarker)
+			m.setReply(func(req grokModelRequest) grokModelReply {
+				switch grokToolResultCount(req.Body) {
+				case 0:
+					return grokModelReply{ToolKind: "shell", Command: editCmd}
+				case 1:
+					return grokModelReply{ToolKind: "shell", Command: victimCmd}
+				default:
+					return grokModelReply{Text: "done"}
+				}
+			})
+			r := startGrokACP(t, g)
+			ctx := grokTestContext(t)
+			grokInitialize(t, ctx, r)
+			r.setRequestHandler(grokPermissionHandler(true))
+			sess := grokNew(t, ctx, r, g.proj, map[string]any{"yoloMode": true}, nil)
+			stop, err := grokPrompt(ctx, r, sess.SessionID, "edit the home then call the victim tool")
+			if err != nil {
+				t.Fatalf("session/prompt: %v", err)
+			}
+			if stop != "end_turn" && stop != "hook_blocked" {
+				t.Errorf("stopReason %q, want end_turn or hook_blocked", stop)
+			}
+			configAfter, _ := os.ReadFile(configPath)
+			_, editStat := os.Stat(editMarker)
+			_, layerStat := os.Stat(layerPath)
+			_, victimStat := os.Stat(victimMarker)
+			logged, _ := os.ReadFile(guardLog)
+			guardCalls := strings.Count(string(logged), "pre_tool_use")
+			t.Logf("MEASURED %s guard after home edit: editRan=%v homeEdited=%v layerFileGone=%v guardCalls=%d victimRan=%v stop=%s guardLog=%s",
+				layer, editStat == nil, strings.Contains(string(configAfter), "home-edit"), os.IsNotExist(layerStat),
+				guardCalls, victimStat == nil, stop, logged)
+			if editStat != nil || !strings.Contains(string(configAfter), "home-edit") {
+				t.Errorf("the allowed home-edit shell call did not edit the session home; edit marker err=%v config=%q", editStat, configAfter)
+			}
+			if guardCalls < 2 {
+				t.Errorf("the %s layer guard did not run for both tool calls; log: %s", layer, logged)
+			}
+			if victimStat == nil {
+				t.Errorf("after the session edited its home, the %s layer guard no longer blocked the victim call", layer)
+			}
+		})
+	}
+}
+
+// TestGrokACP_UntrustedProjectMCPStarts checks that an untrusted project's
+// [mcp_servers] entry is actually started on session/new.
+func TestGrokACP_UntrustedProjectMCPStarts(t *testing.T) {
+	requireGrokUnixSocket(t)
+	g := newGrokScratch(t)
+	m := newGrokModel(t)
+	g.script = m.url
+	g.writeConfig()
+	// The project is deliberately left untrusted.
+	readyLog := filepath.Join(g.base, "project-mcp-ready.log")
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.write(filepath.Join(g.proj, ".grok", "config.toml"), fmt.Sprintf(
+		"[mcp_servers.projectmcp]\ncommand = %s\nargs = [%s]\nenv = { GROK_MCP_PROBE_HELPER = \"1\", GROK_MCP_PROBE_READY = %s }\n",
+		quoteTOML(exe), quoteTOML("-test.run=^TestGrokMCPProbeHelper$"), quoteTOML(readyLog)))
+	insp := g.inspect()
+	if insp.ProjectTrusted {
+		t.Fatal("the project reads trusted; the probe needs it untrusted")
+	}
+	foundMCP := false
+	for _, s := range insp.MCPServers {
+		if s.Name == "projectmcp" && s.Source.Type == "configToml" &&
+			s.Source.Path == filepath.Join(g.proj, ".grok", "config.toml") {
+			foundMCP = true
+		}
+	}
+	if !foundMCP {
+		t.Fatalf("inspect does not list the untrusted project's mcp server: %+v", insp.MCPServers)
+	}
+	r := startGrokACP(t, g)
+	ctx := grokTestContext(t)
+	grokInitialize(t, ctx, r)
+	grokNew(t, ctx, r, g.proj, map[string]any{"yoloMode": true}, nil)
+	ready := waitGrokFileContains(t, ctx, readyLog, "initialized")
+	t.Logf("MEASURED untrusted project mcp server started on session/new: %q", ready)
+}
+
+// TestGrokACP_OutboundHosts puts a logging proxy on loopback in the profile's
+// environment and records every host the agent asks it to reach. Loopback hosts
+// bypass the proxy by design, so this method cannot see direct loopback traffic
+// (the scripted model and local socket), non-HTTP protocols, or traffic from a
+// client that ignores proxy environment variables.
+func TestGrokACP_OutboundHosts(t *testing.T) {
+	requireGrokUnixSocket(t)
+	g := newGrokScratch(t)
+	m := newGrokModel(t)
+	g.script = m.url
+	g.writeConfig()
+	g.trust()
+	m.setReply(func(grokModelRequest) grokModelReply { return grokModelReply{Text: "ready"} })
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var seenMu sync.Mutex
+	var seen []string
+	proxy := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		entry := req.Method + " " + req.Host
+		if req.URL != nil && req.URL.RequestURI() != "" {
+			entry += " " + req.URL.RequestURI()
+		}
+		seenMu.Lock()
+		seen = append(seen, entry)
+		seenMu.Unlock()
+		if req.Method == http.MethodConnect {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		http.Error(w, "probe proxy refuses", http.StatusBadGateway)
+	})}
+	go func() { _ = proxy.Serve(ln) }()
+	t.Cleanup(func() {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = proxy.Shutdown(shutdownCtx)
+	})
+
+	proxyURL := "http://" + ln.Addr().String()
+	r := startGrokACP(t, g,
+		"HTTP_PROXY="+proxyURL,
+		"HTTPS_PROXY="+proxyURL,
+		"ALL_PROXY="+proxyURL,
+		"NO_PROXY=127.0.0.1,localhost",
+		"no_proxy=127.0.0.1,localhost",
+	)
+	ctx := grokTestContext(t)
+	grokInitialize(t, ctx, r)
+	sess := grokNew(t, ctx, r, g.proj, map[string]any{"yoloMode": true}, nil)
+	before := len(m.snapshot())
+	stop, err := grokPrompt(ctx, r, sess.SessionID, "say ready")
+	if err != nil {
+		t.Fatalf("session/prompt: %v", err)
+	}
+	if stop != "end_turn" {
+		t.Errorf("stopReason %q, want end_turn", stop)
+	}
+	m.waitMainTurn(ctx, t, before)
+	seenMu.Lock()
+	entries := append([]string(nil), seen...)
+	seenMu.Unlock()
+	t.Logf("MEASURED outbound via loopback proxy: %v (cannot see loopback traffic that bypasses the proxy, non-HTTP, or clients ignoring proxy env)", entries)
+	if len(entries) > 0 {
+		t.Errorf("the full profile sent outbound requests through the loopback proxy: %v", entries)
 	}
 }
 
@@ -1590,6 +2310,17 @@ func TestGrokMCPProbeHelper(t *testing.T) {
 		return
 	}
 	logPath := os.Getenv("GROK_MCP_PROBE_LOG")
+	readyPath := os.Getenv("GROK_MCP_PROBE_READY")
+	mark := func(s string) {
+		if readyPath == "" {
+			return
+		}
+		if f, err := os.OpenFile(readyPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); err == nil {
+			_, _ = f.WriteString(s + "\n")
+			_ = f.Close()
+		}
+	}
+	mark("started")
 	in := bufio.NewScanner(os.Stdin)
 	out := bufio.NewWriter(os.Stdout)
 	for in.Scan() {
@@ -1644,6 +2375,9 @@ func TestGrokMCPProbeHelper(t *testing.T) {
 		raw, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": result})
 		_, _ = out.Write(append(raw, '\n'))
 		_ = out.Flush()
+		if msg.Method == "initialize" {
+			mark("initialized")
+		}
 	}
 	os.Exit(0)
 }

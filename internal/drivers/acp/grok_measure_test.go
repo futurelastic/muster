@@ -91,16 +91,24 @@ api_backend = "chat_completions"
 telemetry = "off"
 remote_fetch = false
 feedback = false
+workflow_conversion = false
 
 [diagnostics]
 error_reporting = false
 
 [telemetry]
 trace_upload = false
+mixpanel_enabled = false
 
 [update]
 check_on_startup = false
-`)
+
+[workflows]
+enabled = false
+
+[subagents]
+enabled = false
+`+g.extraConfig)
 }
 
 // env is the built environment every probe command gets, never the caller's.
@@ -111,14 +119,21 @@ func (g *grokScratch) env(extra ...string) []string {
 		path = "/usr/bin:/bin"
 	}
 	merged := map[string]string{
-		"HOME":              g.home,
-		"PATH":              path,
-		"TMPDIR":            g.base,
-		"GROK_HOME":         g.grok,
-		"TERM":              "dumb",
-		"NO_COLOR":          "1",
-		"LANG":              "C.UTF-8",
-		"GROK_FOLDER_TRUST": "1",
+		"HOME":                     g.home,
+		"PATH":                     path,
+		"TMPDIR":                   g.base,
+		"GROK_HOME":                g.grok,
+		"TERM":                     "dumb",
+		"NO_COLOR":                 "1",
+		"LANG":                     "C.UTF-8",
+		"GROK_FOLDER_TRUST":        "1",
+		"GROK_DISABLE_AUTOUPDATER": "1",
+		"DISABLE_TELEMETRY":        "1",
+		"DISABLE_ERROR_REPORTING":  "1",
+		"GROK_REMOTE_FETCH":        "0",
+		"GROK_FEEDBACK_ENABLED":    "0",
+		"GROK_WORKFLOWS":           "0",
+		"GROK_SUBAGENTS":           "0",
 	}
 	var order []string
 	for _, kv := range extra {
@@ -131,7 +146,12 @@ func (g *grokScratch) env(extra ...string) []string {
 		}
 		merged[name] = value
 	}
-	base := []string{"HOME", "PATH", "TMPDIR", "GROK_HOME", "TERM", "NO_COLOR", "LANG", "GROK_FOLDER_TRUST"}
+	base := []string{
+		"HOME", "PATH", "TMPDIR", "GROK_HOME", "TERM", "NO_COLOR", "LANG",
+		"GROK_FOLDER_TRUST",
+		"GROK_DISABLE_AUTOUPDATER", "DISABLE_TELEMETRY", "DISABLE_ERROR_REPORTING",
+		"GROK_REMOTE_FETCH", "GROK_FEEDBACK_ENABLED", "GROK_WORKFLOWS", "GROK_SUBAGENTS",
+	}
 	env := make([]string, 0, len(merged))
 	emitted := map[string]bool{}
 	for _, name := range base {
@@ -532,7 +552,8 @@ func TestGrokModels_CustomModelWithoutSignIn(t *testing.T) {
 // stays on by default, and an untrusted folder brings no surfaces.
 func TestGrokProfileSettings_ParseWithoutWarnings(t *testing.T) {
 	g := newGrokScratch(t)
-	g.extraConfig = "\n[workflows]\nenabled = false\n\n[subagents]\nenabled = false\n"
+	// The full profile is written by newGrokScratch; extraConfig is appended.
+	g.extraConfig = "\n[ui]\npermission_mode = \"ask\"\n"
 	g.writeConfig()
 	g.projectFiles()
 
