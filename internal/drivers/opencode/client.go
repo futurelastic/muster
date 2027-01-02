@@ -188,6 +188,11 @@ type wireMessage struct {
 // response that merely looks empty, which is the distinction §5.7 and
 // #55's second trap both turn on.
 func (d *Driver) do(ctx context.Context, srv *server, method, path string, body, out any) error {
+	// A read-only shell holding a parked session's history copy answers here,
+	// before anything else (muster #1033; history.go).
+	if srv.copy != nil {
+		return srv.copy.serve(d, method, path, out)
+	}
 	// A read of a message list is shared with whoever else is reading it, and every
 	// request is held to the runtime's cap (engineflight.go, muster #562).
 	if method == "GET" && body == nil && isMessageListPath(path) {

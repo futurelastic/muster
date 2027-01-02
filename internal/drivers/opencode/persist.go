@@ -125,6 +125,12 @@ type sessionRecord struct {
 	// (the idle stop still applies) and a build that does not know the field
 	// ignores it — which is exactly how an older build behaved before this.
 	SleepNever bool `json:"sleepNever,omitempty"`
+	// SleepAfter is the session's own sleep time (muster #1033), as the caller
+	// spelled it ("0s", "5m", "never"); empty when nobody said and the machine's
+	// idle stop applies. Optional, so a record from before it existed reads as
+	// "no own time" and a build that does not know the field ignores it. SleepNever
+	// is still written for "never" so an older build reads it too.
+	SleepAfter string `json:"sleepAfter,omitempty"`
 	// ContextRef is the PATH of the context file the create named (muster #371),
 	// never its text: a restart reads the file again, so the record holds nothing
 	// a brief might contain.
@@ -199,10 +205,40 @@ func (r *sessionRecord) recreateReason() string {
 		strings.Join(r.EnvNames, ", "))
 }
 
+// sleepValue is the session's own sleep time as this record states it: sleepAfter,
+// else "never" when an older record only set sleepNever, else empty (muster #1033).
+func (r *sessionRecord) sleepValue() fleet.SleepAfter {
+	if r.SleepAfter != "" {
+		return fleet.SleepAfter(r.SleepAfter)
+	}
+	if r.SleepNever {
+		return fleet.SleepNever
+	}
+	return ""
+}
+
 // recordStore is the directory of records.
-type recordStore struct{ dir string }
+type recordStore struct {
+	dir string
+	// beforeWrite, when set, is called on every record just before it is encoded:
+	// the driver uses it to keep the session's sleep fields from being undone by a
+	// writer that read an older record (muster #1033).
+	beforeWrite func(*sessionRecord)
+}
 
 func (s *recordStore) path(id string) string { return filepath.Join(s.dir, id+".json") }
+
+// historyDir is where the copies of session history taken at a park are kept
+// (muster #1033): a sibling of the records folder, so record listing and the
+// record's own cleanup never see them.
+func (s *recordStore) historyDir() string {
+	return filepath.Join(filepath.Dir(s.dir), "history")
+}
+
+// historyPath is the copy kept for id. safeID is checked by the caller.
+func (s *recordStore) historyPath(id string) string {
+	return filepath.Join(s.historyDir(), id+".history")
+}
 
 // safeID reports whether id can be a file name: the runtime's ids are
 // alphanumeric, and anything else is refused rather than escaped.
@@ -226,6 +262,9 @@ func (s *recordStore) write(r *sessionRecord) error {
 		return fmt.Errorf("opencode: the runtime returned a session id (%q) that cannot be stored", r.ID)
 	}
 	r.Version = recordVersion
+	if s.beforeWrite != nil {
+		s.beforeWrite(r)
+	}
 	raw, err := json.MarshalIndent(r, "", "  ")
 	if err != nil {
 		return err
@@ -274,11 +313,35 @@ func (s *recordStore) remove(id string) error {
 	if !safeID(id) {
 		return nil
 	}
-	_ = os.Remove(s.trailPath(id)) // a list left behind has no reader: nothing names the session
+	_ = os.Remove(s.trailPath(id))   // a list left behind has no reader: nothing names the session
+	_ = os.Remove(s.historyPath(id)) // a copy of a closed session is never read again
 	if err := os.Remove(s.path(id)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	return nil
+}
+
+// pruneHistory deletes every file in the history folder that is not the copy of an
+// existing record, and every stray temporary file (muster #1033). A copy with no
+// record has no reader; one left by a crash or by a build that did not delete it
+// on close would otherwise stay at rest forever.
+func (s *recordStore) pruneHistory() {
+	dir := s.historyDir()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || !strings.HasSuffix(name, ".history") {
+			_ = os.Remove(filepath.Join(dir, name)) // a temporary file or anything else
+			continue
+		}
+		id := strings.TrimSuffix(name, ".history")
+		if !safeID(id) || s.load(id) == nil {
+			_ = os.Remove(filepath.Join(dir, name))
+		}
+	}
 }
 
 // load reads the record of id, or nil when there is none that this build can

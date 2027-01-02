@@ -313,6 +313,11 @@ type server struct {
 	// stays for this server's life, and a failed revive replaces the note, never
 	// edits it.
 	park atomic.Pointer[parkNote]
+	// copy is the history copy a read-only shell server serves from (muster
+	// #1033; history.go). Nil on every real server.
+	copy *historyCopy
+	// awakeSince is when this server was placed, for state.engine (muster #1033).
+	awakeSince time.Time
 	// lastActive is when this server last did something for its session, in unix
 	// nanoseconds: it started, this driver wrote to it, or its event stream said the
 	// session changed (park.go).

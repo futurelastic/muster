@@ -559,6 +559,21 @@ type Driver struct {
 	idleStopCh     chan struct{}
 	idleDone       chan struct{}
 	idleStopOnce   sync.Once
+	// historyCap and historyBudget are the seams on the history copy taken at a
+	// stop (history.go, muster #1033): zero takes the defaults. historyTurnsOnly
+	// keeps only what a turns read needs (WithHistoryTurnsOnly), which pairs with
+	// the service's refusal of the record routes.
+	historyCap       int64
+	historyBudget    time.Duration
+	historyTurnsOnly bool
+	// noOwnSleepTimer turns the sweep's own-time timer off (muster #1033), so a
+	// test drives those passes by hand. idleKick wakes the sweep's own-time pass.
+	noOwnSleepTimer bool
+	idleKick        chan struct{}
+	// stopCtx is cancelled first in Shutdown and bounds every history copy
+	// (muster #1033, park.go).
+	stopCtx    context.Context
+	stopCancel context.CancelFunc
 	// memLimit is the most resident memory one session's runtime (the processes that
 	// make it up — rss_linux.go, muster #770) may hold before this driver stops it and
 	// starts it again on the next input (muster #534; memguard.go). Zero is off, and it
@@ -1034,6 +1049,22 @@ func WithCredential(username, password string) Option {
 
 func withClock(f func() time.Time) Option { return func(d *Driver) { d.now = f } }
 
+// WithHistoryTurnsOnly keeps only what a turns read can return in the history
+// copy a parked session answers from (muster #1033, history.go). A service
+// that refuses the record routes sets it, so the copy never holds message
+// content the refusal means to keep out of the state directory.
+func WithHistoryTurnsOnly() Option { return func(d *Driver) { d.historyTurnsOnly = true } }
+
+// withNoOwnSleepTimer turns the idle sweep's own-time timer off (muster #1033):
+// a test drives those passes by hand through idleKick.
+func withNoOwnSleepTimer() Option { return func(d *Driver) { d.noOwnSleepTimer = true } }
+
+// withHistoryLimits sets the cap on one history copy and the time one may take
+// (muster #1033). Unexported: a test seam.
+func withHistoryLimits(cap int64, budget time.Duration) Option {
+	return func(d *Driver) { d.historyCap, d.historyBudget = cap, budget }
+}
+
 // withDirSweep sets the interval of the repeated directory sweep and the listing of
 // running servers it uses. Unexported: a test seam.
 func withDirSweep(every time.Duration, scan func(string) ([]serverProc, int, error)) Option {
@@ -1088,6 +1119,7 @@ func New(ctx context.Context, machine fleet.MachineId, opts ...Option) (*Driver,
 		return nil, err
 	}
 	d.providers = pol
+	d.stopCtx, d.stopCancel = context.WithCancel(context.Background())
 
 	if d.baseURL != "" {
 		// Test/advanced seam: the caller already has a server (real or
@@ -1234,6 +1266,11 @@ func (d *Driver) Shutdown() error {
 	}
 	d.seen = make(map[string]knownSession)
 	d.mu.Unlock()
+	// muster #1033: cancel every history copy FIRST, so a copy a stop is taking
+	// ends at once instead of holding Shutdown for its budget.
+	if d.stopCancel != nil {
+		d.stopCancel()
+	}
 	// muster #670: cancel the detached sends FIRST. A send holds a request slot on
 	// a server about to be paused and its post goroutine can hold the session's
 	// lifecycle lock; a sweep or a replacement step that waits on either would

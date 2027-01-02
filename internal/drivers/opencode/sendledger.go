@@ -679,6 +679,20 @@ func (l *sendLedger) interrupt(id string) {
 	}
 }
 
+// pending reports whether the ledger holds an unsettled entry for session id
+// (muster #1033): a send still waiting for the lifecycle lock or posting, an
+// opening prompt included. A parked session with one is not parked after all.
+func (l *sendLedger) pending(id string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, e := range l.ents {
+		if e.id == id && !e.settled {
+			return true
+		}
+	}
+	return false
+}
+
 // forget removes every entry of id and answers its waiters ErrNoSuchSession. It
 // is called from forgetSeen, the one place a session is really forgotten, so a
 // refused Close leaves the entry — and its waiters — as they were.
