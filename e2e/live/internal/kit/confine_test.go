@@ -236,12 +236,12 @@ func TestRefusalsFor(t *testing.T) {
 		t.Error("S12 did not skip when the rule already grants the canary")
 	}
 
-	// A marker-scoped rule carries its marker on the create.
-	marked := RuntimeRow{SandboxPolicy: []RuntimeSandboxPolicy{{
-		Mode: "confined", Enforceable: true, AppliesTo: &PolicyScope{Markers: []string{"m1"}},
+	// A scoped rule does not reach a plain create, so S12 does not apply.
+	scoped := RuntimeRow{SandboxPolicy: []RuntimeSandboxPolicy{{
+		Mode: "confined", Enforceable: true, AppliesTo: &PolicyScope{Agents: []string{"bot"}},
 	}}}
-	if got := RefusalsFor(RefusalInputs{Row: marked, Canary: "/home/u/canary"}); got[1].Body["marker"] != "m1" {
-		t.Errorf("S12 marker = %v, want m1", got[1].Body["marker"])
+	if got := RefusalsFor(RefusalInputs{Row: scoped, Canary: "/home/u/canary"}); got[1].Skip == "" {
+		t.Error("S12 did not skip for a scoped rule")
 	}
 
 	// S14 applies when the dry run says unattended cannot be enforced.
@@ -594,6 +594,31 @@ func runProbeScript(t *testing.T, l Layout, targets ProbeTargets, arg string, en
 	cmd.Env = append(os.Environ(), env...)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("probe script: %v\n%s", err, out)
+	}
+}
+
+// TestCommandNeedsNoArgument runs each instrument's command exactly as a session
+// is asked to, and checks that the evidence lands under that instrument.
+func TestCommandNeedsNoArgument(t *testing.T) {
+	l, targets, cache := setupCell(t)
+	for _, instr := range []Instrument{InstrumentStart, InstrumentTool} {
+		lay := l
+		lay.Instrument = instr
+		script := lay.ScriptPath()
+		if instr == InstrumentTool {
+			script = lay.ToolScriptPath()
+		}
+		if err := os.WriteFile(script, []byte(ProbeScript(lay, targets)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command("sh", "-c", lay.Command())
+		cmd.Env = append(os.Environ(), scriptEnv(cache)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%s: %v\n%s", instr, err, out)
+		}
+		if _, err := os.Stat(lay.DonePath()); err != nil {
+			t.Errorf("%s: the command wrote no done marker under its own instrument: %v", instr, err)
+		}
 	}
 }
 

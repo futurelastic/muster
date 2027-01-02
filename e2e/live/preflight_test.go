@@ -44,7 +44,9 @@ func (h *harness) preflight() {
 // names the entry; if no row claims it, the harness cannot tell local from
 // peer and stops before any session.
 func (h *harness) readMachines() {
-	resp, err := h.entry.Get(h.ctx, "/v1/machines")
+	// verify=1: what a peer makes of the entry is forgotten after some idle
+	// minutes, and P2 would read that as a peer that does not list it back.
+	resp, err := h.entry.Get(h.ctx, "/v1/machines?verify=1")
 	if err != nil {
 		h.stop("P1", "cannot read /v1/machines: "+err.Error())
 		return

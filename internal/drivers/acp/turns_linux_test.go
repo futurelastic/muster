@@ -474,9 +474,12 @@ func reached(t *testing.T, d *Driver, s fleet.Session) {
 
 // A keeper that does not journal a prompt in time: the line is still on its way,
 // so the connection is given up before anybody else may write.
+//
+// The confirm limit stays the rig's own (muster #1004). It bounds the sends that
+// follow the thaw too, and one shortened to make the stalled send quick is one a
+// loaded machine does not always meet.
 func TestSend_AStalledKeeperNeverGivesTheAgentTwoPrompts(t *testing.T) {
 	r, cfg := sessionRig(t)
-	cfg.limits.confirm = 300 * time.Millisecond
 	d := open(t, cfg)
 	s := mustCreate(t, d, in(t.TempDir()))
 	thaw := r.freeze(d, s)
@@ -509,7 +512,8 @@ func TestSend_AStalledKeeperNeverGivesTheAgentTwoPrompts(t *testing.T) {
 func TestSend_ALargeMessageToAStalledKeeper(t *testing.T) {
 	large := "WAIT " + strings.Repeat("x", 4<<20)
 	// stalled is a session whose keeper does not read, on a connection the test
-	// holds, so that it can tell when the message is on it.
+	// holds, so that it can tell when the message is on it. confirm also bounds
+	// what is sent once the keeper runs again.
 	stalled := func(t *testing.T, confirm time.Duration) (*rig, *Driver, fleet.Session, func(), *link) {
 		r, cfg := sessionRig(t)
 		cfg.limits.confirm = confirm
@@ -535,7 +539,9 @@ func TestSend_ALargeMessageToAStalledKeeper(t *testing.T) {
 	const slack = 3 * time.Second
 
 	t.Run("send", func(t *testing.T) {
-		const confirm = 300 * time.Millisecond
+		// The rig's own limit, not a short one: the message after the thaw is
+		// given the same, and has to be taken within it (muster #1004).
+		confirm := quick().confirm
 		r, d, s, thaw, l := stalled(t, confirm)
 		select {
 		case receipt := <-sending(d, s):
@@ -813,5 +819,43 @@ func TestSend_ALinkThatHasEnded(t *testing.T) {
 	receipt, err := (&Driver{}).ready(&session{up: true, link: l})
 	if receipt != nil || !errors.Is(err, driver.ErrSessionNotReady) {
 		t.Errorf("ready answered %+v, %v", receipt, err)
+	}
+}
+
+// The ACP continuation cursor binds the agent session, its start, the exact
+// frame/stamp and the byte offset (#1019 rework).
+func TestRestCursor_BindsTheSessionAndTheFrame(t *testing.T) {
+	at := time.Date(2026, 10, 4, 10, 0, 4, 0, time.UTC)
+	rec := record{ID: "session-1", StartedAt: at}
+	m := mark{place: place{seq: 7, n: 2}, stamp: at.Add(time.Second), at: at.Add(2 * time.Second)}
+	rest := restCursor(rec, m, 65536)
+	got, err := readCursor("rest", tagRest, rest, rec)
+	if err != nil {
+		t.Fatalf("readCursor(rest): %v", err)
+	}
+	if got.Session != "session-1" || got.Started != at.UnixMilli() || got.Seq != 7 || got.N != 2 || got.O != 65536 || got.At != m.stamp.UnixNano() {
+		t.Fatalf("cursor = %+v", got)
+	}
+	if _, err := readCursor("rest", tagRest, rest, record{ID: "session-2", StartedAt: at}); !errors.Is(err, fleet.ErrAmbiguousTarget) {
+		t.Errorf("other session: err = %v, want ErrAmbiguousTarget", err)
+	}
+	if _, err := readCursor("rest", tagRest, rest, record{ID: "session-1", StartedAt: at.Add(time.Hour)}); !errors.Is(err, fleet.ErrAmbiguousTarget) {
+		t.Errorf("other startedAt: err = %v, want ErrAmbiguousTarget", err)
+	}
+	// At the floor find reports "no mark before" with no error: the caller
+	// must treat after == 0 as the conflict, not as a fresh place.
+	if after, _, err := got.find(nil, got.Seq); err != nil || after != 0 {
+		t.Errorf("dropped frame at floor: after=%d err=%v, want after=0 with no error", after, err)
+	}
+	m.stamp = m.stamp.Add(time.Second)
+	if _, _, err := got.find([]mark{m}, 0); !errors.Is(err, fleet.ErrAmbiguousTarget) {
+		t.Errorf("rewritten frame: err = %v, want ErrAmbiguousTarget", err)
+	}
+	turns := cursorAt(tagTurns, rec, mark{place: place{seq: 8, n: 0}, stamp: at}, 0)
+	if _, err := readCursor("rest", tagRest, turns, rec); err == nil {
+		t.Error("next as rest was accepted")
+	}
+	if _, err := readCursor("since", tagTurns, rest, rec); err == nil {
+		t.Error("rest as since was accepted")
 	}
 }

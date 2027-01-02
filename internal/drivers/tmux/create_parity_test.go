@@ -147,40 +147,24 @@ func TestCollidingNameIsNumberedRatherThanRefused(t *testing.T) {
 	}
 }
 
-// The counter goes BEFORE the trailing marker, because the marker is what
-// tooling keys on. A name whose marker has a number after it is no longer a
-// marked name — and that would break exactly at the moment there are two
-// sessions of the same type, which is the ordinary case.
-func TestCollisionNumberGoesBeforeTheMarkerNotAfterIt(t *testing.T) {
+// The counter goes BEFORE any trailing decoration, because the icon is the
+// tail a reader keys on. A numbered session that moved the counter behind the
+// icon would read as a name whose decoration changed.
+func TestCollisionNumberGoesBeforeTheTrailingDecoration(t *testing.T) {
 	f := twoSessions() // holds "alpha💬"
-	_, argv := createWith(t, f, fleet.SessionSpec{Name: "alpha", Marker: "💬", Cwd: "/work/x"})
-	got := sessionNameOf(argv)
-	if got != "alpha-2💬" {
+	_, argv := createWith(t, f, fleet.SessionSpec{Name: "alpha💬", Cwd: "/work/x"})
+	if got := sessionNameOf(argv); got != "alpha-2💬" {
 		t.Errorf("numbered name = %q, want %q", got, "alpha-2💬")
 	}
-	if strings.HasSuffix(got, "2") {
-		t.Error("the counter landed after the marker; the session is no longer recognisable " +
-			"as its type by anything reading a trailing marker")
-	}
 }
 
-// Carry a marker, never stack it. Without the guard a name that already ends in
-// one gains a second on every pass, and the doubled form is a DIFFERENT session
-// name — so the next lookup misses and creates yet another session.
-func TestMarkerIsCarriedNotStacked(t *testing.T) {
+// muster #935: no marker is appended to a name; whatever trailing decoration
+// the caller put on it is kept as given.
+func TestNameKeepsItsDecoration(t *testing.T) {
 	f := twoSessions()
-	_, argv := createWith(t, f, fleet.SessionSpec{Name: "release📋", Marker: "💬", Cwd: "/work/x"})
+	_, argv := createWith(t, f, fleet.SessionSpec{Name: "release📋", Cwd: "/work/x"})
 	if got := sessionNameOf(argv); got != "release📋" {
-		t.Errorf("name = %q, want the existing marker kept and nothing appended", got)
-	}
-}
-
-// A session created with no marker still gets one if the caller asks.
-func TestMarkerIsAppliedWhenAsked(t *testing.T) {
-	f := twoSessions()
-	_, argv := createWith(t, f, fleet.SessionSpec{Name: "fresh", Marker: "💬", Cwd: "/work/x"})
-	if got := sessionNameOf(argv); got != "fresh💬" {
-		t.Errorf("name = %q, want %q", got, "fresh💬")
+		t.Errorf("name = %q, want release📋 unchanged", got)
 	}
 }
 

@@ -495,6 +495,7 @@ build.
 | `F-PROMPTHOOK` | warn | A `PermissionRequest` hook is handed a question, a new file and a sub-agent's command under the field names this driver reads, each matching the dialog the candidate draws for it, and `PostToolUse` and `UserPromptSubmit` run as read: how a prompt's words are taken from the runtime while the screen wraps or cuts them off (#663). A renamed or dropped field leaves the prompt read from the screen alone, which is why this warns and does not gate. The candidate is run against a stand-in model endpoint on loopback, with a home directory of its own, so no account is used and nothing is spent. | `internal/promptevent/spool.go#HookInput`, `internal/promptevent/match.go#Apply`, `internal/drivers/tmux/promptfacts.go#promptHooks` |
 | `F-MODE` | warn | The driver reads the permission mode a live session shows: a session created with the permission mode `default` reads as default and one started in bypass-permissions mode reads as bypass, and the candidate still contains the wording of the accept-edits, plan and auto indicator rows. What a session created without a mode comes up in is reported as an observation and never judged: it is the runtime's own default. The other three modes cannot be entered without pressing keys in a session other checks share, so their wording is checked statically. | `internal/drivers/tmux/permissionmode.go#permissionModeOf` |
 | `C1` | must | A working directory the driver seeds as trusted starts without the folder-trust dialog, and without the external-imports dialog although its instruction file imports a file from outside it, so a session created there reaches its composer on its own. | `internal/trustseed/trustseed.go#Seeder`, `internal/trustseed/trustseed.go#seededKeys` |
+| `F-STATELOCK` | must | A save of the runtime's state file waits while the lock the service writes under (`<state file>.lock`, beside the path the runtime is given) is held, then lands in that same file and keeps what was written under the lock: how the folder-trust answer of a create survives the saves of the sessions already running (#981, #1002). The candidate saves with `mcp add` in home directories of its own, once into a default state file that is a link and once into an account folder's, so no account is used and nothing is spent. | `internal/trustseed/lock.go#LockRuntimeState`, `internal/accountfolder/accountfolder.go#Folders` |
 | `F-TRUST` | must | A directory outside the trust root shows the folder-trust dialog, which the driver classifies as such, reads as an unnumbered menu, and can find exactly one affirmative option in. Observed only: the dialog is never answered. | `internal/drivers/tmux/classify.go#classifyPromptKind`, `internal/drivers/tmux/tmux.go#affirmativeOption` |
 | `F-IMPORTS` | must | A directory that is trusted but was never approved to import from outside itself, and whose instruction file does, shows the external-imports dialog, which the driver classifies as such, reads as an unnumbered menu with the decline highlighted, and can find exactly one affirmative option in. Observed only: the dialog is never answered. | `internal/drivers/tmux/classify.go#classifyPromptKind`, `internal/drivers/tmux/tmux.go#consentableKinds`, `internal/drivers/tmux/tmux.go#affirmativeOption` |
 | `B5` | must | A session started in bypass-permissions mode reaches its composer with no acceptance screen in the way; the driver's own launch settings carry the setting that suppresses it (#601). | `internal/drivers/tmux/tmux.go#claudeCodeCommand`, `internal/drivers/tmux/launchsettings.go#withBypassConsentSuppressed` |
@@ -539,8 +540,9 @@ build.
 | `CX-DELIVERY` | must | A message comes back with the id it was written with, before its turn's end: one that starts a turn, one that joins it, and every one the server takes around a turn's end. A message that joined a turn which was then stopped reaches the model exactly once. | `internal/drivers/codex/send.go#newMessageID`, `internal/drivers/codex/view.go#view` |
 | `CX-WORDS` | must | The refusals of a message and of an interrupt come in the words the driver reads: no turn, another turn, a thread nobody has, and a turn that takes no message, as during a compaction. A message sent during a compaction is refused as one that clears by itself, so the service holds it. | `internal/drivers/codex/send.go#whyNotTaken`, `internal/drivers/codex/interrupt.go#turnIsOver`, `internal/drivers/codex/interrupt.go#threadIsGone` |
 | `CX-COMMANDS` | must | A command of a running turn is listed under its item and can be ended by an interrupt, and a command an earlier turn left running goes on. An interrupt also stops a sub-agent that works, which the server names as working, and ends its command. | `internal/drivers/codex/interrupt.go#commandsToEnd`, `internal/drivers/codex/interrupt.go#interrupted`, `internal/drivers/codex/session.go#workingSubs` |
-| `CX-ASK` | must | The three approval requests come as the driver reads them, a tool call without arguments and a sub-agent's request among them, and the item of a change of a file before its request. Allowing is for one call; a refusal and a cancel do what the driver says they do; an interrupt takes the request back, a sub-agent's too, and the next message is read. | `internal/drivers/codex/approval.go#newAsk`, `internal/drivers/codex/approval.go#askChange` |
+| `CX-ASK` | must | The three approval requests come as the driver reads them, a tool call without arguments, a tool the server marks `readOnlyHint` and a sub-agent's request among them, and the item of a change of a file before its request. Allowing is for one call; a refusal and a cancel do what the driver says they do; an interrupt takes the request back, a sub-agent's too, and the next message is read. A form marked as a call of another tool of its own server is declined without being shown and no person is asked about it. | `internal/drivers/codex/approval.go#newAsk`, `internal/drivers/codex/approval.go#askChange` |
 | `CX-MESSAGING` | must | The session's tool server is called with the session's credential in its header, the notice of it names the thread and the server, nobody is asked about its tools where everything else is asked about, and the credential is written in no file of the session. | `internal/drivers/codex/messaging.go#messagingRecord` |
+| `CX-SERVERS` | must | A local stdin/stdout operator tool server and a remote one run in the mode that asks nobody, each with its own credential; the guard sees each call; a call the guard denies reaches neither server; both are called again after the server is killed and restarted; and neither credential is in a file of the seat or the session. | `internal/drivers/codex/toolservers.go#toolServersStart`, `internal/drivers/codex/toolservers.go#renderToolServer`, `internal/drivers/codex/gate.go#waitToolServers` |
 | `CX-MODEL` | must | The list of models can be read, and the model and effort a turn names, also after a resume, reach the model and the thread's settings. | `internal/drivers/codex/models.go#model`, `internal/drivers/codex/switch.go#switches` |
 | `CX-GAP` | must | A thread with a running turn reads active, and the newest turn listed is that one. The driver asks this when records of its journal are gone. | `internal/drivers/codex/session.go#runningTurn` |
 | `CX-USAGE` | must | A session's figures are what the model reported for each request of its thread and its sub-agents, once; a turn's count comes before its end; a request a usage limit refuses costs nothing and leaves the session blocked until the limit's reset; a close keeps the figure; and the provider's id of the account is written in no file of the session's folder. | `internal/drivers/codex/usage.go#ledger`, `internal/drivers/codex/usage.go#limitRefusal`, `internal/drivers/codex/env.go#providerMasks` |
@@ -548,6 +550,33 @@ build.
 | `CX-ITEMS` | warn | The messages the record of a session reads come as they are read: a hook's run id ends with the call's, also for a refused call; a command an interrupt ends completes; and a sub-agent comes as its own kind of item. | `internal/drivers/codex/record.go#entryOf`, `internal/drivers/codex/record.go#blockedCall` |
 | `CX-TOOLS` | warn | The other tools of the program that run on this machine reach the guard, and a turn goes on after a question to the user. | `internal/drivers/codex/guard.go#threadConfig` |
 <!-- compat:catalogue:end -->
+
+## The state file's lock
+
+The service writes the answers above into the runtime's state file while sessions that are
+already running save that file. A save reads the whole file and writes the whole file, so one
+that read before the service's write and wrote after it takes the answer away again, and the
+new session stops on the folder-trust dialog (#981). The service therefore writes under the
+runtime's own lock of the file: the directory `<state file>.lock`, beside the path the runtime
+is given (beside a link, not beside what it leads to), which the runtime itself takes over after
+about ten seconds. All of that was read from one build; none of it is a documented contract.
+
+- **`C1`** shows that the answer is honoured. It cannot show that it survives, because nothing
+  saves the file while it runs.
+- **`F-STATELOCK`** shows that it survives. In a home directory of its own the candidate saves
+  its state file once with the lock free, then again while the check holds the lock and writes a
+  folder-trust answer under it, as a create does. It fails when the file is rewritten while the
+  lock is held, when the save gives up instead of waiting, when it lands in another file than the
+  one the service writes, when the answer is gone afterwards (the candidate read the file before
+  it had the lock), or when a save leaves the lock behind. It does this twice: for a default state
+  file that is a link, and for an account folder's (`CLAUDE_CONFIG_DIR`).
+
+The save is made with `mcp add`, which needs no account and no model. The lock is held for two
+seconds, or four times what the free save took when that is longer; a candidate so slow that this
+would pass six seconds makes the check `error`, because a save that has not yet reached the lock
+looks like one that waits. So does a candidate whose `mcp add` fails: the check could not make it
+save. Measured on a supported build: a lock held 4 s delayed the save to 9 s and what was written
+under it was kept; the whole check takes about 6 seconds.
 
 ## The external-imports question
 
@@ -592,7 +621,7 @@ reason; they do not report them as unable to run.
 | Stage | What runs | Model turns |
 |---|---|---|
 | 0 | One scan of the candidate for the wording the screen classifiers read (F-LIMIT, F-APIERR, H-RC, H-RCREC, F-FEEDBACK, F-USAGE, F-DIALOG, F-SIGNIN, F-ACCOUNT, F-OPENTASKS, F-MODE, and F-BYPASS as a fallback). | 0 |
-| 1 | The isolated multiplexer server, and one pane that reads input with a read-only client attached to it, which a send is made into (M-SEND-RO). The candidate runs only in print mode, twice, against a stand-in model on loopback (F-HOOKROLE, F-STOPTASKS). | 0 |
+| 1 | The isolated multiplexer server, and one pane that reads input with a read-only client attached to it, which a send is made into (M-SEND-RO). The candidate runs in print mode, twice, against a stand-in model on loopback (F-HOOKROLE, F-STOPTASKS), and makes four saves of state files of its own, two of them against a held lock (F-STATELOCK). | 0 |
 | 2 | Ten sessions: a trusted directory started with `--permission-mode default` whose instruction file imports a file from outside it (C1, D1, D3, D4, B2, E-*…), an untrusted one (F-TRUST), a trusted one never approved to import (F-IMPORTS), two in bypass mode (B5, F-BYPASS; and F-MODE reads the default-mode and bypass sessions' indicator rows, and reports the row of a session that names no mode, after giving each up to ten seconds to paint it — measured: the composer is up about a second before the row under it), a trusted directory started with a home directory of its own and `--permission-mode default` against a loopback model on the other end, so F-PERM can open a real tool-permission dialog with no account (one model turn against the stand-in), and a pair of trusted directories that carry the same four sources of ambient configuration (a project-settings hook, a local-settings hook, a tool server in the project's own `.mcp.json`, and one named with `--mcp-config`), one session started with only the configuration its create names and one without (B-CONFIG: each source touches a file when it runs, so no model turn is spent; the pair is watched up to 15 seconds for what must run and 3 seconds more for what must not, and a control that shows fewer than all four makes the check `error`, not `pass`), a session with a home directory and a loopback model of its own that runs the prompt hooks and is asked a question, a new file and a sub-agent's command (F-PROMPTHOOK; every turn is against the stand-in), and last the session that names no permission mode, which stage 3 types into. | 1 |
 | 3 | Drafts pasted into the composer and cleared again (F-COMPOSER, F-MLDRAFT, F-PASTEMARK, F-WRAP), and the session booted without a mode used once to enter shell mode (G6). | 0 |
 | 4 | Five sends on the trusted session: a first one that creates the transcript, then a short one, a single line over 800 bytes, a 40-line paste, and text with control bytes and a tab (G1, G2, E-USER, E-PASTE, E-NAME, E-SLUG, B2, B7a, D2). | 5 |
@@ -708,12 +737,14 @@ takes opt-in knobs, all defaulting to ordinary behaviour:
 | `FAKE_PLACEHOLDER=1` / `plain` | A placeholder painted dim (read as empty), or not dim (read as a draft). |
 | `FAKE_IMPORTS=1` / `reworded` / `allow-highlighted` | Asks the external-imports question in a directory that imports from outside it (unless the state file's answer says otherwise): as measured, with options nobody has seen, or with the allow row highlighted. Unset, the candidate never asks — a build that stopped. |
 | `FAKE_IMPORTS_KEY=<name>` | The key the synthetic runtime reads the answer from, so a candidate that records it under another name can be shown to fail C1. |
+| `FAKE_STATE_LOCK=<fault>` | How `mcp add` saves the state file: `none` takes no lock, `renamed` another lock name, `target` the lock beside what a link leads to, `read-first` reads before it has the lock, `quits` fails instead of waiting, `stuck` leaves the lock behind, `elsewhere` saves another file. Each fails F-STATELOCK. |
 
 With them, a healthy synthetic candidate passes the composer checks and each broken one fails
 exactly the checks that depend on the broken behaviour, with exit `1` and a reason. To try it
 against a real build, wrap the binary in a small script that changes one behaviour and pass the
 script as `--claude`. These tests need a multiplexer and are gated behind
-`FLEET_TMUX_INTEGRATION=1`, like the driver's other multiplexer tests.
+`FLEET_TMUX_INTEGRATION=1`, like the driver's other multiplexer tests. The F-STATELOCK ones
+start no multiplexer and run with the ordinary tests.
 
 The HTTP runtime is proved the same way, without a binary: the test suite stands a synthetic
 server up and answers the routes the driver reads, then mutates one shape — a numeric field

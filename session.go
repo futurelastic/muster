@@ -108,6 +108,34 @@ type SessionSpec struct {
 	Name   string `json:"name,omitempty"`
 	Prompt string `json:"prompt,omitempty"`
 
+	// SleepAfter asks how long this session's engine may stay idle before it is
+	// stopped, keeping the session and its conversation (muster #1026; see
+	// SleepAfter and docs/adr/engine-sleep.md). It is `"never"`, empty, or a Go
+	// duration of zero or more.
+	//
+	// # What each value asks for, and what a driver does with it
+	//
+	// Empty means nobody said: the driver applies its OWN default (`never`, unless
+	// it has one such as opencode's idle stop), and the service never fills in
+	// `"never"` when the machine's configuration names no default. `"never"` asks
+	// that the engine not be stopped for being idle; a driver keeps it through a
+	// restart, or REFUSES the create `unsupported` — it never drops it. A sleep
+	// time reaches only a driver that declares `sleep` true.
+	//
+	// # It is not the whole story
+	//
+	// `never` is about the idle clock. A stop for memory (muster #534) can still
+	// stop such a session. And a driver that does not declare `sleep` but stops
+	// idle engines by a setting of its own (opencode's FLEET_OPENCODE_IDLE_STOP) is
+	// told the value too, so it can honour it.
+	//
+	// # A time outside the operator's bounds
+	//
+	// The operator's default, shortest and longest time bound this value
+	// (internal/createpolicy). A create outside them is refused
+	// `sleep-out-of-bounds` before any driver is asked.
+	SleepAfter SleepAfter `json:"sleepAfter,omitempty"`
+
 	// Account is the account this session is to run on (muster #795): an id from
 	// the runtime's account list. Empty means the machine's default account. A
 	// driver that cannot put a session on a named account refuses a create that
@@ -118,27 +146,10 @@ type SessionSpec struct {
 	// service on a resume or a relaunch, never by a caller.
 	KeepUnboundAccount bool `json:"-"`
 
-	// Marker is a session-type stamp appended to the resolved name.
-	//
-	// It exists because the name is, on some substrates, the only channel
-	// there is: it is what every listing, every remote client and every
-	// human sees, and tooling that groups sessions by type has nothing else
-	// to key on. A session created without one is not broken, it is
-	// invisible to that tooling — which is a difference a caller could not
-	// previously ask for OR detect.
-	//
-	// The driver carries a marker, never stacks it: a name that already
-	// ends in one keeps the one it has. This holds regardless of what
-	// alphabet the marker is drawn from — a marker built only from the
-	// same characters as the name body is carried exactly like one that
-	// is not. The service assigns no vocabulary of its own — what a
-	// marker MEANS is the caller's business.
-	Marker string `json:"marker,omitempty"`
-
 	// Labels are caller-supplied facts about what this session is FOR —
 	// the unit of work it serves, the working tree it uses, the kind of
-	// session it is (muster #153). Opaque to the service exactly as
-	// Marker is: the service assigns no vocabulary and attaches no meaning,
+	// session it is (muster #153). Opaque to the service: the service
+	// assigns no vocabulary and attaches no meaning,
 	// and two sessions carrying the same pair is not a conflict it reports.
 	//
 	// They exist so a consumer asking "is any machine already working on X"
@@ -614,6 +625,18 @@ type Session struct {
 	// of a create that bound it, for the audit line. Never on the wire.
 	AccountDigest string `json:"-"`
 
+	// SleepAfter is the sleep time the driver keeps for this session (muster
+	// #1026). It is the value in effect, reported by the party that acts on it
+	// after a restart: the driver, from its own record.
+	//
+	// Empty means none is kept: a runtime that does not sleep and never stops an
+	// idle engine (so there is nothing to report), or an older build that does
+	// not carry the field. Absent is NOT a promise that the engine stays — an
+	// opencode session under the idle stop that named nothing reports none. Once
+	// a sleep time is set through the API it is reported back; `"never"` is
+	// reported as `"never"`, not as absence.
+	SleepAfter SleepAfter `json:"sleepAfter,omitempty"`
+
 	// Model and Effort are the last values SET THROUGH THIS SERVICE (muster
 	// #611): the create's, or a confirmed switch's. They are kept for the
 	// session's life and in its closed record. They are NOT proof that the
@@ -764,24 +787,6 @@ type Session struct {
 	// It is never a claim that the identity agrees; that claim is
 	// IdentityAssertion.Drifted false.
 	IdentityAssertion *IdentityAssertion `json:"identityAssertion,omitempty"`
-
-	// Marker is the session-type marker this session's create carried and
-	// the resolved name ended in (muster #165; see SessionSpec.Marker).
-	// It is a fact the driver recorded at the instant it applied the marker,
-	// so a consumer grouping sessions by type reads it here instead of
-	// running a suffix test on Name — the test #90 and #96 measured as
-	// ambiguous whenever a marker shares the name body's alphabet.
-	//
-	// Read-only. No endpoint writes it, and it is not a label: the label
-	// namespace stays entirely the caller's (ADR 153), and a label keyed
-	// `marker` is just a label. It survives a rename, because a rename
-	// changes what a session is called and not what kind of session it is.
-	//
-	// Empty means this machine has no such record — no marker was asked for,
-	// the name kept a different marker it already carried, the driver does
-	// not record markers, or the session predates the field. It is never a
-	// claim that the session is untyped.
-	Marker string `json:"marker,omitempty"`
 
 	// Labels are the caller-supplied facts attached to this session, at
 	// create or later through POST …/labels (muster #153; see

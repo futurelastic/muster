@@ -41,9 +41,13 @@ const (
 	recordVersion = 1
 	// contextMaxBytes bounds a create's contextRef, as on the other runtimes.
 	contextMaxBytes = 1 << 20
-	// keptMaxBytes bounds what is kept of it with a definition: a little more than all of
-	// its parts, for what is written around them.
-	keptMaxBytes = contextMaxBytes + fleet.AgentSpecMaxTotalBytes + fleet.AgentKnowledgeMaxIndexBytes + 64<<10
+	// keptMaxBytes bounds the developer text of one start, which is kept in the session's
+	// folder and read back on a resume: the operator's instruction files, the definition
+	// with its memory index, and the contextRef together. Each part has its own bound;
+	// this states them together, because they now share the one text, with room for what
+	// is written around them (muster #1037).
+	keptMaxBytes = contextMaxBytes + fleet.AgentSpecMaxTotalBytes + fleet.AgentKnowledgeMaxIndexBytes +
+		instructionsMaxTotalBytes + 64<<10
 )
 
 // record is what is kept of a session on disk. It holds no environment value and no
@@ -90,11 +94,14 @@ type startRecord struct {
 	Write []string `json:"write"`
 	// EnvNames are the caller's variables, by name only.
 	EnvNames []string `json:"envNames"`
-	Marker   string   `json:"marker"`
 	// Agent is the name of the create's definition, "" for none (agentspec.go).
 	Agent string `json:"agent"`
-	// ContextRef is the create's, or definitionOnly. ContextDigest is of the developer
-	// instructions, which are kept in the session's folder; both are "" when there are none.
+	// McpServers are the tool servers the create's definition named, kept so a resume
+	// that no longer finds every one of them waits for it instead of starting without.
+	McpServers []string `json:"mcpServers,omitempty"`
+	// ContextRef is the create's, or definitionOnly, or instructionsOnly. ContextDigest is
+	// of the developer instructions, which are kept in the session's folder; both are ""
+	// when there are none.
 	ContextRef    string `json:"contextRef"`
 	ContextDigest string `json:"contextDigest"`
 	Model         string `json:"model"`
@@ -190,6 +197,7 @@ func newSession(key string, rec record) *session {
 		// A record that an earlier build saved says nothing of the sub-agents.
 		s.view.unlisted = !rec.View.Tracked
 	}
+	s.view.asksTools = rec.Mode == fleet.PermissionModeDefault
 	s.view.Thread = rec.ID
 	return s
 }
@@ -337,7 +345,16 @@ func (d *Driver) connect(s *session, cl *keeper.Client, notice func(message)) *l
 	for _, a := range s.view.Asks {
 		a.given = nil // the journal says whether the last link's answer got through
 	}
-	s.link = newLink(cl, func(l *link, f keeper.Frame, body []byte) { d.fold(s, l, f, body) }, notice)
+	person := func(m message) bool {
+		if m.Method == askTool {
+			s.mu.Lock()
+			ok := s.view.wouldShowToolApproval(taken{ID: m.ID, Method: m.Method, Params: m.Params})
+			s.mu.Unlock()
+			return ok
+		}
+		return newAsk(taken{ID: m.ID, Method: m.Method, Params: m.Params}, time.Time{}, nil).Shown
+	}
+	s.link = newLink(cl, func(l *link, f keeper.Frame, body []byte) { d.fold(s, l, f, body) }, notice, person)
 	s.link.version = d.candidate.runs()
 	return s.link
 }
@@ -411,6 +428,7 @@ type admission struct {
 	env       map[string]string
 	developer string
 	mode      string
+	servers   toolServersStart
 }
 
 // admit refuses what can be refused before anything of the session exists. The seat
@@ -463,6 +481,10 @@ func (d *Driver) admit(spec fleet.SessionSpec) (admission, error) {
 		return a, err
 	}
 	a.developer, err = d.developerText(spec, a.grants)
+	if err != nil {
+		return a, err
+	}
+	a.servers, err = d.selectToolServers(spec, a.env, a.mode, a.grants)
 	return a, err
 }
 
@@ -548,9 +570,6 @@ func (d *Driver) create(ctx context.Context, spec fleet.SessionSpec, call string
 		return nil, err
 	}
 	name := spec.Name
-	if !strings.HasSuffix(name, spec.Marker) {
-		name += spec.Marker
-	}
 	if spec.Name != "" {
 		// muster #926: numbered around a name another session answers to.
 		var free bool
@@ -648,15 +667,21 @@ func (d *Driver) openWith(s *session, prompt string, release func()) {
 
 func (a admission) startRecord(spec fleet.SessionSpec) *startRecord {
 	r := &startRecord{Cwd: a.grants.cwd, Read: a.grants.askedRead, Write: a.grants.askedWrite, EnvNames: []string{},
-		Marker: spec.Marker, ContextRef: string(spec.ContextRef), Model: spec.Model, Effort: spec.Effort}
+		ContextRef: string(spec.ContextRef), Model: spec.Model, Effort: spec.Effort}
 	for name := range spec.Env {
 		r.EnvNames = append(r.EnvNames, name)
 	}
 	slices.Sort(r.EnvNames)
 	if spec.AgentSpec != nil {
+		r.McpServers = slices.Clone(spec.AgentSpec.McpServers)
 		if r.Agent = spec.AgentSpec.Name; r.ContextRef == "" {
 			r.ContextRef = definitionOnly
 		}
+	}
+	// The operator's instruction files alone leave no contextRef, but their text is kept
+	// and sent again like the definition's (muster #1037): mark it so a resume finds it.
+	if r.ContextRef == "" && a.developer != "" {
+		r.ContextRef = instructionsOnly
 	}
 	if r.ContextRef != "" {
 		sum := sha256.Sum256([]byte(a.developer))
@@ -806,10 +831,11 @@ func (d *Driver) start(ctx context.Context, s *session, seat seatRecord, a admis
 	if err != nil {
 		return gateRefusal("the codex server's keeper did not answer")
 	}
+	a.servers = a.servers.withSeatEnv(seatDir)
 	box := newInbox()
 	thread, err := d.pass(ctx, d.connect(s, cl, box.put), box, gateRequest{seat: seat.ID, account: seat.Account, thread: was.ID, cwd: a.grants.cwd, policy: policies[a.mode],
 		developer: a.developer, program: program, home: filepath.Join(seatDir, homeName),
-		model: was.Start.Model, effort: was.Start.Effort, messaging: tool})
+		model: was.Start.Model, effort: was.Start.Effort, messaging: tool, servers: a.servers})
 	if err != nil {
 		return err
 	}

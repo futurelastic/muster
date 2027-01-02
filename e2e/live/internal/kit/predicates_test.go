@@ -258,6 +258,11 @@ func TestUnscopedSandboxPolicy(t *testing.T) {
 	if got := UnscopedSandboxPolicy([]RuntimeSandboxPolicy{scoped}); got != nil {
 		t.Errorf("an agent-scoped rule was read as reaching a plain create: %+v", got)
 	}
+	// An appliesTo with no key this suite knows is still scoped, not everyone.
+	unknown := RuntimeSandboxPolicy{Mode: "required", Enforceable: true, AppliesTo: &PolicyScope{}}
+	if got := UnscopedSandboxPolicy([]RuntimeSandboxPolicy{unknown}); got != nil {
+		t.Errorf("a scoped rule whose keys this suite does not know was read as reaching a plain create: %+v", got)
+	}
 
 	// A scoped rule that does not reach N is skipped, but a later unscoped one
 	// is not.

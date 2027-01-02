@@ -138,7 +138,8 @@ func (m *stubModel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	send(map[string]any{"role": "assistant", "content": "ok"}, nil)
+	answer := "ok"
+	send(map[string]any{"role": "assistant", "content": answer}, nil)
 	send(map[string]any{}, "stop")
 	fmt.Fprint(w, "data: [DONE]\n\n")
 }

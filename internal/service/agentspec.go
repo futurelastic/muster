@@ -93,46 +93,9 @@ func (s *Service) applyAgentSpec(r *http.Request, machine fleet.MachineId, runti
 	if spec == nil {
 		return nil
 	}
-	if caps.SupportsAgentSpec == nil || !*caps.SupportsAgentSpec {
-		reason, then := spec.UnsupportedRefusal("name an agent it already knows with `agent` instead (#509)")
-		return &fleet.Error{
-			Kind:    fleet.ErrorUnsupported,
-			Reason:  reason,
-			Message: fmt.Sprintf("create: runtime %q cannot translate an agentSpec into its own form; %s", string(runtime), then),
-			Machine: machine,
-		}
-	}
-	// muster #631: each optional part is declared on its own, and one the runtime
-	// does not declare refuses the create rather than being dropped.
-	if missing := caps.AgentSpecParts.Missing(*spec); len(missing) > 0 {
-		reason, then := spec.UnsupportedRefusal("send the definition without it (#631)")
-		return &fleet.Error{
-			Kind:   fleet.ErrorUnsupported,
-			Reason: reason,
-			Message: fmt.Sprintf("create: runtime %q does not translate %s here; %s",
-				string(runtime), strings.Join(missing, ", "), then),
-			Machine: machine,
-		}
-	}
-
-	// The effective access: the operator's rule for this runtime and agent name if
-	// one matches, else the create's own.
-	access, byOperator := spec.Access, false
-	match := fleet.SessionSpec{Marker: body.Marker, AgentSpec: spec}
-	if op, ok := s.createPolicySnapshot().AccessFor(runtime, match); ok {
-		access, byOperator = op, true
-	}
-	if byOperator && (body.Posture != nil || body.Sandbox != nil || body.PermissionMode != "") {
-		// The operator's value wins, so the create's own posture cannot stand beside
-		// it; and quietly dropping a stricter posture the caller asked for in favour
-		// of a looser value would be a downgrade nobody chose.
-		return &fleet.Error{
-			Kind: fleet.ErrorInvalid,
-			Message: fmt.Sprintf("this machine's createPolicy sets the access of agent %q (%s), which cannot be combined "+
-				"with posture, sandbox or permissionMode in the same create; send the definition without them (#509)",
-				spec.Name, access),
-			Machine: machine,
-		}
+	access, byOperator, ferr := s.agentSpecAccess(r, machine, runtime, caps, body)
+	if ferr != nil {
+		return ferr
 	}
 
 	// A session that acts without asking needs the send grant whoever chose that:
@@ -153,6 +116,73 @@ func (s *Service) applyAgentSpec(r *http.Request, machine fleet.MachineId, runti
 		}
 	}
 
+	return lowerAgentSpecAccess(machine, body, access)
+}
+
+// agentSpecAccess settles the effective access a definition runs with on a
+// runtime: it refuses a runtime that cannot translate the definition, looks up
+// the operator's access rule, and refuses a rule that contradicts the request's
+// own posture fields. It is the half of applyAgentSpec the tool server check
+// (muster #1040) shares without the send grant check, because a check starts no
+// session.
+func (s *Service) agentSpecAccess(r *http.Request, machine fleet.MachineId, runtime fleet.RuntimeId, caps fleet.DriverCapabilities, body *createSessionBody) (fleet.AgentAccess, bool, *fleet.Error) {
+	spec := body.AgentSpec
+	if spec == nil {
+		return "", false, nil
+	}
+	if caps.SupportsAgentSpec == nil || !*caps.SupportsAgentSpec {
+		reason, then := spec.UnsupportedRefusal("name an agent it already knows with `agent` instead (#509)")
+		return "", false, &fleet.Error{
+			Kind:    fleet.ErrorUnsupported,
+			Reason:  reason,
+			Message: fmt.Sprintf("create: runtime %q cannot translate an agentSpec into its own form; %s", string(runtime), then),
+			Machine: machine,
+		}
+	}
+	// muster #631: each optional part is declared on its own, and one the runtime
+	// does not declare refuses the create rather than being dropped.
+	if missing := caps.AgentSpecParts.Missing(*spec); len(missing) > 0 {
+		reason, then := spec.UnsupportedRefusal("send the definition without it (#631)")
+		return "", false, &fleet.Error{
+			Kind:   fleet.ErrorUnsupported,
+			Reason: reason,
+			Message: fmt.Sprintf("create: runtime %q does not translate %s here; %s",
+				string(runtime), strings.Join(missing, ", "), then),
+			Machine: machine,
+		}
+	}
+
+	// The effective access: the operator's rule for this runtime and agent name if
+	// one matches, else the create's own.
+	access, byOperator := spec.Access, false
+	match := fleet.SessionSpec{Agent: body.Agent, AgentSpec: spec}
+	if op, ok := s.createPolicySnapshot().AccessFor(runtime, match); ok {
+		access, byOperator = op, true
+	}
+	if byOperator && (body.Posture != nil || body.Sandbox != nil || body.PermissionMode != "") {
+		// The operator's value wins, so the create's own posture cannot stand beside
+		// it; and quietly dropping a stricter posture the caller asked for in favour
+		// of a looser value would be a downgrade nobody chose.
+		return "", false, &fleet.Error{
+			Kind: fleet.ErrorInvalid,
+			Message: fmt.Sprintf("this machine's createPolicy sets the access of agent %q (%s), which cannot be combined "+
+				"with posture, sandbox or permissionMode in the same create; send the definition without them (#509)",
+				spec.Name, access),
+			Machine: machine,
+		}
+	}
+	return access, byOperator, nil
+}
+
+// lowerAgentSpecAccess lowers a settled access onto the create's per-runtime
+// fields, grants the knowledge home under any confinement, and hands the model
+// hint to the field every driver already checks. It is the second half of
+// applyAgentSpec that the tool server check (muster #1040) shares.
+func lowerAgentSpecAccess(machine fleet.MachineId, body *createSessionBody, access fleet.AgentAccess) *fleet.Error {
+	spec := body.AgentSpec
+	if spec == nil {
+		return nil
+	}
 	spec.Access = access
 	switch access {
 	case fleet.AgentAccessAsk:

@@ -56,7 +56,7 @@ func sandboxCannot(caps fleet.DriverCapabilities, spec fleet.SandboxSpec) string
 // A relayed create never comes here: the machine that runs the session applies ITS
 // policy, so a policy on this machine cannot decide a session another machine runs.
 func (s *Service) applySandboxPolicy(machine fleet.MachineId, runtime fleet.RuntimeId, caps fleet.DriverCapabilities, body *createSessionBody) *fleet.Error {
-	match := fleet.SessionSpec{Agent: body.Agent, Marker: body.Marker, AgentSpec: body.AgentSpec}
+	match := fleet.SessionSpec{Agent: body.Agent, AgentSpec: body.AgentSpec}
 	rule, ok := s.createPolicySnapshot().SandboxFor(runtime, match)
 	if !ok {
 		return nil
@@ -159,8 +159,8 @@ func (s *Service) sandboxPolicyOf(runtime fleet.RuntimeId, caps fleet.DriverCapa
 			Network:     r.Sandbox.Spec.EffectiveNetwork(),
 			Enforceable: sandboxCannot(caps, r.Sandbox.Spec) == "",
 		}
-		if len(r.AppliesTo.Agents) > 0 || len(r.AppliesTo.Markers) > 0 {
-			e.AppliesTo = &fleet.RuntimePolicyScope{Agents: slices.Clone(r.AppliesTo.Agents), Markers: slices.Clone(r.AppliesTo.Markers)}
+		if len(r.AppliesTo.Agents) > 0 {
+			e.AppliesTo = &fleet.RuntimePolicyScope{Agents: slices.Clone(r.AppliesTo.Agents)}
 		}
 		out = append(out, e)
 	}

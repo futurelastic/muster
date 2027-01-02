@@ -16,7 +16,7 @@ func rule(use fleet.CredentialKind, scope sessionenv.Scope) Rule {
 
 func TestChoose_TheFirstMatchingRuleDecides(t *testing.T) {
 	rules := Rules{
-		rule(fleet.CredentialAPIKey, sessionenv.Scope{Markers: []string{"lane-a"}}),
+		rule(fleet.CredentialAPIKey, sessionenv.Scope{Agents: []string{"build"}}),
 		rule(fleet.CredentialSubscription, sessionenv.Scope{}),
 	}
 	if err := Validate(rules, known); err != nil {
@@ -28,9 +28,9 @@ func TestChoose_TheFirstMatchingRuleDecides(t *testing.T) {
 		want   fleet.CredentialKind
 		wantOK bool
 	}{
-		{"the scoped rule wins for its marker", fleet.SessionSpec{Marker: "lane-a"}, fleet.CredentialAPIKey, true},
-		{"anything else falls to the catch-all", fleet.SessionSpec{Marker: "lane-b"}, fleet.CredentialSubscription, true},
-		{"no marker at all too", fleet.SessionSpec{}, fleet.CredentialSubscription, true},
+		{"the scoped rule wins for its agent", fleet.SessionSpec{Agent: "build"}, fleet.CredentialAPIKey, true},
+		{"anything else falls to the catch-all", fleet.SessionSpec{Agent: "plan"}, fleet.CredentialSubscription, true},
+		{"no agent at all too", fleet.SessionSpec{}, fleet.CredentialSubscription, true},
 	}
 	for _, tc := range cases {
 		got, ok := rules.Choose("openai", "opencode", tc.spec)
@@ -76,7 +76,7 @@ func TestValidate_RefusesWhatCannotBeARule(t *testing.T) {
 		{"unknown runtime id", Rules{rule(fleet.CredentialAPIKey, sessionenv.Scope{Runtimes: []string{"opencod"}})}, `"opencod"`},
 		{"a rule after a catch-all can never apply", Rules{
 			rule(fleet.CredentialSubscription, sessionenv.Scope{}),
-			rule(fleet.CredentialAPIKey, sessionenv.Scope{Markers: []string{"lane-a"}}),
+			rule(fleet.CredentialAPIKey, sessionenv.Scope{Agents: []string{"build"}}),
 		}, "providerCredentials[1] can never apply"},
 		{"a rule after a runtime-wide rule on that runtime", Rules{
 			rule(fleet.CredentialSubscription, sessionenv.Scope{Runtimes: []string{"opencode"}}),
@@ -97,7 +97,7 @@ func TestValidate_AcceptsScopedRulesInAnyOrderBeforeAFinalCatchAll(t *testing.T)
 		{rule(fleet.CredentialSubscription, sessionenv.Scope{})},
 		{
 			rule(fleet.CredentialAPIKey, sessionenv.Scope{Agents: []string{"a"}}),
-			rule(fleet.CredentialSubscription, sessionenv.Scope{Markers: []string{"m"}}),
+			rule(fleet.CredentialSubscription, sessionenv.Scope{Agents: []string{"m"}}),
 			rule(fleet.CredentialAPIKey, sessionenv.Scope{}),
 		},
 		{
@@ -119,11 +119,11 @@ func TestValidate_AcceptsScopedRulesInAnyOrderBeforeAFinalCatchAll(t *testing.T)
 
 func TestDescribe_SaysWhatEachRuleDoesInTheOrderItIsTried(t *testing.T) {
 	rules := Rules{
-		rule(fleet.CredentialAPIKey, sessionenv.Scope{Agents: []string{"build"}, Markers: []string{"lane-a"}}),
+		rule(fleet.CredentialAPIKey, sessionenv.Scope{Agents: []string{"build"}, Runtimes: []string{"opencode"}}),
 		rule(fleet.CredentialSubscription, sessionenv.Scope{}),
 	}
 	got := rules.Describe()
-	want := "openai on api-key for agents build and markers lane-a; openai on subscription for every session"
+	want := "openai on api-key for runtimes opencode and agents build; openai on subscription for every session"
 	if got != want {
 		t.Fatalf("Describe = %q, want %q", got, want)
 	}

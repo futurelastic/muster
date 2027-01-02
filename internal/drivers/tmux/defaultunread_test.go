@@ -391,7 +391,7 @@ func TestUnreadDefaultNamesStayTaken(t *testing.T) {
 	m.say(brokenServerAnswer)
 
 	for what, d := range map[string]*Driver{"the service that saw it": stayed, "a restarted one": m.driver(WithState(st))} {
-		claim, release, ok := d.claimName(context.Background(), "legacy", "")
+		claim, release, ok := d.claimName(context.Background(), "legacy")
 		if !ok {
 			t.Fatalf("%s: no name", what)
 		}

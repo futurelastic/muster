@@ -9,17 +9,19 @@ import (
 	"github.com/futurelastic/muster/internal/driver"
 )
 
-// muster #165: a peer's session keeps its marker through the relay.
-func TestPeerSessionCarriesItsMarkerThroughTheRelay(t *testing.T) {
+// muster #935: a peer's old `marker` field is dropped and the name keeps the
+// icon.
+func TestPeerSessionDropsItsMarkerThroughTheRelay(t *testing.T) {
 	var rec capture
-	srv := peerServing(t, 200, collectionJSON(
-		[]fleet.SourceStatus{{Machine: "peerbox", Status: fleet.SourceOK, ObservedAt: time.Now()}},
-		[]fleet.Session{{
-			SessionRef: fleet.SessionRef{Machine: "peerbox", ID: "s1💬", Name: "s1💬"},
-			Runtime:    "tmux", Cwd: "/work",
-			Marker: "💬",
-			State:  fleet.ObservedState(fleet.StatusIdle, "fixture", nil),
-		}}), &rec)
+	srv := peerServing(t, 200, map[string]any{
+		"items": []map[string]any{{
+			"machine": "peerbox", "id": "s1💬", "name": "s1💬", "runtime": "tmux", "cwd": "/work",
+			"marker": "💬",
+			"state":  map[string]any{"status": "idle", "observedAt": "2027-01-01T00:00:00Z"},
+		}},
+		"sources":  []fleet.SourceStatus{{Machine: "peerbox", Status: fleet.SourceOK, ObservedAt: time.Now()}},
+		"complete": true,
+	}, &rec)
 	d := New("peerbox", srv.URL)
 
 	col, err := d.List(context.Background(), caller, driver.ListFilter{})
@@ -30,7 +32,7 @@ func TestPeerSessionCarriesItsMarkerThroughTheRelay(t *testing.T) {
 	if len(items) != 1 {
 		t.Fatalf("got %d sessions, want 1", len(items))
 	}
-	if items[0].Marker != "💬" {
-		t.Errorf("relayed marker = %q, want %q", items[0].Marker, "💬")
+	if items[0].Name != "s1💬" {
+		t.Errorf("relayed name = %q, want %q", items[0].Name, "s1💬")
 	}
 }

@@ -13,6 +13,7 @@ import (
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/agentdef"
 	"github.com/futurelastic/muster/internal/privfs"
+	"github.com/futurelastic/muster/internal/toolserver"
 )
 
 // A portable agent definition on a create (muster #509).
@@ -232,26 +233,12 @@ func (d *Driver) agentSpecFor(spec fleet.SessionSpec, existingDir string, agents
 // picked for this start. The answer says which of the two it is: a name nobody
 // configured, or a server that exists and does not apply here.
 func (d *Driver) checkNamedToolServers(def fleet.AgentSpec, chosen toolServerConfig) error {
-	if len(def.McpServers) == 0 {
-		return nil
-	}
-	given := make(map[string]bool, len(chosen.servers))
-	for _, s := range chosen.servers {
-		given[s.name] = true
-	}
-	configured := make(map[string]bool, len(d.toolServers.servers))
+	all := make([]string, 0, len(d.toolServers.servers))
 	for _, s := range d.toolServers.servers {
-		configured[s.name] = true
+		all = append(all, s.name)
 	}
-	for _, name := range def.McpServers {
-		switch {
-		case given[name]:
-		case !configured[name]:
-			return d.agentSpecInvalid("agentSpec.mcpServers names %q, which this machine's operator has not configured", name)
-		default:
-			return d.agentSpecInvalid("agentSpec.mcpServers names %q, whose appliesTo selector does not include this session "+
-				"(its runtime, agent, marker or permission mode)", name)
-		}
+	if err := toolserver.CheckNamed(def.McpServers, chosen.names(), all); err != nil {
+		return d.agentSpecInvalid("%s", err.Error())
 	}
 	return nil
 }

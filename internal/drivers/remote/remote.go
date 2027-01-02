@@ -272,6 +272,12 @@ type Driver struct {
 	// supportsNextTurn is what the peer's /v1/health said about a send's
 	// `turn: "next"` (muster #749) — see requireNextTurn.
 	supportsNextTurn *bool
+	// supportsSleepAfter is what the peer's /v1/health said about the `sleepAfter`
+	// create field and the sleep route (muster #1026). It is not trusted from the
+	// cache: a create that names a sleep time asks each time (requireSleepAfter),
+	// like requireAccount, because a yes from a build the peer has since been moved
+	// off would let a session be parked that the caller asked to keep running.
+	supportsSleepAfter *bool
 	// launchSettingsOutsideBypass is the key list the peer's /v1/health
 	// advertised for `settings` on a session NOT in bypass mode (muster #254).
 	// Nil means the peer has not answered or predates #254 — whose `settings`
@@ -544,14 +550,16 @@ func cloneModels(m fleet.RuntimeModels) fleet.RuntimeModels {
 	if m.Efforts != nil {
 		efforts := make(map[string][]string, len(m.Efforts))
 		for id, vals := range m.Efforts {
-			efforts[id] = append([]string(nil), vals...)
+			// Never nil: an empty list, or a peer's null for one, stays an empty
+			// list on the wire (muster #1000).
+			efforts[id] = append([]string{}, vals...)
 		}
 		out.Efforts = efforts
 	}
 	if m.Input != nil {
 		inputs := make(map[string][]string, len(m.Input))
 		for id, vals := range m.Input {
-			inputs[id] = append([]string(nil), vals...)
+			inputs[id] = append([]string{}, vals...)
 		}
 		out.Input = inputs
 	}
@@ -619,7 +627,7 @@ func (d *Driver) RefreshCapabilities(ctx context.Context, req fleet.Request) err
 			continue
 		}
 		learned = append(learned, learnedRuntime{
-			runtime: ri.Runtime, caps: ri.Capabilities, models: ri.Models,
+			runtime: ri.Runtime, caps: ri.Capabilities, models: ri.Models, engine: ri.Engine,
 		})
 	}
 	if len(learned) == 0 {
@@ -666,6 +674,9 @@ type learnedRuntime struct {
 	runtime fleet.RuntimeId
 	caps    fleet.DriverCapabilities
 	models  *fleet.RuntimeModels
+	// engine is the agent program the peer named on this row (muster #1025),
+	// empty when the peer's row carried none — passed on exactly as read.
+	engine fleet.EngineId
 }
 
 // peerRuntimeRow is one runtime of the peer as this driver caches it: what the
@@ -674,6 +685,7 @@ type peerRuntimeRow struct {
 	runtime fleet.RuntimeId
 	caps    fleet.DriverCapabilities // Source observed, ObservedAt the local read time
 	models  *fleet.RuntimeModels
+	engine  fleet.EngineId
 }
 
 // peerRuntimeRows is the table for one read: runtime-id order, the first row
@@ -687,7 +699,7 @@ func peerRuntimeRows(learned []learnedRuntime, observedAt time.Time) []peerRunti
 			continue
 		}
 		seen[l.runtime] = true
-		row := peerRuntimeRow{runtime: l.runtime, caps: l.caps.Observed(observedAt)}
+		row := peerRuntimeRow{runtime: l.runtime, caps: l.caps.Observed(observedAt), engine: l.engine}
 		if l.models != nil {
 			m := cloneModels(*l.models)
 			row.models = &m
@@ -708,6 +720,10 @@ func peerRuntimeRows(learned []learnedRuntime, observedAt time.Time) []peerRunti
 // older than capabilityStaleness, decided on every read, so all of a peer's rows
 // degrade together and none can outlive the cache it came from. Empty until the
 // peer has answered.
+//
+// Engine (muster #1025) is the one field that does not degrade: an engine's name
+// is a stable fact of the runtime, not a reading that goes stale, so it is
+// passed on exactly as the peer's row carried it — empty when that row had none.
 func (d *Driver) PeerRuntimes() []driver.PeerRuntime {
 	d.mu.RLock()
 	rows := d.rows
@@ -719,7 +735,7 @@ func (d *Driver) PeerRuntimes() []driver.PeerRuntime {
 		if row.models != nil && d.capsFresh(row.caps) {
 			models = cloneModels(*row.models)
 		}
-		out = append(out, driver.PeerRuntime{Runtime: row.runtime, Capabilities: caps, Models: models})
+		out = append(out, driver.PeerRuntime{Runtime: row.runtime, Capabilities: caps, Models: models, Engine: row.engine})
 	}
 	return out
 }
@@ -775,6 +791,10 @@ type peerHealthBody struct {
 	// SupportsAccount is absent on a peer that predates the `account` create
 	// field (muster #795). Not cached: see requireAccount.
 	SupportsAccount *bool `json:"supportsAccount"`
+	// SupportsSleepAfter is absent on a peer that predates the `sleepAfter` create
+	// field and the sleep route (muster #1026). Not trusted from the cache: see
+	// requireSleepAfter.
+	SupportsSleepAfter *bool `json:"supportsSleepAfter"`
 }
 
 // learnHealthLocked stores everything a health answer says that this driver
@@ -805,6 +825,7 @@ func (d *Driver) learnHealthLocked(h peerHealthBody) {
 	d.supportsLaunchSettings = h.SupportsLaunchSettings
 	d.supportsStatusLinePlanLimits = h.SupportsStatusLinePlanLimits
 	d.supportsNextTurn = h.SupportsNextTurn
+	d.supportsSleepAfter = h.SupportsSleepAfter
 	d.launchSettingsOutsideBypass = h.LaunchSettingsOutsideBypass
 }
 
@@ -1071,6 +1092,31 @@ func (d *Driver) requireAccount(ctx context.Context, req fleet.Request) error {
 			Kind: fleet.ErrorUnsupported,
 			Message: fmt.Sprintf("peer %s does not carry \"account\" (older build); no session was started, because it "+
 				"could only be started there on another account", d.machine),
+			Machine: d.machine,
+		}
+	}
+	return nil
+}
+
+// requireSleepAfter refuses relaying to a peer that would drop a `sleepAfter`
+// the caller named, `never` included (muster #1026). The peer is asked EACH time,
+// like requireAccount: a cached yes from a build the peer has since been moved
+// off would let a session be parked that the caller asked to keep running (or,
+// for `never`, the reverse). The check runs before anything crosses, so no
+// session is started on the wrong promise.
+func (d *Driver) requireSleepAfter(ctx context.Context, req fleet.Request) error {
+	h, err := d.peerHealth(ctx, req)
+	if err != nil {
+		return fmt.Errorf("remote: could not confirm %s carries \"sleepAfter\", so no session was started on it: %w", d.machine, err)
+	}
+	d.mu.Lock()
+	d.learnHealthLocked(h)
+	d.mu.Unlock()
+	if h.SupportsSleepAfter == nil || !*h.SupportsSleepAfter {
+		return &fleet.Error{
+			Kind:    fleet.ErrorUnsupported,
+			Reason:  fleet.ReasonSleepUnsupported,
+			Message: fmt.Sprintf("peer %s does not carry \"sleepAfter\" or the sleep route (older build); leave sleepAfter out of the create", d.machine),
 			Machine: d.machine,
 		}
 	}
@@ -1695,7 +1741,7 @@ func (d *Driver) doWithHeaders(ctx context.Context, req fleet.Request, method, p
 	if rb, ok := out.(bodyReader); ok {
 		return rb.readBody(resp, d.machine)
 	}
-	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxPeerAnswerBytes)).Decode(out); err != nil {
 		return fmt.Errorf("remote: decoding response from %s: %w", d.machine, err)
 	}
 	return nil
@@ -1734,12 +1780,33 @@ func routeMissing(err error) bool {
 // Retry-After header.
 const maxPeerRetryAfter = 3600
 
+// maxPeerErrorBytes bounds how much of a peer's error answer is read (muster
+// #1061). A fleet.ErrorEnvelope with a kind and a message fits easily in 64
+// KiB. A longer body is treated like one that cannot be read: the kind is
+// mapped from the HTTP status and none of the peer's text is passed on.
+const maxPeerErrorBytes = 64 << 10
+
+// maxPeerAnswerBytes bounds the success answer decoded by do and doWithKey
+// (muster #1061). It is far above an error envelope: a record page holds at
+// most fleet.MaxRecordLimit messages whose text, or tool input and result, are
+// each bounded by fleet.MaxRecordFieldBytes (64 KiB), and JSON may escape a
+// byte as up to six — a worst case of about 75 MiB, plus room for the rest of
+// the page or a large session list — while still stopping a peer that never
+// ends its answer. The event stream has a per-line limit of its own
+// (subscribe.go); the record image, close note and health reads are already
+// limited.
+const maxPeerAnswerBytes = 128 << 20
+
 // decodeError turns a peer's error envelope back into a typed error,
 // preserving the kind rather than flattening every failure into "something
 // went wrong". The 404/504 distinction in particular must survive the trip.
 func decodeError(resp *http.Response, machine fleet.MachineId) error {
+	// Read at most one byte past the limit, so a longer body is recognised as
+	// unreadable without reading the rest (muster #1061).
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxPeerErrorBytes+1))
 	var env fleet.ErrorEnvelope
-	if err := json.NewDecoder(resp.Body).Decode(&env); err == nil && env.Error.Kind != "" {
+	if readErr == nil && len(body) <= maxPeerErrorBytes &&
+		json.NewDecoder(bytes.NewReader(body)).Decode(&env) == nil && env.Error.Kind != "" {
 		e := env.Error
 		if e.Machine == "" {
 			e.Machine = machine
@@ -2066,10 +2133,11 @@ type createBody struct {
 	// that would drop them rather than send them there to be ignored.
 	Labels map[string]string `json:"labels,omitempty"`
 
-	// Marker is the session-type stamp (fleet.SessionSpec.Marker) — dropping
-	// it does not fail the create, it just leaves the peer's copy invisible
-	// to whatever tooling on THAT machine groups sessions by type.
-	Marker string `json:"marker,omitempty"`
+	// SleepAfter travels with the create (muster #1026). Create refuses a peer that
+	// has not confirmed it carries the field — see requireSleepAfter — for ANY named
+	// value, `never` included: an older peer would drop it, answer 201, and park the
+	// session it was asked to keep running. `never` is not sent as a missing field.
+	SleepAfter fleet.SleepAfter `json:"sleepAfter,omitempty"`
 
 	// Account travels with the create (muster #795). Create refuses a peer that
 	// has not confirmed it carries the field — see requireAccount — because an
@@ -2126,13 +2194,19 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 		TrustCwd: spec.TrustCwd, Env: spec.Env, Resume: spec.Resume,
 		PermissionMode: spec.PermissionMode, Consents: spec.Consents,
 		McpConfig: spec.McpConfig, Settings: spec.Settings,
-		Marker: spec.Marker, RemoteControl: spec.RemoteControl,
+		RemoteControl:  spec.RemoteControl,
 		Labels:         spec.Labels,
 		ConversationId: spec.ConversationId, IsolateEnvironment: spec.IsolateEnvironment,
 		IsolateConfiguration: spec.IsolateConfiguration,
 		Sandbox:              spec.Sandbox,
 		StatusLinePlanLimits: spec.StatusLinePlanLimits,
 		Account:              spec.Account,
+		SleepAfter:           spec.SleepAfter,
+	}
+	if spec.SleepAfter != "" {
+		if err := d.requireSleepAfter(ctx, req); err != nil {
+			return fleet.Session{}, err
+		}
 	}
 	if spec.Account != "" {
 		if err := d.requireAccount(ctx, req); err != nil {
@@ -2445,7 +2519,7 @@ func (d *Driver) doWithKey(ctx context.Context, req fleet.Request, method, path 
 	if out == nil {
 		return resp.Header, nil
 	}
-	return resp.Header, json.NewDecoder(resp.Body).Decode(out)
+	return resp.Header, json.NewDecoder(io.LimitReader(resp.Body, maxPeerAnswerBytes)).Decode(out)
 }
 
 // Send delivers input to a session on the peer.
@@ -2898,6 +2972,46 @@ func (d *Driver) SetRemoteControl(ctx context.Context, req fleet.Request, ref fl
 }
 
 var _ driver.RemoteControlSetter = (*Driver)(nil)
+
+// SetSleep asks the peer to change a session's idle sleep time (POST …/sleep,
+// muster #1026). The peer applies its own grant and its own operator bounds; a
+// refusal arrives as the peer's own typed error, including `sleep-out-of-bounds`
+// judged with the peer's configuration. A peer that predates the route answers
+// with its router's 404, reported as unsupported for the same reason
+// SetRemoteControl does — "older build", and the caller is told it was not
+// changed.
+func (d *Driver) SetSleep(ctx context.Context, req fleet.Request, ref fleet.SessionRef, after fleet.SleepAfter) (fleet.Ack, error) {
+	ctx, cancel := d.bounded(ctx)
+	defer cancel()
+
+	path := fmt.Sprintf("/v1/machines/%s/sessions/%s/sleep",
+		url.PathEscape(string(d.machine)), url.PathEscape(ref.ID))
+	if want := req.Expect.StartedAt; want != nil {
+		path += "?startedAt=" + url.QueryEscape(want.UTC().Format(time.RFC3339Nano))
+	}
+	var out fleet.Ack
+	path = withRuntimeHint(req, path)
+	if err := d.do(ctx, req, http.MethodPost, path, sleepRequest{SleepAfter: after}, &out); err != nil {
+		if routeMissing(err) {
+			return fleet.Ack{}, &fleet.Error{
+				Kind:    fleet.ErrorUnsupported,
+				Reason:  fleet.ReasonSleepUnsupported,
+				Message: fmt.Sprintf("peer %s has no sleep route (older build)", d.machine),
+				Machine: d.machine,
+			}
+		}
+		return fleet.Ack{}, err
+	}
+	return out, nil
+}
+
+var _ driver.Sleeper = (*Driver)(nil)
+
+// sleepRequest is the body of the sleep route as relayed to a peer; the peer's
+// own handler (handleSleep) decodes the same shape.
+type sleepRequest struct {
+	SleepAfter fleet.SleepAfter `json:"sleepAfter"`
+}
 
 // SwitchModel asks the peer to switch a session's model (POST …/model, muster
 // #526). The peer applies its own grant and checks the value against its own

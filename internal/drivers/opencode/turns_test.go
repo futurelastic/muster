@@ -2,6 +2,7 @@ package opencode
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -631,6 +632,174 @@ func TestTurns_RepeatedID(t *testing.T) {
 		f.addMessage(ref.ID, answer("a1"))
 		if got, want := texts(getTurns(t, d, ref, p.Next, 0)), []string{"a2"}; !eqStrings(got, want) {
 			t.Fatalf("since the first copy = %q, want %q", got, want)
+		}
+	})
+}
+
+// A long assistant message is read to its end through rest (#1019), and a
+// changed message is refused rather than stitched from two texts.
+func TestTurns_RestReadsACutMessageToTheEnd(t *testing.T) {
+	f := newFakeServer(t)
+	d := newTestDriver(t, f)
+	ref := createOne(t, d, "/work/x", "k1")
+	whole := strings.Repeat("é", fleet.MaxTurnTextBytes) + "·end-marker"
+	f.addMessage(ref.ID, tAsst("msg_a1", 2, 3, tText(whole)))
+
+	page := getTurns(t, d, ref, "", 0)
+	if len(page.Turns) != 1 || !page.Turns[0].Truncated || page.Turns[0].Rest == "" {
+		t.Fatalf("first page = %+v", page)
+	}
+	var got strings.Builder
+	got.WriteString(page.Turns[0].Text)
+	cur := page.Turns[0]
+	offset := len(cur.Text)
+	for guard := 0; cur.Truncated && guard < 10; guard++ {
+		next, err := d.Turns(context.Background(), fleet.RequestFrom(fleet.Caller{}), ref, fleet.TurnsQuery{Rest: cur.Rest})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(next.Turns) != 1 || next.Next != "" {
+			t.Fatalf("continuation = %+v", next)
+		}
+		cur = next.Turns[0]
+		if cur.Offset != offset {
+			t.Fatalf("offset = %d, want %d", cur.Offset, offset)
+		}
+		got.WriteString(cur.Text)
+		offset += len(cur.Text)
+	}
+	if got.String() != whole {
+		t.Fatalf("stitched %d bytes, want %d", got.Len(), len(whole))
+	}
+	if _, err := d.Turns(context.Background(), fleet.RequestFrom(fleet.Caller{}), ref,
+		fleet.TurnsQuery{Rest: page.Turns[0].Rest, Limit: 1}); err == nil {
+		t.Error("rest with limit was accepted")
+	}
+	if _, err := d.Turns(context.Background(), fleet.RequestFrom(fleet.Caller{}), ref,
+		fleet.TurnsQuery{Rest: page.Next}); err == nil || errors.Is(err, fleet.ErrAmbiguousTarget) {
+		t.Errorf("next as rest: err = %v, want a plain invalid error", err)
+	}
+	if _, err := d.Turns(context.Background(), fleet.RequestFrom(fleet.Caller{}), ref,
+		fleet.TurnsQuery{Since: page.Turns[0].Rest}); err == nil || errors.Is(err, fleet.ErrAmbiguousTarget) {
+		t.Errorf("rest as since: err = %v, want a plain invalid error", err)
+	}
+
+	// Replace the message's text; the digest no longer matches.
+	f.mu.Lock()
+	for i, raw := range f.messages[ref.ID] {
+		if strings.Contains(string(raw), "msg_a1") {
+			b, _ := json.Marshal(tAsst("msg_a1", 2, 3, tText(strings.Replace(whole, "end-marker", "changed", 1))))
+			f.messages[ref.ID][i] = b
+		}
+	}
+	f.mu.Unlock()
+	if _, err := d.Turns(context.Background(), fleet.RequestFrom(fleet.Caller{}), ref,
+		fleet.TurnsQuery{Rest: page.Turns[0].Rest}); !errors.Is(err, fleet.ErrAmbiguousTarget) {
+		t.Errorf("changed message: err = %v, want ErrAmbiguousTarget", err)
+	}
+}
+
+// readRestToEnd follows rest from a cut turn and returns the stitched text.
+func readRestToEnd(t *testing.T, d *Driver, ref fleet.SessionRef, cur fleet.Turn) string {
+	t.Helper()
+	got := cur.Text
+	for guard := 0; cur.Truncated && guard < 10; guard++ {
+		next, err := d.Turns(context.Background(), fleet.RequestFrom(fleet.Caller{}), ref, fleet.TurnsQuery{Rest: cur.Rest})
+		if err != nil {
+			t.Fatalf("continuation at %d: %v", len(got), err)
+		}
+		if len(next.Turns) != 1 || next.Turns[0].Offset != len(got) ||
+			len(next.Turns[0].Text) > fleet.MaxTurnTextBytes || !utf8.ValidString(next.Turns[0].Text) {
+			t.Fatalf("continuation at %d is not the next chunk: %d turns", len(got), len(next.Turns))
+		}
+		cur = next.Turns[0]
+		got += cur.Text
+	}
+	return got
+}
+
+// The two parts of a message are joined by a blank line, and the 64 KiB cut can
+// fall before it, inside it or after it (#1019).
+func TestTurnsRest_OpencodeJoinOnTheBoundary(t *testing.T) {
+	for name, firstLen := range map[string]int{
+		"cut after the blank line":  fleet.MaxTurnTextBytes - 2,
+		"cut inside the blank line": fleet.MaxTurnTextBytes - 1,
+		"cut before the blank line": fleet.MaxTurnTextBytes,
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFakeServer(t)
+			d := newTestDriver(t, f)
+			ref := createOne(t, d, "/work/x", "k1")
+			one, two := strings.Repeat("x", firstLen), strings.Repeat("y", 100)+"END"
+			f.addMessage(ref.ID, tAsst("msg_a1", 2, 3, tText(one), tText(two)))
+
+			page := getTurns(t, d, ref, "", 0)
+			if len(page.Turns) != 1 || !page.Turns[0].Truncated || len(page.Turns[0].Text) != fleet.MaxTurnTextBytes {
+				t.Fatalf("first page = %d turns", len(page.Turns))
+			}
+			if got, want := readRestToEnd(t, d, ref, page.Turns[0]), one+"\n\n"+two; got != want {
+				t.Fatalf("stitched %d bytes, want %d", len(got), len(want))
+			}
+		})
+	}
+}
+
+// A continuation reads the message it was cut from or is refused (#1019): a
+// removed message and a session with another start are 409, and messages that
+// arrived since, past the first window, do not hide it.
+func TestTurnsRest_OpencodeIdentity(t *testing.T) {
+	whole := strings.Repeat("é", fleet.MaxTurnTextBytes) + "·end-marker"
+	cut := func(t *testing.T) (*fakeServer, *Driver, fleet.SessionRef, fleet.Turn) {
+		t.Helper()
+		f := newFakeServer(t)
+		d := newTestDriver(t, f)
+		ref := createOne(t, d, "/work/x", "k1")
+		addTurn(f, ref.ID, 1, "an earlier answer")
+		f.addMessage(ref.ID, tAsst("msg_long", 30, 31, tText(whole)))
+		page := getTurns(t, d, ref, "", 0)
+		if len(page.Turns) != 2 || !page.Turns[1].Truncated || page.Turns[1].Rest == "" {
+			t.Fatalf("first page = %d turns", len(page.Turns))
+		}
+		return f, d, ref, page.Turns[1]
+	}
+	conflict := func(t *testing.T, d *Driver, ref fleet.SessionRef, rest string) {
+		t.Helper()
+		page, err := d.Turns(context.Background(), fleet.RequestFrom(fleet.Caller{}), ref, fleet.TurnsQuery{Rest: rest})
+		if !errors.Is(err, fleet.ErrAmbiguousTarget) {
+			t.Fatalf("answered %d turns, err = %v, want ErrAmbiguousTarget", len(page.Turns), err)
+		}
+	}
+
+	t.Run("the message removed", func(t *testing.T) {
+		f, d, ref, turn := cut(t)
+		f.deleteMessage(ref.ID, "msg_long")
+		conflict(t, d, ref, turn.Rest)
+	})
+
+	t.Run("another session start", func(t *testing.T) {
+		f, d, ref, turn := cut(t)
+		conflict(t, d, ref, turnRestCursor(ref.ID, f.sessions[ref.ID].Time.Created+1, "msg_long", len(turn.Text), whole))
+	})
+
+	t.Run("newer messages past the first window", func(t *testing.T) {
+		f, d, ref, turn := cut(t)
+		for n := 2; n <= 150; n++ { // 298 further messages
+			addTurn(f, ref.ID, n, fmt.Sprintf("answer %d", n))
+		}
+		before := len(f.requestsSnapshot())
+		if got := readRestToEnd(t, d, ref, turn); got != whole {
+			t.Fatalf("stitched %d bytes, want %d", len(got), len(whole))
+		}
+		var limits []string
+		for _, r := range f.requestsSnapshot()[before:] {
+			if strings.HasSuffix(r.path, "/message") {
+				limits = append(limits, r.query)
+			}
+		}
+		// Two continuations, each widening until the anchor is inside the window.
+		const widening = "limit=32 limit=128 limit=512"
+		if got, want := strings.Join(limits, " "), widening+" "+widening; got != want {
+			t.Errorf("message reads = %q, want %q", got, want)
 		}
 	})
 }

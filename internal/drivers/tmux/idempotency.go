@@ -139,8 +139,6 @@ type idemAttempt struct {
 	PromptCarried    bool               `json:"promptCarried,omitempty"`
 	Resume           string             `json:"resume,omitempty"`
 	ConversationId   string             `json:"conversationId,omitempty"`
-	Marker           string             `json:"marker,omitempty"`
-	MarkerApplied    bool               `json:"markerApplied,omitempty"`
 	PermissionMode   string             `json:"permissionMode,omitempty"`
 	TrustCwd         bool               `json:"trustCwd,omitempty"`
 	Consents         []fleet.PromptKind `json:"consents,omitempty"`

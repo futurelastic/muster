@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -33,6 +34,12 @@ import (
 
 // final is why a session can never be started again. Any other error may pass.
 type final string
+
+// needsServer is why a resume waits: a tool server the definition named is not
+// configured or no longer applies. It is tried again once the operator restores it.
+type needsServer string
+
+func (e needsServer) Error() string { return string(e) }
 
 func (e final) Error() string { return string(e) }
 
@@ -235,6 +242,7 @@ func (d *Driver) canMove(s *session) bool {
 
 // startAgain is one try. nil is a session that runs and whose guard has proved itself.
 func (d *Driver) startAgain(s *session) (back *setback) {
+	var needs needsServer
 	s.mu.Lock()
 	restored := s.restored
 	s.mu.Unlock()
@@ -304,6 +312,8 @@ func (d *Driver) startAgain(s *session) (back *setback) {
 	switch {
 	case errors.As(err, &why):
 		return &setback{why: "it cannot be started again: " + string(why), on: nothing}
+	case errors.As(err, &needs):
+		return &setback{why: string(needs), on: aWhile}
 	case errors.As(err, &refused) && refused.lost:
 		s.mu.Lock()
 		s.lost = true
@@ -456,9 +466,9 @@ func (d *Driver) admitAgain(key string, rec record, env map[string]string) (admi
 	if policies[a.mode] == "" {
 		return a, final("its permission mode is not one this build has")
 	}
-	spec := fleet.SessionSpec{Cwd: fleet.AbsolutePath(rec.Cwd), Marker: rec.Start.Marker, PermissionMode: a.mode, Env: env}
+	spec := fleet.SessionSpec{Cwd: fleet.AbsolutePath(rec.Cwd), PermissionMode: a.mode, Env: env}
 	if rec.Start.Agent != "" { // what the machine adds can be for this agent only
-		spec.AgentSpec = &fleet.AgentSpec{Name: rec.Start.Agent}
+		spec.AgentSpec = &fleet.AgentSpec{Name: rec.Start.Agent, McpServers: slices.Clone(rec.Start.McpServers)}
 	}
 	if a.env, err = d.callerEnv(spec); err != nil {
 		return a, err
@@ -467,6 +477,14 @@ func (d *Driver) admitAgain(key string, rec record, env map[string]string) (admi
 		return a, err
 	}
 	a.grants, err = d.savedGrants(rec.Start, sup)
+	if err != nil {
+		return a, err
+	}
+	a.servers, err = d.selectToolServers(spec, a.env, a.mode, a.grants)
+	if err != nil && len(rec.Start.McpServers) > 0 {
+		return a, needsServer("a tool server its definition named is not configured for it any more: " + whyNot(err) +
+			". It goes on when the operator restores it")
+	}
 	return a, err
 }
 
@@ -476,7 +494,7 @@ func (d *Driver) keptContext(key string, start *startRecord) (string, error) {
 	if start.ContextRef == "" {
 		return "", nil
 	}
-	const gone = final("the text it was created with (contextRef, agentSpec) is gone or has been changed")
+	const gone = final("the text it was created with (contextRef, agentSpec, instructions) is gone or has been changed")
 	f, err := os.Open(filepath.Join(d.sessionDir(key), contextName))
 	if errors.Is(err, fs.ErrNotExist) {
 		return "", gone

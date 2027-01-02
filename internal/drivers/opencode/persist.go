@@ -64,11 +64,10 @@ type sessionRecord struct {
 	// Name and Agent are the title and agent the runtime reported at create.
 	Name  string `json:"name,omitempty"`
 	Agent string `json:"agent,omitempty"`
-	// SpecAgent and SpecMarker are what the create asked for, kept because a
-	// sessionEnv entry is scoped by them: rebuilding the environment needs the
-	// same answers the create got.
-	SpecAgent  string `json:"specAgent,omitempty"`
-	SpecMarker string `json:"specMarker,omitempty"`
+	// SpecAgent is what the create asked for, kept because a sessionEnv entry
+	// is scoped by it: rebuilding the environment needs the same answer the
+	// create got.
+	SpecAgent string `json:"specAgent,omitempty"`
 	// SpecModel is the model the create asked for, "provider/model" (muster #437),
 	// kept so a read after a restart can still say what the pin requested. Optional,
 	// so a record from before it existed reads as "no model pin recorded" and the
@@ -120,6 +119,12 @@ type sessionRecord struct {
 	// arguments. A build that predates "auto" reads it as the ordinary mode, which
 	// asks: narrower, never wider.
 	PermissionMode string `json:"permissionMode,omitempty"`
+	// SleepNever is true when the create asked for `sleepAfter: "never"` (muster
+	// #1026): FLEET_OPENCODE_IDLE_STOP does not park such a session, also after a
+	// restart. Optional, so a record from before it existed reads as "no promise"
+	// (the idle stop still applies) and a build that does not know the field
+	// ignores it — which is exactly how an older build behaved before this.
+	SleepNever bool `json:"sleepNever,omitempty"`
 	// ContextRef is the PATH of the context file the create named (muster #371),
 	// never its text: a restart reads the file again, so the record holds nothing
 	// a brief might contain.

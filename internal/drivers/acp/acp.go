@@ -17,6 +17,7 @@ package acp
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"runtime"
 	"sync"
@@ -26,6 +27,7 @@ import (
 	"github.com/futurelastic/muster/internal/driver"
 	"github.com/futurelastic/muster/internal/guardfiles"
 	"github.com/futurelastic/muster/internal/keeper"
+	"github.com/futurelastic/muster/internal/refresh"
 	"github.com/futurelastic/muster/internal/sandbox"
 	"github.com/futurelastic/muster/internal/sessioncred"
 	"github.com/futurelastic/muster/internal/sessionenv"
@@ -74,6 +76,10 @@ type limits struct {
 	// create or a resume has it made again.
 	probe    []time.Duration
 	probeAge time.Duration
+	// list says how the list is kept less than a day old (muster #1003): one that
+	// is Every old is read again, a read that fails after one that worked is made
+	// again after Retry, and Check is how often the wall clock is looked at.
+	list refresh.Schedule
 	// journal sets the keeper's bounds. Its zero value is the keeper's own, which
 	// is what a service runs; a test makes them small.
 	journal keeper.Config
@@ -83,7 +89,8 @@ func defaultLimits() limits {
 	return limits{version: 20 * time.Second, start: 50 * time.Second, receipt: 3 * time.Second,
 		closeAsk: 3 * time.Second, relink: 2 * time.Second, confirm: 5 * time.Second, settle: 10 * time.Second,
 		retry: []time.Duration{0, 5 * time.Second, 30 * time.Second}, steady: time.Minute,
-		probe: []time.Duration{30 * time.Second, 2 * time.Minute, 10 * time.Minute}, probeAge: time.Hour}
+		probe: []time.Duration{30 * time.Second, 2 * time.Minute, 10 * time.Minute}, probeAge: time.Hour,
+		list: refresh.Daily()}
 }
 
 // Config is what New needs.
@@ -118,6 +125,7 @@ type Config struct {
 	Logf func(format string, args ...any)
 
 	goos   string
+	now    func() time.Time
 	limits *limits
 	// host answers what sandbox this machine can enforce; nil asks it
 	// (sandbox.HostSupport). toolchain is the macOS developer directory in force;
@@ -230,6 +238,9 @@ func New(cfg Config) (*Driver, error) {
 	if cfg.limits != nil {
 		d.limits = *cfg.limits
 	}
+	if cfg.now != nil {
+		d.now = cfg.now
+	}
 	if d.logf == nil {
 		d.logf = func(string, ...any) {}
 	}
@@ -308,7 +319,8 @@ func (d *Driver) Capabilities() fleet.DriverCapabilities {
 		CreatePermissionModes: []string{string(fleet.PermissionModeDefault), string(fleet.PermissionModeAuto),
 			string(fleet.PermissionModeBypass)},
 		SupportsResume:      true,
-		ReportsContext:      true, // the size of the newest request, and no sums
+		Sleep:               fleet.Declared(false), // muster #1026: no idle sleep, no idle stop
+		ReportsContext:      true,                  // the size of the newest request, and no sums
 		IsolatesEnvironment: true,
 		Sandbox:             sup,
 		SandboxUnavailable:  why,
@@ -334,9 +346,14 @@ func (d *Driver) Capabilities() fleet.DriverCapabilities {
 
 // noSession answers a call about a session this driver does not hold. It is "not
 // found" and not "unsupported", so an id another runtime holds still resolves.
+// It also wraps fleet.ErrNoSuchSession: the service's existence probe counts a
+// runtime as not holding an id only when its error matches that sentinel, and
+// the typed *fleet.Error stays in the chain so the wire answer keeps its kind,
+// message and session (muster #1055).
 func (d *Driver) noSession(ref fleet.SessionRef) error {
-	return &fleet.Error{Kind: fleet.ErrorNotFound, Machine: d.machine, Session: &ref,
-		Message: "the " + string(d.runtime) + " runtime has no session with this id"}
+	return fmt.Errorf("%w: %w", fleet.ErrNoSuchSession, &fleet.Error{
+		Kind: fleet.ErrorNotFound, Machine: d.machine, Session: &ref,
+		Message: "the " + string(d.runtime) + " runtime has no session with this id"})
 }
 
 // SetPromptOutcomes implements driver.PromptOutcomeReporter. It is called before

@@ -47,7 +47,7 @@ func (s *Store) lockPath() string { return filepath.Join(s.dir, ProviderOpenAI+"
 // Load reads the grant. ErrNoGrant means none is stored; any other error means
 // the file is there and unusable, which is never read as "signed out".
 func (s *Store) Load() (Grant, error) {
-	raw, err := os.ReadFile(s.Path())
+	raw, err := privfs.ReadFile(s.Path())
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return Grant{}, ErrNoGrant
@@ -164,7 +164,7 @@ func (s *Store) write(g Grant) error {
 			return fmt.Errorf("grant: writing the store: %w", e)
 		}
 	}
-	if err := os.Rename(name, s.Path()); err != nil {
+	if err := privfs.Replace(name, s.Path()); err != nil {
 		_ = os.Remove(name)
 		return fmt.Errorf("grant: replacing the store: %w", err)
 	}

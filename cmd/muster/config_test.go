@@ -190,7 +190,7 @@ func TestLoadConfigReadsSessionEnv(t *testing.T) {
 		"principals": [{"name": "op", "token": "tok", "grants": ["read"]}],
 		"sessionEnv": [
 			{"name": "FLEET_IDENTITY", "fromFile": "/etc/fleet/identity", "required": true,
-			 "appliesTo": {"runtimes": ["opencode"], "agents": ["sid"], "markers": ["filing"]}},
+			 "appliesTo": {"runtimes": ["opencode"], "agents": ["sid"]}},
 			{"name": "FLEET_NICE_TO_HAVE", "fromFile": "/etc/fleet/optional"}
 		]
 	}`
@@ -220,15 +220,11 @@ func TestLoadConfigReadsSessionEnv(t *testing.T) {
 	if len(first.AppliesTo.Agents) != 1 || first.AppliesTo.Agents[0] != "sid" {
 		t.Errorf("first entry AppliesTo.Agents = %v, want [\"sid\"]", first.AppliesTo.Agents)
 	}
-	if len(first.AppliesTo.Markers) != 1 || first.AppliesTo.Markers[0] != "filing" {
-		t.Errorf("first entry AppliesTo.Markers = %v, want [\"filing\"]", first.AppliesTo.Markers)
-	}
-
 	second := entries[1]
 	if second.Name != "FLEET_NICE_TO_HAVE" || second.Required {
 		t.Errorf("second entry = %+v, want a non-required entry with the default appliesTo (matches everything)", second)
 	}
-	if len(second.AppliesTo.Runtimes) != 0 || len(second.AppliesTo.Agents) != 0 || len(second.AppliesTo.Markers) != 0 {
+	if len(second.AppliesTo.Runtimes) != 0 || len(second.AppliesTo.Agents) != 0 {
 		t.Errorf("second entry AppliesTo = %+v, want the zero value — no appliesTo block was given", second.AppliesTo)
 	}
 }
@@ -355,6 +351,42 @@ func TestLoadConfigReadsOpencodeInstructions(t *testing.T) {
 	var none *fileConfig
 	if got := none.operatorInstructionFiles(); len(got) != 0 {
 		t.Errorf("operatorInstructionFiles() on no config file = %v, want none", got)
+	}
+}
+
+// muster #1037: codex.instructions is a list of paths on the codex object, and reads
+// as "none" through the accessor whether the list, the object or the file is absent.
+func TestLoadConfigReadsCodexInstructions(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	body := `{"principals": [{"name": "op", "token": "tok"}],
+  "codex": {"package": "/package", "instructions": ["/etc/fleet/rules.md", "/etc/fleet/more.md"]}}`
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := loadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.codexInstructions(); len(got) != 2 || got[0] != "/etc/fleet/rules.md" || got[1] != "/etc/fleet/more.md" {
+		t.Errorf("codexInstructions() = %v, want the two configured paths, in order", got)
+	}
+	if dir, on := cfg.codexPackage(); !on || dir != "/package" {
+		t.Errorf("codexPackage() = %q, %v, want it unchanged beside the instruction files", dir, on)
+	}
+
+	if err := os.WriteFile(path, []byte(`{"principals": [{"name": "op", "token": "tok"}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err = loadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.codexInstructions(); len(got) != 0 {
+		t.Errorf("codexInstructions() = %v with no codex object, want none", got)
+	}
+	var none *fileConfig
+	if got := none.codexInstructions(); len(got) != 0 {
+		t.Errorf("codexInstructions() on no config file = %v, want none", got)
 	}
 }
 

@@ -37,22 +37,31 @@ func (d *Driver) lookAtHost() (*fleet.SandboxSupport, string) {
 	return sup, why
 }
 
+// checkSandboxRequest refuses a create that has no sandbox or asks for one this
+// runtime does not have. It measures nothing about the host.
+func (d *Driver) checkSandboxRequest(sb *fleet.SandboxSpec) error {
+	if sb == nil {
+		return d.refuse(fleet.ErrorUnsupported, "a session of the codex runtime runs only inside this service's sandbox, "+
+			"and this create has none; send `sandbox` (an empty object is enough)")
+	}
+	if err := sb.Validate(); err != nil {
+		return d.refuse(fleet.ErrorInvalid, "%s", err.Error())
+	}
+	if sb.EffectiveNetwork() != fleet.SandboxNetworkOpen {
+		return d.refuse(fleet.ErrorUnsupported, "sandbox.network %q: the codex runtime declares `open` only, because its model is outside this machine", sb.Network)
+	}
+	if sb.PackageCache != nil {
+		return d.refuse(fleet.ErrorUnsupported, "sandbox.packageCache is not offered by the codex runtime")
+	}
+	return nil
+}
+
 // checkSandbox refuses a create that has no sandbox, asks for one this runtime does
 // not have, or is on a host that cannot enforce one. It says so before anything of
 // the session exists.
 func (d *Driver) checkSandbox(sb *fleet.SandboxSpec) (*fleet.SandboxSupport, error) {
-	if sb == nil {
-		return nil, d.refuse(fleet.ErrorUnsupported, "a session of the codex runtime runs only inside this service's sandbox, "+
-			"and this create has none; send `sandbox` (an empty object is enough)")
-	}
-	if err := sb.Validate(); err != nil {
-		return nil, d.refuse(fleet.ErrorInvalid, "%s", err.Error())
-	}
-	if sb.EffectiveNetwork() != fleet.SandboxNetworkOpen {
-		return nil, d.refuse(fleet.ErrorUnsupported, "sandbox.network %q: the codex runtime declares `open` only, because its model is outside this machine", sb.Network)
-	}
-	if sb.PackageCache != nil {
-		return nil, d.refuse(fleet.ErrorUnsupported, "sandbox.packageCache is not offered by the codex runtime")
+	if err := d.checkSandboxRequest(sb); err != nil {
+		return nil, err
 	}
 	return d.mustConfine()
 }

@@ -1,13 +1,15 @@
 # 805 — one runtime for agents that speak the Agent Client Protocol
 
-Status: **accepted, partly built** (muster #805, first child of #817). The driver creates and
+Status: **accepted; built and proven on Linux for the `opencode` profile** (muster #805, first child of
+#817; proof in §9; the `F9` failure recorded there was fixed in muster #1055, and on 2027-01-02 `F9`
+passed in both directions on both the `acp` runtime and the native driver). The driver creates and
 closes sessions with the `opencode` profile (muster #892), runs their turns, with resume
 after a restart (muster #893), lists their models (muster #919), shows and answers their
 permission requests (muster #894), serves their record and turns (muster #895), switches a
 running session's model and effort, reports its environment and credentials (muster #936), and
 puts the service's sandbox around a session that asks for one (muster #896).
-Every other statement about what the runtime does is a decision to be built. Statements under
-*What was measured* are things an agent did.
+§9 says what the proof run showed. A statement neither listed here nor measured is a decision, not
+a report. Statements under *What was measured* are things an agent did.
 
 Measured while building the first part (opencode 1.19.6, Linux x64): with the configuration
 folder read-only the runtime installs no packages into the home, and a first `session/new`
@@ -167,7 +169,7 @@ is set where it has one. The driver's `Rename` stays `unsupported` because there
 is nothing at the substrate to rename; that does not stop the service's rename.
 The driver never reports the runtime's own session id as the name.
 
-A create serves `cwd`, `name`, `marker`, `labels`, `prompt`, `model`, `effort` (where
+A create serves `cwd`, `name`, `labels`, `prompt`, `model`, `effort` (where
 listed), `env`, `isolateEnvironment`, `sandbox` and `permissionMode`. It refuses
 `unsupported`, before anything is started: `agent`, `agentSpec`, `resume`,
 `conversationId`, `mcpConfig`, `settings`, `isolateConfiguration`, `remoteControl:
@@ -193,7 +195,7 @@ like any other.
 | `KeySender`, `ComposerReader`, `RemoteControlSetter`, `TitleSyncer`, `StrandFinisher` | unsupported: no screen, composer, control channel or title. A prompt is a request, so nothing is ever stranded |
 | `GrantReporter` | reports nothing: the runtime holds no provider sign-in |
 | `RecordMediaReader`, `CredentialManager`, `CredentialLoginCoder`, `CredentialLoginReader`, `AccountManager`, `AccountAdder`, `QuotaResumer` | unsupported in this design. ACP's `authenticate` is never driven, and it has no quota signal |
-| `SessionProber`, `ExitReporter`, `CounterReporter`, `AgentProgramReporter`, `MarkerEnvironment`, `ReservedEnvPrefixReporter` | not implemented: `RecordHolder`, the kept `dead` session and the start-up probe cover them |
+| `SessionProber`, `ExitReporter`, `CounterReporter`, `AgentProgramReporter`, `ReservedEnvPrefixReporter` | not implemented: `RecordHolder`, the kept `dead` session and the start-up probe cover them |
 | `ClosedLister`, `LabelRelayer`, `HoldRelayer`, `BuildReporter`, `PeerDownReporter`, `MaxInputBytesReporter`, `PeerStandingReporter`, `AddressReporter`, `PeerRuntimesReporter`, `CapabilityRefresher` | a peer driver's; not applicable |
 
 **As built** (muster #936), over the rows above for `Switcher`, `EnvironmentReporter` and
@@ -278,7 +280,9 @@ returns, so the start-up probe opens one scratch session and records the models.
 **The probe** (muster #919). After a start of the service, one scratch session is opened with the same
 launch and guard check as any other, given no tool and no prompt, never listed, and removed whole. Its
 record never gets a session id, so a start of the service removes what a killed one left. A probe that
-fails is tried again, and a create or a resume has an old list read anew. The list is kept for a
+fails is tried again, and a create or a resume has an old list read anew. A service runs for weeks, so
+the list is also read anew when it is half a day old (muster #1003, the timing of `internal/refresh`);
+such a later read that fails keeps the list and is made again an hour later. The list is kept for a
 restart. A create or a resume records nothing from its own options: the caller's environment and the
 working folder's configuration can change them.
 
@@ -399,6 +403,13 @@ already leave what it started running when it stops, so a keeper survives.
 A second process is never started on a session while the first is not confirmed gone:
 one lock per agent home, held by its keeper, because the agent itself may not refuse
 (measured).
+
+**`session/load` against the agent** (muster #897, 1.19.6, a stand-in model server). The
+measured agent declares `resume`, so a build made to pass `resume` over was run for this.
+After the agent was killed the next send loaded the session: the agent gave back a token
+from before, the record held the earlier entries unchanged and gained the two new ones,
+and nothing the replay held was served again. The replay itself sends each message as one
+piece, with tool calls, before the load is answered.
 
 Rejected: **the service holding the pipes itself.** It is the smaller build, and it ends
 every running turn at every update. Rejected: **relying on the agent to keep the record** — one of the two
@@ -633,6 +644,46 @@ give this runtime one.
    and is answered. The process never holds two prompts.
 6. Interrupt with a permission request pending: the next send is answered.
 7. A killed agent process: the session is resumed with its history, or reads `dead`.
+
+**Results** (muster #897, 2026-12-31 and 2027-01-01): opencode 1.19.6 on Linux x64, one free hosted
+model and the same test guard for both runtimes. The two "machines" were two services on one host,
+each with a state directory of its own, so no cell crossed a real network, and macOS was not run.
+
+| Cells | `acp` | native (control) |
+|---|---|---|
+| `P1`–`P7` | pass | pass |
+| `L1`–`L4`, `L5a`, `L5b`, `L7`, `L8`, `L10`, `FX1` | pass | pass |
+| `L6` | pass; the effort switch was not exercised, the model takes no level | skip: nothing to switch |
+| `L9` | skip: no resume | skip: no resume |
+| `F1`–`F8`, both directions | pass | pass |
+| `F9`, both directions | **pass** (2027-01-02, after muster #1055) | **pass** (2027-01-02, after muster #1055) |
+| `F10` | skip: no machine list is served | same |
+| `X2`–`X6` | pass | `X2`, `X3` pass; `X4` and `X5` run once, from the `acp` runtime; `X6` skips: no environment report |
+| `X1`, `X7` | skip: no agent spec, no usage | pass |
+| `S1`–`S7`, `S10`, `none`, `open`, `unattended` (with `S2t`–`S10t`) | pass | pass |
+| `S1`–`S8`, `S10`, `closed` | skip: a closed network is not declared | pass |
+| `S8` | pass on the entry; skips through a peer, where the suite places no unix listener | same |
+| `S9` | skip: no package cache | pass; skips in the `none` column, which asks for none |
+| `S11`, `S12`, `S14` | skip: confinement and `unattended` can be enforced, and no required rule reaches the runtime | same |
+| `S13` | pass | pass |
+| `G1`–`G7` | pass | pass |
+| `D1`, `D1t`, `D2` | pass (`D2` on the entry) | pass |
+| `D3` | pass | no row: it runs once per peer, from the `acp` runtime |
+| `D0` (`shared`, both services) | pass, against a stand-in model server | pass, the same |
+
+`D0` judges which sessions a restart leaves, and the free model's allowance had run out, so that one
+run used a stand-in model server. `D1`–`D3` passed against the hosted model before it.
+
+`F9` was a fault of the service, not of the runtime's work: a bare id that no runtime holds, such as
+one just closed, answered 400 where 404 is due, because the `acp` driver's "no such session" was read
+as "could not be asked"; muster #1055 fixed it. On 2027-01-02 `F9` passed in both directions on both
+the `acp` runtime and the native driver, on a build containing that fix. No capability is declared
+unsupported for it. `?runtime=` answers 404.
+
+Two things the run taught about the suite, both fixed in it: a model may run the probe script without
+its argument, so the tool run has a script of its own; and the service resumes an ended `acp` agent,
+so `D2` has to keep it from starting. A refused model call shows as a turn that keeps retrying, so
+in a report it reads as "no reply".
 
 ## Build issues that follow
 

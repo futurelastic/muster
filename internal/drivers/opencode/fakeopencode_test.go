@@ -601,6 +601,33 @@ const fakeLogLag = 100 * time.Millisecond
 // it could not read.
 const fakeInstructionUnreadable = "<unreadable instruction file>"
 
+// fakeFetchCatalog leaves the evidence a runtime leaves when it has fetched its
+// model catalog (muster #999): the models file in the cache directory on 1.x, the
+// stored row in the database on 2.x. `.fake-no-fetch` in the working directory is
+// a runtime that could not; `.fake-upstream` is what the catalog it fetched says.
+func fakeFetchCatalog() {
+	if fileExists(".fake-no-fetch") {
+		return
+	}
+	content := []byte("{}")
+	if raw, err := os.ReadFile(".fake-upstream"); err == nil {
+		content = raw
+	}
+	dir, name := os.Getenv("XDG_CACHE_HOME"), "models.json"
+	if os.Getenv("OPENCODE_DISABLE_FILEWATCHER") != "" {
+		dir, name, content = os.Getenv("XDG_DATA_HOME"), "opencode.db-wal", []byte("models-dev:v9:catalog:fake")
+	}
+	if dir == "" {
+		return
+	}
+	path := filepath.Join(dir, "opencode", name)
+	if _, err := os.Lstat(path); err == nil {
+		return // a file as new as this one, put there before the start
+	}
+	_ = os.MkdirAll(filepath.Dir(path), 0o700)
+	_ = os.WriteFile(path, content, 0o600)
+}
+
 func runFakeOpencode(args []string) {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	port := fs.Int("port", 0, "")
@@ -623,6 +650,7 @@ func runFakeOpencode(args []string) {
 		}
 		time.Sleep(delay)
 	}
+	fakeFetchCatalog()
 	configuredAgents, agentsListed := fakeSessionAgents(*printLogs)
 	configuredMCP := fakeSessionMCP()
 	user := os.Getenv("OPENCODE_SERVER_USERNAME")

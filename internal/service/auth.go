@@ -107,7 +107,7 @@ const (
 	// its work would otherwise need the power to rename every session on the
 	// machine, and a consumer that keeps cross-machine renames switched off
 	// would have to switch them on to bind sessions to work. Labels sent IN a
-	// create body need only create, the same as name and marker.
+	// create body need only create, the same as name.
 	//
 	// Absent means denied, like every other grant, so no existing principal
 	// gains this by upgrading.
@@ -492,6 +492,12 @@ func grantForVerb(r *http.Request) Grant {
 		return GrantLabel
 	case r.Method == http.MethodPost && strings.HasSuffix(path, "/remote-control"):
 		return GrantRemoteControl
+	case r.Method == http.MethodPost && strings.HasSuffix(path, "/sleep"):
+		// Changing when the engine sleeps decides when it wakes and stays busy,
+		// which is the same authority as sending to it, so it takes that grant
+		// (muster #1026). It is bounded by the operator's sleep policy. An
+		// unlisted route would read as a read.
+		return GrantSend
 	case r.Method == http.MethodPost && strings.HasSuffix(path, "/model"):
 		return GrantModel
 	case r.Method == http.MethodPost && strings.HasSuffix(path, "/effort"):

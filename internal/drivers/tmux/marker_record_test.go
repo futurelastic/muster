@@ -2,15 +2,19 @@ package tmux
 
 import (
 	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
-	"time"
 
 	fleet "github.com/futurelastic/muster"
 )
 
-// muster #165: the applied marker is published on the session record
-// as a fact the driver recorded, never re-derived from the name.
+// muster #935: `marker` is gone from the session and from the driver's
+// records. A record an older build left loads, its name keeps the icon it
+// already carried, and the next save drops the old marker keys.
 
 const markerTestCreated = int64(1785700000)
 
@@ -26,174 +30,94 @@ func addLive(f *fakeMux, name, pane string, created int64) {
 	f.captures[pane] = idleFixtureFor(name)
 }
 
-func TestAppliedMarkerIsOnTheSessionRecord(t *testing.T) {
-	cases := []struct {
-		label, name, marker, wantID, want string
-	}{
-		{"appended by this create", "fresh", "💬", "fresh💬", "💬"},
-		{"already carried by the name", "gamma💬", "💬", "gamma💬", "💬"},
-		{"name kept a different marker", "release📋", "💬", "release📋", ""},
-		{"no marker asked for", "plain", "", "plain", ""},
-	}
-	for _, tc := range cases {
-		t.Run(tc.label, func(t *testing.T) {
-			ctx := context.Background()
-			f := twoSessions()
-			d := stateDriver(t, f, t.TempDir())
-			spec := fleet.SessionSpec{Name: tc.name, Marker: tc.marker, Cwd: "/work/new"}
-
-			created, err := d.Create(ctx, testCaller, "key-1", spec)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if created.ID != tc.wantID {
-				t.Fatalf("resolved id = %q, want %q", created.ID, tc.wantID)
-			}
-			if created.Marker != tc.want {
-				t.Errorf("create response marker = %q, want %q", created.Marker, tc.want)
-			}
-
-			addLive(f, created.ID, "%9", markerTestCreated)
-			col, err := d.List(ctx, testCaller, listAll())
-			if err != nil {
-				t.Fatal(err)
-			}
-			s, ok := sessionByID(col, created.ID)
-			if !ok {
-				t.Fatalf("created session missing from list: %v", idsOf(col))
-			}
-			if s.Marker != tc.want {
-				t.Errorf("read marker = %q, want %q", s.Marker, tc.want)
-			}
-			// A name ending in a marker is not a record of one: this driver
-			// never created "alpha💬", so it must not report a marker for it.
-			if alpha, ok := sessionByID(col, "alpha💬"); !ok || alpha.Marker != "" {
-				t.Errorf("foreign session alpha💬 reported marker %q; a suffix is not a record", alpha.Marker)
-			}
-
-			replay, err := d.Create(ctx, testCaller, "key-1", spec)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if replay.Marker != tc.want {
-				t.Errorf("replayed create marker = %q, want %q", replay.Marker, tc.want)
-			}
-		})
-	}
+// removeLive ends a session the fake multiplexer enumerates.
+func removeLive(f *fakeMux, name string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.sessions = slices.DeleteFunc(f.sessions, func(s fakeSession) bool { return s.name == name })
 }
 
-func TestAppliedMarkerSurvivesARename(t *testing.T) {
+func TestAnUpgradedMarkerRecordLoadsWithItsNameAndDropsTheMarker(t *testing.T) {
 	ctx := context.Background()
 	f := twoSessions()
-	d := stateDriver(t, f, t.TempDir())
-
-	created, err := d.Create(ctx, testCaller, "key-1", fleet.SessionSpec{Name: "fresh", Marker: "💬", Cwd: "/work/new"})
-	if err != nil {
+	dir := t.TempDir()
+	// What a build before #935 wrote: the name carried its icon and the record
+	// held three marker fields.
+	old := `{"sessions":{"work💬":{"created":"2026-08-02T00:00:00Z","cwd":"/work","firstSeen":"2026-08-02T00:00:00Z",` +
+		`"lastSeen":"2026-08-02T00:01:00Z","name":"work💬","nameAssertedAt":"2026-08-02T00:00:00Z",` +
+		`"marker":"💬","markerApplied":true,"sessionMarker":"💬"}}}`
+	if err := os.WriteFile(filepath.Join(dir, sessionsFileName+".json"), []byte(old), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	addLive(f, created.ID, "%9", markerTestCreated)
-	if _, err := d.List(ctx, testCaller, listAll()); err != nil {
-		t.Fatal(err)
-	}
+	addLive(f, "work💬", "%9", markerTestCreated)
+	d := stateDriver(t, f, dir)
 
-	req := testCaller
-	started := time.Unix(markerTestCreated, 0)
-	req.Expect.StartedAt = &started
-	if _, err := d.Rename(ctx, req, fleet.SessionRef{Machine: "testbox", ID: created.ID}, "renamed"); err != nil {
-		t.Fatalf("rename: %v", err)
-	}
 	col, err := d.List(ctx, testCaller, listAll())
 	if err != nil {
 		t.Fatal(err)
 	}
-	s, ok := sessionByID(col, "renamed")
+	s, ok := sessionByID(col, "work💬")
 	if !ok {
-		t.Fatalf("renamed session missing: %v", idsOf(col))
+		t.Fatalf("the upgraded session is missing from the read: %v", idsOf(col))
 	}
-	if s.Marker != "💬" {
-		t.Errorf("marker after rename = %q, want it carried", s.Marker)
+	if s.Name != "work💬" {
+		t.Errorf("name = %q, want work💬 unchanged", s.Name)
 	}
-	// The naming decision is still cleared: the caller dictated "renamed",
-	// so the next create resolving that string must not believe this
-	// driver appended a marker to it.
-	if got := d.markerStateFor("renamed", "💬"); got != markerUnknown {
-		t.Errorf("markerStateFor after rename = %v, want markerUnknown", got)
-	}
-
-	// A second actor puts the old name back: the run is the same, so the
-	// marker still describes it.
-	f.mu.Lock()
-	for i := range f.sessions {
-		if f.sessions[i].name == "renamed" {
-			f.sessions[i].name = created.ID
-		}
-	}
-	f.mu.Unlock()
-	col, err = d.List(ctx, testCaller, listAll())
+	// Nothing on the wire carries a marker key.
+	raw, err := json.Marshal(s)
 	if err != nil {
 		t.Fatal(err)
 	}
-	reverted, ok := sessionByID(col, created.ID)
-	if !ok {
-		t.Fatalf("reverted session missing: %v", idsOf(col))
+	if strings.Contains(string(raw), `"marker"`) {
+		t.Errorf("a marker key was written on the session: %s", raw)
 	}
-	if reverted.Marker != "💬" {
-		t.Errorf("marker after a revert = %q, want it carried", reverted.Marker)
+	// The record is rewritten without the old keys.
+	saved, err := os.ReadFile(filepath.Join(dir, sessionsFileName+".json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(saved), `"marker`) {
+		t.Errorf("the saved record still carries marker keys: %s", saved)
 	}
 }
 
-func TestARecycledIdDoesNotInheritTheMarker(t *testing.T) {
+func TestCreateDoesNotAppendAMarker(t *testing.T) {
 	ctx := context.Background()
 	f := twoSessions()
 	d := stateDriver(t, f, t.TempDir())
-
-	created, err := d.Create(ctx, testCaller, "key-1", fleet.SessionSpec{Name: "fresh", Marker: "💬", Cwd: "/work/new"})
+	created, err := d.Create(ctx, testCaller, "key-1", fleet.SessionSpec{Name: "fresh", Cwd: "/work/new"})
 	if err != nil {
 		t.Fatal(err)
 	}
+	if created.ID != "fresh" {
+		t.Fatalf("resolved id = %q, want fresh", created.ID)
+	}
 	addLive(f, created.ID, "%9", markerTestCreated)
-	if _, err := d.List(ctx, testCaller, listAll()); err != nil {
-		t.Fatal(err)
-	}
-
-	// The run ends and a different one takes the same name.
-	f.mu.Lock()
-	for i := range f.sessions {
-		if f.sessions[i].name == created.ID {
-			f.sessions[i].paneID = "%10"
-			f.sessions[i].created = markerTestCreated + 50
-		}
-	}
-	f.captures["%10"] = idleFixtureFor(created.ID)
-	f.mu.Unlock()
-
 	col, err := d.List(ctx, testCaller, listAll())
 	if err != nil {
 		t.Fatal(err)
 	}
 	s, ok := sessionByID(col, created.ID)
 	if !ok {
-		t.Fatalf("session missing: %v", idsOf(col))
+		t.Fatalf("created session missing from list: %v", idsOf(col))
 	}
-	if s.Marker != "" {
-		t.Errorf("a recycled id reported the old run's marker %q", s.Marker)
+	raw, err := json.Marshal(s)
+	if err != nil {
+		t.Fatal(err)
 	}
-}
-
-func TestPublishedMarkerFromARecordThatPredatesTheField(t *testing.T) {
-	if got := (sessionRecord{Marker: "💬", MarkerApplied: true}).publishedMarker(); got != "💬" {
-		t.Errorf("applied marker on an older record = %q, want it published", got)
+	if strings.Contains(string(raw), `"marker"`) {
+		t.Errorf("a marker key was written on the session: %s", raw)
 	}
-	if got := (sessionRecord{Marker: "💬"}).publishedMarker(); got != "" {
-		t.Errorf("an older record that did not apply its marker published %q", got)
+	// The name the caller gave stays as given, icon and all.
+	f2 := twoSessions()
+	d2 := stateDriver(t, f2, t.TempDir())
+	again, err := d2.Create(ctx, testCaller, "key-1", fleet.SessionSpec{Name: "release📋", Cwd: "/work/new"})
+	if err != nil {
+		t.Fatal(err)
 	}
-}
-
-// removeLive ends a session the fake multiplexer enumerates.
-func removeLive(f *fakeMux, name string) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.sessions = slices.DeleteFunc(f.sessions, func(s fakeSession) bool { return s.name == name })
+	if again.ID != "release📋" {
+		t.Errorf("id = %q, want release📋", again.ID)
+	}
 }
 
 // muster #843: a session ends, no listing runs, and a create takes its name. The
@@ -210,7 +134,7 @@ func TestACreateThatReusesANameKeepsItsFacts(t *testing.T) {
 			f := twoSessions()
 			dir := t.TempDir()
 			d := stateDriver(t, f, dir)
-			spec := fleet.SessionSpec{Name: "fresh", Marker: "💬", Cwd: "/work/new"}
+			spec := fleet.SessionSpec{Name: "fresh", Cwd: "/work/new"}
 
 			old, err := d.Create(ctx, testCaller, "key-1", spec)
 			if err != nil {
@@ -242,9 +166,6 @@ func TestACreateThatReusesANameKeepsItsFacts(t *testing.T) {
 				s, ok := sessionByID(col, created.ID)
 				if !ok {
 					t.Fatalf("%s: session missing: %v", read, idsOf(col))
-				}
-				if s.Marker != "💬" {
-					t.Errorf("%s: marker = %q, want 💬", read, s.Marker)
 				}
 				if a := s.IdentityAssertion; a == nil || a.Asserted != created.ID {
 					t.Errorf("%s: identity assertion = %+v, want %q asserted", read, a, created.ID)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -415,7 +416,7 @@ func TestRecover_AStartUpCatalogReadThatPanickedKeepsTheStoredList(t *testing.T)
 	if !b.fired() {
 		t.Fatal("the start-up read never asked")
 	}
-	waitForPanicLine(t, sink, "the start-up read of the model catalog")
+	waitForPanicLine(t, sink, "the refresh of the model catalog")
 	wantIDs(t, "after a read that panicked", d2.Models(), "openai/gpt-a")
 	if n := liveCount(d2); n != 0 {
 		t.Errorf("%d servers tracked, want none: the one started to ask is stopped", n)
@@ -716,4 +717,87 @@ func TestRecover_ASandboxMeasurementThatPanickedIsTakenAgain(t *testing.T) {
 	waitFor(t, "the refresh to end", idle)
 	d.refreshSandboxAsync()
 	waitFor(t, "the next measurement", func() bool { return probes.Load() == 2 && idle() })
+}
+
+func TestRecover_ARemoteToolCheckThatPanickedAnswersItsWaitersNotKnown(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(srv.Close)
+	clock := &checkClock{now: time.Unix(1_800_000_000, 0)}
+	sink := &parkLog{}
+	var armed atomic.Bool
+	armed.Store(true)
+	d := newCheckDriver(t, clock, checkServers(t, map[string]any{
+		"issues": remoteServerDef(srv.URL+"/mcp", nil, nil),
+	}), func(d *Driver) {
+		d.logf = sink.logf
+		d.onReached = panicAt(reachedToolCheckProbe, &armed)
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), wait)
+	defer cancel()
+	got := d.CheckToolServers(ctx, []fleet.SessionSpec{reviewerSpec("issues"), reviewerSpec("issues")})
+	if ctx.Err() != nil {
+		t.Fatal("the waiters were left to run out their own time")
+	}
+	if armed.Load() {
+		t.Fatal("the check never reached its probe")
+	}
+	if hits.Load() != 0 {
+		t.Errorf("a probe that panicked still sent %d request(s)", hits.Load())
+	}
+	if len(got) != 2 {
+		t.Fatalf("results = %+v, want two answered sessions", got)
+	}
+	for i, res := range got {
+		if res.Refused || len(res.Rows) != 1 {
+			t.Fatalf("result %d = %+v, want one answered row", i, res)
+		}
+		reach := res.Rows[0].Reachable
+		if reach.State != fleet.ToolServerStateNotKnown || reach.Reason != fleet.ReasonToolServerUnclearAnswer {
+			t.Errorf("waiter %d reachable = %+v, want not-known/unclear-answer", i, reach)
+		}
+		if reach.CheckedAt == nil || !reach.CheckedAt.Equal(clock.Now()) {
+			t.Errorf("waiter %d checkedAt = %v, want %v", i, reach.CheckedAt, clock.Now())
+		}
+		if strings.Contains(string(reach.Reason), injected) || strings.Contains(string(reach.Evidence), injected) {
+			t.Errorf("waiter %d carried the panic's value: %+v", i, reach)
+		}
+	}
+	waitForPanicLine(t, sink, reachedToolCheckProbe)
+	if sink.has(injected) {
+		t.Error("the log line carried the panic's value")
+	}
+
+	st := &d.toolChecks
+	st.mu.Lock()
+	_, inFlight := st.inflight["issues"]
+	_, cached := st.results["issues"]
+	slots := len(st.slots)
+	st.mu.Unlock()
+	if inFlight {
+		t.Error("the in-flight entry outlived the goroutine that panicked")
+	}
+	if cached {
+		t.Error("a probe that panicked left a cached answer")
+	}
+	if slots != 0 {
+		t.Errorf("slots held = %d, want 0", slots)
+	}
+
+	// The next ask starts a fresh probe and gets its answer.
+	d.onReached = nil
+	next := d.CheckToolServers(context.Background(), []fleet.SessionSpec{reviewerSpec("issues")})
+	if len(next) != 1 || next[0].Refused || len(next[0].Rows) != 1 {
+		t.Fatalf("next ask = %+v", next)
+	}
+	reach := next[0].Rows[0].Reachable
+	if reach.State != fleet.ToolServerStateYes || reach.Evidence != fleet.ToolServerEvidenceAnswered {
+		t.Errorf("next ask reachable = %+v, want yes/answered", reach)
+	}
+	if hits.Load() != 1 {
+		t.Errorf("next ask sent %d request(s), want 1", hits.Load())
+	}
 }

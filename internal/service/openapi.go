@@ -260,6 +260,17 @@ func apiRoutes() []apiRoute {
 		{pattern: "POST /v1/posture/dry-run", summary: "What a posture would become on each runtime",
 			body: strictBody[postureDryRunBody]("posture"), answers: okJSON[postureDryRunAnswer]()},
 
+		{pattern: "POST " + machinePath + "/runtimes/{runtime}/tool-servers/check",
+			summary: "Whether the tool servers an agent definition names are available and reachable",
+			description: "Takes the `read` grant. One row per named server, in request order, with fixed states " +
+				"(`yes`, `no`, `not-known`) and reason codes. Starts no process and takes no measurement beyond " +
+				"what GET /v1/runtimes asks; it may send one credential-less request to a remote server the " +
+				"operator configured. A runtime or peer that cannot answer reads `not-known`. No credential, " +
+				"address, command or error text appears in the answer.",
+			params:  []apiParam{pDeadline},
+			body:    strictBody[fleet.ToolServerCheckRequest]("agentSpec"),
+			answers: okJSON[fleet.ToolServerCheck]()},
+
 		{pattern: "GET /v1/sessions", summary: "The live sessions",
 			params: []apiParam{pScope, inQuery("status", "Only sessions with this status."),
 				inQuery("agent", "Only sessions running this agent."),
@@ -287,7 +298,9 @@ func apiRoutes() []apiRoute {
 		{pattern: "GET " + sessionPath + "/environment", summary: "The environment a session was given",
 			params: onSession, answers: okJSON[fleet.SessionEnvironment]()},
 		{pattern: "GET " + sessionPath + "/turns", summary: "What the session said",
-			params:  with(onSession, inQuery("since", "The `next` of an earlier answer."), pLimit),
+			description: "A turn over 64 KiB is `truncated`; when this service can continue it, `rest` is the opaque cursor for the next chunk of that turn.",
+			params: with(onSession, inQuery("since", "The `next` of an earlier answer."),
+				inQuery("rest", "The `rest` of a cut turn. Not with `since` or `limit`."), pLimit),
 			answers: okJSON[fleet.TurnsPage]()},
 		{pattern: "GET " + sessionPath + "/record", summary: "The session's record",
 			params: with(onSession, inQuery("since", "Read forward from this cursor. Not with `before`."),
@@ -351,6 +364,9 @@ func apiRoutes() []apiRoute {
 			params: onChange, body: jsonBody[labelsBody]("labels"), answers: okJSON[fleet.Session]()},
 		{pattern: "POST " + sessionPath + "/remote-control", summary: "Turn remote control on or off",
 			params: onChange, body: jsonBody[remoteControlBody]("enabled"), answers: accepted[fleet.Ack]()},
+		{pattern: "POST " + sessionPath + "/sleep", summary: "Change when an idle session's engine is stopped",
+			description: "Takes the `send` grant. The value is held to the operator's `sleep` bounds; a runtime that cannot sleep answers `501`, reason `sleep-unsupported`.",
+			params:      onChange, body: jsonBody[sleepBody]("sleepAfter"), answers: accepted[fleet.Ack]()},
 		{pattern: "POST " + sessionPath + "/model", summary: "Switch a running session's model",
 			params: onChange, body: jsonBody[switchModelBody]("model"), answers: okJSON[fleet.DeliveryReceipt]()},
 		{pattern: "POST " + sessionPath + "/effort", summary: "Switch a running session's effort",
@@ -472,14 +488,6 @@ func buildOpenAPI(routes []apiRoute) ([]byte, error) {
 		}
 		return map[string]any{"anyOf": shapes, "description": eventPayloadNote()}
 	}
-
-	// muster #934: `marker` leaves in two steps; this one only says so.
-	g.deprecated[fieldKey{reflect.TypeFor[createSessionBody](), "marker"}] = "Deprecated: " +
-		"put the icon at the end of `name`."
-	g.deprecated[fieldKey{reflect.TypeFor[fleet.Session](), "marker"}] = "Deprecated: " +
-		"read the icon from the end of `name`."
-	g.deprecated[fieldKey{reflect.TypeFor[fleet.RuntimePolicyScope](), "markers"}] = "Deprecated: " +
-		"scope a rule by `agents`, or by runtime."
 
 	// The envelope every failure answers, and the event both transports carry.
 	errorRef := g.of(reflect.TypeFor[fleet.ErrorEnvelope](), useAnswer)

@@ -214,6 +214,43 @@ func TestACutDialogGetsTheWholeCommandOnlyWhenItShowsItsEnd(t *testing.T) {
 	}
 }
 
+func TestACutDialogShowsTheDescriptionOnce(t *testing.T) {
+	var command []string
+	for i := 1; i <= 20; i++ {
+		command = append(command, "touch file-"+strconv.Itoa(i))
+	}
+	whole := strings.Join(command, "\n")
+	seen := command[15:]
+	for name, tc := range map[string]struct {
+		descriptionRows []string
+		want            []string
+	}{
+		"drawn on one row below the command": {
+			descriptionRows: []string{"Does a thing"},
+			want:            append(append([]string{"Bash command"}, command...), "Does a thing", "Do you want to proceed?"),
+		},
+		"wrapped below the command": {
+			descriptionRows: []string{"Does a", "thing"},
+			want:            append(append([]string{"Bash command"}, command...), "Does a", "thing", "Do you want to proceed?"),
+		},
+		"not on the screen": {
+			want: append(append([]string{"Bash command", "Does a thing"}, command...), "Do you want to proceed?"),
+		},
+	} {
+		rows := append(append([]string(nil), seen...), tc.descriptionRows...)
+		rows = append(rows, "Do you want to proceed?")
+		screen := bashDialog(true, rows...)
+		out, ok := apply(t, screen, bash(t, whole))
+		if !ok {
+			t.Errorf("%s: no match", name)
+			continue
+		}
+		if out.QuestionPartial || !reflect.DeepEqual(out.QuestionLines, tc.want) {
+			t.Errorf("%s: partial=%v rows = %q\nwant %q", name, out.QuestionPartial, out.QuestionLines, tc.want)
+		}
+	}
+}
+
 func writeDialog(rows ...string) *fleet.SessionPrompt {
 	return &fleet.SessionPrompt{
 		Question: strings.Join(rows, " "), QuestionLines: rows, QuestionPartial: true,

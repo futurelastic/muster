@@ -219,6 +219,8 @@ type compatEvidence struct {
 	hookRole compatHookRole
 	// stopTasks is what the candidate told a Stop hook of its helpers (#718).
 	stopTasks compatStopTasks
+	// stateLock is what the candidate's saves did beside a held lock (#1002).
+	stateLock compatStateLock
 	// a, b, c, u and i are the five boot sessions; i is the one that meets the
 	// external-imports dialog (#212).
 	a, b, c, u, i compatBoot

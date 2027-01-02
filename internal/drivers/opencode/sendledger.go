@@ -562,9 +562,7 @@ func (l *sendLedger) enterPosting(e *sendEntry, opening *openingReport) bool {
 		if !e.settled {
 			unsent := l.d.nothingSentError(e.ctx, e.id, nil)
 			if e.interrupted {
-				// muster #987: a close stopped the send, which says nothing of
-				// the runtime, and the post's context was not cancelled to say so.
-				unsent.Reason = ""
+				unsent = l.closedUnsentError(e)
 			}
 			e.err = unsent
 			l.removeLocked(e)
@@ -578,6 +576,15 @@ func (l *sendLedger) enterPosting(e *sendEntry, opening *openingReport) bool {
 		opening.markPosting()
 	}
 	return true
+}
+
+// closedUnsentError is the answer for a send a Close stopped before the wire.
+func (l *sendLedger) closedUnsentError(e *sendEntry) *fleet.Error {
+	unsent := l.d.nothingSentError(e.ctx, e.id, nil)
+	// muster #987: a close stopped the send, which says nothing of the runtime,
+	// and the post's context may not have been cancelled to say so.
+	unsent.Reason = ""
+	return unsent
 }
 
 // settleStart records a send that never reached the runtime because liveFor
@@ -676,6 +683,10 @@ func (l *sendLedger) interrupt(id string) {
 // is called from forgetSeen, the one place a session is really forgotten, so a
 // refused Close leaves the entry — and its waiters — as they were.
 //
+// One send is answered differently: one a Close interrupted before the wire is
+// "nothing was sent", as when its post settles first. Close does not wait for
+// that post, so either may come first (muster #1012).
+//
 // EVERY entry of the id goes, settled or not: a settled entry (an `unknown` kept
 // so a repeat joins it, or a `queued` nobody waited for) would otherwise keep
 // answering a caller that asks about a session that is gone (muster #670
@@ -691,7 +702,11 @@ func (l *sendLedger) forget(id string) {
 			if e.cancel != nil {
 				e.cancel()
 			}
-			e.err = fmt.Errorf("%w: %q", fleet.ErrNoSuchSession, id)
+			if e.interrupted && !e.probe.mayHaveSent() {
+				e.err = l.closedUnsentError(e)
+			} else {
+				e.err = fmt.Errorf("%w: %q", fleet.ErrNoSuchSession, id)
+			}
 			e.result = fleet.DeliveryReceipt{}
 			e.finish()
 		}

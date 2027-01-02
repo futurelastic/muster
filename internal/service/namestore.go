@@ -232,7 +232,7 @@ func (s *Service) beginCreateName(ctx context.Context, req fleet.Request, d driv
 		defer s.history.mu.Unlock()
 		return s.history.takenForCreateLocked(owner, rt, fixed, name, served)
 	}
-	if spec.Name != "" && (taken(spec.Name) || taken(spec.Name+spec.Marker)) {
+	if spec.Name != "" && taken(spec.Name) {
 		// A session that has ended must not keep its name: the listing ends its
 		// record. When it fails the name is only numbered, so the error is left.
 		lctx, cancel := context.WithTimeout(ctx, createNameListTimeout)

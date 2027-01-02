@@ -580,6 +580,7 @@ func TestAddress_EveryRouteUsesTheResolvedId(t *testing.T) {
 		"POST " + sessionPath + "/respond":           actsOnOldName,
 		"POST " + sessionPath + "/labels":            actsOnOldName,
 		"POST " + sessionPath + "/remote-control":    actsOnOldName,
+		"POST " + sessionPath + "/sleep":             actsOnOldName,
 		"POST " + sessionPath + "/model":             actsOnOldName,
 		"POST " + sessionPath + "/effort":            actsOnOldName,
 		"POST " + sessionPath + "/revive":            actsOnOldName,
@@ -694,6 +695,8 @@ func routeBody(pattern string) any {
 		return map[string]any{"labels": map[string]any{"a": "b"}}
 	case "POST " + sessionPath + "/remote-control":
 		return map[string]any{"enabled": true}
+	case "POST " + sessionPath + "/sleep":
+		return map[string]any{"sleepAfter": "5m"}
 	case "POST " + sessionPath + "/model":
 		return map[string]any{"model": "opus"}
 	case "POST " + sessionPath + "/effort":

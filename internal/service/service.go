@@ -272,6 +272,11 @@ type Service struct {
 	// (muster #509), set once at startup by SetCreatePolicy (agentspec.go).
 	createPolicy createpolicy.Policy
 
+	// sleepPolicy is the operator's machine-wide sleep bounds (muster #1026),
+	// set once at startup by SetSleepPolicy (sleeppolicy.go). The zero value is
+	// the shipped behaviour: no default, no shortest, no longest.
+	sleepPolicy createpolicy.SleepPolicy
+
 	// deliveryModuleRoutes is the set of names a caller may write as a send's
 	// `route` to force an external delivery module (#185): exactly the modules
 	// this machine's operator enabled, whether or not their executables are
@@ -1597,7 +1602,7 @@ func (s *Service) listRuntimes(ctx context.Context, withPeers bool) (fleet.Colle
 				// muster #400: a peer's list comes from the cache its capabilities
 				// came from, so no network call is made here either.
 				models := pr.Models.Normalized()
-				row := fleet.RuntimeInfo{Machine: m, Runtime: rt, Capabilities: caps, Status: fleet.RuntimeAvailable, Models: &models}
+				row := fleet.RuntimeInfo{Machine: m, Runtime: rt, Engine: pr.Engine, Capabilities: caps, Status: fleet.RuntimeAvailable, Models: &models}
 				if caps.Source != fleet.CapabilitiesAssumed {
 					ps := fleet.PostureSupportFrom(caps)
 					row.Posture = &ps
@@ -1629,7 +1634,7 @@ func peerRuntimesOf(d driver.Driver) []driver.PeerRuntime {
 	if r, ok := d.(interface{ Runtime() fleet.RuntimeId }); ok {
 		rt = r.Runtime()
 	}
-	return []driver.PeerRuntime{{Runtime: rt, Capabilities: d.Capabilities(), Models: *modelsOf(d)}}
+	return []driver.PeerRuntime{{Runtime: rt, Capabilities: d.Capabilities(), Models: *modelsOf(d), Engine: engineOf(d)}}
 }
 
 // peerRuntimeCapabilities is what a peer driver holds about the ONE runtime a

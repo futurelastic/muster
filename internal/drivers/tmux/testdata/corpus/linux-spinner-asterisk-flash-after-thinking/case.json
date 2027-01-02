@@ -1,0 +1,19 @@
+{
+  "name": "linux-spinner-asterisk-flash-after-thinking",
+  "for": "The same flash as the first tool call starts, with the turn's thinking time still in the meter. It read unknown (#1011).",
+  "source": "#1011",
+  "redactedFrom": "real capture of runtime 2.1.358 on Linux with a real model, run on a private multiplexer server, redacted by corpus-redact",
+  "alive": true,
+  "observations": [
+    {
+      "afterSeconds": 0,
+      "young": false,
+      "want": "working"
+    },
+    {
+      "afterSeconds": 5,
+      "young": false,
+      "want": "working"
+    }
+  ]
+}

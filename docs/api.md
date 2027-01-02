@@ -154,6 +154,7 @@ the same on every machine running one build.
 | `GET` | `/v1/machines` | Known machines and whether they answered | — ⚠️ | always |
 | `GET` | `/v1/whoami` | What the presented credential may do | none — authentication only | no |
 | `GET` | `/v1/runtimes` | Drivers present (and enabled runtimes that are not usable, with why) and the capabilities they declare | — ⚠️ | always |
+| `POST` | `/v1/machines/{machine}/runtimes/{runtime}/tool-servers/check` | Which named tool servers are available and reachable on a machine and runtime, without starting a session (#1040) | `read` | yes |
 | `GET` | `/v1/sessions` | List sessions, filtered | — ⚠️ | `scope` |
 | `GET` | `/v1/sessions/closed` | Sessions that ended within the retention window | — ⚠️ | `scope` |
 | `GET` | `/v1/sessions/watch` | Long-poll the event feed | — ⚠️ | `scope` |
@@ -180,6 +181,7 @@ the same on every machine running one build.
 | `POST` | `…/{id}/rename` | Change the session's name, and the runtime's own title if it keeps one (on the terminal runtime the id moves with it — see the section) | `rename` | yes |
 | `POST` | `…/{id}/labels` | Set or delete caller-supplied labels | `label` | yes |
 | `POST` | `…/{id}/remote-control` | Turn a running session's remote control on or off | `remote-control` ⚠️ | yes |
+| `POST` | `…/{id}/sleep` | Set how long a running session's engine may stay idle before it stops, or `"never"` | `send` | yes |
 | `POST` | `…/{id}/model` | Switch a running session's model, to a value the runtime advertises | `model` | yes |
 | `POST` | `…/{id}/effort` | Switch a running session's effort level, to a value the runtime advertises | `effort` | yes |
 | `POST` | `…/{id}/revive` | Bring a session a restart left `unknown` back, handing over the environment it was created with | `create` and `send` ⚠️ | yes |
@@ -472,14 +474,18 @@ form can offer a picker instead of a free-text box. Every row has one:
   on that machine would accept: the same read, and the same filter by the
   operator's provider policy, as the check a create runs — so it leaves out a
   model the machine does not permit even when the runtime offers it. The service
-  reads the catalogue when it starts and on every create, and keeps the last read in
-  its state directory, so a restart or an update does not empty the list: a machine
-  reports `source: "none"` only when nothing has ever been read there. The list can
-  lag a change of credentials until the next read. `readAt` says how old it is. It is
-  a hint for a picker: **the create is the authority**.
+  reads the catalogue when it starts, at least every half day after that, and on every
+  create, and keeps the last read in its state directory, so a restart or an update
+  does not empty the list: a machine reports `source: "none"` only when nothing has
+  ever been read there. The daily read makes the runtime fetch its model catalogue
+  first, so the list is at most a day old while that works; `muster doctor` warns when
+  it is more than two days old. The list can lag a change of credentials until the
+  next read. `readAt` says when it was read. It is a hint for a picker: **the create is
+  the authority**.
   An Agent Client Protocol runtime (#919) reports it too: the `model` option of a
-  scratch session, opened after a start of the service, again until that works, and
-  anew after a create or a resume once the read is over an hour old. It is what a
+  scratch session, opened after a start of the service, again until that works, anew
+  when the list is half a day old (#1003), and anew after a create or a resume once
+  the read is over an hour old. It is what a
   create that brings no `env` of its own, in a folder with no configuration of the
   agent's, is offered; either can change that, so a value outside the list may work.
   It has no `default`. Its `efforts` (#936) are read by choosing each model once on that
@@ -494,11 +500,18 @@ form can offer a picker instead of a free-text box. Every row has one:
   `true` once the read found a level on any model.
   The Codex runtime (#998) reports what its server's `model/list` gives, hidden
   models left out, with `default` and `efforts`. It reads the list on every create,
-  once after a start of the service and, on a machine where nothing was signed in
-  then, on the server of the first sign-in. The read with no session takes a free
+  once after a start of the service, again when the list is half a day old (#1003)
+  and, on a machine where nothing was signed in at the start, on the server of the
+  first sign-in. A read with no session takes a free
   signed-in home for a moment, sends no prompt, and gives way to a create, so it
   never makes one refused for want of a home. One that fails keeps the list there
   was and is logged once.
+  Both lists are at most a day old (#1003). A read that fails keeps the list and is
+  made again after an hour, so a list is older than a day only when the reads keep
+  failing, or when a Codex runtime has had no free signed-in home to read on: it
+  reads when one is free. An `acp` runtime that has read nothing since the service
+  started goes on serving a stored list and tries at least every 10 minutes.
+  `readAt` is always the list's true age.
 - `"stored": true` — on a `source: "runtime"` list, the read is one an earlier run of
   the service made and this run has not replaced yet (#496); `readAt` is that read's
   time, not the restart's. Offer `ids` exactly as you would a fresh list. Absent
@@ -640,10 +653,9 @@ operator's declaration, so restart-only. See `docs/install.md`, *What a create m
 `createPolicy` that sets a `sandbox` and whose scope names this runtime or none, **in the order they
 are tried** (the first that matches a create decides). `mode` is `default` (given to a create that names
 no `sandbox`, which may keep its own) or `required` (every create runs under this profile or a narrower one);
-treat a mode you do not know as `required`. `appliesTo` is `{agents?, markers?}` (`markers` is deprecated,
-[ADR 934](adr/934-the-icon-is-part-of-the-name.md)) and is absent for a rule
+treat a mode you do not know as `required`. `appliesTo` is `{agents?}` and is absent for a rule
 that applies to every create on the runtime; whether one applies to a given create is that create's agent
-(by `agent`, or an `agentSpec`'s name) and `marker`. `readPaths` and `writePaths` are the grants in
+(by `agent`, or an `agentSpec`'s name). `readPaths` and `writePaths` are the grants in
 addition to the working directory and the session's own directory, `network` is `open` or `closed`, and
 `enforceable` says whether **this runtime can enforce the profile now**: a `required` rule that is not is
 a create refused `501` `unsupported` (`reason: "sandbox-required"`), and a `default` that is not is not
@@ -793,8 +805,8 @@ advises leaving something out, because the session would then start without its 
 **Absent means a build that predates the parts**, and such a build does not refuse a part: it ignores
 the field and starts the session without it. So send a part only where it is declared `true`.
 `opencode` (not in shared mode) declares `commands`, `mcpServers` and `plugins` on both runtime lines
-(their shape differs by line, docs/install.md); `codex` declares `commands` only (#910); the terminal
-runtime declares all three `false`.
+(their shape differs by line, docs/install.md); `codex` declares `commands` and `mcpServers` (#910,
+#1038); the terminal runtime declares all three `false`.
 
 The terminal runtime, with its record root configured, declares all four yes
 (`respond` lists every kind and `unclassified: true`; `permissionModeChange` is
@@ -824,6 +836,167 @@ are open sets: compare strings, and ignore a value you do not know.
 own on the terminal runtime's default account, on the machine it runs on. It is a subcommand, not a
 route: it reads the state directory and calls nothing. See
 [client-guide.md](client-guide.md#running-a-command-on-the-default-account-without-a-session).
+
+### `POST /v1/machines/{machine}/runtimes/{runtime}/tool-servers/check`
+
+Ask which of the tool servers an agent definition names are available on a
+machine and runtime, and whether they can be reached, **without starting a
+session** (muster #1040). It needs only the **`read`** grant, like
+`POST /v1/posture/dry-run`: it starts nothing, changes nothing, and the caller
+picks no address. On a peer, the peer judges the relaying machine by the
+`read` grant it gives it; a `401` from the peer reads `machine-refused`.
+
+Body:
+
+```json
+{ "agentSpec": { "name": "reviewer", "access": "ask",
+                 "mcpServers": ["docs", "search", "wiki", "cards"] },
+  "permissionMode": "…", "posture": {}, "sandbox": {} }
+```
+
+Only `agentSpec.name` and a non-empty `agentSpec.mcpServers` are required. A
+client may send its whole definition; after the same request checks a create
+runs, the service keeps `name`, `access`, `mcpServers` and `plugins` and drops
+the rest before judging or relaying, so no prompt, instructions, knowledge or
+model crosses to a peer. A misspelt `permissionMode`, a bad `sandbox` or
+`posture`, the mutually exclusive combinations a create refuses, and a bad
+definition are each a `400` with the **create's own message**. On Codex a
+`sandbox` is required: without one the create refuses the session, so every row
+reads `create-refused`. An empty object is enough, unless the request's `access`
+or `posture`, or the machine's own policy, already brings a sandbox. An unknown
+field — `marker`, `sleepAfter`, `handler` included — is a `400`, and the body
+is limited to 1 MiB (`413`).
+
+Answer:
+
+```json
+{ "machine": "m", "runtime": "opencode", "checkedAt": "2026-12-31T10:00:00Z",
+  "servers": [
+    { "name": "docs",   "available": {"state": "yes"},
+      "reachable": {"state": "yes", "evidence": "answered", "checkedAt": "…"} },
+    { "name": "search", "available": {"state": "yes"},
+      "reachable": {"state": "no", "reason": "cannot-connect", "checkedAt": "…"} },
+    { "name": "wiki",   "available": {"state": "no", "reason": "not-configured"},
+      "reachable": {"state": "not-known", "reason": "not-available"} },
+    { "name": "cards",  "available": {"state": "no", "reason": "outside-selector"},
+      "reachable": {"state": "not-known", "reason": "not-available"} } ] }
+```
+
+- One row per requested name, in request order, and every requested name gets a
+  row.
+- `state` is `yes`, `no` or `not-known`. It is a string, so **not known can
+  never be read as `false`**: the runtime could not tell, the machine did not
+  answer, or the check ran out of time.
+- `reason` is present unless the state is `yes`. It is a fixed code; no
+  credential, URL, command, header or error text appears in an answer.
+- `evidence` is present only on `reachable: yes`: `answered` (a remote server
+  answered a request) or `program-found` (a local server's program exists as a
+  regular executable file; it was not started).
+- The top-level `checkedAt` is how old the answer is, and is **absent when the
+  owning machine did not answer** (any `machine-*` reason). A `reachable`
+  judgement may carry its own `checkedAt`: a remote result may be served from a
+  30-second cache.
+- `not-available` is the reachability of a server whose `available` is `no`:
+  there is nothing to reach. A row whose `available` is `not-known` never
+  carries a `reachable` answer that knows more; `reachable` then repeats the
+  same not-known reason.
+
+| Field | State | Reasons |
+|---|---|---|
+| `available` | `no` | `not-configured`, `outside-selector`, `runtime-takes-none` |
+| `available` | `not-known` | `runtime-unavailable`, `runtime-cannot-tell`, `create-refused`, the four `machine-*` codes |
+| `reachable` | `no` | `cannot-connect`, `server-unavailable`, `program-missing`, `program-not-executable`, `credential-missing`, `network-closed` |
+| `reachable` | `not-known` | `not-available`, `timed-out`, `unclear-answer`, `check-not-made`, `credential-depends-on-folder`, any `available` not-known reason |
+| either | any | `other`: a peer sent a reason this build does not know |
+
+The `machine-*` codes are `machine-unreachable`, `machine-predates-check`,
+`machine-refused` and `machine-answer-unusable`.
+
+**Matching a create.** The create stays the authority. The service builds the
+session a create would build for this request — the operator's `createPolicy`
+access rule, `posture` lowering, and sandbox policy — and runs the runtime's
+own decision:
+
+- `not-configured`: the machine's operator has defined no such server.
+- `outside-selector`: the server exists, but its `appliesTo` selector does not
+  include this session.
+- `runtime-takes-none`: the runtime does not translate `agentSpec.mcpServers`
+  (or another part the definition uses) — the create is certain to refuse.
+- `runtime-cannot-tell`: the runtime declares that it translates definitions,
+  but this build cannot check tool servers for it.
+- `runtime-unavailable`: the runtime is enabled but down, starting or retrying.
+- `create-refused`: the request would be refused at create (its posture,
+  sandbox policy, a missing plugin, a name the runtime will not accept, and so
+  on). The check starts nothing, so it reports `not-known` rather than copying
+  the refusal's text.
+
+For a runtime that takes the definition, **availability is judged on every
+request**, with `not-configured`, `outside-selector` and policy refusals as
+above. **Reachability**:
+
+- A **local** server is looked at, never started: `yes` with `evidence:
+  "program-found"` says only that its program exists as a regular executable
+  file (`program-missing` or `program-not-executable` say it does not).
+- A **remote** server gets one `GET` to its configured URL, **without
+  credentials**. `server-unavailable` covers 502/503/504; `cannot-connect`
+  covers a refused connection, no route, an unknown name or the network being
+  down; `timed-out` covers a timeout (never a negative answer — late is never
+  `no`); `unclear-answer` covers a redirect (not followed), a 404/407/408/410 or
+  other 5xx, and TLS/HTTP failures. A `401` means the server is up and reads
+  `yes` with `evidence: "answered"`. Redirects are not followed and TLS
+  verification stays on.
+- `credential-missing` means a referenced `{env:…}` value is not supplied to
+  this session; no request is made. `credential-depends-on-folder` means only a
+  `sessionEnv` entry scoped by a folder could supply it, and `cwd` is not part
+  of this check (accepting one would let a `read` caller learn which folders
+  exist).
+- `network-closed` means the session's sandbox would close the network (from
+  the request or the operator's policy), so a remote server cannot be reached.
+- `check-not-made` means the check could not be made now: a proxy variable in
+  the session's `sessionEnv` (the check has no proxy, as sessions do not inherit
+  one), no free slot, or a cached result that is too old to serve.
+- `not-available` is the reachability of a server whose availability is `no`
+  (for example `not-configured`): there is nothing to reach.
+- `other` is any reason this build does not know, which only a newer peer can
+  send; its state is still trustworthy.
+
+Remote results are cached per server name for 30 seconds. One check is in
+flight per server and at most four run at once; a check may run for 10 seconds
+on its own context, and the request waits for the shorter of 5 seconds and 90%
+of its deadline. A result that arrives after the request stopped waiting serves
+the next ask. `Shutdown` cancels checks in flight. **A check sends no
+credential, logs no URL or value, and names no server the caller did not
+name.**
+
+**Peers.** When the runtime resolves to a peer, the relay forwards only the
+trimmed request. The peer's answer is read with a 64 KiB limit and rebuilt:
+machine, runtime and names come from the request; states and evidence must be
+in the closed sets and times must parse; an unknown reason with a valid state
+becomes `other`; a missing, repeated or contradictory row, an oversized or
+malformed body, or any other error is `machine-answer-unusable`. A peer that
+does not answer at all (connection failure, deadline, marked down) is
+`machine-unreachable`; a peer whose build predates this route is
+`machine-predates-check`; a peer that refuses the relaying machine's credential
+is `machine-refused`; and a peer's `404` that is not a missing route is this
+service's own `404` (`not_found`, `"unknown runtime"`). A relayed call's default
+deadline is 3 seconds.
+
+**What the check does not promise.** It covers the named servers only. A
+create can still fail for another reason: a server the operator's selector
+gives the session that it cannot be given; a named server on Codex with a
+short credential or a program outside the session's folders; a definition
+named like a built-in or operator agent (`plan`, `build`); a plugin that is not
+configured; **under a required sandbox policy, `knowledge.home` outside the
+allowed folders** (the check drops `knowledge`); or any refusal unrelated to
+tool servers. A local program that exists but exits at once, or cannot run
+inside the session's sandbox, reads `program-found` (and `yes`): only the
+create sees that. A host that silently drops packets always reads `timed-out`,
+never `no`. A kept host answer can be old: a host that stopped confining since
+it was last looked at reads as before until a create looks again, and
+`GET /v1/runtimes` has the same property. **On Codex, reachability is not
+measured at all**: `reachable` reads `not-known` with `runtime-cannot-tell`
+(or `not-available` when `available` is `no`), because Codex makes no
+start-less probe of its servers.
 
 ### `GET /v1/sessions`
 
@@ -1443,6 +1616,7 @@ finished is `state`. Not to be confused with `state.turns`, the liveness count.
 | Query | |
 |---|---|
 | `since` | A `next` from an earlier page. Omit it for the most recent `limit` turns. |
+| `rest` | A `rest` from a cut turn (#1019): read the next chunk of that same turn. Not with `since` or `limit`. |
 | `limit` | 1–100, default 20. Over 100 is refused, not clamped. |
 | `startedAt` | The `startedAt` you saw. A session replaced since you looked is `409` instead of someone else's words. |
 
@@ -1457,10 +1631,24 @@ whose `opencode` process has exited (it reads `dead`, and its `evidence` says ho
 ended and for how long it was up) is `409` with that fact, never an empty page. A session
 whose conversation record cannot be identified yet is `404` with `retryable`,
 which is not the same as an agent that has said nothing (`200`, `turns: []`).
-A turn over 64 KiB is cut and marked `"truncated": true`.
+A turn over 64 KiB is cut and marked `"truncated": true`; the same turn also carries an
+opaque `"rest"` cursor when the runtime can continue it (#1019). Send that cursor back as
+`rest` (without `since` or `limit`) to read the next chunk: the answer holds only that turn,
+with `"offset"` set to the UTF-8 byte offset where its `text` begins and another `rest`
+while more follows. Concatenating the chunks' `text` in order gives the whole turn.
+One limit stays, on the terminal runtime: a turn whose record line — the runtime's whole
+entry, JSON included — is over 1 MiB is not served at all, not even cut. It is missing
+from the page, so there is no `truncated` and no `rest` to follow.
+A continuation is not a page: `"next"` is present and empty (`""`) and there is no
+`pending`. A rewritten or replaced turn, a cursor of another conversation and an unknown
+cursor are refused (`409` for a changed place, `400` for a malformed cursor; read the
+turns again for a fresh page). An older peer that does not know `rest` ignores it and
+answers its newest page; the relaying machine checks for exactly one continuation turn
+with a positive `offset` and refuses any other answer as `501 unsupported`, so an old
+path never passes off a fresh page as the rest of the turn.
 
 **Which runtimes answer, and what a turn is on each (muster #369).** The terminal
-runtime, `opencode` and `codex` do; any other is `501`. A turn is one assistant entry of
+runtime, `opencode`, `codex` and `acp` do; any other is `501`. A turn is one assistant entry of
 the runtime's own record: a line holding the agent's text on the terminal runtime,
 one assistant *message* on `opencode`, one finished agent message on `codex` (muster #931;
 its plan is in the record and is no turn). On `opencode` a prompt that uses a tool is
@@ -1507,7 +1695,7 @@ Needs the `send` grant under a principal table (the one `input` and `respond`
 use; there is no separate grant) and not `relay` for a peer target. Each read is
 audited — who, which session, how many turns *that page* held (`turns=`), whether
 a `pending` entry left (`pending=0|1`), whether the read carried a cursor
-(`from=tail|cursor`), for one that did and was answered whether the cursor moved
+(`from=tail|cursor|rest`), for one that did and was answered whether the cursor moved
 (`moved=0|1`), and how long it took (`took=<ms>`) — never the text and never the
 cursor. `turns=` is the size of the page, not of the conversation: a poller that
 sends `since` is told only what is new, so a run of `turns=0 from=cursor moved=0`
@@ -1906,15 +2094,23 @@ carries `Cache-Control: no-store`.
 ```json
 {
   "runtime": "", "cwd": "/abs/path", "agent": "", "agentSpec": null, "model": "", "effort": "",
-  "name": "", "prompt": "", "contextRef": "/abs/path", "marker": "",
+  "name": "", "prompt": "", "contextRef": "/abs/path",
   "remoteControl": true, "trustCwd": false, "env": {}, "isolateEnvironment": false, "isolateConfiguration": false, "sandbox": null,
   "resume": "", "conversationId": "", "permissionMode": "", "consents": [], "account": "",
-  "mcpConfig": [], "settings": {}, "labels": {}
+  "mcpConfig": [], "settings": {}, "labels": {}, "sleepAfter": "30m"
 }
 ```
 
-**`marker` is deprecated** (muster #934, [ADR 934](adr/934-the-icon-is-part-of-the-name.md)): put the
-session's icon at the end of `name`. It still works, and leaves in a later version.
+`sleepAfter` sets how long the new session's engine may stay idle before it is
+stopped — a duration like `"30m"`, `"0s"`, or `"never"` (muster #1026; see
+*Sleep and engine state*, below). Omitted, the machine's configured default
+applies, or the runtime's own. A create needs only the `create` grant for it;
+changing the value on a running session needs `send`.
+
+**`marker` was removed** (muster #935, [ADR 934](adr/934-the-icon-is-part-of-the-name.md)): put the
+session's icon at the end of `name`. A create body that carries `marker` — any value, `""` and `null`
+included — is refused `400 invalid`, telling you to put the icon at the end of `name`; the refusal
+comes before the driver or any peer is reached. A session no longer reports a `marker` field.
 
 `account` is the id of one of the runtime's accounts (muster #795). Omitted, the session starts
 on the default account once one has been chosen. The session keeps it through a resume and a
@@ -2149,11 +2345,12 @@ and model the person picks:
   `contextRef`.
 - **`model`** is a hint like `model`, checked where the runtime checks models; send one of the two.
 - **`mcpServers`** (#631) **names** tool servers this machine's operator has configured
-  (`opencode.mcp`, docs/install.md); it cannot define one. A name is a requirement: the session starts
-  only if it is one of the servers the operator's `appliesTo` selector gives it, else `400` saying
-  whether the name is not configured or the selector does not include this session. It grants nothing
-  the selector does not, and a server the selector gives a session is there whether or not it is named.
-  At most 32 names (letters, digits, `-` and `_`, 1 to 64), none twice.
+  (`opencode.mcp`, `codex.mcp`, docs/install.md); it cannot define one. A name is a requirement:
+  the session starts only if it is one of the servers the operator's `appliesTo` selector gives
+  it, else `400` saying whether the name is not configured or the selector does not include this
+  session. It grants nothing the selector does not, and a server the selector gives a session is
+  there whether or not it is named.
+  At most 32 names (letters, digits, `-` and `_`, 1 to 64; on `codex` 1 to 32, #1038), none twice.
 - **`commands`** (#631) are `{"name": …, "prompt": …}`: text the agent follows when a message starts
   with `/<name>`; the rest of the message is its argument. The name is 1 to 64 lower-case letters,
   digits and hyphens, not starting or ending with a hyphen — not the shape of a server's or a plugin's.
@@ -2459,10 +2656,10 @@ session configuration, so there the helper model is the runtime's own.
 **Which runtime a machine-declared variable reaches** (#294) is the operator's decision, in the
 configuration file's `sessionEnv`, not a field of the create. An entry's `appliesTo.runtimes` lists
 runtime ids (the `runtime` values of `GET /v1/runtimes`); the entry is provisioned only for sessions
-created on one of them. It combines with the other selectors as `runtimes` AND (`agents` OR
-`markers`), and an empty selector means "any". **`markers` is deprecated** (muster #934): name
-`agents` or `runtimes` instead. It matches only the `marker` a create sends, never an icon in
-`name`. `appliesTo.exceptUnder` (#885) lists absolute folders:
+created on one of them. It combines with the other selector as `runtimes` AND `agents`, and an
+empty selector means "any". A configuration that still names `markers` is refused when it loads; a
+session opened before muster #935 is matched at its next start by its runtime and agent only.
+`appliesTo.exceptUnder` (#885) lists absolute folders:
 a session whose `cwd` is one of them or below it is outside the entry's reach whatever the other
 selectors say, on create, resume and relaunch. **An entry with no `appliesTo.runtimes` reaches
 every runtime the machine registers, including one registered later** — scope a credential that
@@ -3546,7 +3743,8 @@ Needs `close`, `create` and `send`. A session is closed only when it can be
 brought back and closing it loses nothing: idle or blocked on quota, no prompt, no
 unsent text, no held send, a conversation with something in it that no other
 session holds, a launch this service can repeat, and a new session that would be
-no less confined (same permission mode, sandbox and marker-scoped environment).
+no less confined (same permission mode and sandbox; a session opened before muster #935 is never
+relaunched into a wider sandbox than it was listed under).
 No session is closed unless the run that can bring it back is saved to disk. Every other row says why it was left alone. **A session with
 background work still open (`state.openTasks`) is left too** (#973): the row is
 `skipped` with `open-tasks`, or under `"when":"at-idle"` waits for the work to
@@ -3606,6 +3804,51 @@ the process is stopped and the record dropped, and the `202` body says so in an 
 says does not exist is `404`. Without `?runtime=` the id is resolved to the runtime
 whose own record holds it, even when that runtime cannot be read.
 
+### Sleep and engine state
+
+A session can stop its own engine when it is idle, and start it again on the next
+message (muster #1026; [ADR engine-sleep](adr/engine-sleep.md)). Set the time with
+the create's `sleepAfter` (above) or change it on a running session:
+
+```json
+POST /v1/machines/{machine}/sessions/{id}/sleep?runtime=
+{ "sleepAfter": "never" | "30m" | "0s" }
+# 202 {"accepted": true}
+```
+
+`sleepAfter` is a Go duration of zero or more — `"0s"` stops the engine as soon as a
+turn ends — or the word `"never"` to never stop it for idleness. It is **kept as the
+caller spelled it**. `202` is intent only, like `interrupt`: the confirmation is
+`state.engine.status` changing on the events stream.
+
+A session reports the value it is held to as `sleepAfter` (`"never"` or the duration;
+absent means the driver keeps none — nobody named one, an older build, or a runtime
+that never stops an idle engine), and its engine as `state.engine` —
+`{ "status": "awake" | "waking" | "asleep", "since": "…" }`. A read never wakes a
+sleeping session, and neither does a rename or an interrupt; only a message does
+(`waking`, then `awake`), and it is delivered then. A sleeping session still reads
+`state.status: "idle"` and stays addressable. **Absent is not a promise the engine
+stays**: a runtime that stops its engine by a setting of its own reports no
+`sleepAfter` while it does.
+
+A runtime that cannot stop and start its engine **refuses every value on this route**
+`501 sleep-unsupported`, and refuses a create that names a sleep time (a duration)
+before the driver is asked. `"never"` is not a sleep time: it is accepted on such a
+create, as a create that names no value is left to the runtime's own default. A
+runtime that never stops an idle engine honours `never` without storing it, so the
+session lists no `sleepAfter`. Example: a `tmux` session created with
+`"sleepAfter": "never"` reads back without the field, and its engine is not stopped
+for idleness.
+
+The verb needs the `send` grant, the grant an input needs (setting a sleep time does
+not change what the session may be given or who may drive it). A value outside the
+operator's machine-wide bounds (`sleep` in the config file) is refused
+`400 sleep-out-of-bounds`, the message naming both.
+
+A sleep time the caller did not name is never a reason a session dies. A value a
+**relaunch carries** from the session it replaces, which the machine can no longer
+honour, is dropped to the default rather than refused, so the session still comes back.
+
 ---
 
 ## The session object
@@ -3615,14 +3858,15 @@ whose own record holds it, even when that runtime cannot be read.
   "machine": "machine-b", "id": "s42", "name": "…",
   "runtime": "tmux", "cwd": "/abs/path", "agent": "…", "model": "…",
   "startedAt": "…", "attach": {…}, "conversation": {…}, "resumeOutcome": {…},
-  "marker": "…",
   "labels": { "issue": "153" },
+  "sleepAfter": "30m",
   "delivery": { "lane": "terminal", "clientConnected": false, "evidence": "…", "since": "…" },
   "state": {
     "status": "waiting_input",
     "confidence": "observed",
     "evidence": "prose — display it, never parse it",
     "since": "…",
+    "engine": { "status": "awake", "since": "…" },
     "prompt": { "question": "…", "options": ["…"], "selected": 1, "kind": "tool-permission", "nonce": "…" },
     "waitingOn": "prompt",
     "ambiguity": "no-spinner-composer-empty",
@@ -3646,9 +3890,22 @@ whose own record holds it, even when that runtime cannot be read.
 }
 ```
 
-**`marker` is deprecated** (muster #934, [ADR 934](adr/934-the-icon-is-part-of-the-name.md)): the icon is at
-the end of `name`, so read it there. The field still reports what a create's `marker` applied, and
-leaves in a later version.
+**`marker` is gone from the session** (muster #935, [ADR 934](adr/934-the-icon-is-part-of-the-name.md)):
+the icon is at the end of `name`, so read it there. A peer built before the removal may still send a
+`marker`; the relay drops it. A label keyed `marker` is an ordinary label.
+
+**`sleepAfter`** and **`state.engine`** (muster #1026) are how long the session's
+engine may stay idle before it stops, and where the engine is now — `awake`,
+`waking` or `asleep`; see *Sleep and engine state*, above. A session whose engine is
+`asleep` still reads `state.status: "idle"`: it is addressable, and the next message
+starts the engine. `state.engine` is absent on a runtime that has no engine to stop
+(or an older peer); `sleepAfter` is absent when the driver keeps none — nobody named
+one, an older build, or a runtime that never stops an idle engine — which is **not**
+a promise the engine stays: a runtime with its own idle stop reports no `sleepAfter`
+while it stops the engine. A runtime that never stops an idle engine honours `never`
+without storing it, so the session lists no `sleepAfter`. Example: a `tmux` session
+created with `"sleepAfter": "never"` reads back without the field, and its engine is
+not stopped for idleness.
 
 **`openTasks`** (#963) — the background work the session started and has not
 heard back from. **A session can be `idle` and still be waiting**: the runtime
@@ -3852,10 +4109,12 @@ arrive. Not a material change: it moves with every allocation, so it does not fi
 `session.state`.
 
 **`lastTurn` in a listing** (#426) — on an `opencode` runtime a session whose newest
-turn ended on a provider error reads `idle` with `state.lastTurn: {"outcome": "failed",
-"reason": …}`, in `GET /v1/sessions` and the machine listing as in a read of the one
-session. The service has learned of the failure when a turn ends on the event stream, when
-a read of the session finds it, or when a listing finds the session idle after it was seen
+turn ended on a provider error or was cut at the model's output limit (`finish:
+"length"`) reads `idle` with `state.lastTurn: {"outcome": "failed", "reason": …}`
+(with `"retryable": false` for an output-limit cut), in `GET /v1/sessions` and the
+machine listing as in a read of the one session. The service has learned of the failure
+when a turn ends on the event stream, when a read of the session finds it, or when a
+listing finds the session idle after it was seen
 working or sent input; it does not read each idle session on every listing, so a listing
 costs no more than before. It is gone from the row once the session is working again, and a
 turn that then ends well leaves none. **After a service restart a listing may omit it**

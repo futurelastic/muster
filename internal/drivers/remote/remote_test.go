@@ -521,14 +521,13 @@ func TestSendWithoutFromSendsNone(t *testing.T) {
 }
 
 // #45: createBody is, like Send's body before #33, a hand-maintained mirror
-// of the struct it represents rather than a marshal of it — and Marker and
-// RemoteControl were the two fields that mirror never grew. A session
-// created through this driver therefore came up on the peer without its
-// session-type stamp and, worse, without the remote-control binding #20
-// exists to give every session — reachable only from a terminal on the
-// machine that made it, indistinguishable at the response from a session
-// that got the binding on purpose.
-func TestCreateForwardsMarkerAndRemoteControl(t *testing.T) {
+// of the struct it represents rather than a marshal of it — and RemoteControl
+// was a field that mirror never grew. A session created through this driver
+// therefore came up on the peer without the remote-control binding #20 exists
+// to give every session — reachable only from a terminal on the machine that
+// made it, indistinguishable at the response from a session that got the
+// binding on purpose.
+func TestCreateForwardsRemoteControl(t *testing.T) {
 	var rec capture
 	srv := peerServing(t, 201, fleet.Session{
 		SessionRef: fleet.SessionRef{Machine: "peerbox", ID: "new-1"},
@@ -539,21 +538,21 @@ func TestCreateForwardsMarkerAndRemoteControl(t *testing.T) {
 
 	on := true
 	_, err := d.Create(context.Background(), caller, "caller-key-42", fleet.SessionSpec{
-		Cwd: "/w", Marker: "supervised", RemoteControl: &on,
+		Cwd: "/w", RemoteControl: &on,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	var body struct {
-		Marker        string `json:"marker"`
-		RemoteControl *bool  `json:"remoteControl"`
+		Marker        *string `json:"marker"`
+		RemoteControl *bool   `json:"remoteControl"`
 	}
 	if err := json.Unmarshal([]byte(rec.body), &body); err != nil {
 		t.Fatalf("body = %q: %v", rec.body, err)
 	}
-	if body.Marker != "supervised" {
-		t.Errorf("marker = %q, want %q carried to the owning daemon (#45)", body.Marker, "supervised")
+	if body.Marker != nil {
+		t.Errorf("marker = %q was sent to the peer, want the field left out (#935)", *body.Marker)
 	}
 	if body.RemoteControl == nil || !*body.RemoteControl {
 		t.Errorf("remoteControl = %v, want true carried to the owning daemon (#45, #20)", body.RemoteControl)
@@ -1370,6 +1369,27 @@ func TestCloneModelsCopiesLabels(t *testing.T) {
 	})
 	if loose.Labels != nil {
 		t.Errorf("clone kept a label for an unlisted id: %v", loose.Labels)
+	}
+}
+
+// muster #1000: a peer's empty list, or the null an older peer sends for one,
+// goes out of this machine as an empty list.
+func TestCloneModelsKeepsAnEmptyListOnTheWire(t *testing.T) {
+	for _, sent := range []string{`[]`, `null`} {
+		var in fleet.RuntimeModels
+		row := `{"source":"runtime","ids":["a","b"],"efforts":{"a":` + sent + `},"input":{"a":` + sent + `}}`
+		if err := json.Unmarshal([]byte(row), &in); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := json.Marshal(cloneModels(in))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, want := range []string{`"efforts":{"a":[]}`, `"input":{"a":[]}`} {
+			if !strings.Contains(string(raw), want) {
+				t.Errorf("a peer's %s: %s lacks %s", sent, raw, want)
+			}
+		}
 	}
 }
 

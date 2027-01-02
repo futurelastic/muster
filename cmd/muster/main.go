@@ -175,6 +175,11 @@
 //	                       and codex.guard (muster issue #902: the program that
 //	                       judges every tool call of its sessions, with the
 //	                       files it needs; without one no session starts), and
+//	                       codex.instructions (muster issue #1037: the absolute
+//	                       paths of instruction files every codex session
+//	                       receives as developer instructions, in front of its
+//	                       definition and contextRef; read again on every
+//	                       create), and
 //	                       acp (muster issue #892: the runtimes that speak the
 //	                       Agent Client Protocol, each with its profile, binary
 //	                       and guard; Linux and macOS, needs FLEET_STATE_DIR).
@@ -323,7 +328,8 @@
 //
 // Operator subcommands run and exit without starting the service:
 //
-//	muster principal add|list|grant|revoke   enrol a client, change its grants (enrol.go, grants.go)
+//	muster principal add|list|grant|revoke  enrol a client, change its grants (enrol.go, grants.go)
+//	muster principal ensure --from=FILE     add what a client's needs file asks and the config lacks (ensure.go)
 //	muster doctor [--json]      read-only check that this installation is
 //	                                  complete — token, config, grants, state
 //	                                  directory, peers (doctor.go,
@@ -372,6 +378,7 @@ import (
 	"time"
 
 	fleet "github.com/futurelastic/muster"
+	"github.com/futurelastic/muster/internal/createpolicy"
 	"github.com/futurelastic/muster/internal/driver"
 	"github.com/futurelastic/muster/internal/drivers/acp"
 	"github.com/futurelastic/muster/internal/drivers/opencode"
@@ -1119,6 +1126,9 @@ func main() {
 		stopOpencode = svc.StartOptionalRuntime(context.Background(), service.OptionalRuntime{
 			Runtime:    opencode.DefaultRuntime,
 			DeadlineMs: opencode.DefaultDeadlineMs,
+			// muster #1025: a runtime enabled but not up yet still names the
+			// engine it would run.
+			Engine: opencode.Engine,
 			Build: func(ctx context.Context, attempt int) (driver.Driver, error) {
 				opts := []opencode.Option{
 					opencode.WithBinary(bin),
@@ -1231,6 +1241,11 @@ func main() {
 		})
 	}
 	if codexOn {
+		// muster #1037: the count only, as for opencode above. The paths are fixed at
+		// start; the files are read on every create.
+		if n := len(cfgFile.codexInstructions()); n > 0 {
+			log.Printf("muster: codex operator instruction files configured: %d (#1037)", n)
+		}
 		codexCfg.Machine, codexCfg.SessionEnv, codexCfg.Slice = self, sessionEnvEntries, sessionSlice
 		codexCfg.Credentials, codexCfg.MessagingURL = sessionCreds, messagingURL
 		stopCodex = startCodex(svc, codexCfg)
@@ -1281,6 +1296,15 @@ func main() {
 			log.Fatalf("muster: %v", err)
 		}
 		log.Printf("muster: createPolicy configured (%d rules: %s) (#509)", len(policy), policy.Describe())
+	}
+	// #1026: the operator's machine-wide sleep bounds (docs/adr/engine-sleep.md,
+	// decision 8). Validated by validateConfigExtras above, so a bad object has
+	// already stopped the start; read once, so changing it needs a restart.
+	if sleep := cfgFile.sleepPolicy(); sleep != (createpolicy.SleepPolicy{}) {
+		if err := svc.SetSleepPolicy(sleep); err != nil {
+			log.Fatalf("muster: %v", err)
+		}
+		log.Printf("muster: sleep configured (%s) (#1026)", sleep.Describe())
 	}
 	// #185: the names a caller may force with `route`. The service checks them
 	// in its request-shape switch, before any driver is resolved, so this is
@@ -1845,7 +1869,7 @@ func usageTop() string {
 		"       muster doctor [--json] ...      read-only installation check (muster doctor --help)",
 		"       muster compat --claude|--opencode|--codex PATH   check a candidate runtime build (muster compat --help)",
 		"       muster service " + strings.Join(svcSubcommands, "|") + "  set up this binary as a per-user service (muster service -h)",
-		"       muster principal add|list|grant|revoke   enrol, list or re-grant clients (muster principal -h)",
+		"       muster principal add|list|grant|revoke|ensure   enrol, list, re-grant or bring clients up to date (muster principal -h)",
 		"       muster human-proof trust|untrust|list    the key lists whose signed human proofs are believed (muster human-proof -h)",
 		"       muster key init|show|rotate     this machine's signing key for peers that authenticate by key (muster key -h)",
 		"       muster machine-list keygen|create|sign|verify|show|push|fetch   the owner-signed machine list (muster machine-list -h)",

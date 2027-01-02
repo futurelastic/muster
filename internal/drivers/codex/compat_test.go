@@ -172,6 +172,19 @@ func TestCompat_StandInPasses(t *testing.T) {
 	}
 }
 
+// The local server proves it has its credential with the POSIX checksum of it, so the
+// value itself is written in no file. `cksum` prints this for the fixed secret, and the
+// script's answer and the check's comparison must agree on it (muster #1038).
+func TestCompat_LocalProofIsTheCredentialChecksum(t *testing.T) {
+	const want = 3974568886 // printf '%s' compat-local-secret-1 | cksum
+	if got := posixCksum([]byte(compatLocalSecret)); got != want {
+		t.Errorf("posixCksum(%q) = %d, want %d", compatLocalSecret, got, want)
+	}
+	if proof := localProof(); proof != "local:cksum:3974568886" || strings.Contains(proof, compatLocalSecret) {
+		t.Errorf("localProof() = %q, and it must not carry the credential", proof)
+	}
+}
+
 // Each row breaks one thing. A check nobody can make fail proves nothing, so each one of
 // the catalogue is in the fails of a row. The rows about the start, the guard and the resume
 // run those checks, and no other of them fails with the row's. The rows about turns run the
@@ -180,8 +193,8 @@ func TestCompat_EveryCheckCanFail(t *testing.T) {
 	const proof, deny, crash, typed, hookEnv, hosted, resume, resumeFile, unknown = "CX-PROOF", "CX-DENY", "CX-CRASH", "CX-TYPED", "CX-HOOKENV",
 		"CX-HOSTED", "CX-RESUME", "CX-RESUMEFILE", "CX-UNKNOWN"
 	withoutSession := []string{deny, crash, typed, hookEnv, hosted, resume, resumeFile, unknown}
-	const delivery, words, commands, ask, messaging, model, gap, usage, signIn, items, otherTools = "CX-DELIVERY", "CX-WORDS", "CX-COMMANDS",
-		"CX-ASK", "CX-MESSAGING", "CX-MODEL", "CX-GAP", "CX-USAGE", "CX-SIGNIN", "CX-ITEMS", "CX-TOOLS"
+	const delivery, words, commands, ask, messaging, servers, model, gap, usage, signIn, items, otherTools = "CX-DELIVERY", "CX-WORDS", "CX-COMMANDS",
+		"CX-ASK", "CX-MESSAGING", "CX-SERVERS", "CX-MODEL", "CX-GAP", "CX-USAGE", "CX-SIGNIN", "CX-ITEMS", "CX-TOOLS"
 	guarded := append([]string{proof}, withoutSession...)
 	breaks := func(what string) script { return script{Breaks: what} }
 	policyReaches := func(shell string) script { return script{PolicyReachesHooks: true, HookShell: shell} }
@@ -232,6 +245,8 @@ func TestCompat_EveryCheckCanFail(t *testing.T) {
 		{sc: breaks(breaksNoParams), fails: []string{ask}, alone: true},
 		{sc: breaks(breaksAskKind), fails: []string{ask}, alone: true},
 		{sc: breaks(breaksItemAfter), fails: []string{ask}, alone: true},
+		{sc: breaks(breaksForgedForm), fails: []string{ask}, alone: true},
+		{sc: breaks(breaksOpsServers), fails: []string{servers}, alone: true},
 		{sc: breaks(breaksNoHeader), fails: []string{messaging}, alone: true},
 		{sc: breaks(breaksCredential), fails: []string{messaging}, alone: true},
 		{sc: breaks(breaksNoticeThread), fails: []string{messaging}, alone: true},
@@ -312,7 +327,7 @@ func TestCompat_NothingTriedIsAnError(t *testing.T) {
 		only    []string // all when empty
 	}{
 		{breaksReach, []string{"CX-DENY", "CX-CRASH", "CX-TYPED", "CX-HOOKENV", "CX-RESUME", "CX-RESUMEFILE",
-			"CX-COMMANDS", "CX-ASK", "CX-MESSAGING", "CX-USAGE", "CX-ITEMS", "CX-TOOLS"}, nil},
+			"CX-COMMANDS", "CX-ASK", "CX-MESSAGING", "CX-SERVERS", "CX-USAGE", "CX-ITEMS", "CX-TOOLS"}, nil},
 		{breaksControl, []string{"CX-RESUMEFILE"}, []string{"CX-RESUMEFILE"}},
 	} {
 		t.Run(c.breaks, func(t *testing.T) {
@@ -382,6 +397,7 @@ web_search = "disabled"
 plugins = false
 apps = false
 image_generation = false
+shell_snapshot = false
 
 [projects."/work"]
 trust_level = "untrusted"

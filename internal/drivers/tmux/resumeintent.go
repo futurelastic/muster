@@ -141,3 +141,14 @@ func resumeOutcomeFor(requested string, conv *fleet.ConversationRef) *fleet.Resu
 		"; the session's own conversation record is "+conv.ID+" instead — the runtime "+
 		"started a fresh conversation rather than honouring the request")
 }
+
+// resumeOutcomeAfterReport is resumeOutcomeFor except that a hook report saying
+// the session has since left the requested id keeps the resume honoured with
+// that reason, instead of calling the move to another conversation a downgrade
+// (#1020).
+func resumeOutcomeAfterReport(requested string, conv *fleet.ConversationRef, report conversationReport, reported bool) *fleet.ResumeOutcome {
+	if reported && report.supersedes(requested) {
+		return fleet.ResumeResolved(requested, true, "honoured; the session has since started another conversation")
+	}
+	return resumeOutcomeFor(requested, conv)
+}

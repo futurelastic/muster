@@ -188,3 +188,13 @@ func TestDeliverInitialPrompt_IsAutoAndReachesTheTerminalWithNoLane(t *testing.T
 		t.Errorf("the prompt was not sent as auto and carried by the terminal (no lane here): %v", c)
 	}
 }
+
+// muster #1026: this runtime cannot stop an idle engine and start it again, so
+// it declares `sleep` false. A session here may still be given a sleep time —
+// the driver just never acts on it (§3 of docs/adr/engine-sleep.md).
+func TestCapabilities_DoesNotDeclareSleep(t *testing.T) {
+	d, _ := newRoutedDriver(t)
+	if got := d.Capabilities().Sleep; got == nil || *got {
+		t.Errorf("Sleep = %v, want declared false: tmux cannot sleep an engine", got)
+	}
+}

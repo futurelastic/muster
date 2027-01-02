@@ -66,8 +66,7 @@ type rlRespond struct {
 }
 
 // rlDriver stands in for a runtime a relaunch can act on. Its session ids are
-// their names, as the terminal driver's are, and it appends a marker to a name the
-// same way.
+// their names, as the terminal driver's are.
 type rlDriver struct {
 	stub.Driver
 	clock *rlClock
@@ -85,10 +84,8 @@ type rlDriver struct {
 	responds []rlRespond
 	keys     int
 
-	partial    bool
-	noRelaunch bool
-	// envMarker is a marker this machine's environment is scoped to.
-	envMarker   string
+	partial     bool
+	noRelaunch  bool
 	createFails func(fleet.SessionSpec) error
 	// failClaimed fails a create after its name is chosen.
 	failClaimed func(name string) error
@@ -115,6 +112,10 @@ type rlDriver struct {
 	tasks map[string][]fleet.OpenTask
 	// cannotTellTasks declares a runtime that never tells them.
 	cannotTellTasks bool
+	// canSleep declares `sleep` true (muster #1026), so a create naming a sleep
+	// time is accepted and the session reports it. The default false is every
+	// present runtime's answer.
+	canSleep bool
 	// taskReadFails, when set, is what a single-session read answers.
 	taskReadFails error
 	// taskRead runs after each single-session read, and taskReads counts them.
@@ -132,6 +133,7 @@ func (d *rlDriver) Capabilities() fleet.DriverCapabilities {
 	c.Source = fleet.CapabilitiesObserved
 	c.SupportsResume = true
 	c.Relaunches = fleet.Declared(!d.noRelaunch)
+	c.Sleep = fleet.Declared(d.canSleep)
 	c.ReportsOpenTasks = !d.cannotTellTasks
 	c.IsolatesEnvironment = true
 	c.IsolatesConfiguration = true
@@ -146,12 +148,6 @@ func (d *rlDriver) Capabilities() fleet.DriverCapabilities {
 	return c
 }
 
-// idleState is an idle session showing the ordinary permission mode, as a
-// runtime that observes its mode reads it.
-func (d *rlDriver) EnvironmentNeedsMarker(spec fleet.SessionSpec) bool {
-	return d.envMarker != "" && spec.Marker == d.envMarker
-}
-
 // saw notes the pass reason ctx carries; a call that names none counts as "".
 func (d *rlDriver) saw(ctx context.Context) {
 	d.mu.Lock()
@@ -162,6 +158,8 @@ func (d *rlDriver) saw(ctx context.Context) {
 	d.reasons[driver.PassReasonOf(ctx, "")]++
 }
 
+// idleState is an idle session showing the ordinary permission mode, as a
+// runtime that observes its mode reads it.
 func idleState() fleet.SessionState {
 	st := fleet.ObservedState(fleet.StatusIdle, "fake", nil)
 	st.PermissionMode = fleet.PermissionModeDefault
@@ -194,9 +192,6 @@ func (d *rlDriver) Create(ctx context.Context, _ fleet.Request, key string, spec
 	if name == "" {
 		d.nextName++
 		name = fmt.Sprintf("n%d", d.nextName)
-	}
-	if spec.Marker != "" && !strings.HasSuffix(name, spec.Marker) {
-		name += spec.Marker
 	}
 	// Numbered around its own sessions and around what the service holds
 	// (muster #926), as the terminal driver does.
@@ -231,6 +226,7 @@ func (d *rlDriver) Create(ctx context.Context, _ fleet.Request, key string, spec
 		Cwd:          spec.Cwd,
 		Agent:        spec.Agent,
 		StartedAt:    &started,
+		SleepAfter:   spec.SleepAfter, // muster #1026: kept with the session, so a listing reports it
 		Conversation: &fleet.ConversationRef{Known: true, ID: conv, Source: fleet.ConversationCaptured, Evidence: "rlDriver fixture"},
 	}
 	if spec.Resume != "" {
@@ -424,6 +420,7 @@ func (d *rlDriver) clone() *rlDriver {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	out := newRlDriver(d.clock)
+	out.canSleep = d.canSleep
 	for k, v := range d.sessions {
 		cp := *v
 		out.sessions[k] = &cp
@@ -1004,31 +1001,31 @@ func TestRelaunch_APartialListingStartsNothing(t *testing.T) {
 
 func TestRelaunch_ARelaunchedSessionKeepsWhatItWasStartedWith(t *testing.T) {
 	r := newRlRig(t, tokenCfg())
-	r.create("work", `"marker":"+","agent":"builder","model":"m1","effort":"high","labels":{"job":"x"},"trustCwd":true`)
-	if got := r.d.names(); !slices.Equal(got, []string{"work+"}) {
+	r.create("work", `"agent":"builder","model":"m1","effort":"high","labels":{"job":"x"},"trustCwd":true`)
+	if got := r.d.names(); !slices.Equal(got, []string{"work"}) {
 		t.Fatalf("names = %v", got)
 	}
-	before := r.d.sessions["work+"].s.Conversation.ID
+	before := r.d.sessions["work"].s.Conversation.ID
 	r.d.reset()
 	// A confirmed switch wins over the recipe (muster #611).
-	r.svc.history.switched(rlKind, "work+", r.d.sessions["work+"].s.StartedAt, switchModel, "m2", r.svc.history.now())
+	r.svc.history.switched(rlKind, "work", r.d.sessions["work"].s.StartedAt, switchModel, "m2", r.svc.history.now())
 
 	run := r.finish(r.start(`{}`).ID)
-	if row := rowOf(t, run, "work+"); row.State != fleet.RelaunchRowResumed || row.NewSession != "work+" {
+	if row := rowOf(t, run, "work"); row.State != fleet.RelaunchRowResumed || row.NewSession != "work" {
 		t.Fatalf("row = %+v", row)
 	}
 	spec := r.d.createdSpecs()[0].spec
-	if spec.Name != "work+" || spec.Marker != "+" || spec.Agent != "builder" || spec.Model != "m2" ||
+	if spec.Name != "work" || spec.Agent != "builder" || spec.Model != "m2" ||
 		spec.Effort != "high" || spec.Resume != before || !spec.TrustCwd || spec.Labels["job"] != "x" {
 		t.Fatalf("spec = %+v", spec)
 	}
-	if got := r.svc.labels.get(rlKind, "work+", r.d.sessions["work+"].s.StartedAt); got["job"] != "x" {
+	if got := r.svc.labels.get(rlKind, "work", r.d.sessions["work"].s.StartedAt); got["job"] != "x" {
 		t.Fatalf("labels = %v", got)
 	}
 	// And it can be relaunched again from what the second create recorded.
 	r.d.reset()
 	again := r.finish(r.start(`{}`).ID)
-	if row := rowOf(t, again, "work+"); row.State != fleet.RelaunchRowResumed {
+	if row := rowOf(t, again, "work"); row.State != fleet.RelaunchRowResumed {
 		t.Fatalf("second run row = %+v", row)
 	}
 }
@@ -1051,28 +1048,28 @@ func TestRelaunch_KeepsASwitchOverARestart(t *testing.T) {
 	}
 }
 
-func TestRelaunch_ANameThatDroppedItsMarkerIsAskedForAsItIs(t *testing.T) {
+func TestRelaunch_ARenamedSessionIsAskedForAsItIs(t *testing.T) {
 	r := newRlRig(t, tokenCfg())
-	r.create("work", `"marker":"+"`)
+	r.create("work", ``)
 	r.d.reset()
-	if code, raw := r.call(http.MethodPost, "/v1/machines/testbox/sessions/work+/rename", testToken, `{"name":"plain"}`, nil); code != http.StatusOK {
+	if code, raw := r.call(http.MethodPost, "/v1/machines/testbox/sessions/work/rename", testToken, `{"name":"plain"}`, nil); code != http.StatusOK {
 		// The fake has no rename of its own: move it as the runtime would.
 		t.Logf("rename route = %d %s", code, raw)
 	}
 	r.d.mu.Lock()
-	s := r.d.sessions["work+"]
-	delete(r.d.sessions, "work+")
+	s := r.d.sessions["work"]
+	delete(r.d.sessions, "work")
 	s.s.ID, s.s.Name = "plain", "plain"
 	r.d.sessions["plain"] = s
 	r.d.mu.Unlock()
-	r.svc.history.renamed(rlKind, "work+", "plain", r.svc.history.now())
+	r.svc.history.renamed(rlKind, "work", "plain", r.svc.history.now())
 
 	run := r.finish(r.start(`{}`).ID)
 	if row := rowOf(t, run, "plain"); row.State != fleet.RelaunchRowResumed || row.NewSession != "plain" {
 		t.Fatalf("row = %+v", row)
 	}
-	if spec := r.d.createdSpecs()[0].spec; spec.Name != "plain" || spec.Marker != "" {
-		t.Fatalf("spec name=%q marker=%q", spec.Name, spec.Marker)
+	if spec := r.d.createdSpecs()[0].spec; spec.Name != "plain" {
+		t.Fatalf("spec name=%q", spec.Name)
 	}
 }
 

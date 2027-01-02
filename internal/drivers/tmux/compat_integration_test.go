@@ -15,7 +15,8 @@ import (
 
 // These tests run the compat harness against a real multiplexer with a
 // synthetic runtime: no real agent, no network, no tokens. They are gated the
-// same way the driver's other multiplexer tests are.
+// same way the driver's other multiplexer tests are, and run the one
+// FLEET_TMUX_BIN names, so a build can be tested that is not on PATH.
 
 func compatIntegration(t *testing.T) (tmuxBin, python string) {
 	t.Helper()
@@ -23,8 +24,10 @@ func compatIntegration(t *testing.T) (tmuxBin, python string) {
 		t.Skip("set FLEET_TMUX_INTEGRATION=1 to run against a real multiplexer")
 	}
 	var err error
-	if tmuxBin, err = exec.LookPath("tmux"); err != nil {
-		t.Skip("no multiplexer on PATH")
+	if tmuxBin = os.Getenv("FLEET_TMUX_BIN"); tmuxBin == "" {
+		if tmuxBin, err = exec.LookPath("tmux"); err != nil {
+			t.Skip("no multiplexer on PATH")
+		}
 	}
 	if python, err = exec.LookPath("python3"); err != nil {
 		t.Skip("no python3 for the synthetic runtime")
@@ -78,6 +81,7 @@ func harnessFor(t *testing.T, candidate string) *compatHarness {
 		"FLEET_RECORD_ROOT", filepath.Join(home, "projects"),
 		"FLEET_PROCESS_SESSIONS_ROOT", filepath.Join(home, "sessions"),
 		"FLEET_TRUST_STATE_PATH", filepath.Join(home, "state.json"),
+		"FLEET_TMUX_BIN", os.Getenv("FLEET_TMUX_BIN"),
 	)
 	for _, d := range []string{"projects", "sessions"} {
 		if err := os.MkdirAll(filepath.Join(home, d), 0o700); err != nil {
@@ -341,8 +345,11 @@ func shortWaits(t *testing.T) {
 	settle, boot, dialog, record, bracket, mode := compatSettleAge, compatBootWait, compatDialogWait, compatRecordWait, compatBracketWait, compatModeWait
 	compatSettleAge, compatBootWait, compatDialogWait, compatRecordWait, compatBracketWait, compatModeWait =
 		0, 6*time.Second, 3*time.Second, 2*time.Second, 2*time.Second, 2*time.Second
+	hold := compatStateHold
+	compatStateHold = time.Second
 	t.Cleanup(func() {
 		compatSettleAge, compatBootWait, compatDialogWait, compatRecordWait, compatBracketWait, compatModeWait = settle, boot, dialog, record, bracket, mode
+		compatStateHold = hold
 	})
 }
 
@@ -372,7 +379,8 @@ func runFake(t *testing.T, python string, knobs map[string]string, only ...strin
 	report, err := RunCompat(context.Background(), CompatOptions{
 		Claude: fakeRuntime(t, python, withState), Only: only,
 		Getenv: env("HOME", home, "FLEET_RECORD_ROOT", filepath.Join(home, "projects"),
-			"FLEET_PROCESS_SESSIONS_ROOT", filepath.Join(home, "sessions"), "FLEET_TRUST_STATE_PATH", state),
+			"FLEET_PROCESS_SESSIONS_ROOT", filepath.Join(home, "sessions"), "FLEET_TRUST_STATE_PATH", state,
+			"FLEET_TMUX_BIN", os.Getenv("FLEET_TMUX_BIN")),
 	})
 	if err != nil {
 		t.Fatalf("RunCompat: %v", err)
@@ -395,11 +403,11 @@ func runFake(t *testing.T, python string, knobs map[string]string, only ...strin
 // A synthetic runtime that is healthy passes the composer checks; the same
 // runtime with one thing broken fails exactly the checks that depend on it.
 func TestCompatBrokenSyntheticCandidates(t *testing.T) {
-	_, python := compatIntegration(t)
+	tmuxBin, python := compatIntegration(t)
 
 	t.Run("healthy", func(t *testing.T) {
-		rep, exit := runFake(t, python, map[string]string{"FAKE_PLACEHOLDER": "1"}, "F-COMPOSER", "F-MLDRAFT")
-		for _, id := range []string{"F-COMPOSER", "F-MLDRAFT"} {
+		rep, exit := runFake(t, python, map[string]string{"FAKE_PLACEHOLDER": "1"}, "F-COMPOSER", "F-MLDRAFT", "F-PASTEMARK")
+		for _, id := range []string{"F-COMPOSER", "F-MLDRAFT", "F-PASTEMARK"} {
 			if !strings.HasPrefix(rep[id], "pass") {
 				t.Errorf("%s = %s", id, rep[id])
 			}
@@ -475,10 +483,36 @@ func TestCompatBrokenSyntheticCandidates(t *testing.T) {
 	})
 
 	t.Run("no bracketed paste fails the checks that paste, and says why", func(t *testing.T) {
-		rep, exit := runFake(t, python, map[string]string{"FAKE_PLACEHOLDER": "1", "FAKE_NO_BRACKET": "1"}, "F-COMPOSER", "F-MLDRAFT")
-		for _, id := range []string{"F-COMPOSER", "F-MLDRAFT"} {
-			if !strings.HasPrefix(rep[id], "fail") || !strings.Contains(rep[id], "could not be pasted") {
-				t.Errorf("%s = %s, want a failure saying the draft could not be pasted", id, rep[id])
+		out, err := exec.Command(tmuxBin, "-V").Output()
+		if err != nil {
+			t.Fatalf("%s -V: %v", tmuxBin, err)
+		}
+		t.Logf("the multiplexer under test is %s", strings.TrimSpace(string(out)))
+
+		// What the checks can see depends on the multiplexer (muster #1007). From
+		// 3.7 it says the pane never asked for bracketed paste, and the driver
+		// pastes nothing.
+		type verdict struct{ starts, says string }
+		want := map[string]verdict{
+			"F-COMPOSER":  {"fail", "could not be pasted"},
+			"F-MLDRAFT":   {"fail", "could not be pasted"},
+			"F-PASTEMARK": {"fail", "could not be made"},
+		}
+		// An older one cannot be asked (#334), so the driver pastes, and the
+		// checks judge what arrived. One short line lands the same either way. A
+		// longer paste collapses into no marker, and the stand-in, which takes no
+		// bare line feed, loses its line breaks.
+		if provides, known := TmuxProvidesBracketPasteFlag(string(out)); known && !provides {
+			want = map[string]verdict{
+				"F-COMPOSER":  {"pass", "a one-line draft reads back exactly"},
+				"F-MLDRAFT":   {"fail", "does not read back as what was pasted"},
+				"F-PASTEMARK": {"fail", "should show one marker"},
+			}
+		}
+		rep, exit := runFake(t, python, map[string]string{"FAKE_PLACEHOLDER": "1", "FAKE_NO_BRACKET": "1"}, "F-COMPOSER", "F-MLDRAFT", "F-PASTEMARK")
+		for id, w := range want {
+			if !strings.HasPrefix(rep[id], w.starts) || !strings.Contains(rep[id], w.says) {
+				t.Errorf("%s = %s, want %q saying %q", id, rep[id], w.starts, w.says)
 			}
 		}
 		if exit != 1 {
@@ -656,4 +690,38 @@ func TestCompatPromptHookChecksCanFail(t *testing.T) {
 			t.Errorf("exit %d, want 0", exit)
 		}
 	})
+}
+
+// muster #1002: F-STATELOCK passes a candidate whose save waits for the lock the
+// service writes under, and fails each way of not doing so. It starts no
+// multiplexer, so it needs only python3 and runs with the ordinary tests.
+func TestCompatStateLockCheckCanFail(t *testing.T) {
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("no python3 for the synthetic runtime")
+	}
+	for _, tc := range []struct{ broken, want string }{
+		{"", "pass: a save waited for the held lock"},
+		{"none", "was rewritten while the service's lock was held"},
+		{"renamed", "was rewritten while the service's lock was held"},
+		{"target", "the default state file, behind a link: the state file was rewritten"},
+		{"read-first", "written under the lock was gone"},
+		{"quits", "ended while the lock was held, without saving"},
+		{"stuck", "left the state file's lock behind"},
+		{"elsewhere", "went to moved-state.json"},
+	} {
+		t.Run("lock "+tc.broken, func(t *testing.T) {
+			rep, exit := runFake(t, python, map[string]string{"FAKE_STATE_LOCK": tc.broken}, "F-STATELOCK")
+			got, wantExit := rep["F-STATELOCK"], 0
+			if tc.broken != "" {
+				wantExit = 1
+				if !strings.HasPrefix(got, "fail: ") {
+					t.Errorf("F-STATELOCK = %s, want a failure", got)
+				}
+			}
+			if !strings.Contains(got, tc.want) || exit != wantExit {
+				t.Errorf("F-STATELOCK = %s (exit %d), want %q (exit %d)", got, exit, tc.want, wantExit)
+			}
+		})
+	}
 }

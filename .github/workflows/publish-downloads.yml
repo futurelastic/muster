@@ -1,12 +1,14 @@
 name: Publish downloads
 run-name: ${{ inputs.dry_run && format('Publish {0} (dry run)', inputs.tag) || format('Publish {0}', inputs.tag || github.ref_name) }}
 
-# Publishes a FINAL release to the company release host (#383), next to npm. npm stays: release-npm.yml is untouched.
+# Publishes a FINAL release to the company release host (#383), next to npm. npm stays its own path in release-npm.yml.
 #
-#   build     GitHub-hosted, no secrets. Builds the tag with scripts/build-release.sh, keeps the four unix binaries
-#             and writes their SHA256SUMS (.github/downloads/publish.mjs stage), hands them on as a workflow artifact.
-#   publish   the publish runner, environment `release`. Signs the sums with the key only that environment holds and
-#             uploads through the host's CI publish API (GitHub OIDC; .github/downloads/publish.mjs publish).
+#   build     GitHub-hosted, holding only the artifact-store secrets. Builds the tag with scripts/build-release.sh,
+#             keeps the four unix binaries and writes their SHA256SUMS (.github/downloads/publish.mjs stage), records
+#             the SHA-256 of every staged file in a job output, and hands the files on through the artifact store (#315).
+#   publish   the publish runner, environment `release`. Verifies the downloaded files against that job output before
+#             signing with the key only that environment holds and uploading through the host's CI publish API
+#             (GitHub OIDC; .github/downloads/publish.mjs publish).
 #
 # WHY THIS RUNS AT THE TAG. The host accepts a publish only from a run whose ref is `refs/tags/vX.Y.Z` and whose
 # workflow is `<repo>/<this file>@<that ref>`. Three things start such a run (#422):
@@ -34,8 +36,10 @@ run-name: ${{ inputs.dry_run && format('Publish {0} (dry run)', inputs.tag) || f
 #
 # CONFIGURATION lives in repository settings, never in this file: variables PUBLISH_ORIGIN (the host's exact address,
 # also the token's audience), PUBLISH_RUNNER (the publish runner's labels as a JSON array) and optionally PUBLISH_SLUG
-# (default `muster`); the secret PUBLISH_SIGNING_KEY in the `release` environment only. Unset PUBLISH_ORIGIN and
-# release-auto.yml does not dispatch this workflow at all, and a tag push skips it. Setup, binding and key rotation: docs/install.md.
+# (default `muster`); the secrets CI_ARTIFACTS_ENDPOINT, CI_ARTIFACTS_BUCKET, CI_ARTIFACTS_ACCESS_KEY,
+# CI_ARTIFACTS_SECRET_KEY and CI_ARTIFACTS_REGION for the artifact store; and the secret PUBLISH_SIGNING_KEY in the
+# `release` environment only. Unset PUBLISH_ORIGIN and release-auto.yml does not dispatch this workflow at all, and a
+# tag push skips it. Setup, binding and key rotation: docs/install.md.
 on:
   workflow_dispatch:
     inputs:
@@ -71,6 +75,8 @@ jobs:
       contents: read
     outputs:
       runner: ${{ steps.config.outputs.runner }}
+      # In the job output, never in the store: the publish job verifies every downloaded file before signing it.
+      checksums: ${{ steps.checksums.outputs.checksums }}
     env:
       # Through env, never interpolated into a script: an input is caller-controlled text. A tag-push run has no
       # inputs: its tag is the ref's own name (the trigger's pattern lets a final through, the first step re-checks).
@@ -131,12 +137,22 @@ jobs:
       - name: Stage the published files
         run: node tooling/.github/downloads/publish.mjs stage "$RUNNER_TEMP/dist" "$RUNNER_TEMP/stage" "$TAG"
 
-      - uses: actions/upload-artifact@v4
+      - name: Checksums of the staged files
+        id: checksums
+        run: |
+          set -euo pipefail
+          echo "checksums=$(node tooling/scripts/artifact-checksums.mjs write "$RUNNER_TEMP/stage" '*')" >> "$GITHUB_OUTPUT"
+
+      - uses: futurelastic/colab-handbook/.github/actions/artifact-store/upload@v1.28.0
         with:
           name: release-files-${{ env.TAG }}
           path: ${{ runner.temp }}/stage/*
           if-no-files-found: error
-          retention-days: 3
+          endpoint: ${{ secrets.CI_ARTIFACTS_ENDPOINT }}
+          bucket: ${{ secrets.CI_ARTIFACTS_BUCKET }}
+          access-key: ${{ secrets.CI_ARTIFACTS_ACCESS_KEY }}
+          secret-key: ${{ secrets.CI_ARTIFACTS_SECRET_KEY }}
+          region: ${{ secrets.CI_ARTIFACTS_REGION }}
 
   publish:
     name: Sign and publish
@@ -172,10 +188,20 @@ jobs:
         with:
           node-version: 22
 
-      - uses: actions/download-artifact@v4
+      - uses: futurelastic/colab-handbook/.github/actions/artifact-store/download@v1.28.0
         with:
           name: release-files-${{ env.TAG }}
           path: ${{ runner.temp }}/stage
+          endpoint: ${{ secrets.CI_ARTIFACTS_ENDPOINT }}
+          bucket: ${{ secrets.CI_ARTIFACTS_BUCKET }}
+          access-key: ${{ secrets.CI_ARTIFACTS_ACCESS_KEY }}
+          secret-key: ${{ secrets.CI_ARTIFACTS_SECRET_KEY }}
+          region: ${{ secrets.CI_ARTIFACTS_REGION }}
+
+      - name: Verify the downloaded files against the build's checksums
+        env:
+          EXPECTED_CHECKSUMS: ${{ needs.build.outputs.checksums }}
+        run: node scripts/artifact-checksums.mjs verify "$RUNNER_TEMP/stage" "$EXPECTED_CHECKSUMS"
 
       - name: Sign and publish
         run: |

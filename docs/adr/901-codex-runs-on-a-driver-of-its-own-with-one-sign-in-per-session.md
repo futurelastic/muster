@@ -85,6 +85,8 @@ sign-in rows used made-up tokens and a local stand-in for the renewal server).
 | Sign-in that cannot be renewed | the turn fails `unauthorized` and `account/read` then names no account | #907 |
 | Items | the id of a hook's run ends with the call's, also for a refused call; a command that an interrupt ended completes; a sub-agent is a `subAgentActivity` item | #907 |
 | Other local tools | the tools that sleep, tell the time, list models, message a sub-agent, read tool-server resources, view an image, set a goal and ask the user reach the hook. Reading a goal and the script tool's wait do not. In the mode the driver uses the server answers the question tool itself and sends the service nothing | #907 |
+| An operator tool server's call under `default` | the `mcpToolCall` item comes before the request, with the same server, tool and arguments, also for a call without arguments; `"prompt"` is taken and asks a person, also for a tool the server marks `readOnlyHint` | #1038 |
+| The shell snapshot | Codex writes the session's shell environment to `CODEX_HOME/shell_snapshots/<id>.sh`, credentials and every other `sessionEnv` value included; `features.shell_snapshot = false` stops it | #1038 |
 
 Rows marked #907 are what `muster compat --codex` asks of the pinned server again (§ 10): the service's own driver and
 sandbox, a scripted model on loopback and no account. They were measured on Linux; CI runs the checks on both systems.
@@ -506,12 +508,14 @@ held seats after every refusal, `TestCreate_CutShort`, `TestRestart_FinishesACre
 is not the name. It stayed the same in another home, so it also survives a move to another
 seat. This is the exception of ADR 870 for a runtime with a fixed id of its own.
 
-A create serves `cwd`, `name`, `marker`, `labels`, `prompt`, `model`, `effort`, `env`,
+A create serves `cwd`, `name`, `labels`, `prompt`, `model`, `effort`, `env`,
 `isolateEnvironment`, `sandbox` (§8), `permissionMode`, `contextRef` (sent as developer
 instructions, which are not a person's words, and sent again on every resume) and `agentSpec`
 (below). It refuses `unsupported`, before a seat is taken: `agent`, `resume`, `conversationId`,
 `mcpConfig`, `settings`, `isolateConfiguration`, `remoteControl: true`,
-`statusLinePlanLimits: true`, and a create that ends up with no sandbox (§8).
+`statusLinePlanLimits: true`, and a create that ends up with no sandbox (§8). Every session, a
+definition or not, also receives this machine's `codex.instructions` (§3, *The operator's
+instruction files*).
 
 ### An agent definition
 
@@ -533,8 +537,9 @@ session reports the definition's name, from its own record.
 - **`access`**: `sandboxed` is a session that asks nobody, in the sandbox. `allow` means one with no sandbox,
   so it is refused `unsupported`, also where the machine's policy sets it or would add a sandbox. `ask` brings no
   sandbox and may not be sent with one, so it is refused too unless the machine's policy gives one.
-- **Optional parts (#631)**: `commands` is translated, as text the model follows. `mcpServers` and `plugins`
-  are not: they name what an operator configured, and this build has neither on this runtime.
+- **Optional parts (#631)**: `commands` is translated, as text the model follows. `mcpServers` names only
+  servers an operator configured in `codex.mcp` (#1038); `plugins` is not translated: this build has none on
+  this runtime.
 - **What the machine adds for one agent** (`sessionEnv`) comes back on a resume too, by the recorded name.
 - **`agent` stays refused.** Codex has agent roles, and they are for the sub-agents a session starts: a role
   changes the settings of a child, and `thread/start` takes none (read in the source of the release). So there
@@ -544,6 +549,21 @@ Rejected: **the base instructions**, which replace Codex's own and with them wha
 tools. Rejected: **an `AGENTS.md` in the seat**, which reaches the model as a user's words (measured), and which
 the session's tools can rewrite. Shown by `TestSession_AnAgentDefinition`, `TestResume_ADefinitionThatIsGone`,
 `TestCreate_TheIndexOfADefinition` and `TestRoutes_AnAgentDefinition`.
+
+### The operator's instruction files
+
+As built in #1037. A codex session's home belongs to its seat, so it reads none of the service user's instruction
+files, and Codex has no setting that names one. `codex.instructions` closes the gap, exactly as
+`opencode.instructions` does for the other runtime (#504): a list of absolute paths, fixed at start, whose
+content is read on every create. A file that cannot be used refuses the create `unsupported`, naming the file and
+never its content. The text is joined into the **developer instructions**, in front of the definition and the
+`contextRef`, and is kept with the session and sent again as it was on every start, like the definition: a
+session keeps what it started with, so the files are not read again on a resume. A session created with the files
+and no `contextRef` records that it has a kept text (like `definitionOnly`), so a resume finds it. The rules, the
+definition with its memory index and the `contextRef` are one message, so their limits are stated together and
+the whole is bounded. `muster doctor` (`runtime.codex.instructions`) names a file that cannot be used. It is
+instruction files only: no tool server, permission or provider rides this setting, and the text is not a secret
+channel.
 
 ### Optional interfaces
 
@@ -562,7 +582,7 @@ the session's tools can rewrite. Shown by `TestSession_AnAgentDefinition`, `Test
 | `SwitchSettler` | unsupported: no command is typed, so nothing is left to settle |
 | `NextTurnDeliverer`, `QuotaResumer`, `RecordMediaReader` | unsupported in the first build; the protocol allows all three later |
 | `KeySender`, `ComposerReader`, `RemoteControlSetter`, `TitleSyncer`, `StrandFinisher` | unsupported: no screen, composer or control channel, and nobody else reads the thread's title |
-| `SessionProber`, `ExitReporter`, `CounterReporter`, `AgentProgramReporter`, `MarkerEnvironment`, `ReservedEnvPrefixReporter` | not implemented, for the reasons of ADR 805 |
+| `SessionProber`, `ExitReporter`, `CounterReporter`, `AgentProgramReporter`, `ReservedEnvPrefixReporter` | not implemented, for the reasons of ADR 805 |
 | `ClosedLister`, `LabelRelayer`, `HoldRelayer`, `NextTurnRelayer`, `BuildReporter`, `PeerDownReporter`, `MaxInputBytesReporter`, `PeerStandingReporter`, `AddressReporter`, `PeerRuntimesReporter`, `CapabilityRefresher` | a peer driver's; not applicable |
 
 ### What is declared
@@ -579,7 +599,7 @@ the session's tools can rewrite. Shown by `TestSession_AnAgentDefinition`, `Test
 | `relaunches` | false: a close deletes the conversation |
 | `supportsPin`, `validatesModel`, `switch` | `model` and `effort`, from `model/list`; `agent` false |
 | `supportsAgentSpec`, `reportsAgent` | true. A session without a definition runs as no agent |
-| `agentSpecParts` | `commands` true, `mcpServers` and `plugins` false |
+| `agentSpecParts` | `commands` true, `mcpServers` true (only servers the operator configured in `codex.mcp`), `plugins` false |
 | `readsTurns`, `readsRecord`, `recordFormat`, `reportsConversation` | true, true, the current format, true |
 | `reportsUsage`, `reportsContext` | true, true (§9) |
 | `reportsMemory` | true on Linux |
@@ -609,10 +629,15 @@ a removal of an account end it and wait until its seat is free, and one that was
 afterwards. The account list counts the borrowed seat as free. The register holds the seat under a
 name of the read's own; after a service killed during the read, the next start empties and frees it
 before it reads, since the server ends with its pipes and had no thread, so it ran no tool. A read that
-fails keeps the stored list, is logged once and is not tried again until a sign-in or a start of the
-service. Where every seat is held at a start, nothing is read and the stored list stays until a create
-reads it. Rejected: **a read whenever a seat is given back**, which would take a home at moments
-nobody asked for, and **a copy of the
+fails keeps the stored list, is logged once and is tried again an hour later, sooner where a sign-in or
+a create reads the list first. Where every seat is held, nothing is read until one is free.
+
+**The same read, again** (#1003). A service runs for weeks, so the list is also read when it is half a
+day old: every five minutes the driver looks whether one is due, by the wall clock, on the timing of
+`internal/refresh`. A read that fails is made again after an hour, so the list is older than a day only
+when the reads keep failing, or no seat is free to read on. A look starts no server, and a seat is
+borrowed only for a list that is due. Rejected: **a read whenever a seat is given back**, which would
+take a home at moments nobody asked for, and **a copy of the
 sign-in file in a folder of the read's own**, because the service never reads that file and Codex
 renews it in place; **the create waiting for the read**, which would spend the create's time on a list
 it reads itself. Both
@@ -623,9 +648,19 @@ the listed models and their efforts. A model that does not take the session's ef
 model does not take, is refused, and nothing is changed.
 
 **Tool servers** are the operator's, as in ADR 805, and the service's messaging tool is one
-more (ADR 639). Under `auto` and `bypass` each is given
-`default_tools_approval_mode = "approve"`; without it Codex refuses the call. Under
-`default` only the messaging tool is. All are passed again on every resume.
+more (ADR 639). What a mode gives an operator's server:
+
+| Mode | `default_tools_approval_mode` | A call of it |
+|---|---|---|
+| `default` | `"prompt"` | every call the guard lets through is asked of a person, a tool the server marks `readOnlyHint` included |
+| `auto`, `bypass` | `"approve"` | nobody is asked; the guard is the only gate, and a form is declined |
+
+The service's own messaging tool is given `"approve"` in every mode: it can only list
+sessions and write to them, so it is never a question for a person (`messaging.go`).
+Without a value under `auto` and `bypass` Codex refuses an operator server's call. The
+pinned release takes both values, and `"prompt"` asks a person about a tool a server marks
+`readOnlyHint` (measured on 0.180.0, `CX-ASK`, § 10). All are passed again on every
+resume.
 
 The messaging tool's server gets the session's own credential as a header in the settings of
 `thread/start`. Its name ends in a digest of that credential, so that no project setting written
@@ -833,7 +868,7 @@ not, on Linux: that the keeper be the reaper of what its agent starts (§ 2a, AD
 - A request of the server that nobody answered, because the service was down, is asked when the journal
   has been read, or refused if it is not one that is shown (§6). Without that its turn would wait for ever.
 - **The record says what the session was started with**, and it is started again with that: the
-  folders the create named, the names of the caller's variables and never their values, the marker, the
+  folders the create named, the names of the caller's variables and never their values, the
   context file, the agent's name, a digest of the developer instructions (§ 3), the model, the effort, and where
   the conversation's file is. The text of the instructions is kept beside it. A session made before #903 has none of this and cannot be started again.
 - **Recorded form:** `thread/start` and `thread/resume` hold the tool servers' environment and
@@ -950,7 +985,8 @@ not named is in § 5.
   `unsupported` where that file cannot be read. Two rules keep a session from the others, as the
   Linux sandbox does: a signal reaches only processes of the same sandbox, and so does a look at
   another process, its environment included (that takes a deny on `process-info*` and one on the
-  `kern.procargs` names; either alone leaves a way). The other runtimes' profile is unchanged.
+  `kern.procargs` names; either alone leaves a way). The other runtimes' profile is unchanged
+  (signals: since muster #1054, every runtime has the rule).
   Shown by `TestSession_AToolIsKeptIn`, `TestSession_OtherPreferences` and
   `TestPinnedServer_StartsAThreadUnderTheProfile`.
 - **`network` is declared `open` only.** The model is always outside the machine, so a session
@@ -1025,7 +1061,8 @@ It also fails when:
 - a refusal of a steer or an interrupt comes in other words (`CX-WORDS`);
 - an interrupted turn's commands cannot be listed under their items and ended, an earlier turn's is ended too, or a
   sub-agent that works is not stopped with its command (`CX-COMMANDS`);
-- an approval request is not of the form the driver reads, or an answer does something else than §6 says (`CX-ASK`);
+- an approval request is not of the form the driver reads, a tool a server marks `readOnlyHint` is not asked about, a
+  forged form is shown or not told `decline`, or an answer does something else than §6 says (`CX-ASK`);
 - the messaging tool is not connected or not called with the session's credential, or that credential is in a file
   (`CX-MESSAGING`);
 - a model or an effort of a turn does not reach the model, also after a resume (`CX-MODEL`);
@@ -1054,8 +1091,11 @@ side and nothing of a new release. Shown by `TestCandidate_OnlyTheCheck` and the
 | `F1`–`F9`, `X4`–`X6` | need two seats at once |
 | `D1`, `D1t` | run with the keeper |
 
-**Cells to add**, beside the guard cells of #897, which are used as they are. Cell *n* below
-is `C`*n* of the live suite ([live-suite.md](../live-suite.md#the-codex-runtime-full-only)):
+**Cells to add**, beside the guard cells of #897, which are used as they are: on this runtime the
+test guard is its hook program (a copy of `e2e/live/testdata/codex-guard.sh` named by
+`codex.guard.program`), and G1's tool half is the service's messaging tool, since a session of this
+runtime has no operator tool server of the suite's. Cell *n* below is `C`*n* of the live suite
+([live-suite.md](../live-suite.md#the-codex-runtime-full-only)):
 
 1. A steer into a running turn is confirmed by its id, and the turn is one turn.
 2. A steer followed at once by an interrupt is delivered exactly once.
@@ -1170,8 +1210,10 @@ file edits, which the server makes itself, and it does nothing on macOS.
   The state says so until a turn starts or an interrupt is answered (ruled on #937), also after a restart of the
   service.
 - **A tool server can mark a form of its own as the call of a tool** (measured in #907), with its own words, tool
-  name and arguments: only `serverName` is Codex's. The driver shows that name, and a session has no tool server but
-  the service's own today. This is to be settled before a caller's tool servers are offered.
+  name and arguments: only `serverName` is Codex's. A form is shown only when it matches an open item of the same
+  thread, turn, server, tool and arguments — the item's own id is not compared — and a request that carries no
+  `tool_params` is declined, not read as an empty call; anything else is declined as forged (#1038). A session's tool
+  servers are the operator's (`codex.mcp`) and the service's own.
 - **A lost message is written again on the word of the journal**: its steer was answered, its turn ended, and its
   id did not come. If the server ever wrote that id after the turn's end, the message would arrive twice.
 - **`modelProvider: "openai"` proves the provider's name and not its address** (measured in #907). A machine-wide Codex
@@ -1216,6 +1258,8 @@ a model's habits. What is left needs signed-in seats at a run, and is a cell of 
   when several windows are used up, and that `account/read` names the provider's id under `workspaceRouting` for
   every kind of plan (`C12` asks for the figures; what they say of several used-up windows stays open).
 - `X7`, the record's cells, how fast a long session fills the journal, and everything above with a real model.
+- The guarded-runtime cells `G1`–`G7` on signed-in seats, with the hook test guard and the service's messaging tool
+  as G1's tool half (ADR 805 §9).
 
 **Stays open:**
 

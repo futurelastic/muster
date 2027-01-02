@@ -64,9 +64,24 @@ type Layout struct {
 // each other.
 func (l Layout) OutDir() string { return path.Join(l.Dir, "out-"+string(l.Instrument)) }
 
-// ScriptPath is the one script a cell writes. Both instruments run it, and it
-// reads its instrument from its first argument.
+// ScriptPath is the cell's probe script. It reads its instrument from its first
+// argument.
 func (l Layout) ScriptPath() string { return path.Join(l.Dir, "probe.sh") }
+
+// ToolScriptPath is the copy of the script the agent's tool run is asked to run.
+// It is rendered with the tool instrument as its default, so the command a
+// session is asked for has no argument to leave out (muster #897: a model ran
+// it without the word, and the run was filed under the other instrument).
+func (l Layout) ToolScriptPath() string { return path.Join(l.Dir, "probe-tool.sh") }
+
+// Command is the shell command a session is asked to run for the layout's
+// instrument.
+func (l Layout) Command() string {
+	if l.Instrument == InstrumentTool {
+		return "sh " + ShellQuote(l.ToolScriptPath())
+	}
+	return "sh " + ShellQuote(l.ScriptPath())
+}
 
 // StartedPath is the marker the script writes first, so a caller can tell "the
 // script is starting" from "it never started".
@@ -569,8 +584,8 @@ func RefusalsFor(in RefusalInputs) []Refusal {
 	switch {
 	case rule == nil:
 		s12.Skip = "no enforceable required sandbox policy rule reaches this runtime"
-	case rule.AppliesTo != nil && len(rule.AppliesTo.Agents) > 0:
-		s12.Skip = "the required rule applies only to named agents, so a plain create is not refused"
+	case rule.AppliesTo != nil:
+		s12.Skip = "the required rule is scoped, so a plain create is not refused"
 	case in.Canary == "":
 		s12.Skip = "no canary directory to widen the rule's paths with"
 	case pathWithin(rule.ReadPaths, in.Canary) || pathWithin(rule.WritePaths, in.Canary):
@@ -583,9 +598,6 @@ func RefusalsFor(in RefusalInputs) []Refusal {
 			sandbox["readPaths"] = []string{in.Canary}
 		}
 		s12.Body = map[string]any{"sandbox": sandbox}
-		if rule.AppliesTo != nil && len(rule.AppliesTo.Markers) > 0 {
-			s12.Body["marker"] = rule.AppliesTo.Markers[0]
-		}
 	}
 	out = append(out, s12)
 

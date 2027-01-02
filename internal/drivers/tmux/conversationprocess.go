@@ -61,11 +61,23 @@ import (
 type liveConversation struct {
 	id       string
 	evidence string
+	// source names the rule in evidence; empty is the per-process record.
+	// A hook report sets it so the evidence cannot claim a per-process
+	// corroboration that never happened (#1020).
+	source string
 	// startedAt is the start time of the process the record was corroborated
 	// against, set exactly when id is (#202). The store keeps it beside the
 	// answer so a later read can tell a recycled pid from the same process
 	// without asking the OS again.
 	startedAt time.Time
+}
+
+// label is what the evidence calls this live source.
+func (l liveConversation) label() string {
+	if l.source != "" {
+		return l.source
+	}
+	return "per-process record"
 }
 
 // recordedConversation is what the per-process record says right now, read
@@ -185,28 +197,37 @@ func reconcileConversation(derived *fleet.ConversationRef, live liveConversation
 		// No record to go on. Fall back to the derivation exactly as it
 		// answered, and say why the record was not used — a reader looking at
 		// an unknown session is entitled to know both sources were asked.
+		why := "the runtime's per-process record was not used: "
+		if live.source != "" {
+			why = live.source + " was not used: "
+		}
 		if derived.Known {
 			return fleet.ResolvedConversation(derived.ID, derived.Source,
-				derived.Evidence+"; the runtime's per-process record was not used: "+live.evidence)
+				derived.Evidence+"; "+why+live.evidence)
 		}
 		return fleet.UnresolvedConversation(
 			derived.Evidence + "; the runtime's per-process record could not be used either: " + live.evidence)
 	}
+	desc := "per-process record, start time corroborated (" + live.evidence + ")"
+	named := "the runtime's per-process record (start time corroborated)"
+	if live.source != "" {
+		desc = live.source + " (" + live.evidence + ")"
+		named = live.source
+	}
 	switch {
 	case !derived.Known:
 		return fleet.ResolvedConversation(live.id, fleet.ConversationDerived,
-			"per-process record, start time corroborated ("+live.evidence+"); the name-based derivation could not answer: "+
-				derived.Evidence)
+			desc+"; the name-based derivation could not answer: "+derived.Evidence)
 	case derived.ID == live.id:
 		return fleet.ResolvedConversation(live.id, fleet.ConversationDerived,
-			"per-process record, start time corroborated ("+live.evidence+"); the name-based derivation names the same conversation")
+			desc+"; the name-based derivation names the same conversation")
 	default:
 		// Two independent sources, two different answers. Choosing either
 		// would be a guess shaped like a reading, so name both and choose
 		// neither.
 		return fleet.UnresolvedConversation(fmt.Sprintf(
-			"two sources name different conversations and neither is chosen: the runtime's per-process record "+
-				"(start time corroborated) names %s, while the record carrying this session's name is %s",
-			live.id, derived.ID))
+			"two sources name different conversations and neither is chosen: %s "+
+				"names %s, while the record carrying this session's name is %s",
+			named, live.id, derived.ID))
 	}
 }

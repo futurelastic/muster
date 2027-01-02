@@ -373,7 +373,9 @@ func wire2AssistantMessage(m map[string]any, results []*wire2ChildResult, index 
 	if t, ok := m["time"].(map[string]any); ok {
 		info["time"] = map[string]any{"created": t["created"], "completed": t["completed"]}
 	}
-	for _, k := range []string{"agent", "cost", "tokens"} {
+	// finish is the 2.x spelling of the 1.x field turnVerdict reads to tell a
+	// turn cut at the model's output limit from a finished one (muster #1015).
+	for _, k := range []string{"agent", "cost", "tokens", "finish"} {
 		if v, ok := m[k]; ok {
 			info[k] = v
 		}

@@ -208,6 +208,7 @@ import (
 	"github.com/futurelastic/muster/internal/driver"
 	"github.com/futurelastic/muster/internal/privfs"
 	"github.com/futurelastic/muster/internal/procgroup"
+	"github.com/futurelastic/muster/internal/refresh"
 	"github.com/futurelastic/muster/internal/sessioncred"
 	"github.com/futurelastic/muster/internal/sessionenv"
 	"github.com/futurelastic/muster/internal/sessionslice"
@@ -322,8 +323,12 @@ type Driver struct {
 	// settlePause is the pause between two tool-server status reads
 	// (checkToolServers); a test seam, time.After when nil.
 	settlePause func(time.Duration) <-chan time.Time
-	username    string
-	client      *http.Client
+	// toolChecks is the tool server check's short-lived remote result cache,
+	// shared in-flight checks and outbound slots (muster #1040;
+	// toolservercheck.go). The zero value is ready.
+	toolChecks toolServerCheckState
+	username   string
+	client     *http.Client
 
 	// busKeep is how long a server's event bus connection is kept with nobody
 	// following it (bus.go, muster #563); zero closes it with the last follower.
@@ -371,13 +376,26 @@ type Driver struct {
 	// every read (catalogstore.go; muster #496).
 	catalogFile        string
 	catalogWriteFailed bool
-	// refreshCancel and refreshDone are the start-up read of the catalog: it ends
-	// with Shutdown, which waits for it (catalogstore.go; muster #496).
-	// noCatalogRefresh turns it off; only a test sets it, because the read starts a
-	// server of its own on a machine with no session to ask.
+	// catalogSource is where the last fetched 1.x catalog files are kept, copied
+	// into the directory of every 1.x server started (catalogrefresh.go; muster
+	// #999). Empty without a state directory.
+	catalogSource string
+	// refreshCancel and refreshDone are the reads of the catalog the service makes
+	// on its own, at start-up (muster #496) and then at least every half day (muster
+	// #999): they end with Shutdown, which waits for them (catalogrefresh.go).
+	// refreshedOnce is closed when the first has ended. noCatalogRefresh turns them
+	// off; only a test sets it, because a read starts a server of its own.
 	refreshCancel    context.CancelFunc
 	refreshDone      chan struct{}
+	refreshedOnce    chan struct{}
 	noCatalogRefresh bool
+	// catalogSchedule is when the next read is made, and catalogFetch how long the
+	// runtime is given to fetch. Fields, so a test does not take half a day.
+	// refreshFailing is the refresh goroutine's own: the failure is said once, not
+	// every hour.
+	catalogSchedule refresh.Schedule
+	catalogFetch    time.Duration
+	refreshFailing  bool
 
 	// sessionEnv is this machine's declared identity for its sessions (#94);
 	// sessionRoot is where session-scoped directories are made (the OS temp
@@ -683,6 +701,11 @@ type knownSession struct {
 	// interrupted is set on a relaunched session whose last turn did not finish
 	// before the service stopped. A new turn (Send) clears it.
 	interrupted *fleet.TurnEnd
+	// sleepNever is true when the create asked for `sleepAfter: "never"` (muster
+	// #1026), kept across a restart in the session's record: FLEET_OPENCODE_IDLE_STOP
+	// leaves such a session running, and every fleet.Session this driver reports for
+	// it carries sleepAfter "never".
+	sleepNever bool
 	// turn is what this driver has learned of how the session's newest turn ended
 	// (muster #426; lastturn.go), kept so a listing can say so without asking.
 	turn turnRecord
@@ -867,6 +890,16 @@ func withStraySweep() Option    { return func(d *Driver) { d.noStraySweep = fals
 func withoutCatalogRefresh() Option { return func(d *Driver) { d.noCatalogRefresh = true } }
 func withCatalogRefresh() Option    { return func(d *Driver) { d.noCatalogRefresh = false } }
 
+// withCatalogSchedule shortens the catalog refresh's times for a test: the gap
+// after one that worked and after one that failed, how often the clock is looked
+// at, and how long the runtime is given to fetch.
+func withCatalogSchedule(every, retry, due, fetch time.Duration) Option {
+	return func(d *Driver) {
+		d.catalogSchedule = refresh.Schedule{Every: every, Retry: retry, Check: due}
+		d.catalogFetch = fetch
+	}
+}
+
 // withoutPluginPolicy and withoutInlineListing are the red-arm seams of muster
 // #781. Unexported: only a gated integration test hands a 2.x session a guard
 // one half at a time, to show the guarded arms fail when that half is gone.
@@ -1042,6 +1075,7 @@ func New(ctx context.Context, machine fleet.MachineId, opts ...Option) (*Driver,
 	}
 	d.sends = &sendLedger{d: d, ents: make(map[string]*sendEntry)}
 	d.catalogSettle, d.catalogPoll = defaultCatalogSettle, defaultCatalogPoll
+	d.catalogSchedule, d.catalogFetch = refresh.Daily(), catalogFetchWait
 	d.busKeep, d.busConnect = defaultBusKeep, busConnectTimeout
 	d.wedgeTimeoutRun, d.wedgeTimeoutSpan, d.wedgeAnswerWait = wedgeTimeoutRun, wedgeTimeoutSpan, wedgeAnswerWait
 	d.wedgeBusySpan = wedgeBusySpan
@@ -1124,6 +1158,7 @@ func New(ctx context.Context, machine fleet.MachineId, opts ...Option) (*Driver,
 		storeDir, stateRoot := stateLayout(d.stateDir)
 		d.store = &recordStore{dir: storeDir}
 		d.catalogFile = catalogFileIn(d.stateDir)
+		d.catalogSource = catalogSourceIn(d.stateDir)
 		if d.sessionRoot == "" {
 			// A session's database must outlive the service, so its directory
 			// cannot live under the temp directory (muster #282).
@@ -1164,7 +1199,8 @@ func New(ctx context.Context, machine fleet.MachineId, opts ...Option) (*Driver,
 		// sessions that could be started again have been.
 		d.startMemorySweep()
 		// muster #496: and the model list a restart would otherwise leave at "none"
-		// is read again, from a server a relaunched session has or one of its own.
+		// is read again, from a server of its own, then at least every half day
+		// (muster #999).
 		d.startCatalogRefresh()
 	} else if d.idleStop > 0 {
 		d.say("opencode: an idle stop was configured but there is no state directory, so a stopped session could not be " +
@@ -1217,7 +1253,7 @@ func (d *Driver) Shutdown() error {
 	d.stopIdleSweep()      // muster #421: a park in progress finishes first
 	d.stopMemorySweep()    // muster #534: and so does a stop for memory
 	d.wedgeWG.Wait()       // muster #513: and so does a replacement in progress
-	d.stopCatalogRefresh() // muster #496: and so does the start-up read, with the server it may have started
+	d.stopCatalogRefresh() // muster #496, #999: and so do the service's own reads, with the server one may have started
 	d.endSubscriptions()
 	if d.grantCancel != nil {
 		d.grantCancel() // muster #451: no token renewal reaches a driver that is stopping
@@ -1238,8 +1274,9 @@ func (d *Driver) Shutdown() error {
 		}(s)
 	}
 	wg.Wait()
-	d.trailWG.Wait()      // muster #913: no list is still being written
-	d.stopMessagingAsks() // muster #639: their servers are gone or let go
+	d.trailWG.Wait()         // muster #913: no list is still being written
+	d.stopMessagingAsks()    // muster #639: their servers are gone or let go
+	d.stopToolServerChecks() // muster #1040: no outbound check outlives the driver
 	return nil
 }
 
@@ -1332,6 +1369,11 @@ func (d *Driver) Capabilities() fleet.DriverCapabilities {
 		// remembered, relaunched at start and confirmed by id, and one that cannot
 		// be relaunched faithfully is listed unknown with the reason.
 		SupportsResume: d.store != nil,
+		// muster #1026: this driver does not declare `sleep` — it stops idle
+		// engines by FLEET_OPENCODE_IDLE_STOP instead, and keeps a `never` it is
+		// handed (park.go). IdleStopper, below, is how the service knows it stops
+		// idle engines at all.
+		Sleep: fleet.Declared(false),
 		// muster #714: not a relaunch: closing one of these sessions drops the
 		// conversation with it, so there is nothing a resume could continue.
 		Relaunches: fleet.Declared(false),
@@ -1420,6 +1462,15 @@ func (d *Driver) Capabilities() fleet.DriverCapabilities {
 		// Capabilities).
 		Source: fleet.CapabilitiesObserved,
 	}
+}
+
+// StopsIdleEngines reports whether this driver stops an idle engine by a setting
+// of its own, rather than by the `sleep` capability (muster #1026).
+// Implements driver.IdleStopper. It is the idle stop with a state directory, in
+// isolated mode — shared mode has one server for every session and cannot stop
+// one of them.
+func (d *Driver) StopsIdleEngines() bool {
+	return d.idleStop > 0 && d.store != nil && d.shared == nil
 }
 
 // bounded applies this driver's declared deadline, or the caller's if

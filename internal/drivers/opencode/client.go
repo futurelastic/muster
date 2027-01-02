@@ -107,6 +107,11 @@ type wireMessageInfo struct {
 		Completed int64 `json:"completed"`
 	} `json:"time"`
 	Error *wireAssistantError `json:"error"`
+	// Finish is how the model stopped producing an assistant reply, as the
+	// runtime recorded it (`stop`, `tool-calls`, `length`, …). "length" says the
+	// answer was cut at the model's output limit (muster #1015); any other value
+	// is carried, never interpreted here.
+	Finish string `json:"finish"`
 
 	// ProviderID and ModelID are the provider and model an assistant message
 	// ran on, as the runtime resolved them (muster #293) — not what a create

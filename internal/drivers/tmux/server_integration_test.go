@@ -1207,18 +1207,24 @@ func TestFullQueueChangeIsNotNoSuchSession(t *testing.T) {
 	}
 }
 
-// muster #990: an event stream closed while its server is stopped ends no control
-// client that has not attached, so the server keeps its sessions once it runs
-// again. Two orders reach the close with the server stopped, and each is run ten
+// muster #990, #1001: an event stream closed while its server is stopped leaves
+// the server holding its sessions once it runs again. It ends no control client
+// that has not attached (#990). It has at most one such client, and ends none
+// while it has one (#1001): a client the server reads as gone on resume, beside
+// one it has not finished identifying, made 3.6a write to that one and die.
+// Three orders reach the close with the server stopped, and each is run ten
 // times, on a server of its own.
 func TestStoppedServerSurvivesAStreamClose(t *testing.T) {
 	const runs, sessions = 10, 5 // one content client each, and the lifecycle client
 	for _, order := range []struct {
-		name    string
-		waiting bool // stop between the listing and the attach, not after it
+		name string
+		// stopAt stops the server as that client is about to be started,
+		// counted from 1. 0 stops it once every client has attached.
+		stopAt int
 	}{
-		{"stopped between the listing and the attach", true},
-		{"stopped while the stream is open", false},
+		{"stopped between the listing and the attach", 1},
+		{"stopped part way through the attaches", 3},
+		{"stopped while the stream is open", 0},
 	} {
 		for i := range runs {
 			// Every rig is made before any run starts: each writes a script that
@@ -1226,22 +1232,24 @@ func TestStoppedServerSurvivesAStreamClose(t *testing.T) {
 			r := newServerRig(t)
 			t.Run(fmt.Sprintf("%s/%d", order.name, i), func(t *testing.T) {
 				t.Parallel()
-				closeStreamBesideAStoppedServer(t, r, sessions, order.waiting)
+				closeStreamBesideAStoppedServer(t, r, sessions, order.stopAt)
 			})
 		}
 	}
 }
 
-func closeStreamBesideAStoppedServer(t *testing.T, r *serverRig, sessions int, waiting bool) {
+func closeStreamBesideAStoppedServer(t *testing.T, r *serverRig, sessions, stopAt int) {
 	t.Helper()
-	var want string
+	var names []string
 	for i := range sessions {
 		name := fmt.Sprintf("own%d", i+1)
 		if o, err := r.mux("-L", r.name, "new-session", "-d", "-s", name, "exec cat"); err != nil {
 			t.Fatalf("server: %v %s", err, o)
 		}
-		want += name + "\n"
+		names = append(names, name)
 	}
+	slices.Sort(names) // the order the multiplexer lists them in
+	want := strings.Join(names, "\n") + "\n"
 	pid, _ := ownServerPidAndSocket(t, r)
 	resume := func() { _ = syscall.Kill(pid, syscall.SIGCONT) }
 	// Registered after the rig's cleanup, so it runs before it: ending a stopped
@@ -1258,12 +1266,17 @@ func closeStreamBesideAStoppedServer(t *testing.T, r *serverRig, sessions int, w
 		})
 	}
 
-	// The real transport, noting each client's process, and in the first order
-	// stopping the server as the first client is about to be started.
+	// The real transport, noting each client's process, and stopping the server
+	// as the client the order names is about to be started.
 	var mu sync.Mutex
 	var clients []int
+	dials := 0
 	dial := func(ctx context.Context, bin, session string) (ctlConn, error) {
-		if waiting {
+		mu.Lock()
+		dials++
+		n := dials
+		mu.Unlock()
+		if n == stopAt {
 			stop()
 		}
 		conn, err := dialReal(ctx, bin, session)
@@ -1287,8 +1300,13 @@ func closeStreamBesideAStoppedServer(t *testing.T, r *serverRig, sessions int, w
 	mu.Lock()
 	started := slices.Clone(clients)
 	mu.Unlock()
-	if len(started) != sessions+1 {
-		t.Fatalf("%d control clients started, want %d", len(started), sessions+1)
+	// On a stopped server the client the stop met is the last one started.
+	wantStarted := sessions + 1
+	if stopAt > 0 {
+		wantStarted = stopAt
+	}
+	if len(started) != wantStarted {
+		t.Fatalf("%d control clients started, want %d", len(started), wantStarted)
 	}
 	alive := func() (n int) {
 		for _, p := range started {
@@ -1298,7 +1316,7 @@ func closeStreamBesideAStoppedServer(t *testing.T, r *serverRig, sessions int, w
 		}
 		return n
 	}
-	if !waiting {
+	if stopAt == 0 {
 		attached := func() bool {
 			o, err := r.mux("-L", r.name, "list-clients", "-F", "#{client_pid}")
 			if err != nil {
@@ -1307,14 +1325,16 @@ func closeStreamBesideAStoppedServer(t *testing.T, r *serverRig, sessions int, w
 			got := strings.Fields(o)
 			return !slices.ContainsFunc(started, func(p int) bool { return !slices.Contains(got, strconv.Itoa(p)) })
 		}
-		if !cmdWaitFor(10*time.Second, attached) {
+		// The server lists a client before the driver has read its reply, and
+		// while one is unread no other is closed: wait for both ends.
+		if !cmdWaitFor(10*time.Second, func() bool { return attached() && len(d.ctlDialing) == 0 }) {
 			t.Fatal("the control clients did not attach")
 		}
 		stop()
 	}
 	atStop := alive()
-	if atStop != sessions+1 {
-		t.Fatalf("%d control clients at the stop, want %d", atStop, sessions+1)
+	if atStop != wantStarted {
+		t.Fatalf("%d control clients at the stop, want %d", atStop, wantStarted)
 	}
 
 	if err := stream.Close(); err != nil {
@@ -1322,13 +1342,17 @@ func closeStreamBesideAStoppedServer(t *testing.T, r *serverRig, sessions int, w
 	}
 	time.Sleep(500 * time.Millisecond) // a killed client is reaped at once
 	ended := atStop - alive()
-	state, wantEnded := "attached", atStop
-	if waiting {
-		state, wantEnded = "waiting", 0
+	waiting := 0
+	if stopAt > 0 {
+		waiting = 1
 	}
-	t.Logf("%d control clients %s at the stop, %d ended before the resume", atStop, state, ended)
+	t.Logf("%d control clients at the stop, %d of them waiting, %d ended before the resume", atStop, waiting, ended)
+	wantEnded := atStop // every attached client
+	if waiting > 0 {
+		wantEnded = 0 // and none while one is waiting
+	}
 	if ended != wantEnded {
-		t.Errorf("%d of %d %s clients were ended before the resume, want %d", ended, atStop, state, wantEnded)
+		t.Errorf("%d clients were ended before the resume, want %d", ended, wantEnded)
 	}
 
 	if !watchdog.Stop() {
@@ -1380,6 +1404,18 @@ func TestCloseKillsOnlyAnAttachedControlClient(t *testing.T) {
 				case <-conn.Notes():
 				case <-time.After(10 * time.Second):
 					t.Fatal("the attach line was not read")
+				}
+			}
+			// muster #1001: the next client waits on this one until the server
+			// has answered it.
+			select {
+			case <-conn.Answered():
+				if !tc.killed {
+					t.Error("a client that was never answered reads as answered")
+				}
+			default:
+				if tc.killed {
+					t.Error("an answered client does not read as answered")
 				}
 			}
 			_ = conn.Close()

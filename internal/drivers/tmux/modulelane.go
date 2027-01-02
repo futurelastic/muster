@@ -753,10 +753,13 @@ var moduleEnvName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 // the built-in lane — which is a normal outcome, recorded with its reason, and
 // never an error: a module can only ever add a lane, never stop a create.
 //
+// blocked, when non-empty, says before any module is asked why this session
+// cannot use a lane; the reason is recorded and the built-in lane is used.
+//
 // The record is written BEFORE the process is launched, so a crash between the
 // two leaves something the next start can find and close instead of a lane no
 // session will ever use.
-func (h *moduleHost) offerLane(ctx context.Context, id, cwd string, env map[string]string, canCarryEnv bool) (map[string]string, bool) {
+func (h *moduleHost) offerLane(ctx context.Context, id, cwd string, env map[string]string, canCarryEnv bool, blocked string) (map[string]string, bool) {
 	if h == nil {
 		return env, false
 	}
@@ -776,6 +779,10 @@ func (h *moduleHost) offerLane(ctx context.Context, id, cwd string, env map[stri
 				h.closeAsync(old.Module, oc, old.LaneKey)
 			}
 		}
+	}
+	if blocked != "" {
+		record(laneRecord{Reason: blocked})
+		return env, false
 	}
 	if !canCarryEnv {
 		record(laneRecord{Reason: "this driver launches without the login-shell wrap, which is the only channel a module's environment can travel"})

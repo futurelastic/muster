@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -1498,6 +1499,20 @@ func parseMenuShape(s screen) (p *fleet.SessionPrompt, shape menuShape) {
 	// is not drawn under a dialog and its pane, so there is nothing to mask.
 	maskComposer := composerScan == composerFound && !hasPane
 
+	// lastDivider is the row of the dialog's dashed divider nearest the bottom
+	// of the window, or -1 when the window holds none. A wrapped countdown sits
+	// below it, in the question; the command it asks about is above it, so a
+	// command that quotes the sentence is never joined into one (#1035).
+	lastDivider := -1
+	for i := len(s.lines) - 1; i >= from; i-- {
+		if isDialogDivider(strings.TrimSpace(s.lines[i])) {
+			lastDivider = i
+			break
+		}
+	}
+	// skip is how many rows of a wrapped countdown are still to be dropped.
+	skip := 0
+
 	for i, raw := range s.lines[from:] {
 		idx := from + i
 		if maskComposer && idx >= promptRow && idx <= lastRow {
@@ -1525,6 +1540,24 @@ func parseMenuShape(s screen) (p *fleet.SessionPrompt, shape menuShape) {
 		if line == "" {
 			gap = true
 			continue
+		}
+		if skip > 0 {
+			// A later row of a wrapped countdown already read and dropped
+			// (#1035): leave every other state of the loop untouched.
+			skip--
+			continue
+		}
+		if !hasPane && idx > lastDivider {
+			if n, secs := wrappedCountdown(s.lines, idx); n > 0 {
+				// The countdown is the runtime's clock, not part of the
+				// question, and on a narrow pane it wraps over several rows.
+				// The whole sentence is read into AutoDenyAt and its rows are
+				// dropped, leaving every other state of the loop as if it had
+				// not been drawn (muster#353, #1035).
+				autoDeny = secs
+				skip = n - 1
+				continue
+			}
 		}
 		if secs, ok := autoDenyCountdown(line); ok {
 			// The countdown is the runtime's clock, not part of the question:
@@ -1834,6 +1867,17 @@ func parseMenuShape(s screen) (p *fleet.SessionPrompt, shape menuShape) {
 	// question from the top of the capture and marks it partial (muster#581),
 	// and a dialog with no header or divider but a known opening rule, which is
 	// anchored at that rule (muster#661, below).
+	//
+	// #1035: the #581 branch above only runs when the capture is taller than
+	// the fixed window (from > 0). A capture no taller than the window never
+	// takes it, so a tool-permission dialog whose opening rule is above a SHORT
+	// capture kept only the last three rows and lost the command. Its own
+	// footer is read (amend) and no rule stands anywhere in the capture, so the
+	// rows from the top down to the options are the call and question, not
+	// transcript.
+	if amend && from == 0 && !hasPane && !ruleSeen && !slices.ContainsFunc(s.lines, isRule) {
+		topOffScreen = true
+	}
 	keep := unanchoredQuestionRows
 	unanchored := true
 	if headerRow >= 0 {
@@ -2998,11 +3042,85 @@ func autoDenyCountdown(line string) (int, bool) {
 	if m == nil {
 		return 0, false
 	}
+	return countdownSeconds(m), true
+}
+
+// maxCountdownRows bounds how many rows a wrapped countdown sentence may span.
+// The sentence is two or three rows on a narrow pane; a longer run is not one.
+const maxCountdownRows = 8
+
+// countdownHead matches the start of the unattended-session countdown sentence
+// and captures its clock. It is anchored at the row start: the sentence opens
+// with the warning glyph, "Claude" and the runtime's own phrasing, so a command
+// that merely quotes the words does not open it (muster#1035).
+var countdownHead = regexp.MustCompile(`(?i)^⚠\x{fe0f}?\s*Claude(?:\s+Code)?\s+will\s+automatically\s+[a-z]+\s+this\s+request\s+in\s+(?:(\d+):)?(\d+):(\d{2})`)
+
+// countdownTail matches the end of the countdown sentence under the wordings
+// seen so far. A reworded tail is handled by wrappedCountdown as a shorter
+// drop, so the nonce still holds.
+var countdownTail = regexp.MustCompile(`(?i)unattended session\.?$`)
+
+// countdownSeconds is the clock in a countdown match, in seconds.
+func countdownSeconds(m []string) int {
 	atoi := func(s string) int {
 		n, _ := strconv.Atoi(s)
 		return n
 	}
-	return atoi(m[1])*3600 + atoi(m[2])*60 + atoi(m[3]), true
+	return atoi(m[1])*3600 + atoi(m[2])*60 + atoi(m[3])
+}
+
+// wrappedCountdown reads the unattended-session countdown as a sentence, not a
+// row (muster#1035). On a narrow pane the runtime wraps it over several rows,
+// and dropping only the row that carries the clock left the rest of the
+// sentence in the question, where it took a row the command needed.
+//
+// lines[i] must be the sentence's first row, after questionRow. rows is how
+// many rows it spans, 0 when lines[i] does not open the sentence; secs is the
+// clock. Rows are joined with one space, the way the reader joins a wrapped
+// question, and the sentence must end at a row end: a looser rule would eat the
+// ask or the command.
+func wrappedCountdown(lines []string, i int) (rows, secs int) {
+	if i < 0 || i >= len(lines) {
+		return 0, 0
+	}
+	if first := questionRow(lines[i]); !strings.HasPrefix(first, "⚠") {
+		return 0, 0
+	}
+	var joined []string
+	clockAt := 0
+	for j := i; j < len(lines) && len(joined) < maxCountdownRows; j++ {
+		row := questionRow(lines[j])
+		if j > i {
+			// Another notice, a blank row, a rule or a divider ends the
+			// sentence: none of them is part of it.
+			if row == "" || isRule(row) || isDialogDivider(row) || strings.HasPrefix(row, "⚠") {
+				break
+			}
+		}
+		joined = append(joined, row)
+		text := strings.Join(joined, " ")
+		m := countdownHead.FindStringSubmatch(text)
+		if m == nil {
+			// The head is anchored at the start; a row break inside it keeps
+			// the sentence open until the clock completes.
+			continue
+		}
+		if clockAt == 0 {
+			clockAt = len(joined)
+		}
+		if countdownTail.MatchString(text) {
+			return len(joined), countdownSeconds(m)
+		}
+	}
+	if clockAt == 0 {
+		return 0, 0
+	}
+	// The tail was reworded: drop the rows through the clock so the nonce still
+	// holds from tick to tick, leaving the rest as the screen drew it.
+	if m := countdownHead.FindStringSubmatch(strings.Join(joined[:clockAt], " ")); m != nil {
+		return clockAt, countdownSeconds(m)
+	}
+	return 0, 0
 }
 
 func promptNonce(p *fleet.SessionPrompt) string {
@@ -3130,6 +3248,42 @@ func spinner(s screen) (running bool, found bool) {
 	return false, false
 }
 
+// interruptHint is what the mode indicator under the composer offers while a
+// turn runs, and only then.
+const interruptHint = "esc to interrupt"
+
+// footerOffersInterrupt reports whether the mode indicator under the composer
+// offers to interrupt the turn, `⏵⏵ auto mode on (shift+tab to cycle) · esc to
+// interrupt` (muster#1011, measured on 2.1.358 on Linux).
+//
+// It is the second witness that a turn is running, and the only one while the
+// reply streams: the runtime then draws no status line at all, for seconds at a
+// time, so the screen read `unknown`, or `idle` under an earlier finished line.
+// The hint was gone once the turn ended, with a background shell or a background
+// agent still running too.
+//
+// Only the indicator row is read. It is the row that opens with a mode's glyph
+// and name: a user's own statusline and the list of background agents are drawn
+// under the composer too, and hold words that are not the runtime's.
+func footerOffersInterrupt(s screen) bool {
+	_, closing, found := composerSpan(s)
+	if found != composerFound {
+		return false
+	}
+	for _, line := range s.lines[closing+1:] {
+		segments := strings.Split(strings.ToLower(strings.TrimSpace(line)), " · ")
+		if !opensPermissionMode(segments[0]) {
+			continue
+		}
+		for _, segment := range segments[1:] {
+			if segment == interruptHint {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // statusLine reports whether a line is the TUI's turn-status line, and whether
 // that status is running.
 //
@@ -3208,13 +3362,18 @@ func reducedMotionStatus(s screen, i int) bool {
 // statusLine cannot take this row by admitting one more glyph: ASCII
 // punctuation is how transcript and prose rows open (see hasSpinnerGlyph). Two
 // things tell this one apart. The spinner sits in the first column, where
-// nothing the agent wrote is drawn, and its verb is painted in the glyph's own
-// colour. Not every letter of it: a shimmer runs along the verb and repaints a
-// few letters at a time, so one letter in the glyph's colour is enough.
+// nothing the agent wrote is drawn, and its verb is painted. Usually a letter of
+// it has the glyph's own colour: a shimmer runs along the verb and repaints a
+// few letters at a time, so one letter is enough.
+//
+// While a tool runs the whole verb flashes another colour than its glyph
+// (muster#1011, measured on 2.1.358 on Linux), so no letter shares it. Then
+// every letter has to be painted some colour and the time the runtime counts
+// has to be in the brackets after the ellipsis.
 //
 // With no colour on the glyph (colour switched off, or a redacted capture) the
-// time the runtime counts has to follow the ellipsis. A verb alone is not
-// enough, so the turn's first seconds are missed on this frame in that case.
+// counted time alone decides. A verb alone is not enough, so the turn's first
+// seconds are missed on this frame in that case, and in a flash.
 func asteriskStatus(s screen, i int) bool {
 	rest, ok := strings.CutPrefix(s.lines[i], asteriskFrame+" ")
 	if !ok {
@@ -3233,7 +3392,7 @@ func asteriskStatus(s screen, i int) bool {
 			words++
 		}
 	}
-	seen, shared := 0, false
+	seen, shared, painted := 0, false, true
 	var glyph string
 	paintRows(s.raw, i, func(row int, r rune, p paint) {
 		if row != i || unicode.IsSpace(r) {
@@ -3242,16 +3401,22 @@ func asteriskStatus(s screen, i int) bool {
 		switch {
 		case seen == 0:
 			glyph = p.fg
-		case seen <= words && p.fg == glyph:
-			shared = true
+		case seen <= words:
+			shared = shared || p.fg == glyph
+			painted = painted && p.fg != ""
 		}
 		seen++
 	})
-	if glyph != "" {
-		return shared
+	if glyph != "" && shared {
+		return true
 	}
-	return elapsedMeter.MatchString(meter)
+	return (glyph == "" || painted) && countedMeter.MatchString(meter)
 }
+
+// countedMeter is elapsedMeter with room for what the runtime can put before the
+// time: a note such as `running PostToolUse hook · ` or the running task's own
+// description (muster#1011).
+var countedMeter = regexp.MustCompile(`^ \((?:.*? · )??(?:\d+[dhms] ?)+(?:\)| ·)`)
 
 // asteriskFrame is the one frame of the running spinner that is ASCII.
 const asteriskFrame = "*"
@@ -3897,6 +4062,12 @@ func classifyAgedDetailVisible(raw string, paneHeight int, alive, young bool) (s
 	switch {
 	case foundSpinner && running:
 		return fleet.InferredState(fleet.StatusWorking, "spinner line in running form", nil), ambNone
+
+	case footerOffersInterrupt(s):
+		// muster#1011: before every branch below, each of which reads a
+		// screen with no running status line as a turn that is not running.
+		return fleet.InferredState(fleet.StatusWorking,
+			"the mode indicator offers to interrupt the turn", nil), ambNone
 
 	case foundSpinner && !running && hasComposer && pending != "":
 		// Turn finished, and a human has typed something they have not

@@ -153,6 +153,10 @@ func buildMux(svc *Service, cfg Config) *timedMux {
 	// A read in every sense but the verb: it carries a body and changes nothing,
 	// so it needs only the read grant (grantForVerb, #344).
 	mux.HandleFunc("POST /v1/posture/dry-run", withAuth(svc, cfg, reading(handlePostureDryRun(svc))))
+	// muster #1040: whether the tool servers an agent definition names are
+	// available on a runtime and can be reached. It changes nothing, so it needs
+	// only the read grant (grantForVerb, #344), like the posture dry run.
+	mux.HandleFunc("POST /v1/machines/{machine}/runtimes/{runtime}/tool-servers/check", withAuth(svc, cfg, reading(handleToolServerCheck(svc))))
 	mux.HandleFunc("GET /v1/sessions", withAuth(svc, cfg, reading(handleListSessions(svc))))
 	mux.HandleFunc("GET /v1/sessions/closed", withAuth(svc, cfg, reading(handleListClosedSessions(svc))))
 	mux.HandleFunc("GET /v1/sessions/watch", withAuth(svc, cfg, reading(handleWatchSessions(svc))))
@@ -192,6 +196,9 @@ func buildMux(svc *Service, cfg Config) *timedMux {
 	mux.HandleFunc("POST /v1/machines/{machine}/sessions/{id}/keys", withAuth(svc, cfg, mutating(svc, cfg, handleKeys(svc))))
 	mux.HandleFunc("POST /v1/machines/{machine}/sessions/{id}/labels", withAuth(svc, cfg, mutating(svc, cfg, handleLabels(svc))))
 	mux.HandleFunc("POST /v1/machines/{machine}/sessions/{id}/remote-control", withAuth(svc, cfg, mutating(svc, cfg, handleRemoteControl(svc))))
+	// muster #1026: change how long a running session's engine may stay idle
+	// before it is stopped, or "never" to stop it for idleness never again.
+	mux.HandleFunc("POST /v1/machines/{machine}/sessions/{id}/sleep", withAuth(svc, cfg, mutating(svc, cfg, handleSleep(svc))))
 	// Narrow verbs that switch a running session's model or effort (muster #526),
 	// each under its own grant, neither of which is human-relay.
 	mux.HandleFunc("POST /v1/machines/{machine}/sessions/{id}/model", withAuth(svc, cfg, mutating(svc, cfg, handleSwitch(svc, switchModel))))
@@ -819,7 +826,12 @@ type healthAnswer struct {
 	// SupportsAccount says the create endpoint understands `account` (muster
 	// #795). A peer asks before it relays one, so a create is never handed to a
 	// build that would drop the field and start it on another account.
-	SupportsAccount             bool                                 `json:"supportsAccount"`
+	SupportsAccount bool `json:"supportsAccount"`
+	// SupportsSleepAfter says the create endpoint understands `sleepAfter` (muster
+	// #1026) and the sleep route is served. A peer asks EACH time before relaying a
+	// create that names one, `never` included: a build that predates the field would
+	// drop it, answer 201, and may park the session anyway.
+	SupportsSleepAfter          bool                                 `json:"supportsSleepAfter"`
 	LaunchSettingsOutsideBypass []string                             `json:"launchSettingsOutsideBypass"`
 	Drivers                     []driverSummary                      `json:"drivers"`
 	QuotaResume                 fleet.QuotaResumeHealth              `json:"quotaResume"`
@@ -900,6 +912,11 @@ func handleHealth(svc *Service) http.HandlerFunc {
 			SupportsStatusLinePlanLimits: true,
 			SupportsNextTurn:             true,
 			SupportsAccount:              true,
+			// Whether the create endpoint understands `sleepAfter` (muster #1026),
+			// and the sleep route is served: a relaying peer asks before forwarding
+			// a create that names one, so an older build is never handed a field it
+			// would drop and a session it may park.
+			SupportsSleepAfter: true,
 			// The keys a session NOT in bypass mode may carry in `settings`
 			// (muster #254). Absent on a peer that carries only #247, whose
 			// `settings` is bypass-only, so a relaying peer reads absence as
@@ -1445,12 +1462,11 @@ type createSessionBody struct {
 	// fleet.SessionSpec.Account.
 	Account string `json:"account"`
 
-	// Marker and RemoteControl close the gap that made an API-created
-	// session a different KIND of session from a launcher-created one. See
-	// fleet.SessionSpec for both. RemoteControl is a pointer because
-	// "absent" and "false" must not be the same request.
-	Marker        string `json:"marker"`
-	RemoteControl *bool  `json:"remoteControl"`
+	// RemoteControl closes the gap that made an API-created session a
+	// different KIND of session from a launcher-created one. See
+	// fleet.SessionSpec for it. RemoteControl is a pointer because "absent"
+	// and "false" must not be the same request.
+	RemoteControl *bool `json:"remoteControl"`
 
 	// TrustCwd is the caller's consent to the runtime's folder-trust question
 	// about Cwd. See fleet.SessionSpec.TrustCwd for what it means, and
@@ -1466,6 +1482,14 @@ type createSessionBody struct {
 	Resume         string             `json:"resume"`
 	PermissionMode string             `json:"permissionMode"`
 	Consents       []fleet.PromptKind `json:"consents"`
+
+	// SleepAfter asks how long this session's engine may stay idle before it is
+	// stopped (muster #1026): "never", or a duration of zero or more. Absent
+	// takes the machine's default, which is "never", or the driver's own default
+	// where it has one. It needs no grant beyond create: it only says when the
+	// session's own engine is put to sleep, and is held to the operator's bounds.
+	// See fleet.SessionSpec.SleepAfter.
+	SleepAfter fleet.SleepAfter `json:"sleepAfter"`
 
 	// IsolateEnvironment requires the session's process to carry only a built
 	// environment (muster #280). It only NARROWS what the session gets, so it
@@ -1504,6 +1528,10 @@ type createSessionBody struct {
 	// keepUnboundAccount is set by the resume carry and the relaunch (muster
 	// #795). See fleet.SessionSpec.KeepUnboundAccount.
 	keepUnboundAccount bool
+	// sleepCarried is set by the relaunch (muster #1026): SleepAfter came from the
+	// session being replaced, not from a caller, so a value this machine can no
+	// longer honour is dropped to the default rather than refusing the create.
+	sleepCarried bool
 
 	// ConversationId asks the runtime to start a NEW conversation under a
 	// caller-chosen UUID (muster #224) — mutually exclusive with Resume,
@@ -1521,8 +1549,8 @@ type createSessionBody struct {
 	Settings json.RawMessage `json:"settings"`
 
 	// Labels are stored by the service against the created session
-	// (muster #153). Only create is needed to send them, as for name
-	// and marker: they describe the session, they grant it nothing.
+	// (muster #153). Only create is needed to send them, as for name:
+	// they describe the session, they grant it nothing.
 	Labels map[string]string `json:"labels"`
 }
 
@@ -1642,6 +1670,39 @@ func rejectOverLength(field, text string, machine fleet.MachineId, limit int) *f
 	}
 }
 
+// checkCreatePermissionMode is the create's #329 check, shared with the tool
+// server check (muster #1040) so both answer the same message for the same
+// field in the same place.
+func checkCreatePermissionMode(body createSessionBody, machine fleet.MachineId) *fleet.Error {
+	if body.PermissionMode != "" && !fleet.ValidCreatePermissionMode(body.PermissionMode) {
+		return &fleet.Error{Kind: fleet.ErrorInvalid, Message: fmt.Sprintf(
+			"unknown permissionMode %q (accepted values: %s) (#329)",
+			body.PermissionMode, strings.Join(fleet.CreatePermissionModes(), ", ")), Machine: machine}
+	}
+	return nil
+}
+
+// checkSandboxAndPosture is the create's #281 and #344 checks, in the create's
+// order, shared with the tool server check (muster #1040) so both answer the
+// same 400 with the same message.
+func checkSandboxAndPosture(body createSessionBody, machine fleet.MachineId) *fleet.Error {
+	if body.Sandbox != nil {
+		if err := body.Sandbox.Validate(); err != nil {
+			return &fleet.Error{Kind: fleet.ErrorInvalid, Message: err.Error() + " (#281)", Machine: machine}
+		}
+	}
+	if body.Posture != nil {
+		if body.Sandbox != nil || body.PermissionMode != "" || body.IsolateEnvironment || body.IsolateConfiguration {
+			return &fleet.Error{Kind: fleet.ErrorInvalid, Message: "posture cannot be combined with sandbox, " +
+				"permissionMode, isolateEnvironment or isolateConfiguration: it is the engine-neutral spelling of those; send one of the two (#344, #392)", Machine: machine}
+		}
+		if err := body.Posture.Validate(); err != nil {
+			return &fleet.Error{Kind: fleet.ErrorInvalid, Message: err.Error() + " (#344)", Machine: machine}
+		}
+	}
+	return nil
+}
+
 func handleCreateSession(svc *Service) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		machine := fleet.MachineId(r.PathValue("machine"))
@@ -1655,11 +1716,23 @@ func handleCreateSession(svc *Service) http.HandlerFunc {
 			return
 		}
 
-		var body createSessionBody
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		// muster #935: `marker` was removed from the create body; the decode
+		// here is lenient, so a body that still carries the key is refused by
+		// name rather than silently dropping it.
+		var createReq struct {
+			createSessionBody
+			Marker json.RawMessage `json:"marker"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&createReq); err != nil {
 			writeError(w, &fleet.Error{Kind: fleet.ErrorInvalid, Message: "malformed JSON body", Machine: machine})
 			return
 		}
+		if len(createReq.Marker) > 0 {
+			writeError(w, &fleet.Error{Kind: fleet.ErrorInvalid,
+				Message: "`marker` was removed: put the icon at the end of `name`, for example `Name🎨` (#935)", Machine: machine})
+			return
+		}
+		body := createReq.createSessionBody
 		// muster #758: taken here, before the posture lowering and this
 		// machine's policies rewrite the body, so an exact repeat reads the
 		// same even when a policy changed between the two calls.
@@ -1698,10 +1771,8 @@ func handleCreateSession(svc *Service) http.HandlerFunc {
 		// muster #329: a value outside the create set is refused here whatever
 		// the runtime. Which of the members a runtime accepts is its own answer
 		// (DriverCapabilities.CreatePermissionModes), given by the driver.
-		if body.PermissionMode != "" && !fleet.ValidCreatePermissionMode(body.PermissionMode) {
-			writeError(w, &fleet.Error{Kind: fleet.ErrorInvalid, Message: fmt.Sprintf(
-				"unknown permissionMode %q (accepted values: %s) (#329)",
-				body.PermissionMode, strings.Join(fleet.CreatePermissionModes(), ", ")), Machine: machine})
+		if ferr := checkCreatePermissionMode(body, machine); ferr != nil {
+			writeError(w, ferr)
 			return
 		}
 		// muster #224: checked here, before any driver is resolved —
@@ -1769,26 +1840,21 @@ func handleCreateSession(svc *Service) http.HandlerFunc {
 
 		// muster #281: a malformed sandbox is a 400 on any machine; whether a
 		// driver can enforce a well-formed one is the driver's answer.
-		if body.Sandbox != nil {
-			if err := body.Sandbox.Validate(); err != nil {
-				writeError(w, &fleet.Error{Kind: fleet.ErrorInvalid, Message: err.Error() + " (#281)", Machine: machine})
-				return
-			}
-		}
-
 		// muster #344: a posture is a second spelling of three fields this body
 		// can also carry. Both at once would have two sources of truth for one
 		// session, so the request is refused rather than one silently winning.
-		if body.Posture != nil {
-			if body.Sandbox != nil || body.PermissionMode != "" || body.IsolateEnvironment || body.IsolateConfiguration {
-				writeError(w, &fleet.Error{Kind: fleet.ErrorInvalid, Message: "posture cannot be combined with sandbox, " +
-					"permissionMode, isolateEnvironment or isolateConfiguration: it is the engine-neutral spelling of those; send one of the two (#344, #392)", Machine: machine})
-				return
-			}
-			if err := body.Posture.Validate(); err != nil {
-				writeError(w, &fleet.Error{Kind: fleet.ErrorInvalid, Message: err.Error() + " (#344)", Machine: machine})
-				return
-			}
+		if ferr := checkSandboxAndPosture(body, machine); ferr != nil {
+			writeError(w, ferr)
+			return
+		}
+
+		// muster #1026: a malformed sleepAfter — over-long, negative or
+		// unparsable — is refused here, on any machine, before a driver or a peer
+		// is involved. Whether a runtime can HONOUR a well-formed one is the
+		// driver's answer, given in applySleepPolicy once the runtime is known.
+		if err := body.SleepAfter.Validate(); err != nil {
+			writeError(w, &fleet.Error{Kind: fleet.ErrorInvalid, Message: err.Error() + " (#1026)", Machine: machine})
+			return
 		}
 
 		// create has no id yet to resolve existence-first against — that is
@@ -2073,6 +2139,15 @@ func (s *Service) prepareLocalCreate(r *http.Request, machine fleet.MachineId, r
 	// muster #499: the machine's default package cache, after the sandbox policy
 	// above so a sandbox it gave counts as the create's own.
 	s.applyPackageCachePolicy(rt, d.Capabilities(), body)
+
+	// muster #1026: the operator's machine-wide sleep bounds, and whether this
+	// runtime can sleep at all. A create naming a sleep time on a runtime that
+	// cannot is refused here, the driver never asked; `never` and an absent value
+	// reach the driver. After the sandbox and package-cache policies, so a
+	// refusal is worded the same as the create itself would be.
+	if ferr := s.applySleepPolicy(machine, rt, d, body); ferr != nil {
+		return resumeLaunch{}, ferr
+	}
 
 	if ferr := reservedEnvRefusal(d, machine, body.Env); ferr != nil {
 		return resumeLaunch{}, ferr
@@ -4039,6 +4114,88 @@ func handleRemoteControl(svc *Service) http.HandlerFunc {
 		defer cancel()
 
 		ack, err := setter.SetRemoteControl(ctx, req, fleet.SessionRef{Machine: machine, ID: id}, *body.Enabled)
+		if err != nil {
+			writeDriverError(w, machine, deadline, err)
+			return
+		}
+		writeJSON(w, http.StatusAccepted, ack)
+	}
+}
+
+// sleepBody is the body of POST …/sleep (muster #1026). The key is required: a
+// default here would be a default for "publish this session's engine off", the
+// same reason remote-control has none.
+type sleepBody struct {
+	SleepAfter fleet.SleepAfter `json:"sleepAfter"`
+}
+
+// handleSleep changes how long a running session's engine may stay idle before
+// it is stopped (POST /v1/machines/{machine}/sessions/{id}/sleep, muster #1026;
+// docs/adr/engine-sleep.md, decision 1).
+//
+// It answers 202, intent only, like interrupt: the confirmation is the session's
+// engine state changing, delivered on the event stream. The body is
+// {"sleepAfter": "never" | <duration>}.
+//
+// # Declared, not assumed
+//
+// A local driver answers this only when it implements driver.Sleeper and declares
+// DriverCapabilities.Sleep. A runtime that cannot sleep is `501` for EVERY value,
+// `never` included: nothing was changed and the caller is told. The value is then
+// held to the operator's bounds (`400 sleep-out-of-bounds`, the message naming
+// both). A peer's session is forwarded, and the peer judges with its own config.
+func handleSleep(svc *Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		machine := fleet.MachineId(r.PathValue("machine"))
+
+		var body sleepBody
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeError(w, &fleet.Error{Kind: fleet.ErrorInvalid, Message: "malformed JSON body", Machine: machine})
+			return
+		}
+		if body.SleepAfter == "" {
+			writeError(w, &fleet.Error{Kind: fleet.ErrorInvalid,
+				Message: `sleep needs {"sleepAfter": "never"} or {"sleepAfter": "<duration like \"5m\">"} (#1026)`, Machine: machine})
+			return
+		}
+		if err := body.SleepAfter.Validate(); err != nil {
+			writeError(w, &fleet.Error{Kind: fleet.ErrorInvalid, Message: err.Error() + " (#1026)", Machine: machine})
+			return
+		}
+
+		req := requestFrom(r)
+		a, ok := svc.address(w, r, actsOnOldName)
+		if !ok {
+			return
+		}
+		defer a.Release()
+		d, resolvedRuntime, via := a.Target.Driver, a.Target.Runtime, a.Target.Via
+		id := a.Target.Ref.ID
+
+		sleeper, ok := d.(driver.Sleeper)
+		if !ok {
+			writeError(w, sleepUnsupported(machine, resolvedRuntime))
+			return
+		}
+		// A local driver's declaration is known here; a peer's is checked by the
+		// peer itself (the call is relayed), so only refuse on what is certain.
+		if via != resolvedPeer {
+			caps := d.Capabilities()
+			if caps.Sleep == nil || !*caps.Sleep {
+				writeError(w, sleepUnsupported(machine, resolvedRuntime))
+				return
+			}
+			if ferr := svc.judgeSleepValue(machine, body.SleepAfter); ferr != nil {
+				writeError(w, ferr)
+				return
+			}
+		}
+
+		deadline := effectiveDeadline(d.Capabilities().DeadlineMs, parseDeadline(r))
+		ctx, cancel := context.WithTimeout(a.Ctx, deadline)
+		defer cancel()
+
+		ack, err := sleeper.SetSleep(ctx, req, fleet.SessionRef{Machine: machine, ID: id}, body.SleepAfter)
 		if err != nil {
 			writeDriverError(w, machine, deadline, err)
 			return

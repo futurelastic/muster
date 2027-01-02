@@ -468,6 +468,15 @@ type Driver struct {
 	bareExec      bool
 	run           execFunc
 	dial          ctlDialer
+	// ctlDialing holds the place of the one event-stream control client the
+	// server has not answered yet (dialStream).
+	ctlDialing chan struct{}
+	// ctlMu guards the three below: whether such a client is out, which one it
+	// is, and the clients whose close waits for it (closeStreamClient).
+	ctlMu         sync.Mutex
+	ctlUnanswered bool
+	ctlPending    ctlConn
+	ctlHeld       []ctlConn
 	// newWatch builds the file-change watch backend the event stream uses to
 	// notice a record growing apart from the listing pass (#650). Nil means the
 	// platform's own; tests inject one (withWatchBackend).
@@ -1193,6 +1202,7 @@ func New(machine fleet.MachineId, opts ...Option) *Driver {
 		buildsClaudeArgv: true,
 		run:              runReal,
 		dial:             dialReal,
+		ctlDialing:       make(chan struct{}, 1),
 		newWatch:         newWatchBackend,
 		psBin:            "/bin/ps",
 		psRun:            runReal,
@@ -1205,6 +1215,7 @@ func New(machine fleet.MachineId, opts ...Option) *Driver {
 	for _, o := range opts {
 		o(d)
 	}
+	d.attachReportedConversation()
 	d.born = d.now() // after the options: the clock is one of them
 	d.installServerBase()
 	d.installCommandChannel()
@@ -1498,6 +1509,9 @@ func (d *Driver) Capabilities() fleet.DriverCapabilities {
 		DeliversNextTurn: d.nextTurnRoot() != "",
 		ConfirmsDelivery: false,
 		SupportsResume:   true,
+		// muster #1026: the terminal runtime does not sleep its engine (ADR
+		// decision 7), and stops no engine for being idle either.
+		Sleep: fleet.Declared(false),
 		SupportsPin: fleet.PinSupport{
 			Model:  true,
 			Effort: true,
@@ -2998,7 +3012,7 @@ func (d *Driver) finishListing(ctx context.Context, filter driver.ListFilter, wa
 	// reassertNames rename it back. `before` remains noteSessionSet's input
 	// (it alone can tell a Create's mid-read write from a record this read
 	// could have seen); this later load is
-	// identityDrift/identityAssertionFor/markerFor's.
+	// identityDrift/identityAssertionFor's.
 	priorRecords := before
 	if d.store != nil {
 		priorRecords = d.loadRecords()
@@ -3072,7 +3086,9 @@ func (d *Driver) finishListing(ctx context.Context, filter driver.ListFilter, wa
 		d.noteRunLocked(r.session, r.created, r.cwd) // muster #771
 		raw, digest := classifyCaptureRemembering(c, captured, !r.dead, young, d.memoryLocked(r.session), now)
 		st, carried := d.stampSinceLocked(r.session, r.created, raw, now, captured)
-		st.CredentialGeneration = gens[r.paneID]
+		gen := gens[r.paneID]
+		st.CredentialGeneration = gen.at
+		st.CredentialGenerationSignIn = gen.signIn
 		st.Sandbox = confined[r.paneID]
 		st.MessagingTool = tools[r.paneID]
 		// Published so a caller can quote it back on a raw key (keys.go). It
@@ -3120,10 +3136,6 @@ func (d *Driver) finishListing(ctx context.Context, filter driver.ListFilter, wa
 		// repair below, which runs after this response is built and lands
 		// on the caller's NEXT poll, not this one.
 		s.IdentityAssertion = identityAssertionFor(r, priorRecords, assertedByRun)
-		// muster #165: the marker this run's create applied, from the
-		// same prior records and matched the same way — so a rename, ours or
-		// a second actor's, leaves it on the session it describes.
-		s.Marker = markerFor(r, priorRecords, assertedByRun)
 		// #185: which delivery lane this session's input takes, when an
 		// external module is enabled here. Nil for a session with no lane
 		// record — absent is "not stated", never "terminal".
@@ -3236,12 +3248,22 @@ func (d *Driver) finishListing(ctx context.Context, filter driver.ListFilter, wa
 		sessions[p.index].Conversation = conv
 		// muster #594: a resume of this conversation keeps the relay.
 		d.noteStatusLineOptIn(d.relayedDirs(p.key.pane, p.started, p.pid), conv)
+		// #1020: a report saying the session has left an intent's requested
+		// conversation overrides the 30-minute overlay below. Read once for
+		// either intent that is still live.
+		resumeRequested, hasResume := d.resumeIntentFor(p.name, p.cwd)
+		convRequested, hasConv := d.conversationIntentFor(p.name, p.cwd)
+		var report conversationReport
+		var reported bool
+		if hasResume || hasConv {
+			report, reported = d.reportedConversationFor(p.key, p.cwd, p.name, p.pid)
+		}
 		// #72: a session whose CREATE asked to resume a conversation gets
 		// that intent compared against what actually resolved, so a resume
 		// silently downgraded to a fresh conversation is reported rather
 		// than looking like an ordinary healthy start.
-		if requested, ok := d.resumeIntentFor(p.name, p.cwd); ok {
-			sessions[p.index].ResumeOutcome = resumeOutcomeFor(requested, conv)
+		if hasResume {
+			sessions[p.index].ResumeOutcome = resumeOutcomeAfterReport(resumeRequested, conv, report, reported)
 		}
 		// #224: the mirror check for a create that asked to START a
 		// conversation under a caller-chosen id rather than continue one.
@@ -3250,8 +3272,8 @@ func (d *Driver) finishListing(ctx context.Context, filter driver.ListFilter, wa
 		// 201 already told the caller its captured id, and a plain "nobody
 		// looked yet" here would be a caller-visible regression from what
 		// create already reported, not a new, more honest answer.
-		if requested, ok := d.conversationIntentFor(p.name, p.cwd); ok {
-			sessions[p.index].Conversation = conversationIntentOutcome(requested, conv)
+		if hasConv {
+			sessions[p.index].Conversation = conversationIntentAfterReport(convRequested, conv, report, reported)
 		}
 	}
 
@@ -3554,7 +3576,8 @@ func (d *Driver) State(ctx context.Context, req fleet.Request, ref fleet.Session
 		raw, digest := classifyCaptureRemembering(c, captured, !r.dead,
 			now.Sub(r.created) < startingWindow, d.memoryLocked(r.session), now)
 		st, carried := d.stampSinceLocked(r.session, r.created, raw, now, captured)
-		st.CredentialGeneration = gen                 // #12, #833, same as List's per-session stamp
+		st.CredentialGeneration = gen.at              // #12, #833, same as List's per-session stamp
+		st.CredentialGenerationSignIn = gen.signIn    // #1017: where that stamp came from
 		st.ScreenDigest = digest                      // see List's stamp of the same field
 		if st.WaitingOn == fleet.WaitingUnsentInput { // #240, same as List
 			st.StrandedDelivery = d.ownDeliveryLocked(r.session, r.cwd, c, captured)
@@ -6485,15 +6508,15 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	// builder handed the REQUESTED name would bind remote control to a name
 	// the session does not have — which fails exactly the way this whole area
 	// fails: silently, later, and somewhere else.
-	requested, marker := spec.Name, spec.Marker
+	requested := spec.Name
 	if requested == "" {
 		requested = "fleet-" + d.nonce()
 	}
 	if prior != nil {
 		// muster #757: the first attempt's name, exactly: the multiplexer then
 		// refuses this call if that attempt's session arrives first. It is
-		// already resolved, so no marker is applied to it again.
-		requested, marker = prior.Attempts[0].Name, ""
+		// already resolved.
+		requested = prior.Attempts[0].Name
 	}
 	// muster #617: the reserved sign-in prefix is the service's own, never a
 	// caller's. Refused before resolveName so the refusal is specific rather
@@ -6501,7 +6524,7 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	if reservedSignInName(sanitizeName(requested)) {
 		return fleet.Session{}, fmt.Errorf("create: %q is reserved for the service's own sign-in sessions", requested)
 	}
-	claim, releaseName, ok := d.claimName(ctx, requested, marker)
+	claim, releaseName, ok := d.claimName(ctx, requested)
 	if !ok {
 		return fleet.Session{}, fmt.Errorf(
 			"create: could not derive a free session name from %q; either it sanitizes "+
@@ -6510,7 +6533,7 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	// Deferred first, so it runs last: every cleanup below removes by this name
 	// and must run while it is still this create's (muster #717).
 	defer releaseName()
-	name, markerApplied := claim.name, claim.markerApplied
+	name := claim.name
 	// muster #873: the session's address. sessionID is the fixed id it is to
 	// have, empty when its id is its name: a retry keeps the first attempt's
 	// answer, whatever the setting is now.
@@ -6536,7 +6559,6 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 		}
 	}()
 	if prior != nil {
-		markerApplied = name == requested && prior.Attempts[0].MarkerApplied
 		// The recorded name is taken: it may be the late session.
 		if name != requested {
 			hit, err := d.lookForStarted(ctx, *prior)
@@ -6966,7 +6988,7 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	// #185: an enabled delivery module may add environment of its own here —
 	// the ONLY way a name it reserves gets set. It can only add a lane, never
 	// stop a create: on any refusal the session simply launches without one.
-	launchEnv, _ := d.mods.offerLane(ctx, id, string(spec.Cwd), spec.Env, !d.bareExec)
+	launchEnv, _ := d.mods.offerLane(ctx, id, string(spec.Cwd), spec.Env, !d.bareExec, deliveryLaneBlockedBySandbox(spec, sandboxMech))
 	if credential != nil {
 		// muster #637: hand the session the PATH of its token file through the
 		// staged environment. A clone, so spec.Env — and credentialIdentity over
@@ -7042,7 +7064,6 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 		Delivery:         req.DeliveryID,
 		PromptCarried:    spec.Prompt != "",
 		Resume:           spec.Resume, ConversationId: spec.ConversationId,
-		Marker: sanitizeName(spec.Marker), MarkerApplied: markerApplied,
 		PermissionMode: spec.PermissionMode, TrustCwd: spec.TrustCwd, Consents: spec.Consents,
 		LaunchRemoteControl: launchRC, Credential: credentialIdentity(spec.Env),
 		Confined: spec.Sandbox != nil,
@@ -7229,7 +7250,6 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 		Pins: pins, RuntimeSurface: surface, PromptDelivery: prompt,
 		Conversation:      conversationCapturedRef(spec.ConversationId),
 		IdentityAssertion: d.identityAssertionForCreate(id),
-		Marker:            d.markerForCreate(id),
 	}, nil
 }
 
@@ -9141,22 +9161,30 @@ func (d *Driver) quotaBlocks() []fleet.QuotaBlock {
 // The credential path names the runtime's state file, which the runtime
 // rewrites in ordinary use (muster #853). Where the runtime keeps its sign-in
 // in a file, that file of the default configuration folder is read instead. A
-// credential path that is not that folder's state file was named by the
-// operator, and is read as it is.
+// credential path that names that folder's sign-in file directly is a sign-in
+// file on every platform (muster #1018). Any other credential path was named
+// by the operator, and is read as it is.
 func (d *Driver) machineSignInFile() (file string, signInFile bool) {
 	if d.credentialPath == "" {
 		return "", false
 	}
-	if dir := d.accounts.ConfigDir(); d.signInInFile && dir != "" &&
-		filepath.Clean(d.credentialPath) == stateFileFor(dir) {
-		return accountfolder.SignInFileIn(dir), true
+	if dir := d.accounts.ConfigDir(); dir != "" {
+		if d.signInInFile && filepath.Clean(d.credentialPath) == stateFileFor(dir) {
+			return accountfolder.SignInFileIn(dir), true
+		}
+		if filepath.Clean(d.credentialPath) == accountfolder.SignInFileIn(dir) {
+			return d.credentialPath, true
+		}
 	}
 	return d.credentialPath, false
 }
 
-// credentialGeneration reads the modification time of the machine's own
+// machineCredentialGeneration reads the modification time of the machine's own
 // sign-in (machineSignInFile) — the "generation" identifier #12 needs — or nil
-// when unconfigured or the stat fails, a missing sign-in file included.
+// when unconfigured or the stat fails, a missing sign-in file included. The
+// second result says whether the value was read from a sign-in file (muster
+// #1017): a state file's mtime moves in ordinary use, so a change there is not
+// announced on its own.
 //
 // One stat call, every read. No lock and no field on Driver remembers a
 // value across calls, unlike quotaBlock: a file's mtime does not evaporate
@@ -9169,17 +9197,24 @@ func (d *Driver) machineSignInFile() (file string, signInFile bool) {
 // It answers "which generation is in force right now", never "is a session
 // still bound to it" — see SessionState.CredentialGeneration for the
 // distinction this return value must not blur.
-func (d *Driver) credentialGeneration() *fleet.Timestamp {
-	file, _ := d.machineSignInFile()
+func (d *Driver) machineCredentialGeneration() (*fleet.Timestamp, bool) {
+	file, signInFile := d.machineSignInFile()
 	if file == "" {
-		return nil
+		return nil, false
 	}
 	info, err := os.Stat(file)
 	if err != nil {
-		return nil
+		return nil, signInFile
 	}
 	t := info.ModTime()
-	return &t
+	return &t, signInFile
+}
+
+// credentialGeneration is machineCredentialGeneration without its provenance,
+// for callers that only need the value.
+func (d *Driver) credentialGeneration() *fleet.Timestamp {
+	t, _ := d.machineCredentialGeneration()
+	return t
 }
 
 // quotaPersisted is what this driver writes to the "quota" key of the state

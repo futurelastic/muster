@@ -246,6 +246,18 @@ func wraps(rows []string, text string) bool {
 	return strings.TrimSpace(rest) == ""
 }
 
+// holdsRows is whether a run of whole rows is text, as the dialog wraps it.
+func holdsRows(rows []string, text string) bool {
+	for i := range rows {
+		for j := i + 1; j <= len(rows); j++ {
+			if wraps(rows[i:j], text) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // wrapsEnd is wraps for rows that show only the end of text.
 func wrapsEnd(rows []string, text string) bool {
 	rest := text
@@ -300,7 +312,9 @@ func bashPermission(p *fleet.SessionPrompt, input json.RawMessage) *fleet.Sessio
 	if from == 0 && partial {
 		// Everything above the command was cut off with its start.
 		out = append(out, "Bash command")
-		if d := oneLine(in.Description); d != "" {
+		// The dialog draws the description below the command. If the rows left
+		// after the command already hold it, the event's copy would repeat it.
+		if d := oneLine(in.Description); d != "" && !holdsRows(rows[to:], d) {
 			out = append(out, d)
 		}
 		partial = false

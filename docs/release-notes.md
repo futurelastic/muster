@@ -12,6 +12,180 @@ final that carried it; a final that carried no entry has no heading.
 
 ## Next version (unreleased)
 
+## v0.42.1
+
+- **Ordinary state-file writes on macOS no longer re-announce every session**
+  (muster #1017, #1018, claude-code). A credential generation read from the
+  runtime's state file moved whenever the runtime wrote that file, so each write
+  fired `machine.account` and re-announced every session as `session.state`; a
+  change of `credentialGeneration` alone now announces neither where the value
+  came from a state file, and the field still travels on every event that does
+  fire. Account folders follow the same rule by which file their value came
+  from, and Linux sign-in-file behavior is unchanged. A credential file the
+  operator names (`FLEET_CREDENTIAL_PATH`) is read as it is: the default
+  configuration folder's sign-in file is a sign-in file on every platform
+  (muster #1018), so a change there still announces, while any other named file
+  is not treated as a sign-in file for announcements. **What to do:** nothing; a
+  client reading `credentialGeneration` off an event still sees the latest
+  value.
+
+- **An opencode answer cut at the model's output limit now reads as a failed turn**
+  (muster #1015, opencode). A turn whose newest assistant message ended with
+  `finish: "length"` and no stored error left the session `idle` with no
+  `state.lastTurn`, so a client took the cut answer for finished work; it now reads
+  `{"outcome": "failed", "reason": "the answer was cut at the model's output limit",
+  "retryable": false}` in the single-session read, in listings and in the session
+  state event. `finish: "stop"` and `"tool-calls"` read as before, and an unknown
+  `finish` is not treated as a failure. **What to do:** nothing; a client that checks
+  `state.lastTurn` now sees the cut turn. The cut was measured on the 1.x line; on
+  2.x the field is carried through the translation, but the cut has not been
+  measured against a live 2.x server.
+
+- **A running Claude Code session no longer flickers to `unknown` or `idle`**
+  (muster #1011, claude-code). While a tool ran, one frame of the spinner was
+  passed over because its verb flashes another colour, and while the reply
+  streamed the runtime draws no status line at all. Both now read `working`; for
+  the second the evidence is `the mode indicator offers to interrupt the turn`.
+  **What to do:** nothing.
+
+- **A send that a close stopped before it was written is always answered the
+  same way** (muster #1012, opencode). Depending on timing it was answered
+  `unreachable` (nothing sent) or "no such session". It is now always the
+  retryable `unreachable`, with no `reason`. **What to do:** nothing.
+
+- **On Windows, a renewed sign-in is no longer lost or misread while another handle has the file**
+  (muster #1009, opencode 1.x and `muster grant`). While a session's server was reading its sign-in
+  file, the replacement could be refused, and the session kept the old token until the next renewal.
+  A read of the stored grant made while it was being replaced could report it as unreadable. Reads and
+  replacements of both files are now tried again for up to half a second. **What to do:** nothing.
+
+## v0.42.0
+
+- **On Windows, reading or storing the model list no longer fails while another handle has the file**
+  (muster #1008, opencode). A read made while the list was being replaced failed, so `muster doctor`
+  could report the list as unreadable and a service starting then came up without it; a write made
+  while something was reading the list was refused and logged. Both are now tried again for up to half
+  a second. **What to do:** nothing.
+
+- **A stopped tmux 3.6a server is no longer lost after an event stream is closed beside it** (muster #1001,
+  terminal runtime). A stream started its control clients together; when the server had stopped before they
+  attached, closing the stream could still make the server crash as it was resumed, taking every session with it.
+  A stream now starts one only after the one before it has attached, so a subscription attaches its sessions one
+  after another, and a stream closed while one has not attached ends the others only once it has; the new counter
+  `stream.attach_held` counts a client that was not started. **What to do:** nothing.
+
+- **`muster compat` checks that a candidate build still waits for the lock on its state file**
+  (muster #1002, the terminal runtime). The service keeps the folder-trust answer of a new session
+  by writing it under the runtime's own lock of that file (muster #981), and no check covered it.
+  The new `must` check `F-STATELOCK` fails a build that saves while the lock is held, saves another
+  file, or drops what was written under the lock. It spends no model turn and adds a few seconds to
+  a run. **What to do:** nothing; a build that fails it can leave new sessions on the folder-trust
+  dialog.
+
+- **The Codex and Agent Client Protocol model lists are at most a day old** (muster #1003, codex and acp).
+  On a service that ran for weeks they could be weeks old: nothing read them again unless a session was
+  created or resumed. Each is now read again when it is half a day old, in the background, with no prompt,
+  no spend and no session disturbed. A read that fails keeps the list, is logged once and is made again
+  after an hour, so a list is older than a day only when the reads keep failing. An Agent Client Protocol
+  runtime starts its agent for a moment each time it reads.
+  **What to do:** nothing.
+
+- **A model that takes no reasoning effort is an empty list again, not `null`** (muster #1000, opencode).
+  `GET /v1/runtimes` sent `null` in `models.efforts` for such a model, where the API promises an empty list,
+  so a client reading a list of strings failed on it. It is `[]` after a fresh read, after a restart and
+  from a peer, including for a list an earlier build stored. **What to do:** nothing.
+
+- **The opencode model list is at most a day old** (muster #999, opencode). It was read once at start-up and
+  at each create, often from the list compiled into the runtime or a catalog days old, so new models were
+  missing and a create naming one could be refused. The service now refreshes it at start-up and every
+  12 hours, from a short-lived server of its own, without restarting or prompting any session; a refresh
+  that fails keeps the list. `muster doctor` warns, on row `runtime.opencode.models`, when the list is more
+  than two days old. **What to do:** nothing. A 1.x session already running keeps the models it started with.
+
+- **The Codex runtime lists its models before a first session** (muster #998, codex). Its row said
+  `source: "none"` until a session had been created, so a picker had nothing to offer for that very
+  create. The list is now read once after a start of the service, and on the server of the first
+  sign-in, with no prompt and no spend; a create that arrives meanwhile is not held up for want of a
+  signed-in home. **What to do:** nothing.
+
+- **Every runtime's model list carries a readable name and a maker** (muster #997, every runtime). Only the Claude Code terminal runtime gave names (`models.labels`), so a client showed a raw catalogue id for the others; opencode, Codex and Agent Client Protocol rows now carry names too, and every row can carry `models.makers`, who made each model. A peer's rows carry both. A list kept from before is served without names until it is read again. **What to do:** nothing; to use them, show `labels[id]` where there is one and group by `makers[id]`.
+
+- **Sessions started back to back under a trust root no longer stop on the folder-trust dialog** (muster #981, the terminal runtime). The service's answer in the runtime's state file could be lost while other sessions were saving that file: the write was abandoned, or written back over. The service now writes under the runtime's own lock of the file, a create tries again, and one that still cannot keep the answer logs `could not keep the seed for <folder>`. The answers carried between account folders are written the same way. **What to do:** nothing.
+
+- **An Agent Client Protocol session can run inside the service's sandbox** (muster #896, `acp`
+  runtimes, Linux and macOS). A create with `sandbox` was refused `unsupported`; it now starts the agent
+  inside it, at every start of the agent, and `state.sandbox` says so. On Linux `network` can only be
+  `open`: the agent calls its own server over loopback, so `closed` is refused `unsupported` with the
+  reason. A build without this leaves a sandboxed session's record alone, so going back a version never
+  starts its agent unconfined. **What to do:** a `createPolicy` rule that gives a sandbox now applies to
+  these runtimes where it was refused before; on Linux it must not require a closed network for them.
+
+- **Closing the event stream while the multiplexer server is stopped no longer loses its sessions on multiplexer
+  3.6a** (muster #990, terminal runtime). A control client that had not yet attached was killed after two
+  seconds, and a 3.6a server built from the release tarball could die when it resumed. Such a client is now
+  left to leave by itself once the server runs, so it can outlive the service until then. **What to do:**
+  nothing.
+
+- **The Claude Code terminal runtime lists every model alias its CLI documents** (muster #995, `claude-code-tmux`). With no `models` setting, `GET /v1/runtimes` offered `opus`, `sonnet` and `haiku` only; it now offers `default`, `best`, `fable`, `sonnet`, `opus`, `haiku`, `sonnet[1m]`, `opus[1m]` and `opusplan`, each with a display name in the new, optional `models.labels`. A model switch on a running session takes the same values. A declared `models` list still replaces the whole list. **What to do:** nothing; to keep the short list, declare it under `models`.
+
+- **The audit line of a `200` that accepted nothing now says why** (muster #416, every runtime). A refused send logged `outcome=refused status=200` and no reason, and one that ended `unknown`, `stalled` or `ended` logged `outcome=performed`. The line now carries the receipt's outcome and, for `input`, `respond` refusals, `keys`, `model` and `effort`, ends with `reason="<receipt reason>"`, cut at 200 bytes. **What to do:** nothing; a log reader that counted `outcome=performed` as delivered sends now counts fewer.
+
+- **A session's screen is read again only when it changed, from two seconds after its last output** (muster #877).
+  A listing, the event stream's included, served a screen from its last capture only after the session had printed
+  nothing for two minutes; it now does after two seconds, so a machine reads far fewer screens between turns.
+  `FLEET_CAPTURE_IDLE_AFTER` still sets the bound. **What to do:** nothing. Set it to `2m` for the earlier behaviour.
+
+- **A lost sub-agent's request that an interrupt has settled is not reported again after a restart** (muster #994, Codex). After a part of a session's journal was gone, the state could say again, after the next restart of the service, that a sub-agent's request may have been lost, although an interrupt had been answered and the sentence had gone. It now stays gone. **What to do:** nothing.
+
+- **A closed record says what the session was doing and who closed it** (muster
+  #993). `GET /v1/sessions/closed` and `session.closed` carry `lastState`
+  (`status`, `at`), `foundAtStart` (the end was found by the service's start-up
+  read) and `closedFor` (who asked for a close, with the `reason` the close
+  gave: `DELETE …/sessions/{id}?reason=`). Each is absent when not known. To
+  keep the state fresh, the service now lists each local runtime about once a
+  minute when nothing else has, and keeps the states in a new `session-states`
+  document. **What to do:** nothing.
+
+- **On macOS the installed service now logs to `~/Library/Logs/muster.log`** (muster #964). It logged to `muster.log` in the state directory, and launchd starts no job whose log it cannot open, so a state directory that had lost its owner access kept the service down, although a start repairs exactly that. **What to do:** run `muster service install` again, the usual step after an update; it rewrites the unit and the login item and restarts the service. A log search, or a tool that tails the old file, needs the new path. The old file stays where it was.
+
+- **A screen capture the default multiplexer server gave no answer to is logged with its own cause** (muster #884, terminal runtime). The log line said `cause: multiplexer-exit`, which reads as the multiplexer answering with an error, although nothing answered. It now says `cause: default-unanswered`. **What to do:** nothing, unless a log search matches `multiplexer-exit` to find a stopped default server.
+
+- **A paced relaunch keeps each session's list of sent messages** (muster #978,
+  every runtime a run can act on). The resumed session's `GET …/sessions/{id}/sent`
+  started empty, though it was the same conversation; the run now moves the list
+  with the request numbers, after the same proof. A close and resume by hand still
+  starts an empty list. A row's `error` can now name the sent messages, alone or
+  with the request numbers. **What to do:** nothing; a client that assumed every
+  listed message was sent after the session's `startedAt` should not.
+
+- **A turn cut when the service crashes or is killed while the runtime is still connecting its tool servers reads `interrupted`** (muster #992, opencode 1.x). A runtime that outlives the service marks the turn aborted, and it read `failed` with `MessageAbortedError`, not retryable. The session's record now says whether the caller aborted it: if not, it reads `interrupted` and retryable, also after later restarts. A turn the caller aborted or the runtime failed reads as before. So does one whose record was written by an earlier version, and, until that runtime is replaced, one that follows an abort sent with no reply running. **What to do:** nothing.
+
+- **A hook-flagged write dialog on a narrow pane is read as a prompt** (muster
+  #825, the terminal driver). Below 38 columns the runtime cuts the dialog's
+  overflow row (`↑ 48 more lines · flagged …`). The driver did not know the cut
+  form, so the session reported no prompt and could not be answered through the
+  API. Panes of 18 columns and wider now read. **What to do:** nothing.
+
+- **A turn cut by a restart while the runtime was still connecting its tool servers reads `interrupted`** (muster #840, opencode 1.x). With adoption on, the default, such a turn read `failed` with `MessageAbortedError`, not retryable. A clean stop now ends that runtime itself, so the turn reads `interrupted` and retryable. **What to do:** nothing.
+
+- **A panic in the opencode driver's background work no longer ends the service** (muster #816, opencode). A defect in reading what a runtime sent, on the event bus, in a status read, a send, a sweep or a runtime start, ended the whole service and every session it held. It is now recovered and logged with its stack, and costs only that read, event or session: a send is answered as a failed one (nothing sent, or `unknown` once the prompt may have arrived), an event stream ends with a gap and can be opened again, and a session whose runtime could not be started is listed `unknown` or stays parked. **What to do:** nothing.
+
+- **`marker` is deprecated: a session's icon belongs at the end of its `name`** (muster #934, every runtime).
+  `marker` on a create, `marker` on a session and `markers` in a rule's `appliesTo` still work as before and leave
+  in a later version; the OpenAPI document marks them, and `muster doctor` warns (`config.markers`) about each
+  rule that names a marker. **What to do:** first scope those rules by `agents` or `runtimes`, because a rule that
+  names a marker does not match an icon that is only in `name`; then put the icon at the end of `name`, stop
+  sending `marker`, and read the icon from the name.
+
+- **A paced relaunch no longer closes a session that has background tasks open** (muster #973, terminal runtime). It closed any `idle` session, and the work left running in the background was lost with it. Now such a row is `skipped` with `open-tasks` (under `at-idle` it waits for the tasks to end), and one whose open tasks stay unknown for 60 s is `skipped` with `open-tasks-unknown`. **What to do:** to close them anyway, as before, send `"ignoreOpenTasks": true`; a session running a background server stays open without it.
+
+- **A `codex` create can name the account, and the session says which one it runs on** (muster #921). A create
+  with `account` takes a signed-in home of that account and of no other: an unknown id is `account-unknown`, none
+  free is `no-free-seat`, and no working sign-in is `sign-in-required`. It was refused `501` before. Every `codex`
+  session and its closed record now carry `account`, the default one included, and each create writes the
+  `bind-account` audit line. **What to do:** to choose, send an id from the runtime's account list; a create that
+  names none behaves as before.
+
 ## v0.41.0
 
 - **A person's own create now delivers a first prompt that is a command on `acp` sessions too** (muster #983). The

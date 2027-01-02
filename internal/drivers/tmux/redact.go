@@ -245,11 +245,27 @@ var reducedMotionKept = regexp.MustCompile(`^● (?:\p{Lu}[\p{L}'-]*|Compacting 
 
 // asteriskStatusKept is the spinner's ASCII frame made of the runtime's words
 // only: one built-in verb, or the compaction line, then the meter (muster#839).
-// The meter is required, as the classifier requires it of a row with no colour,
-// which is what a redacted row is. Anything else that opens with `*` is
-// discarded.
+// The meter is required, as the classifier requires it of a row whose colour
+// does not speak for it. Anything else that opens with `*` is discarded, a
+// running task's own description in the meter included.
 var asteriskStatusKept = regexp.MustCompile(`^\* (?:\p{Lu}[\p{L}'-]*|Compacting conversation)…` +
-	` \((?:\d+[dhms] ?)+(?: · [↓↑] [\d.]+k? tokens)?(?: · (?:still )?thinking)?\)$`)
+	` \((?:running (?:PreToolUse|PostToolUse) hooks?(?:… \d+/\d+)? · )?(?:\d+[dhms] ?)+` +
+	`(?: · [↓↑] [\d.]+k? tokens)?(?: · (?:thought for (?:\d+[dhms] ?)+|` +
+	`(?:still )?thinking(?: with (?:low|medium|high|xhigh|max) effort)?))?\)$`)
+
+// sgrSequence is a colour or intensity sequence. It carries no words.
+var sgrSequence = regexp.MustCompile("\x1b\\[[0-9;:]*m")
+
+// paintedRow keeps a row's colours when they are all it has beyond its text: a
+// `*` status row is told apart from somebody's bullet by its paint
+// (muster#1011), so a corpus case without it replays a different rule. Any other
+// sequence on the row, a hyperlink's address included, leaves the text only.
+func paintedRow(raw, trimmed string) string {
+	if strings.TrimRight(sgrSequence.ReplaceAllString(raw, ""), " \t\r") != trimmed {
+		return trimmed
+	}
+	return strings.TrimRight(raw, " \t\r")
+}
 
 // retryKept is a retry status row made of the runtime's words only, joined back
 // from the rows it wrapped onto (muster#835). The words before the countdown can
@@ -324,8 +340,11 @@ func redactRow(raw string, afterRule bool) string {
 	// running line is `● Verb…` (muster#832). It is kept only when the whole row
 	// is the runtime's own words, so nothing the agent wrote behind the same
 	// bullet rides along. A multi-word verb a user configured is discarded.
-	if reducedMotionKept.MatchString(trimmed) || asteriskStatusKept.MatchString(trimmed) {
+	if reducedMotionKept.MatchString(trimmed) {
 		return trimmed
+	}
+	if asteriskStatusKept.MatchString(trimmed) {
+		return paintedRow(raw, trimmed)
 	}
 
 	// The response bullet comes BEFORE the status line, and is never one. A tool

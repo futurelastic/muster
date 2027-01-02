@@ -931,6 +931,17 @@ type SessionState struct {
 	// sign-in to stat or cannot be read, never the machine's own generation.
 	CredentialGeneration *Timestamp `json:"credentialGeneration,omitempty"`
 
+	// CredentialGenerationSignIn says whether CredentialGeneration was read from
+	// a sign-in file rather than from the runtime's state file (muster #1017).
+	// It is driver-internal and never travels on the wire: MateriallyDiffers
+	// uses it to decide whether a change of CredentialGeneration alone is worth
+	// an event. Ordinary writes of a state file move its modification time, so
+	// where the value came from there a change alone announces nothing; the
+	// field still rides on every event that does fire. Where the value came from
+	// a sign-in file (Linux, or an account folder's sign-in file newer than its
+	// state file) a move is material, as before.
+	CredentialGenerationSignIn bool `json:"-"`
+
 	// MessageLimit is present only while this session is being kept from
 	// starting turns too often by messages from other sessions (muster #750).
 	// It is stamped by the service, not reported by a driver, and describes
@@ -943,6 +954,14 @@ type SessionState struct {
 	// kept while an occurrence is open keeps the SAME field rather than
 	// moving ReachedAt.
 	MessageLimit *MessageLimitState `json:"messageLimit,omitempty"`
+
+	// Engine is where this session's engine is — `waking`, `awake` or `asleep`
+	// (muster #1026; see EngineState). It is additive: a client that reads only
+	// Status sees a sleeping session as `idle`, which it is.
+	//
+	// Nil means the driver does not report engine state: a runtime with no engine
+	// to stop, or an older peer. It is never a claim that the engine is awake.
+	Engine *EngineState `json:"engine,omitempty"`
 }
 
 // MessageLimitState is the operator-set bound on how often messages from
@@ -1114,7 +1133,25 @@ func (s SessionState) MateriallyDiffers(other SessionState) bool {
 	if !sameWarnings(s.Warnings, other.Warnings) {
 		return true
 	}
-	return !sameStamp(s.CredentialGeneration, other.CredentialGeneration)
+	// The engine changing — asleep, waking, awake — is a fact a client acts on
+	// (a sleeping session needs a message to wake it), so it is material (muster
+	// #1026). Compared by Status and Since, both of which a subscriber branches
+	// on; a driver that stamps a fresh Since on every read would not fire here,
+	// which is why a driver only moves it when the status changes.
+	if !sameEngine(s.Engine, other.Engine) {
+		return true
+	}
+	// The receiver is the newer reading. A credentialGeneration that moved
+	// because a state file was written in ordinary use is not material
+	// (muster #1017): a client must not act on it, and re-announcing every
+	// session on the machine for each write made the feed storm. It still
+	// travels with every event that does fire, because the comparison skips
+	// only a change of this field alone. Where the value was read from a
+	// sign-in file it remains material.
+	if s.CredentialGenerationSignIn {
+		return !sameStamp(s.CredentialGeneration, other.CredentialGeneration)
+	}
+	return false
 }
 
 // MessagingTool says whether a session has the service's messaging tool, the
@@ -1153,6 +1190,26 @@ func sameTurns(a, b *int) bool {
 		return a == b
 	}
 	return *a == *b
+}
+
+// sameEngine compares #1026's engine state. The status is what a client acts on;
+// a change between awake, waking and asleep is an event. Since is compared so a
+// new asleep or waking also fires, but a driver that restamps an unchanged status
+// must not: it moves only when the status does.
+func sameEngine(a, b *EngineState) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	if a.Status != b.Status {
+		return false
+	}
+	if (a.Since == nil) != (b.Since == nil) {
+		return false
+	}
+	if a.Since != nil && !a.Since.Equal(*b.Since) {
+		return false
+	}
+	return true
 }
 
 // samePrompt compares the parts of a prompt a caller answers by.

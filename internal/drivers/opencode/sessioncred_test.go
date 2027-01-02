@@ -319,7 +319,7 @@ func TestCatalogProbeMintsNothing(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	d.refreshCatalog(ctx)
+	d.refreshCatalog(ctx, true)
 	if n := tokenFilesForTest(t, st); n != 0 {
 		t.Fatalf("token files = %d after the catalog probe, want 0: the probe is not a create and mints no credential", n)
 	}

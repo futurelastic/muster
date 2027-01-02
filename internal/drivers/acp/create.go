@@ -249,9 +249,6 @@ func (d *Driver) create(ctx context.Context, spec fleet.SessionSpec, call string
 		return nil, err
 	}
 	name := spec.Name
-	if !strings.HasSuffix(name, spec.Marker) {
-		name += spec.Marker
-	}
 	if spec.Name != "" {
 		// muster #926: numbered around a name another session answers to.
 		var free bool
@@ -261,7 +258,7 @@ func (d *Driver) create(ctx context.Context, spec fleet.SessionSpec, call string
 	}
 	rec := record{Version: recordVersion, Cwd: string(spec.Cwd), Name: name,
 		StartedAt: d.now().UTC().Truncate(time.Millisecond), Mode: fleet.PermissionModeState(a.mode),
-		Start: &startRecord{Cwd: a.cwd, Marker: spec.Marker, Model: spec.Model, Effort: spec.Effort,
+		Start: &startRecord{Cwd: a.cwd, Model: spec.Model, Effort: spec.Effort,
 			EnvNames: slices.Sorted(maps.Keys(spec.Env)), Sandbox: a.confine.asked()}}
 	if a.confine != nil {
 		rec.Version = confinedRecordVersion

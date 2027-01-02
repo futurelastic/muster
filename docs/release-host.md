@@ -56,7 +56,7 @@ host.
 a person tags a final ──► the tag push ──────────────┐
 release-auto.yml (on main)                           │
   a final tagged this run ─┐                         ├─► publish-downloads.yml, AT the tag:
-  publish-tag = a final ───┼─► dispatch-downloads ───┘     build ─► artifact ─► publish ─► the host
+  publish-tag = a final ───┼─► dispatch-downloads ───┘     build ─► artifact store ─► publish ─► the host
   daily catch-up ──────────┘   (gh workflow run            hosted      publish runner,
                                 --ref <tag>)                           environment `release`
 ```
@@ -91,12 +91,14 @@ release-auto.yml (on main)                           │
   a real origin and a fake `gh`.
 - **A final cut before this workflow existed is never published.** The file has to be in the tag's tree. The first
   final after the change merged is the first one on the host.
-- **Two jobs, so the key is held by one.** `build` runs on a hosted runner with no secret: it builds the tag with
-  `scripts/build-release.sh`, `publish.mjs stage` keeps exactly the four unix binaries and writes their
-  `SHA256SUMS`, and the result is a workflow artifact. `publish` runs on the publish runner in the `release`
-  environment, with `id-token: write`: it re-checks every file against the sums, signs them and uploads
-  (`publish.mjs publish`: begin, parts at the offsets the host reports, complete). The signing key is a secret of
-  that environment and of nothing else.
+- **Two jobs, so the key is held by one.** `build` runs on a hosted runner with the artifact-store secrets and
+  nothing that can sign: it builds the tag with `scripts/build-release.sh`, `publish.mjs stage` keeps exactly the
+  four unix binaries and writes their `SHA256SUMS`, records the SHA-256 of every staged file in a job output, and
+  uploads the files to the artifact store (`#315`). `publish` runs on the publish runner in the `release`
+  environment, with `id-token: write`: it downloads the files from the store, verifies every one against that job
+  output (a changed, missing or extra file stops it), re-checks every file against `SHA256SUMS`, signs them and
+  uploads (`publish.mjs publish`: begin, parts at the offsets the host reports, complete). The signing key is a
+  secret of that environment and of nothing else.
 - **A repeat is harmless.** A complete version answers "already published", which is success; an upload that died
   is resumed from the bytes the host already holds.
 
@@ -108,7 +110,10 @@ None of these values is written in the repository.
    token's audience), `PUBLISH_RUNNER` (the publish runner's labels as a JSON array), and optionally `PUBLISH_SLUG`
    (default `muster`). With `PUBLISH_ORIGIN` unset, `release-auto.yml` dispatches nothing.
 2. **The `release` environment** (Settings, Environments), with any protection rules the maintainer wants.
-3. **The signing key.** One command makes it and stores it without ever printing the seed; the public key goes to
+3. **The artifact-store secrets:** `CI_ARTIFACTS_ENDPOINT`, `CI_ARTIFACTS_BUCKET`, `CI_ARTIFACTS_ACCESS_KEY`,
+   `CI_ARTIFACTS_SECRET_KEY` and `CI_ARTIFACTS_REGION`, as repository secrets. The build and publish jobs use an
+   artifact store instead of GitHub Actions artifacts (`#315`); the actions mask the endpoint before calling it.
+4. **The signing key.** One command makes it and stores it without ever printing the seed; the public key goes to
    stderr:
 
    ```sh
@@ -117,9 +122,9 @@ None of these values is written in the repository.
 
    Rotating means running it again, then binding the new public key (below); signatures made with the old key stop
    working at once, also for uploads already open.
-4. **The binding, by a host admin, once.** `PUT /api/v1/admin/items/<slug>/repo` with the repository's name and
+5. **The binding, by a host admin, once.** `PUT /api/v1/admin/items/<slug>/repo` with the repository's name and
    numeric ids (`gh api repos/<owner>/muster --jq '{id, owner: .owner.id}'`), `workflow` =
-   `.github/workflows/publish-downloads.yml`, `environment` = `release`, and the public key from step 3. The ids bind,
+   `.github/workflows/publish-downloads.yml`, `environment` = `release`, and the public key from step 4. The ids bind,
    so a renamed or re-created repository cannot take the item over.
 
 ## Proving it without a new final

@@ -80,9 +80,9 @@ SessionSpec {
   effort?    : string
   account?   : string             // the account the session runs on, an id from the runtime's account list; absent means the machine's default; a driver that cannot put a session on a named account refuses `unsupported` (muster #795)
   name?      : string             // human-facing label
-  marker?    : string             // DEPRECATED (muster #934): session-type stamp appended to the name; the icon belongs at the end of `name`
   labels?    : map<string,string> // caller facts about the session, opaque; bounded (see below)
   remoteControl?: boolean         // reachable by remote clients; absent ≠ false
+  sleepAfter? : SleepAfter        // how long this session's engine may stay idle before it is stopped, keeping the session (muster #1026): "never", empty, or a duration of zero or more; absent takes the machine's default (which is "never"), a driver's own default where it has one; a value outside the operator's bounds is refused `sleep-out-of-bounds`, and a sleep time on a runtime that declares no `sleep` is refused `sleep-unsupported`
   prompt?    : string             // initial input
   contextRef?: AbsolutePath       // see §5.3 — never inline, never argv
   env?       : map<string,string> // out of band only, never argv (§5.3)
@@ -235,7 +235,7 @@ agent by name; the operator's value wins over the create's, and a value neither 
 the create with the reason.
 
 **A machine may make a sandbox the default, or require one** (muster #438). The operator's `createPolicy`
-(docs/install.md) may carry a `sandbox` rule for a runtime, agent or marker (deprecated, §2.1): a profile given to a create that
+(docs/install.md) may carry a `sandbox` rule for a runtime or agent: a profile given to a create that
 names none (`default`), or one every create is held to (`required`). The same rule as everywhere in this
 section holds: a `required` profile a runtime cannot enforce refuses the create `unsupported` and is never
 started weaker, and a create's own profile is accepted under it only when it grants nothing the required one
@@ -373,6 +373,12 @@ profile under the same name:
   Service lookups are denied except a short allow-list a process needs to resolve users and names
   and write a log line.
 
+**A confined session cannot signal a process outside it, on either platform** (muster #1054). On
+macOS the profile denies `signal` and allows it only to processes in the same sandbox
+(`(allow signal (target same-sandbox))`); on Linux Landlock ABI 6 scopes signals to the sandbox.
+A process the session starts can still be signalled, so its runtime can stop a command it started;
+the session can no longer end another session, the service, or any other process of the service user.
+
 **The temporary directory is the session's own.** Each session has a private `TMPDIR` inside its own
 directory (§4.3, `isolatesEnvironment`); writes to the shared system temporary directories are
 denied, because concurrent sessions would otherwise share a writable directory — a cross-session
@@ -460,10 +466,10 @@ Either way the session finds the directory it should use in `MUSTER_PACKAGE_CACH
 **`labels` are caller facts, not hints and not configuration** (muster #153). A caller
 attaches what IT knows about a session — the unit of work it serves, the working tree it uses, what
 kind of session it is — and the service stores them, returns them on every read of that session,
-filters on them, and assigns them no meaning, exactly as it assigns none to `marker`. They exist so
+filters on them, and assigns them no meaning, exactly as it assigns none to a session's icon. They exist so
 "is any machine already working on X" is answered by reading a fact rather than by pattern-matching
-names, which are mutable, collide across machines (#19) and cannot carry a session's type once a
-marker is creative. Labels are **not** a lock, a claim or a lease: two sessions may carry the same
+names, which are mutable, collide across machines (#19) and cannot carry a session's type once the
+icon is part of the name. Labels are **not** a lock, a claim or a lease: two sessions may carry the same
 pair and the service says nothing about it. Bounded to 16 pairs, keys of 1–128 bytes that do not
 contain `:`, values of at most 128 bytes; a map outside those bounds is refused `invalid` naming the
 limit, never truncated. Labels may also be changed after creation (api-http.md §3.3, `labels`).
@@ -511,23 +517,15 @@ input clears `done` and restarts the clock. The close is announced as `session.c
 (`done` or `idle-lease`) and `principal: "muster"` (api-http.md §4). It is on by default and cheap
 while there is nothing to close: it runs only while some session carries one of these labels.
 
-**`marker` is deprecated** (muster #934, [ADR 934](../adr/934-the-icon-is-part-of-the-name.md)). A session's
-icon MUST be carried at the end of `name`, and a driver that numbers a taken name MUST number in front
-of the icon. `marker` on a create, `marker` on `Session` and `markers` in a rule's `appliesTo` leave in
-a later version; until then they behave as this section says. A caller SHOULD put the icon at the end of
-`name`, read it there, and scope a rule by `agents` or `runtimes`. `markers` matches only the `marker` a
-create sends, never an icon in `name`.
-
-**`marker` is also reported back, read-only, as `marker` on `Session`** (muster #165). It is
-the marker this session's create carried **and** the resolved name ended in, recorded by the driver
-at the instant it applied it, so a consumer grouping sessions by type reads a fact instead of running
-a suffix test on the name — the test #90 and #96 found ambiguous whenever a marker shares the name
-body's alphabet. No operation writes it. It is **not a label**: the label namespace stays entirely
-the caller's, and a label keyed `marker` is only a label. It survives a rename, because a rename
-changes what a session is called and not what kind of session it is. Absent means this machine has
-no such record — no marker was asked for, the name kept a *different* marker it already carried, the
-driver does not record markers, or the session predates the field. It is never a claim that the
-session is untyped.
+**`marker` and `markers` are gone** (muster #935, [ADR 934](../adr/934-the-icon-is-part-of-the-name.md), step two
+of the same ruling). A session's icon MUST be carried at the end of `name`, and a driver that numbers
+a taken name MUST number in front of the icon. A create body that carries `marker` (any value) is
+refused `invalid`; a rule scope that carries `markers` refuses the configuration when it loads;
+`Session` has no `marker` field; and a rule is scoped by `agents` or `runtimes`. A reader that meets
+an `appliesTo` with no key it knows MUST treat the rule as scoped, never as one for everyone: the
+service emits `appliesTo` only for a scoped rule. A session opened before the upgrade keeps its name;
+at its next start it is matched by its runtime and agent only, so a rule that named a marker must be
+rewritten, not deleted, to keep covering the sessions already open.
 
 **A created session must be the same KIND of session the substrate's own
 launcher produces.** This is normative, and it is the rule the three fields
@@ -638,7 +636,7 @@ SessionState {
   lastTurn?       : TurnEnd       // how the most recent turn ended, if the driver knows
   stalled?        : Stall         // status is `working` and nothing has been drawn for the whole stall bound (#391); only from a driver declaring observesStall (§4.3); absent = not judged stalled, never "healthy"
   turns?          : integer       // agent turns completed since the most recent prompt delivery (#111); 0 is a finding, absent means the driver could not count
-  credentialGeneration?: Timestamp // when the local sign-in THIS session runs on was last written, read at read time (#12): its account folder's own for a session on one (#833), else the machine's (its sign-in file where the runtime keeps one, else a state file that also moves without a sign-in, #853); absent = could not tell
+  credentialGeneration?: Timestamp // when the local sign-in THIS session runs on was last written, read at read time (#12): its account folder's own for a session on one (#833), else the machine's (its sign-in file where the runtime keeps one, else a state file that also moves without a sign-in, #853); a change alone is material only when read from a sign-in file, and a state-file change still travels on other events (#1017); absent = could not tell
   controlChannel?: ControlChannel  // what the RUNTIME says about its own remote-control channel (#48)
   permissionMode?: PermissionMode  // the permission mode the runtime shows the session to be in, when the driver can read it (#194); absent = nothing was read
   sandbox?       : SandboxState    // the profile the session runs under (#281): mechanism, denied classes, network, granted paths (defaults included), package cache; absent = not sandboxed
@@ -649,6 +647,12 @@ SessionState {
   openTasks?     : OpenTask[]      // background work the session started and has not heard back from (#963); on the single-session read only; `[]` = none, absent = not known; never changes `status`
   messagingTool? : MessagingTool   // whether the session was started with the service's messaging tool (#639); absent = the driver does not say, never "it has none"
   messageLimit?  : MessageLimitState // the open occurrence of the per-session message bound (#750); absent = no occurrence is open, never "nothing has arrived"
+  engine?        : EngineState    // where this session's engine is — waking | awake | asleep (#1026); additive: a sleeping session still reads status `idle`; absent = the driver does not report engine state, never "awake"
+}
+
+EngineState {
+  status : "waking" | "awake" | "asleep"  // waking: being started to take a message; awake: running; asleep: stopped, session stays
+  since? : Timestamp                       // when the engine last entered this status, when the driver knows
 }
 
 OpenTask {
@@ -2121,6 +2125,35 @@ refuses, exactly as above: `known` is false and the evidence names both. `source
 unchanged — the identifier was matched to the session by this service, not dictated —
 and the evidence says which rule answered (muster #182).
 
+**A third witness: the runtime's own hook report** (muster #1020). A session started
+with the service's hooks may write, in its own directory, the conversation identifier the
+runtime reported on `SessionStart` or `Stop` (and the identifiers it has left, with the
+time of the latest report). A driver may use that report when the name-based match and the
+per-process record both give no answer, or to set aside a name-derived answer the report
+says the session has left. Every identifier in the report is accepted only if it is
+UUID-shaped and names one file inside the session's own working-directory record folder;
+the report's directory must come from the session's own start command or its own spool,
+never from the caller. `source` stays `derived` — the identifier was still matched to the
+session by this service — and the evidence names the hook report instead of the
+per-process record. A report that says the session has left a conversation retires it for
+the same process and for a replacement process: after a `/clear` the old conversation is no
+longer reported as the present one, and a resume outcome for a conversation the session
+has since left is `honoured: true` with evidence saying the session started another
+conversation. A replacement process's report naming a retired conversation is believed
+when its report time is not before the start of the process now in the pane, so a report
+written after that start but before the replacement was noticed is believed; when that
+start time cannot be measured, the report is believed only when it is newer than the
+moment the replacement was noticed. After a move within the same process (a `/clear`), the
+report is believed only when it is newer than the event that retired the conversation.
+Where this service holds no memory of the retirement — for example after its own restart —
+a leftover report is believed until the new process reports, the same limit as below. The
+box holding the report is writable by the confined session, so the report can
+name any UUID under its own working directory's records; that affects only the address
+lookup listing it as holding another conversation from the same directory, which that
+session can already read and write. The limit: with no report, the create-named identifier
+may still be reported as `known: true` during the first 30 minutes, including after a
+`/clear`; a session whose hooks do not run stays unknown after that window.
+
 **An answer belongs to one run of a process, not to the life of a session** (muster
 #202). The process in a session's pane can be replaced while the session — its name, its
 pane, its creation time — stays as it was: a recovery tool that relaunches the runtime in
@@ -3159,6 +3192,16 @@ about state changes without polling — see §5.5.
 
 A driver implements the operations above for one runtime on one machine.
 
+A **runtime** is one driver on one machine, and its `RuntimeId` names that driver
+(§2.1). The **engine** is the agent program that runtime runs (ADR engine-sleep):
+a runtime therefore says which engine it runs, and two runtimes may name the same
+engine — the terminal and the pipe Claude Code runtimes both run `claude-code`
+(ADR claude-code-pipe). A client groups runtimes by engine rather than by
+comparing runtime names, and `GET /v1/runtimes` reports it as `engine` on every
+row (api-http.md §3.1, muster #1025). A runtime whose driver cannot name its
+engine, and a peer's row that carried none, leave it absent — "nobody said", never
+"no engine".
+
 ### 4.1 Local drivers
 
 Wrap whatever actually runs an agent: a terminal multiplexer session, a managed
@@ -3200,6 +3243,7 @@ DriverCapabilities {
   confirmsDelivery: boolean   // can distinguish submitted from queued
   deliversNextTurn?: boolean  // can give a session a message inside a turn something else starts, never starting one (api-http.md §3.3 `turn: "next"`, muster #749); absent = cannot, and such a send is refused `unsupported`, never delivered as an ordinary one
   supportsResume  : boolean   // sessions survive a service restart
+  sleep?          : boolean   // can stop this runtime's engine when the session is idle and start it again on the next message (#1026); a tri-state like `readsTurns`: absent = NOT DECLARED, never "cannot"; false = this driver does not sleep, so a create naming a sleep time is refused `sleep-unsupported`; true = it does
   supportsPin     : { model: boolean, effort: boolean, agent: boolean }
   validatesModel  : boolean   // checks `model` against the runtime's own list at create and refuses an unknown id `invalid` (§4.3, muster #287)
   remoteControl?  : { toggle: boolean, off: boolean }   // can turn a RUNNING session's remote control on (and off); absent = cannot (muster #269)
@@ -3260,7 +3304,8 @@ half-offered, where the platform cannot deny all three classes. For the opencode
 present on macOS, enforced with the system's `sandbox-exec` and a profile the driver generates, and on
 Linux 6.12 or newer, enforced with Landlock and a seccomp filter applied by the service's own binary
 (`linux-landlock-seccomp`, muster #439, with the same three classes and the stricter closed network
-§2.1 describes); on any other platform or kernel, in the test-only shared mode (one server cannot confine one of its sessions),
+§2.1 describes). Under either mechanism a confined session cannot signal a process outside its
+sandbox, and can still signal one it started (muster #1054); on any other platform or kernel, in the test-only shared mode (one server cannot confine one of its sessions),
 or when the service itself already runs inside a sandbox (a profile cannot be nested), it is absent
 and the reason is in the refusal. On a host that can confine, the opencode driver also declares it
 **only where the runtime was measured to start under the policy** (muster #456): the runtime's own
@@ -3647,6 +3692,24 @@ table above, **absent meaning "as its runtime says"**.
   that uses a part is served or relayed only where that part is declared `true`, because a build that
   predates the parts ignores the field and would start a session without it.
 
+**The tool server check (muster #1040) is an optional driver interface, not a capability field.**
+The service gates it on the declarations above: a runtime that has not declared `supportsAgentSpec`
+true, or lacks a part the definition uses, answers `available: no`, `runtime-takes-none` (a create is
+certain to refuse); one that declares true without implementing `driver.ToolServerChecker` answers
+`not-known`, `runtime-cannot-tell`. The checker answers typed rows or that the create would refuse
+the session, **never an error or a free string**: the service asks it once, for the one session a
+create would build for the request, and `CheckToolServers(ctx, sessions)` starts no process and takes
+no measurement a create has not already asked of a read. A peer is reached through the optional
+`ToolServerCheckRelayer`; a remote driver without it answers `machine-predates-check`, and a peer's
+answer is rebuilt and validated against the request before any of it reaches the caller — closed
+states and evidence, parsed times, unknown reasons mapped to `other`, missing or repeated rows
+rejected. The create stays the authority: availability is judged by the create's own rules before a
+session exists, reachability only as far as each runtime can tell without starting anything (opencode
+judges both fields; Codex judges availability only and reads reachability `not-known`,
+`runtime-cannot-tell` when availability is `yes`, `not-available` when it is `no`, and the same not-known
+reason when availability is `not-known`), and no credential, address, command, header or error text can reach an answer.
+Rules and limits are in api-http.md §3.1.5.
+
 **`deliversToInbox` was removed (muster #600).** The field was always `false`
 since the peer-message route was retired (muster #599). A reader that still
 sends or stores it is unaffected: an unknown capability field is ignored, and a
@@ -3747,6 +3810,12 @@ produce is not a guarantee — it is a hope. Hence:
 - Exceeding it produces `unreachable` with the elapsed time as evidence.
 - A caller may supply a shorter deadline; never a longer one.
 
+A tool server check (§4.3, api-http.md §3.1.5) composes deadlines the same way: the request's deadline —
+the driver's own default when the caller names none, 3 seconds for a relayed check — bounds the whole
+request; an opencode outbound probe runs on the driver's own 10-second context so its answer is cached
+for the next ask, while the request waits no longer than 5 seconds and 90% of what its deadline leaves,
+answering `timed-out` (not-known) for a server still pending. A timeout is never a `no`.
+
 ### 4.5 The Agent Client Protocol runtime (turns, permission requests, record and sandbox built)
 
 **A session can be created, written to, interrupted and closed** (muster #892, #893, the `opencode`
@@ -3766,7 +3835,9 @@ of the service the driver opens one scratch session, keeps the list of its `mode
 guarded as any session is, with a folder of its own, no tool and no prompt, and it is never listed or
 announced. No agent is started for it where the guard or the binary cannot be used. A probe that fails
 is tried again, at last every 10 minutes; a create or a resume that works tries it at once, and also
-reads a list that is more than an hour old anew. The list is kept across a restart and served as
+reads a list that is more than an hour old anew. The list is also read anew when it is half a day old;
+after a read that worked, one that fails keeps the list and is made again after an hour, so the list is
+older than a day only when the reads keep failing (muster #1003). The list is kept across a restart and served as
 `stored` until a probe replaces it, for the same profile and binary only. It names no default, since
 a working folder's configuration can choose another model, and its models are a hint: the create
 is checked against its own session's list. Its `efforts` are each model's levels, read by choosing
@@ -3990,6 +4061,24 @@ changes neither the guard nor the sandbox: `access` `allow` is refused `unsuppor
 sets it, and so is `ask` unless the machine's policy gives the session a sandbox. `agent` is refused
 `unsupported`: the runtime has no agents a name could point to.
 
+**The operator's own rules reach every session** (`codex.instructions`, muster #1037). The absolute paths are
+fixed at start; the files are read on every create and their text is joined into the one developer text, in front
+of the definition and the `contextRef`, kept with the session and sent again as it was on every start. A file
+that cannot be used refuses the create `unsupported`, naming the file and never its content. The rules, the
+definition with its memory index and the `contextRef` are one message, so their limits are stated together and
+the whole is bounded. `muster doctor` (`runtime.codex.instructions`) names a file that cannot be used. This is
+the codex form of `opencode.instructions` (muster #504); the other runtimes are unchanged.
+
+**The tool server check answers availability only** (muster #1040). A create this build would refuse
+before a process starts (the definition's access rule, the sandbox request, an unknown permission mode)
+refuses the check too; otherwise each named server is judged `not-configured`, `outside-selector`, or
+available, with reachability always `not-known` and `runtime-cannot-tell` when availability is `yes`,
+`not-available` when it is `no`, and the same reason when availability is `not-known`. Codex makes no
+start-less probe of its servers, and its per-server rules — a
+credential of eight bytes or more, a program inside a folder the session may use — need the session's
+folders, which the check does not carry. The check starts nothing and measures no host: it never calls
+`checkSandbox`, `mustConfine` or `lookAtHost`.
+
 **What the runtime may declare:**
 
 - `observesState` true, `quota_blocked` included; `observesStall` false.
@@ -4009,7 +4098,7 @@ sets it, and so is `ask` unless the machine's policy gives the session a sandbox
 - `deliversRawKeys`, `observesControlChannel`, `reportsRuntimeSurface`, `isolatesConfiguration`,
   `deliversNextTurn`, `relaunches` false. `composerDigest`, `discard`, `keys` and
   `rename` do not exist on it.
-- `supportsAgentSpec` and `reportsAgent` true; `agentSpecParts` `commands` true, `mcpServers` and `plugins` false.
+- `supportsAgentSpec` and `reportsAgent` true; `agentSpecParts` `commands` and `mcpServers` true, `plugins` false.
 - `isolatesEnvironment` true. `HOME`, `CODEX_*`, `TMPDIR`, `OPENAI_*` and the variables a shell or the
   loader reads before a program runs are reserved: a create that sets one is refused `invalid`.
 - `createPermissionModes` `default`, `auto`, `bypass`, of which the last two start the same session.
@@ -4211,9 +4300,12 @@ failure to observe will report its ignorance as the world's.*
 > reports about itself. The premises below were not outweighed; the thing they
 > were applied to was narrowed. Full argument and what it costs:
 > `docs/adr/258-assistant-turns-read.md`. The route is implemented per driver
-> (`driver.TurnReader`): the terminal runtime, `opencode` (muster #369) and `codex` (#931) do, each
+> (`driver.TurnReader`): the terminal runtime, `opencode` (muster #369), `codex` (#931) and `acp` do, each
 > enforcing the allow-list at the point it reads its own record, and a driver that
-> does not answers `unsupported` (§5.6).
+> does not answers `unsupported` (§5.6). A cut turn's `rest` continuation (#1019,
+> `docs/adr/1019-continuing-a-cut-turn.md`) is the same read and the same allow-list,
+> just the next bounded chunk of one already-returned turn; it adds no new content
+> class or grant.
 >
 > **Narrowed again, on its own route (muster #441, 2026-11-11).** The owner ruled
 > that a session's **full record** may be read through `GET …/{id}/record`
@@ -6425,9 +6517,21 @@ so on that frame the upward scan passed the running line and a session with a
 finished turn above it read `idle`. The row is read on its own terms: it opens in
 the first column, where nothing the agent wrote is drawn, and its verb is painted
 in the glyph's own colour. A shimmer repaints a few letters at a time, so one
-letter in that colour is enough. With no colour on the glyph, the elapsed time
-has to follow the ellipsis; the few frames a turn draws before it counts any
-time are then missed.
+letter in that colour is enough. While a tool runs the whole verb flashes another
+colour than its glyph (muster#1011); such a row is read when every letter is
+painted and the elapsed time is in the brackets after the ellipsis, after a note
+if the runtime puts one there. With no colour on the glyph, that time alone
+decides. The few frames a turn draws before it counts any time are then missed,
+with no colour or in a flash.
+
+**While the reply streams there is no status line at all** (muster#1011), for
+seconds at a time: the screen read `unknown`, or `idle` under an earlier finished
+line. The mode indicator under the composer offers `esc to interrupt` while a
+turn runs and drops it when the turn ends, with a background shell or agent still
+running too, so it is a second witness that the turn is running. Only the
+indicator row is read, the one that opens with a mode's glyph and name: the
+transcript, a user's statusline and the background agents' list hold words that
+are not the runtime's.
 
 **While a request is retried, a countdown stands where the status line was**
 (muster#835): `✻ 529 Overloaded · retrying in 3s · attempt 4/10`, or `✻ Waiting

@@ -692,7 +692,7 @@ func TestReconcileStartTimeReadNeedsABoundOfItsOwn(t *testing.T) {
 // multiplexer read — after it took its "before" snapshot, before it saves — and
 // a Create's record is written in that window. The listing must not save its
 // older copy back over it: the new session must still carry its asserted name
-// and marker once the listing lands, and the next real read must report both.
+// once the listing lands, and the next real read must report it.
 func TestListingInFlightDoesNotDropACreateRecord(t *testing.T) {
 	dir := remembered(t) // records alpha💬 and beta
 	f := twoSessions()
@@ -714,7 +714,7 @@ func TestListingInFlightDoesNotDropACreateRecord(t *testing.T) {
 
 	// The Create's own write, made while the listing is between its load and
 	// its save. The session it names is not one this listing's read saw.
-	d.noteAssertedName("gamma💬", "/work/gamma", "gamma💬", "💬", true, createRun{})
+	d.noteAssertedName("gamma💬", "/work/gamma", "gamma💬", createRun{})
 
 	release()
 	if err := <-done; err != nil {
@@ -726,11 +726,11 @@ func TestListingInFlightDoesNotDropACreateRecord(t *testing.T) {
 	if !ok {
 		t.Fatalf("a listing in flight dropped the record a Create had just written: %+v", d.loadRecords())
 	}
-	if rec.Name != "gamma💬" || rec.publishedMarker() != "💬" {
+	if rec.Name != "gamma💬" {
 		t.Errorf("the surviving record lost its asserted identity: %+v", rec)
 	}
 
-	// And the session, once it is live, still reports that identity and marker.
+	// And the session, once it is live, still reports that identity.
 	f.addSession(fakeSession{name: "gamma💬", paneID: "%gamma", cwd: "/work/gamma",
 		pid: 900, created: 1785760000, title: "2_1_220"}, idleFixtureFor("gamma"))
 	col, err := d.List(context.Background(), fleet.SystemRequest(), listAll())
@@ -740,9 +740,6 @@ func TestListingInFlightDoesNotDropACreateRecord(t *testing.T) {
 	s, ok := sessionByID(col, "gamma💬")
 	if !ok {
 		t.Fatalf("the created session is missing from the read: %v", idsOf(col))
-	}
-	if s.Marker != "💬" {
-		t.Errorf("the created session lost its marker: got %q, want 💬", s.Marker)
 	}
 	if s.IdentityAssertion == nil || s.IdentityAssertion.Asserted != "gamma💬" {
 		t.Errorf("the created session lost its asserted name: got %+v, want gamma💬", s.IdentityAssertion)
@@ -767,7 +764,7 @@ func TestListKeepsACreateRecordWrittenAfterItsSessionRead(t *testing.T) {
 		out, err := base(ctx, name, args...)
 		if err == nil && len(args) > 0 && args[0] == "list-panes" {
 			once.Do(func() {
-				d.noteAssertedName("gamma💬", "/work/gamma", "gamma💬", "💬", true, createRun{})
+				d.noteAssertedName("gamma💬", "/work/gamma", "gamma💬", createRun{})
 			})
 		}
 		return out, err
@@ -780,7 +777,7 @@ func TestListKeepsACreateRecordWrittenAfterItsSessionRead(t *testing.T) {
 	if !ok {
 		t.Fatalf("a Create that finished just after the session read was dropped: %+v", d.loadRecords())
 	}
-	if rec.Name != "gamma💬" || rec.publishedMarker() != "💬" {
+	if rec.Name != "gamma💬" {
 		t.Errorf("the surviving record lost its asserted identity: %+v", rec)
 	}
 }
@@ -788,8 +785,8 @@ func TestListKeepsACreateRecordWrittenAfterItsSessionRead(t *testing.T) {
 // muster #855, the regression the first shape of this fix introduced. Judging
 // drift against the snapshot taken BEFORE the read made a rename that completed
 // mid-listing look like drift, and reassertNames renamed the session BACK to
-// its old name. The identity and marker decision must be made against the
-// records as of the END of the read, so a rename that landed in the window is
+// its old name. The identity decision must be made against the records as of
+// the END of the read, so a rename that landed in the window is
 // seen at its new name and left alone.
 func TestListDoesNotUndoARenameCompletedInFlight(t *testing.T) {
 	ctx := context.Background()
@@ -848,7 +845,7 @@ func TestListDoesNotUndoARenameCompletedInFlight(t *testing.T) {
 // the listing is in flight. The listing must not complete that stub from the
 // OLD run it happened to read — doing so stamps the new record with the old
 // start time, which the next listing reads as a recycled name and answers by
-// dropping the asserted name and marker.
+// dropping the asserted name.
 func TestListDoesNotStampACreateStubWithAnOldRun(t *testing.T) {
 	dir := remembered(t)
 	f := twoSessions()
@@ -874,7 +871,7 @@ func TestListDoesNotStampACreateStubWithAnOldRun(t *testing.T) {
 
 	// The old run ends and a Create writes a stub for the same name while the
 	// listing is in flight. The listing's own read still holds the old run.
-	d.noteAssertedName("beta", "/work/beta", "beta", "💬", true, createRun{})
+	d.noteAssertedName("beta", "/work/beta", "beta", createRun{})
 
 	release()
 	if err := <-done; err != nil {
@@ -887,13 +884,13 @@ func TestListDoesNotStampACreateStubWithAnOldRun(t *testing.T) {
 	if !rec.Created.IsZero() {
 		t.Fatalf("the listing stamped the Create's stub with the old run's start time %s: %+v", rec.Created, rec)
 	}
-	if rec.Name != "beta" || rec.publishedMarker() != "💬" {
+	if rec.Name != "beta" {
 		t.Errorf("the stub lost the identity the Create asserted: %+v", rec)
 	}
 
 	// The Create's own run is now what is live. The next listing, which sees
 	// the stub in its own "before", completes it from the NEW run and keeps
-	// the asserted name and marker.
+	// the asserted name.
 	f.dropSession("beta")
 	f.addSession(fakeSession{name: "beta", paneID: "%3", cwd: "/work/beta",
 		pid: 300, created: 1785760000, title: "2_1_220"}, idleFixtureFor("beta"))
@@ -903,15 +900,11 @@ func TestListDoesNotStampACreateStubWithAnOldRun(t *testing.T) {
 		t.Fatal(err)
 	}
 	rec = d.loadRecords()["beta"]
-	if rec.Name != "beta" || rec.publishedMarker() != "💬" {
+	if rec.Name != "beta" {
 		t.Fatalf("the next listing dropped the identity the Create asserted: %+v", rec)
 	}
-	s, ok := sessionByID(col, "beta")
-	if !ok {
+	if _, ok := sessionByID(col, "beta"); !ok {
 		t.Fatalf("the created session is missing from the read: %v", idsOf(col))
-	}
-	if s.Marker != "💬" {
-		t.Errorf("the created session lost its marker: got %q, want 💬", s.Marker)
 	}
 }
 
@@ -944,7 +937,7 @@ func TestListKeepsACreateRecordForANameTheListingReadAsEnded(t *testing.T) {
 
 	// A Create of the now-free name writes its record while the listing is in
 	// flight. This listing's read never saw any beta session.
-	d.noteAssertedName("beta", "/work/beta", "beta", "💬", true, createRun{})
+	d.noteAssertedName("beta", "/work/beta", "beta", createRun{})
 
 	release()
 	if err := <-done; err != nil {
@@ -956,12 +949,12 @@ func TestListKeepsACreateRecordForANameTheListingReadAsEnded(t *testing.T) {
 	if !ok {
 		t.Fatalf("a listing dropped the record of a Create that reused an ended name: %+v", d.loadRecords())
 	}
-	if !rec.Created.IsZero() || rec.Name != "beta" || rec.publishedMarker() != "💬" {
+	if !rec.Created.IsZero() || rec.Name != "beta" {
 		t.Fatalf("the surviving record was not left as the Create wrote it: %+v", rec)
 	}
 
 	// The Create's run is now live. The next listing, which has the stub in its
-	// own "before", fills it and the session keeps its asserted name and marker.
+	// own "before", fills it and the session keeps its asserted name.
 	f.addSession(fakeSession{name: "beta", paneID: "%3", cwd: "/work/beta",
 		pid: 300, created: 1785760000, title: "2_1_220"}, idleFixtureFor("beta"))
 	col, err := d.List(context.Background(), fleet.SystemRequest(), listAll())
@@ -969,15 +962,12 @@ func TestListKeepsACreateRecordForANameTheListingReadAsEnded(t *testing.T) {
 		t.Fatal(err)
 	}
 	rec = d.loadRecords()["beta"]
-	if rec.Name != "beta" || rec.publishedMarker() != "💬" {
+	if rec.Name != "beta" {
 		t.Fatalf("the next listing dropped the identity the Create asserted: %+v", rec)
 	}
 	s, ok := sessionByID(col, "beta")
 	if !ok {
 		t.Fatalf("the created session is missing from the read: %v", idsOf(col))
-	}
-	if s.Marker != "💬" {
-		t.Errorf("the created session lost its marker: got %q, want 💬", s.Marker)
 	}
 	if s.IdentityAssertion == nil || s.IdentityAssertion.Asserted != "beta" {
 		t.Errorf("the created session lost its asserted name: got %+v, want beta", s.IdentityAssertion)
@@ -989,7 +979,7 @@ func TestListKeepsACreateRecordForANameTheListingReadAsEnded(t *testing.T) {
 // from start to end and fills that record in, and only then does A save. A's
 // rows still hold the old run's start time, so A takes the recycled-name case
 // and replaces the Create's record with an empty one for the old run — losing
-// the asserted name and marker B had just persisted. A may replace a record
+// the asserted name B had just persisted. A may replace a record
 // only when it is the same one A read (muster #855).
 func TestListDoesNotOverwriteACreateRecordAnotherListingFilled(t *testing.T) {
 	dir := remembered(t) // records alpha💬 and beta (beta's run created 1785600001)
@@ -1009,7 +999,7 @@ func TestListDoesNotOverwriteACreateRecordAnotherListingFilled(t *testing.T) {
 			f.dropSession("beta")
 			f.addSession(fakeSession{name: "beta", paneID: "%3", cwd: "/work/beta",
 				pid: 300, created: betaCreated, title: "2_1_220"}, idleFixtureFor("beta"))
-			d.noteAssertedName("beta", "/work/beta", "beta", "💬", true, createRun{})
+			d.noteAssertedName("beta", "/work/beta", "beta", createRun{})
 			// Listing B runs from start to end: it sees the Create's run live
 			// and fills the stub in.
 			if _, err := d.List(context.Background(), fleet.SystemRequest(), listAll()); err != nil {
@@ -1024,14 +1014,14 @@ func TestListDoesNotOverwriteACreateRecordAnotherListingFilled(t *testing.T) {
 	}
 
 	rec := d.loadRecords()["beta"]
-	if rec.Name != "beta" || rec.publishedMarker() != "💬" {
+	if rec.Name != "beta" {
 		t.Fatalf("listing A overwrote the record a Create wrote and listing B filled: %+v", rec)
 	}
 	if rec.Created.Equal(time.Unix(1785600001, 0)) {
 		t.Fatalf("listing A put the old run's start time back on the record: %+v", rec)
 	}
 
-	// The live session still reports the asserted name and marker.
+	// The live session still reports the asserted name.
 	col, err := d.List(context.Background(), fleet.SystemRequest(), listAll())
 	if err != nil {
 		t.Fatal(err)
@@ -1039,9 +1029,6 @@ func TestListDoesNotOverwriteACreateRecordAnotherListingFilled(t *testing.T) {
 	s, ok := sessionByID(col, "beta")
 	if !ok {
 		t.Fatalf("the created session is missing from the read: %v", idsOf(col))
-	}
-	if s.Marker != "💬" {
-		t.Errorf("the created session lost its marker: got %q, want 💬", s.Marker)
 	}
 	if s.IdentityAssertion == nil || s.IdentityAssertion.Asserted != "beta" {
 		t.Errorf("the created session lost its asserted name: got %+v, want beta", s.IdentityAssertion)

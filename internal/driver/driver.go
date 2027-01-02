@@ -10,11 +10,14 @@ package driver
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	fleet "github.com/futurelastic/muster"
 )
@@ -580,6 +583,55 @@ type LabelRelayer interface {
 // turns remote control on opens a disconnect dialog when it is already on.
 type RemoteControlSetter interface {
 	SetRemoteControl(ctx context.Context, req fleet.Request, ref fleet.SessionRef, enabled bool) (fleet.Ack, error)
+}
+
+// Sleeper is an OPTIONAL capability: a driver whose runtime can stop its engine
+// when the session is idle and start it again on the next message (muster
+// #1026; the contract in docs/adr/engine-sleep.md). A driver that cannot stop an
+// idle engine declares no DriverCapabilities.Sleep and is never asked.
+//
+// SetSleep changes how long the session's engine may stay idle before it is
+// stopped: fleet.SleepNever to never stop it for idleness, or a finite duration.
+// Empty means the caller named none. It is the route POST …/sleep and the carry
+// a relaunch hands back; a create's value reaches Create as SessionSpec.SleepAfter.
+//
+// # What an implementation must do (the doc #1029 and #1033 implement)
+//
+//   - spec.SleepAfter == "" means nobody said: the driver applies ITS OWN default
+//     (`never`, unless it has one such as opencode's FLEET_OPENCODE_IDLE_STOP).
+//     The service never fills in `"never"` when the machine's configuration names
+//     no default.
+//   - The value persists with the session: through a rename, a service restart
+//     and a revive.
+//   - State.Engine is reported on every state read and listing; a change
+//     publishes session.state. A sleeping session reads `idle`, never `dead` or
+//     `unknown`, and announces no close.
+//   - A message wakes the engine. A read never does, nor does SetSleep, rename,
+//     close, or a held `turn: "next"` message.
+//   - Interrupt, respond and keys. A sleeping session has no turn, question or
+//     approval open (ADR decision 4), so these have nothing to act on: none may
+//     start a turn or send a message. Whether the driver starts the engine to
+//     answer is the driver's choice — the outcome is the same, only the cost
+//     differs. A new driver should not: accept the interrupt with a note that no
+//     turn runs, refuse the respond as for a request already answered. opencode
+//     keeps starting its server, however the time was set.
+//   - The clock starts when an answer is finished. A shorter time that has
+//     already passed applies at once.
+type Sleeper interface {
+	SetSleep(ctx context.Context, req fleet.Request, ref fleet.SessionRef, after fleet.SleepAfter) (fleet.Ack, error)
+}
+
+// IdleStopper is an OPTIONAL marker beside Sleeper (muster #1026): a driver that
+// does not declare DriverCapabilities.Sleep but stops idle engines by a setting
+// of its own. opencode reports true when FLEET_OPENCODE_IDLE_STOP is set and the
+// driver is not in shared mode.
+//
+// It exists so a create carrying `"never"` can be judged against the operator's
+// bounds even though the runtime does not declare `sleep`: with a `longest` set,
+// `never` is out of bounds (nothing bounds a driver that never stops on its own,
+// but one that DOES stop must let the operator cap it).
+type IdleStopper interface {
+	StopsIdleEngines() bool
 }
 
 // Switcher is an OPTIONAL capability: a driver whose runtime can change a
@@ -1222,15 +1274,6 @@ type UnaskedWriter interface {
 	SetUnaskedWrites(func(sessionID string))
 }
 
-// MarkerEnvironment is an OPTIONAL capability (muster #714): a driver whose
-// machine environment can be scoped to a session marker says whether spec would
-// be started with a different set of it without that marker. A paced relaunch
-// cannot pass a marker the session's name no longer ends with — the create would
-// append it — so it leaves such a session alone instead.
-type MarkerEnvironment interface {
-	EnvironmentNeedsMarker(spec fleet.SessionSpec) bool
-}
-
 // ReservedEnvReporter is an OPTIONAL capability: a driver whose delivery
 // module needs to be the sole setter of some environment variables for a
 // session's agent process (#180). Session create refuses caller-supplied env
@@ -1472,12 +1515,37 @@ type ModelsReporter interface {
 	Models() fleet.RuntimeModels
 }
 
+// EngineReporter is another OPTIONAL capability, same shape: a driver that can
+// name the engine (agent program) its runtime runs (muster #1025), from what it
+// already holds and without a network call. GET /v1/runtimes calls it for every
+// local row, so an implementation must be as cheap as Capabilities(), and the
+// value must be stable — an engine's name does not change with the state of the
+// machine.
+//
+// Engine is coarser than the runtime id: two drivers may run the same engine
+// ("claude-code" for both the terminal and the pipe Claude Code runtimes, ADR
+// claude-code-pipe), and a client groups runtimes by engine instead of reading
+// the runtime's name.
+//
+// Optional rather than part of Driver because a driver fronting a peer has no
+// engine of its own — the peer names one per runtime it reports — and the stub
+// runtime, which runs no agent program at all, has none to name. A driver
+// without it, or one that cannot say, leaves the row without an engine: "nobody
+// said" (§5.7), never a made-up name.
+type EngineReporter interface {
+	Engine() fleet.EngineId
+}
+
 // PeerRuntime is one runtime a peer reported for itself: its id, and what the
 // peer said about it, each as a Driver reports its own (muster #459).
 type PeerRuntime struct {
 	Runtime      fleet.RuntimeId
 	Capabilities fleet.DriverCapabilities
 	Models       fleet.RuntimeModels
+	// Engine is the agent program the peer's row named for this runtime (muster
+	// #1025), empty when the peer's row carried none — an older peer, or one
+	// whose driver cannot say. It is passed on exactly as read, never guessed.
+	Engine fleet.EngineId
 }
 
 // PeerRuntimesReporter is another OPTIONAL capability, same shape: a driver that
@@ -1826,3 +1894,31 @@ const (
 	// screen moved or another writer held the session. It is tried again.
 	AccountChangeRefused AccountChangeReason = "refused"
 )
+
+// TurnChunk (muster #1019) validates a continuation offset into the whole joined
+// UTF-8 text of one turn and returns the next chunk of at most
+// fleet.MaxTurnTextBytes bytes, cut on a rune start. offset is the byte offset
+// the continuation cursor names. ok is false when offset is not a valid place
+// in whole: 0 or below, at or past its end, or inside a character. end is the
+// offset where the next chunk, if any, begins; end < len(whole) means more
+// follows.
+func TurnChunk(whole string, offset int) (chunk string, end int, ok bool) {
+	if offset <= 0 || offset >= len(whole) || !utf8.RuneStart(whole[offset]) {
+		return "", 0, false
+	}
+	end = offset + fleet.MaxTurnTextBytes
+	if end >= len(whole) {
+		return whole[offset:], len(whole), true
+	}
+	for end > offset && !utf8.RuneStart(whole[end]) {
+		end--
+	}
+	return whole[offset:end], end, true
+}
+
+// TurnDigest is the identity of a turn's whole joined text in a continuation
+// cursor (muster #1019): the first 16 bytes of the SHA-256, in hex.
+func TurnDigest(whole string) string {
+	sum := sha256.Sum256([]byte(whole))
+	return hex.EncodeToString(sum[:16])
+}

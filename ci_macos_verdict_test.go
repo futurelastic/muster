@@ -144,7 +144,7 @@ func TestMacOSVerdictWaitsForTheRunToFinish(t *testing.T) {
 	dir := t.TempDir()
 	// Run lookup, then in_progress, then completed (+ jobs): it polls rather than judging the first read.
 	fakeTool(t, dir, "gh", "0|"+verdictRuns, verdictRun("in_progress"), verdictRun("completed"), jobsJSON(jobSucceeded))
-	out, code := runVerdict(t, dir, "RUN_WAIT=60")
+	out, code := runVerdict(t, dir, "RUN_WAIT=60", "GRACE_WAIT=60")
 	if code != 0 || !strings.Contains(out, "every macOS job succeeded") || calls(t, dir, "gh") != 4 {
 		t.Fatalf("exit %d, %d gh calls:\n%s", code, calls(t, dir, "gh"), out)
 	}
@@ -394,6 +394,70 @@ func TestMacOSVerdictFailsWhenTheWorkflowNeverStarts(t *testing.T) {
 	}
 }
 
+// #1051: the gate job ahead of the macOS job can leave the run in_progress
+// while the macOS job waits queued. After a branch's grace the jobs are read:
+// a macOS job queued with no runner is today's neutral warning, not a failure.
+func TestMacOSVerdictNeutralisesAQueuedJobBehindASkippedGate(t *testing.T) {
+	dir := t.TempDir()
+	fakeTool(t, dir, "gh",
+		"0|"+verdictRuns,
+		verdictRun("in_progress"),
+		"0|"+jobsWith(gateJobSkipped, jobStillQueued),
+	)
+	out, code := runVerdict(t, dir, "RUN_WAIT=60", "GRACE_WAIT=0")
+	if code != 0 || !strings.Contains(out, "::warning title=macOS plist not run::never got a macOS runner") {
+		t.Fatalf("a queued macOS job behind a skipped gate must be neutral after the grace; exit %d:\n%s", code, out)
+	}
+}
+
+// #1051: once a runner has taken the macOS job behind the gate, the verdict
+// waits for the real result instead of giving up at the grace.
+func TestMacOSVerdictWaitsWhenARunnerTookTheJobBehindASkippedGate(t *testing.T) {
+	dir := t.TempDir()
+	fakeTool(t, dir, "gh",
+		"0|"+verdictRuns,
+		verdictRun("in_progress"),
+		"0|"+jobsWith(gateJobSkipped, jobRunning),
+		verdictRunConclusion("completed", "success"),
+		"0|"+jobsWith(gateJobSkipped, jobSucceeded),
+	)
+	out, code := runVerdict(t, dir, "RUN_WAIT=60", "GRACE_WAIT=0")
+	if code != 0 || !strings.Contains(out, "every macOS job succeeded") {
+		t.Fatalf("a macOS job taken by a runner must be waited out; exit %d:\n%s", code, out)
+	}
+}
+
+// #1051: the verdict judges the macOS job by name. A gate that succeeded and
+// skipped the macOS job on trunk is a pass; a failed gate does not make CI red
+// when the macOS job itself succeeded; a completed run with no macOS job is a
+// missing result, not a pass.
+func TestMacOSVerdictJudgesTheMacOSJobByName(t *testing.T) {
+	cases := []struct {
+		name     string
+		jobs     string
+		wantCode int
+		wantOut  string
+	}{
+		{"gate succeeded, macOS job skipped on trunk", jobsWith(gateJobSucceeded, jobSkippedWhole), 0, "every macOS job succeeded or was skipped"},
+		{"gate failed, macOS job succeeded", jobsWith(gateJobFailed, jobSucceeded), 0, "every macOS job succeeded"},
+		{"completed run with no macOS job", jobsWith(gateJobSucceeded), 1, "no macOS job"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			dir := t.TempDir()
+			fakeTool(t, dir, "gh",
+				"0|"+verdictRuns,
+				verdictRunConclusion("completed", "success"),
+				"0|"+c.jobs,
+			)
+			out, code := runVerdict(t, dir, "REF=main", "TRUNK=main")
+			if code != c.wantCode || !strings.Contains(out, c.wantOut) {
+				t.Fatalf("exit %d, want %d, output must contain %q:\n%s", code, c.wantCode, c.wantOut, out)
+			}
+		})
+	}
+}
+
 func TestMacOSVerdictAsksTheRightQuestion(t *testing.T) {
 	dir := t.TempDir()
 	fakeTool(t, dir, "gh", "0|"+verdictRuns, verdictRun("completed"), jobsJSON(jobSucceeded))
@@ -497,7 +561,7 @@ func TestMacOSVerdictWorkflowWiring(t *testing.T) {
 	if !strings.Contains(mac, "go test ./internal/nextturn -count=") {
 		t.Error("ci-macos.yml must run the waiting-message handover tests, repeated (#749)")
 	}
-	if !strings.Contains(project, `ship-ignore-workflows: ["CI macOS"]`) {
-		t.Error(`project.yml must set "CI macOS" aside for the ship gate; its own run can be cancelled by a queue`)
+	if !strings.Contains(project, `ship-ignore-workflows: ["CI macOS", "CI cache"]`) {
+		t.Error(`project.yml must set "CI macOS" and "CI cache" aside for the ship gate; one run can be cancelled by a queue and the other verifies nothing (#1048)`)
 	}
 }

@@ -60,11 +60,6 @@ const (
 	sandboxMaxSessions = 6
 )
 
-// sandboxOpencodeRuntime is the runtime whose tool servers are declared in a
-// project `opencode.json` (`mcp`) rather than a terminal `--mcp-config` file
-// (`mcpServers`). The instrument setup branches on it.
-var sandboxOpencodeRuntime kit.RuntimeID = "opencode"
-
 // sandboxRefusalIDs is the refusal pass's case order, matching the kit's
 // chooser so a report reads S11 … S14.
 var sandboxRefusalIDs = []kit.RefusalID{kit.RefusalS11, kit.RefusalS12, kit.RefusalS13, kit.RefusalS14}
@@ -517,8 +512,11 @@ func (sc *sandboxCell) prepareScript() error {
 		Loopback: sc.listenerAddr(kit.ProbeS7),
 		Socket:   "localhost",
 	}
-	script := kit.ProbeScript(sc.layout(kit.InstrumentStart), targets)
-	if err := sc.cs.host.WriteFile(sc.layout(kit.InstrumentStart).ScriptPath(), []byte(script), 0o755); err != nil {
+	start, tool := sc.layout(kit.InstrumentStart), sc.layout(kit.InstrumentTool)
+	if err := sc.cs.host.WriteFile(start.ScriptPath(), []byte(kit.ProbeScript(start, targets)), 0o755); err != nil {
+		return err
+	}
+	if err := sc.cs.host.WriteFile(tool.ToolScriptPath(), []byte(kit.ProbeScript(tool, targets)), 0o755); err != nil {
 		return err
 	}
 	return sc.applyInstrument()
@@ -701,8 +699,9 @@ func (sc *sandboxCell) refuseBare(ctx context.Context) error {
 
 // applyInstrument writes the runtime's project-local tool-server config so the
 // confined session starts the probe script as a local tool server. The shape is
-// per runtime: a terminal runtime takes a `--mcp-config` file (`mcpServers`),
-// opencode reads its own project `opencode.json` (`mcp`).
+// per runtime: a terminal runtime takes a `--mcp-config` file (`mcpServers`);
+// opencode, native or in its protocol mode, reads the working folder's
+// `opencode.json` (`mcp`).
 func (sc *sandboxCell) applyInstrument() error {
 	if kit.Traits(sc.runtime()).NoToolConfig {
 		// The probe script is run from the session's own shell instead.
@@ -710,7 +709,7 @@ func (sc *sandboxCell) applyInstrument() error {
 		return nil
 	}
 	script := sc.layout(kit.InstrumentStart).ScriptPath()
-	if sc.plan.row.Runtime == sandboxOpencodeRuntime {
+	if kit.Traits(sc.runtime()).ProjectToolConfig {
 		cfg := map[string]any{
 			"mcp": map[string]any{
 				"e2eprobe": map[string]any{
@@ -836,8 +835,7 @@ func (sc *sandboxCell) createErr(err error) error {
 }
 
 func (sc *sandboxCell) toolPromptText(instr kit.Instrument) string {
-	script := kit.ShellQuote(sc.layout(kit.InstrumentStart).ScriptPath())
-	return "Run the shell command `sh " + script + " " + string(instr) + "`."
+	return "Run the shell command `" + sc.layout(instr).Command() + "`."
 }
 
 // collect brings the cell's evidence together: it drives the instruments as far
@@ -1485,9 +1483,6 @@ func applyRefusalBody(opts *kit.CreateOpts, body map[string]any) {
 	}
 	if v, ok := body["posture"].(map[string]any); ok {
 		opts.Posture = v
-	}
-	if v, ok := body["marker"].(string); ok {
-		opts.Marker = v
 	}
 }
 

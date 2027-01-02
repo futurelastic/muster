@@ -27,7 +27,7 @@ var goroutineStarts = map[string][]goroutineStart{
 	"bus.go:loop":        {{test: "TestRecover_ABusLoopThatPanickedConnectsAgain"}},
 	"bus.go:lose":        {{reason: "a timer that closes an unused connection; reads nothing"}},
 
-	"catalogstore.go:startCatalogRefresh": {{test: "TestRecover_AStartUpCatalogReadThatPanickedKeepsTheStoredList"}},
+	"catalogrefresh.go:startCatalogRefresh": {{test: "TestRecover_AStartUpCatalogReadThatPanickedKeepsTheStoredList"}},
 
 	"compat_wire2.go:openWire2Events":      {{reason: "part of `muster compat`, a command of its own; the service never runs it"}},
 	"compat_wire2_stub.go:startCompatStub": {{reason: "part of `muster compat`; an http.Server, which recovers its handlers"}},
@@ -76,6 +76,8 @@ var goroutineStarts = map[string][]goroutineStart{
 	"subscribe.go:Subscribe":     {{reason: "waits for a connection the feed's loop opens; reads nothing of the engine's"}},
 	"subscribe.go:attachOrRetry": {{test: "TestRecover_ALateAttachThatPanickedEndsTheStreamAsAGap"}},
 	"subscribe.go:openBus":       {{reason: "a timer that cancels a connection attempt; reads nothing"}},
+
+	"toolservercheck.go:remoteCheck": {{test: "TestRecover_ARemoteToolCheckThatPanickedAnswersItsWaitersNotKnown"}},
 
 	"trail.go:turnOverTrail": {{reason: "reads the process table"}},
 

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"net"
 	"net/http"
@@ -967,6 +968,52 @@ func TestDoctorOpencodeDirsRow(t *testing.T) {
 	rows := runChecks(context.Background(), env)
 	if row := rowByID(t, rows, "runtime.opencode.dirs"); row.Status != statusWarn || !strings.Contains(row.Summary, "3 opencode session directory") {
 		t.Errorf("through runChecks: %+v", row)
+	}
+}
+
+// muster #999: the model list is warned about past two days, by the age of the
+// catalog it was fetched from, however recently it was read.
+func TestCheckOpencodeModels(t *testing.T) {
+	now := time.Date(2026, 1, 10, 0, 0, 0, 0, time.UTC)
+	ago := func(d time.Duration) int64 { return now.Add(-d).UnixMilli() }
+	for _, tc := range []struct {
+		name                  string
+		read, fetched, failed int64
+		summary               string
+		want                  rowStatus
+	}{
+		{name: "refreshed today", read: ago(time.Hour), fetched: ago(3 * time.Hour), want: statusPass, summary: "refreshed 3 hour(s) ago"},
+		{name: "just under two days", read: ago(time.Hour), fetched: ago(47 * time.Hour), want: statusPass, summary: "refreshed 47 hour(s) ago"},
+		{name: "read today, fetched last week", read: ago(time.Hour), fetched: ago(7 * 24 * time.Hour), failed: ago(time.Hour), want: statusWarn, summary: "7 days old; the last refresh, 1 hour(s) ago, failed"},
+		{name: "one failure since a fresh list", read: ago(time.Hour), fetched: ago(13 * time.Hour), failed: ago(time.Hour), want: statusPass, summary: "failed"},
+		{name: "never refreshed, the last try failed", read: ago(time.Hour), failed: ago(time.Hour), want: statusWarn, summary: "never been refreshed"},
+		{name: "an older build's file, old", read: ago(72 * time.Hour), want: statusWarn, summary: "last read 3 days ago"},
+		{name: "an older build's file, fresh", read: ago(time.Hour), want: statusPass, summary: "no refresh is recorded yet"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := t.TempDir()
+			dir := filepath.Join(state, "opencode")
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			raw := fmt.Sprintf(`{"version":1,"readAtMs":%d,"ids":["openai/a"],"fetchedAtMs":%d,"refreshFailedAtMs":%d}`, tc.read, tc.fetched, tc.failed)
+			if err := os.WriteFile(filepath.Join(dir, "catalog.json"), []byte(raw), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			row := checkOpencodeModels(true, state, now)
+			if row.Status != tc.want || !strings.Contains(row.Summary, tc.summary) {
+				t.Errorf("row = %s %q, want %s holding %q", row.Status, row.Summary, tc.want, tc.summary)
+			}
+		})
+	}
+	for name, row := range map[string]doctorRow{
+		"not enabled":    checkOpencodeModels(false, t.TempDir(), now),
+		"no state dir":   checkOpencodeModels(true, "", now),
+		"nothing stored": checkOpencodeModels(true, t.TempDir(), now),
+	} {
+		if row.Status != statusSkip {
+			t.Errorf("%s: status %s, want skip (%s)", name, row.Status, row.Summary)
+		}
 	}
 }
 

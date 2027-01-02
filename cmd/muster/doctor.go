@@ -420,6 +420,11 @@ func runChecks(ctx context.Context, env doctorEnv) []doctorRow {
 	}
 	c.add(checkOpencodeProviders(getenv("FLEET_RUNTIME_OPENCODE") == "1", getenv("FLEET_OPENCODE_PROVIDERS")))
 	c.add(checkOpencodeGrant(getenv("FLEET_RUNTIME_OPENCODE") == "1", getenv("FLEET_STATE_DIR"), getenv("FLEET_OPENCODE_PROVIDERS"), time.Now()))
+	doctorNow := env.Now
+	if doctorNow == nil {
+		doctorNow = time.Now
+	}
+	c.add(checkOpencodeModels(getenv("FLEET_RUNTIME_OPENCODE") == "1", getenv("FLEET_STATE_DIR"), doctorNow()))
 	var credRules credrule.Rules
 	var credEnv []sessionenv.Entry
 	if cfg != nil {
@@ -454,6 +459,7 @@ func runChecks(ctx context.Context, env doctorEnv) []doctorRow {
 
 	c.add(checkCodexRuntime(cfg, hostOS()))
 	c.add(checkCodexGuard(cfg, hostOS()))
+	c.add(checkCodexInstructions(cfg, hostOS()))
 	c.add(checkCodexSeats(cfg, getenv("FLEET_STATE_DIR")))
 	checkACP(ctx, c, cfg, getenv("FLEET_STATE_DIR"), hostOS())
 
@@ -492,6 +498,11 @@ func runChecks(ctx context.Context, env doctorEnv) []doctorRow {
 	} else {
 		c.add(checkCodexSandbox(cfg, hostOS(), measureHost, codex.SystemProblem))
 	}
+	if c.skipped("runtime.codex.mcp") {
+		c.add(doctorRow{ID: "runtime.codex.mcp"})
+	} else {
+		c.add(checkCodexMCP(cfg, cfgFailed))
+	}
 	// The operator's sandbox policy (#438), judged against the same host report. Only
 	// decidable once the file loads; a machine with no sandbox rule measures nothing.
 	switch {
@@ -500,14 +511,27 @@ func runChecks(ctx context.Context, env doctorEnv) []doctorRow {
 	case cfgFailed:
 		c.add(doctorRow{ID: "sandbox.policy", Status: statusSkip, Summary: "undecidable until config.load passes", Refs: []int{438}})
 	default:
-		// The Agent Client Protocol runtimes are enabled by the file. The agent of
-		// their one profile needs loopback, so on Linux they cannot keep a closed rule.
+		// The Agent Client Protocol runtimes and the codex runtime are enabled by the
+		// file (muster #1039), so the sandbox.policy row judges a rule that names
+		// codex exactly where the file turns the runtime on. The agent of an ACP
+		// profile needs loopback, so on Linux they cannot keep a closed rule.
 		enabled := append(enabledRuntimes(runtime, getenv("FLEET_RUNTIME_OPENCODE") == "1"), cfg.acpRuntimes()...)
+		if _, on := cfg.codexPackage(); on {
+			enabled = append(enabled, codex.DefaultRuntime)
+		}
 		c.add(checkSandboxPolicy(cfg.createPolicy(), enabled,
 			strings.ToLower(getenv("FLEET_TMUX_SANDBOX")) == "off", measureHost, cfg.acpRuntimes()...))
 	}
 	// The operator's default package cache (#499): usable seed, and a runtime that can
 	// start from it. A machine with no packageCache rule measures nothing.
+	//
+	// muster #1039 records the choice: this row deliberately does NOT count codex,
+	// nor an ACP runtime, the way the sandbox.policy row above now does. Only opencode
+	// starts a session from a package cache, and codex refuses `sandbox.packageCache`
+	// outright; counting it would turn a scoped rule's "reaches no runtime" into a
+	// warning about a runtime that was never able to use a cache, on a rule whose
+	// scope never meant to include it. The seed is still judged (usable or not) for
+	// every rule; only the "can this runtime start from it" half stays opencode's.
 	switch {
 	case c.skipped("packagecache.policy"):
 		c.add(doctorRow{ID: "packagecache.policy"})
@@ -516,11 +540,11 @@ func runChecks(ctx context.Context, env doctorEnv) []doctorRow {
 	default:
 		c.add(checkPackageCachePolicy(cfg.createPolicy(), enabledRuntimes(runtime, getenv("FLEET_RUNTIME_OPENCODE") == "1"), measureHost))
 	}
-	// Rules that still name the deprecated marker (#934). No row on a machine with none.
-	if row, ok := checkDeprecatedMarkers(cfg); ok {
+	// The operator's machine-wide sleep bounds (#1026): the values a create and
+	// the sleep route are held to. A machine with no `sleep` key gets no row.
+	if row, ok := checkSleepPolicy(cfg); ok {
 		c.add(row)
 	}
-
 	// --- the service manager's own record (Windows only) -----------------------
 	// muster installs no service manager; where the supported one is a scheduled
 	// task, this row reads what that task says. No row elsewhere, so a Unix
@@ -979,6 +1003,13 @@ func validateConfigExtras(cfg *fileConfig, getenv func(string) string) error {
 	if err := createpolicy.Validate(cfg.createPolicy(), knownRuntimeIDs(cfg.acpRuntimes()...)); err != nil {
 		return err
 	}
+	// The operator's machine-wide sleep bounds (muster #1026; docs/adr/engine-sleep.md,
+	// decision 8): a bound that is not a duration, or a default outside its own
+	// bounds, stops the start naming it, and shows in the doctor and a reload's
+	// refusal.
+	if err := cfg.sleepPolicy().Validate(); err != nil {
+		return err
+	}
 	// The operator's opencode agent file (muster #396): only the path is judged
 	// here. Whether the file exists and holds usable agents is judged on every
 	// create, because what it holds is read then and not before.
@@ -1018,6 +1049,9 @@ func validateConfigExtras(cfg *fileConfig, getenv func(string) string) error {
 	// The codex runtime (muster #911): only the setting's shape is judged here. The
 	// package it names is judged by the driver, which leaves the runtime unavailable
 	// and never stops the service.
+	if _, err := codex.ParseCodexToolServers(cfg.codexToolServers()); err != nil {
+		return err
+	}
 	if dir, on := cfg.codexPackage(); on && !filepath.IsAbs(dir) {
 		return fmt.Errorf("codex.package %q must be the absolute path of the folder the codex server package was unpacked in", dir)
 	}
@@ -1028,6 +1062,22 @@ func validateConfigExtras(cfg *fileConfig, getenv func(string) string) error {
 				return fmt.Errorf("codex.guard: %q must be an absolute path (`program` names the guard, `files` what it needs beside it)", p)
 			}
 		}
+	}
+	// The operator's codex instruction files (muster #1037): only the paths are judged
+	// here, for the same reason as opencode.instructions. Whether a file can be used is
+	// read on every create, and named by the runtime.codex.instructions doctor row.
+	seenCodexInstruction := map[string]bool{}
+	for i, p := range cfg.codexInstructions() {
+		if p == "" {
+			return fmt.Errorf("codex.instructions[%d] is empty: each entry is the absolute path of an instruction file", i)
+		}
+		if !filepath.IsAbs(p) {
+			return fmt.Errorf("codex.instructions[%d] %q must be an absolute path", i, p)
+		}
+		if seenCodexInstruction[filepath.Clean(p)] {
+			return fmt.Errorf("codex.instructions lists %q twice", p)
+		}
+		seenCodexInstruction[filepath.Clean(p)] = true
 	}
 	// The Agent Client Protocol runtimes (muster #892): shape only, as for codex.
 	if err := validateACPConfig(cfg); err != nil {
@@ -1933,7 +1983,7 @@ func checkOpencodeCredentials(enabled bool, stateDir, providers string, rules cr
 		row.Status = statusWarn
 		row.Summary = "a ChatGPT sign-in and an OPENAI_API_KEY both reach sessions and no providerCredentials rule chooses"
 		row.Detail = "with no rule the sign-in is used and the key is withheld, so the subscription pays; " +
-			"name the credential per machine, agent or marker in providerCredentials to decide it"
+			"name the credential per machine or agent in providerCredentials to decide it"
 		return row
 	case len(rules) == 0:
 		row.Status = statusSkip
@@ -2015,6 +2065,78 @@ func checkOpencodeServers(enabled bool, stateDir string, scan func(string) ([]in
 		row.Summary = "no opencode server runs without a session"
 	}
 	return row
+}
+
+// opencodeModelsStale is the age past which the model list is warned about: the
+// service refreshes it at least daily, so two days is two refreshes missed.
+const opencodeModelsStale = 48 * time.Hour
+
+// checkOpencodeModels is the runtime.opencode.models row (muster #999): how old
+// the model list GET /v1/runtimes serves for opencode is. The age is that of the
+// catalog the runtime last fetched, not of the last read: a read of an old
+// catalog is as old as the catalog. It reads the stored list only.
+func checkOpencodeModels(enabled bool, stateDir string, now time.Time) doctorRow {
+	row := doctorRow{ID: "runtime.opencode.models", Refs: []int{999}}
+	switch {
+	case !enabled:
+		row.Status = statusSkip
+		row.Summary = "FLEET_RUNTIME_OPENCODE is not 1 — the opencode runtime is not enabled"
+		return row
+	case stateDir == "":
+		row.Status = statusSkip
+		row.Summary = "FLEET_STATE_DIR is not set — the opencode model list is neither stored nor refreshed"
+		return row
+	}
+	age, err := opencode.ReadCatalogAge(stateDir)
+	switch {
+	case err != nil:
+		row.Status = statusUnknown
+		row.Summary = "the stored opencode model list could not be read"
+		row.Detail = redact(err.Error(), stateDir, "FLEET_STATE_DIR")
+		return row
+	case age == nil:
+		row.Status = statusSkip
+		row.Summary = "no opencode model list is stored yet — the service stores one at its first read"
+		return row
+	}
+	const why = "the service refreshes it at start-up and at least daily; its log says why a refresh failed. " +
+		"The list held goes on being served"
+	failed := ""
+	if !age.FailedAt.IsZero() {
+		failed = "; the last refresh, " + modelsAge(now.Sub(age.FailedAt)) + " ago, failed"
+	}
+	switch {
+	case age.FetchedAt.IsZero() && !age.FailedAt.IsZero():
+		row.Status = statusWarn
+		row.Summary = "the opencode model list has never been refreshed" + failed
+		row.Detail = why
+	case age.FetchedAt.IsZero() && now.Sub(age.ReadAt) > opencodeModelsStale:
+		row.Status = statusWarn
+		row.Summary = "the opencode model list was last read " + modelsAge(now.Sub(age.ReadAt)) + " ago and no refresh is recorded"
+		row.Detail = why
+	case age.FetchedAt.IsZero():
+		row.Status = statusPass
+		row.Summary = "the opencode model list was read " + modelsAge(now.Sub(age.ReadAt)) + " ago; no refresh is recorded yet"
+	case now.Sub(age.FetchedAt) > opencodeModelsStale:
+		row.Status = statusWarn
+		row.Summary = "the opencode model list is " + modelsAge(now.Sub(age.FetchedAt)) + " old" + failed
+		row.Detail = why
+	default:
+		row.Status = statusPass
+		row.Summary = "the opencode model list was refreshed " + modelsAge(now.Sub(age.FetchedAt)) + " ago" + failed
+	}
+	return row
+}
+
+// modelsAge says a duration in hours, or in days past two of them.
+func modelsAge(d time.Duration) string {
+	if d < 0 {
+		d = 0
+	}
+	if d < 48*time.Hour {
+		return fmt.Sprintf("%d hour(s)", int(d/time.Hour))
+	}
+	return fmt.Sprintf("%d days", int(d/(24*time.Hour)))
 }
 
 // checkOpencodeDirs is the runtime.opencode.dirs row (muster #399): how many

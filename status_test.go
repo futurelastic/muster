@@ -159,15 +159,16 @@ func TestMateriallyDiffers_CatchesEveryFieldACallerBranchesOn(t *testing.T) {
 	gen := Timestamp(time.Date(2026, 8, 20, 9, 0, 0, 0, time.UTC))
 	later := Timestamp(gen.Add(time.Minute))
 	base := SessionState{
-		Status:               StatusWaitingInput,
-		Confidence:           ConfidenceInferred,
-		Evidence:             "a prompt is on screen",
-		WaitingOn:            WaitingPrompt,
-		ComposerDigest:       "abc",
-		Prompt:               &SessionPrompt{Options: []string{"Yes", "No, exit"}, Selected: 2, Nonce: "n1"},
-		Quota:                &QuotaBlock{Since: gen},
-		LastTurn:             &TurnEnd{Outcome: "failed", Reason: "overloaded", Retryable: true},
-		CredentialGeneration: &gen,
+		Status:                     StatusWaitingInput,
+		Confidence:                 ConfidenceInferred,
+		Evidence:                   "a prompt is on screen",
+		WaitingOn:                  WaitingPrompt,
+		ComposerDigest:             "abc",
+		Prompt:                     &SessionPrompt{Options: []string{"Yes", "No, exit"}, Selected: 2, Nonce: "n1"},
+		Quota:                      &QuotaBlock{Since: gen},
+		LastTurn:                   &TurnEnd{Outcome: "failed", Reason: "overloaded", Retryable: true},
+		CredentialGeneration:       &gen,
+		CredentialGenerationSignIn: true,
 	}
 
 	changed := map[string]func(*SessionState){
@@ -200,6 +201,54 @@ func TestMateriallyDiffers_CatchesEveryFieldACallerBranchesOn(t *testing.T) {
 		if !got.MateriallyDiffers(base) {
 			t.Errorf("%s changed and the feed would say nothing", name)
 		}
+	}
+}
+
+// muster #1017: a credentialGeneration read from a state file moves whenever
+// the runtime writes that file in ordinary use. A change there alone is not
+// material and must not announce every session; the value still travels on
+// every event that does fire. From a sign-in file the old rule stands.
+func TestMateriallyDiffers_CredentialGenerationFromStateFileIsNotMaterialAlone(t *testing.T) {
+	gen := Timestamp(time.Date(2026, 8, 20, 9, 0, 0, 0, time.UTC))
+	later := Timestamp(gen.Add(time.Minute))
+	stateOld := SessionState{Status: StatusIdle, Confidence: ConfidenceInferred, CredentialGeneration: &gen}
+	stateNew := stateOld
+	stateNew.CredentialGeneration = &later
+	if stateNew.MateriallyDiffers(stateOld) {
+		t.Error("a state-file credentialGeneration move alone was material")
+	}
+	// Another material change still fires and carries the new generation.
+	another := stateNew
+	another.Status = StatusWorking
+	if !another.MateriallyDiffers(stateOld) || !another.CredentialGeneration.Equal(later) {
+		t.Error("a material change carrying a new state-file generation was lost")
+	}
+
+	signedOld := stateOld
+	signedOld.CredentialGenerationSignIn = true
+	signedNew := signedOld
+	signedNew.CredentialGeneration = &later
+	if !signedNew.MateriallyDiffers(signedOld) {
+		t.Error("a sign-in-file credentialGeneration move was not material")
+	}
+	// A later reading from the state file is an ordinary write, even though the
+	// previous one came from the sign-in file.
+	backToState := signedOld
+	backToState.CredentialGeneration = &later
+	backToState.CredentialGenerationSignIn = false
+	if backToState.MateriallyDiffers(signedOld) {
+		t.Error("a move back to a state-file value was material")
+	}
+
+	b, err := json.Marshal(stateNew)
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	if strings.Contains(string(b), "CredentialGenerationSignIn") || strings.Contains(string(b), "credentialGenerationSignIn") {
+		t.Errorf("the internal provenance marker leaked onto the wire: %s", b)
+	}
+	if !strings.Contains(string(b), `"credentialGeneration"`) {
+		t.Errorf("credentialGeneration did not survive on the wire: %s", b)
 	}
 }
 

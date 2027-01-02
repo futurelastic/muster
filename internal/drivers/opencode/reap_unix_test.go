@@ -317,11 +317,82 @@ func spawnStandIn(t *testing.T, s standIn) runningStandIn {
 			_ = killProc(pid)
 		}
 	})
+	waitStandInVisible(t, pid)
 	return runningStandIn{pid: pid, port: port}
+}
+
+// waitStandInVisible waits, with a bound, until the process scan can see the
+// stand-in's command line and environment (muster #1060). Start returns once
+// the child's exec has closed its inherited descriptors, which can be a moment
+// before /proc (Linux) or ps -E (macOS) shows the new program: a scan run right
+// after Start read an empty command line and skipped the process.
+func waitStandInVisible(t *testing.T, pid int) {
+	t.Helper()
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		return
+	}
+	const bound = 5 * time.Second
+	deadline := time.Now().Add(bound)
+	for time.Now().Before(deadline) {
+		if standInVisible(pid) {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("the stand-in (pid %d) is not visible to the process scan after %s", pid, bound)
+}
+
+// standInVisible reports whether what the scan reads of pid already carries
+// the stand-in's serve command line and its scoped TMPDIR.
+func standInVisible(pid int) bool {
+	if runtime.GOOS == "darwin" {
+		out, err := exec.Command("ps", "-ww", "-E", "-p", strconv.Itoa(pid), "-o", "command=").Output()
+		if err != nil {
+			return false
+		}
+		line := string(out)
+		_, isServe := servePort(line)
+		return isServe && strings.Contains(line, "TMPDIR=")
+	}
+	dir := filepath.Join("/proc", strconv.Itoa(pid))
+	cmd, err := os.ReadFile(filepath.Join(dir, "cmdline"))
+	if err != nil {
+		return false
+	}
+	if _, isServe := servePort(nulToSpace(cmd)); !isServe {
+		return false
+	}
+	env, err := os.ReadFile(filepath.Join(dir, "environ"))
+	if err != nil {
+		return false
+	}
+	return strings.Contains(nulToSpace(env), "TMPDIR=")
 }
 
 func scopedTmp(root string, n int) string {
 	return filepath.Join(root, "muster-opencode-"+strconv.Itoa(n), "tmp")
+}
+
+// muster #1060: spawnStandIn now waits for the stand-in to be visible to the
+// process scan, so the first read after it returns always finds the command
+// line and environment. Before the wait, a constrained machine read an empty
+// command line in about a quarter of starts and the scan skipped the process.
+func TestSpawnStandIn_CommandLineAndEnvironmentAreReadableWhenItReturns(t *testing.T) {
+	needsProcessScan(t)
+	root := t.TempDir()
+	const starts = 50
+	empty := 0
+	for i := 0; i < starts; i++ {
+		p := spawnStandIn(t, standIn{tmpdir: scopedTmp(root, i), leader: true})
+		if !standInVisible(p.pid) {
+			empty++
+		}
+		killGroupOf(p.pid)
+		waitGone(t, "stand-in "+strconv.Itoa(i), p.pid)
+	}
+	if empty != 0 {
+		t.Fatalf("%d of %d first reads after spawnStandIn were empty; want 0", empty, starts)
+	}
 }
 
 // What this asserts is the SERVER sweep. The sweep for the other processes of a

@@ -242,7 +242,7 @@ func TestSession_CreatedAndClosed(t *testing.T) {
 
 	cwd, notes := t.TempDir(), write(t, "Answer in one line.")
 	spec := in(cwd)
-	spec.Name, spec.Marker, spec.ContextRef = "build", "+m", fleet.AbsolutePath(notes)
+	spec.Name, spec.ContextRef = "build", fleet.AbsolutePath(notes)
 	spec.Env = map[string]string{"TICKET": `a "quoted" caller value`}
 	s := mustCreate(t, d, spec)
 
@@ -252,7 +252,7 @@ func TestSession_CreatedAndClosed(t *testing.T) {
 		st.Sandbox == nil || st.Sandbox.Mechanism != mechanism() || st.Sandbox.Network != fleet.SandboxNetworkOpen {
 		t.Errorf("the state is %+v (sandbox %+v)", st, st.Sandbox)
 	}
-	if s.Name != "build+m" || s.ID == "" || s.Runtime != DefaultRuntime || string(s.Cwd) != cwd || s.StartedAt == nil || !d.Holds(s.ID) {
+	if s.Name != "build" || s.ID == "" || s.Runtime != DefaultRuntime || string(s.Cwd) != cwd || s.StartedAt == nil || !d.Holds(s.ID) {
 		t.Errorf("the create answered %+v", s)
 	}
 	if got := sessions(t, d); len(got) != 1 || got[0].ID != s.ID {
@@ -281,7 +281,7 @@ func TestSession_CreatedAndClosed(t *testing.T) {
 	if len(want) != 0 {
 		t.Errorf("the session's environment lacks %v", want)
 	}
-	for _, line := range []string{"web_search = \"disabled\"", "plugins = false", "apps = false", "image_generation = false",
+	for _, line := range []string{"web_search = \"disabled\"", "plugins = false", "apps = false", "image_generation = false", "shell_snapshot = false",
 		"[projects.\"" + cwd + "\"]\ntrust_level = \"untrusted\""} {
 		if !strings.Contains(start.Settings, line) {
 			t.Errorf("the settings lack %q:\n%s", line, start.Settings)
@@ -528,7 +528,7 @@ func TestCreate_RefusedAndNothingIsLeft(t *testing.T) {
 		}, kind: unsupported, say: "`allow`"},
 		"a definition with a tool server": {spec: func(_ *rig, s *fleet.SessionSpec) {
 			s.AgentSpec = &fleet.AgentSpec{Name: "pilot", McpServers: []string{"notes"}}
-		}, kind: unsupported, reason: fleet.ReasonAgentSpecUnsupported, say: "agentSpec.mcpServers"},
+		}, kind: fleet.ErrorInvalid, say: "agentSpec.mcpServers"},
 		"a definition whose home holds the sign-ins": {spec: func(r *rig, s *fleet.SessionSpec) {
 			s.AgentSpec = &fleet.AgentSpec{Name: "pilot", Knowledge: knows(r.state, filepath.Join(r.state, "x"))}
 		}, kind: fleet.ErrorInvalid, say: "state directory"},
@@ -1437,18 +1437,80 @@ func TestRoutes_ASessionIsCreatedAndClosed(t *testing.T) {
 }
 
 // muster #926: a create whose name the service holds for another session is
-// numbered before the marker.
+// numbered.
 func TestCreate_NumbersAHeldName(t *testing.T) {
 	r, cfg := sessionRig(t)
 	d := open(t, cfg)
 	addAccount(t, r, d, "one@example.test")
-	ctx := driver.WithNameClaim(t.Context(), func(name string) bool { return name != "build+" })
+	ctx := driver.WithNameClaim(t.Context(), func(name string) bool { return name != "build" })
 	spec := in(t.TempDir())
-	spec.Name, spec.Marker = "build", "+"
+	spec.Name = "build"
 	s, err := d.Create(ctx, fleet.Request{}, "held", spec)
 	must(t, err)
-	if s.Name != "build-2+" {
-		t.Errorf("the create answered the name %q, want build-2+", s.Name)
+	if s.Name != "build-2" {
+		t.Errorf("the create answered the name %q, want build-2", s.Name)
 	}
 	mustClose(t, d, s)
+}
+
+// muster #935: the icon lives at the end of the name, so numbering a held
+// decorated name puts the counter before the decoration.
+func TestCreate_NumbersAHeldDecoratedName(t *testing.T) {
+	r, cfg := sessionRig(t)
+	d := open(t, cfg)
+	addAccount(t, r, d, "one@example.test")
+	ctx := driver.WithNameClaim(t.Context(), func(name string) bool { return name != "Name🎨" })
+	spec := in(t.TempDir())
+	spec.Name = "Name🎨"
+	s, err := d.Create(ctx, fleet.Request{}, "held", spec)
+	must(t, err)
+	if s.Name != "Name-2🎨" {
+		t.Errorf("the create answered the name %q, want Name-2🎨", s.Name)
+	}
+	mustClose(t, d, s)
+}
+
+// addOldStartMarker writes `marker` into a record's start block, as a build
+// before #935 did (muster #935).
+func addOldStartMarker(t *testing.T, path string) {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	must(t, err)
+	var doc map[string]any
+	must(t, json.Unmarshal(raw, &doc))
+	start, _ := doc["start"].(map[string]any)
+	if start == nil {
+		t.Fatalf("the record has no start: %s", raw)
+	}
+	start["marker"] = "💬"
+	out, err := json.Marshal(doc)
+	must(t, err)
+	must(t, os.WriteFile(path, out, 0o600))
+}
+
+// muster #935: a record an older build wrote carries the removed marker. It
+// loads with the name and sandbox it had, and no marker is on the session.
+func TestRestart_AnUpgradedMarkerRecordLoadsWithItsName(t *testing.T) {
+	r, cfg := sessionRig(t)
+	d := open(t, cfg)
+	addAccount(t, r, d, "one@example.test")
+	spec := in(t.TempDir())
+	spec.Name = "work💬"
+	s := mustCreate(t, d, spec)
+	key := d.find(s.ID).key
+	must(t, d.Shutdown())
+	addOldStartMarker(t, d.sessionDir(key)+".json")
+	d = open(t, cfg)
+	eventually(t, "the session is idle again", func() bool { return statusOf(t, d, s) == fleet.StatusIdle })
+	got := sessions(t, d)
+	if len(got) != 1 || got[0].Name != "work💬" || got[0].State.Sandbox == nil {
+		t.Fatalf("the upgraded session reads %+v", got)
+	}
+	raw, err := json.Marshal(got[0])
+	must(t, err)
+	if strings.Contains(string(raw), `"marker"`) {
+		t.Errorf("a marker key was written on the session: %s", raw)
+	}
+	mustClose(t, d, s)
+	r.nothingLeft(d, "the close")
 }

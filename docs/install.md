@@ -785,7 +785,9 @@ this page that the installed binary carries (muster #745).
      stops, with it), so a regression shows without reading the service log; row
      `runtime.opencode.providers` shows which providers, and which models of them,
      `FLEET_OPENCODE_PROVIDERS` lets a session use, and fails on an entry the service
-     will refuse to start on; row `runtime.opencode.grant` reports a ChatGPT sign-in
+     will refuse to start on; row `runtime.opencode.models` is a `warn` when the model
+     list served for opencode is more than two days old, or has never been refreshed
+     (the service refreshes it at start-up and at least daily); row `runtime.opencode.grant` reports a ChatGPT sign-in
      made with `muster grant login`, below). A runtime that is enabled but
      not usable does not stop the service: it is listed on `GET /v1/runtimes`
      as `unavailable` with a `cause`, and a version check that merely timed out
@@ -865,6 +867,7 @@ to it.
   doctor — and `config.reload` says that principal and peer edits are frozen
   until the file is fixed or the service restarts.
 - Only the two tables move. `trustRoots`, `defaultRuntime`, `sessionEnv`, `providerCredentials`, `createPolicy`,
+  `sleep` ([the sleep bounds](#sleep-how-long-an-idle-sessions-engine-may-stay-idle)),
   `codex` ([the Codex runtime](#codex-signing-accounts-in)), `opencode` (which file holds [the machine's opencode agents](#agents-every-opencode-session-on-this-machine-receives), and which files are
   [its instruction files](#instruction-files-every-opencode-session-on-this-machine-receives), and which
   [tool servers](#tool-servers-the-operator-gives-opencode-sessions) it defines),
@@ -951,6 +954,62 @@ muster human-proof untrust /etc/muster/human-proof-keys.json --config=$cfg
   when the service's reload record (`FLEET_STATE_DIR`, as the service has it)
   shows the file as applied.
 - `muster doctor` then has one row per file (`humanProof.<n>`).
+
+### One command brings a client's principal up to date: `muster principal ensure`
+
+A client's needs change between its releases: a new grant, a `kind`, a trusted
+proof key list. An install made earlier keeps its old principal, and the commands
+that exist each do part of it — `principal add` only makes a new principal,
+`principal grant` handles grants only, and nothing sets `kind`, so most installs
+leave it empty and every message that client sends on its own reads
+`sender.kind: unknown`. Point the command at a file of what the client needs
+(muster #1045):
+
+```sh
+muster principal ensure --from=client.json --config=$cfg
+muster principal ensure --from=client.json --config=$cfg --dry-run
+muster principal ensure --from=client.json --config=$cfg --json
+```
+
+`--config` may be left out where `FLEET_CONFIG` is set.
+
+The needs file is JSON. `version` is required and must be `1`; `principals` list
+the `name`, the `kind` and the `grants` a client must have; `trust` is the
+absolute paths of the proof key lists this machine should believe — the same
+lists `muster human-proof trust` writes to `humanProof.trust`.
+
+```json
+{
+  "version": 1,
+  "principals": [
+    { "name": "supervisor", "kind": "service", "grants": ["read", "create", "send", "remote-control"] }
+  ],
+  "trust": ["/etc/muster/human-proof-keys.json"]
+}
+```
+
+- **It only adds.** Extra grants already on a principal stay, and the needs file
+  may not ask for `human-relay` — only `muster principal grant
+  --allow-human-relay` adds that. `kind` is set only when the config has none; a
+  **different** kind already there is kept and reported. A listed principal the
+  config does not have is **skipped and reported**, because making one mints a
+  token and that is `muster principal add`'s job. A principal that already holds
+  `human-relay` or names `humanRelayFor` is **reported and left alone**: it speaks
+  as a person, and grants or a kind written under it would be decided by this file
+  rather than by the operator.
+- Every refusal happens before the file is touched: an unknown grant, a bad
+  `kind`, a `version` this build does not read, an unreadable or empty key list,
+  a relative path in `trust`, or a name listed twice. Nothing is written, and no
+  backup is started.
+- **One atomic write with one dated backup**, like `muster principal grant`
+  (`config.json.<YYYYMMDD-HHMMSS>.bak`, `0600`), and **no write when nothing is
+  missing**. A principal edit is applied within seconds; which key files are
+  trusted is read at start, so a run that adds one says to restart, and until
+  that restart the service refuses the config file as a whole.
+- `--dry-run` writes nothing and names what it would change. `--json` gives an
+  installer the same facts: `changed`, `written`, `restartNeeded`, the `backup`,
+  one row per principal (`updated` / `unchanged` / `skipped`, with the grants
+  added and the kind set or kept) and one row per key list (`added` / `present`).
 
 ### Trust roots: which folders a session's first questions are answered under
 
@@ -1210,13 +1269,59 @@ nothing is left of it. Whether the rules are good is yours to know: the proof sa
 program runs on that session.
 
 **What a session can reach:** its working folder, what `sandbox` names, and its own seat, with the
-sign-in in it. Not another seat, the register, the journal or the guard. A create that names a folder with
+sign-in in it. Not another seat, the register, the journal or the guard. It cannot signal a process
+outside its sandbox, on either platform (muster #1054). A create that names a folder with
 this service's configuration file or binary in it is refused, so keep both out of the folders sessions work
 in. Closing it deletes the conversation and ends everything it started.
 
 On Linux the sandbox does not keep a session from changing the **mode** of a file you own. The service puts its own
 folders right again by itself, with one exception: if it does not start because it may not open
 `FLEET_STATE_DIR`, run `chmod 700` on that folder.
+
+### Codex: instruction files every session on this machine receives
+
+A codex session's home belongs to its seat, so it never reads the service user's own
+instruction files, and Codex has no setting that names one: the operator's rules do not
+reach the model. An `opencode` session on the same machine gets them through
+[`opencode.instructions`](#instruction-files-every-opencode-session-on-this-machine-receives);
+a `codex` session gets them through `codex.instructions`. List the files, absolute paths,
+in the file `FLEET_CONFIG` names:
+
+```json
+{ "codex": { "package": "/opt/codex-app-server-0.180.0",
+             "instructions": ["/etc/muster/rules.md"] } }
+```
+
+One combined rules file the operator keeps current is the usual shape; several are read in
+the order listed and joined into one text. Each file is plain text (Markdown, as Codex
+expects), at most 1 MiB, and all of them together at most 1 MiB, because the rules, the
+agent definition and the memory index reach the model as one developer message.
+
+- **The paths are declared at start; the content is read on every create.** Editing a file,
+  or creating one after the service started, needs no restart. Changing *which files* are
+  listed is a restart-only edit. A path must be absolute and may be listed once; whether the
+  file exists is not checked at start.
+- **A session keeps what it started with.** The text is kept with the session, like the
+  agent definition, and sent again as it was on every start, also after a restart of the
+  service: the files are not read again for a session that is already created. An edit, or
+  the file being removed, never reaches a session that is already running; a session created
+  after the edit gets the new text.
+- **A file that cannot be used refuses the create with the reason** (`unsupported`: an
+  operator must repair it). That covers a file that is missing or cannot be read, a path
+  that is a directory or not a regular file, an empty file (or one with only whitespace),
+  a file over 1 MiB, one that is not UTF-8 text, and the files together over 1 MiB. One
+  bad file among several refuses the create. The reason names the file and what is wrong
+  with it, never what it holds. A session that was already created is not affected: it
+  keeps the text it was created with.
+- **`muster doctor` names a file that cannot be used**, in the row
+  `runtime.codex.instructions`, reading each file the same way a create does.
+- **It is instruction files only.** The text reaches the model as the thread's developer
+  instructions, in front of the agent definition and the `contextRef`, and never as a
+  person's words: an `AGENTS.md` in the seat was rejected (ADR 901 §3), because the
+  session's own tools can rewrite it. The text is visible to the session, like any
+  instruction file, and is not a secret channel: no secret belongs in it, and it is never
+  logged. The service logs only how many files are configured.
+- The other runtimes are unchanged.
 
 ### Agent Client Protocol runtimes
 
@@ -1254,7 +1359,8 @@ after changing it.
 It is one more local runtime: where the machine had one, name that one in `defaultRuntime`, or a
 create that names no runtime is refused.
 
-**One agent is started for a moment after each start of the service**, once per runtime, to read the
+**One agent is started for a moment after each start of the service, and again when the list it read is
+half a day old** (muster #1003), once per runtime, to read the
 models it offers (muster #919): guarded like any session, given no prompt, listed nowhere and removed
 with its folder. A model provider that `sessionEnv` gives only to some sessions is not asked. Why a
 runtime lists no models is in the service log.
@@ -1278,7 +1384,9 @@ configuration and plugins in the working folder load too.
 everything it starts inside the service's sandbox. It writes its working folder, `writePaths`, its
 own home and the folder of the guard's receipt. It reads the system's program folders, the agent's
 install, the folders in `path`, `readPaths`, its copy of the guard and its own credential. It cannot
-change the guard, the journal or the keeper's socket. A create whose folders are or hold a home,
+change the guard, the journal or the keeper's socket. It cannot signal a process outside its
+sandbox, on either platform: macOS denies `signal` except to the same sandbox and Linux Landlock
+ABI 6 scopes signals to the sandbox (muster #1054). A create whose folders are or hold a home,
 touch `FLEET_STATE_DIR` or the service's own files, or could write your guard or the agent's install
 is refused. Keep the agent, the guard and the service's configuration out of the folders sessions work
 in.
@@ -1687,14 +1795,13 @@ authority than starting a session).
   you want clients to rely on the same everywhere. A relaunch is judged the same way against the file as
   it then stands: remove a server and a parked session that names it is listed with the reason until it
   is put back.
-- **Which sessions get it.** `appliesTo` has the three selectors of a
-  [`sessionEnv`](session-identity.md) entry's (`runtimes`, `agents`, `markers`: a
-  session matches when its runtime is listed and it names one of the agents or
-  markers; an axis left out means any; `exceptUnder`, which only `sessionEnv` takes,
+- **Which sessions get it.** `appliesTo` has the two selectors of a
+  [`sessionEnv`](session-identity.md) entry's (`runtimes`, `agents`: a
+  session matches when its runtime is listed and it names one of the agents; an
+  axis left out means any; `exceptUnder`, which only `sessionEnv` takes,
   is refused here) and one axis of its own, `permissionModes`.
-  **`markers` is deprecated** (below, *`markers` is deprecated*).
   **A `bypass` session is excluded unless `permissionModes` names `"bypass"`**: left
-  out, it means `["default"]`. Naming an agent or a marker that happens to run in
+  out, it means `["default"]`. Naming an agent that happens to run in
   `bypass` is not naming `bypass`. A remote server acts outside any sandbox by
   nature, so naming `bypass` for one is the operator accepting that. An `auto` session
   (#656) counts as `bypass` here: it runs a server's tools without asking too.
@@ -1764,8 +1871,65 @@ authority than starting a session).
   does: the operator's definition is the session's global one. A project can already
   define any server and name any variable in the session's environment, so this adds no
   authority.
+- **The tool server check may contact a remote server** (muster #1040).
+  `POST /v1/machines/{machine}/runtimes/{runtime}/tool-servers/check`, needing only the
+  `read` grant, lets a client ask whether the servers an agent definition names are
+  available on a runtime and can be reached, without starting a session or a local
+  server. For an applicable remote server the check makes one `GET` to its configured
+  URL without credentials — no header and no `environment` reference is sent — at most
+  once per server every 30 seconds and at most four at once on a driver. A local server
+  is only looked at (its program exists as a regular executable file), never started.
+  Answers carry fixed reason codes and no URL, command, header or error text. The check
+  covers the named servers only; the create stays the authority.
 - The service logs only how many servers are configured, never a name, a command or an
   address. Claude sessions are unchanged.
+
+### Tool servers the operator gives Codex sessions
+
+A `codex` session gets no tool server from the service user's Codex home. The operator defines them once in `codex.mcp` in the file `FLEET_CONFIG` names, with the same `local`/`remote` shape, `{env:NAME}` credential references, `appliesTo` selectors, and `agentSpec.mcpServers` rule as [`opencode.mcp`](#tool-servers-the-operator-gives-opencode-sessions):
+
+```json
+{
+  "codex": {
+    "mcp": {
+      "cards": {
+        "type": "local",
+        "command": ["/usr/local/bin/cards-mcp", "--stdio"],
+        "environment": { "CARDS_KEY": "{env:CARDS_KEY}" }
+      },
+      "search": {
+        "type": "remote",
+        "url": "https://tools.example/mcp",
+        "headers": { "Authorization": "Bearer {env:SEARCH_TOKEN}" },
+        "timeout": 10000,
+        "appliesTo": { "permissionModes": ["default", "bypass"] }
+      }
+    }
+  }
+}
+```
+
+Codex names are 1 to 32 letters, digits, `-` and `_`, may not contain `__`, may not start with `muster-sessions` or `muster_sessions`, and may not be `codex_apps`. A local `command` must resolve inside the session's working folder or one of its read or write grants (so the example's `/usr/local/bin/cards-mcp` needs `/usr/local/bin` among them); its server environment is the operator's `environment`, the seat's `HOME` and `TMPDIR`, and the session's `PATH` and `LANG`. Codex always gets `startup_timeout_sec` (the configured timeout, default 10 seconds, at most 20). Approval mode is `prompt` under `default` and `approve` under `auto`/`bypass`. Changing `codex.mcp` is a restart-only edit; `muster doctor` reports the row `runtime.codex.mcp` without values.
+
+- **A remote server runs outside the session's sandbox.** Its URL and headers are sent to Codex, which makes the
+  request with the session's credential; the sandbox sees the session's own processes only, not what the server
+  does. Prefer a local server when the tool must be confined.
+- **A session's own tools can read the server's environment.** The `environment` map reaches the server process
+  beside the session's tools; a command or patch the session itself runs can read any credential there unless the
+  guard or sandbox stops it.
+- **The guard sees calls, not forms or server actions.** The pre-tool hook is asked about every call of a tool
+  server, but not about what the server does on its own, and a form is not a tool call. A form a server sends is
+  shown only when it matches an open call of that server, tool and arguments; any other form is declined as forged
+  and no person is asked.
+- **`markers` is refused.** A server definition's `markers` list was removed (muster #935); a
+  definition that sets it refuses the configuration when it loads, naming `codex.mcp "name"`.
+- **The tool server check starts nothing and sends nothing** (muster #1040). On
+  Codex it answers availability only: whether each named server is defined and its
+  `appliesTo` selector includes the session. It never starts a local server and
+  makes no request to a remote one; reachability is always `not-known`.
+- **Reserved names are refused.** A server name containing `__`, or starting with `muster-sessions` or `muster_sessions`, cannot be
+  configured; Codex builds the guard's tool name as `mcp__<server>__<tool>` and the service's own sessions use the
+  reserved prefix.
 
 ### Plugins an agent definition may name: `opencode.plugins`
 
@@ -1929,10 +2093,9 @@ that. So the operator chooses, in the file `FLEET_CONFIG` names:
 ```
 
 - **An entry names the provider (`openai`), the credential (`"subscription"` or
-  `"api-key"`) and an optional `appliesTo`** with `runtimes`, `agents` and `markers`,
-  the same shape and the same matching as those three of a `sessionEnv` entry's
-  (`exceptUnder` is `sessionEnv`'s alone and is refused here; `markers` is deprecated,
-  see *`markers` is deprecated* below). **The first entry
+  `"api-key"`) and an optional `appliesTo`** with `runtimes` and `agents`,
+  the same shape and the same matching as those two of a `sessionEnv` entry's
+  (`exceptUnder` is `sessionEnv`'s alone and is refused here). **The first entry
   whose scope matches a session decides**, in file order. An entry written after one
   that already matches everything it could is refused at start, naming it: it would do
   nothing. A misspelt runtime id is refused the same way.
@@ -2005,9 +2168,9 @@ default `packageCache` for a confined one.
 }
 ```
 
-- **`appliesTo` is optional**, with `runtimes`, `agents` and `markers`: the same shape and the same
-  matching as those three of a `sessionEnv` entry's (`exceptUnder` is `sessionEnv`'s alone and is
-  refused here; `markers` is deprecated, see below), and `agents` also matches an `agentSpec`'s name. **For each key,
+- **`appliesTo` is optional**, with `runtimes` and `agents`: the same shape and the same
+  matching as those two of a `sessionEnv` entry's (`exceptUnder` is `sessionEnv`'s alone and is
+  refused here), and `agents` also matches an `agentSpec`'s name. **For each key,
   the first rule that sets it and whose scope matches a create decides**, in file order. The keys are
   decided on their own: the `access` rule that matched says nothing about the sandbox, so a later rule
   that sets one still reaches the same create. A rule written after one that already decides every create
@@ -2139,21 +2302,69 @@ that does not gets none. A `packageCache` rule key makes a seed the machine's ow
   exists or lacks a manager's directory, `warn` when a runtime a rule reaches cannot start from it, `pass`
   otherwise; its detail says when no `sandbox` rule exists to give the unconfined creates a profile.
 
-### `markers` is deprecated
+### Sleep: how long an idle session's engine may stay idle
 
-A session's icon belongs at the end of its `name`, so `marker` leaves in a later
-version and `markers` leaves every `appliesTo` with it (muster #934,
+A session's engine can stop when it is idle and start again on the next message
+(`docs/adr/engine-sleep.md`; `docs/api.md`, "Sleep and engine state"). A create
+may name `sleepAfter` — a duration like `"30m"`, or `"never"` — and
+`POST /v1/machines/{machine}/sessions/{id}/sleep` changes it on a running
+session. One config key bounds what any caller may name:
+
+```json
+{ "sleep": { "default": "30m", "shortest": "5m", "longest": "2h" } }
+```
+
+- **`default`** is what a create that names no `sleepAfter` is given. Omit it and
+  a create that names none is left to the runtime's own default (which is
+  `never`, unless the runtime stops idle engines by a setting of its own).
+- **`shortest`** and **`longest`** are durations, and bound every value a caller
+  names, on a create and on the sleep route alike. A value outside them is `400`,
+  `reason: "sleep-out-of-bounds"`, the message naming both. A bound means the
+  bound: with `longest` set, `"never"` is out of bounds; with `shortest` above
+  zero, so is `"0s"`.
+- The object is **validated at start**, like `createPolicy`: a bound that is not a
+  duration, a `shortest` above `longest`, a `default` outside its own bounds, or a
+  `longest` with no `default` (the built-in `never` would be outside it) stops the
+  start with the reason an operator reads once, instead of refusing every later
+  create.
+- It is **read at start**, so a live edit is **restart-only**: a reload refuses the
+  edit whole, naming `sleep`. `muster doctor` prints the `sleep.policy` row.
+- **A runtime that cannot sleep is not refused out of the machine's default.** A
+  create that NAMES a sleep time on such a runtime is `501 sleep-unsupported`;
+  `never` is accepted, and a create that names nothing is left to the
+  runtime's own default. A runtime that never stops an idle engine honours
+  `never` without storing it, so the session lists no `sleepAfter`. Example: a
+  `tmux` session created with `"sleepAfter": "never"` reads back without the
+  field, and its engine is not stopped for idleness. The configured `default`
+  is not materialised where it cannot be honoured.
+
+To go back to the shipped behaviour, remove the `sleep` key and restart.
+
+### `markers` was removed (muster #935)
+
+A session's icon belongs at the end of its `name`, so `marker` left the create
+body and the session and `markers` left every `appliesTo` (muster #934,
 [ADR 934](adr/934-the-icon-is-part-of-the-name.md)): a `sessionEnv` entry's, a
 `providerCredentials` entry's, a `createPolicy` rule's and a tool server's.
-**Scope a rule by `agents` or `runtimes` instead.** It behaves as before until
-then.
+**Scope a rule by `agents` or `runtimes` instead.**
 
-Move the rules before the callers. `markers` matches the `marker` a create sends
-and nothing in the name, so a create that puts its icon only in `name` already
-falls outside a rule that names it. `muster doctor` warns with row
-`config.markers`, naming every such rule by its place in the file:
+**A configuration that still names `markers` is refused when it loads** — at
+start, by `muster doctor` and by a reload (which keeps the running config) —
+and the message names every rule by its place in the file:
 `createPolicy[0]`, `sessionEnv[2] (NAME)`, `providerCredentials[0] (openai)`,
-`opencode.mcp "name"`. A machine with no such rule has no row.
+`opencode.mcp "name"`, `codex.mcp "name"`. An empty list (`"markers": []`) is
+refused too. A create body that still sends `marker` is refused `invalid`, and
+a session no longer reports one.
+
+**A session opened before the upgrade is matched at its next start by its
+runtime and agent only.** Rewrite each marker rule, do not delete it, so it
+still covers the sessions already open; where unsure, scope by `runtimes`, or
+close and reopen the session. A relaunch of such a session is never wider than
+the sandbox it was listed under: it is left `sandbox-lost` rather than started
+with more access. An `appliesTo` with no key you know means scoped, not
+everyone. Run the new binary's `muster doctor` before restarting the service:
+installing before rewriting stops the service. A downgrade needs the old
+configuration back.
 
 ### Plan figures for the terminal runtime: `statusLinePlanLimits`
 

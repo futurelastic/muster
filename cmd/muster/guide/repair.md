@@ -82,12 +82,6 @@ is not `/` or the whole home directory, in the config file's `trustRoots`.
 A `sessionEnv` entry reads a file that is missing, unreadable or readable by
 others. Fix the path or its access.
 
-### config.markers
-
-A rule's `appliesTo` names a marker, which is deprecated. Scope it by `agents`
-or `runtimes` instead. Where the row is `unknown`, correct the `opencode.mcp`
-setting and run the doctor again.
-
 ### machine.id
 
 `FLEET_MACHINE` is unset while peers are configured. Set it to the name the peers
@@ -211,6 +205,13 @@ row names.
 
 `FLEET_OPENCODE_PROVIDERS` does not parse. Fix the entry the row names.
 
+### runtime.opencode.models
+
+The opencode model list is more than two days old, so a new model is missing and
+a removed one is still offered. Check that the service is running and that this
+machine can reach the runtime's model catalog; the service log says why a refresh
+failed. The next refresh runs within an hour of a failure, or at a restart.
+
 ### runtime.opencode.grant
 
 The stored ChatGPT sign-in is unreadable, open to others or revoked. Run
@@ -245,6 +246,18 @@ the row names, whole, and point `codex.package` at it, then restart.
 
 No guard, or one that cannot be run. Name your guard program in the `codex`
 object of the config file.
+
+### runtime.codex.instructions
+
+An instruction file the operator named for every Codex session cannot be read,
+is empty, or is too large. Repair the file the row names, or remove it from
+`codex.instructions`, then restart.
+
+### runtime.codex.mcp
+
+The `codex.mcp` operator tool-server declaration is invalid. Read the problem
+the row names, fix `codex.mcp` in the config file, then restart. No credential
+value is shown.
 
 ### runtime.codex.sandbox
 
@@ -293,6 +306,13 @@ enforce. Change the rule, or run those creates elsewhere.
 
 A default package cache cannot be used. Fix the seed path the row names, or
 remove the `packageCache` key.
+
+### sleep.policy
+
+The `sleep` object in the config file is in force. A create that names a
+`sleepAfter` outside its bounds is refused `400 sleep-out-of-bounds`. Widen the
+bounds, or remove the `sleep` key to go back to each runtime's own default, and
+restart: `sleep` is read once at startup.
 
 ### delivery.modules
 

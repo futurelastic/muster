@@ -335,25 +335,30 @@ var signedOut = time.Unix(0, 0)
 
 // folderSignInTime is when the sign-in of the account folder was last written:
 // the modification time of its sign-in file where the runtime keeps one, else of
-// its state file. The error matches fs.ErrNotExist when the file is not there.
-func (d *Driver) folderSignInTime(folder string) (time.Time, error) {
+// its state file. The second result says the time came from the sign-in file
+// rather than the state file (muster #1017), which decides whether a change of
+// the value alone is announced. The error matches fs.ErrNotExist when the file
+// is not there.
+func (d *Driver) folderSignInTime(folder string) (time.Time, bool, error) {
 	file := accountfolder.StateFileIn(folder)
 	if d.signInInFile {
 		file = accountfolder.SignInFileIn(folder)
 	}
 	info, err := os.Lstat(file)
 	if err != nil {
-		return time.Time{}, err
+		return time.Time{}, d.signInInFile, err
 	}
 	t := info.ModTime()
+	fromSignIn := d.signInInFile
 	// Elsewhere the sign-in file counts too: an add that renews an account
 	// replaces only that file (muster #794).
 	if !d.signInInFile {
 		if renewed, err := os.Lstat(accountfolder.SignInFileIn(folder)); err == nil && renewed.ModTime().After(t) {
 			t = renewed.ModTime()
+			fromSignIn = true
 		}
 	}
-	return t, nil
+	return t, fromSignIn, nil
 }
 
 // refusalGeneration is what a refused block on credential measures a new sign-in
@@ -372,7 +377,7 @@ func (d *Driver) refusalGeneration(credential string) *fleet.Timestamp {
 		if a.folder == "" || a.digest != credential {
 			continue
 		}
-		t, err := d.folderSignInTime(a.folder)
+		t, _, err := d.folderSignInTime(a.folder)
 		switch {
 		case d.signInInFile && errors.Is(err, fs.ErrNotExist):
 			t = signedOut
@@ -397,27 +402,35 @@ func (d *Driver) machineRefusalGeneration() *fleet.Timestamp {
 	return d.credentialGeneration()
 }
 
+// generationStamp is one session's CredentialGeneration together with whether
+// it came from a sign-in file rather than a state file (muster #1017).
+type generationStamp struct {
+	at     *fleet.Timestamp
+	signIn bool
+}
+
 // sessionGenerations is each row's SessionState.CredentialGeneration, by pane id
 // (muster #833): for a session on an account folder, folderSignInTime of that
-// folder; for every other, the machine's own store (credentialGeneration). A row
-// with no entry is one this read cannot tell: its folder has no sign-in to stat,
-// is no longer held, or the folders could not be read. Never the machine's own
-// generation in its place.
+// folder; for every other, the machine's own store (machineCredentialGeneration).
+// A row with no entry is one this read cannot tell: its folder has no sign-in to
+// stat, is no longer held, or the folders could not be read. Never the machine's
+// own generation in its place.
 //
 // Each file is stat'ed once per call, so sessions on one account answer the same
 // instant, and the folders are not read at all when no row names a credential.
-func (d *Driver) sessionGenerations(rows []paneRow) map[string]*fleet.Timestamp {
-	out := make(map[string]*fleet.Timestamp, len(rows))
+func (d *Driver) sessionGenerations(rows []paneRow) map[string]generationStamp {
+	out := make(map[string]generationStamp, len(rows))
 	// No credential store configured switches the field off (#12), folders too.
 	if d.credentialPath == "" {
 		return out
 	}
-	machine := d.credentialGeneration()
+	machineAt, machineSignIn := d.machineCredentialGeneration()
+	machine := generationStamp{at: machineAt, signIn: machineSignIn}
 	var (
 		held    []heldAccount
 		heldErr error
 		listed  bool
-		folders map[string]*fleet.Timestamp
+		folders map[string]generationStamp
 	)
 	for _, r := range rows {
 		credential := rowCredential(r)
@@ -427,7 +440,7 @@ func (d *Driver) sessionGenerations(rows []paneRow) map[string]*fleet.Timestamp 
 		}
 		if !listed {
 			held, heldErr = d.heldAccounts()
-			listed, folders = true, map[string]*fleet.Timestamp{}
+			listed, folders = true, map[string]generationStamp{}
 		}
 		if heldErr != nil {
 			continue
@@ -452,14 +465,17 @@ func (d *Driver) sessionGenerations(rows []paneRow) map[string]*fleet.Timestamp 
 			continue
 		}
 		a := held[i]
-		t, seen := folders[a.id]
+		gen, seen := folders[a.id]
 		if !seen {
-			if at, err := d.folderSignInTime(a.folder); err == nil {
-				t = &at
+			at, signIn, err := d.folderSignInTime(a.folder)
+			if err == nil {
+				gen = generationStamp{at: &at, signIn: signIn}
+			} else {
+				gen = generationStamp{signIn: signIn}
 			}
-			folders[a.id] = t
+			folders[a.id] = gen
 		}
-		out[r.paneID] = t
+		out[r.paneID] = gen
 	}
 	return out
 }

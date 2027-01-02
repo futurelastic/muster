@@ -94,3 +94,12 @@ func TestDriver_DeclaresItCannotDoWhatAPersonFacingClientNeeds(t *testing.T) {
 		t.Errorf("a declared empty kinds list must be [] on the wire, not null: %s", b)
 	}
 }
+
+// muster #1026: this runtime cannot stop an idle engine and start it again, so it
+// declares `sleep` false. The SleepingDriver (sleeping_test.go) is the one that
+// declares true.
+func TestDriver_DoesNotDeclareSleep(t *testing.T) {
+	if got := (&Driver{}).Capabilities().Sleep; got == nil || *got {
+		t.Errorf("Sleep = %v, want declared false: the stub cannot sleep an engine", got)
+	}
+}

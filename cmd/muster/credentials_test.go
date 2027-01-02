@@ -29,7 +29,7 @@ func credCfg(t *testing.T, rules []any) (*fileConfig, string, map[string]string)
 
 func TestProviderCredentials_AreReadInFileOrderWithTheSessionEnvScopeShape(t *testing.T) {
 	cfg, _, env := credCfg(t, []any{
-		map[string]any{"provider": "openai", "use": "api-key", "appliesTo": map[string]any{"markers": []any{"metered"}, "agents": []any{"build"}}},
+		map[string]any{"provider": "openai", "use": "api-key", "appliesTo": map[string]any{"agents": []any{"build"}}},
 		map[string]any{"provider": "openai", "use": "subscription"},
 	})
 	if err := validateConfigExtras(cfg, envOf(env)); err != nil {
@@ -39,10 +39,10 @@ func TestProviderCredentials_AreReadInFileOrderWithTheSessionEnvScopeShape(t *te
 	if len(rules) != 2 || rules[0].Use != fleet.CredentialAPIKey || rules[1].Use != fleet.CredentialSubscription {
 		t.Fatalf("rules = %+v, want the file's order kept", rules)
 	}
-	if got := rules[0].AppliesTo; len(got.Markers) != 1 || got.Markers[0] != "metered" || len(got.Agents) != 1 || got.Agents[0] != "build" {
+	if got := rules[0].AppliesTo; len(got.Agents) != 1 || got.Agents[0] != "build" {
 		t.Fatalf("scope = %+v", got)
 	}
-	if kind, ok := rules.Choose("openai", "opencode", fleet.SessionSpec{Marker: "metered"}); !ok || kind != fleet.CredentialAPIKey {
+	if kind, ok := rules.Choose("openai", "opencode", fleet.SessionSpec{Agent: "build"}); !ok || kind != fleet.CredentialAPIKey {
 		t.Fatalf("Choose = %q, %v", kind, ok)
 	}
 	if (*fileConfig)(nil).credentialRules() != nil {

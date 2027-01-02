@@ -21,6 +21,10 @@ import (
 // any session is, is given no tool and no prompt, and is never one of the
 // driver's sessions. Its record never gets an id, so a start of the service
 // removes what a stopped one left.
+//
+// A service runs for weeks, so the list is read again when it is half a day old,
+// and it is at most a day old while the reads work (muster #1003;
+// internal/refresh).
 
 // modelsName is the state document (models.json), beside the sessions' folder.
 const modelsName = "models"
@@ -107,15 +111,16 @@ func modelNames(choices []configChoice, names map[string]string) {
 	}
 }
 
-// keepModels makes what a new session offers the list. No default is named: a
-// working folder's own configuration may choose another model than the scratch
-// session's.
-func (d *Driver) keepModels(options []configOption, efforts map[string][]string) {
+// keepModels makes what a new session offers the list, read at at. No default is
+// named: a working folder's own configuration may choose another model than the
+// scratch session's. at is the caller's stamp, so that the time the list carries
+// and the time nextRead waits from are one read of the clock, not two.
+func (d *Driver) keepModels(options []configOption, efforts map[string][]string, at time.Time) {
 	got := fleet.NoModels()
 	o, _ := modelSetting(options)
 	ids, masked := listed(o.Options, nil, 0)
 	if len(ids) > 0 {
-		at := d.now().UTC()
+		readAt := at.UTC()
 		names, makers := map[string]string{}, map[string]string{}
 		modelNames(o.Options, names)
 		if maker := profiles[d.profileName].maker; maker != nil {
@@ -123,7 +128,7 @@ func (d *Driver) keepModels(options []configOption, efforts map[string][]string)
 				makers[id] = maker(id)
 			}
 		}
-		got = fleet.RuntimeModels{Source: fleet.ModelsFromRuntime, ReadAt: &at, IDs: ids, Efforts: efforts,
+		got = fleet.RuntimeModels{Source: fleet.ModelsFromRuntime, ReadAt: &readAt, IDs: ids, Efforts: efforts,
 			Labels: names, Makers: makers}.Normalized()
 	}
 	if masked > 0 {
@@ -147,10 +152,13 @@ func (d *Driver) probeSoon() {
 }
 
 // probeModels reads the list after a start of the service, tries again until that
-// works, and reads it anew after a create or a resume once the read is old.
+// works, and reads it anew once it is half a day old, or after a create or a resume
+// once the read is old. A later read that fails keeps the list and is made again an
+// hour later, or after the next create or resume.
 func (d *Driver) probeModels() {
 	defer d.wg.Done()
 	var left, said string // a scratch session not confirmed stopped, the failure last logged
+	var read time.Time    // when this run last read the list, zero before it has
 	failed := 0
 	for d.ctx.Err() == nil {
 		options, efforts, err := d.probe(&left)
@@ -158,24 +166,33 @@ func (d *Driver) probeModels() {
 			return
 		}
 		if err == nil {
+			// The clock is read once, and before the list is kept, so that a
+			// reader that can see the list (a create that asks for a read, a test
+			// that then moves the clock) can trust it is no older than at. Taken
+			// after the keep, a clock moved in between dates the list a whole
+			// interval late, and if the clock is not moved again the next read is
+			// never due: the daily read stops happening.
+			at := d.now().Round(0)
 			// Only now, so that a list that is there says nothing is left of its read.
-			d.keepModels(options, efforts)
+			d.keepModels(options, efforts, at)
 			failed, said = 0, ""
-			for read := d.now(); ; {
-				select {
-				case <-d.probed:
-				case <-d.ctx.Done():
-					return
-				}
-				if d.now().Sub(read) >= d.limits.probeAge {
-					break
-				}
+			read = at
+			if !d.nextRead(read) {
+				return
 			}
 			continue
 		}
 		if why := err.Error(); why != said {
 			said = why
 			d.logf("%s: the list of models could not be read, and is tried again: %s", d.runtime, logtext.Text(why, logMax))
+		}
+		// A list that was read stands, so one that is only old is no reason to try
+		// in a loop. A scratch session still to be stopped is.
+		if !read.IsZero() && left == "" {
+			if _, ok := d.limits.list.Await(d.ctx, d.now, d.now().Round(0).Add(d.limits.list.Retry), d.probed); !ok {
+				return
+			}
+			continue
 		}
 		wait := d.limits.probe[min(failed, len(d.limits.probe)-1)]
 		failed++
@@ -184,6 +201,19 @@ func (d *Driver) probeModels() {
 		case <-d.probed:
 		case <-d.ctx.Done():
 			return
+		}
+	}
+}
+
+// nextRead waits for the next read of a list read at read: the daily one, or an
+// earlier one that a create or a resume asks for once the list is old. It reports
+// false when the service stops first.
+func (d *Driver) nextRead(read time.Time) bool {
+	due := read.Add(d.limits.list.Every)
+	for {
+		woken, ok := d.limits.list.Await(d.ctx, d.now, due, d.probed)
+		if !ok || !woken || d.now().Round(0).Sub(read) >= d.limits.probeAge {
+			return ok
 		}
 	}
 }

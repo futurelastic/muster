@@ -63,9 +63,9 @@ func ClaimNumbered(ctx context.Context, name string) (claimed string, ok bool) {
 //
 // Not an ASCII set. A name is typed by a person, in the language they work in,
 // so its last character is as likely to be 'ý', 'ь' or '章' as 'h'. Treating
-// every non-ASCII rune as decoration read such a name as already marked: the
-// caller's marker was silently dropped, and a counter was inserted inside the
-// last word (#360). Markers are symbols and emoji, which are neither letters
+// every non-ASCII rune as decoration read such a name as already decorated: its
+// trailing icon was silently dropped, and a counter was inserted inside the
+// last word (#360). Icons are symbols and emoji, which are neither letters
 // nor numbers, so they stay decoration.
 //
 // This classifies a single rune. A combining mark (accent, variation selector)
@@ -82,7 +82,7 @@ func isNameBody(r rune) bool {
 // it wrong are real: an accent written as base letter plus U+0301 (the form
 // text copied from a file path often arrives in) must stay with its letter, and
 // the emoji variation selector U+FE0F must stay with the symbol it selects the
-// presentation of, so that a marker like "⚙️" is carried whole and not split
+// presentation of, so that an icon like "⚙️" is carried whole and not split
 // with its selector left behind in the body.
 //
 // A mark with no base in front of it (the start of the string) has nothing to
@@ -95,14 +95,14 @@ func bodyAt(runes []rune, i int) bool {
 }
 
 // NameDecoration returns the trailing run of characters that are not part of a
-// name's body (isNameBody, bodyAt) — the session-type marker, or a suffix some
+// name's body (isNameBody, bodyAt) — a session's icon, or a suffix some
 // other tool wrote.
 //
-// Stated structurally, WITHOUT naming any particular marker. Hardcoding a set
+// Stated structurally, WITHOUT naming any particular glyph. Hardcoding a set
 // of glyphs here would move the coupling rather than remove it, and a new
-// session type would break a driver that has no business knowing the
-// vocabulary. What this enforces is the SHAPE of the rule: a marker is carried,
-// never stacked.
+// icon would break a driver that has no business knowing the vocabulary. What
+// this enforces is the SHAPE of the rule: the icon at the end of the name is
+// carried, never stacked (muster #935).
 func NameDecoration(name string) string {
 	runes := []rune(name)
 	i := len(runes)
@@ -121,16 +121,16 @@ func NameDecoration(name string) string {
 // NumberedName produces the n-th candidate for a colliding name, inserting the
 // counter BEFORE any trailing decoration.
 //
-// Before, not after, because the decoration is what tooling keys on: a marker
-// that has a number after it is no longer a trailing marker, and the session
+// Before, not after, because the decoration is what tooling keys on: an icon
+// that has a number after it is no longer a trailing icon, and the session
 // stops being recognisable as its own type at exactly the moment there are two
 // of them.
 //
-// This function relies only on NameDecoration to decide where a trailing marker
-// sits, and never on strings.HasSuffix(name, marker). A suffix check cannot
-// distinguish an applied ascii-alphabet marker from a name that coincidentally
-// ends in the same characters; guessing wrong here doesn't merely skip a
-// marker — it actively cuts the name apart and misplaces the counter. See issue #90.
+// This function relies only on NameDecoration to decide where a trailing icon
+// sits, and never on strings.HasSuffix with a known glyph. A suffix check cannot
+// distinguish an applied ascii-alphabet icon from a name that coincidentally
+// ends in the same characters; guessing wrong here doesn't merely skip an
+// icon — it actively cuts the name apart and misplaces the counter. See issue #90.
 func NumberedName(name string, n int) string {
 	if n < 2 {
 		return name

@@ -64,7 +64,7 @@ func packageCacheCannot(caps fleet.DriverCapabilities, rule createpolicy.Package
 // A relayed create never comes here: the machine that runs the session applies ITS
 // policy.
 func (s *Service) applyPackageCachePolicy(runtime fleet.RuntimeId, caps fleet.DriverCapabilities, body *createSessionBody) {
-	match := fleet.SessionSpec{Agent: body.Agent, Marker: body.Marker, AgentSpec: body.AgentSpec}
+	match := fleet.SessionSpec{Agent: body.Agent, AgentSpec: body.AgentSpec}
 	rule, ok := s.createPolicySnapshot().PackageCacheFor(runtime, match)
 	if !ok {
 		return
@@ -98,8 +98,8 @@ func (s *Service) packageCachePolicyOf(runtime fleet.RuntimeId, caps fleet.Drive
 			AllowFullCopy: r.PackageCache.AllowFullCopy,
 			Enforceable:   packageCacheCannot(caps, *r.PackageCache) == "",
 		}
-		if len(r.AppliesTo.Agents) > 0 || len(r.AppliesTo.Markers) > 0 {
-			e.AppliesTo = &fleet.RuntimePolicyScope{Agents: slices.Clone(r.AppliesTo.Agents), Markers: slices.Clone(r.AppliesTo.Markers)}
+		if len(r.AppliesTo.Agents) > 0 {
+			e.AppliesTo = &fleet.RuntimePolicyScope{Agents: slices.Clone(r.AppliesTo.Agents)}
 		}
 		out = append(out, e)
 	}

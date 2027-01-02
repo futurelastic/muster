@@ -99,6 +99,8 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 			// resolve the agent pin (muster #362).
 			Pins:         pinOutcomeForAgent(spec, d.turnEvidenceFor(ctx, info, ref.ID, spec), info.specEffortChecked),
 			Conversation: info.conversationRef(),
+			// muster #1026: a repeat reports the `never` the session keeps.
+			SleepAfter: sleepAfterOf(info),
 			// muster #743: this is a repeat of a completed key, not a session
 			// started by this call. The caller must not attribute this call's
 			// spec — above all its prompt — to the session answered here.
@@ -426,6 +428,9 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 		srv: srv, cwd: cwd, name: sess.Title, agent: sess.Agent, specAgent: string(spec.Agent), specModel: spec.Model,
 		specEffort: spec.Effort, specEffortChecked: effortChecked, startedAt: startedAt,
 		contextRef: spec.ContextRef, context: contextText,
+		// muster #1026: `never` asks that FLEET_OPENCODE_IDLE_STOP not park this
+		// session. It is kept in the record too, so a restart honours it.
+		sleepNever: spec.SleepAfter == fleet.SleepNever,
 		// muster #378: the runtime named this session's id in its create response.
 		conversation: capturedAtCreate(sess.ID),
 	}
@@ -434,10 +439,12 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 		// can see but a restart cannot find would make SupportsResume a lie.
 		rec := &sessionRecord{
 			ID: sess.ID, Cwd: string(cwd), RuntimeDir: runtimeDir, Name: sess.Title, Agent: sess.Agent,
-			SpecAgent: string(spec.Agent), SpecMarker: spec.Marker, SpecModel: spec.Model, SpecEffort: spec.Effort,
+			SpecAgent: string(spec.Agent), SpecModel: spec.Model, SpecEffort: spec.Effort,
 			SpecEffortChecked: effortChecked,
 			StartedAtMs:       sess.Time.Created, Dir: srv.dir, EnvNames: callerEnvNames,
 			Sandbox: spec.Sandbox, PermissionMode: recordedPermissionMode(spec.PermissionMode),
+			// muster #1026: `never` survives a restart in the record.
+			SleepNever: spec.SleepAfter == fleet.SleepNever,
 			// The path, never the text: a restart reads the file again (muster #371).
 			ContextRef: string(spec.ContextRef),
 			// The name and the access of a portable definition, never its text, which is in
@@ -507,9 +514,22 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 		SessionRef: ref, Cwd: spec.Cwd, Agent: fleet.AgentId(sess.Agent),
 		Pins:         pinOutcomeForAgent(spec, turnEvidence{}, effortChecked),
 		Conversation: created.conversationRef(),
+		// muster #1026: a create with `never` reports it.
+		SleepAfter: sleepAfterOf(created),
 		// muster #751: what the runtime said of the opening prompt.
 		PromptDelivery: opening.answer(),
 	}, nil
+}
+
+// sleepAfterOf is the value to report on a session this driver built: "never"
+// when its create asked for it (muster #1026), empty otherwise. A sleep TIME is
+// never kept by this driver — it declares no `sleep` — so nothing else is
+// reported.
+func sleepAfterOf(k knownSession) fleet.SleepAfter {
+	if k.sleepNever {
+		return fleet.SleepNever
+	}
+	return ""
 }
 
 // discardServer tears down a server whose session never came to exist. A
@@ -1523,6 +1543,9 @@ func (d *Driver) List(ctx context.Context, req fleet.Request, filter driver.List
 			Conversation:  info.conversationRef(),
 			ModelObserved: model,
 		}
+		// muster #1026: a session created with `never` reports it, so a reader
+		// knows the idle stop is not applied to it.
+		sess.SleepAfter = sleepAfterOf(info)
 		if matchesFilter(sess, filter) {
 			out = append(out, sess)
 		}

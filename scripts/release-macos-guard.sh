@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Whether release-auto.yml may cut or finalize a release from a commit: a
-# `CI macOS` run at that commit whose job really ran, in full, and succeeded
-# (#865, #984).
+# `CI macOS` run whose macOS job really ran, in full, and succeeded — at that
+# commit, or on the same tree at another commit (#865, #984, #1051).
 #
 # The `CI` verdict job (scripts/ci-macos-verdict.sh) no longer goes red on trunk
 # for a hosted Mac that never came — a red `main` would stop every landing, and
@@ -29,8 +29,16 @@
 # waiting loop, plus a `running` kind the verdict reaches only through its wait:
 # a job with no steps and no runner never ran (the capacity failure); a job that
 # finished and did not succeed failed; a job that has not finished is a missing
-# result, never a failure (#865). Driven by a fake `gh` in release_macos_test.go,
-# the way the other release guards are.
+# result, never a failure (#865). It judges the macOS job by name via
+# scripts/ci-macos-complete.jq, so the workflow's gate job (#1051) is neither a
+# reason to refuse nor a reason to pass; a run built by a pull_request is not
+# evidence about this commit's tree and is passed over. Driven by fake `gh`s in
+# release_macos_test.go and ci_macos_relied_on_test.go, the way the other
+# release guards are.
+#
+# A skipped or partial run at the commit — main's gate skipped the macOS job
+# because a complete run already passed on this tree — is satisfied by
+# scripts/ci-macos-relied-on.sh, which finds and re-checks that run itself.
 #
 # REPO names the repository (owner/name). WORKFLOW is the macOS workflow file
 # (default ci-macos.yml). TRUNK is the ref a start-again dispatches on (default main).
@@ -40,30 +48,30 @@ sha="${1:?usage: $0 <sha>}"
 : "${REPO:?REPO must name the repository}"
 WORKFLOW="${WORKFLOW:-ci-macos.yml}"
 TRUNK="${TRUNK:-main}"
+script_dir="$(dirname "$0")"
 
 # The definition of "really ran and succeeded" — the verdict script's classify()
 # with two additions: a job that has not finished is `running` (a missing result),
-# not `bad` (#865); and a job that was skipped, or left a Codex step out, is
-# `partial` — a session branch's run that did not need them (#984,
-# scripts/ci-macos-codex-needed.sh), which must not count here.
+# not `bad` (#865); and a job that was skipped, or left any step out, is `partial`
+# — a session branch's run that did not need a group of steps (#984, #1050,
+# scripts/ci-macos-needed.sh), which must not count here. The shared jq
+# definitions live in scripts/ci-macos-complete.jq (#1050, #1051).
+#
+# $1 is the run's status from the listing: when the macOS job is not listed yet
+# (the gate is still going) the run is `running` unless it already finished, in
+# which case the job was never listed and the run is partial (#1051).
 classify() {
-	jq -r '
-	  def unacquired: (.steps | length) == 0 and ((.runner_name // "") == "");
-	  def left_out: any(.steps[]?; (.name | startswith("the codex runtime")) and .conclusion == "skipped");
-	  def kind:
-	    if .status == "completed" then
-	      if .conclusion == "skipped" then "partial"
-	      elif .conclusion == "success" or .conclusion == "neutral" then
-	        if left_out then "partial" else "ok" end
-	      elif .conclusion == "cancelled" and unacquired then "unacquired"
-	      else "bad" end
-	    else "running" end;
-	  def names(k): [.jobs[] | select(kind == k) | "\(.name) (\(.status)/\(.conclusion // "-"))"] | join(", ");
+	jq -L "$script_dir" -r --arg rstatus "${1:-}" '
+	  include "ci-macos-complete";
+	  def names(k): [mac_jobs | select(kind == k) | "\(.name) (\(.status)/\(.conclusion // "-"))"] | join(", ");
 	  if (.jobs | length) == 0 then "fail\tthe macOS workflow run has no jobs"
-	  elif ([.jobs[] | select(kind == "bad")] | length) > 0 then "fail\tdid not succeed: \(names("bad"))"
-	  elif ([.jobs[] | select(kind == "running")] | length) > 0 then "running\thas not finished: \(names("running"))"
-	  elif ([.jobs[] | select(kind == "unacquired")] | length) > 0 then "unacquired\tnever got a macOS runner: \(names("unacquired"))"
-	  elif ([.jobs[] | select(kind == "partial")] | length) > 0 then "partial\tleft steps out: \(names("partial"))"
+	  elif ([mac_jobs] | length) == 0 then
+	    if $rstatus == "completed" then "partial\tthe run has no macOS job"
+	    else "running\tthe macOS job has not started yet" end
+	  elif ([mac_jobs | select(kind == "bad")] | length) > 0 then "fail\tdid not succeed: \(names("bad"))"
+	  elif ([mac_jobs | select(kind == "running")] | length) > 0 then "running\thas not finished: \(names("running"))"
+	  elif ([mac_jobs | select(kind == "unacquired")] | length) > 0 then "unacquired\tnever got a macOS runner: \(names("unacquired"))"
+	  elif ([mac_jobs | select(kind == "partial")] | length) > 0 then "partial\tleft steps out: \(names("partial"))"
 	  else "pass\tevery macOS job ran in full and succeeded" end'
 }
 
@@ -71,14 +79,20 @@ if ! runs="$(gh api "repos/$REPO/actions/workflows/$WORKFLOW/runs?head_sha=$sha&
 	echo "::error::could not read the $WORKFLOW runs at $sha." >&2
 	exit 1
 fi
-ids="$(printf '%s' "$runs" | jq -r '.workflow_runs | sort_by(.created_at) | reverse | .[].id' 2>/dev/null)"
+# A pull_request run tests a merge commit its head_sha does not describe, so it
+# is never evidence about this commit's tree (#1051).
+ids="$(printf '%s' "$runs" | jq -r '[.workflow_runs[]? | select((.event // "push") != "pull_request")] | sort_by(.created_at) | reverse | .[].id' 2>/dev/null)"
+# Newest push/dispatch run at this commit: an upper bound for the same-tree
+# search, so a later daily run does not lose the source behind 100 newer ones.
+BEFORE="$(printf '%s' "$runs" | jq -r '[.workflow_runs[]? | select((.event // "push") != "pull_request")] | sort_by(.created_at) | last | .created_at // empty' 2>/dev/null || true)"
 
 result=""
 result_run=""
 result_why=""
 for id in $ids; do
+	run_status="$(printf '%s' "$runs" | jq -r --argjson id "$id" '.workflow_runs[]? | select(.id == $id) | .status // empty' 2>/dev/null || true)"
 	jobs="$(gh api "repos/$REPO/actions/runs/$id/jobs?per_page=100" 2>/dev/null)" || continue
-	verdict="$(printf '%s' "$jobs" | classify)"
+	verdict="$(printf '%s' "$jobs" | classify "$run_status")"
 	k="${verdict%%	*}"
 	w="${verdict#*	}"
 	if [ "$k" = pass ]; then
@@ -109,14 +123,28 @@ fi
 
 if [ "$result" = running ]; then
 	echo "::warning title=macOS plist not run::a $WORKFLOW job at $sha has not finished ($result_why); nothing is started again — its own completion wakes the release (#865). Not cutting a release without a macOS result yet." >&2
-elif [ "$result" = unacquired ]; then
+else
+	# A skipped or partial run at this commit may rest on a complete run of the
+	# same tree (the gate's answer, #1051). The script re-checks it itself.
+	hit="$(REPO="$REPO" WORKFLOW="$WORKFLOW" BEFORE="${BEFORE:-}" "$script_dir/ci-macos-relied-on.sh" "$sha" 2>/dev/null || true)"
+	if [ -n "$hit" ]; then
+		IFS=$'\t' read -r hit_id hit_sha hit_url <<< "$hit"
+		echo "a complete $WORKFLOW run for this tree already passed: run $hit_id at $hit_sha ($hit_url)." >&2
+		echo pass
+		exit 0
+	fi
+fi
+
+# A job still running is waited for; only a finished run that needs starting
+# again — or no run at all — is dispatched or re-run.
+if [ "$result" = unacquired ]; then
 	gh run rerun "$result_run" >/dev/null 2>&1 || true
 	echo "::warning title=macOS plist not run::the $WORKFLOW job at $sha never got a runner ($result_why); started run $result_run again. Not cutting a release without a macOS result (#865); the daily run or a run by hand picks it up." >&2
 elif [ "$result" = partial ]; then
 	# Starting that run again would leave the same steps out; a dispatched run has all.
 	gh workflow run "$WORKFLOW" --ref "$TRUNK" >/dev/null 2>&1 || true
 	echo "::warning title=macOS checks left out::run $result_run at $sha $result_why; dispatched a full one at $TRUNK. Not cutting a release without a full macOS result (#984)." >&2
-else
+elif [ "$result" != running ]; then
 	gh workflow run "$WORKFLOW" --ref "$TRUNK" >/dev/null 2>&1 || true
 	echo "::warning title=macOS plist not run::no $WORKFLOW run at $sha; dispatched one at $TRUNK. Not cutting a release without a macOS result (#865); the daily run or a run by hand picks it up." >&2
 fi

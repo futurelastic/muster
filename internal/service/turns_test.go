@@ -289,9 +289,11 @@ func TestTurns_RequiresTheSendGrantUnderAPrincipalTable(t *testing.T) {
 	logs := captureLog(t)
 
 	for _, tok := range []string{"tok-watch", "tok-none"} {
-		resp, _ := getTurns(t, srv, tok, "")
-		if resp.StatusCode != http.StatusUnauthorized {
-			t.Errorf("%s: status = %d, want 401", tok, resp.StatusCode)
+		for _, q := range []string{"", "?rest=c"} {
+			resp, _ := getTurns(t, srv, tok, q)
+			if resp.StatusCode != http.StatusUnauthorized {
+				t.Errorf("%s %q: status = %d, want 401", tok, q, resp.StatusCode)
+			}
 		}
 	}
 	if len(d.got) != 0 {
@@ -367,5 +369,90 @@ func TestTurns_ConversationIdAddressNamesTheSessionIds(t *testing.T) {
 	}
 	if !strings.Contains(env.Error.Message, `"alpha"`) || !strings.Contains(env.Error.Message, "conversation id") {
 		t.Errorf("message = %q, want it to name the session id", env.Error.Message)
+	}
+}
+
+// A rest query is a continuation, not a page: it reaches the driver alone, is
+// audited as from=rest, and its errors are refusals before the driver (#1019).
+func TestTurns_RestIsForwardedAuditedAndValidated(t *testing.T) {
+	at := time.Date(2026, 10, 4, 10, 0, 4, 0, time.UTC)
+	d := &turnsDriver{Driver: stub.Driver{DeadlineMs: 500}, page: fleet.TurnsPage{Turns: []fleet.Turn{
+		{At: at, Text: "second chunk", Truncated: false, Offset: 65536}}}}
+	srv := turnsServer(t, d, Config{})
+	logs := captureLog(t)
+	resp, body := getTurns(t, srv, testToken, "?rest=cursor-value")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d: %s", resp.StatusCode, body)
+	}
+	var page fleet.TurnsPage
+	if err := json.Unmarshal(body, &page); err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Turns) != 1 || page.Turns[0].Offset != 65536 || page.Turns[0].Text != "second chunk" {
+		t.Fatalf("page = %+v", page)
+	}
+	if !strings.Contains(string(body), `"next":""`) || strings.Contains(string(body), `"pending"`) {
+		t.Fatalf("continuation wire = %s, want next:\"\" and no pending", body)
+	}
+	if len(d.got) != 1 || d.got[0].Rest != "cursor-value" || d.got[0].Since != "" || d.got[0].Limit != 0 {
+		t.Errorf("driver saw %+v", d.got)
+	}
+	line := logs.String()
+	for _, want := range []string{"from=rest", "verb=read-turns", "turns=1"} {
+		if !strings.Contains(line, want) {
+			t.Errorf("audit line lacks %q:\n%s", want, line)
+		}
+	}
+	if strings.Contains(line, "cursor-value") || strings.Contains(line, "second chunk") {
+		t.Errorf("audit line carries cursor or text:\n%s", line)
+	}
+
+	if strings.Contains(line, "moved=") {
+		t.Errorf("a continuation has no moved=:\n%s", line)
+	}
+
+	for _, q := range []string{"?rest=", "?rest=c&since=x", "?rest=c&limit=2"} {
+		d.got = nil
+		resp, _ := getTurns(t, srv, testToken, q)
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Errorf("%s: status = %d, want 400", q, resp.StatusCode)
+		}
+		if len(d.got) != 0 {
+			t.Errorf("%s reached the driver", q)
+		}
+	}
+}
+
+// muster #1019: an old client's answer keeps its exact JSON — no rest, offset,
+// pending or extra whitespace appears on an ordinary whole-turn page.
+func TestTurns_OldClientAnswerIsUnchanged(t *testing.T) {
+	at := time.Date(2026, 10, 4, 10, 0, 4, 0, time.UTC)
+	d := &turnsDriver{Driver: stub.Driver{DeadlineMs: 500}, page: fleet.TurnsPage{
+		Turns: []fleet.Turn{{At: at, Text: "hello"}}, Next: "cursor-2"}}
+	srv := turnsServer(t, d, Config{})
+	resp, body := getTurns(t, srv, testToken, "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d: %s", resp.StatusCode, body)
+	}
+	want := "{\"turns\":[{\"at\":\"2026-10-04T10:00:04Z\",\"text\":\"hello\"}],\"next\":\"cursor-2\"}\n"
+	if string(body) != want {
+		t.Fatalf("wire = %s\nwant   %s", body, want)
+	}
+
+	// A cut turn differs from today's answer by `rest` and nothing else.
+	d.mu.Lock()
+	d.page = fleet.TurnsPage{Turns: []fleet.Turn{{At: at, Text: "hel", Truncated: true, Rest: "rest-cursor"}}, Next: "cursor-2"}
+	d.mu.Unlock()
+	resp, body = getTurns(t, srv, testToken, "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d: %s", resp.StatusCode, body)
+	}
+	const rest = `,"rest":"rest-cursor"`
+	if strings.Count(string(body), rest) != 1 {
+		t.Fatalf("a cut turn carries no rest: %s", body)
+	}
+	want = "{\"turns\":[{\"at\":\"2026-10-04T10:00:04Z\",\"text\":\"hel\",\"truncated\":true}],\"next\":\"cursor-2\"}\n"
+	if got := strings.Replace(string(body), rest, "", 1); got != want {
+		t.Fatalf("without rest = %s\nwant   %s", got, want)
 	}
 }
