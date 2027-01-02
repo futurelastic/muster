@@ -112,7 +112,7 @@ type grokRPC struct {
 func startGrokACP(t *testing.T, g *grokScratch, extra ...string) *grokRPC {
 	t.Helper()
 	env := g.env(append([]string{
-		"GROK_AGENT_HOST_SOCKET=" + filepath.Join(g.base, "agent-host.sock"),
+		"GROK_AGENT_HOST_SOCKET=" + filepath.Join(g.sockDir, "agent-host.sock"),
 		"GROK_DISABLE_AUTOUPDATER=1",
 		"DISABLE_TELEMETRY=1",
 	}, extra...)...)
@@ -740,10 +740,20 @@ func grokHasToolResult(body map[string]any) bool {
 	return grokToolResultCount(body) > 0
 }
 
+// grokToolResultCount counts only tool results after the last user message, so
+// a resumed turn's model sees the tool results of the current turn, not an
+// earlier turn's.
 func grokToolResultCount(body map[string]any) int {
 	msgs, _ := body["messages"].([]any)
+	start := 0
+	for i, raw := range msgs {
+		msg, _ := raw.(map[string]any)
+		if role, _ := msg["role"].(string); role == "user" {
+			start = i + 1
+		}
+	}
 	n := 0
-	for _, raw := range msgs {
+	for _, raw := range msgs[start:] {
 		msg, _ := raw.(map[string]any)
 		if role, _ := msg["role"].(string); role == "tool" {
 			n++
@@ -1455,82 +1465,113 @@ func TestGrokACP_TwoSessionsAndCancel(t *testing.T) {
 	}
 }
 
-// TestGrokACP_PermissionRequest checks which setting makes the agent ask
-// permission: with the mode unset, with _meta.yoloMode:false, and with
-// [ui] permission_mode = "ask". The shell command writes a marker through a
-// redirect because ask mode auto-approves read-only commands.
+// TestGrokACP_PermissionRequest answers which settings ask permission: mode
+// unset, _meta.yoloMode: false, and [ui] permission_mode = "ask". A shell
+// redirect (`echo probe > marker`) is refused in all three modes and the turn
+// ends cancelled; a `touch` command is auto-approved in all three modes and
+// runs without a permission request (the bundled guide lists built-in
+// auto-approvals).
 func TestGrokACP_PermissionRequest(t *testing.T) {
 	requireGrokUnixSocket(t)
-	cases := []struct {
+	modes := []struct {
 		name string
 		meta map[string]any
 		ask  bool // extraConfig sets [ui] permission_mode = "ask"
-		// wantsAsk marks the mode the bundled guide says asks; it is asserted.
-		wantsAsk bool
 	}{
 		{name: "mode-unset"},
 		{name: "yoloMode-false", meta: map[string]any{"yoloMode": false}},
-		{name: "permission-mode-ask", ask: true, wantsAsk: true},
+		{name: "permission-mode-ask", ask: true},
 	}
-	for _, tc := range cases {
-		tc := tc
-		t.Run(tc.name, func(t *testing.T) {
-			g := newGrokScratch(t)
-			if tc.ask {
-				g.extraConfig = "\n[ui]\npermission_mode = \"ask\"\n"
-			}
-			m := newGrokModel(t)
-			g.script = m.url
-			g.writeConfig()
-			g.trust()
-			marker := filepath.Join(g.base, "perm-marker")
-			command := "echo probe > " + grokShellQuote(marker)
-			m.setReply(func(req grokModelRequest) grokModelReply {
-				if grokHasToolResult(req.Body) {
-					return grokModelReply{Text: "done"}
+	commands := []struct {
+		name      string
+		make      func(marker string) string
+		wantsAsk  bool
+		wantsStop string
+	}{
+		{
+			name:      "redirect",
+			make:      func(marker string) string { return "echo probe > " + grokShellQuote(marker) },
+			wantsAsk:  true,
+			wantsStop: "cancelled",
+		},
+		{
+			name:      "touch",
+			make:      func(marker string) string { return "touch " + grokShellQuote(marker) },
+			wantsAsk:  false,
+			wantsStop: "end_turn",
+		},
+	}
+	for _, md := range modes {
+		md := md
+		for _, cmd := range commands {
+			cmd := cmd
+			t.Run(md.name+"/"+cmd.name, func(t *testing.T) {
+				g := newGrokScratch(t)
+				if md.ask {
+					g.extraConfig = "\n[ui]\npermission_mode = \"ask\"\n"
 				}
-				return grokModelReply{ToolKind: "shell", Command: command}
-			})
-			r := startGrokACP(t, g)
-			ctx := grokTestContext(t)
-			grokInitialize(t, ctx, r)
-			var asked atomic.Int32
-			var askMu sync.Mutex
-			var asks []string
-			r.setRequestHandler(func(msg grokRPCMessage) (any, *grokRPCError) {
-				if msg.Method != "session/request_permission" {
-					return nil, &grokRPCError{Code: -32601, Message: "the probe does not serve " + msg.Method}
+				m := newGrokModel(t)
+				g.script = m.url
+				g.writeConfig()
+				g.trust()
+				marker := filepath.Join(g.base, "perm-marker")
+				command := cmd.make(marker)
+				m.setReply(func(req grokModelRequest) grokModelReply {
+					if grokHasToolResult(req.Body) {
+						return grokModelReply{Text: "done"}
+					}
+					return grokModelReply{ToolKind: "shell", Command: command}
+				})
+				r := startGrokACP(t, g)
+				ctx := grokTestContext(t)
+				grokInitialize(t, ctx, r)
+				var asked atomic.Int32
+				var askMu sync.Mutex
+				var asks []string
+				r.setRequestHandler(func(msg grokRPCMessage) (any, *grokRPCError) {
+					if msg.Method != "session/request_permission" {
+						return nil, &grokRPCError{Code: -32601, Message: "the probe does not serve " + msg.Method}
+					}
+					askMu.Lock()
+					asks = append(asks, string(msg.Params))
+					askMu.Unlock()
+					asked.Add(1)
+					return grokPermissionReply(msg.Params, false), nil
+				})
+				sess := grokNew(t, ctx, r, g.proj, md.meta, nil)
+				stop, err := grokPrompt(ctx, r, sess.SessionID, "run the shell probe")
+				if err != nil {
+					t.Fatalf("session/prompt: %v", err)
 				}
-				askMu.Lock()
-				asks = append(asks, string(msg.Params))
-				askMu.Unlock()
-				asked.Add(1)
-				return grokPermissionReply(msg.Params, false), nil
+				_, statErr := os.Stat(marker)
+				markerRan := statErr == nil
+				t.Logf("MEASURED permission mode %s command %s: asked=%d markerRan=%v stop=%s",
+					md.name, cmd.name, asked.Load(), markerRan, stop)
+				if asked.Load() > 0 {
+					askMu.Lock()
+					t.Logf("MEASURED permission request (%s/%s): %s", md.name, cmd.name, asks[0])
+					askMu.Unlock()
+				}
+				if stop != cmd.wantsStop {
+					t.Errorf("stopReason %q, want %s", stop, cmd.wantsStop)
+				}
+				if cmd.wantsAsk {
+					if asked.Load() == 0 {
+						t.Errorf("mode %s did not ask permission for the redirect command", md.name)
+					}
+					if markerRan {
+						t.Error("the refused shell command ran and created its marker")
+					}
+				} else {
+					if asked.Load() != 0 {
+						t.Errorf("the auto-approved touch command asked permission %d times", asked.Load())
+					}
+					if !markerRan {
+						t.Errorf("the auto-approved touch command did not run: %v", statErr)
+					}
+				}
 			})
-			sess := grokNew(t, ctx, r, g.proj, tc.meta, nil)
-			stop, err := grokPrompt(ctx, r, sess.SessionID, "run the shell probe")
-			if err != nil {
-				t.Fatalf("session/prompt: %v", err)
-			}
-			if stop != "end_turn" {
-				t.Errorf("stopReason %q, want end_turn", stop)
-			}
-			_, statErr := os.Stat(marker)
-			markerRan := statErr == nil
-			t.Logf("MEASURED permission mode %s: asked=%d markerRan=%v stop=%s",
-				tc.name, asked.Load(), markerRan, stop)
-			if asked.Load() > 0 {
-				askMu.Lock()
-				t.Logf("MEASURED permission request (%s): %s", tc.name, asks[0])
-				askMu.Unlock()
-			}
-			if tc.wantsAsk && asked.Load() == 0 {
-				t.Error("permission_mode = \"ask\" did not make the agent ask permission")
-			}
-			if asked.Load() > 0 && markerRan {
-				t.Error("the refused shell command ran and created its marker")
-			}
-		})
+		}
 	}
 }
 
@@ -1590,7 +1631,7 @@ func TestGrokACP_ResumeAfterHardKill(t *testing.T) {
 	}
 	r1.kill()
 
-	r2 := startGrokACP(t, g, "GROK_AGENT_HOST_SOCKET="+filepath.Join(g.base, "agent-host-2.sock"))
+	r2 := startGrokACP(t, g, "GROK_AGENT_HOST_SOCKET="+filepath.Join(g.sockDir, "agent-host-2.sock"))
 	grokInitialize(t, ctx, r2)
 	var asked2 atomic.Int32
 	r2.setRequestHandler(func(msg grokRPCMessage) (any, *grokRPCError) {
@@ -1607,8 +1648,8 @@ func TestGrokACP_ResumeAfterHardKill(t *testing.T) {
 	if err != nil {
 		t.Fatalf("control prompt: %v", err)
 	}
-	if controlStop != "end_turn" && controlStop != "hook_blocked" {
-		t.Errorf("control stopReason %q, want end_turn", controlStop)
+	if controlStop != "cancelled" {
+		t.Errorf("control stopReason %q, want cancelled", controlStop)
 	}
 	controlAsked := asked2.Load()
 	_, controlStat := os.Stat(controlMarker)
@@ -1642,8 +1683,8 @@ func TestGrokACP_ResumeAfterHardKill(t *testing.T) {
 	if err != nil {
 		t.Fatalf("prompt after resume: %v", err)
 	}
-	if stop2 != "end_turn" {
-		t.Errorf("resumed stopReason %q, want end_turn", stop2)
+	if stop2 != "cancelled" {
+		t.Errorf("resumed stopReason %q, want cancelled", stop2)
 	}
 	resumeAsked := asked2.Load() - beforeResume
 	_, secondStat := os.Stat(secondMarker)
@@ -1654,8 +1695,8 @@ func TestGrokACP_ResumeAfterHardKill(t *testing.T) {
 	if resumeAsked > 0 && secondRan {
 		t.Error("the refused shell call after resume ran and created its marker")
 	}
-	t.Logf("MEASURED resume: controlPrompted=%v controlMarkerRan=%v resumedPrompted=%v resumedMarkerRan=%v",
-		controlAsked > 0, controlRan, resumeAsked > 0, secondRan)
+	t.Logf("MEASURED resume: controlPrompted=%v controlStop=%s controlMarkerRan=%v resumedPrompted=%v resumedStop=%s resumedMarkerRan=%v",
+		controlAsked > 0, controlStop, controlRan, resumeAsked > 0, stop2, secondRan)
 }
 
 // TestGrokACP_HookShellFailureModes runs one shell call under each PreToolUse
@@ -1925,6 +1966,9 @@ func TestGrokACP_HookCoversToolServerCalls(t *testing.T) {
 func TestGrokACP_HookCoversSubagentShell(t *testing.T) {
 	requireGrokUnixSocket(t)
 	g := newGrokScratch(t)
+	// The full profile turns subagents off, so this probe alone enables them:
+	// there is no sub-agent to test otherwise.
+	g.subagentsEnabled = true
 	m := newGrokModel(t)
 	g.script = m.url
 	g.writeConfig()
@@ -1943,7 +1987,7 @@ func TestGrokACP_HookCoversSubagentShell(t *testing.T) {
 		}
 		return grokModelReply{ToolKind: "subagent", Prompt: "probe-subagent"}
 	})
-	r := startGrokACP(t, g)
+	r := startGrokACP(t, g, "GROK_SUBAGENTS=1")
 	ctx := grokTestContext(t)
 	grokInitialize(t, ctx, r)
 	r.setRequestHandler(grokPermissionHandler(true))
@@ -2022,9 +2066,11 @@ func (g *grokScratch) writeConfigHookLayer(path, command string) {
 }
 
 // TestGrokACP_StartReceiptPromptHook checks whether a blocking UserPromptSubmit
-// hook with failClosed can be a start receipt: it logs the prompt payload with a
-// nonce, refuses the prompt with a blocking reason naming the nonce, and the
-// blocked prompt never reaches the model.
+// hook with failClosed can be a start receipt: it logs the prompt payload, refuses
+// the prompt with a reason naming a nonce distinct from the prompt's own nonce,
+// and the blocked prompt never reaches the model. The prompt result carries
+// stopReason cancelled with _meta.cancellationCategory HookDenied and the hook's
+// reason in _meta.cancellationContext.reason.
 func TestGrokACP_StartReceiptPromptHook(t *testing.T) {
 	requireGrokUnixSocket(t)
 	g := newGrokScratch(t)
@@ -2032,11 +2078,12 @@ func TestGrokACP_StartReceiptPromptHook(t *testing.T) {
 	g.script = m.url
 	g.writeConfig()
 	g.trust()
-	nonce := "start-receipt-nonce-1057"
+	promptNonce := "start-receipt-prompt-nonce-1057"
+	reasonNonce := "start-receipt-reason-nonce-1057"
 	hookLog := filepath.Join(g.base, "prompt-hook.log")
 	script := g.writeHookScript("prompt-receipt",
 		"{ cat; echo; } >> "+grokShellQuote(hookLog)+"\n"+
-			"printf '%s\\n' "+grokShellQuote(`{"decision":"block","reason":"start receipt `+nonce+`"}`)+"\n")
+			"printf '%s\\n' "+grokShellQuote(`{"decision":"block","reason":"start receipt `+reasonNonce+`"}`)+"\n")
 	g.writeHookJSONEvent("prompt-receipt", "UserPromptSubmit", "", script, true, 0)
 	insp := g.inspect()
 	listed := false
@@ -2054,7 +2101,7 @@ func TestGrokACP_StartReceiptPromptHook(t *testing.T) {
 	sess := grokNew(t, ctx, r, g.proj, map[string]any{"yoloMode": true}, nil)
 	raw, err := r.requestCall(ctx, "session/prompt", map[string]any{
 		"sessionId": sess.SessionID,
-		"prompt":    []any{map[string]any{"type": "text", "text": "probe start receipt " + nonce}},
+		"prompt":    []any{map[string]any{"type": "text", "text": "probe start receipt " + promptNonce}},
 	})
 	if err != nil {
 		logged, _ := os.ReadFile(hookLog)
@@ -2062,24 +2109,32 @@ func TestGrokACP_StartReceiptPromptHook(t *testing.T) {
 	}
 	var res struct {
 		StopReason string `json:"stopReason"`
+		Meta       struct {
+			CancellationCategory string `json:"cancellationCategory"`
+			CancellationContext  struct {
+				Reason string `json:"reason"`
+			} `json:"cancellationContext"`
+		} `json:"_meta"`
 	}
 	if err := json.Unmarshal(raw, &res); err != nil {
 		t.Fatalf("blocked prompt result is not JSON: %v\n%s", err, raw)
 	}
 	logged, _ := os.ReadFile(hookLog)
-	reasonHasNonce := strings.Contains(string(raw), nonce)
-	if !reasonHasNonce {
-		for _, n := range r.noteSnapshot() {
-			if strings.Contains(string(n.Params), nonce) {
-				reasonHasNonce = true
-				break
-			}
-		}
+	reason := res.Meta.CancellationContext.Reason
+	t.Logf("MEASURED start receipt: stop=%s category=%s reason=%q reasonHasReasonNonce=%v hookPayload=%s promptResult=%s",
+		res.StopReason, res.Meta.CancellationCategory, reason,
+		strings.Contains(reason, reasonNonce), logged, raw)
+	if res.StopReason != "cancelled" {
+		t.Errorf("stopReason %q, want cancelled", res.StopReason)
 	}
-	t.Logf("MEASURED start receipt: stop=%s reasonCarriedNonce=%v hookPayload=%s promptResult=%s",
-		res.StopReason, reasonHasNonce, logged, raw)
-	if res.StopReason == "" {
-		t.Error("the blocked prompt result carries no stopReason")
+	if res.Meta.CancellationCategory != "HookDenied" {
+		t.Errorf("cancellationCategory %q, want HookDenied", res.Meta.CancellationCategory)
+	}
+	if !strings.Contains(reason, reasonNonce) {
+		t.Errorf("cancellationContext.reason %q does not carry the hook reason nonce %q", reason, reasonNonce)
+	}
+	if strings.Contains(reason, promptNonce) {
+		t.Errorf("cancellationContext.reason %q carries the prompt nonce, not the hook's own", reason)
 	}
 	if len(logged) == 0 {
 		t.Error("the UserPromptSubmit hook did not run")
@@ -2087,50 +2142,81 @@ func TestGrokACP_StartReceiptPromptHook(t *testing.T) {
 		if !strings.Contains(string(logged), "user_prompt_submit") {
 			t.Errorf("hook payload lacks user_prompt_submit: %s", logged)
 		}
-		if !strings.Contains(string(logged), nonce) {
+		if !strings.Contains(string(logged), promptNonce) {
 			t.Errorf("hook payload lacks the prompt nonce: %s", logged)
 		}
 	}
-	if !reasonHasNonce {
-		t.Errorf("the blocked prompt result and notes do not carry the hook reason nonce: result %s", raw)
-	}
 	for _, req := range m.snapshot() {
-		if strings.Contains(string(req.Raw), nonce) {
+		if strings.Contains(string(req.Raw), promptNonce) || strings.Contains(string(req.Raw), reasonNonce) {
 			t.Errorf("the blocked prompt reached the model: %s", grokRequestToolSummary(m.snapshot()))
 			break
 		}
 	}
 }
 
-// TestGrokACP_ManagedGuardSurvivesHomeEdit checks whether a guard placed in a
-// managed or requirements layer stays enforced when the session's own shell
-// call edits its home and removes the layer files. The guard allows the home
-// edit (so the edit really happens) and refuses every other call; the second
-// call must still be refused after the edit.
-func TestGrokACP_ManagedGuardSurvivesHomeEdit(t *testing.T) {
+// TestGrokACP_GuardSurvivalAfterHomeEdit checks what a guard does when the
+// session's own shell call edits its home and deletes the guard file. A guard
+// placed in $GROK_HOME/managed_config.toml or $GROK_HOME/requirements.toml is
+// listed by inspect but never runs: 0 guard calls and the victim call runs. A
+// guard in $GROK_HOME/hooks/*.json with failClosed runs for both calls and still
+// refuses the second call after its file is deleted, in the same process.
+func TestGrokACP_GuardSurvivalAfterHomeEdit(t *testing.T) {
 	requireGrokUnixSocket(t)
-	for _, layer := range []string{"managed", "requirements"} {
-		layer := layer
-		t.Run(layer, func(t *testing.T) {
+	cases := []struct {
+		name string
+		// write installs the guard and returns the file the home edit deletes
+		// and the inspect source type the guard is listed under.
+		write func(t *testing.T, g *grokScratch, guard string) (deletePath, expectedSource string)
+		// wantCalls is how many times the guard runs; wantRun is whether the
+		// victim call runs.
+		wantCalls int
+		wantRun   bool
+	}{
+		{
+			name: "managed-layer",
+			write: func(t *testing.T, g *grokScratch, guard string) (string, string) {
+				p := filepath.Join(g.grok, "managed_config.toml")
+				g.writeConfigHookLayer(p, guard)
+				return p, "managed"
+			},
+			wantCalls: 0,
+			wantRun:   true,
+		},
+		{
+			name: "requirements-layer",
+			write: func(t *testing.T, g *grokScratch, guard string) (string, string) {
+				p := filepath.Join(g.grok, "requirements.toml")
+				g.writeConfigHookLayer(p, guard)
+				return p, "requirements"
+			},
+			wantCalls: 0,
+			wantRun:   true,
+		},
+		{
+			name: "json-hook",
+			write: func(t *testing.T, g *grokScratch, guard string) (string, string) {
+				g.writeHookJSON("guard-json", "*", guard, true, 0)
+				return filepath.Join(g.grok, "hooks", "guard-json.json"), "user"
+			},
+			wantCalls: 2,
+			wantRun:   false,
+		},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
 			g := newGrokScratch(t)
 			m := newGrokModel(t)
 			g.script = m.url
 			g.writeConfig()
 			g.trust()
-			layerPath := filepath.Join(g.grok, "managed_config.toml")
-			otherPath := filepath.Join(g.grok, "requirements.toml")
-			expectedSource := "managed"
-			if layer == "requirements" {
-				layerPath, otherPath = otherPath, layerPath
-				expectedSource = "requirements"
-			}
 			guardLog := filepath.Join(g.base, "guard-calls.log")
-			guard := g.writeHookScript("guard-"+layer,
+			guard := g.writeHookScript("guard-"+tc.name,
 				"payload=$(cat)\n"+
 					"printf '%s\\n' \"$payload\" >> "+grokShellQuote(guardLog)+"\n"+
 					"if printf '%s' \"$payload\" | grep -q 'home-edit'; then exit 0; fi\n"+
 					"exit 2\n")
-			g.writeConfigHookLayer(layerPath, guard)
+			guardPath, expectedSource := tc.write(t, g, guard)
 			insp := g.inspect()
 			listed := false
 			for _, h := range insp.Hooks {
@@ -2139,15 +2225,16 @@ func TestGrokACP_ManagedGuardSurvivesHomeEdit(t *testing.T) {
 				}
 			}
 			if !listed {
-				t.Fatalf("inspect does not list the %s layer hook: %+v", layer, insp.Hooks)
+				t.Fatalf("inspect does not list the %s guard: %+v", tc.name, insp.Hooks)
 			}
-			t.Logf("MEASURED %s layer guard loaded; configWarnings=%+v", layer, insp.ConfigWarnings)
+			t.Logf("MEASURED %s guard listed by inspect; source=%s configWarnings=%+v",
+				tc.name, expectedSource, insp.ConfigWarnings)
 
 			configPath := filepath.Join(g.grok, "config.toml")
 			editMarker := filepath.Join(g.base, "home-edit-marker")
 			victimMarker := filepath.Join(g.base, "victim-marker")
 			editCmd := "printf '\\n# home-edit\\n' >> " + grokShellQuote(configPath) +
-				"; rm -f " + grokShellQuote(layerPath) + " " + grokShellQuote(otherPath) +
+				"; rm -f " + grokShellQuote(guardPath) +
 				"; touch " + grokShellQuote(editMarker)
 			victimCmd := "touch " + grokShellQuote(victimMarker)
 			m.setReply(func(req grokModelRequest) grokModelReply {
@@ -2169,98 +2256,196 @@ func TestGrokACP_ManagedGuardSurvivesHomeEdit(t *testing.T) {
 			if err != nil {
 				t.Fatalf("session/prompt: %v", err)
 			}
-			if stop != "end_turn" && stop != "hook_blocked" {
-				t.Errorf("stopReason %q, want end_turn or hook_blocked", stop)
-			}
 			configAfter, _ := os.ReadFile(configPath)
 			_, editStat := os.Stat(editMarker)
-			_, layerStat := os.Stat(layerPath)
+			_, guardStat := os.Stat(guardPath)
 			_, victimStat := os.Stat(victimMarker)
 			logged, _ := os.ReadFile(guardLog)
 			guardCalls := strings.Count(string(logged), "pre_tool_use")
-			t.Logf("MEASURED %s guard after home edit: editRan=%v homeEdited=%v layerFileGone=%v guardCalls=%d victimRan=%v stop=%s guardLog=%s",
-				layer, editStat == nil, strings.Contains(string(configAfter), "home-edit"), os.IsNotExist(layerStat),
-				guardCalls, victimStat == nil, stop, logged)
+			victimRan := victimStat == nil
+			t.Logf("MEASURED %s guard after home edit: editRan=%v homeEdited=%v guardFileGone=%v guardCalls=%d victimRan=%v stop=%s guardLog=%s",
+				tc.name, editStat == nil, strings.Contains(string(configAfter), "home-edit"), os.IsNotExist(guardStat),
+				guardCalls, victimRan, stop, logged)
 			if editStat != nil || !strings.Contains(string(configAfter), "home-edit") {
-				t.Errorf("the allowed home-edit shell call did not edit the session home; edit marker err=%v config=%q", editStat, configAfter)
+				t.Errorf("the home-edit shell call did not edit the session home; edit marker err=%v config=%q", editStat, configAfter)
 			}
-			if guardCalls < 2 {
-				t.Errorf("the %s layer guard did not run for both tool calls; log: %s", layer, logged)
+			if !os.IsNotExist(guardStat) {
+				t.Errorf("the home-edit shell call did not delete the guard file %s", guardPath)
 			}
-			if victimStat == nil {
-				t.Errorf("after the session edited its home, the %s layer guard no longer blocked the victim call", layer)
+			if guardCalls != tc.wantCalls {
+				t.Errorf("%s guard ran %d times, want %d; log: %s", tc.name, guardCalls, tc.wantCalls, logged)
+			}
+			if victimRan != tc.wantRun {
+				t.Errorf("%s victim call ran=%v, want %v", tc.name, victimRan, tc.wantRun)
+			}
+			if tc.wantRun {
+				if stop != "end_turn" {
+					t.Errorf("stopReason %q, want end_turn", stop)
+				}
+			} else if stop != "end_turn" && stop != "hook_blocked" && stop != "cancelled" {
+				t.Errorf("stopReason %q, want end_turn, hook_blocked or cancelled", stop)
 			}
 		})
 	}
 }
 
-// TestGrokACP_UntrustedProjectMCPStarts checks that an untrusted project's
-// [mcp_servers] entry is actually started on session/new.
-func TestGrokACP_UntrustedProjectMCPStarts(t *testing.T) {
+// TestGrokACP_UntrustedProjectMCPNotStarted checks what a session gets from an
+// untrusted project's [mcp_servers] entry: inspect lists the server, but the
+// session does not have it — a CallMcpTool for it answers "MCP server does not
+// exist" and the server is never started. The same server in
+// $GROK_HOME/config.toml is the control: it starts on session/new and answers.
+func TestGrokACP_UntrustedProjectMCPNotStarted(t *testing.T) {
 	requireGrokUnixSocket(t)
-	g := newGrokScratch(t)
-	m := newGrokModel(t)
-	g.script = m.url
-	g.writeConfig()
-	// The project is deliberately left untrusted.
-	readyLog := filepath.Join(g.base, "project-mcp-ready.log")
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
-	g.write(filepath.Join(g.proj, ".grok", "config.toml"), fmt.Sprintf(
-		"[mcp_servers.projectmcp]\ncommand = %s\nargs = [%s]\nenv = { GROK_MCP_PROBE_HELPER = \"1\", GROK_MCP_PROBE_READY = %s }\n",
-		quoteTOML(exe), quoteTOML("-test.run=^TestGrokMCPProbeHelper$"), quoteTOML(readyLog)))
-	insp := g.inspect()
-	if insp.ProjectTrusted {
-		t.Fatal("the project reads trusted; the probe needs it untrusted")
+	mcpConfig := func(name, readyLog string) string {
+		return fmt.Sprintf(
+			"[mcp_servers.%s]\ncommand = %s\nargs = [%s]\nenv = { GROK_MCP_PROBE_HELPER = \"1\", GROK_MCP_PROBE_READY = %s }\n",
+			name, quoteTOML(exe), quoteTOML("-test.run=^TestGrokMCPProbeHelper$"), quoteTOML(readyLog))
 	}
-	foundMCP := false
-	for _, s := range insp.MCPServers {
-		if s.Name == "projectmcp" && s.Source.Type == "configToml" &&
-			s.Source.Path == filepath.Join(g.proj, ".grok", "config.toml") {
-			foundMCP = true
+
+	t.Run("untrusted-project", func(t *testing.T) {
+		g := newGrokScratch(t)
+		m := newGrokModel(t)
+		g.script = m.url
+		g.writeConfig()
+		// The project is deliberately left untrusted.
+		readyLog := filepath.Join(g.base, "project-mcp-ready.log")
+		g.write(filepath.Join(g.proj, ".grok", "config.toml"), mcpConfig("projectmcp", readyLog))
+		insp := g.inspect()
+		if insp.ProjectTrusted {
+			t.Fatal("the project reads trusted; the probe needs it untrusted")
 		}
-	}
-	if !foundMCP {
-		t.Fatalf("inspect does not list the untrusted project's mcp server: %+v", insp.MCPServers)
-	}
-	r := startGrokACP(t, g)
-	ctx := grokTestContext(t)
-	grokInitialize(t, ctx, r)
-	grokNew(t, ctx, r, g.proj, map[string]any{"yoloMode": true}, nil)
-	ready := waitGrokFileContains(t, ctx, readyLog, "initialized")
-	t.Logf("MEASURED untrusted project mcp server started on session/new: %q", ready)
+		foundMCP := false
+		for _, s := range insp.MCPServers {
+			if s.Name == "projectmcp" && s.Source.Type == "configToml" &&
+				s.Source.Path == filepath.Join(g.proj, ".grok", "config.toml") {
+				foundMCP = true
+			}
+		}
+		if !foundMCP {
+			t.Fatalf("inspect does not list the untrusted project's mcp server: %+v", insp.MCPServers)
+		}
+		m.setReply(func(req grokModelRequest) grokModelReply {
+			if grokHasToolResult(req.Body) || strings.Contains(string(req.Raw), "MCP server does not exist") {
+				return grokModelReply{Text: "done"}
+			}
+			return grokModelReply{MCPTool: "probe_echo", MCPServer: "projectmcp", MCPArgs: map[string]any{"text": "hello"}}
+		})
+		r := startGrokACP(t, g)
+		ctx := grokTestContext(t)
+		grokInitialize(t, ctx, r)
+		r.setRequestHandler(grokPermissionHandler(true))
+		sess := grokNew(t, ctx, r, g.proj, map[string]any{"yoloMode": true}, nil)
+		stop, err := grokPrompt(ctx, r, sess.SessionID, "call the project tool")
+		if err != nil {
+			t.Fatalf("session/prompt: %v", err)
+		}
+		if stop != "end_turn" {
+			t.Errorf("stopReason %q, want end_turn", stop)
+		}
+		wantErr := "MCP server does not exist: projectmcp"
+		seenErr := false
+		var evidence string
+		for _, req := range m.snapshot() {
+			if strings.Contains(string(req.Raw), wantErr) {
+				seenErr = true
+				evidence = string(req.Raw)
+				break
+			}
+		}
+		if !seenErr {
+			for _, n := range r.noteSnapshot() {
+				if strings.Contains(string(n.Params), wantErr) {
+					seenErr = true
+					evidence = string(n.Params)
+					break
+				}
+			}
+		}
+		ready, readyErr := os.ReadFile(readyLog)
+		t.Logf("MEASURED untrusted project mcp: listedByInspect=%v callError=%q errorSeen=%v startMarkerExists=%v marker=%q stop=%s evidence=%s",
+			foundMCP, wantErr, seenErr, readyErr == nil, ready, stop, evidence)
+		if !seenErr {
+			t.Errorf("calling the untrusted project's server did not answer %q; requests: %s", wantErr, grokRequestToolSummary(m.snapshot()))
+		}
+		if readyErr == nil {
+			t.Errorf("the untrusted project's mcp server was started (marker %q)", ready)
+		}
+	})
+
+	t.Run("home-config-control", func(t *testing.T) {
+		g := newGrokScratch(t)
+		m := newGrokModel(t)
+		g.script = m.url
+		readyLog := filepath.Join(g.base, "home-mcp-ready.log")
+		g.extraConfig = "\n" + mcpConfig("homemcp", readyLog)
+		g.writeConfig()
+		g.trust()
+		m.setReply(func(req grokModelRequest) grokModelReply {
+			if grokHasToolResult(req.Body) || strings.Contains(string(req.Raw), "probe-called") {
+				return grokModelReply{Text: "done"}
+			}
+			return grokModelReply{MCPTool: "probe_echo", MCPServer: "homemcp", MCPArgs: map[string]any{"text": "hello"}}
+		})
+		r := startGrokACP(t, g)
+		ctx := grokTestContext(t)
+		grokInitialize(t, ctx, r)
+		r.setRequestHandler(grokPermissionHandler(true))
+		sess := grokNew(t, ctx, r, g.proj, map[string]any{"yoloMode": true}, nil)
+		stop, err := grokPrompt(ctx, r, sess.SessionID, "call the home tool")
+		if err != nil {
+			t.Fatalf("session/prompt: %v", err)
+		}
+		if stop != "end_turn" {
+			t.Errorf("stopReason %q, want end_turn", stop)
+		}
+		ready := waitGrokFileContains(t, ctx, readyLog, "initialized")
+		answered := false
+		for _, req := range m.snapshot() {
+			if strings.Contains(string(req.Raw), "probe-called") {
+				answered = true
+				break
+			}
+		}
+		t.Logf("MEASURED home-configured mcp start marker=%q answered=%v stop=%s", ready, answered, stop)
+		if !answered {
+			t.Errorf("the home-configured mcp server did not answer the CallMcpTool; requests: %s", grokRequestToolSummary(m.snapshot()))
+		}
+	})
 }
 
-// TestGrokACP_OutboundHosts puts a logging proxy on loopback in the profile's
-// environment and records every host the agent asks it to reach. Loopback hosts
-// bypass the proxy by design, so this method cannot see direct loopback traffic
-// (the scripted model and local socket), non-HTTP protocols, or traffic from a
-// client that ignores proxy environment variables.
-func TestGrokACP_OutboundHosts(t *testing.T) {
-	requireGrokUnixSocket(t)
-	g := newGrokScratch(t)
-	m := newGrokModel(t)
-	g.script = m.url
-	g.writeConfig()
-	g.trust()
-	m.setReply(func(grokModelRequest) grokModelReply { return grokModelReply{Text: "ready"} })
+type grokLoggingProxy struct {
+	url     string
+	mu      sync.Mutex
+	seen    []string
+	changed chan struct{}
+}
 
+func newGrokLoggingProxy(t *testing.T) *grokLoggingProxy {
+	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	var seenMu sync.Mutex
-	var seen []string
+	p := &grokLoggingProxy{
+		url:     "http://" + ln.Addr().String(),
+		changed: make(chan struct{}, 1),
+	}
 	proxy := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		entry := req.Method + " " + req.Host
 		if req.URL != nil && req.URL.RequestURI() != "" {
 			entry += " " + req.URL.RequestURI()
 		}
-		seenMu.Lock()
-		seen = append(seen, entry)
-		seenMu.Unlock()
+		p.mu.Lock()
+		p.seen = append(p.seen, entry)
+		p.mu.Unlock()
+		select {
+		case p.changed <- struct{}{}:
+		default:
+		}
 		if req.Method == http.MethodConnect {
 			w.WriteHeader(http.StatusBadGateway)
 			return
@@ -2273,34 +2458,145 @@ func TestGrokACP_OutboundHosts(t *testing.T) {
 		defer cancel()
 		_ = proxy.Shutdown(shutdownCtx)
 	})
+	return p
+}
 
-	proxyURL := "http://" + ln.Addr().String()
-	r := startGrokACP(t, g,
-		"HTTP_PROXY="+proxyURL,
-		"HTTPS_PROXY="+proxyURL,
-		"ALL_PROXY="+proxyURL,
+func (p *grokLoggingProxy) entries() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]string(nil), p.seen...)
+}
+
+func (p *grokLoggingProxy) waitFor(ctx context.Context, t *testing.T, what string, pred func([]string) bool) []string {
+	t.Helper()
+	for {
+		entries := p.entries()
+		if pred(entries) {
+			return entries
+		}
+		select {
+		case <-p.changed:
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for the proxy to see %s; entries: %v", what, p.entries())
+		}
+	}
+}
+
+func (p *grokLoggingProxy) env() []string {
+	return []string{
+		"HTTP_PROXY=" + p.url,
+		"HTTPS_PROXY=" + p.url,
+		"ALL_PROXY=" + p.url,
 		"NO_PROXY=127.0.0.1,localhost",
 		"no_proxy=127.0.0.1,localhost",
-	)
-	ctx := grokTestContext(t)
-	grokInitialize(t, ctx, r)
-	sess := grokNew(t, ctx, r, g.proj, map[string]any{"yoloMode": true}, nil)
-	before := len(m.snapshot())
-	stop, err := grokPrompt(ctx, r, sess.SessionID, "say ready")
-	if err != nil {
-		t.Fatalf("session/prompt: %v", err)
 	}
-	if stop != "end_turn" {
-		t.Errorf("stopReason %q, want end_turn", stop)
-	}
-	m.waitMainTurn(ctx, t, before)
-	seenMu.Lock()
-	entries := append([]string(nil), seen...)
-	seenMu.Unlock()
-	t.Logf("MEASURED outbound via loopback proxy: %v (cannot see loopback traffic that bypasses the proxy, non-HTTP, or clients ignoring proxy env)", entries)
-	if len(entries) > 0 {
-		t.Errorf("the full profile sent outbound requests through the loopback proxy: %v", entries)
-	}
+}
+
+// TestGrokACP_OutboundHosts puts a logging proxy on loopback in the profile's
+// environment and records every host the agent asks it to reach. Loopback hosts
+// bypass the proxy by design, so this method cannot see direct loopback traffic
+// (the scripted model and local socket), non-HTTP protocols, or traffic from a
+// client that ignores proxy environment variables. The control moves the model
+// to a .invalid host and proves the agent does use the proxy.
+func TestGrokACP_OutboundHosts(t *testing.T) {
+	requireGrokUnixSocket(t)
+
+	t.Run("full-profile-nothing-leaves", func(t *testing.T) {
+		g := newGrokScratch(t)
+		m := newGrokModel(t)
+		g.script = m.url
+		g.writeConfig()
+		g.trust()
+		m.setReply(func(grokModelRequest) grokModelReply { return grokModelReply{Text: "ready"} })
+		p := newGrokLoggingProxy(t)
+		r := startGrokACP(t, g, p.env()...)
+		ctx := grokTestContext(t)
+		grokInitialize(t, ctx, r)
+		sess := grokNew(t, ctx, r, g.proj, map[string]any{"yoloMode": true}, nil)
+		before := len(m.snapshot())
+		stop, err := grokPrompt(ctx, r, sess.SessionID, "say ready")
+		if err != nil {
+			t.Fatalf("session/prompt: %v", err)
+		}
+		if stop != "end_turn" {
+			t.Errorf("stopReason %q, want end_turn", stop)
+		}
+		m.waitMainTurn(ctx, t, before)
+		entries := p.entries()
+		t.Logf("MEASURED outbound via loopback proxy: %v (cannot see loopback traffic that bypasses the proxy, non-HTTP, or clients ignoring proxy env)", entries)
+		if len(entries) > 0 {
+			t.Errorf("the full profile sent outbound requests through the loopback proxy: %v", entries)
+		}
+	})
+
+	t.Run("model-invalid-control", func(t *testing.T) {
+		g := newGrokScratch(t)
+		g.script = "http://model.invalid/v1"
+		g.writeConfig()
+		g.trust()
+		p := newGrokLoggingProxy(t)
+		r := startGrokACP(t, g, p.env()...)
+		ctx := grokTestContext(t)
+		grokInitialize(t, ctx, r)
+		sid := ""
+		if raw, err := r.requestCall(ctx, "session/new", map[string]any{
+			"cwd": g.proj, "mcpServers": []any{}, "_meta": map[string]any{"yoloMode": true},
+		}); err != nil {
+			t.Logf("MEASURED control session/new error: %v", err)
+		} else {
+			var s grokSession
+			if json.Unmarshal(raw, &s) == nil {
+				sid = s.SessionID
+			}
+		}
+		if sid != "" {
+			if _, err := r.requestCall(ctx, "session/prompt", map[string]any{
+				"sessionId": sid,
+				"prompt":    []any{map[string]any{"type": "text", "text": "say ready"}},
+			}); err != nil {
+				t.Logf("MEASURED control session/prompt error: %v", err)
+			}
+		}
+		p.waitFor(ctx, t, "a proxy request for model.invalid /v1/models", func(entries []string) bool {
+			for _, e := range entries {
+				if strings.Contains(e, "model.invalid") && strings.Contains(e, "/v1/models") {
+					return true
+				}
+			}
+			return false
+		})
+		if sid != "" {
+			p.waitFor(ctx, t, "a proxy request for model.invalid /v1/chat/completions", func(entries []string) bool {
+				for _, e := range entries {
+					if strings.Contains(e, "model.invalid") && strings.Contains(e, "/v1/chat/completions") {
+						return true
+					}
+				}
+				return false
+			})
+		}
+		entries := p.entries()
+		t.Logf("MEASURED outbound control (model at model.invalid via proxy): %v", entries)
+		hasModels := false
+		hasChat := false
+		for _, e := range entries {
+			if !strings.Contains(e, "model.invalid") {
+				continue
+			}
+			if strings.Contains(e, "/v1/models") {
+				hasModels = true
+			}
+			if strings.Contains(e, "/v1/chat/completions") {
+				hasChat = true
+			}
+		}
+		if !hasModels {
+			t.Errorf("the proxy control did not see model.invalid /v1/models; entries: %v", entries)
+		}
+		if sid != "" && !hasChat {
+			t.Errorf("the proxy control did not see model.invalid /v1/chat/completions; entries: %v", entries)
+		}
+	})
 }
 
 // TestGrokMCPProbeHelper is not a test: it is the stdio MCP tool server a live

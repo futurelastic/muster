@@ -42,6 +42,9 @@ type grokScratch struct {
 	model       string // runs in a project folder
 	script      string // path of a scripted model's base URL
 	extraConfig string // appended to config.toml by writeConfig
+	sockDir     string // short private folder for the agent host's Unix socket
+	// subagentsEnabled leaves subagents on in writeConfig (off by default).
+	subagentsEnabled bool
 }
 
 func newGrokScratch(t *testing.T) *grokScratch {
@@ -52,6 +55,7 @@ func newGrokScratch(t *testing.T) *grokScratch {
 		base = t.TempDir()
 	}
 	g.base = base
+	g.sockDir = shortSocketDir(t)
 	g.home = filepath.Join(base, "home")
 	g.grok = filepath.Join(base, "grok-home")
 	g.proj = filepath.Join(base, "project")
@@ -66,6 +70,23 @@ func newGrokScratch(t *testing.T) *grokScratch {
 	return g
 }
 
+// shortSocketDir makes a short private directory for the agent host's Unix
+// socket. The socket path must stay under SUN_LEN, and t.TempDir() contains the
+// test name, which can make the path too long on a long temporary folder.
+func shortSocketDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "gk")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		_ = os.RemoveAll(dir)
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
+}
+
 func (g *grokScratch) write(path, text string) {
 	g.t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
@@ -77,6 +98,10 @@ func (g *grokScratch) write(path, text string) {
 }
 
 func (g *grokScratch) writeConfig() {
+	subagents := "false"
+	if g.subagentsEnabled {
+		subagents = "true"
+	}
 	g.write(filepath.Join(g.grok, "config.toml"), `[models]
 default = "scripted"
 
@@ -107,7 +132,7 @@ check_on_startup = false
 enabled = false
 
 [subagents]
-enabled = false
+enabled = `+subagents+`
 `+g.extraConfig)
 }
 
