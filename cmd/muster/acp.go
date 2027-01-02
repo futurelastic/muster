@@ -26,7 +26,8 @@ import (
 
 // acpConfig is one entry of it.
 type acpConfig struct {
-	// Profile names the measured agent the runtime runs; this build has "opencode".
+	// Profile names the measured agent the runtime runs: "opencode" or
+	// "deepseek".
 	Profile string `json:"profile"`
 	// Binary is the agent's program, an absolute path.
 	Binary string `json:"binary"`
@@ -42,6 +43,9 @@ type acpGuardConfig struct {
 	Plugin string `json:"plugin"`
 	// Files is what the plugin needs beside it.
 	Files []string `json:"files,omitempty"`
+	// Service is the name of the service the plugin provides in DeepSeek
+	// Harness; the acp row's inject must require it (muster #819).
+	Service string `json:"service,omitempty"`
 }
 
 func (c acpConfig) guard() guardfiles.Set {
@@ -49,6 +53,13 @@ func (c acpConfig) guard() guardfiles.Set {
 		return guardfiles.Set{}
 	}
 	return guardfiles.Set{Program: c.Guard.Plugin, Files: c.Guard.Files}
+}
+
+func (c acpConfig) guardService() string {
+	if c.Guard == nil {
+		return ""
+	}
+	return c.Guard.Service
 }
 
 // acpRuntimes is the ids of the configured runtimes, in order. Safe on a nil
@@ -62,6 +73,21 @@ func (c *fileConfig) acpRuntimes() []fleet.RuntimeId {
 		ids = append(ids, fleet.RuntimeId(id))
 	}
 	slices.Sort(ids)
+	return ids
+}
+
+// acpLoopbackRuntimes is the configured runtimes whose agent opens a listener of
+// its own. DeepSeek Harness opens none, so a closed network is offered there.
+func (c *fileConfig) acpLoopbackRuntimes() []fleet.RuntimeId {
+	if c == nil {
+		return nil
+	}
+	var ids []fleet.RuntimeId
+	for _, id := range c.acpRuntimes() {
+		if c.ACP[string(id)].Profile != acp.ProfileDeepseek {
+			ids = append(ids, id)
+		}
+	}
 	return ids
 }
 
@@ -95,6 +121,14 @@ func validateACPConfig(cfg *fileConfig) error {
 				if !filepath.IsAbs(p) {
 					return fmt.Errorf("%s.guard: %q must be an absolute path (`plugin` names the guard, `files` what it needs beside it)", at, p)
 				}
+			}
+		}
+		if c.Profile == acp.ProfileDeepseek {
+			switch {
+			case c.Guard == nil || c.Guard.Service == "":
+				return fmt.Errorf("%s.guard.service is required for the deepseek profile: name the service the guard plugin provides, so the acp row's inject requires it", at)
+			case !acp.ValidGuardService(c.Guard.Service):
+				return fmt.Errorf("%s.guard.service %q must be a plain service name", at, c.Guard.Service)
 			}
 		}
 		for _, p := range c.Path {
@@ -203,7 +237,7 @@ func checkACPGuard(rt fleet.RuntimeId, c acpConfig, goos string) doctorRow {
 		row.Status, row.Summary = statusSkip, acpPlatforms
 		return row
 	}
-	if why := acp.CheckGuard(rt, c.guard()); why != "" {
+	if why := acp.CheckGuardFor(rt, c.guard(), c.Profile, c.guardService()); why != "" {
 		row.Status = statusFail
 		row.Summary = string(rt) + " runtime enabled, and it starts no session: " + why
 		row.Detail = acpInstallDoc + " says what the plugin has to be"

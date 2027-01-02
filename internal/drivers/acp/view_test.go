@@ -30,25 +30,31 @@ func answer(stop string) string {
 }
 
 func TestView_HowATurnEnds(t *testing.T) {
+	chunk := `{"method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hi"}}}}`
 	for name, c := range map[string]struct {
 		cancel  bool
+		spoke   bool
 		line    string
 		outcome string
 	}{
-		"completed":                  {line: answer("end_turn")},
-		"cancelled":                  {line: answer("cancelled"), outcome: "interrupted"},
-		"out of tokens":              {line: answer("max_tokens"), outcome: "failed"},
-		"out of requests":            {line: answer("max_turn_requests"), outcome: "failed"},
-		"refused by the model":       {line: answer("refusal"), outcome: "failed"},
-		"a reason nobody knows":      {line: answer("something_new"), outcome: "failed"},
-		"an error":                   {line: `{"id":10,"error":{"code":-32603,"message":"at /private/path"}}`, outcome: "failed"},
-		"an error after a cancel":    {cancel: true, line: `{"id":10,"error":{"code":-32603,"message":"x"}}`, outcome: "interrupted"},
-		"another request's answer":   {line: `{"id":11,"result":{}}`, outcome: "open"},
-		"a request with the same id": {line: `{"id":10,"method":"fs/read_text_file","params":{}}`, outcome: "open"},
+		"completed":                    {spoke: true, line: answer("end_turn")},
+		"refused (the guard ended it)": {line: answer("end_turn"), outcome: "refused"},
+		"cancelled":                    {line: answer("cancelled"), outcome: "interrupted"},
+		"out of tokens":                {line: answer("max_tokens"), outcome: "failed"},
+		"out of requests":              {line: answer("max_turn_requests"), outcome: "failed"},
+		"refused by the model":         {line: answer("refusal"), outcome: "failed"},
+		"a reason nobody knows":        {line: answer("something_new"), outcome: "failed"},
+		"an error":                     {line: `{"id":10,"error":{"code":-32603,"message":"at /private/path"}}`, outcome: "failed"},
+		"an error after a cancel":      {cancel: true, line: `{"id":10,"error":{"code":-32603,"message":"x"}}`, outcome: "interrupted"},
+		"another request's answer":     {line: `{"id":11,"result":{}}`, outcome: "open"},
+		"a request with the same id":   {line: `{"id":10,"method":"fs/read_text_file","params":{}}`, outcome: "open"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			j := &journal{v: view{Session: "s1"}}
 			j.add(frameIn, prompt)
+			if c.spoke {
+				j.add(frameOut, chunk)
+			}
 			if c.cancel {
 				j.add(frameIn, `{"method":"session/cancel","params":{"sessionId":"s1"}}`)
 			}

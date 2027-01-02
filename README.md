@@ -169,7 +169,7 @@ survey behind "rare" is [`docs/positioning.md`](docs/positioning.md).
 | Claude Code | Terminal (`tmux`) | supported |
 | opencode 1.19.6 and 2.6.6 | Subprocess | supported |
 | Codex | A driver of its own ([ADR 901](docs/adr/901-codex-runs-on-a-driver-of-its-own-with-one-sign-in-per-session.md)) | **WIP**: on Linux and macOS accounts can be signed in, and a session is created, takes messages, asks for approvals, is stopped, comes back when its server ended and is closed, its usage and the plan's limits are reported, and its record and turns can be read; the proof against a real server is still open ([#899](https://github.com/futurelastic/muster/issues/899)) |
-| DeepSeek Harness | A general Agent Client Protocol driver ([ADR 805](docs/adr/805-one-runtime-for-agents-that-speak-the-agent-client-protocol.md)) | **WIP**: the driver creates sessions, sends them messages, asks for approvals, interrupts, closes and resumes them and serves their record, inside the service's sandbox when asked, with the opencode runtime's ACP mode as its first profile; there is no DeepSeek Harness profile yet ([#817](https://github.com/futurelastic/muster/issues/817)) |
+| DeepSeek Harness | A general Agent Client Protocol driver ([ADR 805](docs/adr/805-one-runtime-for-agents-that-speak-the-agent-client-protocol.md)) | **WIP**: the driver creates sessions, sends them messages, asks for approvals, interrupts, closes and resumes them and serves their record, inside the service's sandbox when asked, with profiles for opencode's ACP mode and DeepSeek Harness `0.3.0-rc.5`. The DeepSeek Harness profile is exercised only in the hermetic suite with a scripted model; real sessions wait for the owner's go ([#819](https://github.com/futurelastic/muster/issues/819)) |
 
 You install each engine yourself, and its vendor's terms apply to the account or
 API key you give it. Product names belong to their owners. This project is not
@@ -394,7 +394,8 @@ Next:
   1.x. Still open there: proof on macOS that no
   tool server outlives its session (#654, #666).
 - ⬜ **More engines** — one general driver for agents that speak the Agent Client
-  Protocol, with DeepSeek Harness first (#817), and a driver for Codex.
+  Protocol, with profiles for opencode's ACP mode and DeepSeek Harness (#817,
+  #819), and a driver for Codex.
 - ⬜ **Credential lifecycle.** Principal tokens do not expire, and removing a
   principal is still a file edit. Peer signing keys can be rotated.
 - ⬜ **Spawn cost.** Subprocess spawn cost is known to degrade with host load —

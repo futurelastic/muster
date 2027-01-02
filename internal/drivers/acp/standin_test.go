@@ -78,6 +78,14 @@ type script struct {
 	// SwitchMute never answers it, and SwitchIgnores answers it and changes
 	// nothing. Each is read anew at each request.
 	SwitchFails, SwitchMute, SwitchIgnores string
+	// RecordedSandbox and RecordedApproval, when set on a DeepSeek Harness
+	// stand-in's first new session, are written as the session's recorded
+	// permission events in place of the launch settings.
+	RecordedSandbox, RecordedApproval string
+	// NoGuardInject has a DeepSeek Harness stand-in behave as if the acp row's
+	// inject list did not require the guard's service: the guard plugin loads
+	// nowhere and writes no receipt.
+	NoGuardInject bool
 }
 
 // The words of a prompt that say what the stand-in does with its turn. "WAIT x"
@@ -95,11 +103,12 @@ const (
 	sayBig    = "BIG"    // report a context of bigContext tokens
 
 	// What a turn holds, for the record.
-	saySpeak = "SPEAK" // a thought, messages in pieces, a call, a plan
-	sayWhole = "WHOLE" // whole messages, as an agent with no deltas sends them
-	sayLong  = "LONG"  // one 204 KiB message in many pieces, after a prefix of 0..3 bytes
-	sayOpen  = "OPEN"  // a call that the turn ends before
-	sayLimit = "LIMIT" // end at the model's limit of output
+	saySpeak  = "SPEAK"  // a thought, messages in pieces, a call, a plan
+	sayWhole  = "WHOLE"  // whole messages, as an agent with no deltas sends them
+	sayLong   = "LONG"   // one 204 KiB message in many pieces, after a prefix of 0..3 bytes
+	sayOpen   = "OPEN"   // a call that the turn ends before
+	sayLimit  = "LIMIT"  // end at the model's limit of output
+	sayRefuse = "REFUSE" // end the turn with no reply, as a refused prompt does
 )
 
 const bigContext = 4321
@@ -157,14 +166,27 @@ func standIn() {
 	var sc script
 	raw, _ := os.ReadFile(filepath.Join(dir, "script.json"))
 	_ = json.Unmarshal(raw, &sc)
+	harness := len(os.Args) >= 3 && os.Args[1] == "--profile" && os.Args[2] == "acp"
 	if sc.Version == "" {
-		sc.Version = "1.19.6"
+		if harness {
+			sc.Version = "0.3.0-rc.5"
+		} else {
+			sc.Version = "1.19.6"
+		}
 	}
 	if sc.Says == "" {
-		sc.Says = sc.Version
+		if harness {
+			sc.Says = "0.0.1"
+		} else {
+			sc.Says = sc.Version
+		}
 	}
 	if sc.Name == "" {
-		sc.Name = "OpenCode"
+		if harness {
+			sc.Name = "deepseek-harness-acp"
+		} else {
+			sc.Name = "OpenCode"
+		}
 	}
 	if sc.Protocol == 0 {
 		sc.Protocol = 1
@@ -187,12 +209,16 @@ func standIn() {
 		start.Reached = reach()
 	}
 	start.Cwd, _ = os.Getwd()
-	configDir := filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "opencode")
-	cfg, _ := os.ReadFile(filepath.Join(configDir, "opencode.json"))
-	_ = json.Unmarshal(cfg, &start.Config)
+	if harness {
+		start.Config = readDSHProfile()
+	} else {
+		configDir := filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "opencode")
+		cfg, _ := os.ReadFile(filepath.Join(configDir, "opencode.json"))
+		_ = json.Unmarshal(cfg, &start.Config)
+	}
 	appendLine(filepath.Join(into, "starts"), start)
 
-	a := &agentStandIn{dir: into, own: dir, sc: sc, config: start.Config, out: json.NewEncoder(os.Stdout)}
+	a := &agentStandIn{dir: into, own: dir, sc: sc, config: start.Config, harness: harness, out: json.NewEncoder(os.Stdout)}
 	in := bufio.NewScanner(os.Stdin)
 	in.Buffer(nil, 1<<20)
 	for in.Scan() {
@@ -241,9 +267,10 @@ type agentStandIn struct {
 	dir string
 	// own is the stand-in's own folder, where its script is. dir is another one
 	// for a sandboxed start.
-	own    string
-	sc     script
-	config map[string]any
+	own     string
+	sc      script
+	config  map[string]any
+	harness bool
 
 	mu  sync.Mutex
 	out *json.Encoder
@@ -326,7 +353,11 @@ func (a *agentStandIn) conversation(sessionID string) string {
 
 // open takes the session's tool servers and loads its guard.
 func (a *agentStandIn) open(m standInMessage) {
-	loadGuard(a.config, a.sc.StaleReceipt)
+	if a.harness {
+		loadDSHGuard(a.config, a.sc.StaleReceipt, a.sc.NoGuardInject)
+	} else {
+		loadGuard(a.config, a.sc.StaleReceipt)
+	}
 	servers, _ := m.Params["mcpServers"].([]any)
 	a.tools = nil
 	for _, server := range servers {
@@ -382,6 +413,9 @@ func (a *agentStandIn) take(m standInMessage) {
 		sessionID = "ses_" + hex.EncodeToString(id)
 		a.open(m)
 		_ = os.WriteFile(a.conversation(sessionID), nil, 0o600)
+		if a.harness {
+			a.newDSHPermissions(sessionID)
+		}
 		// A request of its own, which the driver offers nothing for.
 		a.send(map[string]any{"id": 7, "method": "fs/read_text_file",
 			"params": map[string]any{"sessionId": sessionID, "path": "x"}})
@@ -399,6 +433,9 @@ func (a *agentStandIn) take(m standInMessage) {
 			return
 		}
 		a.open(m)
+		if a.harness {
+			a.resumeDSHPermissions(sessionID, m.Method)
+		}
 		if m.Method == "session/load" {
 			for _, line := range strings.Split(strings.TrimSpace(string(said)), "\n") {
 				a.chunk(sessionID, "user_message_chunk", line)
@@ -446,6 +483,9 @@ func (a *agentStandIn) take(m standInMessage) {
 		turn := &standInTurn{cancelled: make(chan struct{}), answered: make(chan string, 8)}
 		a.turn = turn
 		a.mu.Unlock()
+		if a.harness {
+			a.recordDSHModelRequest(sessionID)
+		}
 		go a.run(turn, m.ID, sessionID, text)
 	case "session/cancel":
 		a.mu.Lock()
@@ -534,6 +574,9 @@ func (a *agentStandIn) run(turn *standInTurn, id json.RawMessage, sessionID, tex
 	case says(sayLimit):
 		a.chunk(sessionID, "agent_message_chunk", "cut off")
 		end("max_tokens")
+		return
+	case says(sayRefuse):
+		end("end_turn")
 		return
 	case says(sayDie):
 		leave()
@@ -696,6 +739,52 @@ func (r *rig) guard() guardfiles.Set {
 	return guardfiles.Set{Program: filepath.Join(r.own, "guard.js"), Files: []string{filepath.Join(r.own, "rules")}}
 }
 
+// deepseekGuard is a guard that is a DeepSeek Harness package: its files carry a
+// package.json naming the plugin.
+func (r *rig) deepseekGuard() guardfiles.Set {
+	return guardfiles.Set{Program: filepath.Join(r.own, "guard.js"),
+		Files: []string{filepath.Join(r.own, "rules"), filepath.Join(r.own, "package.json")}}
+}
+
+const (
+	dshGuardPlugin   = "export const name = 'muster-guard'\nexport function apply(ctx) { ctx.tools.guard((exec) => undefined); ctx.provide('musterGuard', {}) }"
+	dshWatcherPlugin = "export const name = 'muster-guard'\nexport function apply(ctx) { ctx.provide('musterGuard', {}) }"
+)
+
+func (r *rig) deepseekPlugin(source string) {
+	r.t.Helper()
+	r.plugin(source)
+	must(r.t, os.WriteFile(filepath.Join(r.own, "package.json"),
+		[]byte(`{"name":"muster-guard","type":"module","main":"guard.js"}`), 0o600))
+}
+
+// deepseekScript writes a script with the DeepSeek Harness defaults, keeping
+// whatever the test set.
+func (r *rig) deepseekScript(sc script) {
+	r.t.Helper()
+	if sc.Version == "" {
+		sc.Version = "0.3.0-rc.5"
+	}
+	if sc.Name == "" {
+		sc.Name = "deepseek-harness-acp"
+	}
+	if sc.Says == "" {
+		sc.Says = "0.0.1"
+	}
+	r.script(sc)
+}
+
+func (r *rig) deepseekConfig() Config {
+	l := quick()
+	return Config{Machine: "testbox", Runtime: fleet.RuntimeId("agent"), Profile: ProfileDeepseek, Binary: r.binary(),
+		Guard: r.deepseekGuard(), GuardService: "musterGuard", StateDir: r.state, limits: &l,
+		Logf: func(format string, args ...any) {
+			r.logMu <- struct{}{}
+			defer func() { <-r.logMu }()
+			fmt.Fprintf(r.log, format+"\n", args...)
+		}}
+}
+
 func (r *rig) plugin(source string) {
 	r.t.Helper()
 	g := r.guard()
@@ -818,4 +907,202 @@ func must(t *testing.T, err error) {
 	if err != nil {
 		t.Fatal(err)
 	}
+}
+
+// readDSHProfile reads the profile files a DeepSeek Harness stand-in sees. They
+// are what the driver wrote under $DSH_HOME for this start.
+func readDSHProfile() map[string]any {
+	out := map[string]any{}
+	profile := filepath.Join(os.Getenv("DSH_HOME"), "profiles", "acp")
+	for _, name := range []string{"package.json", "cordis.patch.yml", "pnpm-workspace.yaml"} {
+		raw, _ := os.ReadFile(filepath.Join(profile, name))
+		out[name] = string(raw)
+	}
+	raw, _ := os.ReadFile(filepath.Join(os.Getenv("DSH_HOME"), "AGENTS.md"))
+	out["AGENTS.md"] = string(raw)
+	return out
+}
+
+var dshGuardRow = regexp.MustCompile(`(?s)- id: guard\s+name: '([^']+)'\s+config:\s+receipt: '([^']+)'\s+nonce: '([^']+)'\s+service: '([^']+)'`)
+
+// loadDSHGuard does what DeepSeek Harness does with the guard package: the
+// profile depends on it, its service is required by the acp row's inject, and
+// the package's apply registers the final guard. A plugin that fails to load is
+// left out without a word.
+func loadDSHGuard(config map[string]any, stale, noInject bool) {
+	patch, _ := config["cordis.patch.yml"].(string)
+	at := dshGuardRow.FindStringSubmatch(patch)
+	if at == nil || noInject {
+		return
+	}
+	pkg, receipt, nonce, service := at[1], at[2], at[3], at[4]
+	if !guardInjectOK([]byte(patch), service) {
+		return
+	}
+	dir := filepath.Join(os.Getenv("DSH_HOME"), "profiles", "acp", "node_modules", pkg)
+	main := "index.js"
+	if raw, err := os.ReadFile(filepath.Join(dir, "package.json")); err == nil {
+		var meta struct {
+			Main string `json:"main"`
+		}
+		if json.Unmarshal(raw, &meta) == nil && meta.Main != "" {
+			main = meta.Main
+		}
+	} else {
+		return
+	}
+	src, err := os.ReadFile(filepath.Join(dir, main))
+	if err != nil || strings.Contains(string(src), brokenPluginIs) {
+		return
+	}
+	if stale {
+		nonce = strings.Repeat("0", len(nonce))
+	}
+	said := " no-guard"
+	if strings.Contains(string(src), "ctx.tools.guard") {
+		said = " guard"
+	}
+	_ = os.WriteFile(receipt, []byte(nonce+said), 0o600)
+}
+
+func dshRowDisabled(patch, id string) bool {
+	lines := strings.Split(patch, "\n")
+	for i, line := range lines {
+		if strings.TrimSpace(line) != "- id: "+id {
+			continue
+		}
+		for _, next := range lines[i+1:] {
+			if strings.HasPrefix(next, "- ") {
+				break
+			}
+			if strings.TrimSpace(next) == "disabled: true" {
+				return true
+			}
+		}
+		return false
+	}
+	return false
+}
+
+func dshField(patch, id, key string) string {
+	lines := strings.Split(patch, "\n")
+	for i, line := range lines {
+		if strings.TrimSpace(line) != "- id: "+id {
+			continue
+		}
+		for _, next := range lines[i+1:] {
+			if strings.HasPrefix(next, "- ") {
+				break
+			}
+			if rest, ok := strings.CutPrefix(strings.TrimSpace(next), key+":"); ok {
+				return strings.Trim(strings.TrimSpace(rest), `'"`)
+			}
+		}
+	}
+	return ""
+}
+
+// dshModelRequest is what a model request carries of the session's tools.
+type dshModelRequest struct {
+	Session string   `json:"session"`
+	Tools   []string `json:"tools"`
+}
+
+func (a *agentStandIn) recordDSHModelRequest(sessionID string) {
+	patch, _ := a.config["cordis.patch.yml"].(string)
+	tools := []string{"bash", "read", "write", "edit"}
+	if !dshRowDisabled(patch, "session-log-deepseek") {
+		tools = append(tools, "dsh_session_log")
+	}
+	if !dshRowDisabled(patch, "plugin-package-inventory-deepseek") {
+		tools = append(tools, "dsh_plugin_packages")
+	}
+	if !dshRowDisabled(patch, "tool-workflow") {
+		tools = append(tools, "tool_workflow")
+	}
+	appendLine(filepath.Join(a.dir, "model-requests"), dshModelRequest{Session: sessionID, Tools: tools})
+}
+
+// dshPermissions is what permission a DeepSeek Harness session runs with: the
+// launch settings, and the recorded sandbox/mode and approval/policy events that
+// outrank them on resume.
+type dshPermissions struct {
+	Session        string `json:"session"`
+	Event          string `json:"event"`
+	Sandbox        string `json:"sandbox"`
+	Approval       string `json:"approval"`
+	LaunchSandbox  string `json:"launchSandbox"`
+	LaunchApproval string `json:"launchApproval"`
+}
+
+func (a *agentStandIn) dshLaunch() (sandbox, approval string) {
+	patch, _ := a.config["cordis.patch.yml"].(string)
+	sandbox = dshField(patch, "sandbox-policy", "mode")
+	approval = dshField(patch, "approval", "policy")
+	return sandbox, approval
+}
+
+const dshLogVersion = 4
+
+// dshLogPath is where DeepSeek Harness keeps one session's uncompressed log:
+// $DSH_HOME/sessions/<project key>/<encoded id>/session.v4.jsonl.
+func (a *agentStandIn) dshLogPath(sessionID string) string {
+	cwd, _ := os.Getwd()
+	key, _ := dshProjectKey(cwd)
+	seg, _ := dshEncodeSegment(sessionID)
+	return filepath.Join(os.Getenv("DSH_HOME"), "sessions", key, seg, fmt.Sprintf("session.v%d.jsonl", dshLogVersion))
+}
+
+func (a *agentStandIn) newDSHPermissions(sessionID string) {
+	launchSandbox, launchApproval := a.dshLaunch()
+	sandbox, approval := launchSandbox, launchApproval
+	recordedSandbox, recordedApproval := a.sc.RecordedSandbox, a.sc.RecordedApproval
+	if recordedSandbox != "" {
+		sandbox = recordedSandbox
+	}
+	if recordedApproval != "" {
+		approval = recordedApproval
+	}
+	// The permission-preset row is off, so a fresh session records no permission
+	// events of its own; recorded ones, when the test sets them on this first
+	// session, are what a resume would find and what outranks the launch settings.
+	path := a.dshLogPath(sessionID)
+	_ = os.MkdirAll(filepath.Dir(path), 0o700)
+	cwd, _ := os.Getwd()
+	var content []byte
+	header, _ := json.Marshal(map[string]any{"type": "session", "version": dshLogVersion, "id": sessionID,
+		"createdAt": time.Now().UnixMilli(), "isSeeded": false, "delegationDepth": 0, "cwd": cwd})
+	content = append(content, header...)
+	content = append(content, '\n')
+	seq := 1
+	add := func(typ string, data map[string]any) {
+		ev, _ := json.Marshal(map[string]any{"type": typ, "seq": seq, "time": time.Now().UnixMilli(), "data": data})
+		seq++
+		content = append(content, ev...)
+		content = append(content, '\n')
+	}
+	if recordedSandbox != "" {
+		add("sandbox/mode", map[string]any{"mode": recordedSandbox})
+	}
+	if recordedApproval != "" {
+		add("approval/policy", map[string]any{"policy": recordedApproval})
+	}
+	_ = os.WriteFile(path, content, 0o600)
+	appendLine(filepath.Join(a.dir, "permissions"), dshPermissions{Session: sessionID, Event: "new",
+		Sandbox: sandbox, Approval: approval, LaunchSandbox: launchSandbox, LaunchApproval: launchApproval})
+}
+
+func (a *agentStandIn) resumeDSHPermissions(sessionID, event string) {
+	launchSandbox, launchApproval := a.dshLaunch()
+	sandbox, approval := launchSandbox, launchApproval
+	if got, err := dshReadLog(a.dshLogPath(sessionID), dshLogVersion, sessionID); err == nil {
+		if got.sandbox != "" {
+			sandbox = got.sandbox
+		}
+		if got.approval != "" {
+			approval = got.approval
+		}
+	}
+	appendLine(filepath.Join(a.dir, "permissions"), dshPermissions{Session: sessionID, Event: event,
+		Sandbox: sandbox, Approval: approval, LaunchSandbox: launchSandbox, LaunchApproval: launchApproval})
 }

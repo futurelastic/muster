@@ -309,9 +309,9 @@ nothing.
 
 A turn that ends `max_tokens`, `max_turn_requests`, `refusal`, or with a JSON-RPC error
 is `idle` with `lastTurn.outcome: "failed"` and the reason. A `cancelled` turn is the
-interrupted one. **A limit:** an agent may settle a prompt that a guard refused as a
-plain `end_turn` (measured on one), so a refusal is not visible in state; it is in the
-record where the agent reports the call as failed.
+interrupted one. **A refusal:** an agent may settle a prompt that a guard refused as a
+plain `end_turn` with no reply (measured on one); such a turn reads `lastTurn.outcome:
+"refused"` (muster #819), and the record still shows the call as failed.
 
 Updates that arrive with no prompt in flight are recorded and do not change the status.
 A profile turns off an agent's scheduled or background turns; one that cannot does not

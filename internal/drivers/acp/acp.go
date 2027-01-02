@@ -107,6 +107,10 @@ type Config struct {
 	// Guard is the operator's guard: Program is the plugin. Without one no
 	// session starts.
 	Guard guardfiles.Set
+	// GuardService is the name of the service the guard's plugin provides in
+	// DeepSeek Harness, which the server row's `inject` must name (muster #819).
+	// Empty for a profile that has no such service.
+	GuardService string
 	// StateDir is the service's state directory.
 	StateDir string
 	// SessionEnv is what this machine gives its sessions (muster #94).
@@ -143,9 +147,12 @@ type Driver struct {
 	binary      string
 	path        []string
 	guard       guardfiles.Set
-	logf        func(string, ...any)
-	now         func() time.Time
-	limits      limits
+	// guardService is the name the guard's plugin provides where the profile
+	// requires one (muster #819).
+	guardService string
+	logf         func(string, ...any)
+	now          func() time.Time
+	limits       limits
 	// stateDir is the service's state directory, resolved; records are the
 	// sessions' and their folders are beside them.
 	stateDir   string
@@ -223,7 +230,7 @@ func New(cfg Config) (*Driver, error) {
 		return nil, unavailable(fleet.CauseStartFailed, "the "+string(cfg.Runtime)+" runtime names a profile this build does not have")
 	}
 	d := &Driver{machine: cfg.Machine, runtime: cfg.Runtime, profile: p, profileName: cfg.Profile, binary: cfg.Binary, path: cfg.Path,
-		guard: cfg.Guard, logf: cfg.Logf, now: time.Now, limits: defaultLimits(),
+		guard: cfg.Guard, guardService: cfg.GuardService, logf: cfg.Logf, now: time.Now, limits: defaultLimits(),
 		sessionEnv: cfg.SessionEnv, slice: cfg.Slice, sessions: map[string]*session{}, probed: make(chan struct{}, 1),
 		credentials: cfg.Credentials, messagingURL: cfg.MessagingURL,
 		goos: goos, serviceFiles: cfg.ServiceFiles, toolchain: cfg.toolchain}
@@ -234,7 +241,7 @@ func New(cfg Config) (*Driver, error) {
 	if host == nil {
 		host = sandbox.HostSupport
 	}
-	d.support, d.supportWhy = hostSandbox(host)
+	d.support, d.supportWhy = hostSandbox(host, p)
 	if cfg.limits != nil {
 		d.limits = *cfg.limits
 	}
@@ -296,7 +303,7 @@ func (d *Driver) RuntimeRefusal(ctx context.Context) (fleet.UnavailableCause, st
 	if d.envProblem != "" {
 		return refused(fleet.CauseStartFailed, d.envProblem)
 	}
-	if why := CheckGuard(d.runtime, d.guard); why != "" {
+	if why := CheckGuardFor(d.runtime, d.guard, d.profileName, d.guardService); why != "" {
 		return refused(fleet.CauseStartFailed, why)
 	}
 	if f := d.versions.check(ctx, d.profile, d.binary, d.path, d.stateDir, d.limits.version, d.now(), nil); f != nil {

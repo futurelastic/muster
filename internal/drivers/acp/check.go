@@ -2,11 +2,13 @@ package acp
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"io/fs"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"runtime"
 	"strconv"
@@ -29,10 +31,52 @@ import (
 // CheckGuard says why the guard of runtime cannot be used, or "". The text is the
 // end of a sentence for a person and names a file by its last part only.
 func CheckGuard(runtime fleet.RuntimeId, g guardfiles.Set) string {
+	return CheckGuardFor(runtime, g, ProfileOpencode, "")
+}
+
+// CheckGuardFor says why the guard of runtime cannot be used for the named
+// profile, or "". A DeepSeek Harness guard is a package: its files include a
+// package.json naming the plugin, and guardService is the service it provides,
+// which the server row's `inject` must name (muster #819).
+func CheckGuardFor(runtime fleet.RuntimeId, g guardfiles.Set, profileName, guardService string) string {
 	if g.Program == "" {
 		return "no guard is configured: `acp." + string(runtime) + ".guard.plugin` must name the plugin that judges every tool call"
 	}
-	return g.Check(false)
+	if why := g.Check(false); why != "" {
+		return why
+	}
+	if profileName != ProfileDeepseek {
+		return ""
+	}
+	if guardService == "" {
+		return "no guard service is named: `acp." + string(runtime) + ".guard.service` must name the service the guard provides, so the acp row's inject requires it"
+	}
+	if !ValidGuardService(guardService) {
+		return "the guard service name `acp." + string(runtime) + ".guard.service` must be a plain service name"
+	}
+	var pkg string
+	for _, f := range g.Files {
+		if filepath.Base(f) == "package.json" {
+			pkg = f
+		}
+	}
+	if pkg == "" {
+		return "the guard has no package.json among its files, which names DeepSeek Harness's plugin package"
+	}
+	raw, err := os.ReadFile(pkg)
+	if err != nil {
+		return "its guard's file \"package.json\" cannot be read"
+	}
+	var meta struct {
+		Name string `json:"name"`
+	}
+	if json.Unmarshal(raw, &meta) != nil || meta.Name == "" {
+		return "its guard's file \"package.json\" names no package"
+	}
+	if !guardPackageName.MatchString(meta.Name) {
+		return "its guard's file \"package.json\" names a package that is not a plain package name"
+	}
+	return ""
 }
 
 // Fault is why a binary cannot be used. Problem is the end of a sentence for a
@@ -114,7 +158,7 @@ func checkBinary(ctx context.Context, p profile, binary string, path []string, s
 	case !fi.Mode().IsRegular() || (runtime.GOOS != "windows" && fi.Mode().Perm()&0o111 == 0):
 		return &Fault{fleet.CauseNotExecutable, "its binary cannot be run"}
 	}
-	home, err := makeScratch(scratch)
+	home, err := makeScratch(scratch, p)
 	if err != nil {
 		return &Fault{fleet.CauseStartFailed, "no folder could be made to ask its binary for its version"}
 	}

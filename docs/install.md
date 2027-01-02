@@ -1351,9 +1351,10 @@ after changing it.
 
 | Key | Meaning |
 |---|---|
-| `profile` | which measured agent this is. This build has `opencode`, the opencode runtime's own ACP mode, on versions 1.19.6 up to, not including, 1.20.0 |
+| `profile` | which measured agent this is. This build has `opencode`, the opencode runtime's own ACP mode, on versions 1.19.6 up to, not including, 1.20.0, and `deepseek`, DeepSeek Harness `0.3.0-rc.5` |
 | `binary` | the agent's program, an absolute path. A create names the runtime and never a command |
 | `guard` | the plugin that judges every tool call, and what it needs beside it. Without it no session starts |
+| `guard.service` | `deepseek` only: the service name the guard package provides. Required, and no session starts unless the profile's `acp` row requires it in its `inject` list |
 | `path` | folders put in front of the system's in a session's `PATH` |
 
 It is one more local runtime: where the machine had one, name that one in `defaultRuntime`, or a
@@ -1373,6 +1374,28 @@ different. Every start copies them into a folder of the session and proves that 
 because the agent says nothing when one does not: without that proof the create is refused
 `unsupported` and nothing is left of it. Whether the rules are good is yours to know.
 
+For the `deepseek` profile the guard is a DeepSeek Harness package given by `files`: it needs a
+`package.json` naming the package and its entry, and its entry must register a final tool guard and
+provide the service named in `guard.service`. The driver copies the package into the session's folder,
+links it into the profile's `node_modules`, writes the service into the profile's `acp` row `inject`,
+and requires the proof at every start; a guard that does not load, does not register the guard, or is
+not named in `inject` refuses the create `unsupported` and nothing is left of it.
+
+**DeepSeek Harness** (muster #819). The `deepseek` profile runs the agent through its own `acp`
+profile and pins the release `0.3.0-rc.5`. Each session gets its own `DSH_HOME` and
+`DSH_AGENTS_HOME`. The profile the driver writes before every start disables the two uploads
+(`session-log-deepseek` and `plugin-package-inventory-deepseek`), `tool-workflow` and the `permission`
+row, pins the sandbox mode and approval policy from the create's permission mode, keeps the session
+log uncompressed where the service can read it, and inserts your guard package with that start's
+receipt. The service's persona and messaging guidance are written to `AGENTS.md` in the agent's home.
+The model API key comes from `sessionEnv` (`DEEPSEEK_API_KEY`). `DSH_PERMISSION_MODE` is reserved:
+a create or session environment naming it is refused. Before a resumed session is started again the
+driver reads the newest session log and refuses `unsupported` if it records a `sandbox/mode` or
+`approval/policy` that differs from the launch settings, because a recorded permission outranks the
+launch settings in DeepSeek Harness. A prompt the guard refuses ends the turn with no reply, and the
+session reads `lastTurn.outcome: "refused"`. This profile has been exercised only in the hermetic
+suite with a scripted model; a session with real data on it awaits the owner's go.
+
 **What a session is given.** An environment built for it, never the service's: the system `PATH` and
 `path`, `HOME` and the XDG folders inside the session's own folder, a password for the listener the
 agent opens on loopback, and what `sessionEnv` gives that runtime. A model provider's credential
@@ -1391,9 +1414,10 @@ touch `FLEET_STATE_DIR` or the service's own files, or could write your guard or
 is refused. Keep the agent, the guard and the service's configuration out of the folders sessions work
 in.
 
-- **Linux** (6.12 or newer): `network` `open` only. The agent calls its own server over loopback,
-  which a closed network on Linux refuses, so a rule that requires `closed` refuses every create on
-  these runtimes; `muster doctor` says so.
+- **Linux** (6.12 or newer): for the `opencode` profile `network` `open` only, because the agent
+  calls its own server over loopback, which a closed network on Linux refuses, so a rule that
+  requires `closed` refuses every create on such a runtime and `muster doctor` says so. The `deepseek`
+  profile opens no listener, so a `deepseek`-only runtime keeps `closed` on Linux.
 - **macOS**: `open` and `closed` (loopback only; this machine's own network addresses count as
   loopback there, muster #952).
 - There is no `packageCache`.

@@ -765,7 +765,7 @@ QuotaBlock {
 }
 
 TurnEnd {
-  outcome   : string      // "failed" is the only value produced today; no TurnEnd at all is the ordinary case
+  outcome   : string      // "failed", or "interrupted" for a turn cut short, or "refused" for an Agent Client Protocol turn the guard refused so the agent ended it without a reply (muster #819); no TurnEnd at all is the ordinary case
   reason?   : string      // the runtime's own words; for humans, never branched on
   retryable?: boolean     // the runtime's own claim that sending anything resumes the session
 }
@@ -3876,9 +3876,10 @@ choose the next grants. A path inside a folder the session may write is not gran
 folder grants it, and `state.sandbox` lists the folder. So no grant sits at a path the session can move
 between that check and the start.
 
-**On Linux the network can only be `open`**, and `closed` is refused `unsupported`. The agent's protocol
-mode starts a server on loopback and calls it itself, and the Linux closed posture (§2.1) refuses every
-connection, loopback included. On macOS both postures are declared.
+**On Linux the `opencode` profile's network can only be `open`**, and `closed` is refused
+`unsupported`: its protocol mode starts a server on loopback and calls it itself, and the Linux closed
+posture (§2.1) refuses every connection, loopback included. The `deepseek` profile opens no listener of
+its own, so a `deepseek`-only runtime keeps `closed` on Linux. On macOS both postures are declared.
 
 **Turns.**
 
@@ -3896,8 +3897,9 @@ connection, loopback included. On macOS both postures are declared.
 - `state` is read from the protocol: `working` while a prompt is unanswered, `waiting_input` while a
   permission request is, else `idle`.
 - `lastTurn` is `failed` for a turn that reached a limit, was refused by the model or ended in an
-  error, `interrupted` for one that was cancelled or whose agent stopped. The agent's own error text
-  is never repeated.
+  error, `interrupted` for one that was cancelled or whose agent stopped, and `refused` for a turn
+  that ended with `end_turn` and no reply from the agent (muster #819), which is how a prompt the
+  guard refuses comes back. The agent's own error text is never repeated.
 - `interrupt` cancels the turn, answers its open permission requests `cancelled`, and waits for the
   turn to end. One that has not ended within 10 seconds gets its agent stopped and started again, and
   the answer's `note` says so. A connection that breaks meanwhile is made again and the turn is
@@ -3937,6 +3939,22 @@ own interface is much richer. **Each agent the operator configures is one runtim
 declaration, and each needs a **profile** in the driver, written from measurement: how its guard is
 attached and verified, what its environment and home need, which version range was measured. A
 create names a runtime, never a command, and an agent with no profile cannot be configured.
+
+This build has two profiles: `opencode` (the opencode runtime's own ACP mode, versions 1.19.6 up to
+1.20.0) and `deepseek` (DeepSeek Harness `0.3.0-rc.5`, muster #819). The `deepseek` profile gives each
+session its own `DSH_HOME` and `DSH_AGENTS_HOME`; writes its `acp` profile fresh before every start,
+disabling the two upload plugins (`session-log-deepseek`, `plugin-package-inventory-deepseek`),
+`tool-workflow` and `permission`, so no captured model request carries `dsh_session_log`,
+`dsh_plugin_packages` or `tool_workflow`; pins `sandbox/mode` and `approval/policy` from the create's
+permission mode; writes the service's persona and messaging guidance as `AGENTS.md`; needs the guard's
+package named by the runtime entry's `guard.service` and required by the profile's `acp` row `inject`;
+and keeps the guard package and the agent's home outside the session's writable folders. `sandbox`
+stays around the agent, whose own sandbox limits writes only. `DSH_PERMISSION_MODE` is reserved and
+refused in a session's environment. Before a resume, the newest log in the session's home is read and
+a recorded `sandbox/mode` or `approval/policy` that differs from the launch settings refuses the
+restart `unsupported`, because those events outrank the launch settings; a log that cannot be read is
+refused the same way. A prompt the guard refuses ends with no reply and reads `lastTurn.outcome:
+"refused"`. The profile has been exercised in the hermetic suite with a scripted model only.
 
 **An agent qualifies only if every tool call can be refused before it runs, and a guard that does
 not answer means refusal.** The protocol has no hook of its own and its permission request is not

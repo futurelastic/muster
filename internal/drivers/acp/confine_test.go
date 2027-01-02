@@ -67,16 +67,24 @@ func TestPlan_NoGrantInsideAWritableOne(t *testing.T) {
 // The postures declared are the ones the agent works under.
 func TestHostSandbox(t *testing.T) {
 	both := []fleet.SandboxNetwork{fleet.SandboxNetworkOpen, fleet.SandboxNetworkClosed}
-	for mechanism, want := range map[string][]fleet.SandboxNetwork{
-		sandbox.MechanismLinux: {fleet.SandboxNetworkOpen},
-		sandbox.Mechanism:      both,
+	for _, c := range []struct {
+		mechanism string
+		harness   bool
+		want      []fleet.SandboxNetwork
+	}{
+		{sandbox.MechanismLinux, false, []fleet.SandboxNetwork{fleet.SandboxNetworkOpen}},
+		{sandbox.Mechanism, false, both},
+		// DeepSeek Harness opens no listener of its own, so Linux offers a
+		// closed network too (muster #819).
+		{sandbox.MechanismLinux, true, both},
+		{sandbox.Mechanism, true, both},
 	} {
 		got, why := hostSandbox(func() (*fleet.SandboxSupport, string) {
-			return &fleet.SandboxSupport{Mechanism: mechanism, Network: both,
+			return &fleet.SandboxSupport{Mechanism: c.mechanism, Network: both,
 				PackageCache: []fleet.PackageCacheMode{fleet.PackageCachePrivate}}, ""
-		})
-		if why != "" || !slices.Equal(got.Network, want) || len(got.PackageCache) != 0 {
-			t.Errorf("%s: declared %+v (%q)", mechanism, got, why)
+		}, profile{harness: c.harness})
+		if why != "" || !slices.Equal(got.Network, c.want) || len(got.PackageCache) != 0 {
+			t.Errorf("%s harness=%v: declared %+v (%q)", c.mechanism, c.harness, got, why)
 		}
 	}
 }

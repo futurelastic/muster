@@ -38,6 +38,15 @@ var OpencodeKeyProviders = map[string]string{
 	"GOOGLE_API_KEY":               "google",
 }
 
+// DeepseekKeyProviders is the DeepSeek Harness agent's own convention for which
+// variable carries which provider's API key (muster #819). Measured against the
+// measured release's `dsh-llm-deepseek-api-key`, whose provider id is
+// `deepseek-official` and whose `apiKeyEnv` defaults to DEEPSEEK_API_KEY. Only the
+// name that release lists is here.
+var DeepseekKeyProviders = map[string]string{
+	"DEEPSEEK_API_KEY": "deepseek-official",
+}
+
 // APIKeyPlanReason is why the row of an API key carries no plan figures.
 const APIKeyPlanReason = "an API key is billed by use and has no subscription plan window"
 

@@ -41,13 +41,15 @@ const confinedMeasureBound = 5 * time.Second
 // hostSandbox is what the host can enforce around this runtime, or why nothing.
 // The network postures are the ones the agent works under; no package cache is
 // offered.
-func hostSandbox(host func() (*fleet.SandboxSupport, string)) (*fleet.SandboxSupport, string) {
+func hostSandbox(host func() (*fleet.SandboxSupport, string), p profile) (*fleet.SandboxSupport, string) {
 	sup, why := host()
 	if sup == nil {
 		return nil, why
 	}
 	mine := *sup
-	if mine.Mechanism == sandbox.MechanismLinux {
+	if mine.Mechanism == sandbox.MechanismLinux && !p.harness {
+		// DeepSeek Harness opens no listener of its own (muster #819), so a
+		// closed network is offered there too.
 		mine.Network = []fleet.SandboxNetwork{fleet.SandboxNetworkOpen}
 	}
 	mine.PackageCache, mine.PackageManagers = []fleet.PackageCacheMode{}, []fleet.PackageManager{}
@@ -261,6 +263,9 @@ func (c *confinement) folders() []folder {
 // agent's install, and the service's own configuration and binary.
 func (d *Driver) judge(c *confinement) error {
 	if !slices.Contains(c.support.Network, c.network) {
+		if d.profile.harness {
+			return d.refuse(fleet.ErrorUnsupported, "sandbox.network %q is not offered around this runtime on this host", c.network)
+		}
 		return d.refuse(fleet.ErrorUnsupported, "sandbox.network %q: %s", c.network, noClosedOnLinux)
 	}
 	home := userHome()
@@ -340,7 +345,7 @@ func outside(paths, write []string) []string {
 
 // makeScratch is a throwaway home for a version report, in scratch ("" for the
 // system's temporary folder).
-func makeScratch(scratch string) (string, error) {
+func makeScratch(scratch string, p profile) (string, error) {
 	home, err := privfs.MkdirTemp(scratch, "muster-acp-version-")
 	if err != nil {
 		return "", err
@@ -349,6 +354,14 @@ func makeScratch(scratch string) (string, error) {
 		if err := privfs.MkdirAll(filepath.Join(home, name)); err != nil {
 			_ = privfs.RemoveAll(home)
 			return "", err
+		}
+	}
+	if p.harness {
+		for _, dir := range []string{dshHome(home), dshAgentsHome(home), filepath.Join(dshHome(home), "profiles")} {
+			if err := privfs.MkdirAll(dir); err != nil {
+				_ = privfs.RemoveAll(home)
+				return "", err
+			}
 		}
 	}
 	return home, nil

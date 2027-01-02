@@ -38,6 +38,10 @@ type view struct {
 	Since  time.Time `json:"since,omitzero"`
 	// Cancelled: a session/cancel was written while that prompt was unanswered.
 	Cancelled bool `json:"cancelled,omitempty"`
+	// Spoke: the agent said something to the user in the running turn. A turn
+	// that ends with no assistant message of its own was refused by the guard
+	// (muster #819): the agent ended it without a reply.
+	Spoke bool `json:"spoke,omitempty"`
 	// Loading is the id of an unanswered session/load: its updates are a replay of
 	// the conversation and say nothing of what happens now.
 	Loading int64 `json:"loading,omitempty"`
@@ -98,7 +102,7 @@ type written struct {
 }
 
 type turnEnd struct {
-	// Outcome is "interrupted" or "failed".
+	// Outcome is "interrupted", "failed" or "refused".
 	Outcome string `json:"outcome"`
 	Reason  string `json:"reason,omitempty"`
 	// cause is the failure's category, for the record.
@@ -152,7 +156,7 @@ func (v *view) apply(f keeper.Frame, body []byte) {
 	case frameStart:
 		v.cutShort(at)
 		v.Loading, v.Asks, v.Blind, v.Broken, v.Exited, v.write = 0, nil, false, false, false, written{}
-		v.replied, v.described = written{}, nil
+		v.replied, v.described, v.Spoke = written{}, nil, false
 	case frameIn:
 		v.wrote(f, body, at)
 	case frameSent:
@@ -192,6 +196,7 @@ func (v *view) gap() {
 	v.Prompt, v.Asks, v.Loading, v.Blind, v.write = 0, nil, 0, true, written{}
 	v.Pending, v.Open, v.OpenCalls = nil, nil, nil
 	v.replied, v.described = written{}, nil
+	v.Spoke = false
 }
 
 // cutShort closes what a run of the agent leaves open. A message that was not yet
@@ -214,7 +219,7 @@ func (v *view) end(how *turnEnd, at time.Time) {
 		return
 	}
 	v.Prompt, v.Cancelled, v.Since, v.Last = 0, false, at, how
-	v.described = nil
+	v.described, v.Spoke = nil, false
 	v.Turns++
 }
 
@@ -261,7 +266,7 @@ func (v *view) wrote(f keeper.Frame, body []byte, at time.Time) {
 		v.closeCalls(overTurn)
 		v.Pending = &promptLine{From: f.S, At: at}
 		v.Prompt, v.Since, v.Cancelled, v.Prompted = id, at, false, true
-		v.described = nil
+		v.described, v.Spoke = nil, false
 		v.write = written{id: id, line: f.S}
 	case "session/load":
 		v.Loading = id
@@ -328,6 +333,9 @@ func (v *view) howEnded(m taken) *turnEnd {
 	_ = json.Unmarshal(m.Result, &got)
 	switch got.StopReason {
 	case "end_turn":
+		if !v.Spoke {
+			return &turnEnd{Outcome: "refused", Reason: "the agent ended the turn without a reply"}
+		}
 		return nil
 	case "cancelled":
 		return &turnEnd{Outcome: "interrupted", Reason: reasonStopped}
@@ -370,7 +378,13 @@ func (v *view) update(params json.RawMessage, at time.Time) {
 			c.Window = &size
 		}
 		v.Context = c
-	case "agent_message_chunk", "agent_thought_chunk":
+	case "agent_message_chunk":
+		if p.Update.said() != "" {
+			v.Spoke = true
+			v.written()
+			v.chunk(messageKinds[p.Update.Kind], p.Update.MessageID)
+		}
+	case "agent_thought_chunk":
 		if p.Update.said() != "" {
 			v.written()
 			v.chunk(messageKinds[p.Update.Kind], p.Update.MessageID)

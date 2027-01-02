@@ -352,6 +352,9 @@ type prepared struct {
 // start of the session's agent, so what the start before wrote, and whatever the
 // session's tools did to it, goes first.
 func (d *Driver) prepare(dir string, preApproved bool, tool string) (prepared, error) {
+	if d.profile.harness {
+		return d.prepareDeepseek(dir, preApproved)
+	}
 	var p prepared
 	home := filepath.Join(dir, homeName)
 	configDir := filepath.Join(home, "config", "opencode")
@@ -452,18 +455,25 @@ func (d *Driver) launch(key string, a admission, tool toolStart, credential stri
 	dir := d.sessionDir(key)
 	p, err := d.prepare(dir, a.preApproved(), tool.record.Name)
 	if err != nil {
+		var refused *startError
+		if errors.As(err, &refused) {
+			return nil, p, nil, refused
+		}
 		return nil, p, nil, d.storeFailed(err)
 	}
 	env := d.profile.baseEnv(filepath.Join(dir, homeName), d.path)
-	secrets := map[string]string{passwordEnv: randomHex(24)}
+	secrets := map[string]string{}
 	for k, v := range a.env {
 		env[k], secrets[k] = v, v
 	}
-	env[passwordEnv] = secrets[passwordEnv]
-	if env[inlineEnv], err = inlineConfig(env[inlineEnv]); err != nil {
-		return nil, p, nil, refusal("%s", err.Error())
+	if !d.profile.harness {
+		secrets[passwordEnv] = randomHex(24)
+		env[passwordEnv] = secrets[passwordEnv]
+		if env[inlineEnv], err = inlineConfig(env[inlineEnv]); err != nil {
+			return nil, p, nil, refusal("%s", err.Error())
+		}
+		exemptLoopback(env)
 	}
-	exemptLoopback(env)
 	if credential != "" {
 		env[sessioncred.EnvName] = credential
 	}
@@ -580,7 +590,7 @@ func (d *Driver) greet(ctx context.Context, l *link, hidden []keeper.Mask) (agen
 		return says, refusal("the agent does not speak version %d of the protocol", protocolVersion)
 	case !said(hello.AgentInfo.Name, d.profile.agentName, hidden):
 		return says, refusal("the binary is not the agent this profile is for")
-	case !d.profile.supports(hello.AgentInfo.Version):
+	case !d.profile.noHandshakeVersion && !d.profile.supports(hello.AgentInfo.Version):
 		return says, refusal("%s", d.profile.unsupported(hello.AgentInfo.Version).Problem)
 	}
 	caps := hello.AgentCapabilities
@@ -781,11 +791,17 @@ func (d *Driver) proveGuard(ctx context.Context, p prepared) error {
 		case got == receiptGuards:
 			return nil
 		case got == receiptWatches:
+			if d.profile.harness {
+				return refusal("the guard loaded and registered no final guard check, so it would check no tool call")
+			}
 			return refusal("the guard loaded and has no %s hook, so it would check no tool call", pluginloader.Hook)
 		case time.Now().Before(deadline):
 		case got == receiptStale:
 			return refusal("the guard's receipt is not the one of this start")
 		default:
+			if d.profile.harness {
+				return refusal("the guard did not load: the guard plugin must be required by the acp row's inject and register its final guard check")
+			}
 			return refusal("the guard did not load: the plugin must load on this agent and export exactly one function, which returns its hooks")
 		}
 		select {

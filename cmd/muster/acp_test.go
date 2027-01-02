@@ -11,6 +11,7 @@ import (
 
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/createpolicy"
+	"github.com/futurelastic/muster/internal/drivers/acp"
 	"github.com/futurelastic/muster/internal/sandbox"
 	"github.com/futurelastic/muster/internal/sessionenv"
 )
@@ -91,6 +92,70 @@ func TestACPSetting(t *testing.T) {
 	}
 }
 
+// muster #819: a DeepSeek Harness runtime names the service its guard plugin
+// provides, so the acp row's inject requires it, and it is not kept in the list
+// of runtimes that need loopback.
+func TestACPDeepseekProfile(t *testing.T) {
+	env := testGetenv(map[string]string{"FLEET_RUNTIME": "none"})
+	there := filepath.ToSlash(t.TempDir())
+	parse := func(guard string) (*fileConfig, error) {
+		t.Helper()
+		entry := `"profile":"deepseek","binary":"` + there + `/agent"`
+		if guard != "" {
+			entry += "," + guard
+		}
+		return parseConfig("c.json", []byte(`{"principals":[{"name":"a","token":"tok-a","grants":["read"]}],
+			"acp":{"mine":{`+entry+`}}}`))
+	}
+	parseOK := func(guard string) *fileConfig {
+		t.Helper()
+		cfg, err := parse(guard)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cfg
+	}
+	for name, c := range map[string]struct {
+		guard string
+		says  string
+	}{
+		"no guard":      {guard: ``, says: "acp.mine.guard.service is required for the deepseek profile"},
+		"no service":    {guard: `"guard":{"plugin":"` + there + `/guard.js"}`, says: "acp.mine.guard.service is required for the deepseek profile"},
+		"blank service": {guard: `"guard":{"plugin":"` + there + `/guard.js","service":""}`, says: "acp.mine.guard.service is required for the deepseek profile"},
+		"invalid service": {guard: `"guard":{"plugin":"` + there + `/guard.js","service":"not a service!"}`,
+			says: "acp.mine.guard.service \"not a service!\" must be a plain service name"},
+	} {
+		cfg, err := parse(c.guard)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if err := validateConfigExtras(cfg, env); err == nil || !strings.Contains(err.Error(), c.says) {
+			t.Errorf("%s: %v, want %q", name, err, c.says)
+		}
+	}
+
+	cfg := parseOK(`"guard":{"plugin":"` + there + `/guard.js","service":"musterGuard"}`)
+	if err := validateConfigExtras(cfg, env); err != nil {
+		t.Errorf("a whole deepseek setting was refused: %v", err)
+	}
+	if got := cfg.ACP["mine"].guardService(); got != "musterGuard" || cfg.ACP["mine"].Profile != acp.ProfileDeepseek {
+		t.Errorf("the runtime is profile %q with guard service %q", cfg.ACP["mine"].Profile, got)
+	}
+	if got := cfg.acpLoopbackRuntimes(); len(got) != 0 {
+		t.Errorf("a deepseek-only machine needs loopback for %v", got)
+	}
+
+	both, err := parseConfig("c.json", []byte(`{"principals":[{"name":"a","token":"tok-a","grants":["read"]}],
+		"acp":{"deep":{"profile":"deepseek","binary":"`+there+`/agent","guard":{"plugin":"`+there+`/guard.js","service":"musterGuard"}},
+			"oc":{"profile":"opencode","binary":"`+there+`/agent"}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := both.acpLoopbackRuntimes(); !slices.Equal(got, []fleet.RuntimeId{"oc"}) {
+		t.Errorf("loopback is needed for %v", got)
+	}
+}
+
 func TestDoctorACPRows(t *testing.T) {
 	rows := func(cfg *fileConfig, stateDir, goos string, skip map[string]bool) map[string]doctorRow {
 		c := &checker{env: doctorEnv{Skip: skip}}
@@ -151,5 +216,13 @@ func TestDoctorACPSandbox(t *testing.T) {
 		if row.Status != c.want || (c.want == statusFail && !strings.Contains(row.Summary, "loopback")) {
 			t.Errorf("%s: the row is %+v", name, row)
 		}
+	}
+	closed := createpolicy.Policy{{AppliesTo: sessionenv.Scope{Runtimes: []string{"mine"}},
+		Sandbox: &createpolicy.SandboxRule{Mode: createpolicy.SandboxRequired, Spec: fleet.SandboxSpec{Network: fleet.SandboxNetworkClosed}}}}
+	host := func() *sandbox.HostReport {
+		return &sandbox.HostReport{Support: &fleet.SandboxSupport{Mechanism: sandbox.MechanismLinux}}
+	}
+	if row := checkSandboxPolicy(closed, []fleet.RuntimeId{"mine"}, false, host); row.Status != statusPass {
+		t.Errorf("a runtime that needs no loopback can keep closed Linux: %+v", row)
 	}
 }

@@ -5094,7 +5094,9 @@ how it resumes.
 `{"outcome":"failed","reason":"…","retryable":true}`, or — for a session a
 service restart found again — `{"outcome":"interrupted",…}`: the turn began and
 never finished because the service stopped, which is not the same as having
-finished. It exists because a turn
+finished. On an Agent Client Protocol runtime, a turn the agent ended with no
+reply after the guard refused its prompt reads `{"outcome":"refused",…}` (muster
+#819). It exists because a turn
 that died and a turn that finished leave the same screen: an error, a settled
 status line, an empty composer. Both are honestly `idle`, and a supervisor that
 cannot tell them apart silently abandons the work.

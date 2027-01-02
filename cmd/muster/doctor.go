@@ -513,14 +513,15 @@ func runChecks(ctx context.Context, env doctorEnv) []doctorRow {
 	default:
 		// The Agent Client Protocol runtimes and the codex runtime are enabled by the
 		// file (muster #1039), so the sandbox.policy row judges a rule that names
-		// codex exactly where the file turns the runtime on. The agent of an ACP
-		// profile needs loopback, so on Linux they cannot keep a closed rule.
+		// codex exactly where the file turns the runtime on. The opencode ACP
+		// profile needs loopback, so on Linux it cannot keep a closed rule;
+		// DeepSeek Harness opens no listener of its own.
 		enabled := append(enabledRuntimes(runtime, getenv("FLEET_RUNTIME_OPENCODE") == "1"), cfg.acpRuntimes()...)
 		if _, on := cfg.codexPackage(); on {
 			enabled = append(enabled, codex.DefaultRuntime)
 		}
 		c.add(checkSandboxPolicy(cfg.createPolicy(), enabled,
-			strings.ToLower(getenv("FLEET_TMUX_SANDBOX")) == "off", measureHost, cfg.acpRuntimes()...))
+			strings.ToLower(getenv("FLEET_TMUX_SANDBOX")) == "off", measureHost, cfg.acpLoopbackRuntimes()...))
 	}
 	// The operator's default package cache (#499): usable seed, and a runtime that can
 	// start from it. A machine with no packageCache rule measures nothing.

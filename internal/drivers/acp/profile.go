@@ -25,8 +25,12 @@ import (
 // ProfileOpencode is the subprocess runtime's own ACP mode, the 1.x line.
 const ProfileOpencode = "opencode"
 
+// ProfileDeepseek is DeepSeek Harness's ACP mode, probed through its own
+// `dsh --profile acp` profile (muster #819).
+const ProfileDeepseek = "deepseek"
+
 // Profiles is the names this build has, in order.
-func Profiles() []string { return []string{ProfileOpencode} }
+func Profiles() []string { return []string{ProfileOpencode, ProfileDeepseek} }
 
 type profile struct {
 	// agentName is what the agent calls itself in `initialize`.
@@ -46,6 +50,14 @@ type profile struct {
 	// maker says who made the model an id of the agent's names, "" where the id
 	// does not say (muster #997). Nil for an agent whose ids never say.
 	maker func(id string) string
+	// noHandshakeVersion says the agent's `initialize` reply reports a fixed
+	// version that is not the installed release's (muster #819: the measured
+	// release answers 0.0.1). The version gate is the binary's own `--version`
+	// output instead; the handshake still checks the agent's name.
+	noHandshakeVersion bool
+	// harness is true for an agent whose home is its own two variables
+	// (DSH_HOME, DSH_AGENTS_HOME) rather than the opencode family's XDG folders.
+	harness bool
 }
 
 // readsAsCommand reports whether the agent would run text instead of taking it as
@@ -72,6 +84,21 @@ var profiles = map[string]profile{
 		commandPrefix: "/",
 		keyProviders:  sessionenv.OpencodeKeyProviders,
 		maker:         driver.ProviderModelMaker, // its ids are its provider catalogue's
+	},
+	// The DeepSeek Harness profile (muster #819). Measured on 0.3.0-rc.5: the
+	// range is that release's line. `dsh --profile acp` boots the acp profile from
+	// `$DSH_HOME/profiles/acp`, which this driver prepares before every start.
+	// Its `initialize` names itself deepseek-harness-acp and reports a fixed 0.0.1,
+	// so the release gate is `dsh --version` and the handshake checks only the name.
+	ProfileDeepseek: {
+		agentName: "deepseek-harness-acp",
+		args:      []string{"--profile", "acp"},
+		min:       version{0, 3, 0},
+		below:     version{0, 3, 1},
+
+		keyProviders:       sessionenv.DeepseekKeyProviders,
+		noHandshakeVersion: true,
+		harness:            true,
 	},
 }
 
@@ -104,6 +131,15 @@ func systemPath() []string {
 	return path
 }
 
+// dshHome is the DeepSeek Harness home inside a session folder's home folder.
+// It is the agent's own: `$DSH_HOME` and its sessions live here, so a session
+// resumed after a restart finds them.
+func dshHome(home string) string { return filepath.Join(home, "home", "dsh") }
+
+// dshAgentsHome is the shared instructions folder of DeepSeek Harness, kept
+// inside the same home.
+func dshAgentsHome(home string) string { return filepath.Join(dshHome(home), "agents") }
+
 // baseEnv is what every process of the profile gets, with its home at home. It is
 // built, never inherited, so no credential of the service and no setting of a
 // person's own reaches a session.
@@ -118,15 +154,22 @@ func (p profile) baseEnv(home string, extraPath []string) map[string]string {
 		"XDG_DATA_HOME":   at("data"),
 		"XDG_STATE_HOME":  at("state"),
 		"XDG_CACHE_HOME":  at("cache"),
-
-		"OPENCODE_DISABLE_AUTOUPDATE":               "1",
-		"OPENCODE_DISABLE_CLAUDE_CODE":              "1",
-		"OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER": "1",
+	}
+	if p.harness {
+		// Both homes are the session's own (muster #819). DSH_PERMISSION_MODE is
+		// deliberately absent: it outranks the profile's launch settings and is
+		// reserved so that neither a create nor the machine's sessionEnv sets it.
+		env["DSH_HOME"] = dshHome(home)
+		env["DSH_AGENTS_HOME"] = dshAgentsHome(home)
+	} else {
+		env["OPENCODE_DISABLE_AUTOUPDATE"] = "1"
+		env["OPENCODE_DISABLE_CLAUDE_CODE"] = "1"
+		env["OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER"] = "1"
 		// A tool that runs a script the model wrote would act without a tool call
 		// the guard sees (ADR 805 § 6). Said outright, so nothing else says it.
-		"OPENCODE_EXPERIMENTAL":           "0",
-		"OPENCODE_EXPERIMENTAL_CODE_MODE": "0",
-		"npm_config_audit":                "false",
+		env["OPENCODE_EXPERIMENTAL"] = "0"
+		env["OPENCODE_EXPERIMENTAL_CODE_MODE"] = "0"
+		env["npm_config_audit"] = "false"
 	}
 	if lang := os.Getenv("LANG"); lang != "" {
 		env["LANG"] = lang
@@ -139,7 +182,7 @@ func (p profile) baseEnv(home string, extraPath []string) map[string]string {
 // what a shell or the loader reads before it runs anything.
 var (
 	reservedNames    = []string{"HOME", "TMPDIR", "TMPPREFIX", "SHELL", "ENV", "BASH_ENV", "ZDOTDIR", "NODE_OPTIONS"}
-	reservedPrefixes = []string{"XDG_", "OPENCODE_", "LD_", "DYLD_", "BUN_", "npm_config_", "NPM_CONFIG_"}
+	reservedPrefixes = []string{"XDG_", "OPENCODE_", "DSH_", "LD_", "DYLD_", "BUN_", "npm_config_", "NPM_CONFIG_"}
 )
 
 func reserved(name string) bool {

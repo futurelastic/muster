@@ -1253,7 +1253,7 @@ func main() {
 	for _, id := range cfgFile.acpRuntimes() {
 		c := cfgFile.ACP[string(id)]
 		stopACP = append(stopACP, startACP(svc, acp.Config{Machine: self, Runtime: id, Profile: c.Profile, Binary: c.Binary,
-			Path: c.Path, Guard: c.guard(), StateDir: os.Getenv("FLEET_STATE_DIR"), SessionEnv: sessionEnvEntries, Slice: sessionSlice,
+			Path: c.Path, Guard: c.guard(), GuardService: c.guardService(), StateDir: os.Getenv("FLEET_STATE_DIR"), SessionEnv: sessionEnvEntries, Slice: sessionSlice,
 			Credentials: sessionCreds, MessagingURL: messagingURL, ServiceFiles: serviceFiles(os.Getenv)}))
 	}
 

@@ -204,6 +204,14 @@ func (d *Driver) restart(ctx context.Context, s *session, rec record, env map[st
 	if err != nil {
 		return inOurWords(err)
 	}
+	if d.profile.harness {
+		// Recorded sandbox/mode and approval/policy events in the session's own
+		// log outrank the launch settings (muster #819).
+		preApproved := string(rec.Mode) != string(fleet.PermissionModeDefault)
+		if err := dshRecordedPermissions(d.sessionDir(s.key), cwd, rec.ID, preApproved); err != nil {
+			return err
+		}
+	}
 	path := d.credentials.PathFor(d.runtime, rec.ID)
 	tool := d.toolFor(path)
 	h, p, hidden, err := d.launch(s.key, admission{cwd: cwd, env: full, mode: string(rec.Mode), model: rec.Start.Model, confine: confine}, tool, path)
