@@ -339,7 +339,7 @@ no sandbox; its presence, even as `{}`, is the default profile.
 SandboxSpec {
   readPaths?    : AbsolutePath[]   // readable in addition to the defaults
   writePaths?   : AbsolutePath[]   // readable and writable in addition to the defaults; never a shared temporary directory
-  network?      : "open" | "closed"  // default open; closed = loopback only (stricter on Linux, below)
+  network?      : "open" | "closed"  // default open; closed = loopback only; what that covers differs by platform (below)
   packageCache? : { path: AbsolutePath, mode?: "shared" | "private",   // default private
                     allowFullCopy?: boolean }                         // default false
   noPackageCache?: boolean         // no cache even where the machine gives one by default (#499); excludes packageCache
@@ -411,8 +411,12 @@ tell it to stand down. (The opencode driver's runtime has none.)
 hostname, and the model API a session talks to needs the network. `closed` leaves loopback only (the
 runtime's own server lives there), so a closed session works only against a model that is reachable
 over loopback. The capability lists the postures a driver can enforce and implies no host filtering.
-Measured on macOS: the platform's loopback includes the host's own network addresses, so a service
-listening on one of them is reached by a closed session (muster #952).
+
+**On macOS the host's own network addresses count as loopback** (muster #952). A closed session
+connects to nothing off the machine, but it does reach a service that listens on one of the host's own
+addresses, a LAN or VPN address included. The platform's profile language has no rule that refuses
+this: it takes no numeric host and no interface (measured on macOS 26.7). A service that must stay out
+of a closed session's reach needs its own authentication.
 
 **On Linux a closed network is stricter than "loopback only", never weaker** (muster #439). The
 kernel's network rules cannot tell loopback from any other address, so the Linux mechanism

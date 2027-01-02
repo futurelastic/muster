@@ -50,6 +50,10 @@ const (
 	// SandboxNetworkClosed allows loopback only: the session's own server and
 	// nothing beyond the machine.
 	//
+	// On macOS the machine's own network addresses count as loopback (muster
+	// #952): a session reaches a service that listens on one of them, and the
+	// profile language has no rule that refuses it.
+	//
 	// On Linux (mechanism "linux-landlock-seccomp", muster #439) it is STRICTER,
 	// never weaker: the kernel's network rules cannot tell loopback from anywhere
 	// else, so no outbound connection is allowed at all — loopback included — and

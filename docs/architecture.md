@@ -206,5 +206,5 @@ and probes until the peer is back.
 | Memory limits, session slice | no | yes | no |
 
 The sandbox is offered only after the host passes a self-test. Network is `open`
-or `closed`; closed leaves loopback reachable on macOS and nothing reachable on
-Linux.
+or `closed`; closed leaves loopback reachable on macOS, where the machine's own
+network addresses count as loopback, and nothing reachable on Linux.

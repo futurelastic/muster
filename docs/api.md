@@ -2462,7 +2462,8 @@ operating-system sandbox: reads and writes denied outside the working directory 
 session's own private directory, unix-socket connects denied (a path rule does not stop a
 connect, and the multiplexer and ssh-agent sockets are both reachable that way), and system
 services such as the clipboard and `open` denied. Add `readPaths`, `writePaths`, a
-`network` of `open` (default) or `closed` (loopback only; stricter on Linux, below), or a `packageCache`
+`network` of `open` (default) or `closed` (loopback only; on macOS this machine's own network
+addresses count as loopback; stricter on Linux, below), or a `packageCache`
 (`private` copy per session, or `shared`; the session finds it in `MUSTER_PACKAGE_CACHE`, and
 for each package manager you list in `managers` in the variable that manager reads — below).
 A runtime that cannot enforce all of it has no `sandbox` entry in `GET /v1/runtimes` and answers

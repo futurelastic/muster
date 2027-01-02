@@ -136,8 +136,9 @@ type Posture struct {
 	// Files, when present, confines file access (even as an empty object: the
 	// working directory and nothing else beyond the defaults).
 	Files *PostureFiles `json:"files,omitempty"`
-	// Network is "open" or "closed". Closed allows loopback only and, like
-	// Files, needs a runtime that can confine the session.
+	// Network is "open" or "closed". Closed allows loopback only (what counts as
+	// loopback differs by platform: SandboxNetworkClosed) and, like Files, needs a
+	// runtime that can confine the session.
 	Network SandboxNetwork `json:"network,omitempty"`
 	// IsolatedEnvironment requires the session's process to carry only a built
 	// environment (SessionSpec.IsolateEnvironment).

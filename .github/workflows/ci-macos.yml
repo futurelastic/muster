@@ -247,6 +247,15 @@ jobs:
       # It is not about accounts, so it runs without asking.
       - name: the default command (replaces its process)
         run: go test ./cmd/muster -run '^TestRunDefault' -count=1 -v
+      # muster #952: a closed network here reaches this machine's own addresses
+      # as well as loopback, and no profile rule can narrow it (spec §2.1). Only
+      # a real macOS shows either. A skip is not a pass: the test must have run.
+      - name: what a closed network reaches
+        run: |
+          set -eo pipefail
+          log="$RUNNER_TEMP/closed-network-952.log"
+          go test ./internal/sandbox -run '^TestClosedNetwork_CountsThisMachinesOwnAddressesAsLoopback$' -count=1 -v | tee "$log"
+          grep -F -- '--- PASS: TestClosedNetwork_CountsThisMachinesOwnAddressesAsLoopback' "$log"
       # muster #639: a session sends a message to another through the service's
       # messaging tool, with a real runtime, unsandboxed and sandboxed. The
       # sandbox differs per platform (a closed network keeps loopback here and
